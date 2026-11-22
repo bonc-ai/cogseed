@@ -19,6 +19,7 @@ import {
   isAssetScopeAllowed,
   isAssetScopeUnspecified,
   type AssetScopeContext,
+  type AssetScopeDescriptor,
   type RecallAbilityAssetScopePolicy,
 } from '../scope-policy';
 
@@ -72,10 +73,8 @@ export function assetRuntimeBlockRule(
   return 'unknown';
 }
 
-export interface AssetRuntimeCandidate extends AssetPolicyInput {
-  scope: string;
+export interface AssetRuntimeCandidate extends AssetPolicyInput, AssetScopeDescriptor {
   scopePolicy?: RecallAbilityAssetScopePolicy;
-  applicableWhen?: readonly string[];
   forbiddenWhen?: readonly string[];
   targetAgents?: readonly string[];
 }
@@ -132,7 +131,7 @@ export function evaluateAssetRuntimeEligibility(
 ): AssetRuntimeEligibility {
   const reasons: AssetRuntimeBlockReason[] = [];
   const operation = context.operation ?? (context.silentDefaultInjection === true ? 'default_injection' : 'explicit_use');
-  const scopeUnspecified = isAssetScopeUnspecified(asset.scope, asset.applicableWhen);
+  const scopeUnspecified = isAssetScopeUnspecified(asset);
   const sameScope = !scopeUnspecified && (context.scope === undefined || context.scope === asset.scope);
   const defaultUsePolicy = resolveAssetUsePolicy(asset, sameScope);
 

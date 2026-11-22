@@ -2781,7 +2781,7 @@ async function _createSpaceFromDraft(draft) {
 /** 导入会话接续欢迎「带着这些继续」由主进程解析当前请求。 */
 document.addEventListener('click', (e) => {
   const btn = e.target && e.target.closest ? e.target.closest('[data-welcome-continue]') : null;
-  if (!btn) return;
+  if (!btn || btn.disabled) return;
   const block = btn.closest('.welcome-carry');
   const msgEl = btn.closest('.chat-message');
   const cid = msgEl && msgEl.dataset ? msgEl.dataset.cid : null;
@@ -2806,7 +2806,7 @@ document.addEventListener('click', (e) => {
   }
 });
 
-/** 执行点击时仍有效的用户目标。欢迎卡里的计划留在历史上下文。 */
+/** 接续点击时的任务状态。欢迎卡里的计划留在历史上下文。 */
 async function _submitWelcomeContinue(cid, block, btn) {
   let summary = '';
   try {
@@ -2827,29 +2827,38 @@ async function _submitWelcomeContinue(cid, block, btn) {
   try {
     const target = await window.cogseed.invoke('chats.getImportedContinuationRequest', { conversationId: cid });
     if (!target?.ok) throw new Error(target?.error || 'continuation request unavailable');
-    const message = String(target.currentRequest || '').trim();
-    if (!message) {
+    const showStatus = (status) => {
+      if (status === 'running' && typeof _observeConversationRunFromPlanAction === 'function') {
+        _observeConversationRunFromPlanAction(cid, { attachExisting: true, source: 'imported_welcome_continue' });
+      }
       if (btn) btn.disabled = false;
       if (typeof uiToast === 'function') {
-        uiToast(t('chat.welcome_continue_need_request'), { variant: 'warning', timeoutMs: 5000 });
+        uiToast(t('chat.welcome_continue_' + status), {
+          variant: status === 'interrupted' || status === 'need_request' ? 'warning' : 'info',
+          timeoutMs: 5000,
+        });
       }
-      if (typeof document !== 'undefined' && typeof document.getElementById === 'function') {
+      if ((status === 'need_request' || status === 'interrupted')
+        && typeof document !== 'undefined' && typeof document.getElementById === 'function') {
         document.getElementById('chat-input')?.focus();
       }
+    };
+    if (target.status !== 'ready' && target.status !== 'retry') {
+      showStatus(target.status);
       return;
     }
-    if (typeof sendInConversation === 'function') {
-      const res = await sendInConversation(cid, message, undefined, {});
-      // sendInConversation 失败不抛错（返回 result:'failure'）；此时恢复按钮
-      // 并提示，避免"点了没反应"。
-      if (res && (res.errored === true || res.result === 'failure')) {
-        if (btn) btn.disabled = false;
-        if (typeof uiToast === 'function') {
-          uiToast(t('chat.welcome_continue_failed', '发送失败，请检查模型配置或本机 Agent 后重试'), { variant: 'warning', timeoutMs: 5000 });
-        }
-        return;
-      }
+    const retry = target.status === 'retry';
+    const message = retry ? t('chat.retry_user_message') : target.currentRequest;
+    const extra = retry ? {
+      retry_message_id: target.failedMessageId,
+      retry_request_id: 'welcome-retry-' + target.failedMessageId,
+    } : { submit_request_id: target.submitRequestId };
+    const res = await sendInConversation(cid, message, extra, { queueIfBusy: false });
+    if (res?.reason === 'busy') {
+      showStatus('running');
+      return;
     }
+    if (res?.errored || res?.result === 'failure') throw new Error('continuation send failed');
     if (window.cogseed?.invoke) {
       try {
         await window.cogseed.invoke('chats.markWelcomeSeen', { conversationId: cid });
@@ -15220,9 +15229,9 @@ async function sendInConversation(cid, content, extra, options = {}) {
   };
   const attachmentCount = Array.isArray(extra && extra.attachments) ? extra.attachments.length : 0;
   if (isConvPending(cid)) {
-    // Historical retry/replacement operations must never enter the ordinary
-    // FIFO queue after a race with a new turn.
-    if (isInternalReplay) {
+    // Historical retries, edits, and welcome actions must not queue behind a
+    // turn that started while their target state was being resolved.
+    if (isInternalReplay || sendOptions.queueIfBusy === false) {
       return {
         started: false,
         queued: false,

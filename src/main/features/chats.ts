@@ -3321,37 +3321,101 @@ async function readSeedContext(
   return { summary: '', currentRequest: '' };
 }
 
-async function readLatestContinuationRequest(userId: string, conversation: Conversation): Promise<string> {
+async function readLatestContinuationTurn(userId: string, conversation: Conversation): Promise<{
+  request?: GroupMessage;
+  attempt?: GroupMessage;
+  replies: GroupMessage[];
+}> {
+  const replies: GroupMessage[] = [];
+  let attempt: GroupMessage | undefined;
   let cursor: number | null = null;
   do {
     const page = await getMessagesPage(userId, conversation.conversation_id, 50, cursor, conversation.project_id ?? null);
     for (let index = page.history.length - 1; index >= 0; index -= 1) {
       const message = page.history[index];
-      if (message.from === 'user' && !message.model_text && isSubstantiveTaskText(message.text)
-        && !isLegacyWelcomePlanDispatch(message.text.trim())) {
-        return message.text.trim();
+      if (message.dispatch) continue;
+      if (message.from === 'user') {
+        const legacyDispatch = isLegacyWelcomePlanDispatch((message.text || '').trim());
+        if (!legacyDispatch && (!message.model_text || message.run_id) && isSubstantiveTaskText(message.text)) {
+          return { request: message, attempt: attempt ?? message, replies };
+        }
+        // A retry or an older welcome dispatch can execute a task without
+        // becoming the user's latest goal.
+        if (!attempt && (message.action_request_id || message.run_id) && (message.model_text || legacyDispatch)) {
+          attempt = message;
+        }
+      } else if (message.to?.includes('user') && !message.imported_seed && !message.welcome_resume
+        && !message.plan_announcement && !message.run_summary && message.system_kind !== 'kstar_review'
+        && (!message.turn_id || message.turn_end || message.terminal_status)) {
+        replies.push(message);
       }
     }
     cursor = page.nextCursor;
   } while (cursor !== null);
-  return '';
+  return { attempt, replies };
 }
 
-/** Resolve the target when a welcome card is used, even if the card predates
- *  the user's latest message. Only real user text can become the new task. */
+type ImportedContinuationRequest =
+  | { ok: false; error: 'not_imported' }
+  | { ok: true; status: 'ready'; currentRequest: string; submitRequestId: string }
+  | { ok: true; status: 'retry'; failedMessageId: string }
+  | { ok: true; status: 'need_request' | 'running' | 'waiting_input' | 'completed' | 'interrupted' };
+
+/** Resolve the welcome action from the live runtime and the persisted turn. */
 export async function getImportedContinuationRequest(
   userId: string,
   conversationId: string,
-): Promise<{ ok: boolean; currentRequest?: string; error?: string }> {
+): Promise<ImportedContinuationRequest> {
   const conversation = await getConversation(userId, conversationId);
   if (!conversation?.imported) return { ok: false, error: 'not_imported' };
-  const latest = await readLatestContinuationRequest(userId, conversation);
-  if (latest) return { ok: true, currentRequest: latest };
+  const groupChat = await import('./group_chat');
+  const runtime = await groupChat.runtimeStatus(userId, conversationId, conversation.project_id);
+  if (runtime.processing) return { ok: true, status: 'running' };
+  if (runtime.waiting_approval) return { ok: true, status: 'waiting_input' };
+
+  const { request, attempt, replies } = await readLatestContinuationTurn(userId, conversation);
+  if (attempt) {
+    const claim = attempt.action_request_id && safeId(attempt.action_request_id)
+      ? await groupChat._readSubmitClaim(userId, conversationId, attempt.action_request_id)
+      : null;
+    const turnIds = claim?.message_id === attempt.id ? Object.values(claim.dispatch_turn_ids) : [];
+    const reply = replies.find((row) => {
+      if (row.run_id && attempt.run_id) return row.run_id === attempt.run_id;
+      if (turnIds.length) return !!row.turn_id && turnIds.includes(row.turn_id);
+      return !attempt.run_id && attempt.to?.includes(row.from);
+    });
+    if (reply?.terminal_status === 'waiting_input' || (reply?.wake_requests?.length && !reply.failure_kind)) {
+      return { ok: true, status: 'waiting_input' };
+    }
+    if (reply?.terminal_status === 'cancelled' || reply?.system_kind === 'reply_interrupted') {
+      return { ok: true, status: 'interrupted' };
+    }
+    if (reply?.failure_kind || reply?.failure_code || reply?.terminal_status === 'failed') {
+      if (safeId(reply.id) && (reply.failure_kind || reply.failure_code)
+        && !reply.failure_code?.startsWith('conversation_space_move_')) {
+        return { ok: true, status: 'retry', failedMessageId: reply.id };
+      }
+      return { ok: true, status: 'interrupted' };
+    }
+    if (reply) return { ok: true, status: 'completed' };
+    if (attempt.run_id) {
+      const { readRun } = await import('./group_chat/run_store');
+      const run = await readRun(userId, conversationId, attempt.run_id);
+      if (run?.status === 'completed') return { ok: true, status: 'completed' };
+    }
+    if (attempt.run_id || attempt.action_request_id) return { ok: true, status: 'interrupted' };
+  }
+
+  if (request) {
+    return { ok: true, status: 'ready', currentRequest: request.text.trim(), submitRequestId: 'welcome-continue-message-' + request.id };
+  }
   const seed = await readSeedContext(userId, conversationId, conversation.project_id);
-  if (seed.currentRequest) return { ok: true, currentRequest: seed.currentRequest };
   const { readContinuationSnapshot } = await import('./task_continuation');
-  const snapshot = await readContinuationSnapshot(userId, conversationId, conversation.project_id ?? null);
-  return { ok: true, currentRequest: snapshot?.currentRequest || '' };
+  const currentRequest = seed.currentRequest
+    || (await readContinuationSnapshot(userId, conversationId, conversation.project_id ?? null))?.currentRequest;
+  return currentRequest
+    ? { ok: true, status: 'ready', currentRequest, submitRequestId: 'welcome-continue-seed' }
+    : { ok: true, status: 'need_request' };
 }
 
 /**
@@ -3379,7 +3443,8 @@ export async function insertWelcomeMessage(
       conversationId,
       spaceId: (conv as any)?.space_id ?? null,
       sessionSummary,
-      currentRequest: (conv.imported ? await readLatestContinuationRequest(userId, conv) : '') || seed.currentRequest || undefined,
+      currentRequest: (conv.imported ? (await readLatestContinuationTurn(userId, conv)).request?.text.trim() : undefined)
+        || seed.currentRequest || undefined,
     });
 
     // Build and append the message
@@ -3443,7 +3508,7 @@ export async function getWelcomePanel(
     const seed = await readSeedContext(userId, conversationId, conv.project_id);
     const sessionSummary = seed.summary || undefined;
     const currentRequest = String(options.currentRequest ?? '').trim()
-      || (conv.imported ? await readLatestContinuationRequest(userId, conv) : '')
+      || (conv.imported ? (await readLatestContinuationTurn(userId, conv)).request?.text.trim() : undefined)
       || seed.currentRequest
       || undefined;
 

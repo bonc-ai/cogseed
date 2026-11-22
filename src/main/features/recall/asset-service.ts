@@ -1441,8 +1441,10 @@ export async function migrateLegacyUserFacingTitles(userId: string): Promise<num
 }
 
 function legacyScopeMigrationTarget(asset: RecallAbilityAssetRecord): string | undefined {
-  if (hasLegacyGenericAssetScope(asset.scope, asset.applicableWhen)) return UNSPECIFIED_ASSET_SCOPE;
-  if (isRecallScopeTerm(asset.scope)) return undefined;
+  if (hasLegacyGenericAssetScope(asset)) return UNSPECIFIED_ASSET_SCOPE;
+  // The task itself is the recorded condition on a source-backed boundary.
+  // Do not reinterpret phrases within that task as legacy vocabulary aliases.
+  if (isRecallScopeTerm(asset.scope) || asset.applicableWhen?.includes(asset.scope)) return undefined;
   return normalizeAssetScopeValue(asset.scope) ?? undefined;
 }
 

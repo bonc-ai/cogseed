@@ -94,6 +94,7 @@ import {
   type RecallMessageCitation,
   type WakeRequestSummary,
 } from "./visibility";
+import type { ConversationSpaceMove } from "./conversation-space-change";
 import { formatImportedBackground, parseSeedModelText } from "../session_import/task-context";
 import type { RunRecord } from "./run_store";
 import {
@@ -1368,11 +1369,11 @@ interface QueueItem {
    * auto-close cancellation, no KStar host routing (see the commander turn
    * gate). */
   internalControl?: boolean;
-  /** Exact visible user text, kept separate from the LLM payload so teaching
-   * intent cannot be inferred from injected references or attachment metadata. */
+  /** User-authored task text, with any already handled workspace command
+   * removed. Injected references and attachments cannot supply teaching intent. */
   sourceMessageText?: string;
-  /** Exact target names parsed by the local composer submission, not by an actor. */
-  conversationSpaceMove?: readonly string[];
+  /** Workspace command and remaining user text parsed by the local composer submission. */
+  conversationSpaceMove?: ConversationSpaceMove;
   /** P3394 信封（翻译官模式）：渠道入站消息投影出的统一信封，随派发 item
    * 运行时携带，不持久化到 GroupMessage。 */
   /** Composed runtime payload — what the worker actually feeds the LLM,
@@ -2832,7 +2833,7 @@ export interface EnqueueParams {
    * structured fields. When true, prose `@display-name` text stays inert;
    * direct bus callers without this marker retain historical parsing. */
   structuredUserSubmission?: boolean;
-  conversationSpaceMove?: readonly string[];
+  conversationSpaceMove?: ConversationSpaceMove;
   conversationSpaceChanged?: true;
   /** Host-internal control message (Commander-only, e.g. review request /
    *  continuation judge): must NOT open a new taskRun (fromActorId is USER_ID
@@ -4184,6 +4185,9 @@ async function _enqueueBody(
       }
     }
     assertEnqueueCurrent(params);
+    const conversationSpaceMove = fromActorId === USER_ID && recipientId === COMMANDER_ID
+      && params.structuredUserSubmission && !params.internalControl && !params.externalInbound
+      ? params.conversationSpaceMove : undefined;
     w.queue.push({
       actor,
       turnId: dispatchTurnId,
@@ -4192,10 +4196,8 @@ async function _enqueueBody(
       ...(params.externalInbound && fromActorId.startsWith('a2a_')
         ? { receptionSourceActorId: fromActorId } : {}),
       ...(params.internalControl ? { internalControl: true } : {}),
-      ...(fromActorId === USER_ID ? { sourceMessageText: msg.text } : {}),
-      ...(fromActorId === USER_ID && recipientId === COMMANDER_ID && params.structuredUserSubmission
-        && !params.internalControl && !params.externalInbound && params.conversationSpaceMove
-        ? { conversationSpaceMove: params.conversationSpaceMove } : {}),
+      ...(fromActorId === USER_ID ? { sourceMessageText: conversationSpaceMove?.followUp ?? msg.text } : {}),
+      ...(conversationSpaceMove ? { conversationSpaceMove } : {}),
       llmPayload: composeLlmTurnPayload(uid, fromActorId, recipientMsg, recipientId, memberScopeTemplate),
       ...(recipientMsg.p3394?.recipient_epochs[recipientId] !== undefined
         ? { incomingEpoch: recipientMsg.p3394.recipient_epochs[recipientId] }
@@ -4266,7 +4268,7 @@ async function _enqueueBody(
 }
 
 export interface RecoverPersistedUserDispatchInput {
-  conversationSpaceMove?: readonly string[];
+  conversationSpaceMove?: ConversationSpaceMove;
   uid: string;
   cid: string;
   messageId: string;
@@ -4563,19 +4565,21 @@ export async function recoverPersistedUserDispatch(
           throw new Error(`collaboration dispatch persistence failed: ${ledgerRunId}`);
         }
       }
+      const conversationSpaceMove = input.recipientId === COMMANDER_ID ? input.conversationSpaceMove : undefined;
+      const followUp = conversationSpaceMove?.followUp;
       runtime.queue.push({
         actor,
         turnId: input.turnId,
         msgId: msg.id,
         fromActorId: USER_ID,
-        sourceMessageText: msg.text,
-        ...(input.recipientId === COMMANDER_ID && input.conversationSpaceMove ? { conversationSpaceMove: input.conversationSpaceMove } : {}),
+        sourceMessageText: followUp ?? msg.text,
+        ...(conversationSpaceMove ? { conversationSpaceMove } : {}),
         llmPayload: composeLlmTurnPayload(
           input.uid,
           USER_ID,
           projectMessageForRecipientBoundary(
             input.recipientId,
-            recoveredScopeMessage,
+            followUp ? { ...recoveredScopeMessage, model_text: followUp } : recoveredScopeMessage,
             recoveredExternalIds,
             recoveredSourceConfigs,
           ),
@@ -5572,10 +5576,11 @@ async function wakeDeclaredWaitAlreadyAnswered(
   }
 }
 
-async function finishConversationSpaceMove(
-  state: CidState, w: WorkerState, item: QueueItem, names: readonly string[],
-): Promise<ActorTurnResult> {
+async function applyConversationSpaceMove(
+  state: CidState, w: WorkerState, item: QueueItem, move: ConversationSpaceMove,
+): Promise<ActorTurnResult | null> {
   const { uid, cid, actor } = w;
+  const { names } = move;
   const busy = state.backendTurns.size > 0
     || [...state.workers.values()].some(worker => worker !== w && worker.running);
   const { moveCurrentConversationToExistingSpace } = await import('./conversation-space-change');
@@ -5584,6 +5589,7 @@ async function finishConversationSpaceMove(
     : await moveCurrentConversationToExistingSpace(uid, cid, names, w.abortController?.signal);
   const succeeded = 'name' in result;
   const cancelled = result.status === 'cancelled';
+  const continueTurn = succeeded && !!move.followUp;
   const text = succeeded
     ? t(result.status === 'moved' ? 'chat.conv_space_bound' : 'chat.conv_space_move_already_there', { name: escapeHtmlForBubble(result.name) })
     : t(`chat.conv_space_move_${result.status}`, { name: escapeHtmlForBubble(names[0]) });
@@ -5593,20 +5599,24 @@ async function finishConversationSpaceMove(
       failureKind: 'validation' as const, failureCode: `conversation_space_move_${result.status}`,
     } : {}),
   };
-  await markInFlight(uid, cid, actor.id, false);
-  await emitStateChanged(state);
+  const terminalStatus = succeeded ? 'completed' : cancelled ? 'cancelled' : 'failed';
+  if (!continueTurn) {
+    await markInFlight(uid, cid, actor.id, false);
+    await emitStateChanged(state);
+  }
   const persistedMsg = await enqueue({
     uid, cid, fromActorId: actor.id, forceTo: [USER_ID], text,
     ...(outcome.failureKind ? { failure_kind: outcome.failureKind, failure_code: outcome.failureCode } : {}),
-    ...(cancelled ? { terminal_status: 'cancelled' as const } : {}),
     ...(result.status === 'moved' ? { conversationSpaceChanged: true } : {}),
     ...(item.runId ? { runId: item.runId } : {}),
-    turn_id: item.turnId, source_msg_id: item.msgId, turn_end: true,
+    turn_id: item.turnId, source_msg_id: item.msgId,
+    ...(!continueTurn ? { turn_end: true, terminal_status: terminalStatus } : {}),
   });
+  if (continueTurn) return null;
   return {
     kind: 'completed', text, produced: [], outcome, persistedMsg,
     ...(cancelled ? { aborted: true } : {}),
-    terminalStatus: succeeded ? 'completed' : cancelled ? 'cancelled' : 'failed',
+    terminalStatus,
   };
 }
 
@@ -5625,7 +5635,8 @@ async function runActorTurnBody(
   const sessionId = actorSessionId(cid, actor);
   const isCommander = actor.kind === "commander";
   if (isCommander && item.conversationSpaceMove) {
-    return finishConversationSpaceMove(state, w, item, item.conversationSpaceMove);
+    const result = await applyConversationSpaceMove(state, w, item, item.conversationSpaceMove);
+    if (result) return result;
   }
   // Per-conv subdir under the user's root workspace — keeps repeat
   // agent runs writing the same basename grouped together instead of

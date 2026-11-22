@@ -1,4 +1,6 @@
 import { safeId } from '../../storage';
+import type { RecallAbilityAssetRecord } from './candidate-service';
+import { isKstarEpisodeRef, type CognitionSourceRef } from './source-service';
 
 // ── 受控 scope 词表（A 轨道 · 2026-09-13 枚举化）─────────────────────────
 //
@@ -17,16 +19,28 @@ export const RECALL_SCOPE_TERMS = ['general', 'report', 'code', 'review', 'produ
 export type RecallScopeTerm = (typeof RECALL_SCOPE_TERMS)[number];
 export const UNSPECIFIED_ASSET_SCOPE = 'unspecified';
 
-/** The old KStar fallback generated this condition when it had no task type. */
-export function hasLegacyGenericAssetScope(scope: string, applicableWhen?: readonly string[]): boolean {
-  return scope.trim().toLowerCase() === 'general'
-    && applicableWhen?.length === 1
-    && /^处理通用(?:任务)?时$/.test(applicableWhen[0].trim());
+export interface AssetScopeDescriptor extends Partial<Pick<RecallAbilityAssetRecord, 'type' | 'origin' | 'userEditDecision'>> {
+  scope: string;
+  applicableWhen?: readonly string[];
+  evidenceRefs?: readonly CognitionSourceRef[];
 }
 
-export function isAssetScopeUnspecified(scope: string, applicableWhen?: readonly string[]): boolean {
-  const value = scope.trim().toLowerCase();
-  return !value || value === UNSPECIFIED_ASSET_SCOPE || hasLegacyGenericAssetScope(value, applicableWhen);
+/** The old KStar fallback stamped rules, but left its workflows unmarked. */
+export function hasLegacyGenericAssetScope(asset: AssetScopeDescriptor): boolean {
+  if (asset.scope.trim().toLowerCase() !== 'general') return false;
+  const conditions = asset.applicableWhen;
+  const editedFields = asset.userEditDecision?.changedFields;
+  if (conditions?.length === 1 && /^处理通用(?:任务)?时$/.test(conditions[0].trim())) return true;
+  return !conditions?.length
+    && asset.type === 'skill_method'
+    && asset.origin !== 'manual'
+    && !(Array.isArray(editedFields) && editedFields.includes('scope'))
+    && asset.evidenceRefs?.some(isKstarEpisodeRef) === true;
+}
+
+export function isAssetScopeUnspecified(asset: AssetScopeDescriptor): boolean {
+  const value = asset.scope.trim().toLowerCase();
+  return !value || value === UNSPECIFIED_ASSET_SCOPE || hasLegacyGenericAssetScope(asset);
 }
 
 /** Retain the source task as a boundary when it fits the scope field. */
@@ -224,7 +238,7 @@ export function scopeTokenMatches(haystackTokens: string[], needle: string): boo
  *  matching runs first; when that misses, both sides are tokenized and any
  *  bidirectional token containment (CJK) / equal token (ASCII) passes. */
 export function scopeIncludes(scope: string, text: string): boolean {
-  if (isAssetScopeUnspecified(scope)) return false;
+  if (isAssetScopeUnspecified({ scope })) return false;
   const terms = scope.split(',').map((term) => term.trim()).filter(Boolean);
   if (terms.includes('*')) return true;
   // general（通用）是显式通配：general 资产适用于任意 purpose/任务，不应被

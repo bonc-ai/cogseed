@@ -896,7 +896,9 @@ describe('session_import › continuation task context', () => {
     expect(reply.ok).toBe(true);
     expect(reply.modelText).toContain('## 当前请求（本轮执行目标，最高优先级）\n' + latestGoal);
     expect(reply.modelText).toContain('## 导入摘要（材料）\n' + staleGoal);
-    expect(await chats.getImportedContinuationRequest(TEST_UID, conversationId)).toEqual({ ok: true, currentRequest: latestGoal });
+    expect(await chats.getImportedContinuationRequest(TEST_UID, conversationId)).toEqual({
+      ok: true, status: 'ready', currentRequest: latestGoal, submitRequestId: 'welcome-continue-message-latest-goal',
+    });
     const history = await chats.getMessages(TEST_UID, conversationId);
     const replay = buildReplayPrefix(history, 'next-model-turn');
     expect(replay.prefix).toContain(latestGoal);
@@ -913,6 +915,30 @@ describe('session_import › continuation task context', () => {
     expect(res.ok).toBe(false);
     expect(res.error).toBe('not_imported');
     expect(await chats.getMessages(TEST_UID, conv.conversation_id)).toEqual([]);
+  });
+
+  it('recognizes a completed workspace command when an old welcome card is used', async () => {
+    const { materializeSession } = await import('../../../src/main/features/session_import/materialize');
+    const chats = await import('../../../src/main/features/chats');
+    const { createSpace } = await import('../../../src/main/features/spaces');
+    const groupChat = await import('../../../src/main/features/group_chat');
+    const { conversationId } = await materializeSession({
+      userId: TEST_UID, source: 'codex', sourceId: 'completed-welcome-command',
+      extraction: { ok: true, sessionSummary: '旧摘要', currentRequest: '整理旧材料', candidates: [] },
+    });
+    await createSpace(TEST_UID, { name: '教育' });
+    expect(await groupChat.send({
+      userId: TEST_UID, cid: conversationId, text: '把当前会话移到「教育」',
+      submit_request_id: 'accepted-workspace-move',
+    })).toMatchObject({ ok: true });
+    await vi.waitFor(async () => {
+      expect(await chats.getMessages(TEST_UID, conversationId)).toEqual(expect.arrayContaining([
+        expect.objectContaining({ from: 'commander', turn_end: true, text: expect.stringContaining('教育') }),
+      ]));
+    });
+    await vi.waitFor(async () => expect((await groupChat.runtimeStatus(TEST_UID, conversationId)).processing).toBe(false));
+    expect(await chats.getImportedContinuationRequest(TEST_UID, conversationId))
+      .toEqual({ ok: true, status: 'completed' });
   });
 
   it('backfills currentRequest into a snapshot created before the field existed', async () => {

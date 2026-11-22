@@ -1,17 +1,11 @@
 import { createLogger } from '../../logger';
 import { sourceTaskBoundary } from './scope-policy';
-import type { CognitionSourceRef } from './source-service';
+import { isKstarEpisodeRef, type CognitionSourceRef } from './source-service';
 
 const log = createLogger('recall.evidence-resolution');
 
 /** 复盘记录查无时的标记原因（写进 ref.reason，供界面/审计辨认）。 */
 export const KSTAR_EPISODE_MISSING = 'kstar_episode_missing';
-
-/** 是否"长得像 KSTAR 复盘证据"：与渲染层归边判据同一形状口径
- *  （kind=execution 且 id 前缀 kse-）。 */
-function isKstarEpisodeRef(ref: CognitionSourceRef): boolean {
-  return String(ref.kind || '') === 'execution' && String(ref.id || '').startsWith('kse-');
-}
 
 /** Recover a boundary only from reachable KStar evidence owned by this user.
  *  Unlinked origins must agree on the task before it can be restored. */

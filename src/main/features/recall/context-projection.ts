@@ -682,7 +682,7 @@ async function isAssetEligibleForProjection(
   runtimeScope: AssetScopeContext = {},
 ): Promise<boolean> {
   if (asset.status !== 'active') throw new Error('context projection asset is not active');
-  if (projection.authorization === 'model_selected' && isAssetScopeUnspecified(asset.scope, asset.applicableWhen)) return false;
+  if (projection.authorization === 'model_selected' && isAssetScopeUnspecified(asset)) return false;
   const needsConversationContext = (runtimeScope.projectId === undefined && projection.projectId === undefined)
     || (runtimeScope.workspaceId === undefined && projection.workspaceId === undefined)
     || (runtimeScope.conversationKind === undefined && projection.conversationKind === undefined);
@@ -1092,7 +1092,7 @@ export async function buildRecallView(userId: string, input: ProjectionInput, op
   for (const asset of assets) {
     const inactiveReason = inactiveAssetOmissionReason(asset.status);
     if (inactiveReason) { omittedRefs.push({ assetId: asset.id, reason: inactiveReason }); continue; }
-    if (isAssetScopeUnspecified(asset.scope, asset.applicableWhen)) {
+    if (isAssetScopeUnspecified(asset)) {
       omittedRefs.push({ assetId: asset.id, reason: 'scope_mismatch' });
       continue;
     }

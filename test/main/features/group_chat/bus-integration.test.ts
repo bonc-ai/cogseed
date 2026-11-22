@@ -183,6 +183,7 @@ const _recordedCalls = vi.hoisted(
       message: string;
       systemPrompt?: string;
       sourceMessageText?: string;
+      workingDir?: string;
       suppliedAbilityAssets?: Array<{ assetId: string; assetVersion: string }>;
     }>,
 );
@@ -220,6 +221,7 @@ vi.mock("../../../../src/main/model/client", () => ({
       sid,
       message: String(opts.message || ""),
       suppliedAbilityAssets: opts.suppliedAbilityAssets,
+      ...(opts.workingDir ? { workingDir: String(opts.workingDir) } : {}),
       ...(opts.systemPrompt ? { systemPrompt: String(opts.systemPrompt) } : {}),
       ...(opts.sourceMessageText ? { sourceMessageText: String(opts.sourceMessageText) } : {}),
     });
@@ -11971,6 +11973,38 @@ describe("group_chat bus › desktop message broadcaster", () => {
 });
 
 describe("group_chat › current conversation space changes", () => {
+  it.each(["。", "，"])("finishes the same turn's remaining task after %s in the new workspace", async (separator) => {
+    const chats = await import("../../../../src/main/features/chats");
+    const spaces = await import("../../../../src/main/features/spaces");
+    const groupChat = await import("../../../../src/main/features/group_chat");
+    const state = await import("../../../../src/main/features/group_chat/state");
+    const { getConversationWorkspacePath } = await import("../../../../src/main/features/group_chat/conv_workspace");
+    const from = await spaces.createSpace(TEST_UID, { name: "职场" });
+    const to = await spaces.createSpace(TEST_UID, { name: "教育" });
+    if (!from.ok || !to.ok) throw new Error("space fixture failed");
+    const cid = newCid();
+    await chats.createConversation(TEST_UID, {
+      conversationId: cid, title: "接续任务测试", spaceId: from.space.space_id,
+    });
+    const originalDir = await getConversationWorkspacePath(TEST_UID, cid);
+    _scripts.set(state.buildGconvSessionId(cid), [[{ type: "final", text: "这是讨论摘要。" }]]);
+    const request = `把当前会话移到『教育』${separator}然后总结这段讨论。`;
+    const submission = { userId: TEST_UID, cid, text: request, submit_request_id: "submit-space-and-summary" };
+    expect(await groupChat.send(submission)).toMatchObject({ ok: true });
+    await waitForQuiescent(TEST_UID, cid);
+    expect(await groupChat.send(submission)).toMatchObject({ ok: true });
+    expect(await chats.conversationSpaceId(TEST_UID, cid)).toBe(to.space.space_id);
+    expect(_recordedCalls).toHaveLength(1);
+    expect(_recordedCalls[0].message).toContain("然后总结这段讨论。");
+    expect(_recordedCalls[0].message).not.toContain("把当前会话移到");
+    expect(_recordedCalls[0].workingDir).toBe(await getConversationWorkspacePath(TEST_UID, cid));
+    expect(_recordedCalls[0].workingDir).not.toBe(originalDir);
+    const history = await chats.getMessages(TEST_UID, cid);
+    expect(history.filter(row => row.from === "user").map(row => row.text)).toEqual([request]);
+    expect(history.filter(row => row.from === "commander" && row.turn_end).map(row => row.text))
+      .toEqual(["这是讨论摘要。"]);
+  });
+
   it("moves the existing chat on the reported user request and broadcasts the settled binding", async () => {
     const chats = await import("../../../../src/main/features/chats");
     const spaces = await import("../../../../src/main/features/spaces");
@@ -12082,8 +12116,8 @@ describe("group_chat › current conversation space changes", () => {
     "怎么把当前会话移动到教育工作空间？",
     "我们想开始学英语口语。",
   ])("treats %s as ordinary chat text", async (text) => {
-    const { requestedConversationSpaceNames } = await import("../../../../src/main/features/group_chat/conversation-space-change");
-    expect(requestedConversationSpaceNames(text)).toBeUndefined();
+    const { parseConversationSpaceMove } = await import("../../../../src/main/features/group_chat/conversation-space-change");
+    expect(parseConversationSpaceMove(text)).toBeUndefined();
   });
 });
 

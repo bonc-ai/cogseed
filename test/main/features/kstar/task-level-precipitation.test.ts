@@ -154,7 +154,7 @@ const learningReview = {
 
 describe('KStar task-level precipitation (B5)', () => {
   it('retains the source task in new proposals and fixes legacy generic scope only from evidence', async () => {
-    const goal = '安排周末出游';
+    const goal = '参照个人偏好安排周末出游';
     const ep = episode('kse-b5-outing', goal, [{ name: 'read_file' }, { name: 'write_file' }]);
     await seedEpisode(ep);
     const { createInitialKstarReview } = await import('../../../../src/main/features/kstar/review-service');
@@ -177,18 +177,34 @@ describe('KStar task-level precipitation (B5)', () => {
     };
     await seedStoredAbilityAsset('user-b5', legacy);
     await seedStoredAbilityAsset('user-b5', { ...legacy, id: 'aa-legacy-no-source', evidenceRefs: [] });
+    const workflow = { ...legacy, id: 'aa-legacy-workflow', type: 'skill_method' as const, applicableWhen: undefined };
+    await seedStoredAbilityAsset('user-b5', workflow);
+    await seedStoredAbilityAsset('user-b5', { ...workflow, id: 'aa-legacy-manual', origin: 'manual' });
+    await seedStoredAbilityAsset('user-b5', { ...workflow, id: 'aa-workflow-missing-source', evidenceRefs: [{ kind: 'execution', id: 'kse-missing' }] });
+
+    const { evaluateRecallAssetRuntimeEligibility } = await import('../../../../src/main/features/recall/prompt-injection');
+    const unmigrated = await readAbilityAsset('user-b5', workflow.id);
+    expect(await evaluateRecallAssetRuntimeEligibility('user-b5', unmigrated, {
+      operation: 'default_injection', scope: 'general',
+    })).toMatchObject({ eligible: false, reasons: expect.arrayContaining(['scope_mismatch']) });
 
     const [first, second] = await Promise.all([
       migrateLegacyFreeTextScopes('user-b5'),
       migrateLegacyFreeTextScopes('user-b5'),
     ]);
-    expect(first + second).toBe(2);
+    expect(first + second).toBe(4);
     expect(await readAbilityAsset('user-b5', legacy.id)).toMatchObject({
       scope: goal, applicableWhen: [goal], forbiddenWhen: ['紧急出行'], version: '2',
     });
     const unresolved = await readAbilityAsset('user-b5', 'aa-legacy-no-source');
     expect(unresolved.scope).toBe('unspecified');
     expect(unresolved.applicableWhen).toBeUndefined();
+    expect(await readAbilityAsset('user-b5', workflow.id)).toMatchObject({
+      scope: goal, applicableWhen: [goal], forbiddenWhen: ['紧急出行'], version: '2',
+    });
+    expect(await readAbilityAsset('user-b5', 'aa-workflow-missing-source'))
+      .toMatchObject({ scope: 'unspecified', version: '2' });
+    expect(await readAbilityAsset('user-b5', 'aa-legacy-manual')).toMatchObject({ scope: 'general', version: '1' });
     expect(await migrateLegacyFreeTextScopes('user-b5')).toBe(0);
   });
 
