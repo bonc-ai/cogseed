@@ -48,7 +48,7 @@ import {
   ZH_FILLER_RE, EN_FILLER_RE, TITLE_MAX, findTitleClauseBoundary,
 } from '../util/auto-title';
 import { isExpiredIsoTombstone, pruneExpiredDeletedRecords } from '../util/tombstone_retention';
-import { isSubstantiveTaskText, normalizeTaskRequest, parseSeedModelText } from './session_import/task-context';
+import { isLegacyWelcomePlanDispatch, isSubstantiveTaskText, normalizeTaskRequest, parseSeedModelText } from './session_import/task-context';
 import {
   RECORD_SYNC_DEVICE_FIELD,
   RECORD_SYNC_REV_FIELD,
@@ -2778,6 +2778,7 @@ export async function setConversationSpace(
   cid: string,
   spaceId: string | null,
   projectIdHint?: string | null,
+  guard?: { expectedSpaceId: string | null; signal?: AbortSignal },
 ): Promise<Conversation | null> {
   if (!safeId(cid)) return null;
   if (spaceId !== null && !safeId(spaceId)) return null;
@@ -2786,6 +2787,12 @@ export async function setConversationSpace(
     if (!target || isDeletedConversation(target.conversation)) return null;
     const next = { ...target.conversation };
     const normalized = spaceId || null;
+    if (guard) {
+      const current = target.conversation.space_id || null;
+      if (current !== normalized && current !== guard.expectedSpaceId) return null;
+      if (normalized && !(await (await import('./spaces')).spaceExists(userId, normalized))) return null;
+      if (guard.signal?.aborted) return null;
+    }
     if (normalized) next.space_id = normalized;
     else delete next.space_id;
     if (next.space_id !== target.conversation.space_id) {
@@ -2793,6 +2800,7 @@ export async function setConversationSpace(
       next.updated_at = nowIso();
       _stampConversationSync(userId, next);
       await store.persistTarget(target, next);
+      _spaceIdCache.delete(`${userId}:${cid}`);
       // 工作区随归属迁移（尽力而为；失败由 getConversationWorkspacePath 惰性兜底）
       try {
         const { migrateConversationWorkspace } = await import('./group_chat/conv_workspace');
@@ -3313,6 +3321,103 @@ async function readSeedContext(
   return { summary: '', currentRequest: '' };
 }
 
+async function readLatestContinuationTurn(userId: string, conversation: Conversation): Promise<{
+  request?: GroupMessage;
+  attempt?: GroupMessage;
+  replies: GroupMessage[];
+}> {
+  const replies: GroupMessage[] = [];
+  let attempt: GroupMessage | undefined;
+  let cursor: number | null = null;
+  do {
+    const page = await getMessagesPage(userId, conversation.conversation_id, 50, cursor, conversation.project_id ?? null);
+    for (let index = page.history.length - 1; index >= 0; index -= 1) {
+      const message = page.history[index];
+      if (message.dispatch) continue;
+      if (message.from === 'user') {
+        const legacyDispatch = isLegacyWelcomePlanDispatch((message.text || '').trim());
+        if (!legacyDispatch && (!message.model_text || message.run_id) && isSubstantiveTaskText(message.text)) {
+          return { request: message, attempt: attempt ?? message, replies };
+        }
+        // A retry or an older welcome dispatch can execute a task without
+        // becoming the user's latest goal.
+        if (!attempt && (message.action_request_id || message.run_id) && (message.model_text || legacyDispatch)) {
+          attempt = message;
+        }
+      } else if (message.to?.includes('user') && !message.imported_seed && !message.welcome_resume
+        && !message.plan_announcement && !message.run_summary && message.system_kind !== 'kstar_review'
+        && (!message.turn_id || message.turn_end || message.terminal_status)) {
+        replies.push(message);
+      }
+    }
+    cursor = page.nextCursor;
+  } while (cursor !== null);
+  return { attempt, replies };
+}
+
+type ImportedContinuationRequest =
+  | { ok: false; error: 'not_imported' }
+  | { ok: true; status: 'ready'; currentRequest: string; submitRequestId: string }
+  | { ok: true; status: 'retry'; failedMessageId: string }
+  | { ok: true; status: 'need_request' | 'running' | 'waiting_input' | 'completed' | 'interrupted' };
+
+/** Resolve the welcome action from the live runtime and the persisted turn. */
+export async function getImportedContinuationRequest(
+  userId: string,
+  conversationId: string,
+): Promise<ImportedContinuationRequest> {
+  const conversation = await getConversation(userId, conversationId);
+  if (!conversation?.imported) return { ok: false, error: 'not_imported' };
+  const groupChat = await import('./group_chat');
+  const runtime = await groupChat.runtimeStatus(userId, conversationId, conversation.project_id);
+  if (runtime.processing) return { ok: true, status: 'running' };
+  if (runtime.waiting_approval) return { ok: true, status: 'waiting_input' };
+
+  const { request, attempt, replies } = await readLatestContinuationTurn(userId, conversation);
+  if (attempt) {
+    const claim = attempt.action_request_id && safeId(attempt.action_request_id)
+      ? await groupChat._readSubmitClaim(userId, conversationId, attempt.action_request_id)
+      : null;
+    const turnIds = claim?.message_id === attempt.id ? Object.values(claim.dispatch_turn_ids) : [];
+    const reply = replies.find((row) => {
+      if (row.run_id && attempt.run_id) return row.run_id === attempt.run_id;
+      if (turnIds.length) return !!row.turn_id && turnIds.includes(row.turn_id);
+      return !attempt.run_id && attempt.to?.includes(row.from);
+    });
+    if (reply?.terminal_status === 'waiting_input' || (reply?.wake_requests?.length && !reply.failure_kind)) {
+      return { ok: true, status: 'waiting_input' };
+    }
+    if (reply?.terminal_status === 'cancelled' || reply?.system_kind === 'reply_interrupted') {
+      return { ok: true, status: 'interrupted' };
+    }
+    if (reply?.failure_kind || reply?.failure_code || reply?.terminal_status === 'failed') {
+      if (safeId(reply.id) && (reply.failure_kind || reply.failure_code)
+        && !reply.failure_code?.startsWith('conversation_space_move_')) {
+        return { ok: true, status: 'retry', failedMessageId: reply.id };
+      }
+      return { ok: true, status: 'interrupted' };
+    }
+    if (reply) return { ok: true, status: 'completed' };
+    if (attempt.run_id) {
+      const { readRun } = await import('./group_chat/run_store');
+      const run = await readRun(userId, conversationId, attempt.run_id);
+      if (run?.status === 'completed') return { ok: true, status: 'completed' };
+    }
+    if (attempt.run_id || attempt.action_request_id) return { ok: true, status: 'interrupted' };
+  }
+
+  if (request) {
+    return { ok: true, status: 'ready', currentRequest: request.text.trim(), submitRequestId: 'welcome-continue-message-' + request.id };
+  }
+  const seed = await readSeedContext(userId, conversationId, conversation.project_id);
+  const { readContinuationSnapshot } = await import('./task_continuation');
+  const currentRequest = seed.currentRequest
+    || (await readContinuationSnapshot(userId, conversationId, conversation.project_id ?? null))?.currentRequest;
+  return currentRequest
+    ? { ok: true, status: 'ready', currentRequest, submitRequestId: 'welcome-continue-seed' }
+    : { ok: true, status: 'need_request' };
+}
+
 /**
  * Insert a welcome message into an imported conversation and clear the
  * needs_welcome flag. Called when the user opens an imported conversation
@@ -3338,7 +3443,8 @@ export async function insertWelcomeMessage(
       conversationId,
       spaceId: (conv as any)?.space_id ?? null,
       sessionSummary,
-      currentRequest: seed.currentRequest || undefined,
+      currentRequest: (conv.imported ? (await readLatestContinuationTurn(userId, conv)).request?.text.trim() : undefined)
+        || seed.currentRequest || undefined,
     });
 
     // Build and append the message
@@ -3402,6 +3508,7 @@ export async function getWelcomePanel(
     const seed = await readSeedContext(userId, conversationId, conv.project_id);
     const sessionSummary = seed.summary || undefined;
     const currentRequest = String(options.currentRequest ?? '').trim()
+      || (conv.imported ? (await readLatestContinuationTurn(userId, conv)).request?.text.trim() : undefined)
       || seed.currentRequest
       || undefined;
 
@@ -3491,8 +3598,8 @@ export async function handoffWelcomeReply(
       log.warn('project brief ensure failed', { conversationId, error: String(err) });
     }
 
-    // A request stated in this turn is the strongest target; a bare handoff
-    // phrase ("继续这项工作") is not a task, so fall back to the imported one.
+    // A request stated in this turn is the strongest target. For a bare
+    // handoff, the panel resolves the latest saved user goal before the seed.
     // Pass it into the ONE panel generation below instead of generating the
     // welcome twice (the old path ran the plan model twice per handoff).
     const typedRequest = typeof userText === 'string' && isSubstantiveTaskText(userText)
