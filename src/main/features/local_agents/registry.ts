@@ -28,9 +28,29 @@ import { performance } from 'node:perf_hooks';
 const log = createLogger('local-agents');
 
 /** Canonical CLI type names. New backends add an entry here + in BIN_NAMES + ENV_KEYS. */
-export const LOCAL_CLI_TYPES = ['claude', 'codex', 'openclaw', 'opencode', 'hermes', 'workbuddy', 'gemini', 'aider'] as const;
+export const LOCAL_CLI_TYPES = ['claude', 'codex', 'openclaw', 'opencode', 'hermes', 'workbuddy', 'dsh', 'zcode', 'gemini', 'aider'] as const;
 
 export type LocalCliType = (typeof LOCAL_CLI_TYPES)[number];
+
+/**
+ * The subset of `LOCAL_CLI_TYPES` CogSeed can actually dispatch: a backend
+ * under `backends/<type>.ts` plus a P3394 gateway preset. Detection is
+ * independent, so a type can be discovered on PATH before its dispatch path
+ * exists (gemini / aider today) — those must stay out of every admission
+ * gate, or the UI offers an Agent that can never start.
+ *
+ * Single source of truth: the CLI selector mask and CogSeed Agent execution
+ * admission both read this list, so adding a backend means editing ONE place.
+ */
+export const DISPATCHABLE_CLI_TYPES = [
+  'claude', 'codex', 'openclaw', 'opencode', 'hermes', 'workbuddy', 'dsh', 'zcode',
+] as const satisfies readonly LocalCliType[];
+
+export type DispatchableCliType = (typeof DISPATCHABLE_CLI_TYPES)[number];
+
+export function isDispatchableCliType(value: unknown): value is DispatchableCliType {
+  return typeof value === 'string' && (DISPATCHABLE_CLI_TYPES as readonly string[]).includes(value);
+}
 
 /** Default executable name on PATH for each CLI. */
 const BIN_NAMES: Record<LocalCliType, string> = {
@@ -42,6 +62,14 @@ const BIN_NAMES: Record<LocalCliType, string> = {
   // WorkBuddy (Tencent) ships the CLI as `codebuddy` inside the app bundle;
   // it is not placed on PATH, so discovery relies on localCliSearchDirs below.
   workbuddy: 'codebuddy',
+  // DeepSeek Harness ships `dsh` inside the app bundle and only links it into
+  // /usr/local/bin when the user opts into the command-line install, so the
+  // bundle launcher below is the primary discovery path on a fresh install.
+  dsh: 'dsh',
+  // ZCode ships its CLI as `zcode.cjs` (node-shebang, executable) inside the
+  // desktop app bundle's Resources/glm dir — it is never installed onto PATH,
+  // so discovery relies on the bundle paths in localCliSearchDirs below.
+  zcode: 'zcode.cjs',
   gemini: 'gemini',
   aider: 'aider',
 };
@@ -54,6 +82,8 @@ const ENV_KEYS: Record<LocalCliType, string> = {
   opencode: 'COGSEED_OPENCODE_PATH',
   hermes: 'COGSEED_HERMES_PATH',
   workbuddy: 'COGSEED_WORKBUDDY_PATH',
+  dsh: 'COGSEED_DSH_PATH',
+  zcode: 'COGSEED_ZCODE_PATH',
   gemini: 'COGSEED_GEMINI_PATH',
   aider: 'COGSEED_AIDER_PATH',
 };
@@ -73,6 +103,11 @@ const VERSION_PROBES: Record<LocalCliType, readonly (readonly string[])[]> = {
   hermes: [['--version'], ['version']],
   // codebuddy prints a bare semver on `--version` (verified 2.115.0).
   workbuddy: [['--version']],
+  // `dsh --version` prints the launcher semver (verified 0.2.1-rc.5). It never
+  // boots a profile, so it stays cheap in the detection fan-out.
+  dsh: [['--version']],
+  // `zcode --version` prints `zcode <semver>` (verified 0.17.0).
+  zcode: [['--version']],
   gemini: [['--version']],
   aider: [['--version']],
 };
@@ -117,6 +152,37 @@ export function localCliSearchDirs(
       dirs.push(path.win32.join(localAppData, 'Programs', 'WorkBuddy', 'cli', 'bin'));
       dirs.push(path.win32.join(localAppData, 'WorkBuddy', 'cli', 'bin'));
     }
+    if (type === 'dsh') {
+      // DeepSeek Harness keeps its launcher inside the install tree
+      // (`resources/runtime/cli/bin/dsh.cmd`); the per-user installer root is
+      // %LOCALAPPDATA%\Programs, and machine-wide installs sit under
+      // %ProgramFiles%. Probe both plus the flat %LOCALAPPDATA% variant.
+      const installRoots = [
+        localAppData ? path.win32.join(localAppData, 'Programs', 'DeepSeek Harness') : '',
+        localAppData ? path.win32.join(localAppData, 'DeepSeek Harness') : '',
+        env.ProgramFiles ? path.win32.join(env.ProgramFiles, 'DeepSeek Harness') : '',
+        env['ProgramFiles(x86)'] ? path.win32.join(env['ProgramFiles(x86)'] as string, 'DeepSeek Harness') : '',
+      ];
+      for (const root of installRoots) {
+        if (root) dirs.push(path.win32.join(root, 'resources', 'runtime', 'cli', 'bin'));
+      }
+    }
+    if (type === 'zcode') {
+      // ZCode desktop (Electron, per-user installer default): the CLI is
+      // `resources/glm/zcode.cjs`. Probe the standard per-user roots plus
+      // machine-wide ProgramFiles; the file has a node shebang, so spawning
+      // goes through resolveCliCommand's Electron-as-Node path — no system
+      // node required.
+      const installRoots = [
+        localAppData ? path.win32.join(localAppData, 'Programs', 'ZCode') : '',
+        localAppData ? path.win32.join(localAppData, 'ZCode') : '',
+        env.ProgramFiles ? path.win32.join(env.ProgramFiles, 'ZCode') : '',
+        env['ProgramFiles(x86)'] ? path.win32.join(env['ProgramFiles(x86)'] as string, 'ZCode') : '',
+      ];
+      for (const root of installRoots) {
+        if (root) dirs.push(path.win32.join(root, 'resources', 'glm'));
+      }
+    }
     return dirs;
   }
   if (home) {
@@ -157,6 +223,23 @@ export function localCliSearchDirs(
     dirs.push('/Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/cli/bin');
     dirs.push(pathApi.join(home, 'Applications', '*.app', 'Contents', 'Resources', 'app.asar.unpacked', 'cli', 'bin'));
     dirs.push('/Applications/*.app/Contents/Resources/app.asar.unpacked/cli/bin');
+  }
+  if (type === 'dsh' && platform === 'darwin') {
+    // DeepSeek Harness bundles the launcher at
+    // <app>/Contents/Resources/runtime/cli/bin/dsh and only links it into
+    // /usr/local/bin when the user enables the command-line install, so a
+    // GUI-launched app must probe the bundle itself.
+    dirs.push('/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin');
+    dirs.push(pathApi.join(home, 'Applications', '*.app', 'Contents', 'Resources', 'runtime', 'cli', 'bin'));
+    dirs.push('/Applications/*.app/Contents/Resources/runtime/cli/bin');
+  }
+  if (type === 'zcode' && platform === 'darwin') {
+    // ZCode bundles its CLI at <app>/Contents/Resources/glm/zcode.cjs and
+    // never links it onto PATH, so a GUI-launched app must probe the bundle
+    // itself. The `*` patterns cover ~/Applications and renamed bundles.
+    dirs.push('/Applications/ZCode.app/Contents/Resources/glm');
+    dirs.push(pathApi.join(home, 'Applications', '*.app', 'Contents', 'Resources', 'glm'));
+    dirs.push('/Applications/*.app/Contents/Resources/glm');
   }
   return dirs;
 }

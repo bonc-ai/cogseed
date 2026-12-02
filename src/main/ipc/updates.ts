@@ -38,7 +38,7 @@
 import * as updater from '../features/updater/client';
 import * as updaterAuto from '../features/updater/auto';
 import { getBootGuardVerdict } from '../features/updater/boot_guard';
-import { readUpdaterState } from '../features/updater/state';
+import { autoInstallUnapplied, readUpdaterState } from '../features/updater/state';
 
 /** Throttle progress pushes to the renderer (download chunks are frequent). */
 const PROGRESS_PUSH_INTERVAL_MS = 200;
@@ -46,13 +46,19 @@ const PROGRESS_PUSH_INTERVAL_MS = 200;
 /**
  * 自动更新状态推送到渲染层（设置页「自动更新」行）。
  * 初始化在 app ready 之后进行（auto.ts 内部要求 app.isPackaged 才启用）。
+ *
+ * `userId` 决定「上次重启并安装到底成没成」这条记录的读写位置；没有活动用户
+ * （启动早期失败）时传空，模块退回普通检查——宁可少一条提示，也不猜一个 uid。
  */
-export function initAutoUpdateBridge(send: (channel: string, payload: unknown) => void): void {
+export function initAutoUpdateBridge(
+  send: (channel: string, payload: unknown) => void,
+  userId: string | null = null,
+): void {
   updaterAuto.initAutoUpdate((status) => {
     try {
       send('updates:auto', status);
     } catch { /* window gone */ }
-  });
+  }, undefined, { userId });
 }
 
 /**
@@ -105,6 +111,14 @@ export const invokeHandlers = {
       has_update: updater.isUpdateOffered(state, current),
       install_ready: updater.isInstallReady(state, current),
       download: await updater.getDownloadState(ctx.userId),
+      // A Squirrel install the user approved that has NOT reached the running
+      // version (ShipIt cancels silently while the app is running). Projected to
+      // `{ version }`: the renderer only names the target in the notice, while
+      // `from_version` / `requested_at` stay in main. `null` = nothing pending, so
+      // an absent record is never rendered as "installed".
+      auto_install: state.auto_install && autoInstallUnapplied(state.auto_install, current)
+        ? { version: state.auto_install.version }
+        : null,
       // null = the guard has not judged this uid (unknown, NOT healthy).
       boot_guard: getBootGuardVerdict(ctx.userId),
     };
@@ -195,7 +209,15 @@ export const invokeHandlers = {
     return { status: updaterAuto.checkAutoUpdate() };
   },
 
-  'updates.autoInstall': async () => {
-    return { status: updaterAuto.installAutoUpdate() };
+  // 「重新下载并安装」：用户明确选择重来。先清掉未生效的安装记录再检查——记录不
+  // 清，下次启动仍会被判成「装过但没成功」而继续抑制自动检查（见 auto.ts）。
+  // 与 autoCheck 分开是因为它会重新下载整包，不应该被任何自动路径调用。
+  'updates.autoRetry': async (_payload: unknown, ctx: { userId: string }) => {
+    return { status: updaterAuto.retryAutoUpdate(ctx.userId) };
+  },
+
+  'updates.autoInstall': async (_payload: unknown, ctx: { userId: string }) => {
+    // The uid is required: the pre-quit record is what the next boot judges.
+    return { status: updaterAuto.installAutoUpdate(ctx.userId) };
   },
 };

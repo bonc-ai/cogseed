@@ -7,6 +7,11 @@ import {
   buildCogSeedAgentRuntimeContext,
   resolveCogSeedAgentExecutionContext,
 } from '../../../../src/main/features/cogseed_backend/agent-execution-context';
+import {
+  DISPATCHABLE_CLI_TYPES,
+  LOCAL_CLI_TYPES,
+  isDispatchableCliType,
+} from '../../../../src/main/features/local_agents/registry';
 
 describe('CogSeed formal Agent execution context', () => {
   it('derives workflow, skills, runtime, and interactive semantics from the persisted Agent', async () => {
@@ -137,5 +142,29 @@ describe('CogSeed formal Agent execution context', () => {
       }) as any),
       isAgentEnabled: vi.fn(() => true),
     })).rejects.toThrow(/not executable/i);
+  });
+
+  // Regression: a DSH agent (runtime.kind = p3394-gateway, cli = dsh) was
+  // rejected here while its backend, gateway preset and CLI selector entry all
+  // existed, so every wake approval failed with "runtime is not executable".
+  it.each([...DISPATCHABLE_CLI_TYPES])('admits a %s Agent so a bound wake request can start', async (cli) => {
+    const resolved = await resolveCogSeedAgentExecutionContext('user-context', `agent-${cli}`, 'cid-context', {
+      getAgentForChatDispatch: vi.fn(async () => ({
+        agent_id: `agent-${cli}`,
+        name: `${cli} Agent`,
+        workflow: 'Do the work.',
+        category: 'general',
+        runtime: { kind: 'p3394-gateway', cli },
+      }) as any),
+      isAgentEnabled: () => true,
+    });
+    expect(resolved.runtime).toEqual({ kind: 'p3394-gateway', cli });
+  });
+
+  it('admits exactly the CLI types that have a dispatch backend', () => {
+    // Explicit decision log: these are discovered on PATH but have no backend
+    // yet. A new LOCAL_CLI_TYPES entry must either gain a backend (join
+    // DISPATCHABLE_CLI_TYPES) or be recorded here deliberately.
+    expect(LOCAL_CLI_TYPES.filter((cli) => !isDispatchableCliType(cli))).toEqual(['gemini', 'aider']);
   });
 });

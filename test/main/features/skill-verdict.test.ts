@@ -18,7 +18,7 @@
  */
 import { describe, expect, it } from 'vitest';
 
-import { isConventionRule, securityNotableOf } from '../../../src/main/features/skill_verdict';
+import { isConventionRule, securityNotableOf, securityVerdictOf } from '../../../src/main/features/skill_verdict';
 
 describe('skill verdict › convention rules', () => {
   it('recognises every completeness family, not just shape_', () => {
@@ -99,5 +99,82 @@ describe('skill verdict › security notability', () => {
       expect(securityNotableOf({ decision, topRule: 'no_credential_path_read', topLevel: 'EXTREME' }))
         .toBe(false);
     }
+  });
+});
+
+describe('skill verdict › resolved verdict', () => {
+  const now = Date.parse('2026-11-19T12:00:00Z');
+
+  it('refuses a blocked receipt and carries the rule that produced it', () => {
+    const verdict = securityVerdictOf({
+      decision: 'blocked', topRule: 'no_hardcoded_cloud_or_model_key', topLevel: 'EXTREME',
+    }, now);
+    expect(verdict).toMatchObject({
+      key: 'blocked',
+      loadable: false,
+      rule: 'no_hardcoded_cloud_or_model_key',
+      level: 'EXTREME',
+    });
+  });
+
+  it('keeps a waived refusal refused, and reports the deadline', () => {
+    const expiresAt = now + 7 * 86400_000;
+    const verdict = securityVerdictOf({
+      decision: 'blocked',
+      topRule: 'no_hardcoded_cloud_or_model_key',
+      topLevel: 'EXTREME',
+      userOverride: { outcome: 'blocked', at: now - 1000, expiresAt, reason: 'false positive' },
+    }, now);
+    expect(verdict.key).toBe('blocked_overridden');
+    // The load gate admits it while the waiver runs; the verdict is still a block.
+    expect(verdict.loadable).toBe(true);
+    expect(verdict.overrideUntil).toBe(expiresAt);
+    expect(verdict.overrideReason).toBe('false positive');
+  });
+
+  it('drops a waiver the moment it expires instead of carrying it forward', () => {
+    const verdict = securityVerdictOf({
+      decision: 'blocked',
+      userOverride: { outcome: 'blocked', at: now - 10 * 86400_000, expiresAt: now - 1 },
+    }, now);
+    expect(verdict.key).toBe('blocked');
+    expect(verdict.loadable).toBe(false);
+    expect(verdict.overrideUntil).toBeUndefined();
+  });
+
+  it('treats an install-time waiver without an expiry as still in force', () => {
+    const verdict = securityVerdictOf({
+      decision: 'blocked', userOverride: { outcome: 'blocked', at: now - 86400_000 },
+    }, now);
+    expect(verdict.key).toBe('blocked_overridden');
+    expect(verdict.overrideUntil).toBeUndefined();
+  });
+
+  it('separates a substantive risk from declaration hygiene', () => {
+    expect(securityVerdictOf({
+      decision: 'risk', topRule: 'no_credential_path_read', topLevel: 'EXTREME',
+    }, now).key).toBe('risk');
+    expect(securityVerdictOf({
+      decision: 'risk', topRule: 'shape_staged_ceiling_missing', topLevel: 'MEDIUM',
+    }, now).key).toBe('declaration');
+  });
+
+  it('reads a missing receipt as unchecked rather than as a pass', () => {
+    expect(securityVerdictOf(null, now)).toEqual({ key: 'unchecked', loadable: true });
+    expect(securityVerdictOf(undefined, now).key).toBe('unchecked');
+  });
+
+  it('never reads an unknown decision as a pass', () => {
+    // A future decision spelling must land on "unchecked" (no claim) rather than
+    // silently becoming the healthiest state on the page.
+    expect(securityVerdictOf({ decision: 'quarantined' }, now).key).toBe('unchecked');
+  });
+
+  it('drops an unreadable level instead of passing it through', () => {
+    const verdict = securityVerdictOf({
+      decision: 'blocked', topRule: 'no_credential_path_read', topLevel: 'SEVERE',
+    }, now);
+    expect(verdict.level).toBeUndefined();
+    expect(verdict.rule).toBe('no_credential_path_read');
   });
 });

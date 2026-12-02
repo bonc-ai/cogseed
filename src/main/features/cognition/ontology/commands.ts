@@ -10,7 +10,8 @@ import {
 } from './model';
 
 export type OntologyAction =
-  | { intent: 'create'; recordId?: string; record: Record<string, unknown>; sourceLabel: string }
+  | { intent: 'create'; recordId?: string; record: Record<string, unknown>; sourceLabel: string;
+    sourceRefs?: Array<{ kind: 'asset' | 'candidate' | 'legacy'; id: string }> }
   | { intent: 'update'; recordId: string; expectedVersion: number; patch: Record<string, unknown>; sourceLabel: string }
   | { intent: 'restore'; recordId: string; expectedVersion: number; sourceLabel: string }
   | { intent: 'merge'; recordId: string; expectedVersion: number; targetId: string; expectedTargetVersion: number; sourceLabel: string }
@@ -18,6 +19,7 @@ export type OntologyAction =
   | { intent: 'undo_merge'; recordId: string; expectedVersion: number; mergeCommandId: string; sourceLabel: string }
   | { intent: 'archive'; recordId: string; expectedVersion: number; sourceLabel: string }
   | { intent: 'delete'; recordId: string; expectedVersion: number; sourceLabel: string }
+  | { intent: 'purge'; recordId: string; expectedVersion: number; sourceLabel: string }
   | { intent: 'change'; recordId: string; expectedVersion: number; effectiveFrom: string; certainty?: 'confirmed' | 'inferred' | 'unknown'; object?: OntologyValue; subjectId?: string; sourceLabel: string }
   | { intent: 'correct'; recordId: string; expectedVersion: number; certainty?: 'confirmed' | 'inferred' | 'unknown'; object?: OntologyValue; subjectId?: string; sourceLabel: string };
 export interface OntologyCommand { commandId: string; expectedRevision: number; actions: OntologyAction[] }
@@ -27,10 +29,12 @@ const sourceLabel = z.string().trim().min(1).max(200);
 const target = { recordId: key, expectedVersion: z.number().int().positive(), sourceLabel };
 const commandSchema = z.object({ commandId: key, expectedRevision: z.number().int().nonnegative(),
   actions: z.array(z.discriminatedUnion('intent', [
-    z.object({ intent: z.literal('create'), recordId: key.optional(), record: z.record(z.unknown()), sourceLabel }).strict(),
+    z.object({ intent: z.literal('create'), recordId: key.optional(), record: z.record(z.unknown()), sourceLabel,
+      sourceRefs: z.array(z.object({ kind: z.enum(['asset', 'candidate', 'legacy']), id: key }).strict()).max(100).optional() }).strict(),
     z.object({ intent: z.literal('update'), ...target, patch: z.record(z.unknown()) }).strict(),
     z.object({ intent: z.literal('archive'), ...target }).strict(),
     z.object({ intent: z.literal('delete'), ...target }).strict(),
+    z.object({ intent: z.literal('purge'), ...target }).strict(),
     z.object({ intent: z.literal('restore'), ...target }).strict(),
     z.object({ intent: z.literal('merge'), ...target, targetId: key, expectedTargetVersion: z.number().int().positive() }).strict(),
     z.object({ intent: z.literal('undo_command'), ...target, originalCommandId: key }).strict(),
@@ -178,34 +182,51 @@ function assertRuleCondition(doc: OntologyDocument, moduleId: string, condition:
       || (definition.objectTypes.length && !definition.objectTypes.includes(object.typeId))) throw new OntologyError('invalid_rule', 'rule object identity or type mismatch');
   } else if (definition.valueType !== condition.object.valueType) throw new OntologyError('invalid_rule', 'rule literal type mismatch');
 }
+/** Endpoint and identity references are model-authored ids; a lookup failure
+ * must name the exact record field so callers can self-correct from one
+ * response instead of probing blind. */
+function usableField(doc: OntologyDocument, record: Exclude<OntologyRecord, { kind: 'module' }>, field: string, id: string, kind: OntologyRecord['kind']): OntologyRecord {
+  try {
+    return usable(doc, record.moduleId, id, kind, record.access);
+  } catch (error) {
+    if (error instanceof OntologyError && (error.code === 'not_found' || error.code === 'not_authorized'))
+      throw new OntologyError(error.code, error.message,
+        { issues: [{ path: `${record.id}.${field}`, message: `${field} references unusable "${kind}" record "${id}"` }], recordId: id });
+    throw error;
+  }
+}
 function assertRecordSemantics(doc: OntologyDocument, record: OntologyRecord, assertions?: AssertionIndex): void {
   if (record.kind === 'module') return;
   const parentModule = requireRecord(doc, record.moduleId, 'module');
   if (parentModule.status !== 'active' || (record.access === 'task' && parentModule.access !== 'task'))
     throw new OntologyError('not_authorized', 'ontology module is not active');
   if (record.kind === 'definition') {
-    for (const typeId of [...record.subjectTypes, ...record.objectTypes]) {
-      const type = usable(doc, record.moduleId, typeId, 'definition', record.access) as OntologyDefinition;
-      if (type.definitionKind !== 'type') throw new OntologyError('invalid_type', 'endpoint must reference a type definition');
+    for (const [field, typeIds] of [['subjectTypes', record.subjectTypes], ['objectTypes', record.objectTypes]] as const) {
+      typeIds.forEach((typeId, index) => {
+        const type = usableField(doc, record, `${field}.${index}`, typeId, 'definition') as OntologyDefinition;
+        if (type.definitionKind !== 'type') throw new OntologyError('invalid_type', 'endpoint must reference a type definition',
+          { issues: [{ path: `${record.id}.${field}.${index}`, message: `endpoint "${typeId}" is not a type definition` }] });
+      });
     }
     if (record.definitionKind === 'relation' && record.valueType !== 'entity')
       throw new OntologyError('invalid_type', 'relation must reference an entity');
     if (record.valueType !== 'entity' && record.cardinalityAnchor === 'object')
       throw new OntologyError('invalid_type', 'literal cardinality must be anchored at subject');
   } else if (record.kind === 'entity') {
-    const type = usable(doc, record.moduleId, record.typeId, 'definition', record.access) as OntologyDefinition;
-    if (type.definitionKind !== 'type') throw new OntologyError('invalid_type', 'entity must reference a type');
+    const type = usableField(doc, record, 'typeId', record.typeId, 'definition') as OntologyDefinition;
+    if (type.definitionKind !== 'type') throw new OntologyError('invalid_type', 'entity must reference a type',
+      { issues: [{ path: `${record.id}.typeId`, message: `typeId "${record.typeId}" is not a type definition` }] });
   } else if (record.kind === 'assertion') {
-    const definition = usable(doc, record.moduleId, record.definitionId, 'definition', record.access) as OntologyDefinition;
+    const definition = usableField(doc, record, 'definitionId', record.definitionId, 'definition') as OntologyDefinition;
     if (definition.definitionKind === 'type') throw new OntologyError('invalid_type', 'type is not a fact predicate');
-    const subject = usable(doc, record.moduleId, record.subjectId, 'entity', record.access);
+    const subject = usableField(doc, record, 'subjectId', record.subjectId, 'entity');
     if (subject.kind !== 'entity' || subject.identityStatus !== 'confirmed' && (!record.certainty || record.certainty === 'confirmed'))
       throw new OntologyError('ambiguous_identity', 'assertion subject identity is unresolved');
     if (definition.subjectTypes.length && !definition.subjectTypes.includes(subject.typeId))
       throw new OntologyError('invalid_type', 'assertion subject type mismatch');
     if (record.object.kind === 'entity') {
       if (definition.valueType !== 'entity') throw new OntologyError('invalid_type', 'predicate expects a literal');
-      const object = usable(doc, record.moduleId, record.object.id, 'entity', record.access);
+      const object = usableField(doc, record, 'object.id', record.object.id, 'entity');
       if (object.kind !== 'entity' || object.identityStatus !== 'confirmed' && (!record.certainty || record.certainty === 'confirmed'))
         throw new OntologyError('ambiguous_identity', 'assertion object identity is unresolved');
       if (definition.objectTypes.length && !definition.objectTypes.includes(object.typeId))
@@ -252,6 +273,7 @@ function assertSummaryPoints(doc: OntologyDocument, module: Extract<OntologyReco
     }
   }
 }
+import { scrubOntologyRecord } from './purge';
 export interface OntologyCommandOutcome { document: OntologyDocument; receipt: OntologyReceipt; duplicate: boolean }
 /** Editing authorship is not a replacement source grant. Keep the previous
  * candidate/asset chain on successors, lifecycle changes and merge redirects. */
@@ -298,7 +320,10 @@ export function applyOntologyCommand(current: OntologyDocument, input: unknown, 
   }
   const newId = (index: string) => 'ont-' + createHash('sha256').update(current.ownerId + ':' + command.commandId + ':' + index).digest('hex').slice(0, 24);
   command.actions.forEach((action, index) => {
-    const source = sourceOverride ? { ...sourceOverride, label: sourceOverride.label.trim() } : { kind: 'user' as const, label: action.sourceLabel };
+    const source = sourceOverride
+      ? { ...sourceOverride, label: sourceOverride.label.trim() }
+      : { kind: 'user' as const, label: action.sourceLabel,
+        ...(action.intent === 'create' && action.sourceRefs?.length ? { refs: action.sourceRefs } : {}) };
     if (action.intent === 'create') {
       if (Object.keys(doc.records).length >= 25000) throw new OntologyError('capacity_exceeded',
         `ontology record capacity is full (${Object.keys(doc.records).length}/25000 records); export the ontology and split it into modules before adding more`,
@@ -417,6 +442,17 @@ export function applyOntologyCommand(current: OntologyDocument, input: unknown, 
       if ([...doc.history].reverse().find(row => row.after.id === before.id)?.intent === 'merge_source')
         throw new OntologyError('invalid_intent', 'merged identities require undo_merge to restore their references');
       save({ ...before, status: 'active', source, version: before.version + 1, updatedAt: recordedAt }, action.intent, before);
+    } else if (action.intent === 'purge') {
+      // 对话内用户明确要求彻底删除：正文与历史一并擦除（骨架留清除标记），
+      // 复用资产退役的 scrub 语义；活动结构先归档，避免整树被掏空。
+      if (before.status === 'active' && (before.kind === 'module' || before.kind === 'definition'))
+        throw new OntologyError('invalid_intent', 'active structure records must be archived before purge');
+      for (const entry of doc.history) {
+        if (entry.after?.id === before.id) entry.after = scrubOntologyRecord(entry.after, before.id);
+        if (entry.before?.id === before.id) entry.before = scrubOntologyRecord(entry.before, before.id);
+      }
+      const scrubbed = scrubOntologyRecord(before, before.id);
+      save({ ...scrubbed, status: 'archived', version: before.version + 1, updatedAt: recordedAt }, 'purged', scrubOntologyRecord(before, before.id));
     } else if (action.intent === 'archive' || action.intent === 'delete') {
       save({ ...before, status: 'archived', source, version: before.version + 1, updatedAt: recordedAt }, action.intent, before);
     } else {

@@ -10,14 +10,14 @@
  *        ② 手工造旧记录 ⇒ legacy_record；③ 正常记录 unlinkable 缺失；
  *        另钉 anchor_not_found（锚点解析不到 ⇒ 降级不报错）
  *
- * `readAbilityAsset` 走 mock（挂载准入与本模块无关，本模块只从引用包取冻结值）。
+ * `readKnowledgeRecord` 走 mock（挂载准入与本模块无关，本模块只从引用包取冻结值）。
  */
 
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
-import { readAbilityAsset } from '../../../src/main/features/recall/asset-service';
+import { readKnowledgeRecord } from '../../../src/main/features/cognition/knowledge-service';
 import type { RecallAbilityAssetRecord } from '../../../src/main/features/recall/candidate-service';
 import { listRecallCandidates } from '../../../src/main/features/recall/candidate-service';
 import {
@@ -33,8 +33,8 @@ import { attachMeetingAsset } from '../../../src/main/features/meeting_refs';
 import { docKeyForDocId } from '../../../src/main/features/meeting_doc';
 import { userCloudRoot, userLocalRoot, userMeetingRefsDir } from '../../../src/main/paths';
 
-vi.mock('../../../src/main/features/recall/asset-service', () => ({
-  readAbilityAsset: vi.fn(),
+vi.mock('../../../src/main/features/cognition/knowledge-service', () => ({
+  readKnowledgeRecord: vi.fn(),
 }));
 
 const uid = 'u_meeting_conclusions_test';
@@ -101,7 +101,7 @@ beforeEach(() => {
   fs.rmSync(userLocalRoot(uid), { recursive: true, force: true });
   assets.clear();
   assets.set('ast_cogseed', assetRecord({ id: 'ast_cogseed', title: 'Cogseed 术语表', version: '3', activeVersion: undefined }));
-  vi.mocked(readAbilityAsset).mockImplementation(async (_targetUid: string, assetId: string) => {
+  vi.mocked(readKnowledgeRecord).mockImplementation(async (_targetUid: string, assetId: string) => {
     const record = assets.get(assetId);
     if (!record) throw new Error('recall ability asset not found');
     return record;

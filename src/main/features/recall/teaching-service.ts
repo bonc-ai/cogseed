@@ -202,7 +202,8 @@ export async function revokeUserTeachingSignal(userId: string, signalId: string)
       const candidate = await readRecallCandidate(userId, candidateId);
       // 教学信号被撤回时，凡是用户还能拒绝的候选都一并拒绝——判据取 capability，
       // 否则 weak_observation 候选会被留在池子里，来源却已经没了。
-      if (getRecallCandidateCapabilities(candidate).canReject) {
+      if (getRecallCandidateCapabilities(candidate).canReject
+        || !['confirmed', 'integrated', 'rejected', 'ignored', 'expired', 'superseded'].includes(candidate.status)) {
         await rejectRecallCandidate(userId, candidateId, 'teaching_signal_revoked');
       }
     } catch {

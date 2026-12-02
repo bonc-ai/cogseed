@@ -2,7 +2,7 @@
  * receipts, migration, persistent directory or authorization cache is created. */
 import { t } from '../../../i18n';
 import { esticogseedToolResultTokens } from '../../../util/tool-result-cap';
-import { readAbilityAsset } from '../../recall/asset-service';
+import { readKnowledgeRecord } from '../knowledge-service';
 import { readRecallCandidate } from '../../recall/candidate-service';
 import { cognitionSourceControlSnapshot, isCognitionSourceEnabled } from '../../recall/source-control';
 import type { CognitionSourceRef } from '../../recall/source-service';
@@ -10,7 +10,7 @@ import { assertAssetManagementSources } from '../edit-service';
 import { decodeManagementCursor, encodeManagementCursor, MANAGEMENT_PAGE_TOKENS,
   managementReadVersion, managementContentChunk } from '../management-read';
 import { readOntologyManagementView } from './legacy-view';
-import { OntologyError, type OntologyDocument, type OntologyRecord } from './model';
+import { OntologyError, validateOntologyId, type OntologyDocument, type OntologyRecord } from './model';
 import { readOntologyDocument } from './service';
 
 type SourceState = 'available' | 'withheld' | 'unavailable';
@@ -25,8 +25,8 @@ function sourcesForManagement(userId: string, doc: OntologyDocument) {
   };
   const asset = (id: string): Promise<SourceState> => {
     if (!assets.has(id)) assets.set(id, (async (): Promise<SourceState> => {
-      const row = await readAbilityAsset(userId, id);
-      sourceRows.set(`asset:${id}`, { version: managementReadVersion(row), read: () => readAbilityAsset(userId, id) });
+      const row = await readKnowledgeRecord(userId, id);
+      sourceRows.set(`asset:${id}`, { version: managementReadVersion(row), read: () => readKnowledgeRecord(userId, id) });
       if (row.ownerId !== userId || ['deleted', 'purged', 'revoked'].includes(row.status)) return 'withheld';
       for (const ref of row.evidenceRefs) if (!await enabled(ref)) return 'withheld';
       await assertAssetManagementSources(userId, row);
@@ -106,15 +106,29 @@ function counts(rows: OntologyRecord[]) {
   const tally = (key: 'kind' | 'status' | 'access') => rows.reduce((out, r) => { out[r[key]] = (out[r[key]] || 0) + 1; return out; }, {} as Record<string, number>);
   return { total: rows.length, modules: rows.filter(r => r.kind === 'module').length, byKind: tally('kind'), byStatus: tally('status'), byAccess: tally('access') };
 }
-export async function readOntologyInventory(userId: string, input: { limit?: unknown; cursor?: unknown; expectedRevision?: unknown }) {
+const INVENTORY_KINDS: ReadonlySet<OntologyRecord['kind']> = new Set(['module', 'definition', 'entity', 'assertion', 'rule', 'reference']);
+export async function readOntologyInventory(userId: string, input: {
+  limit?: unknown; cursor?: unknown; expectedRevision?: unknown; moduleId?: unknown; kind?: unknown;
+}) {
   const limit = input.limit === undefined ? 25 : input.limit;
   if (typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 1 || limit > 50) throw new OntologyError('invalid_input', t('cognition.read.invalid_limit'));
+  const moduleId = input.moduleId === undefined ? undefined : validateOntologyId(String(input.moduleId));
+  const kind = input.kind === undefined ? undefined : String(input.kind) as OntologyRecord['kind'];
+  if (kind !== undefined && !INVENTORY_KINDS.has(kind)) throw new OntologyError('invalid_input', 'unknown ontology record kind');
   const snapshot = await view(userId), revision = snapshot.canonical.revision;
   if (input.expectedRevision !== undefined && input.expectedRevision !== revision) throw new OntologyError('inventory_snapshot_changed', t('cognition.read.snapshot_changed'));
-  const rows = Object.values(snapshot.ontology.records).sort((a, b) => a.id.localeCompare(b.id));
+  if (moduleId !== undefined) {
+    const module = snapshot.ontology.records[moduleId];
+    if (!module || module.kind !== 'module') throw new OntologyError('not_found', t('cognition.read.record_unavailable'), { recordId: moduleId });
+  }
+  const rows = Object.values(snapshot.ontology.records)
+    .filter(row => moduleId === undefined || (row.kind === 'module' ? row.id === moduleId : row.moduleId === moduleId))
+    .filter(row => kind === undefined || row.kind === kind)
+    .sort((a, b) => a.id.localeCompare(b.id));
   const sources = sourcesForManagement(userId, snapshot.ontology), states = new Map<string, SourceState>();
   for (const row of rows) states.set(row.id, await sources.record(row));
-  const version = managementReadVersion({ view: viewVersion(snapshot), sources: [...states] }), key = `${userId}:ontology:inventory`;
+  const version = managementReadVersion({ view: viewVersion(snapshot), sources: [...states], filter: { moduleId, kind } });
+  const key = `${userId}:ontology:inventory:${moduleId ?? '*'}:${kind ?? '*'}`;
   const offset = input.cursor === undefined ? 0 : decodeManagementCursor(input.cursor, key, version);
   if (offset > rows.length) throw new OntologyError('invalid_cursor', t('cognition.read.invalid_cursor'));
   const records: Record<string, unknown>[] = [];
@@ -131,9 +145,13 @@ export async function readOntologyInventory(userId: string, input: { limit?: unk
   }
   await sources.verify();
   if (viewVersion(await view(userId)) !== viewVersion(snapshot)) throw new OntologyError('inventory_snapshot_changed', t('cognition.read.snapshot_changed'));
-  const canonicalRows = Object.values(snapshot.canonical.records), legacyRows = rows.filter(r => !Object.hasOwn(snapshot.canonical.records, r.id));
+  const canonicalRows = Object.values(snapshot.canonical.records)
+    .filter(row => moduleId === undefined || (row.kind === 'module' ? row.id === moduleId : row.moduleId === moduleId))
+    .filter(row => kind === undefined || row.kind === kind);
+  const legacyRows = rows.filter(r => !Object.hasOwn(snapshot.canonical.records, r.id));
   const next = offset + records.length;
   return { mode: 'inventory', status: snapshot.legacyComplete ? 'ok' : 'partial', snapshot: { revision, token: version },
+    filter: { ...(moduleId !== undefined ? { moduleId } : {}), ...(kind !== undefined ? { kind } : {}) },
     counts: { ...(snapshot.legacyComplete ? counts(rows) : { total: null, modules: null }), canonical: counts(canonicalRows),
       legacyAdditional: snapshot.legacyComplete ? counts(legacyRows) : null }, records,
     page: { offset, returned: records.length, nextCursor: snapshot.legacyComplete && next < rows.length ? encodeManagementCursor(key, version, next) : null },

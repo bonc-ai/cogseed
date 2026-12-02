@@ -9,7 +9,7 @@ import { describe, expect, it } from 'vitest';
 import { getRecallCandidateCapabilities } from '../../src/main/features/recall/candidate-capabilities';
 import { renderCognition } from './helpers/cognition-renderer';
 
-const CAPS = (status: string) => getRecallCandidateCapabilities({ status: status as never });
+const CAPS = (status: string) => getRecallCandidateCapabilities({ status: status as never, proposalTarget: 'skill' });
 
 function candidate(overrides: Record<string, unknown> = {}) {
   return {

@@ -111,6 +111,21 @@
       : label;
   }
 
+  /**
+   * The rule's human name, or the id when no copy exists yet.
+   *
+   * The table used to print `no_hardcoded_cloud_or_model_key` verbatim in the
+   * row subtitle. The drawer already had a Chinese title for the same rule, so
+   * the two surfaces described one finding in two languages.
+   */
+  function humanRuleName(ruleId) {
+    const id = String(ruleId || '');
+    if (!id) return '';
+    const key = `settings.security.rule_${id}`;
+    const label = t(key);
+    return label === key ? id : label;
+  }
+
   function ctxLabel(ctx) {
     const key = `settings.security.ctx_${ctx}`;
     const label = t(key);
@@ -225,6 +240,9 @@
     if (receiptsUnavailable()) return 'unreadable';
     if (st.scanner !== 'present' || st.scannerIntegrity !== 'verified' || st.declarationIntegrity !== 'verified') return 'warn';
     if ((st.capabilities || []).some((c) => c.status === 'degraded')) return 'warn';
+    // 已人工放行是「用户已经处理过」的状态：它要继续可见（含到期日），但
+    // 不该再顶着「需要处理」催人。扫描器/完整性有问题时上面的 warn 已经赢了。
+    if (counts.waived > 0) return 'waived';
     if (counts.risk > 0) return 'warn';
     return 'ok';
   }
@@ -280,44 +298,137 @@
    * 字段缺失时按「值得注意」处理：多显示一条记账问题，好过藏掉一条安全问题。
    */
   function receiptIsSecurityRisk(r) {
+    if (r && r.verdict) return r.verdict.key === 'risk';
     return !!r && r.decision === 'risk' && r.securityNotable !== false;
   }
 
   function receiptIsDeclarationOnly(r) {
+    if (r && r.verdict) return r.verdict.key === 'declaration';
     return !!r && r.decision === 'risk' && r.securityNotable === false;
   }
 
+  /**
+   * The one verdict object for a receipt.
+   *
+   * Main resolves it (`skill_verdict.securityVerdictOf`) so the table, the card
+   * and the drawer agree; this only falls back for payloads written before the
+   * field existed. A surface that re-derives the verdict is how one skill came to
+   * read "已拦截" here and "可以使用" three centimetres to the right.
+   */
+  function receiptVerdict(r) {
+    if (r && r.verdict && r.verdict.key) return r.verdict;
+    if (!r) return { key: 'unchecked', loadable: true };
+    if (r.decision === 'blocked') {
+      // 主进程一定会带 `verdict`；这条兜底只服务更老的载荷。放行状态同样要
+      // 兜住：缺了它，已放行的技能会按「已拦截」渲染，和技能库卡片分叉。
+      const ov = r.userOverride;
+      const expiresAt = ov && typeof ov.expiresAt === 'number' ? ov.expiresAt : null;
+      const active = !!ov && (expiresAt === null || expiresAt > Date.now());
+      if (active) {
+        return {
+          key: 'blocked_overridden',
+          loadable: true,
+          ...(r.topRule ? { rule: r.topRule } : {}),
+          ...(expiresAt !== null ? { overrideUntil: expiresAt } : {}),
+        };
+      }
+      return { key: 'blocked', loadable: false, ...(r.topRule ? { rule: r.topRule } : {}) };
+    }
+    if (r.decision === 'risk') {
+      return { key: r.securityNotable === false ? 'declaration' : 'risk', loadable: true };
+    }
+    return { key: r.decision === 'pass' ? 'pass' : 'unchecked', loadable: true };
+  }
+
+  /** ISO for an epoch-ms timestamp, so one formatter serves both shapes. */
+  function isoOf(ms) {
+    return typeof ms === 'number' && ms > 0 ? new Date(ms).toISOString() : '';
+  }
+
   function receiptDecisionText(r) {
+    const verdict = receiptVerdict(r);
     // A block can come from two different checks: the deep scanner, or the local
     // declaration/red-flag validator (which may refuse a skill the deep scanner
     // scored 100). Saying only "已拦截" next to that score reads as a scoring bug.
-    if (r && r.decision === 'blocked' && r.verdictSource === 'local') {
-      return t('settings.security.decision_blocked_local');
+    if (verdict.key === 'blocked' || verdict.key === 'blocked_overridden') {
+      const source = r && r.verdictSource === 'deep'
+        ? t('settings.security.decision_blocked_deep')
+        : t('settings.security.decision_blocked_local');
+      // 放行到期日写在行内副标题里（overrideLine）。这里再拼一次，短列里会把
+      // 结论挤成两三行，而且同一句话同一行出现两遍。结论列只说判定本身。
+      return source;
     }
-    if (r && r.decision === 'blocked' && r.verdictSource === 'deep') {
-      return t('settings.security.decision_blocked_deep');
-    }
-    return receiptIsDeclarationOnly(r)
-      ? t('settings.security.decision_declaration') : decisionText(r.decision);
+    if (verdict.key === 'paused') return t('settings.security.decision_paused');
+    if (verdict.key === 'declaration') return t('settings.security.decision_declaration');
+    if (verdict.key === 'risk') return t('settings.security.decision_risk');
+    if (verdict.key === 'pass') return t('settings.security.decision_pass');
+    return t('settings.security.decision_unchecked');
   }
 
   function receiptDecisionTone(r) {
-    return receiptIsDeclarationOnly(r) ? TONE_NEUTRAL : decisionTone(r.decision);
+    const verdict = receiptVerdict(r);
+    if (verdict.key === 'blocked') return TONE_CRITICAL;
+    // A waiver does not turn a refusal into a pass; it stays as loud, with the
+    // expiry in the label.
+    if (verdict.key === 'blocked_overridden') return TONE_CRITICAL;
+    if (verdict.key === 'paused') return TONE_ATTENTION;
+    if (verdict.key === 'risk') return TONE_ATTENTION;
+    if (verdict.key === 'pass') return TONE_SUCCESS;
+    return TONE_NEUTRAL;
   }
 
   function receiptCounts() {
-    const counts = { pass: 0, risk: 0, blocked: 0, unchecked: 0, declaration: 0 };
+    const counts = { pass: 0, risk: 0, blocked: 0, waived: 0, unchecked: 0, declaration: 0 };
     const seen = new Set();
     for (const r of state.receipts) {
       seen.add(r.skillId);
-      // risk 只统计值得当作**安全问题**的那些；只有声明规范问题的单独计一档。
-      // 两档都保留可见性：规范问题进「仅规范」筛选，不被隐藏。
-      if (receiptIsSecurityRisk(r)) counts.risk += 1;
-      else if (receiptIsDeclarationOnly(r)) counts.declaration += 1;
-      else if (counts[r.decision] !== undefined) counts[r.decision] += 1;
+      // Counted by resolved verdict, not by raw `decision`: a refused-but-waived
+      // skill is still a block (it just carries an expiry), and a `risk` driven
+      // by declaration hygiene is not a security risk.
+      const key = receiptVerdict(r).key;
+      // 放行不是通过：被拒的事实和到期日都还在，所以它既不进 pass 也不进
+      // blocked —— hero 要对它说「已人工放行」，而不是「需要处理」。
+      if (key === 'blocked' || key === 'paused') counts.blocked += 1;
+      else if (key === 'blocked_overridden') counts.waived += 1;
+      else if (key === 'risk') counts.risk += 1;
+      else if (key === 'declaration') counts.declaration += 1;
+      else if (key === 'pass') counts.pass += 1;
     }
-    counts.unchecked = Math.max(0, state.skills.length - seen.size);
+    counts.unchecked = uncheckedSkills().length;
     return counts;
+  }
+
+  /**
+   * The skills this panel can actually check.
+   *
+   * External tool folders (~/.claude, ~/.codex) are read-only imports that never
+   * receive a receipt, so counting them in「技能总数」promised a check that could
+   * never run — 98 shown, 68 reachable, and 30 permanently "pending".
+   */
+  function scannableSkills() {
+    return state.skills.filter((s) => s && s.id
+      && (s.source === 'marketplace' || s.source === 'custom')
+      && s.category !== 'external');
+  }
+
+  /**
+   * Scannable skills that carry no receipt.
+   *
+   * The count used to be `skills.length - seen`, while the「待检查」filter listed
+   * receipts with `decision: 'unchecked'` — which cannot exist, because an
+   * unchecked skill has no receipt. The badge said 30 and the table said "no
+   * records", so the one group that needs a scan was the one group the user could
+   * not reach.
+   */
+  function uncheckedSkills() {
+    const seen = new Set(state.receipts.map((r) => r.skillId));
+    return scannableSkills().filter((s) => !seen.has(s.id));
+  }
+
+  /** Display name for a skill id, falling back to the id itself. */
+  function skillNameOf(skillId) {
+    const hit = state.skills.find((s) => s && s.id === skillId);
+    return (hit && (hit.name || hit.id)) || skillId;
   }
 
   /**
@@ -355,14 +466,18 @@
     return 'bad';
   }
 
-  function scoreRing(score, size) {
+  function scoreRing(score, size, options) {
     const dim = size === 'sm' ? 64 : 92;
     const stroke = size === 'sm' ? 5 : 7;
     const radius = (dim - stroke) / 2;
     const circumference = 2 * Math.PI * radius;
     const value = typeof score === 'number' ? Math.max(0, Math.min(100, score)) : null;
     const ratio = value === null ? 0 : value / 100;
-    const band = scoreBand(value);
+    // `band` override exists for the one case where the score must not carry
+    // its usual colour: a blocked verdict can still show 95 because the refusal
+    // came from a red-line rule the score does not include. The number stays
+    // (it is evidence); the green arc that says "healthy" does not.
+    const band = (options && options.band) || scoreBand(value);
     const label = value === null ? '—' : String(value);
     const caption = size === 'sm'
       ? ''
@@ -386,9 +501,10 @@
   function heroHtml(kind) {
     const st = state.status || {};
     const tagTone = kind === 'ok' ? TONE_SUCCESS
-      : (kind === 'warn' || kind === 'unreadable') ? TONE_ATTENTION : TONE_CRITICAL;
+      : (kind === 'warn' || kind === 'unreadable' || kind === 'waived') ? TONE_ATTENTION : TONE_CRITICAL;
     const tagText = kind === 'ok' ? t('settings.security.tag_ok')
-      : (kind === 'warn' || kind === 'unreadable') ? t('settings.security.tag_attention') : t('settings.security.tag_alert');
+      : kind === 'waived' ? t('settings.security.tag_waived')
+        : (kind === 'warn' || kind === 'unreadable') ? t('settings.security.tag_attention') : t('settings.security.tag_alert');
     // 'bad' has two distinct causes and they need different words: a tampered or
     // broken scanner is "reinstall the app", a blocked skill is "look at the list
     // below". Picking by kind alone sent the user to the wrong action — measured:
@@ -400,13 +516,15 @@
     const title = level === 'ok' ? t('settings.security.hero_ok')
       : level === 'warn' ? t('settings.security.hero_attention')
         : level === 'unreadable' ? t('settings.security.hero_receipts_failed')
-          : level === 'blocked' ? t('settings.security.hero_blocked')
-            : t('settings.security.hero_alert');
+          : level === 'waived' ? t('settings.security.hero_waived')
+            : level === 'blocked' ? t('settings.security.hero_blocked')
+              : t('settings.security.hero_alert');
     const desc = level === 'ok' ? t('settings.security.hero_ok_desc')
       : level === 'warn' ? t('settings.security.hero_attention_desc')
         : level === 'unreadable' ? t('settings.security.hero_receipts_failed_desc')
-          : level === 'blocked' ? t('settings.security.hero_blocked_desc')
-            : t('settings.security.hero_alert_desc');
+          : level === 'waived' ? t('settings.security.hero_waived_desc')
+            : level === 'blocked' ? t('settings.security.hero_blocked_desc')
+              : t('settings.security.hero_alert_desc');
     const last = state.receipts[0];
     const lastAt = last && last.scannedAt
       ? t('settings.security.last_checked_at', { time: relTime(last.scannedAt) }) : '';
@@ -417,14 +535,66 @@
     const metaRow = (label, value) => value
       ? `<span class="sec-meta-item"><span class="sec-meta-label">${esc(label)}</span><b>${esc(value)}</b></span>`
       : '';
+    // The hero used to open with the library's lowest score in a large ring.
+    // That number is the minimum across receipts, so a single weak-but-passing
+    // skill rendered as a 43/100 alarm above "all checks healthy", and a blocked
+    // skill rendered next to a green 95. Both taught the user to distrust the
+    // page. The verdict is the headline now; the score is a labelled secondary
+    // datum that does not decide anything by itself.
+    const counts = receiptCounts();
+    const checked = Math.max(0, scannableSkills().length - counts.unchecked);
+    const score = libraryScore();
+    const tileTone = level === 'ok' ? 'success'
+      : (level === 'warn' || level === 'unreadable' || level === 'waived') ? 'attention' : 'critical';
+    const tileIcon = level === 'ok' ? 'shield-check'
+      : (level === 'blocked' || level === 'waived') ? 'shield' : 'warning';
+    const attentionCount = counts.risk + counts.declaration;
+    const tileValue = level === 'blocked' ? String(counts.blocked)
+      : level === 'waived' ? String(counts.waived)
+        : level === 'ok' ? String(checked)
+        : level === 'warn' ? (attentionCount > 0 ? String(attentionCount) : '!')
+          : level === 'unreadable' ? '—' : '!';
+    const tileLabel = level === 'blocked' ? t('settings.security.tile_blocked')
+      : level === 'waived' ? t('settings.security.tile_waived')
+        : level === 'ok' ? t('settings.security.tile_checked')
+        : level === 'warn' ? (attentionCount > 0
+          ? t('settings.security.tile_attention')
+          : t('settings.security.tile_attention_generic'))
+          : level === 'unreadable' ? t('settings.security.tile_unreadable')
+            : t('settings.security.tile_fault');
+    const scopeBits = [];
+    if (checked > 0) scopeBits.push(t('settings.security.scope_checked', { n: checked }));
+    if (counts.unchecked > 0) scopeBits.push(t('settings.security.scope_unchecked', { n: counts.unchecked }));
+    // 77（技能库全部）与 68（本轮覆盖）并排出现时，用户无法判断差额是谁；
+    // 把「外部只读不参与检查」的具体数量写进同一句。
+    const totalSkills = state.skills.length;
+    const readonlyCount = Math.max(0, totalSkills - scannableSkills().length);
+    scopeBits.push(t('settings.security.scope_readonly'));
+    if (readonlyCount > 0) {
+      // 77 与 68 并排而不解释差额，用户会以为检查漏了；把「总数」写在同一条
+      // 覆盖说明里，差额就有名字了。
+      scopeBits.push(t('settings.security.scope_total_skills', { total: totalSkills }));
+    }
+    const blockedCta = (counts.blocked > 0 || counts.waived > 0)
+      ? ui('uiButton', {
+        label: t('settings.security.view_blocked'),
+        role: 'primary', size: 'sm', icon: 'shield',
+        attrs: { 'data-action': 'show-blocked' },
+      })
+      : '';
     return `<section class="sec-hero" data-kind="${esc(kind)}">
-      ${scoreRing(libraryScore(), 'lg')}
+      <div class="sec-hero-status" data-tone="${esc(tileTone)}">
+        <span class="sec-hero-status-icon" aria-hidden="true">${icon(tileIcon)}</span>
+        <span class="sec-hero-status-value">${esc(tileValue)}</span>
+        <span class="sec-hero-status-label">${esc(tileLabel)}</span>
+      </div>
       <div class="sec-hero-main">
         <h2 class="sec-hero-title">
           <span>${esc(title)}</span>
           ${ui('uiStatusPill', { label: tagText, tone: tagTone })}
         </h2>
         <p class="sec-hero-desc">${esc(desc)}${lastAt ? ` ${esc(lastAt)}` : ''}</p>
+        <p class="sec-hero-scope">${scopeBits.map(esc).join(' · ')}</p>
         <div class="sec-hero-meta">
           ${metaRow(t('settings.security.scanner_label'), scannerText)}
           ${metaRow(t('settings.security.sentry_engine'),
@@ -432,14 +602,18 @@
           ${metaRow(t('settings.security.ruleset'), st.sentryRulesetVersion || '')}
           ${metaRow(t('settings.security.rule_count'), st.rules && st.rules.total ? String(st.rules.total) : '')}
           ${metaRow(t('settings.security.integrity_label'), integrityText(st.scannerIntegrity))}
+          ${metaRow(t('settings.security.score_lowest'), score === null ? '' : String(score))}
         </div>
+        ${score === null ? '' : `<p class="sec-hero-score-note">${esc(t('settings.security.score_note'))}</p>`}
       </div>
       <div class="sec-hero-actions">
+        ${blockedCta}
         ${ui('uiButton', {
           // 刷新在途时如果有别的动作触发了重绘，重绘出来的按钮也得是忙态，
           // 否则同一次请求会出现「已经转圈」与「看起来没在跑」两种画面。
           label: state.refreshing ? t('settings.security.refreshing') : t('settings.security.refresh'),
-          role: 'primary', size: 'sm', icon: 'refresh', loading: state.refreshing,
+          role: counts.blocked > 0 ? 'secondary' : 'primary',
+          size: 'sm', icon: 'refresh', loading: state.refreshing,
           attrs: { 'data-action': 'refresh' },
         })}
         ${ui('uiButton', {
@@ -647,6 +821,15 @@
     // 显示的数字同源，否则点进去看到的条数和标签上的数字对不上。
     if (state.filter === 'risk') return state.receipts.filter(receiptIsSecurityRisk);
     if (state.filter === 'declaration') return state.receipts.filter(receiptIsDeclarationOnly);
+    if (state.filter === 'blocked') {
+      return state.receipts.filter((r) => {
+        const key = receiptVerdict(r).key;
+        return key === 'blocked' || key === 'blocked_overridden' || key === 'paused';
+      });
+    }
+    // `unchecked` is not a receipt state: it is "no receipt at all". Handled by
+    // `uncheckedSkills()` through `filteredRowCount()`/`receiptsBodyHtml()`.
+    if (state.filter === 'unchecked') return state.receipts.filter((r) => receiptVerdict(r).key === 'unchecked');
     return state.receipts.filter((r) => r.decision === state.filter);
   }
 
@@ -656,11 +839,32 @@
    * 能解释它为什么分低。扫描方式/隔离状态每行都一样，逐行重复是噪音，移入详情抽屉。
    */
   function receiptRow(r) {
+    // `violationCount` is the declaration validator's count (`validateSkillDir`),
+    // not the deep scanner's finding count — the receipt has no field for the
+    // latter because a re-verify scan deliberately runs without `--detail`.
+    // Labelling it 「提示数」 made a 14-critical skill show "8 提示数" in the table
+    // and "全部 28" in its own drawer, with nothing explaining the gap.
+    // 「12 项问题」与抽屉的「全部 5」是同一次扫描的两种粒度：回执按命中计，
+    // 抽屉按规则合并后显示。改叫「条命中」并给出解释，避免读成两套结论。
     const findings = typeof r.violationCount === 'number' && r.violationCount > 0
       ? `${r.violationCount} ${t('settings.security.col_findings')}` : '';
     const busy = state.checking.has(r.skillId);
+    const verdict = receiptVerdict(r);
+    const ruleLabel = humanRuleName(verdict.rule);
+    // Why it was refused, in the table. The details drawer can explain a block,
+    // but the table is where the user decides whether to open it at all — a row
+    // that only says "已拦截" next to a 95 sends them looking for the bug.
+    const reasonLine = (verdict.key === 'blocked' || verdict.key === 'blocked_overridden' || verdict.key === 'risk')
+      && verdict.rule
+      ? t('settings.security.row_rule', { rule: ruleLabel || verdict.rule, level: verdict.level || '—' })
+      : '';
+    const overrideLine = verdict.key === 'blocked_overridden' && verdict.overrideUntil
+      ? t('settings.security.override_active_short', { time: fmtTime(isoOf(verdict.overrideUntil)) })
+      : '';
     const sub = [
       busy ? t('settings.security.checking') : relTime(r.scannedAt),
+      reasonLine,
+      overrideLine,
       r.rulesDegraded ? t('skills.security_rules_degraded') : '',
       findings,
     ].filter(Boolean).join(' · ');
@@ -678,25 +882,71 @@
         <div class="sec-id">
           <div class="sec-dot" aria-hidden="true">${esc(String(r.skillId).slice(0, 1).toUpperCase())}</div>
           <div class="sec-id-body">
-            <div class="sec-id-name">${esc(r.skillId)}</div>
-            <div class="sec-id-sub">${esc(sub || '—')}</div>
+            <div class="sec-id-name">${esc(skillNameOf(r.skillId))}</div>
+            <div class="sec-id-sub" title="${esc(r.skillId)}">${esc(sub || '—')}</div>
           </div>
         </div>
       </td>
       <td>${ui('uiStatusPill', { label: receiptDecisionText(r), tone: receiptDecisionTone(r) })}</td>
-      <td>${scoreCell(r.securityScore)}</td>
-      <td class="sec-row-actions">
+      <td>${scoreCell(r.securityScore, verdict)}</td>
+      <td class="sec-row-actions"><div class="sec-row-actions-inner">
         ${ui('uiButton', {
           label: t('settings.security.detail'), role: 'ghost', size: 'sm', className: 'sec-link',
           attrs: { 'data-action': 'detail', 'data-skill': r.skillId },
         })}
         ${rowAction}
-      </td>
+      </div></td>
     </tr>`;
   }
 
-  function scoreCell(score) {
+  /**
+   * A skill that has no receipt yet.
+   *
+   * Not a `decision: 'unchecked'` receipt — those cannot exist — but a real row
+   * so the「待检查」filter and the 全部 count agree with what is on screen, and so
+   * the user can start the check from where the gap is.
+   */
+  function uncheckedSkillRow(s) {
+    const skillId = String(s.id || '');
+    const busy = state.checking.has(skillId);
+    return `<tr data-skill="${esc(skillId)}" data-unchecked="1" data-checking="${busy ? '1' : '0'}">
+      <td>
+        <div class="sec-id">
+          <div class="sec-dot" aria-hidden="true">${esc(skillId.slice(0, 1).toUpperCase())}</div>
+          <div class="sec-id-body">
+            <div class="sec-id-name">${esc(s.name || skillId)}</div>
+            <div class="sec-id-sub" title="${esc(skillId)}">${esc(busy ? t('settings.security.checking') : t('settings.security.unchecked_row_hint'))}</div>
+          </div>
+        </div>
+      </td>
+      <td>${ui('uiStatusPill', { label: t('settings.security.decision_unchecked'), tone: TONE_NEUTRAL })}</td>
+      <td>${scoreCell(null)}</td>
+      <td class="sec-row-actions"><div class="sec-row-actions-inner">
+        ${ui('uiButton', {
+          label: busy ? t('settings.security.checking') : t('settings.security.check_now'),
+          role: 'secondary', size: 'sm', className: 'sec-link',
+          attrs: {
+            'data-action': busy ? 'cancel-check' : 'check',
+            'data-skill': skillId,
+            'data-role': 'row-check',
+            ...(busy ? { disabled: 'true' } : {}),
+          },
+        })}
+      </div></td>
+    </tr>`;
+  }
+
+  function scoreCell(score, verdict) {
     if (typeof score !== 'number') return '<span class="sec-score-num">—</span>';
+    // A blocked skill can still carry a high scanner score, because the refusal
+    // came from a red-line rule the score does not include. Rendering that as a
+    // full green bar next to a red "已拦截" pill read as a scoring bug. The
+    // number stays (it is real evidence) but it loses the "healthy" encoding.
+    const key = verdict && verdict.key;
+    const notDecisive = key === 'blocked' || key === 'blocked_overridden' || key === 'paused';
+    if (notDecisive) {
+      return `<span class="sec-score-num is-na" title="${esc(t('settings.security.score_not_decisive'))}">${score}</span>`;
+    }
     const band = scoreBand(score);
     return `<div class="sec-score">
       <div class="sec-score-bar" role="img" aria-label="${esc(t('settings.security.score_aria', { score }))}">
@@ -728,19 +978,32 @@
     // 编结论；这里给失败态 + 重试，等真的读到 0 条时走下面的空态。
     if (receiptsUnavailable()) return receiptsErrorHtml();
     const counts = receiptCounts();
+    // `uiSegmentedControl` marks the selected item by `item.value`; this list
+    // used to carry only `key`, so every item fell back to its index and no item
+    // ever matched `state.filter`. The filter worked (the click handler maps the
+    // label back) but the user could not see which one was active — measured on
+    // the real page after the hero CTA filtered to「已拦截」.
     const filterItems = [
-      { key: 'all', label: t('settings.security.stat_all'), count: state.skills.length },
-      { key: 'pass', label: t('settings.security.stat_pass'), count: counts.pass },
-      { key: 'risk', label: t('settings.security.stat_risk'), count: counts.risk },
-      { key: 'declaration', label: t('settings.security.stat_declaration'), count: counts.declaration },
-      { key: 'blocked', label: t('settings.security.stat_blocked'), count: counts.blocked },
-      { key: 'unchecked', label: t('settings.security.stat_unchecked'), count: counts.unchecked },
+      { key: 'all', value: 'all', label: t('settings.security.stat_all'), count: scannableSkills().length },
+      { key: 'pass', value: 'pass', label: t('settings.security.stat_pass'), count: counts.pass },
+      { key: 'risk', value: 'risk', label: t('settings.security.stat_risk'), count: counts.risk },
+      { key: 'declaration', value: 'declaration', label: t('settings.security.stat_declaration'), count: counts.declaration },
+      { key: 'blocked', value: 'blocked', label: t('settings.security.stat_blocked'), count: counts.blocked },
+      { key: 'unchecked', value: 'unchecked', label: t('settings.security.stat_unchecked'), count: counts.unchecked },
     ];
     // 同一组数字曾渲染两遍：可见的文字摘要一行，紧接着一个内容相同的分段控件。
     // 分段控件本身就是数字的载体，所以只保留它；为屏幕阅读器保留同一句话，视觉隐藏。
     const srSummary = filterItems.map((item) => `${item.label} ${item.count}`).join(' · ');
-    const rows = filteredReceipts();
-    const visible = state.expanded ? rows : rows.slice(0, 10);
+    // 「全部」= 有回执的 + 还没查过的。The 全部 count is `skills.length`, so a
+    // table that rendered only receipts showed 68 rows under a 98 badge and the
+    // 30 missing ones were reachable nowhere.
+    const unchecked = state.filter === 'all' || state.filter === 'unchecked'
+      ? uncheckedSkills() : [];
+    const rows = state.filter === 'unchecked' ? [] : filteredReceipts();
+    const totalRows = rows.length + unchecked.length;
+    const visible = state.expanded
+      ? { receipts: rows, unchecked }
+      : { receipts: rows.slice(0, 10), unchecked: unchecked.slice(0, 10) };
     const stale = staleReceipts();
     const notes = [];
     if (counts.declaration) {
@@ -776,6 +1039,8 @@
         kind: 'quiet',
         title: t('settings.security.no_receipts_filtered'),
       });
+    const bodyRows = visible.receipts.map(receiptRow).join('')
+      + visible.unchecked.map(uncheckedSkillRow).join('');
     return `<div class="sec-rowbody">
       <div class="sec-stats">
         <p class="sec-visually-hidden">${esc(srSummary)}</p>
@@ -788,6 +1053,7 @@
       </div>
       ${notesHtml}
       ${checkingHtml}
+      <p class="sec-hint sec-table-legend">${esc(t('settings.security.table_score_legend'))}</p>
       <div class="sec-table-wrap">
         <table class="sec-table">
           <caption class="sec-visually-hidden">${esc(t('settings.security.recent_title'))}</caption>
@@ -797,12 +1063,11 @@
             <th scope="col" class="sec-num">${esc(t('settings.security.col_score'))}</th>
             <th scope="col"><span class="sec-visually-hidden">${esc(t('settings.security.col_actions'))}</span></th>
           </tr></thead>
-          <tbody>${visible.length ? visible.map(receiptRow).join('')
-            : `<tr><td colspan="4">${empty}</td></tr>`}</tbody>
+          <tbody>${bodyRows || `<tr><td colspan="4">${empty}</td></tr>`}</tbody>
         </table>
         <div class="sec-table-foot">
           <span class="sec-hint">${esc(t('settings.security.table_foot_hint'))}</span>
-          ${rows.length > 10 ? ui('uiButton', {
+          ${totalRows > 10 ? ui('uiButton', {
             label: state.expanded ? t('settings.security.view_recent') : t('settings.security.view_all'),
             role: 'ghost', size: 'sm', className: 'sec-link',
             attrs: { 'data-action': 'toggle-all' },
@@ -930,10 +1195,13 @@
       const busy = state.checking.has(sk.id);
       // 抽屉只有 480px，单行放不下「ID + 名称 + 两个按钮」——实测名称会被省略号
       // 吃掉一大截。改成两行式：左列 ID/名称各占一行，右侧动作固定。
+      // 名称在前、id 在后：技能库其他位置都用真名，只有这里曾把内部 id 当
+      // 主标题，于是同一个技能在列表里叫 product-copywriting、在选择器里叫
+      // 02d958231673。id 仍然保留为副行 + title，便于排查同名。
       return `<div class="sec-picker-item" role="listitem">
         <span class="sec-picker-text">
-          <span class="sec-picker-name">${esc(sk.id)}</span>
-          <span class="sec-picker-sub">${esc(sk.name || '')}${rc ? ` · ${esc(receiptDecisionText(rc))}` : ''}</span>
+          <span class="sec-picker-name" title="${esc(sk.id)}">${esc(sk.name || sk.id)}</span>
+          <span class="sec-picker-sub">${esc(sk.name ? sk.id : '')}${rc ? ` · ${esc(receiptDecisionText(rc))}` : ''}</span>
         </span>
         <span class="sec-picker-actions">
           ${ui('uiButton', {
@@ -1561,8 +1829,29 @@
    * 规则 id、CWE/OWASP 编号、置信度与上下文都收进「技术细节」，因为它们是
    * 证据，不是结论——摆在第一屏只会让用户不知道自己该看哪一行。
    */
+  /**
+   * Readable location for a finding.
+   *
+   * The engine folds scan context into the file field — a real record rendered
+   * as `SKILL.md:14 (```bash):1`, which looks like a broken path. Split the
+   * path from the trailing context, and use a sentence instead of `path:line`.
+   */
+  function formatFindingLocation(file, line) {
+    const raw = String(file || '').trim();
+    if (raw === '(skill)') return t('settings.security.location_skill');
+    if (raw === '(tooling)') return t('settings.security.location_tooling');
+    const cleaned = raw.replace(/\s*\([^)]*\)/g, '').trim();
+    // `path:line:column` is common in engine output; the first number is the
+    // source line, the rest is scan context (a fenced block, a column) and must
+    // not be printed as the line number.
+    const embedded = /^(.+?):(\d+)(?::\d+)*$/.exec(cleaned);
+    if (embedded) return `${embedded[1]} ${t('settings.security.location_line', { n: embedded[2] })}`;
+    if (line) return `${cleaned || raw} ${t('settings.security.location_line', { n: line })}`;
+    return cleaned || raw;
+  }
+
   function findingCard(f, acceptances) {
-    const loc = f.line ? `${f.file}:${f.line}` : f.file;
+    const loc = formatFindingLocation(f.file, f.line);
     const accepted = (acceptances || []).find((a) => a.fingerprint === f.fingerprint);
     const techTags = [
       ...(f.cwe || []).map((c) => ui('uiTag', { label: c })),
@@ -1572,7 +1861,17 @@
     ].join(' ');
     // 引擎对没有专门文案的规则会生成「命中规则 X（类别）」这种句子——正是
     // 用户看不懂的那类话；标题已经给了人话，这里不再重复。
-    const showDesc = f.description && !/^命中规则\s/.test(f.description.trim());
+    //
+    // 本地红线命中的说明与修复建议来自质量规则包（英文），渲染层有对应的中文
+    // 修复文案就替换掉，避免中文界面里出现一条英文的"怎么办"。
+    const isLocalRedLine = f.category === 'local_red_line';
+    const showDesc = !isLocalRedLine
+      && f.description && !/^命中规则\s/.test(f.description.trim());
+    const fixKey = `quality.fix.${f.ruleId}`;
+    const localizedFix = t(fixKey);
+    const remediation = f.remediation && !isLocalRedLine
+      ? f.remediation
+      : (localizedFix === fixKey ? '' : localizedFix);
     const refs = f.references && f.references.length
       ? `<div class="sec-finding-refs">${f.references.slice(0, 3).map((url) =>
         `<a href="${esc(url)}" target="_blank" rel="noreferrer noopener">${esc(url.replace(/^https?:\/\//, ''))}</a>`).join('')}</div>`
@@ -1597,10 +1896,12 @@
         }) : ''}
       </div>
       <p class="sec-finding-loc">${esc(t('settings.security.finding_at', { loc }))}</p>
-      ${showDesc ? `<p class="sec-finding-desc">${esc(f.description)}</p>` : ''}
-      ${f.remediation ? `<div class="sec-finding-fix">
+      ${isLocalRedLine
+        ? `<p class="sec-finding-desc">${esc(t('settings.security.local_red_line_desc'))}</p>`
+        : (showDesc ? `<p class="sec-finding-desc">${esc(f.description)}</p>` : '')}
+      ${remediation ? `<div class="sec-finding-fix">
         <span class="sec-finding-fix-label">${esc(t('settings.security.field_remediation'))}</span>
-        <span>${esc(f.remediation)}</span>
+        <span>${esc(remediation)}</span>
       </div>` : ''}
       <details class="sec-finding-tech"${techOpenAttr()}>
         <summary>${esc(t('settings.security.tech_details'))}</summary>
@@ -1653,6 +1954,91 @@
         'data-rule': f.ruleId, 'data-file': f.file, 'data-severity': f.severity,
       },
     });
+  }
+
+  /**
+   * 「人工放行」这一块。
+   *
+   * 只在技能被判 blocked 时出现，而且是**技能级**的：逐条「接受风险」对
+   * critical/high 关闭（引擎的 `UNSUPPRESSIBLE_SEVERITIES`），因为让用户逐条
+   * 消音高危发现等于把发现本身变成噪声。这里不改判定、不隐藏发现，只记录
+   * 「这个人看过并且选择继续」，并给出到期日。
+   */
+  function overrideBlockHtml(e, receipt) {
+    // 判定有两处会给出 blocked：抽屉里的**新扫**（深扫引擎）和库里的**回执**
+    // （可能是本地红线/声明检查拒绝的，此时新扫是 100 分）。只认新扫会让
+    // 「本机红线拦住、深扫通过」这类技能看不到任何出口，所以两处都算。
+    const receiptBlocked = !!(receipt && receipt.decision === 'blocked');
+    if (!e || e.externalSkill) return '';
+    if (e.outcome !== 'blocked' && !receiptBlocked) return '';
+    const ov = e.override;
+    if (ov && ov.expiresAt) {
+      return `<div class="sec-override is-active">
+        ${ui('uiStatusPill', {
+    label: t('settings.security.override_active_until', { time: fmtTime(new Date(ov.expiresAt).toISOString()) }),
+    tone: TONE_ATTENTION,
+  })}
+        ${ov.reason ? `<p class="sec-override-reason">${esc(t('settings.security.override_reason', { reason: ov.reason }))}</p>` : ''}
+        ${ui('uiButton', {
+    label: t('settings.security.override_revoke'), role: 'ghost', size: 'sm', className: 'sec-link',
+    attrs: { 'data-action': 'revoke-override' },
+  })}
+      </div>`;
+    }
+    return `<div class="sec-override">
+      <p class="sec-row-note">${esc(t('settings.security.override_hint'))}</p>
+      ${ui('uiButton', {
+    label: t('settings.security.override_grant'), role: 'secondary', size: 'sm',
+    attrs: { 'data-action': 'grant-override' },
+  })}
+    </div>`;
+  }
+
+  /**
+   * The verdict on record (the receipt), rendered above the fresh scan.
+   *
+   * The drawer shows what a detail scan just found; the list, the card and the
+   * load gate act on the receipt. Presenting only the fresh scan meant a refused
+   * skill could read "已拦截" and "可以使用" in the same panel. Now the library
+   * verdict speaks first, with the rule that produced it and any waiver.
+   */
+  function libraryVerdictHtml(v) {
+    if (!v) return '';
+    const tone = v.key === 'blocked' || v.key === 'blocked_overridden' ? TONE_CRITICAL
+      : v.key === 'risk' || v.key === 'paused' ? TONE_ATTENTION
+        : v.key === 'pass' ? TONE_SUCCESS : TONE_NEUTRAL;
+    const label = v.key === 'blocked' ? t('settings.security.decision_blocked')
+      : v.key === 'blocked_overridden' ? t('settings.security.decision_blocked_overridden')
+        : v.key === 'risk' ? t('settings.security.decision_risk')
+          : v.key === 'declaration' ? t('settings.security.decision_declaration')
+            : v.key === 'paused' ? t('settings.security.decision_paused')
+              : v.key === 'pass' ? t('settings.security.decision_pass')
+                : t('settings.security.decision_unchecked');
+    const notes = [];
+    if (v.rule) {
+      // Same human name as the table row; the drawer used to spell the engine id
+      // while the row three centimetres to the left used Chinese.
+      notes.push(t('settings.security.library_rule', { rule: humanRuleName(v.rule), level: v.level || '—' }));
+    }
+    if (v.key === 'blocked_overridden' && v.overrideUntil) {
+      notes.push(t('settings.security.override_active_until', { time: fmtTime(isoOf(v.overrideUntil)) }));
+    }
+    if (v.key === 'blocked_overridden' && v.overrideReason) {
+      notes.push(t('settings.security.override_reason', { reason: v.overrideReason }));
+    }
+    if (v.key === 'blocked') {
+      notes.push(t('settings.security.library_blocked_note'));
+    }
+    if (v.key === 'unchecked') {
+      notes.push(t('settings.security.library_unchecked_note'));
+    }
+    return `<section class="sec-drawer-library" data-verdict="${esc(v.key)}">
+      <div class="sec-drawer-library-head">
+        <span class="sec-drawer-library-label">${esc(t('settings.security.library_verdict'))}</span>
+        ${ui('uiStatusPill', { label, tone })}
+      </div>
+      ${notes.length ? `<p class="sec-drawer-library-note">${notes.map(esc).join(' · ')}</p>` : ''}
+    </section>`;
   }
 
   function drawerBodyHtml() {
@@ -1722,6 +2108,11 @@
     const e = d.evidence;
     const counts = e.severityCounts || {};
     const acceptances = d.acceptances || [];
+    // A refusal and a score are two different measurements: the gate can refuse
+    // on a red-line rule while the scanner still scores the same bytes high.
+    // Keep the number, drop the "healthy" colour, and say why.
+    const blockedScan = e.hardBlocked || e.confirmedCritical || e.outcome === 'blocked';
+    const highCount = (counts.high || 0) + (counts.critical || 0);
     const sevFilter = d.filter || 'all';
     let findings = (e.findings || []).slice().sort((a, b) =>
       (SEV_ORDER[b.severity] - SEV_ORDER[a.severity]) || a.file.localeCompare(b.file));
@@ -1770,9 +2161,10 @@
       }));
     }
 
+    const libraryVerdict = d.verdict || (drawerReceipt ? receiptVerdict(drawerReceipt) : null);
     return `
       <div class="sec-drawer-hero">
-        ${scoreRing(e.score, 'sm')}
+        ${scoreRing(e.score, 'sm', blockedScan ? { band: 'bad' } : null)}
         <div class="sec-drawer-hero-main">
           <div class="sec-drawer-verdict">
             ${ui('uiStatusPill', { label: verdictLabel, tone: verdictTone })}
@@ -1785,8 +2177,27 @@
           </div>
           <dl class="sec-drawer-meta">
             <div><dt>${esc(t('settings.security.field_scanned_at'))}</dt><dd>${esc(fmtTime(e.scannedAt))}</dd></div>
-            ${e.recommendation ? `<div><dt>${esc(t('settings.security.field_recommendation'))}</dt><dd>${esc(recommendationLabel(e.recommendation))}</dd></div>` : ''}
+            ${e.recommendation ? `<div><dt>${esc(t('settings.security.field_recommendation_fresh'))}</dt><dd>${esc(recommendationLabel(e.recommendation))}${
+              libraryVerdict && libraryVerdict.key === 'blocked_overridden' && libraryVerdict.overrideUntil
+                ? ` · ${esc(t('settings.security.override_active_short', { time: fmtTime(isoOf(libraryVerdict.overrideUntil)) }))}`
+                : ''
+            }</dd></div>` : ''}
           </dl>
+          ${blockedScan && typeof e.score === 'number' && e.score >= 70
+            ? `<p class="sec-drawer-score-note">${esc(t('settings.security.score_not_decisive_note', { score: e.score }))}</p>`
+            : ''}
+          ${(() => {
+            // 抽屉画的是新鲜扫描，列表上的分数来自回执。两处都是真的测量，
+            // 但同一页出现 95 和 100 且没有任何说明，读起来像 bug。把两个
+            // 数字都标出来，并说明重新检查会以本次为准。
+            const receiptScore = drawerReceipt && typeof drawerReceipt.securityScore === 'number'
+              ? drawerReceipt.securityScore : null;
+            if (receiptScore === null || typeof e.score !== 'number' || receiptScore === e.score) return '';
+            return `<p class="sec-drawer-score-note">${esc(t('settings.security.score_receipt_vs_fresh', {
+              receipt: receiptScore,
+              fresh: e.score,
+            }))}</p>`;
+          })()}
           ${(e.scannerVersion || e.rulesetVersion) ? `<details class="sec-drawer-tech"${techOpenAttr()}>
             <summary>${esc(t('settings.security.scan_info'))}</summary>
             <dl class="sec-drawer-meta">
@@ -1796,12 +2207,18 @@
           </details>` : ''}
         </div>
       </div>
+      ${libraryVerdictHtml(libraryVerdict)}
+      ${!blockedScan && highCount > 0 && (e.outcome === 'pass' || e.outcome === 'restricted')
+        ? `<div class="sec-drawer-decision-note" role="status">
+            <span aria-hidden="true">${icon('warning')}</span>
+            <span>${esc(t('settings.security.decision_note_high', { n: highCount }))}</span>
+          </div>`
+        : ''}
       ${e.outcome === 'unknown'
         ? `<div class="sec-drawer-alert">${esc(t('settings.security.unavailable_detail', {
           reason: e.unavailableReason || 'unknown',
         }))}</div>` : ''}
-      ${notices.length ? `<ul class="sec-drawer-notices">${notices.map((n) =>
-        `<li>${esc(n)}</li>`).join('')}</ul>` : ''}
+      ${overrideBlockHtml(e, drawerReceipt)}
       <div class="sec-sevbar" role="group" aria-label="${esc(t('settings.security.sev_filter_aria'))}">
         ${ui('uiSegmentedControl', {
           ariaLabel: t('settings.security.sev_filter_aria'),
@@ -1827,6 +2244,10 @@
           kind: 'quiet',
           title: sevFilter === 'all' ? t('settings.security.no_findings') : t('settings.security.no_findings_filtered'),
         })}
+      ${notices.length ? `<details class="sec-drawer-quality"${techOpenAttr()}>
+        <summary>${esc(t('settings.security.quality_details', { n: notices.length }))}</summary>
+        <ul class="sec-drawer-notices">${notices.map((n) => `<li>${esc(n)}</li>`).join('')}</ul>
+      </details>` : ''}
       ${scoreBreakdownHtml(e.scoreBreakdown)}
       ${frameworkHtml(e.frameworkSummary)}
       ${coverageDetailHtml(e)}
@@ -1909,10 +2330,12 @@
 
   function limitationsHtml(e) {
     if (!(e.limitations || []).length) return '';
-    return `<section class="sec-drawer-section">
-      <h4 class="sec-drawer-title">${esc(t('settings.security.limitations_title'))}</h4>
+    // 默认折叠：这是一份"本次结论的边界"清单，11 条连续长句铺开会把上面的
+    // 结论挤到两屏之外。需要核对边界的用户点开一次，偏好与「技术细节」同源。
+    return `<details class="sec-drawer-section"${techOpenAttr()}>
+      <summary class="sec-drawer-title">${esc(t('settings.security.limitations_title'))}（${e.limitations.length}）</summary>
       <ul class="sec-limitations">${e.limitations.map((l) => `<li>${esc(l)}</li>`).join('')}</ul>
-    </section>`;
+    </details>`;
   }
 
   function exportHtml() {
@@ -1939,10 +2362,12 @@
     if (existing) existing.close('replaced');
     state.drawer = {
       skillId, loading: true, evidence: null, error: null, filter: 'all', acceptances: [],
+      // 库内判定由主进程随报告一起返回；先清空，避免上一个技能的对象被顶到头部。
+      verdict: null,
       controller: null,
     };
     const controller = ui('uiDrawer', {
-      title: t('settings.security.drawer_title', { skill: skillId }),
+      title: t('settings.security.drawer_title', { skill: skillNameOf(skillId) }),
       bodyHtml: drawerBodyHtml(),
       closeLabel: t('common.close'),
       onClose() {
@@ -1989,6 +2414,10 @@
         state.drawer.error = (report && report.reason) || 'scan_failed';
       } else {
         state.drawer.evidence = report.evidence;
+        // 库内判定单独带回来：抽屉画的是**新鲜扫描**，而列表上的结论来自回执。
+        // 有了这一个对象，头部能先把「库里怎么判、为什么、放行到哪天」讲清楚，
+        // 再讲这次扫描看到了什么，两者不再互相打架。
+        state.drawer.verdict = report.verdict || null;
         state.drawer.acceptances = (acc && acc.acceptances) || [];
         state.drawer.loading = false;
       }
@@ -2029,6 +2458,10 @@
         await revokeRisk(el.dataset.fingerprint);
       } else if (action === 'export-report') {
         await exportReport(el.dataset.format);
+      } else if (action === 'grant-override') {
+        await grantOverride();
+      } else if (action === 'revoke-override') {
+        await revokeOverride();
       } else if (action === 'retry-drawer') {
         await loadDrawer(el.dataset.skill || (state.drawer && state.drawer.skillId));
       }
@@ -2092,6 +2525,151 @@
     await refreshReceipts();
   }
 
+  /**
+   * 事后人工放行：理由 + 天数 + 一次显式确认。
+   *
+   * 三个字段一个都不能省：理由是给人看的（下次谁放的、为什么），天数是给规则
+   * 升级留的退场时间，确认框是唯一一次「你确定要带病上岗」的正面选择。
+   */
+  /**
+   * 事后人工放行：一个对话框收掉「理由 + 天数 + 后果」。
+   *
+   * 从前是三问：理由输入框 → 天数输入框 → 危险确认。三问之间不显示「给哪个
+   * 技能放行」「拦的是什么」，用户写理由时看不到理由的对象；天数还要自己敲
+   * 数字，打错就重来一遍。这里合成一屏：技能名、命中规则、可选天数、后果说明
+   * 都在同一处，提交前只有一次显式选择。
+   *
+   * 三条约束不变：理由必填（会记入审计）、天数有上限、放行不改判定。
+   */
+  async function grantOverride() {
+    const d = state.drawer;
+    if (!d) return;
+    const verdict = d.verdict
+      || (() => {
+        const receipt = state.receipts.find((r) => r.skillId === d.skillId);
+        return receipt ? receiptVerdict(receipt) : null;
+      })();
+    const skillName = skillNameOf(d.skillId);
+    const ruleLine = verdict && verdict.rule
+      ? t('settings.security.override_rule_line', { rule: verdict.rule, level: verdict.level || '—' })
+      : t('settings.security.override_rule_unknown');
+    const dayOptions = [7, 30, 90].map((days) => ({
+      value: String(days),
+      label: t('settings.security.override_days_option', { days }),
+    }));
+    const bodyHtml = `
+      <p class="sec-override-intro">${esc(t('settings.security.override_intro', { skill: skillName }))}</p>
+      <p class="sec-override-rule">${esc(ruleLine)}</p>
+      <p class="sec-override-warn">${esc(t('settings.security.override_warn'))}</p>
+      ${ui('uiForm', {
+        fields: [
+          { html: ui('uiField', {
+            id: 'sec-override-reason',
+            label: t('settings.security.override_reason_label'),
+            hint: t('settings.security.override_reason_hint'),
+            required: true,
+            control: {
+              kind: 'textarea',
+              placeholder: t('settings.security.override_reason_placeholder'),
+              attrs: { rows: 3, maxlength: 200, 'data-role': 'override-reason' },
+            },
+          }) },
+          { html: ui('uiField', {
+            id: 'sec-override-days',
+            label: t('settings.security.override_days_label'),
+            hint: t('settings.security.override_days_hint'),
+            // Always has a value; marking it 选填 suggests leaving it empty is a
+            // valid answer, which the dialog would then have to explain.
+            showRequirement: false,
+            control: { kind: 'select', native: true, options: dayOptions },
+          }) },
+        ],
+      })}`;
+
+    const modal = ui('uiFormModal', {
+      title: t('settings.security.override_dialog_title'),
+      size: 'sm',
+      bodyHtml,
+      initialFocus: '#sec-override-reason',
+      submitLabel: t('settings.security.override_grant'),
+      busyLabel: t('settings.security.override_busy'),
+      cancelLabel: t('common.cancel'),
+      // uiModal refuses to build a dismissible dialog without it; omitting it
+      // surfaced as "共享抽屉组件不可用" with no dialog at all.
+      closeLabel: t('common.close'),
+      onSubmit: async () => {
+        const reasonBox = modal.dialog.querySelector('#sec-override-reason');
+        const daysBox = modal.dialog.querySelector('#sec-override-days');
+        const reason = String((reasonBox && reasonBox.value) || '').trim();
+        const days = Math.floor(Number((daysBox && daysBox.value) || 0));
+        if (reason.length < 4) {
+          modal.setFeedback(t('settings.security.override_reason_required'));
+          return;
+        }
+        if (!Number.isFinite(days) || days < 1 || days > 365) {
+          modal.setFeedback(t('settings.security.override_days_invalid'));
+          return;
+        }
+        modal.setBusy(true);
+        try {
+          const res = await window.cogseed.invoke('skills.security.grantOverride', {
+            skillId: d.skillId, reason, days,
+          });
+          if (!res || res.ok === false) {
+            modal.setBusy(false);
+            modal.setFeedback(t('settings.security.override_failed'));
+            return;
+          }
+          modal.close({ days }, 'granted');
+          ui('uiToast', t('settings.security.override_granted', { days }), { variant: 'success' });
+          await loadDrawer(d.skillId);
+          await refreshReceipts();
+          // The skills library renders its own copy of the verdict. Refreshing
+          // only this page left the card still saying "未通过安检" after a
+          // successful waiver, so the user's next move was to repeat the waiver.
+          await refreshSkillsAfterSecurityChange();
+        } catch (_) {
+          modal.setBusy(false);
+          modal.setFeedback(t('settings.security.override_failed'));
+        }
+      },
+    });
+    if (!modal) {
+      // 共享表单弹窗不可用时不假装成功，也不退回三步问答。
+      ui('uiToast', t('settings.security.drawer_unavailable'), { variant: 'warning' });
+    }
+  }
+
+  /** Ask the skills library to re-read its verdicts, if that page is loaded. */
+  async function refreshSkillsAfterSecurityChange() {
+    try {
+      if (typeof window.cogseedRefreshSkills === 'function') await window.cogseedRefreshSkills();
+    } catch (_) {
+      // A failed refresh must not turn a successful waiver into an error toast.
+    }
+  }
+
+  async function revokeOverride() {
+    const d = state.drawer;
+    if (!d) return;
+    const ok = await ui('uiConfirm', {
+      title: t('settings.security.override_revoke_confirm_title'),
+      message: t('settings.security.override_revoke_confirm_body'),
+      confirmLabel: t('settings.security.override_revoke'),
+      cancelLabel: t('common.cancel'),
+    });
+    if (ok !== true) return;
+    const res = await window.cogseed.invoke('skills.security.revokeOverride', { skillId: d.skillId });
+    if (!res || res.ok === false) {
+      ui('uiToast', t('settings.security.override_failed'), { variant: 'warning' });
+      return;
+    }
+    ui('uiToast', t('settings.security.override_revoked'), { variant: 'success' });
+    await loadDrawer(d.skillId);
+    await refreshReceipts();
+    await refreshSkillsAfterSecurityChange();
+  }
+
   async function revokeRisk(fingerprint) {
     const d = state.drawer;
     if (!d || !fingerprint) return;
@@ -2107,33 +2685,37 @@
     await refreshReceipts();
   }
 
-  async function exportReport(format) {
-    const d = state.drawer;
-    if (!d) return;
+  /**
+   * 导出走主进程的保存对话框。
+   *
+   * 之前这里用 Blob + `<a download>` 落盘：渲染进程会弹「已导出」，而 Electron
+   * 在没有 `will-download` 处理时静默取消这次下载，磁盘上什么都没有。假成功比
+   * 报错更伤信任，所以保存动作和「保存到哪」都由主进程给出。
+   *
+   * `skillId` 为空表示导出安全检查记录汇总。
+   */
+  async function saveExport({ skillId, format } = {}) {
     try {
-      const res = await window.cogseed.invoke('skills.security.export', {
-        skillId: d.skillId, format: format || 'json',
+      const res = await window.cogseed.invoke('skills.security.saveExport', {
+        ...(skillId ? { skillId } : {}),
+        ...(format ? { format } : {}),
       });
       if (!res || res.ok === false) {
         ui('uiToast', t('settings.security.export_failed'), { variant: 'warning' });
         return;
       }
-      downloadText(res.content, res.filename, res.mime);
-      ui('uiToast', t('settings.security.export_done', { name: res.filename }), { variant: 'success' });
+      // 用户取消保存不是错误，也不该弹「导出失败」。
+      if (res.canceled) return;
+      ui('uiToast', t('settings.security.export_saved_to', { path: res.path }), { variant: 'success' });
     } catch (_) {
       ui('uiToast', t('settings.security.export_failed'), { variant: 'warning' });
     }
   }
 
-  function downloadText(content, filename, mime) {
-    const blob = new Blob([content], { type: mime || 'text/plain' });
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = filename || 'cogseed-security.txt';
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  async function exportReport(format) {
+    const d = state.drawer;
+    if (!d) return;
+    await saveExport({ skillId: d.skillId, format: format || 'json' });
   }
 
   // ── 数据加载与动作 ────────────────────────────────────────────────────────
@@ -2227,6 +2809,30 @@
     setLive(state.loadError
       ? t('settings.security.status_load_failed_live')
       : t('settings.security.status_loaded'));
+    // Deep link from a skill card: the caller cannot open the drawer until this
+    // page has data, so it leaves the id here and the first completed read
+    // consumes it. A one-shot value, cleared before opening so a later refresh
+    // does not re-open a drawer the user closed.
+    const pendingSkill = window.__pendingSecuritySkill;
+    if (pendingSkill) {
+      window.__pendingSecuritySkill = '';
+      openDrawer(String(pendingSkill));
+    }
+  }
+
+  /**
+   * Open one skill's security drawer from another surface (skill card, card
+   * dialog, banner). Called after `setView('settings', {settingsTab:'security'})`
+   * or directly when this page is already loaded.
+   */
+  function openSecuritySkill(skillId) {
+    const id = String(skillId || '');
+    if (!id) return;
+    if (!state.status) {
+      window.__pendingSecuritySkill = id;
+      return;
+    }
+    openDrawer(id);
   }
 
   /**
@@ -2297,10 +2903,14 @@
     updateCheckingSlot();
     // 抽屉不在页面里，必须单独刷新，否则看不到列表里的进行中状态。
     refreshPickerList();
-    setLive(t('settings.security.checking_live', { skill: skillId }));
+    setLive(t('settings.security.checking_live', { skill: skillNameOf(skillId) }));
     let outcome = 'failed';
     try {
-      const res = await window.cogseed.invoke('skills.trust.reverify', { skillId });
+      // The user asked for a check, so run one. Re-reading a receipt that is
+      // still hash-valid answered "already up to date" to someone who had just
+      // edited the skill, or who did not trust the old record; there was no
+      // override anywhere in the UI.
+      const res = await window.cogseed.invoke('skills.trust.reverify', { skillId, force: true });
       if (res && res.result && res.result.canceled) {
         outcome = 'canceled';
       } else if (!res || res.ok === false) {
@@ -2331,15 +2941,19 @@
     refreshPickerList();
     // 结论文案带上**刷新后**的判定，否则用户只能靠对比两行文字。
     const fresh = state.receipts.find((r) => r.skillId === skillId);
+    // Name, not id: the user just clicked a row whose title is the skill's name,
+    // and a toast answering "e7f5c0e6f1be 的结论已是最新" reads as a different
+    // object than the one they were looking at.
+    const named = { skill: skillNameOf(skillId) };
     const label = outcome === 'failed'
-      ? t('settings.security.recheck_failed', { skill: skillId })
+      ? t('settings.security.recheck_failed', named)
       : outcome === 'canceled'
-        ? t('settings.security.recheck_canceled', { skill: skillId })
+        ? t('settings.security.recheck_canceled', named)
         : outcome === 'rescanned'
         ? t('settings.security.recheck_done_result', {
-          skill: skillId, verdict: fresh ? receiptDecisionText(fresh) : '',
+          ...named, verdict: fresh ? receiptDecisionText(fresh) : '',
         })
-        : t('settings.security.recheck_done_current', { skill: skillId });
+        : t('settings.security.recheck_done_current', named);
     setLive(label);
     ui('uiToast', label, {
       variant: outcome === 'failed' ? 'error' : (outcome === 'rescanned' ? 'success' : 'info'),
@@ -2375,27 +2989,9 @@
   }
 
   function exportReceipts() {
-    const payload = state.receipts.map((r) => ({
-      skillId: r.skillId,
-      decision: r.decision,
-      verdictSource: r.verdictSource,
-      scannedAt: r.scannedAt,
-      securityScore: r.securityScore,
-      scanner: r.scanner,
-      scannerVersion: r.scannerVersion,
-      rulesetVersion: r.rulesetVersion,
-      isolated: r.isolated,
-      rulesDegraded: r.rulesDegraded,
-      attackSurface: r.attackSurface,
-      dependencyHash: r.dependencyHash,
-      permissionHash: r.permissionHash,
-      violationCount: r.violationCount,
-      topRule: r.topRule,
-      topLevel: r.topLevel,
-    }));
-    downloadText(JSON.stringify(payload, null, 2), 'cogseed-security-receipts.json', 'application/json');
-    ui('uiToast', t('settings.security.export_done', { name: 'cogseed-security-receipts.json' }),
-      { variant: 'success' });
+    // 投影与落盘都在主进程（`serializeReceiptsReport`），这里不再自己拼 payload：
+    // 两处各写一份字段表，迟早会出现导出的内容与页面显示的不是同一份。
+    return saveExport();
   }
 
   async function runComposition() {
@@ -2464,6 +3060,21 @@
       } else if (action === 'toggle-all') {
         state.expanded = !state.expanded;
         render();
+      } else if (action === 'show-blocked') {
+        // The hero says "a skill was blocked"; this is the one-click path to
+        // that row. Before it, the sentence pointed at "下方" while the row sat
+        // behind an accordion and a filter the user had to discover.
+        state.filter = 'blocked';
+        state.expanded = true;
+        state.openRow = 'skills';
+        render();
+        const body = $('#settings-security-body');
+        const panel = body && typeof body.querySelector === 'function'
+          ? body.querySelector('.ui-accordion__item') : null;
+        if (panel && typeof panel.scrollIntoView === 'function') {
+          panel.scrollIntoView({ block: 'start' });
+        }
+        setLive(t('settings.security.view_blocked_live'));
       } else if (action === 'run-composition') {
         runComposition();
       } else if (action === 'toggle-tech') {
@@ -2512,12 +3123,13 @@
 
   if (typeof window !== 'undefined') {
     window.loadSecuritySettings = loadAll;
+    window.cogseedOpenSecuritySkill = openSecuritySkill;
     // Test seam: pure render helpers exposed for the renderer integration tests,
     // mirroring how other page modules expose a guarded bridge. Not used in
     // production paths.
     window.__securitySettingsInternals = {
       scoreRing, scoreBand, heroKind, scannerIsFaulty, receiptCounts, libraryScore,
-      filterValueFromLabel,
+      filterValueFromLabel, humanRuleName, formatFindingLocation,
       compositionBodyHtml, findingAcceptAction, drawerBodyHtml,
       // 重新检查的反馈与选择器列表都是可见契约（"点了没反应"是真实报障），
       // 抽屉本体需要真实 DOM，所以这两个纯函数留给集成测试直接调用。

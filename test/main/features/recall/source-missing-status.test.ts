@@ -5,9 +5,9 @@ import * as path from 'node:path';
 
 const mocks = vi.hoisted(() => ({ conversation: vi.fn(), page: vi.fn(), enabled: vi.fn(), asset: vi.fn() }));
 vi.mock('../../../../src/main/features/chats', () => ({ getConversation: mocks.conversation, getMessagesPage: mocks.page, getMessages: vi.fn() }));
-vi.mock('../../../../src/main/features/chat_attachments', () => ({ resolveAttachmentAbsPath: vi.fn(), warmConversationSpace: vi.fn() }));
+vi.mock('../../../../src/main/features/chat_attachments', async (importOriginal) => ({ ...await importOriginal<typeof import('../../../../src/main/features/chat_attachments')>(), resolveAttachmentAbsPath: vi.fn(), warmConversationSpace: vi.fn() }));
 vi.mock('../../../../src/main/features/recall/source-control', () => ({ isCognitionSourceEnabled: mocks.enabled }));
-vi.mock('../../../../src/main/features/recall/asset-service', () => ({ readAbilityAsset: mocks.asset }));
+vi.mock('../../../../src/main/features/cognition/knowledge-service', () => ({ readKnowledgeRecord: mocks.asset }));
 vi.mock('../../../../src/main/features/recall/candidate-service', () => ({ readRecallCandidate: vi.fn() }));
 import { cognitionMessageSourceRef, readLocatedSource } from '../../../../src/main/features/recall/source-locator';
 import { readReviewEvidence } from '../../../../src/main/features/recall/review-evidence';

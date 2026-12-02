@@ -18,6 +18,9 @@ const PLAN_ONE_IN_PROGRESS = 'manage_execution_plan allows at most one in_progre
 const BASH_DYNAMIC_PATH = 'E_BASH_DYNAMIC_PATH_UNSUPPORTED: bash cat target "$V/$f" uses an unresolved variable';
 const POLICY_DENIED = 'E_LOCAL_ACCESS_DENIED: 沙箱路径不在允许范围内';
 const NETWORK = 'fetch failed';
+const BASH_STALLED = '[E_BASH_STALLED] Command `git clone --bare https://github.com/x/y.git` produced '
+  + 'no output for the stall window and was stopped. It is most likely blocked on a network connection '
+  + 'or a hung child process.';
 
 describe('tool failure classification', () => {
   it('classifies deterministic failures by kind and code', () => {
@@ -25,6 +28,10 @@ describe('tool failure classification', () => {
     expect(classifyToolFailure(PLAN_ONE_IN_PROGRESS)).toEqual({ kind: 'invalid_args', code: 'invalid_args' });
     expect(classifyToolFailure(BASH_DYNAMIC_PATH)).toEqual({ kind: 'invalid_args', code: 'invalid_args' });
     expect(classifyToolFailure(POLICY_DENIED)).toEqual({ kind: 'policy_denied', code: 'policy_denied' });
+  });
+
+  it('gives a stalled command its own code instead of falling back to unclassified', () => {
+    expect(classifyToolFailure(BASH_STALLED)).toEqual({ kind: 'stalled', code: 'E_BASH_STALLED' });
   });
 
   it('keeps network-shaped failures out of the deterministic classes', () => {

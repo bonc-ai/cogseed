@@ -1,8 +1,9 @@
 import { nowIso, safeId } from '../../storage';
 import {
-  listAbilityAssetVersions,
-  type AbilityAssetVersionRecord,
-} from '../recall/asset-service';
+  assertUnambiguousCognitionAssetVersions,
+  listCognitionAssetVersionSnapshots,
+  type CognitionAssetVersionSnapshot,
+} from '../cognition/cognition-asset-read';
 import { listRecallJsonlRecords } from '../recall/store';
 import {
   listAssetUsageReceipts,
@@ -28,6 +29,7 @@ import {
   type ValidationRecord,
 } from '../recall/validation-service';
 import { readKstarEpisode } from './episode-store';
+import { episodeReceiptRunIds } from './reuse-turn-ids';
 import { listRecallUsage } from '../recall/usage-service';
 import {
   readKstarRequirement,
@@ -61,7 +63,7 @@ export type KstarRunEvidenceGap =
 export interface KstarRunEvidenceAsset {
   assetId: string;
   assetVersion: string;
-  snapshot: AbilityAssetVersionRecord['snapshot'] | null;
+  snapshot: CognitionAssetVersionSnapshot['snapshot'] | null;
   matches: Array<{
     projectionId: string;
     matchScore: number;
@@ -106,14 +108,6 @@ function uniqueById<T extends { id: string }>(records: T[]): T[] {
     if (!byRecordId.has(record.id)) byRecordId.set(record.id, record);
   }
   return [...byRecordId.values()];
-}
-
-function receiptRunIds(episode: KstarEpisodeRecord): string[] {
-  return episode.reuseTurnIds !== undefined
-    ? episode.reuseTurnIds
-    : episode.taskRunId
-      ? [episode.taskRunId]
-      : [];
 }
 
 function assetVersionKey(assetId: string, assetVersion: string): string {
@@ -235,7 +229,7 @@ export async function readKstarRunEvidence(
 
   const episodesByReceiptRunId = new Map<string, KstarEpisodeRecord[]>();
   for (const episode of episodes) {
-    for (const runId of receiptRunIds(episode)) {
+    for (const runId of episodeReceiptRunIds(episode)) {
       const current = episodesByReceiptRunId.get(runId) || [];
       current.push(episode);
       episodesByReceiptRunId.set(runId, current);
@@ -294,11 +288,11 @@ export async function readKstarRunEvidence(
   const requestedAssetVersions = [...assetVersions.values()].sort(compareAssetVersions);
   const snapshotsByAssetId = new Map<
     string,
-    Map<string, AbilityAssetVersionRecord['snapshot']>
+    Map<string, CognitionAssetVersionSnapshot['snapshot']>
   >();
   await Promise.all([...new Set(requestedAssetVersions.map(({ assetId }) => assetId))]
     .map(async (assetId) => {
-      const versions = await listAbilityAssetVersions(userId, assetId);
+      const versions = assertUnambiguousCognitionAssetVersions(await listCognitionAssetVersionSnapshots(userId, assetId));
       // 版本链展示读口允许逐行降级；KSTAR 证据必须 fail-closed，因此在
       // 同一份版本流上再做一次严格读取：坏行向上传播，不能降级成
       // 「快照缺失」的 gap。

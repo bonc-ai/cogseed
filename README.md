@@ -130,6 +130,7 @@ If no candidate appears, first check that the model or agent used for extraction
 | Codex | v1.2.0 | ✅ | ✅ |
 | OpenCode | v1.2.0 | ✅ | ✅ |
 | WorkBuddy | v1.2.0 | ✅ | ✅ |
+| DeepSeek Harness | v1.4.0 | ❌ | ✅ |
 
 Install and log in to local agents on your machine. Compatibility depends on the combination of CogSeed and CLI versions. When reporting import or execution issues, include both versions and your operating system.
 

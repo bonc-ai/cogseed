@@ -2,6 +2,8 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { EventEmitter, getEventListeners } from 'node:events';
+import * as asyncFs from 'node:fs/promises';
 
 // ── markdownToHtml (pure) ────────────────────────────────────────────────
 
@@ -174,17 +176,25 @@ let tmpDir: string;
 const printToPDF = vi.fn(async () => Buffer.from('%PDF-1.4 fake', 'utf8'));
 const insertCSS = vi.fn(async () => 'pdf-color-css');
 const loadURL = vi.fn(async (_url: string) => {});
-const once = vi.fn((evt: string, cb: (...args: any[]) => void) => {
-  if (evt === 'did-finish-load') setImmediate(cb);
-});
+let loadEvents: EventEmitter;
+const once = vi.fn((evt: string, cb: (...args: any[]) => void) => loadEvents.once(evt, cb));
 const destroy = vi.fn();
 
 class FakeBrowserWindow {
-  webContents = { once, printToPDF, insertCSS, loadURL };
+  webContents = { once, printToPDF, insertCSS, loadURL,
+    removeListener: (event: string, listener: (...args: any[]) => void) => loadEvents.removeListener(event, listener) };
   constructor(public opts: any) {}
-  async loadURL(url: string) { return loadURL(url); }
+  async loadURL(url: string) {
+    await loadURL(url);
+    loadEvents.emit('did-finish-load');
+  }
   destroy() { destroy(); }
 }
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return { ...actual, mkdir: vi.fn(actual.mkdir), writeFile: vi.fn(actual.writeFile) };
+});
 
 vi.mock('electron', () => ({
   BrowserWindow: FakeBrowserWindow,
@@ -192,7 +202,10 @@ vi.mock('electron', () => ({
 
 beforeEach(() => {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cogseed-pdf-'));
-  printToPDF.mockClear();
+  loadEvents = new EventEmitter();
+  printToPDF.mockReset().mockResolvedValue(Buffer.from('%PDF-1.4 fake'));
+  insertCSS.mockReset().mockResolvedValue('pdf-color-css');
+  loadURL.mockReset().mockResolvedValue(undefined);
   insertCSS.mockClear();
   loadURL.mockClear();
   once.mockClear();
@@ -200,6 +213,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
@@ -288,5 +302,82 @@ describe('markdownToPdf › composition', () => {
     const decoded = Buffer.from(b64, 'base64').toString('utf8');
     expect(decoded).toContain('<h1>Title</h1>');
     expect(decoded).toContain('<title>X</title>');
+  });
+});
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+describe.each(['htmlToPdf', 'markdownToPdf'] as const)('%s › cancellation boundary', (exporter) => {
+  it('rejects an already aborted request without opening a window or committing', async () => {
+    const pdf = await import('../../../src/main/util/md-to-pdf');
+    const controller = new AbortController();
+    controller.abort(new Error('stopped'));
+    const beginAtomicCommit = vi.fn();
+    await expect(pdf[exporter]('body', path.join(tmpDir, 'never.pdf'), {
+      signal: controller.signal, beginAtomicCommit,
+    })).rejects.toThrow('stopped');
+    expect(loadURL).not.toHaveBeenCalled();
+    expect(beginAtomicCommit).not.toHaveBeenCalled();
+  });
+
+  it.each(['load', 'css', 'print', 'mkdir'] as const)('stops pending %s promptly and prevents a late write', async (stage) => {
+    const pdf = await import('../../../src/main/util/md-to-pdf');
+    const entered = deferred<void>(), release = deferred<void>();
+    const controller = new AbortController();
+    const beginAtomicCommit = vi.fn();
+    const block = async () => { entered.resolve(); await release.promise; };
+    if (stage === 'load') loadURL.mockImplementationOnce(block);
+    if (stage === 'css') insertCSS.mockImplementationOnce(async () => { await block(); return 'css'; });
+    if (stage === 'print') printToPDF.mockImplementationOnce(async () => { await block(); return Buffer.from('late PDF'); });
+    if (stage === 'mkdir') {
+      const mkdir = asyncFs.mkdir;
+      vi.spyOn(asyncFs, 'mkdir').mockImplementationOnce(async (...args) => { const result = await mkdir(...args); await block(); return result; });
+    }
+    const out = path.join(tmpDir, 'never.pdf');
+    const operation = pdf[exporter]('body', out, { signal: controller.signal, beginAtomicCommit });
+    const outcome = operation.then(() => 'written', () => 'aborted');
+    await entered.promise;
+    expect(beginAtomicCommit).not.toHaveBeenCalled();
+    controller.abort(new Error('stopped'));
+    // Event-loop checkpoint lets rejection/cleanup settle while rendering is still blocked.
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const cleaned = destroy.mock.calls.length;
+    release.resolve();
+    expect(await outcome).toBe('aborted');
+    expect(cleaned).toBe(1);
+    expect(fs.existsSync(out)).toBe(false);
+    expect(beginAtomicCommit).not.toHaveBeenCalled();
+    expect(loadEvents.eventNames()).toEqual([]);
+    expect(getEventListeners(controller.signal, 'abort')).toEqual([]);
+  });
+
+  it('checks cancellation after preparation and lets a denied handshake prevent the write', async () => {
+    const pdf = await import('../../../src/main/util/md-to-pdf');
+    const out = path.join(tmpDir, 'denied.pdf');
+    const beginAtomicCommit = vi.fn(() => {
+      expect(printToPDF).toHaveBeenCalledTimes(1);
+      expect(fs.existsSync(out)).toBe(false);
+      throw new Error('late commit denied');
+    });
+    await expect(pdf[exporter]('body', out, { beginAtomicCommit })).rejects.toThrow('late commit denied');
+    expect(beginAtomicCommit).toHaveBeenCalledTimes(1);
+    expect(fs.existsSync(out)).toBe(false);
+    expect(destroy).toHaveBeenCalledTimes(1);
+    expect(loadEvents.eventNames()).toEqual([]);
+  });
+
+  it('preserves write success after the commit handshake even if cancellation arrives', async () => {
+    const pdf = await import('../../../src/main/util/md-to-pdf');
+    const controller = new AbortController();
+    const out = path.join(tmpDir, 'committed.pdf');
+    const beginAtomicCommit = vi.fn(() => controller.abort(new Error('stopped after commit')));
+    await expect(pdf[exporter]('body', out, { signal: controller.signal, beginAtomicCommit })).resolves.toBe(out);
+    expect(beginAtomicCommit).toHaveBeenCalledTimes(1);
+    expect(fs.readFileSync(out, 'utf8')).toBe('%PDF-1.4 fake');
+    expect(getEventListeners(controller.signal, 'abort')).toEqual([]);
   });
 });

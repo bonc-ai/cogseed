@@ -20,7 +20,7 @@ import type { OntologyTaskQueryLimits, OntologyTaskQueryResult } from '../cognit
 
 const log = createLogger('cogseed-backend:cognition-query');
 
-export type CognitionQueryHostToolName = 'ontology_task_query' | 'search_ability_assets';
+export type CognitionQueryHostToolName = 'ontology_task_query';
 
 /** Strict per-tool input whitelist; anything else is a privilege escalation. */
 const ONTOLOGY_TASK_QUERY_FIELDS = new Set(['query', 'queries', 'module_id', 'entity_id', 'purpose', 'task_kind', 'at']);
@@ -45,7 +45,7 @@ function scopeError(content: string): { error: CogSeedHostToolResult } {
 }
 
 /** Re-derive the read scope from persisted records; never trust call input. */
-async function deriveTaskScope(scope: CogSeedHostToolScope): Promise<DerivedTaskScope | { error: CogSeedHostToolResult }> {
+export async function deriveRuntimeTaskScope(scope: CogSeedHostToolScope): Promise<DerivedTaskScope | { error: CogSeedHostToolResult }> {
   const { readCogSeedTaskByRequestId } = await import('./task-store');
   const { readCogSeedSession } = await import('./session-store');
   const task = await readCogSeedTaskByRequestId(scope.userId, scope.requestId);
@@ -211,34 +211,6 @@ async function runOntologyTaskQueryTool(
   return { content: JSON.stringify({ ...bounded, readReceipt }) };
 }
 
-async function runSearchAbilityAssetsTool(
-  input: Record<string, unknown>,
-  derived: DerivedTaskScope,
-): Promise<CogSeedHostToolResult> {
-  const { createSearchAbilityAssetsTool } = await import('../recall/asset-search');
-  const tool = createSearchAbilityAssetsTool(derived.userId, {
-    turnId: derived.taskId,
-    ...(derived.conversationId ? { cid: derived.conversationId } : {}),
-    ...(derived.agentId ? { agentId: derived.agentId } : {}),
-    ...(derived.spaceId ? { spaceId: derived.spaceId } : {}),
-    ...(derived.projectId ? { projectId: derived.projectId } : {}),
-    ...(derived.conversationKind ? { conversationKind: derived.conversationKind } : {}),
-    taskText: derived.taskText,
-  });
-  // The shared feature owns admission, catalog ranking, agent-read receipts
-  // and usage ledgers; pass only whitelisted fields through. It reads no
-  // SDK context state, matching the model adapter's plain-call pattern.
-  const result = await tool.execute({
-    ...(typeof input.query === 'string' && input.query.trim() ? { query: input.query } : {}),
-    ...(Array.isArray(input.assetIds) ? { assetIds: stringList(input.assetIds, 6) } : {}),
-    ...(input.k !== undefined ? { k: input.k } : {}),
-    ...(input.offset !== undefined ? { offset: input.offset } : {}),
-    ...(typeof input.scope === 'string' && input.scope ? { scope: input.scope } : {}),
-    ...(typeof input.spaceId === 'string' && input.spaceId ? { spaceId: input.spaceId } : {}),
-    ...(typeof input.type === 'string' && input.type ? { type: input.type } : {}),
-  }, { state: {} });
-  return { content: result.content, ...(result.isError ? { isError: true } : {}) };
-}
 
 export async function runCognitionQueryHostTool(
   name: CognitionQueryHostToolName,
@@ -248,7 +220,7 @@ export async function runCognitionQueryHostTool(
   try {
     const rejected = rejectUnknownFields(name, input || {});
     if (rejected) return rejected;
-    const derived = await deriveTaskScope(scope);
+    const derived = await deriveRuntimeTaskScope(scope);
     if ('error' in derived) return derived.error;
     if (derived.childTask) {
       return { content: '[E_COGNITION_QUERY_FORBIDDEN] delegated child tasks cannot read conversation cognition', isError: true };
@@ -259,8 +231,7 @@ export async function runCognitionQueryHostTool(
     if (receptionTask) {
       return { content: '[E_COGNITION_QUERY_FORBIDDEN] reception tasks cannot read owner cognition', isError: true };
     }
-    if (name === 'ontology_task_query') return await runOntologyTaskQueryTool(input, scope, derived);
-    return await runSearchAbilityAssetsTool(input, derived);
+    return await runOntologyTaskQueryTool(input, scope, derived);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     log.warn('cognition query host tool failed', { tool: name, error: message });

@@ -1,6 +1,6 @@
 /** Historical feedback never silently evaluates today's asset body. Read the
  * exact assessed version and current version under today's source/scope grant. */
-import { readAbilityAsset, readAbilityAssetVersionSnapshot } from './asset-service';
+import { readKnowledgeRecord, readKnowledgeVersionSnapshot } from '../cognition/knowledge-service';
 import { getConversation } from '../chats';
 import { readGroupExecutionResult, readDispatchSourceMessage, readDispatchBindingContext } from './execution-result-content';
 import { listInjectionReceipts } from './injection-receipt';
@@ -17,16 +17,16 @@ export async function readFeedbackVersionContext(userId: string, cid: string, ob
     try {
       const resultContext = observation.resultSource ? await readFeedbackResultContext(userId, cid, observation) : undefined;
       const readContext = resultContext?.readContext || context;
-      const head = await readAbilityAsset(userId, observation.assetId);
-      const evaluated = await readAbilityAssetVersionSnapshot(userId, head.id, observation.assetVersion);
+      const head = await readKnowledgeRecord(userId, observation.assetId);
+      const evaluated = await readKnowledgeVersionSnapshot(userId, head.id, observation.assetVersion);
       const currentVersion = String(head.activeVersion || head.version);
-      const current = await readAbilityAssetVersionSnapshot(userId, head.id, currentVersion);
+      const current = await readKnowledgeVersionSnapshot(userId, head.id, currentVersion);
       if (!evaluated || !current || !(await filterRecallAssetsForAgentRead(userId, [head], readContext)).length
         || !(await filterRecallAssetsForAgentRead(userId, [{ ...head, ...evaluated, scope: head.scope,
           scopePolicy: head.scopePolicy, status: head.status, evidenceRefs: evaluated.evidenceRefs || head.evidenceRefs }], readContext)).length) throw new Error('feedback source unavailable');
       if (!(await filterRecallAssetsForAgentRead(userId, [{ ...head, ...current, scope: head.scope,
         scopePolicy: head.scopePolicy, status: head.status, evidenceRefs: current.evidenceRefs || head.evidenceRefs }], readContext)).length) throw new Error('current feedback source unavailable');
-      const after = await readAbilityAsset(userId, head.id);
+      const after = await readKnowledgeRecord(userId, head.id);
       if (JSON.stringify(after) !== JSON.stringify(head)) throw new Error('feedback baseline changed');
       return { ...observation, ...(resultContext ? { resultContext } : {}), versionContext: { status: currentVersion === observation.assetVersion ? 'current' : 'historical',
         evaluated: { version: observation.assetVersion, statement: evaluated.statement, applicableWhen: evaluated.applicableWhen, forbiddenWhen: evaluated.forbiddenWhen },

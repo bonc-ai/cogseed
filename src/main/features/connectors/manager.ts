@@ -13,6 +13,7 @@
  * MCP connection up. Tokens are lazily refreshed at boot / refresh-tools / reconnect; mid-call
  * expiry surfaces as a tool error and the user re-clicks "刷新工具".
  */
+import { dispatchWithUnconfirmedOutcome, ToolExecutionUnconfirmedError } from '../tool-execution-contract';
 import * as crypto from 'node:crypto';
 import { isEmailConnector } from './catalog-email';
 import { refreshEmail, removeEmail, callEmail, shutdownEmail } from './email-auth';
@@ -65,6 +66,11 @@ const REFRESH_BUFFER_MS = 5 * 60 * 1000;
 const CONNECT_RETRY_DELAY_MS = 500;
 const BOOTSTRAP_CONNECT_CONCURRENCY = 3;
 const VERIFY_TTL_MS = 5 * 60 * 1000;
+/** A row left in `connecting` is only picked up by `verifyUsableConnectors` once its staged
+ *  timestamp is older than this. Below it a connect may genuinely still be in flight and a
+ *  verification pass would race it; above it, nothing can still be running (the longest bounded
+ *  wait in either authorization flow is ten minutes), so the row is abandoned and needs repair. */
+const CONNECTING_ABANDONED_AFTER_MS = 10 * 60 * 1000;
 const RETRY_BACKOFF_BASE_MS = 30 * 1000;
 const RETRY_BACKOFF_MAX_MS = 30 * 60 * 1000;
 
@@ -250,6 +256,28 @@ function _lastVerifiedAt(inst: ConnectorInstance): number | undefined {
   return undefined;
 }
 
+/** When the row was last staged. Used only to tell an in-flight `connecting` from an abandoned
+ *  one; `status` carries no timestamp of its own, so the row's own timestamps are the evidence. */
+function _stagedAt(inst: ConnectorInstance): number | undefined {
+  for (const raw of [inst.updated_at, inst.created_at]) {
+    if (!raw) continue;
+    const at = Date.parse(raw);
+    if (Number.isFinite(at)) return at;
+  }
+  return undefined;
+}
+
+/** `connecting` is not a usable status, so `tools-adapter` hides such a row from the model and
+ *  nothing routes to it — which also means nothing ever repairs it. A row is left there when the
+ *  process dies between staging the instance and writing a terminal status. Only rows old enough
+ *  that no bounded connect can still be running are repairable without racing a live attempt. */
+function _isAbandonedConnecting(inst: ConnectorInstance, now: number): boolean {
+  if (inst.status?.kind !== 'connecting') return false;
+  const stagedAt = _stagedAt(inst);
+  if (stagedAt === undefined) return false;
+  return now - stagedAt >= CONNECTING_ABANDONED_AFTER_MS;
+}
+
 function _consecutiveFailures(inst: ConnectorInstance): number {
   return inst.status?.kind === 'degraded' ? (inst.status.failures || 0) : 0;
 }
@@ -404,7 +432,14 @@ async function _refreshGrantIfStale(
   instId: string,
   opts: { force?: boolean } = {},
 ): Promise<OAuthGrant> {
-  const lockKey = opts.force ? `${instId}:force` : instId;
+  // Keyed by instance alone — `force` must NOT split the lock. With `<id>` and `<id>:force` the
+  // 401-recovery refresh (below, `{force:true}`) and an ordinary stale-grant refresh (any
+  // `_resolveTransport` call) could be in flight at the same time, both POSTing the same rotating
+  // refresh_token (GitHub App `ghr_*`, DCR). The first rotates it, the second gets
+  // `bad_refresh_token` → `status:error` → the user re-authorizes a connector whose grant the app
+  // itself just invalidated. `force` only means "bypass the freshness check below"; it is still
+  // forwarded to the token endpoint, but it no longer picks a different slot.
+  const lockKey = instId;
   const existing = _refreshLocks.get(lockKey);
   if (existing) {
     log.info('refresh dedupe hit', { id: instId });
@@ -740,8 +775,11 @@ export async function verifyUsableConnectors(uid: string, reason = 'manual'): Pr
   const run = (async () => {
     const now = Date.now();
     const due = listInstances(uid).filter((inst) => {
-      if (!isConnectorUsable(inst.status) || !isConnectorRuntimeEnabled(uid, inst.id)) return false;
+      if (!isConnectorRuntimeEnabled(uid, inst.id)) return false;
       if (_conns.get(inst.id)?.isConnected || _isInRetryCooldown(inst)) return false;
+      // Abandoned `connecting` rows are repairable; live ones are left to the attempt in flight.
+      if (_isAbandonedConnecting(inst, now)) return true;
+      if (!isConnectorUsable(inst.status)) return false;
       return now - (_lastVerifiedAt(inst) || 0) >= VERIFY_TTL_MS;
     });
     if (!due.length) return 0;
@@ -1130,9 +1168,12 @@ export function beginOAuthConnect(uid: string, catalogId: string): OAuthConnectS
     });
   }).catch((err) => {
     const code = _oauthConnectErrorCode(err);
-    if (code === 'flow_timeout' && catalogId !== 'tencent-survey') {
+    // A timeout must be broadcast like any other failure. The renderer keys its pending connect
+    // cards by `attempt_id` and only `connectors:oauth-result` removes one — it keeps no timeout
+    // of its own. Returning early here left the card spinning forever, with no alert and no
+    // telemetry event, which is the opposite of what a timeout needs to report.
+    if (code === 'flow_timeout') {
       log.info('connector authorization expired without callback', { catalog_id: catalogId });
-      return;
     }
     const cancelled = code === 'user_cancelled' || code === 'superseded';
     broadcastOAuthConnectOutcome({
@@ -1324,13 +1365,13 @@ export async function callTool(
   id: string,
   name: string,
   args: Record<string, unknown>,
-  opts: { signal?: AbortSignal; beforeDispatch?: () => Promise<void> } = {},
+  opts: { signal?: AbortSignal; beforeDispatch?: () => Promise<void>; onDispatched?: () => void } = {},
 ): Promise<unknown> {
   if (!uid) throw new Error('uid required');
   if (opts.signal?.aborted) throw _connectorCancelledError(opts.signal.reason);
   assertConnectorRuntimeEnabled(uid, id);
-  if (isEmailConnector(id)) return callEmail(uid, id, name, args, opts.signal);
-  if (id === 'tencent-survey') return callTencentSurvey(uid, name, args, opts.signal);
+  if (isEmailConnector(id)) return callEmail(uid, id, name, args, opts.signal, opts.beforeDispatch, opts.onDispatched);
+  if (id === 'tencent-survey') return callTencentSurvey(uid, name, args, opts.signal, opts.beforeDispatch, opts.onDispatched);
   if (id === 'tencent-meeting' && isTencentMeetingInternal(name)) throw new Error('Host-only meeting action');
   const inst = getInstance(uid, id);
   if (!inst) throw new Error('instance not found');
@@ -1390,11 +1431,12 @@ export async function callTool(
   try {
     await opts.beforeDispatch?.();
     if (opts.signal?.aborted) throw _connectorCancelledError(opts.signal.reason);
+    if (!conn.isConnected) throw new Error('connector not connected');
     const result = id === 'tencent-meeting' && isTencentMeetingWrite(name)
-      ? await callApprovedTencentMeetingChange(uid, conn, name, args, opts.signal, opts.beforeDispatch)
-      : opts.signal
-        ? await conn.callTool(name, args, { signal: opts.signal })
-        : await conn.callTool(name, args);
+      ? await callApprovedTencentMeetingChange(uid, conn, name, args, opts.signal, opts.beforeDispatch, opts.onDispatched)
+      : await dispatchWithUnconfirmedOutcome(() => opts.signal
+        ? conn!.callTool(name, args, { signal: opts.signal })
+        : conn!.callTool(name, args), opts.onDispatched);
     log.info('connector tool call completed', {
       id,
       tool: name,
@@ -1437,7 +1479,14 @@ export async function callTool(
       hard_auth: hardAuth,
       error: logErrorSummary(err),
     });
-    if (cancelled) throw _connectorCancelledError(opts.signal?.reason || err);
+    if (cancelled) {
+      const cancellation = _connectorCancelledError(opts.signal?.reason || err);
+      // Keep cancellation's existing surface without losing an already-dispatched outcome.
+      if (err instanceof ToolExecutionUnconfirmedError) {
+        throw Object.assign(new ToolExecutionUnconfirmedError(cancellation), { name: cancellation.name, code: cancellation.code });
+      }
+      throw cancellation;
+    }
     throw err;
   }
 }

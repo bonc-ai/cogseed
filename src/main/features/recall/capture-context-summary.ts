@@ -95,16 +95,26 @@ function parseTopics(value: unknown, messages: readonly CaptureContextMessage[],
     if (!Array.isArray(topic.evidence) || !topic.evidence.length || topic.evidence.length > 32) fail('evidence shape');
     const evidence: CaptureContextEvidence[] = topic.evidence.map((item: unknown) => {
       const entry = object(item, ['messageId', 'quote', 'role', 'start', 'end']);
-      const message = messages.find(message => message.id === entry.messageId);
+      const direct = messages.find(message => message.id === entry.messageId);
+      // Some providers echo the submitted segment id (`m0:0`) instead of the
+      // message id. The quote still has to be verbatim in that segment, so the
+      // host can resolve it without trusting a provider-supplied offset.
+      const viaSegment = !direct && segments
+        ? segments.find(segment => segment.id === entry.messageId) : undefined;
+      const message = direct || (viaSegment
+        ? messages.find(candidate => candidate.id === viaSegment.messageId) : undefined);
       const quote = string(entry.quote, 1_000);
       if (!message) fail('unknown message');
       let start: number;
       if (segments) {
-        const segment = segments.find(segment => segment.messageId === message.id && segment.text.includes(quote)
-          && (entry.start === undefined || (Number.isInteger(entry.start) && entry.start >= segment.start
-            && entry.start + quote.length <= segment.end && message.text.slice(entry.start, entry.start + quote.length) === quote)));
+        const segment = viaSegment
+          ? (viaSegment.text.includes(quote) ? viaSegment : undefined)
+          : segments.find(segment => segment.messageId === message.id && segment.text.includes(quote)
+            && (entry.start === undefined || (Number.isInteger(entry.start) && entry.start >= segment.start
+              && entry.start + quote.length <= segment.end && message.text.slice(entry.start, entry.start + quote.length) === quote)));
         if (!segment) fail('quote outside submitted source');
-        start = entry.start ?? segment.start + segment.text.indexOf(quote);
+        start = viaSegment ? segment.start + segment.text.indexOf(quote)
+          : entry.start ?? segment.start + segment.text.indexOf(quote);
       } else {
         const original = allowed?.find(evidence => evidence.messageId === message.id && evidence.quote === quote
           && (entry.start === undefined || evidence.start === entry.start));
@@ -113,8 +123,8 @@ function parseTopics(value: unknown, messages: readonly CaptureContextMessage[],
       }
       if (message.text.slice(start, start + quote.length) !== quote) fail('fabricated quote');
       if (entry.role !== undefined && entry.role !== message.role) fail('fabricated role');
-      if (entry.start !== undefined && entry.start !== start) fail('fabricated offset');
-      if (entry.end !== undefined && entry.end !== start + quote.length) fail('fabricated offset');
+      if (!viaSegment && entry.start !== undefined && entry.start !== start) fail('fabricated offset');
+      if (!viaSegment && entry.end !== undefined && entry.end !== start + quote.length) fail('fabricated offset');
       return { messageId: message.id, quote, role: message.role, start, end: start + quote.length };
     });
     if (topic.attribution === 'user_requirement' && !evidence.some(item => item.role === 'user')) fail('user attribution lacks user evidence');

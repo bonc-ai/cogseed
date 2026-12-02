@@ -49,3 +49,15 @@ describe('CogSeed Office adapter', () => {
     await expect(adapter.run('office_read', { path: '/tmp/a.docx' }, { userId: 'u', requestId: 'req-a', runtimeSessionId: 'mruntime-a', readOnlyRoots: ['/tmp'], writableRoots: [] })).resolves.toMatchObject({ isError: true, content: expect.stringContaining('E_OFFICE_ENGINE_MISSING') });
   });
 });
+
+
+it.each([0, 1])('retains full Office output before its own 24K preview boundary (exit %s)', async code => {
+  const dir = root(); const file = path.join(dir, 'large.docx'); fs.writeFileSync(file, 'fixture');
+  const body = 'office full middle '.repeat(5000);
+  const adapter = createCogSeedOfficeAdapter({ officeCliAvailable: () => true,
+    runOfficeCli: async () => ({ code, stdout: body, stderr: '' }), closeOfficeFile: async () => {} });
+  const result = await adapter.run('office_read', { path: file }, { userId: 'office-retention-user', requestId: 'req-office', runtimeSessionId: 'mruntime-office', readOnlyRoots: [dir], writableRoots: [] });
+  expect(result.persistedOutput?.sourceStatus).toBe('complete');
+  expect(fs.readFileSync(result.persistedOutput!.path, 'utf8')).toContain(body);
+  expect(Boolean(result.isError)).toBe(code !== 0);
+});

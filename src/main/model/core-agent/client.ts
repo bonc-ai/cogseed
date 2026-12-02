@@ -1119,6 +1119,7 @@ export async function* streamChatWithModel(opts: ChatOptions): AsyncGenerator<St
     streamIdleTimeout = 180,
     maxToolLoops,
     maxToolCalls,
+    toolAllowlist,
     toolDenylist,
     suppressExecutionPlanInstructions,
     abortSignal = null,
@@ -1432,6 +1433,7 @@ export async function* streamChatWithModel(opts: ChatOptions): AsyncGenerator<St
       agentId,
       ...(agentName ? { agentName } : {}),
       ...(maxToolLoops ? { maxToolLoops } : {}),
+      ...(toolAllowlist !== undefined ? { toolAllowlist } : {}),
       ...(toolDenylist !== undefined ? { toolDenylist } : {}),
       ...(disableTools ? { disableTools: true } : {}),
       ...(toolAccess === 'read-only' ? { toolAccess: 'read-only' } : {}),
@@ -1498,7 +1500,7 @@ export async function* streamChatWithModel(opts: ChatOptions): AsyncGenerator<St
         resolvedRuntimePublisher.publish(info);
       },
     });
-    const { runner, providerId, modelId, resolvedSystemPrompt, turnEphemeral, profileId, entryId, toolDefs, skillDisplayNameById, agentDisplayNameById, finalResponseGate } = built;
+    const { runner, providerId, modelId, resolvedSystemPrompt, turnEphemeral, profileId, entryId, toolDefs, skillDisplayNameById, agentDisplayNameById } = built;
     toolFailureProbe = built.toolFailure;
     resolvedRuntimePublisher.setToolNames(toolDefs.map((tool) => tool.name));
     resolvedRuntimePublisher.publish({
@@ -1665,12 +1667,6 @@ export async function* streamChatWithModel(opts: ChatOptions): AsyncGenerator<St
       ...(cacheRetention ? { cacheRetention } : {}),
       ...(thinkingLevel ? { thinkingLevel } : {}),
       ...(drainSteer ? { drainSteer } : {}),
-      ...(finalResponseGate ? {
-        finalResponseGate: {
-          isRequired: finalResponseGate.isRequired,
-          validate: async ({ text, signal }) => finalResponseGate.validate({ text, ...(signal ? { signal } : {}) }),
-        },
-      } : {}),
     });
 
     // Wrap raw events to capture the AgentRunResult for post-run reflection.

@@ -577,6 +577,52 @@ describe('local-tools › bash filesystem mutation scope', () => {
     }
   });
 
+  it.skipIf(process.platform === 'win32')('allows statically verifiable POSIX for-loop reads while rejecting dynamic or mutating loops', async () => {
+    const { lt, perm } = await loadModules();
+    perm.grantLocalExec();
+    await setTmpWorkspace();
+    const docs = path.join(tmpDir, 'loop-docs');
+    fs.mkdirSync(docs, { recursive: true });
+    fs.writeFileSync(path.join(docs, 'a.md'), 'ALPHA-LINE-1\nALPHA-LINE-2\nALPHA-LINE-3\nALPHA-LINE-4\n');
+    fs.writeFileSync(path.join(docs, 'b.md'), 'BETA-LINE-1\nBETA-LINE-2\n');
+    const bash = lt.createLocalTools({ userId: 'u1', cid: 'c1' }).find((t) => t.name === 'bash')!;
+
+    // Single-line `do head -n 3 "$f"` and explicit glob prefix both succeed.
+    const r1 = await bash.execute({ command: 'for f in *.md; do head -n 3 "$f"; done', timeoutMs: 5000 }, { workingDir: docs, state: {} } as any);
+    expect(r1.isError, r1.content).toBeFalsy();
+    expect(r1.content).toContain('ALPHA-LINE-1');
+    expect(r1.content).toContain('BETA-LINE-1');
+    expect(r1.content).not.toContain('ALPHA-LINE-4');
+
+    const r2 = await bash.execute({ command: 'for f in loop-docs/*.md; do cat "$f"; done', timeoutMs: 5000 }, makeCtx());
+    expect(r2.isError, r2.content).toBeFalsy();
+    expect(r2.content).toContain('ALPHA-LINE-4');
+    expect(r2.content).toContain('BETA-LINE-2');
+
+    const r3 = await bash.execute({ command: 'for f in a.md b.md; do cat "$f"; done', timeoutMs: 5000 }, { workingDir: docs, state: {} } as any);
+    expect(r3.isError, r3.content).toBeFalsy();
+    expect(r3.content).toContain('ALPHA-LINE-1');
+    expect(r3.content).toContain('BETA-LINE-1');
+
+    // Dynamic `in` lists, multi-level globs, and mutating loops stay rejected.
+    for (const command of [
+      'for f in $(ls *.md); do cat "$f"; done',
+      'for f in "$UNKNOWN_DIR"/*.md; do cat "$f"; done',
+      'for f in **/*.md; do cat "$f"; done',
+      'for f in *.md; do rm "$f"; done',
+    ]) {
+      const res = await bash.execute({ command, timeoutMs: 5000 }, { workingDir: docs, state: {} } as any);
+      expect(res.isError, command).toBe(true);
+      expect(res.content, command).toContain('E_BASH_DYNAMIC_PATH_UNSUPPORTED');
+    }
+
+    // Out-of-scope literal inside `for ...; do cat "$f"` is caught even with `do` prefix.
+    perm.setLocalExecMode('workspace_approval');
+    const escaped = await bash.execute({ command: 'for f in /etc/hosts; do cat "$f"; done', timeoutMs: 5000 }, { workingDir: docs, state: {} } as any);
+    expect(escaped.isError).toBe(true);
+    expect(escaped.content).toContain('E_BASH_READ_PATH_OUT_OF_SCOPE');
+  });
+
   it('tells the model how to rewrite a dynamic read target instead of only refusing', async () => {
     const { lt, perm } = await loadModules();
     perm.grantLocalExec();

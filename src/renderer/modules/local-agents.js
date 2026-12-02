@@ -22,10 +22,10 @@ const _localAgentsLog = createLogger('local-agents');
 
 // Product-supported external Agent presets. Keep this list intentionally
 // narrower than the low-level local CLI registry: OpenCode may be runnable by
-// internal/dev surfaces, but the External tab is a stable five-Agent product
+// internal/dev surfaces, but the External tab is a stable seven-Agent product
 // contract whose entries auto-configure a managed P3394 gateway on confirm.
 // Product-supported external Agent presets. This is the stable external-agent
-// product contract (renderer status test locks these six); the gateway preset
+// product contract (renderer status test locks these eight); the gateway preset
 // inventory is intentionally a superset (gemini/aider templates remain usable
 // via the gateway but are not exposed as first-class External-tab entries yet).
 const EXTERNAL_DEFAULT_CLI_TYPES = Object.freeze([
@@ -35,6 +35,8 @@ const EXTERNAL_DEFAULT_CLI_TYPES = Object.freeze([
   'opencode',
   'hermes',
   'workbuddy',
+  'dsh',
+  'zcode',
 ]);
 
 // Single source of truth for default name + description per CLI type.
@@ -76,6 +78,27 @@ const CLI_DEFAULTS = {
     description_zh: '代码研发智能体——通过 P3394 协议接入本机 WorkBuddy（CodeBuddy CLI），在本地项目里端到端做软件开发：实现新功能、修复 bug、跨多文件重构、写测试、调试；适合"实现一下这个功能"、"把这个 bug 修了"、"重构这个模块"、"给这段代码加测试"；触发词：写代码、开发、实现、修 bug、重构、加功能、写测试、改代码、调试',
     description_en: "Coding agent connected to the local WorkBuddy CodeBuddy CLI through P3394 — builds features, fixes bugs, refactors across files, writes tests, and debugs in your local project; For: 'implement this feature', 'fix this bug', 'refactor this module', 'add tests for this code'; Triggers: code, develop, implement, fix bug, refactor, add feature, write tests, edit code, debug",
     isCoding: true,
+  },
+  dsh: {
+    name: 'DeepSeek Harness',
+    description_zh: '代码研发智能体——通过 P3394 协议接入本机 DeepSeek Harness（dsh 无头模式），在本地项目里端到端做软件开发：实现新功能、修复 bug、跨多文件重构、写测试、调试，也能读懂现有代码库；适合"实现一下这个功能"、"把这个 bug 修了"、"重构这个模块"、"给这段代码加测试"；触发词：写代码、开发、实现、修 bug、重构、加功能、写测试、改代码、调试',
+    description_en: "Coding agent connected to the local DeepSeek Harness (dsh headless) through P3394 — builds features, fixes bugs, refactors across files, writes tests, debugs, and reads an existing codebase in your local project; For: 'implement this feature', 'fix this bug', 'refactor this module', 'add tests for this code'; Triggers: code, develop, implement, fix bug, refactor, add feature, write tests, edit code, debug",
+    // Not a `cliIsCodingAgent` (main-side CODING_CLIS = claude/codex/workbuddy):
+    // `dsh headless` is one task per process with no session binding to a
+    // project directory, so the project-dir input/switch surface would have
+    // nothing to bind. Runs in the conversation workspace like opencode/hermes.
+    isCoding: false,
+  },
+  zcode: {
+    name: 'ZCode',
+    description_zh: '代码研发智能体——通过 P3394 协议接入本机 ZCode（无头模式），在本地项目里端到端做软件开发：实现新功能、修复 bug、跨多文件重构、写测试、调试，也能读懂现有代码库；适合"实现一下这个功能"、"把这个 bug 修了"、"重构这个模块"、"给这段代码加测试"；触发词：写代码、开发、实现、修 bug、重构、加功能、写测试、改代码、调试',
+    description_en: "Coding agent connected to the local ZCode CLI (headless) through P3394 — builds features, fixes bugs, refactors across files, writes tests, debugs, and reads an existing codebase in your local project; For: 'implement this feature', 'fix this bug', 'refactor this module', 'add tests for this code'; Triggers: code, develop, implement, fix bug, refactor, add feature, write tests, edit code, debug",
+    // Not a `cliIsCodingAgent` (main-side CODING_CLIS = claude/codex/workbuddy):
+    // the project-dir binding surface is gated to CLIs verified through the
+    // agent-creation UI flow. zcode sessions do bind per cwd, but that path
+    // is unverified here — v1 runs in the conversation workspace like
+    // dsh/opencode/hermes.
+    isCoding: false,
   },
 };
 

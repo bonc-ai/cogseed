@@ -22,6 +22,29 @@ const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9 ._/-]{0,63}$/;
 const HEADER_NAME_RE = /^[A-Za-z0-9-]{1,128}$/;
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 
+/**
+ * Env vars that change *how* a child process runs rather than what it is
+ * told — the ones that let a saved transport act as a replayable execution
+ * spec instead of a plain "run this command with these values":
+ *   - NODE_OPTIONS: `--require` / `--import` / `--loader` / `--inspect` inject
+ *     code into the child before the server starts.
+ *   - NODE_PATH: rewrites module resolution (substitute an installed module).
+ *   - ELECTRON_RUN_AS_NODE: makes the Electron binary behave as plain node,
+ *     bypassing the launch mode the app chose.
+ *   - PATH: swaps which binary `command` resolves to.
+ *   - LD_* / DYLD_*: dynamic-linker preload / library-path hooks.
+ * Matched case-insensitively because Windows env names are case-insensitive;
+ * on POSIX a differently-cased spelling of these names is inert anyway.
+ * Everything else (API tokens, base URLs, provider flags, …) passes through.
+ */
+const BLOCKED_ENV_NAMES = new Set(['PATH', 'NODE_OPTIONS', 'NODE_PATH', 'ELECTRON_RUN_AS_NODE']);
+const BLOCKED_ENV_PREFIXES = ['LD_', 'DYLD_'];
+
+function _isBlockedEnvName(name: string): boolean {
+  const upper = name.toUpperCase();
+  return BLOCKED_ENV_NAMES.has(upper) || BLOCKED_ENV_PREFIXES.some((prefix) => upper.startsWith(prefix));
+}
+
 export interface CustomConnectorInput {
   display_name: string;
   transport: {
@@ -108,6 +131,11 @@ function _validateEnv(raw: unknown): Record<string, string> {
     if (typeof value !== 'string' || value.length > MAX_STR) {
       throw new CustomTransportError('E_ENV', `invalid env value for: ${name}`);
     }
+    // Dropped, not rejected: one blocked key must not sink an otherwise valid
+    // connector (the rest of the env is legitimately the user's). The spawn
+    // path merges the SDK's default env underneath, so the app's own PATH is
+    // what the child sees — a configured PATH can never override it.
+    if (_isBlockedEnvName(name)) continue;
     out[name] = value;
   }
   return out;

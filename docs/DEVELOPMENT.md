@@ -229,6 +229,7 @@ Before changing code, confirm that the baseline is healthy:
 ```bash
 npm run typecheck
 npm run lint
+npm run class-names:check
 npm test
 npm run readme:check
 ```
@@ -243,6 +244,7 @@ npm run readme:check
 | `run.cmd` | Launch the source application on Windows |
 | `npm run typecheck` | Run TypeScript checking without emitting files |
 | `npm run lint` | Run static checks for source, tests, and scripts |
+| `npm run class-names:check` | Verify Renderer class names have matching style rules (also a CI gate) |
 | `npm test` | Run JavaScript and resource test suites with native ABI management |
 | `npm run test:js -- <file>` | Run one JavaScript/TypeScript test file through the repository runner |
 | `npm run test:resources` | Run the Python resource tests |

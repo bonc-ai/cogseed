@@ -11,7 +11,7 @@
  *      （`recall/context-projection.ts` buildExplicitAssetView 的 assetVersions 构造，
  *      2026-09-25 实测 :767）。
  *   2. **准入判据复用既有函数，不新写一套**：`readAbilityAsset`（存在性）+
- *      `evaluateAssetRuntimeEligibility`（`formal-assets/runtime` 的统一准入闸，
+ *      `evaluateAssetRuntimeEligibility`（`cognition/runtime-eligibility` 的统一准入闸，
  *      用户主动挑选语义 = `silentDefaultInjection:false`，与 buildExplicitAssetView
  *      的无 agentId 分支同一套；阻断原因用既有 `assetRuntimeBlockRule` 收敛成
  *      规则标识）。失败一律**码化**，渲染层按码翻四语规则名。
@@ -32,11 +32,11 @@ import { docKeyForDocId, getMeetingDoc, MAX_DOC_ID_CHARS, MeetingDocError } from
 import { foldText } from './transcript_glossary';
 import type { CorrectionCandidate } from './transcript_auto_correct';
 import type { MeetingConclusion, MeetingConclusionAssetRef } from './meeting_conclusions';
-import { readAbilityAsset } from './recall/asset-service';
+import { readKnowledgeRecord } from './cognition/knowledge-service';
 import {
   assetRuntimeBlockRule,
   evaluateAssetRuntimeEligibility,
-} from './recall/formal-assets/runtime';
+} from './cognition/runtime-eligibility';
 import type { RecallAbilityAssetRecord } from './recall/candidate-service';
 
 const log = createLogger('meeting-refs');
@@ -164,7 +164,7 @@ function normalizeVia(via: unknown): MeetingRefVia {
 async function admitAsset(uid: string, assetId: string): Promise<RecallAbilityAssetRecord> {
   let asset: RecallAbilityAssetRecord;
   try {
-    asset = await readAbilityAsset(uid, assetId);
+    asset = await readKnowledgeRecord(uid, assetId);
   } catch {
     throw new MeetingRefError(`meeting ref asset missing: ${assetId}`, 'asset_missing');
   }
@@ -176,6 +176,7 @@ async function admitAsset(uid: string, assetId: string): Promise<RecallAbilityAs
     maturity: asset.maturity,
     lifecycleStatus: asset.lifecycleStatus,
     scope: asset.scope,
+    ...(asset.access ? { access: asset.access } : {}),
     ...(asset.crossScopeConfirmedAt ? { crossScopeConfirmedAt: asset.crossScopeConfirmedAt } : {}),
     ...(asset.scopePolicy ? { scopePolicy: asset.scopePolicy } : {}),
     ...(asset.applicableWhen ? { applicableWhen: asset.applicableWhen } : {}),
@@ -322,7 +323,7 @@ export async function listMeetingAssetCanonicalNames(
   for (const ref of pack.assetRefs) {
     let asset: RecallAbilityAssetRecord;
     try {
-      asset = await readAbilityAsset(uid, ref.assetId);
+      asset = await readKnowledgeRecord(uid, ref.assetId);
     } catch {
       continue; // 资产已删/不可读：如实跳过，不造依据
     }
@@ -429,7 +430,7 @@ export async function listMeetingAssetRefViews(uid: string, docId: string): Prom
   for (const ref of pack.assetRefs) {
     let asset: RecallAbilityAssetRecord | null = null;
     try {
-      asset = await readAbilityAsset(uid, ref.assetId);
+      asset = await readKnowledgeRecord(uid, ref.assetId);
     } catch {
       asset = null; // 已彻底删除等：如实呈现，不抛错、不假装读到
     }

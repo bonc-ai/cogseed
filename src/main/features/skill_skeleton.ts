@@ -106,13 +106,24 @@ const SKILL_ARTIFACTS: Array<{ rel: string; generate: (name: string) => string }
   {
     rel: 'references/kstar-evolution.md',
     generate: (name) => `# Evolution hooks — ${name}\n\n` +
-      `## Loop (declared; real run needs the metaskill engine)\n` +
-      `K/S/T → Â/R̂ → A/R → ΔA/ΔR → learning_hypothesis → candidate → bounded patch →\n` +
-      `three gates (Validation → Governance → Canary) → K update.\n\n` +
+      `## Loop\n` +
+      `K/S/T → Â/R̂ → A/R → ΔA/ΔR → evolution card → bounded change.\n` +
+      `This file declares the hooks; it never writes files itself.\n\n` +
+      `## Host-driven evolution (authoritative)\n` +
+      `- After a requirement settles (review persisted), the host opens one evolution card.\n` +
+      `  The nightly KSTAR sub-chain only re-runs settled cards and regression watches.\n` +
+      `- Ontology content (rules/facts/assertions) auto-applies after evidence;\n` +
+      `  structural changes (module/definition/reference) need one human confirmation.\n` +
+      `- SKILL changes apply only to self-built skills actually invoked in the requirement.\n` +
+      `  A bounded patch passes the eval-cases structure gate, security scan and staged\n` +
+      `  ceiling, then KSTAR promotes it to live with a pre-image version. A later\n` +
+      `  worse-than-expected skill_gap review (confidence ≥ 0.7) rolls it back.\n` +
+      `- Host implementation is authoritative: src/main/features/kstar/evolution-*.ts,\n` +
+      `  src/main/features/skill_evolution/service.ts.\n\n` +
       `## Discipline\n` +
       `- ΔR = R − R̂ is the learning signal; a positive ΔR ≠ a release instruction.\n` +
       `- ΔA gates ΔR: if the executed action ≠ intended (ΔA ≠ 0), distrust ΔR.\n` +
-      `- Bounded patch: updates are size-limited and must pass all three gates.\n` +
+      `- Bounded patch: updates are size-limited and must pass all gates.\n` +
       `- Symbolic decides right/wrong; neural only proposes DRAFT wording.\n`,
   },
   {

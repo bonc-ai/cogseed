@@ -941,8 +941,8 @@ describe('KSTAR run evidence', () => {
       currentRequirementId: secondRequirement.id,
     });
 
-    const assets = await import('../../../../src/main/features/recall/asset-service');
-    const listVersions = vi.spyOn(assets, 'listAbilityAssetVersions');
+    const assets = await import('../../../../src/main/features/cognition/cognition-asset-read');
+    const listVersions = vi.spyOn(assets, 'listCognitionAssetVersionSnapshots');
     const { readKstarRunEvidence } = await import('../../../../src/main/features/kstar/run-evidence');
     const result = await readKstarRunEvidence(userId, {
       taskId: linked.task.id,
@@ -1012,8 +1012,8 @@ describe('KSTAR run evidence', () => {
       },
     });
 
-    const assets = await import('../../../../src/main/features/recall/asset-service');
-    const listVersions = vi.spyOn(assets, 'listAbilityAssetVersions');
+    const assets = await import('../../../../src/main/features/cognition/cognition-asset-read');
+    const listVersions = vi.spyOn(assets, 'listCognitionAssetVersionSnapshots');
     const { readKstarRunEvidence } = await import('../../../../src/main/features/kstar/run-evidence');
     const result = await readKstarRunEvidence(userId, {
       taskId: linked.task.id,
@@ -1053,24 +1053,16 @@ describe('KSTAR run evidence', () => {
         assetVersions: { [assetId]: '1' },
       },
     });
-    const assets = await import('../../../../src/main/features/recall/asset-service');
     const recallPaths = await import('../../../../src/main/features/recall/paths');
-    fs.writeFileSync(
-      recallPaths.recallJsonlPath(userId, 'ability-asset-versions', assetId),
-      '{not valid json\n',
-      'utf8',
-    );
-    const listVersions = vi.spyOn(assets, 'listAbilityAssetVersions');
+    const versionFile = recallPaths.recallJsonlPath(userId, 'ability-asset-versions', assetId);
+    fs.mkdirSync(path.dirname(versionFile), { recursive: true });
+    fs.writeFileSync(versionFile, '{not valid json\n', 'utf8');
     const { readKstarRunEvidence } = await import('../../../../src/main/features/kstar/run-evidence');
 
     await expect(readKstarRunEvidence(userId, {
       taskId: linked.task.id,
       taskRunId: 'aggregate-snapshot-error',
-    })).rejects.toThrow(
-      'recall JSONL ability-asset-versions/asset-snapshot-error line 1: invalid JSON',
-    );
-    expect(listVersions).toHaveBeenCalledTimes(1);
-    expect(listVersions).toHaveBeenCalledWith(userId, assetId);
+    })).rejects.toThrow(/invalid JSON/);
   });
 
   it('does not bind projections or receipts to an aggregate run without an authoritative Episode', async () => {

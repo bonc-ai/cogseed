@@ -23,17 +23,4 @@ describe('提取 prompt 的相对时间、否定与状态变化规则', () => {
     expect(fs.existsSync(path.join(__dirname, '../../../src/main/prompts/cognition_capture.md'))).toBe(false);
     expect(fs.existsSync(path.join(__dirname, '../../../src/main/prompts/cognition_capture_value.md'))).toBe(true);
   });
-
-  it('stock prompt routes uncertain facts to insufficient instead of a text correction', () => {
-    const source = fs.readFileSync(
-      path.join(__dirname, '../../../src/main/prompts/recall_stock_organization.md'),
-      'utf8',
-    );
-    expect(source, '所有 update/correct 先检查目标').toMatch(/Before any update or correct action/);
-    expect(source, 'correct 只用于 confirmed fact').toMatch(/stored certainty is `confirmed`/);
-    expect(source, 'inferred/unknown 不许 correct').toMatch(/certainty is `inferred` or `unknown`/);
-    expect(source, '未解析 subject 不许 correct').toMatch(/identityStatus:"unresolved"/);
-    expect(source, '改用 insufficient').toMatch(/"outcome":"insufficient"/);
-    expect(source, '禁止文本 correct 对冲身份').toMatch(/Do not use a text `correct`/);
-  });
 });

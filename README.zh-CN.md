@@ -130,6 +130,7 @@
 | Codex | v1.2.0 | ✅ | ✅ |
 | OpenCode | v1.2.0 | ✅ | ✅ |
 | WorkBuddy | v1.2.0 | ✅ | ✅ |
+| DeepSeek Harness | v1.4.0 | ❌ | ✅ |
 
 本地 Agent 需在本机安装并完成登录。兼容性取决于 CogSeed 与 CLI 的版本组合；导入或执行遇到问题时，请在反馈中注明双方版本和操作系统。
 

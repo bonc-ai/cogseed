@@ -4,9 +4,9 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 
 const modelCalls = vi.hoisted(() => [] as Array<{ sessionId: string; message: string; toolNames: string[] }>);
-const routingModel = vi.hoisted(() => ({
-  mode: 'verdict' as 'verdict' | 'stall' | 'timeout',
-  options: null as any,
+const commanderBehavior = vi.hoisted(() => ({
+  /** 模型自判结果：true = 本回合第一条动作调 kstar_task open（任务形消息）。 */
+  openTask: true,
 }));
 
 vi.mock('../../../../src/main/logger', () => ({
@@ -14,23 +14,6 @@ vi.mock('../../../../src/main/logger', () => ({
 }));
 vi.mock('../../../../src/main/model/client', () => ({
   async *streamChatWithModel(opts: any) {
-    if (opts.sessionId.startsWith('kstar-routing-')) {
-      routingModel.options = opts;
-      if (routingModel.mode === 'stall') {
-        await new Promise<void>((resolve) => {
-          if (opts.abortSignal?.aborted) resolve();
-          else opts.abortSignal?.addEventListener('abort', () => resolve(), { once: true });
-        });
-        // A buffered positive verdict after Stop must never open a task.
-      }
-      if (routingModel.mode === 'timeout') {
-        yield { type: 'error', text: 'no first content', failureCode: 'provider_no_first_event' };
-      } else {
-        yield { type: 'final', text: '<kstar-judge>{"is_task":true,"continuation":false}</kstar-judge>' };
-      }
-      yield { type: 'done' };
-      return;
-    }
     const toolNames = (opts.extraTools || []).map((tool: any) => tool.name);
     modelCalls.push({ sessionId: opts.sessionId, message: opts.message, toolNames });
     opts.onResolvedRuntime?.({
@@ -40,6 +23,12 @@ vi.mock('../../../../src/main/model/client', () => ({
       entryId: 'test-entry',
       toolNames: ['read_file', ...toolNames],
     });
+    // 模型自判任务分量：任务形消息的第一条动作是 kstar_task open，
+    // 其余（问候/闲聊）不调用——判定属于主回复本身。
+    const kstarTask = (opts.extraTools || []).find((tool: any) => tool.name === 'kstar_task');
+    if (commanderBehavior.openTask && kstarTask) {
+      await kstarTask.execute({ action: 'open', goal: String(opts.message || '').slice(0, 200) });
+    }
     yield { type: 'final', text: 'Commander 正常回复' };
     yield { type: 'done' };
   },
@@ -51,36 +40,19 @@ vi.mock('../../../../src/main/model/client', () => ({
 let tmpDir: string;
 let previousWorkspaceRoot: string | undefined;
 let previousFlag: string | undefined;
-let previousHostRouting: string | undefined;
 const cids: string[] = [];
 
 beforeEach(async () => {
   vi.resetModules();
   modelCalls.length = 0;
-  routingModel.mode = 'verdict';
-  routingModel.options = null;
+  commanderBehavior.openTask = true;
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cogseed-kstar-commander-centric-'));
   previousWorkspaceRoot = process.env.COGSEED_WORKSPACE_ROOT;
   previousFlag = process.env.COGSEED_COMMANDER_CENTRIC_KSTAR;
-  previousHostRouting = process.env.COGSEED_KSTAR_HOST_ROUTING;
   process.env.COGSEED_WORKSPACE_ROOT = tmpDir;
   process.env.COGSEED_COMMANDER_CENTRIC_KSTAR = '1';
-  process.env.COGSEED_KSTAR_HOST_ROUTING = '1';
   const users = await import('../../../../src/main/features/users');
   users.activateUser('user-a');
-  // Host-routing judge: task-shaped messages are tasks (never continuations);
-  // greetings are filtered by the deterministic trivial filter before this.
-  const busModule = await import('../../../../src/main/features/group_chat/bus');
-  busModule._setHostRoutingJudgeForTest(async () => ({
-    isTask: true,
-    continuation: false,
-  }));
-  // Auto-forecast generator must never hit the real model runner in tests.
-  const autoForecast = await import('../../../../src/main/features/kstar/auto-forecast');
-  autoForecast._setAutoForecastGeneratorForTest(async () => JSON.stringify([
-    { id: 'c1', plan: ['Inspect', 'Verify'], expectedTools: ['read_file'], expectedActors: ['commander'], predictedResult: { summary: 'done' } },
-    { id: 'c2', plan: ['Review context', 'Deliver'], expectedTools: ['read_file'], expectedActors: ['commander'], predictedResult: { summary: 'done too' } },
-  ]));
 });
 
 afterEach(async () => {
@@ -90,8 +62,6 @@ afterEach(async () => {
   else process.env.COGSEED_WORKSPACE_ROOT = previousWorkspaceRoot;
   if (previousFlag === undefined) delete process.env.COGSEED_COMMANDER_CENTRIC_KSTAR;
   else process.env.COGSEED_COMMANDER_CENTRIC_KSTAR = previousFlag;
-  if (previousHostRouting === undefined) delete process.env.COGSEED_KSTAR_HOST_ROUTING;
-  else process.env.COGSEED_KSTAR_HOST_ROUTING = previousHostRouting;
   fs.rmSync(tmpDir, { recursive: true, force: true });
   vi.restoreAllMocks();
   vi.resetModules();
@@ -127,78 +97,12 @@ function projectionFiles(): string[] {
   try { return fs.readdirSync(dir).filter((name) => name.endsWith('.json')); } catch { return []; }
 }
 
-describe('World-model-centric KStar (Commander tool surface removed)', () => {
-  it('uses a successful shared-client routing verdict to open the task before Commander replies', async () => {
-    const cid = newCid();
-    const bus = await import('../../../../src/main/features/group_chat/bus');
-    const auth = await import('../../../../src/main/features/auth');
-    vi.spyOn(auth, 'hasConfiguredModelForUser').mockReturnValue({ configured: true } as any);
-    bus._setHostRoutingJudgeForTest(null);
-    bus.subscribe('user-a', cid, () => undefined);
-
-    await bus.enqueue({ uid: 'user-a', cid, fromActorId: 'user', text: '帮我整理会议待办' });
-    await vi.waitFor(() => expect(bus.isQuiescent('user-a', cid)).toBe(true), { timeout: 20_000 });
-
-    expect(routingModel.options.sessionId).toBe(`kstar-routing-${cid}`);
-    expect(recordFiles('tasks')).toHaveLength(1);
-    expect(projectionFiles()).toHaveLength(1);
-    expect(modelCalls).toHaveLength(1);
-  });
-
-  it('stops a pending routing judgement without starting Commander or opening task state', async () => {
-    const cid = newCid();
-    const bus = await import('../../../../src/main/features/group_chat/bus');
-    const auth = await import('../../../../src/main/features/auth');
-    vi.spyOn(auth, 'hasConfiguredModelForUser').mockReturnValue({ configured: true } as any);
-    bus._setHostRoutingJudgeForTest(null);
-    routingModel.mode = 'stall';
-    const events: Array<{ type: string }> = [];
-    bus.subscribe('user-a', cid, (event) => { events.push(event); });
-
-    await bus.enqueue({ uid: 'user-a', cid, fromActorId: 'user', text: '帮我看最近会议形成的待办' });
-    await vi.waitFor(() => expect(routingModel.options).not.toBeNull());
-    expect(routingModel.options).toMatchObject({ disableTools: true, ephemeralSession: true, thinkingLevel: 'off' });
-    expect(routingModel.options.abortSignal.aborted).toBe(false);
-    await bus.abort('user-a', cid);
-
-    expect(routingModel.options.abortSignal.aborted).toBe(true);
-    expect(bus.isQuiescent('user-a', cid)).toBe(true);
-    expect(events).toContainEqual(expect.objectContaining({ type: 'turn_silent' }));
-    expect(modelCalls).toEqual([]);
-    expect(recordFiles('tasks')).toEqual([]);
-    expect(recordFiles('requirements')).toEqual([]);
-    expect(projectionFiles()).toEqual([]);
-
-    // The same conversation can accept another message after cancelling.
-    await bus.enqueue({ uid: 'user-a', cid, fromActorId: 'user', text: '你好' });
-    // This is its first full Commander turn, so module loading is still cold.
-    await vi.waitFor(() => expect(bus.isQuiescent('user-a', cid)).toBe(true), { timeout: 20_000 });
-    expect(modelCalls).toHaveLength(1);
-  });
-
-  it('records routing no-content failure and lets Commander answer without creating a task', async () => {
-    const cid = newCid();
-    const bus = await import('../../../../src/main/features/group_chat/bus');
-    const auth = await import('../../../../src/main/features/auth');
-    const store = await import('../../../../src/main/features/kstar/requirement-store');
-    vi.spyOn(auth, 'hasConfiguredModelForUser').mockReturnValue({ configured: true } as any);
-    bus._setHostRoutingJudgeForTest(null);
-    routingModel.mode = 'timeout';
-    bus.subscribe('user-a', cid, () => undefined);
-
-    await bus.enqueue({ uid: 'user-a', cid, fromActorId: 'user', text: '帮我整理会议待办' });
-    await waitForQuiescent(bus, cid);
-
-    expect(modelCalls).toHaveLength(1);
-    expect(recordFiles('tasks')).toEqual([]);
-    expect(await store.readConversationTaskState('user-a', cid)).toMatchObject({
-      routingDecisions: expect.arrayContaining([expect.objectContaining({ kind: 'routing_failed', reason: 'routing judge unavailable (timeout)' })]),
-    });
-  });
-
+describe('Model-judged task routing (kstar_task in the Commander turn)', () => {
   it.each(['你好', '谢谢', '好的', '？！', '👍'])(
     '%s reaches Commander and writes no KStar records',
     async (text) => {
+      // 轻量交互零成本路径：确定性过滤拦截，模型自身也不调 kstar_task。
+      commanderBehavior.openTask = false;
       const cid = newCid();
       const bus = await import('../../../../src/main/features/group_chat/bus');
       const groupChat = await import('../../../../src/main/features/group_chat');
@@ -222,7 +126,7 @@ describe('World-model-centric KStar (Commander tool surface removed)', () => {
     },
   );
 
-  it('does not expose kstar_control to the Commander tool surface', async () => {
+  it('exposes kstar_task (not kstar_control) to the Commander tool surface', async () => {
     const cid = newCid();
     const bus = await import('../../../../src/main/features/group_chat/bus');
     bus.subscribe('user-a', cid, () => undefined);
@@ -231,6 +135,7 @@ describe('World-model-centric KStar (Commander tool surface removed)', () => {
     await waitForQuiescent(bus, cid);
 
     expect(modelCalls).toHaveLength(1);
+    expect(modelCalls[0].toolNames).toContain('kstar_task');
     expect(modelCalls[0].toolNames).not.toContain('kstar_control');
   });
 
@@ -245,16 +150,19 @@ describe('World-model-centric KStar (Commander tool surface removed)', () => {
     await vi.waitFor(() => expect(forecastFiles()).toHaveLength(0), { timeout: 4_000 });
 
     expect(modelCalls).toHaveLength(1);
-    // The Commander sees NO KStar tool — governance is host-side.
-    expect(modelCalls[0].toolNames).not.toContain('kstar_control');
+    // Commander 自判任务分量：mock 模型的第一条动作是 kstar_task open，
+    // 任务/投影在回合内建立；预测仍由环内产生，宿主不预生成。
+    expect(modelCalls[0].toolNames).toContain('kstar_task');
     const taskState = await store.readConversationTaskState('user-a', cid);
     expect(taskState?.currentTaskId).toMatch(/^kst-/);
     expect(taskState?.currentRequirementId).toMatch(/^ksreq-/);
     const requirement = await store.readKstarRequirement('user-a', taskState!.currentRequirementId!);
-    // Projection + world-model forecast are generated automatically.
+    // Projection is tracked; prediction is produced inside the task loop after
+    // thinking starts, so no host forecast record or skipped marker is written
+    // before dispatch.
     expect(requirement?.projectionId).toBeTruthy();
     expect(requirement?.forecastId).toBeUndefined();
-    expect(requirement?.forecastStatus).toBe('skipped');
+    expect(requirement?.forecastStatus).toBeUndefined();
     expect(recordFiles('tasks')).toHaveLength(1);
     expect(recordFiles('requirements')).toHaveLength(1);
     expect(projectionFiles()).toHaveLength(1);
@@ -287,9 +195,8 @@ describe('World-model-centric KStar (Commander tool surface removed)', () => {
     const beforeRequirement = fs.readFileSync(path.join(tmpDir, 'user-a', 'cloud', 'kstar', 'requirements', `${requirement.id}.json`), 'utf8');
 
     bus.subscribe('user-a', cid, () => undefined);
-    // A greeting must NOT switch the open task (continuation judge returns
-    // continuation=false per default test judge, but greetings are trivial
-    // and never route).
+    // 问候是轻量交互：模型自判不调 kstar_task，已有任务纹丝不动。
+    commanderBehavior.openTask = false;
     await bus.enqueue({ uid: 'user-a', cid, fromActorId: 'user', text: '谢谢' });
     await waitForQuiescent(bus, cid);
 

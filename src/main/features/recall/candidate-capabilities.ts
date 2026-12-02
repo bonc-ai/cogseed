@@ -17,7 +17,7 @@
 import type { RecallCandidateRisk, RecallCandidateStatus } from './candidate-service';
 import type { AbilityAssetType, RecallCandidateAction } from './candidate-service';
 import type { RecallCandidateClassificationReason } from './capture-value-screening';
-import { validatePromotionByAssetType, type PromotionBlockReason } from './formal-assets/promotion';
+import { validatePromotionByAssetType, type PromotionBlockReason } from '../cognition/candidate-rules';
 import { hasReviewableCandidateEvidence } from './candidate-evidence';
 
 /** 用户可见的产品态。后端枚举不直接进 UI。 */
@@ -34,6 +34,8 @@ export type RecallCandidateDisplayState =
   | 'expired'
   | 'failed'
   | 'superseded'
+  /** 旧资产 target 已退役；候选只读展示，不能确认。 */
+  | 'retired'
   /** 认不出的状态（旧数据 / 上游异常）。只读展示，不猜它能做什么。 */
   | 'unknown';
 
@@ -58,6 +60,7 @@ export type RecallCandidateBlockedReason =
   | 'candidate_expired'
   | 'candidate_superseded'
   | 'candidate_evidence_insufficient'
+  | 'candidate_retired_target'
   | 'candidate_state_unknown'
   | 'candidate_ontology_needs_single_review'
   | 'candidate_high_risk_needs_single_review';
@@ -79,8 +82,6 @@ export interface RecallCandidateCapabilityInput {
   ontologyFormation?: { actions: readonly unknown[]; blockedReasons: readonly string[] };
   status: RecallCandidateStatus;
   origin?: string;
-  contentOrganization?: { operationId: string };
-  stockOrganizationProvenance?: { kind: string; jobId: string };
   risk?: RecallCandidateRisk;
   sourceRefs?: readonly unknown[];
   evidenceRefs?: readonly unknown[];
@@ -99,6 +100,8 @@ export interface RecallCandidateCapabilityInput {
    * tree）算好传进来——`promoteRecallCandidate` 也是这么算的。不传 = 不判冲突。
    */
   conflictingTypes?: readonly string[];
+  /** KSTAR draft marker; only the boolean meaning is read here. */
+  kstarProvenance?: { draftPendingReviewConfirmation?: boolean };
 }
 
 export interface RecallCandidateCapabilities {
@@ -135,6 +138,8 @@ export interface RecallCandidateCapabilities {
   disabledReason?: RecallCandidateBlockedReason;
   /** 候选本身可操作、但不能进批量时给出。用于批量按钮的真实 disabled 文案。 */
   batchBlockedReason?: RecallCandidateBlockedReason;
+  /** True only for user-reviewable KSTAR draft candidates. */
+  kstarDraftApproval?: true;
 }
 
 /** 可操作候选的公共底：编辑 / 确认 / 晋升 / 拒绝 / 稍后都开。 */
@@ -225,7 +230,7 @@ function hasReviewableEvidence(candidate: RecallCandidateCapabilityInput): boole
 /**
  * 跑一次**正式资产准入门槛**，得到 eligibility。
  *
- * 用的就是晋升时那一个函数（`formal-assets/promotion.ts`），`actor: 'user'`
+ * 与 `promoteRecallCandidate` 的准入判断使用同一批函数，`actor: 'user'`
  * 对齐"用户点确认"真实走的那条路——用 'system' 会把"缺边界的规则候选"判成
  * 不合格，而它用户确认确实能成功，那样 UI 会比真实可做的事更保守。
  *
@@ -238,7 +243,7 @@ function assessEligibility(candidate: RecallCandidateCapabilityInput): {
   ineligibleReasons: PromotionBlockReason[];
   advisories: RecallCandidateClassificationReason[];
 } {
-  if (candidate.contentOrganization || candidate.proposalTarget === 'ontology') {
+  if (candidate.proposalTarget === 'ontology' || candidate.proposalTarget === 'skill') {
     // Eligibility here describes the explanation, not formal cognition. The
     // actual plan/source/version gates repeat at the atomic ontology commit.
     return { eligibility: 'eligible', ineligibleReasons: [], advisories: [] };
@@ -274,6 +279,10 @@ function assessEligibility(candidate: RecallCandidateCapabilityInput): {
   };
 }
 
+function targetsActiveKnowledgeHome(candidate: RecallCandidateCapabilityInput): boolean {
+  return candidate.proposalTarget === 'ontology' || candidate.proposalTarget === 'skill';
+}
+
 export function getRecallCandidateCapabilities(
   candidate: RecallCandidateCapabilityInput,
 ): RecallCandidateCapabilities {
@@ -283,6 +292,12 @@ export function getRecallCandidateCapabilities(
   };
   let base = BY_STATUS[candidate.status];
   if (!base) throw new Error('unknown recall candidate status');
+  if (!base.isTerminal && !targetsActiveKnowledgeHome(candidate)) {
+    return {
+      ...terminal('retired', 'candidate_retired_target'), canBatchSelect: false,
+      eligibility: 'ineligible', ineligibleReasons: [], eligibilityAdvisories: [],
+    };
+  }
   const evidenceBound = candidate.status === 'observed' || candidate.status === 'weak_observation';
   if (evidenceBound && candidate.origin === 'manual') {
     // Older detail edits downgraded manual candidates. Their user provenance
@@ -326,14 +341,16 @@ export function getRecallCandidateCapabilities(
   const batchBlocked = base.canPromote && blocksBatch(candidate.risk);
   return {
     ...base,
-    ...(candidate.processingDecisionActor === 'system' && !candidate.automaticUndo && ['confirmed', 'integrated'].includes(candidate.status) ? { canUndoAutomatic: true } : {}),
     eligibility: eligibility.eligibility,
     ineligibleReasons: eligibility.ineligibleReasons,
     eligibilityAdvisories: eligibility.advisories,
-    canBatchSelect: !candidate.contentOrganization && base.canPromote && !batchBlocked && candidate.proposalTarget !== 'ontology',
+    canBatchSelect: base.canPromote && !batchBlocked && candidate.proposalTarget !== 'ontology',
     ...(candidate.proposalTarget === 'ontology' && base.canPromote
       ? { batchBlockedReason: 'candidate_ontology_needs_single_review' as const }
       : batchBlocked ? { batchBlockedReason: 'candidate_high_risk_needs_single_review' as const } : {}),
+    ...(candidate.kstarProvenance?.draftPendingReviewConfirmation === true
+      && candidate.proposalTarget === 'ontology' && !base.isTerminal
+      ? { kstarDraftApproval: true as const } : {}),
   };
 }
 
@@ -385,10 +402,11 @@ export function withRecallCandidateCapabilities<T extends { status: string }>(
  * 来源已删/证据不足都出自可操作域，细分仍由渲染层按 capabilities 做。 */
 const REVIEW_QUEUE_TERMINAL_LIMIT = 8;
 const REVIEW_QUEUE_PROCESSED_LIMIT = 5;
-/** 渲染层零消费的记录级字段，review-queue 视图不出 IPC（全形状读口保留）。 */
+/** 渲染层零消费的记录级字段，review-queue 视图不出 IPC（全形状读口保留）。
+ * `failureCode` 必须保留：渲染层用它区分"保存失败但可重试"与不可操作的失败。 */
 const REVIEW_QUEUE_OMIT_FIELDS = new Set([
   'contentFormatVersion', 'taxonomyVersion', 'decisionNote', 'spaceId',
-  'cooldownUntil', 'failureCode', 'failureMessage', 'failedAt', 'validationCount',
+  'cooldownUntil', 'failureMessage', 'failedAt', 'validationCount',
   'lastValidatedAt', 'consecutiveFailures', 'appliedValidationIds', 'userModifiedAt',
 ]);
 
@@ -428,6 +446,7 @@ export const RECALL_CANDIDATE_NOT_PROMOTABLE_ERROR_CODE = 'recall_candidate_not_
  * 弹给用户；一旦有人改措辞，UI 文案还会跟着散掉。
  */
 export type RecallCandidateErrorCode =
+  | 'skill_candidate_requires_user_confirmation'
   | 'recall_candidate_not_found'
   | 'recall_candidate_duplicate'
   | 'recall_candidate_handoff_incomplete'
@@ -446,14 +465,11 @@ export type RecallCandidateErrorCode =
   /** 确认期间候选正文/范围/条件/证据或目标被另一入口改动；
    *  必须重新展示当前内容再确认，不能沿用旧快照落库。 */
   | 'recall_candidate_changed_during_confirmation'
-  /** 多条关联内容的归并/保留请求找不到可核对的分组，或所属整理任务当前
-   *  不能重判；候选与资产都未改动，刷新后按当前内容再试。 */
-  | 'recall_candidate_related_group_unavailable'
-  /** A host-validated old-content plan replaces the legacy related merge path. */
-  | 'recall_candidate_old_content_plan'
   | 'recall_capture_not_review_ready'
   | 'ontology_meaning_unresolved'
-  | 'recall_capture_writing';
+  | 'recall_capture_writing'
+  /** 两家迁移后旧资产目标已退役：新知识只能进 ontology/skill。 */
+  | 'two_homes_target_retired';
 
 /** 打码的候选错误。message 保持原样（日志/契约仍读它），code 供 UI 翻译。 */
 export function recallCandidateError(

@@ -442,15 +442,18 @@ export async function readRange(
     try { touchMeta(cacheDirFor(userId, absPath)); } catch { /* best-effort */ }
   }
 
-  const total = meta.totalChars ?? 0;
+  const body = kind === 'text'
+    ? fs.readFileSync(absPath, 'utf8')
+    : fs.readFileSync(path.join(cacheDirFor(userId, absPath), 'text.md'), 'utf8');
+
+  // Plain-text metadata may predate this body across ensureFresh's await.
+  // Digest, total, default/clamped range and content must describe this one
+  // observed body. Rich documents retain their stat/cache metadata protocol.
+  const total = kind === 'text' ? body.length : meta.totalChars ?? 0;
   const csRaw = typeof opts.charStart === 'number' ? Math.floor(opts.charStart) : 0;
   const ceRaw = typeof opts.charEnd === 'number' ? Math.floor(opts.charEnd) : total;
   const start = Math.max(0, Math.min(csRaw, total));
   const end = Math.max(start, Math.min(ceRaw, total));
-
-  const body = kind === 'text'
-    ? fs.readFileSync(absPath, 'utf8')
-    : fs.readFileSync(path.join(cacheDirFor(userId, absPath), 'text.md'), 'utf8');
 
   // 1-based line of the slice's first char: count newlines in [0, start).
   let startLine = 1;
@@ -458,7 +461,7 @@ export async function readRange(
 
   return {
     content: body.slice(start, end),
-    meta: metaToPublic(meta),
+    meta: { ...metaToPublic(meta), ...(kind === 'text' ? { totalChars: total } : {}) },
     ...(kind === 'text'
       ? { sourceHash: `sha256:${crypto.createHash('sha256').update(body, 'utf8').digest('hex')}` }
       : {}),

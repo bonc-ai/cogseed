@@ -391,12 +391,6 @@ describe('CogSeed host tool router', () => {
     expect(query.isError).toBeFalsy();
     expect(JSON.parse(query.content)).toMatchObject({ query: 'CogSeed' });
 
-    const catalog = await router.handle({
-      type: 'host_tool_call', request_id: 'req-parent', runtime_session_id: 'mruntime-parent',
-      call_id: 'host-cq2', name: 'search_ability_assets', input: {},
-    }, context);
-    expect(catalog.isError).toBeFalsy();
-    expect(catalog.content).toContain('认知资产');
 
     const escalated = await router.handle({
       type: 'host_tool_call', request_id: 'req-parent', runtime_session_id: 'mruntime-parent',
@@ -423,4 +417,60 @@ describe('CogSeed host tool router', () => {
     });
   });
 
+});
+
+describe('authoritative join milestone receipts', () => {
+  it('uses completed valid children returned by join, never requested ids or prose', async () => {
+    resolveRuntimeCapabilities.mockResolvedValue(['cogseed.coordination']);
+    const evidence = await import('../../../../src/main/features/cogseed_backend/milestone-evidence');
+    const apply = vi.spyOn(evidence, 'applyMilestoneEvidence').mockResolvedValue(undefined);
+    const structured = { status: 'completed' as const, summary: 'done', files: [], openQuestions: [] };
+    const valid = { taskId: 'cogseed-task-returned', status: 'completed', updatedAt: '2026-11-11T00:00:00Z', structured };
+    const tasks = [valid,
+      { ...valid, taskId: 'cogseed-task-failed', status: 'failed' },
+      { ...valid, taskId: 'cogseed-task-pending', status: 'running', timedOut: true },
+      { ...valid, taskId: 'cogseed-task-error', structuredError: 'invalid_shape' },
+      { ...valid, taskId: 'cogseed-task-partial', structured: { ...structured, status: 'partial' } },
+      { ...valid, taskId: 'cogseed-task-missing', structured: undefined, result: 'cogseed-task-prose' },
+    ];
+    const router = createCogSeedHostToolRouter({ coordinator: { join: vi.fn(async () => ({ tasks, settled: false, timedOut: true })) } as any });
+    try {
+      const result = await router.handle({ type: 'host_tool_call', request_id: 'req-parent', runtime_session_id: 'mruntime-parent',
+        call_id: 'join-proof', name: 'cogseed_join', input: { task_ids: ['cogseed-task-requested'] } }, context);
+      expect(result.isError).not.toBe(true);
+      expect(apply).toHaveBeenCalledWith('router-user', 'req-parent', { joinedTasks: tasks });
+      // Filtering is owned by the evidence contract, which receives the actual response.
+    } finally { apply.mockRestore(); }
+  });
+});
+
+
+it('retains the full host payload before the 24K boundary with per-request identity', async () => {
+  const content = 'host middle 完整 '.repeat(5000);
+  const office = { run: vi.fn(async () => ({ content, isError: true, execution: { outcome: 'unknown', reasonCode: 'runtime_tool_timeout' } })) };
+  const router = createCogSeedHostToolRouter({ office: office as any });
+  const call: any = { type: 'host_tool_call', request_id: 'req-parent', runtime_session_id: 'mruntime-parent', call_id: 'retention', name: 'office_read', input: {} };
+  const result = await router.handle(call, context);
+  expect(result.persistedOutput?.sourceStatus).toBe('complete');
+  expect(fs.readFileSync(result.persistedOutput!.path, 'utf8')).toBe(content);
+  expect(result.persistedOutput!.path).toContain(paths.cogseedRuntimeSessionToolResultsDir('router-user', 'mruntime-parent'));
+  expect(result.execution?.outcome).toBe('unknown'); expect(result.isError).toBe(true);
+  expect(await router.handle({ ...call, runtime_session_id: 'foreign' }, context)).toMatchObject({ isError: true, content: expect.stringContaining('E_RUNTIME_HOST_TOOL_SCOPE') });
+  expect(office.run).toHaveBeenCalledTimes(1);
+});
+
+
+it('keeps the full normalized connector transcript available to the specialized host spill', async () => {
+  const root = path.join(paths.userRoot('router-user'), 'local', 'transcript-fixture'); fs.mkdirSync(root, { recursive: true });
+  const text = 'full middle transcript '.repeat(5000);
+  runDesktopConnectorTool.mockResolvedValue({ content: JSON.stringify({ record_file_id: '71', paragraphs: [{ pid: '0', text }], text, more: true }) });
+  const router = createCogSeedHostToolRouter();
+  const result = await router.handle({ type: 'host_tool_call', request_id: 'req-parent', runtime_session_id: 'mruntime-parent',
+    call_id: 'transcript-retention', name: 'desktop_connector_call_tool', input: {} }, {
+    ...context, request: { ...context.request, working_dir: root, writable_roots: [root] },
+  });
+  const payload = JSON.parse(result.content);
+  expect(payload.more).toBe(true); expect(payload.transcript_path).toBe(path.join(root, 'transcript_71.txt'));
+  expect(fs.readFileSync(payload.transcript_path, 'utf8')).toBe(text);
+  expect(result.content).toContain('transcript_glossary_scan'); expect(result.persistedOutput).toBeUndefined();
 });

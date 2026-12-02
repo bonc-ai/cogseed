@@ -1,38 +1,8 @@
-/* 资产设置：夜间发现、模型顺序与自动确认的真实状态。由 app.js 委托动作调用。 */
+/* 运行总控台：KSTAR 夜间子链的设置、模型顺序与运行结果。由 app.js 委托动作调用。 */
 (function () {
   'use strict';
   const NS = window.CogAssets;
   if (!NS) return;
-
-  function discoveryStatus(snapshot, readError) {
-    if (readError || !snapshot) return { state: 'unknown' };
-    const sweep = snapshot.sweep || {};
-    const result = sweep.lastResult;
-    const base = {
-      at: result?.finishedAt || sweep.lastRunAt,
-      reviewDay: typeof result?.reviewDay === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(result.reviewDay) ? result.reviewDay : '',
-      scanned: Math.max(0, Number(result?.scanned) || 0),
-      queued: Math.max(0, Number(result?.queued) || 0),
-      failed: Math.max(0, Number(result?.failed) || 0),
-      deferred: Math.max(0, Number(result?.deferred) || 0),
-    };
-    const windowState = snapshot.window?.state;
-    if (snapshot.runtime && snapshot.runtime.running) return { ...base, state: 'running', at: snapshot.runtime.startedAt };
-    if (sweep.phase === 'partial_complete') return { ...base, state: 'partial_complete' };
-    if (windowState === 'missed') return { ...base, state: 'missed' };
-    if (windowState === 'scheduled') return { ...base, state: 'scheduled' };
-    if (windowState === 'failure_held') return { ...base, state: 'failure_held' };
-    if (windowState === 'stopped') return { ...base, state: 'stopped' };
-    if (windowState === 'error') return { ...base, state: 'failed' };
-    if (windowState === 'completed') return { ...base, state: 'completed' };
-    if (snapshot.budget?.failureGuard?.held) return { ...base, state: 'failure_held' };
-    if (['stopped', 'budget_held', 'failure_held'].includes(sweep.phase)) return { ...base, state: sweep.phase };
-    if (!result) return { ...base, state: 'never' };
-    return {
-      ...base,
-      state: sweep.phase === 'failed' || result.error || Number(result.failed) > 0 || Number(sweep.stock?.failed) > 0 ? 'failed' : 'completed',
-    };
-  }
 
   // Model rows are a business-owned composition (COG-PV-020), using shared
   // controls and modal lifecycle. The backend owns the configured model set.
@@ -43,27 +13,43 @@
   let pickerError = '';
   let pendingModel = '';
   let modelDrag = null;
-  let autoApprovalSaving = false;
   let windowSaving = false;
   let windowError = '';
   let windowInvalid = false;
   let windowDraft = null;
-  const RUN_TABS = ['overview', 'conversations', 'existing', 'failures'];
-  let runTab = 'overview';
-  function getRunTab() { return RUN_TABS.includes(runTab) ? runTab : 'overview'; }
-  function setRunTab(value) {
+  let runFilter = 'all';
+  let selectedRunId = '';
+  const RUN_FILTERS = ['all', 'awaiting', 'blocked', 'failed'];
+  function getRunFilter() { return RUN_FILTERS.includes(runFilter) ? runFilter : 'all'; }
+  function setRunFilter(value) {
     const next = String(value || '');
-    if (!RUN_TABS.includes(next) || next === runTab) return;
-    runTab = next;
+    if (!RUN_FILTERS.includes(next) || next === runFilter) return;
+    runFilter = next;
     NS.notify();
   }
-  function supportsAutoApproval() {
-    return !NS.store.captureModelError && !!NS.store.captureSettings
-      && NS.store.captureCapabilities?.autoApproval === true;
+  function getSelectedRunId() { return selectedRunId; }
+  function setSelectedRunId(value) {
+    const next = String(value || '');
+    if (next === selectedRunId) return;
+    selectedRunId = next;
+    NS.notify();
+    if (next && next !== NS.store.nightly?.lastRun?.runId) void NS.actions.loadNightlyRun(next);
+  }
+  function nightlyState() {
+    const S = NS.store;
+    return {
+      known: !S.nightlyError && !!S.nightly,
+      settings: S.nightly?.settings || {},
+      window: S.nightly?.window || {},
+      runtime: S.nightly?.runtime || { running: false, total: 0, done: 0, stopRequested: false },
+      lastRun: S.nightly?.lastRun || null,
+      recentRuns: Array.isArray(S.nightly?.recentRuns) ? S.nightly.recentRuns : [],
+      modelSelection: S.nightly?.modelSelection || null,
+      model: S.nightly?.model || null,
+    };
   }
   function settingCard({ title, hint, hintInline, controls, bodyHtml, id, className, attrs }) {
     const { esc } = NS;
-    // hintInline（2026-11-06）：时间·触发这类短元数据跟标题同行；其余卡的说明句仍独占 note 段。
     const hintHtml = !hint ? '' : hintInline
       ? `<span class="ca-setting-head-hint">${esc(hint)}</span>`
       : `<p class="note">${esc(hint)}</p>`;
@@ -74,250 +60,8 @@
       bodyHtml: `<div class="ca-setting-head"><div class="ca-setting-head-copy"><div class="tt">${esc(title)}${hintInline ? hintHtml : ''}</div>${hintInline ? '' : hintHtml}</div><div class="ca-setting-head-ctl">${controls || ''}</div></div>${bodyHtml ? `<div class="ca-setting-body">${bodyHtml}</div>` : ''}`,
     });
   }
-  function autoApprovalControls() {
-    const { T, esc } = NS;
-    const known = !NS.store.captureModelError && !!NS.store.captureSettings;
-    const supported = supportsAutoApproval();
-    const on = supported && NS.store.captureSettings.autoApproval === true;
-    const status = autoApprovalSaving ? T('cognition.settings_auto_confirmation_saving', '保存中…') : !known
-      ? T('cognition.settings_policy_unknown', '状态未知') : on
-        ? T('cognition.settings_discovery_allowed', '允许') : T('cognition.settings_auto_confirmation_off', '需逐条确认');
-    return settingCard({
-      title: T('cognition.settings_auto_confirmation_title', '自动确认'),
-      hint: T('cognition.settings_auto_confirmation_hint', '依据完整、范围明确且无冲突的更新可自动保存；结构变化、冲突和不确定内容仍需你确认。'),
-      controls: `${window.uiStatusPill({ label: status, tone: on ? 'success' : 'neutral' })}${window.uiSwitch({
-        label: T('cognition.settings_auto_confirmation_switch', '允许自动确认'), checked: on,
-        disabled: !supported || autoApprovalSaving, attrs: { 'data-act': 'auto-approval-toggle' },
-      })}`,
-      bodyHtml: `<div class="ca-auto-actions"><p>${esc(T('cognition.settings_auto_confirmation_history', '自动保存会保留依据、来源和版本，可在“已处理”里修改、暂停或撤回。'))}</p>${window.uiButton({
-        label: T('cognition.settings_view_processed', '查看已处理 →'), role: 'ghost', className: 'ca-link-btn',
-        attrs: { 'data-act': 'go-processed' },
-      })}</div>${known && !supported ? `<p class="note" role="status">${esc(T('cognition.settings_auto_confirmation_unavailable', '当前运行版本尚不支持自动确认；请保持逐条确认。'))}</p>` : ''}`,
-    });
-  }
-
-  /* ── 关联超过上限：合并或保留 ──
-   * 溢出项没有候选可打开，清单只带身份元数据（标题/版本/是否可读），
-   * 处置记录写回 capture；合并后由主进程重新核对这项源提案。 */
-  let overflowRead = 0;
-  let overflowRefreshTimer = null;
-  const overflowItemKey = item => `${String(item.captureId || '')}:${Number(item.candidateIndex)}`;
-  function overflowState() {
-    const current = NS.store.relatedOverflow;
-    return current && typeof current === 'object'
-      ? current
-      : { status: 'idle', runId: '', items: [], targets: {}, savingKey: '', actionErrors: {}, error: '' };
-  }
-  function firstReadableTarget(item) {
-    return (item.assets || []).find(asset => asset.readable)?.id || '';
-  }
-  function scheduleOverflowRefresh() {
-    // Background re-formation does not push through this page's read blocks;
-    // one bounded re-read keeps "re-checking" honest without loading assets.
-    if (overflowRefreshTimer || typeof setTimeout !== 'function') return;
-    overflowRefreshTimer = setTimeout(() => {
-      overflowRefreshTimer = null;
-      if (NS.store.route?.name === 'settings') void loadRelatedOverflow(true);
-    }, 10_000);
-  }
-  function selectedOverflowTarget(item, state = overflowState()) {
-    const choices = (item.assets || []).filter(asset => asset.readable).map(asset => String(asset.id));
-    const key = overflowItemKey(item);
-    const previous = state.targets?.[key];
-    return previous && choices.includes(previous) ? previous : choices[0] || '';
-  }
-  async function loadRelatedOverflow(force = false) {
-    const S = NS.store;
-    const current = overflowState();
-    const statsRunId = String(S.captureStats?.sweep?.receipt?.runId || '');
-    const expectedRunId = statsRunId || current.runId || '';
-    if (!force && (current.status === 'loading' || current.status === 'refreshing')) return;
-    if (!force && ['ready', 'error'].includes(current.status) && current.runId === expectedRunId) return;
-    const generation = ++overflowRead;
-    S.relatedOverflow = { ...current, status: (current.items || []).length ? 'refreshing' : 'loading', error: '' };
-    NS.notify();
-    try {
-      const result = await NS.api.call('recall.captures.relatedOverflow.list', statsRunId ? { runId: statsRunId } : {});
-      if (generation !== overflowRead) return;
-      const items = Array.isArray(result.items) ? result.items : [];
-      const targets = {};
-      for (const item of items) if (!item.resolution) targets[overflowItemKey(item)] = selectedOverflowTarget(item, current);
-      S.relatedOverflow = { status: 'ready', runId: String(result.runId || statsRunId || ''), items,
-        targets, savingKey: '', actionErrors: {}, error: '' };
-      if (items.some(item => item.reformation?.status === 'running')) scheduleOverflowRefresh();
-    } catch {
-      if (generation !== overflowRead) return;
-      S.relatedOverflow = { ...current, status: 'error', runId: expectedRunId,
-        error: 'related_overflow_read_failed', savingKey: '' };
-    }
-    NS.notify();
-  }
-  function selectOverflowTarget(key, assetId) {
-    const state = overflowState();
-    const item = (state.items || []).find(row => overflowItemKey(row) === key);
-    if (!item || item.resolution) return;
-    if (!(item.assets || []).some(asset => asset.id === assetId && asset.readable)) return;
-    NS.store.relatedOverflow = { ...state, targets: { ...state.targets, [key]: assetId } };
-    NS.notify();
-  }
-  async function relatedOverflowAction(action, el) {
-    const { T } = NS;
-    const state = overflowState();
-    if (state.savingKey) return;
-    if (action === 'related-overflow-reload') { await loadRelatedOverflow(true); return; }
-    const key = String(el?.dataset?.overflowKey || '');
-    const item = (state.items || []).find(row => overflowItemKey(row) === key);
-    if (!item || item.captureUnavailable) return;
-    const retry = action === 'related-overflow-retry';
-    const keep = action === 'related-overflow-keep';
-    const target = keep ? '' : (retry && item.resolution?.targetAssetId) || selectedOverflowTarget(item, state);
-    if (!keep && !target) {
-      NS.toast(T('cognition.settings_overflow_target_required', '请选择要合并到的内容。'), 'warning');
-      return;
-    }
-    if (!retry) {
-      const targetName = (item.assets || []).find(asset => asset.id === target)?.title || target;
-      const message = keep
-        ? T('cognition.settings_overflow_keep_confirm', '保留全部关联内容，不合并。这项建议不会形成候选；之后仍可在认知资产中手动整理。继续？')
-        : T('cognition.settings_overflow_merge_confirm', '将把「{target}」以外的 {count} 条关联内容合并到「{target}」，然后重新核对这项建议。类型或范围不一致的内容会跳过；原内容保留版本记录。继续？', {
-          target: targetName, count: String(Math.max(0, (item.relatedAssetIds || []).length - 1)),
-        });
-      if (!(await NS.confirmUser(message))) return;
-    }
-    const errors = { ...(state.actionErrors || {}) };
-    delete errors[key];
-    NS.store.relatedOverflow = { ...state, savingKey: `${key}:${action}`, actionErrors: errors };
-    NS.notify();
-    try {
-      const result = await NS.api.call('recall.captures.relatedOverflow.resolve', {
-        captureId: item.captureId, candidateIndex: item.candidateIndex,
-        action: keep ? 'keep' : 'merge', ...(!keep && target ? { targetAssetId: target } : {}),
-      });
-      const skipped = Number(result?.merge?.skipped) || 0;
-      if (keep) NS.toast(T('cognition.settings_overflow_kept_toast', '已保留全部关联内容。'), 'success');
-      else if (retry) NS.toast(T('cognition.settings_overflow_retry_done', '已重新发起核对。'), 'success');
-      else if (skipped) NS.toast(T('cognition.settings_overflow_merged_skipped_toast', '已合并，{count} 条不兼容内容已跳过；正在重新核对。', { count: String(skipped) }), 'success');
-      else NS.toast(T('cognition.settings_overflow_merged_toast', '已合并，正在重新核对。'), 'success');
-      await loadRelatedOverflow(true);
-    } catch {
-      NS.store.relatedOverflow = { ...overflowState(), savingKey: '',
-        actionErrors: { ...errors, [key]: 'related_overflow_action_failed' } };
-      NS.notify();
-    }
-  }
-  function relatedOverflowSection() {
-    const { T, esc } = NS;
-    const state = overflowState();
-    const items = Array.isArray(state.items) ? state.items : [];
-    if (!items.length && state.status !== 'error') return '';
-    const pendingCount = items.filter(item => !item.resolution && !item.captureUnavailable).length;
-    const controls = `${window.uiStatusPill({ label: state.status === 'error' && !items.length
-      ? T('cognition.settings_policy_unknown', '状态未知')
-      : pendingCount
-        ? T('cognition.settings_overflow_pending_count', '{count} 项待决定', { count: String(pendingCount) })
-        : T('cognition.settings_overflow_all_resolved', '已全部处理'),
-      tone: state.status === 'error' && !items.length ? 'neutral' : pendingCount ? 'attention' : 'success' })}${window.uiButton({
-      label: T('cognition.settings_overflow_refresh', '刷新'), size: 'sm',
-      disabled: state.status === 'loading' || state.status === 'refreshing',
-      attrs: { 'data-act': 'related-overflow-reload' },
-    })}`;
-    const errorNote = state.status === 'error' && items.length
-      ? `<p role="alert">${esc(T('cognition.settings_overflow_stale', '关联项暂时无法刷新；下方为上次读取结果。'))}</p>` : '';
-    const emptyError = state.status === 'error' && !items.length
-      ? `<p role="alert">${esc(T('cognition.settings_overflow_load_failed', '关联项暂时无法读取，请稍后重试。'))}</p>` : '';
-    const rows = items.map(item => {
-      const key = overflowItemKey(item);
-      const pending = !item.resolution && !item.captureUnavailable;
-      const saving = state.savingKey?.startsWith(`${key}:`) ? state.savingKey.slice(key.length + 1) : '';
-      const assets = (item.assets || []).map(asset => `<li class="ca-overflow-asset${asset.readable ? '' : ' is-unreadable'}">
-        <span class="ca-overflow-asset-name">${esc(asset.title || asset.id)}</span>
-        <span class="note">${esc(asset.version ? T('cognition.settings_overflow_version', 'v{version}', { version: String(asset.version) }) : '')}</span>
-        ${asset.readable ? '' : window.uiStatusPill({ label: T('cognition.settings_overflow_unreadable', '不可读取'), tone: 'neutral' })}
-      </li>`).join('');
-      const readableAssets = (item.assets || []).filter(asset => asset.readable);
-      // A merge is only actionable when the owning capture can rejudge it.
-      const canMerge = pending && item.reformable !== false;
-      const target = selectedOverflowTarget(item, state);
-      const targetField = canMerge && readableAssets.length
-        ? `<label class="ca-overflow-target-field"><span>${esc(T('cognition.settings_overflow_target', '合并到'))}</span>${window.uiSelect({
-          native: true, id: `ca-overflow-target-${key}`, ariaLabel: T('cognition.settings_overflow_target', '合并到'),
-          value: target,
-          options: readableAssets.map(asset => ({ value: String(asset.id), label: `${asset.title || asset.id} · v${String(asset.version || '')}` })),
-          attrs: { 'data-overflow-target-field': '', 'data-overflow-key': key },
-        })}</label>` : '';
-      const actions = pending
-        ? `<div class="actions ca-overflow-actions">${canMerge ? window.uiButton({
-          label: saving === 'related-overflow-merge' ? T('cognition.settings_overflow_merging', '合并中…') : T('cognition.settings_overflow_merge', '合并并重新核对'),
-          role: 'primary', size: 'sm', disabled: Boolean(state.savingKey) || !readableAssets.length,
-          attrs: { 'data-act': 'related-overflow-merge', 'data-overflow-key': key },
-        }) : ''}${window.uiButton({
-          label: saving === 'related-overflow-keep' ? T('cognition.settings_overflow_keeping', '保留中…') : T('cognition.settings_overflow_keep', '保留全部'),
-          size: 'sm', disabled: Boolean(state.savingKey),
-          attrs: { 'data-act': 'related-overflow-keep', 'data-overflow-key': key },
-        })}</div>` : '';
-      const notReformableNote = pending && item.reformable === false
-        ? `<p class="note">${esc(T('cognition.settings_overflow_not_reformable', '所属整理任务不能重新核对这项建议，只能保留全部关联内容。'))}</p>` : '';
-      const resolution = item.resolution;
-      const reform = item.reformation || { status: 'none' };
-      const statusPill = item.captureUnavailable
-        ? window.uiStatusPill({ label: T('cognition.settings_overflow_capture_missing', '记录不可读取'), tone: 'neutral' })
-        : resolution?.action === 'kept'
-          ? window.uiStatusPill({ label: T('cognition.settings_overflow_kept', '已保留全部'), tone: 'success' })
-          : resolution?.action === 'merged'
-            ? window.uiStatusPill({ label: reform.status === 'running'
-              ? T('cognition.settings_overflow_rechecking', '重新核对中…')
-              : T('cognition.settings_overflow_recheck_failed', '重新核对未完成'), tone: 'attention' })
-            : window.uiStatusPill({ label: T('cognition.settings_overflow_pending', '待决定'), tone: 'attention' });
-      const targetName = (item.assets || []).find(asset => asset.id === resolution?.targetAssetId)?.title || resolution?.targetAssetId || '';
-      const skipped = (resolution?.receipts || []).filter(row => row.status !== 'merged').length;
-      const resolvedNote = resolution?.action === 'kept'
-        ? `<p class="note">${esc(T('cognition.settings_overflow_kept_note', '已按你的决定保留全部关联内容，没有形成候选。'))}</p>`
-        : resolution?.action === 'merged'
-          ? `<p class="note">${esc(skipped
-            ? T('cognition.settings_overflow_merged_skipped_note', '已合并到「{target}」，{count} 条不兼容内容已跳过。', { target: targetName, count: String(skipped) })
-            : T('cognition.settings_overflow_merged_note', '已合并到「{target}」。', { target: targetName }))}</p>`
-          : '';
-      const retryButton = resolution?.action === 'merged' && reform.status !== 'running'
-        ? window.uiButton({ label: saving === 'related-overflow-retry'
-          ? T('cognition.settings_overflow_retrying', '正在重试…') : T('cognition.settings_overflow_retry', '重试重新核对'),
-          size: 'sm', disabled: Boolean(state.savingKey),
-          attrs: { 'data-act': 'related-overflow-retry', 'data-overflow-key': key } })
-        : '';
-      const recheckNote = resolution?.action === 'merged' && reform.status === 'running'
-        ? `<p class="note" role="status">${esc(T('cognition.settings_overflow_rechecking_note', '正在当前认知库上重新核对这项建议；完成后本项自动消失。'))}</p>`
-        : resolution?.action === 'merged' && reform.status !== 'running'
-          ? `<p role="alert">${esc(T('cognition.settings_overflow_recheck_failed_note', '合并已保存，但重新核对没有完成。可重试；原建议仍会保留。'))}</p>` : '';
-      const actionError = state.actionErrors?.[key]
-        ? `<p role="alert">${esc(T('cognition.settings_overflow_action_failed', '操作未完成，请重试。'))}</p>` : '';
-      const conversation = item.conversationTitle || item.conversationId || T('cognition.settings_run_conversation', '对话');
-      return `<li class="ca-overflow-item" data-overflow-key="${esc(key)}">
-        <div class="ca-overflow-head"><div class="ca-overflow-head-copy"><strong>${esc(conversation)}</strong><p class="note">${esc(T('cognition.settings_overflow_item_meta', '第 {number} 项 · {count} 条关联内容', {
-          number: String(Number(item.candidateIndex) + 1), count: String((item.relatedAssetIds || []).length),
-        }))}</p></div>${statusPill}</div>
-        <ul class="ca-overflow-assets">${assets}</ul>
-        ${targetField}${notReformableNote}${resolvedNote}${recheckNote}${retryButton ? `<div class="actions ca-overflow-actions">${retryButton}</div>` : ''}${actionError}${actions}
-      </li>`;
-    }).join('');
-    return settingCard({
-      className: 'ca-decision-card',
-      title: T('cognition.settings_overflow_title', '需要你决定'),
-      hint: T('cognition.settings_overflow_hint', '这些建议关联了过多已有内容，系统没有自动形成候选。逐项核对后，把相关内容合并到一条，或全部保留；本页只读取名称、版本和可读性。'),
-      controls,
-      bodyHtml: `${errorNote}${emptyError}<ul class="ca-overflow-list">${rows}</ul>`,
-    });
-  }
-  async function toggleAutoApproval() {
-    if (!supportsAutoApproval() || autoApprovalSaving) return;
-    const on = NS.store.captureSettings.autoApproval !== true;
-    autoApprovalSaving = true;
-    NS.notify();
-    try {
-      if (on && !(await NS.confirmUser(NS.T('cognition.settings_auto_confirmation_confirm', '开启后，系统可自动保存原文依据完整、范围明确且无冲突的认知和 A/R 更新。T 结构变化、冲突和不确定内容仍由你确认；自动处理均保留依据与版本，可查、可改、可撤回。确认开启？')))) return;
-      await NS.actions.updateCaptureSettings({ autoApproval: on });
-    } finally { autoApprovalSaving = false; NS.notify(); }
-  }
   const keyOf = (model) => JSON.stringify([model.provider, model.model]);
-  function candidates() { return (NS.store.captureSettings?.modelCandidates || []).map(item => ({ provider: item.provider, model: item.model })); }
+  function candidates() { return (nightlyState().settings.modelCandidates || []).map(item => ({ provider: item.provider, model: item.model })); }
   function effectiveModels() {
     const selected = candidates();
     if (!selected.length) return catalog.models.slice(0, 1);
@@ -328,8 +72,9 @@
   async function loadModels(force = false) {
     if (!force && catalog.status !== 'idle') return;
     const generation = ++catalogRead;
-    if (!force && Array.isArray(NS.store.captureModelSelection?.configured)) {
-      catalog = { status: 'ready', models: NS.store.captureModelSelection.configured };
+    const selection = nightlyState().modelSelection;
+    if (!force && Array.isArray(selection?.configured)) {
+      catalog = { status: 'ready', models: selection.configured };
       NS.notify();
       renderPicker();
       return;
@@ -338,7 +83,7 @@
     NS.notify();
     renderPicker();
     try {
-      const result = await window.cogseed.invoke('recall.captures.settings.get', {});
+      const result = await window.cogseed.invoke('kstar.nightly.status', {});
       if (!result?.ok || !Array.isArray(result.modelSelection?.configured)) throw new Error('model directory unavailable');
       if (generation !== catalogRead) return;
       catalog = { status: 'ready', models: result.modelSelection.configured };
@@ -360,8 +105,6 @@
     return { title: divider < 0 ? item.model : label.slice(divider + 3),
       provider: divider < 0 ? item.provider : label.slice(0, divider) };
   }
-  // Shared card shell; only the model identity, status and actions are page-owned.
-  // The title button stretches its native click target over interactive cards.
   function modelCard({ title, provider, label, icon = 'cpu', status = '', actions = '', action = null, note = '', leading = '' }) {
     const { esc } = NS;
     const heading = action ? window.uiButton({ label: title, role: 'ghost', className: 'ca-nightly-model-hit', ...action })
@@ -373,9 +116,10 @@
   }
   function modelControls() {
     const { T, esc } = NS;
+    const state = nightlyState();
     const selected = candidates();
     const models = effectiveModels();
-    const blocked = saving || Boolean(NS.store.captureModelError) || !NS.store.captureSettings;
+    const blocked = saving || !state.known;
     const rows = models.map((item, index) => {
       const identity = modelIdentity(item);
       const role = index === 0 ? T('cognition.settings_model_role_first', '首选')
@@ -397,12 +141,9 @@
       const note = modelNote(item);
       return `<li class="ca-model-row" data-model-sort-index="${index}"${sortable ? ' draggable="true"' : ''}>${rank}<span class="ca-model-copy"><strong>${esc(identity.title)}</strong><span>${esc(identity.provider)}</span>${note ? `<span class="ca-model-note">${esc(note)}</span>` : ''}</span><span class="ca-model-trailing">${window.uiStatusPill({ label: role, tone: index === 0 && selected.length ? 'success' : 'neutral' })}${remove}</span></li>`;
     }).join('');
-    const state = catalog.status === 'error' ? T('cognition.settings_nightly_model_error', '模型列表读取失败，已保存的顺序保持不变。')
+    const stateText = catalog.status === 'error' ? T('cognition.settings_nightly_model_error', '模型列表读取失败，已保存的顺序保持不变。')
       : catalog.status !== 'ready' ? T('cognition.settings_nightly_model_loading', '正在读取系统模型列表…')
-      : !models.length ? T(NS.store.captureModel?.channel === 'cli' ? 'cognition.settings_nightly_model_system_cli'
-        : NS.store.captureModel?.apiConfigured ? 'cognition.settings_nightly_model_environment' : 'cognition.settings_nightly_model_empty',
-        NS.store.captureModel?.channel === 'cli' ? '未配置系统模型，将使用可用的本地助手；具体模型由本地助手决定。'
-          : NS.store.captureModel?.apiConfigured ? '未配置系统模型，将使用环境变量配置的模型。' : '系统中没有可选模型。') : '';
+      : !models.length ? T('cognition.nightly_model_empty', '夜间整理需要已配置的模型；请先在「设置 → 配置」中添加。') : '';
     const add = window.uiButton({
       label: T('cognition.settings_nightly_model_add_row', '添加模型'), icon: 'plus', size: 'sm', className: 'ca-model-add',
       disabled: blocked || catalog.status !== 'ready' || !catalog.models.length || models.length >= 32,
@@ -419,7 +160,7 @@
         label: T('cognition.settings_nightly_model_reset', '恢复跟随系统'), role: 'ghost', className: 'ca-link-btn', disabled: blocked,
         attrs: { 'data-act': 'nightly-model-reset' },
       }) : ''}</div></div>
-      ${state ? `<p class="note" role="status">${esc(state)}</p>` : ''}
+      ${stateText ? `<p class="note" role="status">${esc(stateText)}</p>` : ''}
       ${saving ? `<p class="note" role="status">${esc(T('cognition.settings_nightly_model_saving', '正在保存…'))}</p>` : ''}
     </section>`;
   }
@@ -453,7 +194,7 @@
     saving = true;
     NS.notify();
     renderPicker();
-    try { await NS.actions.updateCaptureSettings({ modelCandidates: selected.map(item => ({ provider: item.provider, model: item.model })) }); }
+    try { await NS.actions.updateNightlySettings({ modelCandidates: selected.map(item => ({ provider: item.provider, model: item.model })) }); }
     finally { saving = false; NS.notify(); }
   }
   function clearModelDrag(root) {
@@ -464,7 +205,7 @@
     Array.from(root?.querySelectorAll?.('[data-model-sort-handle]') || []).find(node => node.dataset.modelKey === key)?.focus();
   }
   async function moveModel(sourceKey, targetKey, after, root, expectedOrder) {
-    if (saving || NS.store.captureModelError || !NS.store.captureSettings) return;
+    if (saving || !nightlyState().known) return;
     const selected = candidates();
     const order = selected.map(keyOf);
     if (expectedOrder && JSON.stringify(order) !== JSON.stringify(expectedOrder)) return;
@@ -483,7 +224,7 @@
     const row = event.target?.closest?.('[data-model-sort-index]');
     const selected = candidates();
     const index = Number(row?.dataset.modelSortIndex);
-    if (!row?.draggable || saving || NS.store.captureModelError || !Number.isInteger(index) || !selected[index]) return;
+    if (!row?.draggable || saving || !nightlyState().known || !Number.isInteger(index) || !selected[index]) return;
     modelDrag = { key: keyOf(selected[index]), order: selected.map(keyOf) };
     row.classList.add('is-dragging');
     if (event.dataTransfer) { event.dataTransfer.effectAllowed = 'move'; event.dataTransfer.setData('text/plain', 'cogseed-model-order'); }
@@ -552,7 +293,7 @@
   }
   async function modelAction(action, element, root) {
     if (action === 'nightly-model-retry') { await loadModels(true); return; }
-    if (saving || NS.store.captureModelError || !NS.store.captureSettings) return;
+    if (saving || !nightlyState().known) return;
     if (action === 'nightly-model-add') { await openModelPicker(root); return; }
     const selected = candidates();
     const index = Number(element.dataset.index);
@@ -569,7 +310,7 @@
     await saveModels(selected);
   }
   window.addEventListener?.('cogseed:model-entries-changed', () => {
-    NS.store.captureModelSelection = null;
+    if (NS.store.nightly) NS.store.nightly = { ...NS.store.nightly, modelSelection: null };
     if (NS.store.route?.name === 'settings' || picker) void loadModels(true);
     else { ++catalogRead; catalog.status = 'idle'; }
   });
@@ -620,7 +361,7 @@
 
   function nextRunParts(windowState) {
     const { T } = NS;
-    if (windowState?.withinWindow) return { label: T('cognition.settings_window_due', '本次窗口内，可立即扫描。'), time: '' };
+    if (windowState?.withinWindow) return { label: T('cognition.nightly_window_due', '本次窗口内，可立即运行。'), time: '' };
     const date = windowState?.nextRunAt ? new Date(windowState.nextRunAt) : null;
     if (!date || Number.isNaN(date.getTime())) return { label: T('cognition.settings_window_next_unknown', '下次运行时间待核对。'), time: '' };
     return { label: dayLabel(date), time: `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}` };
@@ -651,9 +392,10 @@
 
   function windowControls() {
     const { T, esc } = NS;
-    const settings = NS.store.captureSettings || {};
-    const windowState = NS.store.captureStats?.window || {};
-    const known = !NS.store.captureModelError && !!NS.store.captureSettings;
+    const state = nightlyState();
+    const settings = state.settings;
+    const windowState = state.window;
+    const known = state.known;
     const disabled = windowSaving || !known;
     const start = windowDraft?.start ?? settings.nightlyStart ?? (known ? '02:00' : '');
     const end = windowDraft?.end ?? settings.nightlyEnd ?? (known ? '06:00' : '');
@@ -674,7 +416,7 @@
         </div>
         <div class="ca-run-line">
           <p class="ca-run-read">${esc(T('cognition.settings_window_next_label', '下次运行'))} <b data-window-next>${esc(next)}</b></p>
-          <p class="ca-run-note">${esc(T('cognition.settings_window_rule', '应用需保持运行，错过窗口不补扫；修改从下一轮生效。'))}</p>
+          <p class="ca-run-note">${esc(T('cognition.nightly_window_rule', '应用需保持运行；关闭自动运行后仍可手动运行。修改从下一轮生效。'))}</p>
           <div class="ca-run-acts">${window.uiButton({
             label: T('cognition.settings_window_reset', '恢复默认'), role: 'ghost', className: 'ca-link-btn', disabled,
             attrs: { 'data-act': 'nightly-window-reset' },
@@ -720,7 +462,7 @@
     windowInvalid = false;
     NS.notify();
     try {
-      await NS.actions.updateCaptureSettings({ nightlyStart: start, nightlyEnd: end }, { silent: true });
+      await NS.actions.updateNightlySettings({ nightlyStart: start, nightlyEnd: end }, { silent: true });
       windowDraft = null;
       NS.toast(successMessage || T('cognition.settings_window_saved', '已保存，下一轮生效。'), 'success');
     } catch {
@@ -732,7 +474,7 @@
   }
 
   async function windowAction(action, el, root) {
-    if (windowSaving || NS.store.captureModelError || !NS.store.captureSettings) return;
+    if (windowSaving || !nightlyState().known) return;
     const container = el?.closest?.('[data-settings-window]') || root?.querySelector?.('[data-settings-window]') || (typeof document !== 'undefined' ? document : null);
     const read = name => container?.querySelector?.(`[data-window-field="${name}"]`)?.value
       ?? root?.querySelector?.(`[data-window-field="${name}"]`)?.value
@@ -769,10 +511,9 @@
     if (next) next.textContent = previewNextText(start);
   }
 
-  NS.assetSettings = { discoveryStatus, loadModels, modelControls, modelAction,
+  NS.assetSettings = { loadModels, modelControls, modelAction,
     modelDragStart, modelDragOver, modelDrop, clearModelDrag, modelSortKeydown,
-    supportsAutoApproval, autoApprovalControls, toggleAutoApproval, settingCard, runSettingsCard,
+    settingCard, runSettingsCard,
     windowControls, windowAction, windowInput, nextRunParts, nextRunText, nextRunValue,
-    getRunTab, setRunTab,
-    loadRelatedOverflow, relatedOverflowSection, relatedOverflowAction, selectOverflowTarget };
+    nightlyState, getRunFilter, setRunFilter, getSelectedRunId, setSelectedRunId };
 })();

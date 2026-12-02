@@ -17,7 +17,7 @@ afterEach(() => {
 });
 
 describe('Skill version mutation recovery', () => {
-  it('restores an interrupted backup and is idempotent', async () => {
+  it('preserves a legacy interrupted backup with missing ownership fields instead of guessing recovery', async () => {
     const snapshot = await import('../../../../src/main/features/skills/snapshot-service');
     const versions = await import('../../../../src/main/features/skills/version-store');
     const mutation = await import('../../../../src/main/features/skills/version-mutation-service');
@@ -57,11 +57,12 @@ describe('Skill version mutation recovery', () => {
       },
     }), 'utf8');
 
-    await expect(mutation.recoverSkillVersionMutations(USER)).resolves.toMatchObject({ restored: 1 });
-    expect(fs.readFileSync(path.join(finalDir, 'SKILL.md'), 'utf8')).toBe('old\n');
-    await expect(versions.readSkillVersionEnvelope(USER, 'recoverable')).resolves.toMatchObject({
-      currentRevisionId: oldVersion.revisionId,
-    });
-    await expect(mutation.recoverSkillVersionMutations(USER)).resolves.toEqual({ finalized: 0, restored: 0, removed: 0 });
+    const journalBytes = fs.readFileSync(mutation.skillMutationJournalFile(USER, 'recoverable'));
+    await expect(mutation.recoverSkillVersionMutations(USER)).rejects.toThrow(/journal/);
+    expect(fs.existsSync(finalDir)).toBe(false);
+    expect(fs.readFileSync(path.join(backupDir, 'SKILL.md'), 'utf8')).toBe('old\n');
+    expect(fs.readFileSync(path.join(stageDir, 'SKILL.md'), 'utf8')).toBe('new\n');
+    expect(fs.readFileSync(mutation.skillMutationJournalFile(USER, 'recoverable'))).toEqual(journalBytes);
+    await expect(versions.readSkillVersionEnvelope(USER, 'recoverable')).resolves.toMatchObject({ currentRevisionId: oldVersion.revisionId });
   });
 });

@@ -14,7 +14,13 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { createHash } from 'node:crypto';
 import { userMemoryFile, userProfileFile, agentMemoryFile, userAgentMemoryFile, projectMemoryFile, spaceMemoryFile } from '../paths';
+import { readMigratedMemoryAuthority, hasMemoryMigrationEvidence, memoryScopeIds } from './cognition/migrated-memory-authority';
+import { readOntologySharedFacts } from './cognition/shared-memory-ontology';
+import { commitOntologyCommand, commitOntologyMemoryClear } from './cognition/ontology/service';
+import type { OntologyAction } from './cognition/ontology/commands';
+import { withCognitionTransition } from './cognition_bridge';
 import { writeTextAtomicSync, safeId } from '../storage';
 import { createLogger } from '../logger';
 import { isPromptInjectionQuarantined } from '../util/cognition-sensitivity';
@@ -165,12 +171,8 @@ export async function clearMemoryAndInvalidateCognition(
   userId: string,
   target: MemoryScope,
 ): Promise<ClearMemoryResult> {
-  return mutateMemoryAndInvalidateCognition(
-    userId,
-    target,
-    'removed',
-    () => clearMemory(userId, target),
-  );
+  return runMemoryOperation(userId, target, 'clear', undefined, undefined, () =>
+    mutateMemoryAndInvalidateCognition(userId, target, 'removed', () => clearMemory(userId, target)));
 }
 
 /** Production add entrypoint. Shared MEMORY writes join the same per-user
@@ -180,8 +182,10 @@ export async function addEntryTransactional(
   target: MemoryScope,
   content: string,
 ): Promise<MemoryOpResult> {
-  if (target !== 'memory') return addEntry(userId, target, content);
-  return withCognitionMemoryTransaction(userId, () => addEntry(userId, target, content));
+  return runMemoryOperation(userId, target, 'add', undefined, content, () =>
+    target === 'memory'
+      ? withCognitionMemoryTransaction(userId, () => addEntry(userId, target, content))
+      : Promise.resolve(addEntry(userId, target, content)));
 }
 
 /** Production replace entrypoint, including cognition invalidation and
@@ -192,12 +196,8 @@ export async function replaceEntryTransactional(
   oldText: string,
   content: string,
 ): Promise<MemoryOpResult> {
-  return mutateMemoryAndInvalidateCognition(
-    userId,
-    target,
-    'replaced',
-    () => replaceEntry(userId, target, oldText, content),
-  );
+  return runMemoryOperation(userId, target, 'replace', oldText, content, () =>
+    mutateMemoryAndInvalidateCognition(userId, target, 'replaced', () => replaceEntry(userId, target, oldText, content)));
 }
 
 /** Production remove entrypoint, including cognition invalidation and
@@ -207,12 +207,90 @@ export async function removeEntryTransactional(
   target: MemoryScope,
   oldText: string,
 ): Promise<MemoryOpResult> {
-  return mutateMemoryAndInvalidateCognition(
-    userId,
-    target,
-    'removed',
-    () => removeEntry(userId, target, oldText),
-  );
+  return runMemoryOperation(userId, target, 'remove', oldText, undefined, () =>
+    mutateMemoryAndInvalidateCognition(userId, target, 'removed', () => removeEntry(userId, target, oldText)));
+}
+
+/** Resolve oldText only under the owning locks, then commit by the selected
+ * canonical record ID/version. No legacy mutation after a marker is present.
+ * The public synchronous primitives fail closed for migrated stores. */
+async function runMemoryOperation(
+  userId: string, target: MemoryScope, operation: 'add' | 'replace' | 'remove' | 'clear',
+  oldText: string | undefined, content: string | undefined,
+  scopedLegacy: () => Promise<MemoryOpResult>,
+): Promise<MemoryOpResult> {
+  assertMemoryUserId(userId);
+  if (target !== 'memory' && target !== 'user') return scopedLegacy();
+  return withCognitionMemoryTransaction(userId, async (transaction) => {
+    if (!hasMemoryMigrationEvidence(userId, target)) {
+      const mutate = () => operation === 'add' ? addEntry(userId, target, content!)
+        : operation === 'replace' ? replaceEntry(userId, target, oldText!, content!)
+        : operation === 'remove' ? removeEntry(userId, target, oldText!) : clearMemory(userId, target);
+      if (target === 'memory' && operation !== 'add')
+        return mutateSharedMemoryAndInvalidateCognitionLocked(userId, operation === 'replace' ? 'replaced' : 'removed', mutate, transaction);
+      return mutate();
+    }
+    return withCognitionTransition(userId, async () => {
+      try {
+        const authority = readMigratedMemoryAuthority(userId, target);
+        if (!authority) throw new Error('memory migration authority missing');
+        const { document, facts } = authority;
+        const fail = (error: string) => buildResult(userId, target, false, error);
+        const text = content?.trim() || '';
+        if (operation === 'add' || operation === 'replace') {
+          if (!text) return fail('empty content');
+          const invalid = validateMemoryText(text);
+          if (invalid) return fail(invalid);
+          const threat = scanForInjection(text);
+          if (threat) return fail(`blocked: suspicious content (${threat})`);
+        }
+        let selected = facts;
+        if (operation === 'replace' || operation === 'remove') {
+          if (!oldText?.trim()) return fail('old_text not found');
+          selected = facts.filter(fact => String(fact.object.kind === 'literal' ? fact.object.value : '').includes(oldText));
+          if (!selected.length) return fail('old_text not found');
+          if (selected.length !== 1) return fail('old_text is ambiguous');
+        }
+        const texts = facts.map(fact => String(fact.object.kind === 'literal' ? fact.object.value : ''));
+        if (operation === 'add' && texts.includes(text)) return buildResult(userId, target, true);
+        if (operation === 'replace' && facts.some(fact => fact.id !== selected[0].id && fact.object.kind === 'literal' && fact.object.value === text))
+          return fail('content already exists');
+        const next = operation === 'clear' ? [] : operation === 'remove'
+          ? facts.filter(fact => fact.id !== selected[0].id).map(fact => String(fact.object.kind === 'literal' ? fact.object.value : ''))
+          : operation === 'replace' ? facts.map(fact => fact.id === selected[0].id ? text : String(fact.object.kind === 'literal' ? fact.object.value : ''))
+          : [...texts, text];
+        const current = next.join(ENTRY_SEPARATOR).length;
+        if (current > limitForTarget(target)) return fail('char_limit_exceeded');
+        const ids = memoryScopeIds(target);
+        const sourceLabel = 'memory entry ' + operation;
+        const commandId = 'memory-entry-' + createHash('sha256').update(JSON.stringify([userId, target, document.revision, operation, selected.map(fact => fact.id), text])).digest('hex').slice(0, 32);
+        let actions: OntologyAction[];
+        if (operation === 'add') {
+          if ([ids.module, ids.definition, ids.entity].some(id => document.records[id]
+            && (document.records[id].status !== 'active' || document.records[id].access !== 'task')))
+            return fail('memory ontology scope unavailable');
+          const entry = { recordId: 'assert-memory-entry-' + commandId.slice(13), text,
+            contentSha256: memoryContentHash(text), independent: true, sources: [] };
+          // Reuse the migration adapters' canonical seed schemas for a store
+          // that was migrated while empty; no second schema or nested lease.
+          const planner = target === 'memory'
+            ? (await import('./cognition/user-shared-memory-migration')).planUserSharedMemoryActions
+            : (await import('./cognition/user-profile-memory-migration')).planUserProfileMemoryActions;
+          actions = planner(document, [entry]);
+        } else if (operation === 'replace') {
+          actions = [{ intent: 'correct', recordId: selected[0].id, expectedVersion: selected[0].version,
+            object: { kind: 'literal', valueType: 'text', value: text }, sourceLabel }];
+        } else actions = selected.map(fact => ({ intent: 'delete' as const, recordId: fact.id, expectedVersion: fact.version, sourceLabel }));
+        if (operation === 'clear' && actions.length > 50) {
+          await commitOntologyMemoryClear(userId, { scope: target, expectedRevision: document.revision,
+            entries: selected.map(fact => ({ id: fact.id, version: fact.version })) });
+        } else if (actions.length) await commitOntologyCommand(userId, { commandId, expectedRevision: document.revision, actions });
+        return buildResult(userId, target, true, undefined, { nearLimit: current > limitForTarget(target) * 0.8 });
+      } catch (error) {
+        return buildResult(userId, target, false, (error as Error).message);
+      }
+    });
+  });
 }
 
 // ── Security: injection pattern scanning ─────────────────────────────────
@@ -526,7 +604,16 @@ export function restoreRoleTemplateMemoryEntries(
 }
 
 function buildResult(userId: string, target: MemoryScope, ok: boolean, error?: string, extra?: { nearLimit?: boolean }): MemoryOpResult {
-  const entries = loadEntries(fileForTarget(userId, target));
+  let entries: MemoryEntry[];
+  try {
+    const migrated = (target === 'user' || target === 'memory') ? readMigratedMemoryAuthority(userId, target) : undefined;
+    entries = migrated ? migrated.facts.map(fact => ({ text: String(fact.object.kind === 'literal' ? fact.object.value : '') }))
+      : loadEntries(fileForTarget(userId, target));
+  } catch (failure) {
+    entries = [];
+    ok = false;
+    error ||= (failure as Error).message;
+  }
   const text = entries.map(e => e.text).join(ENTRY_SEPARATOR);
   const entryLimit = entryLimitForTarget(target);
   return {
@@ -606,6 +693,8 @@ function buildAgentResult(userId: string, agentId: string, ok: boolean, error?: 
  * `addEntryTransactional`; direct use is for tests or non-shared scopes. */
 export function addEntry(userId: string, target: MemoryScope, content: string): MemoryOpResult {
   assertMemoryUserId(userId);
+  if ((target === 'user' || target === 'memory') && hasMemoryMigrationEvidence(userId, target))
+    return buildResult(userId, target, false, 'migrated_memory_requires_transaction');
   const trimmed = content.trim();
   if (!trimmed) return buildResult(userId, target, false, 'empty content');
 
@@ -667,6 +756,8 @@ export function addAgentEntry(userId: string, agentId: string, content: string):
 /** Shared-MEMORY production callers use `replaceEntryTransactional`. */
 export function replaceEntry(userId: string, target: MemoryScope, oldText: string, content: string): MemoryOpResult {
   assertMemoryUserId(userId);
+  if ((target === 'user' || target === 'memory') && hasMemoryMigrationEvidence(userId, target))
+    return buildResult(userId, target, false, 'migrated_memory_requires_transaction');
   const trimmed = content.trim();
   if (!trimmed) return buildResult(userId, target, false, 'empty content');
 
@@ -767,6 +858,8 @@ export function replaceAgentEntry(userId: string, agentId: string, oldText: stri
 /** Shared-MEMORY production callers use `removeEntryTransactional`. */
 export function removeEntry(userId: string, target: MemoryScope, oldText: string): MemoryOpResult {
   assertMemoryUserId(userId);
+  if ((target === 'user' || target === 'memory') && hasMemoryMigrationEvidence(userId, target))
+    return buildResult(userId, target, false, 'migrated_memory_requires_transaction');
   const filePath = fileForTarget(userId, target);
   const limit = limitForTarget(target);
   if (target === 'memory') {
@@ -1000,6 +1093,8 @@ export function listAgentEntries(userId: string, agentId: string): MemoryOpResul
  * `clearMemoryAndInvalidateCognition`. */
 export function clearMemory(userId: string, target: MemoryScope): ClearMemoryResult {
   assertMemoryUserId(userId);
+  if ((target === 'user' || target === 'memory') && hasMemoryMigrationEvidence(userId, target))
+    return buildResult(userId, target, false, 'migrated_memory_requires_transaction');
   const filePath = fileForTarget(userId, target);
   const detachedCognitionSourceIds = target === 'memory'
     ? Array.from(new Set(loadMemoryRecords(filePath).flatMap((record) => record.sources.map((source) => source.sourceId))))
@@ -1109,6 +1204,30 @@ function escapePromptDataForBlock(value: unknown): string {
     .replace(/[<>&]/g, (char) => ({ '<': '\\u003c', '>': '\\u003e', '&': '\\u0026' })[char] || char);
 }
 
+function hasIndependentUserProfileRecords(userId: string): boolean {
+  try {
+    const loaded = loadMemoryRecordsWithStatus(userProfileFile(userId));
+    const degraded = new Set(loaded.degradedRecordIds || []);
+    return loaded.records.some((record) => !degraded.has(record.recordId)
+      && (record.independent || record.sources.length === 0) && Boolean(record.text.trim()));
+  } catch {
+    // 读不到时按已迁移处理：宁可少注入，也不让状态不明的旧文件绕过新主档。
+    return false;
+  }
+}
+
+function loadOntologySharedMemoryEntries(userId: string): MemoryEntry[] {
+  try {
+    if (!readMigratedMemoryAuthority(userId, 'memory')?.facts.length) return [];
+    return readOntologySharedFacts(userId)
+      .filter((text) => !isPromptInjectionQuarantined(text, { userId, surface: 'profile-memory' }))
+      .map((text) => ({ text }));
+  } catch {
+    // 共享事实本体读不到时按空处理，不回退旧文件绕过迁移后的主档。
+    return [];
+  }
+}
+
 /** Keep independent migration-era notes available while treating linked
  * cognition mirrors as controlled by their owning asset. When the asset
  * profile is authoritative (or its read failed), only independent records
@@ -1170,9 +1289,12 @@ export function formatForSystemPrompt(
   assetProfileSourceBlocksFallback = false,
 ): string {
   const profileFromAssets = assetProfileSourceBlocksFallback || assetProfileEntries.length > 0;
-  const legacyUserEntries = loadPromptMemoryEntries(
-    userProfileFile(userId), activeCognitionSourceIds, profileFromAssets,
-  );
+  // USER.md 独立条目迁入个人断言后停读；迁移尚未执行时继续兼容读取。
+  const userProfileMigrated = hasMemoryMigrationEvidence(userId, 'user')
+    || !hasIndependentUserProfileRecords(userId);
+  const legacyUserEntries = userProfileMigrated
+    ? []
+    : loadPromptMemoryEntries(userProfileFile(userId), activeCognitionSourceIds, profileFromAssets);
   // 资产画像条目（asset statements）与晋升投影链同一注入面纪律：
   // ①同段注入门——命中注入措辞（零宽归一化后判定）即隔离该条目，不进
   //   system prompt（候选/资产正文是待审或用户权威内容，写入侧按设计放行，
@@ -1188,9 +1310,9 @@ export function formatForSystemPrompt(
   // Mixed migration is intentional: independent legacy notes stay available
   // until each item is migrated, while source-linked mirrors are only read
   // from their authoritative, status- and scope-checked asset.
-  const sharedEntries = loadPromptMemoryEntries(
-    userMemoryFile(userId), activeCognitionSourceIds, profileFromAssets,
-  );
+  const sharedEntries = hasMemoryMigrationEvidence(userId, 'memory')
+    ? loadOntologySharedMemoryEntries(userId)
+    : loadPromptMemoryEntries(userMemoryFile(userId), activeCognitionSourceIds, profileFromAssets);
   // 空间级记忆：新落点 `spaces/<sid>/MEMORY.md`；旧项目文件（`projects/<pid>/MEMORY.md`）
   // 仅在新落点不存在时作读侧兼容回退（旧数据可能只有项目文件）。
   // 空文件表示用户已清空当前 Space 记忆，必须阻止旧 Project 内容复活；旧文件仍保留在原处。
@@ -1225,12 +1347,30 @@ export function formatForSystemPrompt(
     }
   } catch { /* 模板画像读不到不阻塞背景块 */ }
   try {
-    const legacyRoleTemplate = [
-      ...loadMemoryRecords(userProfileFile(userId)),
-      ...loadMemoryRecords(userMemoryFile(userId)),
-    ]
-      .filter((record) => record.sources.some((source) => source.kind === 'role_template'))
-      .map(({ text }) => ({ text }));
+    const legacyRoleTemplate = (['user', 'memory'] as const).flatMap((scope) => {
+      const records = loadMemoryRecords(fileForTarget(userId, scope));
+      const migratedOriginals = new Set<string>();
+      let unknownOriginalAuthority = false;
+      try {
+        const authority = readMigratedMemoryAuthority(userId, scope);
+        for (const mapping of authority?.ledger.mappings || []) {
+          migratedOriginals.add(mapping.sourceId);
+          // V1 identifies targets but cannot bind an original header record.
+          // Independent dual-source records must not fall back in that case.
+          if (mapping.sourceId.startsWith('v1:')) unknownOriginalAuthority = true;
+        }
+      } catch { unknownOriginalAuthority = true; }
+      return records.filter((record) => {
+        if (!record.sources.some((source) => source.kind === 'role_template')) return false;
+        // Retained bytes are evidence, not another prompt authority. Mapped
+        // originals (including corrected/archived roots) render only through
+        // the canonical profile/shared paths above, with their successors.
+        if (migratedOriginals.has(`record:${record.recordId}`)) return false;
+        // A missing/bad/pending ledger cannot authorize independent originals
+        // to bypass canonical lifecycle. Pure roles were never import inputs.
+        return !(unknownOriginalAuthority && record.independent);
+      }).map(({ text }) => ({ text }));
+    });
     for (const entry of legacyRoleTemplate) {
       if (seenRoleTemplateText.has(entry.text)) continue;
       seenRoleTemplateText.add(entry.text);

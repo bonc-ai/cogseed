@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({ candidate: vi.fn(), asset: vi.fn(), conversation: vi.fn(), messages: vi.fn(), enabled: vi.fn(), located: vi.fn() }));
 vi.mock('../../../../src/main/features/recall/source-locator', () => ({ readLocatedSource: mocks.located }));
 vi.mock('../../../../src/main/features/recall/candidate-service', () => ({ readRecallCandidate: mocks.candidate }));
-vi.mock('../../../../src/main/features/recall/asset-service', () => ({ readAbilityAsset: mocks.asset }));
+vi.mock('../../../../src/main/features/cognition/knowledge-service', () => ({ readKnowledgeRecord: mocks.asset }));
 vi.mock('../../../../src/main/features/chats', () => ({ getConversation: mocks.conversation, getMessages: mocks.messages }));
 vi.mock('../../../../src/main/features/recall/source-control', () => ({ isCognitionSourceEnabled: mocks.enabled }));
 import { readReviewEvidence } from '../../../../src/main/features/recall/review-evidence';

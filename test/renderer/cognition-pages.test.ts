@@ -7,7 +7,7 @@ import { describe, expect, it } from 'vitest';
 // 2026-10-07 旧模块 personal-ontology.js 随停驻页退役删除——同名懒加载组只余
 // personal-context-review.js，手动沉淀模块已下线。
 // ─────────────────────────────────────────────────────────────────────────────
-describe('cognition-assets 页签结构(认知树灰色占位 + 四个并列入口)', () => {
+describe('cognition-assets 页签结构(四个并列入口)', () => {
   const core2 = readFileSync(resolve(__dirname, '../../src/renderer/modules/cognition-assets/core.js'), 'utf8');
   const views2 = readFileSync(resolve(__dirname, '../../src/renderer/modules/cognition-assets/views.js'), 'utf8');
   const html2 = readFileSync(resolve(__dirname, '../../src/renderer/index.html'), 'utf8');
@@ -24,39 +24,37 @@ describe('cognition-assets 页签结构(认知树灰色占位 + 四个并列入�
     return tabs;
   }
 
-  it('TABS 保持认知树灰色占位 + 四个并列入口，顺序固定', () => {
+  it('TABS 保持五个并列入口，顺序固定', () => {
     // 2026-11-04：本体与我的认知是并列知识层，不再设「个人本体」父级分组。
-    // 2026-11-06：认知树恢复为 disabled 占位页签；tree 路由仍归一到我的认知。
+    // 2026-11-26：认知树回到第一位，运行总控台与审批换位；总控台顶部保留现状摘要。
     const tabs = parseTabs(core2);
-    expect(tabs.map((t) => t.id)).toEqual(['tree', 'ontology', 'overview', 'activity', 'settings']);
+    expect(tabs.map((t) => t.id)).toEqual(['tree', 'settings', 'activity', 'ontology', 'skill']);
     expect(tabs.map((t) => t.titleKey)).toEqual([
-      'cognition.tab_tree', 'cognition.tab_ontology', 'cognition.tab_overview',
-      'cognition.tab_activity', 'cognition.tab_settings',
+      'cognition.tab_tree', 'cognition.tab_control', 'cognition.tab_approval',
+      'cognition.tab_ontology', 'cognition.tab_skill',
     ]);
     expect(views2).not.toContain('ca-tabs-group');
+    expect(views2).toContain('viewSkillHome');
+    expect(views2).toContain('overviewSummaryHtml');
+    expect(views2).toContain('viewTree');
+    expect(views2).toContain('tree-art');
+    expect(views2).not.toContain('treeFigure');
+    expect(core2).toContain("'cognition.tab_skill'");
   });
 
-  it('默认路由是我的认知，旧树深链归一且详情键保留', () => {
-    expect(core2).toContain("route: { name: 'overview'");
-    expect(core2).toContain("Object.assign({ name: 'overview'");
-    expect(core2).toContain("if (legacyName === 'tree') target = Object.assign({}, target, { name: 'overview' })");
+  it('默认路由是运行总控台，认知树是独立页签', () => {
+    expect(core2).toContain("route: { name: 'settings'");
+    expect(core2).not.toContain("legacyName === 'tree'");
+    expect(views2).not.toContain("route.name === 'tree') route = Object.assign({}, route, { name: 'settings' })");
+    expect(views2).toContain("else if (route.name === 'tree') body = viewTree(route);");
+    expect(core2).toContain("if (route.name === 'tree') return ['ontology', 'summarySkills', 'captures', 'sources']");
+    expect(views2).toContain('${overviewSummaryHtml()}');
     // 深链兼容:既有详情路由键一个都不能少(资产/候选/整理/版本/KSTAR)。
-    for (const key of ['assetId', 'candidateId', 'captureId', 'assetVersionId', 'kstarEpisodeId', 'assetEdit']) {
+    for (const key of ['assetId', 'candidateId', 'captureId', 'kstarEpisodeId']) {
       expect(core2).toContain(`${key}: ''`);
     }
-    // 旧路由名在 router.go 入栈前归一(organize/organize-settings/experiences)。
+    // 旧路由名在 router.go 入栈前归一(organize/organize-settings)。
     expect(core2).toContain("legacyName === 'organize-settings'");
-  });
-
-  it('认知树是独立页面,overview 列表不内嵌树图', () => {
-    expect(views2).toContain('function viewTree(');
-    expect(views2).toContain("route.name === 'tree'");
-    expect(views2).toContain('function viewOntology(');
-    // viewOverview 函数体内不调用 treeBlocks——树整卡是独立页。
-    const start = views2.indexOf('function viewOverview');
-    const end = views2.indexOf('\n  function ', start + 10);
-    const overviewBlock = views2.slice(start, end);
-    expect(overviewBlock).not.toContain('treeBlocks(');
   });
 
   it('页面壳只建一次:持久壳 + 内容区局部重绘(旧停驻页已退役)', () => {
@@ -68,15 +66,20 @@ describe('cognition-assets 页签结构(认知树灰色占位 + 四个并列入�
     expect(html2).not.toContain('id="panel-personal-ontology"');
     expect(core2).not.toContain('ca-ontology-parking');
     expect(core2).toContain("await load('cognition-ontology')");
-    expect(core2).toContain('mountCognitionOntology(mount, options)');
+    expect(core2).toContain('mountCognitionOntology(mount, resolved)');
     expect(core2).not.toContain('renderPersonalOntology()');
     expect(core2).not.toContain('refreshPersonalOntology');
+  });
+
+  it('本体挂载点直接作为整页高度容器的子项，避免多包一层无高度约束的 div', () => {
+    expect(views2).toContain(`return '<div id="ca-ontology-mount" class="ca-ontology-mount"></div>';`);
+    expect(views2).not.toContain(`'<div><div id="ca-ontology-mount"`);
   });
 
   it('页签标题四语齐全', () => {
     for (const locale of ['zh', 'en', 'ja', 'pt'] as const) {
       const table = JSON.parse(readFileSync(resolve(__dirname, `../../src/renderer/locales/${locale}.json`), 'utf8'));
-      for (const key of ['cognition.tab_tree', 'cognition.tab_ontology', 'cognition.tab_overview', 'cognition.tab_activity', 'cognition.tab_settings']) {
+      for (const key of ['cognition.tab_tree', 'cognition.tab_approval', 'cognition.tab_control', 'cognition.tab_ontology', 'cognition.tab_skill']) {
         expect(table[key], `${locale}:${key}`).toBeTruthy();
       }
     }
@@ -95,12 +98,14 @@ describe('cognition-assets a11y(Phase 10)', () => {
     expect(app3).toContain("event.target.closest('.ca-tab')");
   });
 
-  it('内容区重绘后焦点不落 body:按特征找回或回落首个可聚焦控件', () => {
+  it('内容区重绘后焦点不落 body:详情卡内按特征找回，关闭后回列表', () => {
     expect(app3).toContain('#ca-scroll');
     expect(app3).toMatch(/preventScroll/);
     expect(app3).toContain('data-go-asset="${CSS.escape');
-    // Drawer 打开时回落范围收敛到 drawer，找不到再回全域首个可聚焦控件。
-    expect(app3).toContain("first('button, [role=\"button\"]')");
-    expect(app3).toContain('const scope = drawer || scroll');
+    expect(app3).toContain("first(scroll, 'button, [role=\"button\"]')");
+    expect(app3).toContain("document.querySelector('.ca-activity-modal-overlay [role=\"dialog\"]')");
+    expect(app3).toContain('hadActivityDetail');
+    expect(app3).toContain('const activityPanel = root.querySelector(');
+    expect(app3).toContain('syncActivityModal');
   });
 });

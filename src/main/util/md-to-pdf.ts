@@ -244,6 +244,9 @@ export interface HtmlToPdfOpts {
   pageSize?: 'A4' | 'A3' | 'Letter' | 'Legal' | 'Tabloid';
   landscape?: boolean;
   footerText?: string;
+  signal?: AbortSignal;
+  /** Host handshake immediately before writing final bytes, after cancellable rendering. */
+  beginAtomicCommit?: () => void;
 }
 
 /**
@@ -256,42 +259,65 @@ export async function htmlToPdf(
   outputPath: string,
   opts: HtmlToPdfOpts = {},
 ): Promise<string> {
-  const electron = await import('electron');
-  const BrowserWindow = (electron as unknown as { BrowserWindow: any }).BrowserWindow;
-  if (!BrowserWindow) {
-    throw new Error('Electron BrowserWindow unavailable (must run in main process)');
-  }
-
-  const win = new BrowserWindow({
-    show: false,
-    webPreferences: hardenedWebPreferences(),
+  opts.signal?.throwIfAborted();
+  let onAbort!: () => void;
+  const aborted = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(opts.signal!.reason);
   });
+  opts.signal?.addEventListener('abort', onAbort, { once: true });
+  const prepare = <T>(operation: () => Promise<T>): Promise<T> => {
+    opts.signal?.throwIfAborted();
+    return Promise.race([operation(), aborted]);
+  };
+  let win: any;
+  let removeLoadListeners = () => {};
 
   try {
+    const electron = await prepare(() => import('electron'));
+    const BrowserWindow = (electron as unknown as { BrowserWindow: any }).BrowserWindow;
+    if (!BrowserWindow) {
+      throw new Error('Electron BrowserWindow unavailable (must run in main process)');
+    }
+    opts.signal?.throwIfAborted();
+    win = new BrowserWindow({
+      show: false,
+      webPreferences: hardenedWebPreferences(),
+    });
     const printableHtml = opts.footerText ? injectPrintFooter(html, opts.footerText) : html;
     const dataUrl = `data:text/html;charset=utf-8;base64,${Buffer.from(printableHtml, 'utf8').toString('base64')}`;
     const loaded = new Promise<void>((resolve, reject) => {
-      win.webContents.once('did-finish-load', () => resolve());
-      win.webContents.once('did-fail-load', (_e: unknown, _code: number, desc: string) =>
-        reject(new Error(`did-fail-load: ${desc}`)),
-      );
+      const onLoaded = () => resolve();
+      const onFailed = (_e: unknown, _code: number, desc: string) => reject(new Error(`did-fail-load: ${desc}`));
+      removeLoadListeners = () => {
+        win.webContents.removeListener?.('did-finish-load', onLoaded);
+        win.webContents.removeListener?.('did-fail-load', onFailed);
+      };
+      win.webContents.once('did-finish-load', onLoaded);
+      win.webContents.once('did-fail-load', onFailed);
     });
-    await win.loadURL(dataUrl);
-    await loaded;
-    await win.webContents.insertCSS(PDF_PRINT_COLOR_CSS, { cssOrigin: 'user' });
+    // Observe both promises together: destroying an aborted window may also
+    // reject loadURL or emit did-fail-load after the cancellation race settles.
+    await prepare(() => Promise.all([win.loadURL(dataUrl), loaded]));
+    await prepare(() => win.webContents.insertCSS(PDF_PRINT_COLOR_CSS, { cssOrigin: 'user' }));
 
-    const pdfBuffer: Buffer = await win.webContents.printToPDF({
+    const pdfBuffer = await prepare<Buffer>(() => win.webContents.printToPDF({
       pageSize: opts.pageSize ?? 'A4',
       landscape: opts.landscape === true,
       printBackground: true,
-    });
+    }));
 
     const absOut = path.resolve(outputPath);
-    await fs.mkdir(path.dirname(absOut), { recursive: true });
+    await prepare(() => fs.mkdir(path.dirname(absOut), { recursive: true }));
+    opts.signal?.throwIfAborted();
+    opts.beginAtomicCommit?.();
+    // No abort race beyond this point: preserve the actual write outcome and
+    // let the caller record onFileWritten even if cancellation arrives now.
     await fs.writeFile(absOut, pdfBuffer);
     return absOut;
   } finally {
-    try { win.destroy(); } catch { /* best effort */ }
+    opts.signal?.removeEventListener('abort', onAbort);
+    removeLoadListeners();
+    try { win?.destroy(); } catch { /* best effort */ }
   }
 }
 
@@ -301,6 +327,7 @@ export async function markdownToPdf(
   outputPath: string,
   opts: HtmlToPdfOpts & MarkdownToHtmlOpts = {},
 ): Promise<string> {
+  opts.signal?.throwIfAborted();
   const html = markdownToHtml(md, { ...(opts.title ? { title: opts.title } : {}) });
   return htmlToPdf(html, outputPath, opts);
 }

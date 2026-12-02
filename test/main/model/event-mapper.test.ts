@@ -168,15 +168,41 @@ describe('event-mapper › tool_start / tool_end emit a single structured event'
       { type: 'done', result: { text: '', meta: { error: null } } },
     ]);
 
+    // 早启动只带流式解析到的 path 片段；真正的 tool_start 必须补发一条
+    // correction，否则渲染层的动作摘要永远停在截断值（"已修改 /"）。
     const starts = out.filter((e) => e.type === 'event' && e.event?.data?.phase === 'start');
-    expect(starts).toHaveLength(1);
+    expect(starts).toHaveLength(2);
     expect(starts[0].event.stream).toBe('tool');
     expect(starts[0].event.data.name).toBe('write_file');
     expect(starts[0].event.data.arguments).toEqual({ path: 'notes/report.md' });
+    expect(starts[0].event.data.correction).toBeUndefined();
+    expect(starts[1].event.data.name).toBe('write_file');
+    expect(starts[1].event.data.arguments).toEqual({ path: 'notes/report.md', content });
+    expect(starts[1].event.data.correction).toBe(true);
     const endIdx = out.findIndex((e) => e.type === 'event' && e.event?.data?.phase === 'end');
     const startIdx = out.findIndex((e) => e.type === 'event' && e.event?.data?.phase === 'start');
     expect(startIdx).toBeGreaterThanOrEqual(0);
     expect(endIdx).toBeGreaterThan(startIdx);
+  });
+
+  it('a path streamed as "/" is corrected by the full tool_start arguments', async () => {
+    const full = { path: '/Users/wu/work/ux-walkthrough.md', content: 'title\ndate\npurpose' };
+    const out = await collect([
+      { type: 'tool_delta', name: 'write_file', id: 'c-write-slash', inputDelta: '{"path":"/' },
+      { type: 'tool_delta', name: 'write_file', id: 'c-write-slash', inputDelta: 'Users/wu/work/ux-walkthrough.md","content":"' },
+      { type: 'tool_start', name: 'write_file', id: 'c-write-slash', input: full },
+      { type: 'tool_end', name: 'write_file', id: 'c-write-slash', result: 'File written: /Users/wu/work/ux-walkthrough.md' },
+      { type: 'done', result: { text: '', meta: { error: null } } },
+    ]);
+
+    const starts = out.filter((e) => e.type === 'event' && e.event?.data?.phase === 'start');
+    expect(starts).toHaveLength(2);
+    // 早启动拿到的是流式截断值——线上摘要显示「已修改 /」的来源就在这里。
+    expect(starts[0].event.data.arguments).toEqual({ path: '/' });
+    expect(starts[0].event.data.correction).toBeUndefined();
+    // 完整入参随后补发，renderer 按同一工具覆盖摘要。
+    expect(starts[1].event.data.correction).toBe(true);
+    expect(starts[1].event.data.arguments).toEqual(full);
   });
 
   it('read_file of marketplace SKILL.md carries the display name without another skill scan', async () => {

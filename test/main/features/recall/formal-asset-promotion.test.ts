@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { validatePromotionByAssetType } from '../../../../src/main/features/recall/formal-assets/promotion';
+import { validatePromotionByAssetType } from '../../../../src/main/features/cognition/candidate-rules';
 
 const base = { suggestedScope: 'review', suggestedAction: 'create' as const };
 

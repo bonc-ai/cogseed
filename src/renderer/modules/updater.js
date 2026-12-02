@@ -106,6 +106,10 @@
     // 静默安装的本地瞬时状态：'' | 'installing'。成功路径上主进程几乎立刻退出，
     // 等不到后续状态推送，所以「正在重启并安装」必须由渲染层自己保持。
     installPhase: '',
+    // 自动更新（Squirrel）上一次「重启并安装」没有生效的记录（主进程投影为
+    // { version }）。它不是本地猜测：主进程在退出前落盘、启动时按运行版本判定，
+    // 只有确实没装上时才会给出。
+    autoInstallPending: null,
   };
 
   // ── helpers ────────────────────────────────────────────────────────────
@@ -263,9 +267,21 @@
    */
   function _installActionState() {
     const installing = _state.installPhase === 'installing';
+    // 「自动更新上次没装成」优先于引导自检的通用提示：它带的是这次真正的原因
+    // （Squirrel 的替换被取消）和唯一有意义的动作（重新下载并安装），而
+    // boot_guard.install_missed 的措辞属于 Windows 助手那条通道。
+    const autoPending = _state.autoInstallPending;
     const notice = installing
       ? { key: 'updates.install.in_progress', vars: {}, blocking: false, hidesInstallAction: false }
-      : bootGuardNoticeFor(_state.bootGuard, _state.install);
+      : (autoPending
+        ? {
+          key: 'updates.auto_install_pending',
+          vars: { version: autoPending.version },
+          blocking: false,
+          hidesInstallAction: false,
+          action: 'auto_retry',
+        }
+        : bootGuardNoticeFor(_state.bootGuard, _state.install));
     const action = installActionFor({
       platform: installPlatformFor(typeof navigator !== 'undefined' ? navigator : null),
       // 只有主进程算出的 install_ready 才算「校验通过的安装包已就绪」。
@@ -376,6 +392,13 @@
       row.hidden = true; // 开发模式：不展示自动更新行，走 v1 手动流程
       return;
     }
+    // 上一次安装没生效时整行让位：这一行只会渲染「已是最新版本 / 正在检查」——
+    // 和「上次没装成」互相矛盾。真正该让用户看到的说明在 notice 行，动作也在那里。
+    if (_state.autoInstallPending) {
+      row.hidden = true;
+      btn.hidden = true;
+      return;
+    }
     row.hidden = false;
     const keyFor = {
       idle: 'settings.updates.auto.up_to_date',
@@ -451,6 +474,7 @@
     const row = _id('updater-notice-row');
     const text = _id('updater-notice-text');
     if (!row || !text) return;
+    _renderNoticeAction(notice);
     if (!notice || !notice.key) {
       row.hidden = true;
       text.textContent = '';
@@ -460,6 +484,32 @@
     text.textContent = t(notice.key, notice.vars || {});
     text.className = 'settings-updater-status'
       + (notice.blocking ? ' settings-updater-status-error' : '');
+  }
+
+  /**
+   * 说明行里的动作（目前只有「自动更新上次没装成 → 重新下载并安装」）。
+   *
+   * 按钮由共享 `uiButton()` 生成后注入空容器：本模块的裸控件冻结基线是 0
+   * （见 test/renderer/shared-ui-adoption-guard.test.ts），页面里不写死按钮。
+   * 与安装入口同样的规矩——只在真的重建了节点时才绑定，否则一次点击触发多层。
+   */
+  function _renderNoticeAction(notice) {
+    const slot = _id('updater-notice-actions');
+    if (!slot) return;
+    const wanted = !!notice && notice.action === 'auto_retry' && typeof uiButton === 'function';
+    const html = wanted
+      ? uiButton({
+        // 复用「检查更新」这条既有文案：这个动作就是再检查一次（并重新下载），
+        // 换成新词反而让用户以为有第三条通道。
+        label: t('settings.updates.check'),
+        role: 'secondary',
+        size: 'sm',
+        attrs: { id: 'updater-notice-retry-btn' },
+      })
+      : '';
+    if (html === slot.innerHTML) return;
+    slot.innerHTML = html;
+    _bindClick('updater-notice-retry-btn', () => { void _retryAutoInstall(); });
   }
 
   function _renderAll() {
@@ -512,6 +562,11 @@
     // 原样保留 null，绝不折算成「健康」。
     _state.bootGuard = res.boot_guard || null;
     _state.install = (res.state && res.state.install) || null;
+    // 自动更新上一次安装是否生效：主进程只在「记录的目标版本还没跑起来」时给出，
+    // null 表示没有待确认的安装（不是「已装好」——那是版本号自己说明的事）。
+    _state.autoInstallPending = res.auto_install && res.auto_install.version
+      ? { version: res.auto_install.version }
+      : null;
     const versionLabel = _id('updater-current-version');
     if (versionLabel) {
       versionLabel.textContent = t('settings.updates.current_version', {
@@ -591,6 +646,30 @@
       }
       _renderAll();
     } catch (err) {
+      _setStatus('settings.updates.error', { message: _friendlyError(err && err.message) }, 'error');
+    }
+  }
+
+  /**
+   * 「重新检查更新」：自动更新上一次安装没有生效时，用户明确选择再试一次。
+   *
+   * 这一步的代价是整包重下（Squirrel 没有续传），所以它只由用户点击触发；主进程
+   * 会先清掉那条未生效记录（不清的话下次启动仍会被抑制），再发起检查。
+   */
+  async function _retryAutoInstall() {
+    _setStatus('settings.updates.checking');
+    _renderAll();
+    try {
+      const res = await window.cogseed.invoke('updates.autoRetry', {});
+      // 记录已在主进程清掉：本地不要再留一份，否则说明行会一直挂着。
+      _state.autoInstallPending = null;
+      if (res && res.status) {
+        _state.autoStatus = res.status;
+        _renderAll();
+      }
+      await _refreshSettings();
+    } catch (err) {
+      _updLog.warn('updates.autoRetry failed', { error: err && err.message });
       _setStatus('settings.updates.error', { message: _friendlyError(err && err.message) }, 'error');
     }
   }

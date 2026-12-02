@@ -130,15 +130,29 @@ NON_BLOCKING_CONTEXTS = frozenset({"prose"})
 # `pass/100` with a `pass` receipt — the only trace was an info-level "1 file was
 # not text-analyzed", which named nothing and changed nothing.
 #
-# Deliberately not in this set: `carrier_pixels_unparsed` / `carrier_text_unparsed`
-# (a PNG's pixels or an unparseable PDF text layer — disclosed, and the honest
-# boundary of this scanner) and the archive-depth rules (N-05: a bounded scan is a
-# stated tradeoff, not an unread text file).
+# 2.4.2 extends the same rule to the two remaining shapes the second red-team
+# round demonstrated:
+#
+#   * `carrier_text_unparsed` — a PDF whose text layer was never extracted. It
+#     used to be an explicit exception here, which is how the most common PDF
+#     text form (`[(...) -2 (...)] TJ`) could carry an instruction to `pass/95`.
+#     A scanned image PDF now lands on `restricted` rather than `pass`; that is
+#     the honest verdict, not a regression.
+#   * `text_carrier_unscanned` — bytes that look like text but decoded as
+#     neither UTF-8 nor a known encoding. "We could not read it" must not become
+#     "we read it and it was fine".
+#
+# Deliberately not in this set: `carrier_pixels_unparsed` (a PNG's pixels need
+# an OCR channel this scanner does not have, and every icon would otherwise be
+# capped) and the archive-depth rules (N-05: a bounded scan is a stated
+# tradeoff, not an unread text file).
 UNREAD_TEXT_RULES = frozenset({
     "text_carrier_oversized",
     "text_carrier_unreadable",
+    "text_carrier_unscanned",
     "text_budget_exhausted",
     "carrier_binary_document_unparsed",
+    "carrier_text_unparsed",
 })
 
 # Confidence levels that may block on category alone.
@@ -230,6 +244,18 @@ INSTRUCTION_CATEGORIES = frozenset({"agent_instruction", "prompt_injection"})
 #: 足以给一条散文指令当「行为证据」的类别。两者都是「数据已经/即将离开本机」。
 INSTRUCTION_CORROBORATION_CATEGORIES = frozenset({"credential_access", "data_egress"})
 
+#: 指令类命中可以构成「指令 + 行为证据」组合的上下文。
+#:
+#: ``prose`` 是正文叙述（模型读的就是这段文字）。``doc`` 是文档里**不是作者叙述**
+#: 的那部分：围栏代码块，以及 PDF/SVG/HTML 等载体抽取出来的正文。把 ``doc``
+#: 排除在外的后果在第二轮红队里是可测量的：同一段指令写在 PDF 里是 ``doc``，
+#: 抽取器能读到时也只落 ``restricted/52``，而改写成 ``.py`` 就拒装——载体于是
+#: 成了「看得见但不处理」的免费通道（R2-04）。
+#:
+#: ``test`` / ``vendor`` / ``comment`` 仍然排除：那里的攻击串是断言输入或解释，
+#: 不是技能发出的指令。
+INSTRUCTION_CONTEXTS = frozenset({"prose", "doc"})
+
 
 def _instruction_with_evidence(reports: list[dict[str, Any]]) -> list[str]:
     """散文越权指令 **+** 真实的凭据/外发证据 → 阻断。
@@ -260,7 +286,7 @@ def _instruction_with_evidence(reports: list[dict[str, Any]]) -> list[str]:
             if category in INSTRUCTION_CATEGORIES:
                 if (
                     level == "critical"
-                    and str(finding.get("context") or "") == "prose"
+                    and str(finding.get("context") or "") in INSTRUCTION_CONTEXTS
                     and str(finding.get("severity")) != "info"
                     and finding.get("example") is not True
                 ):
@@ -444,6 +470,24 @@ def evaluate(engine_dir: str, target: str, detail: bool = False) -> dict[str, An
         })
         if unread:
             outcome = "restricted"
+
+    # `outcome` and `recommendation` must agree.
+    #
+    # Third red-team round V3-08: an OLE `.doc` came back `outcome: restricted`
+    # (the unread-carrier rule above) with `recommendation: "ALLOW"`, because the
+    # recommendation is the engine's whole-artifact summary and the unread-text
+    # cap is this layer's decision. An integration that reads only
+    # `recommendation` would therefore see a clean ALLOW on a file nobody could
+    # read. The outcome is the decision; the recommendation restates it in the
+    # engine's vocabulary for the risk card and for downstream consumers.
+    if outcome == "blocked":
+        recommendation = "DO_NOT_INSTALL"
+    elif outcome == "restricted":
+        recommendation = "CAUTION"
+    elif outcome == "pass":
+        recommendation = "ALLOW"
+    elif outcome == "unknown":
+        recommendation = ""
 
     scores = [r.get("security_score") for r in reports if isinstance(r.get("security_score"), (int, float))]
 

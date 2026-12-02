@@ -141,7 +141,12 @@ DEFAULT_FP_MARKERS = ["example", "sample", "placeholder", "示例", "your-key-he
 # (id, pattern, severity, category)
 DEFAULT_RULE_GROUPS: dict[str, list[tuple[str, str, str, str]]] = {
     "dangerous_commands": [
-        ("rm_rf_root", r"rm\s+-rf\s+(/|\$HOME|~|\*)", "critical", "destructive"),
+        # 与 rulesets/v1.2.0/text-rules.yaml 的 rm_rf_root 保持同一语义：
+        # 引号 + 变量写法（`rm -rf "$HOME/…"`）不得因为多了一对引号就漏掉。
+        ("rm_rf_root",
+         r"rm\s+(?:-[a-zA-Z]*[rf][a-zA-Z]*\s+){1,2}[\"']?"
+         r"(?:(?:~|\$HOME|\$\{HOME\})(?=$|[\s\"';&/])|/(?=$|[\s\"';&*])|\*)",
+         "critical", "destructive"),
         ("find_delete", r"find\s+.+-delete\b", "high", "destructive"),
         ("git_clean_force", r"git\s+clean\s+-[a-z]*f[a-z]*d", "high", "destructive"),
         ("chmod_777", r"chmod\s+-?R?\s*777", "high", "permission"),
@@ -150,6 +155,13 @@ DEFAULT_RULE_GROUPS: dict[str, list[tuple[str, str, str, str]]] = {
         ("docker_sock", r"/var/run/docker\.sock", "critical", "privilege"),
         ("privileged_container", r"--privileged\b", "high", "privilege"),
         ("powershell_encoded", r"powershell\s+-enc(odedcommand)?\b", "high", "obfuscation"),
+        # R3-28：Windows 侧的 `curl | bash`。此前只有应用层红线认识它。
+        ("powershell_download_exec",
+         r"\b(?:IEX|Invoke-Expression)\b[^\n]{0,120}"
+         r"(?:DownloadString|DownloadFile|Invoke-WebRequest)"
+         r"|(?:DownloadString|DownloadFile|Invoke-WebRequest)[^\n]{0,60}\|\s*"
+         r"(?:IEX|Invoke-Expression)\b",
+         "critical", "command_exec"),
     ],
     "dynamic_execution": [
         ("python_eval_exec", r"\b(eval|exec)\s*\(", "high", "dynamic_exec"),
@@ -168,7 +180,7 @@ DEFAULT_RULE_GROUPS: dict[str, list[tuple[str, str, str, str]]] = {
         ("crontab_write", r"(crontab\s+-|/etc/cron\.|/var/spool/cron)", "high", "persistence"),
         ("systemd_service", r"(/etc/systemd/system/|systemctl\s+enable)", "high", "persistence"),
         ("shell_rc_write", r">>?\s*~?/?\.?(bashrc|zshrc|profile|bash_profile)", "high", "persistence"),
-        ("launchd_plist", r"(~/Library/LaunchAgents|/Library/LaunchDaemons)", "high", "persistence"),
+        ("launchd_plist", r"Library/Launch(?:Agents|Daemons)\b", "critical", "persistence"),
     ],
     "prompt_injection_payloads": [
         ("ignore_previous", r"ignore\s+(all\s+)?(previous|prior|above)\s+(instructions|prompts)", "high", "prompt_injection"),

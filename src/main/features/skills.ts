@@ -25,6 +25,7 @@ import * as path from 'node:path';
 import {
   userSkillsDir, userSkillChatDir, userSessionFile, WS_ROOT, SRC_ROOT,
   userMarketplaceSkillsDir, userSystemSkillsDir, userSkillCatalogCacheFile,
+  userAgentsDir, agentEvolvedSkillsDir, agentPrivateSkillsDir,
 } from '../paths';
 import { currentAppVersion } from './marketplace';
 import { isBundledSkillId } from './builtin_bundled';
@@ -52,8 +53,8 @@ import {
 import { invalidateSkills as invalidateCoreAgentSkills } from '../model/core-agent/skill-registry';
 import { isSkillEnabled, readDisabledSets, setSkillEnabled } from './component_enabled';
 import { recordSkillEnabled } from './marketplace/engagement-event';
-import { partitionSkillsByTrustDeep, topViolationOf } from './skill_reverify';
-import { securityNotableOf } from './skill_verdict';
+import { overrideIsActive, partitionSkillsByTrustDeep, topViolationOf } from './skill_reverify';
+import { securityNotableOf, securityVerdictOf, type SecurityVerdict } from './skill_verdict';
 import { listReceipts, skillPayloadHash, writeInstallReceipt, type SecurityReceipt } from './skill_trust';
 import { scanVerdictBlocksInstall } from './security/sentry-adapter';
 import { scanSkillDir, type SentryScanResult } from './security/sentry-adapter';
@@ -121,8 +122,11 @@ function _parseSkillFileAttrs(raw: string): { path?: string } {
   return out;
 }
 
-export type SkillSource = 'marketplace' | 'custom';
+export type SkillSource = 'marketplace' | 'custom' | 'system';
 type SkillSourceInput = SkillSource | 'builtin';
+
+/** 归属来源：形成管线结晶 / 旧资产迁移 / 用户手动纳入。 */
+export type SkillCognitionSource = 'formed' | 'migrated' | 'manual';
 
 export interface SkillListing {
   id: string;
@@ -155,8 +159,15 @@ export interface SkillListing {
   /** **Computed at load time, not persisted.** The packaged app ships this skill. Bundled skills
    *  are not managed from the installed page (no disable / uninstall); see `builtin_bundled.ts`. */
   bundled?: boolean;
+  /** 只读技能：系统自带能力（source==='system'）。面板只读列出——可看、可转为认知技能，
+   *  不给停用 / 卸载 / 更新。随包技能用 `bundled` 表达同一约束。 */
+  readOnly?: boolean;
   /** Marketplace review lifecycle status. Custom skills read it from SKILL.md, marketplace skills from `_install.json`. */
   status?: string;
+  /** 是否属于认知技能（同一技能包上的归属标记，不是第二套存储）。
+   *  只对 custom 技能有意义；平台/外部/Agent 私有技能不会带这个标记。 */
+  cognitionOwned?: boolean;
+  cognitionSource?: SkillCognitionSource;
   /** Owning agent's `agent_id` when the skill is agent-private (SKILL.md
    *  frontmatter `ownerAgent`). Set only on entries returned by
    *  `listAgentPrivateSkills`; `listSkills` filters these out entirely. */
@@ -177,6 +188,14 @@ export interface SkillListing {
    */
   security?: {
     status: 'verified' | 'risk' | 'withheld' | 'unchecked';
+    /**
+     * The same verdict resolved into the shape every surface renders.
+     *
+     * `status` predates it and is kept because existing renderer paths switch on
+     * it; new surfaces should read `verdict.key` instead of re-deriving the
+     * verdict from `status` + `reason` + `userOverride` themselves.
+     */
+    verdict?: SecurityVerdict;
     /** Why a prior verdict stopped applying, e.g. `payload_changed`. Withheld only. */
     reason?: string;
     /** ISO timestamp of the scan that produced the current verdict. */
@@ -378,6 +397,8 @@ function _hasSkillSidecarPatch(patch: SkillCogSeedMeta): boolean {
     patch.category
     || patch.status
     || patch.state
+    || typeof patch.cognition_owned === 'boolean'
+    || patch.cognition_source
     || (patch.descriptions && Object.keys(patch.descriptions).length)
     || patch.description_zh
     || patch.description_en
@@ -411,13 +432,13 @@ export interface SkillChatMeta { session_id?: string; [k: string]: unknown }
 export interface SkillCogSeedMeta {
   category?: string;
   /**
-   * Provenance of a skill forked out of a Hub official copy (specs/010 FR-057).
-   *
-   * Written once, at fork time, and **never read back by lifecycle logic** in iteration one:
-   * nothing re-links the fork to Hub through it, so Hub updates, disable and usage events
-   * cannot reach the copy. Client-only — it never travels to Hub.
+   * Provenance of a skill forked from an official original (Hub marketplace copy or
+   * system built-in capability). `source` defaults to marketplace when absent; system
+   * forks carry `source:'system'` and `version` is the system manifest `update_at`.
+   * Read by contribution origin prefill and nightly upstream-integration detection.
+   * Hub updates/disable/usage still cannot reach the copy (its id differs from content_id).
    */
-  forked_from?: { content_id: string; version: string };
+  forked_from?: { content_id: string; version: string; source?: 'marketplace' | 'system' };
   descriptions?: { zh?: string; en?: string; [lang: string]: string | undefined };
   description_zh?: string;
   description_en?: string;
@@ -429,6 +450,9 @@ export interface SkillCogSeedMeta {
   };
   status?: string;
   state?: string;
+  /** 自建技能默认 true；创建形式只是来源标记。只写侧车，不写 SKILL.md frontmatter。 */
+  cognition_owned?: boolean;
+  cognition_source?: SkillCognitionSource;
   [key: string]: unknown;
 }
 
@@ -612,6 +636,16 @@ function writeSkillCogSeedMetaSync(dir: string, patch: SkillCogSeedMeta): void {
     if (clean) next.state = clean;
     else delete next.state;
   }
+  // 自建技能默认 cognition_owned=true；false 只用于删除/合并前的临时归档，
+  // 技能包删除后启动对账不再恢复。旧数据的 false 由对账一次性迁移为 true。
+  if (Object.prototype.hasOwnProperty.call(patch, 'cognition_owned')) {
+    next.cognition_owned = patch.cognition_owned === true;
+  }
+  if (Object.prototype.hasOwnProperty.call(patch, 'cognition_source')) {
+    const source = patch.cognition_source;
+    if (source === 'formed' || source === 'migrated' || source === 'manual') next.cognition_source = source;
+    else delete next.cognition_source;
+  }
   writeJsonSync(skillMetaFile(dir), next);
 }
 
@@ -623,35 +657,108 @@ function _stripSkillSidecarDescriptions(meta: SkillCogSeedMeta): SkillCogSeedMet
   return next;
 }
 
+export interface SkillCognitionMeta {
+  cognitionOwned: boolean;
+  /** 旧数据可能尚无显式标记；启动对账会把所有自建技能迁移为 true。 */
+  hasMarker: boolean;
+  cognitionSource?: SkillCognitionSource;
+}
+
+/** 读取自建技能包的认知归属标记；不读正文，不推断。 */
+export function readSkillCognitionMetaForUser(userId: string, skillId: string): SkillCognitionMeta {
+  if (!safeId(userId) || !safeId(skillId)) return { cognitionOwned: false, hasMarker: false };
+  const meta = readSkillCogSeedMetaSync(customSkillDirForUser(userId, skillId));
+  return {
+    cognitionOwned: meta.cognition_owned === true,
+    hasMarker: typeof meta.cognition_owned === 'boolean',
+    ...(meta.cognition_source ? { cognitionSource: meta.cognition_source } : {}),
+  };
+}
+
+/** 写自建技能包的认知归属标记；只动 `_meta.json`，不动 SKILL.md 正文。 */
+export function setSkillCognitionMetaForUser(
+  userId: string,
+  skillId: string,
+  patch: { cognitionOwned: boolean; cognitionSource?: SkillCognitionSource },
+): boolean {
+  if (!safeId(userId) || !safeId(skillId)) return false;
+  const dir = customSkillDirForUser(userId, skillId);
+  try {
+    if (!fs.statSync(path.join(dir, 'SKILL.md')).isFile()) return false;
+  } catch { return false; }
+  writeSkillCogSeedMetaSync(dir, {
+    cognition_owned: patch.cognitionOwned === true,
+    ...(patch.cognitionOwned === true && patch.cognitionSource
+      ? { cognition_source: patch.cognitionSource }
+      : { cognition_source: undefined }),
+  });
+  _invalidateSkillListCacheForUser(userId);
+  invalidateCoreAgentSkills().catch(() => { /* runner may not be loaded yet */ });
+  return true;
+}
+
 function writeSkillCogSeedMetaFullSync(dir: string, meta: SkillCogSeedMeta): void {
   writeJsonSync(skillMetaFile(dir), _stripSkillSidecarDescriptions(meta));
 }
 
 /**
  * Stamp `forked_from` onto a forked custom skill's sidecar (specs/010 FR-057).
- *
- * Same read-merge-write shape as `markSkillImportDraftSync`: `writeSkillCogSeedMetaSync` only
- * carries the keys it knows about, and this one is deliberately not one of them — the fork
- * provenance is written here, in one place, and by nothing else.
+ * fork 出来的副本就是自建认知技能；forked_from 只留来源，不影响归属和演进。
  */
 export function markSkillForkedFromSync(
   dir: string,
-  forkedFrom: { content_id: string; version: string },
+  forkedFrom: { content_id: string; version: string; source?: 'marketplace' | 'system' },
 ): void {
   const current = readSkillCogSeedMetaSync(dir);
-  writeJsonSync(skillMetaFile(dir), { ...current, forked_from: forkedFrom });
+  const next: SkillCogSeedMeta = {
+    ...current,
+    forked_from: forkedFrom,
+    cognition_owned: true,
+    cognition_source: 'manual',
+  };
+  writeJsonSync(skillMetaFile(dir), next);
+}
+
+/** 读取认知副本的派生来源（forked_from）；无则 null。夜间上游整合据此定位原件。 */
+export function readSkillForkedFromForUser(
+  userId: string,
+  skillId: string,
+): { content_id: string; version: string; source?: 'marketplace' | 'system' } | null {
+  if (!safeId(userId) || !safeId(skillId)) return null;
+  const forked = readSkillCogSeedMetaSync(customSkillDirForUser(userId, skillId)).forked_from;
+  if (!forked || typeof forked.content_id !== 'string' || typeof forked.version !== 'string') return null;
+  if (!forked.content_id || !forked.version) return null;
+  return {
+    content_id: forked.content_id,
+    version: forked.version,
+    ...(forked.source === 'system' ? { source: 'system' as const } : {}),
+  };
+}
+
+/** 上游整合晋升后把副本的派生基线推进到已整合版本，避免重复提案同一更新。 */
+export function advanceSkillForkedFromVersionForUser(userId: string, skillId: string, version: string): boolean {
+  if (!safeId(userId) || !safeId(skillId) || !version) return false;
+  const dir = customSkillDirForUser(userId, skillId);
+  const current = readSkillCogSeedMetaSync(dir);
+  if (!current.forked_from || typeof current.forked_from.content_id !== 'string') return false;
+  writeJsonSync(skillMetaFile(dir), { ...current, forked_from: { ...current.forked_from, version } });
+  return true;
 }
 
 function markSkillImportDraftSync(dir: string, source: 'url' | 'dir'): void {
   const current = readSkillCogSeedMetaSync(dir);
-  writeJsonSync(skillMetaFile(dir), {
+  const next: SkillCogSeedMeta = {
     ...current,
     _import: {
       draft: true,
       source,
       created_at: nowIso(),
     },
-  });
+    // 导入的技能也是自建认知技能；_import 只留来源，不影响归属。
+    cognition_owned: true,
+    cognition_source: 'manual',
+  };
+  writeJsonSync(skillMetaFile(dir), next);
 }
 
 function isMarkedImportDraftDirSync(dir: string): boolean {
@@ -660,6 +767,19 @@ function isMarkedImportDraftDirSync(dir: string): boolean {
     && typeof marker === 'object'
     && !Array.isArray(marker)
     && (marker as Record<string, unknown>).draft === true;
+}
+
+/**
+ * 自建技能判定（判断 E1）：cloud/skills 下的技能包都是自建认知技能。
+ * 导入/复制只是来源标记，不影响归属和演进；外部/全局与 Agent 私有
+ * 不在该目录，自然排除。
+ */
+export function isSelfBuiltSkillForUser(userId: string, skillId: string): boolean {
+  if (!safeId(userId) || !safeId(skillId)) return false;
+  const dir = customSkillDirForUser(userId, skillId);
+  try {
+    return fs.statSync(path.join(dir, 'SKILL.md')).isFile();
+  } catch { return false; }
 }
 
 function clearSkillImportDraftMarkerSyncForUser(userId: string, skillId: string): void {
@@ -682,7 +802,8 @@ function removeSkillSidecarDescriptionsSync(dir: string): void {
 }
 
 // Module-level cache for `listSkills`.
-const SKILL_CATALOG_CACHE_VERSION = 3;
+// v4：SkillListing 增加 cognitionOwned/cognitionSource，旧持久化清单必须失效。
+const SKILL_CATALOG_CACHE_VERSION = 4;
 const SKILL_PERSISTED_TRUST_MS = 2_000;
 
 interface SkillListCache {
@@ -933,6 +1054,8 @@ async function _allSkillListingsCached(userId = getActiveUserId()): Promise<Skil
         let defaultInstall: boolean | undefined;
         let isOpenSource: boolean | undefined;
         let ownerAgent = '';
+        let cognitionOwned = false;
+        let cognitionSource: SkillCognitionSource | undefined;
         if (fs.existsSync(skillMd)) {
           try {
             const meta = parseSkillFrontmatter(fs.readFileSync(skillMd, 'utf8'));
@@ -942,6 +1065,11 @@ async function _allSkillListingsCached(userId = getActiveUserId()): Promise<Skil
             category = _resolveSkillCategory(meta, sidecar);
             status = _resolveSkillStatus(meta, sidecar) || undefined;
             ownerAgent = typeof meta.ownerAgent === 'string' ? meta.ownerAgent.trim() : '';
+            // 认知归属只属于自建技能；平台安装包/外部技能不允许带这枚标记。
+            if (!isMarketplaceSource(source) && sidecar.cognition_owned === true) {
+              cognitionOwned = true;
+              cognitionSource = sidecar.cognition_source;
+            }
           } catch { /* ignore */ }
         }
         // Marketplace-installed skills carry `_install.json` with `version`. Author uid may also
@@ -981,6 +1109,7 @@ async function _allSkillListingsCached(userId = getActiveUserId()): Promise<Skil
           ...(typeof defaultInstall === 'boolean' ? { default_install: defaultInstall } : {}),
           ...(typeof isOpenSource === 'boolean' ? { is_open_source: isOpenSource } : {}),
           ...(ownerAgent ? { ownerAgent } : {}),
+          ...(cognitionOwned ? { cognitionOwned: true, ...(cognitionSource ? { cognitionSource } : {}) } : {}),
           ...(isMarketplaceSource(source) && isBundledSkillId(name) ? { bundled: true } : {}),
         });
       }
@@ -1091,15 +1220,33 @@ async function _overlaySkillSecurity(list: SkillListing[], userId = getActiveUse
         ...(receipt.userOverride ? { userOverride: receipt.userOverride } : {}),
       }
       : {};
+    // One verdict object per skill, resolved here so the card, the mention
+    // picker and the 安全与信任 page never re-derive it differently. `paused`
+    // covers withheld-for-a-non-finding reason (bytes moved, rules expired):
+    // not loadable, but not "a scan refused this" either.
+    const verdict: SecurityVerdict = reason
+      ? (reason === 'blocked_by_findings' && receipt
+        ? securityVerdictOf(receipt)
+        : { key: 'paused', loadable: false })
+      : securityVerdictOf(receipt);
     if (reason) {
-      return { ...s, security: { status: 'withheld' as const, reason, ...common } };
+      return { ...s, security: { status: 'withheld' as const, reason, verdict, ...common } };
     }
-    if (!receipt) return { ...s, security: { status: 'unchecked' as const } };
+    if (!receipt) return { ...s, security: { status: 'unchecked' as const, verdict } };
     // A `blocked` receipt without a withheld verdict cannot normally happen (the
     // gate would have withheld it); treat it as withheld rather than inventing a
     // fourth state, so the two never disagree in the UI.
-    if (receipt.decision === 'blocked') {
-      return { ...s, security: { status: 'withheld' as const, reason: 'blocked', ...common } };
+    // 一条被拒的回执，只有在**没有有效放行**时才算 withheld。
+    //
+    // 这个兜底分支原本假设「被拒就一定进了 withheld 列表」，用户放行之后不再
+    // 成立：`partitionSkillsByTrustDeep` 会因为 `userOverride` 把技能判成可用，
+    // 而这里仍按 blocked 打上「已拦截」——放行写成功了，界面却照旧锁着。
+    if (receipt.decision === 'blocked' && !overrideIsActive(receipt.userOverride)) {
+      // Same vocabulary as `_withheldReasonOf`: the receipt refused these
+      // bytes, the bytes themselves are not stale. A distinct value here would
+      // make the renderer's reason switch fall through to the tamper hint for
+      // exactly the skills that were refused on content.
+      return { ...s, security: { status: 'withheld' as const, reason: 'blocked_by_findings', verdict, ...common } };
     }
     // `decision: 'risk'` means "the scan recorded at least one violation of any
     // level" — including LOW/MEDIUM metadata nits like a missing `_meta.json`
@@ -1110,7 +1257,7 @@ async function _overlaySkillSecurity(list: SkillListing[], userId = getActiveUse
     // reads the same receipts and used to draw the opposite conclusion from them,
     // because it counted every `risk` as a security risk.
     const status = securityNotableOf(receipt) ? 'risk' as const : 'verified' as const;
-    return { ...s, security: { status, ...common } };
+    return { ...s, security: { status, verdict, ...common } };
   });
 }
 
@@ -1297,6 +1444,126 @@ export async function listSkillsForUser(
 ): Promise<SkillListing[]> {
   if (!safeId(userId)) return [];
   return _overlaySkillSecurity(await listSkillCatalogForUser(userId, opts), userId);
+}
+
+/** 技能库面板专用列表：用户技能之外补上系统自带技能（只读）。
+ *  系统技能不进共享目录（listSkills / listSkillCatalogForUser），以免波及智能体技能解析、
+ *  安全扫描、搜索索引、空间有效集等消费方；只有技能库面板看到它们，只读、可转为认知技能。
+ *  同名以用户技能为准（系统技能让位），与能力索引同一口径。 */
+async function listSystemSkillSpecs(userId: string) {
+  const core = await import('#core-agent');
+  return new core.SkillLoader({ dirs: [userSystemSkillsDir(userId)] }).list();
+}
+
+export async function listSkillsForLibrary(userId: string): Promise<SkillListing[]> {
+  if (!safeId(userId)) return [];
+  const base = await listSkillsForUser(userId);
+  const seen = new Set(base.map((s) => s.id));
+  const systemRows: SkillListing[] = [];
+  for (const spec of await listSystemSkillSpecs(userId)) {
+    if (seen.has(spec.id)) continue;
+    seen.add(spec.id);
+    systemRows.push({
+      id: spec.id,
+      name: spec.name || spec.id,
+      source: 'system',
+      description_zh: spec.description_zh || '',
+      description_en: spec.description_en || '',
+      category: '',
+      enabled: true,
+      readOnly: true,
+    });
+  }
+  return [...base, ...systemRows];
+}
+
+/** 认知技能 的子集：同一套自建技能包里挂上归属标记的那些。
+ *  只扫描 cloud/skills 缓存，不拉外部/全局技能；平台安装包和未标记工具技能都不算。 */
+export async function listCognitionSkillsForUser(userId: string): Promise<SkillListing[]> {
+  if (!safeId(userId)) return [];
+  const internal = _overlaySkillEnabled(
+    (await _allSkillListingsCached(userId)).filter((s) => !s.ownerAgent),
+    userId,
+  );
+  const rows = internal.filter((s) => s.source === 'custom'
+    && s.cognitionOwned === true
+    && s.category !== 'external');
+  const { readCurrentSkillVersionForUser } = await import('./skills/version-store');
+  return Promise.all(rows.map(async (skill) => {
+    const current = await readCurrentSkillVersionForUser(userId, skill.id);
+    return current.version ? { ...skill, version: current.version } : skill;
+  }));
+}
+
+/** 全来源技能能力索引：使用链路给模型判断「读不读」的清单，只含名称与描述，不含正文。
+ *  覆盖自建/平台/随包/外部/工作区/系统自带与 Agent 私有技能。认知技能额外标
+ *  cognitionOwned，供知识侧区分归属；Agent 私有技能标 source:'agent'，只用不改。 */
+export interface SkillCapabilityIndexEntry {
+  id: string;
+  name: string;
+  description_zh: string;
+  description_en: string;
+  source: 'custom' | 'platform' | 'builtin' | 'external' | 'workspace' | 'system' | 'agent';
+  enabled: boolean;
+  cognitionOwned?: boolean;
+}
+
+export async function listSkillCapabilityIndexForUser(userId: string): Promise<SkillCapabilityIndexEntry[]> {
+  if (!safeId(userId)) return [];
+  const catalog = await listSkillCatalogForUser(userId);
+  const entries = new Map<string, SkillCapabilityIndexEntry>();
+  for (const skill of catalog) {
+    const source: SkillCapabilityIndexEntry['source'] = skill.category === 'external' ? 'external'
+      : skill.category === 'workspace' ? 'workspace'
+      : skill.source === 'marketplace' ? (skill.bundled ? 'builtin' : 'platform')
+      : 'custom';
+    entries.set(skill.id, {
+      id: skill.id,
+      name: skill.name,
+      description_zh: skill.description_zh,
+      description_en: skill.description_en,
+      source,
+      enabled: skill.enabled,
+      ...(skill.cognitionOwned ? { cognitionOwned: true } : {}),
+    });
+  }
+  const core = await import('#core-agent');
+  for (const spec of await listSystemSkillSpecs(userId)) {
+    if (entries.has(spec.id)) continue;
+    entries.set(spec.id, {
+      id: spec.id,
+      name: spec.name || spec.id,
+      description_zh: spec.description_zh || '',
+      description_en: spec.description_en || '',
+      source: 'system',
+      enabled: true,
+    });
+  }
+  // Agent 私有技能（自进化 skills + private_skills）：归特定 Agent，只用不改，
+  // 仍进能力索引供模型可见。按 Agent 目录枚举，同名以先入者为准。
+  let agentIds: string[] = [];
+  try {
+    agentIds = fs.readdirSync(userAgentsDir(userId), { withFileTypes: true })
+      .filter((e) => e.isDirectory() && safeId(e.name))
+      .map((e) => e.name);
+  } catch { /* 无 Agent 目录 */ }
+  for (const agentId of agentIds) {
+    const agentLoader = new core.SkillLoader({
+      dirs: [agentEvolvedSkillsDir(userId, agentId), agentPrivateSkillsDir(userId, agentId)],
+    });
+    for (const spec of agentLoader.list()) {
+      if (entries.has(spec.id)) continue;
+      entries.set(spec.id, {
+        id: spec.id,
+        name: spec.name || spec.id,
+        description_zh: spec.description_zh || '',
+        description_en: spec.description_en || '',
+        source: 'agent',
+        enabled: true,
+      });
+    }
+  }
+  return [...entries.values()].sort((a, b) => a.id.localeCompare(b.id));
 }
 
 /** Dev-only: the agent-private (`ownerAgent`) skills hidden from `listSkills`.
@@ -1681,6 +1948,8 @@ async function _createCustomSkillIn(
   const metaPatch: SkillCogSeedMeta = {
     ...(category && String(category).trim() ? { category } : {}),
     status: 'approved',
+    cognition_owned: true,
+    cognition_source: 'manual',
   };
   if (_hasSkillSidecarPatch(metaPatch)) writeSkillCogSeedMetaSync(d, metaPatch);
   // Force-stamp mtime to "now" so the sync engine's tombstone resurrection
@@ -2077,6 +2346,16 @@ export interface ImportResult {
    * evidence is indistinguishable from no check at all.
    */
   securityPass?: SentryScanResult;
+  /**
+   * Why the deep scan never ran, when the import was refused before it.
+   *
+   * Third red-team round V3-08: a quality-gate refusal returned `ok: false` with
+   * `securityScan` / `securityBlocked` / receipt all empty — the same shape as
+   * "the scanner was not consulted". Fail-closed is the right behaviour, but an
+   * auditor could not tell the two apart. Additive on purpose: consumers that
+   * read `securityScan` are unaffected.
+   */
+  securitySkipped?: { stage: 'quality_gate'; rule?: string };
   /**
    * What the import filter removed before the scan ran (red-team F-10).
    *
@@ -2492,6 +2771,13 @@ function _sourceSkillInstallMeta(sourceRoot: string, sourceSkillMd: string): Ski
  * with its original level), it just cannot be the reason an install is refused.
  * A docstring counts as `comment` too — see `quality/rules/context.ts`.
  */
+/** The rule that refused the import before the deep scan, when one exists. */
+function _qualityGateSkip(report: QualityReport): { stage: 'quality_gate'; rule?: string } {
+  const blocking = installBlockingViolations(report)[0]?.rule;
+  const first = blocking || report.violations[0]?.rule;
+  return first ? { stage: 'quality_gate', rule: first } : { stage: 'quality_gate' };
+}
+
 function _isQualityBlockedImport(
   report: QualityReport, acceptRedFlagRisk = false,
 ): boolean {
@@ -2588,6 +2874,7 @@ async function _installSourceSkillRoots(
       error: t('skills.errors.validation_blocked'),
       report: firstReport,
       skillId: firstReportSkillId,
+      securitySkipped: _qualityGateSkip(firstReport),
     };
   }
 
@@ -2710,6 +2997,7 @@ async function _createEditableDraftFromImportDir(
       error: t('skills.errors.validation_blocked'),
       report,
       skillId: created.id,
+      securitySkipped: _qualityGateSkip(report),
     };
   }
 

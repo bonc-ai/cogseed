@@ -88,11 +88,11 @@ function catalogPopupActions(origin, state) {
     case 'global': return { primary: 'use', secondary: [toggle] };
     case 'platform':
     // 卸载只在「已安装」页（2026-10-20 定）：弹窗只放和「用」有关的操作。
-    // 随包内容不进「已安装」页、用户不管理（2026-10-21 定）：不给停用 / 更新，
+    // 只读自带技能（随包 bundled / 系统 readOnly）不给停用 / 更新 / 卸载，
     // 只在**用户自己**停用过时留一个「启用」，免得再也开不回来。被 Hub 停用时不给：
     // 用户的启用改不动 Hub 的停用（与智能体行菜单同一口径）。
     default:
-      if (s.bundled) return { primary: 'use', secondary: s.enabled === false && !s.hubDisabled ? ['enable'] : [] };
+      if (s.bundled || s.readOnly) return { primary: 'use', secondary: s.enabled === false && !s.hubDisabled ? ['enable'] : [] };
       // 被 Hub 停用：用户的启停改不动它，Hub 也不再给装新版本，弹窗不放开关和更新。
       if (s.hubDisabled) return { primary: 'use', secondary: [] };
       return { primary: 'use', secondary: s.updateAvailable ? ['update', toggle] : [toggle] };
@@ -446,12 +446,13 @@ function catalogInstalledGridHtml(rows, kind) {
     const name = String(r.name || r.id);
     const pills = (Array.isArray(r.pills) ? r.pills : []).filter((p) => p && p.label).map(pill).join('');
     // 被 Hub 停用的行开关置灰：用户的启停改不动 Hub 的停用（与智能体行菜单同一口径）。
-    const toggle = typeof uiSwitch === 'function' ? uiSwitch({
+    // 只读自带技能（随包 / 系统）不给启停开关，只留「⋯」（详情 + 转为认知技能）。
+    const toggle = r.readOnly || typeof uiSwitch !== 'function' ? '' : uiSwitch({
       label: `${t(on ? 'catalog.disable' : 'catalog.enable')} ${name}`,
       checked: on,
       disabled: !!r.hubDisabled,
       attrs: { 'data-catalog-row-action': 'toggle' },
-    }) : '';
+    });
     const more = typeof uiIconButton === 'function' ? uiIconButton({
       label: `${t('catalog.more_actions')} ${name}`, icon: 'more-horizontal', size: 'sm',
       attrs: { 'data-catalog-row-action': 'more' },

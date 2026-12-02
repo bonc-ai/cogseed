@@ -5,7 +5,7 @@ import { createLogger } from '../../logger';
 import { safeId } from '../../storage';
 import { recallJsonRecordPath } from './paths';
 import { appendRecallJsonlRecord, listRecallJsonlRecords, readRecallJsonRecord, updateRecallJsonRecord, writeRecallJsonRecord } from './store';
-import { readAbilityAsset } from './asset-service';
+import { readKnowledgeRecord } from '../cognition/knowledge-service';
 import type { RecallJsonRecord } from './types';
 
 const log = createLogger('workspace-refs');
@@ -52,7 +52,7 @@ async function appendHistory(userId: string, reference: WorkspaceAssetReference,
 
 export async function addWorkspaceAssetReference(userId: string, input: { assetId: string; workspaceId: string; scope: string; enabled?: boolean }): Promise<WorkspaceAssetReference> {
   if (!safeId(input.assetId) || !safeId(input.workspaceId)) throw new Error('invalid workspace reference identity');
-  const asset = await readAbilityAsset(userId, input.assetId);
+  const asset = await readKnowledgeRecord(userId, input.assetId);
   if (asset.status !== 'active') throw new Error('ability asset is not active');
   const id = referenceId(input.assetId, input.workspaceId);
   const existing = await readRecallJsonRecord(userId, 'workspace-refs', id);

@@ -4,12 +4,16 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 
 /**
- * `migrate-connectors-to-cloud` 此前零测试（2026-10-08 迁移审计 P1）。
+ * `migrate-connectors-to-cloud` 的契约测试。
  *
- * 可达性说明：开源构建里 `_oauthUserId()` 恒为 null，因此**写入路径不可达**——
- * 本套件覆盖的是真正会跑到的分支，并把"未登录就推迟、且**不打标**（下次启动重试）"
- * 这条关键语义锁死。畸形载荷（legacy 整文件加密）与原子写在有账号的构建里才可达，
- * 已由代码注释与 `writeFileSync(tmp) + renameSync` 保证，本套件不假装覆盖它们。
+ * 2026-10-09 迁移审计 P2-9：`_oauthUserId()` 恒返回 null，写入路径不可达 → 升级后
+ * `local/config/connectors.json` 永不搬迁，而 registry 只读 `cloud/config/connectors.json`，
+ * 老用户的连接器静默消失。迁移的 owner 与 registry 同源（`registry.ts::_secretOwner` 就是
+ * 调用方传进来的 uid，`paths.ts::userConnectorsConfigFile(uid)` 也只按这个 uid 读），所以
+ * 没有任何账号可等——本套件锁定：
+ *   1. 信封形状的旧文件在**无任何账号**时也搬迁（成功路径，原先完全不可达）；
+ *   2. registry 读不懂的形状不发布、不删原文、不打标（否则会把唯一副本变成"权威但空"）；
+ *   3. 推迟路径（读失败 / 整文件加密 / 形状不符）都**不打标**，下次启动重试。
  */
 
 let tmpDir: string;
@@ -80,16 +84,53 @@ describe('migrateConnectorsToCloud', () => {
     expect(fs.existsSync(path.join(p.userCloudConfigDir(UID), STAMP))).toBe(true);
   });
 
-  it('defers without stamping while no account is bound, so the next launch retries', async () => {
+  // 有信封形状的旧文件 + 无账号 → 必须搬迁。这正是 P2-9：原实现因为等一个恒为 null 的
+  // OAuth user_id 而永远推迟，用户升级后连接器只剩一个没人读的 local 文件。
+  it('migrates a registry-shaped legacy file with no account bound', async () => {
+    const { p, migrateConnectorsToCloud } = await load();
+    const localFile = path.join(p.userLocalConfigDir(UID), 'connectors.json');
+    const cloudFile = path.join(p.userCloudConfigDir(UID), 'connectors.json');
+    const legacy = JSON.stringify({
+      version: 2,
+      connections: { 'github-personal': { id: 'github-personal', display_name: 'GitHub' } },
+      oauth_hints: {},
+      _deleted_at: {},
+    });
+    write(localFile, legacy);
+
+    expect(migrateConnectorsToCloud(UID)).toBe(true);
+
+    // 原样搬迁（字节不变），原文删除，打标 —— cloud 文件从此是权威。
+    expect(fs.readFileSync(cloudFile, 'utf8')).toBe(legacy);
+    expect(fs.existsSync(localFile)).toBe(false);
+    expect(fs.existsSync(path.join(p.userCloudConfigDir(UID), STAMP))).toBe(true);
+  });
+
+  // registry._readSync 只认 `{ connections: {…} }`；别的形状会被它读成空 registry。
+  // 原样搬过去 + 删原文 = 把用户唯一一份连接器数据变成"权威但空"。
+  it('does not publish a payload the registry would read as empty', async () => {
     const { p, migrateConnectorsToCloud } = await load();
     const localFile = path.join(p.userLocalConfigDir(UID), 'connectors.json');
     write(localFile, '{"connectors":[{"id":"legacy"}]}');
 
     expect(migrateConnectorsToCloud(UID)).toBe(false);
 
-    // 关键语义：没登录 → 推迟，且**不能**打标（否则登录后就再也不会迁移）
-    expect(fs.existsSync(path.join(p.userCloudConfigDir(UID), STAMP))).toBe(false);
     expect(fs.existsSync(path.join(p.userCloudConfigDir(UID), 'connectors.json'))).toBe(false);
+    expect(fs.existsSync(path.join(p.userCloudConfigDir(UID), STAMP))).toBe(false);
     expect(fs.readFileSync(localFile, 'utf8')).toBe('{"connectors":[{"id":"legacy"}]}');
+  });
+
+  it('leaves a legacy whole-file encrypted payload alone so the next launch retries', async () => {
+    const { p, migrateConnectorsToCloud } = await load();
+    const vault = await import('../../../src/main/util/crypto-vault');
+    const localFile = path.join(p.userLocalConfigDir(UID), 'connectors.json');
+    const encrypted = vault.encrypt(UID, '{"version":2,"connections":{}}');
+    write(localFile, encrypted);
+
+    expect(migrateConnectorsToCloud(UID)).toBe(false);
+
+    expect(fs.existsSync(path.join(p.userCloudConfigDir(UID), 'connectors.json'))).toBe(false);
+    expect(fs.existsSync(path.join(p.userCloudConfigDir(UID), STAMP))).toBe(false);
+    expect(fs.readFileSync(localFile, 'utf8')).toBe(encrypted);
   });
 });

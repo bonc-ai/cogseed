@@ -245,6 +245,20 @@ export interface CreateRotatingProviderConfig {
   firstEventTimeoutMs?: number;
 }
 
+/** 有后备候选时首事件预算的上限。推理模型正常首事件 p50≈7s、p90≈14s；
+ *  沿用 180s 的通用看门狗会让一次上游卡顿把整轮拖过一分钟。此时还没有
+ *  任何可见内容，切到后备候选是安全的；单候选没有后备可切，保持原预算。 */
+export const FALLBACK_FIRST_EVENT_TIMEOUT_MS = 20_000;
+
+export function resolveFirstEventTimeoutMs(
+  configuredMs: number | undefined,
+  candidateCount: number,
+): number | undefined {
+  if (!Number.isFinite(configuredMs) || (configuredMs as number) <= 0) return configuredMs;
+  if (candidateCount <= 1) return configuredMs;
+  return Math.min(configuredMs as number, FALLBACK_FIRST_EVENT_TIMEOUT_MS);
+}
+
 export function createRotatingProvider(config: CreateRotatingProviderConfig): LLMProvider {
   const candidates = config.candidates;
   if (candidates.length === 0) {
@@ -252,7 +266,14 @@ export function createRotatingProvider(config: CreateRotatingProviderConfig): LL
   }
 
   const providerId = config.providerId;
-  const firstEventTimeoutMs = config.firstEventTimeoutMs;
+  const firstEventTimeoutMs = resolveFirstEventTimeoutMs(config.firstEventTimeoutMs, candidates.length);
+  if (firstEventTimeoutMs !== config.firstEventTimeoutMs) {
+    log.info('first-event budget capped for fallback candidates', {
+      configuredMs: config.firstEventTimeoutMs,
+      effectiveMs: firstEventTimeoutMs,
+      candidates: candidates.length,
+    });
+  }
   const networkRetryAttempts = Math.max(0, config.networkRetryAttempts ?? NETWORK_RETRY_ATTEMPTS);
   const networkRetryDelayMs = config.networkRetryDelayMs ?? ((attempt: number) => {
     return Math.min(NETWORK_RETRY_BASE_DELAY_MS * 2 ** Math.max(0, attempt - 1), NETWORK_RETRY_MAX_DELAY_MS);
@@ -275,8 +296,11 @@ export function createRotatingProvider(config: CreateRotatingProviderConfig): LL
    * text_delta. If we commit on 'start' and the actual provider call then
    * throws a 401 on the NEXT iterator.next(), we'd be past the point of
    * rotation and the user would just see "401" instead of the retry.
+   * pi-provider forwards pi-ai's 'start' as 'message_start'; treating it as
+   * content would also clear the first-event deadline on a response that
+   * only sent headers and then stalled.
    */
-  const PREAMBLE_TYPES = new Set<string>(['start', 'content_block_start']);
+  const PREAMBLE_TYPES = new Set<string>(['start', 'content_block_start', 'message_start']);
 
   /** Substitute in the candidate's own (provider, model) so a cross-
    *  provider fallback hits its own endpoint even though AgentRunner
@@ -501,8 +525,15 @@ export function createRotatingProvider(config: CreateRotatingProviderConfig): LL
             exhaustedTimeout = true;
             exhaustedNetwork = false;
             lastKeyKind = null;
-            log.warn(`stream: profile=${cand.profileId} no first event within ${firstEventTimeoutMs}ms — trying next candidate (${i + 1}/${candidates.length})`);
-            yield { type: 'provider_fallback', reason: 'no_first_event_timeout', providerId: cand.providerId };
+            const hasNextTimeoutCandidate = i + 1 < candidates.length;
+            log.warn(`stream: profile=${cand.profileId} no first event within ${firstEventTimeoutMs}ms — `
+              + (hasNextTimeoutCandidate
+                ? `trying next candidate (${i + 1}/${candidates.length})`
+                : `no next candidate (${candidates.length} configured)`));
+            // Only announce a fallback when another candidate will actually run;
+            // otherwise the notice promises a hand-over that never happens and the
+            // caller sees "switching to fallback model" right before the run dies.
+            if (hasNextTimeoutCandidate) yield { type: 'provider_fallback', reason: 'no_first_event_timeout', providerId: cand.providerId };
             continue;
           }
 
@@ -521,8 +552,14 @@ export function createRotatingProvider(config: CreateRotatingProviderConfig): LL
             lastKeyKind = kind;
             exhaustedNetwork = false;
             exhaustedTimeout = false;
-            log.warn(`stream: profile=${cand.profileId} kind=${kind} — trying next candidate (${i + 1}/${candidates.length})`);
-            yield { type: 'provider_fallback', reason: 'auth', providerId: cand.providerId };
+            const hasNextKeyCandidate = i + 1 < candidates.length;
+            log.warn(`stream: profile=${cand.profileId} kind=${kind} — `
+              + (hasNextKeyCandidate
+                ? `trying next candidate (${i + 1}/${candidates.length})`
+                : `no next candidate (${candidates.length} configured)`));
+            // Same rule as the timeout path: never promise a fallback that has no
+            // candidate behind it.
+            if (hasNextKeyCandidate) yield { type: 'provider_fallback', reason: 'auth', providerId: cand.providerId };
           } else {
             lastKeyKind = null;
             exhaustedNetwork = true;

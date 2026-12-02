@@ -127,9 +127,12 @@ describe('模型侧矛盾暴露（specs/014 T018/T019）', () => {
     expect(fs.statSync(file).mtimeMs).toBe(beforeStat.mtimeMs);
   });
 
-  it('⑥ auto-forecast prompt 写明 disputed 不单方面采信（T022 / B4①）', async () => {
-    const { AUTO_FORECAST_PROMPT } = await import('../../../../src/main/features/kstar/auto-forecast');
-    expect(AUTO_FORECAST_PROMPT).toContain('conflictedWith is non-empty is disputed');
-    expect(AUTO_FORECAST_PROMPT).toContain('Do not treat it as a single settled fact');
+  it('⑥ 本体查询工具说明写明 disputed 不单方面采信（T022 / B4①）', async () => {
+    // 宿主预测生成线已退役（判断 7：预测是思考的一部分），这条约束迁到
+    // 模型真正会看到 conflictedWith 的地方——环内本体查询工具说明。
+    const { getRuntimeOpenAIToolCatalog } = await import('../../../../src/main/features/cogseed_runtime/kernel/tools/catalog');
+    const entry = getRuntimeOpenAIToolCatalog().find(tool => tool.name === 'ontology_task_query');
+    expect(entry?.description).toContain('conflictedWith is non-empty is disputed');
+    expect(entry?.description).toContain('never pick one side silently');
   });
 });

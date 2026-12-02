@@ -117,6 +117,29 @@ describe('process-persist collector', () => {
     expect((completed[0].item as { payload?: { text?: string } }).payload?.text).toBe('正在读取文件…继续分析…');
   });
 
+  it('context/compaction 状态不落盘为 reasoning；真实思考正常落盘', () => {
+    const c = createProcessCollector({ cid: 'c1', actorId: 'a1', turnId: 't6b' });
+    c.feed({
+      type: 'progress', text: '正在整理历史上下文...',
+      event: { stream: 'context', data: { phase: 'history_summary_start' } },
+    });
+    c.feed({
+      type: 'progress', text: '历史上下文整理完成',
+      event: { stream: 'context', data: { phase: 'history_summary_done' } },
+    });
+    c.feed({
+      type: 'progress', text: 'compacted 13342→3475 tokens',
+      event: { stream: 'compaction', data: { tokensBefore: 13342, tokensAfter: 3475 } },
+    });
+    c.feed({ type: 'progress', text: '真实思考', origin: 'thinking' });
+    c.feed(toolEvent('start', 'tool-r', {}));
+    const reasoning = c.entries.filter(
+      (e) => e.type === 'chatItem' && (e.item as { kind?: string }).kind === 'reasoning',
+    );
+    expect(reasoning).toHaveLength(1);
+    expect((reasoning[0].item as { payload?: { text?: string } }).payload?.text).toBe('真实思考');
+  });
+
   it('多轮思考-工具交错：completed reasoning 按截断点顺序落盘（2026-09-11 复查）', () => {
     // 真机现象复查：一轮 33 步的落盘里 13 条 completed reasoning 全部堆在
     // usage 之后（过程区最末尾），中途的思考在时间线上不可见。本用例验证

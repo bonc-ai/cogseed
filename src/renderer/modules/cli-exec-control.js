@@ -27,6 +27,13 @@ const CLI_EXEC_CONTROL = {
   gemini: { model: true, effort: false, effortOff: false },
   aider: { model: true, effort: false, effortOff: false },
   workbuddy: { model: true, effort: true, effortOff: false },
+  // DeepSeek Harness：两条通道只存在于 ACP 的 session/set_config_option
+  // （model 是 ["provider","model"] 复合值、reasoning_effort 是 off|low|…），
+  // 当前 ACP 客户端与网关模板都传不进去——两个控件收起，跟随 Harness 配置。
+  dsh: { model: false, effort: false, effortOff: false },
+  // ZCode：headless `-p` 面无 --model/effort 参数（0.17.0 实测），模型跟随
+  // ZCode 自身配置——控件收起，与主进程 CLI_EXEC_CONTROL 同源。
+  zcode: { model: false, effort: false, effortOff: false },
 };
 
 function execControlFor(cli) {

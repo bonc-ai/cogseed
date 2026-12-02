@@ -20,7 +20,14 @@ let _skillsMineOrigin = '';
 // 全局技能文件夹总开关（`global_skill_roots_enabled`）；null = 还没读到。
 let _skillsGlobalRootsEnabled = null;
 let _skillsSearchComposing = false;
+// 从认知技能「新建认知技能」进入创建弹窗时置位：创建成功后补写归属标记。
+let _createAsCognition = false;
 let _selectedSkill = null;    // { source, id }
+// Separate detail-entry and list generations: identity alone cannot reject A→B→A.
+let _skillEvolutionGeneration = 0;
+let _skillEvolutionState = null;
+let _skillEvolutionDetailEntry = null;
+let _skillEvolutionObserver = null;
 let _expandedGlobalSkillGroups = new Set();
 const _GLOBAL_SKILL_GROUP_MIN = 2;
 
@@ -85,9 +92,27 @@ function _skillCardChipsHtml(s) {
   // has to be readable before the version/category chips.
   if (_isSkillWithheld(s)) {
     parts.unshift(
-      `<span class="skill-card-chip is-withheld" title="${escapeHtml(t('skills.security_withheld_hint'))}">`
+      `<span class="skill-card-chip is-withheld" title="${escapeHtml(_withheldHint(s))}">`
       + `${escapeHtml(t('skills.security_withheld'))}</span>`,
     );
+  } else {
+    const verdict = s && s.security && s.security.verdict;
+    // A waiver keeps the skill usable but must stay visible: without a chip the
+    // card looks like any passing skill and the next person cannot tell that a
+    // refusal is being carried by someone's dated decision.
+    if (verdict && verdict.key === 'blocked_overridden' && verdict.overrideUntil) {
+      parts.unshift(
+        `<span class="skill-card-chip is-overridden" title="${escapeHtml(t('skills.security_override_chip_hint'))}">`
+        + `${escapeHtml(t('skills.security_override_chip', { time: _formatDay(verdict.overrideUntil) }))}</span>`,
+      );
+    } else if (verdict && verdict.key === 'unchecked') {
+      // "No badge" used to mean "never checked", which read as "nothing wrong".
+      // The state gets words so absence is no longer a claim.
+      parts.unshift(
+        `<span class="skill-card-chip is-unchecked" title="${escapeHtml(t('skills.security_unchecked_hint'))}">`
+        + `${escapeHtml(t('skills.security_unchecked_chip'))}</span>`,
+      );
+    }
   }
   return parts.join('');
 }
@@ -102,6 +127,36 @@ function _isSkillWithheld(s) {
   return !!(s && s.security && s.security.status === 'withheld');
 }
 
+/**
+ * Why a withheld skill cannot be used, in the user's terms.
+ *
+ * `reason` separates two situations that used to render the same sentence:
+ * the bytes moved after install (reinstalling fixes it) and a current scan
+ * refused the content (reinstalling restores the exact bytes that were
+ * refused, so the advice was both wrong and expensive). Each case names the
+ * next action, and the unknown case says where to look instead of guessing.
+ */
+function _withheldHint(s) {
+  const reason = String((s && s.security && s.security.reason) || '');
+  switch (reason) {
+    case 'blocked_by_findings':
+      return t('skills.security_withheld_scan_hint');
+    case 'payload_changed':
+    case 'payload_unreadable':
+      return t('skills.security_withheld_hint');
+    // 检查标准/引擎变了：旧结论不再适用，重新检查就会重判。这几种都要说清
+    // 「不是文件被改」，否则用户会去重装一个装不出区别的包。
+    case 'validator_upgraded':
+    case 'ruleset_changed':
+    case 'scanner_ruleset_changed':
+    case 'scanner_upgraded':
+    case 'blocked_source_missing':
+      return t('skills.security_withheld_stale_hint');
+    default:
+      return t('skills.security_withheld_hint_generic');
+  }
+}
+
 /** "3 天前" for a scan timestamp. '' when absent, so callers can omit the clause
  *  rather than print a fake time. Mirrors connectors.js::_formatLastVerified. */
 function _formatScannedAgo(iso) {
@@ -113,6 +168,14 @@ function _formatScannedAgo(iso) {
   const hours = Math.floor(mins / 60);
   if (hours < 24) return t('skills.security_scanned_hours_ago', { n: hours });
   return t('skills.security_scanned_days_ago', { n: Math.floor(hours / 24) });
+}
+
+/** yyyy-MM-dd for an epoch-ms deadline; '—' when the value is unusable. */
+function _formatDay(ms) {
+  const d = new Date(Number(ms));
+  if (Number.isNaN(d.getTime())) return '—';
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
 /**
@@ -131,12 +194,14 @@ function _skillSecurityBadgeHtml(s) {
   const sec = s && s.security;
   if (!sec || !sec.status) return '';
   const status = String(sec.status);
-  // Withheld already renders as a worded chip; a second marker would be noise.
-  if (status === 'withheld') return '';
+  // 被拦截的技能也保留盾牌：卡片的「已拦截」chip 解释状态，盾牌才是看证据的
+  // 入口。此前这里直接返回 ''，于是安全上最需要被查看的那个技能反而没有入口。
+  const withheld = status === 'withheld';
 
   const ago = _formatScannedAgo(sec.scannedAt);
   const lines = [];
-  if (status === 'verified') lines.push(t('skills.security_verified'));
+  if (withheld) lines.push(`${t('skills.security_withheld')} · ${_withheldHint(s)}`);
+  else if (status === 'verified') lines.push(t('skills.security_verified'));
   else if (status === 'risk') lines.push(t('skills.security_risk'));
   else lines.push(t('skills.security_unchecked'));
   if (ago) lines.push(ago);
@@ -174,14 +239,28 @@ function _skillSecurityBadgeHtml(s) {
   // the full ruleset blocks — so it is toned down too. `deep` and older receipts
   // with no recorded depth keep the plain verdict colour.
   const weakened = sec.rulesDegraded || sec.scanner === 'local';
-  const tone = weakened && status === 'verified' ? 'risk' : status;
-  // A button, not a decorative span: the same disclosures are available on hover
-  // as a tooltip, but hover is unreachable by keyboard and by touch, and the
-  // attack-surface breakdown is too long for a title attribute. Clicking opens
-  // the full panel.
+  // A refused skill the user waived is still a refused skill; the marker stays,
+  // and the waiver is stated in the tooltip rather than turning the badge green.
+  const overridden = !!(sec.verdict && sec.verdict.key === 'blocked_overridden');
+  const tone = (weakened && status === 'verified') || overridden || withheld ? 'risk'
+    : status;
+  if (overridden && sec.verdict && sec.verdict.overrideUntil) {
+    lines.push(t('skills.security_override_until', { time: _formatDay(sec.verdict.overrideUntil) }));
+  }
+  // An icon, not a glyph: the state used to be carried by CSS `opacity` on an
+  // emoji (verified .6 / risk .95), which at 11px was invisible in practice, and
+  // an emoji ignores `color`, so "risk" and "fine" looked identical.
+  // The button is a 24px hit target for the same reason: this is the only
+  // affordance that opens the evidence panel, and it used to be 11×11.
+  const glyph = tone === 'verified'
+    ? _skillUiIconHtml('shield-check', 'skill-card-shield-icon')
+    : _skillUiIconHtml('shield', 'skill-card-shield-icon');
   return `<button type="button" class="skill-card-shield is-${escapeHtml(tone)}"`
     + ` data-skill-security="${escapeHtml(String(s.id || ''))}"`
-    + ` title="${escapeHtml(lines.join(' · '))}" aria-label="${escapeHtml(lines.join(' · '))}">🛡</button>`;
+    + ` data-state="${escapeHtml(tone)}"`
+    + ` title="${escapeHtml(lines.join(' · '))}" aria-label="${escapeHtml(lines.join(' · '))}">`
+    + `${glyph}</button>`;
+
 }
 
 /**
@@ -209,7 +288,7 @@ function _skillSecurityPanelText(s) {
   }
   // Why a previously-good verdict stopped applying, e.g. the payload changed
   // after install. Only withheld receipts carry it.
-  if (sec.status === 'withheld') L.push(t('skills.security_withheld_hint'));
+  if (sec.status === 'withheld') L.push(_withheldHint(s));
   L.push('');
 
   if (sec.scanner === 'deep') L.push(`${t('skills.secpanel_method')}: ${t('skills.security_scanner_deep')}`);
@@ -348,18 +427,27 @@ function _skillSecurityPanelText(s) {
 function _skillsSecuritySummaryHtml(skills) {
   const rows = (skills || []).filter((s) => s && s.security && s.security.status);
   if (!rows.length) return '';
-  const counts = { verified: 0, risk: 0, withheld: 0, unchecked: 0 };
+  const counts = { verified: 0, risk: 0, withheld: 0, waived: 0, unchecked: 0 };
   for (const s of rows) {
+    // 人工放行不是「有提示」：拒绝仍然成立，只是带到期日可用。横幅必须把这
+    // 一档单独说出来，否则用户处理过的技能会被读成"还剩一条提示要看"。
+    const verdict = s.security.verdict;
+    if (verdict && verdict.key === 'blocked_overridden') {
+      counts.waived += 1;
+      continue;
+    }
     const k = String(s.security.status);
     if (counts[k] !== undefined) counts[k] += 1;
   }
   const parts = [t('skills.security_summary_label'), t('skills.security_summary_verified', { n: counts.verified })];
   if (counts.risk) parts.push(t('skills.security_summary_risk', { n: counts.risk }));
+  if (counts.waived) parts.push(t('skills.security_summary_waived', { n: counts.waived }));
   if (counts.withheld) parts.push(t('skills.security_summary_withheld', { n: counts.withheld }));
   if (counts.unchecked) parts.push(t('skills.security_summary_unchecked', { n: counts.unchecked }));
-  const attention = counts.withheld > 0;
+  const attention = counts.withheld > 0 || counts.waived > 0;
   return `<div class="skills-security-summary${attention ? ' needs-attention' : ''}">`
     + `<span class="skills-security-summary-text">${escapeHtml(parts.join(' · '))}</span>`
+    + _skillUiButton({ label: t('skills.security_view'), role: 'ghost', size: 'sm', attrs: { 'data-skills-security-open': '' } })
     + _skillUiButton({ label: t('skills.security_recheck'), size: 'sm', className: 'skills-security-recheck', attrs: { 'data-skills-recheck': '' } })
     + `</div>`;
 }
@@ -371,6 +459,7 @@ function _skillsSecuritySummaryHtml(skills) {
 // right locale via `_renderSkillSections`.
 window.addEventListener('i18n-change', () => {
   refreshChatUseChips();
+  if (_skillEvolutionState) _paintSkillEvolutionPanel(_skillEvolutionState);
   if (_skillsCache) renderSkillsGrid(_skillsCache);
   if (_selectedSkill?.id && _selectedSkill?.source) {
     // Re-read the same file the user was viewing; null nodeEl preserves
@@ -585,6 +674,12 @@ function _isSkillPlatformInstalled(s) {
   return !!s && !s.ownerAgent && _skillSource(s.source) === 'marketplace';
 }
 
+/** 只读列出的自带技能：随包平台技能（bundled）与系统自带技能（source==='system'）。
+ *  看得到、可转为认知技能，但不给停用 / 卸载 / 更新（2026-10-21「不列出」改「只读列出」）。 */
+function _isSkillReadOnlyInstalled(s) {
+  return !!s && !s.ownerAgent && (s.bundled === true || s.readOnly === true || _skillSource(s.source) === 'system');
+}
+
 /** 引用这个技能、且当前启用的智能体名（停用 / 卸载前提示用，spec FR-027）。 */
 async function _skillDependentAgentNames(skillId) {
   // 摘要版缓存（`summary=1`）不保证带 skill_list，此时取完整列表。
@@ -628,11 +723,13 @@ async function _uninstallCatalogSkill(skillId) {
 /** 已安装的技能（spec FR-014～016）：只列从平台安装的（含原随包内容）。
  *  一行头部（返回 · 状态筛选 · 搜索）、整宽列表、需要处理的排前面，卸载收在「⋯」里。 */
 function _skillInstalledRow(sk, lang) {
-  const updateRow = _skillCatalogUpdateRow(sk);
+  const readOnly = _isSkillReadOnlyInstalled(sk);
+  const updateRow = readOnly ? null : _skillCatalogUpdateRow(sk);
   const hubDisabled = _isHubSkillDisabled(sk);
   const withheld = _isSkillWithheld(sk);
   const name = String(sk.name || sk.id || '');
   const pills = [];
+  if (readOnly) pills.push({ label: t('skills.readonly_chip'), tone: 'neutral' });
   if (updateRow) pills.push({ label: t('catalog.update_chip'), tone: 'attention' });
   if (hubDisabled) pills.push({ label: t('marketplace.state_disabled'), tone: 'attention' });
   if (withheld) pills.push({ label: t('skills.security_withheld'), tone: 'attention' });
@@ -640,8 +737,9 @@ function _skillInstalledRow(sk, lang) {
     id: sk.id,
     name,
     desc: String(pickDesc(sk, lang) || '').trim(),
-    // 与智能体一致：被 Hub 停用就算「已停用」（开关显示为关、计入「已停用」筛选）。
-    enabled: sk.enabled !== false && !hubDisabled,
+    readOnly,
+    // 只读技能恒为启用（不给停用）；其余与智能体一致：被 Hub 停用就算「已停用」。
+    enabled: readOnly ? true : (sk.enabled !== false && !hubDisabled),
     updateVersion: updateRow ? String(updateRow.version || '') || '?' : '',
     hubDisabled: !!hubDisabled,
     blocked: hubDisabled || withheld,
@@ -699,17 +797,23 @@ function _renderSkillsInstalledView(list, { gridEl, emptyEl, chipsHost }) {
       const action = actionEl && actionEl.dataset.catalogRowAction;
       if (action === 'toggle') {
         e.stopPropagation();
-        if (row && row.hubDisabled) return;
+        if (row && (row.hubDisabled || row.readOnly)) return;
         void _flipSkillEnabled(id, !(row && row.enabled));
         return;
       }
       if (action === 'more') {
         e.stopPropagation();
         const items = [{ id: 'detail', label: t('catalog.menu_detail') }];
-        if (row && row.updateVersion) items.push({ id: 'update', label: t('catalog.menu_update', { version: row.updateVersion }) });
-        items.push({ id: 'uninstall', label: t('catalog.uninstall'), danger: true });
+        if (row && row.readOnly) {
+          // 只读自带技能：只能看详情和转为认知技能，不给更新 / 卸载。
+          items.push({ id: 'fork', label: t('skills.fork_to_cognition') });
+        } else {
+          if (row && row.updateVersion) items.push({ id: 'update', label: t('catalog.menu_update', { version: row.updateVersion }) });
+          items.push({ id: 'uninstall', label: t('catalog.uninstall'), danger: true });
+        }
         catalogOpenRowMenu(actionEl, items, (pick) => {
           if (pick === 'detail') _openSkillCatalogPopup(id, source());
+          else if (pick === 'fork') void _forkSkillToCognition(source(), id);
           else if (pick === 'update') {
             const sk = (_skillsCache || []).find((x) => x && x.id === id);
             const updateRow = sk ? _skillCatalogUpdateRow(sk) : null;
@@ -888,7 +992,8 @@ function _openSkillCatalogPopup(id, source, catalogRow) {
   const sid = String(src.id || '');
   const installed = !!skill;
   const bundled = !!(skill && skill.bundled);
-  const origin = skill ? (_skillSource(skill.source) === 'marketplace' ? 'platform' : 'own') : 'platform';
+  const readOnly = _isSkillReadOnlyInstalled(skill);
+  const origin = skill ? ((_isSkillPlatformSource(skill.source) || _skillSource(skill.source) === 'system') ? 'platform' : 'own') : 'platform';
   const catLabel = _resolveCategoryLabel(src.category, lang) || _generalCategoryLabel(lang);
   const version = src.version ? t('marketplace.version').replace('{version}', String(src.version)) : '';
   // 平台内容不标来源（spec FR-002）：只写分类与版本。
@@ -917,11 +1022,12 @@ function _openSkillCatalogPopup(id, source, catalogRow) {
     enabled: skill ? skill.enabled !== false && !hubDisabled : true,
     contributable: canContribute,
     bundled,
+    readOnly,
     hubDisabled: !!hubDisabled,
     installing: !skill && installing,
     failed,
     updateAvailable: !!updateRow && !installing,
-    blockedReason: hubDisabled ? t('marketplace.disabled_hint') : withheld ? t('skills.security_withheld_hint') : '',
+    blockedReason: hubDisabled ? t('marketplace.disabled_hint') : withheld ? _withheldHint(skill) : '',
   }, {
     use: () => useSkill(sid, name),
     sendExample: async (text) => {
@@ -952,10 +1058,23 @@ function renderSkillsGrid(skills) {
   const isMine = _skillsSubView === 'mine';
   const allSkills = Array.isArray(skills) ? skills : [];
   const platformSkills = allSkills.filter(_isSkillPlatformInstalled);
-  const mineSkills = allSkills.filter((x) => !_isSkillPlatformInstalled(x));
-  // 随包技能照常出现在平台组，但不进「已安装」管理页（2026-10-21 定）。
-  const managedSkills = platformSkills.filter((x) => !x.bundled);
-  const mineCount = mineSkills.length + ((typeof _openSkillsCache !== 'undefined' && Array.isArray(_openSkillsCache)) ? _openSkillsCache.length : 0);
+  const systemSkills = allSkills.filter((x) => !x.ownerAgent && _skillSource(x.source) === 'system');
+  const mineSkills = allSkills.filter((x) => !_isSkillPlatformInstalled(x) && _skillSource(x.source) !== 'system');
+  // 自带技能（随包平台 + 系统）只读列入「已安装」管理页（2026-10-21「不列出」改「只读列出」）。
+  const managedSkills = [...platformSkills, ...systemSkills];
+  // 「我的技能」只数自建技能；外部包/全局文件夹归「本机已有」，不再混成一个 127。
+  const customSkills = mineSkills.filter((s) => _skillSource(s?.source) === 'custom'
+    && s.category !== 'external' && !s.ownerAgent);
+  const openSkills = (typeof _openSkillsCache !== 'undefined' && Array.isArray(_openSkillsCache)) ? _openSkillsCache : [];
+  // 外部扫描与全局文件夹可能命中同一 id；按 id 去重后再算「本机已有」。
+  const localIds = new Set([
+    ...mineSkills.filter((s) => _skillSource(s?.source) === 'custom' && s.category === 'external').map((s) => s.id),
+    ...openSkills.map((s) => s.id),
+  ]);
+  const customCount = customSkills.length;
+  const localCount = localIds.size;
+  const mineTotal = customCount + localCount;
+  const mineCount = customCount;
   if (_skillsSubView === 'installed') {
     _renderSkillsChrome(mineCount, managedSkills.length);
     _renderSkillsInstalledView(managedSkills, { gridEl, emptyEl, chipsHost });
@@ -1038,9 +1157,9 @@ function renderSkillsGrid(skills) {
       value: _skillsMineOrigin,
       className: 'skills-category-filter',
       items: [
-        { label: allLabel, value: '', attrs: { 'data-skills-origin': '' } },
-        { label: t('catalog.origin_custom'), value: 'custom', attrs: { 'data-skills-origin': 'custom' } },
-        { label: t('catalog.origin_local'), value: 'local', attrs: { 'data-skills-origin': 'local' } },
+        { label: `${allLabel} · ${mineTotal}`, value: '', attrs: { 'data-skills-origin': '' } },
+        { label: `${t('catalog.origin_custom')} · ${customCount}`, value: 'custom', attrs: { 'data-skills-origin': 'custom' } },
+        { label: `${t('catalog.origin_local')} · ${localCount}`, value: 'local', attrs: { 'data-skills-origin': 'local' } },
       ],
     });
     chipsHost.querySelectorAll('[data-skills-origin]').forEach((btn) => {
@@ -1069,6 +1188,7 @@ function renderSkillsGrid(skills) {
 
   const filtered = skills.filter((s) => {
     if (isMine && _skillsMineOrigin === 'local') return false;
+    if (isMine && _skillsMineOrigin === 'custom' && s?.category === 'external') return false;
     if (_skillsActiveCategory !== '' && _effectiveCategoryCode(s && s.category, knownCodes) !== _skillsActiveCategory) return false;
     const query = _skillsSearchQuery.trim().toLocaleLowerCase();
     if (!query) return true;
@@ -1092,8 +1212,14 @@ function renderSkillsGrid(skills) {
       attrs: { 'data-skill-more': true },
     });
     const enabled = s.enabled !== false;
-    const cardChips = (isMine ? `<span class="skill-card-chip">${escapeHtml(t('catalog.origin_custom'))}</span>` : '')
-      + _skillCardChipsHtml(s) + (_skillCatalogUpdateRow(s)
+    const cognitionChip = isMine && s.cognitionOwned === true
+      ? `<span class="skill-card-chip">${escapeHtml(t('skills.cognition_asset_chip'))}</span>`
+      : '';
+    const originChip = isMine
+      ? `<span class="skill-card-chip">${escapeHtml(t(s?.category === 'external' ? 'catalog.origin_local' : 'catalog.origin_custom'))}</span>`
+      : '';
+    const cardChips = originChip
+      + cognitionChip + _skillCardChipsHtml(s) + (_skillCatalogUpdateRow(s)
       ? `<span class="skill-card-chip is-update">${escapeHtml(t('catalog.update_chip'))}</span>` : '');
     const withheld = _isSkillWithheld(s);
     const hubDisabled = _isHubSkillDisabled(s);
@@ -1102,7 +1228,7 @@ function renderSkillsGrid(skills) {
     const userDisabledChip = !enabled && !hubDisabled
       ? `<span class="skill-card-chip">${escapeHtml(t('component.disabled'))}</span>`
       : '';
-    const thisUseTitle = hubDisabled ? t('marketplace.disabled_hint') : withheld ? t('skills.security_withheld_hint') : useTitle;
+    const thisUseTitle = hubDisabled ? t('marketplace.disabled_hint') : withheld ? _withheldHint(s) : useTitle;
     const useBtn = _skillUiButton({
       label: hubDisabled ? t('marketplace.state_disabled') : t('skills.use'),
       role: 'primary',
@@ -1121,6 +1247,15 @@ function renderSkillsGrid(skills) {
         attrs: { 'data-skill-contribute': true, title: t('skills.contribute_hint'), 'aria-label': t('skills.contribute_hint') },
       })
       : '';
+    // A blocked card's ONLY actionable path used to be "open the dialog and read
+    // a sentence that names a settings page". Put the reason one click away.
+    const securityLink = withheld
+      ? _skillUiButton({
+        label: t('skills.security_view_reason'), role: 'ghost', size: 'sm',
+        className: 'skill-card-security-link',
+        attrs: { 'data-skill-security-open': String(s.id || '') },
+      })
+      : '';
     return `
       <div class="skill-card ui-resource-card${enabled && !hubDisabled ? '' : ' is-disabled'}${withheld ? ' is-withheld' : ''}" data-id="${escapeHtml(s.id)}" data-source="${escapeHtml(s.source || '')}">
         <div class="skill-card-header">
@@ -1133,6 +1268,7 @@ function renderSkillsGrid(skills) {
         <div class="skill-card-actions">
           ${cardChips}${userDisabledChip}
           ${contributeBtn}
+          ${securityLink}
           ${useBtn}
         </div>
       </div>
@@ -1206,9 +1342,15 @@ function renderSkillsGrid(skills) {
   const filtering = Boolean(_skillsSearchQuery.trim()) || _skillsActiveCategory !== '';
   const tail = !isMine && typeof catalogPlatformTail === 'function'
     ? catalogPlatformTail('skill', catalogLayout.notInstalled.length, filtering) : { cards: '', note: '' };
+  // 平台不可达时这一组只有缓存内容，计数不能继续冒充「本轮看到的数量」。
+  const catalogState = typeof catalogStatus === 'function' ? catalogStatus('skill') : null;
+  const platformOffline = !!(catalogState && catalogState.error && !catalogState.loading);
+  const platformHead = platformOffline
+    ? `${marketplaceGroupLabel} · ${t('skills.platform_count_cached', { n: platformCount })}`
+    : `${marketplaceGroupLabel} · ${platformCount}`;
   const platformHtml = !isMine && (platformCount || tail.cards || tail.note) ? `
       <section class="skills-source-section">
-        <div class="skills-source-section-head">${escapeHtml(marketplaceGroupLabel)} · ${platformCount}</div>
+        <div class="skills-source-section-head">${escapeHtml(platformHead)}</div>
         <div class="skills-source-section-grid ui-resource-grid">
           ${groups.marketplace.map(cardHtml).join('')}${filteredPending.map((row) => (keptSkills.has(String(row.id)) ? cardHtml(keptSkills.get(String(row.id))) : _catalogSkillCardHtml(row, lang))).join('')}${tail.cards}
         </div>
@@ -1519,6 +1661,12 @@ function _openSkillsSectionHtml(options = {}) {
 
 /** Re-run trust verification without spawning one scanner per skill at once. */
 function _wireSkillsSecurityRecheck(gridEl) {
+  for (const open of gridEl.querySelectorAll('[data-skills-security-open]')) {
+    open.addEventListener('click', (e) => {
+      e.stopPropagation();
+      _openSecurityOverview();
+    });
+  }
   const btn = gridEl.querySelector('[data-skills-recheck]');
   if (!btn) return;
   btn.addEventListener('click', async (e) => {
@@ -1545,6 +1693,29 @@ function _wireSkillsSecurityRecheck(gridEl) {
   });
 }
 
+/**
+ * Jump to this skill's evidence in 设置 · 安全与信任.
+ *
+ * Skills and the security page are separate views, and the security page is a
+ * lazily loaded module that reads on demand. The id is left in a one-shot global
+ * so the page can open its drawer after its first read; the alternative — making
+ * the user remember a settings path — is what the old copy did.
+ */
+function _openSecurityForSkill(skillId) {
+  const id = String(skillId || '');
+  if (!id) return;
+  try { window.__pendingSecuritySkill = id; } catch (_) { /* storage-less context */ }
+  if (typeof window.setView === 'function') {
+    window.setView('settings', undefined, { settingsTab: 'security' });
+  }
+}
+
+function _openSecurityOverview() {
+  if (typeof window.setView === 'function') {
+    window.setView('settings', undefined, { settingsTab: 'security' });
+  }
+}
+
 function _wireSkillSecurityPanels(gridEl) {
   for (const btn of gridEl.querySelectorAll('[data-skill-security]')) {
     btn.addEventListener('click', async (e) => {
@@ -1554,7 +1725,22 @@ function _wireSkillSecurityPanels(gridEl) {
       const skill = (_skillsCache || []).find((s) => s && String(s.id) === id);
       if (!skill) return;
       const heading = `${skill.name || id} · ${t('skills.secpanel_title')}`;
-      await uiAlert(`${heading}\n\n${_skillSecurityPanelText(skill)}`);
+      // A plain alert was a dead end: it explained the verdict but offered no
+      // way to see the findings, recheck, or waive. The next step is one click.
+      const action = await uiChoice({
+        title: heading,
+        message: _skillSecurityPanelText(skill),
+        choices: [{ id: 'open', label: t('skills.security_open_details') }],
+        cancelLabel: t('common.close'),
+      });
+      if (action === 'open') _openSecurityForSkill(id);
+    });
+  }
+  for (const link of gridEl.querySelectorAll('[data-skill-security-open]')) {
+    link.addEventListener('click', (e) => {
+      e.stopPropagation();
+      e.preventDefault();
+      _openSecurityForSkill(link.dataset.skillSecurityOpen || '');
     });
   }
 }
@@ -1873,9 +2059,28 @@ async function _flipOpenSkillEnabled(id) {
   return _setOpenSkillEnabled(id, !(row && row.enabled));
 }
 
-/** Flip a skill's enabled override (used by both the ⋯ menu's toggle item
- *  and the detail-page enable/disable button). On failure, alerts and does
- *  not mutate UI state; on success, refreshes the grid + detail page. */
+async function _forkSkillToCognition(source, id) {
+  const confirmed = typeof uiConfirm === 'function'
+    ? await uiConfirm({ message: t('skills.fork_consequence'), okLabel: t('skills.fork_to_cognition') })
+    : true;
+  if (!confirmed) return false;
+  try {
+    const res = await window.cogseed.invoke('skills.forkToCustom', { contentId: id, confirmed: true, source: _skillSource(source) });
+    if (!res || !res.ok) {
+      await uiAlert(t('skills.fork_failed'));
+      return false;
+    }
+    if (typeof uiToast === 'function') {
+      uiToast(t('skills.fork_done', { name: (res.result && res.result.name) || id }), { variant: 'success' });
+    }
+    await loadSkills(true);
+    return true;
+  } catch (err) {
+    await uiAlert(t('skills.fork_failed'));
+    return false;
+  }
+}
+
 async function _flipSkillEnabled(skillId, nextEnabled) {
   // 停用前先说清楚哪些智能体会暂时不能用（spec FR-027）；取消则什么都不改。
   if (!nextEnabled && !await _confirmSkillDependents('disable', skillId)) return false;
@@ -1926,6 +2131,7 @@ async function _onSkillsBack() {
 }
 
 function _showSkillsGridView() {
+  _invalidateSkillEvolutionPanel();
   const grid = document.getElementById('skills-grid-view');
   const detail = document.getElementById('skills-detail-view');
   // Exit edit mode if active so chat panel is hidden too.
@@ -1958,12 +2164,18 @@ function _showSkillsGridView() {
 
 async function _showSkillsDetailView(source, id, opts = {}) {
   source = _skillSource(source);
+  _invalidateSkillEvolutionPanel();
+  _selectedSkill = null;
+  const entry = { source, id };
+  _skillEvolutionDetailEntry = entry;
   const grid = document.getElementById('skills-grid-view');
   const detail = document.getElementById('skills-detail-view');
   if (typeof window.hideContributionViews === 'function') window.hideContributionViews();
   if (grid) grid.style.display = 'none';
   if (detail) detail.style.display = 'flex';
+  _watchSkillEvolutionVisibility(detail);
   await loadSkills(true);
+  if (!_isSkillEvolutionDetailEntry(entry)) return;
   _dropSkillTreeCache(source, id);
   // Reset scroll only on initial detail entry — file switching inside the
   // tree (handled by selectSkillFile) preserves position.
@@ -1974,9 +2186,171 @@ async function _showSkillsDetailView(source, id, opts = {}) {
   const body = document.getElementById('skills-detail-body');
   if (body) body.style.minHeight = '';
   await selectSkillFile(source, id, 'SKILL.md', null);
+  if (!_isSkillEvolutionDetailEntry(entry)) return;
   // Every fresh detail entry starts with source visible; the toggle's
   // collapsed state is local to the current view and is not remembered.
   if (opts.expandSource !== false) await _ensureSkillsSourceExpanded();
+  if (!_isSkillEvolutionDetailEntry(entry)) return;
+  _renderSkillEvolutionPanel(source, id).catch(() => {});
+}
+
+// The existing page has no tab-leave callback. Observe only this host's
+// ancestors, including hidden/style/class history so hide→show in one tick
+// still retires old work. takeRecords also protects synchronous stale clicks.
+function _invalidateSkillEvolutionPanel(clearEntry = true, watchForReturn = false) {
+  _skillEvolutionGeneration += 1;
+  _skillEvolutionState = null;
+  if (clearEntry) _skillEvolutionDetailEntry = null;
+  _skillEvolutionObserver?.disconnect();
+  const section = document.getElementById('skills-section-evolution');
+  const panel = document.getElementById('skills-evolution-panel');
+  if (section) section.style.display = 'none';
+  if (panel) panel.innerHTML = '';
+  if (watchForReturn && _selectedSkill) {
+    // Keep observing the retained detail, excluding our intentionally hidden
+    // section. Returning visibility creates a new owner, never revives state.
+    _watchSkillEvolutionVisibility(document.getElementById('skills-detail-content'));
+  } else if (!clearEntry && _skillEvolutionDetailEntry) {
+    _watchSkillEvolutionVisibility(document.getElementById('skills-detail-view'));
+  }
+}
+
+function _skillEvolutionViewActive(host = document.getElementById('skills-detail-view')) {
+  if (!host?.isConnected) return false;
+  for (let node = host; node; node = node.parentElement) {
+    const style = window.getComputedStyle(node);
+    if (node.hidden || style.display === 'none' || ['hidden', 'collapse'].includes(style.visibility)) return false;
+  }
+  return true;
+}
+
+function _consumeSkillEvolutionVisibility(records) {
+  const wasHidden = records.some((record) => {
+    const old = record.oldValue || '';
+    if (record.attributeName === 'hidden') return record.oldValue !== null;
+    if (record.attributeName === 'style') return /(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse))\b/i.test(old);
+    if (record.attributeName !== 'class') return false;
+    const classes = old.split(/\s+/);
+    return classes.includes('is-hidden') || (classes.includes('panel')
+      && !classes.includes('skills-embedded-panel') && !classes.includes('active'));
+  });
+  const host = document.getElementById(_skillEvolutionState ? 'skills-section-evolution'
+    : _skillEvolutionDetailEntry ? 'skills-detail-view' : 'skills-detail-content');
+  const visible = _skillEvolutionViewActive(host);
+  if (wasHidden || !visible) _invalidateSkillEvolutionPanel(true, true);
+  if (records.length && visible) _restoreSkillEvolutionPanel();
+}
+
+function _watchSkillEvolutionVisibility(host) {
+  _skillEvolutionObserver?.disconnect();
+  _skillEvolutionObserver = new MutationObserver(_consumeSkillEvolutionVisibility);
+  for (let node = host; node; node = node.parentElement) {
+    _skillEvolutionObserver.observe(node, { attributes: true, attributeOldValue: true, attributeFilter: ['hidden', 'style', 'class'] });
+  }
+}
+
+function _isSkillEvolutionDetailEntry(entry) {
+  _consumeSkillEvolutionVisibility(_skillEvolutionObserver?.takeRecords() || []);
+  return _skillEvolutionDetailEntry === entry && _skillEvolutionViewActive();
+}
+
+function _isSkillEvolutionCurrent(state) {
+  _consumeSkillEvolutionVisibility(_skillEvolutionObserver?.takeRecords() || []);
+  return _skillEvolutionState === state && state.generation === _skillEvolutionGeneration
+    && _selectedSkill?.source === state.source && _selectedSkill?.id === state.id
+    && _skillEvolutionViewActive();
+}
+
+window.addEventListener('cogseed:view-changed', (event) => {
+  if (!['skills', 'connections'].includes(event.detail?.view)) _invalidateSkillEvolutionPanel(true, true);
+});
+
+// Shared by observed re-entry and the existing deep-link detail refresh.
+// A loading/error/loaded owner suppresses duplicates; only an actual return
+// or refresh can start recovery, not an obsolete IPC completion.
+function _restoreSkillEvolutionPanel() {
+  if (_skillEvolutionState || _skillEvolutionDetailEntry || !_selectedSkill
+    || _skillSource(_selectedSkill.source) !== 'custom'
+    || !_skillEvolutionViewActive()
+    || !_skillEvolutionViewActive(document.getElementById('skills-detail-content'))
+    || document.getElementById('skills-section-evolution')?.hidden) return;
+  _renderSkillEvolutionPanel(_selectedSkill.source, _selectedSkill.id).catch(() => {});
+}
+
+function _skillEvolutionFailureReason(value) {
+  return String(value?.reason || value?.error?.message || value?.error || value?.message
+    || (typeof value === 'string' ? value : '') || '');
+}
+
+/** Business-only correction inside the existing evolution host. No new shell. */
+async function _renderSkillEvolutionPanel(source, id) {
+  source = _skillSource(source);
+  if (_skillSource(source) !== 'custom') { _invalidateSkillEvolutionPanel(false); return; }
+  if (_selectedSkill?.source !== source || _selectedSkill?.id !== id || !_skillEvolutionViewActive()) return;
+  const section = document.getElementById('skills-section-evolution');
+  const panel = document.getElementById('skills-evolution-panel');
+  if (!section || !panel) return;
+  const state = { source, id, generation: ++_skillEvolutionGeneration, loading: true, proposals: [], error: null };
+  _skillEvolutionState = state;
+  section.style.display = '';
+  _watchSkillEvolutionVisibility(section);
+  _paintSkillEvolutionPanel(state);
+  try {
+    const res = await window.cogseed.invoke('skills.evolution.list', { skillId: id });
+    if (!_isSkillEvolutionCurrent(state)) return;
+    if (res?.ok === false || !Array.isArray(res?.proposals)) throw res;
+    state.proposals = res.proposals;
+  } catch (error) {
+    if (!_isSkillEvolutionCurrent(state)) return;
+    state.error = _skillEvolutionFailureReason(error);
+  }
+  state.loading = false;
+  _paintSkillEvolutionPanel(state);
+}
+
+function _paintSkillEvolutionPanel(state) {
+  if (!_isSkillEvolutionCurrent(state)) return;
+  const { proposals } = state;
+  const panel = document.getElementById('skills-evolution-panel');
+  if (state.loading) {
+    panel.innerHTML = `<div class="skills-evolution-hint">${escapeHtml(t('skills.evolution.loading'))}</div>`;
+    return;
+  }
+  if (state.error !== null) {
+    panel.innerHTML = _skillUiEmptyState({
+      kind: 'actionable', title: t('skills.evolution.list_failed'), hint: state.error || t('skills.unknown_error'),
+      action: { label: t('common.retry'), attrs: { 'data-evolution-retry': true } },
+    });
+    panel.querySelector('[data-evolution-retry]')?.addEventListener('click', () => {
+      if (_isSkillEvolutionCurrent(state)) return _renderSkillEvolutionPanel(state.source, state.id);
+    });
+    return;
+  }
+  if (!proposals.length) {
+    panel.innerHTML = _skillUiEmptyState({
+      kind: 'explained', title: t('skills.evolution.empty_title'), hint: t('skills.evolution.empty_hint'),
+    });
+    return;
+  }
+  const toneFor = (status) => status === 'rejected' ? 'critical' : status === 'promoted' ? 'success' : 'attention';
+  const labelFor = (status) => {
+    const key = `skills.evolution.status_${status}`;
+    const label = t(key);
+    return label && label !== key ? label : status;
+  };
+  const rows = proposals.slice(0, 8).map((proposal) => {
+    const status = String(proposal.status || '');
+    const inactive = proposal.actionability?.actionable === false && (status === 'staged' || status === 'confirmed');
+    const gates = Array.isArray(proposal.gates) ? proposal.gates : [];
+    const gateText = gates.map((gate) => `${String(gate.gate || '')}: ${t(gate.ok ? 'skills.evolution.gate_passed' : 'skills.evolution.gate_failed')}`).join(' · ');
+    const file = String(proposal.patch?.file || '');
+    return `<li class="skills-evolution-item">
+      <div class="skills-evolution-line">${uiStatusPill({ label: inactive ? t('skills.evolution.status_inactive') : labelFor(status), tone: inactive ? 'neutral' : toneFor(status) })}<span class="skills-evolution-file">${escapeHtml(file)}</span></div>
+      <div class="skills-evolution-rationale">${escapeHtml(String(proposal.rationale || ''))}</div>
+      ${gateText ? `<div class="skills-evolution-gates">${escapeHtml(gateText)}</div>` : ''}
+    </li>`;
+  }).join('');
+  panel.innerHTML = `<p class="skills-evolution-hint">${escapeHtml(t('skills.evolution.readonly_hint'))}</p><ul class="skills-evolution-list">${rows}</ul>`;
 }
 
 // Switch the detail pane to the "installed as an external package" state.
@@ -1985,6 +2359,7 @@ async function _showSkillsDetailView(source, id, opts = {}) {
 // skill, so there is no skill content to render. Point the user to package
 // management instead.
 function _showSkillAsPackageState(name) {
+  _invalidateSkillEvolutionPanel();
   _skillEditMode = false;
   _skillEditSkillId = null;
   _selectedSkill = null;
@@ -2038,7 +2413,9 @@ function _dropSkillTreeCache(source, id) {
 async function refreshSelectedSkillDetail() {
   if (_skillEditMode || !_selectedSkill?.id || !_selectedSkill?.source) return;
   const detail = document.getElementById('skills-detail-view');
-  if (!detail || detail.style.display === 'none') return;
+  if (!detail || !_skillEvolutionViewActive(detail)) return;
+  _consumeSkillEvolutionVisibility(_skillEvolutionObserver?.takeRecords() || []);
+  _restoreSkillEvolutionPanel();
   const source = _selectedSkill.source;
   const id = _selectedSkill.id;
   const filepath = _selectedSkill.filepath || 'SKILL.md';
@@ -2113,9 +2490,15 @@ function _openSkillRowMenu(anchorBtn, id, source) {
   if (canEdit) {
     items.push(`<div class="skill-row-menu-item" data-action="edit">${escapeHtml(t('skills.edit') + editLabelSuffix)}</div>`);
   }
-  items.push(
-    `<div class="skill-row-menu-item" data-action="toggle-enabled">${escapeHtml(enabled ? t('component.disable') : t('component.enable'))}</div>`,
-  );
+  if (!_isSkillReadOnlyInstalled(cached)) {
+    items.push(
+      `<div class="skill-row-menu-item" data-action="toggle-enabled">${escapeHtml(enabled ? t('component.disable') : t('component.enable'))}</div>`,
+    );
+  }
+  // 平台 / 系统自带技能可转为认知技能（原件保留、两份并存）；系统技能只读列出。
+  if (!isOpenTier && (_isSkillPlatformSource(source) || source === 'system')) {
+    items.push(`<div class="skill-row-menu-item" data-action="fork-to-cognition">${escapeHtml(t('skills.fork_to_cognition'))}</div>`);
+  }
   if (canEdit) {
     items.push(`<div class="skill-row-menu-item is-danger" data-action="delete">${escapeHtml(t('skills.delete'))}</div>`);
   }
@@ -2146,6 +2529,8 @@ function _openSkillRowMenu(anchorBtn, id, source) {
           const nextEnabled = !(cur ? cur.enabled !== false : true);
           await _flipSkillEnabled(id, nextEnabled);
         }
+      } else if (action === 'fork-to-cognition') {
+        await _forkSkillToCognition(source, id);
       }
     });
   }
@@ -2332,6 +2717,10 @@ async function selectSkillFile(source, id, filepath, nodeEl) {
   // former needs scroll preservation (user is mid-page browsing source files).
   // Capture this BEFORE _selectedSkill is overwritten.
   const sameSkill = _selectedSkill?.id === id && _selectedSkill?.source === source;
+  if (!sameSkill) {
+    const ownsEntry = _skillEvolutionDetailEntry?.source === source && _skillEvolutionDetailEntry?.id === id;
+    _invalidateSkillEvolutionPanel(!ownsEntry);
+  }
   _selectedSkill = { source, id, filepath, name: skill?.name || id };
   // Clear previous active state across all tree nodes (in source-wrap)
   document.querySelectorAll('.skill-tree-node').forEach(n => n.classList.remove('active'));
@@ -2361,11 +2750,30 @@ async function selectSkillFile(source, id, filepath, nodeEl) {
   // shared via the renderer's flat top-level scope per CLAUDE.md §8).
   const sourceEl = document.getElementById('skills-detail-source');
   sourceEl.className = 'skills-doc-source-row';
+  const cognitionLink = source === 'custom' && skill?.cognitionOwned === true
+    ? _skillUiButton({
+      label: t('skills.cognition_asset_open'),
+      role: 'secondary',
+      size: 'sm',
+      attrs: { 'data-skill-open-cognition': true },
+    })
+    : '';
   sourceEl.innerHTML = _renderSourceMetaHtml({
     source,
     version: skill?.version || '',
     category: skill?.category || '',
-  }) + (_isHubSkillDisabled(skill) ? uiStatusPill({ label: t('marketplace.state_disabled'), tone: 'attention', attrs: { title: t('marketplace.disabled_hint') } }) : '');
+  }) + cognitionLink + (_isHubSkillDisabled(skill) ? uiStatusPill({ label: t('marketplace.state_disabled'), tone: 'attention', attrs: { title: t('marketplace.disabled_hint') } }) : '');
+  sourceEl.querySelector('[data-skill-open-cognition]')?.addEventListener('click', () => {
+    if (typeof window.openSkillHomeById === 'function') {
+      window.openSkillHomeById(id);
+      return;
+    }
+    // 认知资产是懒加载特性：先装载 recall，再打开 SKILL 详情。
+    if (typeof window.loadRendererFeature !== 'function') return;
+    void window.loadRendererFeature('recall').then(() => {
+      if (typeof window.openSkillHomeById === 'function') window.openSkillHomeById(id);
+    });
+  });
   _renderSkillDetailCategory(skill, source);
 
   // Doc sections (description / external dependencies / dependent
@@ -3347,6 +3755,23 @@ function _switchSkillTab(tab) {
     if (el) el.focus();
   }, 30);
 }
+/**
+ * Drop the cached skill list and reload it from main.
+ *
+ * Skills carry a derived `security.verdict` that only main can resolve (receipt +
+ * waiver + trust partition). After a security action — a manual waiver, a revoke,
+ * a recheck from the settings page — the cards must re-read that verdict instead
+ * of keeping the one fetched before the action. Without this, a granted waiver
+ * left the card reading "未通过安检 / 使用 禁用" until the user happened to hit
+ * 「重新检查」, which reads as "the waiver failed".
+ */
+window.cogseedRefreshSkills = async function cogseedRefreshSkills() {
+  _skillsCache = null;
+  await loadSkills(true);
+  const picker = document.querySelector('.skill-picker-list');
+  if (picker) picker.innerHTML = '';
+};
+
 window._switchSkillTab = _switchSkillTab;
 
 async function openSkillModal(editId) {
@@ -3411,9 +3836,27 @@ async function openSkillModal(editId) {
 window.openSkillModal = openSkillModal;
 
 function closeSkillModal() {
+  _createAsCognition = false;
   document.getElementById('skill-modal').classList.remove('open');
 }
 window.closeSkillModal = closeSkillModal;
+
+/** 认知技能「新建认知技能」：复用同一个技能创建弹窗，成功后补写归属标记。 */
+window.openSkillModalForCognition = function openSkillModalForCognition() {
+  _createAsCognition = true;
+  void openSkillModal();
+};
+
+/** 从认知技能页跳到技能库并打开同一个技能包的详情（正文/版本仍在技能库管理）。 */
+window.openSkillLibraryById = async function openSkillLibraryById(skillId) {
+  if (!skillId) return false;
+  if (typeof setView === 'function') setView('skills');
+  try {
+    if (!_skillsCache) await loadSkills(false);
+    await _showSkillsDetailView('custom', String(skillId), { expandSource: false });
+  } catch (_) { /* 技能库列表仍可见，详情打开失败不阻断导航 */ }
+  return true;
+};
 
 async function pickSkillImportDir() {
   const msgEl = document.getElementById('skill-form-msg');
@@ -3790,7 +4233,18 @@ async function _saveSkillFromDirWithQuality({ msgEl, srcDir, force, tracking }) 
 //              ("help me refine this skill"). Pass false to skip entering
 //              edit chat. Ignored in edit mode (isNew=false).
 async function _afterSkillCreated(sid, isNew, autoSeed) {
+  const markCognition = isNew && _createAsCognition;
+  _createAsCognition = false;
   closeSkillModal();
+  if (markCognition && sid) {
+    try {
+      const response = await window.cogseed.invoke('cognition.skills.mark', { skillId: sid, source: 'manual' });
+      if (!response || response.ok !== true) throw new Error('cognition marker failed');
+      if (typeof uiToast === 'function') uiToast(t('skills.cognition_asset_added'), { variant: 'success' });
+    } catch (_) {
+      if (typeof uiToast === 'function') uiToast(t('skills.cognition_asset_add_failed'), { variant: 'warning' });
+    }
+  }
   _skillsCache = null;
   await loadSkills();
   if (!sid) return;

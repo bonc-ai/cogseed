@@ -8,7 +8,7 @@
      不显式占满宽度的话，流宽会被超长的 nowrap 行撑到容器之外
      （真机：命令横穿整个窗口）。width:100% 让行内省略在消息宽度内生效。 */
   width: 100%;
-  margin: 2px 0 6px;
+  margin: 2px 0 2px;
   display: flex;
   flex-direction: column;
   font-size: var(--font-size-3);
@@ -19,6 +19,8 @@
 }
 
 .cs-flow-body {
+  width: 100%;
+  min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 1px;
@@ -29,64 +31,126 @@
      循环解析，Chromium 按 available 取值仍得全宽）。 */
   align-items: flex-start;
 }
-/* 展开态（diff/输出/思考全文）回到全宽：块级展开区需要整行宽可读。 */
-.cs-row.cs-open { align-self: stretch; }
-/* 运行中紧凑态（COGSEED-497）：思考/工具/输出行默认收在徽章后面。
-   不能整块隐藏 .cs-flow-body —— 运行中的回答边生成边写在这里，
-   回合收尾才交回气泡，所以只收过程行，正文段与审批/提问卡保留。 */
-.cs-flow.cs-compact .cs-flow-body > .cs-row:not([data-cs-live="1"]) { display: none; }
-/* 正文段时间线段保持全宽：markdown 段落的排版基线与消息正文一致。 */
-.cs-text { width: 100%; }
-
-/* ── 计时/收起徽章：挂在消息头 cogseed 名字右侧，点击开合下方时间线 ── */
-.cs-badge {
+/* ── 过程段：一段过程 = 摘要行（开合开关） + 行列表；模型发言到达时自动收起 ── */
+.cs-segment {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  width: 100%;
+  min-width: 0;
+}
+.cs-segment-head {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  border: 0;
-  background: transparent;
-  cursor: pointer;
-  color: var(--color-stream-think);
-  font-size: var(--font-size-2);
+  max-width: 100%;
+  min-width: 0;
   padding: 2px 9px;
   border-radius: var(--radius-2);
-  flex: none;
-  /* 失败结论可能很长：限宽 + 内部省略（悬停 title 看全文），不撑宽消息头 */
-  max-width: 42%;
-  min-width: 0;
+  color: var(--color-stream-think);
+  font-size: var(--font-size-2);
+  cursor: pointer;
   user-select: none;
 }
-.cs-badge:hover { background: var(--color-stream-hover-2); color: var(--color-stream-muted); }
-/* 归属段：折叠条必须写明这是谁的执行过程（2026-10-13 需求 B），
-   否则派单链里会被误读成主 Agent 的任务执行过程。可截断不撑宽消息头。 */
-.cs-badge-owner {
+.cs-segment-head:hover { background: var(--color-stream-hover-2); color: var(--color-stream-muted); }
+.cs-seg-live { display: inline-flex; align-items: center; flex: none; }
+.cs-seg-live .cs-loading-spinner svg { width: 11px; height: 11px; }
+.cs-seg-owner {
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0;
   max-width: 15em;
 }
-/* 折叠态也必须能看出「在跑」（真机 2026-10-14：worker 默认折叠后，唯一的动效
-   随折叠区一起被隐藏，界面上没有任何运行迹象）。旋转指示常显在徽章上。 */
-.cs-badge-live { display: inline-flex; align-items: center; flex: none; }
-.cs-badge-live .cs-loading-spinner svg { width: 11px; height: 11px; }
-.cs-badge-label {
-  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0;
+.cs-seg-label { flex: 0 0 auto; white-space: nowrap; }
+.cs-seg-tools {
+  flex: 0 1 auto; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  opacity: .72;
 }
-.cs-badge::after { content: '▾'; font-size: var(--font-size-1); line-height: 1; flex: none; }
-.cs-badge[data-cs-collapsed="1"]::after { content: '▸'; }
-.cs-badge-elapsed { flex: none; font-variant-numeric: tabular-nums; }
-/* 工具数与状态拆开展示（交互设计 2026-09-08）：独立小分段，前置间隔点，
-   与「已完成」文本在徽章内自然分组；无工具行时元素为空不占位。 */
-.cs-badge-tools { flex: none; opacity: .72; }
-.cs-badge-tools:not(:empty)::before { content: '·'; padding: 0 4px 0 2px; opacity: .55; }
-.cs-flow.failed .cs-badge { color: var(--color-stream-fail); }
-.cs-flow.failed .cs-badge:hover { color: var(--color-stream-fail-3); }
-.cs-badge-stop {
-  border: 0; background: transparent; cursor: pointer;
-  color: var(--color-stream-pale); font-size: var(--font-size-2); padding: 2px 8px; border-radius: 8px;
-  flex: none;
+.cs-seg-tools:not(:empty)::before { content: '·'; padding: 0 4px 0 2px; opacity: .55; }
+.cs-seg-elapsed { flex: none; font-variant-numeric: tabular-nums; }
+.cs-seg-elapsed:not(:empty)::before { content: '·'; padding: 0 4px 0 2px; opacity: .55; }
+.cs-segment-head::after { content: '▾'; font-size: var(--font-size-1); line-height: 1; flex: none; }
+.cs-segment[data-cs-collapsed="1"] .cs-segment-head::after { content: '▸'; }
+.cs-segment.failed .cs-segment-head { color: var(--color-stream-fail); }
+.cs-segment-body {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  width: 100%;
+  min-width: 0;
+  max-height: 200px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
-.cs-badge-stop:hover { color: var(--color-stream-fail-2); background: var(--color-stream-hover-3); }
-/* 兜底宿主（消息头不存在时，徽章落在流内首行） */
-.cs-badge-row { display: flex; align-items: center; gap: 6px; padding: 3px 6px; }
+.cs-segment:not(.running) .cs-segment-body { max-height: 320px; }
+/* 展开态（diff/输出/思考全文）回到全宽：块级展开区需要整行宽可读。 */
+.cs-row.cs-open { align-self: stretch; }
+/* 同一批模型输出里的并行工具：一行内并列，不另起缩进块/标题行，
+   避免把并行关系画成“先读后列”的层级结构。 */
+.cs-tool-group {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+.cs-tool-group-head {
+  padding: 0;
+  color: var(--color-stream-dim);
+  font-size: var(--font-size-2);
+  line-height: 1.4;
+  white-space: nowrap;
+}
+.cs-tool-group-head:empty { display: none; }
+.cs-tool-group-body {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+.cs-tool-group-body > .cs-row {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 4px;
+}
+.cs-tool-group-body > .cs-row.cs-open {
+  display: block;
+  width: 100%;
+}
+/* 正文段时间线段保持全宽：markdown 段落的排版基线与消息正文一致。 */
+.cs-text { width: 100%; }
+
+/* ── 回合总摘要：完成/失败/取消后整段过程收进一行开关 ── */
+.cs-flow-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  min-width: 0;
+  padding: 2px 9px;
+  border-radius: var(--radius-2);
+  color: var(--color-stream-think);
+  font-size: var(--font-size-2);
+  cursor: pointer;
+  user-select: none;
+}
+.cs-flow-summary:hover { background: var(--color-stream-hover-2); color: var(--color-stream-muted); }
+.cs-summary-label {
+  flex: 0 1 auto; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.cs-summary-dur { flex: none; font-variant-numeric: tabular-nums; }
+.cs-flow-summary::after { content: '▾'; font-size: var(--font-size-1); line-height: 1; flex: none; }
+.cs-flow-summary[data-cs-collapsed="1"]::after { content: '▸'; }
+.cs-flow-summary[data-cs-status="failed"] { color: var(--color-stream-fail); }
+/* 总摘要挂在消息头一行（名字之后、模型之前），窄宽时收缩省略 */
+.chat-msg-header > .cs-flow-summary { flex: 0 1 auto; min-width: 0; }
 
 /* ── 动作行：外层管 hover/点击（块级），内层 cs-row-line 一行内联摘要 ── */
 .cs-row {
@@ -232,15 +296,19 @@
   display: block; position: absolute; inset: 0;
   overflow: clip; pointer-events: none; user-select: none;
 }
+/* 亮色副本必须与暗色正文逐字对齐：只让遮罩带移动，文本层不动。
+   早期实现给文本层加 translate，遮罩跟着文本走，等于把同一句话
+   平移到旁边再画一遍——动画任何一步都出现重影（11-12 真机反馈）。 */
 .cs-think-shimmer-sweep {
   position: absolute; inset: 0; overflow: hidden; color: var(--color-stream-chip-2);
-  mask-image: linear-gradient(105deg, transparent 0%, var(--color-black) 40% 60%, transparent 100%);
-  transform: translate(-100%);
+  mask-image: linear-gradient(105deg, transparent 0%, var(--color-black) 45% 55%, transparent 100%);
+  mask-size: 300% 100%;
+  mask-repeat: no-repeat;
   animation: cs-think-sweep 1.5s steps(48, end) .3s infinite;
 }
 @keyframes cs-think-sweep {
-  0% { transform: translate(-100%); }
-  66.6667%, 100% { transform: translate(100%); }
+  0% { mask-position: 100% 0; }
+  66.6667%, 100% { mask-position: 0% 0; }
 }
 @media (prefers-reduced-motion: reduce) {
   .cs-think-live[data-streaming] .cs-think-shimmer { display: none; }
@@ -278,9 +346,7 @@
   word-break: break-word;
 }
 
-/* ── 用量行 ── */
-.cs-usage-row { padding: 2px 6px; color: var(--color-stream-chip-2); font-size: var(--font-size-2); }
-.cs-ctx-warn { color: var(--color-stream-warn); font-weight: 600; }
+/* ── 用量行已移除：单条回复不再显示 token 明细，只保留底栏会话统计 ── */
 
 /* ── 加载中指示：时间线末尾（order 兜底永远最后），终态移除 ── */
 .cs-loading {
@@ -341,9 +407,10 @@
 
 @media (prefers-color-scheme: dark) {
   .cs-flow { color: var(--color-stream-dark-ink); }
-  .cs-badge { color: var(--color-stream-chip); }
-  .cs-badge:hover { background: var(--color-stream-dark-hover-2); color: var(--color-stream-chip-2); }
-  .cs-badge-stop { color: var(--color-stream-dir); }
+  .cs-segment-head { color: var(--color-stream-chip); }
+  .cs-segment-head:hover { background: var(--color-stream-dark-hover-2); color: var(--color-stream-chip-2); }
+  .cs-flow-summary { color: var(--color-stream-chip); }
+  .cs-flow-summary:hover { background: var(--color-stream-dark-hover-2); color: var(--color-stream-chip-2); }
   .cs-row:hover { background: var(--color-stream-dark-hover); }
   .cs-ico { color: var(--color-stream-chip); }
   .cs-verb { color: var(--color-stream-chip-2); }
@@ -352,7 +419,6 @@
   .cs-file-dir { color: var(--color-stream-dir); }
   .cs-target { color: var(--color-stream-chip); }
   .cs-text { color: var(--text, var(--color-stream-fallback)); }
-  .cs-usage-row { color: var(--color-stream-chip); }
   .cs-loading { color: var(--color-stream-chip); }
   /* 输出块与浅色模式同构：无底色卡，竖线引导（浅色 2026-09-08 21:10
      改法同步——此前暗色仍残留 rgba(0,0,0,.28) 深底卡）。 */

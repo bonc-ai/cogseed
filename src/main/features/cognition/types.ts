@@ -152,7 +152,7 @@ export interface CognitionSkillVersionSummary {
   at: string;
   note?: string;
   runId?: string;
-  operation?: 'install' | 'upgrade' | 'manual_edit' | 'rollback' | 'migration';
+  operation?: 'install' | 'upgrade' | 'manual_edit' | 'rollback' | 'migration' | 'evolution';
   manifestHash?: string;
   rollbackScope?: 'full_tree' | 'skill_md_only';
   restoredFromVersion?: string;

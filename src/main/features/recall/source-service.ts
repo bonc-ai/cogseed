@@ -240,6 +240,11 @@ function canonicalizeSource(source: CognitionSourceInput): {
   }
 }
 
+/** The execution reference shape used by KStar episode records. */
+export function isKstarEpisodeRef(ref: Pick<CognitionSourceRef, 'kind' | 'id'>): boolean {
+  return String(ref.kind || '') === 'execution' && String(ref.id || '').startsWith('kse-');
+}
+
 export function cognitionSourceRefKey(ref: Pick<CognitionSourceRef, 'kind' | 'id'>): string {
   return `${ref.kind}:${ref.id}`;
 }

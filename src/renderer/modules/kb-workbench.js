@@ -20,6 +20,7 @@
     summaryLib: '',
     summary: null,
     summaryCache: {}, // key(库名或 space:xxx) → 已解析的 summary（切回已解析库时立即显示，不重新触发 LLM）
+    libMetaCache: {}, // key(个人库名) → { description?, cover? }（创建弹窗写入的元数据，选中时立即回显）
     lastMind: null, // 最近生成的脑图根节点（预览/编辑用）
     // 当前脑图的**作用域**：{ doc, scope }。刷新/保存必须沿用同一作用域，
     // 否则"本文档脑图"会被刷新成整库脑图、或按库 key 存进档（真机出过这个问题）。
@@ -36,6 +37,11 @@
     spaceId: null,
     spaceName: '',
     spaceFiles: [],
+    spaceSelected: new Set(), // 工作空间知识库批量选择：文件 / 文件夹路径
+    spaceUnchecked: new Set(), // 工作空间知识库批量选择：用户明确取消勾选的路径（含子树）
+    libSelected: new Set(), // 个人知识库批量选择：文件 / 文件夹完整路径
+    libUnchecked: new Set(), // 个人知识库批量选择：用户明确取消勾选的路径（含子树）
+    spaceExpanded: new Set(), // 工作空间知识库已展开文件夹
     filePerms: {}, // 共享库文件成员权限（会话内：path → view_export|view_only|hidden）
     pendingRename: {}, // 共享库文件重命名待索引合并：oldPath → newPath（防刷新快照"消失"）
     pendingDelete: new Set(), // 共享库文件删除待索引合并
@@ -243,7 +249,7 @@
       overlay.style.display = 'flex';
       setTimeout(() => overlay.querySelector(initialFocus)?.focus(), 0);
     }
-    return { close, controller };
+    return { close, controller, overlay, dialog };
   }
 
   function _extClass(name) {
@@ -340,9 +346,11 @@
   }
 
   // ── 数据加载 ──
+  let _loadAllRun = null;
   async function _loadAll() {
-    if (_state.loading) return;
+    if (_state.loading) return _loadAllRun || Promise.resolve(true);
     _state.loading = true;
+    _loadAllRun = (async () => {
     try {
       const [treeRes, kbRes, spacesRes] = await Promise.all([
         window.cogseed.invoke('contexts.tree'),
@@ -378,11 +386,16 @@
       _renderFiles();
       _renderRight();
       _ensureKbStream();
+      return true;
     } catch (err) {
       _log.error('kb load failed', err);
+      return false;
     } finally {
       _state.loading = false;
+      _loadAllRun = null;
     }
+    })();
+    return _loadAllRun;
   }
 
   // ── 库树 ──
@@ -390,9 +403,8 @@
     const tree = document.getElementById('kb-wb-tree');
     if (!tree) return;
     const personalLabel = _tr('kb.workbench.group_personal', '个人知识库');
-    // 共享知识库已暂停：分组/标签统一标"待开发"（9.17 会议 P1），别再给自己起
-    // "共享知识库"这种像能用的名字
-    const sharedLabel = _tr('kb.workbench.group_shared', '待开发');
+    // 空间/情境空间在知识库左侧统一呈现为「工作空间知识库」。
+    const sharedLabel = _tr('kb.workbench.group_shared', '工作空间知识库');
     const externalLabel = _tr('kb.workbench.group_external', '外部来源');
     const sharedTreeAvailable = typeof window.uiTree === 'function'
       && typeof window.hydrateUiTrees === 'function';
@@ -542,6 +554,10 @@
     const sp = _state.spaces.find((x) => x.space_id === spaceId);
     _state.spaceName = (sp && sp.name) || spaceId;
     _state.spaceFiles = [];
+    _state.spaceSelected.clear();
+    _state.spaceUnchecked.clear();
+    _state.libSelected.clear();
+    _state.libUnchecked.clear();
     _state.dirStack = [];
     _resetAnalysisCard();
     // 若该库已解析过（缓存命中），立即恢复显示，不重新触发 LLM
@@ -561,8 +577,59 @@
     _loadSpaceFiles(spaceId);
   }
 
+  // ── 工作空间索引事件订阅：索引进度/完成实时刷新文件列表 ──
+  // 此前列表只在进入空间/手动操作时拉取，导入后索引完成无人通知，
+  // 列表永远停在旧快照上（真机反馈：导入文件夹后文件迟迟不出现）。
+  let _spaceFilesReloadTimer = null;
+  let _spaceKbStreamHandle = null;
+  let _spaceKbStreamSpaceId = null;
+
+  function _scheduleSpaceFilesReload() {
+    if (_spaceFilesReloadTimer) return;
+    _spaceFilesReloadTimer = setTimeout(() => {
+      _spaceFilesReloadTimer = null;
+      if (_state.spaceId) _loadSpaceFiles(_state.spaceId);
+    }, 400);
+  }
+
+  function _closeSpaceKbStream() {
+    try { _spaceKbStreamHandle?.close?.('close'); } catch (_) { /* 已断开 */ }
+    _spaceKbStreamHandle = null;
+    _spaceKbStreamSpaceId = null;
+    if (_spaceFilesReloadTimer) {
+      clearTimeout(_spaceFilesReloadTimer);
+      _spaceFilesReloadTimer = null;
+    }
+  }
+
+  function _ensureSpaceKbStream(spaceId) {
+    if (!window.cogseed || typeof window.cogseed.stream !== 'function') return;
+    if (_spaceKbStreamHandle && _spaceKbStreamSpaceId === spaceId) return;
+    _closeSpaceKbStream();
+    _spaceKbStreamSpaceId = spaceId;
+    try {
+      const handle = window.cogseed.stream('space.kb.events', { spaceId }, (ev) => {
+        const data = ev && ev.event;
+        if (!data || (data.spaceId && data.spaceId !== spaceId)) return;
+        // 索引进度即"列表内容可能变了"的信号：去抖重拉列表快照
+        _scheduleSpaceFilesReload();
+      });
+      _spaceKbStreamHandle = handle || null;
+      handle?.promise?.catch?.(() => { /* ignore */ });
+      handle?.promise?.finally?.(() => {
+        if (_spaceKbStreamHandle === handle) {
+          _spaceKbStreamHandle = null;
+          _spaceKbStreamSpaceId = null;
+        }
+      });
+    } catch (err) {
+      _log.warn('subscribe space.kb.events failed', err);
+    }
+  }
+
   async function _loadSpaceFiles(spaceId) {
     if (!window.cogseed || typeof window.cogseed.invoke !== 'function') return;
+    _ensureSpaceKbStream(spaceId);
     try {
       const res = await window.cogseed.invoke('spaces.files.status', { spaceId });
       if (_state.spaceId !== spaceId) return; // 已切换
@@ -592,6 +659,26 @@
         if (files.length < before) _state.pendingDelete.clear();
       }
       _state.spaceFiles = files;
+      // 导入/刷新后自动展开工作空间知识库的文件夹，避免导入成功但内容被折叠藏起来。
+      const folderPaths = new Set();
+      for (const file of files) {
+        const segments = String(file.path || file.name || '').split('/').filter(Boolean);
+        let prefix = '';
+        for (const segment of segments.slice(0, -1)) {
+          prefix = prefix ? `${prefix}/${segment}` : segment;
+          folderPaths.add(prefix);
+        }
+      }
+      folderPaths.forEach((path) => _state.spaceExpanded.add(path));
+      // 清理已不存在的选择项；文件夹路径仍可能由文件路径推导出来。
+      const livePaths = new Set(files.map((f) => String(f.path || f.name || '')));
+      _state.spaceSelected = new Set([..._state.spaceSelected].filter((path) => (
+        livePaths.has(path) || _isSpaceDir(path)
+      )));
+      // 排除项同理：文件已不在盘上的排除记录一并清理（重新导入同名文件不再被旧排除隐藏）
+      _state.spaceUnchecked = new Set([..._state.spaceUnchecked].filter((path) => (
+        livePaths.has(path) || _isSpaceDir(path)
+      )));
       _renderFiles();
       _renderRight();
     } catch (err) {
@@ -604,6 +691,9 @@
     _state.currentLib = name;
     _state.spaceId = null;
     _state.spaceFiles = [];
+    _state.libSelected.clear();
+    _state.libUnchecked.clear();
+    _closeSpaceKbStream();
     _state.dirStack = [];
     _resetAnalysisCard();
     // 若该库已解析过（缓存命中），立即恢复显示，不重新触发 LLM
@@ -621,24 +711,299 @@
     _clearQa();
   }
 
+  // ── 创建个人知识库（与共享知识库同款弹窗：名称*/封面/描述）──
+  let _kbLibCreateDialog = null;
+  let _kbLibCreateController = null;
+  let _kbLibCreateCover = '';
+
+  function _kbLibCreateCloseDialog() {
+    if (_kbLibCreateController) _kbLibCreateController.close('close');
+    else if (_kbLibCreateDialog) _kbLibCreateDialog.remove();
+    _kbLibCreateDialog = null;
+    _kbLibCreateController = null;
+  }
+
   async function _createLib() {
-    let name = null;
+    const trigger = document.activeElement;
+    _kbLibCreateCloseDialog();
+    const overlay = document.createElement('div');
+    overlay.className = 'ui-modal-overlay kb-lib-create-overlay';
+    overlay.hidden = true;
+    overlay.innerHTML = `
+      <section class="ui-modal kb-share-dlg" role="dialog" aria-modal="true" aria-labelledby="kb-lib-create-title">
+        <header class="ui-modal__header">
+          <div class="ui-modal__heading">
+            <h2 class="ui-modal__title" id="kb-lib-create-title">${_esc(_tr('kb.workbench.create_personal', '创建个人知识库'))}</h2>
+          </div>
+          ${_uiIconButton({ label: _tr('kb.workbench.create_personal_close', '关闭创建个人知识库弹窗'), icon: 'x', className: 'kb-share-dlg-close' })}
+        </header>
+        <div class="ui-modal__body kb-share-dlg-body">
+          <div class="kb-share-form">
+            <div class="kb-share-field">
+              <label class="kb-share-label" for="kb-lib-create-name">${_esc(_tr('kb.workbench.field_name', '名称'))} <span class="kb-share-required">*</span></label>
+              ${_uiInput({ id: 'kb-lib-create-name', className: 'kb-share-input', placeholder: _tr('kb.workbench.field_name_placeholder', '请输入知识库名称'), attrs: { autocomplete: 'off', spellcheck: 'false' } })}
+            </div>
+            <div class="kb-share-field">
+              <span class="kb-share-label">${_esc(_tr('kb.workbench.field_cover', '封面'))}</span>
+              <div class="kb-share-cover">
+                <div class="kb-share-cover-preview" id="kb-lib-cover-preview"><span class="kb-share-cover-default">${_icon('folder', 'kb-share-cover-default-icon')}</span></div>
+                ${_uiIconButton({ label: _tr('kb.workbench.cover_upload', '上传或更换知识库封面'), icon: 'edit-pencil', className: 'kb-share-cover-edit', attrs: { id: 'kb-lib-cover-edit' } })}
+                <input type="file" id="kb-lib-cover-file" accept="image/*" hidden />
+              </div>
+            </div>
+            <div class="kb-share-field">
+              <label class="kb-share-label" for="kb-lib-create-desc">${_esc(_tr('kb.workbench.field_desc', '描述'))}</label>
+              ${_uiTextarea({ id: 'kb-lib-create-desc', className: 'kb-share-input', placeholder: _tr('kb.workbench.create_personal_desc_placeholder', '为你的个人知识库填写描述'), attrs: { rows: 3 } })}
+            </div>
+          </div>
+        </div>
+        <footer class="ui-modal__footer kb-share-dlg-actions">
+          ${_uiButton({ label: _tr('kb.workbench.cancel', '取消'), role: 'secondary', className: 'kb-share-btn', attrs: { id: 'kb-lib-create-cancel' } })}
+          ${_uiButton({ label: _tr('kb.workbench.confirm', '确定'), role: 'primary', className: 'kb-share-btn', disabled: true, attrs: { id: 'kb-lib-create-ok' } })}
+        </footer>
+      </section>`;
+    document.body.appendChild(overlay);
+    _kbLibCreateCover = '';
+    _kbLibCreateController = _mountKbDialog({
+      overlay,
+      dialogSelector: '.kb-share-dlg',
+      initialFocus: '#kb-lib-create-name',
+      fallbackFocus: '#kb-empty-create',
+      trigger,
+      onClose: () => {
+        if (_kbLibCreateDialog === overlay) _kbLibCreateDialog = null;
+        _kbLibCreateController = null;
+      },
+    });
+    _kbLibCreateDialog = overlay;
+    const nameInput = overlay.querySelector('#kb-lib-create-name');
+    const okBtn = overlay.querySelector('#kb-lib-create-ok');
+    const syncOk = () => {
+      _setDisabled(okBtn, !String(nameInput.value || '').trim());
+    };
+    nameInput.addEventListener('input', syncOk);
+    nameInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !okBtn.disabled) _kbLibCreateSubmit();
+    });
+    // 封面上传（与共享库同规则：3MB 内，dataURL 预览）
+    const coverFile = overlay.querySelector('#kb-lib-cover-file');
+    overlay.querySelector('#kb-lib-cover-edit').addEventListener('click', (e) => { e.stopPropagation(); coverFile.click(); });
+    coverFile.addEventListener('change', () => {
+      const f = coverFile.files && coverFile.files[0];
+      if (!f) return;
+      if (f.size > 3 * 1024 * 1024) {
+        if (typeof uiToast === 'function') uiToast(_tr('kb.workbench.cover_too_large', '封面图片过大，请选择 3MB 以内的图片'), { variant: 'warning' });
+        return;
+      }
+      const reader = new FileReader();
+      reader.onload = () => {
+        _kbLibCreateCover = String(reader.result || '');
+        const preview = overlay.querySelector('#kb-lib-cover-preview');
+        preview.innerHTML = `<img src="${_esc(_kbLibCreateCover)}" alt="cover" />`;
+        preview.classList.add('has-img');
+      };
+      reader.readAsDataURL(f);
+    });
+    overlay.querySelector('#kb-lib-create-cancel').addEventListener('click', _kbLibCreateCloseDialog);
+    overlay.querySelector('.kb-share-dlg-close').addEventListener('click', _kbLibCreateCloseDialog);
+    okBtn.addEventListener('click', _kbLibCreateSubmit);
+  }
+
+  async function _kbLibCreateSubmit() {
+    const overlay = _kbLibCreateDialog;
+    if (!overlay) return;
+    const name = String(overlay.querySelector('#kb-lib-create-name').value || '').trim();
+    if (!name) return;
+    const clean = name.replace(/[\/\\]/g, '-');
+    const desc = String(overlay.querySelector('#kb-lib-create-desc').value || '').trim();
+    const okBtn = overlay.querySelector('#kb-lib-create-ok');
+    okBtn.disabled = true;
+    okBtn.classList.add('is-loading');
+    okBtn.setAttribute('aria-busy', 'true');
+    _setUiButtonPresentation(okBtn, _tr('kb.workbench.creating', '创建中…'));
     try {
-      name = typeof uiPrompt === 'function' ? await uiPrompt(_tr('kb.workbench.create_lib_prompt', '新建个人知识库名称：')) : window.prompt(_tr('kb.workbench.create_lib_prompt', '新建个人知识库名称：'));
-    } catch (_) { /* cancelled */ }
-    if (!name || !name.trim()) return;
-    const clean = name.trim().replace(/[\/\\]/g, '-');
-    try {
-      await window.cogseed.invoke('contexts.mkdir', { path: clean });
+      const res = await window.cogseed.invoke('contexts.mkdir', { path: clean });
+      if (res && res.ok === false) throw new Error(res.error || 'create failed');
+      // 封面/描述写入个人库元数据；失败只记日志，不影响创建本身
+      try {
+        await window.cogseed.invoke('contexts.setLibMeta', {
+          name: clean,
+          description: desc || undefined,
+          cover: _kbLibCreateCover || undefined,
+        });
+      } catch (metaErr) {
+        _log.warn('save lib meta failed', metaErr);
+      }
+      _kbLibCreateCloseDialog();
+      if (typeof uiToast === 'function') {
+        if (res && res.existed) {
+          uiToast(_tr('kb.workbench.personal_lib_exists', '已存在同名知识库，已为你打开该知识库'), { variant: 'info', timeoutMs: 2000 });
+        } else {
+          uiToast(_tr('kb.workbench.personal_lib_created', '个人知识库已创建'), { variant: 'success', timeoutMs: 2000 });
+        }
+      }
       await _loadAll();
       _selectLib(clean);
     } catch (err) {
       _log.warn('create lib failed', err);
-      if (typeof uiToast === 'function') uiToast(_tr('kb.workbench.create_failed', '创建失败：') + ((err && err.message) || String(err)), { variant: 'error' });
+      okBtn.disabled = false;
+      okBtn.classList.remove('is-loading');
+      okBtn.removeAttribute('aria-busy');
+      _setUiButtonPresentation(okBtn, _tr('kb.workbench.confirm', '确定'));
+      const raw = String((err && err.message) || err || '');
+      if (typeof uiToast === 'function') uiToast(_tr('kb.workbench.create_failed', '创建失败：') + _kbSpaceErrText(raw), { variant: 'error', timeoutMs: 3000 });
     }
   }
 
-  // ── 创建共享知识库（对标 ima：名称*/封面/描述/加入方式/成员权限/推荐问题）──
+  // ── 个人知识库入口选择器（新建 / 选择旧库）──
+  let _kbPickerDialog = null;
+  let _kbPickerStatus = 'ready';
+
+  function _kbPickerClose() {
+    if (_kbPickerDialog) _kbPickerDialog.close('close');
+    _kbPickerDialog = null;
+  }
+
+  function _kbPickerRenderList(overlay, status = 'ready') {
+    const list = overlay.querySelector('.kb-library-picker-list');
+    if (!list) return;
+    if (status === 'loading') {
+      list.innerHTML = `<div class="kb-library-picker-loading" aria-live="polite">${_esc(_tr('kb.workbench.library_picker_loading', '正在加载知识库列表…'))}</div>`;
+      return;
+    }
+    if (status === 'error') {
+      list.innerHTML = _uiEmptyState({
+        kind: 'actionable',
+        icon: 'refresh',
+        title: _tr('kb.workbench.library_picker_load_failed', '知识库列表加载失败'),
+        hint: _tr('kb.workbench.library_picker_load_failed_hint', '请检查本地数据后重试'),
+        action: {
+          label: _tr('kb.workbench.library_picker_retry', '重试'),
+          icon: 'refresh',
+          attrs: { id: 'kb-library-picker-retry', 'data-kb-picker-retry': 'true' },
+        },
+      });
+      return;
+    }
+    if (!_state.libs.length) {
+      list.innerHTML = _uiEmptyState({
+        kind: 'quiet',
+        title: _tr('kb.workbench.library_picker_empty', '暂无个人知识库'),
+        hint: _tr('kb.workbench.library_picker_empty_hint', '创建一个知识库，或导入资料开始使用'),
+      });
+      return;
+    }
+    list.innerHTML = _state.libs.map((lib) => _uiButton({
+      label: lib.name,
+      role: 'ghost',
+      size: 'md',
+      icon: 'folder',
+      className: `kb-library-picker-item${lib.name === _state.currentLib && !_state.spaceId ? ' is-selected' : ''}`,
+      attrs: {
+        'data-kb-picker-lib': lib.name,
+        'aria-pressed': lib.name === _state.currentLib && !_state.spaceId ? 'true' : 'false',
+      },
+    })).join('');
+  }
+
+  function _kbPickerSyncFilter(overlay) {
+    const input = overlay.querySelector('#kb-library-picker-search');
+    const rows = overlay.querySelectorAll('[data-kb-picker-lib]');
+    const query = String(input?.value || '').trim().toLowerCase();
+    rows.forEach((row) => {
+      const name = String(row.dataset.kbPickerLib || '');
+      row.hidden = Boolean(query) && !name.toLowerCase().includes(query);
+    });
+  }
+
+  function _kbPickerBindList(overlay) {
+    const list = overlay.querySelector('.kb-library-picker-list');
+    if (!list) return;
+    list.addEventListener('click', (event) => {
+      const target = event.target;
+      const closest = target && typeof target.closest === 'function' ? target.closest.bind(target) : null;
+      if (!closest) return;
+      if (closest('[data-kb-picker-retry]')) {
+        void loadKbPickerList(overlay);
+        return;
+      }
+      const row = closest('[data-kb-picker-lib]');
+      if (!row) return;
+      _selectLib(String(row.dataset.kbPickerLib || ''));
+      _kbPickerClose();
+    });
+  }
+
+  async function loadKbPickerList(overlay) {
+    _kbPickerStatus = 'loading';
+    _kbPickerRenderList(overlay, _kbPickerStatus);
+    const ok = await _loadAll();
+    if (_kbPickerDialog?.overlay !== overlay) return;
+    _kbPickerStatus = ok ? 'ready' : 'error';
+    _kbPickerRenderList(overlay, _kbPickerStatus);
+    _kbPickerSyncFilter(overlay);
+    _kbPickerBindList(overlay);
+  }
+
+  function openKbLibraryPicker() {
+    _kbPickerClose();
+    const trigger = document.activeElement;
+    const overlay = document.createElement('div');
+    overlay.className = 'ui-modal-overlay kb-library-picker-overlay';
+    overlay.hidden = true;
+    overlay.innerHTML = `
+      <section class="ui-modal kb-library-picker" role="dialog" aria-modal="true" aria-labelledby="kb-library-picker-title">
+        <header class="ui-modal__header">
+          <div class="ui-modal__heading">
+            <h2 class="ui-modal__title" id="kb-library-picker-title"><span data-wb-text="kb.workbench.library_picker_title">选择知识库</span></h2>
+          </div>
+          ${_uiIconButton({ label: _tr('kb.workbench.library_picker_close', '关闭知识库选择弹窗'), icon: 'x', className: 'kb-library-picker-close', attrs: { 'data-wb-aria': 'kb.workbench.library_picker_close' } })}
+        </header>
+        <div class="ui-modal__body kb-library-picker-body">
+          <div class="kb-library-picker-actions">
+            ${_uiButton({
+              label: _tr('kb.workbench.library_picker_create', '新建个人知识库'),
+              role: 'primary',
+              icon: 'plus',
+              className: 'kb-library-picker-create',
+              attrs: { id: 'kb-library-picker-create', 'data-kb-picker-create': 'true', 'data-wb-label': 'kb.workbench.library_picker_create' },
+            })}
+            ${_uiInput({
+              id: 'kb-library-picker-search',
+              type: 'search',
+              className: 'kb-library-picker-search',
+              placeholder: _tr('kb.workbench.library_picker_search_placeholder', '搜索个人知识库'),
+              attrs: { 'aria-label': _tr('kb.workbench.library_picker_search_label', '搜索个人知识库'), 'data-wb-placeholder': 'kb.workbench.library_picker_search_placeholder', 'data-wb-aria': 'kb.workbench.library_picker_search_label', autocomplete: 'off', spellcheck: 'false' },
+            })}
+          </div>
+          <div class="kb-library-picker-group" data-wb-text="kb.workbench.library_picker_old_group">选择旧的个人知识库</div>
+          <div class="kb-library-picker-list" aria-label="${_esc(_tr('kb.workbench.library_picker_old_group', '选择旧的个人知识库'))}"></div>
+        </div>
+      </section>`;
+    document.body.appendChild(overlay);
+    _kbPickerDialog = _mountKbDialog({
+      overlay,
+      dialogSelector: '.kb-library-picker',
+      initialFocus: '#kb-library-picker-create',
+      fallbackFocus: '#kb-btn',
+      trigger,
+      onClose: () => {
+        if (_kbPickerDialog && _kbPickerDialog.overlay === overlay) _kbPickerDialog = null;
+      },
+    });
+
+    overlay.querySelector('.kb-library-picker-close')?.addEventListener('click', () => _kbPickerClose());
+    overlay.querySelector('[data-kb-picker-create]')?.addEventListener('click', () => {
+      _kbPickerClose();
+      void _createLib();
+    });
+    overlay.querySelector('#kb-library-picker-search')?.addEventListener('input', () => _kbPickerSyncFilter(overlay));
+    void loadKbPickerList(overlay);
+    return overlay;
+  }
+  window.openKbLibraryPicker = openKbLibraryPicker;
+
+  // ── 创建共享知识库（当前仅暴露：名称*/封面/描述）──
   let _kbShareDialog = null;
   let _kbShareDialogController = null;
   let _kbShareCover = ''; // 封面 base64（'' = 默认）
@@ -653,9 +1018,9 @@
       <section class="ui-modal kb-share-dlg" role="dialog" aria-modal="true" aria-labelledby="kb-share-dlg-title">
         <header class="ui-modal__header">
           <div class="ui-modal__heading">
-            <h2 class="ui-modal__title" id="kb-share-dlg-title">${_esc(_tr('kb.workbench.create_shared_title', '创建共享知识库'))}</h2>
+            <h2 class="ui-modal__title" id="kb-share-dlg-title">${_esc(_tr('kb.workbench.create_shared_title', '创建工作空间知识库'))}</h2>
           </div>
-          ${_uiIconButton({ label: _tr('kb.workbench.create_shared_close', '关闭创建共享知识库弹窗'), icon: 'x', className: 'kb-share-dlg-close' })}
+          ${_uiIconButton({ label: _tr('kb.workbench.create_shared_close', '关闭创建工作空间知识库弹窗'), icon: 'x', className: 'kb-share-dlg-close' })}
         </header>
         <div class="ui-modal__body kb-share-dlg-body">
           <div class="kb-share-form">
@@ -673,39 +1038,7 @@
             </div>
             <div class="kb-share-field">
               <label class="kb-share-label" for="kb-share-desc">${_esc(_tr('kb.workbench.field_desc', '描述'))}</label>
-              ${_uiTextarea({ id: 'kb-share-desc', className: 'kb-share-input', placeholder: _tr('kb.workbench.field_desc_placeholder', '为你的共享知识库填写描述'), attrs: { rows: 3 } })}
-            </div>
-            <div class="kb-share-field">
-              <span class="kb-share-label" id="kb-share-join-label">${_esc(_tr('kb.workbench.field_join_mode', '加入方式'))}</span>
-              <div class="kb-share-select-wrap">
-                ${_uiSelect({
-                  id: 'kb-share-join',
-                  value: 'direct',
-                  labelId: 'kb-share-join-label',
-                  options: [
-                    { value: 'direct', label: _tr('kb.workbench.join_direct', '直接加入') },
-                    { value: 'apply', label: _tr('kb.workbench.join_apply', '申请加入（管理员批准）') },
-                    { value: 'invite', label: _tr('kb.workbench.join_invite', '仅邀请加入') },
-                  ],
-                })}
-              </div>
-            </div>
-            <div class="kb-share-field">
-              <span class="kb-share-label" id="kb-share-perm-field-label">${_esc(_tr('kb.workbench.menu_perm', '成员权限'))}</span>
-              <div class="kb-share-perm" id="kb-share-perm">
-                <button type="button" class="kb-share-perm-trigger" id="kb-share-perm-trigger" aria-labelledby="kb-share-perm-field-label kb-share-perm-label" aria-haspopup="listbox" aria-expanded="false">
-                  <span class="kb-share-perm-label" id="kb-share-perm-label">${_esc(_tr('kb.workbench.perm_view_export', '内容可查看和导出'))}</span><span class="kb-share-caret">${_icon('chevron-down', 'kb-share-caret-icon')}</span>
-                </button>
-                <div class="kb-share-perm-menu" id="kb-share-perm-menu" role="listbox" aria-labelledby="kb-share-perm-field-label" data-ui-modal-popover data-trigger-id="kb-share-perm-trigger" data-open="false" hidden>
-                  <div class="kb-share-perm-item is-selected" role="option" aria-selected="true" data-perm="view_export"><span class="kb-share-perm-check">${_icon('check', 'kb-share-perm-check-icon')}</span>${_esc(_tr('kb.workbench.perm_view_export', '内容可查看和导出'))}</div>
-                  <div class="kb-share-perm-item" role="option" aria-selected="false" data-perm="view_only">${_esc(_tr('kb.workbench.perm_view_only', '内容可查看但不可导出'))}</div>
-                  <div class="kb-share-perm-item" role="option" aria-selected="false" data-perm="hidden">${_esc(_tr('kb.workbench.perm_hidden', '内容不可查看'))}</div>
-                </div>
-              </div>
-            </div>
-            <div class="kb-share-field">
-              <label class="kb-share-label" for="kb-share-questions">${_esc(_tr('kb.workbench.field_questions', '设置推荐问题'))}</label>
-              ${_uiTextarea({ id: 'kb-share-questions', className: 'kb-share-input', placeholder: _tr('kb.workbench.field_questions_placeholder', '为你的知识库预设推荐问题（每行一个）'), attrs: { rows: 2 } })}
+              ${_uiTextarea({ id: 'kb-share-desc', className: 'kb-share-input', placeholder: _tr('kb.workbench.field_desc_placeholder', '为你的工作空间知识库填写描述'), attrs: { rows: 3 } })}
             </div>
           </div>
         </div>
@@ -728,8 +1061,6 @@
         _kbShareDialogController = null;
       },
     });
-    if (typeof window.hydrateUiFormSelects === 'function') window.hydrateUiFormSelects(overlay);
-
     const nameInput = overlay.querySelector('#kb-share-name');
     const okBtn = overlay.querySelector('#kb-share-ok');
     const syncOk = () => {
@@ -760,37 +1091,8 @@
       reader.readAsDataURL(f);
     });
 
-    // 成员权限下拉
-    const permMenu = overlay.querySelector('#kb-share-perm-menu');
-    const permTrigger = overlay.querySelector('#kb-share-perm-trigger');
-    permTrigger.addEventListener('click', (e) => {
-      e.stopPropagation();
-      permMenu.hidden = !permMenu.hidden;
-      permMenu.dataset.open = permMenu.hidden ? 'false' : 'true';
-      permTrigger.setAttribute('aria-expanded', permMenu.hidden ? 'false' : 'true');
-    });
-    permMenu.querySelectorAll('.kb-share-perm-item').forEach((item) => {
-      item.addEventListener('click', (e) => {
-        e.stopPropagation();
-        permMenu.querySelectorAll('.kb-share-perm-item').forEach((x) => x.classList.remove('is-selected'));
-        permMenu.querySelectorAll('.kb-share-perm-item').forEach((x) => x.setAttribute('aria-selected', x === item ? 'true' : 'false'));
-        item.classList.add('is-selected');
-        overlay.querySelector('#kb-share-perm-label').textContent = item.textContent.trim();
-        permMenu.hidden = true;
-        permMenu.dataset.open = 'false';
-        permTrigger.setAttribute('aria-expanded', 'false');
-      });
-    });
-
     overlay.querySelector('#kb-share-cancel').addEventListener('click', _kbShareCloseDialog);
     overlay.querySelector('.kb-share-dlg-close').addEventListener('click', _kbShareCloseDialog);
-    overlay.addEventListener('click', (e) => {
-      if (!e.target.closest('#kb-share-perm')) {
-        permMenu.hidden = true;
-        permMenu.dataset.open = 'false';
-        permTrigger.setAttribute('aria-expanded', 'false');
-      }
-    });
     okBtn.addEventListener('click', _kbShareSubmit);
   }
 
@@ -800,11 +1102,6 @@
     const name = String(overlay.querySelector('#kb-share-name').value || '').trim();
     if (!name) return;
     const desc = String(overlay.querySelector('#kb-share-desc').value || '').trim();
-    const joinMode = _uiSelectValue(overlay, 'kb-share-join', 'direct');
-    const permItem = overlay.querySelector('.kb-share-perm-item.is-selected');
-    const memberPermission = permItem ? permItem.dataset.perm : 'view_export';
-    const questions = String(overlay.querySelector('#kb-share-questions').value || '')
-      .split(/\n+/).map((q) => q.trim()).filter(Boolean).slice(0, 10);
     const okBtn = overlay.querySelector('#kb-share-ok');
     okBtn.disabled = true;
     okBtn.classList.add('is-loading');
@@ -814,15 +1111,12 @@
       const res = await window.cogseed.invoke('spaces.create', {
         name,
         shared: true,
-        join_mode: joinMode,
-        member_permission: memberPermission,
         description: desc || undefined,
         cover: _kbShareCover || undefined,
-        recommended_questions: questions.length ? questions : undefined,
       });
       if (res && res.ok === false) throw new Error(res.error || 'create failed');
       _kbShareCloseDialog();
-      if (typeof uiToast === 'function') uiToast(_tr('kb.workbench.space_created', '共享知识库已创建'), { variant: 'success', timeoutMs: 2000 });
+      if (typeof uiToast === 'function') uiToast(_tr('kb.workbench.space_created', '工作空间知识库已创建'), { variant: 'success', timeoutMs: 2000 });
       await _loadAll();
       if (res && res.space && res.space.space_id) _selectSpace(res.space.space_id);
     } catch (err) {
@@ -1338,12 +1632,16 @@
         icon: 'search',
       });
     } else {
-      list.innerHTML = (parts.join('') + endTip) || _emptyStateHtml('file');
+      list.innerHTML = (_libSelectionBarHtml() + parts.join('') + endTip) || _emptyStateHtml('file');
       if (!parts.length) _bindEmptyActions();
     }
 
     list.querySelectorAll('[data-kb-dir]').forEach((el) => {
-      el.addEventListener('click', () => _toggleDir(el.dataset.kbDir));
+      el.addEventListener('click', (event) => {
+        // 点在复选框上不算展开/折叠目录（复选框自身有 stopPropagation 兜底）
+        if (event?.target?.closest?.('.kb-file-select')) return;
+        _toggleDir(el.dataset.kbDir);
+      });
       el.addEventListener('contextmenu', (e) => {
         e.preventDefault(); e.stopPropagation();
         if (_isExternalSourceSelected()) return;
@@ -1351,7 +1649,10 @@
       });
     });
     list.querySelectorAll('[data-kb-file]').forEach((el) => {
-      el.addEventListener('click', () => _openFile(el.dataset.kbFile));
+      el.addEventListener('click', (event) => {
+        if (event?.target?.closest?.('.kb-file-select')) return;
+        _openFile(el.dataset.kbFile);
+      });
       el.addEventListener('contextmenu', (e) => {
         e.preventDefault(); e.stopPropagation();
         if (_isExternalSourceSelected()) _kbExternalFileMenu(el.dataset.kbFile, e.clientX, e.clientY);
@@ -1362,6 +1663,27 @@
         e.stopPropagation();
         if (_isExternalSourceSelected()) _kbExternalFileMenu(el.dataset.kbFile, e.clientX, e.clientY);
         else _kbRowMenu(el.dataset.kbFile, false, e.clientX, e.clientY);
+      });
+    });
+    list.querySelectorAll('[data-kb-lib-check]').forEach((input) => {
+      const path = input.dataset.kbLibCheck;
+      input.indeterminate = _libSelectionState(path) === 'mixed';
+      input.addEventListener('click', (event) => event.stopPropagation());
+      input.addEventListener('change', (event) => {
+        event.stopPropagation?.();
+        _toggleLibSelection(path, event.target?.checked === true);
+      });
+    });
+    list.querySelectorAll('[data-kb-selection-action]').forEach((button) => {
+      button.addEventListener('click', (event) => {
+        (event || {}).stopPropagation?.();
+        const action = button.dataset.kbSelectionAction;
+        if (action === 'mindmap') _genMindmap(_selectedLibFiles());
+        else if (action === 'rename') {
+          const topPath = _selectedLibTopEntries()[0];
+          void _kbRename(topPath, _libNodeByPath(topPath)?.type === 'dir');
+        } else if (action === 'delete') void _kbDeleteLibEntries(_selectedLibTopEntries());
+        else if (action === 'clear') _clearLibSelection();
       });
     });
     _renderCount(lib ? _countFiles(lib) : 0);
@@ -1379,12 +1701,15 @@
     return arr;
   }
 
-  // 日期（mtime 秒 → M/D）
+  // 日期（mtime 秒 → 本地化月日）
   function _fmtDate(ms) {
     if (!ms) return '';
     const d = new Date(Number(ms) * 1000);
     if (isNaN(d.getTime())) return '';
-    return `${d.getMonth() + 1}/${d.getDate()}`;
+    return _tr('kb.workbench.file_date_md', '{month} 月 {day} 日', {
+      month: d.getMonth() + 1,
+      day: d.getDate(),
+    });
   }
 
   // 搜索模式下文件行显示所在目录（相对当前库，根目录显示「库根」）
@@ -1401,6 +1726,15 @@
 
   function _renderNodeRows(parts, children, level, parentPath, q) {
     const pad = 16 + level * 20;
+    // 个人知识库批量选择：外部来源行只支持"在文件夹中显示"，不提供复选框。
+    const showChecks = !_isExternalSourceSelected();
+    const libCheckHtml = (path, name) => (showChecks ? `<span class="kb-file-select">${_uiCheckbox({
+      id: `kb-lib-check-${Math.abs(path.split('').reduce((acc, ch) => ((acc * 31) + ch.charCodeAt(0)) | 0, 7))}`,
+      label: _tr('kb.workbench.select_item', '选择 {name}', { name }),
+      checked: _libSelectionState(path) === 'checked',
+      className: 'kb-lib-check',
+      attrs: { 'data-kb-lib-check': path },
+    })}</span>` : '');
     // 搜索模式：无视展开状态递归全树，匹配的目录/文件都展示（文件标注所在目录）
     if (q) {
       const dirs = (children || [])
@@ -1411,6 +1745,7 @@
       for (const d of dirs) {
         const path = `${parentPath}/${d.name}`;
         parts.push(`<div class="kb-file-row is-dir" data-kb-dir="${_esc(path)}" style="padding-left:${pad}px">
+          ${libCheckHtml(path, d.name)}
           ${_icon('chevron-right', 'kb-mini-ico kb-dir-caret')}
           ${_icon('folder-open', 'kb-file-icon-svg is-dir')}
           <span class="kb-file-name">${_esc(d.name)}</span>
@@ -1421,6 +1756,7 @@
       for (const f of files) {
         const rel = `${parentPath}/${f.name}`;
         parts.push(`<div class="kb-file-row" data-kb-file="${_esc(rel)}" style="padding-left:${pad}px">
+          ${libCheckHtml(rel, f.name)}
           <span class="kb-file-icon is-${_extClass(f.name)}">${_extLabel(f.name)}</span>
           <span class="kb-file-name">${_esc(f.name)}</span>
           <span class="kb-file-meta">${_esc(_relDirLabel(parentPath))}</span>
@@ -1446,6 +1782,7 @@
         ? _icon('chevron-down', 'kb-mini-ico kb-dir-caret')
         : _icon('chevron-right', 'kb-mini-ico kb-dir-caret');
       parts.push(`<div class="kb-file-row is-dir" data-kb-dir="${_esc(path)}" style="padding-left:${pad}px">
+        ${libCheckHtml(path, d.name)}
         ${caret}
         ${_icon('folder-open', 'kb-file-icon-svg is-dir')}
         <span class="kb-file-name">${_esc(d.name)}</span>
@@ -1457,6 +1794,7 @@
     for (const f of files) {
       const rel = `${parentPath}/${f.name}`;
       parts.push(`<div class="kb-file-row" data-kb-file="${_esc(rel)}" style="padding-left:${pad}px">
+        ${libCheckHtml(rel, f.name)}
         <span class="kb-file-icon is-${_extClass(f.name)}">${_extLabel(f.name)}</span>
         <span class="kb-file-name">${_esc(f.name)}</span>
         <span class="kb-file-meta">${_esc(_extLabel(f.name))}</span>
@@ -1473,31 +1811,439 @@
     _renderFiles();
   }
 
+  // 个人知识库批量选择：文件 / 文件夹复选框 + 批量工具栏。
+  function _libWalk(walkNode, nodePath, onNode) {
+    for (const child of (walkNode.children || [])) {
+      const childPath = `${nodePath}/${child.name}`;
+      if (onNode(child, childPath) === false) return;
+      if (child.type === 'dir') _libWalk(child, childPath, onNode);
+    }
+  }
+
+  function _libNodeByPath(path) {
+    const target = String(path || '');
+    const lib = _findLibNode(_state.currentLib);
+    if (!lib || !target) return null;
+    let hit = null;
+    _libWalk(lib, lib.path || _state.currentLib, (child, childPath) => {
+      if (childPath === target) {
+        hit = child;
+        return false;
+      }
+      return true;
+    });
+    return hit;
+  }
+
+  function _libDescendantFiles(path) {
+    const prefix = `${String(path || '')}/`;
+    const out = [];
+    const lib = _findLibNode(_state.currentLib);
+    if (lib) {
+      _libWalk(lib, lib.path || _state.currentLib, (child, childPath) => {
+        if (child.type === 'file' && childPath.startsWith(prefix)) out.push(childPath);
+      });
+    }
+    return out;
+  }
+
+  function _libSelectionState(path) {
+    if (!_libIsExcluded(path) && _state.libSelected.has(path)) return 'checked';
+    const descendants = _libDescendantFiles(path).filter((f) => !_libIsExcluded(f));
+    const selectedCount = descendants.filter((file) => _state.libSelected.has(file)).length;
+    if (!descendants.length || !selectedCount) return 'unchecked';
+    return selectedCount === descendants.length && !_libIsExcluded(path) ? 'checked' : 'mixed';
+  }
+
+  function _selectedLibFiles() {
+    const out = new Set();
+    for (const path of _state.libSelected) {
+      if (_libIsExcluded(path)) continue;
+      if (_libNodeByPath(path)?.type === 'dir') {
+        for (const file of _libDescendantFiles(path)) {
+          if (!_libIsExcluded(file)) out.add(file);
+        }
+      } else out.add(path);
+    }
+    return [...out];
+  }
+
+  function _selectedLibTopEntries() {
+    const selected = [..._state.libSelected];
+    return selected.filter((path) => !selected.some((other) => (
+      other !== path && path.startsWith(`${other}/`)
+    )));
+  }
+
+  function _libIsExcluded(path) {
+    if (_state.libUnchecked.has(path)) return true;
+    for (const u of _state.libUnchecked) {
+      if (path.startsWith(`${u}/`)) return true;
+    }
+    return false;
+  }
+
+  function _libClearAncestorExclusions(path) {
+    let prefix = path;
+    while (prefix.includes('/')) {
+      prefix = prefix.slice(0, prefix.lastIndexOf('/'));
+      _state.libUnchecked.delete(prefix);
+    }
+  }
+
+  function _toggleLibSelection(path, checked) {
+    const node = _libNodeByPath(path);
+    const targets = node?.type === 'dir'
+      ? [path, ..._libDescendantFiles(path)]
+      : [path];
+    targets.forEach((target) => {
+      if (checked) {
+        _state.libSelected.add(target);
+        _libClearAncestorExclusions(target);
+        _state.libUnchecked.delete(target);
+      } else {
+        _state.libSelected.delete(target);
+        _state.libUnchecked.add(target);
+      }
+    });
+    _renderFiles();
+  }
+
+  function _libEffectiveEntries(path) {
+    if (_libIsExcluded(path)) return [];
+    const descendantExcluded = [..._state.libUnchecked].some((u) => (
+      u === path || path.startsWith(`${u}/`) || u.startsWith(`${path}/`)
+    ));
+    const node = _libNodeByPath(path);
+    if (node?.type !== 'dir' || !descendantExcluded) return [path];
+    const children = (node.children || []).map((child) => `${path}/${child.name}`);
+    return children.flatMap((child) => _libEffectiveEntries(child));
+  }
+
+  function _selectedLibTopEntries() {
+    const selected = [..._state.libSelected];
+    const tops = selected.filter((path) => !selected.some((other) => (
+      other !== path && path.startsWith(`${other}/`)
+    )));
+    const out = [];
+    const seen = new Set();
+    for (const top of tops) {
+      for (const entry of _libEffectiveEntries(top)) {
+        if (!seen.has(entry)) {
+          seen.add(entry);
+          out.push(entry);
+        }
+      }
+    }
+    return out;
+  }
+
+  function _clearLibSelection() {
+    _state.libSelected.clear();
+    _state.libUnchecked.clear();
+    _renderFiles();
+  }
+
+  function _libSelectionBarHtml() {
+    const selectedFiles = _selectedLibFiles();
+    const selectedTop = _selectedLibTopEntries();
+    if (!selectedFiles.length && !selectedTop.length) return '';
+    const canMindmap = selectedFiles.length >= 2;
+    const canRename = selectedTop.length === 1;
+    return `<div class="kb-selection-bar" role="toolbar" aria-label="${_esc(_tr('kb.workbench.selection_bar', '批量操作'))}">
+      <span class="kb-selection-count">${_esc(_tr('kb.workbench.selection_count', '已选择 {count} 个文件', { count: selectedFiles.length }))}</span>
+      <div class="kb-selection-actions">
+        ${canMindmap ? _uiButton({
+          label: _tr('kb.workbench.selection_mindmap', '生成脑图（多个文件）'),
+          icon: 'brain-circuit',
+          role: 'secondary',
+          size: 'sm',
+          attrs: { 'data-kb-selection-action': 'mindmap' },
+        }) : ''}
+        ${canRename ? _uiButton({
+          label: _tr('kb.workbench.menu_rename', '重命名'),
+          icon: 'edit-pencil',
+          role: 'secondary',
+          size: 'sm',
+          attrs: { 'data-kb-selection-action': 'rename' },
+        }) : ''}
+        ${_uiButton({
+          label: _tr('kb.workbench.selection_delete', '删除'),
+          icon: 'trash-2',
+          role: 'danger',
+          size: 'sm',
+          attrs: { 'data-kb-selection-action': 'delete' },
+        })}
+        ${_uiButton({
+          label: _tr('kb.workbench.selection_clear', '取消选择'),
+          icon: 'x',
+          role: 'ghost',
+          size: 'sm',
+          attrs: { 'data-kb-selection-action': 'clear' },
+        })}
+      </div>
+    </div>`;
+  }
+
+  // 工作空间知识库批量选择：从扁平文件列表推导文件夹树。
+  function _spacePathOf(file) {
+    return String(file?.path || file?.name || '');
+  }
+
+  function _isSpaceDir(path) {
+    const target = String(path || '');
+    return !!target && (_state.spaceFiles || []).some((f) => _spacePathOf(f).startsWith(`${target}/`));
+  }
+
+  function _spaceDescendantFiles(path) {
+    const prefix = `${String(path || '')}/`;
+    return (_state.spaceFiles || [])
+      .filter((f) => _spacePathOf(f).startsWith(prefix))
+      .sort((a, b) => _spacePathOf(a).localeCompare(_spacePathOf(b)));
+  }
+
+  function _buildSpaceTree(files) {
+    const root = { name: '', path: '', type: 'dir', children: [] };
+    const sorted = _sortFiles(files);
+    for (const file of sorted) {
+      const path = _spacePathOf(file);
+      const segments = path.split('/').filter(Boolean);
+      let parent = root;
+      let prefix = '';
+      for (let i = 0; i < segments.length - 1; i += 1) {
+        prefix = prefix ? `${prefix}/${segments[i]}` : segments[i];
+        let child = parent.children.find((node) => node.type === 'dir' && node.path === prefix);
+        if (!child) {
+          child = { name: segments[i], path: prefix, type: 'dir', children: [] };
+          parent.children.push(child);
+        }
+        parent = child;
+      }
+      parent.children.push({ ...file, type: 'file' });
+    }
+    const sortTree = (nodes) => {
+      nodes.sort((a, b) => (a.type === b.type ? a.name.localeCompare(b.name) : (a.type === 'dir' ? -1 : 1)));
+      nodes.forEach((node) => { if (Array.isArray(node.children)) sortTree(node.children); });
+    };
+    sortTree(root.children);
+    return root;
+  }
+
+  function _spaceSelectionState(path) {
+    if (!_spaceIsExcluded(path) && _state.spaceSelected.has(path)) return 'checked';
+    const descendants = _spaceDescendantFiles(path)
+      .map(_spacePathOf)
+      .filter((p) => !_spaceIsExcluded(p));
+    const selectedCount = descendants.filter((f) => _state.spaceSelected.has(f)).length;
+    if (!descendants.length || !selectedCount) return 'unchecked';
+    return selectedCount === descendants.length && !_spaceIsExcluded(path) ? 'checked' : 'mixed';
+  }
+
+  function _selectedSpaceFiles() {
+    const out = new Set();
+    for (const path of _state.spaceSelected) {
+      const exact = (_state.spaceFiles || []).find((f) => _spacePathOf(f) === path);
+      if (exact) out.add(_spacePathOf(exact));
+      for (const file of _spaceDescendantFiles(path)) out.add(_spacePathOf(file));
+    }
+    return [...out];
+  }
+
+  function _selectedSpaceTopEntries() {
+    const selected = [..._state.spaceSelected];
+    return selected.filter((path) => !selected.some((other) => (
+      other !== path && path.startsWith(`${other}/`)
+    )));
+  }
+
+  // 排除判定：路径本身或其任一祖先被用户明确取消勾选 → 该子树不参与批量操作。
+  function _spaceIsExcluded(path) {
+    if (_state.spaceUnchecked.has(path)) return true;
+    for (const u of _state.spaceUnchecked) {
+      if (path.startsWith(`${u}/`)) return true;
+    }
+    return false;
+  }
+
+  function _spaceClearAncestorExclusions(path) {
+    let prefix = path;
+    while (prefix.includes('/')) {
+      prefix = prefix.slice(0, prefix.lastIndexOf('/'));
+      _state.spaceUnchecked.delete(prefix);
+    }
+  }
+
+  function _toggleSpaceSelection(path, checked) {
+    const targets = _isSpaceDir(path)
+      ? [path, ..._spaceDescendantFiles(path).map(_spacePathOf)]
+      : [path];
+    targets.forEach((target) => {
+      if (checked) {
+        _state.spaceSelected.add(target);
+        // 勾选子项时解除其祖先的"明确取消"排除（子项的明确勾选优先于祖先排除）
+        _spaceClearAncestorExclusions(target);
+        _state.spaceUnchecked.delete(target);
+      } else {
+        _state.spaceSelected.delete(target);
+        // 取消勾选必须显式记录：否则已选父目录的"子孙并入"会把它悄悄带回来
+        // （真机：选教材生成脑图却混入已取消的题库）。
+        _state.spaceUnchecked.add(target);
+      }
+    });
+    _renderFiles();
+  }
+
+  function _selectedSpaceFiles() {
+    const out = new Set();
+    for (const path of _state.spaceSelected) {
+      if (_spaceIsExcluded(path)) continue;
+      const exact = (_state.spaceFiles || []).find((f) => _spacePathOf(f) === path);
+      if (exact) out.add(_spacePathOf(exact));
+      for (const file of _spaceDescendantFiles(path)) {
+        const p = _spacePathOf(file);
+        if (!_spaceIsExcluded(p)) out.add(p);
+      }
+    }
+    return [...out];
+  }
+
+  // 有效顶层条目：已选目录若子树里有明确排除项，展开为"排除后仍有效的子路径"，
+  // 保证批量删除/重命名的目标与用户看到的勾选状态一致。
+  function _spaceEffectiveEntries(path) {
+    if (_spaceIsExcluded(path)) return [];
+    const descendantExcluded = [..._state.spaceUnchecked].some((u) => (
+      u === path || path.startsWith(`${u}/`) || u.startsWith(`${path}/`)
+    ));
+    if (!_isSpaceDir(path) || !descendantExcluded) return [path];
+    const children = new Set();
+    for (const file of _spaceDescendantFiles(path)) {
+      const p = _spacePathOf(file);
+      if (_spaceIsExcluded(p)) continue;
+      const rest = p.slice(path.length + 1);
+      children.add(`${path}/${rest.split('/')[0]}`);
+    }
+    return [...children].flatMap((child) => _spaceEffectiveEntries(child));
+  }
+
+  function _selectedSpaceTopEntries() {
+    const selected = [..._state.spaceSelected];
+    const tops = selected.filter((path) => !selected.some((other) => (
+      other !== path && path.startsWith(`${other}/`)
+    )));
+    const out = [];
+    const seen = new Set();
+    for (const top of tops) {
+      for (const entry of _spaceEffectiveEntries(top)) {
+        if (!seen.has(entry)) {
+          seen.add(entry);
+          out.push(entry);
+        }
+      }
+    }
+    return out;
+  }
+
+  function _clearSpaceSelection() {
+    _state.spaceSelected.clear();
+    _state.spaceUnchecked.clear();
+    _renderFiles();
+  }
+
+  function _spaceSelectionBarHtml() {
+    const selectedFiles = _selectedSpaceFiles();
+    const selectedTop = _selectedSpaceTopEntries();
+    if (!selectedFiles.length && !selectedTop.length) return '';
+    const canMindmap = selectedFiles.length >= 2;
+    const canRename = selectedTop.length === 1;
+    return `<div class="kb-selection-bar" role="toolbar" aria-label="${_esc(_tr('kb.workbench.selection_bar', '批量操作'))}">
+      <span class="kb-selection-count">${_esc(_tr('kb.workbench.selection_count', '已选择 {count} 个文件', { count: selectedFiles.length }))}</span>
+      <div class="kb-selection-actions">
+        ${canMindmap ? _uiButton({
+          label: _tr('kb.workbench.selection_mindmap', '生成脑图（多个文件）'),
+          icon: 'brain-circuit',
+          role: 'secondary',
+          size: 'sm',
+          attrs: { 'data-kb-selection-action': 'mindmap' },
+        }) : ''}
+        ${canRename ? _uiButton({
+          label: _tr('kb.workbench.menu_rename', '重命名'),
+          icon: 'edit-pencil',
+          role: 'secondary',
+          size: 'sm',
+          attrs: { 'data-kb-selection-action': 'rename' },
+        }) : ''}
+        ${_uiButton({
+          label: _tr('kb.workbench.selection_delete', '删除'),
+          icon: 'trash-2',
+          role: 'danger',
+          size: 'sm',
+          attrs: { 'data-kb-selection-action': 'delete' },
+        })}
+        ${_uiButton({
+          label: _tr('kb.workbench.selection_clear', '取消选择'),
+          icon: 'x',
+          role: 'ghost',
+          size: 'sm',
+          attrs: { 'data-kb-selection-action': 'clear' },
+        })}
+      </div>
+    </div>`;
+  }
+
+  function _renderSpaceTreeRows(parts, nodes, level) {
+    const pad = 16 + level * 18;
+    for (const node of nodes) {
+      const path = node.type === 'dir' ? String(node.path) : _spacePathOf(node);
+      const state = _spaceSelectionState(path);
+      const checked = state === 'checked';
+      const selectId = `kb-space-check-${Math.abs(path.split('').reduce((acc, ch) => ((acc * 31) + ch.charCodeAt(0)) | 0, 7))}`;
+      const checkbox = _uiCheckbox({
+        id: selectId,
+        label: _tr('kb.workbench.select_item', '选择 {name}', { name: node.name }),
+        checked,
+        className: 'kb-space-check',
+        attrs: { 'data-kb-space-check': path },
+      });
+      const chip = node.type === 'file' ? (() => {
+        const status = node.status || 'pending';
+        if (status === 'ready') {
+          return `<span class="kb-file-status is-ready" title="chunks: ${node.chunks ?? 0}">${_icon('check')} ${_esc(_tr('kb.workbench.file_indexed', '已索引'))}</span>`;
+        }
+        if (status === 'processing') return `<span class="kb-file-status is-run">${_esc(_tr('kb.workbench.file_indexing', '索引中…'))}</span>`;
+        if (status === 'failed') return `<span class="kb-file-status is-failed" title="${_esc(node.error || '')}">${_esc(_tr('kb.workbench.file_failed', '失败'))}</span>`;
+        return `<span class="kb-file-status is-run">${_esc(_tr('kb.workbench.file_queued', '排队中'))}</span>`;
+      })() : '';
+      const rowIcon = node.type === 'dir'
+        ? `<span class="kb-mini-ico kb-dir-caret">${_icon(_state.spaceExpanded.has(path) ? 'chevron-down' : 'chevron-right')}</span><span class="kb-file-icon-svg is-dir">${_icon('folder-open')}</span>`
+        : `<span class="kb-file-icon is-${_extClass(node.name)}">${_extLabel(node.name)}</span>`;
+      const meta = node.type === 'dir'
+        ? `<span class="kb-file-meta">${_esc(_tr('kb.workbench.node_count', '{count} 项', { count: _countFiles(node) }))}</span>`
+        : `<span class="kb-file-meta">${_esc(_extLabel(node.name))}</span><span class="kb-file-date">${_fmtDate(node.mtime)}</span>`;
+      parts.push(`<div class="kb-file-row${node.type === 'dir' ? ' is-dir' : ''}" data-kb-space-entry="${_esc(path)}"${node.type === 'file' ? ` data-kb-space-file="${_esc(path)}"` : ''} style="padding-left:${pad}px">
+        <span class="kb-file-select">${checkbox}</span>
+        ${rowIcon}
+        <span class="kb-file-name">${_esc(node.name)}</span>
+        ${meta}
+        ${chip}
+        ${node.type === 'file' ? `<span class="kb-file-actions">${_uiIconButton({ label: _tr('kb.workbench.file_gen_mindmap', '生成思维导图（S3）'), icon: 'sparkles', className: 'kb-mini-btn' })}${_uiIconButton({ label: '更多', icon: 'more-horizontal', className: 'kb-mini-btn' })}</span>` : ''}
+      </div>`);
+      if (node.type === 'dir' && _state.spaceExpanded.has(path)) {
+        _renderSpaceTreeRows(parts, node.children || [], level + 1);
+      }
+    }
+  }
+
   function _renderSpaceFiles(list) {
     const q = _state.filter.trim().toLowerCase();
-    const files = _sortFiles(_state.spaceFiles
-      .filter((f) => !q || (f.name || f.path || '').toLowerCase().includes(q)));
-    let html = '';
-    for (const f of files) {
-      const status = f.status || 'pending';
-      const chip = status === 'ready'
-        ? `<span class="kb-file-status is-ready" title="chunks: ${f.chunks ?? 0}">${_icon('check')} ${_esc(_tr('kb.workbench.file_indexed', '已索引'))}</span>`
-        : status === 'processing' ? `<span class="kb-file-status is-run">${_esc(_tr('kb.workbench.file_indexing', '索引中…'))}</span>`
-          : status === 'failed' ? '<span class="kb-file-status is-failed" title="' + _esc(f.error || '') + '">' + _esc(_tr('kb.workbench.file_failed', '失败')) + '</span>'
-            : `<span class="kb-file-status is-run">${_esc(_tr('kb.workbench.file_queued', '排队中'))}</span>`;
-      html += `<div class="kb-file-row" data-kb-space-file="${_esc(f.path || f.name)}">
-        <span class="kb-file-icon is-${_extClass(f.name || f.path)}">${_extLabel(f.name || f.path)}</span>
-        <span class="kb-file-name">${_esc(f.name || f.path)}</span>
-        <span class="kb-file-meta">${_esc(_extLabel(f.name || f.path))}</span>
-        <span class="kb-file-date">${_fmtDate(f.mtime)}</span>
-        ${chip}
-        <span class="kb-file-actions">${_uiIconButton({ label: _tr('kb.workbench.file_gen_mindmap', '生成思维导图（S3）'), icon: 'sparkles', className: 'kb-mini-btn' })}${_uiIconButton({ label: '更多', icon: 'more-horizontal', className: 'kb-mini-btn' })}</span>
-      </div>`;
-    }
-    // 底部：没有更多内容了（对齐 ima 列表结束提示）
+    const files = _sortFiles((_state.spaceFiles || [])
+      .filter((f) => !q || (_spacePathOf(f)).toLowerCase().includes(q)));
+    const tree = _buildSpaceTree(files);
+    const parts = [];
+    const selectionBar = _spaceSelectionBarHtml();
+    _renderSpaceTreeRows(parts, tree.children || [], 0);
+    let html = `${selectionBar}${parts.join('')}`;
     if (files.length) html += `<div class="kb-files-end">${_esc(_tr('kb.workbench.files_end', '没有更多内容了'))}</div>`;
-    if (!html && q) {
-      // 搜索无结果：不显示空库引导
+    if (!parts.length && q) {
       list.innerHTML = _uiEmptyState({
         kind: 'explained',
         title: _tr('kb.workbench.files_no_match', '无匹配文档'),
@@ -1508,28 +2254,56 @@
       _renderRight();
       return;
     }
-    if (!html) html = _emptyStateHtml('file');
+    if (!parts.length) html = _emptyStateHtml('file');
     list.innerHTML = html;
     _bindEmptyActions();
-    list.querySelectorAll('[data-kb-space-file]').forEach((el) => {
-      el.addEventListener('click', () => {
-        _openFile(el.dataset.kbSpaceFile);
+
+    list.querySelectorAll('[data-kb-space-check]').forEach((input) => {
+      const path = input.dataset.kbSpaceCheck;
+      input.indeterminate = _spaceSelectionState(path) === 'mixed';
+      input.addEventListener('click', (event) => event.stopPropagation());
+      input.addEventListener('change', (event) => {
+        event.stopPropagation?.();
+        _toggleSpaceSelection(path, event.target?.checked === true);
       });
-      // 共享库文件右键：置顶/编辑标签/重命名/成员权限▸/移动到/复制到/删除（对齐 ima）
-      el.addEventListener('contextmenu', (e) => {
-        e.preventDefault(); e.stopPropagation();
-        _kbSpaceFileMenu(el.dataset.kbSpaceFile, e.clientX, e.clientY);
-      });
-      // 「…」按钮 = 与右键同一菜单（保持入口一致）
-      const moreBtn = el.querySelector('.kb-mini-btn[title="更多"]');
-      if (moreBtn) {
-        moreBtn.addEventListener('click', (e) => {
-          e.stopPropagation();
-          const b = el.getBoundingClientRect();
-          _kbSpaceFileMenu(el.dataset.kbSpaceFile, b.x + b.width - 40, b.y + 20);
-        });
-      }
     });
+    list.querySelectorAll('[data-kb-space-entry]').forEach((row) => {
+      const path = row.dataset.kbSpaceEntry;
+      row.addEventListener('click', (event) => {
+        event.stopPropagation?.();
+        if (event.target?.closest?.('.kb-file-select')) return;
+        if (_isSpaceDir(path)) {
+          if (_state.spaceExpanded.has(path)) _state.spaceExpanded.delete(path);
+          else _state.spaceExpanded.add(path);
+          _renderFiles();
+        } else {
+          _openFile(path);
+        }
+      });
+      // 共享库文件单项菜单与个人知识库一致（右键 = 「…」按钮同一菜单）
+      row.addEventListener('contextmenu', (e) => {
+        e.preventDefault(); e.stopPropagation();
+        if (_isSpaceDir(path)) return;
+        _kbSpaceFileMenu(path, e.clientX, e.clientY);
+      });
+      const moreBtn = row.querySelector('.kb-mini-btn[title="更多"]');
+      if (moreBtn) moreBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const b = row.getBoundingClientRect();
+        _kbSpaceFileMenu(path, b.x + b.width - 40, b.y + 20);
+      });
+    });
+    list.querySelectorAll('[data-kb-selection-action]').forEach((button) => {
+      button.addEventListener('click', (event) => {
+        (event || {}).stopPropagation?.();
+        const action = button.dataset.kbSelectionAction;
+        if (action === 'mindmap') _genMindmap(_selectedSpaceFiles());
+        else if (action === 'rename') _kbRenameSpaceFile(_selectedSpaceTopEntries()[0]);
+        else if (action === 'delete') void _kbDeleteSpaceEntries(_selectedSpaceTopEntries());
+        else if (action === 'clear') _clearSpaceSelection();
+      });
+    });
+
     const crumb = document.getElementById('kb-wb-crumb');
     if (crumb) crumb.hidden = true;
     const count = document.getElementById('kb-wb-count');
@@ -1803,6 +2577,11 @@
     if (!overlay || overlay.querySelector('.kb-fv-drag-shield')) return;
     const shield = document.createElement('div');
     shield.className = 'kb-fv-drag-shield';
+    // 自愈兜底：mouseup 落进 PDF 独立进程时主窗口收不到，罩会永久卡住并挡住
+    // 一切点击（真机症状「x 点击没反应」）。罩自己监听任意抬起即自愈。
+    const heal = () => _fvEndDragShield(overlay);
+    shield.addEventListener('pointerup', heal);
+    shield.addEventListener('mouseup', heal);
     overlay.appendChild(shield);
   }
   function _fvEndDragShield(overlay) {
@@ -1865,9 +2644,12 @@
     if (bar.dataset.fvDragBound) return;
     bar.dataset.fvDragBound = '1';
     let sx = 0; let sy = 0; let ox = 0; let oy = 0;
-    bar.addEventListener('mousedown', (e) => {
+    // 指针捕获：松开鼠标即便落在 PDF iframe（独立进程）上，pointerup 仍会
+    // 送回把手元素，事件罩不会卡死。
+    bar.addEventListener('pointerdown', (e) => {
       if (e.target.closest('button,input,select,textarea')) return;
       e.preventDefault();
+      try { bar.setPointerCapture(e.pointerId); } catch (_) { /* 不支持则退化为 window 监听 */ }
       _fvAbsolute(dialog);
       const fvOverlay = _fvOverlayOf(dialog);
       _fvBeginDragShield(fvOverlay);
@@ -1880,22 +2662,25 @@
         dialog.style.top = Math.max(0, Math.min(window.innerHeight - h, oy + (ev.clientY - sy))) + 'px';
       };
       const onUp = () => {
-        window.removeEventListener('mousemove', onMove);
-        window.removeEventListener('mouseup', onUp);
+        bar.removeEventListener('pointermove', onMove);
+        bar.removeEventListener('pointerup', onUp);
+        bar.removeEventListener('pointercancel', onUp);
         _fvEndDragShield(fvOverlay);
         _fvSaveWindowRect();
       };
-      window.addEventListener('mousemove', onMove);
-      window.addEventListener('mouseup', onUp);
+      bar.addEventListener('pointermove', onMove);
+      bar.addEventListener('pointerup', onUp);
+      bar.addEventListener('pointercancel', onUp);
     });
   }
   function _fvBindResize(dialog, handle) {
     if (handle.dataset.fvResizeBound) return;
     handle.dataset.fvResizeBound = '1';
     let sx = 0; let sy = 0; let sw = 0; let sh = 0;
-    handle.addEventListener('mousedown', (e) => {
+    handle.addEventListener('pointerdown', (e) => {
       e.preventDefault();
       e.stopPropagation();
+      try { handle.setPointerCapture(e.pointerId); } catch (_) { /* 不支持则退化为 window 监听 */ }
       _fvAbsolute(dialog);
       const fvOverlay = _fvOverlayOf(dialog);
       _fvBeginDragShield(fvOverlay);
@@ -1909,14 +2694,16 @@
         dialog.style.height = h + 'px';
       };
       const onUp = () => {
-        window.removeEventListener('mousemove', onMove);
-        window.removeEventListener('mouseup', onUp);
+        handle.removeEventListener('pointermove', onMove);
+        handle.removeEventListener('pointerup', onUp);
+        handle.removeEventListener('pointercancel', onUp);
         document.body.classList.remove('kb-fv-resizing');
         _fvEndDragShield(fvOverlay);
         _fvSaveWindowRect();
       };
-      window.addEventListener('mousemove', onMove);
-      window.addEventListener('mouseup', onUp);
+      handle.addEventListener('pointermove', onMove);
+      handle.addEventListener('pointerup', onUp);
+      handle.addEventListener('pointercancel', onUp);
     });
   }
 
@@ -2274,8 +3061,9 @@
     const textEl = overlay.querySelector('#kb-fv-text');
     const mdEl = overlay.querySelector('#kb-fv-md');
     const body = overlay.querySelector('.kb-fv-body');
-    // 清理上一个文件的嵌入 iframe（pdf / office html），释放 blob URL
-    body.querySelectorAll('.kb-fv-frame').forEach((f) => f.remove());
+    // 清理上一个文件的嵌入内容（pdf / office / html iframe + 图片/音视频），
+    // 释放 blob URL。只清 frame 会让浏览过的图片永久叠在之后打开的文件上。
+    body.querySelectorAll('.kb-fv-frame, .kb-fv-media').forEach((f) => f.remove());
     // 退出嵌入模式：正文区与对话框两个 class 一起清（--frame 负责给足高度）
     body.classList.remove('kb-fv-body--frame');
     overlay.querySelector('.kb-fv-dialog')?.classList.remove('kb-fv-dialog--frame');
@@ -2658,15 +3446,52 @@
     const dispName = isSpace ? _state.spaceName : (isExternal ? _externalSourceLabel(externalSource) : (_state.currentLib || _tr('kb.workbench.untitled_lib', '知识库')));
     const nameEl = document.getElementById('kb-wb-lib-name');
     if (nameEl) nameEl.textContent = dispName;
+    const sp = isSpace ? _state.spaces.find((x) => x.space_id === _state.spaceId) : null;
+    const coverUrl = isSpace && sp && sp.cover ? String(sp.cover) : '';
     const cover = document.getElementById('kb-wb-lib-cover');
-    if (cover) cover.style.background = isSpace
-      ? 'linear-gradient(135deg, #BFF0DD, #7FDCB8)'
-      : isExternal
-        ? 'linear-gradient(135deg, #DCE8FF, #AFC8FF)'
-        : 'linear-gradient(135deg, #D9F2E7, #A9E4C8)';
+    if (cover) {
+      cover.classList.toggle('has-img', !!coverUrl);
+      cover.style.background = coverUrl
+        ? `center / cover no-repeat url("${coverUrl}")`
+        : (isSpace
+          ? 'linear-gradient(135deg, #BFF0DD, #7FDCB8)'
+          : isExternal
+            ? 'linear-gradient(135deg, #DCE8FF, #AFC8FF)'
+            : 'linear-gradient(135deg, #D9F2E7, #A9E4C8)');
+    }
+    // 个人库封面/描述：创建弹窗写入的图与描述存在 lib 元数据里，异步取回填充；
+    // 期间用户切走库则丢弃这次结果（回填前校验仍是当前库）。
+    if (!isSpace && !isExternal && cover && _state.currentLib
+      && window.cogseed && typeof window.cogseed.invoke === 'function') {
+      const libName = _state.currentLib;
+      const applyLibMeta = (meta) => {
+        const url = meta && meta.cover ? String(meta.cover) : '';
+        const coverNow = document.getElementById('kb-wb-lib-cover');
+        if (coverNow && url) {
+          coverNow.style.background = `center / cover no-repeat url("${url}")`;
+          coverNow.classList.add('has-img');
+        }
+        const descNow = document.getElementById('kb-wb-lib-desc');
+        if (descNow && meta.description) {
+          descNow.textContent = String(meta.description);
+          descNow.classList.remove('is-empty');
+        }
+      };
+      const cachedMeta = _state.libMetaCache[libName];
+      if (cachedMeta) {
+        applyLibMeta(cachedMeta);
+      } else {
+        window.cogseed.invoke('contexts.getLibMeta', { name: libName }).then((res) => {
+          if (_state.currentLib !== libName) return;
+          const meta = (res && res.ok !== false) ? res : {};
+          _state.libMetaCache[libName] = meta;
+          applyLibMeta(meta);
+        }).catch(() => { /* 元数据缺失/读取失败：保留默认渐变与占位 */ });
+      }
+    }
     const tagEl = document.getElementById('kb-wb-lib-tag');
     if (tagEl) tagEl.textContent = isSpace
-      ? _tr('kb.workbench.group_shared', '待开发')
+      ? _tr('kb.workbench.group_shared', '工作空间知识库')
       : isExternal
         ? _tr('kb.workbench.external_source', '外部来源')
         : _tr('kb.workbench.group_personal', '个人知识库');
@@ -2677,10 +3502,14 @@
     if (avatarEl) avatarEl.textContent = (dispName || _tr('kb.workbench.me', '我')).trim().charAt(0);
     const descEl = document.getElementById('kb-wb-lib-desc');
     if (descEl) {
-      const sp = isSpace ? _state.spaces.find((x) => x.space_id === _state.spaceId) : null;
+      const cachedPersonalDesc = (!isSpace && !isExternal && _state.currentLib)
+        ? (_state.libMetaCache[_state.currentLib] || {}).description
+        : null;
       const desc = isExternal
         ? _tr('kb.workbench.external_description', '通过已授权的外部来源导入，内容由来源同步管理。')
-        : (sp && sp.description ? String(sp.description) : '');
+        : (sp && sp.description
+          ? String(sp.description)
+          : (cachedPersonalDesc ? String(cachedPersonalDesc) : ''));
       descEl.textContent = desc || _tr('kb.workbench.lib_desc_placeholder', '快来填写描述吧~');
       descEl.classList.toggle('is-empty', !desc);
     }
@@ -2948,9 +3777,13 @@
   // ── 脑图入会话历史（方案 A）：快照 key + kind:'mindmap' 消息条目 ──
   // 快照 key 与手动存档（space:xxx / dir:xxx）分开：`<base>#<会话>-<时间戳>`，
   // 每次生成独立快照，历史里的旧脑图不被新生成覆盖；'#' 标记在存档列表中被过滤。
-  function _mmSnapshotKey(doc, scope) {
-    // 存档 key 以**主进程回执的真实作用域**为准（调用方已校验 doc 匹配），
-    // 避免"请求本文档、实际整库"的错误脑图也顶着 doc: 前缀存进档。
+  function _mmSnapshotKey(docOrDocs, scope) {
+    // 存档 key 以**主进程回执的真实作用域**为准（调用方已校验 doc/docs 匹配），
+    // 避免"请求多文件/本文档、实际整库"的错误脑图也顶着错误前缀存进档。
+    if (Array.isArray(docOrDocs)) {
+      return `docs:${docOrDocs.join('\u001f')}#${scope || 'docs'}`;
+    }
+    const doc = docOrDocs;
     const base = (doc && (!scope || scope === 'doc'))
       ? `doc:${doc}`
       : (_state.spaceId ? `space:${_state.spaceId}` : `dir:${_state.currentLib || 'global'}`);
@@ -2965,6 +3798,10 @@
    */
   function _mmScopeFromKey(key) {
     const k = String(key || '');
+    if (k.startsWith('docs:')) {
+      const [pathsPart] = k.slice(5).split('#');
+      return { docs: pathsPart.split('\u001f').filter(Boolean), scope: 'docs' };
+    }
     if (k.startsWith('doc:')) return { doc: k.slice(4).split('#')[0], scope: 'doc' };
     if (k.startsWith('space:')) return { doc: null, scope: 'space' };
     if (k.startsWith('dir:')) return { doc: null, scope: 'dir' };
@@ -3069,11 +3906,15 @@
   // 一级分支按**文件**分（帕兰提尔 / 工信部209号文 / 软件行业AI改写）而不是按
   // **内容主题**分——因为输入本身就是两份互不相关的资料。想要"以某一份文档为
   // 中心主题"的脑图，只能把作用域下沉到文档。
-  function _genMindmap(doc) {
+  function _genMindmap(request) {
     if (_mmGenerating) return; // 生成中防重复
     const box = document.getElementById('kb-qa-messages');
     if (!box) return;
     _mmGenerating = true;
+    const batchDocs = Array.isArray(request)
+      ? request.map((item) => String(item || '')).filter(Boolean)
+      : null;
+    const doc = typeof request === 'string' && request ? request : null;
     const docName = doc ? String(doc).split('/').pop() : '';
     const ai = document.createElement('div');
     ai.className = 'kb-qa-msg is-ai';
@@ -3081,6 +3922,7 @@
     body.className = 'kb-qa-msg-body kb-mm-msg';
     body.innerHTML = '<div class="kb-mm-msg-head">' + _icon('brain-circuit') + ' ' + _esc(_tr('kb.workbench.mm_title', '脑图预览'))
       + (docName ? `<span class="kb-mm-msg-scope">${_esc(_tr('kb.workbench.mm_scope_doc', '本文档：{name}', { name: docName }))}</span>` : '')
+      + (batchDocs ? `<span class="kb-mm-msg-scope">${_esc(_tr('kb.workbench.mm_scope_docs', '选中 {count} 个文件', { count: batchDocs.length }))}</span>` : '')
       + '</div>'
       + '<div class="kb-wb-mm-canvas" id="kb-wb-mm-canvas">'
       + `<div class="kb-mm-loading">${_esc(_tr('kb.workbench.mm_generating', '正在生成多级脑图（本地模型推理中，约 30–90 秒，长文档最长约 3 分钟）…'))}</div></div>`;
@@ -3091,7 +3933,10 @@
       _mmGenerating = false;
       return;
     }
-    window.cogseed.invoke('kb.mindmap', doc
+    window.cogseed.invoke('kb.mindmap', batchDocs
+      // 批量多文件：带上 spaceId 与明确 docs 列表，主进程不得回退成整库。
+      ? { docs: batchDocs, spaceId: _state.spaceId || null }
+      : doc
       // 文档级：带上 spaceId —— 共享库的文件必须去共享库的索引里找，
       // 否则同一份 rel_path 在个人库里找不到，会误报 not-found。
       ? { doc, spaceId: _state.spaceId || null }
@@ -3111,10 +3956,11 @@
         // 顺序：先判 scope，再判 degraded，最后才判 files。因为**降级响应本来就没有
         // files**（not-found 时 files=[]），把 files 混进第一条会让"这份文档没索引到"
         // 被误报成"作用域不匹配，请重启"（2026-09-16 真机就此误报过，用户以为功能坏了）。
-        const scopeMismatch = Boolean(doc) && res.scope !== 'doc';
-        if (scopeMismatch) {
+        const scopeMismatch = Boolean(batchDocs) && res.scope !== 'docs';
+        const docScopeMismatch = Boolean(doc) && res.scope !== 'doc';
+        if (scopeMismatch || docScopeMismatch) {
           canvas.innerHTML = '<div class="kb-mm-fail">'
-            + _esc(_tr('kb.workbench.mm_scope_mismatch', '主进程没有按「本文档」作用域生成（返回作用域：{scope}），已丢弃这次结果。', { scope: res.scope || _tr('kb.workbench.unknown', '未知') }))
+            + _esc(_tr('kb.workbench.mm_scope_mismatch', '主进程没有按所选作用域生成（返回作用域：{scope}），已丢弃这次结果。', { scope: res.scope || _tr('kb.workbench.unknown', '未知') }))
             + '<br>' + _esc(_tr('kb.workbench.mm_stale_process', '常见原因是应用主进程仍是旧代码（只刷新了界面，没重启进程）：请**完全退出 CogSeed 后重新启动**再试。'))
             + '<br>' + _uiButton({ label: _tr('kb.workbench.regenerate', '重新生成'), role: 'secondary', size: 'sm', icon: 'refresh', className: 'kb-mm-retry-btn' })
             + '</div>';
@@ -3122,7 +3968,7 @@
           const scopeTag = body.querySelector('.kb-mm-msg-scope');
           if (scopeTag) scopeTag.textContent = _tr('kb.workbench.mm_scope_discarded', '作用域不匹配，已丢弃');
           const retry = canvas.querySelector('.kb-mm-retry-btn');
-          if (retry) retry.addEventListener('click', () => { ai.remove(); _genMindmap(doc); });
+          if (retry) retry.addEventListener('click', () => { ai.remove(); _genMindmap(request); });
           return;
         }
         if (res.source === 'degraded') {
@@ -3130,7 +3976,7 @@
           const retryBtn = canvas.querySelector('.kb-mm-retry-btn');
           if (retryBtn) retryBtn.addEventListener('click', () => {
             ai.remove();
-            _genMindmap(doc);
+            _genMindmap(request);
           });
           return;
         }
@@ -3138,17 +3984,19 @@
         // 路径按 Unicode 归一化 + 文件名比较：macOS 上存在 NFC/NFD 两种等价形式，
         // 严格字符串相等会把同一文件判成两个（而这条校验的真正目的是"别把整库图冒充
         // 本文档图"，不是比对字节）。
-        if (doc && !_mmSameDoc(res.files, doc)) {
+        const docFilesMismatch = Boolean(doc) && !_mmSameDoc(res.files, doc);
+        const docsFilesMismatch = Boolean(batchDocs) && !_mmSameDocs(res.files, batchDocs);
+        if (docFilesMismatch || docsFilesMismatch) {
           canvas.innerHTML = '<div class="kb-mm-fail">'
-            + _esc(_tr('kb.workbench.mm_file_mismatch', '主进程读取的文件与请求的不是同一份（请求：{asked}；实际：{actual}），已丢弃这次结果。', { asked: doc, actual: Array.isArray(res.files) ? res.files.join(_tr('kb.workbench.list_separator', '、')) : _tr('kb.workbench.unknown', '未知') }))
+            + _esc(_tr('kb.workbench.mm_file_mismatch', '主进程读取的文件与请求的不是同一份（请求：{asked}；实际：{actual}），已丢弃这次结果。', { asked: batchDocs ? batchDocs.join(_tr('kb.workbench.list_separator', '、')) : doc, actual: Array.isArray(res.files) ? res.files.join(_tr('kb.workbench.list_separator', '、')) : _tr('kb.workbench.unknown', '未知') }))
             + '<br>' + _uiButton({ label: _tr('kb.workbench.regenerate', '重新生成'), role: 'secondary', size: 'sm', icon: 'refresh', className: 'kb-mm-retry-btn' })
             + '</div>';
           const retry2 = canvas.querySelector('.kb-mm-retry-btn');
-          if (retry2) retry2.addEventListener('click', () => { ai.remove(); _genMindmap(doc); });
+          if (retry2) retry2.addEventListener('click', () => { ai.remove(); _genMindmap(request); });
           return;
         }
         _state.lastMind = res.root;
-        _state.mmScope = { doc: doc || null, scope: res.scope || (doc ? 'doc' : 'dir') };
+        _state.mmScope = { doc: doc || null, docs: batchDocs || null, scope: res.scope || (batchDocs ? 'docs' : doc ? 'doc' : 'dir') };
         canvas._mmScope = _state.mmScope;
         _mmResetFoldToDefault(res.root); // 新生成 → 回到骨架层（首屏只到一级分支）
         _state.mmFocus = null;
@@ -3156,7 +4004,7 @@
         canvas.innerHTML = _mmTreeSvg(res.root, _state.mmCollapsed, _mmRenderOpts());
         canvas._mmRoot = res.root;
         _bindMindCanvas(canvas);
-        if (res.source === 'generated') _mmRecordToHistory(res.root, doc, res.scope);
+        if (res.source === 'generated') _mmRecordToHistory(res.root, batchDocs || doc, res.scope);
       })
       .catch(() => {
         _mmGenerating = false;
@@ -3172,6 +4020,14 @@
    * 而不是比对字节。macOS 上文件名存在 NFC/NFD 两种等价形式（同一个文件两种字节），
    * 严格字符串相等会把它们判成两份，导致合法请求被当成错配丢弃。
    */
+  function _mmSameDocs(files, wanted) {
+    if (!Array.isArray(files) || !Array.isArray(wanted) || files.length !== wanted.length) return false;
+    const normalize = (value) => String(value || '').normalize('NFC');
+    const actual = [...files].map(normalize).sort();
+    const expected = [...wanted].map(normalize).sort();
+    return actual.every((path, index) => path === expected[index]);
+  }
+
   function _mmSameDoc(files, doc) {
     if (!Array.isArray(files) || files.length !== 1) return false;
     const norm = (s) => String(s || '').normalize('NFC');
@@ -3938,6 +4794,7 @@ let _mmZoom = 1, _mmPanX = 0, _mmPanY = 0, _mmPanning = false, _mmPanStart = nul
   // 下次打开这个库看到的却是某一份文档的脑图。
   function _mmCurrentKey() {
     const s = _state.mmScope;
+    if (s && s.scope === 'docs' && Array.isArray(s.docs)) return `docs:${s.docs.join('\u001f')}`;
     if (s && s.doc && s.scope === 'doc') return `doc:${s.doc}`;
     return _state.spaceId ? `space:${_state.spaceId}` : `dir:${_state.currentLib || 'global'}`;
   }
@@ -3978,7 +4835,9 @@ let _mmZoom = 1, _mmPanX = 0, _mmPanY = 0, _mmPanning = false, _mmPanStart = nul
     _mmGenerating = true;
     const wrap = document.getElementById('kb-mm-overlay-wrap');
     if (wrap) wrap.innerHTML = `<div class="kb-mm-fail" style="color:var(--kb-muted,#6E8578)">${_esc(_tr('kb.workbench.mm_regenerating', '正在重新生成脑图（本地模型推理中，约 30–60 秒，长文档最长约 3 分钟）…'))}</div>`;
-    window.cogseed.invoke('kb.mindmap', (s && s.doc)
+    window.cogseed.invoke('kb.mindmap', (s && s.scope === 'docs' && Array.isArray(s.docs))
+      ? { docs: s.docs, force: true }
+      : (s && s.doc)
       ? { doc: s.doc, force: true }
       : {
         dir: _state.spaceId ? null : (_state.currentLib || null),
@@ -3989,7 +4848,7 @@ let _mmZoom = 1, _mmPanX = 0, _mmPanY = 0, _mmPanning = false, _mmPanStart = nul
         _mmGenerating = false;
         if (!res || !res.root) throw new Error('empty mindmap');
         // 与首次生成同一套作用域回执校验：主进程没按本文档生成就丢弃结果
-        if (s && s.doc && res.scope !== 'doc') {
+        if (s && s.scope === 'docs' && res.scope !== 'docs') {
           const w = document.getElementById('kb-mm-overlay-wrap');
           if (w) {
             w.innerHTML = _esc(_tr('kb.workbench.mm_refresh_scope_mismatch_dot', '主进程未按「本文档」作用域重新生成（返回：{scope}），已丢弃。请完全退出 CogSeed 后重启再试。', { scope: res.scope || _tr('kb.workbench.unknown', '未知') }))
@@ -4010,7 +4869,9 @@ let _mmZoom = 1, _mmPanX = 0, _mmPanY = 0, _mmPanning = false, _mmPanStart = nul
           return;
         }
         _state.lastMind = res.root;
-        _state.mmScope = (s && s.doc) ? { doc: s.doc, scope: 'doc' } : { doc: null, scope: res.scope || 'dir' };
+        _state.mmScope = (s && s.scope === 'docs' && Array.isArray(s.docs))
+          ? { doc: null, docs: s.docs, scope: 'docs' }
+          : (s && s.doc) ? { doc: s.doc, scope: 'doc' } : { doc: null, scope: res.scope || 'dir' };
         _mmResetFoldToDefault(res.root);
         _state.mmFocus = null;
         _state.mmSearchHits = new Set();
@@ -4922,6 +5783,7 @@ let _mmZoom = 1, _mmPanX = 0, _mmPanY = 0, _mmPanning = false, _mmPanStart = nul
         role: m.role,
         content: m.content,
         ...(Array.isArray(m.evidence) && m.evidence.length ? { evidence: m.evidence } : {}),
+        ...(m.cognitionCitations ? { cognitionCitations: m.cognitionCitations } : {}),
         ...(m.mm && m.mm.key ? { mm: m.mm } : {}),
       };
     }).filter(Boolean);
@@ -4972,6 +5834,10 @@ let _mmZoom = 1, _mmPanX = 0, _mmPanY = 0, _mmPanning = false, _mmPanStart = nul
       // 历史恢复：AI 回答重建引用 chips 与「生成脑图/重新生成脑图」按钮
       if (m.role === 'assistant') {
         if (Array.isArray(m.evidence) && m.evidence.length) el.appendChild(_qaRefsElement(m.evidence));
+        if (m.cognitionCitations) {
+          const cogPanel = _qaCognitionCitationsElement(m.cognitionCitations);
+          if (cogPanel) el.appendChild(cogPanel);
+        }
         const mmRow = _qaMmButtonRow(m.content || '', m);
         el.appendChild(mmRow);
         if (m.mm && m.mm.key) _qaSnapshotInto(mmRow, m.mm.key);
@@ -5136,6 +6002,387 @@ let _mmZoom = 1, _mmPanX = 0, _mmPanY = 0, _mmPanning = false, _mmPanStart = nul
     box.appendChild(toggle);
     box.appendChild(list);
     return box;
+  }
+
+  const _QA_COG_SOURCE_LABEL = {
+    kb: '知识库',
+    ontology: '本体',
+    kstar: 'KSTAR',
+    mathGraph: '数学图谱',
+  };
+  const _QA_COG_SOURCE_KEY = {
+    kb: 'kb.workbench.citation_source_kb',
+    ontology: 'kb.workbench.citation_source_ontology',
+    kstar: 'kb.workbench.citation_source_kstar',
+    mathGraph: 'kb.workbench.citation_source_math_graph',
+  };
+
+  function _qaCognitionCitationRows(payload) {
+    const sources = Array.isArray(payload?.sources) ? payload.sources : [];
+    return sources
+      .filter((source) => source && source.citation && _QA_COG_SOURCE_LABEL[source.source])
+      .map((source) => ({
+        source: source.source,
+        citation: String(source.citation),
+        sourceLabel: _tr(_QA_COG_SOURCE_KEY[source.source], _QA_COG_SOURCE_LABEL[source.source]),
+        title: String(source.title || source.citation),
+        statement: String(source.statement || '').slice(0, 500),
+        status: String(source.status || ''),
+        kind: String(source.kind || ''),
+        targetId: source.targetId ? String(source.targetId) : '',
+        taskId: source.taskId ? String(source.taskId) : '',
+        moduleId: source.moduleId ? String(source.moduleId) : '',
+        version: Number(source.version) || 0,
+        path: source.path ? String(source.path) : '',
+        chunkIdx: Number.isFinite(Number(source.chunkIdx)) ? Number(source.chunkIdx) : undefined,
+        scope: source.scope ? String(source.scope) : '',
+        spaceId: source.spaceId ? String(source.spaceId) : '',
+        candidate: source.status === 'candidate' || source.status === 'needs_review',
+      }));
+  }
+
+  function _qaCompactCognitionCitations(payload) {
+    if (!payload) return null;
+    const hasDegradation = Object.values(payload.degradation || {}).some(Boolean);
+    const hasVerification = payload.verification?.status && payload.verification.status !== 'pass';
+    const hasConflicts = Array.isArray(payload.conflicts) && payload.conflicts.length > 0;
+    if ((!Array.isArray(payload.sources) || !payload.sources.length) && !hasConflicts && !hasDegradation && !hasVerification) return null;
+    const sources = (Array.isArray(payload.sources) ? payload.sources : []).slice(0, 24).map((source) => ({
+      source: String(source.source || ''),
+      citation: String(source.citation || ''),
+      title: String(source.title || '').slice(0, 200),
+      statement: String(source.statement || '').slice(0, 500),
+      ...(source.status ? { status: String(source.status) } : {}),
+      ...(source.kind ? { kind: String(source.kind) } : {}),
+      ...(source.targetId ? { targetId: String(source.targetId) } : {}),
+      ...(source.taskId ? { taskId: String(source.taskId) } : {}),
+      ...(source.moduleId ? { moduleId: String(source.moduleId) } : {}),
+      ...(source.version ? { version: Number(source.version) } : {}),
+      ...(source.path ? { path: String(source.path) } : {}),
+      ...(Number.isFinite(Number(source.chunkIdx)) ? { chunkIdx: Number(source.chunkIdx) } : {}),
+      ...(source.scope ? { scope: String(source.scope) } : {}),
+      ...(source.spaceId ? { spaceId: String(source.spaceId) } : {}),
+    }));
+    return {
+      traceId: String(payload.traceId || ''),
+      sources,
+      counts: payload.counts || {},
+      conflicts: (Array.isArray(payload.conflicts) ? payload.conflicts : []).slice(0, 4).map((conflict) => ({
+        key: String(conflict.key || '').slice(0, 300),
+        state: conflict.state === 'confirmed' ? 'confirmed' : 'potential',
+        values: (Array.isArray(conflict.values) ? conflict.values : []).slice(0, 10).map(value => String(value).slice(0, 1_000)),
+        sources: (Array.isArray(conflict.sources) ? conflict.sources : []).slice(0, 10).map(source => ({
+          value: String(source.value || '').slice(0, 1_000),
+          match: String(source.match || '').slice(0, 200),
+          recordId: String(source.recordId || '').slice(0, 160),
+          moduleId: String(source.moduleId || '').slice(0, 160),
+          version: Number(source.version) || 1,
+          sourceKind: String(source.sourceKind || '').slice(0, 40),
+        })),
+        omittedSourceCount: Number(conflict.omittedSourceCount) || 0,
+        recommendation: conflict.recommendation === 'confirm_sources' ? 'confirm_sources' : 'review_sources',
+      })),
+      verification: payload.verification || {},
+      degradation: payload.degradation || {},
+    };
+  }
+
+  function _openRecallCitationTarget(open) {
+    if (open()) return;
+    const loader = typeof window.loadRendererFeature === 'function' ? window.loadRendererFeature : null;
+    if (loader) loader('recall').then(() => open()).catch(() => {});
+  }
+
+  function _openQaCognitionCitation(row) {
+    if (row.source === 'kb') {
+      _openAnchor({
+        source: 'library',
+        scope: row.scope || 'global',
+        path: row.path,
+        ...(row.chunkIdx !== undefined ? { chunkIdx: row.chunkIdx } : {}),
+        ...(row.spaceId ? { spaceId: row.spaceId } : {}),
+      });
+      return;
+    }
+    if (row.source === 'ontology' && row.moduleId && row.targetId) {
+      _openRecallCitationTarget(() => {
+        if (typeof window.openCognitionOntologyRecord !== 'function') return false;
+        window.openCognitionOntologyRecord(row.moduleId, row.targetId, row.version || 1);
+        return true;
+      });
+      return;
+    }
+    if (row.source === 'kstar' && row.targetId) {
+      _openRecallCitationTarget(() => {
+        if (row.kind === 'past-task' && typeof window.openCognitionObjectById === 'function') {
+          window.openCognitionObjectById(row.taskId || row.targetId);
+          return true;
+        }
+        if (typeof window.openCognitionAssetById === 'function') {
+          window.openCognitionAssetById(row.targetId);
+          return true;
+        }
+        return false;
+      });
+    }
+  }
+
+  function _qaCognitionCitationsElement(payload) {
+    const rows = _qaCognitionCitationRows(payload);
+    const conflicts = Array.isArray(payload?.conflicts) ? payload.conflicts : [];
+    const hasDegradation = Object.values(payload?.degradation || {}).some(Boolean);
+    const hasVerification = payload?.verification?.status && payload.verification.status !== 'pass';
+    if (!rows.length && !conflicts.length && !hasDegradation && !hasVerification) return null;
+    const count = rows.length;
+    const box = document.createElement('section');
+    box.className = 'kb-qa-cog-citations';
+    const toggle = _elementFromHtml(_uiButton({
+      label: count
+        ? _tr('kb.workbench.qa_citations', '回答引用 · {count}', { count })
+        : _tr('kb.workbench.qa_citation_status', '系统状态'),
+      role: 'ghost',
+      size: 'sm',
+      className: 'kb-qa-cog-toggle',
+      attrs: { 'aria-expanded': 'false' },
+    }));
+    const list = document.createElement('div');
+    list.className = 'kb-qa-cog-list';
+    list.hidden = true;
+    for (const row of rows) {
+      const item = document.createElement('div');
+      item.className = 'kb-qa-cog-row';
+      const clickable = row.source === 'kb'
+        || (row.source === 'ontology' && row.moduleId && row.targetId)
+        || (row.source === 'kstar' && row.targetId);
+      const link = _elementFromHtml(_uiButton({
+        label: `${row.sourceLabel} · ${row.title}`,
+        role: 'ghost',
+        size: 'sm',
+        className: 'kb-qa-cog-link',
+        disabled: !clickable,
+        attrs: { title: row.citation },
+      }));
+      if (clickable) link.addEventListener('click', () => _openQaCognitionCitation(row));
+      else link.classList.add('is-static');
+      item.appendChild(link);
+      if (row.candidate) {
+        const badge = document.createElement('span');
+        badge.className = 'kb-qa-cog-badge';
+        badge.textContent = _tr('kb.workbench.qa_citation_candidate', '候选');
+        item.appendChild(badge);
+      }
+      if (row.statement) {
+        const statement = document.createElement('small');
+        statement.textContent = row.statement;
+        item.appendChild(statement);
+      }
+      list.appendChild(item);
+    }
+    const degradation = Object.entries(payload?.degradation || {})
+      .filter(([, reason]) => Boolean(reason))
+      .map(([source, reason]) => `${source}: ${reason}`);
+    const verification = payload?.verification || {};
+    if (verification.status && verification.status !== 'pass') {
+      degradation.unshift(`verification: ${verification.status}`);
+    }
+    if (degradation.length) {
+      const note = document.createElement('small');
+      note.className = 'kb-qa-cog-status';
+      note.textContent = `${_tr('kb.workbench.qa_citation_status', '系统状态')}：${degradation.join(' · ')}`;
+      list.appendChild(note);
+    }
+    toggle.addEventListener('click', () => {
+      list.hidden = !list.hidden;
+      toggle.setAttribute('aria-expanded', String(!list.hidden));
+    });
+    box.appendChild(toggle);
+    box.appendChild(list);
+    for (const conflict of conflicts) {
+      const card = document.createElement('section');
+      card.className = 'kb-qa-conflict-card';
+      const title = document.createElement('strong');
+      title.textContent = conflict.state === 'confirmed'
+        ? _tr('kb.workbench.qa_conflict_confirmed', '发现已确认的本体冲突')
+        : _tr('kb.workbench.qa_conflict_potential', '发现潜在的本体冲突');
+      card.appendChild(title);
+      const grid = document.createElement('div');
+      grid.className = 'kb-qa-conflict-grid';
+      const left = document.createElement('div');
+      const right = document.createElement('div');
+      const sourceRows = Array.isArray(conflict.sources) ? conflict.sources : [];
+      const leftSource = sourceRows[0];
+      const rightSource = sourceRows.find((source) => source.value !== leftSource?.value) || sourceRows[1];
+      const sourceText = (source) => source
+        ? `${source.moduleId}/${source.recordId}@v${source.version}：${source.value}`
+        : String(conflict.values?.[0] || '—');
+      left.textContent = `${_tr('kb.workbench.qa_conflict_left', '左侧来源')} · ${sourceText(leftSource)}`;
+      right.textContent = `${_tr('kb.workbench.qa_conflict_right', '右侧来源')} · ${sourceText(rightSource)}`;
+      grid.appendChild(left);
+      grid.appendChild(right);
+      card.appendChild(grid);
+      const recommendation = document.createElement('small');
+      recommendation.textContent = conflict.recommendation === 'confirm_sources'
+        ? _tr('kb.workbench.qa_conflict_confirm', '建议：先补充来源并确认冲突是否真实存在。')
+        : _tr('kb.workbench.qa_conflict_review', '建议：先核对两侧来源与版本，再决定采用哪条规则。');
+      card.appendChild(recommendation);
+      const draftRow = document.createElement('div');
+      draftRow.className = 'kb-qa-conflict-actions';
+      const draft = _elementFromHtml(_uiButton({
+        label: _tr('kb.workbench.qa_conflict_generate', '生成冲突候选草稿'),
+        role: 'secondary',
+        size: 'sm',
+        className: 'kb-qa-conflict-draft',
+      }));
+      const draftResult = document.createElement('pre');
+      draftResult.className = 'kb-qa-conflict-draft-result';
+      draftResult.hidden = true;
+      draft.addEventListener('click', async () => {
+        if (!window.cogseed || typeof window.cogseed.invoke !== 'function') return;
+        try {
+          const result = await window.cogseed.invoke('kb.conflict.draftCandidate', { conflict });
+          if (!result?.ok || !result.draft) throw new Error('draft unavailable');
+          draftResult.textContent = `${result.draft.statement}\n${result.draft.evidenceRefs.join('\n')}`;
+          draftResult.hidden = false;
+          draft.disabled = true;
+          draft.classList.add('is-disabled');
+        } catch (_) {
+          if (typeof uiToast === 'function') uiToast(_tr('kb.workbench.qa_conflict_draft_failed', '候选草稿生成失败'), { variant: 'warning' });
+        }
+      });
+      draftRow.appendChild(draft);
+      card.appendChild(draftRow);
+      card.appendChild(draftResult);
+      box.appendChild(card);
+    }
+    if (rows.some((row) => row.source === 'mathGraph')) {
+      _appendMathGraphReviewTools(box);
+    }
+    return box;
+  }
+
+  function _mathGraphReviewButton(label, className, attrs = {}) {
+    return _elementFromHtml(_uiButton({
+      label,
+      role: 'secondary',
+      size: 'sm',
+      className,
+      attrs,
+    }));
+  }
+
+  function _appendMathGraphReviewTools(box) {
+    const section = document.createElement('section');
+    section.className = 'kb-qa-graph-review';
+    const actions = document.createElement('div');
+    actions.className = 'kb-qa-graph-review-actions';
+    const toggle = _mathGraphReviewButton(
+      _tr('kb.workbench.math_graph_review', '审核数学图谱'),
+      'kb-qa-graph-review-toggle',
+      { 'aria-expanded': 'false' },
+    );
+    const sync = _mathGraphReviewButton(
+      _tr('kb.workbench.math_graph_sync', '同步已确认节点到本体'),
+      'kb-qa-graph-review-sync',
+    );
+    sync.disabled = true;
+    const status = document.createElement('small');
+    status.className = 'kb-qa-graph-review-status';
+    status.hidden = true;
+    const panel = document.createElement('div');
+    panel.className = 'kb-qa-graph-review-panel';
+    panel.hidden = true;
+    actions.append(toggle, sync);
+    section.append(actions, status, panel);
+    let loaded = false;
+
+    const fail = () => {
+      status.hidden = false;
+      status.textContent = _tr('kb.workbench.math_graph_review_failed', '数学图谱加载失败');
+    };
+
+    const render = (graph) => {
+      panel.textContent = '';
+      const pendingNodes = graph.nodes.filter((node) => node.status === 'candidate' || node.status === 'needs_review').slice(0, 20);
+      const pendingEdges = graph.edges.filter((edge) => edge.status === 'candidate' || edge.status === 'needs_review').slice(0, 20);
+      const approved = graph.nodes.filter((node) => node.status === 'approved').length;
+      status.hidden = false;
+      status.textContent = _tr('kb.workbench.math_graph_summary', '待审 {pending} · 已确认 {approved}', {
+        pending: pendingNodes.length + pendingEdges.length,
+        approved,
+      });
+      sync.disabled = approved === 0;
+      const addRow = (label, kind, id, candidate) => {
+        const row = document.createElement('div');
+        row.className = 'kb-qa-graph-review-row';
+        const text = document.createElement('span');
+        text.textContent = label;
+        row.appendChild(text);
+        const rowActions = document.createElement('div');
+        rowActions.className = 'kb-qa-graph-review-row-actions';
+        for (const action of ['approved', 'rejected']) {
+          const button = _mathGraphReviewButton(action === 'approved'
+            ? _tr('kb.workbench.math_graph_approve', '通过') : _tr('kb.workbench.math_graph_reject', '拒绝'),
+          'kb-qa-graph-review-act');
+          button.disabled = !candidate;
+          button.addEventListener('click', async () => {
+            button.disabled = true;
+            try {
+              await window.cogseed.invoke('kb.mathGraph.review.row', {
+                domain: 'math-calculus', ownerType: kind, ownerId: id, action,
+              });
+              await load(true);
+            } catch (_) {
+              button.disabled = false;
+              fail();
+            }
+          });
+          rowActions.appendChild(button);
+        }
+        row.appendChild(rowActions);
+        panel.appendChild(row);
+      };
+      for (const node of pendingNodes) {
+        addRow(`${node.name} · ${node.nodeType}${node.domainKind ? ` · ${node.domainKind}` : ''}`, 'node', node.nodeId, true);
+      }
+      for (const edge of pendingEdges) {
+        addRow(`${edge.fromNodeId} → ${edge.relation} → ${edge.toNodeId}`, 'edge', edge.edgeId, true);
+      }
+      if (!pendingNodes.length && !pendingEdges.length) {
+        const empty = document.createElement('small');
+        empty.textContent = _tr('kb.workbench.math_graph_no_pending', '没有待审图谱项');
+        panel.appendChild(empty);
+      }
+    };
+
+    const load = async (refresh = false) => {
+      if (loaded && !refresh) return;
+      try {
+        const result = await window.cogseed.invoke('kb.mathGraph.review.list', { domain: 'math-calculus' });
+        if (!result?.ok || !result.graph) throw new Error('graph unavailable');
+        loaded = true;
+        render(result.graph);
+      } catch (_) {
+        fail();
+      }
+    };
+
+    toggle.addEventListener('click', async () => {
+      panel.hidden = !panel.hidden;
+      toggle.setAttribute('aria-expanded', String(!panel.hidden));
+      if (!panel.hidden) await load();
+    });
+    sync.addEventListener('click', async () => {
+      sync.disabled = true;
+      try {
+        await window.cogseed.invoke('kb.mathGraph.syncOntology', { domain: 'math-calculus', moduleId: 'math' });
+        if (typeof uiToast === 'function') uiToast(_tr('kb.workbench.math_graph_sync_done', '已同步本体候选记录'), { variant: 'success' });
+      } catch (_) {
+        if (typeof uiToast === 'function') uiToast(_tr('kb.workbench.math_graph_sync_failed', '本体同步失败'), { variant: 'warning' });
+      } finally {
+        sync.disabled = false;
+      }
+    });
+    box.appendChild(section);
   }
 
   function _qaMmButtonRow(answerText, entry) {
@@ -5395,12 +6642,21 @@ let _mmZoom = 1, _mmPanX = 0, _mmPanY = 0, _mmPanning = false, _mmPanStart = nul
         _state.qaAttachments = [];
         _renderQaAttachments();
       }
-      const handle = window.cogseed.stream('kbqa.askStream', {
+      // 统一回答模式：始终走智能体管道（统一上下文 KB+本体+KSTAR，
+      // 且主进程对无证据问题做确定性短路、对答案做引用白名单校验）。
+      const useAgentMode = true;
+      let cognitionCitations = null;
+      const handle = window.cogseed.stream('kbqa.agentStream', {
         question: q,
         space_id: _state.spaceId || null,
         // 问答检索范围跟随当前所在个人库目录（与 AI 解析/脑图一致）；整库视图时为 null。
         dir: _state.spaceId ? null : (_state.currentLib || null),
         k: 8,
+        mode: 'kb_agent',
+        cid: null,
+        max_kb_chunks: 8,
+        max_ontology_records: 8,
+        max_kstar_assets: 6,
         attach_paths: attachPaths,
         // 脑图/测验这类产物消息没有 content，不能进模型多轮上下文
         history: _state.qaHistory.filter((m) => m.kind !== 'mindmap' && m.kind !== 'quiz').slice(0, -1),
@@ -5410,6 +6666,20 @@ let _mmZoom = 1, _mmPanX = 0, _mmPanY = 0, _mmPanning = false, _mmPanStart = nul
           : undefined,
       }, (ev) => {
         if (!ev) return;
+        if (ev.type === 'event' && ev.event?.stream === 'cognition_context' && useAgentMode) {
+          const data = ev.event.data || {};
+          const parts = [];
+          if (Number(data.kb_chunks) > 0) parts.push(`KB ${data.kb_chunks}`);
+          if (Number(data.ontology_records) > 0) parts.push(`本体 ${data.ontology_records}`);
+          if (Number(data.kstar_assets) > 0) parts.push(`KSTAR ${data.kstar_assets}`);
+          if (!parts.length) parts.push(_tr('kb.workbench.qa_context_empty', '统一上下文为空'));
+          const sysIcon = typeof window.uiIconHtml === 'function' ? window.uiIconHtml('sparkles', 'kb-qa-sysnote-icon') : '';
+          streamBody.insertAdjacentHTML('afterbegin', `<div class="kb-qa-sysnote">${sysIcon}<span>${_esc(`已读取 ${parts.join(' · ')}`)}</span></div>`);
+          box.scrollTop = box.scrollHeight;
+        }
+        if (ev.type === 'event' && ev.event?.stream === 'answer_citations' && useAgentMode) {
+          cognitionCitations = _qaCompactCognitionCitations(ev.event.data);
+        }
         if (ev.type === 'delta' && ev.text) {
           text += ev.text;
           // 流式期间证据尚未下发：先走常规消解，final 会用 evidence 白名单重渲染一遍
@@ -5432,6 +6702,7 @@ let _mmZoom = 1, _mmPanX = 0, _mmPanY = 0, _mmPanning = false, _mmPanStart = nul
           // 多轮上下文：回答入 history + 持久化当前会话（AI 回答额外存引用锚点，
           // 供“打开历史会话”时恢复引用 chips 与脑图按钮）
           const asstMsg = { role: 'assistant', content: text };
+          if (cognitionCitations) asstMsg.cognitionCitations = cognitionCitations;
           _state.qaHistory.push(asstMsg);
           const evidence = Array.isArray(ev.evidence) ? ev.evidence : [];
           if (evidence.length) {
@@ -5445,6 +6716,10 @@ let _mmZoom = 1, _mmPanX = 0, _mmPanY = 0, _mmPanning = false, _mmPanStart = nul
               ...(r.spaceId ? { spaceId: r.spaceId } : {}),
             }));
             streamBody.appendChild(_qaRefsElement(asstMsg.evidence));
+          }
+          if (useAgentMode && cognitionCitations) {
+            const cogPanel = _qaCognitionCitationsElement(cognitionCitations);
+            if (cogPanel) streamBody.appendChild(cogPanel);
           }
           _qaSaveCurrentSession(q);
           // 每条 AI 回答末尾附「生成脑图」按钮：基于本条回答文本生成（不是整库）
@@ -5620,11 +6895,12 @@ let _mmZoom = 1, _mmPanX = 0, _mmPanY = 0, _mmPanning = false, _mmPanStart = nul
   }
 
   // ── DOM 构建（幂等）──
-  function renderKbWorkbench() {
+  function renderKbWorkbench(options = {}) {
     const host = document.getElementById('kb-workbench');
     if (!host) return;
     if (_state.rendered) {
       _loadAll();
+      if (options.openLibraryPicker) openKbLibraryPicker();
       return;
     }
     _state.rendered = true;
@@ -6354,6 +7630,7 @@ let _mmZoom = 1, _mmPanX = 0, _mmPanY = 0, _mmPanning = false, _mmPanStart = nul
     const analysisCard = document.getElementById('kb-wb-analysis-card');
     if (analysisCard) _bindAnalysisActions(analysisCard);
     _loadAll();
+    if (options.openLibraryPicker) openKbLibraryPicker();
   }
 
   // ── 问答模型配置：直接在已配置模型（设置里配好的 auth entries）中点选，
@@ -6750,6 +8027,41 @@ let _mmZoom = 1, _mmPanX = 0, _mmPanY = 0, _mmPanning = false, _mmPanStart = nul
     window.cogseed.invoke('contexts.reveal', { path }).catch(() => {});
   }
 
+  // 个人知识库批量删除到回收站：只对顶层选中项各发一次 contexts.delete。
+  async function _kbDeleteLibEntries(paths) {
+    if (!Array.isArray(paths) || !paths.length) return;
+    const topPaths = paths.filter((path) => !paths.some((other) => (
+      other !== path && String(path).startsWith(`${other}/`)
+    )));
+    let ok = false;
+    try {
+      ok = typeof uiConfirmDanger === 'function'
+        ? await uiConfirmDanger({
+          title: _tr('kb.workbench.delete_to_trash', '删除到回收站'),
+          message: _tr('kb.workbench.selection_delete_message', '确认删除选中的 {count} 项？', { count: topPaths.length }),
+          dangerLabel: _tr('kb.workbench.menu_delete', '删除'),
+          cancelLabel: _tr('kb.workbench.cancel', '取消'),
+        })
+        : window.confirm(_tr('kb.workbench.selection_delete_confirm', '确认删除选中的 {count} 项？', { count: topPaths.length }));
+    } catch (_) { return; }
+    if (!ok) return;
+    try {
+      for (const path of topPaths) {
+        const res = await window.cogseed.invoke('contexts.delete', { path });
+        if (res && res.ok === false) throw new Error(res.error || 'delete failed');
+        _state.libSelected.delete(path);
+        for (const file of _libDescendantFiles(path)) _state.libSelected.delete(file);
+      }
+      _renderFiles();
+      if (typeof uiToast === 'function') {
+        uiToast(_tr('kb.workbench.selection_delete_done', '已删除选中的 {count} 项', { count: topPaths.length }), { variant: 'success', timeoutMs: 1500 });
+      }
+      _loadAll();
+    } catch (err) {
+      if (typeof uiToast === 'function') uiToast(_tr('kb.workbench.delete_failed', '删除失败：') + ((err && err.message) || String(err)), { variant: 'error' });
+    }
+  }
+
   // 右键 / ⋯ 菜单（body 级浮层）
   let _kbMenuEl = null;
   function _kbMenuShow(items, x, y) {
@@ -6806,71 +8118,23 @@ let _mmZoom = 1, _mmPanX = 0, _mmPanY = 0, _mmPanning = false, _mmPanStart = nul
     _kbMenuShow([
       { key: 'rename', label: _tr('kb.workbench.menu_rename', '重命名'), icon: 'edit-pencil', fn: () => _kbRenameSpace(spaceId) },
       { key: 'members', label: _tr('kb.workbench.members_title', '知识库成员'), icon: 'users', fn: () => _kbMembersDialog(spaceId) },
-      { key: 'delete', label: _tr('kb.workbench.delete_shared_lib', '删除共享知识库'), icon: 'trash-2', danger: true, fn: () => _kbDeleteSpace(spaceId) },
+      { key: 'delete', label: _tr('kb.workbench.delete_shared_lib', '删除工作空间知识库'), icon: 'trash-2', danger: true, fn: () => _kbDeleteSpace(spaceId) },
     ], x, y);
   }
 
-  // ── 共享库文件右键菜单（对齐 ima：置顶/编辑标签/重命名/成员权限子菜单/移动到/复制到/删除）──
+  // ── 共享库文件单项菜单（与个人知识库一致：生成脑图本文档/重命名/删除到回收站/在文件夹中显示）──
   function _kbSpaceFileMenu(path, x, y) {
-    _kbMenuHide();
-    const el = document.createElement('div');
-    el.className = 'kb-ctx-menu kb-file-menu';
-    el.innerHTML = `
-      ${_uiButton({ label: _tr('kb.workbench.menu_mindmap', '生成脑图（本文档）'), icon: 'brain-circuit', role: 'ghost', size: 'sm', className: 'kb-ctx-menu-item', attrs: { 'data-fm': 'mind' } })}
-      ${_uiButton({ label: _tr('kb.workbench.menu_pin', '置顶'), icon: 'pin', role: 'ghost', size: 'sm', className: 'kb-ctx-menu-item', attrs: { 'data-fm': 'pin' } })}
-      ${_uiButton({ label: _tr('kb.workbench.menu_tag', '编辑标签'), icon: 'tag', role: 'ghost', size: 'sm', className: 'kb-ctx-menu-item', attrs: { 'data-fm': 'tag' } })}
-      ${_uiButton({ label: _tr('kb.workbench.menu_rename', '重命名'), icon: 'edit-pencil', role: 'ghost', size: 'sm', className: 'kb-ctx-menu-item', attrs: { 'data-fm': 'rename' } })}
-      <div class="kb-ctx-menu-item kb-has-sub" data-fm="perm" role="button" tabindex="0">${_icon('lock', 'kb-ctx-menu-icon')}<span>${_esc(_tr('kb.workbench.menu_perm', '成员权限'))}</span><span class="kb-import-caret">${_icon('chevron-right', 'kb-ctx-menu-caret-icon')}</span>
-        <div class="kb-ctx-sub" data-sub="perm">
-          ${_uiButton({ label: _tr('kb.workbench.perm_view_export', '内容可查看和导出'), icon: 'check', role: 'ghost', size: 'sm', className: 'kb-ctx-menu-item is-selected', attrs: { 'data-perm': 'view_export' } })}
-          ${_uiButton({ label: _tr('kb.workbench.perm_view_only', '内容可查看但不可导出'), role: 'ghost', size: 'sm', className: 'kb-ctx-menu-item', attrs: { 'data-perm': 'view_only' } })}
-          ${_uiButton({ label: _tr('kb.workbench.perm_hidden', '内容不可查看'), role: 'ghost', size: 'sm', className: 'kb-ctx-menu-item', attrs: { 'data-perm': 'hidden' } })}
-        </div>
-      </div>
-      ${_uiButton({ label: _tr('kb.workbench.menu_move', '移动到'), icon: 'arrow-right', role: 'ghost', size: 'sm', className: 'kb-ctx-menu-item', attrs: { 'data-fm': 'move' } })}
-      ${_uiButton({ label: _tr('kb.workbench.menu_copy', '复制到'), icon: 'copy', role: 'ghost', size: 'sm', className: 'kb-ctx-menu-item', attrs: { 'data-fm': 'copy' } })}
-      ${_uiButton({ label: _tr('kb.workbench.menu_delete', '删除'), icon: 'trash-2', role: 'danger', size: 'sm', className: 'kb-ctx-menu-item', attrs: { 'data-fm': 'del' } })}`;
-    el.style.left = Math.min(x, window.innerWidth - 200) + 'px';
-    el.style.top = Math.min(y, window.innerHeight - 300) + 'px';
-    document.body.appendChild(el);
-    _kbMenuEl = el;
-    const close = () => { el.remove(); _kbMenuEl = null; };
-    const permLabel = { view_export: _tr('kb.workbench.perm_view_export', '内容可查看和导出'), view_only: _tr('kb.workbench.perm_view_only', '内容可查看但不可导出'), hidden: _tr('kb.workbench.perm_hidden', '内容不可查看') };
-    el.addEventListener('click', (e) => {
-      const subItem = e.target.closest('.kb-ctx-sub .kb-ctx-menu-item');
-      if (subItem) {
-        e.stopPropagation();
-        const perm = subItem.dataset.perm;
-        _state.filePerms = _state.filePerms || {};
-        _state.filePerms[path] = perm;
-        subItem.closest('.kb-ctx-sub').querySelectorAll('.kb-ctx-menu-item').forEach((x) => x.classList.remove('is-selected'));
-        subItem.classList.add('is-selected');
-        close();
-        if (typeof uiToast === 'function') uiToast(_tr('kb.workbench.perm_set', '已设置成员权限：{perm}', { perm: permLabel[perm] || perm }), { variant: 'success', timeoutMs: 2000 });
-        return;
-      }
-      const item = e.target.closest('.kb-ctx-menu-item');
-      if (!item) return;
-      const act = item.dataset.fm;
-      close();
-      if (act === 'mind') _kbMindmapForDoc(path);
-      else if (act === 'pin') { if (typeof uiToast === 'function') uiToast(_tr('kb.workbench.soon_pin', '置顶：即将上线'), { variant: 'info' }); }
-      else if (act === 'tag') { if (typeof uiToast === 'function') uiToast(_tr('kb.workbench.soon_tag', '编辑标签：即将上线'), { variant: 'info' }); }
-      else if (act === 'rename') _kbRenameSpaceFile(path);
-      else if (act === 'move') { if (typeof uiToast === 'function') uiToast(_tr('kb.workbench.soon_move', '移动到：即将上线'), { variant: 'info' }); }
-      else if (act === 'copy') { if (typeof uiToast === 'function') uiToast(_tr('kb.workbench.soon_copy', '复制到：即将上线'), { variant: 'info' }); }
-      else if (act === 'del') _kbDeleteSpaceFile(path);
-    });
-    const hasSub = el.querySelector('.kb-has-sub');
-    if (hasSub) {
-      const sub = hasSub.querySelector('.kb-ctx-sub');
-      hasSub.addEventListener('mouseenter', () => { sub.classList.add('show'); });
-      hasSub.addEventListener('mouseleave', () => { sub.classList.remove('show'); });
-    }
-    // 外部关闭用 mousedown（click 时序在菜单 append 之后，会把刚弹出的菜单误关）
-    setTimeout(() => document.addEventListener('mousedown', function once(e) {
-      if (!el.contains(e.target)) { close(); document.removeEventListener('mousedown', once); }
-    }), 0);
+    _kbMenuShow([
+      { key: 'mindmap', label: _tr('kb.workbench.menu_mindmap', '生成脑图（本文档）'), icon: 'brain-circuit', fn: () => _kbMindmapForDoc(path) },
+      { key: 'rename', label: _tr('kb.workbench.menu_rename', '重命名'), icon: 'edit-pencil', fn: () => _kbRenameSpaceFile(path) },
+      { key: 'delete', label: _tr('kb.workbench.delete_to_trash', '删除到回收站'), icon: 'trash-2', danger: true, fn: () => _kbDeleteSpaceFile(path) },
+      { key: 'reveal', label: _tr('kb.workbench.reveal_file', '在文件夹中显示'), icon: 'folder-open', fn: () => _kbRevealSpaceFile(path) },
+    ], x, y);
+  }
+
+  function _kbRevealSpaceFile(path) {
+    if (!window.cogseed || typeof window.cogseed.invoke !== 'function') return;
+    window.cogseed.invoke('spaces.files.reveal', { spaceId: _state.spaceId, name: path }).catch(() => {});
   }
 
   async function _kbRenameSpaceFile(path) {
@@ -6896,12 +8160,55 @@ let _mmZoom = 1, _mmPanX = 0, _mmPanY = 0, _mmPanning = false, _mmPanStart = nul
     }
   }
 
+  async function _kbDeleteSpaceEntries(paths) {
+    if (!Array.isArray(paths) || !paths.length) return;
+    const topPaths = paths.filter((path) => !paths.some((other) => (
+      other !== path && String(path).startsWith(`${other}/`)
+    )));
+    const label = topPaths
+      .map((path) => String(path).split('/').pop() || path)
+      .join(_tr('kb.workbench.list_separator', '、'));
+    let ok = false;
+    try {
+      ok = typeof uiConfirmDanger === 'function'
+        ? await uiConfirmDanger({
+          title: _tr('kb.workbench.delete_file_title', '删除文件'),
+          message: _tr('kb.workbench.selection_delete_message', '确认删除选中的 {count} 项？', { count: topPaths.length }),
+          dangerLabel: _tr('kb.workbench.menu_delete', '删除'),
+          cancelLabel: _tr('kb.workbench.cancel', '取消'),
+        })
+        : window.confirm(_tr('kb.workbench.selection_delete_confirm', '确认删除选中的 {count} 项？', { count: topPaths.length }));
+    } catch (_) { return; }
+    if (!ok) return;
+    try {
+      for (const path of topPaths) {
+        const res = await window.cogseed.invoke('spaces.files.delete', { spaceId: _state.spaceId, name: path });
+        if (res && res.ok === false) throw new Error(res.error || 'delete failed');
+        _state.pendingDelete.add(path);
+        for (const file of _spaceDescendantFiles(path)) _state.pendingDelete.add(_spacePathOf(file));
+        _state.spaceSelected.delete(path);
+        for (const file of _spaceDescendantFiles(path)) _state.spaceSelected.delete(_spacePathOf(file));
+        _state.spaceFiles = _state.spaceFiles.filter((f) => {
+          const filePath = _spacePathOf(f);
+          return filePath !== path && !filePath.startsWith(`${path}/`);
+        });
+      }
+      _renderFiles();
+      if (typeof uiToast === 'function') {
+        uiToast(_tr('kb.workbench.selection_delete_done', '已删除选中的 {count} 项', { count: topPaths.length }), { variant: 'success', timeoutMs: 1500 });
+      }
+      _loadSpaceFiles(_state.spaceId);
+    } catch (err) {
+      if (typeof uiToast === 'function') uiToast(_tr('kb.workbench.delete_failed', '删除失败：') + ((err && err.message) || String(err)), { variant: 'error' });
+    }
+  }
+
   async function _kbDeleteSpaceFile(path) {
     const name = String(path || '').split('/').pop() || path || '';
     let ok = false;
     try {
       ok = typeof uiConfirmDanger === 'function'
-        ? await uiConfirmDanger({ title: _tr('kb.workbench.delete_file_title', '删除文件'), message: _tr('kb.workbench.delete_file_message', '确认删除「{name}」？', { name }), dangerLabel: _tr('kb.workbench.menu_delete', '删除'), cancelLabel: _tr('kb.workbench.cancel', '取消') })
+        ? await uiConfirmDanger({ title: _tr('kb.workbench.delete_to_trash', '删除到回收站'), message: _tr('kb.workbench.delete_confirm', '确认删除「{name}」？删除后可在回收站恢复。', { name }), dangerLabel: _tr('kb.workbench.menu_delete', '删除'), cancelLabel: _tr('kb.workbench.cancel', '取消') })
         : window.confirm(_tr('kb.workbench.delete_confirm_short', '确认删除「{name}」？', { name }));
     } catch (_) { return; }
     if (!ok) return;
@@ -6912,7 +8219,7 @@ let _mmZoom = 1, _mmPanX = 0, _mmPanY = 0, _mmPanning = false, _mmPanStart = nul
       _state.pendingDelete.add(path);
       _state.spaceFiles = _state.spaceFiles.filter((f) => (f.path || f.name) !== path);
       _renderFiles();
-      if (typeof uiToast === 'function') uiToast(_tr('kb.workbench.deleted', '已删除'), { variant: 'success', timeoutMs: 1500 });
+      if (typeof uiToast === 'function') uiToast(_tr('kb.workbench.delete_done', '已删除到回收站（设置 → 回收站可恢复）'), { variant: 'success', timeoutMs: 3000 });
       _loadSpaceFiles(_state.spaceId);
     } catch (err) {
       if (typeof uiToast === 'function') uiToast(_tr('kb.workbench.delete_failed', '删除失败：') + ((err && err.message) || String(err)), { variant: 'error' });
@@ -7875,8 +9182,8 @@ let _mmZoom = 1, _mmPanX = 0, _mmPanY = 0, _mmPanning = false, _mmPanStart = nul
     let ok = false;
     try {
       ok = typeof uiConfirmDanger === 'function'
-        ? await uiConfirmDanger({ title: _tr('kb.workbench.delete_shared_lib', '删除共享知识库'), message: _tr('kb.workbench.delete_space_message', '确认删除共享知识库「{name}」及其全部内容？删除后不可恢复。', { name }), dangerLabel: _tr('kb.workbench.menu_delete', '删除'), cancelLabel: _tr('kb.workbench.cancel', '取消') })
-        : window.confirm(_tr('kb.workbench.delete_space_message', '确认删除共享知识库「{name}」及其全部内容？删除后不可恢复。', { name }));
+        ? await uiConfirmDanger({ title: _tr('kb.workbench.delete_shared_lib', '删除工作空间知识库'), message: _tr('kb.workbench.delete_space_message', '确认删除工作空间知识库「{name}」及其全部内容？删除后可在回收站恢复。', { name }), dangerLabel: _tr('kb.workbench.menu_delete', '删除'), cancelLabel: _tr('kb.workbench.cancel', '取消') })
+        : window.confirm(_tr('kb.workbench.delete_space_message', '确认删除工作空间知识库「{name}」及其全部内容？删除后可在回收站恢复。', { name }));
     } catch (_) { return; }
     if (!ok) return;
     try {
@@ -7887,7 +9194,7 @@ let _mmZoom = 1, _mmPanX = 0, _mmPanY = 0, _mmPanning = false, _mmPanStart = nul
         _state.spaceName = '';
         _state.spaceFiles = [];
       }
-      if (typeof uiToast === 'function') uiToast(_tr('kb.workbench.space_deleted', '已删除共享知识库'), { variant: 'success', timeoutMs: 2000 });
+      if (typeof uiToast === 'function') uiToast(_tr('kb.workbench.space_deleted', '已删除，可在设置 → 回收站恢复'), { variant: 'success', timeoutMs: 2000 });
       _loadAll();
     } catch (err) {
       _log.warn('delete space failed', err);
@@ -7909,6 +9216,12 @@ let _mmZoom = 1, _mmPanX = 0, _mmPanY = 0, _mmPanning = false, _mmPanStart = nul
     _mmUpdateToolbarState();
     _renderTree();
     _renderRight();
+    if (_kbPickerDialog?.overlay) {
+      _relabelWorkbench(_kbPickerDialog.overlay);
+      _kbPickerRenderList(_kbPickerDialog.overlay, _kbPickerStatus);
+      _kbPickerSyncFilter(_kbPickerDialog.overlay);
+      _kbPickerBindList(_kbPickerDialog.overlay);
+    }
   });
 
   window.renderKbWorkbench = renderKbWorkbench;
@@ -7997,6 +9310,8 @@ let _mmZoom = 1, _mmPanX = 0, _mmPanY = 0, _mmPanning = false, _mmPanStart = nul
     citationVariants: _citationVariants,
     citeChipHtml: _citeChipHtml,
     decorateAnswerHtml: _decorateAnswerHtml,
+    cognitionCitationRows: _qaCognitionCitationRows,
+    compactCognitionCitations: _qaCompactCognitionCitations,
   };
 
   // 整篇原文打开桥（供 KB 面板外的引用点击复用，如 chat-citation）：

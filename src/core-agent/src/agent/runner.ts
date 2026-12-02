@@ -1,3 +1,5 @@
+import { FileReadProgress } from "./file-read-progress.js";
+import { isToolExecutionUnconfirmed, TOOL_EXECUTION_UNCONFIRMED_CODE, TOOL_EXECUTION_UNCONFIRMED_MESSAGE } from "../shared/tool-execution.js";
 import { createHash } from "node:crypto";
 import type { Message, MessageContent, Usage } from "../shared/types.js";
 import { isValidTokenCount } from "../shared/types.js";
@@ -67,6 +69,68 @@ export const SLOW_COMPACTION_CONVERGENCE_MS = 2 * 60 * 1000;
 // a runaway backstop and can safely track the budget.
 export const MIN_COMPACTION_EPOCHS_PER_RUN = 3;
 export const MIN_COMPACTION_ATTEMPTS_PER_RUN = 3;
+export const MAX_LEAKED_TOOL_MARKUP_RETRIES = 2;
+
+const LEAKED_TOOL_MARKUP_PREFIXES = [
+  "<|DSML|",
+  "<｜DSML｜",
+  "</|DSML|",
+  "</｜DSML｜",
+] as const;
+
+const LEAKED_TOOL_MARKUP_START_RE = /<\/?[|｜]dsml[|｜]/i;
+const LEAKED_TOOL_MARKUP_BLOCK_RE = /<\/?[|｜]dsml[|｜]\s*(?:function_calls|calls|invoke|parameter)\b/i;
+const TRAILING_ORPHAN_TOOL_CLOSING_TAG_RE = /(?:\s*<\/(?:parameter|invoke|function_calls|tool_call)>\s*)+$/i;
+
+/** Strip stray trailing orphan XML tool-closing tags (e.g. `</parameter>`)
+ *  occasionally emitted by models at the very end of an otherwise valid
+ *  plain-text reply, without touching fenced code blocks. */
+export function stripTrailingOrphanToolMarkup(text: string): string {
+  if (!text || !TRAILING_ORPHAN_TOOL_CLOSING_TAG_RE.test(text)) return text;
+  const fenceCount = (text.match(/```/g) || []).length;
+  if (fenceCount % 2 === 1) return text;
+  return text.replace(TRAILING_ORPHAN_TOOL_CLOSING_TAG_RE, "").trimEnd();
+}
+
+const LEAKED_TOOL_MARKUP_CONTROL =
+  "The previous response emitted raw tool-call markup (such as <|DSML| ...>) as plain text instead of calling a tool. "
+  + "Do not output DSML/XML tool-call tags in assistant text; invoke tools strictly through the structured tool-calling interface.";
+
+/** Earliest index where a raw DSML tool-call marker starts, or -1 if absent. */
+export function findLeakedToolMarkupStart(text: string): number {
+  const match = LEAKED_TOOL_MARKUP_START_RE.exec(text);
+  return match ? match.index : -1;
+}
+
+/** Length of the longest trailing suffix of `text` that is a strict prefix of
+ *  a DSML tool-call marker (max 7 chars), so streaming chunks split mid-tag
+ *  never flush raw markup before detection kicks in. */
+export function trailingLeakedToolMarkupPrefixLength(text: string): number {
+  if (!text) return 0;
+  const maxPrefix = 7;
+  const start = Math.max(0, text.length - maxPrefix);
+  const lt = text.indexOf("<", start);
+  if (lt < 0) return 0;
+  for (let i = lt; i < text.length; i++) {
+    if (text[i] !== "<") continue;
+    const upper = text.slice(i).toUpperCase();
+    if (LEAKED_TOOL_MARKUP_PREFIXES.some((p) => p.length > upper.length && p.startsWith(upper))) {
+      return text.length - i;
+    }
+  }
+  return 0;
+}
+
+/** Detect unparsed DSML tool-call markup leaked into plain assistant prose.
+ *  Fenced code blocks and inline code spans are stripped first so legitimate
+ *  explanations/bug reports quoting DSML syntax are not misclassified. */
+export function detectLeakedToolCallMarkup(text: string): boolean {
+  if (!text || !LEAKED_TOOL_MARKUP_START_RE.test(text)) return false;
+  const prose = text
+    .replace(/```[\s\S]*?```/g, "")
+    .replace(/`[^`\n]+`/g, "");
+  return LEAKED_TOOL_MARKUP_BLOCK_RE.test(prose);
+}
 
 /** Effective per-run compaction caps, scaled from the tool-round budget with a
  *  floor. ~one epoch per 3 rounds of headroom keeps a heavy run alive while the
@@ -247,6 +311,15 @@ export function partitionToolBatches<T>(
  *  identical tool calls, force-stop the run after this many. */
 export const LOOP_WARN = 3;
 export const LOOP_HARD = 5;
+/** While an open KSTAR task is in its work phase, assistant text is trace.
+ *  Exceeding this budget aborts the round so the answer is not generated
+ *  before finish and then generated again afterwards. */
+export const WORK_PHASE_TEXT_BUDGET = 400;
+// Independent of provider retries and successful tool-loop counter resets.
+export const MAX_WORK_PHASE_TEXT_OVERRUNS = 3;
+const WORK_PHASE_TEXT_CONTROL =
+  "The host stopped a premature answer: the KSTAR task is still open. Do not write the final answer before finish. "
+  + "Continue the work with tools; when it is done, call kstar_task finish with evidence. The final reply is written once after finish.";
 
 /** Near-duplicate loop_detection: nudge after this many CONSECUTIVE calls that
  *  are identical except for volatile id/timestamp
@@ -261,7 +334,7 @@ export const NEAR_DUP_LOOP_HARD = 12;
  *  call repeated. A model that searches with a different tool each time never
  *  repeats a signature, so it can spin until `max_tool_rounds` with nothing
  *  produced — the observed P2-1 failure (55–61 calls, zero `write_file`). This
- *  tier counts CONSECUTIVE read-only calls and resets on any producing call. */
+ *  tier counts reads without verified new file coverage; producing calls remain barriers. */
 export const READ_ONLY_STREAK_WARN = 12;
 export const READ_ONLY_STREAK_HARD = 20;
 
@@ -270,7 +343,7 @@ export const READ_ONLY_STREAK_HARD = 20;
 const READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
   "read_file", "stat_file", "search_files", "grep_files",
   "search_mate_kb", "list_connector_tools", "cognition_ontology_query",
-  "transcript_corrections_query", "list_task_experiences", "read_task_experience",
+  "transcript_corrections_query",
 ]);
 
 /** Compaction skips a pass that would free less than this fraction of the context
@@ -677,6 +750,7 @@ function completedWorkStatusForOutcome(
   if (outcome.aborted) return "aborted";
   if (outcome.stalled) return "stalled";
   if (outcome.skipped) return "skipped";
+  if (isToolExecutionUnconfirmed(outcome.result.execution)) return "unknown";
   if (outcome.err || outcome.result.isError) return "failed";
   return "succeeded";
 }
@@ -1002,6 +1076,17 @@ export class AgentRunner {
     let spinConvergenceNudgeSent = false;
     let elapsedConvergenceNudgeSent = false;
     let terminalCompletionNudgeSent = false;
+    // Set by ToolResult.finalizeWithPrompt: the tool phase is closed for the
+    // rest of this run. Later model calls carry no tools and this delivery
+    // control, so the reply is generated after the loop finished.
+    let deliveryPrompt: string | null = null;
+    // An open tracked task runs in a work phase: assistant text before finish
+    // is trace, not the reply. The runner withholds it, caps its length, and
+    // refuses a text-only answer until a tool result closes the phase.
+    let workPhaseActive = [...this.tools.values()].some((tool) => tool.workPhase === true);
+    let workPhaseFinalNudgeSent = false;
+    let consecutiveWorkPhaseOverruns = 0;
+    let leakedToolMarkupRetries = 0;
 
     // loop_detection state (run-scoped): a runaway agent emits the SAME tool
     // call (name + args) over and over. We count CONSECUTIVE identical calls
@@ -1010,6 +1095,7 @@ export class AgentRunner {
     let loopSig: string | null = null;
     let loopRepeat = 0;
     let loopWarnedForStreak = false;
+    const fileReadProgress = new FileReadProgress();
     let readOnlyStreak = 0;
     let readOnlyWarnedForStreak = false;
     let pendingLoopNudge: string | null = null;
@@ -1042,7 +1128,8 @@ export class AgentRunner {
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       try {
         params.signal?.throwIfAborted();
-        const toolDefs = [...this.tools.values()].map(toToolDefinition);
+        // Delivery round: the loop already closed, so the model gets no tools.
+        const toolDefs = deliveryPrompt ? [] : [...this.tools.values()].map(toToolDefinition);
 
         const prepareContextStartedAt = Date.now();
         yield* this.prepareContextBeforeModelCall(
@@ -1051,7 +1138,10 @@ export class AgentRunner {
           params.cacheRetention,
           compactionControl,
           accumulateUsage,
-          () => { compactionCount++; },
+          () => {
+            compactionCount++;
+            fileReadProgress.resetForCompaction();
+          },
         );
         timings.compactionMs += Math.max(0, Date.now() - prepareContextStartedAt);
 
@@ -1117,6 +1207,15 @@ export class AgentRunner {
         );
         activeProviderStartedAt = Date.now();
         providerEmittedContent = false;
+        // A work-phase round can be aborted mid-stream when assistant text
+        // exceeds its trace budget, so the same answer is not generated twice
+        // (once before finish and once after). The round abort is combined with
+        // the run signal; a user abort still wins.
+        const roundAbort = new AbortController();
+        const roundSignal = params.signal
+          ? AbortSignal.any([params.signal, roundAbort.signal])
+          : roundAbort.signal;
+        let workPhaseBudgetExceeded = false;
         const streamIter = provider.stream({
           model: modelId,
           // Only the real provider turn injects per-turn ephemeral context;
@@ -1136,7 +1235,7 @@ export class AgentRunner {
           // pi-ai falls back to the model's real cap. Auxiliary calls
           // (compaction summary / reflection below) keep their own small caps.
           maxTokens: this.config.models.catalog[modelId]?.maxOutputTokens,
-          signal: params.signal,
+          signal: roundSignal,
           cacheRetention: params.cacheRetention,
           sessionId: this.session.getSessionId(),
           requestMetadata: modelRequestMetadata,
@@ -1162,14 +1261,56 @@ export class AgentRunner {
           withheldText = "";
           yield { type: "text_delta", text };
         };
+        let leakLookahead = "";
+        let leakWithheldText = "";
+        let leakWithholding = false;
+        const flushLeakBufferedText = function* (): Generator<AgentRunEvent> {
+          const text = leakWithheldText + leakLookahead;
+          leakWithheldText = "";
+          leakLookahead = "";
+          leakWithholding = false;
+          if (text) yield { type: "text_delta", text };
+        };
+        try {
         for await (const ev of streamIter) {
           if (ev.type === "text_delta" || ev.type === "thinking_delta"
             || ev.type === "tool_use_start" || ev.type === "tool_use_delta"
             || (ev.type === "message_end" && ev.content?.length)) providerEmittedContent = true;
           if (ev.type === "text_delta") {
             streamText += ev.text;
-            if (responseGateRequired) withheldText += ev.text;
-            else yield { type: "text_delta", text: ev.text };
+            if (responseGateRequired || (workPhaseActive && !deliveryPrompt)) {
+              withheldText += ev.text;
+            } else if (toolDefs.length > 0) {
+              if (leakWithholding) {
+                leakWithheldText += ev.text;
+              } else {
+                const combined = leakLookahead + ev.text;
+                leakLookahead = "";
+                const leakAt = findLeakedToolMarkupStart(combined);
+                if (leakAt >= 0) {
+                  if (leakAt > 0) yield { type: "text_delta", text: combined.slice(0, leakAt) };
+                  leakWithholding = true;
+                  leakWithheldText += combined.slice(leakAt);
+                } else {
+                  const keep = trailingLeakedToolMarkupPrefixLength(combined);
+                  if (keep > 0) {
+                    if (combined.length > keep) {
+                      yield { type: "text_delta", text: combined.slice(0, combined.length - keep) };
+                    }
+                    leakLookahead = combined.slice(combined.length - keep);
+                  } else if (combined) {
+                    yield { type: "text_delta", text: combined };
+                  }
+                }
+              }
+            } else {
+              yield { type: "text_delta", text: ev.text };
+            }
+            if (workPhaseActive && !deliveryPrompt && withheldText.length > WORK_PHASE_TEXT_BUDGET) {
+              workPhaseBudgetExceeded = true;
+              roundAbort.abort();
+              break;
+            }
           } else if (ev.type === "thinking_delta") {
             // 思考流透传。
             if (ev.delta) yield { type: "thinking_delta", delta: ev.delta };
@@ -1177,6 +1318,7 @@ export class AgentRunner {
             // This is an intermediate tool-using turn, not the terminal
             // response. Preserve its commentary before surfacing the tool.
             yield* flushWithheldText();
+            yield* flushLeakBufferedText();
             const id = ev.id || `stream_tool_${++streamingToolSeq}`;
             streamingTool = { id, name: ev.name, inputBytes: 0 };
             yield { type: "tool_delta", id, name: ev.name, inputDelta: "", inputBytes: 0 };
@@ -1223,6 +1365,44 @@ export class AgentRunner {
             throw ev.error;
           }
         }
+        } catch (error) {
+          if (!workPhaseBudgetExceeded) throw error;
+        }
+        if (workPhaseBudgetExceeded) {
+          if (activeProviderStartedAt !== undefined) {
+            timings.providerMs += Math.max(0, Date.now() - activeProviderStartedAt);
+            activeProviderStartedAt = undefined;
+          }
+          // An interrupted request may have reported partial usage. Missing
+          // buckets remain unknown and must not reuse the previous request.
+          accumulateUsage(streamUsage);
+          lastCallUsage = streamUsage;
+          params.signal?.throwIfAborted();
+          consecutiveWorkPhaseOverruns++;
+          log.warn("work-phase text budget exceeded", {
+            budget: WORK_PHASE_TEXT_BUDGET,
+            withheldChars: withheldText.length,
+            consecutiveOverruns: consecutiveWorkPhaseOverruns,
+          });
+          if (consecutiveWorkPhaseOverruns >= MAX_WORK_PHASE_TEXT_OVERRUNS) {
+            const incomplete = this.errorResult(startTime, modelId, provider.id, {
+              kind: "provider_error",
+              code: "WORK_PHASE_TEXT_LIMIT",
+              message: "Task incomplete: repeated work-phase text overruns before finish. Continue from the available work state.",
+            }, lastUsage, lastCallUsage, toolLoops, compactionCount, false,
+            [...toolNamesSet], [...skillsLoadedSet], transientToolErrors, permanentToolErrors,
+            finalizedRunTimings(startTime, timings));
+            yield { type: "done", result: incomplete };
+            return;
+          }
+          if (!pendingRequestControls.includes(WORK_PHASE_TEXT_CONTROL)) {
+            pendingRequestControls.push(WORK_PHASE_TEXT_CONTROL);
+          }
+          // The overrun budget owns this retry; preserve provider retry debt.
+          attempt--;
+          continue;
+        }
+        consecutiveWorkPhaseOverruns = 0;
         timings.providerMs += Math.max(0, Date.now() - activeProviderStartedAt);
         activeProviderStartedAt = undefined;
         // The provider completed a response for this request, so these
@@ -1270,6 +1450,83 @@ export class AgentRunner {
         // Check for tool use
         let toolCalls = result.content.filter((c) => c.type === "tool_use");
 
+        // Recover when a model leaks raw DSML tool-call markup as plain text
+        // instead of emitting structured tool_use blocks. Discard the corrupted
+        // turn (never persist raw markup into session history) and retry with a
+        // corrective control before failing with a clear error.
+        if (
+          toolDefs.length > 0
+          && toolCalls.length === 0
+          && detectLeakedToolCallMarkup(turnText)
+        ) {
+          leakedToolMarkupRetries++;
+          log.warn("leaked tool-call markup detected in assistant text", {
+            sessionId: this.session.getSessionId(),
+            attempt: leakedToolMarkupRetries,
+            maxRetries: MAX_LEAKED_TOOL_MARKUP_RETRIES,
+            textChars: turnText.length,
+          });
+          if (leakedToolMarkupRetries <= MAX_LEAKED_TOOL_MARKUP_RETRIES) {
+            yield {
+              type: "retry",
+              attempt: leakedToolMarkupRetries,
+              reason: "tool_call_markup_leaked",
+            };
+            if (!pendingRequestControls.includes(LEAKED_TOOL_MARKUP_CONTROL)) {
+              pendingRequestControls.push(LEAKED_TOOL_MARKUP_CONTROL);
+            }
+            attempt--;
+            continue;
+          }
+          const failed = this.errorResult(
+            startTime,
+            modelId,
+            provider.id,
+            {
+              kind: "provider_error",
+              code: "MALFORMED_TOOL_CALL_MARKUP",
+              message: "Model emitted raw tool-call markup as plain text instead of invoking a structured tool call after automatic retries.",
+            },
+            lastUsage,
+            lastCallUsage,
+            toolLoops,
+            compactionCount,
+            false,
+            [...toolNamesSet],
+            [...skillsLoadedSet],
+            transientToolErrors,
+            permanentToolErrors,
+            finalizedRunTimings(startTime, timings),
+          );
+          yield { type: "done", result: failed };
+          return;
+        }
+        leakedToolMarkupRetries = 0;
+
+        if (toolCalls.length === 0 && turnText) {
+          const cleanedText = stripTrailingOrphanToolMarkup(turnText);
+          if (cleanedText !== turnText) {
+            turnText = cleanedText;
+            let lastTextIdx = -1;
+            for (let i = finalContent.length - 1; i >= 0; i--) {
+              if (finalContent[i]?.type === "text") {
+                lastTextIdx = i;
+                break;
+              }
+            }
+            if (lastTextIdx >= 0) {
+              const updatedContent = finalContent.slice();
+              const prevBlock = updatedContent[lastTextIdx] as { type: "text"; text: string };
+              updatedContent[lastTextIdx] = {
+                ...prevBlock,
+                text: stripTrailingOrphanToolMarkup(prevBlock.text),
+              };
+              finalContent = updatedContent;
+              result = { ...result, content: finalContent };
+            }
+          }
+        }
+
         if (responseGateRequired && (toolCalls.length === 0 || result.stopReason !== "tool_use")) {
           try {
             const validated = await params.finalResponseGate!.validate({
@@ -1296,6 +1553,7 @@ export class AgentRunner {
           }
         } else {
           yield* flushWithheldText();
+          yield* flushLeakBufferedText();
         }
 
         // Only the approved terminal response is persisted to the session.
@@ -1324,9 +1582,28 @@ export class AgentRunner {
           if (terminalSteer.length > 0) {
             retainForegroundTurn();
             this.session.completeActiveTurn();
+            // The next turn is a fresh loop and must get its tools back.
+            deliveryPrompt = null;
             this.appendSteerMessages(terminalSteer, true);
             attempt = -1;
             continue;
+          }
+          if (workPhaseActive && !deliveryPrompt) {
+            if (!workPhaseFinalNudgeSent) {
+              workPhaseFinalNudgeSent = true;
+              pendingRequestControls.push(
+                "The KSTAR task is still open: do not write the final answer yet. Continue the work and call kstar_task finish with evidence; "
+                + "the final reply is written once after finish.",
+              );
+              log.warn("premature final text while kstar work phase is active");
+              attempt = -1;
+              continue;
+            }
+            // One nudge was already sent. Accept the text as a last resort
+            // rather than loop forever; the task remains open in the store.
+            log.warn("kstar work phase still open after final nudge", {
+              replyChars: turnText.trim().length,
+            });
           }
           const unfinishedPlanSteps = unfinishedExecutionPlanStepLabels(this.session.getExecutionPlan());
           if (
@@ -1334,6 +1611,9 @@ export class AgentRunner {
             && !params.suppressExecutionPlanInstructions
             && !hasExplicitTerminalBoundary(turnText)
             && !terminalCompletionNudgeSent
+            // The loop already closed; the delivery round is the answer, not
+            // a premature completion.
+            && !deliveryPrompt
           ) {
             terminalCompletionNudgeSent = true;
             pendingRequestControls.push(
@@ -1462,26 +1742,6 @@ export class AgentRunner {
         const streakCalls = toolCallBudget
           ? toolCalls.slice(0, Math.max(0, toolCallBudget.limit - toolCallBudget.executed)) : toolCalls;
         for (const call of streakCalls as ReadonlyArray<{ name: string; input: unknown }>) {
-          // Cross-tool thrash tier: unknown/write calls are barriers.
-          if (READ_ONLY_TOOLS.has(call.name) || (call.name === "bash" && isConservativeShellRead(call.input))) {
-            readOnlyStreak += 1;
-          } else {
-            readOnlyStreak = 0;
-            readOnlyWarnedForStreak = false;
-          }
-          if (readOnlyStreak >= READ_ONLY_STREAK_HARD) {
-            loopHardTripped = true;
-            break;
-          }
-          if (readOnlyStreak >= READ_ONLY_STREAK_WARN && !readOnlyWarnedForStreak) {
-            readOnlyWarnedForStreak = true;
-            if (!pendingLoopNudge) {
-              pendingLoopNudge =
-                `You have made ${readOnlyStreak} consecutive read/search calls without producing anything. `
-                + `This is not making progress. Produce the result now from what you already have `
-                + `(write the file or answer), or stop and say exactly what is missing.`;
-            }
-          }
           const sig = toolCallSignature(call);
           if (sig === loopSig) {
             loopRepeat += 1;
@@ -1527,44 +1787,21 @@ export class AgentRunner {
           }
         }
         if (loopHardTripped) {
-          const readOnlyHardStop = readOnlyStreak >= READ_ONLY_STREAK_HARD;
           const nearDuplicateHardStop = normRepeat >= NEAR_DUP_LOOP_HARD && loopRepeat < LOOP_HARD;
-          log.warn(readOnlyHardStop
-            ? `loop_detection: ${readOnlyStreak} consecutive read/search calls — stopping run`
-            : nearDuplicateHardStop
+          log.warn(nearDuplicateHardStop
             ? `loop_detection: effectively identical tool call repeated ${NEAR_DUP_LOOP_HARD}x — stopping run`
             : `loop_detection: identical tool call repeated ${LOOP_HARD}x — stopping run`);
-          let readOnlyBoundary: string | undefined;
-          if (readOnlyHardStop) {
-            const skippedMessage = "Read/search streak limit reached before this call could run. No execution occurred.";
-            for (const call of toolCalls as ReadonlyArray<ToolUseCall>) {
-              yield { type: "tool_start", id: call.id, name: call.name, input: call.input };
-              this.session.addToolResult(call.id, skippedMessage, undefined, true);
-              recordCompletedToolWork(this.session, call, { content: skippedMessage, isError: true }, "skipped", compactionCount);
-              yield { type: "tool_end", id: call.id, name: call.name, result: skippedMessage, isError: true, errorCode: "E_READ_ONLY_STREAK_LIMIT", durationMs: 0 };
-            }
-            readOnlyBoundary = buildToolLoopLimitFallback({
-              maxToolLoops, toolLoops,
-              stopMessage: `Stopped before executing this batch: ${readOnlyStreak} consecutive read/search calls were proposed without producing a result.`,
-              toolNames: [...toolNamesSet], recentObservations: recentToolObservations,
-              skippedToolNames: (toolCalls as ReadonlyArray<ToolUseCall>).map((call) => call.name),
-              turnText,
-            });
-            this.session.addAssistantMessage([{ type: "text", text: readOnlyBoundary }]);
-            yield { type: "text_delta", text: readOnlyBoundary };
-          }
           const final: AgentRunResult = {
-            text: readOnlyBoundary || turnText || (nearDuplicateHardStop
+            text: turnText || (nearDuplicateHardStop
               ? "(Stopped: effectively the same tool call was repeated too many times without progress.)"
               : "(Stopped: the same tool call was repeated too many times without progress.)"),
-            content: readOnlyBoundary ? [{ type: "text", text: readOnlyBoundary }] : result.content,
+            content: result.content,
             meta: {
               durationMs: Date.now() - startTime,
               model: result.model,
               ...(result.reportedModel ? { reportedModel: result.reportedModel } : {}),
               provider: provider.id,
-              stopReason: readOnlyBoundary ? "end_turn" : result.stopReason,
-              ...(readOnlyHardStop ? { terminationReason: "read_only_limit" as const } : {}),
+              stopReason: result.stopReason,
               usage: lastUsage,
               ...(lastCallUsage ? { lastCallUsage } : {}),
               toolLoops,
@@ -1614,6 +1851,11 @@ export class AgentRunner {
           usableInputTokens,
           toolCallCount: toolCalls.length,
         });
+        const hasGovernedCognitionCall = toolCalls.some((c) =>
+          c.name === "cognition_ontology_query" || c.name === "transcript_corrections_query");
+        const governedReserveTokens = hasGovernedCognitionCall && toolCalls.length > 1
+          ? Math.min(4_000, Math.floor(inlineResultTokensThisRound * 0.25))
+          : 0;
         const toolState: ToolContext["state"] = {
           ...this.toolContextState,
           ...(params.sandboxEnv ? { sandboxEnv: params.sandboxEnv } : {}),
@@ -1622,6 +1864,7 @@ export class AgentRunner {
           toolResultInlineLedger: {
             initialTokens: inlineResultTokensThisRound,
             remainingTokens: inlineResultTokensThisRound,
+            ...(governedReserveTokens > 0 ? { governedReserveTokens } : {}),
           },
           toolResultReadLedger: {
             epoch: compactionCount,
@@ -1646,8 +1889,13 @@ export class AgentRunner {
         // tool calls after that terminal call in the same assistant turn, we
         // commit synthetic skipped results for them so the tool_use/tool_result
         // invariant stays valid without executing stale side effects.
+        let unknownOutcome = false;
         let endTurnRequested = false;
+        let finalizeRequested = false;
         const budgetSkippedToolNames: string[] = [];
+        const readOnlySkippedToolNames: string[] = [];
+        const isReadOnlyCall = (call: ToolUseCall) => READ_ONLY_TOOLS.has(call.name)
+          || (call.name === "bash" && isConservativeShellRead(call.input));
         const recordCappedToolEntry = (call: ToolUseCall) => {
           toolNamesSet.add(call.name);
           if (call.name === "skill_manage" && call.input?.action === "read" && typeof call.input.id === "string") {
@@ -1658,7 +1906,20 @@ export class AgentRunner {
         const terminalSkipMessage = "A prior terminal tool ended this turn before this tool could run.";
         const deferredToolImages: Array<{ toolUseId: string; images: NonNullable<ToolResult["images"]> }> = [];
         const commitToolResult = (call: ToolUseCall, toolResult: ToolResult) => {
-          this.session.addToolResult(call.id, toolResult.content, undefined, toolResult.isError);
+          this.session.addToolResult(call.id, toolResult.content, undefined, toolResult.isError, toolResult.execution);
+          // Only actual intact host-observed ranges buy progress, after all
+          // result policies. Commit in declared order, never completion order.
+          if (!isReadOnlyCall(call) || (call.name === "read_file" && fileReadProgress.observe(toolResult))) {
+            readOnlyStreak = 0;
+            readOnlyWarnedForStreak = false;
+          } else {
+            readOnlyStreak++;
+            if (readOnlyStreak >= READ_ONLY_STREAK_WARN && !readOnlyWarnedForStreak) {
+              readOnlyWarnedForStreak = true;
+              pendingLoopNudge ??= `You have made ${readOnlyStreak} consecutive read/search calls without verified new file coverage. `
+                + "Produce the result from what you have (write the file or answer), or stop and say exactly what is missing.";
+            }
+          }
           // Keep the producing call id with the deferred images: flushing
           // them bare loses which tool_use they answer, and the session's image
           // externalization needs that attribution to replace exactly these images.
@@ -1672,6 +1933,26 @@ export class AgentRunner {
 
         for (let batchIndex = 0; batchIndex < toolBatches.length; batchIndex++) {
           const batch = toolBatches[batchIndex];
+          // Reserve only the remaining no-progress allowance. A large parallel
+          // batch must first deliver evidence before more reads are admitted.
+          // Keep the existing 20th-call pre-execution boundary and barriers.
+          if (readOnlyStreak + 1 >= READ_ONLY_STREAK_HARD && isReadOnlyCall(batch[0])
+              && (!toolCallBudget || toolCallBudget.executed < toolCallBudget.limit)) {
+            const skippedMessage = "Read/search streak limit reached before this call could run. No execution occurred.";
+            for (const skippedBatch of toolBatches.slice(batchIndex)) {
+              for (const call of skippedBatch) {
+                readOnlySkippedToolNames.push(call.name);
+                yield { type: "tool_start", id: call.id, name: call.name, input: call.input };
+                this.session.addToolResult(call.id, skippedMessage, undefined, true);
+                recordCompletedToolWork(this.session, call, { content: skippedMessage, isError: true }, "skipped", compactionCount);
+                yield { type: "tool_end", id: call.id, name: call.name, result: skippedMessage, isError: true,
+                  errorCode: "E_READ_ONLY_STREAK_LIMIT", durationMs: 0 };
+              }
+            }
+            break;
+          }
+          const allowance = Math.max(1, READ_ONLY_STREAK_HARD - 1 - readOnlyStreak);
+          if (batch.length > allowance) toolBatches.splice(batchIndex + 1, 0, batch.splice(allowance));
           if (batch.length === 1) {
             // ── Sequential: one tool (unchanged per-call behavior) ──
             const call = batch[0];
@@ -1739,6 +2020,7 @@ export class AgentRunner {
             }
             timings.toolMs += Math.max(0, Date.now() - sequentialToolStartedAt);
             const toolResult = outcome.result;
+            if (isToolExecutionUnconfirmed(toolResult.execution)) unknownOutcome = true;
             commitToolResult(call, toolResult);
             recordCompletedToolWork(
               this.session,
@@ -1749,6 +2031,11 @@ export class AgentRunner {
             );
             if (outcome.skipped) budgetSkippedToolNames.push(call.name);
             else recordToolObservation(recentToolObservations, call.name, toolResult.content, !!toolResult.isError);
+            if (!outcome.aborted && !outcome.stalled && !toolResult.isError && toolResult.finalizeWithPrompt) {
+              finalizeRequested = true;
+              deliveryPrompt ??= toolResult.finalizeWithPrompt;
+            }
+            if (typeof toolResult.workPhase === "boolean") workPhaseActive = toolResult.workPhase;
             if (!outcome.aborted && !outcome.stalled && toolResult.endTurn) {
               endTurnRequested = true;
             }
@@ -1765,11 +2052,11 @@ export class AgentRunner {
               log.error(`Tool ${call.name} failed (${isTransient ? 'transient' : 'permanent'}): ${errMsg}`);
               if (isTransient) transientToolErrors++;
               else permanentToolErrors++;
-            } else if (toolResult.isError && !outcome.recoverable && !outcome.skipped) {
+            } else if (toolResult.isError && !isToolExecutionUnconfirmed(toolResult.execution) && !outcome.recoverable && !outcome.skipped) {
               permanentToolErrors++;
               log.warn(`Tool ${call.name} returned error: ${toolResult.content.slice(0, 150)}`);
             }
-            if (endTurnRequested) {
+            if (unknownOutcome || endTurnRequested || finalizeRequested) {
               terminalBatchIndex = batchIndex;
               break;
             }
@@ -1790,8 +2077,17 @@ export class AgentRunner {
           let pActive = 0;
           let pLaunched = 0;
           let pSettled = 0;
+          let parallelUnknown = false;
           const pPump = () => {
-            while (pActive < parallelCap && pLaunched < batch.length) pStart(batch[pLaunched++]);
+            while (pActive < parallelCap && pLaunched < batch.length) {
+              const call = batch[pLaunched++];
+              if (parallelUnknown) {
+                const result = { content: "A prior action has an unknown outcome. This tool was not executed.", isError: true };
+                pResults.set(call.id, { result, skipped: true });
+                pQueue.push({ type: "tool_end", id: call.id, name: call.name, result: result.content, isError: true, durationMs: 0 });
+                pSettled++;
+              } else pStart(call);
+            }
           };
           const pStart = (call: ToolUseCall) => {
             pActive++;
@@ -1826,6 +2122,7 @@ export class AgentRunner {
             })
               .then((outcome) => {
                 pResults.set(call.id, outcome);
+                if (isToolExecutionUnconfirmed(outcome.result.execution)) parallelUnknown = true;
               })
               .then(() => { pSettled++; pActive--; pBump(); pPump(); });
           };
@@ -1840,6 +2137,7 @@ export class AgentRunner {
           let parallelAborted = false;
           for (const call of batch) {
             const c = pResults.get(call.id)!;
+            if (isToolExecutionUnconfirmed(c.result.execution)) unknownOutcome = true;
             commitToolResult(call, c.result);
             recordCompletedToolWork(
               this.session,
@@ -1850,6 +2148,11 @@ export class AgentRunner {
             );
             if (c.skipped) budgetSkippedToolNames.push(call.name);
             else recordToolObservation(recentToolObservations, call.name, c.result.content, !!c.result.isError);
+            if (!c.aborted && !c.stalled && !c.result.isError && c.result.finalizeWithPrompt) {
+              finalizeRequested = true;
+              deliveryPrompt ??= c.result.finalizeWithPrompt;
+            }
+            if (typeof c.result.workPhase === "boolean") workPhaseActive = c.result.workPhase;
             if (!c.aborted && !c.stalled && c.result.endTurn) {
               endTurnRequested = true;
             }
@@ -1864,7 +2167,7 @@ export class AgentRunner {
               log.error(`Tool ${call.name} failed (${isTransient ? 'transient' : 'permanent'}): ${errMsg}`);
               if (isTransient) transientToolErrors++;
               else permanentToolErrors++;
-            } else if (c.result.isError && !c.recoverable && !c.skipped) {
+            } else if (c.result.isError && !isToolExecutionUnconfirmed(c.result.execution) && !c.recoverable && !c.skipped) {
               permanentToolErrors++;
               log.warn(`Tool ${call.name} returned error: ${c.result.content.slice(0, 150)}`);
             }
@@ -1873,21 +2176,26 @@ export class AgentRunner {
             flushDeferredToolImages();
             throw new Error("Run aborted");
           }
-          if (endTurnRequested) {
+          if (unknownOutcome || endTurnRequested || finalizeRequested) {
             terminalBatchIndex = batchIndex;
             break;
           }
         }
 
-        if (endTurnRequested && terminalBatchIndex >= 0) {
+        if ((unknownOutcome || endTurnRequested || finalizeRequested) && terminalBatchIndex >= 0) {
+          const skipMessage = unknownOutcome
+            ? "A prior action has an unknown outcome. This tool was not executed; check external state before continuing."
+            : finalizeRequested
+            ? "A prior terminal tool closed the execution loop before this tool could run; no further tools are available."
+            : terminalSkipMessage;
           for (let i = terminalBatchIndex + 1; i < toolBatches.length; i++) {
             for (const call of toolBatches[i]) {
               yield { type: "tool_start", id: call.id, name: call.name, input: call.input };
-              commitToolResult(call, { content: terminalSkipMessage, isError: true });
+              commitToolResult(call, { content: skipMessage, isError: true });
               recordCompletedToolWork(
                 this.session,
                 call,
-                { content: terminalSkipMessage, isError: true },
+                { content: skipMessage, isError: true },
                 "skipped",
                 compactionCount,
               );
@@ -1895,7 +2203,7 @@ export class AgentRunner {
                 type: "tool_end",
                 id: call.id,
                 name: call.name,
-                result: terminalSkipMessage,
+                result: skipMessage,
                 isError: true,
                 durationMs: 0,
               };
@@ -1908,9 +2216,51 @@ export class AgentRunner {
         // message, so append them only after every real or synthetic result.
         flushDeferredToolImages();
 
+        // Unknown is an incomplete execution boundary, never endTurn success or
+        // permission for a budget/finalization synthesis. Cancellation still wins.
+        if (unknownOutcome) {
+          params.signal?.throwIfAborted();
+          const final = this.errorResult(startTime, modelId, provider.id, {
+            kind: "tool_execution", code: TOOL_EXECUTION_UNCONFIRMED_CODE,
+            message: TOOL_EXECUTION_UNCONFIRMED_MESSAGE,
+          }, lastUsage, lastCallUsage, toolLoops, compactionCount, false, [...toolNamesSet],
+          [...skillsLoadedSet], transientToolErrors, permanentToolErrors, finalizedRunTimings(startTime, timings));
+          final.meta.terminationReason = "tool_execution_unknown";
+          yield { type: "done", result: final };
+          return;
+        }
+
+        if (readOnlySkippedToolNames.length) {
+          params.signal?.throwIfAborted();
+          const text = buildToolLoopLimitFallback({
+            maxToolLoops, toolLoops,
+            stopMessage: `Stopped before executing further calls: ${readOnlyStreak + 1} consecutive read/search calls without verified new file coverage.`,
+            toolNames: [...toolNamesSet], recentObservations: recentToolObservations,
+            skippedToolNames: readOnlySkippedToolNames, turnText,
+          });
+          this.session.addAssistantMessage([{ type: "text", text }]);
+          this.session.completeActiveTurn();
+          yield { type: "text_delta", text };
+          yield { type: "done", result: {
+            text, content: [{ type: "text", text }],
+            meta: {
+              durationMs: Date.now() - startTime, model: result.model, provider: provider.id,
+              ...(result.reportedModel ? { reportedModel: result.reportedModel } : {}),
+              stopReason: "end_turn", terminationReason: "read_only_limit",
+              usage: lastUsage, ...(lastCallUsage ? { lastCallUsage } : {}),
+              toolLoops, compactionCount, timings: finalizedRunTimings(startTime, timings),
+              toolNames: [...toolNamesSet], skillsLoaded: [...skillsLoadedSet],
+              transientToolErrors: transientToolErrors || undefined,
+              permanentToolErrors: permanentToolErrors || undefined,
+            },
+          } };
+          return;
+        }
+
         // The cap stops actual tool execution. One bounded, tool-free closure
         // may explain the receipts, but must not resume the agent loop.
         if (toolCallBudget && toolCallBudget.executed >= toolCallBudget.limit
+            && !finalizeRequested
             && (!endTurnRequested || budgetSkippedToolNames.length > 0)) {
           const fallbackText = buildToolLoopLimitFallback({
             maxToolLoops, toolLoops, toolCallBudget,
@@ -2051,6 +2401,7 @@ export class AgentRunner {
             });
             compactionControl.epochs++;
             compactionCount++;
+            fileReadProgress.resetForCompaction();
             yield {
               type: "compaction",
               tokensBefore,
@@ -2068,17 +2419,22 @@ export class AgentRunner {
         // THIS run (as user turns) after the committed tool results and before
         // the next LLM call, so the agent course-corrects instead of finishing a
         // now-stale task. (The no-tool terminal path above drains the same way.)
-        this.foldSteer(params);
+        // A steer that arrived after the loop closed waits for the next turn:
+        // folding it into the tool-free delivery round would answer it blind.
+        if (!deliveryPrompt) this.foldSteer(params);
 
         // loop_detection: deliver the one-time warn nudge (armed above) so the
-        // model sees it on the next round, after the tool results.
-        if (pendingLoopNudge) {
+        // model sees it on the next round, after the tool results. A closed
+        // loop must not be told to keep working.
+        if (deliveryPrompt) {
+          pendingLoopNudge = null;
+        } else if (pendingLoopNudge) {
           pendingRequestControls.push(pendingLoopNudge);
           log.warn("loop_detection: nudged the model after repeated identical tool calls");
           pendingLoopNudge = null;
         }
 
-        if (!toolLoopLimitNudgeSent && shouldNudgeToolLoopLimit(toolLoops, maxToolLoops)) {
+        if (!deliveryPrompt && !toolLoopLimitNudgeSent && shouldNudgeToolLoopLimit(toolLoops, maxToolLoops)) {
           pendingRequestControls.push(buildToolLoopLimitNudge({
             maxToolLoops,
             toolLoops,
@@ -2095,7 +2451,8 @@ export class AgentRunner {
         }
 
         const runElapsedMs = Math.max(0, Date.now() - startTime);
-        if (!elapsedConvergenceNudgeSent
+        if (!deliveryPrompt
+            && !elapsedConvergenceNudgeSent
             && !toolLoopLimitNudgeSent
             && shouldNudgeElapsedConvergence(runElapsedMs, toolLoops)) {
           pendingRequestControls.push(buildElapsedConvergenceNudge({ elapsedMs: runElapsedMs, toolLoops, maxToolLoops, suppressExecutionPlanInstructions: params.suppressExecutionPlanInstructions }));
@@ -2115,7 +2472,7 @@ export class AgentRunner {
         // real "latest user text" and reconciliation treats it as a new user
         // instruction — flipping the plan anchor and unlocking scope revision
         // (the exact contamination the internal-control invariant above forbids).
-        if (!spinConvergenceNudgeSent && shouldNudgeSpinConvergence(
+        if (!deliveryPrompt && !spinConvergenceNudgeSent && shouldNudgeSpinConvergence(
           compactionCount,
           toolLoops,
           maxToolLoops,
@@ -2129,6 +2486,12 @@ export class AgentRunner {
             toolLoops,
             maxToolLoops,
           });
+        }
+
+        // The loop just closed. The next call is the delivery round: no tools,
+        // and this control is the last instruction the model sees.
+        if (finalizeRequested && deliveryPrompt) {
+          pendingRequestControls.push(deliveryPrompt);
         }
 
         // Reset retry counter on successful tool loop iteration
@@ -2239,6 +2602,7 @@ export class AgentRunner {
             });
             compactionControl.epochs++;
             compactionCount++;
+            fileReadProgress.resetForCompaction();
             yield {
               type: "compaction",
               tokensBefore,
@@ -2499,7 +2863,14 @@ export class AgentRunner {
       }
     }
 
-    const activeCandidate = this.session.getPendingActiveCheckpoint();
+    const modelCatalogEntry = this.config.models.catalog[model];
+    const activeUsableInputTokens = typeof modelCatalogEntry?.contextWindow === "number"
+      && Number.isFinite(modelCatalogEntry.contextWindow) && modelCatalogEntry.contextWindow > 0
+      ? Math.max(0, modelCatalogEntry.contextWindow - (modelCatalogEntry.maxOutputTokens ?? 8_192))
+      : undefined;
+    const activeCandidate = this.session.getPendingActiveCheckpoint(
+      activeUsableInputTokens !== undefined ? { usableInputTokens: activeUsableInputTokens } : undefined,
+    );
     const activeFingerprint = activeCandidate
       ? `active:${activeCandidate.checkpointThroughMessageIndex}:${activeCandidate.tokensBefore}:${activeCandidate.groups.map((g) => `${g.startIndex}-${g.endIndex}`).join(",")}`
       : "";
@@ -3027,6 +3398,7 @@ async function runToolWithWatchdog(opts: {
       result: result.content,
       persistedOutput: result.persistedOutput,
       isError: result.isError,
+      ...(result.execution ? { execution: result.execution } : {}),
       ...(diagnostic || {}),
       durationMs: Math.max(0, Date.now() - startedAt),
     });
@@ -3075,9 +3447,15 @@ async function runToolWithWatchdog(opts: {
   const abortWait = waitForAbort(signal);
   let acceptingProgress = true;
   let atomicCommitStarted = false;
+  let actionDispatched = false;
   const toolCtx: ToolContext = {
     workingDir,
     signal: toolAbort.signal,
+    onDispatched: () => {
+      // A gate that outlives timeout/Stop cannot dispatch on late approval.
+      toolAbort.signal.throwIfAborted();
+      actionDispatched = true;
+    },
     beginAtomicCommit: () => {
       toolAbort.signal.throwIfAborted();
       atomicCommitStarted = true;
@@ -3140,7 +3518,17 @@ async function runToolWithWatchdog(opts: {
     acceptingProgress = false;
 
     if (raced === "tool_idle") {
+      if (signal?.aborted) return abortResult();
       toolAbort.abort();
+      if (actionDispatched) {
+        const result: ToolResult = {
+          content: `[${TOOL_EXECUTION_UNCONFIRMED_CODE}] ${TOOL_EXECUTION_UNCONFIRMED_MESSAGE}`,
+          isError: true,
+          execution: { outcome: "unknown", reasonCode: "runtime_tool_timeout" },
+        };
+        emitToolEnd(result, { errorCode: TOOL_EXECUTION_UNCONFIRMED_CODE, errorSeverity: "error" });
+        return { result };
+      }
       const result = { content: stalledToolMessage, isError: true };
       emitToolEnd(result, {
         errorCode: "tool_execution_stalled",
@@ -3172,6 +3560,23 @@ async function runToolWithWatchdog(opts: {
     // Cancellation wins even when a tool resolves/rejects in the same microtask,
     // except for an irreversible commit whose actual receipt must be retained.
     if (signal?.aborted && !atomicCommitStarted) return abortResult();
+    // Preserve machine-owned uncertainty before any ordinary failure breaker or
+    // result transformer can replace it, infer success, or request finalization.
+    if (isToolExecutionUnconfirmed(raced.result.execution)) {
+      const result: ToolResult = {
+        content: `[${TOOL_EXECUTION_UNCONFIRMED_CODE}] ${TOOL_EXECUTION_UNCONFIRMED_MESSAGE}`,
+        isError: true,
+        execution: { ...raced.result.execution },
+      };
+      emitToolEnd(result, { errorCode: TOOL_EXECUTION_UNCONFIRMED_CODE, errorSeverity: "error" });
+      return { result };
+    }
+    // Snapshot primitives BEFORE either result policy, including in-place
+    // mutations. A persisted preview or rewritten body proves no full range.
+    const readContent = raced.result.content;
+    const readEvidence = !raced.result.isError && !raced.result.persistedOutput
+      && !raced.result.streamedOutput && !raced.result.execution && raced.result.fileRead
+      ? { ...raced.result.fileRead } : undefined;
     let finalResult = executed && opts.afterExecute
       ? opts.afterExecute(tool, call.input, raced.result, toolCtx) : raced.result;
     if (transformResult) {
@@ -3189,6 +3594,12 @@ async function runToolWithWatchdog(opts: {
         return { result, err: transformError };
       }
     }
+    finalResult = {
+      ...finalResult,
+      fileRead: executed && !finalResult.isError
+        && !finalResult.persistedOutput && !finalResult.streamedOutput && !finalResult.execution
+        && finalResult.content === readContent ? readEvidence : undefined,
+    };
     emitToolEnd(finalResult);
     return { result: finalResult };
   } catch (err) {

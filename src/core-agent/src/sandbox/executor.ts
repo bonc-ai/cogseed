@@ -26,6 +26,9 @@ export interface SandboxConfig {
   workingDir: string;
   /** Maximum execution time in milliseconds (default: 60 min). */
   timeoutMs?: number;
+  /** Kill a command that has produced no output for this long (default 5 min; 0 disables).
+   *  A silent command is indistinguishable from a wedged one, so this bounds the wait. */
+  stallTimeoutMs?: number;
   /** Maximum output buffer size in bytes (default: 1MB). */
   maxOutputBytes?: number;
   /** Session-scoped directory for streaming output beyond maxOutputBytes. */
@@ -56,6 +59,8 @@ export interface SandboxResult {
   exitCode: number | null;
   /** Whether the command was killed due to timeout. */
   timedOut: boolean;
+  /** Whether the command was killed because it produced no output for the stall window. */
+  stalled?: boolean;
   /** Whether the command was killed due to output limit. */
   outputLimitExceeded: boolean;
   /** Captured byte counts before UTF-8 normalization. */
@@ -78,6 +83,9 @@ const WINDOWS_POWERSHELL_UTF8_PREFIX =
   "$OutputEncoding = [Console]::OutputEncoding; ";
 
 export const DEFAULT_SANDBOX_TIMEOUT_MS = 60 * 60_000;
+/** No-output window before a silent command is treated as wedged (default 5 min). */
+export const DEFAULT_STALL_TIMEOUT_MS = 5 * 60_000;
+const STALL_CHECK_INTERVAL_MS = 15_000;
 const KILL_GRACE_MS = 5_000;
 const KILL_SETTLE_GRACE_MS = KILL_GRACE_MS + 1_000;
 
@@ -857,6 +865,26 @@ function windowsHostEnv(env: NodeJS.ProcessEnv): Record<string, string> {
   return out;
 }
 
+const SANDBOX_PROXY_ENV_KEYS = [
+  "http_proxy",
+  "https_proxy",
+  "all_proxy",
+  "no_proxy",
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "ALL_PROXY",
+  "NO_PROXY",
+] as const;
+
+function hostProxyEnv(env: NodeJS.ProcessEnv): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const key of SANDBOX_PROXY_ENV_KEYS) {
+    const value = env[key];
+    if (typeof value === "string" && value.trim()) out[key] = value;
+  }
+  return out;
+}
+
 export function buildSandboxEnv(
   injected: Record<string, string> | undefined,
   platform: NodeJS.Platform = process.platform,
@@ -864,6 +892,7 @@ export function buildSandboxEnv(
   const hostPath = getEnvValue(process.env, ["PATH", "Path"]);
   const env: Record<string, string> = {
     ...(platform === "win32" ? windowsHostEnv(process.env) : {}),
+    ...hostProxyEnv(process.env),
     HOME: process.env.HOME ?? process.env.USERPROFILE ?? (platform === "win32" ? "C:\\" : "/tmp"),
     PATH: augmentPath(hostPath, platform, process.env),
     TERM: "dumb",
@@ -989,6 +1018,7 @@ export class SandboxExecutor {
       let stdoutBytes = 0;
       let stderrBytes = 0;
       let timedOut = false;
+      let stalled = false;
       let outputLimitExceeded = false;
       let killed = false;
       let stdoutTruncated = false;
@@ -1083,8 +1113,11 @@ export class SandboxExecutor {
       // Close stdin immediately — no interactive input
       child.stdin.end();
 
+      let lastActivityAt = Date.now();
+
       // Collect stdout with size limit
       child.stdout.on("data", (data: Buffer) => {
+        lastActivityAt = Date.now();
         if (outputLimitExceeded) return;
         if (stdoutCapture) {
           if (!stdoutCapture.append(data)) {
@@ -1108,6 +1141,7 @@ export class SandboxExecutor {
 
       // Collect stderr with size limit
       child.stderr.on("data", (data: Buffer) => {
+        lastActivityAt = Date.now();
         if (outputLimitExceeded) return;
         if (stderrCapture) {
           if (!stderrCapture.append(data)) {
@@ -1135,10 +1169,27 @@ export class SandboxExecutor {
         killChild();
       }, this.config.timeoutMs);
 
+      // Stall watchdog: a command that writes nothing for the whole window is
+      // treated as wedged (blocked network read, hung child) and stopped, so the
+      // caller can report it instead of waiting out the full timeout.
+      const envStallMs = Number(process.env.COGSEED_BASH_STALL_MS);
+      const stallMs = this.config.stallTimeoutMs
+        ?? (Number.isFinite(envStallMs) && envStallMs >= 0 ? envStallMs : DEFAULT_STALL_TIMEOUT_MS);
+      const stallTimer = stallMs > 0
+        ? setInterval(() => {
+          if (settled || stalled) return;
+          if (Date.now() - lastActivityAt < stallMs) return;
+          stalled = true;
+          killChild();
+        }, Math.min(STALL_CHECK_INTERVAL_MS, Math.max(1_000, Math.floor(stallMs / 2))))
+        : null;
+      if (stallTimer && typeof stallTimer.unref === "function") stallTimer.unref();
+
       const finish = (code: number | null) => {
         if (settled) return;
         settled = true;
         clearTimeout(timeoutId);
+        if (stallTimer) clearInterval(stallTimer);
         if (forceSettleTimer) clearTimeout(forceSettleTimer);
         if (abortSignal && abortListener) abortSignal.removeEventListener("abort", abortListener);
         // The foreground shell is gone; its private scratch dir has no owner.
@@ -1174,6 +1225,7 @@ export class SandboxExecutor {
           stderr,
           exitCode: code,
           timedOut,
+          ...(stalled ? { stalled: true } : {}),
           outputLimitExceeded,
           stdoutBytes,
           stderrBytes,

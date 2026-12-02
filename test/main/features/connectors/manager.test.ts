@@ -393,6 +393,42 @@ describe('features/connectors/manager authorization recovery', () => {
     );
   });
 
+  it('acknowledges actual dispatch after discovery and a held final gate, immediately before transport', async () => {
+    const registry = await import('../../../../src/main/features/connectors/registry');
+    const manager = await import('../../../../src/main/features/connectors/manager');
+    await registry.upsert(TEST_UID, githubInstance());
+    let release!: () => void, entered!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const entry = new Promise<void>(resolve => { entered = resolve; });
+    const onDispatched = vi.fn(() => { expect(mocks.mcp.callTool).not.toHaveBeenCalled(); });
+    mocks.mcp.callTool = vi.fn(async () => { expect(onDispatched).toHaveBeenCalledOnce(); return { isError: true, content: 'known business denial' }; });
+    const pending = manager.callTool(TEST_UID, 'github', 'github_search_repositories', {}, {
+      beforeDispatch: async () => { entered(); await gate; }, onDispatched,
+    });
+    await entry;
+    expect(mocks.mcp.listTools).toHaveBeenCalledOnce();
+    expect(onDispatched).not.toHaveBeenCalled();
+    expect(mocks.mcp.callTool).not.toHaveBeenCalled();
+    release();
+    expect(await pending).toMatchObject({ isError: true });
+    expect(onDispatched).toHaveBeenCalledOnce();
+    expect(mocks.mcp.callTool).toHaveBeenCalledOnce();
+  });
+
+  it.each(['denied', 'aborted'])('does not acknowledge dispatch when the final gate is %s', async mode => {
+    const registry = await import('../../../../src/main/features/connectors/registry');
+    const manager = await import('../../../../src/main/features/connectors/manager');
+    await registry.upsert(TEST_UID, githubInstance());
+    const controller = new AbortController();
+    const onDispatched = vi.fn();
+    await expect(manager.callTool(TEST_UID, 'github', 'github_search_repositories', {}, {
+      signal: controller.signal, onDispatched,
+      beforeDispatch: async () => { if (mode === 'aborted') controller.abort(); else throw new Error('known denial'); },
+    })).rejects.toThrow();
+    expect(onDispatched).not.toHaveBeenCalled();
+    expect(mocks.mcp.callTool).not.toHaveBeenCalled();
+  });
+
   it('invalidates and degrades a live connection after a tool-call timeout', async () => {
     const registry = await import('../../../../src/main/features/connectors/registry');
     const manager = await import('../../../../src/main/features/connectors/manager');
@@ -402,7 +438,7 @@ describe('features/connectors/manager authorization recovery', () => {
 
     await expect(
       manager.callTool(TEST_UID, 'github', 'github_search_repositories', { query: 'slow' }),
-    ).rejects.toThrow(/timed out/i);
+    ).rejects.toMatchObject({ name: 'ToolExecutionUnconfirmedError', message: expect.stringMatching(/timed out/i) });
 
     expect(mocks.mcp.close).toHaveBeenCalledTimes(1);
     expect(registry.load(TEST_UID).connections.github.status).toMatchObject({
@@ -436,7 +472,10 @@ describe('features/connectors/manager authorization recovery', () => {
     await vi.waitFor(() => expect(mocks.mcp.callTool).toHaveBeenCalledTimes(1));
     controller.abort('user stopped task');
 
-    await expect(pending).rejects.toMatchObject({ name: 'AbortError', code: 'E_TOOL_CALL_CANCELLED' });
+    const cancelled = await pending.catch(error => error);
+    expect(cancelled).toMatchObject({ name: 'AbortError', code: 'E_TOOL_CALL_CANCELLED' });
+    const { unconfirmedConnectorResult } = await import('../../../../src/main/features/tool-execution-contract');
+    expect(unconfirmedConnectorResult(cancelled)).toMatchObject({ execution: { outcome: 'unknown' } });
     expect(mocks.mcp.close).toHaveBeenCalledTimes(1);
     expect(registry.load(TEST_UID).connections.github.status).toMatchObject({ kind: 'connected' });
   });
@@ -584,6 +623,115 @@ describe('features/connectors/manager authorization recovery', () => {
 
     expect(await manager.verifyUsableConnectors(TEST_UID, 'test')).toBe(1);
     expect(mocks.mcp.connect).toHaveBeenCalledTimes(1);
+  });
+
+  it('verifies a row abandoned in connecting, but never one whose connect may still be running', async () => {
+    // `connecting` is not a usable status: `tools-adapter` hides it from the model, so nothing
+    // routes to it and nothing repairs it. A row is left there when the process dies between the
+    // install draft's `upsert` and the terminal status write (or when a second signed-in account's
+    // rows were never bootstrapped — bootstrap runs once per process). Skipping it here meant the
+    // connector stayed dead until a manual retry.
+    const registry = await import('../../../../src/main/features/connectors/registry');
+    const manager = await import('../../../../src/main/features/connectors/manager');
+
+    // Staged moments ago: a connect may legitimately still be in flight → must not be raced.
+    const fresh = githubInstance();
+    (fresh as any).status = { kind: 'connecting' };
+    await registry.upsert(TEST_UID, fresh);
+
+    expect(await manager.verifyUsableConnectors(TEST_UID, 'test')).toBe(0);
+    expect(mocks.mcp.connect).not.toHaveBeenCalled();
+
+    // Same row, staged 20 minutes ago: no bounded connect can still be running → due.
+    const abandoned = githubInstance();
+    (abandoned as any).status = { kind: 'connecting' };
+    const stagedAt = new Date(Date.now() - 20 * 60 * 1000).toISOString();
+    abandoned.created_at = stagedAt;
+    abandoned.updated_at = stagedAt;
+    await registry.upsert(TEST_UID, abandoned);
+
+    expect(await manager.verifyUsableConnectors(TEST_UID, 'test')).toBe(1);
+    expect(mocks.mcp.connect).toHaveBeenCalledTimes(1);
+    expect(registry.load(TEST_UID).connections.github.status).toMatchObject({ kind: 'connected' });
+  });
+
+  it('coalesces the 401 recovery refresh with a concurrent stale-grant refresh onto one lock', async () => {
+    // Two lock keys (`<id>` vs `<id>:force`) meant the 401-recovery path and the ordinary
+    // stale-grant path could POST the SAME rotating refresh token at the same time. The first
+    // rotates it, the second gets `bad_refresh_token`, and its catch branch writes `status:error`
+    // — the app invalidating the user's own grant. `force` must only bypass the freshness check.
+    const registry = await import('../../../../src/main/features/connectors/registry');
+    const manager = await import('../../../../src/main/features/connectors/manager');
+
+    let releaseForced!: (grant: Record<string, unknown>) => void;
+    const forcedGate = new Promise<Record<string, unknown>>((resolve) => { releaseForced = resolve; });
+    const refreshCalls: Array<{ rt?: string; force: boolean }> = [];
+    mocks.dcr.refreshDcrIfStale = vi.fn(async (_client: unknown, grant: any, opts: any) => {
+      const force = !!opts?.force;
+      refreshCalls.push({ rt: grant.refresh_token, force });
+      if (!force) {
+        // Ordinary stale-grant refresh (`expires_at: null` → always stale): rotates once.
+        return { ...grant, access_token: 'token-after-refresh', refresh_token: 'rt-2', expires_at: null };
+      }
+      // The 401 recovery: hold it open so the second caller has time to (wrongly) start a POST.
+      const next = await forcedGate;
+      return { ...grant, ...next };
+    });
+    // Reject the token the first refresh produced, accept whatever the forced refresh produced.
+    mocks.mcp.connect = vi.fn(async function (this: { __transport?: { headers?: Record<string, string> } }) {
+      const auth = this?.__transport?.headers?.Authorization || '';
+      if (auth.includes('token-after-refresh')) {
+        throw new Error('Streamable HTTP error: {"error":"invalid_token","error_description":"Invalid access token"}');
+      }
+    });
+    mocks.mcp.listTools = vi.fn(async () => [{ name: 'notion_search', description: '', input_schema: {} }]);
+
+    const inst = notionInstance();
+    // `expires_at: null` is how a provider that returns no `expires_in` lands on disk: the
+    // freshness check can never short-circuit, so both callers want the network.
+    inst.oauth_grant = {
+      ...inst.oauth_grant, access_token: 'stale', refresh_token: 'rt-1', expires_at: null,
+    } as any;
+    await registry.upsert(TEST_UID, inst);
+
+    const first = manager.refreshTools(TEST_UID, 'notion');
+    await vi.waitFor(() => expect(refreshCalls.length).toBe(2));
+    expect(refreshCalls.map((c) => c.force)).toEqual([false, true]);
+
+    // Second caller enters while the forced refresh is still exchanging.
+    const second = manager.refreshTools(TEST_UID, 'notion');
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    releaseForced({ access_token: 'token-after-force', refresh_token: 'rt-3', expires_at: null });
+    await Promise.all([first, second]);
+
+    // One POST per refresh-token value: rt-1 for the stale refresh, rt-2 for the forced one.
+    // A third call here would be the second POST of an in-flight token.
+    expect(refreshCalls.map((c) => c.rt)).toEqual(['rt-1', 'rt-2']);
+    const stored = registry.load(TEST_UID).connections.notion;
+    expect(stored.oauth_grant?.access_token).toBe('token-after-force');
+    expect(stored.oauth_grant?.refresh_token).toBe('rt-3');
+    expect(stored.status).toMatchObject({ kind: 'connected' });
+  });
+
+  it('broadcasts a timed-out authorization so the renderer can release the pending card', async () => {
+    // The renderer keys its pending connect cards by attempt id and only `connectors:oauth-result`
+    // deletes that entry (no timeout of its own). Returning early for `flow_timeout` left the card
+    // spinning forever, with no alert and no telemetry event.
+    const manager = await import('../../../../src/main/features/connectors/manager');
+    mocks.dcr.startMcpDcrOAuth = vi.fn(async () => {
+      throw new Error('OAuth flow timed out');
+    });
+    mocks.events.broadcastOAuthConnectOutcome = vi.fn();
+
+    const start = manager.beginOAuthConnect(TEST_UID, 'notion');
+    await vi.waitFor(() => expect(mocks.events.broadcastOAuthConnectOutcome).toHaveBeenCalledTimes(1));
+    expect(mocks.events.broadcastOAuthConnectOutcome).toHaveBeenCalledWith(expect.objectContaining({
+      attempt_id: start.attempt_id,
+      catalog_id: 'notion',
+      result: 'failure',
+      code: 'flow_timeout',
+    }));
   });
 
   it('coalesces concurrent first tool calls onto one on-demand connection', async () => {

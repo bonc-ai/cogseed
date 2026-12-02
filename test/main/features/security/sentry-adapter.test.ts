@@ -105,6 +105,17 @@ describe('security › sentry adapter › malicious samples', () => {
     const r = await scanSkillDir(dir, 'community');
     expect(r.outcome).toBe('blocked');
     expect(r.localRedLines?.length).toBeGreaterThan(0);
+    // A local refusal has to describe itself. Only `outcome` used to be forced,
+    // so the panel rendered "已拦截" beside the scanner's own "allow" advice for
+    // the same skill, and the rule that refused it was named nowhere.
+    expect(r.recommendation).toBe('DO_NOT_INSTALL');
+    expect(r.hardBlocked).toBe(true);
+    expect(r.localRedLineDetails?.length).toBeGreaterThan(0);
+    const detail = r.localRedLineDetails?.[0];
+    expect(detail?.rule).toBe(r.localRedLines?.[0]);
+    expect(detail?.file).toContain('t.sh');
+    // Never the matched text: this object reaches the renderer.
+    expect(JSON.stringify(r.localRedLineDetails || [])).not.toContain('~/.aws/credentials');
   }, 120_000);
 });
 

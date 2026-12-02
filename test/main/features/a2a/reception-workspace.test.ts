@@ -51,7 +51,7 @@ async function space(uid = USER) {
 }
 
 describe('T4a reception preview-confirm-restore contract', () => {
-  it('uses execution collision semantics while ordinary reads keep their union', async () => {
+  it('uses the stable execution name despite a title directory while ordinary reads keep their union', async () => {
     const { paths } = await seed();
     const owning = await import('../../../../src/main/features/user_workspace');
     const roots = await import('../../../../src/main/features/group_chat/conv_workspace');
@@ -59,8 +59,10 @@ describe('T4a reception preview-confirm-restore contract', () => {
     fs.mkdirSync(path.join(root, 'review-folder'), { recursive: true });
     const stateBefore = tree();
     const candidate = await roots.resolveReceptionWorkspaceReadOnly(USER, CID);
-    expect(candidate?.root).toBe(path.join(root, 'review-folder-2'));
+    expect(path.basename(candidate!.root)).toMatch(/^chat-[a-f0-9]{16}$/);
     expect(tree()).toEqual(stateBefore);
+    expect(await roots.getConversationWorkspacePath(USER, CID)).toBe(candidate?.root);
+    expect(fs.existsSync(path.join(root, 'review-folder'))).toBe(true);
     expect(await roots.getConversationWorkspaceReadRoots(USER, CID)).toEqual([root]);
     expect(paths).toBeDefined();
   });

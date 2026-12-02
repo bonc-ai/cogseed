@@ -10,7 +10,7 @@ import { normalizeAbilityAssetScopePolicy, resolveScopeForAsset, type RecallAbil
 import { requireContentCategory, type CognitionContentCategory } from '../recall/content-category';
 import { normalizeCognitionSourceRefsForWrite } from '../recall/source-service';
 import { cognitionMessageSourceId } from '../recall/source-catalog';
-import { parseOntologyFormationProposal, bindOntologyFormationPlan, resolveSharedRuleBodyEnvelope, validateOntologyFormationScope } from '../recall/ontology-formation';
+import { parseOntologyFormationProposal, bindOntologyFormationPlan, resolveSharedRuleBodyEnvelope, validateOntologyFormationScope, type OntologyBlockedDetail } from '../recall/ontology-formation';
 import { normalizeAbilityAssetOntologyRefs, type CanonicalAbilityAssetOntologyRef } from '../recall/ontology-refs';
 import { candidateIdForCaptureKey, confirmRecallOntologyCandidate, promoteRecallCandidate, readRecallCandidate,
   recoverRecallCandidatePromotion, type SaveRecallCandidateInput, type RecallCandidateRecord } from '../recall/candidate-service';
@@ -27,7 +27,7 @@ import { humanInstructionContractHash, humanInstructionDigest, humanInstructionP
 import { assertNotForbiddenToPersist } from '../../util/cognition-sensitivity';
 
 export interface CognitionCreateInput {
-  target: 'cognition' | 'ontology' | 'joint';
+  target: 'cognition' | 'ontology' | 'joint' | 'skill';
   cognition?: { title: string; statement: string; value: string; contentCategory?: CognitionContentCategory; scope: string;
     scopePolicy?: RecallAbilityAssetScopePolicy; applicableWhen?: string[]; forbiddenWhen?: string[] };
   explanation?: { title: string; description: string; value: string; scope: string; scopePolicy?: RecallAbilityAssetScopePolicy };
@@ -35,12 +35,12 @@ export interface CognitionCreateInput {
   expectedOntologyRevision?: number; mode?: 'apply_if_authorized' | 'propose'; reason: string;
 }
 export interface CognitionCreateResult extends CognitionEditResult {
-  assetId?: string; candidateId?: string; receiptId?: string; recordIds?: string[]; preview?: string;
+  assetId?: string; candidateId?: string; skillId?: string; receiptId?: string; recordIds?: string[]; moduleId?: string; preview?: string;
 }
 const text = (max: number) => z.string().trim().min(1).max(max);
 const boundaries = z.array(text(500)).max(32).optional();
 const scopePolicy = z.record(z.unknown()).optional();
-const schema = z.object({ target: z.enum(['cognition', 'ontology', 'joint']),
+const schema = z.object({ target: z.enum(['cognition', 'ontology', 'joint', 'skill']),
   cognition: z.object({ title: text(120), statement: text(4000), value: text(4000), scope: text(500),
     contentCategory: z.enum(['rule', 'preference', 'template', 'method', 'lesson', 'unclassified']).optional(),
     scopePolicy, applicableWhen: boundaries, forbiddenWhen: boundaries }).strict().optional(),
@@ -90,6 +90,10 @@ function creationShapeIssues(input: CognitionCreateInput): Array<{ path: string;
     requireField('explanation', 'target=ontology 需要完整 explanation');
     rejectField('cognition', 'target=ontology 不接受 cognition');
     requireField('ontologyChanges', 'target=ontology 需要 ontologyChanges');
+  } else if (input.target === 'skill') {
+    requireField('cognition', 'target=skill 需要完整 cognition');
+    rejectField('explanation', 'target=skill 不接受 explanation');
+    rejectField('ontologyChanges', 'target=skill 不接受 ontologyChanges');
   } else if (input.target === 'cognition') {
     requireField('cognition', 'target=cognition 需要完整 cognition');
     rejectField('explanation', 'target=cognition 不接受 explanation');
@@ -173,11 +177,41 @@ async function checkOntologySources(userId: string, raw: unknown): Promise<void>
   await walk(raw);
 }
 async function finish(userId: string, candidate: RecallCandidateRecord, duplicate = false): Promise<CognitionCreateResult> {
+  // 旧资产生产契约已对所有账号下线，cognition/joint 没有落库位置。这一步在
+  // 任何写入之前把原因说清，而不是让底层抛出退役码当作未知失败。
+  if (candidate.proposalTarget === 'cognition' || candidate.proposalTarget === 'joint') {
+    fail('invalid_input', 'cognition.create.two_homes_target_retired', { issues: [{
+      path: 'target',
+      message: '资产库已退役：陈述性知识只能进本体（target=ontology + 完整 ontologyChanges），程序性知识只能进 SKILL（target=skill）。'
+        + '请改用 ontology 或 skill 重新提交，不要拆开或降级内容。',
+    }] });
+  }
+  if (candidate.proposalTarget === 'skill') {
+    const { writeSkillFromCandidate } = await import('./skill-formation');
+    const formed = await writeSkillFromCandidate(userId, candidate, { actor: 'user' });
+    return { status: 'applied', candidateId: candidate.id, skillId: formed.skillId,
+      decisionId: formed.decision.decision_id, receiptId: formed.revisionId, version: formed.version,
+      activeVersion: formed.version, ...(duplicate ? { duplicate } : {}) };
+  }
   if (candidate.proposalTarget === 'ontology') {
     const saved = await confirmRecallOntologyCandidate(userId, candidate.id, { actor: 'user' });
+    let moduleId: string | undefined;
+    for (const action of candidate.ontologyFormation?.actions ?? []) {
+      if (action.intent === 'create' && action.record?.kind === 'module' && action.recordId) {
+        moduleId = action.recordId;
+        break;
+      }
+    }
+    if (!moduleId) for (const action of candidate.ontologyFormation?.actions ?? []) {
+      if (action.intent === 'create' && typeof action.record?.moduleId === 'string' && action.record.moduleId) {
+        moduleId = action.record.moduleId;
+        break;
+      }
+    }
     return { status: 'applied', candidateId: candidate.id, decisionId: saved.candidate.reviewDecisionId,
       receiptId: saved.ontologyHandoff.commandId, ontologyRevision: saved.ontologyHandoff.ontologyRevision,
-      changedIds: saved.ontologyHandoff.recordIds, recordIds: saved.ontologyHandoff.recordIds, ...(duplicate ? { duplicate } : {}) };
+      changedIds: saved.ontologyHandoff.recordIds, recordIds: saved.ontologyHandoff.recordIds,
+      ...(moduleId ? { moduleId } : {}), ...(duplicate ? { duplicate } : {}) };
   }
   let saved;
   try { saved = await promoteRecallCandidate(userId, candidate.id, { actor: 'user' }); }
@@ -209,6 +243,14 @@ export async function createCognition(userId: string, context: Omit<CognitionEdi
   requireCreateIntent(host, input.mode === 'propose');
   const shapeIssues = creationShapeIssues(input);
   if (shapeIssues.length) fail('invalid_input', 'cognition.create.invalid_input', { issues: shapeIssues });
+  // 旧资产生产契约已对所有账号下线：cognition/joint 没有落库位置。在生成
+  // 候选之前就拒绝，避免留下永远无法确认的死候选。
+  if (input.target === 'cognition' || input.target === 'joint')
+    fail('invalid_input', 'cognition.create.two_homes_target_retired', { issues: [{
+      path: 'target',
+      message: '资产库已退役：陈述性知识只能进本体（target=ontology + 完整 ontologyChanges），程序性知识只能进 SKILL（target=skill）。'
+        + '请改用 ontology 或 skill 重新提交，不要拆开或降级内容。',
+    }] });
   const source = await readHumanInstructionSource(userId, host.cid!, host.sourceMessageId!);
   if (source.text.trim() !== host.taskText!.trim()) fail('not_authorized', 'cognition.create.user_instruction_required');
   requireRequestedCreationTarget(host, input);
@@ -231,12 +273,15 @@ export async function createCognition(userId: string, context: Omit<CognitionEdi
   const conversation = await getConversation(userId, host.cid!);
   if (!conversation) fail('source_unavailable', 'cognition.create.source_unavailable');
   const body = input.cognition ?? input.explanation!;
-  const policy = normalizeAbilityAssetScopePolicy(body.scopePolicy) || {};
+  const explicitPolicy = normalizeAbilityAssetScopePolicy(body.scopePolicy);
+  const policy = explicitPolicy ?? {};
   for (const [key, actual] of [['projectIds', conversation!.project_id], ['workspaceIds', conversation!.space_id]] as const) if (actual) {
     if (policy[key] && policy[key]!.some(id => id !== actual)) fail('not_authorized', 'cognition.create.scope_exceeded');
-    policy[key] ??= [actual];
+    // Ontology-only visibility is defined by the module scope; the conversation's
+    // project/space is context, not a source restriction on the created records.
+    if (input.target !== 'ontology') policy[key] ??= [actual];
   }
-  const normalizedPolicy = normalizeAbilityAssetScopePolicy(policy);
+  const normalizedPolicy = input.target === 'ontology' ? explicitPolicy : normalizeAbilityAssetScopePolicy(policy);
   const refs = normalizeCognitionSourceRefsForWrite([{ kind: 'conversation', subtype: 'session', id: host.cid!, scope: 'conversation', title: conversation!.title },
     { ...cognitionMessageSourceRef(host.cid!, source), excerpt: source.text.slice(0, 240) }]);
   let plan;
@@ -257,18 +302,21 @@ export async function createCognition(userId: string, context: Omit<CognitionEdi
       const detailedCodes = new Set(detailRows.map(row => row.code));
       const missingReasons = (plan?.blockedReasons ?? []).filter(code => !detailedCodes.has(code)).map(code => ({ code }));
       const rows = [...detailRows, ...missingReasons];
-      const issues = (rows.length ? rows : [{ code: 'invalid_ontology_proposal', message: '提案解析失败（结构不完整）' }])
-        .slice(0, 32).map((row: { code: string; message?: string }) => ({
-          path: ('ontologyChanges.' + row.code).slice(0, 300),
-          message: String(row.message || row.code).slice(0, 400),
-        }));
+      const issues = ((rows.length ? rows : [{ code: 'invalid_ontology_proposal', message: '提案解析失败（结构不完整）' }]) as OntologyBlockedDetail[])
+        .slice(0, 32).flatMap(row => row.issues?.length
+          // Field-level paths (recordId.field.index) let the model fix the exact
+          // reference in one retry; the code-level path stays as the fallback.
+          ? row.issues.map(issue => ({ path: ('ontologyChanges.' + issue.path).slice(0, 300), message: String(issue.message).slice(0, 400) }))
+          : [{ path: ('ontologyChanges.' + row.code).slice(0, 300), message: String(row.message || row.code).slice(0, 400) }]);
       fail('formation_blocked', 'cognition.create.invalid_ontology', { issues });
     }
     plan = bindOntologyFormationPlan(candidateId, plan);
   }
   const prepared: SaveRecallCandidateInput = { proposalTarget: input.target, rawStatement: true,
     judgment: 'statement' in body ? body.statement : body.description, value: body.value, summary: body.title,
-    suggestedType: 'cognition', ...(input.cognition ? { contentCategory: requireContentCategory(input.cognition.contentCategory || 'unclassified') } : {}),
+    suggestedType: input.target === 'skill'
+      ? (input.cognition?.contentCategory === 'template' ? 'template' : 'skill_method')
+      : 'cognition', ...(input.cognition ? { contentCategory: requireContentCategory(input.cognition.contentCategory || 'unclassified') } : {}),
     suggestedScope: resolveScopeForAsset(body.scope), suggestedAction: 'create', risk: 'low', captureKey,
     sourceRefs: refs, evidenceRefs: refs, ...(plan ? { ontologyFormation: plan } : {}),
     ...(normalizedPolicy ? { scopePolicy: normalizedPolicy } : {}), ...(conversation!.space_id ? { spaceId: conversation!.space_id } : {}),
@@ -279,6 +327,9 @@ export async function createCognition(userId: string, context: Omit<CognitionEdi
   const detail = preview(prepared);
   if (input.mode === 'propose') return { status: 'pending_confirmation', reason: detail, preview: detail };
   const prior = await readReviewDecision(userId, `cognition_creation:${requestId}`, decisionId);
+  // 同步任务写：本体/SKILL 由本人当前指令直接授权，不再弹确认。
+  // 旧资产库（cognition/joint）已退役，仍保留原确认路径只作兼容。
+  const directTaskWrite = input.target === 'ontology' || input.target === 'skill';
   let proof: HumanInstructionProvenance, actual = prepared;
   if (prior) {
     // A prior complete approval retains its original prepared draft, including
@@ -286,6 +337,11 @@ export async function createCognition(userId: string, context: Omit<CognitionEdi
     const saved = JSON.parse(prior.modified_content || 'null') as { provenance: HumanInstructionProvenance; input: SaveRecallCandidateInput };
     proof = humanInstructionProvenanceSchema.parse(saved?.provenance); actual = saved.input;
     if (proof.requestId !== requestId || proof.sourceHash !== sourceHash || !actual) fail('baseline_changed', 'cognition.create.baseline_changed');
+  } else if (directTaskWrite) {
+    proof = { schemaVersion: 1, pipeline: 'human_instruction', ownerId: userId, requestId, candidateId, cid: host.cid!,
+      sourceMessageId: host.sourceMessageId!, sourceHash, contractHash: humanInstructionContractHash(actual),
+      interactionId: `direct-${requestId}`, decisionId, confirmedAt: new Date().toISOString() };
+    actual = { ...actual, humanInstructionProvenance: proof };
   } else {
     const interactionId = await confirmCognitionManagement(host, detail, 'cognition.create.confirm_title');
     if (!interactionId) return { status: 'blocked', reason: t('cognition.edit.not_saved') };
@@ -305,13 +361,15 @@ export async function createCognition(userId: string, context: Omit<CognitionEdi
       await checkOntologySources(userId, actual.ontologyFormation);
       assertCognitionManagementActive(host);
       if (!prior) await writeReviewDecision(userId, { targetRef: `cognition_creation:${requestId}`, decisionId,
-        decisionType: 'accept', decision: 'confirm_complete_human_creation', actor: 'user', antecedentRef: proof.sourceMessageId,
-        sourceSignalRef: cognitionMessageSourceId(proof.cid, proof.sourceMessageId), scope: actual.suggestedScope,
-        modifiedContent: JSON.stringify({ provenance: proof, input: actual }), idempotencyKey: requestId });
+        decisionType: 'accept', decision: directTaskWrite ? 'direct_task_write' : 'confirm_complete_human_creation', actor: 'user',
+        antecedentRef: proof.sourceMessageId, sourceSignalRef: cognitionMessageSourceId(proof.cid, proof.sourceMessageId),
+        scope: actual.suggestedScope, modifiedContent: JSON.stringify({ provenance: proof, input: actual }), idempotencyKey: requestId });
       return withHumanInstructionCreation(userId, proof, async () => {
         await verifyHumanInstructionCandidate(userId, actual, { newWrite: true });
         assertCognitionManagementActive(host);
-        return submitCognitionCandidate(userId, actual);
+        // 同步任务写由本人当前指令授权：本体/SKILL 直接保存；旧资产兼容
+        // 路径仍走确认。blocked 档由入口内部判。
+        return submitCognitionCandidate(userId, actual, { humanConfirmed: true });
       });
     });
     return finish(userId, candidate);

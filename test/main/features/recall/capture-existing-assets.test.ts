@@ -3,8 +3,8 @@ import type { RecallAbilityAssetRecord } from '../../../../src/main/features/rec
 import { loadCaptureExistingAssetPool, selectCaptureExistingAssets } from '../../../../src/main/features/recall/capture-existing-assets';
 
 const { list, readVersion, readableGate, embed } = vi.hoisted(() => ({ list: vi.fn(), readVersion: vi.fn(), readableGate: vi.fn(), embed: vi.fn() }));
-vi.mock('../../../../src/main/features/recall/asset-service', () => ({
-  listAbilityAssets: list, readAbilityAssetVersionSnapshot: readVersion,
+vi.mock('../../../../src/main/features/cognition/knowledge-service', () => ({
+  listKnowledgeRecords: list, readKnowledgeVersionSnapshot: readVersion,
 }));
 vi.mock('../../../../src/main/features/recall/prompt-injection', () => ({ filterRecallAssetsForAgentRead: readableGate }));
 vi.mock('../../../../src/main/features/recall/similarity', () => ({ embedForDedup: embed,

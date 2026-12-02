@@ -141,10 +141,10 @@ describe('KSTAR review card trigger', () => {
     const reviews = await import('../../../../src/main/features/kstar/review-service');
     let listener: ((event: any) => void) | undefined;
     const published: Array<{ userId: string; conversationId: string; review: KstarReviewRecord }> = [];
-    const stop = closure.startGroupKstarClosure({
+    const stop = closure.startDesktopConversationKstarClosure({
       subscribe: (next: (event: any) => void) => { listener = next; return () => { listener = undefined; }; },
       readMessages: async () => [{ id: 'msg-card-ok', ts: '2026-09-25T00:00:01.000Z', from: 'user', text: 'Produce the report.' }],
-      capture: (input) => closure.captureGroupKstarClosure({ ...input, inferReview: needsConfirmationInference }),
+      capture: (input) => closure.captureDesktopConversationKstarClosure({ ...input, inferReview: needsConfirmationInference }),
       publishReviewCard: async (userId, conversationId, review) => { published.push({ userId, conversationId, review }); },
     });
 
@@ -172,7 +172,7 @@ describe('KSTAR review card trigger', () => {
       id: 'ksr-kse-run-replay', episodeId: 'kse-run-replay', needsConfirmation: true,
       expectedResult: 'Produce the report.', actualResult: 'The report was produced.',
     };
-    const stop = closure.startGroupKstarClosure({
+    const stop = closure.startDesktopConversationKstarClosure({
       subscribe: (next: (event: any) => void) => { listener = next; return () => { listener = undefined; }; },
       readMessages: async () => [...history],
       capture: async () => ({ review } as any),
@@ -206,7 +206,7 @@ describe('KSTAR review card trigger', () => {
     const closure = await import(TASK_CLOSURE);
     let listener: ((event: any) => void) | undefined;
     const published: any[] = [];
-    const stop = closure.startGroupKstarClosure({
+    const stop = closure.startDesktopConversationKstarClosure({
       subscribe: (next: (event: any) => void) => { listener = next; return () => { listener = undefined; }; },
       readMessages: async () => [
         { id: 'msg-before', ts: '2026-09-25T00:00:01.000Z', from: 'user', text: 'Produce the report.' },
@@ -238,7 +238,7 @@ describe('KSTAR review card trigger', () => {
     const closure = await import(TASK_CLOSURE);
     const groupChat = await import('../../../../src/main/features/group_chat');
     let listener: ((event: any) => void) | undefined;
-    const stop = closure.startGroupKstarClosure({
+    const stop = closure.startDesktopConversationKstarClosure({
       subscribe: (next: (event: any) => void) => { listener = next; return () => { listener = undefined; }; },
       readMessages: async () => [{ id: 'msg-bus', ts: '2026-09-25T00:00:01.000Z', from: 'user', text: 'Produce the report.' }],
       // 不注入 publisher → 走默认实现（bus.enqueue 是唯一派发路径）。
@@ -278,7 +278,7 @@ describe('KSTAR review card trigger', () => {
     const closure = await import(TASK_CLOSURE);
     let listener: ((event: any) => void) | undefined;
     const published: any[] = [];
-    const stop = closure.startGroupKstarClosure({
+    const stop = closure.startDesktopConversationKstarClosure({
       subscribe: (next: (event: any) => void) => { listener = next; return () => { listener = undefined; }; },
       readMessages: async () => [{ id: 'msg-wait', ts: '2026-09-25T00:00:01.000Z', from: 'user', text: 'Hello.' }],
       capture: async () => ({
@@ -303,10 +303,10 @@ describe('KSTAR review card trigger', () => {
     const closure = await import(TASK_CLOSURE);
     let listener: ((event: any) => void) | undefined;
     const published: any[] = [];
-    const stop = closure.startGroupKstarClosure({
+    const stop = closure.startDesktopConversationKstarClosure({
       subscribe: (next: (event: any) => void) => { listener = next; return () => { listener = undefined; }; },
       readMessages: async () => [{ id: 'msg-quiet', ts: '2026-09-25T00:00:01.000Z', from: 'user', text: 'Produce the report.' }],
-      capture: (input) => closure.captureGroupKstarClosure({ ...input, inferReview: inferenceNotNeedingConfirmation }),
+      capture: (input) => closure.captureDesktopConversationKstarClosure({ ...input, inferReview: inferenceNotNeedingConfirmation }),
       publishReviewCard: async (userId, conversationId, review) => { published.push({ userId, conversationId, review }); },
     });
     listener?.({
@@ -326,10 +326,10 @@ describe('KSTAR review card trigger', () => {
     const episodes = await import('../../../../src/main/features/kstar/episode-store');
     let listener: ((event: any) => void) | undefined;
     let publishAttempts = 0;
-    const stop = closure.startGroupKstarClosure({
+    const stop = closure.startDesktopConversationKstarClosure({
       subscribe: (next: (event: any) => void) => { listener = next; return () => { listener = undefined; }; },
       readMessages: async () => [{ id: 'msg-fail', ts: '2026-09-25T00:00:01.000Z', from: 'user', text: 'Produce the report.' }],
-      capture: (input) => closure.captureGroupKstarClosure({ ...input, inferReview: needsConfirmationInference }),
+      capture: (input) => closure.captureDesktopConversationKstarClosure({ ...input, inferReview: needsConfirmationInference }),
       publishReviewCard: async () => { publishAttempts += 1; throw new Error('conversation runtime is terminating'); },
     });
 

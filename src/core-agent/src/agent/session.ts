@@ -1,3 +1,4 @@
+import type { ToolExecutionUnconfirmed } from "../shared/tool-execution.js";
 import { createHash } from "node:crypto";
 import type { ImageContent, Message, MessageContent, Usage } from "../shared/types.js";
 import { isValidTokenCount } from "../shared/types.js";
@@ -33,9 +34,24 @@ type ForegroundTurn = {
 };
 
 export const ACTIVE_PROCESS_TRIGGER_TOKENS = 18_000;
+export const ACTIVE_PROCESS_TRIGGER_MAX_TOKENS = 64_000;
 export const ACTIVE_RETAIN_TOOL_STEPS = 2;
 export const ACTIVE_RETAIN_TOKEN_BUDGET = 8_000;
 export const ACTIVE_SINGLE_STEP_RAW_MAX_TOKENS = 4_000;
+
+/** Scale the active-turn checkpoint trigger with the model's usable input
+ *  window (capped at 64K) so large-window models do not prematurely compact
+ *  and mid-prune a handful of 5KB workspace files, while preserving the 18K
+ *  floor when the window is small or unspecified. */
+export function activeProcessTriggerTokensFor(usableInputTokens?: number): number {
+  if (typeof usableInputTokens !== "number" || !Number.isFinite(usableInputTokens) || usableInputTokens <= 0) {
+    return ACTIVE_PROCESS_TRIGGER_TOKENS;
+  }
+  return Math.max(
+    ACTIVE_PROCESS_TRIGGER_TOKENS,
+    Math.min(ACTIVE_PROCESS_TRIGGER_MAX_TOKENS, Math.floor(usableInputTokens * 0.35)),
+  );
+}
 export const ACTIVE_CHECKPOINT_SUMMARY_MAX_TOKENS = 1_200;
 export const ACTIVE_CHECKPOINT_SUMMARY_HARD_MAX_TOKENS = 2_048;
 export const ACTIVE_CHECKPOINT_TEXT_MAX_CHARS = 4_000;
@@ -127,7 +143,7 @@ export type ExecutionPlanUpdate = {
   replaceObjective?: boolean;
 };
 
-export type CompletedWorkStatus = "succeeded" | "failed" | "aborted" | "stalled" | "skipped";
+export type CompletedWorkStatus = "succeeded" | "failed" | "aborted" | "stalled" | "skipped" | "unknown";
 
 export type CompletedWorkInput = {
   toolCallId?: string;
@@ -622,8 +638,9 @@ export class Session {
     result: string,
     images?: ToolResultImage[],
     isError?: boolean,
+    execution?: ToolExecutionUnconfirmed,
   ): void {
-    this.addMessage("user", [{ type: "tool_result", toolUseId, content: result, isError }]);
+    this.addMessage("user", [{ type: "tool_result", toolUseId, content: result, isError, ...(execution ? { execution } : {}) }]);
     this.addToolImages(images, toolUseId);
   }
 
@@ -1061,13 +1078,14 @@ export class Session {
    *  because the retained tail kept dominating the window. */
   private lastActiveCheckpointModelViewTokensAfter: number | null = null;
 
-  getPendingActiveCheckpoint(): ActiveCheckpointCandidate | null {
+  getPendingActiveCheckpoint(opts?: { usableInputTokens?: number }): ActiveCheckpointCandidate | null {
     const state = this.turnState;
     const active = state?.activeTurn;
     if (!state || !active) return null;
 
+    const triggerTokens = activeProcessTriggerTokensFor(opts?.usableInputTokens);
     const tokensBefore = this.esticogseedActiveProcessTokens();
-    if (tokensBefore < ACTIVE_PROCESS_TRIGGER_TOKENS) return null;
+    if (tokensBefore < triggerTokens) return null;
 
     const checkpointThrough = active.checkpointThroughMessageIndex ?? active.userMessageIndex;
     const groups = this.computeActiveToolStepGroups()
@@ -1287,6 +1305,16 @@ export class Session {
     this.turnState = restored;
     if (this.isTurnStateValid(restored)) return false;
 
+    // A persisted sidecar can describe a trimmed memory window while JSONL
+    // retains the full log. Locate the same tagged user turn before translating
+    // its checkpoint offset; never attach it to a different turn by position.
+    const active = restored.activeTurn;
+    const activeStart = active ? this.messages.findIndex((message) =>
+      message.turnId === active.id && isUserTurnStarter(message)) : -1;
+    const checkpointThrough = active?.checkpointThroughMessageIndex;
+    const relocatedCheckpointThrough = activeStart >= 0 && checkpointThrough !== undefined
+      ? checkpointThrough + activeStart - active!.userMessageIndex
+      : checkpointThrough;
     this.turnState = this.rebuildTurnStateFromMessages({
       historySummary: restored.historySummary,
       summaryVersion: restored.summaryVersion,
@@ -1294,8 +1322,10 @@ export class Session {
       resources: restored.resources,
       nextTurnId: restored.nextTurnId,
       preferActiveTail: !!restored.activeTurn,
+      activeCheckpointTurnId: restored.activeTurn?.id,
       activeCheckpointSummary: restored.activeTurn?.checkpointSummary,
-      activeCheckpointThroughMessageIndex: restored.activeTurn?.checkpointThroughMessageIndex,
+      activeCheckpointThroughMessageIndex: relocatedCheckpointThrough,
+      completedTurns: restored.completedTurns,
       executionPlan: restored.executionPlan,
       completedWork: restored.completedWork,
       nextWorkLedgerId: restored.nextWorkLedgerId,
@@ -1365,6 +1395,9 @@ export class Session {
   }): void {
     const prev = this.turnState;
     const foreground = this.foreground;
+    const checkpointThrough = prev?.activeTurn?.checkpointThroughMessageIndex;
+    const remappedCheckpointThrough = checkpointThrough === undefined
+      ? undefined : this.remapCheckpointBoundary(messages, checkpointThrough);
     // The provider emits one tool-result message per block, regardless of
     // adjacent pure user-row grouping. Preserve an already completed capture
     // only when that is the ENTIRE change. Reorders, image movement, changed
@@ -1383,6 +1416,11 @@ export class Session {
           summaryThroughTurnId: prev.summaryThroughTurnId,
           resources: prev.resources,
           nextTurnId: prev.nextTurnId,
+          preferActiveTail: !!prev.activeTurn,
+          activeCheckpointTurnId: prev.activeTurn?.id,
+          activeCheckpointSummary: prev.activeTurn?.checkpointSummary,
+          activeCheckpointThroughMessageIndex: remappedCheckpointThrough,
+          completedTurns: prev.completedTurns,
           executionPlan: prev.executionPlan,
           completedWork: prev.completedWork,
           nextWorkLedgerId: prev.nextWorkLedgerId,
@@ -1395,6 +1433,30 @@ export class Session {
     }
   }
 
+  /** Only omit a rewritten row if every source block it represents was already
+   * summarized. A merge crossing the boundary replays the whole tool exchange;
+   * an untraceable repair fails closed to retaining raw active history. */
+  private remapCheckpointBoundary(rewritten: Message[], through: number): number | undefined {
+    const origins = new Map<MessageContent, number>();
+    const messageOrigins = new Map<Message, number>();
+    this.messages.forEach((message, index) => {
+      messageOrigins.set(message, index);
+      for (const block of message.content) origins.set(block, index);
+    });
+    let boundary = -1;
+    for (let i = 0; i < rewritten.length; i++) {
+      const message = rewritten[i];
+      const sourceIndices = message.content.length
+        ? message.content.map(block => origins.get(block)) : [messageOrigins.get(message)];
+      if (sourceIndices.some(index => index === undefined || index > through)) break;
+      boundary = i;
+    }
+    // If a result merge straddles the checkpoint, replay its assistant call too.
+    if (boundary >= 0 && rewritten[boundary].role === 'assistant'
+      && rewritten[boundary].content.some(block => block.type === 'tool_use')) boundary--;
+    return boundary >= 0 ? boundary : undefined;
+  }
+
   private rebuildTurnStateFromMessages(preserve?: {
     historySummary?: string;
     summaryVersion?: number;
@@ -1402,8 +1464,10 @@ export class Session {
     resources?: HistoryResource[];
     nextTurnId?: number;
     preferActiveTail?: boolean;
+    activeCheckpointTurnId?: number;
     activeCheckpointSummary?: string;
     activeCheckpointThroughMessageIndex?: number;
+    completedTurns?: readonly CompletedTurnRecord[];
     executionPlan?: ExecutionPlanState;
     completedWork?: CompletedWorkEntry[];
     nextWorkLedgerId?: number;
@@ -1452,7 +1516,10 @@ export class Session {
           startIndex: currentUserIndex,
         };
         if (
-          preserve.activeCheckpointSummary
+          // Skipping a corrupt user row or recovering a stale sidecar can make
+          // the tail belong to another turn. Its process was never summarized.
+          preserve.activeCheckpointTurnId === turnId
+          && preserve.activeCheckpointSummary
           && preserve.activeCheckpointThroughMessageIndex !== undefined
           && preserve.activeCheckpointThroughMessageIndex >= currentUserIndex
           && preserve.activeCheckpointThroughMessageIndex < this.messages.length
@@ -1472,7 +1539,11 @@ export class Session {
           break;
         }
       }
-      if (finalAssistantMessageIndex !== undefined) {
+      const priorCompleted = preserve?.completedTurns?.find(turn => turn.id === turnId);
+      // A user can cancel before the first assistant response. Its durable
+      // completion/outcome still belongs in history after a protocol rewrite.
+      if (finalAssistantMessageIndex !== undefined || priorCompleted) {
+        const outcome = priorCompleted?.outcome;
         state.completedTurns.push({
           id: turnId,
           userMessageIndex: currentUserIndex,
@@ -1480,6 +1551,7 @@ export class Session {
           startIndex: currentUserIndex,
           endIndex: Math.max(currentUserIndex, endExclusive - 1),
           archived: false,
+          ...(outcome ? { outcome } : {}),
         });
       }
       currentUserIndex = null;
@@ -1694,27 +1766,66 @@ export class Session {
     if (!state?.completedWork.length) return "";
     const objectiveTurnId = state.executionPlan?.objectiveTurnId ?? activeTurnId;
     const relevant = state.completedWork.filter((entry) => entry.turnId >= objectiveTurnId);
-    if (!relevant.length) return "";
+    const previous = state.completedWork.filter(
+      (entry) => entry.turnId < objectiveTurnId && entry.status === "succeeded",
+    );
+    if (!relevant.length && !previous.length) return "";
     const lines = [
       "[Completed work ledger — deterministic host state, not a summary]",
-      "These calls already ran for the current objective. Do not repeat an exact successful call merely to regain compacted context; use its result ref, a narrow read, or the recorded outcome. A later file change or explicit verification need may justify a repeat.",
+      "These calls already ran. Do not repeat an exact successful call merely to regain compacted context; use its result ref, a narrow read, or the recorded outcome. A later file change or explicit verification need may justify a repeat.",
+      "Host-recorded facts override prose: calls issued in one assistant step ran as a batch; UI card order is not execution order. A recorded result is not fabricated just because its raw output is no longer visible.",
     ];
-    const selected: string[] = [];
+    const repeatCounts = new Map<string, number>();
+    for (const entry of state.completedWork) {
+      const key = completedWorkRepeatKey(entry);
+      repeatCounts.set(key, (repeatCounts.get(key) ?? 0) + (entry.repeatCount ?? 1));
+    }
+    const firstPriorByKey = new Map<string, CompletedWorkEntry>();
+    for (const entry of previous) {
+      const key = completedWorkRepeatKey(entry);
+      if (!firstPriorByKey.has(key)) firstPriorByKey.set(key, entry);
+    }
     let chars = lines.join("\n").length;
-    for (const entry of relevant.slice(-COMPLETED_WORK_MODEL_MAX_ENTRIES).reverse()) {
-      const repeat = (entry.repeatCount ?? 1) > 1 ? ` x${entry.repeatCount}` : "";
+    const render = (entry: CompletedWorkEntry, prior: boolean): string => {
+      const key = completedWorkRepeatKey(entry);
+      const count = repeatCounts.get(key) ?? 1;
+      const repeat = count > 1 ? ` x${count}` : "";
+      const priorOfEntry = firstPriorByKey.get(key);
+      const repeatNote = !prior && priorOfEntry && priorOfEntry.id !== entry.id
+        ? ` (same call ran in #${priorOfEntry.id}, prior turn ${priorOfEntry.turnId})`
+        : "";
       const result = [
         entry.resultRef ? `ref=${entry.resultRef}` : "",
         entry.resultSummary ? entry.resultSummary : "",
       ].filter(Boolean).join("; ");
-      const line = `#${entry.id} [${entry.status}${repeat}] ${entry.tool} ${entry.inputSummary}`
+      return `#${entry.id} [${entry.status}${repeat}${prior ? `, prior turn ${entry.turnId}` : ""}] ${entry.tool} ${entry.inputSummary}`
+        + repeatNote
         + (result ? ` -> ${result}` : "");
+    };
+    const currentLines: string[] = [];
+    for (const entry of relevant.slice(-COMPLETED_WORK_MODEL_MAX_ENTRIES).reverse()) {
+      const line = render(entry, false);
       if (chars + line.length + 1 > COMPLETED_WORK_MODEL_MAX_CHARS) break;
-      selected.push(line);
+      currentLines.push(line);
       chars += line.length + 1;
     }
-    if (!selected.length) return "";
-    lines.push(...selected.reverse());
+    const priorHeading = "Previous-turn work (same conversation; reuse instead of repeating):";
+    const priorLines: string[] = [];
+    const priorLimit = Math.min(8, COMPLETED_WORK_MODEL_MAX_ENTRIES - currentLines.length);
+    if (priorLimit > 0 && previous.length) {
+      chars += priorHeading.length + 1;
+      for (const entry of previous.slice(-priorLimit).reverse()) {
+        if (currentLines.length + priorLines.length >= COMPLETED_WORK_MODEL_MAX_ENTRIES) break;
+        const line = render(entry, true);
+        if (chars + line.length + 1 > COMPLETED_WORK_MODEL_MAX_CHARS) break;
+        priorLines.push(line);
+        chars += line.length + 1;
+      }
+      if (!priorLines.length) chars -= priorHeading.length + 1;
+    }
+    if (!currentLines.length && !priorLines.length) return "";
+    lines.push(...currentLines);
+    if (priorLines.length) lines.push(priorHeading, ...priorLines);
     return lines.join("\n");
   }
 
@@ -1882,7 +1993,8 @@ export class Session {
     return [{ role: "user", content: [{ type: "text", text: lines.join("\n") }] }];
   }
 
-  private trimHistory(): void {
+  /** Persistent replay calls this only after full-log repair and context restore. */
+  protected trimHistory(): void {
     // Each user+assistant pair = 1 turn
     const turns = Math.floor(this.messages.length / 2);
     if (turns <= this.maxHistoryTurns) return;
@@ -2148,6 +2260,7 @@ const COMPLETED_WORK_STATUSES = new Set<CompletedWorkStatus>([
   "aborted",
   "stalled",
   "skipped",
+  "unknown",
 ]);
 
 function normalizeCompletedWorkInput(raw: CompletedWorkInput): CompletedWorkInput | undefined {
@@ -2180,6 +2293,10 @@ function boundedSingleLine(raw: unknown, maxChars: number): string | undefined {
   const text = raw.replace(/\s+/g, " ").trim();
   if (!text) return undefined;
   return text.length <= maxChars ? text : `${text.slice(0, Math.max(0, maxChars - 3))}...`;
+}
+
+function completedWorkRepeatKey(entry: Pick<CompletedWorkEntry, "tool" | "inputDigest" | "status">): string {
+  return `${entry.tool}\u0000${entry.inputDigest}\u0000${entry.status}`;
 }
 
 function latestCompletedWorkId(entries: CompletedWorkEntry[]): number {
@@ -2502,7 +2619,12 @@ function stripOldImages(messages: Message[]): Message[] {
     const content = includeImages
       ? [...msg.content]
       : msg.content.filter((c) => c.type !== "image");
-    if (content.length > 0) result.push({ role: msg.role, content });
+    const modelContent = content.map((block) => {
+      if (block.type !== "tool_result" || !block.execution) return block;
+      const { execution: _execution, ...providerBlock } = block;
+      return providerBlock;
+    });
+    if (modelContent.length > 0) result.push({ role: msg.role, content: modelContent });
   }
   return result;
 }

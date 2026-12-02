@@ -18,7 +18,8 @@ import { t } from '../i18n';
 import { invalidateFileCache } from './file_indexer';
 import { spaceExists } from './spaces';
 import * as spaceLibraryIndexer from './project_library_indexer';
-import { officeBufferToPreviewHtml, officePreviewKindForExt } from '../util/office-preview';
+import { officePreviewKindForExt } from '../util/office-preview';
+import { buildOfficePreview } from './office/office_preview';
 import {
   assertLocalImportTarget,
   copyLocalFileAtomic,
@@ -916,9 +917,8 @@ export async function readSpaceOfficeHtml(
   const kind = officePreviewKindForExt(path.extname(r.absPath).toLowerCase());
   if (!kind) return { ok: false, error: 'not a supported office file' };
   try {
-    const buf = fs.readFileSync(r.absPath);
-    const preview = await officeBufferToPreviewHtml(kind, path.basename(r.absPath), buf);
-    return { ok: true, ...preview };
+    const preview = await buildOfficePreview({ absPath: r.absPath, kind, title: path.basename(r.absPath) });
+    return { ok: true, html: preview.html, kind };
   } catch (err) {
     log.warn(`project office→html ${spaceId}/${name}: ${(err as Error).message}`);
     return { ok: false, error: (err as Error).message };

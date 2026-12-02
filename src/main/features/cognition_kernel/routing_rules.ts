@@ -20,6 +20,7 @@ import { createLogger } from '../../logger';
 import { userCognitionDir } from '../../paths';
 import { genId12, nowIso, readJsonSync, safeId, writeTextAtomicSync } from '../../storage';
 import type { ContentHome } from './types';
+import { resolveHome } from './home-aliases';
 
 const log = createLogger('cognition-routing-rules');
 
@@ -30,17 +31,21 @@ export const MAX_NOTE_CHARS = 300;
 export const MAX_STATEMENT_CHARS = 500;
 
 const HOMES: ReadonlySet<string> = new Set<ContentHome>([
-  'cognition',
-  'personal_fact',
-  'rule',
-  'template',
-  'method',
-  'task_local',
-  'experience',
+  'ontology',
+  'skill',
 ]);
 
+/** 写入口只接受两家；旧分类/退役家不再产生新规则。 */
 function isHome(value: unknown): value is ContentHome {
   return typeof value === 'string' && HOMES.has(value);
+}
+
+/** 读入口接受旧 7 家：可写家归一到两家，退役家标记 legacyHome 后保留原文。 */
+function normalizeHome(value: unknown): { home: ContentHome; legacyHome?: string } | null {
+  const resolved = resolveHome(value);
+  if (resolved === 'ontology' || resolved === 'skill') return { home: resolved };
+  if (resolved === 'retired') return { home: 'ontology', legacyHome: String(value) };
+  return null;
 }
 
 function clip(value: unknown, max: number): string {
@@ -51,6 +56,8 @@ function clip(value: unknown, max: number): string {
 export interface RoutingRule {
   id: string;
   home: ContentHome;
+  /** 旧分类/退役家原文：只读保留，不参与新判定。 */
+  legacyHome?: string;
   /** 什么时候用这条规则（用户原话或整理后的一句话）。 */
   note: string;
   origin: 'user';
@@ -62,6 +69,9 @@ export interface RoutingCorrection {
   statement: string;
   fromHome: ContentHome | null;
   toHome: ContentHome;
+  /** 旧分类/退役家原文：只读保留，不参与新判定。 */
+  legacyHome?: string;
+  fromLegacyHome?: string;
   note?: string;
   at: string;
 }
@@ -86,12 +96,14 @@ function normalizeDoc(raw: unknown): RoutingRulesDoc {
     ? doc.rules
         .map((rule) => {
           const r = (rule ?? {}) as Partial<RoutingRule>;
-          if (!isHome(r.home)) return null;
+          const mapped = normalizeHome(r.home);
+          if (!mapped) return null;
           const note = clip(r.note, MAX_NOTE_CHARS);
           if (!note) return null;
           return {
             id: String(r.id || genId12()),
-            home: r.home,
+            home: mapped.home,
+            ...(mapped.legacyHome ? { legacyHome: mapped.legacyHome } : {}),
             note,
             origin: 'user' as const,
             createdAt: String(r.createdAt || nowIso()),
@@ -104,13 +116,17 @@ function normalizeDoc(raw: unknown): RoutingRulesDoc {
     ? doc.corrections
         .map((item) => {
           const c = (item ?? {}) as Partial<RoutingCorrection>;
-          if (!isHome(c.toHome)) return null;
+          const mapped = normalizeHome(c.toHome);
+          if (!mapped) return null;
           const statement = clip(c.statement, MAX_STATEMENT_CHARS);
           if (!statement) return null;
+          const from = normalizeHome(c.fromHome);
           return {
             statement,
-            fromHome: isHome(c.fromHome) ? c.fromHome : null,
-            toHome: c.toHome,
+            fromHome: from?.home ?? null,
+            toHome: mapped.home,
+            ...(mapped.legacyHome ? { legacyHome: mapped.legacyHome } : {}),
+            ...(from?.legacyHome ? { fromLegacyHome: from.legacyHome } : {}),
             ...(clip(c.note, MAX_NOTE_CHARS) ? { note: clip(c.note, MAX_NOTE_CHARS) } : {}),
             at: String(c.at || nowIso()),
           };

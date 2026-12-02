@@ -25,6 +25,7 @@ import * as path from 'node:path';
 import { createLogger } from '../logger';
 import { maskId } from '../util/log-redact';
 import * as kbVector from './kb_vector';
+import * as spaceLibrary from './project_library_indexer';
 import { askMaterials, formatEvidence } from '../model/core-agent/ask-materials';
 import type { MaterialHit } from '../model/core-agent/material-search';
 
@@ -256,6 +257,39 @@ export function findReadyByBasename(uid: string, base: string, dir: string | nul
     .map((f) => f.rel_path);
 }
 
+/** 空间内按文件名（basename，忽略大小写）找 ready 文件。
+ *  只允许当前空间内的命中：绝不回退/混入其他知识库的文件。 */
+export function findReadyByBasenameInSpace(
+  uid: string,
+  spaceId: string,
+  base: string,
+): string[] {
+  const want = base.toLowerCase();
+  return spaceLibrary
+    .listFiles(uid, spaceId)
+    .filter((f) => f.status === 'ready')
+    .filter((f) => f.rel_path.slice(f.rel_path.lastIndexOf('/') + 1).toLowerCase() === want)
+    .map((f) => f.rel_path);
+}
+
+/** 空间文件置顶命中（scope=space；引用 chip 跳转依赖当前空间上下文）。 */
+export function pinnedSpaceHitsForFile(
+  uid: string,
+  spaceId: string,
+  relPath: string,
+): MaterialHit[] {
+  const chunks = spaceLibrary.readFileChunks(uid, spaceId, relPath) || [];
+  return chunks.slice(0, PIN_CHUNK_CAP).map((c) => ({
+    source: 'library' as const,
+    scope: 'space' as const,
+    path: relPath,
+    chunkIdx: c.chunk_idx,
+    title: c.title,
+    snippet: snippetOf(c.content),
+    score: PIN_SCORE,
+  }));
+}
+
 /** 给目标文件前 N 个 chunk 做置顶候选（保证“按文件名提问”能命中该文件）。 */
 export function pinnedHitsForFile(uid: string, relPath: string): MaterialHit[] {
   const chunks = kbVector.readFileChunks(uid, relPath) || [];
@@ -446,7 +480,12 @@ export async function* kbAskStream(
   // 按文件名提问且该文件在当前范围存在：置顶命中，避免检索不到文件本身。
   const hadEvidenceBeforePin = res.hasEvidence;  const fname = detectTargetFilename(question);
   const pinned: MaterialHit[] = fname
-    ? findReadyByBasename(userId, fname, dir).slice(0, DIVERSIFY_PER_FILE).flatMap((p) => pinnedHitsForFile(userId, p))
+    ? (input.spaceId
+      // 空间问答：只允许当前空间内的同名文件置顶，绝不混入其他知识库
+      ? findReadyByBasenameInSpace(userId, input.spaceId, fname)
+          .slice(0, DIVERSIFY_PER_FILE)
+          .flatMap((p) => pinnedSpaceHitsForFile(userId, input.spaceId!, p))
+      : findReadyByBasename(userId, fname, dir).slice(0, DIVERSIFY_PER_FILE).flatMap((p) => pinnedHitsForFile(userId, p)))
     : [];
   if (pinned.length && !hadEvidenceBeforePin) {
     res = {

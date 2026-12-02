@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { ambiguousRecallAssetIds, assessSemanticApplicability, parseSemanticApplicability } from '../../../../src/main/features/recall/semantic-applicability';
 import type { RecallAbilityAssetRecord } from '../../../../src/main/features/recall/candidate-service';
 const { read, filter } = vi.hoisted(() => ({ read: vi.fn(), filter: vi.fn() }));
-vi.mock('../../../../src/main/features/recall/asset-service', () => ({ readAbilityAsset: read }));
+vi.mock('../../../../src/main/features/cognition/knowledge-service', () => ({ readKnowledgeRecord: read }));
 vi.mock('../../../../src/main/features/recall/prompt-injection', () => ({ filterRecallAssetsForAgentRead: filter }));
 const assets = [{ id: 'asset-a', version: '2', title: 'Weekly report', statement: 'Show evidence before conclusions.', applicableWhen: ['weekly project report'], status: 'active' }] as RecallAbilityAssetRecord[];
 const task = '背景资料。'.repeat(600) + '这次是甲项目的临时简报，先写结论，不要沿用周报的顺序。';

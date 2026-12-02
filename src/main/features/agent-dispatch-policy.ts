@@ -61,7 +61,7 @@ const CREATOR_CAPABILITY_TOOLS: Record<string, readonly string[]> = {
   'tool.kb': ['kb_list', 'kb_search', 'kb_read'],
   'tool.office': ['office_read', 'office_render'],
   'tool.history': ['chat_search', 'chat_read'],
-  'tool.recall': ['search_ability_assets'],
+  'tool.recall': ['cognition_ontology_query'],
   'tool.ontology': ['personal_ontology_fields'],
   'tool.materials': ['ask_materials', 'material_list', 'material_search'],
 };

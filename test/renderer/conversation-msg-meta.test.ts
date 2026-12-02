@@ -66,7 +66,7 @@ function makeNode(): Record<string, unknown> {
   return node;
 }
 
-function loadMountMsgMeta(): (ph: Record<string, unknown>, metrics: unknown) => void {
+function loadMountMsgMeta(): (ph: Record<string, unknown>, metrics: unknown, ts?: string) => void {
   return vm.runInNewContext(`
     ${extractFunction('_mountMsgMeta')}
     _mountMsgMeta;
@@ -79,6 +79,9 @@ function loadMountMsgMeta(): (ph: Record<string, unknown>, metrics: unknown) => 
     // This suite scopes to the per-message meta node — the stats behavior
     // itself lives in conversation-session-stats.test.ts.
     _refreshSessionStats: () => {},
+    // formatTime is a classic-script top-level function in utils.js; the
+    // timestamp segment only needs to prove the wiring, not the clock format.
+    formatTime: (iso: string) => `TS(${iso})`,
     // The real renderer i18n helper is a classic-script top-level function
     // (`t` in i18n.js), not a property on window — mirror that lexical
     // environment so the stub can't paper over a missing global.
@@ -217,6 +220,27 @@ describe('conversation message metrics line', () => {
     expect(ph.children.length).toBe(0);
   });
 
+  it('appends the message timestamp as the last segment', () => {
+    const mount = loadMountMsgMeta();
+    const ph = makeNode() as { children: Array<Record<string, unknown>> };
+    mount(ph, FULL_METRICS, '2026-11-30T10:00:00.000Z');
+    const meta = (ph.children[0].children as Array<Record<string, unknown>>)[0];
+    const segs = meta.children as Array<Record<string, unknown>>;
+    const last = segs[segs.length - 1];
+    const lastParts = (last.children as Array<Record<string, unknown>>)
+      .map((c) => String(c.textContent)).join('+');
+    expect(lastParts).toBe('TS(2026-11-30T10:00:00.000Z)');
+
+    // Time alone keeps the row alive: messages without usage still show when
+    // they were sent instead of dropping the timestamp entirely.
+    const timeOnly = makeNode() as { children: Array<Record<string, unknown>> };
+    mount(timeOnly, null, '2026-11-30T10:00:00.000Z');
+    const row = timeOnly.children[0] as { children: Array<Record<string, unknown>> };
+    const metaOnly = row.children[0] as Record<string, unknown>;
+    expect(metaOnly.textContent).toBe('TS(2026-11-30T10:00:00.000Z)');
+    expect(metaOnly.title).toBe('');
+  });
+
   it('declares chat.metrics.* keys in all four locales', () => {
     for (const locale of ['zh', 'en', 'ja', 'pt']) {
       const raw = JSON.parse(fs.readFileSync(
@@ -233,8 +257,8 @@ describe('conversation message metrics line', () => {
   it('mounts both code paths: streaming finalize and history append', () => {
     // Contract: the finalize placeholder path and the appendChatMessage history
     // path both sync `._msgMetrics` and call `_mountMsgMeta`.
-    const finalizeCalls = source.match(/ph\._msgMetrics = gm\.metrics \|\| null;\s*\n\s*(?:ph\._msgExecMeta = [^\n]*\n\s*)?_mountMsgMeta\(ph, gm\.metrics\);/);
-    const historyCalls = source.match(/msgDiv\._msgMetrics = message\.metrics \|\| null;\s*\n\s*(?:msgDiv\._msgExecMeta = [^\n]*\n\s*)?_mountMsgMeta\(msgDiv, message\.metrics\);/);
+    const finalizeCalls = source.match(/ph\._msgMetrics = gm\.metrics \|\| null;\s*\n\s*(?:ph\._msgExecMeta = [^\n]*\n\s*)?_mountMsgMeta\(ph, gm\.metrics, gm\.ts\);/);
+    const historyCalls = source.match(/msgDiv\._msgMetrics = message\.metrics \|\| null;\s*\n\s*(?:msgDiv\._msgExecMeta = [^\n]*\n\s*)?_mountMsgMeta\(msgDiv, message\.metrics, role === 'user' \? '' : \(message\.time \|\| ''\)\);/);
     expect(finalizeCalls).not.toBeNull();
     expect(historyCalls).not.toBeNull();
     // History gm → legacy conversion must carry the optional metrics field.

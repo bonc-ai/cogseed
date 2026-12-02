@@ -50,6 +50,14 @@ async function modules() {
 }
 
 describe('KSTAR episode store', () => {
+  it('rejects non-id forecast and runtime-session references', async () => {
+    const store = await import('../../../../src/main/features/kstar/episode-store');
+    await expect(store.writeKstarEpisode('user-a', { ...sampleEpisode('user-a'), forecastId: 'bad id!' }))
+      .rejects.toThrow(/malformed kstar episode/i);
+    await expect(store.writeKstarEpisode('user-a', { ...sampleEpisode('user-a'), runtimeSessionId: 'bad/id' }))
+      .rejects.toThrow(/malformed kstar episode/i);
+  });
+
   it('writes, reads, and idempotently replays an owned episode', async () => {
     const { store, paths } = await modules();
     const record = sampleEpisode('kstar-user-a');

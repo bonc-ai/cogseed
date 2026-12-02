@@ -209,6 +209,8 @@
     data: wrapFileIcon('data', '<rect x="4.5" y="5.5" width="15" height="13" rx="2"></rect><path d="M4.5 10h15"></path><path d="M9.5 5.5v13"></path><path d="M14.5 5.5v13"></path>'),
     archive: wrapFileIcon('archive', '<path d="M5 8.5 12 5l7 3.5-7 3.5L5 8.5z"></path><path d="M5 8.5v7L12 19l7-3.5v-7"></path><path d="M12 12v7"></path>'),
     code: wrapFileIcon('code', '<path d="m9 8-4 4 4 4"></path><path d="m15 8 4 4-4 4"></path><path d="m13 6-2 12"></path>'),
+    // Folder-snapshot attachment: a copy of a whole dropped directory.
+    folder: wrapFileIcon('folder', '<path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"></path>'),
     file: wrapFileIcon('file', '<path d="M7 3.5h7l4 4v13H7z"></path><path d="M14 3.5v4h4"></path>'),
   };
 
@@ -225,7 +227,7 @@
     if (raw === 'presentation') return 'presentation';
     if (raw === 'legacy_office') return 'doc';
     if (raw === 'binary') return 'file';
-    if (['image', 'video', 'audio', 'pdf', 'doc', 'spreadsheet', 'presentation', 'text', 'data', 'archive', 'code', 'file'].includes(raw)) return raw;
+    if (['image', 'video', 'audio', 'pdf', 'doc', 'spreadsheet', 'presentation', 'text', 'data', 'archive', 'code', 'folder', 'file'].includes(raw)) return raw;
     if (IMAGE_EXTS.has(ext)) return 'image';
     if (VIDEO_EXTS.has(ext)) return 'video';
     if (AUDIO_EXTS.has(ext)) return 'audio';

@@ -9,12 +9,13 @@ it('uses defined design tokens and one style entry for every detail surface', ()
   const undefinedTokens = [...css.matchAll(/var\((--[\w-]+)/g)].map(match => match[1]).filter(name => !tokens.has(name));
   expect(undefinedTokens).toEqual([]);
   expect(read('index.html')).toContain('modules/cognition-assets/details.css');
-  for (const file of ['modules/cognition-assets/library.js', 'modules/cognition-assets/review-views.js', 'modules/cognition-ontology.js']) {
+  for (const file of ['modules/cognition-assets/review-views.js', 'modules/cognition-ontology.js']) {
     expect(read(file)).toContain('ca-detail-card');
   }
   for (const file of ['modules/cognition-assets/views.js', 'modules/cognition-assets/review-views.js', 'modules/cognition-ontology.js']) {
-    for (const role of ['ca-detail-head', 'ca-detail-body', 'ca-detail-footer']) expect(read(file)).toContain(role);
+    for (const role of ['ca-detail-head', 'ca-detail-body']) expect(read(file)).toContain(role);
   }
+  expect(read('modules/cognition-assets/review-views.js')).toContain('ca-detail-footer');
   expect(css).not.toMatch(/font-size:\s*\d|color:\s*#|!important/);
 });
 
@@ -54,6 +55,45 @@ it('limits native disclosure styling to the two inspectors without changing typo
   expect(relatedLinks).toContain('font-size: var(--detail-meta)');
   expect(relatedLinks).toContain('padding: var(--space-1) 0');
   expect(disclosure.replace(relatedLinks, '')).not.toMatch(/font-size:|line-height:|!important/);
+});
+
+it('详情密度调整不缩小章节、字段标签和值，展开态沿用同一字号层级', () => {
+  const read = (path: string) => readFileSync(resolve('src/renderer', path), 'utf8');
+  const details = read('modules/cognition-assets/details.css');
+  const prototype = read('modules/cognition-assets/prototype.css');
+  expect(details).toContain('--detail-heading: var(--font-size-4);');
+  expect(details).toContain('--detail-body: var(--font-size-body);');
+  expect(details).toContain('--detail-label: var(--font-size-3);');
+  expect(details).toContain('--detail-meta: var(--font-size-2);');
+  const roles: Array<[string, string]> = [
+    ['.ca-detail-section-title', '--detail-heading'],
+    ['.ca-detail-kv-label', '--detail-label'],
+    ['.ca-detail-kv-value', '--detail-body'],
+    ['.ca-library-scope-summary', '--detail-body'],
+    ['.ca-review-footnote', '--detail-label'],
+    ['.ca-source-excerpt>summary', '--detail-label'],
+    ['.ca-source-more>summary', '--detail-label'],
+    ['.ca-proof-more>summary', '--detail-label'],
+  ];
+  for (const [role, token] of roles) {
+    const rules = [...prototype.matchAll(/[^{}]+\{[^{}]*\}/g)]
+      .map(match => match[0])
+      .filter(rule => {
+        const selector = rule.split('{')[0];
+        return selector.includes(role)
+          && /:is\(\.ca-detail-card,\.ca-detail-expand\)/.test(selector)
+          && /font-size\s*:/.test(rule);
+      });
+    expect(rules.length, `${role} must keep an explicit detail typography role`).toBeGreaterThan(0);
+    for (const rule of rules) expect(rule).toContain(`font-size:var(${token})`);
+  }
+});
+
+it('展开态资产卡折叠头为单行箭头，不残留原生三角与堆叠行', () => {
+  const css = readFileSync(resolve('src/renderer/modules/cognition-assets/prototype.css'), 'utf8');
+  expect(css).toMatch(/\.ca-detail-expand \.ca-detail-card \.ca-detail-disclosure>summary\{display:flex/);
+  expect(css).toMatch(/\.ca-detail-expand \.ca-detail-card \.ca-detail-disclosure>summary::-webkit-details-marker\{display:none\}/);
+  expect(css).toMatch(/\.ca-detail-expand \.ca-detail-card \.ca-detail-disclosure>summary::marker\{content:''\}/);
 });
 
 it('展开详情覆盖 display:contents，保持单列 head/body/footer', () => {

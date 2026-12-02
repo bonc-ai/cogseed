@@ -31,7 +31,7 @@ class FakeBody {
   }
 }
 
-function loadSecurityPage(status: unknown) {
+function loadSecurityPage(status: unknown, receipts: unknown[] = []) {
   const body = new FakeBody();
   const document = {
     readyState: 'complete',
@@ -42,7 +42,7 @@ function loadSecurityPage(status: unknown) {
   };
   const invoke = (channel: string) => {
     if (channel === 'skills.security.status') return Promise.resolve({ status });
-    if (channel === 'skills.trust.list') return Promise.resolve({ receipts: [] });
+    if (channel === 'skills.trust.list') return Promise.resolve({ receipts });
     if (channel === 'skills.list') return Promise.resolve({ skills: [] });
     return Promise.resolve(null);
   };
@@ -137,5 +137,41 @@ describe('settings security status mapping', () => {
     expect(body.innerHTML).toContain('settings.security.tag_ok');
     expect(body.innerHTML).not.toContain('settings.security.tag_attention');
     expect(body.innerHTML).not.toContain('settings.security.tag_alert');
+  });
+
+  /**
+   * A waiver is not a pass, and it is not "needs attention" either: the user
+   * already handled it. Before this, `blocked_overridden` counted as blocked, so
+   * the page kept demanding action after the documented remedy had been applied
+   * — and the expiry date was the only place the waiver showed up.
+   */
+  it('reports an active waiver as waived, not as a block needing action', async () => {
+    const until = Date.now() + 6 * 24 * 60 * 60 * 1000;
+    const receipts = [{
+      skillId: 'blocked-demo',
+      decision: 'blocked',
+      topRule: 'no_hardcoded_cloud_or_model_key',
+      topLevel: 'EXTREME',
+      securityScore: 95,
+      scannedAt: new Date().toISOString(),
+      userOverride: { outcome: 'allowed', at: Date.now() - 1000, expiresAt: until, reason: 'demo' },
+      verdict: {
+        key: 'blocked_overridden',
+        loadable: true,
+        rule: 'no_hardcoded_cloud_or_model_key',
+        level: 'EXTREME',
+        overrideUntil: until,
+        overrideReason: 'demo',
+      },
+    }];
+    const { window, body } = loadSecurityPage(presentStatus, receipts);
+    await window.loadSecuritySettings();
+    expect(body.innerHTML).toContain('settings.security.hero_waived');
+    expect(body.innerHTML).toContain('settings.security.tile_waived');
+    expect(body.innerHTML).toContain('settings.security.tag_waived');
+    expect(body.innerHTML).not.toContain('settings.security.hero_blocked');
+    expect(body.innerHTML).not.toContain('settings.security.tag_alert');
+    // The waiver must stay visible, not be folded into the pass bucket.
+    expect(body.innerHTML).not.toContain('settings.security.tile_checked');
   });
 });

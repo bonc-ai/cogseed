@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as vm from 'node:vm';
@@ -265,7 +265,7 @@ describe('imported-session welcome panel', () => {
     expect(html).not.toContain('已确认“我的能力”资产');
   });
 
-  it('sends the Action Plan via sendInConversation and marks the welcome seen', async () => {
+  it('keeps a historic Action Plan from becoming a request when no user goal is saved', async () => {
     const block = {
       dataset: {
         welcomeResume: JSON.stringify({
@@ -276,7 +276,7 @@ describe('imported-session welcome panel', () => {
         }),
       },
     };
-    const btn = { disabled: false };
+    const btn = { disabled: true };
     const invokeCalls: string[] = [];
     let sent: { cid: string; text: string } | null = null;
     const submit = runWith(
@@ -288,7 +288,7 @@ describe('imported-session welcome panel', () => {
           cogseed: {
             invoke: async (channel: string) => {
               invokeCalls.push(channel);
-              return { ok: true };
+              return { ok: true, status: 'need_request' };
             },
           },
         },
@@ -303,29 +303,31 @@ describe('imported-session welcome panel', () => {
 
     await submit('c1', block, btn);
 
-    expect(sent).not.toBeNull();
-    expect(sent!.text).toContain('1. 补齐主路径');
-    expect(sent!.text).toContain('2. 输出评审问题');
-    expect(invokeCalls).toEqual(['chats.markWelcomeSeen']);
+    expect(sent).toBeNull();
+    expect(btn.disabled).toBe(false);
+    expect(invokeCalls).toEqual(['chats.getImportedContinuationRequest']);
   });
 
-  it('sends the current request together with the Action Plan', async () => {
+  it('resolves the latest request at click time and leaves the stale card in history', async () => {
     const block = {
       dataset: {
         welcomeResume: JSON.stringify({
-          plan: ['补齐主路径'],
-          currentRequest: '把这段工作内容整理成可汇报版本',
+          plan: ['先问用户有哪些材料'],
+          currentRequest: '先梳理手头材料',
         }),
       },
     };
     const invokeCalls: string[] = [];
-    let sent: { cid: string; text: string } | null = null;
+    let sent: { cid: string; text: string; extra: unknown; options: unknown } | null = null;
     const submit = runWith(
       [extractFunction('_submitWelcomeContinue')],
       {
         t: createTranslator('zh'),
-        sendInConversation: async (cid: string, text: string) => { sent = { cid, text }; },
-        window: { cogseed: { invoke: async (channel: string) => { invokeCalls.push(channel); return { ok: true }; } } },
+        sendInConversation: async (cid: string, text: string, extra: unknown, options: unknown) => { sent = { cid, text, extra, options }; },
+        window: { cogseed: { invoke: async (channel: string) => {
+          invokeCalls.push(channel);
+          return { ok: true, status: 'ready', currentRequest: '用现有代码做场景复测', submitRequestId: 'welcome-continue-latest' };
+        } } },
         JSON, Array, String, Number,
         _convLog: { warn() {} },
       },
@@ -334,10 +336,11 @@ describe('imported-session welcome panel', () => {
 
     await submit('c1', block, { disabled: false });
 
-    expect(sent).not.toBeNull();
-    expect(sent!.text).toContain('继续这项工作：把这段工作内容整理成可汇报版本');
-    expect(sent!.text).toContain('1. 补齐主路径');
-    expect(invokeCalls).toEqual(['chats.markWelcomeSeen']);
+    expect(sent).toEqual({
+      cid: 'c1', text: '用现有代码做场景复测',
+      extra: { submit_request_id: 'welcome-continue-latest' }, options: { queueIfBusy: false },
+    });
+    expect(invokeCalls).toEqual(['chats.getImportedContinuationRequest', 'chats.markWelcomeSeen']);
   });
 
   it('uses the current request when the Action Plan is empty', async () => {
@@ -355,7 +358,9 @@ describe('imported-session welcome panel', () => {
       {
         t: createTranslator('zh'),
         sendInConversation: async (cid: string, text: string) => { sent = { cid, text }; },
-        window: { cogseed: { invoke: async () => ({ ok: true }) } },
+        window: { cogseed: { invoke: async () => ({
+          ok: true, status: 'ready', currentRequest: '把这段工作内容整理成可汇报版本', submitRequestId: 'welcome-continue-seed',
+        }) } },
         JSON, Array, String, Number,
         _convLog: { warn() {} },
       },
@@ -364,7 +369,7 @@ describe('imported-session welcome panel', () => {
 
     await submit('c1', block, { disabled: false });
 
-    expect(sent?.text).toBe('继续这项工作：把这段工作内容整理成可汇报版本');
+    expect(sent?.text).toBe('把这段工作内容整理成可汇报版本');
   });
 
   it('asks for a task instead of sending the generic sentence when nothing is available', async () => {
@@ -378,7 +383,10 @@ describe('imported-session welcome panel', () => {
         t: createTranslator('zh'),
         sendInConversation: async (cid: string, text: string) => { sent = { cid, text }; },
         uiToast: (message: string) => { toasts.push(message); },
-        window: { cogseed: { invoke: async (channel: string) => { invokeCalls.push(channel); return { ok: true }; } } },
+        window: { cogseed: { invoke: async (channel: string) => {
+          invokeCalls.push(channel);
+          return { ok: true, status: 'need_request' };
+        } } },
         document: { getElementById: () => null },
         JSON, Array, String, Number,
         _convLog: { warn() {} },
@@ -389,9 +397,49 @@ describe('imported-session welcome panel', () => {
     await submit('c1', { dataset: { welcomeResume: JSON.stringify({ plan: [] }) } }, btn);
 
     expect(sent).toBeNull();
-    expect(invokeCalls).toEqual([]);
+    expect(invokeCalls).toEqual(['chats.getImportedContinuationRequest']);
     expect(btn.disabled).toBe(false);
     expect(toasts[0]).toContain('请先在输入框');
+  });
+
+  it.each(['completed', 'running', 'waiting_input', 'interrupted'])(
+    'uses the %s task state without replaying the request',
+    async (status) => {
+      const send = vi.fn();
+      const observe = vi.fn();
+      const toast = vi.fn();
+      const invoke = vi.fn(async () => ({ ok: true, status, currentRequest: '把当前会话移到「教育」' }));
+      const submit = runWith([extractFunction('_submitWelcomeContinue')], {
+        t: createTranslator('zh'),
+        sendInConversation: send,
+        _observeConversationRunFromPlanAction: observe,
+        uiToast: toast,
+        window: { cogseed: { invoke } },
+        _convLog: { warn() {} },
+      }, '_submitWelcomeContinue');
+      const btn = { disabled: true };
+      await submit('c1', null, btn);
+
+      expect(send).not.toHaveBeenCalled();
+      expect(observe).toHaveBeenCalledTimes(status === 'running' ? 1 : 0);
+      expect(toast).toHaveBeenCalledWith('chat.welcome_continue_' + status, expect.anything());
+      expect(btn.disabled).toBe(false);
+    },
+  );
+
+  it('continues a recoverable failure through the saved failed turn', async () => {
+    const send = vi.fn(async () => ({ result: 'success' }));
+    const submit = runWith([extractFunction('_submitWelcomeContinue')], {
+      t: createTranslator('zh'),
+      sendInConversation: send,
+      window: { cogseed: { invoke: async () => ({ ok: true, status: 'retry', failedMessageId: 'msg-failed' }) } },
+      _convLog: { warn() {} },
+    }, '_submitWelcomeContinue');
+    await submit('c1', null, { disabled: true });
+
+    expect(send).toHaveBeenCalledWith('c1', 'chat.retry_user_message', {
+      retry_message_id: 'msg-failed', retry_request_id: 'welcome-retry-msg-failed',
+    }, { queueIfBusy: false });
   });
 
   it('only intercepts pure handoff intents, never a message that carries a task', async () => {

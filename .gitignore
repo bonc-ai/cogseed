@@ -98,3 +98,22 @@ build-info.json
 
 # Local Python environment for Spec Kit template composition.
 /.venv-speckit/
+
+# Personal work logs and local QA artifacts are not product content. Daily
+# reports belong in reports/; the QA bundle (test-feedback HTML + zip,
+# walkthrough captures) is multi-megabyte and machine-local.
+/reports/
+/docs/*工作日报*.md
+
+# Local prototypes and design explorations (docs/design/ is already ignored).
+/docs/prototype/
+
+# Tool-created WIP bailments: preserved copies taken before a revert, not source.
+/.wip-bailment-*/
+
+# Nested checkout of the Hub site work (has its own .git, ~350 MB).
+/.hub-edu-plugin/
+
+# Competitor teardown: kept local until the team decides whether it may be
+# published in this tree.
+/docs/ux-audit-cogseed-vs-workbuddy.md

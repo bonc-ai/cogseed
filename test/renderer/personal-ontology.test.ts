@@ -57,7 +57,7 @@ function makeInvoke(overrides: Record<string, any> = {}) {
         return SNAPSHOT;
       case 'personalOntology.templates.list':
         return { ok: true, templates: [] };
-      case 'recall.assets.list':
+      case 'cognition.assets.list':
         return {
           ok: true,
           assets: [
@@ -156,7 +156,8 @@ describe('personal ontology v2 renderer › wiring', () => {
     // index.html 只保留挂载点，旧 personal-onto-* 容器已退役。
     expect(html).toContain('id="ca-root"');
     expect(boot).toContain("const openPersonalOntology = view === 'personal-ontology'");
-    expect(cognitionViews).toContain('data-act="open-ontology"');
+    // 按钮由共享 btn() 生成，动作名以参数形式出现（data-act 由 helper 拼出）。
+    expect(cognitionViews).toContain("'open-ontology'");
     // 入口已收口到 CogAssets.openPersonalOntology（boot 只做转发）。
     expect(cognitionCore).toContain('NS.openPersonalOntology');
     expect(boot).toContain("_loadViewFeature('recall', 'recall'");

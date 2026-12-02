@@ -4,6 +4,7 @@ export {
   type ToolProgress,
   type ToolResult,
   type ToolResultImage,
+  type FileReadEvidence,
   SCHEMA_DESCRIPTION_SOFT_BUDGET_CHARS,
   TOOL_DESCRIPTION_SOFT_BUDGET_CHARS,
   defineTool,

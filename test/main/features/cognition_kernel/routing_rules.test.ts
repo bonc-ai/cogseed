@@ -34,20 +34,20 @@ describe('cognition_kernel/routing_rules — 规则即数据', () => {
     const mod = await load();
     const saved = mod.learnFromCorrection(UID, {
       statement: '本周上线支付网关',
-      fromHome: 'personal_fact',
-      toHome: 'task_local',
+      fromHome: 'ontology',
+      toHome: 'ontology',
       note: '这是项目临时事实，别写进我的档案',
     });
-    expect(saved?.toHome).toBe('task_local');
+    expect(saved?.toHome).toBe('ontology');
     const doc = mod.readRoutingRules(UID);
     expect(doc.corrections).toHaveLength(1);
-    expect(doc.corrections[0]).toMatchObject({ statement: '本周上线支付网关', fromHome: 'personal_fact', toHome: 'task_local' });
+    expect(doc.corrections[0]).toMatchObject({ statement: '本周上线支付网关', fromHome: 'ontology', toHome: 'ontology' });
     expect(fs.existsSync(mod.routingRulesPath(UID))).toBe(true);
   });
 
   it('用户显式给的归属规则可追加', async () => {
     const mod = await load();
-    const rule = mod.addRoutingRule(UID, { home: 'rule', note: '凡是财务口径的约束都算规则' });
+    const rule = mod.addRoutingRule(UID, { home: 'ontology', note: '凡是财务口径的约束都算规则' });
     expect(rule?.id).toBeTruthy();
     expect(mod.readRoutingRules(UID).rules).toHaveLength(1);
   });
@@ -71,7 +71,7 @@ describe('cognition_kernel/routing_rules — 规则即数据', () => {
   it('样例数量有上限（防无限膨胀）', async () => {
     const mod = await load();
     for (let i = 0; i < mod.MAX_CORRECTIONS + 5; i += 1) {
-      mod.learnFromCorrection(UID, { statement: '样例 ' + i, toHome: 'rule' });
+      mod.learnFromCorrection(UID, { statement: '样例 ' + i, toHome: 'ontology' });
     }
     expect(mod.readRoutingRules(UID).corrections).toHaveLength(mod.MAX_CORRECTIONS);
   });

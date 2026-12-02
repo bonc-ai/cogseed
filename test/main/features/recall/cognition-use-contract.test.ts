@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { evaluateAssetRuntimeEligibility } from '../../../../src/main/features/recall/formal-assets/runtime';
+import { evaluateAssetRuntimeEligibility } from '../../../../src/main/features/cognition/runtime-eligibility';
 import type { RecallAbilityAssetRecord } from '../../../../src/main/features/recall/candidate-service';
 
 let root: string;
@@ -82,25 +82,19 @@ describe('共同使用契约跨入口反例', () => {
     expect(result.reasons).toEqual(expect.arrayContaining(['status_not_active', 'source_unavailable', 'scope_mismatch', 'forbidden_context']));
   });
 
-  it('默认画像走真实 Map 统计读取，不能退化为更新时间排序', async () => {
-    const usage = await import('../../../../src/main/features/recall/usage-service');
-    await usage.recordRecallUsage(uid, { assetId: 'aa-used-old', assetVersion: '1', taskRunId: 'task-one' });
+  it('画像只读本体 personal 断言，并按本体状态排除未验证内容', async () => {
+    const service = await import('../../../../src/main/features/cognition/ontology/service');
+    const action = (recordId: string, record: Record<string, unknown>) => ({ intent: 'create', recordId, record, sourceLabel: '用户确认' });
+    await service.commitOntologyCommand(uid, { commandId: 'profile-seed', expectedRevision: 0, actions: [
+      action('mod-personal', { kind: 'module', name: '个人', description: '', scope: { kind: 'personal' } }),
+      action('person-type', { kind: 'definition', moduleId: 'mod-personal', name: '人物', description: '', definitionKind: 'type', subjectTypes: [], objectTypes: [], valueType: 'entity', cardinality: 'many', cardinalityAnchor: 'subject' }),
+      action('preference-attr', { kind: 'definition', moduleId: 'mod-personal', name: '表达偏好', description: '', definitionKind: 'attribute', subjectTypes: ['person-type'], objectTypes: [], valueType: 'text', cardinality: 'one', cardinalityAnchor: 'subject' }),
+      action('ent-user', { kind: 'entity', moduleId: 'mod-personal', typeId: 'person-type', name: '本人', description: '', aliases: [], identityStatus: 'confirmed' }),
+      action('pref-active', { kind: 'assertion', moduleId: 'mod-personal', subjectId: 'ent-user', definitionId: 'preference-attr', object: { kind: 'literal', valueType: 'text', value: '先说明结论。' }, validity: { from: '2026-01-01', until: null, precision: 'day', timezone: 'Asia/Shanghai' } }),
+    ] });
     const profile = await import('../../../../src/main/features/recall/profile-block');
-    const older = asset({ id: 'aa-used-old', maturity: 'transfer_validated', statement: '高频旧偏好。' });
-    const newer = asset({ id: 'aa-unused-new', maturity: 'transfer_validated', statement: '低频新偏好。', updatedAt: '2026-02-01T00:00:00Z' });
-    const result = await profile.loadAssetProfileEntries(uid, { listAssets: async () => [newer, older] });
-    expect(result).toEqual(['高频旧偏好。', '低频新偏好。']);
-  });
-
-  it('画像仍排除未验证内容；未命中的适用范围不阻断已验证资产的默认带入', async () => {
-    const profile = await import('../../../../src/main/features/recall/profile-block');
-    const unknown = asset({ maturity: 'bud', statement: '未验证的画像偏好。' });
-    const unrelated = asset({ id: 'aa-use-unrelated', maturity: 'transfer_validated', statement: '性能排查专用偏好。', applicableWhen: ['性能排查'] });
-    const result = await profile.loadAssetProfileEntriesWithAvailability(uid, {
-      listAssets: async () => [unknown, unrelated], readContext: { taskText: '编写周报' },
+    expect(await profile.loadAssetProfileEntriesWithAvailability(uid)).toEqual({
+      entries: ['表达偏好：先说明结论。'], hasPersonalAssets: true,
     });
-    // bud 不具备默认使用资格；transfer_validated 的适用条件是软提示，文本未命中
-    // 只标 unknown，不把整条已验证偏好挡在画像之外。
-    expect(result).toEqual({ entries: ['性能排查专用偏好。'], hasPersonalAssets: true });
   });
 });

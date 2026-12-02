@@ -336,10 +336,24 @@ export const userKbDir           = (uid: string) => path.join(userLocalContextsD
 export const userKbVectorDbPath  = (uid: string) => path.join(userKbDir(uid), 'vector.db');
 export const userKbConfigPath    = (uid: string) => path.join(userKbDir(uid), 'config.json');
 
+// Candidate / approved Math Knowledge Graphs are machine-private because the
+// evidence may point at local KB chunks and graph extraction can be personal.
+export const userMathGraphDir        = (uid: string) => path.join(userLocalRoot(uid), 'math-graph');
+export const userMathGraphDbPath     = (uid: string) => path.join(userMathGraphDir(uid), 'math-graph.db');
+
 // Cross-session memory
 export const userMemoryDir   = (uid: string) => path.join(userCloudRoot(uid), 'memory');
 export const userMemoryFile  = (uid: string) => path.join(userMemoryDir(uid), 'MEMORY.md'); // shared/project tier
 export const userProfileFile = (uid: string) => path.join(userMemoryDir(uid), 'USER.md');
+/** USER.md 独立条目迁入个人断言后的标记；存在即停读用户级独立画像。 */
+export const userProfileMemoryMigrationMarkerFile = (uid: string) =>
+  path.join(userLocalRoot(uid), 'migrations', 'user-profile-memory-to-ontology-v1.json');
+/** MEMORY.md 独立条目迁入共享事实断言后的标记。 */
+export const userSharedMemoryMigrationMarkerFile = (uid: string) =>
+  path.join(userLocalRoot(uid), 'migrations', 'user-shared-memory-to-ontology-v1.json');
+/** 元认知文件中已由本体承载的重复用户知识清理标记。 */
+export const userMetacognitionMigrationMarkerFile = (uid: string) =>
+  path.join(userLocalRoot(uid), 'migrations', 'metacognition-user-knowledge-v1.json');
 
 // Evidence-backed reusable working patterns. This is separate from the terse
 // USER.md/MEMORY.md stores and from personal-ontology groups: cognition owns

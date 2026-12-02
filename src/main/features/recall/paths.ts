@@ -33,3 +33,12 @@ export function recallJsonlPath(userId: string, collection: string, stream: stri
 export function recallMigrationsPath(userId: string): string {
   return path.join(recallRoot(userId), 'migrations.json');
 }
+
+/** 资产版本/审计支撑账归本体名下：旧 ability-assets 退休后随认知主档备份与删除。 */
+export function assetVersionLedgerPath(userId: string, assetId: string): string {
+  return path.join(userCloudRoot(assertSafeSegment(userId, 'user id')), 'cognition', 'asset-versions', `${assertSafeSegment(assetId, 'asset id')}.jsonl`);
+}
+
+export function assetAuditLedgerPath(userId: string, assetId: string): string {
+  return path.join(userCloudRoot(assertSafeSegment(userId, 'user id')), 'cognition', 'asset-audit', `${assertSafeSegment(assetId, 'asset id')}.jsonl`);
+}

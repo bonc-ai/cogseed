@@ -47,7 +47,7 @@ describe('Recall candidate capability matrix', () => {
   it('maps every backend status to an explicit product state', async () => {
     const { getRecallCandidateCapabilities } = await caps();
     const matrix = Object.fromEntries(ALL_STATUSES.map((status) => {
-      const c = getRecallCandidateCapabilities({ status });
+      const c = getRecallCandidateCapabilities({ status, proposalTarget: 'skill' });
       return [status, [c.displayState, c.canEdit, c.canConfirm, c.canPromote, c.canReject,
         c.canRetry, c.canBatchSelect, c.needsUserAction, c.countsAsPending,
         c.isSnoozed, c.isTerminal, c.disabledReason ?? '-'].join('|')];
@@ -67,19 +67,33 @@ describe('Recall candidate capability matrix', () => {
     });
   });
 
+  it('retires candidates whose reviewed target is not ontology or skill', async () => {
+    const { getRecallCandidateCapabilities } = await caps();
+    const retired = getRecallCandidateCapabilities({ status: 'pending_review', proposalTarget: 'cognition' });
+    expect(retired).toMatchObject({
+      displayState: 'retired', isTerminal: true, canEdit: false, canConfirm: false,
+      canPromote: false, canReject: false, canDefer: false, canBatchSelect: false,
+      needsUserAction: false, countsAsPending: false, disabledReason: 'candidate_retired_target',
+    });
+    expect(getRecallCandidateCapabilities({ status: 'pending_review', proposalTarget: 'skill' }).canPromote).toBe(true);
+    expect(getRecallCandidateCapabilities({ status: 'pending_review', proposalTarget: 'ontology' }).canPromote).toBe(true);
+    // 终态保留自己的完成原因，不被退役态覆盖。
+    expect(getRecallCandidateCapabilities({ status: 'confirmed', proposalTarget: 'cognition' }).disabledReason).toBe('candidate_confirmed');
+  });
+
   it('never derives needsUserAction and countsAsPending from a raw status guess', async () => {
     const { tryGetRecallCandidateCapabilities } = await caps();
     // 未经 normalize 的旧值不得被当成可操作候选。
     expect(tryGetRecallCandidateCapabilities({ status: 'promoted' })).toBeUndefined();
     expect(tryGetRecallCandidateCapabilities({ status: 'pending' })).toBeUndefined();
-    expect(tryGetRecallCandidateCapabilities({ status: 'weak_observation' })?.needsUserAction).toBe(true);
+    expect(tryGetRecallCandidateCapabilities({ status: 'weak_observation', proposalTarget: 'skill' })?.needsUserAction).toBe(true);
   });
 
   it('does not claim a weak observation is actionable while it has no evidence', async () => {
     const { getRecallCandidateCapabilities } = await caps();
     // 记录不变量：refs 为空的候选迁不出 weak_observation。UI 说"可处理"就是假话，
     // 而且真让它走一遍会写出读不回来的记录，拖垮整份候选列表。
-    const bare = getRecallCandidateCapabilities({ status: 'weak_observation', sourceRefs: [], evidenceRefs: [] });
+    const bare = getRecallCandidateCapabilities({ status: 'weak_observation', proposalTarget: 'skill', sourceRefs: [], evidenceRefs: [] });
     expect(bare.canPromote).toBe(false);
     expect(bare.canReject).toBe(false);
     expect(bare.countsAsPending).toBe(false);
@@ -89,14 +103,14 @@ describe('Recall candidate capability matrix', () => {
     expect(bare.displayState).toBe('weak_evidence');
 
     const withEvidence = getRecallCandidateCapabilities({
-      status: 'weak_observation', sourceRefs: [{}], evidenceRefs: [{}],
+      status: 'weak_observation', proposalTarget: 'skill', sourceRefs: [{}], evidenceRefs: [{}],
     });
     expect(withEvidence.canPromote).toBe(true);
     expect(withEvidence.countsAsPending).toBe(true);
     expect(withEvidence.disabledReason).toBeUndefined();
 
     // 只带其中一个字段的局部 DTO 不应被误判成"没有证据"。
-    expect(getRecallCandidateCapabilities({ status: 'weak_observation', evidenceRefs: [{}] }).canPromote).toBe(true);
+    expect(getRecallCandidateCapabilities({ status: 'weak_observation', proposalTarget: 'skill', evidenceRefs: [{}] }).canPromote).toBe(true);
     // 终态不受证据影响。
     expect(getRecallCandidateCapabilities({ status: 'confirmed', sourceRefs: [], evidenceRefs: [] }).disabledReason)
       .toBe('candidate_confirmed');
@@ -105,18 +119,18 @@ describe('Recall candidate capability matrix', () => {
   it('allows a legacy weak manual candidate to be reviewed without fabricated references', async () => {
     const { getRecallCandidateCapabilities } = await caps();
     expect(getRecallCandidateCapabilities({
-      origin: 'manual', status: 'weak_observation', sourceRefs: [], evidenceRefs: [],
+      origin: 'manual', status: 'weak_observation', proposalTarget: 'skill', sourceRefs: [], evidenceRefs: [],
     })).toMatchObject({ canPromote: true, countsAsPending: true, displayState: 'needs_review' });
   });
 
   it('keeps high-risk candidates out of batch select but still individually actionable', async () => {
     const { getRecallCandidateCapabilities } = await caps();
-    const high = getRecallCandidateCapabilities({ status: 'weak_observation', risk: 'high' });
+    const high = getRecallCandidateCapabilities({ status: 'weak_observation', proposalTarget: 'skill', risk: 'high' });
     expect(high.canPromote).toBe(true);
     expect(high.canBatchSelect).toBe(false);
     expect(high.batchBlockedReason).toBe('candidate_high_risk_needs_single_review');
     expect(high.disabledReason).toBeUndefined();
-    expect(getRecallCandidateCapabilities({ status: 'weak_observation', risk: 'medium' }).canBatchSelect).toBe(true);
+    expect(getRecallCandidateCapabilities({ status: 'weak_observation', proposalTarget: 'skill', risk: 'medium' }).canBatchSelect).toBe(true);
   });
 });
 
@@ -131,6 +145,7 @@ describe('Recall candidate capability — cross-entry consistency', () => {
         summary: `证据弱样本${n}`,
         suggestedType: 'rule',
         suggestedScope: 'product',
+        proposalTarget: 'skill',
         sourceRefs: [{ kind: 'memory', id: `mem-${n}` }],
         // 数据是完整的，弱的是"证据强度"这个判断本身——这正是实机分布：
         // 候选字段齐全，只是系统还不认为它够格自动进复核。
@@ -149,6 +164,7 @@ describe('Recall candidate capability — cross-entry consistency', () => {
         summary: `处理过样本${n}`,
         suggestedType: 'rule',
         suggestedScope: 'product',
+        proposalTarget: 'skill',
         sourceRefs: [{ kind: 'memory', id: `mem-${n}` }],
         evidenceRefs: [{ kind: 'memory', id: `mem-${n}` }],
         forceWeakObservation: true,
@@ -171,7 +187,7 @@ describe('Recall candidate capability — cross-entry consistency', () => {
   });
 
   it('no longer mirrors the candidate pool into the inbox（candidate_pending_review 停产）', async () => {
-    const { buildCognitionInbox } = await import('../../../../src/main/features/recall/formal-assets/inbox');
+    const { buildCognitionInbox } = await import('../../../../src/main/features/cognition/candidate-inbox');
     const items = buildCognitionInbox({
       assets: [],
       candidates: [
@@ -203,29 +219,6 @@ describe('Recall candidate capability — cross-entry consistency', () => {
       .not.toBe(RECALL_CANDIDATE_NOT_PROMOTABLE_ERROR_CODE);
   });
 
-  it('keeps the weak-evidence gate against system actors while letting users decide', async () => {
-    const { userId, weak, candidates } = await realisticPool();
-
-    // 系统不得替用户把弱证据候选变成资产。
-    await expect(candidates.promoteRecallCandidate(userId, weak[1].id, { actor: 'system' }))
-      .rejects.toMatchObject({ code: 'nightly_automatic_approval_held', reasons: expect.arrayContaining(['candidate_requires_individual_review']) });
-
-    // 用户显式确认后可以沉淀，并且候选进入 confirmed 终态、能力随之收敛。
-    const { getRecallCandidateCapabilities } = await caps();
-    const promoted = await candidates.promoteRecallCandidate(userId, weak[1].id, { actor: 'user' });
-    expect(promoted.asset.id).toBeTruthy();
-    expect(promoted.candidate.status).toBe('confirmed');
-    const after = getRecallCandidateCapabilities(promoted.candidate);
-    expect(after.isTerminal).toBe(true);
-    expect(after.canEdit).toBe(false);
-    expect(after.canPromote).toBe(false);
-    expect(after.disabledReason).toBe('candidate_confirmed');
-
-    // 用户拒绝一条弱候选也不再被证据门禁拦住。
-    const rejected = await candidates.rejectRecallCandidate(userId, weak[2].id, '不需要');
-    expect(rejected.status).toBe('rejected');
-    expect(getRecallCandidateCapabilities(rejected).countsAsPending).toBe(false);
-  });
 
   it('rejects terminal candidate updates with a stable error code', async () => {
     const { RECALL_CANDIDATE_TERMINAL_ERROR_CODE } = await caps();
@@ -273,6 +266,7 @@ describe('Recall candidate capability — normalize and persistence', () => {
       judgment: '重启后仍应可处理',
       suggestedType: 'rule',
       suggestedScope: 'product',
+      proposalTarget: 'skill',
       sourceRefs: [{ kind: 'memory', id: 'mem-restart' }],
       forceWeakObservation: true,
     });
@@ -355,6 +349,30 @@ describe('projectReviewQueueCandidates — review-queue 视图', () => {
     expect(view.every((c) => 'judgment' in c && 'summary' in c && c.capabilities !== undefined)).toBe(true);
     // 全形状读口不受影响（投影是纯函数，原池未被改写）。
     expect('contentFormatVersion' in pool[0]).toBe(true);
+  });
+
+  it('失败候选保留 failureCode，渲染层才能保留重试入口', async () => {
+    const { projectReviewQueueCandidates } = await caps();
+    const view = projectReviewQueueCandidates([
+      mk('f-1', 'failed', '2026-09-01T00:00:00.000Z', {
+        failureCode: 'asset_write_failed', failureMessage: '内部写入失败',
+        failedAt: '2026-09-01T00:00:00.000Z', capabilities: { canRetry: true, displayState: 'failed' },
+      }),
+    ] as never);
+    const row = view.find((c) => c.id === 'f-1') as Record<string, unknown>;
+    expect(row.failureCode).toBe('asset_write_failed');
+    expect(row.failureMessage).toBeUndefined();
+    expect(row.failedAt).toBeUndefined();
+  });
+
+  it('本体与 SKILL 目标不再套旧资产分类门槛', async () => {
+    const { getRecallCandidateCapabilities } = await caps();
+    const base = {
+      status: 'pending_review', judgment: 'A method needs a missing boundary.',
+      suggestedType: 'skill_method', suggestedScope: 'general',
+    };
+    expect(getRecallCandidateCapabilities({ ...base, proposalTarget: 'ontology' }).eligibility).toBe('eligible');
+    expect(getRecallCandidateCapabilities({ ...base, proposalTarget: 'skill' }).eligibility).toBe('eligible');
   });
 });
 

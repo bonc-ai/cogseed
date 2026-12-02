@@ -8,7 +8,7 @@ import { readJsonl, safeId } from '../../storage';
 import { conversationMessageReadFile } from '../../util/project-layout';
 import { createLogger } from '../../logger';
 import { prompts } from '../../prompts/loader';
-import { readAbilityAsset, readAbilityAssetVersionSnapshot } from './asset-service';
+import { readKnowledgeRecord, readKnowledgeVersionSnapshot } from '../cognition/knowledge-service';
 import { listInjectionReceipts, type InjectionReceipt } from './injection-receipt';
 import { AGENT_READ_PROJECTION_ID, RUNTIME_PROJECTION_ID, DISPATCH_PROJECTION_ID, recordAssetUsageReceipt } from './asset-usage-receipt';
 import { readRuntimeResultContent } from './runtime-result-content';
@@ -162,8 +162,8 @@ export async function readableCheckAsset(userId: string, injection: InjectionRec
       agentId: projection.agentId, roleId: projection.roleId, conversationKind: projection.conversationKind,
       fileKinds: projection.fileKinds, purpose: projection.purpose });
   }
-  const current = await readAbilityAsset(userId, injection.assetId);
-  const snapshot = await readAbilityAssetVersionSnapshot(userId, injection.assetId, injection.assetVersion);
+  const current = await readKnowledgeRecord(userId, injection.assetId);
+  const snapshot = await readKnowledgeVersionSnapshot(userId, injection.assetId, injection.assetVersion);
   if (!snapshot) return undefined;
   const { filterRecallAssetsForAgentRead } = await import('./prompt-injection');
   // Current governance is authoritative; historical source evidence and body

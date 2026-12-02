@@ -36,74 +36,9 @@
  * Network/result-retrieval control errors consume neither counter nor window.
  */
 
-import { createHash } from 'node:crypto';
-import path from 'node:path';
-
-export type ToolFailureKind =
-  | 'missing_dependency'
-  | 'missing_user_input'
-  | 'invalid_args'
-  | 'policy_denied'
-  | 'transient'
-  | 'unclassified';
-
-export interface ToolFailureClassification {
-  kind: ToolFailureKind;
-  /** Stable, log-safe identifier for the classified failure. */
-  code: string;
-}
-
-/**
- * Ordered table: the first match wins. Order matters — a message that mentions
- * both a network error and a policy hint must classify as the more specific one,
- * and transient detection has to run before generic argument patterns so a
- * "Request timed out" is never counted as a deterministic dead end.
- */
-const FAILURE_PATTERNS: Array<{ kind: ToolFailureKind; code: string; test: RegExp }> = [
-  {
-    kind: 'transient',
-    code: 'transient_network',
-    test: /fetch failed|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|socket hang up|rate limit|too many requests|\b429\b|\b50[234]\b|request timed out|timed out/i,
-  },
-  {
-    kind: 'policy_denied',
-    code: 'policy_denied',
-    test: /_DENIED\b|permission denied|not allowed|forbidden|sandbox|权限不足|拒绝访问|被策略拒绝/i,
-  },
-  {
-    kind: 'missing_dependency',
-    code: 'missing_dependency',
-    test: /没有可填字段|尚未安装|未安装|not installed|missing (dependency|template)|ENOENT.*(template|model)|角色模板/i,
-  },
-  {
-    kind: 'missing_user_input',
-    code: 'missing_user_input',
-    test: /缺少.{0,6}(信息|参数|输入)|请(用户)?提供|需要用户|waiting for user|please provide|user input required/i,
-  },
-  {
-    kind: 'invalid_args',
-    code: 'invalid_args',
-    test: /at most one in_progress|必须是|只能是|取值范围|不能为空|invalid |unresolved variable|E_BASH_DYNAMIC_PATH_UNSUPPORTED|unsupported variable/i,
-  },
-];
-
-/** Read the leading error envelope, never an error code quoted in recovery text. */
-function leadingErrorCode(content: string): string | undefined {
-  return content.trim().match(/^(?:<tool-error\s+code=["'])?(E_[A-Z][A-Z0-9_]*)(?=["':\s>]|$)/)?.[1];
-}
-
-/** Classify a failed tool result's message. Never throws; unknown shapes fall
- *  back to `unclassified`, which still counts toward the breaker — bounded
- *  retries are the point, not perfect taxonomy. */
-export function classifyToolFailure(content: string): ToolFailureClassification {
-  const text = typeof content === 'string' ? content : String(content ?? '');
-  const recoveryCode = leadingErrorCode(text);
-  if (recoveryCode && ['E_NOT_READ', 'E_STALE', 'E_BAD_INPUT', 'E_NO_MATCH'].includes(recoveryCode)) return { kind: 'invalid_args', code: recoveryCode };
-  for (const pattern of FAILURE_PATTERNS) {
-    if (pattern.test.test(text)) return { kind: pattern.kind, code: pattern.code };
-  }
-  return { kind: 'unclassified', code: 'tool_error_unclassified' };
-}
+import { classifyToolFailure, leadingErrorCode, operationKey, excludesFailureWindow, type ToolFailureKind } from '../../util/tool-failure-identity';
+import { TOOL_FAILURE_LIMITS } from '../../util/execution-policy';
+export { classifyToolFailure, type ToolFailureKind, type ToolFailureClassification } from '../../util/tool-failure-identity';
 
 /** Recovery hint per kind — the third part of a tripped reason. */
 const RECOVERY_BY_KIND: Record<ToolFailureKind, string> = {
@@ -112,6 +47,7 @@ const RECOVERY_BY_KIND: Record<ToolFailureKind, string> = {
   invalid_args: '按报错修正参数或路径，不要重复同一调用',
   policy_denied: '请用户放开所需权限，或改用被允许的路径',
   transient: '等待既有网络重试路径处理，不要改变工具或参数',
+  stalled: '换一种能持续输出进度的写法（或拆分命令），不要原样重试同一条命令',
   unclassified: '停止重试，向用户说明失败工具与现象并询问下一步',
 };
 
@@ -147,48 +83,16 @@ export interface ToolFailureGuardOptions {
   maxTotal?: number;
 }
 
-const DEFAULT_MAX_SAME_KIND = 3;
-const DEFAULT_MAX_TOTAL = 6;
+const DEFAULT_MAX_SAME_KIND = TOOL_FAILURE_LIMITS.maxSameKind;
+const DEFAULT_MAX_TOTAL = TOOL_FAILURE_LIMITS.maxTotal;
 const PROGRESS_EXCERPT_CHARS = 120;
-const RECOVERY_WINDOW = 12;
+const RECOVERY_WINDOW = TOOL_FAILURE_LIMITS.window;
 
 /** Select declared resource identity, not replacement text or expected hashes:
  * changing the attempted correction must not buy an unbounded retry budget.
  * Unknown tools conservatively share a tool-level target. Connector actions are
  * separate operations, and common resource identifiers inside args are scoped.
  * Hashing keeps retained state bounded and avoids retaining raw arguments. */
-function operationKey(observation: ToolFailureObservation): string {
-  const object = (value: unknown): Record<string, unknown> =>
-    value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
-  const input = object(observation.input);
-  const identities: unknown[] = [observation.tool];
-  let resource = input;
-  if (observation.tool === 'call_connector_tool') {
-    identities.push(typeof input.connector_id === 'string' ? input.connector_id : '',
-      typeof input.tool_name === 'string' ? input.tool_name : '');
-    let args = input.args;
-    if (typeof args === 'string') {
-      try { args = JSON.parse(args); } catch { args = {}; }
-    }
-    resource = object(args);
-  }
-  const resourceFields = ['edit_file', 'write_file', 'read_file', 'stat_file'].includes(observation.tool)
-    ? [['path']] // These tools use only path; ignored fields cannot split retries.
-    : [
-    ['path', 'file_path', 'filePath', 'target_path'],
-    ['url', 'uri'],
-    ['id', 'resource_id', 'note_id', 'reminder_id'],
-    ['target'],
-  ];
-  for (const aliases of resourceFields) {
-    const field = aliases.find(key => typeof resource[key] === 'string' || typeof resource[key] === 'number');
-    if (!field) continue;
-    const value = resource[field];
-    identities.push(aliases[0], aliases[0] === 'path' && typeof value === 'string'
-      ? path.resolve(observation.workingDir || '.', value) : value);
-  }
-  return createHash('sha256').update(JSON.stringify(identities)).digest('hex');
-}
 
 function excerpt(text: string): string {
   const flat = String(text ?? '').replace(/\s+/g, ' ').trim();
@@ -221,7 +125,7 @@ export function createToolFailureGuard(options: ToolFailureGuardOptions = {}): T
       const tool = String(observation?.tool || 'tool');
 
       // Excluded control/network errors neither age nor erase recovery state.
-      if (observation?.isError && /\bE_RESULT_[A-Z_]+\b/.test(content)) return { action: 'continue' };
+      if (observation?.isError && excludesFailureWindow(content)) return { action: 'continue' };
       const { kind, code } = classifyToolFailure(content);
       if (observation?.isError && kind === 'transient') return { action: 'continue' };
 

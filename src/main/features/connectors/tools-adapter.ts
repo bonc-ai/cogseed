@@ -30,25 +30,48 @@ import * as manager from './manager';
 import * as agents from '../agents';
 import { isConnectorEnabled } from '../component_enabled';
 import { isConnectorRuntimeEnabled } from './availability';
-import { isConnectorUsable } from './types';
+import { isConnectorUsable, normalizeConnectorToolMetadata } from './types';
 import type { ConnectorInstance, ToolSchema } from './types';
 
 /** Convert MCP `callTool`'s raw result into a single string the LLM can read.
- *  MCP result shape: `{ content: [{type, text|data, …}], isError? }`. Text parts are flattened;
- *  anything else is JSON-serialised so the LLM still sees structure. Image / resource parts are
- *  dropped (no multimodal in tool results yet — see plan §10 in connectors.md). */
+ *  MCP result shape: `{ content: [{type, text|data, …}], isError? }`. Only `text` parts are
+ *  flattened. **Non-text parts are dropped**, with one placeholder line each, and the raw object
+ *  is never re-serialised: `JSON.stringify(raw)` on a single image part put the whole base64 blob
+ *  (200 KB in the original report) straight into the model's context, where it is both unreadable
+ *  and billable. A model that is told "[1 image part omitted]" knows it did not get the picture;
+ *  one handed a wall of base64 does not. */
+const NON_TEXT_PART_PLACEHOLDER: Record<string, string> = {
+  image: '[image part omitted — connector results are text-only]',
+  audio: '[audio part omitted — connector results are text-only]',
+  resource: '[embedded resource omitted — connector results are text-only]',
+};
+
 export function stringifyMcpResult(raw: unknown): string {
   if (raw == null) return '';
   if (typeof raw === 'string') return raw;
   if (typeof raw === 'object') {
-    const obj = raw as { content?: Array<{ type?: string; text?: string }> };
+    const obj = raw as { content?: unknown };
     if (Array.isArray(obj.content)) {
-      const textParts = obj.content
-        .filter((p) => p && typeof p === 'object' && p.type === 'text' && typeof p.text === 'string')
-        .map((p) => p.text as string);
-      if (textParts.length) return textParts.join('\n');
+      const lines: string[] = [];
+      for (const part of obj.content as Array<{ type?: string; text?: string }>) {
+        if (!part || typeof part !== 'object') continue;
+        if (part.type === 'text' && typeof part.text === 'string') {
+          lines.push(part.text);
+          continue;
+        }
+        const placeholder = NON_TEXT_PART_PLACEHOLDER[String(part.type ?? '')];
+        if (placeholder) lines.push(placeholder);
+      }
+      if (lines.length) return lines.join('\n');
+      // A well-formed envelope with nothing usable in it: say so rather than falling through to
+      // serialising the envelope itself.
+      return '[connector returned no text content]';
     }
-    try { return JSON.stringify(raw); } catch { return String(raw); }
+    // Not an MCP envelope at all — a plain object result. Keep it readable but bounded.
+    try {
+      const text = JSON.stringify(raw);
+      return text.length > 8000 ? `${text.slice(0, 8000)}… [truncated]` : text;
+    } catch { return String(raw); }
   }
   return String(raw);
 }
@@ -103,11 +126,11 @@ export async function resolveVisibleConnectors(
     ? userEnabled.filter((i) => instanceIds.includes(i.id))
     : await _enabledInstancesForActor(uid, agentId, userEnabled);
   const resolved = scope.map((instance) => {
-    const allowed = instance.enabled_subtools;
+    const { enabled_subtools: allowed, tools_cache: cachedTools } = normalizeConnectorToolMetadata(instance);
     // Auth-session tools are never model-visible. They exist so the connector page can drive a
     // browser login through the adapter (see `local-cli-auth.ts`); exposing them would let the
     // model open a browser and start an authorization flow the user never asked for.
-    const visible = instance.tools_cache.filter((t) => !AUTH_SESSION_TOOL_NAMES.has(t.name));
+    const visible = cachedTools.filter((t) => !AUTH_SESSION_TOOL_NAMES.has(t.name));
     const tools = allowed === null
       ? visible
       : visible.filter((t) => allowed.includes(t.name));

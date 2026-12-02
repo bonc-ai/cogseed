@@ -124,7 +124,7 @@ const settlePage = () => js(`(async () => {
 const allowed = new Set(['user.init', 'prefs.getOnboarding', 'prefs.getTourCompleted', 'config.getLanguage', 'config.getUiLanguage', 'log.record',
   'agents.list', 'spaces.list', 'conversations.titles', 'cognition.ontology.snapshot', 'recall.assets.list', 'recall.timeline.list',
   'recall.timeline.forAsset', 'recall.assets.versions.list', 'recall.assets.adoptionReceipts', 'recall.catalog.ranking',
-  'recall.reviewEvidence.read', 'recall.candidates.list', 'recall.captures.list', 'recall.captures.settings.get', 'recall.captures.stats']);
+  'recall.reviewEvidence.read', 'recall.candidates.list', 'recall.captures.list', 'kstar.nightly.status']);
 const handle = ipcMain.handle.bind(ipcMain);
 ipcMain.handle = (channel, listener) => handle(channel, channel === 'cogseed.invoke' ? async (event, request) => {
   const logical = request?.channel;

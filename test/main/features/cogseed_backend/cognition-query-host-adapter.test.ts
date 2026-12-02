@@ -229,34 +229,6 @@ describe('cognition query host adapter — host-side scope re-derivation', () =>
   });
 });
 
-describe('cognition query host adapter — search_ability_assets', () => {
-  it('reads an admitted asset body and records the agent-read receipt for the task turn', async () => {
-    await writeAbilityAsset('aa-hostread1');
-    const result = await runCognitionQueryHostTool('search_ability_assets',
-      { assetIds: ['aa-hostread1'] }, scope);
-    expect(result.isError).toBeFalsy();
-    expect(result.content).toContain('[asset:aa-hostread1]');
-    const { listInjectionReceipts } = await import('../../../../src/main/features/recall/injection-receipt');
-    const receipts = await listInjectionReceipts(userId, baseTask.taskId);
-    const agentRead = receipts.filter(row => row.channel === 'agent_read' && row.assetId === 'aa-hostread1');
-    expect(agentRead.length).toBeGreaterThan(0);
-  });
-
-  it('returns the catalog page without a query', async () => {
-    await writeAbilityAsset('aa-hostcat1');
-    const result = await runCognitionQueryHostTool('search_ability_assets', {}, scope);
-    expect(result.isError).toBeFalsy();
-    expect(result.content).toContain('aa-hostcat1');
-  });
-
-  it('reports failures as errors instead of throwing', async () => {
-    readTask.mockRejectedValue(new Error('store boom'));
-    const result = await runCognitionQueryHostTool('search_ability_assets', { query: 'x' }, scope);
-    expect(result.isError).toBe(true);
-    expect(result.content).toContain('[E_COGNITION_QUERY_FAILED]');
-  });
-});
-
 describe('cognition query host adapter — transport bounding', () => {
   const factRow = (index = 0) => ({
     match: 'matched' as const,

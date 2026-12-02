@@ -15,15 +15,15 @@ export interface InjectionReceipt extends RecallJsonRecord {
   status: 'injected' | 'dispatched' | 'omitted' | 'failed';
   /** 注入通道：projection 为投影授权资产；profile_memory 为个人背景记忆，
    * 不表达投影授权；agent_read 为模型主动读取资产；catalog_hint 为目录相关提示
-   * 但本轮未取用；experience 为经验目录准入遗漏（assetId 存 exp-* id，reason 存规则码）。
-   * 模型主动读入上下文计为真实带入。旧回执未指定通道时按 projection 读取。 */
+   * 但本轮未取用。模型主动读入上下文计为真实带入。旧回执未指定通道时按
+   * projection 读取。 */
   /** runtime binds a supplied body to its host task/result anchor, not a UI message. */
-  channel?: 'projection' | 'profile_memory' | 'agent_read' | 'catalog_hint' | 'experience' | 'runtime';
+  channel?: 'projection' | 'profile_memory' | 'agent_read' | 'catalog_hint' | 'runtime';
   messageId?: string;
   /** Host coordinates for a supplied delegated turn; never a source grant. */
   dispatchBinding?: DispatchBinding;
   /** 被拦原因：status='omitted' 时带上
-   *  `formal-assets/runtime.ts::assetRuntimeBlockRule` 的稳定规则标识，界面据此
+   *  `cognition/runtime-eligibility.ts::assetRuntimeBlockRule` 的稳定规则标识，界面据此
    *  说明"本轮未带入 + 哪条规则"。只存标识——不存原因码原文、不存资产正文。
    *  旧回执没有该字段，读取侧按「原因未知」呈现，不编造。 */
   reason?: string;
@@ -45,7 +45,7 @@ export interface InjectionReceipt extends RecallJsonRecord {
 
 const INJECTION_BOUNDARIES = new Set<InjectionReceipt['boundary']>(['real', 'degraded', 'test-double']);
 const INJECTION_STATUSES = new Set<InjectionReceipt['status']>(['injected', 'dispatched', 'omitted', 'failed']);
-const INJECTION_CHANNELS = new Set<InjectionReceipt['channel']>(['projection', 'profile_memory', 'agent_read', 'catalog_hint', 'experience', 'runtime']);
+const INJECTION_CHANNELS = new Set<InjectionReceipt['channel']>(['projection', 'profile_memory', 'agent_read', 'catalog_hint', 'runtime']);
 const RANKING_FACTORS: ReadonlySet<NonNullable<InjectionReceipt['ranking']>['factors'][number]['name']>
   = new Set(['relevance', 'adoption', 'scene', 'maturity']);
 const RANKING_WEIGHTS_SOURCES = new Set<NonNullable<InjectionReceipt['ranking']>['weightsSource']>(['configured', 'default', 'invalid-fallback']);

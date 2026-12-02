@@ -257,7 +257,7 @@ app.whenReady().then(async () => {
     outcome.final = { asset: current, ontology: load('features/cognition/ontology/service.ts').readOntologyDocument(uid),
       versions: await load('features/recall/asset-service.ts').listAbilityAssetVersions(uid, 'aa-preference') };
     check('natural request reached the actual default SDK tool set', outcome.defaultToolsFrozen?.tools.includes('edit_cognition')
-      && outcome.defaultToolsFrozen.tools.includes('read_ability_asset') && outcome.defaultToolsFrozen.tools.length > 30);
+      && outcome.defaultToolsFrozen.tools.length > 30);
     check('bus persisted the exact natural user request', outcome.messages.some(row => row.from === 'user' && row.text === request));
     if (phase === 'edit') {
     check('real default tool call saved the rewrite only after actual renderer approval', approved && outcome.approvalReplies.length === 1

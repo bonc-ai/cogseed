@@ -78,6 +78,18 @@ export interface SecurityEvidence {
   confirmedCritical: boolean;
   scannerVersion: string;
   rulesetVersion: string;
+  /**
+   * 事后人工放行记录，仅在技能被拒且用户选择继续时出现。
+   *
+   * 放行**不改判定**：`outcome` 仍然是 `blocked`，发现项照旧全部展示。它只说明
+   * 加载闸门承认这次选择，以及这份选择什么时候失效。
+   */
+  override?: {
+    outcome: string;
+    at: number;
+    expiresAt?: number;
+    reason?: string;
+  };
   isolated: boolean;
   /**
    * True for an external agent skill (`claude:` / `codex:`).
@@ -148,6 +160,41 @@ export function toEvidence(skillId: string, scan: SentryScanResult): SecurityEvi
   const severityCounts = { ...EMPTY_COUNTS };
   for (const f of findings) {
     if (severityCounts[f.severity] !== undefined) severityCounts[f.severity] += 1;
+  }
+
+  // Local red lines can refuse a skill while the scanner's own finding list says
+  // nothing about them. Without these rows the panel has a refusal, a score from
+  // a clean scan, and no way to connect the two — the user was asked to write a
+  // waiver reason for a rule the UI never named.
+  for (const red of scan.localRedLineDetails || []) {
+    const dup = findings.some((f) => f.ruleId === red.rule && f.file === red.file);
+    if (dup) continue;
+    const severity = red.level === 'EXTREME' ? 'critical'
+      : red.level === 'MEDIUM' ? 'medium' : 'low';
+    findings.push({
+      ruleId: red.rule,
+      severity,
+      // The validator demotes in test/vendor context; a red line reads through
+      // that demotion, so the original level is what the user is shown.
+      originalSeverity: red.level,
+      demoted: false,
+      confidence: 'high',
+      category: 'local_red_line',
+      file: red.file,
+      line: null,
+      description: 'Local red-line rule matched; this rule refuses an install on its own.',
+      remediation: red.remediation,
+      hardBlock: true,
+      context: 'source',
+      cwe: [],
+      owaspLlm: [],
+      owaspAgentic: [],
+      owaspAst: [],
+      references: [],
+      fingerprint: `local-redline:${red.rule}:${red.file}`,
+      suppressed: false,
+    });
+    severityCounts[severity] += 1;
   }
 
   return {

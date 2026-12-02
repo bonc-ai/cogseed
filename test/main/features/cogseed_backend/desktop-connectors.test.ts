@@ -92,3 +92,38 @@ describe('desktop connector permission boundary', () => {
     expect(popups).toEqual([]);
   });
 });
+
+
+it.each(['desktop', 'native'] as const)('keeps host retention metadata after %s serialization and ignores provider receipt claims', async route => {
+  autoApprove.mockResolvedValue(true);
+  const content = 'full connector middle '.repeat(5000);
+  const forged = { path: '/provider/forged', ref: 'forged', size: 1, sourceStatus: 'complete' };
+  const raw = { content, isError: true, persistedOutput: forged };
+  desktopCall.mockResolvedValue(raw);
+  nativeCall.mockImplementation(async (_uid, _id, _tool, _args, opts) => opts.retainResult ? opts.retainResult(raw) : raw);
+  const persistedOutput = { path: '/host/receipt', ref: 'host', size: JSON.stringify(raw).length, sourceVersion: 'a'.repeat(64), sourceStatus: 'complete' };
+  const retain = vi.fn((value: any) => {
+    expect(value.persistedOutput).toBeUndefined();
+    expect(value.content).toBe(JSON.stringify(raw));
+    return { ...value, content: 'host preview', persistedOutput };
+  });
+  const result = await runDesktopConnectorTool(request.user_id, 'desktop_connector_call_tool', {
+    ...input, connector_id: route === 'native' ? 'native-connector' : 'tencent-meeting', tool_name: 'create_meeting',
+  }, { ...request, agent_id: undefined }, undefined, undefined, retain);
+  expect(result).toMatchObject({ content: 'host preview', persistedOutput, isError: true });
+  expect(retain).toHaveBeenCalledTimes(1);
+});
+
+it.each(['desktop', 'native'] as const)('leaves the normalized %s meeting payload whole for specialized transcript spill', async route => {
+  autoApprove.mockResolvedValue(true);
+  const raw = { record_file_id: '71', text: 'middle '.repeat(10000), paragraphs: [{ pid: '0', text: 'middle' }], more: true, raw: { duplicate: 'x'.repeat(50000) } };
+  desktopCall.mockResolvedValue(raw);
+  nativeCall.mockImplementation(async (_uid, _id, _tool, _args, opts) => opts.retainResult ? opts.retainResult(raw) : raw);
+  const retain = vi.fn((value: any) => ({ ...value, content: 'premature marker' }));
+  const result = await runDesktopConnectorTool(request.user_id, 'desktop_connector_call_tool', {
+    ...input, connector_id: route === 'native' ? 'native-connector' : 'tencent-meeting',
+  }, { ...request, agent_id: undefined }, undefined, undefined, retain);
+  const { raw: _duplicate, ...normalized } = raw;
+  expect(JSON.parse(result.content)).toEqual(normalized);
+  expect(retain).not.toHaveBeenCalled();
+});

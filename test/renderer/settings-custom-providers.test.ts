@@ -94,6 +94,8 @@ class FakeElement {
 
   focus() {}
 
+  blur() {}
+
   addEventListener(type: string, handler: (event?: unknown) => unknown) {
     const next = this.listeners.get(type) || [];
     next.push(handler);
@@ -1540,6 +1542,39 @@ describe('settings model providers surface', () => {
     // 失败回滚到原状态 + 弹窗状态行报错
     expect(toggle.getAttribute('aria-checked')).toBe('true');
     expect(registry.get('settings-custom-provider-modal-status')!.textContent).toBe('boom');
+  });
+
+  it('replaces the provider API key only through the explicit save action', async () => {
+    const { context, registry, invoke } = buildHarness();
+    const g = context as any;
+    g._settingsOpenCustomProviderDetails({
+      id: 'cp-1', name: 'Relay', protocol: 'openai', baseUrl: 'https://relay.example/v1',
+      enabled: true, apiKeyMasked: 'sk-***',
+      models: [{ id: 'gpt-4.1-mini', contextWindow: 131072, maxTokens: 8192 }],
+    });
+
+    const actions = registry.get('settings-custom-provider-modal-actions')!;
+    const saveKey = actions.querySelector('.settings-custom-provider-save-key') as any;
+    const apiKey = registry.get('settings-custom-provider-detail-api-key')!;
+    const updateCalls = () => invoke.mock.calls.filter(([channel]: any[]) => channel === 'customProviders.update');
+
+    expect(saveKey).toBeTruthy();
+    expect(saveKey.hidden).toBe(true);
+
+    apiKey.value = 'sk-new';
+    await apiKey.dispatch('input');
+    expect(saveKey.hidden).toBe(false);
+
+    await apiKey.dispatch('blur');
+    expect(updateCalls()).toHaveLength(0);
+
+    await saveKey.click();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(updateCalls()).toHaveLength(1);
+    expect(updateCalls()[0][1]).toEqual({ id: 'cp-1', apiKey: 'sk-new' });
+    expect(registry.get('settings-custom-provider-modal-status')!.textContent)
+      .toBe('settings.custom_providers.api_key_updated');
+    expect((registry.get('settings-custom-provider-detail-api-key') as any).value).toBe('');
   });
 
   it('reloads includeUnavailable entries after reordering instead of trusting the filtered response', async () => {

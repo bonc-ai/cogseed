@@ -328,6 +328,29 @@ function importLocalFiles(scope, files, opts) {
 }
 
 /**
+ * Same path-resolution trick as `importLocalFiles`, but scoped to a chat's
+ * attachments and tolerant of directories. A directory dropped onto the
+ * composer resolves to its own path here (the File entry has no bytes), and
+ * main snapshots it into the conversation's attachment pool so the model can
+ * read files from it on demand.
+ */
+function importDroppedAttachments(cid, files) {
+  const list = Array.isArray(files) ? files : Array.from(files || []);
+  const entries = [];
+  for (const file of list.slice(0, 50)) {
+    try {
+      const localPath = webUtils && typeof webUtils.getPathForFile === 'function'
+        ? webUtils.getPathForFile(file)
+        : '';
+      if (!localPath) continue;
+      entries.push({ path: localPath, name: String((file && file.name) || '') });
+    } catch (_) { /* synthetic/non-local File — nothing to import */ }
+  }
+  if (!entries.length) return Promise.resolve({ ok: false, error: 'no local paths' });
+  return invoke('conversations.attachments.importDropped', { cid, entries });
+}
+
+/**
  * Fire-and-forget log record forwarded to main, where it lands in the
  * daily file under a `renderer/<module>` scope. Use via the renderer-side
  * `createLogger(module)` wrapper — never call this directly from UI code.
@@ -446,6 +469,7 @@ const cogseedApi = {
   ping: () => ipcRenderer.invoke('cogseed.ping'),
   diagnostics: () => ipcRenderer.invoke('cogseed.diagnostics'),
   importLocalFiles,
+  importDroppedAttachments,
   env: () => ipcRenderer.invoke('cogseed.env'),
   relaunch: () => ipcRenderer.invoke('cogseed.relaunch'),
   reportUserActivity: () => ipcRenderer.send('cogseed.userActivity'),

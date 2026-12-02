@@ -9,8 +9,8 @@ vi.mock('../../../../src/main/features/group_chat', () => ({ _readSubmitClaim: m
 vi.mock('../../../../src/main/features/recall/capture-model-routing', () => ({ runRecallCaptureModel: mocks.model }));
 vi.mock('../../../../src/main/features/recall/prompt-injection', () => ({ filterRecallAssetsForAgentRead: mocks.readable }));
 vi.mock('../../../../src/main/features/recall/source-control', () => ({ readCognitionSourceControl: mocks.control }));
-vi.mock('../../../../src/main/features/recall/asset-service', () => ({
-  readAbilityAsset: mocks.head, readAbilityAssetVersionSnapshot: mocks.snapshot,
+vi.mock('../../../../src/main/features/cognition/knowledge-service', () => ({
+  readKnowledgeRecord: mocks.head, readKnowledgeVersionSnapshot: mocks.snapshot,
 }));
 vi.mock('../../../../src/main/features/recall/context-projection', () => ({ readContextProjection: async () => ({ conversationId: 'cid-a', taskRunId: 'task-a' }) }));
 vi.mock('../../../../src/main/features/recall/proof-service', () => ({ listTransferProofs: mocks.transfers, listEffectivenessProofs: mocks.proofs }));

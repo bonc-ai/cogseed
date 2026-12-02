@@ -3,16 +3,17 @@
  * share these checks; neither creates approval credentials while reading. */
 import { isDeepStrictEqual } from 'node:util';
 import { createAssetSourceAvailability } from '../../recall/asset-source-availability';
-import { readAbilityAsset } from '../../recall/asset-service';
-import { readRecallJsonRecord } from '../../recall/store';
+import type { RecallAbilityAssetRecord } from '../../recall/candidate-service';
 import { readRecallCandidate } from '../../recall/candidate-service';
 import { verifyCandidateFormationForCommittedRead } from '../human-instruction-provenance';
 import { isCognitionSourceEnabled, cognitionSourceControlSnapshot } from '../../recall/source-control';
 import type { CognitionSourceRef } from '../../recall/source-service';
 import { isAssetScopeAllowed } from '../../recall/scope-policy';
-import { evaluateAssetRuntimeEligibility, type AssetRuntimeContext } from '../../recall/formal-assets/runtime';
+import { evaluateAssetRuntimeEligibility, type AssetRuntimeContext } from '../../cognition/runtime-eligibility';
 import { readReviewDecision } from '../review-decision';
 import { cognitionCompatibility } from '../../cognition_bridge';
+import { loadCognitionStoreSync } from '../../cognition_kernel/store';
+import { legacyAssetAliasFor, legacyAssetAliasToAssetRecord, objectToAssetRecord } from '../object-compat';
 import { readOntologyDocument } from './service';
 import { OntologyError, type OntologyDocument, type OntologyRecord } from './model';
 import { ontologyModuleVisibleToTask, type OntologyTaskScopeContext } from './query';
@@ -29,14 +30,20 @@ export async function assessOntologySources(userId: string, doc: OntologyDocumen
     return isCognitionSourceEnabled(userId, ref);
   };
   const sourcesAvailable = createAssetSourceAvailability(userId);
+  const store = loadCognitionStoreSync(userId);
   const cache = new Map<string, Promise<OntologySourceAdmission>>();
   const asset = (id: string): Promise<OntologySourceAdmission> => {
     const key = `asset:${id}`;
     if (!cache.has(key)) cache.set(key, (async () => {
       try {
-        if (!await readRecallJsonRecord(userId, 'ability-assets', id)) return 'disabled';
-        const row = await readAbilityAsset(userId, id);
-        for (const ref of row.evidenceRefs) if (ref.taxonomyVersion === 2 && !await enabled(ref)) return 'disabled';
+        const object = store.objects?.[id];
+        const alias = object ? undefined : legacyAssetAliasFor(store, id);
+        const row = object ? objectToAssetRecord(userId, object)
+          : alias ? legacyAssetAliasToAssetRecord(userId, alias, store) : undefined;
+        if (!row) return 'disabled';
+        const raw = store.compatibility?.records?.['ability-assets']?.[id] as { evidenceRefs?: RecallAbilityAssetRecord['evidenceRefs'] } | undefined;
+        const evidenceRefs = raw?.evidenceRefs ?? row.evidenceRefs;
+        for (const ref of evidenceRefs) if (ref.taxonomyVersion === 2 && !await enabled(ref)) return 'disabled';
         return evaluateAssetRuntimeEligibility(row, { ...context, sourceAvailable: context.sourceAvailable !== false && await sourcesAvailable(row), operation: 'inspect' }).accessAllowed ? 'allowed' : 'disabled';
       } catch { return 'unavailable'; }
     })());

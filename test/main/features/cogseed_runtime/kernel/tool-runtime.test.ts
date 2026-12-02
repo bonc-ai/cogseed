@@ -88,6 +88,7 @@ describe('CogSeed Runtime tool runtime MVP', () => {
 
   it('has a fixed file catalog without group/chat tools', () => {
     expect(getRuntimeToolCatalog().map((tool) => tool.name)).toEqual([
+      'tool_result_search', 'tool_result_read_chunk',
       'transcript_glossary_scan', 'transcript_glossary_apply', 'transcript_glossary_upsert', 'transcript_glossary_list',
       'stat_file',
       'read_file',
@@ -105,7 +106,7 @@ describe('CogSeed Runtime tool runtime MVP', () => {
       'browser_open', 'browser_snapshot', 'browser_click', 'browser_type', 'browser_screenshot',
       'cogseed_delegate', 'publish_outputs', 'cogseed_join', 'cogseed_tasks', 'cogseed_cancel', 'cogseed_retry_step', 'cogseed_skip_step', 'cogseed_resume_workflow', 'cogseed_workflow',
       'messaging_list_targets', 'messaging_send', 'p3394_send',
-      'ontology_graph_read', 'ontology_projection_apply', 'ontology_task_query', 'search_ability_assets',
+      'ontology_graph_read', 'ontology_projection_apply', 'ontology_task_query', 'search_ability_assets', 'kstar_forecast',
     ]);
     expect(JSON.stringify(getRuntimeToolCatalog())).not.toMatch(/group|chat|memory/i);
   });

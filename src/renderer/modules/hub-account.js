@@ -67,17 +67,62 @@ async function _invoke(channel, payload) {
   return res;
 }
 
-async function _hubStatus() {
-  const res = await _invoke('hub-account.status');
-  return res.status;
-}
-
 // ── 渲染 ─────────────────────────────────────────────────────────────────
 
 let _hubRenderGeneration = 0;
 // 最近一次成功渲染的数据快照。语言切换只重绘，不重新拉取身份数据
-// （hub-account.me 昵称 / 设备 / 授权），i18n-change 不应产生网络读取。
+// （hub-account.snapshot 已含昵称 / 设备 / 授权），i18n-change 不应产生网络读取。
 let _hubAccountView = null;
+
+/** 这一段是「读失败」还是「确实为空」——两者在旧实现里长得一模一样。 */
+function _hubSectionFailed(view, name) {
+  return !!(view && view.errors && view.errors[name]);
+}
+
+function _hubSectionMissing(view, name) {
+  return _hubSectionFailed(view, name) || (view && view[name] === null);
+}
+
+function _hubSectionErrorHtml(name) {
+  return `<div class="hub-card-empty" role="status">${
+    _icon('warning', 'hub-empty-icon')
+  }<span>${_escapeHtml(t('hub.account.section_load_failed'))}</span>${
+    uiButton({
+      label: t('common.retry'),
+      icon: 'refresh',
+      size: 'sm',
+      className: 'hub-btn-mini',
+      attrs: { 'data-hub-retry': name },
+    })
+  }</div>`;
+}
+
+/**
+ * 主进程快照 → 页面状态。
+ *
+ * session 由主进程判定（active / invalid / signed_out），渲染端不再靠「某个请求
+ * 失败了」猜：invalid = 本地还留着会话、服务端已经不认（只能重新登录），
+ * signed_out = 本地会话也没了（回到登录卡）。
+ */
+function _hubViewFromSnapshot(snapshot) {
+  const status = (snapshot && snapshot.status) || {};
+  if (status.release_enabled === false) return { kind: 'gate' };
+  if (!status.signed_in) return { kind: 'signed-out', status };
+  const session = (snapshot && snapshot.session) || 'active';
+  if (session === 'signed_out') return { kind: 'signed-out', status };
+  const account = (snapshot.me && snapshot.me.account) || null;
+  return {
+    kind: session === 'invalid' ? 'session-invalid' : 'signed-in',
+    status,
+    session,
+    devices: Array.isArray(snapshot.devices) ? snapshot.devices : null,
+    consents: Array.isArray(snapshot.consents) ? snapshot.consents : null,
+    errors: (snapshot && snapshot.errors) || {},
+    displayName: (account && account.community_profile && account.community_profile.display_name) || null,
+    loginId: (account && account.login_id) || null,
+    phoneMasked: (account && account.phone && account.phone.masked) || null,
+  };
+}
 
 /** 用已取到的数据绘制账号卡；文案在绘制时经 t() 解析，因此可安全重绘。 */
 function _renderHubAccountView(view) {
@@ -100,8 +145,13 @@ function _renderHubAccountView(view) {
     _bindSignIn(card);
     return;
   }
-  card.innerHTML = _signedInCard(view.status, view.devices, view.consents, view.displayName, view.loginId, view.phoneMasked);
-  _bindSignedIn(card, { phoneMasked: view.phoneMasked, displayName: view.displayName, accountId: view.status.account_id });
+  if (view.kind === 'session-invalid') {
+    card.innerHTML = _sessionInvalidCard(view);
+    _bindSessionInvalid(card);
+    return;
+  }
+  card.innerHTML = _signedInCard(view);
+  _bindSignedIn(card, view);
 }
 
 // i18n-change 的本地重绘入口：沿用上一次的数据快照，只替换文案；
@@ -123,71 +173,36 @@ async function _renderHubAccount() {
   const generation = ++_hubRenderGeneration;
   const card = document.getElementById('hub-account-card');
   if (!card) return;
-  let status = null;
+  let snapshot = null;
   try {
-    status = await _hubStatus();
+    snapshot = await _invoke('hub-account.snapshot');
   } catch (err) {
-    _hubLog.warn('hub account status refresh failed', { error: (err && err.message) || String(err) });
+    _hubLog.warn('hub account snapshot failed', { error: (err && err.message) || String(err) });
   }
 
   if (_nicknameCtx || generation !== _hubRenderGeneration) return;
-  if (!status) {
+  if (!snapshot) {
     // 注销流程进行中：状态刷新失败也不打断流程（切窗口后焦点刷新的重渲染）。
     if (_deletionCtx) { _renderDeletion(card); return; }
     _renderHubAccountView({ kind: 'unavailable' });
     return;
   }
 
-  if (status.release_enabled === false) {
-    _renderHubAccountView({ kind: 'gate' });
-    return;
-  }
+  const view = _hubViewFromSnapshot(snapshot);
 
-  if (!status.signed_in) {
+  if (view.kind === 'signed-out') {
     // 真实登出/注销（会话已失效）：丢弃进行中的注销流程，呈现未登录态。
     _stopDeletionCountdown();
     _deletionCtx = null;
-    _renderHubAccountView({ kind: 'signed-out', status });
+    _renderHubAccountView(view);
     return;
   }
 
   // 注销流程进行中：保留当前步骤与已填内容，不重建为普通账号卡。
   // 窗口切换/焦点恢复、i18n 切换、状态广播等触发的重渲染都会走到这里。
-  if (_deletionCtx) { _renderDeletion(card); return; }
+  if (_deletionCtx && view.kind === 'signed-in') { _renderDeletion(card); return; }
 
-  let devices = [];
-  let consents = [];
-  let displayName = null;
-  let loginId = null;
-  let phoneMasked = null;
-  if (status.signed_in) {
-    try {
-      const d = await _invoke('hub-account.devices');
-      devices = d.devices || [];
-    } catch (err) {
-      _hubLog.warn('hub devices refresh failed', { error: (err && err.message) || String(err) });
-    }
-    try {
-      const c = await _invoke('hub-account.consents');
-      consents = c.consents || [];
-    } catch (err) {
-      _hubLog.warn('hub consents refresh failed', { error: (err && err.message) || String(err) });
-    }
-    try {
-      const m = await _invoke('hub-account.me');
-      const acct = m.me && m.me.account;
-      displayName = (acct && acct.community_profile && acct.community_profile.display_name) || null;
-      // CogSeed ID + 掩码手机号（服务端只下发掩码，PHONE-06）。
-      loginId = (acct && acct.login_id) || null;
-      phoneMasked = (acct && acct.phone && acct.phone.masked) || null;
-    } catch (err) {
-      // 装饰信息（昵称 / CogSeed ID / 手机号）失败时静默回退到脱敏 ID。
-      _hubLog.warn('hub me refresh failed (identity metadata unavailable)', { error: (err && err.message) || String(err) });
-    }
-  }
-
-  if (_nicknameCtx || generation !== _hubRenderGeneration) return; // Keep the return-focus trigger.
-  _renderHubAccountView({ kind: 'signed-in', status, devices, consents, displayName, loginId, phoneMasked });
+  _renderHubAccountView(view);
 }
 
 function _signedOutCard(status) {
@@ -230,8 +245,38 @@ function _signedOutCard(status) {
   `;
 }
 
-function _signedInCard(status, devices, consents, displayName, loginId, phoneMasked) {
-  const deviceRows = devices.map((dev) => {
+/**
+ * 会话被服务端吊销时的账号卡。
+ *
+ * 这一态以前不存在：页面照常显示「已登录」，设备/授权却是两个空盒子，
+ * 用户看不出是「没有记录」还是「读不到」，也没有任何恢复入口。
+ * 现在只保留事实（哪个账号）+ 两条出口（重新登录 / 退出登录）。
+ */
+function _sessionInvalidCard(view) {
+  const accountId = (view.status && view.status.account_id) || '';
+  const maskedId = _maskId(accountId);
+  const initial = String(view.displayName || accountId || '?').trim().charAt(0).toUpperCase() || '?';
+  const nameLine = view.displayName
+    ? `<span class="hub-account-name">${_escapeHtml(view.displayName)}</span><span class="hub-account-id-value">${_escapeHtml(maskedId)}</span>`
+    : `<span class="hub-account-name">${_escapeHtml(maskedId)}</span>`;
+  return `
+    <div class="hub-hero hub-hero-compact">
+      <div class="hub-alert hub-alert-danger" role="status">${_icon('warning', 'hub-alert-icon')}<strong>${_escapeHtml(t('hub.account.session_expired_title'))}</strong> ${_escapeHtml(t('hub.account.session_expired_desc'))}</div>
+      <div class="hub-account-line">
+        <span class="hub-account-avatar is-gradient" aria-hidden="true">${_escapeHtml(initial)}</span>
+        <div class="hub-account-id">${nameLine}</div>
+      </div>
+      <div class="hub-actions">
+        ${uiButton({ label: t('hub.account.relogin'), icon: 'shield-check', role: 'primary', size: 'sm', attrs: { id: 'hub-account-relogin' } })}
+        ${uiButton({ label: t('hub.account.sign_out'), icon: 'log-out', size: 'sm', attrs: { id: 'hub-account-sign-out' } })}
+      </div>
+      <p class="hub-hero-desc">${_escapeHtml(t('hub.account.signed_in_desc'))}</p>
+    </div>
+  `;
+}
+
+function _deviceRowsHtml(devices) {
+  return devices.map((dev) => {
     const current = dev.is_current
       ? `<span class="hub-chip hub-chip-current">${_escapeHtml(t('hub.account.device_current'))}</span>`
       : '';
@@ -254,9 +299,11 @@ function _signedInCard(status, devices, consents, displayName, loginId, phoneMas
         ${revoke}
       </div>
     `;
-  }).join('') || `<div class="hub-card-empty">${_icon('monitor', 'hub-empty-icon')}${_escapeHtml(t('hub.account.devices_empty'))}</div>`;
+  }).join('');
+}
 
-  const consentRows = consents.map((c) => {
+function _consentRowsHtml(consents) {
+  return consents.map((c) => {
     const action = c.granted
       ? uiButton({ label: t('hub.account.consent_revoke'), icon: 'x-circle', role: 'danger', size: 'sm', className: 'hub-btn-mini', attrs: { 'data-hub-consent': c.scope, 'data-hub-consent-action': 'revoke' } })
       : uiButton({ label: t('hub.account.consent_grant'), icon: 'check-circle', size: 'sm', className: 'hub-btn-mini hub-btn-mini-ghost', attrs: { 'data-hub-consent': c.scope, 'data-hub-consent-action': 'grant' } });
@@ -268,30 +315,45 @@ function _signedInCard(status, devices, consents, displayName, loginId, phoneMas
         ${action}
       </div>
     `;
-  }).join('') || `<div class="hub-card-empty">${_icon('shield', 'hub-empty-icon')}${_escapeHtml(t('hub.account.consents_empty'))}</div>`;
+  }).join('');
+}
+
+function _signedInCard(view) {
+  const devices = view.devices || [];
+  const consents = view.consents || [];
+  const devicesBody = _hubSectionMissing(view, 'devices')
+    ? _hubSectionErrorHtml('devices')
+    : (_deviceRowsHtml(devices) || `<div class="hub-card-empty">${_icon('monitor', 'hub-empty-icon')}${_escapeHtml(t('hub.account.devices_empty'))}</div>`);
+  const consentsBody = _hubSectionMissing(view, 'consents')
+    ? _hubSectionErrorHtml('consents')
+    : (_consentRowsHtml(consents) || `<div class="hub-card-empty">${_icon('shield', 'hub-empty-icon')}${_escapeHtml(t('hub.account.consents_empty'))}</div>`);
 
   // 身份卡：首字母渐变头像 + 昵称/脱敏 ID 双层 + CogSeed ID/掩码手机号。
   // P3394 ACCOUNT-03：不展示 LocalIdentity 绑定状态（已绑定/未绑定本机身份）。
-  const maskedId = _maskId(status.account_id || '');
-  const initial = String(displayName || status.account_id || '?').trim().charAt(0).toUpperCase() || '?';
-  const nameLine = displayName ? _escapeHtml(displayName) : maskedId;
-  const monoLine = displayName
+  const maskedId = _maskId(view.status.account_id || '');
+  const initial = String(view.displayName || view.status.account_id || '?').trim().charAt(0).toUpperCase() || '?';
+  const nameLine = view.displayName ? _escapeHtml(view.displayName) : maskedId;
+  const monoLine = view.displayName
     ? `<span class="hub-account-id-value">${_escapeHtml(maskedId)}</span>`
     : '';
   // CogSeed ID（login_id）与掩码手机号（PRD PHONE-06：设置页只展示掩码手机号和 CogSeed ID）。
   const identityMeta = [
-    loginId ? `<span class="hub-account-meta-row"><span class="hub-account-meta-label">${_escapeHtml(t('hub.account.login_id'))}</span><span class="hub-account-id-value">${_escapeHtml(loginId)}</span></span>` : '',
-    phoneMasked ? `<span class="hub-account-meta-row"><span class="hub-account-meta-label">${_escapeHtml(t('hub.account.phone_masked'))}</span><span class="hub-account-phone">${_escapeHtml(phoneMasked)}</span></span>` : '',
+    view.loginId ? `<span class="hub-account-meta-row"><span class="hub-account-meta-label">${_escapeHtml(t('hub.account.login_id'))}</span><span class="hub-account-id-value">${_escapeHtml(view.loginId)}</span></span>` : '',
+    view.phoneMasked ? `<span class="hub-account-meta-row"><span class="hub-account-meta-label">${_escapeHtml(t('hub.account.phone_masked'))}</span><span class="hub-account-phone">${_escapeHtml(view.phoneMasked)}</span></span>` : '',
   ].filter(Boolean).join('');
-  const identityMetaBlock = identityMeta
-    ? `<div class="hub-account-meta">${identityMeta}</div>`
+  // 身份读取失败时明说，而不是静默退回一个掩码 ID 让用户以为昵称丢了。
+  const identityNotice = _hubSectionFailed(view, 'me')
+    ? `<div class="hub-alert" role="status">${_icon('info', 'hub-alert-icon')}${_escapeHtml(t('hub.account.identity_unavailable'))}</div>`
+    : '';
+  const identityMetaBlock = (identityMeta || identityNotice)
+    ? `<div class="hub-account-meta">${identityMeta}${identityNotice}</div>`
     : '';
 
   return `
     <div class="hub-hero hub-hero-compact">
       <div class="hub-hero-top">
         <div class="hub-hero-badge hub-hero-badge-on">${_icon('check-circle', 'hub-hero-badge-icon')}${_escapeHtml(t('hub.account.signed_in_title'))}</div>
-        ${uiButton({ label: t('hub.account.manage'), icon: 'settings', size: 'sm', className: 'hub-hero-manage', attrs: { id: 'hub-account-manage' } })}
+        ${uiButton({ label: t('common.refresh'), icon: 'refresh', size: 'sm', className: 'hub-hero-manage', attrs: { id: 'hub-account-refresh', 'aria-label': `${t('common.refresh')} ${t('hub.account.title')}` } })}
       </div>
       <div class="hub-account-line">
         <span class="hub-account-avatar is-gradient" aria-hidden="true">${_escapeHtml(initial)}</span>
@@ -305,10 +367,10 @@ function _signedInCard(status, devices, consents, displayName, loginId, phoneMas
     </div>
 
     <div class="settings-section-head">${_escapeHtml(t('hub.account.devices'))}</div>
-    <div class="hub-card hub-card-list">${deviceRows}</div>
+    <div class="hub-card hub-card-list">${devicesBody}</div>
 
     <div class="settings-section-head">${_escapeHtml(t('hub.account.consents'))}</div>
-    <div class="hub-card hub-card-list">${consentRows}</div>
+    <div class="hub-card hub-card-list">${consentsBody}</div>
 
     <div class="hub-actions">
       ${uiButton({ label: t('hub.account.nickname_edit'), size: 'sm', attrs: { id: 'hub-account-edit-name' } })}
@@ -320,72 +382,133 @@ function _signedInCard(status, devices, consents, displayName, loginId, phoneMas
 
 // ── 交互 ─────────────────────────────────────────────────────────────────
 
+/**
+ * 共享确认 / 提示。
+ *
+ * 账号页原先用 `window.confirm` / `window.alert`：在 Electron 里那是阻塞的系统
+ * 弹窗，实测评测中点「注销账号」失败后整个渲染进程无响应（CDP 的 Page.enable
+ * 都超时），只能重启应用。共享 uiConfirm / uiConfirmDanger / uiAlert 走页面内的
+ * 对话框层，可键盘操作、可换语言，也不会卡住渲染进程。
+ */
+function _hubConfirm(options) {
+  if (typeof uiConfirm !== 'function') return Promise.resolve(false);
+  return uiConfirm({ ...options, cancelLabel: (options && options.cancelLabel) || t('common.cancel') });
+}
+
+function _hubConfirmDanger(options) {
+  if (typeof uiConfirmDanger === 'function') {
+    return uiConfirmDanger({ ...options, cancelLabel: (options && options.cancelLabel) || t('common.cancel') });
+  }
+  return _hubConfirm(options);
+}
+
+function _hubAlert(message) {
+  const text = String(message || '').trim();
+  if (!text || typeof uiAlert !== 'function') return Promise.resolve();
+  return uiAlert(text);
+}
+
 function _bindSignIn(card) {
   const btn = card.querySelector('#hub-account-sign-in');
   if (!btn) return;
-  btn.addEventListener('click', async () => {
-    btn.disabled = true;
-    _setHubButtonLabel(btn, t('hub.account.signing_in'));
-    try {
-      await _invoke('hub-account.start_login');
-      // Browser flow: the deep link callback completes the login; keep the
-      // button disabled until the status refresh reflects it.
-      window.setTimeout(() => { btn.disabled = false; _setHubButtonLabel(btn, t('hub.account.sign_in')); void _renderHubAccount(); }, 800);
-    } catch (err) {
-      _hubLog.warn('hub sign-in start failed', { error: (err && err.message) || String(err) });
-      btn.disabled = false;
-      _setHubButtonLabel(btn, t('hub.account.sign_in'));
-      window.alert((err && err.message) || t('hub.account.error_start'));
-    }
-  });
+  btn.addEventListener('click', () => { void _startHubSignIn(btn, 'hub.account.sign_in'); });
 }
 
-function _bindSignedIn(card, opts) {
-  const editName = card.querySelector('#hub-account-edit-name');
-  if (editName) editName.addEventListener('click', () => _openNicknameModal(opts || {}));
-  const manage = card.querySelector('#hub-account-manage');
-  if (manage) {
-    manage.addEventListener('click', () => {
-      // 管理账号：滚动到本卡下方的设备列表（完整管理面就在设置-账号页内）。
-      const head = card.querySelector('.settings-section-head');
-      if (head && typeof head.scrollIntoView === 'function') {
-        head.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      }
+/** 打开浏览器登录页；未登录卡与「会话已失效」卡共用。 */
+async function _startHubSignIn(btn, restoreKey) {
+  if (!btn || btn.disabled) return;
+  const settleKey = restoreKey || 'hub.account.sign_in';
+  btn.disabled = true;
+  _setHubButtonLabel(btn, t('hub.account.signing_in'));
+  try {
+    await _invoke('hub-account.start_login');
+    // Browser flow: the deep link callback completes the login; keep the
+    // button disabled until the status refresh reflects it.
+    window.setTimeout(() => {
+      btn.disabled = false;
+      _setHubButtonLabel(btn, t(settleKey));
+      void _renderHubAccount();
+    }, 800);
+  } catch (err) {
+    _hubLog.warn('hub sign-in start failed', { error: (err && err.message) || String(err) });
+    btn.disabled = false;
+    _setHubButtonLabel(btn, t(settleKey));
+    await _hubAlert((err && err.message) || t('hub.account.error_start'));
+  }
+}
+
+async function _hubSignOut() {
+  const ok = await _hubConfirm({
+    message: t('hub.account.sign_out_confirm'),
+    okLabel: t('hub.account.sign_out'),
+  });
+  if (!ok) return;
+  try {
+    await _invoke('hub-account.logout');
+    await _renderHubAccount();
+  } catch (err) {
+    _hubLog.warn('hub sign-out failed', { error: (err && err.message) || String(err) });
+    await _hubAlert((err && err.message) || t('hub.account.error_sign_out'));
+  }
+}
+
+function _bindSessionInvalid(card) {
+  const relogin = card.querySelector('#hub-account-relogin');
+  if (relogin) relogin.addEventListener('click', () => { void _startHubSignIn(relogin, 'hub.account.relogin'); });
+  const signOut = card.querySelector('#hub-account-sign-out');
+  if (signOut) signOut.addEventListener('click', () => { void _hubSignOut(); });
+}
+
+function _bindSignedIn(card, view) {
+  const refresh = card.querySelector('#hub-account-refresh');
+  if (refresh) {
+    refresh.addEventListener('click', () => {
+      if (refresh.disabled) return;
+      refresh.disabled = true;
+      card.querySelectorAll('[data-hub-retry]').forEach((btn) => { btn.disabled = true; });
+      void _renderHubAccount();
     });
   }
 
-  const signOut = card.querySelector('#hub-account-sign-out');
-  if (signOut) {
-    signOut.addEventListener('click', async () => {
-      if (!window.confirm(t('hub.account.sign_out_confirm'))) return;
-      try {
-        await _invoke('hub-account.logout');
-        await _renderHubAccount();
-      } catch (err) {
-        _hubLog.warn('hub sign-out failed', { error: (err && err.message) || String(err) });
-        window.alert((err && err.message) || t('hub.account.error_sign_out'));
-      }
+  // 读失败的分段：就地重试，而不是让用户重开设置页（旧实现直接画成空列表）。
+  card.querySelectorAll('[data-hub-retry]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (btn.disabled) return;
+      btn.disabled = true;
+      void _renderHubAccount();
     });
-  }
+  });
+
+  const editName = card.querySelector('#hub-account-edit-name');
+  if (editName) editName.addEventListener('click', () => _openNicknameModal(view || {}));
+
+  const signOut = card.querySelector('#hub-account-sign-out');
+  if (signOut) signOut.addEventListener('click', () => { void _hubSignOut(); });
 
   // 注销入口：进入 P3394 注销流程（影响说明 → 重新认证 → 二次确认 → 一次性回执）。
   const del = card.querySelector('#hub-account-delete');
   if (del) {
     del.addEventListener('click', () => {
-      void _startDeletionFlow(card, opts || {});
+      void _startDeletionFlow(card, view || {});
     });
   }
 
   card.querySelectorAll('[data-hub-revoke-device]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const deviceId = btn.dataset.hubRevokeDevice;
-      if (!deviceId || !window.confirm(t('hub.account.revoke_confirm'))) return;
+      if (!deviceId) return;
+      const ok = await _hubConfirmDanger({
+        title: t('hub.account.revoke'),
+        message: t('hub.account.revoke_confirm'),
+        dangerLabel: t('hub.account.revoke'),
+      });
+      if (!ok) return;
       try {
         await _invoke('hub-account.revoke_device', { device_id: deviceId });
         await _renderHubAccount();
       } catch (err) {
         _hubLog.warn('hub device revoke failed', { error: (err && err.message) || String(err) });
-        window.alert((err && err.message) || t('hub.account.error_revoke'));
+        await _hubAlert((err && err.message) || t('hub.account.error_revoke'));
       }
     });
   });
@@ -401,7 +524,7 @@ function _bindSignedIn(card, opts) {
         await _renderHubAccount();
       } catch (err) {
         _hubLog.warn('hub consent update failed', { error: (err && err.message) || String(err) });
-        window.alert((err && err.message) || t('hub.account.error_consent'));
+        await _hubAlert((err && err.message) || t('hub.account.error_consent'));
       }
     });
   });
@@ -600,7 +723,9 @@ async function _startDeletionFlow(card, opts) {
     impact = res.impact;
   } catch (err) {
     _hubLog.warn('hub deletion impact load failed', { error: (err && err.message) || String(err) });
-    window.alert((err && err.message) || t('hub.account.error_delete'));
+    await _hubAlert((err && err.message) || t('hub.account.error_delete'));
+    // 失败可能是会话已失效：重绘一次让页面落到「重新登录」态，而不是停在原地。
+    await _renderHubAccount();
     return;
   }
   _deletionCtx = {
@@ -681,7 +806,7 @@ async function _performDeletion(card, ctx) {
     _stopDeletionCountdown();
     _deletionCtx = null;
     // 一次性退出回执（DEL-04）：之后直接呈现普通未登录状态，无注销专属页面。
-    window.alert(t('hub.account.deletion_receipt', { deadline: _formatTime(deletion.reversal_deadline_at) }));
+    await _hubAlert(t('hub.account.deletion_receipt', { deadline: _formatTime(deletion.reversal_deadline_at) }));
     await _renderHubAccount();
   } catch (err) {
     ctx.busy = false;

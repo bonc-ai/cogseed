@@ -22,18 +22,14 @@ import type {
   DeltaStatus,
   DeltaTarget,
 } from './types';
+import { resolveHome } from './home-aliases';
 
 export const DELTA_ID_PREFIX = 'delta-';
 export const MAX_DELTA_TEXT = 2000;
 
 const HOMES: ReadonlySet<string> = new Set<ContentHome>([
-  'cognition',
-  'personal_fact',
-  'rule',
-  'template',
-  'method',
-  'task_local',
-  'experience',
+  'ontology',
+  'skill',
 ]);
 const OPS: ReadonlySet<string> = new Set<DeltaOp>(['add', 'update', 'remove', 'set']);
 const ORIGINS: ReadonlySet<string> = new Set<DeltaOrigin>([
@@ -46,7 +42,7 @@ const ORIGINS: ReadonlySet<string> = new Set<DeltaOrigin>([
 ]);
 const STATUSES: ReadonlySet<string> = new Set<DeltaStatus>(['proposed', 'applied', 'rejected', 'rolled_back']);
 
-/** 内置六家（缺省已知集）；文档级注册表的家经 knownHomes 放行（自定义家）。 */
+/** 内置两家（缺省已知集）；文档级注册表的家经 knownHomes 放行（自定义家）。 */
 export const BUILTIN_HOMES: ReadonlySet<string> = HOMES;
 
 function sha256Hex(input: string, length = 24): string {
@@ -132,9 +128,12 @@ export function validateDelta(value: unknown, knownHomes: ReadonlySet<string> = 
   if (typeof delta.status !== 'string' || !STATUSES.has(delta.status)) return { ok: false, reason: 'status 非法' };
   const target = delta.target;
   if (!target || typeof target !== 'object' || Array.isArray(target)) return { ok: false, reason: '缺 target' };
-  if (typeof target.home !== 'string' || !knownHomes.has(target.home)) {
-    return { ok: false, reason: 'target.home 非法' };
-  }
+  const rawHome = typeof target.home === 'string' ? target.home.trim() : '';
+  const resolvedHome = resolveHome(rawHome);
+  if (resolvedHome === 'retired') return { ok: false, reason: 'target.home 已退役' };
+  const home = resolvedHome ?? rawHome;
+  if (!home || !knownHomes.has(home)) return { ok: false, reason: 'target.home 非法' };
+  const normalizedTarget: DeltaTarget = { ...target, home: home as ContentHome };
   if (typeof delta.idempotencyKey !== 'string' || !delta.idempotencyKey.startsWith(DELTA_ID_PREFIX)) {
     return { ok: false, reason: '幂等键缺失或前缀错误' };
   }
@@ -145,5 +144,5 @@ export function validateDelta(value: unknown, knownHomes: ReadonlySet<string> = 
   if (!isTextOrNull(delta.before) || !isTextOrNull(delta.after)) return { ok: false, reason: 'before/after 必须是文本或空' };
   if (String(delta.after ?? '').length > MAX_DELTA_TEXT) return { ok: false, reason: 'after 超过 2000 字' };
   if (delta.op !== 'remove' && !String(delta.after ?? '').trim()) return { ok: false, reason: '非删除操作必须有 after 内容' };
-  return { ok: true, delta: delta as CognitionDelta };
+  return { ok: true, delta: { ...(delta as CognitionDelta), target: normalizedTarget } };
 }

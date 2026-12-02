@@ -265,11 +265,15 @@ describe('diagnose-local-agents: expected-config snapshot comparison', () => {
 
 describe('diagnose-local-agents: constant registry stays in sync with the app', () => {
   it('knows every CLI, its binary name, and its env override key', () => {
-    expect(Object.keys(BIN_NAMES)).toEqual(['claude', 'codex', 'openclaw', 'opencode', 'hermes', 'workbuddy', 'gemini', 'aider']);
+    expect(Object.keys(BIN_NAMES)).toEqual(['claude', 'codex', 'openclaw', 'opencode', 'hermes', 'workbuddy', 'dsh', 'zcode', 'gemini', 'aider']);
     expect(BIN_NAMES.claude).toBe('claude');
     expect(BIN_NAMES.workbuddy).toBe('codebuddy');
+    expect(BIN_NAMES.dsh).toBe('dsh');
+    expect(BIN_NAMES.zcode).toBe('zcode.cjs');
     expect(ENV_KEYS.claude).toBe('COGSEED_CLAUDE_PATH');
     expect(ENV_KEYS.workbuddy).toBe('COGSEED_WORKBUDDY_PATH');
+    expect(ENV_KEYS.dsh).toBe('COGSEED_DSH_PATH');
+    expect(ENV_KEYS.zcode).toBe('COGSEED_ZCODE_PATH');
     expect(ENV_KEYS.gemini).toBe('COGSEED_GEMINI_PATH');
     expect(ENV_KEYS.aider).toBe('COGSEED_AIDER_PATH');
   });

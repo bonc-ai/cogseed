@@ -21,7 +21,7 @@ const root = path.join(__dirname, '../..');
 // 读取源同步迁移。
 const bindings = fs.readFileSync(path.join(root, 'src/renderer/modules/cognition-assets/core.js'), 'utf8');
 const capabilities = fs.readFileSync(path.join(root, 'src/main/features/recall/candidate-capabilities.ts'), 'utf8');
-const promotion = fs.readFileSync(path.join(root, 'src/main/features/recall/formal-assets/promotion.ts'), 'utf8');
+const promotion = fs.readFileSync(path.join(root, 'src/main/features/cognition/candidate-rules.ts'), 'utf8');
 const locales = Object.fromEntries(['zh', 'en', 'ja', 'pt'].map((name) => [
   name,
   JSON.parse(fs.readFileSync(path.join(root, `src/renderer/locales/${name}.json`), 'utf8')) as Record<string, string>,

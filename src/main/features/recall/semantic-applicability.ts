@@ -2,7 +2,7 @@
  * no verdict can broaden scope, revive a source or authorize an operation. */
 import { z } from 'zod';
 import { prompts } from '../../prompts/loader';
-import { readAbilityAsset } from './asset-service';
+import { readKnowledgeRecord } from '../cognition/knowledge-service';
 import { runRecallCaptureModel } from './capture-model-routing';
 import { readRecallCaptureSettings } from './capture-settings';
 import { resolveRecallCaptureModelCandidates } from './capture-model-selection';
@@ -106,7 +106,7 @@ export async function assessSemanticApplicability(userId: string, task: string, 
   if (!batch.length) return { decisions: [], unassessed };
   const unchanged = async () => {
     for (const asset of batch) {
-      const current = await readAbilityAsset(userId, asset.id);
+      const current = await readKnowledgeRecord(userId, asset.id);
       if (JSON.stringify(current) !== JSON.stringify(asset)
         || !(await filterRecallAssetsForAgentRead(userId, [current], { ...context, taskText: task })).length) throw new Error('semantic selection snapshot changed');
     }

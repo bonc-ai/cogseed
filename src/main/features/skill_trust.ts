@@ -29,7 +29,7 @@ import * as path from 'node:path';
 import { userLocalRoot } from '../paths';
 import { safeId, writeTextAtomicSync, nowIso, readJsonSync } from '../storage';
 import { skillIdToFileStem, fileStemToSkillId } from './skill_id';
-import { securityNotableOf } from './skill_verdict';
+import { securityNotableOf, securityVerdictOf, type SecurityVerdict } from './skill_verdict';
 import { createLogger } from '../logger';
 import { VALIDATOR_VERSION } from '../quality';
 import { marketplaceContentTreeHash } from '../util/marketplace-tree-hash';
@@ -206,6 +206,19 @@ export interface SecurityReceipt {
   userOverride?: {
     outcome: string;
     at: number;
+    /**
+     * When the override stops applying, as epoch ms. Absent = no expiry.
+     *
+     * Install-time overrides are written without it (the user accepted that
+     * payload at that moment). Overrides granted *after* the fact — a skill
+     * already installed and then refused, typically after a ruleset upgrade —
+     * carry one, because "this is a false positive" is a claim with a shelf
+     * life: the rules will change, and a permanent waiver would outlive the
+     * evidence it was based on.
+     */
+    expiresAt?: number;
+    /** Why the user waived the refusal. Free text, capped, shown in the UI. */
+    reason?: string;
   };
   /**
    * What the import path removed before scanning, when that changed coverage.
@@ -256,6 +269,11 @@ export type StaleReason =
   // profile above, and a receipt records it as `rulesetVersion`. Kept separate so
   // an audit can tell which of the two moved.
   | 'scanner_ruleset_changed'
+  // A blocked receipt whose scanner build has moved on: the rules that refused
+  // it are not the rules that would refuse it today, and a false positive fixed
+  // in the engine would otherwise keep the skill blocked forever ("重新检查"
+  // short-circuits on a hash-valid receipt).
+  | 'scanner_upgraded'
   // A blocked receipt written before `verdictSource` existed: one rescan fills it
   // in so the UI can name the check that refused the skill.
   | 'blocked_source_missing'
@@ -293,6 +311,16 @@ export function currentRuleProfile(): string {
  * same reason (`_isScannerAbsentByBuild`). A failure here yields `''`, which
  * callers must read as "unknown" and skip — never as "changed".
  */
+function currentScannerVersion(): string {
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports, global-require
+    const adapter = require('./security/sentry-adapter') as { currentScannerVersion?: () => string };
+    return adapter.currentScannerVersion?.() || '';
+  } catch {
+    return '';
+  }
+}
+
 function currentScannerRulesetVersion(): string {
   try {
     // eslint-disable-next-line @typescript-eslint/no-require-imports, global-require
@@ -525,7 +553,18 @@ function _readUserOverride(raw: unknown): { userOverride?: SecurityReceipt['user
   if (typeof o.outcome !== 'string' || !o.outcome) return {};
   const at = typeof o.at === 'number' && Number.isFinite(o.at) && o.at > 0 ? o.at : 0;
   if (!at) return {};
-  return { userOverride: { outcome: o.outcome.slice(0, 64), at } };
+  const expiresAt = typeof o.expiresAt === 'number' && Number.isFinite(o.expiresAt) && o.expiresAt > at
+    ? o.expiresAt : undefined;
+  const reason = typeof o.reason === 'string' && o.reason.trim()
+    ? o.reason.trim().slice(0, 200) : undefined;
+  return {
+    userOverride: {
+      outcome: o.outcome.slice(0, 64),
+      at,
+      ...(expiresAt ? { expiresAt } : {}),
+      ...(reason ? { reason } : {}),
+    },
+  };
 }
 
 function _readNormalization(raw: unknown): { normalization?: SecurityReceipt['normalization'] } {
@@ -878,6 +917,21 @@ export function isReceiptStale(
   if (scannerRuleset && receipt.rulesetVersion && receipt.rulesetVersion !== scannerRuleset) {
     return { stale: true, reason: 'scanner_ruleset_changed' };
   }
+  // 被拒的回执在**引擎升级**后必须重判，只对 blocked 生效。
+  //
+  // 为什么只对 blocked：一条误报被修掉之后，旧回执会让技能永久停在「已拦截」，
+  // 而「重新检查」会因为回执哈希仍然有效而短路成「结论已是最新」——修好的引擎
+  // 永远追不上它自己写下的判定。反过来，通过的回执不需要为一次规则收紧重扫，
+  // 否则每次引擎升级都要把整个技能库重扫一遍（实测 98 个技能 × ~0.6s，且发生在
+  // 打开页面 / 构建技能目录的路径上）。
+  if (receipt.decision === 'blocked' && receipt.scanner === 'deep'
+      && receipt.scannerVersion) {
+    const engine = currentScannerVersion();
+    // 未知（读不到版本文件）按「没变」处理：把它当变更会让整库反复重扫。
+    if (engine && engine !== receipt.scannerVersion) {
+      return { stale: true, reason: 'scanner_upgraded' };
+    }
+  }
   return { stale: false, reason: null };
 }
 
@@ -932,11 +986,22 @@ export interface ReceiptForDisplay extends SecurityReceipt {
    * security finding is worse than showing a bookkeeping one.
    */
   securityNotable: boolean;
+  /**
+   * The receipt resolved into the one verdict every surface renders.
+   *
+   * Computed here rather than in the renderer because the page, the skills
+   * library and the detail drawer each used to derive it separately, and they
+   * disagreed: a refused skill read "已拦截" in the table, "可以使用" in the
+   * drawer, and "未通过安检" on its card at the same time.
+   */
+  verdict: SecurityVerdict;
 }
 
 export function listReceiptsForDisplay(uid: string): ReceiptForDisplay[] {
+  const now = Date.now();
   return listReceipts(uid).map((receipt) => ({
     ...receipt,
     securityNotable: securityNotableOf(receipt),
+    verdict: securityVerdictOf(receipt, now),
   }));
 }

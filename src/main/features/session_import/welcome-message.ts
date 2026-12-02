@@ -23,7 +23,7 @@
 
 import { createLogger } from '../../logger';
 import { hasConfiguredModel } from '../auth';
-import { listAbilityAssets } from '../recall/asset-service';
+import { listKnowledgeRecords } from '../cognition/knowledge-service';
 import { getSpace } from '../spaces';
 import { getRoleTemplateCatalogEntry } from '../personal_ontology_contract';
 import { listSkills } from '../skills';
@@ -153,7 +153,7 @@ async function confirmedAssetDetails(
   userId: string,
 ): Promise<{ personal: Array<{ name: string; version?: string }>; ability: Array<{ name: string; version?: string }> }> {
   try {
-    const assets = await listAbilityAssets(userId);
+    const assets = await listKnowledgeRecords(userId);
     const active = assets.filter((a) => a.status === 'active');
     const brief = (a: { title?: string; version?: string }) => ({ name: a.title || '未命名资产', version: a.version });
     return {

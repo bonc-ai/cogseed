@@ -181,7 +181,8 @@ describe('对话内「本轮资产检索与带入状态」卡（引用卡＋投�
     await withoutIcons.context.window.mountRecallProjectionCard(withoutIcons.host, { projectionId: 'proj-a' }, { cid: 'cid-a', onlyModelSelected: true });
     expect(withoutIcons.host.innerHTML).not.toContain('chat-recall-citations-icon');
     // 降级不能顺手把卡也弄丢：标题、行与撤销口照旧
-    expect(withoutIcons.host.innerHTML).toContain('本轮资产检索与带入状态');
+    // 卡标题按 2026-09-28 合并命名：本次关联的知识。
+    expect(withoutIcons.host.innerHTML).toContain('本次关联的知识');
     expect(withoutIcons.host.innerHTML).toContain('data-asset-citation="asset-a"');
     expect(withoutIcons.host.innerHTML).toContain('data-recall-projection-revoke');
   });

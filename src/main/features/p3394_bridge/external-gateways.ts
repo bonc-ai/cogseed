@@ -21,6 +21,8 @@ import { DEFAULT_USER_WORKSPACE } from '../../paths';
 import { P3394PeerRegistry } from './registry';
 import { getP3394BridgeInfo } from './app-wiring';
 import { detectOne } from '../local_agents/registry';
+import { resolveZcodeProviderEnv } from '../local_agents/zcode_provider';
+import { ensureDshHeadlessOverlay } from '../local_agents/dsh_route_overlay';
 import { killProcessTree } from '../local_agents/backends/base';
 // GUI-launched apps inherit a minimal PATH; the managed gateway's children
 // (e.g. `codebuddy` via a bare preset name) need the same conventional
@@ -165,6 +167,17 @@ const CLI_TO_PRESET: Record<string, { preset: string; id: string }> = {
   opencode: { preset: 'opencode', id: 'opencode' },
   hermes: { preset: 'hermes', id: 'hermes' },
   workbuddy: { preset: 'workbuddy', id: 'workbuddy' },
+  // DeepSeek Harness: one-shot `dsh headless` per turn, plus an argv overlay
+  // (P3394_AGENT_CLI_ARGS) that restores its credential store — see
+  // dshHeadlessArgs below.
+  dsh: { preset: 'dsh', id: 'dsh' },
+  // ZCode: one-shot `zcode -p` per turn, plain-text stdout (default output
+  // format). Text mode streams the reply naturally through the sscli-shim's
+  // delta channel; session continuity rides the shim's transcript replay
+  // (the sessionId is only visible in json/stream-json output, which the
+  // generic shim does not parse — no resume registration, same posture as
+  // gemini/aider).
+  zcode: { preset: 'zcode', id: 'zcode' },
   gemini: { preset: 'gemini', id: 'gemini' },
   aider: { preset: 'aider', id: 'aider' },
 };
@@ -199,8 +212,30 @@ export function runtimeModeForCli(cli: string): string | undefined {
   if (key === 'codex') return undefined;
   // claude 的 stream-json 包装器不依赖 shim，shim 关闭也保留 sscli。
   if (key === 'claude') return 'sscli';
+  // DeepSeek Harness 走 oneshot：它的 argv 模板带一个绝对路径
+  // （--patch 覆盖层），sscli-shim 按单个空格裸切参数，带空格的安装路径
+  // （C:\Program Files\…）会被切碎；网关自身的 splitArgs 是引号感知的。
+  if (key === 'dsh') return undefined;
   if (!sscliShimEnabled || sscliExcludeHas(key)) return undefined;
   return 'sscli';
+}
+
+/** DeepSeek Harness 的 oneshot argv 模板。
+ *
+ *  `dsh headless` 的官方预设显式关闭了托管凭据存储（凭据/授权/账号三行
+ *  disabled: true），而且它跑的是 base 组合的模型路由——与 GUI 桌面 profile
+ *  的 `agent-default-model` 常常不是同一条（真机：GUI 走内网 VIP 代理，headless
+ *  仍指向公网 API key 路由，于是同一个用户在 GUI 能用、headless 报 AUTH 401）。
+ *  覆盖层由 `ensureDshHeadlessOverlay()` 现算：恢复凭据存储 + 继承 GUI 的模型
+ *  路由行（只复制 apiKeyEnv 引用，绝不下沉字面量密钥）。路径带引号：网关侧
+ *  splitArgs 是引号感知的，Windows 的 `C:\Program Files\…` 才能整体作为一个
+ *  参数。覆盖层拿不到时退回裸模板，行为等同"该版本不支持"。 */
+function dshHeadlessArgs(): string {
+  try {
+    const overlay = ensureDshHeadlessOverlay().path;
+    if (overlay) return `headless --patch "${overlay}" {message}`;
+  } catch { /* fall through to the bare template */ }
+  return 'headless {message}';
 }
 
 interface GatewayStateFile { schema_version: number; gateways: Array<Omit<P3394ExternalGatewayState, 'running'>> }
@@ -377,6 +412,17 @@ async function doStartExternalGateway(input: {
   }
   if (!cliPath) return { ok: false, error: 'p3394_cli_not_found: ' + cli };
 
+  // ZCode: the bundled CLI cannot find its own provider config, and the
+  // gateway env is the only channel a per-turn CLI child inherits. Resolve the
+  // pair now (it is per-install, not per-turn) so a missing login fails the
+  // start with one actionable sentence instead of every turn dying in 0.3s on
+  // `无法定位 CLI ZCode Built-in Provider Config`. An explicit env pair wins in
+  // the resolver, so a wrapper-provided setup still works.
+  const zcodeProvider = mapping.preset === 'zcode' ? resolveZcodeProviderEnv({ binPath: cliPath }) : null;
+  if (zcodeProvider?.error) {
+    return { ok: false, error: 'zcode_provider_config_missing: ' + zcodeProvider.error };
+  }
+
   // 自定义参数模板声明（agent 记录的 runtime.model_args / effort_args）——
   // 「任意外接智能体接入即可控」的声明通道：spawn 时注入网关 env（覆盖
   // 进程级同名值）。动态 import 避免 agents ↔ bridge 循环依赖；读取失败
@@ -450,6 +496,10 @@ async function doStartExternalGateway(input: {
     P3394_AGENT_ALIAS: alias,
     // 检测到的 CLI 绝对路径优先于 PATH（GUI 启动的 app 看不到 shell PATH）。
     P3394_AGENT_CLI: cliPath,
+    // ZCode：bundle 内 CLI 的 provider 配置查找路径对桌面安装不成立，桌面端
+    // 会替 CLI 子进程注入这一对；网关进程是 per-CLI 长驻的，必须原样继承给
+    // shim → 每轮 CLI，否则每个回合约 0.3 秒即退（见 zcode_provider.ts）。
+    ...(zcodeProvider && !zcodeProvider.error ? zcodeProvider.env : {}),
     // WorkBuddy 5.8.x 发布的是"lite"包：`bin/codebuddy` 的完整模式会 require
     // `../dist/codebuddy`，而 lite 包不含该文件（已对照官方 DMG 核实），于是网关
     // 回合直接 MODULE_NOT_FOUND。若同目录的 lite 入口存在，就直接用 node 驱动它，
@@ -457,7 +507,19 @@ async function doStartExternalGateway(input: {
     ...(mapping.preset === 'workbuddy' && workbuddyLite
       ? { P3394_AGENT_CLI: 'node', P3394_AGENT_CLI_ARGS: workbuddyLite + ' -p {message}' }
       : {}),
+    // DeepSeek Harness：`dsh headless` 每轮一次 spawn，模板带凭据存储覆盖层
+    // （headless 预设默认禁用托管凭据，见 dshHeadlessArgs）。
+    ...(mapping.preset === 'dsh' ? { P3394_AGENT_CLI_ARGS: dshHeadlessArgs() } : {}),
     P3394_HEARTBEAT_MS: '30000',
+    // 决策 2（B 线）两段式：`P3394_AGENT_TIMEOUT_MS` 是「本轮还在聊」的上限，
+    // 不是任务上限。打开后网关在 8 分钟到点时不 SIGTERM 一次性 CLI，而是把它
+    // 提升为后台作业（阶段一回 accepted，阶段二把真实结果推回 reply_endpoint，
+    // 宿主 `deliverBackgroundResult` 落回同一会话）。此前没人打开这个开关，
+    // 于是任何超过 8 分钟的外接回合都被杀掉，前端只能报「运行失败」。
+    // 回滚开关：COGSEED_P3394_PROMOTE_ON_DEADLINE=0 恢复硬截止。
+    ...(String(process.env.COGSEED_P3394_PROMOTE_ON_DEADLINE ?? '1') !== '0'
+      ? { P3394_PROMOTE_ON_DEADLINE: '1' }
+      : {}),
     // sscli 主导：声明过的 CLI 走 sscli 路径（claude → stream-json 包装器）。
     // sscli 主导（G-35）：任意 CLI（含未知名自接）默认经 shim 走 sscli。
     ...(runtimeModeForCli(cli) ? { P3394_AGENT_MODE: runtimeModeForCli(cli) } : {}),

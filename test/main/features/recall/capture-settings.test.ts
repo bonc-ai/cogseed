@@ -34,21 +34,21 @@ afterEach(() => {
 });
 
 describe('Recall capture settings', () => {
-  it.each([false, true])('retires legacy stock scope %s while preserving the discovery switch and approval grant', async (legacyScope) => {
+  it.each([false, true])('retires legacy stock scope %s while preserving the discovery switch', async (legacyScope) => {
     const store = await import('../../../../src/main/features/recall/store');
-    const granted = await updateRecallCaptureSettings('capture-user', { autoApproval: true });
-    expect(granted).not.toHaveProperty('stockOrganizationEnabled');
+    const base = await updateRecallCaptureSettings('capture-user', { enabled: false });
     await store.writeRecallJsonRecord('capture-user', 'capture-settings', 'settings', {
-      ...granted, enabled: false, stockOrganizationEnabled: legacyScope,
+      ...base, enabled: false, stockOrganizationEnabled: legacyScope,
     });
     const loaded = await readRecallCaptureSettings('capture-user');
-    expect(loaded).toMatchObject({ enabled: false, autoApproval: true, autoApprovalEpoch: granted.autoApprovalEpoch });
+    expect(loaded).toMatchObject({ enabled: false, autoApproval: false });
     expect(loaded).not.toHaveProperty('stockOrganizationEnabled');
     await updateRecallCaptureSettings('capture-user', { nightlyStart: '01:00' });
     const persisted = await store.readRecallJsonRecord('capture-user', 'capture-settings', 'settings');
-    expect(persisted).toMatchObject({ enabled: false, autoApproval: true, autoApprovalEpoch: granted.autoApprovalEpoch });
+    expect(persisted).toMatchObject({ enabled: false, autoApproval: false });
     expect(persisted).not.toHaveProperty('stockOrganizationEnabled');
     await expect(updateRecallCaptureSettings('capture-user', { stockOrganizationEnabled: true } as never)).rejects.toThrow(/field/);
+    await expect(updateRecallCaptureSettings('capture-user', { autoApproval: true })).rejects.toThrow(/retired/);
   });
 
   it('defaults to nightly capture with a ten-minute quiet period and persists a validated manual policy', async () => {
@@ -142,41 +142,36 @@ describe('Recall capture settings', () => {
     await expect(updateRecallCaptureSettings('capture-user', { reviewPolicy: 'auto' })).rejects.toThrow(/automatic approval/);
   });
 
-  it('defaults automatic confirmation off and creates a fresh explicit grant only on opt-in', async () => {
+  it('keeps automatic confirmation retired', async () => {
     expect((await readRecallCaptureSettings('capture-user')).autoApproval).toBe(false);
-    const enabled = await updateRecallCaptureSettings('capture-user', { autoApproval: true });
-    expect(enabled.autoApproval).toBe(true);
-    expect(enabled.autoApprovalPolicyVersion).toBe(2);
-    expect(enabled.autoApprovalEpoch).toMatch(/^[a-f0-9-]{36}$/);
-    const unchanged = await updateRecallCaptureSettings('capture-user', { nightlyStart: '01:00' });
-    expect(unchanged.autoApprovalEpoch).toBe(enabled.autoApprovalEpoch);
-    await updateRecallCaptureSettings('capture-user', { autoApproval: false });
-    const enabledAgain = await updateRecallCaptureSettings('capture-user', { autoApproval: true });
-    expect(enabledAgain.autoApprovalEpoch).not.toBe(enabled.autoApprovalEpoch);
+    await expect(updateRecallCaptureSettings('capture-user', { autoApproval: true })).rejects.toThrow(/retired/);
+    await expect(updateRecallCaptureSettings('capture-user', { autoApproval: 'yes' } as never)).rejects.toThrow(/auto approval/);
     for (const executionPolicy of ['manual', 'smart', 'immediate'] as const) {
       await expect(updateRecallCaptureSettings('capture-user', { executionPolicy })).rejects.toThrow(/only nightly/);
     }
     const store = await import('../../../../src/main/features/recall/store');
+    const current = await readRecallCaptureSettings('capture-user');
     await store.updateRecallJsonRecord('capture-user', 'capture-settings', 'settings', () => ({
-      ...enabled, autoApproval: true, autoApprovalPolicyVersion: undefined, reviewPolicy: 'auto', executionPolicy: 'manual',
+      ...current, autoApproval: true, autoApprovalPolicyVersion: 2, autoApprovalEpoch: 'legacy-epoch', reviewPolicy: 'auto', executionPolicy: 'manual',
     }));
     await expect(readRecallCaptureSettings('capture-user')).resolves.toMatchObject({
       autoApproval: false, executionPolicy: 'nightly', reviewPolicy: 'manual',
     });
-    await expect(updateRecallCaptureSettings('capture-user', { autoApproval: 'yes' } as never)).rejects.toThrow(/auto approval/);
   });
 
   it('preserves a legacy manual opt-out until the user explicitly enables nightly capture', async () => {
     const store = await import('../../../../src/main/features/recall/store');
-    const initial = await updateRecallCaptureSettings('capture-user', { autoApproval: true });
-    await store.writeRecallJsonRecord('capture-user', 'capture-settings', 'settings', { ...initial, enabled: true, executionPolicy: 'manual' });
-    expect(await readRecallCaptureSettings('capture-user')).toMatchObject({ enabled: false, executionPolicy: 'nightly' });
+    const initial = await updateRecallCaptureSettings('capture-user', { enabled: true });
+    await store.writeRecallJsonRecord('capture-user', 'capture-settings', 'settings', {
+      ...initial, enabled: true, executionPolicy: 'manual', autoApproval: true, autoApprovalEpoch: 'legacy-epoch',
+    });
+    expect(await readRecallCaptureSettings('capture-user')).toMatchObject({ enabled: false, executionPolicy: 'nightly', autoApproval: false });
     const changed = await updateRecallCaptureSettings('capture-user', { modelCandidates: [{ provider: 'configured', model: 'replacement' }] });
     expect(changed.enabled).toBe(false);
     expect((await readRecallCaptureSettings('capture-user')).enabled).toBe(false);
     const enabled = await updateRecallCaptureSettings('capture-user', { enabled: true, executionPolicy: 'nightly' });
     expect(enabled.enabled).toBe(true);
-    expect(enabled.autoApprovalEpoch).not.toBe(initial.autoApprovalEpoch);
+    expect(enabled.autoApproval).toBe(false);
     expect((await readRecallCaptureSettings('capture-user')).enabled).toBe(true);
   });
 
@@ -202,27 +197,4 @@ describe('Recall capture settings', () => {
     expect(next.getMinutes()).toBe(0);
   });
 
-  it('migrates the retired inspection switch without minting a new auto-approval grant', async () => {
-    const store = await import('../../../../src/main/features/recall/store');
-    await updateRecallCaptureSettings('capture-user', { autoApproval: true });
-    await updateRecallCaptureSettings('capture-user', { enabled: false });
-    const before = await readRecallCaptureSettings('capture-user');
-    expect(before.enabled).toBe(false);
-    expect(before.autoApprovalEpoch).toBeTruthy();
-    await store.writeRecallJsonRecord('capture-user', 'inspection-settings', 'settings', {
-      schemaVersion: 1, ownerId: 'capture-user', id: 'settings', enabled: true,
-      dismissedFindingKeys: ['outdated:legacy'], deferredFindingKeys: [], updatedAt: new Date().toISOString(),
-    } as never);
-
-    const { migrateUnifiedDiscoverySettings } = await import('../../../../src/main/features/recall/capture-settings');
-    await migrateUnifiedDiscoverySettings('capture-user');
-    const after = await readRecallCaptureSettings('capture-user');
-    expect(after.enabled).toBe(true);
-    expect(after.autoApprovalEpoch).toBe(before.autoApprovalEpoch);
-    expect(after.autoApproval).toBe(true);
-
-    // Marker makes the migration one-shot.
-    await migrateUnifiedDiscoverySettings('capture-user');
-    expect((await readRecallCaptureSettings('capture-user')).autoApprovalEpoch).toBe(after.autoApprovalEpoch);
-  });
 });

@@ -69,12 +69,12 @@ describe('resolve 统一读：库优先遮蔽', () => {
   it('库内同槽断言遮蔽旧值；无组断言按字段名遮蔽；无关旧值保留', async () => {
     fixtures.state.storeObjects = {
       'co-bank': {
-        id: 'co-bank', kind: 'assertion', home: 'personal_fact', title: '银行卡号', statement: '6222-库内新值',
+        id: 'co-bank', kind: 'assertion', home: 'ontology', title: '银行卡号', statement: '6222-库内新值',
         origin: 'import', status: 'active', version: 2, createdAt: '2026-10-01T00:00:00Z', updatedAt: '2026-10-01T00:00:00Z',
         groupId: 'g1', fieldName: '银行卡号',
       },
       'co-city': {
-        id: 'co-city', kind: 'assertion', home: 'personal_fact', title: '城市', statement: '北京',
+        id: 'co-city', kind: 'assertion', home: 'ontology', title: '城市', statement: '北京',
         origin: 'user', status: 'active', version: 1, createdAt: '2026-10-01T00:00:00Z', updatedAt: '2026-10-01T00:00:00Z',
         fieldName: '城市',
       },
@@ -91,7 +91,7 @@ describe('resolve 统一读：库优先遮蔽', () => {
   it('deleted 库对象不参与遮蔽', async () => {
     fixtures.state.storeObjects = {
       'co-bank': {
-        id: 'co-bank', kind: 'assertion', home: 'personal_fact', title: '银行卡号', statement: '已删',
+        id: 'co-bank', kind: 'assertion', home: 'ontology', title: '银行卡号', statement: '已删',
         origin: 'import', status: 'deleted', deletedAt: '2026-10-01T00:00:00Z', version: 2,
         createdAt: '2026-10-01T00:00:00Z', updatedAt: '2026-10-01T00:00:00Z', groupId: 'g1', fieldName: '银行卡号',
       },
@@ -106,17 +106,17 @@ describe('resolve 统一读：库优先遮蔽', () => {
     // 但槽位已归统一库——迁移前的旧值不能趁机复活；只有 deleted 释放槽位。
     fixtures.state.storeObjects = {
       'co-paused': {
-        id: 'co-paused', kind: 'assertion', home: 'personal_fact', title: '银行卡号', statement: '已暂停值',
+        id: 'co-paused', kind: 'assertion', home: 'ontology', title: '银行卡号', statement: '已暂停值',
         origin: 'import', status: 'paused', version: 2, createdAt: '2026-10-01T00:00:00Z', updatedAt: '2026-10-01T00:00:00Z',
         groupId: 'g1', fieldName: '银行卡号',
       },
       'co-archived': {
-        id: 'co-archived', kind: 'assertion', home: 'personal_fact', title: '部门', statement: '已归档值',
+        id: 'co-archived', kind: 'assertion', home: 'ontology', title: '部门', statement: '已归档值',
         origin: 'import', status: 'archived', version: 3, createdAt: '2026-10-01T00:00:00Z', updatedAt: '2026-10-01T00:00:00Z',
         groupId: 'g1', fieldName: '部门',
       },
       'co-restricted': {
-        id: 'co-restricted', kind: 'assertion', home: 'personal_fact', title: '城市', statement: '北京',
+        id: 'co-restricted', kind: 'assertion', home: 'ontology', title: '城市', statement: '北京',
         origin: 'user', status: 'active', restricted: true, version: 1,
         createdAt: '2026-10-01T00:00:00Z', updatedAt: '2026-10-01T00:00:00Z', fieldName: '城市',
       },

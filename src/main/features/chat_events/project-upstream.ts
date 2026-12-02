@@ -189,6 +189,11 @@ export function projectUpstreamEvent(
 ): ChatStreamEvent[] {
   const out: ChatStreamEvent[] = [];
   const etype = event.type;
+  // 携带 event 附件的 progress 是宿主状态行（历史压缩、重试、检索等），
+  // 只有模型思考流（event-mapper 的 origin:'thinking'，无 event 附件）
+  // 才能进 reasoning。否则“正在整理历史上下文”会被折叠成思考摘要。
+  const isStatusProgress = etype === 'progress'
+    && Boolean((event as { event?: unknown }).event);
 
   // 思考段冲刷（基数修正）：任何非 progress 事件到达 = 当前思考段被
   // 截断（工具开始/正文输出/终态），聚合段整段落盘为一条 completed
@@ -207,7 +212,7 @@ export function projectUpstreamEvent(
     state.openReasoningText = '';
     state.openReasoningItemId = null;
   };
-  if (etype !== 'progress') flushOpenReasoning();
+  if (etype !== 'progress' || isStatusProgress) flushOpenReasoning();
 
   if (etype === 'delta' && typeof event.text === 'string' && event.text) {
     if (!state.textItemId) state.textItemId = nextItemId(state, 'text');
@@ -220,6 +225,9 @@ export function projectUpstreamEvent(
     // 重放只渲染 completed 文本段，与正文不重复。
     out.push(textItem(state, nextItemId(state, 'text'), 'completed', stripHiddenMetadata(event.text)));
   } else if (etype === 'progress' && typeof event.text === 'string' && event.text) {
+    // 状态行只走老过程轨（_renderPersistedProcess 按 event.stream 渲染），
+    // 不混进思考段。
+    if (isStatusProgress) return out;
     // 聚合到当前思考段（连续 progress 续写同一 itemId；分段到达的思考
     // 流与老一次性叙述同路径）。落盘由截断点统一冲刷（工具/正文/终态）。
     if (!state.openReasoningItemId) {
@@ -252,7 +260,9 @@ export function projectUpstreamEvent(
       if (phase === 'start') {
         // 上游工具 id 直接复用为 itemId：同工具的 progress/end 覆盖同一卡片。
         const itemId = `${state.turnId}:tool:${toolId || nextItemId(state, 'tool')}`;
-        if (toolId) state.toolStarts.set(toolId, Date.now());
+        // 早启动 + 完整入参的更正事件会各发一条 start：时间起点只认第一次，
+        // 否则更正会把卡片耗时重新从 0 开始算。
+        if (toolId && !state.toolStarts.has(toolId)) state.toolStarts.set(toolId, Date.now());
         const payload: { toolName: string; argsSummary?: string; timing: { startedAtMs: number } } = {
           toolName,
           timing: { startedAtMs: toolId ? state.toolStarts.get(toolId)! : Date.now() },

@@ -78,8 +78,9 @@ function _unknown(skillId: string, reason: string, extra: Partial<CustomAdmissio
  * Admit one generated custom skill: scan the authored tree, generate the skill
  * skeleton, re-validate with escalated skill-shape rules, and record the receipt.
  *
- * Never throws: every failure surfaces as `unknown`, so an infrastructure
- * problem cannot break a creation flow with an unhandled rejection.
+ * Scanner infrastructure failures surface as `unknown`. An opt-in version
+ * owner observer may throw to stop local writes on drift; that refusal propagates
+ * to its mutation owner. Callers without an observer retain the existing flow.
  */
 /**
  * Record a refusal so the load gate withholds the tree WITHOUT rescanning.
@@ -125,7 +126,10 @@ function _recordBlockedReceipt(
 export async function admitCustomSkill(
   uid: string,
   skillId: string,
-  opts: { escalateSkillShape?: boolean; recordBlockedReceipt?: boolean } = {},
+  opts: { escalateSkillShape?: boolean; recordBlockedReceipt?: boolean;
+    /** Version owner observes only this synchronous local-write interval. */
+    localMutationObserver?: { before(): void; after(): void };
+  } = {},
 ): Promise<CustomAdmissionResult> {
   if (!safeId(skillId)) return _unknown(skillId, 'invalid_skill_id', {});
   const dir = path.join(userSkillsDir(uid), skillId);
@@ -162,6 +166,8 @@ export async function admitCustomSkill(
         : {}),
     });
   }
+
+  opts.localMutationObserver?.before();
 
   // 3. Skill skeleton — fills the missing artifacts only, never overwrites.
   try {
@@ -231,6 +237,8 @@ export async function admitCustomSkill(
     violationCount: post.violations.length,
     ...(topSkillShape ? { topRule: topSkillShape.rule, topLevel: topSkillShape.level as 'MEDIUM' | 'LOW' } : {}),
   }, undefined, dir);
+
+  opts.localMutationObserver?.after();
 
   const outcome: CustomAdmissionOutcome =
     (escalatedSkillShape.length || scan.outcome === 'restricted') ? 'restricted' : 'pass';

@@ -1,9 +1,9 @@
 /** Source-grounded ontology proposals; materialization shares the cognition commit. */
 import { createHash } from 'node:crypto';
-import { checkedStockOrganizationRevision } from './stock-organization-provenance';
 import { z } from 'zod';
 import { withCognitionSourceDependency } from '../cognition_bridge';
 import { applyOntologyCommand, intervalsOverlap, moduleCanUse, sameValue, validateOntologyCommand, type OntologyAction } from '../cognition/ontology/commands';
+import { attachOntologyCandidateAlias } from '../cognition/ontology/ontology-candidate-alias';
 import { boundedJson, emptyOntologyDocument, isCalendarDate, OntologyError, validateOntologyId, validateOntologyRecord, type OntologyAssertion, type OntologyDocument, type OntologyRecord, type OntologyValue } from '../cognition/ontology/model';
 import { readOntologyDocument } from '../cognition/ontology/service';
 import { normalizeAbilityAssetOntologyRefs, type CanonicalAbilityAssetOntologyRef } from './ontology-refs';
@@ -13,8 +13,9 @@ import { ontologyModuleVisibleToTask } from '../cognition/ontology/query';
 import { tokenize } from '../search/tokenize';
 import { ontologyScopeViolations as scopeViolations } from '../cognition/ontology/cognition-scope';
 import { ONTOLOGY_RULE_SEMANTICS } from './ontology-rule-semantics';
+import type { RecallCandidateRecord } from './candidate-service';
 
-export interface OntologyBlockedDetail { code: string; message?: string }
+export interface OntologyBlockedDetail { code: string; message?: string; issues?: Array<{ path: string; message: string }> }
 export interface OntologyFormationPlan {
   schemaVersion: 1; ownerId?: string; candidateId: string; baselineRevision: number; commandId: string;
   actions: OntologyAction[]; refs: CanonicalAbilityAssetOntologyRef[];
@@ -238,9 +239,10 @@ export function parseOntologyFormationProposal(doc: OntologyDocument, candidateI
   validateOntologyId(candidateId);
   const plan: OntologyFormationPlan = { schemaVersion: 1, ownerId: doc.ownerId, candidateId, baselineRevision: doc.revision, commandId: '', actions: [], refs: [],
     requiresTReview: false, blockedReasons: [], reason: '', evidence: [], blockedDetails: [], previewChanges: [] };
-  const blocked = (code: string, message?: string): void => {
+  const blocked = (code: string, message?: string, issues?: OntologyBlockedDetail['issues']): void => {
     plan.blockedReasons.push(code);
-    plan.blockedDetails!.push({ code, ...(message ? { message: message.slice(0, 400) } : {}) });
+    plan.blockedDetails!.push({ code, ...(message ? { message: message.slice(0, 400) } : {}),
+      ...(issues?.length ? { issues: issues.slice(0, 16) } : {}) });
   };
   try {
     const proposal = proposalSchema.parse(raw);
@@ -313,7 +315,13 @@ export function parseOntologyFormationProposal(doc: OntologyDocument, candidateI
   } catch (error) {
     // blockedReasons stays a flat `code[:recordId]` list for existing consumers;
     // blockedDetails carries the human/machine-readable cause for the caller.
-    if (error instanceof OntologyError) blocked(error.code, error.message);
+    if (error instanceof OntologyError) {
+      const issues = Array.isArray(error.details.issues)
+        ? (error.details.issues as unknown[]).filter((issue): issue is { path: string; message: string } =>
+          !!issue && typeof issue === 'object' && typeof (issue as { path?: unknown }).path === 'string' && typeof (issue as { message?: unknown }).message === 'string')
+        : undefined;
+      blocked(error.code, error.message, issues);
+    }
     else if (error instanceof z.ZodError) blocked('invalid_ontology_proposal',
       error.issues.slice(0, 8).map(issue => `${issue.path.join('.')}: ${issue.message}`).join('; '));
     else blocked('invalid_ontology_proposal', error instanceof Error ? error.message : String(error));
@@ -333,7 +341,9 @@ export function normalizeOntologyFormationPlan(userId: string, candidateId: stri
     || !Array.isArray(plan.actions) || plan.actions.length > 50 || !Array.isArray(plan.refs)
     || !Array.isArray(plan.previewChanges) || !Array.isArray(plan.blockedReasons) || plan.blockedReasons.some(item => typeof item !== 'string')
     || (plan.blockedDetails !== undefined && (!Array.isArray(plan.blockedDetails) || plan.blockedDetails.some(item => !item || typeof item !== 'object'
-      || typeof item.code !== 'string' || item.message !== undefined && typeof item.message !== 'string')))
+      || typeof item.code !== 'string' || item.message !== undefined && typeof item.message !== 'string'
+      || item.issues !== undefined && (!Array.isArray(item.issues) || item.issues.some(issue => !issue || typeof issue !== 'object'
+        || typeof issue.path !== 'string' || typeof issue.message !== 'string')))))
     || typeof plan.reason !== 'string' || !Array.isArray(plan.evidence) || plan.evidence.some(item => typeof item !== 'string'))
     throw new Error('malformed ontology formation plan');
   validateOntologyId(plan.commandId);
@@ -358,7 +368,7 @@ export function normalizeOntologyFormationPlan(userId: string, candidateId: stri
 function confirmationRevision(userId: string, plan: OntologyFormationPlan, current: OntologyDocument): number {
   const receipt = current.receipts[plan.commandId];
   if (receipt) return receipt.revision - 1;
-  const expected = checkedStockOrganizationRevision(userId, plan, current.revision) ?? plan.baselineRevision;
+  const expected = plan.baselineRevision;
   if (current.revision !== expected) throw new OntologyError('baseline_changed', 'ontology changed; compare the proposal again');
   return expected;
 }
@@ -425,7 +435,8 @@ export async function withOntologyFormationPromotion<T>(userId: string, input: O
 /** Commit an ontology-only group in the same authoritative draft as its
  * candidate's terminal state. No ability asset or second transaction is made. */
 export async function withOntologyOnlyFormation<T>(userId: string, input: OntologyFormationPlan,
-  work: () => Promise<T>, actor: 'user' | 'system' = 'user'): Promise<T> {
+  work: () => Promise<T>, actor: 'user' | 'system' = 'user',
+  options: { allowStructural?: boolean } = {}): Promise<T> {
   const plan = normalizeOntologyFormationPlan(userId, input.candidateId, input)!;
   if (plan.blockedReasons.length || !plan.actions.length || plan.refs.some(ref => ref.sharedBody))
     throw new OntologyError('formation_blocked', 'ontology-only proposal requires a complete independent plan', { reasons: plan.blockedReasons });
@@ -436,7 +447,9 @@ export async function withOntologyOnlyFormation<T>(userId: string, input: Ontolo
     const expectedRevision = confirmationRevision(userId, plan, current);
     for (const action of plan.actions) {
       const record = action.intent === 'create' ? undefined : current.records[action.recordId];
-      if (actor === 'system' && ['module', 'definition', 'reference'].includes(action.intent === 'create' ? String(action.record.kind) : record?.kind))
+      const structuralKind = action.intent === 'create' ? String(action.record.kind) : String(record?.kind || '');
+      if (actor === 'system' && ['module', 'definition', 'reference'].includes(structuralKind)
+        && (structuralKind === 'reference' || options.allowStructural !== true))
         throw new OntologyError('t_review_required', 'ontology structure requires user confirmation');
       if (record?.kind === 'rule' && record.source.refs?.some(ref => ref.kind === 'asset'))
         throw new OntologyError('shared_body_owner_conflict', 'bound rule changes require their cognition in the same group');
@@ -463,6 +476,8 @@ export async function withOntologyOnlyFormation<T>(userId: string, input: Ontolo
       throw new OntologyError('capacity_exceeded', 'ontology group exceeds confirmation receipt bounds');
     candidate.ontologyHandoff = { status: 'integrated', commandId: plan.commandId,
       recordIds: result.receipt.changedIds, moduleIds, ontologyRevision: result.receipt.revision, committedAt: result.receipt.recordedAt };
+    attachOntologyCandidateAlias(store, candidate as unknown as RecallCandidateRecord,
+      result.receipt.changedIds, result.document, actor);
     if (!result.duplicate) {
       store.pendingJournal ??= [];
       store.pendingJournal.push({ key: `ontology-${plan.commandId}`, line: { at: now, kind: 'ontology', receipt: result.receipt } });
@@ -531,6 +546,17 @@ Each action needs sourceLabel (a concise source-grounded reason). create require
 update requires recordId, expectedVersion, patch; use it for rules/scope, never overwrite assertions. Correct an erroneous assertion with intent:'correct', recordId,expectedVersion,object or subjectId. A real dated change uses intent:'change' with these fields and effectiveFrom after the prior start (if known) and before the prior end (if known). change/correct use object/subjectId at the ACTION top level, never inside patch: {"intent":"change","recordId":"existing-assertion-id","expectedVersion":1,"effectiveFrom":"source-supported-date","sourceLabel":"source-grounded change reason","object":{"kind":"literal","valueType":"text","value":"complete new fact"}}. Current refs can use the old assertion id; the host redirects them to the exact generated successor. If change time is unknown, retain uncertainty and request review. Never invent a date from extraction time.
 CanonicalRef = {moduleId,recordId,versionPolicy:'current'|'pinned',targetVersion? (required only for pinned),sharedBody?:true}. sharedBody:true is ONLY for a rule record reference. Assertion/entity/definition/module references MUST OMIT sharedBody; an A assertion is source-attributed evidence with explicit validity/history, not an independently editable copy of the R guidance body. Every proposed rule representing this cognition MUST resolve to the EXACT COMPLETE judgment and a current sharedBody:true ref. Use requirementSource:'cognition_body' to reference that one body; without an explicit selector, missing text cannot be guessed or filled. Its text, sources and future versions are shared with the cognition. Update existing cognition and its bound rule together; do not create a second contradictory body. Preferences preserve applicable conditions rather than become global obligations. T changes require manual confirmation; A/R changes still require complete source support and no conflict. Cross-module identities require explicit reference records {kind:'reference',moduleId,targetModuleId,targetRecordId?,versionPolicy:'current'|'pinned',targetVersion?} rather than copying identities. A scope update must retain applicable still-valid scope and show before/after via versioned update actions. Output proposals only; do not claim saved or executed effects.
 `;
+
+/** Flat proposal grammar for callers whose parser accepts the bare proposal
+ *  object (reason/evidence/actions/refs/identityEvidence) instead of the
+ *  proposalVersion envelope. Derived from the shared grammar so action and
+ *  scope rules stay single-sourced. */
+export const ontologyFormationFlatGrammar = ontologyFormationGrammar
+  .replaceAll('ontologyChanges', 'proposal')
+  .replace(
+    'Omit when no justified ontology change or reference exists. An empty actions array is allowed for existing refs. Reason and evidence are required.',
+    'If no justified ontology change or reference exists, return {"skip":true}. An empty actions array is allowed for existing refs. Reason and evidence are required.',
+  );
 
 /** Production comparisons obey the same current source admission as task use. */
 export async function buildSourceQualifiedOntologyFormationContext(userId: string, doc: OntologyDocument,

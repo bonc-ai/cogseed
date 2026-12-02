@@ -14,12 +14,14 @@ import * as path from 'node:path';
 
 import { cogseedRuntimeRoot } from '../../../paths';
 import { appendJsonl } from '../../../storage';
+import { sanitizePromptRequestDiagnostic, type PromptRequestDiagnostic } from '../../../util/prompt-request-diagnostic';
 import { createLogger } from '../../../logger';
 
 const log = createLogger('cogseed-runtime:metrics');
 
 export interface RuntimeRoundMetric {
   kind: 'round';
+  request_diagnostic?: PromptRequestDiagnostic;
   usage_schema_version?: 2;
   request_id: string;
   runtime_session_id: string;
@@ -28,6 +30,14 @@ export interface RuntimeRoundMetric {
   prompt_chars: number;
   tool_calls: number;
   model_ms: number;
+  /** Local system/tool diagnostic only; excludes history and proves no provider cache hit. */
+  prompt_prefix_digest?: string;
+  /** Independent of usage_schema_version; absent on legacy records (no migration). */
+  prompt_prefix_digest_version?: 2;
+  /** Attempts used by this round (retries included, D10/WP10). */
+  model_attempts?: number;
+  attempt?: number;
+  phase?: 'execution' | 'wrapup';
   input_tokens?: number;
   cache_read_tokens?: number;
   cache_write_tokens?: number;
@@ -58,10 +68,54 @@ export async function appendRuntimeRoundMetric(uid: string, metric: RuntimeRound
   try {
     const file = runtimeMetricsFile(uid);
     await fs.mkdir(path.dirname(file), { recursive: true });
-    await appendJsonl(file, metric);
+    // Never spread an untrusted nested event into durable metrics, even when
+    // callers bypass the canonical adapter (tests / injected implementations).
+    const { request_diagnostic: rawDiagnostic, ...fields } = metric;
+    const diagnostic = sanitizePromptRequestDiagnostic(rawDiagnostic);
+    await appendJsonl(file, { ...fields, ...(diagnostic ? { request_diagnostic: diagnostic } : {}) });
   } catch (error) {
     log.warn('runtime metric append failed', { error: (error as Error)?.message });
   }
+}
+
+/**
+ * One compact line per finished runtime run: phase elapsed times, durations,
+ * counters and reported usage. Same rule as the round/tool metrics — ids,
+ * counts and durations only, never prompt or tool content.
+ */
+export interface RuntimeExecutionMetric {
+  kind: 'execution';
+  request_id: string;
+  runtime_session_id: string;
+  trace_id?: string;
+  execution_route: 'legacy' | 'joint-v1';
+  phase_elapsed_ms: Record<string, number>;
+  model_wait_ms: number;
+  sum_tool_span_ms: number;
+  tool_gap_ms: number;
+  total_ms: number;
+  foreground_model_requests: number;
+  background_model_requests: number;
+  model_retries: number;
+  /** Actual model invocations, including failed attempts and retries. */
+  model_attempts?: number;
+  tool_calls: number;
+  tool_errors: number;
+  tool_rejections: number;
+  /** null = no production collector recorded reuse (unknown, not zero). */
+  reuse_adoptions: number | null;
+  max_concurrent_tools: number;
+  usage_reported: boolean;
+  input_tokens?: number;
+  output_tokens?: number;
+  cache_read_tokens?: number;
+  cache_write_tokens?: number;
+  created_at: string;
+}
+
+/** Best-effort, like every other metric: timing must never fail a run. */
+export async function appendRuntimeExecutionMetric(uid: string, metric: RuntimeExecutionMetric): Promise<void> {
+  await appendRuntimeRoundMetric(uid, metric as unknown as RuntimeRoundMetric);
 }
 
 /** One tool span per executed call, appended to the same metrics file. */

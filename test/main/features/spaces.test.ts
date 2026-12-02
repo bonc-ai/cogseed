@@ -552,6 +552,29 @@ describe('spaces › resolveSpaceScope（会话作用域，T4.1）', () => {
 });
 
 describe('spaces › listSpaces 失效数（真实有效集合，假阳性回归）', () => {
+  it('deduplicates role display names in primary-first order without changing role ids', async () => {
+    const catalog = await import('../../../src/main/features/personal_ontology_contract');
+    const lookup = vi.spyOn(catalog, 'getRoleTemplateCatalogEntry').mockImplementation((id) => ({
+      templateId: id, name: id === 'secondary' ? 'Researcher' : 'Product manager',
+      description: '', bundle: { skillIds: [], agentIds: [] },
+    }) as any);
+    try {
+      const spaces = await loadSpaces();
+      const created = await spaces.createSpace(TEST_UID, {
+        name: 'Role ordering', primary_template_id: 'primary',
+        secondary_template_ids: ['same-name', 'secondary'],
+      });
+      expect(created.ok).toBe(true);
+      const [listed] = await spaces.listSpaces(TEST_UID);
+      expect(listed.template_names).toBe('Product manager Researcher');
+      expect(listed.template_name).toBe('Product manager');
+      expect(listed.primary_template_id).toBe('primary');
+      expect(listed.secondary_template_ids).toEqual(['same-name', 'secondary']);
+    } finally {
+      lookup.mockRestore();
+    }
+  });
+
   // student bundle: 5 cogseed skills + 3 cogseed agents
   const BUNDLE_SKILLS = ['0e847fc8685e', '3def7f0eb34a', '4a8054f512e9', '4bb1813c8335', 'aef5bf07573f'];
   const BUNDLE_AGENTS = ['3bf780cd23be', '54f102b6c1ee', '5a5fe1598ed0'];

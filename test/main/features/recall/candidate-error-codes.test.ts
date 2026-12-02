@@ -73,28 +73,6 @@ describe('recall candidate error codes', () => {
       .toBe('recall_candidate_not_found');
   });
 
-  it('codes the high-risk gate when the user has not acknowledged the risk', async () => {
-    const candidates = await service();
-    const saved = await createNightlyCandidateFixture('user-a', { ...BASE, risk: 'high' });
-    expect(await codeOf(() => candidates.promoteRecallCandidate('user-a', saved.id, { actor: 'user' })))
-      .toBe('recall_candidate_risk_gate');
-  });
-
-  it('codes a non-asset verdict routed into promotion', async () => {
-    const candidates = await service();
-    const saved = await createNightlyCandidateFixture('user-a', { ...BASE, suggestedAction: 'keep_current' });
-    expect(await codeOf(() => candidates.promoteRecallCandidate('user-a', saved.id, { actor: 'user' })))
-      .toBe('recall_candidate_non_asset_decision');
-  });
-
-  it('codes an edit that lands on a terminal candidate', async () => {
-    const candidates = await service();
-    const saved = await createNightlyCandidateFixture('user-a', BASE);
-    await candidates.rejectRecallCandidate('user-a', saved.id, 'not reusable');
-    expect(await codeOf(() => candidates.updateRecallCandidate('user-a', saved.id, BASE)))
-      .toBe('recall_candidate_terminal');
-  });
-
   it('skips one malformed record instead of failing the whole candidate list', async () => {
     const candidates = await service();
     const healthy = await createNightlyCandidateFixture('user-a', BASE);

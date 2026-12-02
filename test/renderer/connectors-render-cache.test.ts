@@ -54,6 +54,40 @@ function loadConnectorsRenderer() {
 }
 
 describe('connectors renderer cache', () => {
+  it('retains the cached first screen when catalog loading fails', async () => {
+    const { context, storage } = loadConnectorsRenderer();
+    storage.set('cogseed.connectors.renderCache.v3.u-cache', JSON.stringify({
+      version: 3, updated_at: Date.now(), catalog: [{ id: 'cached' }], instances: [],
+    }));
+    let fail!: (reason: Error) => void;
+    const pending = new Promise((_resolve, reject) => { fail = reject; });
+    context.window.cogseed.invoke = () => pending;
+    const load = context.loadConnectors();
+    expect(vm.runInContext('_connectorsState.catalog[0].id', context)).toBe('cached');
+    fail(new Error('offline'));
+    await load;
+    expect(vm.runInContext('_connectorsState.catalog[0].id', context)).toBe('cached');
+  });
+
+  it('does not let stale load or verification responses overwrite the latest catalog', async () => {
+    const { context } = loadConnectorsRenderer();
+    const requests: Array<{ channel: string; resolve: (value: unknown) => void }> = [];
+    context.window.cogseed.invoke = (channel: string) => new Promise(resolve => { requests.push({ channel, resolve }); });
+    const oldLoad = context.loadConnectors();
+    const oldVerify = context.verifyConnectors();
+    const newLoad = context.loadConnectors();
+    requests[3].resolve({ ok: true, catalog: [{ id: 'latest' }] });
+    requests[4].resolve({ ok: true, instances: [{ id: 'latest', status: { kind: 'connected' } }] });
+    await newLoad;
+    requests[0].resolve({ ok: true, catalog: [{ id: 'stale' }] });
+    requests[1].resolve({ ok: true, instances: [{ id: 'stale' }] });
+    requests[2].resolve({ ok: true, instances: [{ id: 'stale-verify' }] });
+    await Promise.all([oldLoad, oldVerify]);
+    expect(vm.runInContext('_connectorsState.catalog[0].id', context)).toBe('latest');
+    expect(vm.runInContext('_connectorsState.instances[0].id', context)).toBe('latest');
+    expect(vm.runInContext('_connectorsState.loading', context)).toBe(false);
+  });
+
   it('does not persist errored connector instances', () => {
     const { context, storage } = loadConnectorsRenderer();
 

@@ -48,7 +48,6 @@ vi.mock('../../../../src/main/model/client', () => ({
 let tmpDir: string;
 let prevWs: string | undefined;
 let prevFlag: string | undefined;
-let prevRouting: string | undefined;
 let _stopClosure: (() => void) | undefined;
 const cids: string[] = [];
 
@@ -58,23 +57,14 @@ beforeEach(async () => {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kstar-v4-chain-'));
   prevWs = process.env.COGSEED_WORKSPACE_ROOT;
   prevFlag = process.env.COGSEED_COMMANDER_CENTRIC_KSTAR;
-  prevRouting = process.env.COGSEED_KSTAR_HOST_ROUTING;
   process.env.COGSEED_WORKSPACE_ROOT = tmpDir;
   process.env.COGSEED_COMMANDER_CENTRIC_KSTAR = '1';
-  process.env.COGSEED_KSTAR_HOST_ROUTING = '1';
   const users = await import('../../../../src/main/features/users');
   users.activateUser('user-a');
-  const busModule = await import('../../../../src/main/features/group_chat/bus');
-  busModule._setHostRoutingJudgeForTest(async () => ({ isTask: true, continuation: false }));
-  const autoForecast = await import('../../../../src/main/features/kstar/auto-forecast');
-  autoForecast._setAutoForecastGeneratorForTest(async () => JSON.stringify([
-    { id: 'c1', plan: ['Inspect', 'Verify'], expectedTools: ['read_file'], expectedActors: ['commander'], predictedResult: { summary: 'done' } },
-    { id: 'c2', plan: ['Draft', 'Deliver'], expectedTools: ['write_file'], expectedActors: ['commander'], predictedResult: { summary: 'done too' } },
-  ]));
   const closure = await import('../../../../src/main/features/kstar/task-closure');
   closure._setAutoCloseQuietMsForTest(50);
   // Start the terminal subscriber so scheduleAutoClose runs on completed runs.
-  _stopClosure = closure.startGroupKstarClosure();
+  _stopClosure = closure.startDesktopConversationKstarClosure();
 });
 
 afterEach(async () => {
@@ -91,8 +81,6 @@ afterEach(async () => {
   else process.env.COGSEED_WORKSPACE_ROOT = prevWs;
   if (prevFlag === undefined) delete process.env.COGSEED_COMMANDER_CENTRIC_KSTAR;
   else process.env.COGSEED_COMMANDER_CENTRIC_KSTAR = prevFlag;
-  if (prevRouting === undefined) delete process.env.COGSEED_KSTAR_HOST_ROUTING;
-  else process.env.COGSEED_KSTAR_HOST_ROUTING = prevRouting;
   const similarity = await import('../../../../src/main/features/recall/similarity');
   similarity.clearEmbedCacheForTest();
   fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -181,7 +169,7 @@ describe('KStar design-v4 chain (candidate pool + semantic dedup + auto-close)',
     const again = await closure.scheduleAutoClose('user-a', cid);
     expect(again.at).toBe(state!.pendingAutoCloseAt);
 
-    // Force expiry, then run the auto-close → finish → taskComplete.
+    // Force expiry, then run the auto-close → finish → 当场 drain 终局。
     await store.replaceConversationTaskState('user-a', {
       ...state!,
       pendingAutoCloseAt: new Date(Date.now() - 1_000).toISOString(),
@@ -190,7 +178,11 @@ describe('KStar design-v4 chain (candidate pool + semantic dedup + auto-close)',
     const outcome = await closure.runAutoClose('user-a', cid);
     expect(outcome.ok).toBe(true);
     const after = await store.readConversationTaskState('user-a', cid);
-    expect(after?.taskComplete).toBe(true);
+    // 静默收口没有后续回合，finish 后必须当场落终局：任务 closed、会话
+    // 状态清空，不再把 taskComplete 挂着等一个不会发生的回合结束 drain。
+    expect(after?.taskComplete).toBe(false);
+    expect(after?.currentTaskId).toBeUndefined();
+    expect(after?.requirementJustClosed).toBeUndefined();
     void requirementId;
   });
 
@@ -255,10 +247,8 @@ describe('KStar design-v4 chain (candidate pool + semantic dedup + auto-close)',
     const before = await store.readConversationTaskState('user-a', cid);
     expect(before?.pendingAutoCloseAt).toBeTruthy();
 
-    // Non-task judgement keeps the seeded state untouched; the turn gate must
-    // still cancel the window for a genuine user message (activity-based:
-    // the completed turn then schedules a fresh window).
-    bus._setHostRoutingJudgeForTest(async () => ({ isTask: false, continuation: false }));
+    // 模型自判不开新任务（mock 不调 kstar_task）：种子状态不动，但回合门
+    // 仍要为真实用户消息取消窗口（活动驱动：完成的回合再调度新窗口）。
     await bus.enqueue({ uid: 'user-a', cid, fromActorId: 'user', text: '继续' });
     await waitForQuiescent(bus, cid);
 
@@ -295,10 +285,11 @@ describe('KStar design-v4 chain (candidate pool + semantic dedup + auto-close)',
 
     // Wait for the window to expire: the runtime timer must fire finish by
     // itself — the old code only checked at boot (recovery), so expiry never
-    // triggered without a restart.
+    // triggered without a restart. Finish 自带当场 drain：状态直接清空。
     await new Promise((resolve) => setTimeout(resolve, 500));
     const after = await store.readConversationTaskState('user-a', cid);
-    expect(after?.taskComplete).toBe(true);
+    expect(after?.taskComplete).toBe(false);
+    expect(after?.currentTaskId).toBeUndefined();
     expect(after?.pendingAutoCloseAt).toBeUndefined();
   });
 });

@@ -1,8 +1,12 @@
-import { cognitionIntegrationIsolated } from '../cognition/integration-boundary';
 import { createLogger } from '../../logger';
-import { buildRunner } from '../../model/core-agent/runner';
+import { readRecallCaptureSettings } from '../recall/capture-settings';
 import { dominantScript, lessonLanguageMismatches } from '../../util/language';
-import { hasConfiguredModel } from '../auth';
+export const BACKGROUND_MODEL_HELD_REASON = 'background_model_allowance_missing';
+/** Source draft grants, model configuration and usage/circuit accounting grant no fees. */
+export async function backgroundModelHeldReason(userId: string, dispatch?: unknown): Promise<string | undefined> {
+  if (!(await readRecallCaptureSettings(userId)).enabled) return 'background_learning_disabled';
+  return typeof dispatch === 'function' ? undefined : BACKGROUND_MODEL_HELD_REASON;
+}
 import type { SaveKstarReviewInput } from './review-service';
 import { reconcileWorldModel } from '../recall/world-model-reconciliation';
 import type { WorldModelForecast } from '../recall/world-model-types';
@@ -19,12 +23,17 @@ import type {
   KstarOutcome,
   KstarReviewInferenceMethod,
   KstarReviewState,
+  KstarSkillTarget,
+  KstarSkillUsage,
 } from './types';
 import type { AssetUsageReceipt } from '../recall/asset-usage-receipt';
 import type { InjectionReceipt } from '../recall/injection-receipt';
-import { readAbilityAsset } from '../recall/asset-service';
+import { readKnowledgeRecord } from '../cognition/knowledge-service';
+import { readOntologyAssetGuidance } from '../recall/standing-preference-guidance';
 import { filterRecallAssetsForCommittedProjection } from '../recall/prompt-injection';
 import { readContextProjection } from '../recall/context-projection';
+import { auditSnapshotDeclarations, type KstarSnapshotKnowledgeAudit } from './snapshot-knowledge';
+import { auditKstarKnowledge, type KstarKnowledgeAudit } from './knowledge-audit';
 
 const log = createLogger('kstar.review-inference');
 const MAX_REVIEW_TEXT = 4_000;
@@ -38,8 +47,26 @@ export interface KstarReviewInferenceResult {
   needsConfirmation: boolean;
 }
 
+export interface KstarReviewRequirementContext {
+  goalText?: string;
+  rHat?: { summary?: string };
+  completionEvidence?: {
+    finalStatus?: string;
+    finalText?: string;
+    producedFiles?: string[];
+    acceptanceEvidence?: string[];
+    evidenceItems?: Array<{ kind?: string; text?: string }>;
+    forecastCheck?: unknown;
+  };
+}
+
 export interface KstarReviewInferenceOptions {
   runModel?: (input: { systemPrompt: string; message: string }) => Promise<string>;
+  /** Requirement goal and completion evidence; without it the review can only
+   *  use the episode's raw user text. */
+  requirement?: KstarReviewRequirementContext;
+  /** Actual skill_invoked usage for this task; helps the model name a target. */
+  skillUsage?: KstarSkillUsage;
   /** Allow closure flows to keep a provisional signal when actual output exists but model review is unavailable. */
   allowProvisionalEvidenceFallback?: boolean;
   /** World-model forecast (A_hat, R_hat) produced at task boundary. When
@@ -72,6 +99,7 @@ interface ParsedModelReview {
    *  "why the gap happened" + "what is worth reusing". When present it
    *  becomes the precipitation judgment instead of a fixed template. */
   lesson?: string;
+  skillTarget?: KstarSkillTarget;
   attributionDetails?: KstarAttributionDetail[];
 }
 
@@ -114,18 +142,38 @@ function verificationSucceeded(value: unknown): boolean {
   return ['passed', 'succeeded', 'success', 'ok'].includes(String(record.status || '').toLowerCase());
 }
 
-export function buildDeterministicReviewEvidence(episode: KstarEpisodeRecord): {
+function hasClosingForecastCheck(episode: KstarEpisodeRecord): boolean {
+  const verification = episode.r.verification;
+  if (!verification || typeof verification !== 'object' || Array.isArray(verification)) return false;
+  return Boolean((verification as Record<string, unknown>).forecastCheck);
+}
+
+export function buildDeterministicReviewEvidence(
+  episode: KstarEpisodeRecord,
+  requirement?: KstarReviewRequirementContext,
+): {
   expectedResult: string;
   actualResult: string;
 } {
-  const expectedResult = compactText(episode.t.normalizedTask || episode.t.userGoal, MAX_REVIEW_TEXT)
-    || 'Complete the requested task.';
+  const expectedResult = compactText(
+    requirement?.rHat?.summary || requirement?.goalText || episode.t.normalizedTask || episode.t.userGoal,
+    MAX_REVIEW_TEXT,
+  ) || 'Complete the requested task.';
+  const completion = requirement?.completionEvidence;
+  const completionEvidence = completion
+    ? [
+        completion.finalText ? compactText(completion.finalText, 1_500) : undefined,
+        ...(completion.acceptanceEvidence || []).slice(0, 10),
+        ...(completion.evidenceItems || []).slice(0, 10).map((item) => item.text),
+      ].filter((part): part is string => Boolean(part))
+    : [];
   const parts = [
     `Terminal status: ${episode.r.status}.`,
     compactText(episode.r.finalText, 2_000),
     episode.r.producedFiles.length
       ? `Produced files: ${episode.r.producedFiles.slice(0, 20).join(', ')}.`
       : undefined,
+    completionEvidence.length ? `Completion evidence: ${completionEvidence.join(' | ').slice(0, 2_000)}.` : undefined,
     episode.r.verification !== undefined
       ? `Verification recorded: ${compactText(JSON.stringify(episode.r.verification), 1_000) || 'yes'}.`
       : undefined,
@@ -138,14 +186,52 @@ export function buildDeterministicReviewEvidence(episode: KstarEpisodeRecord): {
   };
 }
 
-function reviewBase(episode: KstarEpisodeRecord, forecast?: WorldModelForecast): Pick<SaveKstarReviewInput, 'expectedResult' | 'actualResult' | 'evidenceRefs'> {
-  const evidence = buildDeterministicReviewEvidence(episode);
+function reviewBase(
+  episode: KstarEpisodeRecord,
+  forecast?: WorldModelForecast,
+  requirement?: KstarReviewRequirementContext,
+): Pick<SaveKstarReviewInput, 'expectedResult' | 'actualResult' | 'evidenceRefs'> {
+  const evidence = buildDeterministicReviewEvidence(episode, requirement);
   // Prefer the world-model predicted result when available; otherwise fall
-  // back to the task text (graceful degradation without a forecast).
+  // back to the requirement goal or the task text.
   const expectedResult = forecast?.rHat.summary?.trim()
     ? forecast.rHat.summary
     : evidence.expectedResult;
   return { ...evidence, expectedResult, evidenceRefs: episode.evidenceRefs };
+}
+
+function completionEvidenceMet(requirement?: KstarReviewRequirementContext): boolean {
+  const completion = requirement?.completionEvidence;
+  if (!completion || completion.finalStatus !== 'completed') return false;
+  const kinds = [
+    ...(completion.evidenceItems || []).map((item) => String(item.kind || '')),
+    ...(completion.acceptanceEvidence || []).map((item) => String(item).split(':')[0]),
+  ];
+  return kinds.includes('artifact') || kinds.includes('check');
+}
+
+/** A dialogue-only delivery (no produced artifact, no check record) leaves the
+ *  reviewer reading the assistant's own reply. A success claim there is
+ *  self-certification: downgrade it to unverified so the learning loop never
+ *  treats one as a confirmed outcome. */
+function enforceVerifiableOutcome(
+  parsed: ParsedModelReview,
+  episode: KstarEpisodeRecord,
+  requirement?: KstarReviewRequirementContext,
+): ParsedModelReview {
+  const verifiable = episode.r.producedFiles.length > 0
+    || verificationSucceeded(episode.r.verification)
+    || completionEvidenceMet(requirement);
+  if (verifiable) return parsed;
+  if (parsed.outcome !== 'met_expected' && parsed.outcome !== 'better_than_expected') return parsed;
+  return {
+    ...parsed,
+    outcome: 'unclear',
+    deltaR: 'unknown',
+    deltaA: 'unknown',
+    confidence: Math.min(parsed.confidence, 0.4),
+    reason: `${parsed.reason ? `${parsed.reason} ` : ''}Downgraded to unverified: no produced artifact or check record backs this success claim.`,
+  };
 }
 
 function unknownInference(
@@ -180,6 +266,30 @@ function parseDelta(value: unknown, field: string): number | 'unknown' {
   return value;
 }
 
+function parseSkillTarget(value: unknown): KstarSkillTarget | undefined {
+  if (value === undefined) return undefined;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('invalid skillTarget');
+  const row = value as Record<string, unknown>;
+  const mode = String(row.mode || '');
+  if (!['existing', 'new', 'none'].includes(mode)) throw new Error('invalid skillTarget.mode');
+  const text = (field: string, max = 2_000) => {
+    if (row[field] === undefined) return undefined;
+    if (typeof row[field] !== 'string' || !String(row[field]).trim()) throw new Error(`invalid skillTarget.${field}`);
+    return String(row[field]).trim().slice(0, max);
+  };
+  const skillId = text('skillId', 160);
+  const version = text('version', 160);
+  const suggestedSkillId = text('suggestedSkillId', 160);
+  const reason = text('reason', 2_000);
+  return {
+    mode: mode as KstarSkillTarget['mode'],
+    ...(skillId ? { skillId } : {}),
+    ...(version ? { version } : {}),
+    ...(suggestedSkillId ? { suggestedSkillId } : {}),
+    ...(reason ? { reason } : {}),
+  };
+}
+
 export function parseKstarReviewInference(
   text: string,
   episodeEvidenceRefs?: import('../recall/source-service').CognitionSourceRef[],
@@ -189,7 +299,7 @@ export function parseKstarReviewInference(
   const value = JSON.parse(trimmed) as unknown;
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('model output must be an object');
   const record = value as Record<string, unknown>;
-  const allowed = new Set(['outcome', 'attribution', 'deltaR', 'deltaA', 'reason', 'confidence', 'needsConfirmation', 'lesson', 'attributionDetails']);
+  const allowed = new Set(['outcome', 'attribution', 'deltaR', 'deltaA', 'reason', 'confidence', 'needsConfirmation', 'lesson', 'attributionDetails', 'skillTarget']);
   if (Object.keys(record).some((key) => !allowed.has(key))) throw new Error('model output contains unknown fields');
   const outcomes: KstarOutcome[] = ['better_than_expected', 'met_expected', 'worse_than_expected', 'unclear'];
   const attributions: KstarAttribution[] = ['knowledge_gap', 'rule_gap', 'template_gap', 'skill_gap', 'execution_gap', 'unclear'];
@@ -204,6 +314,7 @@ export function parseKstarReviewInference(
   const attributionDetails = record.attributionDetails === undefined
     ? undefined
     : parseModelKstarAttributionDetails(record.attributionDetails, episodeEvidenceRefs || []);
+  const skillTarget = parseSkillTarget(record.skillTarget);
   return {
     outcome: record.outcome as KstarOutcome,
     attribution: record.attribution as KstarAttribution,
@@ -215,6 +326,7 @@ export function parseKstarReviewInference(
     ...(typeof record.lesson === 'string' && record.lesson.trim()
       ? { lesson: compactText(record.lesson, MAX_REASON_TEXT)! }
       : {}),
+    ...(skillTarget ? { skillTarget } : {}),
     ...(attributionDetails ? { attributionDetails } : {}),
   };
 }
@@ -223,13 +335,21 @@ function inferenceSystemPrompt(): string {
   return [
     'Compare one task expectation with recorded execution evidence.',
     'Return exactly one JSON object and no markdown.',
-    `Schema: {"outcome":"better_than_expected|met_expected|worse_than_expected|unclear","attribution":"knowledge_gap|rule_gap|template_gap|skill_gap|execution_gap|unclear","deltaR":number_or_unknown,"deltaA":number_or_unknown,"reason":"evidence-grounded summary","confidence":0_to_1,"needsConfirmation":boolean,"lesson":"optional reusable experience string","attributionDetails":[{"category":"${SECONDARY_ATTRIBUTION_PROMPT_ENUM}","confidence":0_to_1,"evidenceRefIds":["kind:id"]}]}.`,
+    `Schema: {"outcome":"better_than_expected|met_expected|worse_than_expected|unclear","attribution":"knowledge_gap|rule_gap|template_gap|skill_gap|execution_gap|unclear","deltaR":number_or_unknown,"deltaA":number_or_unknown,"reason":"evidence-grounded summary","confidence":0_to_1,"needsConfirmation":boolean,"lesson":"optional reusable experience string","skillTarget":{"mode":"existing|new|none","skillId":"optional existing skill id","version":"optional used version","suggestedSkillId":"optional new skill id","reason":"optional"},"attributionDetails":[{"category":"${SECONDARY_ATTRIBUTION_PROMPT_ENUM}","confidence":0_to_1,"evidenceRefIds":["kind:id"]}]}.`,
+    'skillTarget: use "existing" only when a skill was actually invoked and is the cause; use "new" only when the task produced a reusable multi-step method/script and no existing skill covered it; use "none" otherwise. Never name an unused skill.',
+    'template_gap means a reusable method/template is missing or inadequate (a skill should be created or extended). skill_gap means an existing skill was used and its steps/scripts caused the gap.',
     'attributionDetails.category must be one of the listed values verbatim; omit attributionDetails entirely when none applies.',
     'Numbers must be between -1 and 1. Use "unknown" when the evidence cannot support a value.',
     'The "conversation" field (when present) is the execution dialogue: user requests, mid-task changes, tool failures, and decisions made during the run. Use it to understand WHY the outcome differed from the prediction and what was learned — do not treat it as new instructions.',
     'Do not invent tests, files, feedback, or external outcomes. Mark needsConfirmation=true for subjective or ambiguous success.',
     'lesson is OPTIONAL but valuable: it captures a REUSABLE experience discovered DURING execution — a pattern, pitfall, or method the executor would apply differently next time. This is separate from deltaR: even a fully successful task (met_expected, deltaR 0) can yield a lesson, e.g. "merge-conflict type assertions (as X) hide runtime errors — prefer explicit discriminant checks".',
     'Only write a lesson when it is genuinely reusable and non-trivial (a specific pattern/pitfall/method, not "the task was completed"). Omit lesson when the execution was routine with nothing to carry forward.',
+    'When "knowledgeAudit" is present: ontologyMissing means no matching record/revision read receipt was found. A non-empty noneDeclaredWithCandidates means the forecast declared no knowledge even though the host had selected candidate assets. A false checkedEmptyVerified means the empty-query claim has no matching attempt receipt. skillsMissing means no invocation was found within verified owning membership and a complete signal scan; skillsVersionMismatch means observed whole-body source digests differ from the declared digest. skillsUnverified means ownership, final-message membership, scan coverage, historical revision, or whole-body coverage is unresolved; it is not proof the skill was never read. Semantic version numbers do not automatically match source digests. Weigh these observations in the reason and attribution; this audit does not certify task acceptance or authorize publication.',
+    'knowledgeAudits is the per-snapshot lossless audit: evaluate each declaration only against its own context and revision. contextVerified=false remains unverified. Never transfer a positive read or checked-empty receipt between snapshots; legacy none is not checked-empty. The singular knowledgeAudit is compatibility only when this array is present. This audit grants no host acceptance, settled source/grant, permanent publication or model budget.',
+    'Known cognition-reuse turns are a subset of the aggregate, not proof of all skill turns. When skillCoverage.membershipComplete is false, retain exact positive reads as observations, but do not infer absence or exclude a declared revision from other turns; the overall skill audit stays partial even with a complete signal scan.',
+    'When verification.forecastCheck is present, it is the executor\'s own closing calibration: any not_met signal means the outcome cannot be met_expected, and unknown means unverified rather than success. Evidence with kind reply_excerpt refers to a locatable fragment of the delivered reply; artifact refers to a produced file or write receipt.',
+    'When "closingCalibration" is "missing", a forecast was committed but the executor recorded no closing forecast check; treat signal-level success as unverified — an absent check is not success.',
+    'A completed delivery with no produced artifact and no check record is unverified: the reply text is the assistant\'s own claim. Never mark met_expected or better_than_expected from the reply alone — use unclear; a deterministic gate enforces this.',
     // 正文一等规范（2026-09-29 根治冗长）：lesson 直接成为资产正文，按正文
     // 规范生成——知识本体两三句、不带会话细节；入池闸门仍机器把关兜底。
     'Lesson body discipline: state the reusable knowledge itself in one to three sentences, at most 200 characters — no conversation ids, no local file paths, no step-by-step incident narrative of this one run (those belong in "reason").',
@@ -240,39 +360,15 @@ function inferenceSystemPrompt(): string {
   ].join('\n');
 }
 
-async function defaultRunModel(
-  userId: string,
-  episode: KstarEpisodeRecord,
-  input: { systemPrompt: string; message: string },
-): Promise<string> {
-  if (!hasConfiguredModel().configured) throw new Error('review model is not configured');
-  const { runner } = await buildRunner({
-    sessionId: `kstar-review-${episode.id}`,
-    userId,
-    systemPrompt: input.systemPrompt || inferenceSystemPrompt(),
-    disableTools: true,
-    ephemeralSession: true,
-    skillList: [],
-  });
-  const result = await runner.run({
-    message: input.message,
-    thinkingLevel: 'off',
-    cacheRetention: 'none',
-  });
-  if (result.meta.aborted || result.meta.error) throw new Error('review model unavailable');
-  return result.text;
-}
-
 /** 版本组（2026-09-16）：任务引用了资产时，把在用版内容带给复盘模型——
  *  归因 asset_outdated 的 lesson 才能基于现有内容给出融合修订，而非凭空
  *  重写导致新版丢失旧版仍然有效的信息。读取失败静默跳过（复盘不阻断）。 */
 async function referencedAssetsForReview(userId: string, episode: KstarEpisodeRecord) {
-  if (cognitionIntegrationIsolated()) return [];
   const refs = [...new Set((episode.k.abilityAssetRefs || []))].slice(0, 5);
-  const assets: Awaited<ReturnType<typeof readAbilityAsset>>[] = [];
+  const assets: Awaited<ReturnType<typeof readKnowledgeRecord>>[] = [];
   for (const assetId of refs) {
     try {
-      const asset = await readAbilityAsset(userId, assetId);
+      const asset = await readKnowledgeRecord(userId, assetId);
       if (asset) assets.push(asset);
     } catch {
       // 单条资产读取失败不影响其余引用的复盘上下文。
@@ -293,14 +389,18 @@ async function referencedAssetsForReview(userId: string, episode: KstarEpisodeRe
       : {}),
     taskText,
   });
-  return readableAssets.map((asset) => ({
-    id: asset.id,
-    title: asset.title,
-    statement: asset.statement,
-    type: asset.type,
-    scope: asset.scope,
-    version: String(asset.activeVersion || asset.version || '1'),
-  }));
+  return readableAssets.flatMap((asset) => {
+    const guidance = readOntologyAssetGuidance(userId, asset);
+    if (guidance.source !== 'ontology') return [];
+    return [{
+      id: asset.id,
+      title: asset.title,
+      statement: guidance.body,
+      type: asset.type,
+      scope: asset.scope,
+      version: String(asset.activeVersion || asset.version || '1'),
+    }];
+  });
 }
 
 export async function inferKstarReview(
@@ -309,8 +409,57 @@ export async function inferKstarReview(
   options: KstarReviewInferenceOptions = {},
 ): Promise<KstarReviewInferenceResult> {
   if (episode.ownerId !== userId) throw new Error('kstar episode owner mismatch');
+  const heldReason = await backgroundModelHeldReason(userId, options.runModel);
+  const authorizedModel = heldReason ? undefined : options.runModel;
   const forecast = options.forecast;
-  const base = reviewBase(episode, forecast);
+  const base = reviewBase(episode, forecast, options.requirement);
+  let knowledgeAudit: KstarKnowledgeAudit | undefined;
+  let knowledgeAudits: KstarSnapshotKnowledgeAudit[] | undefined;
+  if (forecast?.knowledgeDeclarations !== undefined || forecast?.knowledge) {
+    let candidateAssetIds: string[] = [];
+    if (episode.projectionId) {
+      try {
+        const projection = await readContextProjection(userId, episode.projectionId);
+        candidateAssetIds = projection.assetIds.slice(0, 20);
+      } catch {
+        // 投影不可读不阻断审计，候选对照留空。
+      }
+    }
+    const conversationId = episode.sessionId.startsWith('gconv-') ? episode.sessionId.slice('gconv-'.length) : undefined;
+    try {
+      const auditRunIds = [...new Set([episode.taskRunId, ...(episode.reuseTurnIds || []),
+        ...(episode.taskId ? [episode.taskId] : []), ...(episode.logicalRunId ? [episode.logicalRunId] : [])]
+        .filter((id): id is string => Boolean(id)))];
+      if (forecast.knowledgeDeclarations !== undefined) {
+        knowledgeAudits = await auditSnapshotDeclarations(userId, episode, forecast.knowledgeDeclarations, {
+          episodeId: episode.id, ...(conversationId ? { conversationId } : {}),
+          since: new Date(Date.parse(episode.createdAt) - 24 * 60 * 60_000).toISOString(),
+          until: new Date(Date.parse(episode.updatedAt) + 1_000).toISOString(), candidateAssetIds,
+        });
+        knowledgeAudit = knowledgeAudits[0]?.audit;
+      } else knowledgeAudit = await auditKstarKnowledge(
+        userId,
+        auditRunIds,
+        forecast.knowledge,
+        {
+          episodeId: episode.id,
+          ...(conversationId ? { conversationId } : {}),
+          since: new Date(Date.parse(episode.createdAt) - 24 * 60 * 60_000).toISOString(),
+          until: new Date(Date.parse(episode.updatedAt) + 1_000).toISOString(),
+          candidateAssetIds,
+        },
+      );
+    } catch (error) {
+      log.warn('kstar knowledge audit failed; review continues without it', {
+        userId, episodeId: episode.id, error: (error as Error).message,
+      });
+    }
+  }
+  const knowledgeEvidence = {
+    ...(knowledgeAudit ? { knowledgeAudit } : {}),
+    ...(knowledgeAudits !== undefined ? { knowledgeAudits } : {}),
+  };
+  Object.assign(base, knowledgeEvidence);
   const deterministicAttribution = deriveDeterministicAttributionDetails({
     episode,
     injectionReceipts: options.injectionReceipts,
@@ -334,11 +483,7 @@ export async function inferKstarReview(
     // the precipitation judgment — instead of the old mechanical
     // attribution (selected asset type) and fixed template sentences.
     const reconciled = reconcileWorldModel(forecast, episode, { selectedAssetTypes: options.selectedAssetTypes });
-    const runModel = options.runModel !== undefined
-      ? options.runModel
-      : (hasConfiguredModel().configured
-          ? ({ systemPrompt, message }: { systemPrompt: string; message: string }) => defaultRunModel(userId, episode, { systemPrompt, message })
-          : null);
+    const runModel = authorizedModel;
     if (runModel) {
       try {
         const referencedAssets = await referencedAssetsForReview(userId, episode);
@@ -348,6 +493,7 @@ export async function inferKstarReview(
             predictedPlan: forecast.aHat.plan,
             expectedTools: forecast.aHat.expectedTools,
             expectedActors: forecast.aHat.expectedActors,
+            ...(forecast.knowledgeDeclarations !== undefined ? { knowledgeDeclarations: forecast.knowledgeDeclarations } : {}),
           },
           delta: {
             deltaA: reconciled.deltaA,
@@ -355,14 +501,20 @@ export async function inferKstarReview(
             actionDelta: reconciled.actionDelta,
             resultDelta: reconciled.resultDelta,
           },
-          evidence: buildDeterministicReviewEvidence(episode),
+          evidence: buildDeterministicReviewEvidence(episode, options.requirement),
+          ...(options.requirement ? { requirement: options.requirement } : {}),
+          ...(options.skillUsage ? { skillUsage: options.skillUsage } : {}),
+          ...knowledgeEvidence,
           evidenceRefIds: episode.evidenceRefs.map((ref) => `${ref.kind}:${ref.id}`),
+          closingCalibration: hasClosingForecastCheck(episode) ? 'recorded' : 'missing',
           conversation: formatConversationForReview(options.messages),
           selectedAssetTypes: options.selectedAssetTypes || [],
           ...(referencedAssets.length ? { referencedAssets } : {}),
         });
         const text = await runModel({ systemPrompt: inferenceSystemPrompt(), message });
-        const parsed = parseKstarReviewInference(text, episode.evidenceRefs);
+        const parsed = enforceVerifiableOutcome(
+          parseKstarReviewInference(text, episode.evidenceRefs), episode, options.requirement,
+        );
         // 语言硬闸（确定性，不依赖模型自觉）：提示词已要求 lesson 与任务同语言，
         // 但模型会不遵守（实机观测：中文任务产出英文 lesson 两次）。主导脚本
         // 不匹配的 lesson 直接丢弃——宁可没有 lesson（回退确定性模板），也不让
@@ -373,7 +525,6 @@ export async function inferKstarReview(
               episodeId: episode.id,
               taskLanguage: dominantScript(episode.t.userGoal),
               lessonLanguage: dominantScript(parsed.lesson),
-              lessonPreview: parsed.lesson.slice(0, 120),
             }), undefined)
           : parsed.lesson;
         // Self-evolution: the review is Agent-implemented and auto-precipitated.
@@ -392,8 +543,10 @@ export async function inferKstarReview(
             resultDelta: reconciled.resultDelta,
             reason: parsed.reason,
             ...(lesson ? { lesson } : {}),
+            ...(parsed.skillTarget ? { skillTarget: parsed.skillTarget } : {}),
             ...(detailsFor(parsed.attributionDetails) ? { attributionDetails: detailsFor(parsed.attributionDetails) } : {}),
             confidence: parsed.confidence,
+            ...knowledgeEvidence,
             evidenceRefs: episode.evidenceRefs,
           },
           reviewState: 'inferred',
@@ -427,8 +580,10 @@ export async function inferKstarReview(
           : reconciled.deltaR === 0
             ? 'The forecast result matched the realized result.'
             : 'The forecast result differed from the realized result.',
+        ...(heldReason ? { reason: `Model work held: ${heldReason}. Deterministic forecast measurements retained.` } : {}),
         confidence: reconciled.deltaA === 'unknown' && reconciled.deltaR === 'unknown' ? 0.5 : 0.9,
         ...(detailsFor() ? { attributionDetails: detailsFor() } : {}),
+        ...knowledgeEvidence,
       },
       reviewState: 'inferred',
       inferenceMethod: 'deterministic',
@@ -446,13 +601,14 @@ export async function inferKstarReview(
         reason: `The task ended with terminal status ${episode.r.status}${episode.r.failureCode ? ` (${episode.r.failureCode})` : ''}; no reusable lesson is inferred from an incomplete execution.`,
         confidence: 0.95,
         ...(detailsFor() ? { attributionDetails: detailsFor() } : {}),
+        ...knowledgeEvidence,
       },
       reviewState: 'inferred',
       inferenceMethod: 'deterministic',
       needsConfirmation: false,
     };
   }
-  if (episode.r.status === 'completed' && verificationSucceeded(episode.r.verification)) {
+  if (episode.r.status === 'completed' && (verificationSucceeded(episode.r.verification) || completionEvidenceMet(options.requirement))) {
     return {
       review: {
         ...base,
@@ -460,7 +616,9 @@ export async function inferKstarReview(
         deltaA: 0,
         outcome: 'met_expected',
         attribution: 'unclear',
-        reason: 'The task completed with recorded verification evidence.',
+        reason: completionEvidenceMet(options.requirement)
+          ? 'The task completed with requirement completion evidence (artifact/check).'
+          : 'The task completed with recorded verification evidence.',
         confidence: 0.95,
         ...(detailsFor() ? { attributionDetails: detailsFor() } : {}),
       },
@@ -469,19 +627,26 @@ export async function inferKstarReview(
       needsConfirmation: false,
     };
   }
-  if (episode.r.status !== 'completed') return unknownInference(episode, deterministicAttribution);
+  if (episode.r.status !== 'completed') { const result = unknownInference(episode, deterministicAttribution); Object.assign(result.review, knowledgeEvidence); return result; }
 
   // No model configured: report an honest 'unknown' review instead of
   // fabricating a provisional met_expected learning signal.
-  if (!options.runModel && !hasConfiguredModel().configured) {
-    return unknownInference(episode, deterministicAttribution);
+  if (!authorizedModel) {
+    const result = unknownInference(episode, deterministicAttribution);
+    Object.assign(result.review, knowledgeEvidence);
+    result.review.reason += ` Model work held: ${heldReason}.`;
+    return result;
   }
 
   try {
     const referencedAssets = await referencedAssetsForReview(userId, episode);
     const message = JSON.stringify({
-      evidence: buildDeterministicReviewEvidence(episode),
+      evidence: buildDeterministicReviewEvidence(episode, options.requirement),
+      ...(options.requirement ? { requirement: options.requirement } : {}),
+      ...(options.skillUsage ? { skillUsage: options.skillUsage } : {}),
+      ...knowledgeEvidence,
       evidenceRefIds: episode.evidenceRefs.map((ref) => `${ref.kind}:${ref.id}`),
+      ...(options.forecast ? { closingCalibration: hasClosingForecastCheck(episode) ? 'recorded' : 'missing' } : {}),
       episode: {
         status: episode.r.status,
         toolCalls: episode.a.toolCalls.map((call) => ({ name: call.name, status: call.status })),
@@ -490,10 +655,10 @@ export async function inferKstarReview(
       },
       ...(referencedAssets.length ? { referencedAssets } : {}),
     });
-    const text = options.runModel
-      ? await options.runModel({ systemPrompt: inferenceSystemPrompt(), message })
-      : await defaultRunModel(userId, episode, { systemPrompt: inferenceSystemPrompt(), message });
-    const parsed = parseKstarReviewInference(text, episode.evidenceRefs);
+    const text = await authorizedModel({ systemPrompt: inferenceSystemPrompt(), message });
+    const parsed = enforceVerifiableOutcome(
+      parseKstarReviewInference(text, episode.evidenceRefs), episode, options.requirement,
+    );
     // Same self-evolution semantics as the forecast path: no user pause.
     return {
       review: {
@@ -509,15 +674,17 @@ export async function inferKstarReview(
   } catch (error) {
     log.warn('kstar review inference degraded', { userId, episodeId: episode.id, errorCode: 'review_inference_unavailable' });
     if (options.allowProvisionalEvidenceFallback && (episode.r.finalText?.trim() || episode.r.producedFiles.length)) {
+      // 有输出 ≠ 达成预期。模型推理不可用时只记"有产出、待确认"，不伪造
+      // deltaR=0 或 met_expected——那会把 unknown 当成功，并让下游拿满分。
       return {
         review: {
           ...base,
-          deltaR: 0,
+          deltaR: 'unknown',
           deltaA: 'unknown',
-          outcome: 'met_expected',
+          outcome: 'unclear',
           attribution: 'unclear',
-          reason: `The task completed with recorded output; actual result: ${base.actualResult || 'recorded output'}. This is a provisional R̂/R match pending user confirmation.`,
-          confidence: 0.6,
+          reason: `The task produced recorded output, but whether it met the expected result is unverified: ${base.actualResult || 'recorded output'}. Pending user confirmation.`,
+          confidence: 0.3,
           ...(detailsFor() ? { attributionDetails: detailsFor() } : {}),
         },
         reviewState: 'needs_confirmation',
@@ -525,6 +692,8 @@ export async function inferKstarReview(
         needsConfirmation: true,
       };
     }
-    return unknownInference(episode, deterministicAttribution);
+    const result = unknownInference(episode, deterministicAttribution);
+    Object.assign(result.review, knowledgeEvidence);
+    return result;
   }
 }

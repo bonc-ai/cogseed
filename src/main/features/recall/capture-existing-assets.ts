@@ -3,7 +3,7 @@
  * Lexical matches only choose records to compare; they never prove identity,
  * entailment or that an update is justified. Preserve complete record bodies. */
 import { createHash } from 'node:crypto';
-import { listAbilityAssets, readAbilityAssetVersionSnapshot } from './asset-service';
+import { listKnowledgeRecords, readKnowledgeVersionSnapshot } from '../cognition/knowledge-service';
 import type { RecallAbilityAssetRecord } from './candidate-service';
 import type { CaptureContextSummary } from './capture-context-summary';
 import { isAssetScopeAllowed, type AssetScopeContext } from './scope-policy';
@@ -70,7 +70,7 @@ export async function loadCaptureExistingAssetPool(userId: string, input: Captur
   const context = captureExistingAssetReadContext(input);
   // Read only through the user-scoped canonical API. Do not open or copy source
   // files: evidence refs and the current access policy travel with each result.
-  const scoped = (await listAbilityAssets(userId)).filter(asset => asset.ownerId === userId
+  const scoped = (await listKnowledgeRecords(userId)).filter(asset => asset.ownerId === userId
     && asset.status === 'active' && isAssetScopeAllowed(asset.scopePolicy, {
       ...context, purpose: context.purpose || context.taskText,
     }));
@@ -90,7 +90,7 @@ export async function loadCaptureExistingAssetPool(userId: string, input: Captur
     if (version !== String(record.version)) {
       // Historical selection mirrors content into the head record, while scope
       // grants stay current. Re-read the immutable active snapshot for certainty.
-      const snapshot = await readAbilityAssetVersionSnapshot(userId, record.id, version);
+      const snapshot = await readKnowledgeVersionSnapshot(userId, record.id, version);
       if (!snapshot || typeof snapshot.statement !== 'string' || !snapshot.statement.trim()) {
         unavailable++;
         unavailableHeads.push({ id: record.id, version, status: record.status,

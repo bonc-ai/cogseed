@@ -2,18 +2,18 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-const state = vi.hoisted(() => ({ fail: false, transports: [] as any[], calls: [] as any[], releases: [] as any[] }));
+const state = vi.hoisted(() => ({ fail: false, loseResponse: false, transports: [] as any[], calls: [] as any[], releases: [] as any[] }));
 vi.mock('../../../../src/main/features/connectors/mcp-client', () => ({ McpConnection: class {
   isConnected = true;
   constructor(public id: string, public transport: any) { state.transports.push(transport); }
   async connect() {}
   async listTools() { if (state.fail) throw new Error('email_auth_failed'); return ['search_messages', 'read_message', 'list_folders'].map(name => ({ name, description: 'Read-only', input_schema: {} })); }
-  async callTool(name: string, args: any) { state.calls.push([this.transport.env.EMAIL_ADDRESS, name, args]); return { content: [{ text: 'ok' }] }; }
+  async callTool(name: string, args: any) { state.calls.push([this.transport.env.EMAIL_ADDRESS, name, args]); if (state.loseResponse) throw new Error('response lost'); return { content: [{ text: 'ok' }] }; }
   async close() { this.isConnected = false; state.releases.push(this.transport.env.EMAIL_ADDRESS); }
 } }));
 vi.mock('electron', () => ({ app: { isPackaged: false } }));
 let tmp: string, previous: string | undefined;
-beforeEach(() => { tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'email-auth-')); previous = process.env.COGSEED_WORKSPACE_ROOT; process.env.COGSEED_WORKSPACE_ROOT = tmp; vi.resetModules(); state.fail = false; state.transports = []; state.calls = []; state.releases = []; });
+beforeEach(() => { tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'email-auth-')); previous = process.env.COGSEED_WORKSPACE_ROOT; process.env.COGSEED_WORKSPACE_ROOT = tmp; vi.resetModules(); state.fail = false; state.loseResponse = false; state.transports = []; state.calls = []; state.releases = []; });
 afterEach(async () => { await (await import('../../../../src/main/features/connectors/email-auth')).shutdownEmail(); if (previous === undefined) delete process.env.COGSEED_WORKSPACE_ROOT; else process.env.COGSEED_WORKSPACE_ROOT = previous; fs.rmSync(tmp, { recursive: true, force: true }); });
 describe('mailbox credential lifecycle', () => {
   it('encrypts per-user/per-instance credentials and isolates simultaneous live accounts', async () => {
@@ -91,4 +91,18 @@ describe('mailbox credential lifecycle', () => {
     expect(registry.load('u').connections['email-qq']).toBeUndefined();
     expect(state.releases).toContain('one@qq.com'); expect(state.releases).toContain('two@qq.com');
   });
+});
+
+it('keeps the email early branch inside the final gate and preserves post-dispatch uncertainty', async () => {
+  const auth = await import('../../../../src/main/features/connectors/email-auth');
+  await auth.connectEmail('u', 'email-qq', 'p@qq.com', 'fixture');
+  const onDispatched = vi.fn(() => { expect(state.calls).toEqual([]); });
+  const beforeDispatch = vi.fn(async () => { throw new Error('pre-dispatch denied'); });
+  await expect(auth.callEmail('u', 'email-qq', 'search_messages', {}, undefined, beforeDispatch, onDispatched)).rejects.toThrow('pre-dispatch denied');
+  expect(state.calls).toEqual([]);
+  expect(onDispatched).not.toHaveBeenCalled();
+  state.loseResponse = true;
+  await expect(auth.callEmail('u', 'email-qq', 'search_messages', {}, undefined, undefined, onDispatched)).rejects.toMatchObject({ name: 'ToolExecutionUnconfirmedError' });
+  expect(state.calls).toHaveLength(1);
+  expect(onDispatched).toHaveBeenCalledOnce();
 });

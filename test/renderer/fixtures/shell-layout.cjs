@@ -47,6 +47,13 @@ app.whenReady().then(async () => {
     }
     return false;
   };
+  const closeKbPicker = async () => {
+    const appeared = await waitFor(`!!document.querySelector('.kb-library-picker-overlay')`, 50);
+    if (!appeared) return false;
+    await run(`document.querySelector('.kb-library-picker-close')?.click()`);
+    await waitFor(`!document.querySelector('.kb-library-picker-overlay')`, 50);
+    return true;
+  };
   const click = async selector => {
     const point = await run(`(() => {
       const box = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect();
@@ -179,6 +186,8 @@ app.whenReady().then(async () => {
 
       // ── KB: header navigation moved into the sidebar ─────────────────
       await run(`(async () => { await loadRendererFeature('kb'); setView('kb'); renderKbEco(); })()`);
+      const pickerOpened = Boolean(await closeKbPicker());
+      record(`${width}: KB rail entry does not auto-open the library picker`, !pickerOpened, { pickerOpened });
       await settle(200);
       g = await geometry();
       record(`${width}: KB shows its sidebar nav`, g.sidebarVisible && g.shownHosts.join() === 'kb', g);
@@ -245,6 +254,7 @@ app.whenReady().then(async () => {
 
       // ── Rail "任务" returns to the last task (none yet → new task) ───
       await run(`setView('kb')`);
+      await closeKbPicker();
       await click('#task-nav-btn');
       record(`${width}: rail task entry opens the task module`, await run(`currentView === 'new-chat' && document.body.dataset.shellModule === 'task'`));
 
@@ -270,6 +280,7 @@ app.whenReady().then(async () => {
       g = await geometry();
       record(`${width}: sidebar-less module ignores the collapse state`, !g.toolsVisible && !g.sidebarVisible, g);
       await run(`setView('kb')`);
+      await closeKbPicker();
       const collapsedKbHeader = await waitFor(`(() => {
         const slot = [...document.querySelectorAll('.panel.active [data-shell-header-slot]')].find((el) => el.getClientRects().length);
         return !!slot && !!slot.querySelector('[data-shell-action="expand-sidebar"]');

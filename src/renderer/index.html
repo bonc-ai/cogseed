@@ -533,8 +533,9 @@
 
       <!-- Cognitive assets -->
       <section class="panel ui-resource-page" id="panel-recall">
-                  <div id="ca-root"></div>
-</section>
+        <div id="cognition-page-header"></div>
+        <div id="ca-root"></div>
+      </section>
 
 
 
@@ -867,6 +868,12 @@
                         </div>
                         <div class="skills-doc-section-body markdown-body" id="skills-detail-body"></div>
                       </section>
+
+                      <!-- 自进化提案（业务内容组合）：仅自建技能显示；操作走共享按钮。 -->
+                      <section class="skills-doc-section" id="skills-section-evolution" style="display:none">
+                        <h3 class="skills-doc-section-label" data-i18n="skills.evolution.label">Evolution</h3>
+                        <div class="skills-doc-section-body" id="skills-evolution-panel"></div>
+                      </section>
                     </div>
                   </div>
                   <!-- Shown when a URL import was installed as an external package: no
@@ -1096,7 +1103,7 @@
             <!-- ───────────────────────── 通用 ───────────────────────── -->
             <div class="settings-tab-pane" data-settings-pane="security" hidden>
               <h1 class="settings-pane-title" data-i18n="settings.tab.security">安全与信任</h1>
-              <div class="settings-section-head" data-i18n="settings.security.section">安全与信任</div>
+              <!-- 页内不再重复一遍「安全与信任」小标题：与 h1 同名，纯冗余。 -->
               <div id="settings-security-body"></div>
             </div>
 
@@ -1456,10 +1463,13 @@
                     <button class="btn ui-button ui-button--secondary ui-button--sm" id="updater-open-btn" type="button"><span class="ui-button__label" data-i18n="settings.updates.open_installer">打开安装包</span></button>
                     <button class="btn ui-button ui-button--ghost ui-button--sm" id="updater-skip-btn" type="button"><span class="ui-button__label" data-i18n="settings.updates.skip">跳过此版本</span></button>
                   </div>
-                  <!-- 引导自检 / 安装状态说明行：文案由 updater.js 按判定写入，纯文本行，
-                       复用既有 settings-updater-row 样式，不新增页面级结构。 -->
+                  <!-- 引导自检 / 安装状态说明行：文案由 updater.js 按判定写入，复用既有
+                       settings-updater-row 样式，不新增页面级结构。需要动作时（自动更新
+                       上次安装未生效）由共享 uiButton() 生成后注入 updater-notice-actions，
+                       不在页面里手写按钮。 -->
                   <div class="settings-row settings-updater-row" id="updater-notice-row" hidden>
                     <span id="updater-notice-text" class="settings-updater-status"></span>
+                    <span class="settings-updater-actions" id="updater-notice-actions"></span>
                   </div>
                   <div class="settings-row settings-updater-row" id="updater-auto-row" hidden>
                     <span id="updater-auto-text" class="settings-updater-status"></span>
@@ -1959,9 +1969,6 @@
   <script src="./modules/a2a-compose-guards.js"></script>
   <script src="./modules/composer-members.js"></script>
   <script src="./modules/member-work-state.js"></script>
-  <!-- 资产审批卡片（specs/008 US-406）：conversation.js 的两个挂载点按名字调用
-       window.ChatAssetApproval，须在其之前加载。 -->
-  <script src="./modules/chat-asset-approval.js"></script>
   <script src="./modules/conversation.js"></script>
   <script src="./modules/kb-glossary-manager.js"></script>
   <script src="./modules/kb-transcript-correct.js"></script>

@@ -9,10 +9,50 @@
    缺了这层，#ca-root 会退化成"内容多高就多高"，#panel-recall 的 overflow:hidden
    会把超出视口的部分直接裁掉，且没有任何滚动条。 */
 #ca-root {
+  --cognition-page-top: 18px;
+  --cognition-page-inline: 28px;
+  --cognition-page-bottom: 12px;
   display: flex;
   flex-direction: column;
   flex: 1 1 auto;
   min-height: 0;
+}
+
+@media (min-width: 1600px) {
+  #ca-root {
+    --cognition-page-top: 20px;
+    --cognition-page-inline: 30px;
+  }
+}
+
+@media (max-width: 1180px) {
+  #ca-root {
+    --cognition-page-top: 17px;
+    --cognition-page-inline: 22px;
+  }
+}
+
+@media (max-width: 640px) {
+  #ca-root {
+    --cognition-page-top: 14px;
+    --cognition-page-inline: 14px;
+    --cognition-page-bottom: 10px;
+  }
+}
+
+@media (max-height: 600px) and (min-width: 641px) {
+  #ca-root {
+    --cognition-page-top: 12px;
+    --cognition-page-bottom: 8px;
+  }
+}
+
+#cognition-page-header {
+  flex: 0 0 auto;
+}
+
+#cognition-page-header:empty {
+  display: none;
 }
 
 .ca-app {
@@ -37,9 +77,6 @@
   font-size: 13px;
 }
 .ca-app * { box-sizing: border-box; }
-
-/* ── 页头（标题行已移除：侧栏已高亮「认知资产」，独立标题是冗余；
-     刷新按钮并入 tab 行右侧） ─────────────────────────────── */
 
 /* ── 页头 tab（紧凑横排：标题 + 一句说明，下划线选中态） ───────────── */
 .ca-tabs { display: flex; gap: 4px; margin-bottom: 14px; border-bottom: 1px solid var(--ca-line); }.ca-tab {
@@ -101,48 +138,44 @@
 }
 /* 持久壳的横幅槽:无横幅时不占位(空 div 的 margin 折叠会留缝)。 */
 .ca-banner-slot:empty { display: none; }/* 个人本体挂载点:本体 section 借此撑满内容区(它自带双栏布局)。 */
+
+/* ── 认知树（插画版）────────────────────────────────────────────
+   插画按数据阶段选图（seed/sprout/sapling/young/mature）；本体牌子挂树冠两侧、
+   技能牌在冠顶，两者都是导航。字号/圆角/阴影全部走 tokens。 */
+#ca-root .tree-art {
+  position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+  height: calc(100% - 8px); max-width: 76%;
+  object-fit: contain; pointer-events: none; user-select: none; -webkit-user-drag: none; z-index: var(--z-base);
+}
+#ca-root .tree-pills { position: absolute; inset: 0; pointer-events: none; z-index: var(--z-raised); }
+#ca-root .tree-pill {
+  position: absolute; transform: translateY(-50%); pointer-events: auto; cursor: pointer;
+  display: inline-flex; align-items: baseline; gap: 6px; white-space: nowrap;
+  background: var(--color-white-92); border: 1px solid var(--line); border-radius: var(--radius-pill);
+  padding: 6px 13px; box-shadow: var(--shadow-sm);
+  transition: border-color 150ms var(--E), box-shadow 150ms var(--E);
+}
+#ca-root .tree-pill:hover, #ca-root .tree-pill:focus-visible {
+  border-color: var(--green-line); box-shadow: var(--shadow-card-hover);
+}
+#ca-root .tree-pill:focus-visible { outline: none; }
+#ca-root .tree-pill .n { font-size: var(--font-size-caption); font-weight: 700; color: var(--green-t); }
+#ca-root .tree-pill .c { font-size: var(--font-size-1); font-weight: 600; color: var(--ink2); }
+#ca-root .tree-pill.is-left { transform: translate(-100%, -50%); }
+#ca-root .tree-pill.is-dim { border-style: dashed; }
+#ca-root .tree-pill.is-dim .n { color: var(--ink3); }
+#ca-root .tree-pill.is-skills { left: 50%; top: 12.5%; transform: translate(-50%, -50%); align-items: center; }
+#ca-root .tree-pill .dot { width: 7px; height: 7px; border-radius: var(--radius-pill); background: var(--green); }
+#ca-root .tree-soil {
+  position: absolute; left: 50%; bottom: 10px; transform: translateX(-50%);
+  text-align: center; font-size: var(--font-size-1); color: var(--ink2); pointer-events: none; z-index: var(--z-raised);
+}
+#ca-root .tree-soil .sub { color: var(--ink3); }
+#ca-root .tree-stage.is-error { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; }
+
+#ca-root .legend-hint { color: var(--ink2); }.ca-more-wrap { margin-top: 12px; border-top: 1px dashed var(--ca-line); padding-top: 10px; }
 .ca-ontology-mount { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
 
-/* ── 认知树（原型 v7 移植）────────────────────────────────────
-   几何全在 views.js 的 treeFigure 里（按容器实测像素画），这里只给颜色/
-   字重/描边。渐变 stop 也用类选，颜色仍走 tokens。 */
-#ca-root .trunk-hi { stop-color: var(--color-ca-trunk-hi); }
-#ca-root .trunk-mid { stop-color: var(--color-ca-trunk); }
-#ca-root .trunk-lo { stop-color: var(--color-ca-trunk-lo); }
-#ca-root .branch-hi { stop-color: var(--color-ca-branch-hi); }
-#ca-root .branch-lo { stop-color: var(--color-ca-branch-lo); }
-#ca-root .leaf-hi { stop-color: var(--color-ca-leaf-hi); }
-#ca-root .leaf-lo { stop-color: var(--color-ca-leaf-lo); }
-#ca-root .crown-1 { stop-color: var(--color-ca-crown-1); }
-#ca-root .crown-2 { stop-color: var(--color-ca-crown-2); }
-#ca-root .crown-3 { stop-color: var(--color-ca-crown-3); }
-#ca-root .orb-1 { stop-color: var(--color-ca-orb-1); }
-#ca-root .orb-2 { stop-color: var(--color-ca-orb-2); }
-#ca-root .orb-3 { stop-color: var(--color-ca-orb-3); }
-#ca-root .trunk-ridge-light { fill: none; stroke: var(--color-white-55); stroke-linecap: round; }
-#ca-root .trunk-ridge-dark { fill: none; stroke: var(--color-ca-trunk-lo); stroke-linecap: round; opacity: .3; }
-#ca-root .trunk-name { font-size: var(--font-size-5); font-weight: 800; fill: var(--color-white); letter-spacing: 0; }
-#ca-root .branch-ridge { fill: none; stroke: var(--color-white-55); stroke-linecap: round; }
-#ca-root .leaf-stem { fill: none; stroke: var(--green-line); stroke-linecap: round; }
-#ca-root .leaf-blade { stroke: var(--green-line); stroke-width: 1; }
-#ca-root .leaf-vein { fill: none; stroke: var(--green); stroke-linecap: round; opacity: .55; }
-#ca-root .leaf-pill { fill: var(--color-white-82); stroke: var(--green-l2); }
-#ca-root .leaf-pill-text { font-size: var(--font-size-1); font-weight: 650; fill: var(--ink); }
-#ca-root .branch-plate { fill: var(--color-white-82); stroke: var(--green-l2); }
-#ca-root .branch-plate-name { font-size: var(--font-size-caption); font-weight: 800; fill: var(--green-t); }
-#ca-root .branch-plate-sub { font-size: var(--font-size-1); fill: var(--ink2); }
-#ca-root .root-hairs { stroke: var(--trunk); fill: none; stroke-linecap: round; opacity: .45; }
-#ca-root .root-collar { fill: var(--trunk); opacity: .35; }
-#ca-root .soil-band { fill: var(--soil); }
-#ca-root .soil-title { font-size: var(--font-size-2); font-weight: 600; fill: var(--ink2); }
-#ca-root .soil-sub { font-size: var(--font-size-1); fill: var(--ink2); }
-#ca-root .crown-sub { font-size: var(--font-size-1); fill: var(--green-t); opacity: .72; }
-#ca-root .crown-dot { fill: var(--green); }
-#ca-root .crown-sheen { fill: var(--color-white); opacity: .35; }
-#ca-root .spot-kstar { fill: var(--blue); stroke: var(--color-white); stroke-width: 1.4; }
-#ca-root .spot-label { font-size: var(--font-size-1); font-weight: 600; fill: var(--ink); paint-order: stroke; stroke: var(--color-white); stroke-width: 3; pointer-events: none; }
-#ca-root .spot.sel .core { stroke: var(--green-d); stroke-width: 3; }
-#ca-root .legend-hint { color: var(--ink2); }.ca-more-wrap { margin-top: 12px; border-top: 1px dashed var(--ca-line); padding-top: 10px; }
 .ca-more-toggle {
   border: 0; background: none; padding: 3px 0; cursor: pointer;
   color: var(--ca-ink2); font: inherit; font-size: var(--font-size-3);
@@ -417,8 +450,7 @@
 }
 
 /* 页面布局：通用类名限定在 #ca-root 内，视觉值复用 tokens.css。
- * 应用外壳和弹窗由共享组件承担，页面高度沿容器的 flex 链撑满。
- * .fl-top/.fl-bottom/.drawer/.tip 按 DOM 顺序叠放，不另设局部层级。 */
+ * 应用外壳和弹窗由共享组件承担，页面高度沿容器的 flex 链撑满。 */
 
 #ca-root {
   /* 原型 :root 变量别名：搬运过来的规则保持原样可读，换色只改这一处。 */
@@ -668,66 +700,62 @@
 #ca-root .empt .s { font-size: var(--font-size-2); margin-top: 2px; }
 
 /* ── 认知树（整页）────────────────────────────────────────────
-   .tree-stage 在原型里是 calc(100vh - 46px)：嵌进面板后改为撑满内容区。 */
+   .tree-stage 撑满内容区；插画与页面同底色，两侧浮标是导航。 */
 #ca-root .tree-stage {
-  flex: 1 1 auto; min-height: 0; position: relative; overflow: hidden;
-  background: linear-gradient(180deg, var(--color-ca-stage-top) 0%, var(--paper) 55%, var(--color-ca-stage-bottom) 100%);
+  flex: 1 1 auto; min-height: 0; position: relative; overflow: hidden; background: var(--paper);
 }
-#ca-root .tree-stage svg { width: 100%; height: 100%; display: block; }
-#ca-root .spot { cursor: pointer; }
-#ca-root .spot .halo { transition: all 200ms var(--E); transform-origin: center; transform-box: fill-box; }
-#ca-root .spot:hover .halo { opacity: 0.55; transform: scale(1.35); }
-#ca-root .spot text { pointer-events: none; }
-#ca-root .tree-stage .leaf rect,
-#ca-root .tree-stage .leaf text { pointer-events: none; }
 #ca-root .fl-top {
-  position: absolute; top: 14px; left: 18px; right: 18px; display: flex; align-items: center; gap: 9px; pointer-events: none;
+  position: absolute; top: 14px; left: 18px; right: 18px; display: flex; align-items: center; gap: 9px; pointer-events: none; z-index: var(--z-raised);
 }
 #ca-root .fl-top > * { pointer-events: auto; }
 #ca-root .ft {
   display: flex; align-items: center; gap: 7px; background: var(--color-white-92); border: 1px solid var(--line);
   color: var(--ink2); border-radius: var(--radius-pill); font-size: var(--font-size-caption);
-  padding: 6px 14px; backdrop-filter: blur(6px);
+  padding: 6px 14px;
 }
 #ca-root .ft-title { font-size: var(--font-size-ui-sm); font-weight: 700; color: var(--ink); }
 #ca-root .fl-bottom {
-  position: absolute; bottom: 15px; left: 18px; right: 18px; display: flex; align-items: flex-end; gap: 10px; pointer-events: none;
+  position: absolute; bottom: 15px; left: 18px; right: 18px; display: flex; align-items: flex-end; gap: 10px; pointer-events: none; z-index: var(--z-raised);
 }
 #ca-root .fl-bottom > * { pointer-events: auto; }
 #ca-root .legend {
   display: flex; gap: 13px; align-items: center; background: var(--color-white-92); border: 1px solid var(--line);
   border-radius: var(--radius-pill); padding: 7px 16px; font-size: var(--font-size-2); color: var(--ink2);
-  backdrop-filter: blur(6px); flex-wrap: wrap;
+  flex-wrap: wrap;
 }
 #ca-root .legend .k { display: flex; align-items: center; gap: 5px; }
 #ca-root .legend .dt { width: 8px; height: 8px; border-radius: var(--radius-pill); }
-#ca-root .todo {
-  margin-left: auto; background: var(--color-white); border: 1px solid var(--amber-line); border-radius: var(--rl);
-  padding: 10px 15px; width: 264px; box-shadow: var(--s2); cursor: pointer; transition: all 150ms;
-}
-#ca-root .todo:hover { transform: translateY(-2px); box-shadow: var(--s3); }
-#ca-root .todo .tt { font-size: var(--font-size-2); color: var(--amber-t); font-weight: 700; display: flex; align-items: center; gap: 7px; }
-#ca-root .todo .tt .n { background: var(--amber-dot); color: var(--color-white); border-radius: var(--radius-pill); padding: 0 7px; font-size: var(--font-size-1); line-height: 16px; }
-#ca-root .todo .td { font-size: var(--font-size-caption); color: var(--ink2); margin-top: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-#ca-root .tree-stage.is-loading svg,
+#ca-root .tree-stage.is-loading .tree-art,
+#ca-root .tree-stage.is-loading .tree-pills,
+#ca-root .tree-stage.is-loading .tree-soil,
 #ca-root .tree-stage.is-loading .fl-top,
 #ca-root .tree-stage.is-loading .fl-bottom { visibility: hidden; }
 
-/* 抽屉（树页右侧详情）：原型用 transform 移入移出，常驻 DOM */
-#ca-root .drawer {
-  position: absolute; top: 0; right: 0; bottom: 0; width: 470px; max-width: 92vw; background: var(--color-white);
-  border-left: 1px solid var(--line); box-shadow: -14px 0 40px var(--color-scrim); transform: translateX(103%);
-  transition: transform 260ms var(--E); display: flex; flex-direction: column;
+/* ── 运行总控台 · 现状摘要 ───────────────────────────────── */
+#ca-root .ov-summary { display: flex; flex-direction: column; gap: 12px; margin-bottom: 14px; }
+#ca-root .ov-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+#ca-root .ov-stat {
+  display: flex; flex-direction: column; gap: 1px; background: var(--color-white);
+  border: 1px solid var(--line); border-radius: var(--rm); padding: 13px 16px 11px;
+  cursor: pointer; transition: border-color 150ms var(--E), box-shadow 150ms var(--E);
 }
-#ca-root .drawer.open { transform: none; }
-#ca-root .tip {
-  /* absolute：相对 .tree-stage 定位（app.js 按画布坐标计算）。不能用 fixed——
-     .ca-scroll 的 contain:paint 会把 fixed 包含块变成滚动容器，坐标整体漂移。样式刻意低调：小字、灰底。 */
-  position: absolute; background: var(--color-ca-ink-2); color: var(--color-white); font-size: var(--font-size-1);
-  border-radius: var(--radius-2); padding: 4px 9px; pointer-events: none; opacity: 0;
-  transition: opacity var(--duration-control); max-width: 220px; line-height: 1.4;
+#ca-root .ov-stat:hover { border-color: var(--color-ca-line-strong); box-shadow: var(--s2); }
+#ca-root .ov-stat b { font-size: var(--font-size-heading); line-height: 1.15; font-weight: 800; color: var(--color-ink); font-variant-numeric: tabular-nums; }
+#ca-root .ov-stat .lb { font-size: var(--font-size-2); font-weight: 650; color: var(--ink2); }
+#ca-root .ov-stat .sb { font-size: var(--font-size-1); color: var(--color-muted); }
+#ca-root .ov-panel { background: var(--color-white); border: 1px solid var(--line); border-radius: var(--rm); padding: 4px 16px 10px; box-shadow: var(--s1); }
+#ca-root .ov-row { display: flex; align-items: center; gap: 9px; padding: 9px 2px; border-top: 1px solid var(--color-line-subtle); cursor: pointer; border-radius: 6px; transition: background 120ms var(--E); }
+#ca-root .ov-row:hover { background: var(--color-overlay-hover); }
+#ca-root .ov-row:first-child { border-top: 0; }
+#ca-root .ov-name { flex: 1 1 auto; min-width: 0; font-size: var(--font-size-3); font-weight: 600; color: var(--color-ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#ca-root .ov-time { flex: 0 0 auto; font-size: var(--font-size-1); color: var(--color-faint); font-variant-numeric: tabular-nums; }
+#ca-root .ov-feed-panel { min-width: 0; }
+#ca-root .ov-line { cursor: pointer; }
+#ca-root .ov-feed { display: flex; flex-direction: column; }
+#ca-root .ov-empty { padding: 8px 0 6px; }
+@media (max-width: 1100px) {
+  #ca-root .ov-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
-#ca-root .tip.show { opacity: 1; }
 
 /* ── 我的认知 ─────────────────────────────────────────────── */
 #ca-root .fam-hd { display: flex; align-items: center; gap: 9px; margin: 17px 2px 8px; }
@@ -862,7 +890,6 @@
   #ca-root .onto-main-body { overflow: visible; }
   #ca-root .onto-nav { display: grid; grid-template-columns: repeat(3, 1fr); }
   #ca-root .onto-nav button { flex-direction: column; text-align: center; gap: 3px; }
-  #ca-root .drawer { width: 420px; }
   #ca-root .wrap { padding: 16px 14px 72px; }
 }
 @media (max-width: 800px) {
@@ -982,6 +1009,19 @@
   padding: 24px clamp(20px, 2.5vw, 44px) 48px;
 }
 
+#ca-root .ca-scroll.ca-layout-skill > .wrap {
+  width: 100%;
+  max-width: none;
+  margin: 0;
+  padding: 0;
+}
+
+#ca-root .ca-skill-page {
+  width: 100%;
+  box-sizing: border-box;
+  padding: var(--cognition-page-top) var(--cognition-page-inline) var(--cognition-page-bottom);
+}
+
 /* 我的认知：目录行改成贯穿内容区的资料清单，保留类型筛选与行内信息。 */
 #ca-root .ca-layout-overview #ca-asset-list { width: 100%; }
 #ca-root .ca-layout-overview #ca-asset-list > .row {
@@ -1017,6 +1057,7 @@
 #ca-root .ca-layout-review .hero .sub,
 #ca-root .ca-layout-activity .hero-row .hero-main .sub,
 #ca-root .ca-layout-settings .hero .sub,
+#ca-root .ca-layout-skill .hero .sub,
 #ca-root .ca-layout-detail .hero .sub {
   max-width: var(--layout-resource-detail-width, 880px);
 }
@@ -1501,21 +1542,11 @@
 #ca-root .ca-asset-stack .proc-row { min-width: 0; align-items: flex-start; }
 #ca-root .ca-asset-stack .proc-row > span:last-child { min-width: 0; overflow-wrap: anywhere; white-space: normal; }
 #ca-root .ca-asset-stack .meta-item { white-space: normal; overflow-wrap: anywhere; }
-/* 独立经验记录沿用单列阅读节奏，保留自己的业务字段和操作。 */
-#ca-root .ca-experience-detail-grid { grid-template-columns: minmax(0, 1fr); }
-#ca-root .ca-experience-detail-grid .ca-detail-main,
-#ca-root .ca-experience-detail-grid .ca-detail-side { gap: 16px; }
-#ca-root .ca-experience-detail-grid .card { padding: 20px 22px; }
-#ca-root .ca-experience-page .ca-detail-head h1 { font-size: var(--font-size-heading); line-height: var(--line-height-title); }
-#ca-root .ca-experience-detail-grid .content-text { color: var(--ink); font-size: var(--font-size-body-lg); line-height: 1.8; }
-#ca-root .ca-experience-detail-grid .meta-item,
-#ca-root .ca-experience-detail-grid .proc-row > span:last-child { min-width: 0; white-space: normal; overflow-wrap: anywhere; }
 @media (max-width: 720px) {
   #ca-root .ca-asset-title-row { flex-direction: column; gap: 12px; }
   #ca-root .ca-asset-head-actions { width: 100%; }
   #ca-root .ca-asset-availability { align-items: flex-start; }
   #ca-root .ca-asset-stack > .card { padding: 17px 18px; }
-  #ca-root .ca-experience-detail-grid .card { padding: 17px 18px; }
   #ca-root .ca-asset-boundary { grid-template-columns: minmax(0, 1fr); gap: 2px; }
 }
 

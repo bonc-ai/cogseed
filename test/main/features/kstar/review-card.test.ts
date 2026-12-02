@@ -33,14 +33,22 @@ function review(overrides: Partial<KstarReviewRecord> = {}): KstarReviewRecord {
 }
 
 describe('KSTAR review card text', () => {
-  it('renders user-facing localized labels instead of raw i18n keys', () => {
+  it('renders the short confirmation prompt with the actual result; inferred expectations stay hidden', () => {
     setCurrentLang('zh');
 
     const text = reviewCardText(review());
 
-    expect(text).toContain('请确认');
-    expect(text).toContain('预期结果: 完成用户请求。');
+    expect(text).toContain('这次任务需要你确认结果。');
     expect(text).toContain('实际结果: 已经完成并通过验证。');
+    expect(text).not.toContain('你要的结果');
     expect(text).not.toContain('kstar.review.');
+  });
+
+  it('includes a user-supplied expectation', () => {
+    setCurrentLang('zh');
+
+    const text = reviewCardText(review({ inferenceMethod: 'user' }));
+
+    expect(text).toContain('你要的结果: 完成用户请求。');
   });
 });

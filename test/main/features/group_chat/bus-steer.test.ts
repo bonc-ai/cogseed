@@ -37,6 +37,23 @@ describe('group_chat bus › drainSteerInto (interrupt-steer)', () => {
     expect(w.queue.map((q: AnyItem) => q.llmPayload)).toEqual(['DISPATCH', 'OTHER_ACTOR', 'HAS_ATT', 'NESTED']);
   });
 
+  it('retains the actual host source before splice and defers an unretainable item', () => {
+    const w = fakeW([
+      item({ msgId: 'sourceB', actor: commander, fromActorId: 'user', llmPayload: 'payload B' }),
+      item({ msgId: '', actor: commander, fromActorId: 'user', llmPayload: 'missing identity' }),
+    ]);
+    const retained: string[] = [];
+    const folded = drainSteerInto(w, commander, undefined, (source: any) => {
+      expect(w.queue).toContain(source);
+      if (!source.msgId) return false;
+      retained.push(source.msgId);
+      return true;
+    });
+    expect(retained).toEqual(['sourceB']);
+    expect(folded).toEqual(['payload B']);
+    expect(w.queue.map((q: AnyItem) => q.llmPayload)).toEqual(['missing identity']);
+  });
+
   it('returns [] and leaves the queue intact when nothing matches the running actor', () => {
     const w = fakeW([
       item({ actor: agentX, fromActorId: 'commander', llmPayload: 'DISPATCH' }),

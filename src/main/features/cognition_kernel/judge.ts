@@ -20,6 +20,7 @@ import { readRoutingRules, type RoutingCorrection, type RoutingRule, type Routin
 import { loadCognitionStoreSync } from './store';
 import type { HomeRegistryEntry } from './object-model';
 import type { ContentHome } from './types';
+import { canonicalHomeOrNull } from './home-aliases';
 
 const log = createLogger('cognition-routing-judge');
 
@@ -38,7 +39,7 @@ export interface ContentToRoute {
   sourceKind?: string;
   /**
    * 确定性短路口（可核验信号，不调模型）：可信生产者已确知归属时传入——
-   * 例：用户在对话里明说「记住我的部门是…」（explicitHome=personal_fact）、
+   * 例：用户在对话里明说「记住我的部门是…」（explicitHome=ontology）、
    * 回填已知字段（fieldName 有明确落点）。闸门只认这类信号，不认自报置信度。
    */
   explicitHome?: ContentHome;
@@ -208,7 +209,7 @@ export function buildJudgePrompt(input: {
     '',
     '【输出】只输出一个 JSON 对象，不要解释、不要代码块：',
     '{"candidates":[{"home":"候选家id","confidence":0.0到1.0},…最多' + MAX_CANDIDATES + '条],"reason":"一句话依据（≤60字）","matchedRuleIds":["命中的用户规则id，没有就空数组"]}',
-    '规则：candidates 按把握从高到低排；一条内容可能同时像两个家（如"我不吃辣"既像 personal_fact 又像 rule），'
+    '规则：candidates 按把握从高到低排；一条内容可能同时像两个家（如"整理材料五步法"既像本体的方法描述、又像 SKILL 的流程正文），'
       + '把握接近就都列出来，不要硬选一个；完全不属于任何家（闲聊/问候/一次性请求）就给空数组——如实报告，不要猜。',
     '可用的家 id：' + homeIds + '（都不合适 → 空数组）。',
   ].join('\n');
@@ -300,11 +301,12 @@ export async function judgeContentHome(
   // 确定性短路（可核验信号，不调模型）。
   const homes = options.homesFn ? options.homesFn(uid) : loadCognitionStoreSync(uid).homes;
   const knownHomes = new Set(homes.map((entry) => entry.home));
-  if (content.explicitHome && knownHomes.has(content.explicitHome)) {
+  const explicitHome = canonicalHomeOrNull(content.explicitHome);
+  if (explicitHome && knownHomes.has(explicitHome)) {
     const judgement: RoutingJudgement = {
       outcome: 'deterministic',
-      home: content.explicitHome,
-      candidates: [{ home: content.explicitHome, confidence: 1 }],
+      home: explicitHome,
+      candidates: [{ home: explicitHome, confidence: 1 }],
       confidence: 1,
       reason: '可信生产者显式声明（不调模型）',
       matchedRuleIds: [],
@@ -313,11 +315,11 @@ export async function judgeContentHome(
     void recordRoutingDecision(uid, { content: statement, judgement });
     return judgement;
   }
-  if (content.fieldName && knownHomes.has('personal_fact')) {
+  if (content.fieldName && knownHomes.has('ontology')) {
     const judgement: RoutingJudgement = {
       outcome: 'deterministic',
-      home: 'personal_fact',
-      candidates: [{ home: 'personal_fact', confidence: 1 }],
+      home: 'ontology',
+      candidates: [{ home: 'ontology', confidence: 1 }],
       confidence: 1,
       reason: '字段有明确落点（' + clip(content.fieldName, 40) + '）→ 断言语义，不调模型',
       matchedRuleIds: [],
@@ -342,8 +344,9 @@ export async function judgeContentHome(
       statement,
       ontology,
       homes,
-      rules: rulesDoc.rules,
-      corrections: rankCorrectionsByRelevance(statement, rulesDoc.corrections),
+      rules: rulesDoc.rules.filter((rule) => !rule.legacyHome),
+      corrections: rankCorrectionsByRelevance(statement, rulesDoc.corrections)
+        .filter((correction) => !correction.legacyHome && !correction.fromLegacyHome),
       ...(content.suggestedType ? { suggestedType: String(content.suggestedType) } : {}),
       ...(content.sourceKind ? { sourceKind: String(content.sourceKind) } : {}),
     }));

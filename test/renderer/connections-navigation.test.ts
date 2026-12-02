@@ -33,6 +33,8 @@ class FakeElement {
   tabIndex = 0;
   focused = false;
   scrolled = false;
+  textContent = '';
+  innerHTML = '';
   attributes = new Map<string, string>();
   listeners = new Map<string, Array<() => void>>();
 
@@ -73,18 +75,27 @@ class FakeElement {
 }
 
 function loadConnectionsModule() {
-  const tabs = [
-    new FakeElement({ connectionsTab: 'agents' }, ['connections-tab']),
-    new FakeElement({ connectionsTab: 'mcp' }, ['connections-tab', 'is-active']),
-    new FakeElement({ connectionsTab: 'touchpoints' }, ['connections-tab']),
-    new FakeElement({ connectionsTab: 'models' }, ['connections-tab']),
-  ];
-  const panes = [
-    new FakeElement({ connectionsPane: 'agents' }, ['connections-tab-pane'], true),
-    new FakeElement({ connectionsPane: 'mcp' }, ['connections-tab-pane']),
-    new FakeElement({ connectionsPane: 'touchpoints' }, ['connections-tab-pane'], true),
-    new FakeElement({ connectionsPane: 'models' }, ['connections-tab-pane'], true),
-  ];
+  // Use the real navigation labels and translation keys with the production header.
+  const tabs = [...indexHtml.matchAll(/<button\b([^>]*\bdata-connections-tab="([^"]+)"[^>]*)>([^<]*)<\/button>/g)]
+    .map(([, attributes, name, label]) => {
+      const tab = new FakeElement({
+        connectionsTab: name,
+        i18n: attributes.match(/data-i18n="([^"]+)"/)![1],
+      }, ['connections-tab', ...(name === 'agents' ? ['is-active'] : [])]);
+      tab.textContent = label;
+      return tab;
+    });
+  const panes = tabs.map((tab) => new FakeElement(
+    { connectionsPane: tab.dataset.connectionsTab },
+    ['connections-tab-pane'],
+    !tab.classList.contains('is-active'),
+  ));
+  const header = new FakeElement({});
+  let locale = 'zh';
+  const messages: Record<string, Record<string, string>> = Object.fromEntries(
+    ['zh', 'en'].map((language) => [language, JSON.parse(fs.readFileSync(path.join(root, `src/renderer/locales/${language}.json`), 'utf8'))]),
+  );
+  const listeners = new Map<string, Array<() => void>>();
   const cards = [
     new FakeElement({ connectionsSubentry: 'models' }),
   ];
@@ -93,8 +104,8 @@ function loadConnectionsModule() {
   const loadRendererFeature = vi.fn(async () => undefined);
   const initTouchpointSettings = vi.fn();
   const document = {
-    getElementById() {
-      return null;
+    getElementById(id: string) {
+      return id === 'connections-page-header' ? header : null;
     },
     querySelector(selector: string) {
       if (selector === '.connections-tab.is-active') {
@@ -116,18 +127,71 @@ function loadConnectionsModule() {
     loadRendererFeature,
     Promise,
     setView,
-    window: { addEventListener: vi.fn() },
+    t: (key: string) => messages[locale][key] || key,
+    window: {
+      addEventListener: (type: string, handler: () => void) => {
+        const handlers = listeners.get(type) || [];
+        handlers.push(handler);
+        listeners.set(type, handlers);
+      },
+    },
   };
   context.window.window = context.window;
   context.window.loadRendererFeature = loadRendererFeature;
   context.window.initTouchpointSettings = initTouchpointSettings;
   vm.createContext(context);
+  vm.runInContext(fs.readFileSync(path.join(root, 'src/renderer/modules/ui-page-header.js'), 'utf8'), context);
+  context.uiPageHeader = context.window.uiPageHeader;
   const source = fs.readFileSync(path.join(root, 'src/renderer/modules/connections.js'), 'utf8');
   vm.runInContext(source, context, { filename: 'connections.js' });
-  return { cards, context, initTouchpointSettings, loadAgents, loadRendererFeature, panes, setView, tabs, window: context.window };
+  return {
+    cards, context, header, initTouchpointSettings, loadAgents, loadRendererFeature, panes, setView, tabs, window: context.window,
+    changeLanguage(language: string) {
+      locale = language;
+      // Exercise event ordering: the navigation DOM may still have its old label.
+      for (const handler of listeners.get('i18n-change') || []) handler();
+    },
+  };
 }
 
 describe('connections navigation', () => {
+  it('keeps the page heading aligned with the visible pane when switching away from Library', () => {
+    const { header, panes, tabs, window } = loadConnectionsModule();
+    window.initConnections();
+
+    for (const [name, title] of [
+      ['sources', '资料库'], ['agents', '智能体'], ['skills', '技能'], ['mcp', 'MCP与工具'], ['touchpoints', 'IM'],
+    ]) {
+      tabs.find((tab) => tab.dataset.connectionsTab === name)!.click();
+      expect(header.innerHTML).toContain(`<h1 class="ui-page-header__title">${title}</h1>`);
+      expect(panes.filter((pane) => !pane.hidden).map((pane) => pane.dataset.connectionsPane)).toEqual([name]);
+    }
+  });
+
+  it('restores the Library heading on re-entry and translates it before navigation labels refresh', () => {
+    const { changeLanguage, header, tabs, window } = loadConnectionsModule();
+    window.__connectionsPendingTab = 'sources';
+    window.initConnections();
+    expect(header.innerHTML).toContain('>资料库</h1>');
+
+    changeLanguage('en');
+    expect(header.innerHTML).toContain('>Library</h1>');
+    window.initConnections();
+    expect(header.innerHTML).toContain('>Library</h1>');
+
+    tabs.find((tab) => tab.dataset.connectionsTab === 'agents')!.click();
+    expect(header.innerHTML).toContain('>Agents</h1>');
+    changeLanguage('zh');
+    expect(header.innerHTML).toContain('>智能体</h1>');
+  });
+
+  it('uses the resolved tab heading when an obsolete tab name falls back to Agents', () => {
+    const { header, window } = loadConnectionsModule();
+    window.activateConnectionsTab('sources');
+    window.activateConnectionsTab('unknown-tab');
+    expect(header.innerHTML).toContain('>智能体</h1>');
+  });
+
   it('matches the five capability entries from the open-source design system', () => {
     // The category tablist lives in the shell sidebar (specs/008-shell-rail-layout).
     const tablistStart = indexHtml.indexOf('class="connections-tabs sidebar-nav" role="tablist" aria-orientation="vertical"');
@@ -204,8 +268,8 @@ describe('connections navigation', () => {
     await Promise.resolve();
 
     expect(setView).not.toHaveBeenCalled();
-    expect(tabs[2].classList.contains('is-active')).toBe(true);
-    expect(panes[2].hidden).toBe(false);
+    expect(tabs.find((tab) => tab.dataset.connectionsTab === 'touchpoints')!.classList.contains('is-active')).toBe(true);
+    expect(panes.find((pane) => pane.dataset.connectionsPane === 'touchpoints')!.hidden).toBe(false);
     expect(loadRendererFeature).toHaveBeenCalledWith('settings');
     expect(initTouchpointSettings).toHaveBeenCalled();
   });

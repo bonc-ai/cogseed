@@ -407,6 +407,25 @@ export interface SentryScanResult {
    */
   localRedLines?: string[];
   /**
+   * Position and remediation for each `localRedLines` hit.
+   *
+   * The verdict can be produced by these rules while the scanner's own finding
+   * list never mentions them: the detail panel then showed "已拦截" next to a set
+   * of LOW/INFO coverage notes, and the user was asked to justify waiving a
+   * refusal whose reason was on screen nowhere. These rows are what the panel
+   * needs to explain the block.
+   *
+   * `snippet` is deliberately never copied here: this object reaches the
+   * renderer, and a red-line match is by definition secret material.
+   */
+  localRedLineDetails?: Array<{
+    rule: string;
+    /** "<relpath>" or "<relpath>:<line>", as the validator reports position. */
+    file: string;
+    level: 'EXTREME' | 'MEDIUM' | 'LOW';
+    remediation: string;
+  }>;
+  /**
    * Rule ids that blocked on category alone (critical credential-access or
    * data-egress), so the risk card can name the risk type without quoting the
    * matched line — which may be the credential itself.
@@ -476,16 +495,35 @@ export interface SentryScanResult {
  * Demotion is right for *reporting* severity and wrong for a hard gate, so the
  * gate reads through it.
  */
-function localRedLines(skillDir: string): string[] {
+function localRedLines(skillDir: string): LocalRedLineScan {
+  const empty: LocalRedLineScan = { ruleIds: [], details: [] };
   try {
     const report = validateSkillDir(skillDir, { enforceSkillRunner: false });
-    return installBlockingViolations(report).map((v) => v.rule);
+    const violations = installBlockingViolations(report);
+    if (!violations.length) return empty;
+    return {
+      ruleIds: violations.map((v) => v.rule),
+      details: violations.map((v) => ({
+        rule: v.rule,
+        // `field` is a position ("<relpath>" or "<relpath>:<line>"), never the
+        // matched text; `snippet` stays behind because this crosses to the
+        // renderer.
+        file: v.field,
+        level: v.original_level || v.level,
+        remediation: v.suggested_fix,
+      })),
+    };
   } catch {
     // A local-scan failure must not mask sentry's verdict; the caller still has
     // the primary result. Returning empty is the same direction as the rest of
     // this module: never turn an infrastructure error into a threat claim.
-    return [];
+    return empty;
   }
+}
+
+interface LocalRedLineScan {
+  ruleIds: string[];
+  details: NonNullable<SentryScanResult['localRedLineDetails']>;
 }
 
 /**
@@ -695,6 +733,20 @@ function readVersion(file: string, root: string = enginePath()): string {
 }
 
 /**
+ * The scanner build that would produce a verdict today (`engine/VERSION`).
+ *
+ * Used by receipt staleness: only a `blocked` receipt is re-examined when this
+ * changes, because a fixed false positive would otherwise keep the skill refused
+ * forever — the receipt hash still matches, so "re-check" reports "already
+ * current" while the engine that refuses it has moved on.
+ *
+ * Empty when unreadable; callers must read that as "unknown", never as "changed".
+ */
+export function currentScannerVersion(root: string = enginePath()): string {
+  return readVersion(path.join('engine', 'VERSION'), root);
+}
+
+/**
  * The ruleset the engine loads by default.
  *
  * Read from `engine/rulesets/CURRENT` rather than hardcoded. Before this, the
@@ -897,8 +949,21 @@ async function _scanSkillCode(
   // known-malicious pattern most needs to still be caught, and this check is
   // pure local regex with no external dependency.
   const redLines = localRedLines(skillDir);
+  // A local red line is a refusal, and every field that describes the refusal
+  // has to say so. Earlier this only forced `outcome` and left the scanner's
+  // own `recommendation` ("allow") and `hardBlocked` (false) untouched, so the
+  // panel rendered "已拦截" beside "部署建议：可以使用" for the same skill.
   const withRedLines = <T extends SentryScanResult>(r: T): T => (
-    redLines.length ? { ...r, outcome: 'blocked' as const, localRedLines: redLines } : r
+    redLines.ruleIds.length
+      ? {
+        ...r,
+        outcome: 'blocked' as const,
+        recommendation: 'DO_NOT_INSTALL',
+        hardBlocked: true,
+        localRedLines: redLines.ruleIds,
+        localRedLineDetails: redLines.details,
+      }
+      : r
   );
 
   if (!fs.existsSync(path.join(root, 'sandbox', 'agent_gate.py'))
@@ -909,7 +974,7 @@ async function _scanSkillCode(
     const external = resolveExternalScanner(gateScript());
     if (external) {
       return withRedLines(
-        await runGate(external.gateScript, external.engineRoot, skillDir, source, redLines, detail, signal),
+        await runGate(external.gateScript, external.engineRoot, skillDir, source, redLines.ruleIds, detail, signal),
       );
     }
 
@@ -928,7 +993,7 @@ async function _scanSkillCode(
     );
   }
 
-  return withRedLines(await runGate(gateScript(), root, skillDir, source, redLines, detail, signal));
+  return withRedLines(await runGate(gateScript(), root, skillDir, source, redLines.ruleIds, detail, signal));
 }
 
 /**

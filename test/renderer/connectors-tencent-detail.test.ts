@@ -73,6 +73,14 @@ class FakeNode {
   hasAttribute(name: string) { return name in this.attrs; }
   removeAttribute(name: string) { delete this.attrs[name]; }
   appendChild(child: Node) { child.parent = this; this.children.push(child); return child; }
+  insertBefore(child: Node, reference: Node | null) {
+    child.remove();
+    child.parent = this;
+    const index = reference ? this.children.indexOf(reference) : this.children.length;
+    this.children.splice(index, 0, child);
+    return child;
+  }
+  get outerHTML(): string { return JSON.stringify([this.tag, this.attrs, this._text, this.children.map(child => typeof child === 'string' ? child : child.outerHTML)]); }
   remove() { if (this.parent) this.parent.children = this.parent.children.filter((c) => c !== this); this.parent = null; }
 
   get innerHTML(): string { return this._html; }
@@ -375,6 +383,7 @@ function loadConnectorsPage(options: {
   vm.createContext(context);
   // Real primitives, in the same order index.html loads them.
   for (const module of [
+    'src/renderer/modules/utils.js',
     'src/renderer/modules/icons.js',
     'src/renderer/modules/ui-button.js',
     'src/renderer/modules/ui-card.js',

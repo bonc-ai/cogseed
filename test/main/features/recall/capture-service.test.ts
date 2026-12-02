@@ -52,6 +52,10 @@ vi.mock('../../../../src/main/features/recall/asset-service', async (importOrigi
   readAbilityAsset: mocks.readAbilityAsset,
   listAbilityAssets: mocks.listAbilityAssets,
 }));
+vi.mock('../../../../src/main/features/cognition/knowledge-service', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../../../src/main/features/cognition/knowledge-service')>(),
+  readKnowledgeRecord: mocks.readAbilityAsset,
+}));
 vi.mock('../../../../src/main/features/recall/skill-draft-service', () => ({
   prepareRecallSkillDraft: mocks.prepareSkillDraft,
 }));
@@ -144,6 +148,7 @@ beforeEach(async () => {
   mocks.saveCandidate.mockReset().mockImplementation(async (_userId: string, input: { captureKey: string }) => ({
     id: `cand-${input.captureKey.slice(-1)}`,
     status: 'pending_review',
+    proposalTarget: 'skill',
     ...input,
   }));
   // mock 消息须与 candidateUnavailableForWorkflow 的候选不可读错误一致。
@@ -351,8 +356,8 @@ describe('Recall conversation capture', () => {
     }));
     let pending = true;
     mocks.readCandidate.mockImplementation(async (_userId: string, id: string) => id === 'cand-promoted'
-      ? { id, status: 'confirmed', promotedAssetId: 'aa-promoted', reviewDecisionId: 'rd_promoted0000000000000000' }
-      : { id, status: pending ? 'pending_review' : 'rejected' });
+      ? { id, status: 'confirmed', promotedAssetId: 'aa-promoted', reviewDecisionId: 'rd_promoted0000000000000000', proposalTarget: 'skill' }
+      : { id, status: pending ? 'pending_review' : 'rejected', proposalTarget: 'skill' });
     mocks.readAbilityAsset.mockResolvedValue({ id: 'aa-promoted', candidateId: 'cand-promoted', type: 'rule', version: '1', scope: 'general', evidenceRefs: [] });
     mocks.readHandoffReceipt.mockResolvedValue({ assetId: 'aa-promoted', assetType: 'rule', version: '1', scope: 'general', sourceRefs: [], reviewDecisionId: 'rd_promoted0000000000000000' });
     const first = await capture.readRecallCaptureWorkflow('capture-user', queued!.id);
@@ -710,7 +715,7 @@ describe('Recall conversation capture', () => {
     // 读取时点漂移：候选被 defer 冷却过期归一回 pending_review——无快照的
     // 现算口径会把 completed 翻成 failed（状态随时间自动劣化）。
     mocks.readCandidate.mockImplementation(async (_userId: string, candidateId: string) => (
-      { id: candidateId, status: 'pending_review' }
+      { id: candidateId, status: 'pending_review', proposalTarget: 'skill' }
     ));
 
     const page = await capture.queryRecallCaptures('capture-user', { statuses: ['completed'] });
@@ -733,8 +738,8 @@ describe('Recall conversation capture', () => {
     }));
     mocks.readCandidate.mockImplementation(async (_userId: string, candidateId: string) => (
       candidateId === 'cand-pending'
-        ? { id: candidateId, status: 'pending_review' }
-        : { id: candidateId, status: 'deferred' }
+        ? { id: candidateId, status: 'pending_review', proposalTarget: 'skill' }
+        : { id: candidateId, status: 'deferred', proposalTarget: 'skill' }
     ));
 
     const reviewPage = await capture.queryRecallCaptures('capture-user', { statuses: ['review_ready'] });
@@ -1114,25 +1119,31 @@ describe('空返回的可解释性', () => {
 
 describe('版本化提案逐提案容错', () => {
   const labels = new Set(['m1']);
-  const validCognition = { judgment: 'Always keep decisions traceable.', value: 'Future decisions remain auditable.',
-    summary: 'Traceable decisions', suggestedScope: 'project', suggestedAction: 'create', risk: 'low', evidence: ['m1'] };
+  const validExplanation = { description: 'Always keep decisions traceable.', value: 'Future decisions remain auditable.',
+    summary: 'Traceable decisions', suggestedScope: 'project', risk: 'low', evidence: ['m1'] };
+  const validChanges = { reason: 'Record the traceability rule', evidence: ['m1'],
+    actions: [{ intent: 'create', recordId: 'decision-rule',
+      record: { kind: 'module', name: 'Decisions', description: '', scope: { kind: 'personal' } } }] };
+  const proposal = (id: string, explanation = validExplanation) => ({
+    id, target: 'ontology', explanation, ontologyChanges: validChanges,
+  });
   const envelope = (proposals: unknown[]) => JSON.stringify({ proposalVersion: 2, proposals });
 
   it('单个提案违约只丢弃该提案，合法提案继续交付且 emittedCount 如实', async () => {
     const capture = await import('../../../../src/main/features/recall/capture-service');
     const result = capture.parseRecallCaptureResult(envelope([
-      { id: 'broken', target: 'cognition', cognition: { ...validCognition, suggestedScope: undefined } },
-      { id: 'kept', target: 'cognition', cognition: validCognition },
+      proposal('broken', { ...validExplanation, suggestedScope: undefined }),
+      proposal('kept'),
     ]), labels);
     expect(result.candidates).toHaveLength(1);
-    expect(result.candidates[0]).toMatchObject({ judgment: validCognition.judgment, formationProposalId: 'kept' });
+    expect(result.candidates[0]).toMatchObject({ judgment: validExplanation.description, formationProposalId: 'kept' });
     expect(result.emittedCount).toBe(2);
   });
 
   it('全部提案违约时不再整批抛错：空候选 + 如实 emittedCount，交给上层判定修复', async () => {
     const capture = await import('../../../../src/main/features/recall/capture-service');
     const result = capture.parseRecallCaptureResult(envelope([
-      { id: 'broken', target: 'cognition', cognition: { ...validCognition, judgment: '' } },
+      proposal('broken', { ...validExplanation, description: '' }),
     ]), labels);
     expect(result.candidates).toEqual([]);
     expect(result.emittedCount).toBe(1);
@@ -1140,9 +1151,9 @@ describe('版本化提案逐提案容错', () => {
 
   it('重复提案 id 仍整批拒绝，批次层原因写进 reasonCode 而不带模型正文', async () => {
     const capture = await import('../../../../src/main/features/recall/capture-service');
-    const proposal = { id: 'dup', target: 'cognition', cognition: validCognition };
+    const duplicate = proposal('dup');
     let caught: unknown;
-    try { capture.parseRecallCaptureResult(envelope([proposal, { ...proposal }]), labels); } catch (error) { caught = error; }
+    try { capture.parseRecallCaptureResult(envelope([duplicate, { ...duplicate }]), labels); } catch (error) { caught = error; }
     expect(caught).toMatchObject({ code: 'invalid_model_output' });
     expect((caught as { reasonCode?: string }).reasonCode).toBe('duplicate formation proposal id');
   });

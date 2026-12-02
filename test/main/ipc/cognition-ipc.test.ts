@@ -23,6 +23,18 @@ vi.mock('electron', () => ({
   app: { getPath: vi.fn(() => os.tmpdir()), isPackaged: false },
 }));
 
+vi.mock('../../../src/main/features/cognition/skill-home', () => ({
+  SYSTEM_ONTOLOGY_MODULE_IDS: ['mod-skills'],
+  markSkillCognitionForUser: vi.fn(async () => true),
+  unmarkSkillCognitionForUser: vi.fn(async () => true),
+}));
+
+vi.mock('../../../src/main/features/cognition/knowledge-service', () => ({
+  listKnowledgeRecords: vi.fn(async () => ([{ id: 'asset_1', title: '能力资产', type: 'rule', updatedAt: '2026-01-01T00:00:00Z' }])),
+  readKnowledgeRecord: vi.fn(async (_uid: string, id: string) => ({ id, title: '能力资产', type: 'rule' })),
+  listKnowledgeVersions: vi.fn(async () => []),
+}));
+
 vi.mock('../../../src/main/logger', () => ({
   createLogger: () => ({ debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() }),
   logFromRenderer: vi.fn(),
@@ -119,6 +131,15 @@ describe('ipc cognition channels', () => {
     expect((await call('cognition.assets.list')).ok).toBe(true);
   });
 
+  it('版本与采用记录走只读 cognition 通道', async () => {
+    const versions = await call('cognition.assets.versions.list', { assetId: 'asset_1' });
+    expect(versions).toMatchObject({ ok: true, versions: [], usage: [], audit: [] });
+    const usage = await call('cognition.assets.usage.list', { assetId: 'asset_1' });
+    expect(usage).toMatchObject({ ok: true, items: [] });
+    expect((await call('cognition.assets.versions.list', { assetId: '../bad' })).ok).toBe(false);
+    expect((await call('cognition.assets.usage.list', { assetId: '../bad' })).ok).toBe(false);
+  });
+
   it('本体历史归档接受零边界并拒绝负数、小数与超限', async () => {
     expect(await call('cognition.ontology.history.archive', { keepHistory: 0, keepReceipts: 0 }))
       .toMatchObject({ ok: true, archivedHistory: 0, archivedReceipts: 0 });
@@ -171,23 +192,34 @@ describe('ipc cognition channels', () => {
   });
 
   it('通过认知 Skill IPC 提供摘要、完整 diff 和带并发校验的回退', async () => {
-    const summary = await call('cognition.skills.summary', { skillId: 'skill-a' });
+    const summary = await call('skills.versions.summary', { skillId: 'skill-a' });
     expect(summary).toMatchObject({ ok: true, summary: { skillId: 'skill-a', version: '2' } });
 
-    const diff = await call('cognition.skills.diff', { skillId: 'skill-a', fromVersion: '1', toVersion: '2' });
+    const diff = await call('skills.versions.diff', { skillId: 'skill-a', fromVersion: '1', toVersion: '2' });
     expect(diff).toMatchObject({ ok: true, diff: { added: 1, modified: 1 } });
 
-    const preview = await call('cognition.skills.rollback.preview', { skillId: 'skill-a', version: '1' });
+    const preview = await call('skills.versions.rollback.preview', { skillId: 'skill-a', version: '1' });
     expect(preview).toMatchObject({ ok: true, preview: { targetVersion: '1', rollbackScope: 'full_tree' } });
-    const rollback = await call('cognition.skills.rollback', {
+    const rollback = await call('skills.versions.rollback', {
       skillId: 'skill-a', version: '1', expectedRevisionId: 'revision-2', expectedManifestHash: 'a'.repeat(64),
     });
     expect(rollback).toMatchObject({ ok: true, result: { restoredFromVersion: '1' } });
   });
 
+  it('认知技能归属通道：纳入走 cognition.skills.mark，非法 id 被拒', async () => {
+    expect((await call('cognition.skills.mark', { skillId: 'cognition-asset-template', source: 'manual' })).ok).toBe(true);
+    expect((await call('cognition.skills.mark', { skillId: '../bad' })).ok).toBe(false);
+  });
+
   it('拒绝不安全的 Skill diff 和回退参数', async () => {
-    expect((await call('cognition.skills.diff', { skillId: '../escape', fromVersion: '1', toVersion: '2' })).ok).toBe(false);
-    expect((await call('cognition.skills.rollback.preview', { skillId: 'skill-a', version: '../escape' })).ok).toBe(false);
-    expect((await call('cognition.skills.rollback', { skillId: 'skill-a', version: '1', expectedManifestHash: 'x' })).ok).toBe(false);
+    expect((await call('skills.versions.diff', { skillId: '../escape', fromVersion: '1', toVersion: '2' })).ok).toBe(false);
+    expect((await call('skills.versions.rollback.preview', { skillId: 'skill-a', version: '../escape' })).ok).toBe(false);
+    expect((await call('skills.versions.rollback', { skillId: 'skill-a', version: '1', expectedManifestHash: 'x' })).ok).toBe(false);
+  });
+
+  it('skills.forkToCustom 缺 id、未确认或无安装源时拒绝', async () => {
+    expect((await call('skills.forkToCustom', {})).ok).toBe(false);
+    expect((await call('skills.forkToCustom', { contentId: 'a1b2c3d4e5f6' })).ok).toBe(false);
+    expect((await call('skills.forkToCustom', { contentId: 'a1b2c3d4e5f6', confirmed: true })).ok).toBe(false);
   });
 });

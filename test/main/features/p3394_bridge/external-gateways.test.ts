@@ -55,6 +55,7 @@ describe('P3394 external-agent gateway host', () => {
     expect(p3394ExternalGatewayIdFor('hermes')).toBe('hermes');
     expect(p3394ExternalGatewayIdFor('openclaw')).toBe('openclaw');
     expect(p3394ExternalGatewayIdFor('workbuddy')).toBe('workbuddy');
+    expect(p3394ExternalGatewayIdFor('zcode')).toBe('zcode');
     expect(p3394ExternalGatewayIdFor('nonsense')).toBeNull();
   });
 
@@ -786,6 +787,10 @@ describe('G-35 任意智能体走 sscli（runtimeModeForCli）', () => {
       expect(runtimeModeForCli(cli)).toBe('sscli');
     }
     expect(runtimeModeForCli('codex')).toBeUndefined();
+  });
+  it('DeepSeek Harness 走 oneshot（sscli 垫片会把带引号的绝对路径切碎）', () => {
+    expect(runtimeModeForCli('dsh')).toBeUndefined();
+    expect(p3394ExternalGatewayIdFor('dsh')).toBe('dsh');
   });
   it('排除表 COGSEED_P3394_SSCLI_EXCLUDE 命中 → 回 oneshot', () => {
     const prev = process.env.COGSEED_P3394_SSCLI_EXCLUDE;

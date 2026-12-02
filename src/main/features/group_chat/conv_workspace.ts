@@ -11,20 +11,14 @@
  *   - Read roots come only from conversation membership and current workspace
  *     selections; a produced-file path cannot grant itself access.
  *
- * Slug rules — see `slugifyConvTitle()` body. Goal: human-readable Finder
- * navigation (CJK preserved, English lowercased, no opaque cid hex).
- *
- * Placeholder fallback: when the title is missing / equals the i18n
- * placeholder (English "New conversation" or its localized form
- * "新对话") / slug-ifies to empty / hits
- * a Windows reserved name, we fall back to `chat-{YYYY-MM-DD}-{N}`. The
- * fallback is also frozen on first use, so a write that fired before the
- * conv got its real auto-generated title locks in the date-based name —
- * the directory name remains stable after that first choice.
+ * New implicit names are neutral and derived only from cid, so read-only
+ * previews and first execution agree across title/date changes and concurrent
+ * directory creation. Existing frozen names and their migrations stay intact.
  */
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { createHash } from 'node:crypto';
 
 import { canonicalizePath, isSystemTmpDir, isPathAllowed } from '../../util/path-sandbox';
 import { spaceWorkspaceDir } from '../../paths';
@@ -78,8 +72,7 @@ export async function getConversationWorkspaceReadRoots(uid: string, cid: string
   return [...new Set(roots.filter(Boolean))];
 }
 
-/** Pure slug derivation. Returns empty string on placeholder / unusable input;
- *  callers fall back to the date-based name. Exported for unit testing. */
+/** Legacy title slug derivation; new implicit workspaces use cid names. */
 export function slugifyConvTitle(rawTitle: string | undefined | null): string {
   if (!rawTitle) return '';
   let s = rawTitle.trim();
@@ -115,22 +108,9 @@ export function slugifyConvTitle(rawTitle: string | undefined | null): string {
   return s;
 }
 
-/** Pick a date-based fallback slug, scanning sibling dirs to find the next
- *  unused suffix (`chat-YYYY-MM-DD-1` → `-2` → ...). Stable across calls
- *  within the same day (next call gets the next free N). */
-function pickFallbackSlug(workspaceRoot: string): string {
-  const today = new Date();
-  const yyyy = today.getFullYear().toString().padStart(4, '0');
-  const mm = (today.getMonth() + 1).toString().padStart(2, '0');
-  const dd = today.getDate().toString().padStart(2, '0');
-  const base = `chat-${yyyy}-${mm}-${dd}`;
-  for (let n = 1; n < 10000; n++) {
-    const candidate = `${base}-${n}`;
-    if (!fs.existsSync(path.join(workspaceRoot, candidate))) return candidate;
-  }
-  // 10000 chats produced on a single day is well past pathological — caller
-  // sees a unique-but-suffixed name rather than an exception.
-  return `${base}-${Date.now()}`;
+/** Pure naming: no title, uid, date, or filesystem-dependent suffix. */
+function implicitWorkspaceDir(cid: string): string {
+  return `chat-${createHash('sha256').update(cid).digest('hex').slice(0, 16)}`;
 }
 
 /** Return a slug with collisions resolved by `-2` / `-3` / ... suffixing.
@@ -219,7 +199,7 @@ export async function migrateConversationWorkspace(
  * `marker.workspace`（确认时写入的单一根）为准。
  *
  * 优先级与既有解析器一致：显式目录（已存在且不是系统临时目录）→ 空间/项目根
- * → 已冻结的 `workspace_dir` → 按标题 slug（占位标题用日期兜底名）。
+ * → 已冻结的 `workspace_dir` → 仅按 cid 派生的中性目录名。
  * 无会话记录或显式选择已失效时返回 null，不回落到更宽的目录。
  */
 export async function resolveReceptionWorkspaceReadOnly(
@@ -247,10 +227,7 @@ export async function resolveReceptionWorkspaceReadOnly(
   const source = spaceId ? 'space' : (projectId ? 'project' : 'default');
   let slug = state.workspace_dir;
   if (slug && (slug === '.' || slug === '..' || /[\\/]/.test(slug) || path.isAbsolute(slug))) return null;
-  if (!slug) {
-    const titleSlug = slugifyConvTitle(conversation.title);
-    slug = titleSlug ? uniquifySlug(root, titleSlug) : pickFallbackSlug(root);
-  }
+  if (!slug) slug = implicitWorkspaceDir(cid);
   const target = path.join(root, slug);
   if (!isPathAllowed(target, [root])) return null;
   return { root: canonicalizePath(target), source };
@@ -286,11 +263,9 @@ export async function getConversationWorkspacePath(uid: string, cid: string): Pr
   // 进各自空间目录（spaces/<sid>/workspace/），未绑空间会话保持 userWorkSpace 根。
   let projectId: string | undefined;
   let spaceId: string | undefined;
-  let title = '';
   try {
     const conv = await getConversation(uid, cid);
     if (conv) {
-      title = conv.title || '';
       const pid = (conv as any).project_id;
       if (typeof pid === 'string' && pid) projectId = pid;
       const sid = (conv as any).space_id;
@@ -406,18 +381,13 @@ export async function getConversationWorkspacePath(uid: string, cid: string): Pr
     return target;
   }
 
-  let slug = slugifyConvTitle(title);
-  if (!slug) slug = pickFallbackSlug(root);
-  else slug = uniquifySlug(root, slug);
+  const slug = implicitWorkspaceDir(cid);
 
   // Persist the choice. setWorkspaceDirOnce is idempotent: if a concurrent
   // call beat us to it, our slug is dropped and we re-read the winner. The
   // directory is NOT created here — see the function-level comment above.
   const persisted = await setWorkspaceDirOnce(uid, cid, slug);
   const finalSlug = persisted.workspace_dir || slug;
-  // Don't log the raw title — it's user-authored content (can include
-  // chat topic / names). The slug (after slugifyConvTitle) is the
-  // diagnostic signal we need.
-  log.info(`cid=${cid} workspace_dir=${finalSlug} title_len=${title.length} (lazy-mkdir)`);
+  log.info(`cid=${cid} workspace_dir=${finalSlug} (lazy-mkdir)`);
   return path.join(root, finalSlug);
 }

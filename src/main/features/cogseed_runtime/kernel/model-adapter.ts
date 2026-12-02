@@ -1,7 +1,14 @@
+import { sanitizePromptRequestDiagnostic, type PromptRequestDiagnostic, type PromptRequestProjection } from '../../../util/prompt-request-diagnostic';
+
 export interface RuntimeModelToolDefinition {
   name: string;
   description: string;
   parameters: Record<string, unknown>;
+}
+
+export interface RuntimePromptMessage {
+  role: 'user' | 'assistant';
+  content: string;
 }
 
 export interface RuntimeModelRequest {
@@ -9,11 +16,38 @@ export interface RuntimeModelRequest {
   requestId: string;
   runtimeSessionId: string;
   message: string;
+  messages?: readonly RuntimePromptMessage[];
   systemPrompt?: string;
   modelProfile?: string;
   workingDir?: string;
   readOnlyRoots: readonly string[];
   tools: readonly RuntimeModelToolDefinition[];
+  /** Optional per-request output cap (wrap-up rounds use 1200). */
+  maxOutputTokens?: number;
+  promptProjection?: PromptRequestProjection;
+}
+
+/** Validate untrusted runtime input and capture text before any provider await. */
+export function runtimePromptMessages(
+  input: Pick<RuntimeModelRequest, 'message' | 'messages'>,
+): readonly RuntimePromptMessage[] {
+  const source = input.messages !== undefined
+    ? input.messages
+    : [{ role: 'user' as const, content: input.message }];
+  if (!Array.isArray(source) || source.length === 0) throw new Error('E_RUNTIME_PROMPT_INVALID');
+
+  const snapshot: RuntimePromptMessage[] = [];
+  for (const block of source) {
+    if (block === null || typeof block !== 'object' || Array.isArray(block)) {
+      throw new Error('E_RUNTIME_PROMPT_INVALID');
+    }
+    const { role, content } = block;
+    if ((role !== 'user' && role !== 'assistant') || typeof content !== 'string') {
+      throw new Error('E_RUNTIME_PROMPT_INVALID');
+    }
+    snapshot.push(Object.freeze({ role, content }));
+  }
+  return Object.freeze(snapshot);
 }
 
 export interface RuntimeModelToolCall {
@@ -33,11 +67,13 @@ export interface RuntimeModelUsage {
 export type RuntimeModelProviderChunk =
   | { type: 'delta'; text: string }
   | { type: 'tool_call'; call: RuntimeModelToolCall }
+  | { type: 'request_diagnostic'; diagnostic: PromptRequestDiagnostic }
   | { type: 'usage'; usage: RuntimeModelUsage };
 
 export type RuntimeModelEvent =
   | { type: 'delta'; text: string }
   | { type: 'tool_call'; call: RuntimeModelToolCall }
+  | { type: 'request_diagnostic'; diagnostic: PromptRequestDiagnostic }
   | { type: 'usage'; usage: RuntimeModelUsage }
   | { type: 'error'; code: RuntimeModelErrorCode; message: string }
   | { type: 'done' };
@@ -51,16 +87,25 @@ export type RuntimeModelErrorCode =
   | 'provider_error';
 
 export interface RuntimeModelProviderInput extends RuntimeModelRequest {
+  /** Synchronous submission receipt: cancellation may win an iterator race. */
+  onRequestDiagnostic?: (diagnostic: PromptRequestDiagnostic) => void;
   signal?: AbortSignal | null;
 }
 
-export type RuntimeModelProvider = (input: RuntimeModelProviderInput) => AsyncIterable<RuntimeModelProviderChunk>;
+export type RuntimeModelProvider = ((input: RuntimeModelProviderInput) => AsyncIterable<RuntimeModelProviderChunk>) & {
+  disposeSession?(userId: string, runtimeSessionId: string): void;
+  dispose?(): void;
+};
 
 export interface RuntimeModelRunOptions {
+  /** Internal receipt only; never a protocol/UI event. */
+  onRequestDiagnostic?: (diagnostic: PromptRequestDiagnostic) => void;
   signal?: AbortSignal | null;
 }
 
 export interface RuntimeModelAdapter {
+  disposeSession?(userId: string, runtimeSessionId: string): void;
+  dispose?(): void;
   stream(request: RuntimeModelRequest, options?: RuntimeModelRunOptions): AsyncGenerator<RuntimeModelEvent, void, unknown>;
 }
 
@@ -187,16 +232,35 @@ async function closeIterator(iterator: AsyncIterator<unknown>): Promise<void> {
 
 export function createRuntimeModelAdapter(deps: RuntimeModelAdapterDeps): RuntimeModelAdapter {
   return {
+    disposeSession: (userId, runtimeSessionId) => deps.provider.disposeSession?.(userId, runtimeSessionId),
+    dispose: () => deps.provider.dispose?.(),
     async *stream(request: RuntimeModelRequest, options: RuntimeModelRunOptions = {}): AsyncGenerator<RuntimeModelEvent, void, unknown> {
       const signal = options.signal ?? null;
       let iterator: AsyncIterator<RuntimeModelProviderChunk> | null = null;
+      let pendingDiagnostic: PromptRequestDiagnostic | undefined;
+      const submitted = (value: PromptRequestDiagnostic) => {
+        const diagnostic = sanitizePromptRequestDiagnostic(value);
+        if (!diagnostic) return;
+        pendingDiagnostic = diagnostic;
+        try { options.onRequestDiagnostic?.(diagnostic); } catch { /* Best effort. */ }
+      };
       try {
-        const iterable = deps.provider({ ...request, signal });
+        const iterable = deps.provider({ ...request, messages: runtimePromptMessages(request), signal, onRequestDiagnostic: submitted });
         iterator = iterable[Symbol.asyncIterator]();
         while (true) {
           const next = await nextProviderChunk(iterator, signal);
           if (next.done) break;
           const chunk = next.value;
+          // Submission metadata survives cancellation after the actual fetch.
+          if (chunk.type === 'request_diagnostic') {
+            const diagnostic = sanitizePromptRequestDiagnostic(chunk.diagnostic);
+            if (diagnostic) {
+              submitted(diagnostic);
+              pendingDiagnostic = undefined;
+              yield { type: 'request_diagnostic', diagnostic };
+            }
+            continue;
+          }
           if (signal?.aborted) throw ABORT_ERROR;
 
           if (chunk.type === 'delta') {
@@ -208,6 +272,7 @@ export function createRuntimeModelAdapter(deps: RuntimeModelAdapterDeps): Runtim
           }
         }
       } catch (error) {
+        if (pendingDiagnostic) yield { type: 'request_diagnostic', diagnostic: pendingDiagnostic };
         const normalized = normalizeRuntimeModelError(error);
         yield { type: 'error', code: normalized.code, message: normalized.message };
       } finally {

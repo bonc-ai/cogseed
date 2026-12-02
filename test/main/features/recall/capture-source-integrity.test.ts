@@ -66,13 +66,4 @@ describe('promotion source integrity covers all frozen context', () => {
       .rejects.toBeInstanceOf(f.provenance.CaptureFormationSourceUnavailableError);
   });
 
-  it('marks a newly promoted candidate failed after source changes without rewriting its original capture', async () => {
-    const f = await fixture();
-    const before = await f.store.readRecallJsonRecord('alice', 'captures', f.current.captureProvenance!.captureId);
-    fs.writeFileSync(f.file, JSON.stringify({ ...f.original, text: '已改变的原文证据' }) + '\n');
-    const candidates = await import('../../../../src/main/features/recall/candidate-service');
-    await expect(candidates.promoteRecallCandidate('alice', f.current.id, { actor: 'user' })).rejects.toBeInstanceOf(f.provenance.CaptureFormationSourceUnavailableError);
-    expect(await candidates.readRecallCandidate('alice', f.current.id)).toMatchObject({ status: 'failed', failureCode: 'source_unavailable' });
-    expect(await f.store.readRecallJsonRecord('alice', 'captures', before!.id)).toEqual(before);
-  });
 });

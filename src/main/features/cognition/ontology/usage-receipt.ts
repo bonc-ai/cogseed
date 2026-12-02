@@ -117,3 +117,4 @@ export async function listOntologyUsageReceipts(userId: string, taskRunId?: stri
   }
   return [...latest.values()].filter(receipt => taskRunId === undefined || receipt.taskRunId === taskRunId);
 }
+

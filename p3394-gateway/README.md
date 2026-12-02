@@ -109,6 +109,7 @@ P3394_AGENT=pi P3394_AGENT_CLI_ARGS='-p {message} --no-session' p3394-gateway
 | `opencode` | OpenCode | `opencode run {message}` |
 | `gemini` | Google Gemini CLI | `gemini -p {message}` |
 | `aider` | Aider | `aider --message {message} --yes` |
+| `dsh` | DeepSeek Harness | `dsh headless {message}`（CogSeed 托管时经 `P3394_AGENT_CLI_ARGS` 追加 `--patch <CogSeed 生成的覆盖层>`：恢复 headless 预设默认关闭的托管凭据存储，并继承 GUI 桌面 profile 的模型路由——只复制 `apiKeyEnv` 引用，不下沉字面量密钥）✅ 真机验证（dsh 0.2.1-rc.5） |
 
 ```bash
 P3394_AGENT=claude p3394-gateway   # 换成 Claude Code

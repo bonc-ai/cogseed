@@ -277,6 +277,40 @@ describe('conversation run observer cleanup', () => {
 });
 
 describe('conversation sidebar task row actions', () => {
+  it('refreshes the sidebar group and breadcrumb from the same saved space binding', async () => {
+    const context = loadConversationRenderer();
+    const sidebar = { innerHTML: '', querySelector: () => null, querySelectorAll: () => [] };
+    const breadcrumb = { innerHTML: '', hidden: true, querySelectorAll: () => [] };
+    context.document.getElementById = (id: string) =>
+      id === 'conversation-list' ? sidebar : id === 'chat-header-breadcrumb' ? breadcrumb : null;
+    vm.runInContext(`
+      _sidebarSpacesLoaded = true;
+      _sidebarSpaces = [
+        { space_id: 'space-work', name: '职场' },
+        { space_id: 'space-study', name: '教育' },
+      ];
+      _sidebarCollapse.spaces = false;
+      _sidebarCollapse.spaceGroups = {};
+    `, context);
+    context.currentCid = 'chat-1';
+    context.conversations = [{ conversation_id: 'chat-1', title: '口语练习', space_id: 'space-work', space_name: '职场' }];
+    context.apiFetch = async () => ({
+      json: async () => ({ ok: true, conversation: { conversation_id: 'chat-1', title: '口语练习', space_id: 'space-study' } }),
+    });
+    context.renderConversationList();
+    context._refreshChatHeader();
+    expect(sidebar.innerHTML).toContain('职场');
+    expect(breadcrumb.innerHTML).toContain('职场');
+
+    await context._refreshConversationSpaceBinding('chat-1');
+
+    expect(sidebar.innerHTML).toContain('教育');
+    expect(sidebar.innerHTML).toContain('口语练习');
+    expect(sidebar.innerHTML).not.toContain('职场');
+    expect(breadcrumb.innerHTML).toContain('data-space-id="space-study"');
+    expect(breadcrumb.innerHTML).toContain('教育');
+  });
+
   it('renders the real sidebar vertically as conditional pinned, recent, then spaces', () => {
     const context = loadConversationRenderer();
     const container = {
@@ -1097,6 +1131,104 @@ describe('conversation sticky scroll', () => {
     expect(msg.dataset.finalText).toBe('done');
   });
 
+  it('keeps the legacy activity strip hidden when the process panel owns the message', () => {
+    const context = loadConversationRenderer();
+    context._attachAssistantActions = () => {};
+    context.renderMarkdownFull = (text: string) => escapeHtml(text);
+    context._stripSurvivingStructuralBlocks = (text: string) => text;
+    const activityRow = {
+      style: { display: 'none' },
+      dataset: {},
+      classList: { remove() {}, add() {} },
+      querySelector: () => null,
+    } as any;
+    const finalEl = {
+      style: { display: 'none' },
+      innerHTML: '',
+      querySelector: () => null,
+    } as any;
+    const msg = {
+      dataset: { streamBuf: 'partial' },
+      querySelector(selector: string) {
+        if (selector === '[data-role="final"]') return finalEl;
+        if (selector === '[data-role="activity"]') return activityRow;
+        if (selector === '.cs-flow') return {};
+        return null;
+      },
+    } as any;
+
+    context._streamingSetFinal(msg, 'done', { archive: false });
+
+    expect(activityRow.style.display).toBe('none');
+    expect(msg.dataset.activityDone).toBe('1');
+  });
+
+  it('keeps the header turn clock ticking after the process panel retires the legacy strip', () => {
+    const context = loadConversationRenderer();
+    const timer = { hidden: true, textContent: '' };
+    const msg = {
+      dataset: {
+        activityDone: '1',
+        cid: 'clock-cid',
+        msgTimerStart: String(Date.now() - 5000),
+      },
+      querySelector(selector: string) {
+        if (selector === '[data-role="msg-timer"]') return timer;
+        if (selector === '.cs-flow-summary') return null;
+        return null;
+      },
+    } as any;
+
+    context._streamingPaintHeaderTimer(msg);
+
+    expect(timer.hidden).toBe(false);
+    expect(timer.textContent).toMatch(/^0:0[4-6]$/);
+  });
+
+  it('hands the header slot over to the completion summary', () => {
+    const context = loadConversationRenderer();
+    const timer = { hidden: false, textContent: '0:42' };
+    const msg = {
+      dataset: {},
+      querySelector(selector: string) {
+        if (selector === '[data-role="msg-timer"]') return timer;
+        if (selector === '.cs-flow-summary') return {};
+        return null;
+      },
+    } as any;
+
+    context._streamingPaintHeaderTimer(msg);
+
+    expect(timer.hidden).toBe(true);
+  });
+
+  it('binds the header turn clock as the live process toggle', () => {
+    const context = loadConversationRenderer();
+    const handlers: Record<string, Function> = {};
+    const timer = {
+      dataset: {} as Record<string, string>,
+      attrs: {} as Record<string, string>,
+      setAttribute(name: string, value: string) { timer.attrs[name] = value; },
+      addEventListener(type: string, fn: Function) { handlers[type] = fn; },
+    };
+    const msg = {
+      isConnected: true,
+      querySelector: (selector: string) => (selector === '[data-role="msg-timer"]' ? timer : null),
+    };
+    let calls = 0;
+    context.window.chatStreamToggleFlowCollapsed = () => { calls += 1; return true; };
+
+    context._bindHeaderTimerToggle(msg);
+
+    expect(timer.dataset.csFlowCollapsed).toBe('0');
+    expect(timer.attrs.role).toBe('button');
+    expect(timer.attrs['aria-expanded']).toBe('true');
+    handlers.click();
+    expect(calls).toBe(1);
+    handlers.keydown({ key: 'Enter', preventDefault() {} });
+    expect(calls).toBe(2);
+  });
+
   it('waits for offscreen math before painting a finalized streaming reply', async () => {
     const context = loadConversationRenderer();
     context._attachAssistantActions = () => {};
@@ -1133,6 +1265,100 @@ describe('conversation sticky scroll', () => {
     await new Promise((resolve) => setTimeout(resolve, 80));
     expect(finalEl.innerHTML).toContain('<mjx-container>y=2x+b</mjx-container>');
     expect(msg._streamMathTimer).toBeNull();
+  });
+
+  function fakePinFixture({
+    scrollTop, scrollHeight, clientHeight, msgTop,
+  }: { scrollTop: number; scrollHeight: number; clientHeight: number; msgTop: number }) {
+    const spacer: any = {
+      style: { height: '0px' },
+      removed: false,
+      remove() { this.removed = true; },
+    };
+    const msg: any = {
+      getBoundingClientRect: () => ({ top: msgTop, bottom: msgTop + 80 }),
+      nextElementSibling: spacer,
+    };
+    const container: any = {
+      scrollTop,
+      scrollHeight,
+      clientHeight,
+      _stickyEnabled: false,
+      _stickyUserPaused: false,
+      _scrollPinActive: false,
+      style: {
+        scrollBehavior: '',
+        removeProperty(name: string) { if (name === 'scroll-behavior') this.scrollBehavior = ''; },
+      },
+      getBoundingClientRect: () => ({ top: 0, bottom: clientHeight }),
+      querySelector: (selector: string) => (selector === ':scope > .chat-scroll-spacer' ? spacer : null),
+      querySelectorAll: (selector: string) => (selector === ':scope > .chat-message.user' ? [msg] : []),
+      addEventListener() {},
+    };
+    return { container, spacer };
+  }
+
+  it('hands the send pin off to bottom-follow once the reply outgrows the pinned viewport', () => {
+    const context = loadConversationRenderer();
+    const { container, spacer } = fakePinFixture({
+      scrollTop: 500, scrollHeight: 1400, clientHeight: 400, msgTop: 124,
+    });
+
+    context._setChatScrollOffset(true, container);
+
+    expect(spacer.removed).toBe(true);
+    expect(container._scrollPinActive).toBe(false);
+    expect(container._stickyEnabled).toBe(true);
+    expect(container._stickyUserPaused).toBe(false);
+    expect(container.scrollTop).toBe(1400);
+  });
+
+  it('keeps the sent message pinned near the top while the reply still fits the viewport', () => {
+    const context = loadConversationRenderer();
+    const { container, spacer } = fakePinFixture({
+      scrollTop: 500, scrollHeight: 800, clientHeight: 400, msgTop: 124,
+    });
+
+    context._setChatScrollOffset(true, container);
+
+    expect(spacer.removed).toBe(false);
+    expect(container._scrollPinActive).toBe(true);
+    expect(container.scrollTop).toBe(600);
+  });
+
+  it('leaves the consumed pin alone while the user has scrolled up', () => {
+    const context = loadConversationRenderer();
+    const { container, spacer } = fakePinFixture({
+      scrollTop: 200, scrollHeight: 1400, clientHeight: 400, msgTop: 324,
+    });
+    container._stickyUserPaused = true;
+
+    context._setChatScrollOffset(true, container);
+
+    expect(spacer.removed).toBe(false);
+    expect(container._scrollPinActive).toBe(true);
+    expect(container.scrollTop).toBe(200);
+  });
+
+  it('keeps following the bottom for structured chat stream events', () => {
+    const context = loadConversationRenderer();
+    const el = fakeScrollEl();
+    let handled = 0;
+    context.window.chatStreamHandleEvent = () => { handled += 1; };
+    context._resolveChatStreamAnchor = () => ({ parentElement: el });
+
+    context._handleStreamEvent('c1', {}, {
+      type: 'event',
+      event: {
+        stream: 'chat',
+        data: {
+          type: 'chat.item', turnId: 't1', kind: 'reasoning', status: 'inProgress', itemId: 'i1', payload: { delta: 'x' },
+        },
+      },
+    }, {});
+
+    expect(handled).toBe(1);
+    expect(el.scrollTop).toBe(1200);
   });
 });
 

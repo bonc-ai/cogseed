@@ -7,7 +7,7 @@
 // 4. delta 聚合到同一 text item，final 时置 completed；
 // 5. usage / compaction 投影；未知形状返回空数组。
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import type { StreamEvent } from '../../../../src/main/model/client';
 import {
@@ -139,6 +139,46 @@ describe('projectUpstreamEvent', () => {
     expect(reason).toMatchObject({ kind: 'reasoning', status: 'completed', payload: { text: '正在读取文件…' } });
   });
 
+  it('context/compaction 状态 progress 不进入思考，真实思考保持独立', () => {
+    // 2026-11-11 真机：历史压缩的状态文本被聚合进 reasoning，折叠后
+    // 「思考」行首行显示「正在整理历史上下文」，模型真实思考被埋在后面。
+    const state = newState();
+    const status = projectUpstreamEvent(state, {
+      type: 'progress',
+      text: '正在整理历史上下文...',
+      event: { stream: 'context', data: { phase: 'history_summary_start' } },
+    });
+    expect(status.some((e) => (e as { kind?: string }).kind === 'reasoning')).toBe(false);
+
+    const done = projectUpstreamEvent(state, {
+      type: 'progress',
+      text: '历史上下文整理完成',
+      event: { stream: 'context', data: { phase: 'history_summary_done' } },
+    });
+    expect(done.some((e) => (e as { kind?: string }).kind === 'reasoning')).toBe(false);
+
+    const compacted = projectUpstreamEvent(state, {
+      type: 'progress',
+      text: 'compacted 13342→3475 tokens',
+      event: { stream: 'compaction', data: { tokensBefore: 13342, tokensAfter: 3475 } },
+    });
+    expect(compacted.some((e) => (e as { kind?: string }).kind === 'reasoning')).toBe(false);
+
+    const thinking = projectUpstreamEvent(state, {
+      type: 'progress', text: 'User asks: ...', origin: 'thinking',
+    });
+    const live = thinking.find((e) => (e as { kind?: string }).kind === 'reasoning') as {
+      payload: { delta: string };
+    };
+    expect(live.payload.delta).toBe('User asks: ...');
+
+    const cut = projectUpstreamEvent(state, { type: 'delta', text: 'answer' });
+    const completed = cut.find((e) => (e as { kind?: string }).kind === 'reasoning') as {
+      payload: { text: string };
+    };
+    expect(completed.payload.text).toBe('User asks: ...');
+  });
+
   it('usage 事件宽松取键并投影 usage 卡片', () => {
     const state = newState();
     const snake = projectUpstreamEvent(state, {
@@ -162,6 +202,31 @@ describe('projectUpstreamEvent', () => {
     const end = projectUpstreamEvent(state, toolEvent('end', { id: 't', name: 'Bash', output: 'x'.repeat(5000) }));
     const endItem = end[0] as { payload: { output?: string } };
     expect(endItem.payload.output!.length).toBeLessThanOrEqual(4000);
+  });
+
+  // 早启动（tool_delta 只解析出部分 path）+ 完整入参的更正事件会各发一条
+  // start：同一个 itemId 复用同一张卡，耗时起点仍锚在第一次。
+  it('入参更正复用同一工具卡，且不重新锚定耗时起点', () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(1_000);
+      const state = newState();
+      const early: any[] = projectUpstreamEvent(state, toolEvent('start', {
+        id: 'tool-write', name: 'write_file', arguments: { path: '/' },
+      }));
+      vi.setSystemTime(6_000);
+      const correction: any[] = projectUpstreamEvent(state, toolEvent('start', {
+        id: 'tool-write', name: 'write_file', arguments: { path: '/work/ux-walkthrough.md' },
+      }));
+
+      const earlyItem = early.find(e => e.type === 'chat.item');
+      const fixedItem = correction.find(e => e.type === 'chat.item');
+      expect(fixedItem.itemId).toBe(earlyItem.itemId);
+      expect(fixedItem.payload.timing.startedAtMs).toBe(earlyItem.payload.timing.startedAtMs);
+      expect(fixedItem.payload.argsSummary).toContain('ux-walkthrough.md');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

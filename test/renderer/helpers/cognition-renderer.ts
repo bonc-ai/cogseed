@@ -26,16 +26,11 @@ const storeDefaults = {
   assets: [],
   assetCapabilities: { versionedUpdate: true },
   candidates: [],
-  oldContentPlans: [],
   captures: [],
   captureCounts: {},
   captureBuckets: null,
   captureSettings: null,
   sources: [],
-  proofs: [],
-  // 与真实载荷同默认（主进程随 recall.timeline.list 下发）：列表与详情共用它。
-  // 用例要考「白名单缺失时 fail-closed」就显式传 []。
-  realUsageKinds: ['usage_recorded', 'projection_confirmed'],
   captureContext: null,
   organizeListExpanded: false,
   backStack: [],
@@ -48,12 +43,15 @@ function loadModule(
   route: Record<string, unknown>,
   state: Record<string, unknown>,
   windowStubs: Record<string, unknown> = {},
-): { cogAssets: any; root: { innerHTML: string; hidden: boolean }; context: any } {
+): { cogAssets: any; root: { innerHTML: string; hidden: boolean }; pageHeader: { innerHTML: string }; context: any } {
   const root = { innerHTML: '', hidden: false };
+  const pageHeader = { innerHTML: '' };
   const context: any = {
     console,
     document: {
-      getElementById: (id: string) => (id === 'ca-root' ? root : null),
+      readyState: 'complete',
+      getElementById: (id: string) => (id === 'ca-root' ? root : id === 'cognition-page-header' ? pageHeader : null),
+      querySelectorAll: () => [],
     },
     window: {
       addEventListener() {},
@@ -69,14 +67,14 @@ function loadModule(
 
   // ui-structure.js 提供 uiAccordion：设置页（含 2026-09-28 挪入的旧记忆迁移
   // 工具卡）的高级设置折叠用它。
-  for (const file of ['ui-button.js', 'ui-card.js', 'ui-form.js', 'ui-empty.js', 'ui-status.js', 'ui-segmented-control.js', 'ui-structure.js']) {
+  for (const file of ['ui-button.js', 'ui-card.js', 'ui-form.js', 'ui-empty.js', 'ui-status.js', 'ui-segmented-control.js', 'ui-structure.js', 'ui-sidebar-tools.js', 'ui-page-header.js']) {
     vm.runInContext(
       fs.readFileSync(path.join(rendererRoot, 'modules', file), 'utf8'),
       context,
       { filename: file },
     );
   }
-  for (const file of ['core.js', 'vocabulary.js', 'settings.js', 'views.js', 'review-candidate.js', 'review-views.js', 'library.js']) {
+  for (const file of ['core.js', 'vocabulary.js', 'settings.js', 'views.js', 'review-candidate.js', 'review-views.js']) {
     vm.runInContext(
       fs.readFileSync(path.join(rendererRoot, 'modules/cognition-assets', file), 'utf8'),
       context,
@@ -85,11 +83,11 @@ function loadModule(
   }
 
   Object.assign(context.window.CogAssets.store, storeDefaults, state, {
-    blockStatus: state.blockStatus || Object.fromEntries(['assets', 'ontology', 'candidates', 'captures', 'settings', 'captureStats', 'timeline', 'inbox', 'oldContentPlans']
+    blockStatus: state.blockStatus || Object.fromEntries(['assets', 'ontology', 'candidates', 'captures', 'nightly', 'timeline', 'inbox', 'summarySkills', 'sources']
       .map(name => [name, { loaded: state.loaded !== false, loading: Boolean(state.loading) }])),
     route: { ...routeDefaults, ...route },
   });
-  return { cogAssets: context.window.CogAssets, root, context };
+  return { cogAssets: context.window.CogAssets, root, pageHeader, context };
 }
 
 export function renderCognition(
@@ -108,26 +106,18 @@ export function loadCognitionAssets(
   state: Record<string, unknown> = {},
   route: Record<string, unknown> = {},
   windowStubs: Record<string, unknown> = {},
-): { ui: any; ns: any; store: any; window: any; context: any; render: () => string } {
-  const { cogAssets, root, context } = loadModule(route, state, windowStubs);
+): { ui: any; ns: any; store: any; window: any; context: any; pageHeader: { innerHTML: string }; render: () => string } {
+  const { cogAssets, root, pageHeader, context } = loadModule(route, state, windowStubs);
   return {
     ui: cogAssets.ui,
     ns: cogAssets,
     store: cogAssets.store,
     window: context.window,
     context,
+    pageHeader,
     render: () => {
       cogAssets.render();
       return root.innerHTML;
     },
   };
-}
-
-/** Read the actual prototype dialog bodies alongside the visible detail. This
- * helper is for data contracts which span the three distinct entry points. */
-export function renderCognitionWithDialogs(route: Record<string, unknown>, state: Record<string, unknown> = {}, windowStubs: Record<string, unknown> = {}): string {
-  const loaded = loadCognitionAssets(state, route, windowStubs);
-  const html = loaded.render();
-  const assetId = String(route.assetId || loaded.store.route.assetId || '');
-  return html + ['sources', 'versions', 'records'].map(kind => loaded.ns.renderLibraryDialog(kind, assetId, route.assetVersionId)).join('');
 }

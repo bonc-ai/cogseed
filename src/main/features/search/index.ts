@@ -176,9 +176,22 @@ async function _readJsonlMessagesAt(
 }
 
 const _chatRepairTasks = new Map<string, ScheduledBootBackgroundTask>();
+const _chatQueryRepairs = new Map<string, Promise<void>>();
+
+async function _repairChatsBeforeEmptyResult(userId: string): Promise<void> {
+  const running = _chatQueryRepairs.get(userId);
+  if (running) return running;
+  // Do not leave a duplicate idle repair behind when the user needs it now.
+  _chatRepairTasks.get(userId)?.cancel();
+  _chatRepairTasks.delete(userId);
+  const repair = indexer.reconcileChatsIndex(userId).then(() => undefined);
+  _chatQueryRepairs.set(userId, repair);
+  try { await repair; }
+  finally { if (_chatQueryRepairs.get(userId) === repair) _chatQueryRepairs.delete(userId); }
+}
 
 function _scheduleChatIndexRepair(userId: string): void {
-  if (_chatRepairTasks.has(userId)) return;
+  if (_chatRepairTasks.has(userId) || _chatQueryRepairs.has(userId)) return;
   const task = scheduleBootBackground(
     `search:chat-query-repair:${userId}`,
     (signal) => indexer.reconcileChatsIndex(userId, signal),
@@ -400,18 +413,18 @@ export async function searchChats(
   const q = (query || '').trim();
   if (!q) return [];
   const entry = await indexer.getEntry(userChatsIndexPath(userId), 'chat');
-  // A usable persisted snapshot is preferable to making the first query wait
-  // for a history-wide repair. Normal writes patch the index incrementally;
-  // this stale-snapshot path primarily covers sync/manual edits and repairs in
-  // the same idle, serialized disk queue used by startup maintenance. An empty
-  // or corrupt snapshot still reconciles synchronously because it cannot
-  // return any useful result.
-  if (!indexer.isChatsIndexTrusted(userId) && !await indexer.isChatsIndexCurrent(userId)) {
-    if (Object.keys(entry.idx.docs).length > 0) _scheduleChatIndexRepair(userId);
-    else await indexer.reconcileChatsIndex(userId);
-  }
   const tokens = tokenize(q);
-  const scores = _scoreIndex(entry.idx as RuntimeIndex, tokens);
+  let scores = _scoreIndex(entry.idx as RuntimeIndex, tokens);
+  // Serve useful old matches immediately, but do not report a definitive empty
+  // result from a known-stale snapshot. Repair once and rescore this request;
+  // the renderer's loading state stays visible until the answer is ready.
+  if (!indexer.isChatsIndexTrusted(userId) && !await indexer.isChatsIndexCurrent(userId)) {
+    if (scores.size > 0) _scheduleChatIndexRepair(userId);
+    else {
+      await _repairChatsBeforeEmptyResult(userId);
+      scores = _scoreIndex(entry.idx as RuntimeIndex, tokens);
+    }
+  }
 
   const displayCatalog = await _getChatDisplayCatalog(userId);
 

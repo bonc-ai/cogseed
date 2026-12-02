@@ -36,7 +36,8 @@ import { recordImportLinkForUser } from './local_file_links';
 import { createLogger } from '../logger';
 import { t } from '../i18n';
 import { getActiveUserId } from './users';
-import { officeBufferToPreviewHtml, officePreviewKindForExt } from '../util/office-preview';
+import { officePreviewKindForExt } from '../util/office-preview';
+import { buildOfficePreview } from './office/office_preview';
 import {
   assertLocalImportTarget,
   copyLocalFileAtomic,
@@ -380,9 +381,8 @@ export async function readContextOfficeHtml(
   const kind = officePreviewKindForExt(extOf(p));
   if (!kind) return { ok: false, error: 'not a supported office file' };
   try {
-    const buf = fs.readFileSync(p);
-    const preview = await officeBufferToPreviewHtml(kind, path.basename(p), buf);
-    return { ok: true, ...preview };
+    const preview = await buildOfficePreview({ absPath: p, kind, title: path.basename(p) });
+    return { ok: true, html: preview.html, kind };
   } catch (err) {
     log.warn(`office→html ${relpath}: ${(err as Error).message}`);
     return { ok: false, error: (err as Error).message };
@@ -873,6 +873,56 @@ export function createContextDir(relpath: string): Result<{ path: string; existe
   catch (err) { return { ok: false, error: (err as Error).message }; }
   invalidateIndex();
   return { ok: true, path: relpath };
+}
+
+// ── 个人知识库元数据（封面/描述）：<contextsRoot>/.kb/lib-meta.json ──
+// 个人库本身是 contexts 根下的目录；共享库的封面/描述在服务端，个人库用这份
+// 内部 JSON 对齐同款创建弹窗。`.kb` 为内部保留目录（渲染层路径变更进不来），
+// 只有这里的主进程内部读写会触碰它。
+function libMetaPath(): string {
+  return path.join(contextsRoot(), '.kb', 'lib-meta.json');
+}
+
+type LibMetaEntry = { description?: string; cover?: string };
+
+function readLibMetaMap(): Record<string, LibMetaEntry> {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(libMetaPath(), 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? parsed as Record<string, LibMetaEntry>
+      : {};
+  } catch { return {}; }
+}
+
+function resolveLibMetaKey(name: string): string | null {
+  try {
+    const rel = path.relative(contextsRoot(), resolvePath(name));
+    if (!rel || rel.startsWith('..') || rel.split(path.sep).length !== 1) return null;
+    return rel;
+  } catch { return null; }
+}
+
+export function setContextLibMeta(name: string, patch: { description?: string; cover?: string }): Result {
+  const key = resolveLibMetaKey(name);
+  if (!key) return { ok: false, error: 'lib name must be a top-level directory' };
+  try {
+    const meta = readLibMetaMap();
+    const prev = meta[key] || {};
+    meta[key] = {
+      ...prev,
+      ...(patch.description !== undefined ? { description: String(patch.description).slice(0, 500) } : {}),
+      ...(patch.cover !== undefined ? { cover: String(patch.cover) } : {}),
+    };
+    fs.mkdirSync(path.dirname(libMetaPath()), { recursive: true });
+    fs.writeFileSync(libMetaPath(), JSON.stringify(meta, null, 2));
+    return { ok: true };
+  } catch (err) { return { ok: false, error: (err as Error).message }; }
+}
+
+export function getContextLibMeta(name: string): LibMetaEntry | null {
+  const key = resolveLibMetaKey(name);
+  if (!key) return null;
+  return readLibMetaMap()[key] || null;
 }
 
 function validateContextCopySource(sourceAbs: string): Result<{ fileCount: number; bytes: number }> {

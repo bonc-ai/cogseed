@@ -91,6 +91,7 @@ interface DiscoveredSource extends CognitionSourceRef {
 
 interface SourceAdapterQuery {
   limit: number;
+  readOnlyConversations?: boolean;
   conversationId?: string;
   disabledConversationIds?: ReadonlySet<string>;
 }
@@ -139,12 +140,13 @@ function usefulMessage(message: GroupMessage): boolean {
 async function selectedConversations(
   userId: string,
   conversationId: string | undefined,
+  readOnly = false,
 ): Promise<chats.Conversation[]> {
   if (conversationId) {
     const conversation = await chats.getConversation(userId, conversationId);
     return conversation ? [conversation] : [];
   }
-  return (await chats.listConversations(userId))
+  return (await chats.listConversations(userId, readOnly ? { persistBackfill: false } : undefined))
     .filter((conversation) => !conversation.deleted_at)
     .sort((left, right) => (
       right.last_active_at || right.updated_at
@@ -156,8 +158,9 @@ async function loadRecentMessages(
   conversationId: string | undefined,
   limit: number,
   disabledConversationIds: ReadonlySet<string> = new Set(),
+  readOnly = false,
 ): Promise<Array<{ conversation: chats.Conversation; message: GroupMessage }>> {
-  const conversations = await selectedConversations(userId, conversationId);
+  const conversations = await selectedConversations(userId, conversationId, readOnly);
   const rows: Array<{ conversation: chats.Conversation; message: GroupMessage }> = [];
   for (const conversation of conversations) {
     if (disabledConversationIds.has(conversation.conversation_id)) continue;
@@ -254,7 +257,7 @@ async function conversationCaptureReadiness(
 }
 
 async function conversationSources(userId: string, query: Parameters<SourceAdapter>[1]): Promise<DiscoveredSource[]> {
-  const conversations = await selectedConversations(userId, query.conversationId);
+  const conversations = await selectedConversations(userId, query.conversationId, query.readOnlyConversations);
   const sessions = await Promise.all(conversations.slice(0, query.limit).map(async (conversation) => {
     const status = conversationStatus(conversation);
     const source = discovered({
@@ -282,6 +285,7 @@ async function conversationSources(userId: string, query: Parameters<SourceAdapt
     query.conversationId,
     query.limit - sessions.length,
     query.disabledConversationIds,
+    query.readOnlyConversations,
   );
   return [
     ...sessions,
@@ -338,6 +342,7 @@ async function artifactFileSources(userId: string, query: Parameters<SourceAdapt
     query.conversationId,
     Math.min(2_000, Math.max(100, (query.limit - contexts.length) * 20)),
     query.disabledConversationIds,
+    query.readOnlyConversations,
   );
   const items = contexts.slice(0, query.limit);
   const seen = new Set(items.map((item) => item.id));
@@ -651,7 +656,7 @@ export async function cognitionExistingSourceIds(
 
 /** Read current metadata for attached sources. Unlike existence checks, an old
  * control entry cannot stand in for a removed source. No source body is returned. */
-export async function readCognitionSourceBaselines(userId: string, refs: readonly CognitionSourceRef[]): Promise<Map<string, string>> {
+export async function readCognitionSourceBaselines(userId: string, refs: readonly CognitionSourceRef[], options?: { readOnlyConversations?: boolean }): Promise<Map<string, string>> {
   const wanted = new Set(refs.filter(ref => ref.taxonomyVersion === 2 && !ref.degraded).map(cognitionSourceRefKey));
   const result = new Map<string, string>();
   if (!wanted.size) return result;
@@ -678,7 +683,8 @@ export async function readCognitionSourceBaselines(userId: string, refs: readonl
     .map(ref => ref.kind as CognitionCatalogKind))];
   for (const kind of kinds) {
     if (!COGNITION_CATALOG_KINDS.includes(kind)) continue;
-    const items = await discoverSelectedSources(userId, kind, { limit: Number.MAX_SAFE_INTEGER, disabledConversationIds });
+    const items = await discoverSelectedSources(userId, kind, { limit: Number.MAX_SAFE_INTEGER, disabledConversationIds,
+      readOnlyConversations: options?.readOnlyConversations });
     for (const item of items) {
       const key = cognitionSourceRefKey(item);
       if (wanted.has(key) && !result.has(key) && !refs.some(ref => cognitionSourceRefKey(ref) === key && ref.locator) && !disabled.has(key)) result.set(key, JSON.stringify({ sourceVersion: item.sourceVersion, subtype: item.subtype, scope: item.scope }));
