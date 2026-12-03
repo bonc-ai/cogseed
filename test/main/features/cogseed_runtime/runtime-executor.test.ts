@@ -244,6 +244,10 @@ describe('production native forecast and intent wiring', () => {
     const path = await import('node:path');
     const journalDirectory = path.dirname(runtimeIntentJournalFile(UID, 'req-executor'));
     fs.mkdirSync(path.dirname(journalDirectory), { recursive: true });
+    // An earlier case in the same shard may already have created the journal
+    // directory; clear it so the "path is a file, not a directory" setup holds
+    // whatever ran before this one.
+    fs.rmSync(journalDirectory, { recursive: true, force: true });
     fs.writeFileSync(journalDirectory, 'not a directory');
     const target = path.join(paths.userLocalRoot(UID), 'must-not-exist.txt');
     let round = 0;
