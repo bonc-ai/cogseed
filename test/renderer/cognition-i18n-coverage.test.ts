@@ -76,8 +76,9 @@ describe('认知域词条覆盖', () => {
     // 认知资产前端重建（skills.js 瘦身）后取词点集中在 cognition-assets/
     // （T() 与数组常量），阈值按新分布校准。
     expect(keys.length).toBeGreaterThan(250);
-    expect(keys).toContain('cognition.tab_overview');
-    expect(keys).toContain('cognition.proof_rate_question');
+    expect(keys).toContain('cognition.tab_control');
+    expect(keys).toContain('cognition.tab_approval');
+    expect(keys).toContain('cognition.candidate_retired_note');
     expect(keys).toContain('cognition.candidate_error_terminal');
     // 属性式（TABS 的 titleKey）与字面量兜底（EVENT_TITLES）都要真的扫到。
     expect(keys).toContain('recall.projection.title');

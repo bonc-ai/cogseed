@@ -15,11 +15,12 @@ import * as fs from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import * as path from 'node:path';
 
-import { signalsDailyFile, userSignalsDir } from '../../paths';
+import { signalsDailyFile, userSignalsDir, userRoot } from '../../paths';
 import { createLogger } from '../../logger';
 import { getActiveUserId } from '../users';
+import { safeId } from '../../storage';
 
-import { Signal, SignalFilter, SignalInput } from './types';
+import { Signal, SignalFilter, SignalInput, SignalQueryResult } from './types';
 
 const log = createLogger('expert-signals');
 
@@ -53,31 +54,88 @@ export function appendSignal(uid: string, input: SignalInput): void {
  *  date range [since, until); without those bounds it falls back to "today
  *  only" to keep memory bounded. */
 export async function querySignals(filter: SignalFilter = {}): Promise<Signal[]> {
-  const uid = getActiveUserId();
-  const limit = Math.min(filter.limit || QUERY_DEFAULT_LIMIT, QUERY_HARD_CAP);
+  return (await querySignalsForUser(filter.uid || getActiveUserId(), filter)).signals;
+}
+
+export async function querySignalsForUser(uid: string, filter: SignalFilter = {}): Promise<SignalQueryResult> {
+  if (!safeId(uid)) throw new Error('invalid signal query owner');
+  // Snapshot caller-owned filters too: neither account changes nor mutations
+  // during an awaited file read may change the scope of this query.
+  filter = { ...filter, ...(filter.types ? { types: [...filter.types] } : {}) };
+  const bounded = Boolean(filter.since && filter.until
+    && Number.isFinite(Date.parse(filter.since)) && Number.isFinite(Date.parse(filter.until))
+    && Date.parse(filter.since) < Date.parse(filter.until));
+  const coverage: SignalQueryResult['coverage'] = { complete: false, bounded, truncated: false, invalidLines: 0, unreadableFiles: 0 };
+  const result: SignalQueryResult = { ownerId: uid, signals: [], coverage };
+  if ((filter.since && !Number.isFinite(Date.parse(filter.since)))
+    || (filter.until && !Number.isFinite(Date.parse(filter.until)))
+    || (filter.since && filter.until && Date.parse(filter.since) >= Date.parse(filter.until))) return result;
+  const limit = Math.max(1, Math.min(Number.isFinite(filter.limit) ? Math.floor(filter.limit!) || QUERY_DEFAULT_LIMIT : QUERY_DEFAULT_LIMIT, QUERY_HARD_CAP));
   const dates = _datesInRange(filter.since, filter.until);
-  const out: Signal[] = [];
+  const out = result.signals;
 
   for (const date of dates) {
     const file = signalsDailyFile(uid, date);
-    if (!fs.existsSync(file)) continue;
     let content: string;
     try { content = await fsp.readFile(file, 'utf8'); }
     catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT' && await genuinelyMissingBucket(uid, file)) continue;
+      coverage.unreadableFiles++;
       log.warn(`querySignals read failed file=${file}: ${(err as Error).message}`);
       continue;
     }
     for (const line of content.split('\n')) {
-      if (!line) continue;
+      if (!line.trim()) continue;
       let sig: Signal;
       try { sig = JSON.parse(line) as Signal; }
-      catch { continue; }      // corrupt line — skip (don't break the whole query)
+      catch { coverage.invalidLines++; continue; }
+      if (!isSignalEnvelope(sig)) { coverage.invalidLines++; continue; }
       if (!_matches(sig, filter)) continue;
+      // One extra matching row establishes actual truncation. Exactly limit
+      // results alone must not label a fully scanned query incomplete.
+      if (out.length >= limit) { coverage.truncated = true; return result; }
       out.push(sig);
-      if (out.length >= limit) return out;
     }
   }
-  return out;
+  coverage.complete = bounded && !coverage.invalidLines && !coverage.unreadableFiles;
+  return result;
+}
+
+/** readFile's ENOENT can mean a dangling link, not absent history. Inspect
+ * only this owner's bucket/ancestors; never recreate or repair storage. */
+async function genuinelyMissingBucket(uid: string, file: string): Promise<boolean> {
+  const ownerRoot = userRoot(uid);
+  for (let current = file; ; current = path.dirname(current)) {
+    try {
+      const entry = await fsp.lstat(current);
+      if (current === file) return false; // Existing bucket could not be read.
+      // Resolve an existing ancestor link to distinguish a real directory
+      // with a missing child from a dangling/non-directory storage root.
+      return entry.isSymbolicLink() ? (await fsp.stat(current)).isDirectory() : entry.isDirectory();
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return false;
+      // lstat succeeds on a dangling link; stat fails. Do not mistake the
+      // latter for a missing ancestor and continue walking past the damage.
+      try { if ((await fsp.lstat(current)).isSymbolicLink()) return false; }
+      catch (inspectionError) { if ((inspectionError as NodeJS.ErrnoException).code !== 'ENOENT') return false; }
+    }
+    if (current === ownerRoot) return true;
+  }
+}
+
+function isSignalEnvelope(value: unknown): value is Signal {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const sig = value as Signal;
+  return typeof sig.id === 'string' && typeof sig.ts === 'string' && Number.isFinite(Date.parse(sig.ts))
+    && typeof sig.type === 'string' && typeof sig.source === 'string'
+    && typeof sig.cid === 'string' && typeof sig.turn_id === 'string'
+    && (sig.aid === null || typeof sig.aid === 'string')
+    && Boolean(sig.context_ref) && Array.isArray(sig.context_ref.msg_ids)
+    && sig.context_ref.msg_ids.every(id => typeof id === 'string')
+    && typeof sig.extractor_version === 'string'
+    && (!['skill_invoked', 'skill_advertised', 'skill_ineffective'].includes(sig.type)
+      || Boolean(sig.cid.trim() && sig.turn_id.trim() && (sig.aid === null || sig.aid.trim())))
+    && (sig.type !== 'skill_invoked' || (typeof sig.delta?.skill_id === 'string' && Boolean(sig.delta.skill_id)));
 }
 
 /** List of Date objects for each YYYY-MM-DD in [since, until). When both
@@ -110,11 +168,12 @@ function _atMidnight(d: Date): Date {
 }
 
 function _matches(sig: Signal, f: SignalFilter): boolean {
-  if (f.since && sig.ts < f.since) return false;
-  if (f.until && sig.ts >= f.until) return false;
+  if (f.since && Date.parse(sig.ts) < Date.parse(f.since)) return false;
+  if (f.until && Date.parse(sig.ts) >= Date.parse(f.until)) return false;
   if (f.types && f.types.length && !f.types.includes(sig.type)) return false;
   if (f.cid && sig.cid !== f.cid) return false;
   if (f.turn_id && sig.turn_id !== f.turn_id) return false;
+  if (f.task_run_id && sig.task_run_id !== f.task_run_id) return false;
   if (f.aid !== undefined && sig.aid !== f.aid) return false;
   return true;
 }

@@ -1,3 +1,4 @@
+import { isToolExecutionUnconfirmed } from '../../../tool-execution-contract';
 import * as crypto from 'node:crypto';
 
 import type { RuntimeHostToolClient } from './host-tools';
@@ -152,7 +153,9 @@ export async function runWithRuntimeActionApprovalGrant(
   }
   try {
     const cancelled = () => ({ content: '[E_ACTION_APPROVAL_CANCELLED] action cancelled', isError: true });
-    let result = signal?.aborted ? cancelled() : await execute();
+    let result: RuntimeToolResult = signal?.aborted ? cancelled() : await execute();
+    // An unconfirmed dispatched action has no terminal approval receipt yet.
+    if (isToolExecutionUnconfirmed(result.execution)) return result;
     if (signal?.aborted) result = cancelled();
     await client.record(requestId, result.isError ? 'failed' : 'succeeded', result.isError ? errorCode(result.content) : undefined);
     return result;

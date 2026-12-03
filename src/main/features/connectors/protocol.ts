@@ -16,7 +16,6 @@
  * authorization must not reuse the account-login namespace) — this dispatcher is the one
  * place where they meet, and it only routes.
  */
-import * as path from 'node:path';
 import { app, BrowserWindow } from 'electron';
 
 import { CONNECTOR_PROTOCOL_SCHEMES, normalizeDeepLink } from '../../brand';
@@ -109,14 +108,17 @@ async function _dispatch(rawUrl: string): Promise<void> {
 
 /** Register callback handling only in the runtime that owns the OS schemes. */
 export function registerConnectorProtocol(options: Readonly<{ owner: boolean }>): boolean {
-  if (options.owner) {
+  // 只有打包版能成为 cogseed:// 的默认处理者。
+  // 源码运行（dev）与打包版同机并存时，两个实例都 setAsDefaultProtocolClient
+  // 会互相覆盖 OS 归属：回调可能投给没在等这次授权的那个实例，用户侧表现为授权
+  // 流程空等。dev 仍然参与单实例焦点（见函数末尾），只是不再抢协议归属。
+  const ownsScheme = options.owner && app.isPackaged;
+  if (ownsScheme) {
+    const registeredSchemes: string[] = [];
     for (const scheme of CONNECTOR_PROTOCOL_SCHEMES) {
       try {
-        if (!app.isPackaged && process.argv.length >= 2) {
-          app.setAsDefaultProtocolClient(scheme, process.execPath, [path.resolve(process.argv[1])]);
-        } else {
-          app.setAsDefaultProtocolClient(scheme);
-        }
+        app.setAsDefaultProtocolClient(scheme);
+        registeredSchemes.push(scheme);
       } catch (err) {
         log.warn('connector protocol registration failed', { scheme, error: (err as Error).message });
       }
@@ -126,6 +128,18 @@ export function registerConnectorProtocol(options: Readonly<{ owner: boolean }>)
       catch { /* diagnostics only */ }
       log.info('connector protocol registration', { scheme, isDefaultHandler });
     }
+
+    // 退出时注销：进程已经不在了却还把 scheme 指给我们，下次回调就会落空。
+    app.on('will-quit', () => {
+      for (const scheme of registeredSchemes) {
+        try {
+          app.removeAsDefaultProtocolClient(scheme);
+        } catch (err) {
+          log.warn('connector protocol unregistration failed', { scheme, error: (err as Error).message });
+        }
+      }
+      registeredSchemes.length = 0;
+    });
 
     app.on('open-url', (event, rawUrl) => {
       const normalized = normalizeDeepLink(rawUrl);
@@ -140,7 +154,10 @@ export function registerConnectorProtocol(options: Readonly<{ owner: boolean }>)
     const cold = _extractCallback(process.argv);
     if (cold) _pending = cold;
   } else {
-    log.info('protocol registration disabled for this runtime');
+    log.info('protocol registration disabled for this runtime', {
+      owner: options.owner,
+      packaged: app.isPackaged,
+    });
   }
 
   // Window activation belongs to the single-instance contract, not protocol

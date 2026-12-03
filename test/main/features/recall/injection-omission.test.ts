@@ -136,7 +136,7 @@ describe('投影通道被拦的留痕（US-604 AC4/AC7）', () => {
 
 describe('规则标识跨入口同一套说法（US-604 AC1/AC5 的机制面）', () => {
   it('assetRuntimeBlockRule 覆盖全部阻断原因，且状态优先于作用域', async () => {
-    const runtime = await import('../../../../src/main/features/recall/formal-assets/runtime');
+    const runtime = await import('../../../../src/main/features/cognition/runtime-eligibility');
 
     expect(runtime.assetRuntimeBlockRule('paused', ['status_not_active'])).toBe('paused');
     expect(runtime.assetRuntimeBlockRule('active', ['target_agent_not_allowed'])).toBe('agent');

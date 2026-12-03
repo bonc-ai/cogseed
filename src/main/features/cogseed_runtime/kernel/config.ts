@@ -24,6 +24,9 @@ export const DEFAULT_RUNTIME_KERNEL_CONFIG = Object.freeze({
   toolHistoryKeepRecent: 2,
   requestLedgerRetentionMs: 14 * 24 * 60 * 60 * 1000,
   maxInlineToolResultChars: 24_000,
+  // Excerpt old assistant prose in tool-free history without touching
+  // explicit user input or the active working set.
+  softPromptContextChars: 72_000,
   maxPromptContextChars: 120_000,
   maxMemoryInjectionChars: 12_000,
   allowWriteToolsByDefault: false,

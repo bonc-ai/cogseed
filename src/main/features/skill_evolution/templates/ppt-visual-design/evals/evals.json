@@ -1,0 +1,24 @@
+{
+  "schema_version": 2,
+  "cases": [
+    {
+      "id": "build-smoke",
+      "kind": "script",
+      "script": "build_smoke",
+      "args": ["--out", "smoke.pptx"],
+      "expectFile": { "path": "smoke.pptx", "minBytes": 10000 }
+    },
+    {
+      "id": "verify-smoke",
+      "kind": "script",
+      "script": "verify_pptx",
+      "args": ["--file", "smoke.pptx", "--min-slides", "3"]
+    },
+    {
+      "id": "default-light",
+      "kind": "prompt",
+      "input": "做一份公开展示用的 3 页介绍 PPT，默认浅色高设计",
+      "expected": "浅色暖白底、青/琥珀强调、每页有背景或卡片图形层，并交付 PDF/PNG"
+    }
+  ]
+}

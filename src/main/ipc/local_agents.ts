@@ -17,7 +17,7 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { detectAll, detectOne, invalidateCache, LOCAL_CLI_TYPES, type LocalCliType, type LocalCliEntry } from '../features/local_agents/registry.js';
+import { detectAll, detectOne, invalidateCache, isDispatchableCliType, LOCAL_CLI_TYPES, type LocalCliType, type LocalCliEntry } from '../features/local_agents/registry.js';
 import * as bridgePermissions from '../features/local_agents/bridge_permissions.js';
 import * as launchConfirm from '../features/local_agents/launch_confirm.js';
 import * as bashPermissions from '../model/core-agent/bash-permissions.js';
@@ -84,19 +84,15 @@ function isLocalCliType(v: unknown): v is LocalCliType {
   return typeof v === 'string' && (LOCAL_CLI_TYPES as readonly string[]).includes(v);
 }
 
-// Set of CLI types we have a working dispatch backend for. Detection
-// is independent (registry probes PATH + --version regardless), but
-// the create-modal / detail-page selectors shouldn't let users pick a
-// CLI we can't actually dispatch through. As of today every detected
-// CLI has a backend — left as a guard for future additions where the
-// dispatch path lags detection.
-const DISPATCHABLE: ReadonlySet<LocalCliType> = new Set<LocalCliType>(
-  ['claude', 'codex', 'openclaw', 'opencode', 'hermes', 'workbuddy'],
-);
-
+// Detection is independent (registry probes PATH + --version regardless), but
+// the create-modal / detail-page selectors must not let users pick a CLI we
+// can't actually dispatch through. Membership lives in the registry so this
+// mask and CogSeed Agent execution admission cannot drift apart; it is read
+// per call rather than captured at import time so partially mocked suites that
+// only stub `detectOne` still load this module.
 function maskUnsupported(entries: LocalCliEntry[]): LocalCliEntry[] {
   return entries.map(e => {
-    if (DISPATCHABLE.has(e.type)) return e;
+    if (isDispatchableCliType(e.type)) return e;
     return {
       ...e,
       available: false,
@@ -634,7 +630,7 @@ export const invokeHandlers = {
   /**
    * Read the resume welcome panel for an imported conversation (v1.6 three-part
    * template). Does not append a message and does not consume `needs_welcome`;
-   * the renderer shows the panel and only sends the guide sentence on confirm.
+   * the renderer resolves the latest request separately when the user continues.
    */
   'chats.getWelcomePanel': async (
     { conversationId }: { conversationId?: unknown } = {},
@@ -646,6 +642,16 @@ export const invokeHandlers = {
     if (!userId) throw new Error('no active user');
     const { getWelcomePanel } = await import('../features/chats');
     return getWelcomePanel(userId, conversationId);
+  },
+
+  'chats.getImportedContinuationRequest': async (
+    { conversationId }: { conversationId?: unknown } = {},
+  ) => {
+    if (typeof conversationId !== 'string' || !conversationId) throw new Error('conversationId required');
+    const userId = getActiveUserId();
+    if (!userId) throw new Error('no active user');
+    const { getImportedContinuationRequest } = await import('../features/chats');
+    return getImportedContinuationRequest(userId, conversationId);
   },
 
   /**

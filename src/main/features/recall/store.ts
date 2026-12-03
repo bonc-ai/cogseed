@@ -1,4 +1,5 @@
 import * as fs from 'node:fs/promises';
+import { assetHistoryMigrated, readAssetHistory, mergeAssetHistory } from '../cognition/asset-migration-integrity';
 import { isDeepStrictEqual } from 'node:util';
 import { organizationContentAssetIds, purgedOrganizationRecord, contentPurgedError } from './organization-content-lifecycle';
 import { assertReportContentWrite } from './report-content-lifecycle';
@@ -9,6 +10,8 @@ import { appendJsonlAtomic, removeJsonlRecords, removeJsonlStream, safeId, write
 import { fileEditLock } from '../../util/locks';
 import { notifyCognitionWrite } from './store-events';
 import {
+  assetAuditLedgerPath,
+  assetVersionLedgerPath,
   recallJsonRecordPath,
   recallJsonlPath,
   recallMigrationsPath,
@@ -27,6 +30,24 @@ const MIGRATIONS_RECORD_ID = 'recall-migrations';
 
 function assertSafeRecordId(value: string): void {
   if (!safeId(value)) throw new Error('invalid recall record id');
+}
+
+/** 资产版本/审计自旧库退休后归本体名下：知识事实只有 doc.objects 一份，
+ *  这两条是不可变支撑账，随认知主档一起备份与删除。 */
+function recallJsonlPathFor(userId: string, collection: string, stream: string): string {
+  if (isAssetHistory(collection) && assetHistoryMigrated(userId)) return assetHistoryTarget(userId, collection, stream);
+  return recallJsonlPath(userId, collection, stream);
+}
+
+function isAssetHistory(collection: string): boolean {
+  return collection === 'ability-asset-versions' || collection === 'ability-asset-audit';
+}
+function assetHistoryTarget(userId: string, collection: string, stream: string): string {
+  return collection === 'ability-asset-versions' ? assetVersionLedgerPath(userId, stream) : assetAuditLedgerPath(userId, stream);
+}
+export function assetHistoryPaths(userId: string, collection: string, stream: string): string[] {
+  if (!isAssetHistory(collection)) throw new Error('invalid asset history collection');
+  return [recallJsonlPath(userId, collection, stream), assetHistoryTarget(userId, collection, stream)];
 }
 
 function assertPlainObject(value: unknown): asserts value is Record<string, unknown> {
@@ -157,13 +178,16 @@ export async function writeRecallJsonRecord(
   collection: string,
   recordId: string,
   record: RecallJsonRecord,
+  options: { signal?: AbortSignal } = {},
 ): Promise<RecallJsonRecord> {
   const recordPath = recallJsonRecordPath(userId, collection, recordId);
   const work = () => fileEditLock(recordPath).runExclusive(async () => {
+    options.signal?.throwIfAborted();
     const current = await readRecallJsonRecord(userId, collection, recordId);
     await assertOrganizationContentWrite(userId, collection, current, record);
     const result = validateRecallRecord(userId, recordId, collection === 'ability-assets' ? withPendingAssetVersion(current, record) : record);
-    if (isManagedCognitionCollection(collection)) await persistCognitionSource(userId, collection, recordId, result, () => writeJson(recordPath, result));
+    options.signal?.throwIfAborted();
+    if (isManagedCognitionCollection(collection)) await persistCognitionSource(userId, collection, recordId, result, () => writeJson(recordPath, result), options);
     else await writeJson(recordPath, result);
     return result;
   });
@@ -177,9 +201,11 @@ export async function updateRecallJsonRecord(
   collection: string,
   recordId: string,
   updater: RecallJsonRecordUpdater,
+  options: { signal?: AbortSignal } = {},
 ): Promise<RecallJsonRecord> {
   const recordPath = recallJsonRecordPath(userId, collection, recordId);
   const work = () => fileEditLock(recordPath).runExclusive(async () => {
+    options.signal?.throwIfAborted();
     const current = await readRecallJsonRecord(userId, collection, recordId);
     // Unified stores return the cached compatibility record itself; isolate the
     // updater so an in-place edit cannot leak into the shared store document.
@@ -187,7 +213,8 @@ export async function updateRecallJsonRecord(
     const next = await updater(draft);
     await assertOrganizationContentWrite(userId, collection, current, next);
     const result = validateRecallRecord(userId, recordId, collection === 'ability-assets' ? withPendingAssetVersion(current, next) : next);
-    if (isManagedCognitionCollection(collection)) await persistCognitionSource(userId, collection, recordId, result, () => writeJson(recordPath, result));
+    options.signal?.throwIfAborted();
+    if (isManagedCognitionCollection(collection)) await persistCognitionSource(userId, collection, recordId, result, () => writeJson(recordPath, result), options);
     else await writeJson(recordPath, result);
     return result;
   });
@@ -221,15 +248,26 @@ async function assertOrganizationContentWrite(
   } else if (purged) throw contentPurgedError();
 }
 
-export async function appendRecallJsonlRecord(
+export async function appendRecallJsonlRecord(userId: string, collection: string, stream: string, record: RecallJsonRecord): Promise<RecallJsonRecord> {
+  const work = () => appendRecallJsonlRecordLocked(userId, collection, stream, record);
+  return isAssetHistory(collection) ? withCognitionTransition(userId, work) : work();
+}
+
+async function appendRecallJsonlRecordLocked(
   userId: string,
   collection: string,
   stream: string,
   record: RecallJsonRecord,
 ): Promise<RecallJsonRecord> {
-  const streamPath = recallJsonlPath(userId, collection, stream);
+  const streamPath = recallJsonlPathFor(userId, collection, stream);
   const recordId = typeof record?.id === 'string' ? record.id : '';
   const validated = validateRecallRecord(userId, recordId, record);
+  if (isAssetHistory(collection)) {
+    const histories = assetHistoryPaths(userId, collection, stream).map(file => readAssetHistory(userId, file, true));
+    const existing = mergeAssetHistory(...histories);
+    mergeAssetHistory(existing, [validated]);
+    if (existing.some(row => row.id === validated.id)) return validated;
+  }
   // 版本流追加前复核 purged 状态，拒绝清除后的迟到写入，防止正文复活。
   // 强互斥仍在 asset-service 的主记录锁内（先锁→复核终态→追加）；这里不取
   // 记录锁——合法调用方（appendAbilityAssetVersionLine）已持锁，重复加锁会
@@ -268,7 +306,11 @@ export async function removeRecallJsonlStream(
   collection: string,
   stream: string,
 ): Promise<void> {
-  const streamPath = recallJsonlPath(userId, collection, stream);
+  if (isAssetHistory(collection)) return withCognitionTransition(userId, async () => {
+    for (const file of assetHistoryPaths(userId, collection, stream)) await removeJsonlStream(file);
+    notifyCognitionWrite(userId, collection, 'remove');
+  });
+  const streamPath = recallJsonlPathFor(userId, collection, stream);
   const { existed } = await removeJsonlStream(streamPath);
   if (!existed) return;
   notifyCognitionWrite(userId, collection, 'remove');
@@ -291,7 +333,15 @@ export async function removeRecallJsonlRecords(
   keep: (record: RecallJsonRecord) => boolean,
   options?: { dropMalformedLines?: boolean },
 ): Promise<{ kept: number; removed: number; droppedMalformed?: number }> {
-  const streamPath = recallJsonlPath(userId, collection, stream);
+  if (isAssetHistory(collection)) return withCognitionTransition(userId, async () => {
+    const paths = assetHistoryPaths(userId, collection, stream);
+    const rows = mergeAssetHistory(...paths.map(file => readAssetHistory(userId, file, options?.dropMalformedLines)));
+    const kept = rows.filter(keep).length;
+    for (const file of paths) if (await fileExists(file)) await removeJsonlRecords(file, keep, options);
+    if (rows.length > kept) notifyCognitionWrite(userId, collection, 'remove');
+    return { kept, removed: rows.length - kept };
+  });
+  const streamPath = recallJsonlPathFor(userId, collection, stream);
   if (!(await fileExists(streamPath))) return { kept: 0, removed: 0 };
   const result = await removeJsonlRecords(streamPath, keep, options);
   if (result.removed > 0) notifyCognitionWrite(userId, collection, 'remove');
@@ -302,8 +352,9 @@ async function fileExists(filePath: string): Promise<boolean> {
   try {
     await fs.access(filePath);
     return true;
-  } catch {
-    return false;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
   }
 }
 
@@ -314,7 +365,13 @@ export async function listRecallJsonlRecords(
   limit = 200,
   options?: { skipMalformedLines?: boolean },
 ): Promise<RecallJsonRecord[]> {
-  const streamPath = recallJsonlPath(userId, collection, stream);
+  if (isAssetHistory(collection)) {
+    const records = mergeAssetHistory(...assetHistoryPaths(userId, collection, stream)
+      .map(file => readAssetHistory(userId, file, options?.skipMalformedLines)));
+    const wanted = Math.floor(Number(limit));
+    return Number.isFinite(wanted) && wanted > 0 ? records.slice(-wanted) : records;
+  }
+  const streamPath = recallJsonlPathFor(userId, collection, stream);
   let rawText: string;
   try {
     rawText = await fs.readFile(streamPath, 'utf8');

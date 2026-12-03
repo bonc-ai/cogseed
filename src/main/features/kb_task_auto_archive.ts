@@ -234,7 +234,7 @@ export interface TaskAutoArchiveRuntime {
 
 /**
  * Orchestrator：订阅任务终态，completed 时自动归档（seen/inFlight 去重，
- * 失败重试一次）。仿 startGroupKstarClosure / startRecallCaptureOrchestrator。
+ * 失败重试一次）。仿 startDesktopConversationKstarClosure / startRecallCaptureOrchestrator。
  */
 export function startTaskAutoArchiveOrchestrator(
   runtime: TaskAutoArchiveRuntime = {},

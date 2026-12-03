@@ -37,9 +37,10 @@ import type { CatalogEntry } from './types';
 
 const log = createLogger('connectors:local-cli-auth');
 
-/** How long the user has to finish in the browser before the attempt is abandoned. Matches the
- *  OAuth deep-link flow's window so both modes behave the same from the user's point of view. */
-const FLOW_TIMEOUT_MS = Number(process.env.COGSEED_LOCAL_CLI_AUTH_TIMEOUT_MS || 5 * 60 * 1000);
+/** How long the user has to finish in the browser before the attempt is abandoned. The same window
+ *  as `oauth.ts`'s deep-link flow: both are the same browser-login experience, and a local CLI user
+ *  who needs to install the CLI or pick an account must not get less time than an OAuth user. */
+const FLOW_TIMEOUT_MS = Number(process.env.COGSEED_LOCAL_CLI_AUTH_TIMEOUT_MS || 10 * 60 * 1000);
 const POLL_INTERVAL_MS = Number(process.env.COGSEED_LOCAL_CLI_POLL_MS || 2000);
 
 /** Connection id for the ephemeral auth session. Deliberately not a catalog id or an instance id:
@@ -51,15 +52,19 @@ export interface LocalCliAuthStatus {
   user_name?: string;
   /** Set when the CLI itself reported why it cannot authorize (e.g. DingTalk answers
    *  "您暂无 CLI 数据访问权限，请联系管理员开启"). The adapter reads it from the CLI's own login log,
-   *  so a connect attempt can fail immediately instead of polling out its five-minute deadline. */
+   *  so a connect attempt can fail immediately instead of polling out its ten-minute deadline. */
   blocked_reason?: string;
 }
 
-/** In-flight attempt. Cancellation is observed between polls rather than by aborting the connection,
- *  which keeps one code path in charge of teardown (the `finally` in `ensureLocalCliAuthorized`). */
+/** In-flight attempt. Cancelling aborts the current wait — the poll sleep or an adapter tool call —
+ *  but never the connection: teardown stays in the one `finally` of `ensureLocalCliAuthorized`, so
+ *  there is still a single place that stops `stop_login` and closes the ephemeral adapter. */
 interface PendingAuth {
   catalogId: string;
   cancelled: Error | null;
+  /** Aborted the moment `cancelled` is set, so a wait in progress returns at once instead of
+   *  running to its own deadline (a poll interval, or `callTool`'s 60s adapter timeout). */
+  abort: AbortController;
 }
 
 let _pending: PendingAuth | null = null;
@@ -70,19 +75,47 @@ function _abortError(message: string, code: string): Error {
   return err;
 }
 
+/** End the attempt for `reason` and wake whatever is waiting on it. First reason wins: a timeout
+ *  that fires after the user already cancelled must not relabel the outcome. */
+function _cancel(state: PendingAuth, reason: Error): void {
+  if (state.cancelled) return;
+  state.cancelled = reason;
+  state.abort.abort(reason);
+}
+
+function _throwIfCancelled(state: PendingAuth): void {
+  if (state.cancelled) throw state.cancelled;
+}
+
 /** Wired to the renderer's 「取消」 affordance, alongside `cancelInFlightOAuth`. */
 export function cancelLocalCliAuth(): boolean {
   const pending = _pending;
   if (!pending) return false;
-  pending.cancelled = _abortError('local CLI authorization cancelled by user', 'user_cancelled');
+  _cancel(pending, _abortError('local CLI authorization cancelled by user', 'user_cancelled'));
   return true;
 }
 
-function _sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    const timer = setTimeout(resolve, ms);
+/**
+ * A wait that ends early when `signal` aborts, so cancellation is acted on immediately instead of
+ * after the remaining interval.
+ *
+ * It resolves rather than rejects on abort: the caller re-checks `state.cancelled` and throws the
+ * attempt's own error, which keeps `user_cancelled` / `superseded` / `flow_timeout` as the only
+ * vocabulary the manager has to map.
+ */
+function _sleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve) => {
+    if (signal.aborted) return resolve();
+    let timer: NodeJS.Timeout;
+    const done = () => {
+      signal.removeEventListener('abort', done);
+      clearTimeout(timer);
+      resolve();
+    };
+    timer = setTimeout(done, ms);
     // Unref so a pending poll cannot hold the process open during shutdown or tests.
     timer.unref?.();
+    signal.addEventListener('abort', done, { once: true });
   });
 }
 
@@ -118,9 +151,27 @@ function _unwrapToolResult<T>(raw: unknown): T {
   }
 }
 
+/**
+ * An adapter call that gives up as soon as the attempt is cancelled.
+ *
+ * The call carries the attempt's abort signal: without it a cancel that lands while the adapter is
+ * answering would sit in `callTool` until its own 60s timeout (or the adapter's 30s), which is
+ * exactly the delay the renderer's 「取消」 must not have. An abort is reported as the attempt's own
+ * error — `user_cancelled` / `superseded` / `flow_timeout` — rather than as a bare `AbortError`, so
+ * `manager` still maps it.
+ */
+async function _callTool<T>(state: PendingAuth, conn: McpConnection, name: string): Promise<T> {
+  try {
+    return _unwrapToolResult<T>(await conn.callTool(name, {}, { signal: state.abort.signal }));
+  } catch (err) {
+    _throwIfCancelled(state);
+    throw err;
+  }
+}
+
 /** `check_login` through the envelope, so callers get the parsed status. */
-async function _checkLogin(conn: McpConnection): Promise<LocalCliAuthStatus> {
-  return _unwrapToolResult<LocalCliAuthStatus>(await conn.callTool('check_login', {}));
+async function _checkLogin(state: PendingAuth, conn: McpConnection): Promise<LocalCliAuthStatus> {
+  return _callTool<LocalCliAuthStatus>(state, conn, 'check_login');
 }
 
 /**
@@ -140,42 +191,54 @@ export async function ensureLocalCliAuthorized(userId: string, entry: CatalogEnt
   // Pre-empt any prior attempt: clicking the card again while a browser tab is still open is a
   // legitimate path, and two concurrent `tmeet auth login` processes would fight over the session.
   if (_pending) {
-    _pending.cancelled = _abortError('superseded by a new local CLI authorization', 'superseded');
+    _cancel(_pending, _abortError('superseded by a new local CLI authorization', 'superseded'));
   }
 
   const baseTransport = applyTemplate(entry, null);
   const transport = entry.id === 'tencent-meeting' ? scopeTencentMeetingTransport(userId, baseTransport) : scopeManagedCliTransport(userId, entry.id, baseTransport);
   const conn = new McpConnection(AUTH_CONNECTION_ID, transport);
-  const state: PendingAuth = { catalogId: entry.id, cancelled: null };
+  const state: PendingAuth = { catalogId: entry.id, cancelled: null, abort: new AbortController() };
   let timer: NodeJS.Timeout | null = null;
+
+  // Registered before the first await, not just before `start_login`. `cancelLocalCliAuth` reads
+  // this variable: if the attempt were only registered once the browser was about to open, a cancel
+  // clicked during `connect` or the initial `check_login` would answer `cancelled: false` and the
+  // flow would go on to start a login and open a browser the user had already given up on. The
+  // `finally` below clears it again on every path.
+  _pending = state;
 
   try {
     await conn.connect();
+    // `connect` cannot be aborted from here (it belongs to `mcp-client.ts`), so a cancel that
+    // arrives during it is honoured at this first checkpoint instead.
+    _throwIfCancelled(state);
 
-    const before = await _checkLogin(conn);
+    const before = await _checkLogin(state, conn);
     if (before?.logged_in) {
       log.info('local CLI already authorized', { catalog_id: entry.id });
       return { user_name: before.user_name || '' };
     }
     // The CLI already recorded a refusal (organisation policy, revoked app, …). Starting a browser
     // flow cannot fix that, so report it now: the user gets the vendor's own sentence instead of
-    // watching a five-minute poll expire with no explanation.
+    // watching a ten-minute poll expire with no explanation.
     if (before?.blocked_reason) {
       log.warn('local CLI authorization is blocked', { catalog_id: entry.id });
       throw Object.assign(new Error(before.blocked_reason), { code: 'authorization_blocked' });
     }
 
     log.info('local CLI not authorized; starting login', { catalog_id: entry.id });
-    _pending = state;
-    const startedAt = Date.now();
     timer = setTimeout(() => {
-      state.cancelled = _abortError('local CLI authorization flow timed out', 'flow_timeout');
+      _cancel(state, _abortError('local CLI authorization flow timed out', 'flow_timeout'));
     }, FLOW_TIMEOUT_MS);
     timer.unref?.();
 
-    const started = _unwrapToolResult<{ authorization_url?: string; qrcode_path?: string }>(
-      await conn.callTool('start_login', {}),
-    );
+    _throwIfCancelled(state);
+    // An abort inside this call means the user cancelled (or the deadline passed) while the adapter
+    // was starting the login: `_callTool` reports that outcome and the browser is never opened.
+    const started = await _callTool<{ authorization_url?: string; qrcode_path?: string }>(state, conn, 'start_login');
+    // A cancel can also land in the gap between the adapter answering and the browser being opened;
+    // the call above only covers the call itself.
+    _throwIfCancelled(state);
     const url = String(started?.authorization_url || '');
     const qrcodePath = String(started?.qrcode_path || '');
     if (url) {
@@ -205,9 +268,11 @@ export async function ensureLocalCliAuthorized(userId: string, entry: CatalogEnt
     }
 
     for (;;) {
-      await _sleep(POLL_INTERVAL_MS);
-      if (state.cancelled) throw state.cancelled;
-      const status = await _checkLogin(conn);
+      // The wait itself is abortable: a cancel or the deadline wakes it at once instead of leaving
+      // the user to wait out the remaining interval (up to the full `POLL_INTERVAL_MS`).
+      await _sleep(POLL_INTERVAL_MS, state.abort.signal);
+      _throwIfCancelled(state);
+      const status = await _checkLogin(state, conn);
       if (status?.logged_in) {
         log.info('local CLI authorization completed', { catalog_id: entry.id });
         return { user_name: status.user_name || '' };
@@ -218,9 +283,9 @@ export async function ensureLocalCliAuthorized(userId: string, entry: CatalogEnt
         log.warn('local CLI authorization was refused by the CLI', { catalog_id: entry.id });
         throw Object.assign(new Error(status.blocked_reason), { code: 'authorization_blocked' });
       }
-      // Re-check after the awaited poll so a cancel that arrives mid-call is honoured promptly
-      // rather than after one more interval.
-      if (state.cancelled) throw state.cancelled;
+      // Re-check after the awaited poll so a cancel that arrives between the adapter answering and
+      // the next iteration is honoured now rather than one iteration later.
+      _throwIfCancelled(state);
     }
   } finally {
     if (timer) clearTimeout(timer);

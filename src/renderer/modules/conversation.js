@@ -392,12 +392,12 @@ function _renderMessageMarkdown(text) {
 let _abilityAssetTitleCache = null; // Map<id, title> | null；null = 未加载
 let _abilityAssetTitleLoading = false;
 
-/** 加载全局资产名映射（recall.assets.list 全量只读；失败退化为空映射，不阻断渲染）。 */
+/** 加载全局资产名映射（cognition.assets.list 全量只读；失败退化为空映射，不阻断渲染）。 */
 async function _ensureAbilityAssetTitles() {
   if (_abilityAssetTitleCache || _abilityAssetTitleLoading) return;
   _abilityAssetTitleLoading = true;
   try {
-    const res = await window.cogseed.invoke('recall.assets.list', {});
+    const res = await window.cogseed.invoke('cognition.assets.list', {});
     _abilityAssetTitleCache = new Map((res && Array.isArray(res.assets) ? res.assets : [])
       .map((a) => [a.id, (a && (a.title || a.id)) || a.id]));
   } catch (_) {
@@ -2667,7 +2667,7 @@ function _parseWelcomeCarry(raw) {
 }
 
 /** 渲染导入会话接续欢迎的「准备携带」条（查看依据 → 打开右栏展示完整来源；
- *  带着这些继续 → 按 Action Plan 真实执行）。resumeJson 为 commander 回复携带的
+ *  带着这些继续 → 执行最新用户目标）。resumeJson 为 commander 回复携带的
  *  welcome_resume（{restatement, carry, boundary, plan}），挂在 DOM 供事件委托用。 */
 function _renderWelcomeCarryHtml(carry, resumeJson) {
   if (!Array.isArray(carry) || !carry.length) return '';
@@ -2778,11 +2778,10 @@ async function _createSpaceFromDraft(draft) {
   }
 }
 
-/** 事件委托：导入会话接续欢迎「带着这些继续」→ 按 Action Plan 真实执行。
- *  按钮挂在 commander 欢迎回复的 welcome-carry 块上，plan 来自 welcome_resume。 */
+/** 导入会话接续欢迎「带着这些继续」由主进程解析当前请求。 */
 document.addEventListener('click', (e) => {
   const btn = e.target && e.target.closest ? e.target.closest('[data-welcome-continue]') : null;
-  if (!btn) return;
+  if (!btn || btn.disabled) return;
   const block = btn.closest('.welcome-carry');
   const msgEl = btn.closest('.chat-message');
   const cid = msgEl && msgEl.dataset ? msgEl.dataset.cid : null;
@@ -2807,22 +2806,13 @@ document.addEventListener('click', (e) => {
   }
 });
 
-/** 「带着这些继续」：把「当前请求」作为本轮任务发给 commander / CLI
- *  （当前请求优先；Action Plan 只作为参考步骤）。两者都没有时不要发送旧的
- *  通用引导句——那会把用户目标替换成「先汇报进度」，改为提示用户补充任务。 */
+/** 接续点击时的任务状态。欢迎卡里的计划留在历史上下文。 */
 async function _submitWelcomeContinue(cid, block, btn) {
-  let plan = [];
   let summary = '';
-  let currentRequest = '';
   try {
     const raw = block && block.dataset.welcomeResume;
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      plan = Array.isArray(parsed && parsed.plan) ? parsed.plan : [];
-      summary = String((parsed && parsed.summary) || '');
-      currentRequest = String((parsed && parsed.currentRequest) || '').trim();
-    }
-  } catch (_) { /* keep empty plan / request */ }
+    if (raw) summary = String(JSON.parse(raw)?.summary || '');
+  } catch (_) { /* keep empty summary */ }
 
   // 任务较长判定：摘要字符数超过阈值视为长任务（按任务长度判断）。
   const taskIsLong = summary.trim().length > 300;
@@ -2834,42 +2824,41 @@ async function _submitWelcomeContinue(cid, block, btn) {
     try { window.interactiveTour.markWelcomeContinued({ taskIsLong }); } catch (_) {}
   }
 
-  const planLines = plan.map((item, i) => `${i + 1}. ${item}`).join('\n');
-  const message = currentRequest
-    ? (plan.length
-      ? t('chat.welcome_continue_with_request_and_plan', { request: currentRequest, plan: planLines })
-      : t('chat.welcome_continue_with_request', { request: currentRequest }))
-    : (plan.length
-      ? t('chat.welcome_continue_with_plan', { plan: planLines })
-      : '');
-
-  if (!message) {
-    // No current request and no plan: sending the old generic "where are we?"
-    // sentence would silently replace the user's goal. Ask instead, and keep
-    // the welcome panel actionable.
-    if (btn) btn.disabled = false;
-    if (typeof uiToast === 'function') {
-      uiToast(t('chat.welcome_continue_need_request'), { variant: 'warning', timeoutMs: 5000 });
-    }
-    if (typeof document !== 'undefined' && typeof document.getElementById === 'function') {
-      const input = document.getElementById('chat-input');
-      if (input && typeof input.focus === 'function') input.focus();
-    }
-    return;
-  }
   try {
-    if (typeof sendInConversation === 'function') {
-      const res = await sendInConversation(cid, message, undefined, {});
-      // sendInConversation 失败不抛错（返回 result:'failure'）；此时恢复按钮
-      // 并提示，避免"点了没反应"。
-      if (res && (res.errored === true || res.result === 'failure')) {
-        if (btn) btn.disabled = false;
-        if (typeof uiToast === 'function') {
-          uiToast(t('chat.welcome_continue_failed', '发送失败，请检查模型配置或本机 Agent 后重试'), { variant: 'warning', timeoutMs: 5000 });
-        }
-        return;
+    const target = await window.cogseed.invoke('chats.getImportedContinuationRequest', { conversationId: cid });
+    if (!target?.ok) throw new Error(target?.error || 'continuation request unavailable');
+    const showStatus = (status) => {
+      if (status === 'running' && typeof _observeConversationRunFromPlanAction === 'function') {
+        _observeConversationRunFromPlanAction(cid, { attachExisting: true, source: 'imported_welcome_continue' });
       }
+      if (btn) btn.disabled = false;
+      if (typeof uiToast === 'function') {
+        uiToast(t('chat.welcome_continue_' + status), {
+          variant: status === 'interrupted' || status === 'need_request' ? 'warning' : 'info',
+          timeoutMs: 5000,
+        });
+      }
+      if ((status === 'need_request' || status === 'interrupted')
+        && typeof document !== 'undefined' && typeof document.getElementById === 'function') {
+        document.getElementById('chat-input')?.focus();
+      }
+    };
+    if (target.status !== 'ready' && target.status !== 'retry') {
+      showStatus(target.status);
+      return;
     }
+    const retry = target.status === 'retry';
+    const message = retry ? t('chat.retry_user_message') : target.currentRequest;
+    const extra = retry ? {
+      retry_message_id: target.failedMessageId,
+      retry_request_id: 'welcome-retry-' + target.failedMessageId,
+    } : { submit_request_id: target.submitRequestId };
+    const res = await sendInConversation(cid, message, extra, { queueIfBusy: false });
+    if (res?.reason === 'busy') {
+      showStatus('running');
+      return;
+    }
+    if (res?.errored || res?.result === 'failure') throw new Error('continuation send failed');
     if (window.cogseed?.invoke) {
       try {
         await window.cogseed.invoke('chats.markWelcomeSeen', { conversationId: cid });
@@ -2878,6 +2867,9 @@ async function _submitWelcomeContinue(cid, block, btn) {
   } catch (err) {
     _convLog.warn('welcome continue failed', { cid, error: err });
     if (btn) btn.disabled = false;
+    if (typeof uiToast === 'function') {
+      uiToast(t('chat.welcome_continue_failed', '发送失败，请检查模型配置或本机 Agent 后重试'), { variant: 'warning', timeoutMs: 5000 });
+    }
   }
 }
 
@@ -2928,9 +2920,18 @@ document.addEventListener('click', (e) => {
   if (!el) return;
   const assetId = el.dataset.assetCitation;
   if (!assetId) return;
+  const home = String(el.dataset.citationHome || '');
+  const targetId = String(el.dataset.citationTarget || assetId);
   const open = () => {
-    if (typeof window.openCognitionAssetById !== 'function') return;
-    window.openCognitionAssetById(assetId);
+    if (home === 'skill' && typeof window.openSkillHomeById === 'function') {
+      window.openSkillHomeById(targetId);
+      return;
+    }
+    if (home === 'ontology' && typeof window.openCognitionObjectById === 'function') {
+      window.openCognitionObjectById(targetId);
+      return;
+    }
+    if (typeof window.openCognitionAssetById === 'function') window.openCognitionAssetById(assetId);
   };
   if (typeof window.openCognitionAssetById === 'function') {
     open();
@@ -4438,7 +4439,6 @@ function _groupMsgToLegacy(gm) {
     ...(Array.isArray(gm.marketplace_requests) && gm.marketplace_requests.length ? { marketplace_requests: gm.marketplace_requests } : {}),
     ...(Array.isArray(gm.wake_requests) && gm.wake_requests.length ? { wake_requests: gm.wake_requests } : {}),
     ...(gm.kstar_review_card ? { kstar_review_card: gm.kstar_review_card } : {}),
-    ...(gm.asset_change_approval_card ? { asset_change_approval_card: gm.asset_change_approval_card } : {}),
     ...(gm.recall_projection_card ? { recall_projection_card: gm.recall_projection_card } : {}),
     ...(gm.projection_receipt ? { projection_receipt: gm.projection_receipt } : {}),
     ...(typeof gm.welcome_carry === 'string' && gm.welcome_carry ? { welcome_carry: gm.welcome_carry } : {}),
@@ -4454,6 +4454,7 @@ function _groupMsgToLegacy(gm) {
     ...(gm.turn_id ? { _turn_id: gm.turn_id } : {}),
     ...(gm.failure_kind ? { failure_kind: gm.failure_kind } : {}),
     ...(gm.failure_code ? { failure_code: gm.failure_code } : {}),
+    ...(gm.terminal_status ? { terminal_status: gm.terminal_status } : {}),
     ...(_groupMessageSystemKind(gm) ? { _system_kind: _groupMessageSystemKind(gm) } : {}),
     ...(Number.isSafeInteger(gm._history_index) ? { _history_index: gm._history_index } : {}),
   };
@@ -4560,7 +4561,12 @@ const CHAT_ATTACH_ACCEPT = [
   '.png', '.jpg', '.jpeg', '.webp', '.gif',
   '.mp4', '.webm', '.mov', '.m4v', '.ogv',
   '.mp3', '.wav', '.ogg', '.opus', '.m4a', '.aac', '.flac',
+  '.zip',
 ];
+// Holds the "folder snapshot" attachment name (`folder:<id>:<encoded name>`)
+// the main process returns for a dropped directory. Kept apart from the
+// extension list because a folder has no extension to whitelist.
+const CHAT_FOLDER_REF_PREFIX = 'folder:';
 
 const CHAT_IMAGE_EXTS = ['.png', '.jpg', '.jpeg', '.webp', '.gif'];
 const CHAT_VIDEO_EXTS = ['.mp4', '.webm', '.mov', '.m4v', '.ogv'];
@@ -4581,11 +4587,31 @@ function _chatAttachKindFromExt(ext) {
   if (CHAT_IMAGE_EXTS.includes(ext)) return 'image';
   if (CHAT_VIDEO_EXTS.includes(ext)) return 'video';
   if (CHAT_AUDIO_EXTS.includes(ext)) return 'audio';
+  if (ext === '.zip') return 'archive';
   if (ext === '.pdf') return 'pdf';
   if (ext === '.docx' || ext === '.docm') return 'docx';
   if (ext === '.xlsx' || ext === '.xlsm') return 'spreadsheet';
   if (ext === '.pptx' || ext === '.pptm') return 'presentation';
   return 'text';
+}
+
+/** Decode a folder-snapshot attachment name (`folder:<id>:<encoded name>`)
+ *  back to the user-facing folder name. Returns '' for any other name. */
+function _chatFolderAttachmentName(value) {
+  const raw = String(value || '');
+  if (!raw.startsWith(CHAT_FOLDER_REF_PREFIX)) return '';
+  const marker = raw.indexOf(':', CHAT_FOLDER_REF_PREFIX.length);
+  if (marker < 0) return '';
+  try {
+    const name = decodeURIComponent(raw.slice(marker + 1));
+    return name && !/[\\/\x00]/.test(name) ? name : '';
+  } catch (_) { return ''; }
+}
+
+/** Kind for an attachment *name* as listed by the server — a folder snapshot
+ *  has no extension, so the extension classifier alone would call it `text`. */
+function _chatAttachKindForName(name) {
+  return _chatFolderAttachmentName(name) ? 'folder' : _chatAttachKindFromExt(_chatAttachExtOf(name));
 }
 
 function _chatAttachTargetOf(cid) {
@@ -4928,6 +4954,95 @@ async function _chatAttachUpload(cid, fileList, source = 'drop') {
   }
 }
 
+// Drop variant for entries that include a directory. Directories cannot be
+// read as a File (their File entry has no bytes and no extension), so they go
+// through the path-based import: preload resolves each dropped File to its OS
+// path and the main process snapshots directories into the conversation's
+// attachment pool. That snapshot is what the model sees as
+// `<folder path=... read_only="true"/>` and reads from on demand.
+async function _chatAttachImportDropped(cid, fileList) {
+  const files = Array.from(fileList || []).filter(Boolean);
+  if (!files.length) return;
+  const clickPayload = _chatAttachPayload(cid, files, 'drop');
+  _convTrackClick('chat_attachment_upload', clickPayload);
+
+  // Paint one chip per dropped item up front; a directory has no extension so
+  // the ext classifier would mislabel it as text.
+  const placeholders = [];
+  const current = _chatAttachList(cid).slice();
+  for (const file of files) {
+    const displayName = file.name || '';
+    if (!displayName) continue;
+    const ext = _chatAttachExtOf(displayName);
+    const tempId = `att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const kind = ext ? _chatAttachKindFromExt(ext) : 'folder';
+    current.push({
+      tempId, name: displayName, displayName, kind,
+      bytes: 0, dataUrl: null, status: 'uploading',
+    });
+    placeholders.push({ tempId, name: displayName });
+  }
+  if (!placeholders.length) return;
+  _chatAttachSet(cid, current);
+
+  let data;
+  try {
+    data = await window.cogseed.importDroppedAttachments(cid, files);
+  } catch (err) {
+    data = { ok: false, error: err && err.message };
+  }
+  if (!data || data.ok === false) {
+    for (const ph of placeholders) _chatAttachReplaceByTempId(cid, ph.tempId, null);
+    _convTrackEvent('chat_attachment_upload_result', {
+      ...clickPayload, result: 'failure', uploaded_count: 0, failed_count: placeholders.length,
+    });
+    uiAlert(t('chat.attach_rejected_prefix', {
+      list: placeholders.map((ph) => t('chat.attach_upload_fail', {
+        name: ph.name,
+        reason: (data && data.error) || t('chat.attach_upload_generic_fail'),
+      })).join('\n'),
+    }));
+    return;
+  }
+
+  const items = Array.isArray(data.items) ? data.items : [];
+  const failed = Array.isArray(data.failed) ? data.failed : [];
+  for (const ph of placeholders) {
+    const item = items.find((it) => it && it.displayName === ph.name);
+    if (!item || !item.info || !item.info.name) {
+      _chatAttachReplaceByTempId(cid, ph.tempId, null);
+      continue;
+    }
+    const info = item.info;
+    _chatAttachReplaceByTempId(cid, ph.tempId, {
+      name: info.name,
+      displayName: info.displayName || ph.name,
+      kind: info.kind,
+      bytes: info.bytes || 0,
+      fileCount: info.fileCount,
+      dataUrl: (info.kind === 'image' || info.kind === 'video' || info.kind === 'audio')
+        ? _chatMediaUrl(cid, info.name)
+        : null,
+      status: 'ready',
+    });
+  }
+
+  _convTrackEvent('chat_attachment_upload_result', {
+    ...clickPayload,
+    result: failed.length ? (items.length ? 'partial_failure' : 'failure') : 'success',
+    uploaded_count: items.length,
+    failed_count: failed.length,
+  });
+  if (failed.length) {
+    await uiAlert(t('chat.attach_rejected_prefix', {
+      list: failed.map((x) => t('chat.attach_upload_fail', {
+        name: x.name || '',
+        reason: x.error || t('chat.attach_upload_generic_fail'),
+      })).join('\n'),
+    }));
+  }
+}
+
 async function _chatAttachPickAndUpload(cid, source = 'picker') {
   if (!cid) return;
   const basePayload = { source, target: _chatAttachTargetOf(cid) };
@@ -5239,7 +5354,15 @@ async function _chatAttachRefreshFromServer(cid) {
       const dataUrl = (info.kind === 'image' || info.kind === 'video' || info.kind === 'audio')
         ? _chatMediaUrl(cid, info.name)
         : null;
-      return { name: info.name, kind: info.kind, bytes: info.bytes, dataUrl, status: 'ready' };
+      return {
+        name: info.name,
+        displayName: info.displayName || info.name,
+        kind: info.kind,
+        bytes: info.bytes,
+        fileCount: info.fileCount,
+        dataUrl,
+        status: 'ready',
+      };
     });
     _chatAttachSet(cid, items);
     _convLog.info('conversation detail attachments ready', {
@@ -5254,10 +5377,18 @@ async function _chatAttachRefreshFromServer(cid) {
 
 function _renderMessageAttachmentsHtml(names, cid) {
   const items = names.map((n) => {
-    const ext = _chatAttachExtOf(n);
-    const kind = _chatAttachKindFromExt(ext);
-    const icon = _chatFileIconHtml(n, kind);
-    const label = escapeHtml(n);
+    const displayName = _chatFolderAttachmentName(n) || n;
+    const kind = _chatAttachKindForName(n);
+    const icon = _chatFileIconHtml(displayName, kind);
+    const label = escapeHtml(displayName);
+    if (kind === 'folder') {
+      // Read-only snapshot: the files live server-side under the conversation's
+      // attachment dir, so there is nothing to preview locally — a plain chip.
+      return `<span class="chat-msg-attach is-folder" title="${label}">
+        <span class="chat-msg-attach-icon">${icon}</span>
+        <span class="chat-msg-attach-label">${label}</span>
+      </span>`;
+    }
     if (kind === 'image' && cid) {
       const url = _chatMediaUrl(cid, n);
       return `<span class="chat-msg-attach is-image" data-attach-name="${label}" data-attach-cid="${escapeHtml(cid)}" title="${label}">
@@ -5602,12 +5733,144 @@ function _renderCognitionSaveReceiptsHtml(receipts) {
       className: 'chat-cognition-save-open',
       attrs: receipt.target === 'ontology'
         ? { 'data-ontology-citation': receipt.id, 'data-ontology-module': receipt.moduleId || receipt.id, 'data-ontology-version': String(receipt.version || 1) }
+        : receipt.home === 'skill'
+        ? { 'data-asset-citation': receipt.id, 'data-citation-home': 'skill' }
         : receipt.target === 'asset'
         ? { 'data-asset-citation': receipt.id }
         : { 'data-candidate-citation': receipt.id },
     });
     return `<section class="chat-cognition-save-receipt"><div><strong>${escapeHtml(receipt.summary || '')}</strong><span>${escapeHtml(copy(outcomeKey, outcomeFallback))}</span></div>${action}</section>`;
   }).join('')}</div>`;
+}
+
+// ── create_cognition 写入回执（普通会话可见性）──────────────────────────
+// 群聊链路由 bus 收集 cognition_save_receipts 落在消息上；普通会话的
+// create_cognition 此前没有任何持久可见反馈，用户无法判断"存没存进"。
+// 这里直接解析工具 end 事件（流式）与持久化 process 条目（历史重放）里的
+// 回执 JSON：成功复用群聊同款回执卡（document 级委托获得跳转），失败给
+// 一条醒目状态行。propose 模式的 pending_confirmation 走审批面板，不重复出卡。
+// 同一回合可能多次调用：回执与失败按状态累积去重，后到的结果不会丢。
+function _cognitionWriteOutcomeFromToolEnd(data) {
+  if (!data || typeof data !== 'object') return null;
+  const name = String(data.name || data.toolName || data.tool || '');
+  if (name !== 'create_cognition') return null;
+  const raw = typeof data.output === 'string' && data.output
+    ? data.output
+    : (typeof data.result_preview === 'string' ? data.result_preview : '');
+  let parsed = null;
+  try { parsed = JSON.parse(raw); } catch { parsed = null; }
+  if (parsed && typeof parsed === 'object' && typeof parsed.status === 'string') {
+    if (parsed.status === 'applied') return { ok: true, result: parsed };
+    if (parsed.status === 'pending_confirmation') return null;
+    const reason = String(parsed.reason || parsed.code || 'blocked').slice(0, 200);
+    const detail = _cognitionWriteIssueDetail(parsed);
+    return { ok: false, reason, ...(detail ? { detail } : {}) };
+  }
+  if (data.isError === true) return { ok: false, reason: String(data.errorCode || raw || 'tool_error').slice(0, 200) };
+  return null;
+}
+
+function _cognitionWriteIssueDetail(parsed) {
+  const issues = parsed && Array.isArray(parsed.issues) ? parsed.issues : [];
+  const issue = issues.find(row => row && typeof row.path === 'string' && typeof row.message === 'string');
+  return issue ? `${issue.path}: ${issue.message}`.slice(0, 300) : '';
+}
+
+function _receiptsFromCognitionApplied(result) {
+  const out = [];
+  if (Array.isArray(result.recordIds) && result.recordIds.length) {
+    const firstRecordId = String(result.recordIds[0]);
+    out.push({
+      target: 'ontology',
+      id: firstRecordId,
+      moduleId: typeof result.moduleId === 'string' && result.moduleId ? result.moduleId : firstRecordId,
+      outcome: 'ontology-saved',
+      summary: t('chat.cognition_write.ontology_summary', { count: result.recordIds.length }),
+    });
+  }
+  if (typeof result.skillId === 'string' && result.skillId) {
+    out.push({ target: 'asset', id: result.skillId, outcome: 'created', home: 'skill',
+      summary: t('chat.cognition_write.skill_summary') });
+  } else if (typeof result.assetId === 'string' && result.assetId) {
+    out.push({ target: 'asset', id: result.assetId, outcome: 'created',
+      summary: t('chat.cognition_write.asset_summary') });
+  }
+  return out;
+}
+
+/** 历史 process 条目双轨扫描：老格式原始事件（type event/progress 的
+ *  item.event.stream==='tool'）与新格式投影条目（type chatItem 的
+ *  kind==='toolExecution'）都留了 create_cognition 回执，逐条聚合。 */
+function _scanCognitionWriteOutcomes(processItems) {
+  const receipts = [];
+  const failures = [];
+  for (const item of Array.isArray(processItems) ? processItems : []) {
+    if (!item || typeof item !== 'object') continue;
+    const evt = (item.type === 'event' || item.type === 'progress') && item.event && typeof item.event === 'object'
+      ? item.event : null;
+    if (evt && evt.stream === 'tool') {
+      const outcome = _cognitionWriteOutcomeFromToolEnd(evt.data);
+      if (!outcome) continue;
+      if (outcome.ok) receipts.push(..._receiptsFromCognitionApplied(outcome.result));
+      else failures.push({ reason: outcome.reason, ...(outcome.detail ? { detail: outcome.detail } : {}) });
+      continue;
+    }
+    if (item.type === 'chatItem' && item.item && typeof item.item === 'object'
+      && item.item.kind === 'toolExecution') {
+      const payload = item.item.payload && typeof item.item.payload === 'object' ? item.item.payload : {};
+      if (String(payload.toolName || '') !== 'create_cognition') continue;
+      let parsed = null;
+      try { parsed = JSON.parse(typeof payload.output === 'string' ? payload.output : ''); } catch { parsed = null; }
+      if (parsed && typeof parsed === 'object' && parsed.status === 'applied') {
+        receipts.push(..._receiptsFromCognitionApplied(parsed));
+      } else if (parsed && typeof parsed === 'object' && typeof parsed.status === 'string'
+        && parsed.status !== 'pending_confirmation') {
+        const reason = String(parsed.reason || parsed.code || 'blocked').slice(0, 200);
+        const detail = _cognitionWriteIssueDetail(parsed);
+        failures.push({ reason, ...(detail ? { detail } : {}) });
+      } else if (item.item.status === 'failed') {
+        failures.push({ reason: String(payload.error || 'tool_error').slice(0, 200) });
+      }
+    }
+  }
+  return { receipts, failures };
+}
+
+function _mergeCognitionWriteOutcomes(state, outcomes) {
+  const next = state || { receipts: [], failures: [] };
+  for (const receipt of Array.isArray(outcomes?.receipts) ? outcomes.receipts : []) {
+    if (!next.receipts.some(row => row.target === receipt.target && row.id === receipt.id && row.outcome === receipt.outcome))
+      next.receipts.push(receipt);
+  }
+  for (const failure of Array.isArray(outcomes?.failures) ? outcomes.failures : []) {
+    if (!next.failures.some(row => row.reason === failure.reason && row.detail === failure.detail))
+      next.failures.push(failure);
+  }
+  return next;
+}
+
+const _cognitionWriteFeedbackStates = new WeakMap();
+
+/** 流式与历史重放共用的挂载入口；回执与失败按气泡累积，块只创建一次。 */
+function _mountCognitionWriteFeedback(msgOrBubble, outcomes) {
+  const bubble = msgOrBubble?.querySelector ? msgOrBubble.querySelector('.chat-bubble') : msgOrBubble;
+  if (!bubble) return;
+  const state = _mergeCognitionWriteOutcomes(_cognitionWriteFeedbackStates.get(bubble), outcomes);
+  if (!state.receipts.length && !state.failures.length) return;
+  _cognitionWriteFeedbackStates.set(bubble, state);
+  const html = [
+    state.receipts.length ? _renderCognitionSaveReceiptsHtml(state.receipts) : '',
+    ...state.failures.map(row => `<div class="chat-cognition-write-failed" role="status">${escapeHtml(t('chat.cognition_write.failed'))}${row.reason ? ` · ${escapeHtml(row.reason)}` : ''}${row.detail ? ` · ${escapeHtml(row.detail)}` : ''}</div>`),
+  ].join('');
+  if (!html) return;
+  const existing = bubble.querySelector('.chat-cognition-write-feedback');
+  if (existing) { existing.innerHTML = html; return; }
+  const template = document.createElement('template');
+  template.innerHTML = `<div class="chat-cognition-write-feedback">${html}</div>`;
+  const block = template.content.firstElementChild;
+  if (!block) return;
+  const finalEl = bubble.querySelector('[data-role="final"]');
+  bubble.insertBefore(block, finalEl && finalEl.parentElement === bubble ? finalEl : bubble.firstChild);
 }
 
 
@@ -5981,6 +6244,14 @@ function _bindChatDropAttach(wrapSelector, getCid) {
     e.preventDefault();
     const cid = getCid();
     if (!cid) return;
+    // A dropped directory becomes a folder snapshot the model reads on demand,
+    // so it must go through the path-based import. `webkitGetAsEntry` is only
+    // readable synchronously inside the drop handler — after any await the
+    // dataTransfer is neutered — hence this check comes first.
+    if (_chatDropHasDirectory(e.dataTransfer)) {
+      _chatAttachImportDropped(cid, e.dataTransfer.files);
+      return;
+    }
     const internalFiles = _chatAttachInternalDragItems(e.dataTransfer);
     if (internalFiles.length) {
       _chatAttachImportPaths(cid, internalFiles, 'internal_drop');
@@ -5989,6 +6260,21 @@ function _bindChatDropAttach(wrapSelector, getCid) {
     _chatAttachUpload(cid, e.dataTransfer.files, 'drop');
   });
   el.dataset.dropBound = '1';
+}
+
+/** True when any item in the drop is a directory. Pure enough to keep the
+ *  drop handler readable; guarded because `webkitGetAsEntry` is Chromium-only
+ *  and can throw on synthetic drops. */
+function _chatDropHasDirectory(dataTransfer) {
+  const items = dataTransfer && dataTransfer.items;
+  if (!items || !items.length) return false;
+  for (let i = 0; i < items.length; i++) {
+    try {
+      const entry = items[i] && items[i].webkitGetAsEntry && items[i].webkitGetAsEntry();
+      if (entry && entry.isDirectory) return true;
+    } catch (_) { /* not a real filesystem entry */ }
+  }
+  return false;
 }
 
 function _initChatAttachInput() {
@@ -6065,20 +6351,21 @@ function _appendConversationSlice(rows) {
   conversations = Array.from(byCid.values());
 }
 
-async function _hydrateConversationRow(cid) {
+async function _hydrateConversationRow(cid, { refresh = false } = {}) {
   const id = String(cid || '');
   if (!id) return null;
-  if (Array.isArray(conversations)) {
+  if (!refresh && Array.isArray(conversations)) {
     const existing = conversations.find((row) => row && row.conversation_id === id);
     if (existing) return existing;
   }
   const active = _conversationRowHydrationLoads.get(id);
-  if (active) return active;
+  if (active && !refresh) return active;
   const run = (async () => {
     try {
       const res = await apiFetch(`/api/conversations/${encodeURIComponent(id)}`);
       const data = await res.json();
-      if (!data?.ok || !data.conversation?.conversation_id) return null;
+      if (!data?.ok || data.conversation?.conversation_id !== id || _conversationRowHydrationLoads.get(id) !== run) return null;
+      if (refresh) _markConversationListLocallyChanged();
       _appendConversationSlice([data.conversation]);
       return data.conversation;
     } catch (err) {
@@ -6090,6 +6377,16 @@ async function _hydrateConversationRow(cid) {
   })();
   _conversationRowHydrationLoads.set(id, run);
   return run;
+}
+
+async function _refreshConversationSpaceBinding(cid) {
+  if (!(await _hydrateConversationRow(cid, { refresh: true }))) return;
+  _sortConversationCacheForSidebar();
+  renderConversationList();
+  if (cid === currentCid) {
+    _refreshChatHeader();
+    window.refreshWorkspaceChip?.();
+  }
 }
 
 function _markConversationListLocallyChanged() {
@@ -8889,6 +9186,10 @@ function _findConversationHistorySearchTarget(container, target = {}) {
 
 function _flashConversationHistorySearchTarget(target) {
   if (!target) return;
+  if (target.classList && target.classList.contains('chat-message')) {
+    _applyUserBubbleClamp(target);
+    if (target.classList.contains('is-bubble-clamped')) _setUserBubbleClamped(target, false);
+  }
   const container = target.closest?.('.chat-history') || target.parentElement;
   if (container) {
     // `.chat-history` has CSS smooth scrolling for ordinary navigation. A
@@ -9458,6 +9759,7 @@ async function loadConversationHistory(cid, opts = {}) {
         // its activity ticker self-cleaned on detach — re-arm it or the
         // elapsed clock stays frozen at the switch-away snapshot.
         _streamingEnsureActivityTimer(state.loadingEl);
+        _streamingEnsureHeaderTimer(state.loadingEl);
       } else {
         const loadingEl = _createStreamingAssistantMessage(container, { hiddenUntilActor: true });
         state.loadingEl = loadingEl;
@@ -9534,7 +9836,6 @@ function _messageRecordHasMountedSidecars(gm, el, opts = {}) {
   if (Array.isArray(gm.cognition_save_receipts) && gm.cognition_save_receipts.length && !el.querySelector('.chat-cognition-save-receipts')) return false;
   if (Array.isArray(gm.marketplace_requests) && gm.marketplace_requests.length && !el.querySelector('.chat-marketplace-request')) return false;
   if (gm.kstar_review_card && !el.querySelector('.chat-kstar-result-review')) return false;
-  if (gm.asset_change_approval_card && !el.querySelector('.chat-asset-approval')) return false;
   // 合并卡（拍板项 #8）挂载标记：投影补全后 host 带 data-projection-id。
   if (gm.recall_projection_card && !el.querySelector('.chat-recall-citations[data-projection-id]')) return false;
   // conv-core：过程显示已由 chat-stream 面板（.cs-flow）接管，老 details
@@ -10170,7 +10471,9 @@ if (typeof document !== 'undefined') {
     const ids = ['chat-history', 'skills-chat-messages', 'agents-chat-messages'];
     for (const id of ids) {
       const el = document.getElementById(id);
-      if (el && el._stickyEnabled !== false) _stickBottomIfPinned(el);
+      if (!el) continue;
+      if (el._scrollPinActive) _setChatScrollOffset(true, el);
+      if (el._stickyEnabled !== false) _stickBottomIfPinned(el);
     }
   });
 }
@@ -10287,12 +10590,6 @@ function _refreshSessionStats() {
   if (f.cacheHitText) segs.push({ k: t('chat.stats.cacheK'), v: f.cacheHitText });
   // 上下文段独立加框突出（2026-09-11 需求）：总窗口 + 占用量一眼可辨。
   if (f.ctxText) segs.push({ k: t('chat.stats.ctxK'), v: f.ctxText, hot: f.ctxHot, cls: 'ctx' });
-  segs.push({
-    k: t('chat.stats.tokK'),
-    v: f.cacheReadText
-      ? t('chat.stats.tokVCache', { i: f.inFreshText, c: f.cacheReadText, h: f.cacheHitText, o: f.outText })
-      : t('chat.stats.tokV', { i: f.inText, o: f.outText }),
-  });
   if (f.costText) segs.push({ v: t('chat.stats.cost', { c: f.costText }) });
   box.innerHTML = '';
   box.hidden = false;
@@ -10342,16 +10639,17 @@ function _syncStatsWidthToComposer() {
 }
 
 // 消息级用量信息条：悬停显示（与 chat-msg-actions 同节奏）。数据来自
-// gm.metrics（可选字段），无数据不渲染。数字与时间戳，无正文无凭证。
-// 挂在操作行（[data-role=msg-actions]）内右对齐——与复制/引用图标同一行
-// （2026-08-27 反馈：独立成行位置不对）。行不存在就懒创建，与
+// gm.metrics（可选字段），无数据且无消息时间不渲染。数字与时间戳，无正文
+// 无凭证。挂在操作行（[data-role=msg-actions]）内右对齐——与复制/引用图标
+// 同一行（2026-08-27 反馈：独立成行位置不对）。行不存在就懒创建，与
 // _attachBubbleActions 共用同一行；flex order 保证图标永远在左。
-function _mountMsgMeta(ph, metrics) {
+function _mountMsgMeta(ph, metrics, ts) {
   // VCache 模板已标注缓存读时不再叠加命中 badge（信息重复）。
   const hasCacheReadLabelled = (parts) => parts.some((p) => String(p.v || '').includes('缓存读'));
   const line = window.conversationMetrics
     ? window.conversationMetrics.messageMetricsLine(metrics) : null;
-  if (!line) return;
+  const stamp = ts ? formatTime(ts) : '';
+  if (!line && !stamp) return;
   let row = ph.querySelector('[data-role="msg-actions"]');
   if (!row) {
     row = document.createElement('div');
@@ -10368,30 +10666,33 @@ function _mountMsgMeta(ph, metrics) {
   }
   // 分段结构与会话统计行同一视觉语言：.mseg > (.k 浅色标签 + .v mono 数值)。
   const parts = [];
-  parts.push({ k: t('chat.metrics.durationK'), v: window.conversationMetrics.formatDuration(line.durationMs) });
-  if (line.latencyText) parts.push({ k: t('chat.metrics.ttftK'), v: `${line.latencyText}s` });
-  if (line.inText) {
-    // 主读数 = 纯 fresh 输入（2026-09-08 分层定稿 + PR198 4a 合并）：
-    // 缓存读取是前缀复用非新增输入，并入会让数值虚大。有缓存读时走
-    // PR198 拆分模板 tokensVCache（fresh 输入 + 括注缓存读全量与命中率
-    // ——一眼可核对，数值仍以 fresh 为主）；无缓存回退 tokensV。
-    const hasCacheRead = !!line.cacheReadText;
-    parts.push({
-      k: t('chat.metrics.tokensK'),
-      v: hasCacheRead
-        ? t('chat.metrics.tokensVCache', { i: line.inFreshText || line.inText, c: line.cacheReadText, h: line.cacheHitText || '0%', o: line.outText })
-        : t('chat.metrics.tokensV', { i: line.inFreshText || line.inText, o: line.outText }),
-    });
+  if (line) {
+    parts.push({ k: t('chat.metrics.durationK'), v: window.conversationMetrics.formatDuration(line.durationMs) });
+    if (line.latencyText) parts.push({ k: t('chat.metrics.ttftK'), v: `${line.latencyText}s` });
+    if (line.inText) {
+      // 主读数 = 纯 fresh 输入（2026-09-08 分层定稿 + PR198 4a 合并）：
+      // 缓存读取是前缀复用非新增输入，并入会让数值虚大。有缓存读时走
+      // PR198 拆分模板 tokensVCache（fresh 输入 + 括注缓存读全量与命中率
+      // ——一眼可核对，数值仍以 fresh 为主）；无缓存回退 tokensV。
+      const hasCacheRead = !!line.cacheReadText;
+      parts.push({
+        k: t('chat.metrics.tokensK'),
+        v: hasCacheRead
+          ? t('chat.metrics.tokensVCache', { i: line.inFreshText || line.inText, c: line.cacheReadText, h: line.cacheHitText || '0%', o: line.outText })
+          : t('chat.metrics.tokensV', { i: line.inFreshText || line.inText, o: line.outText }),
+      });
+    }
+    // 缓存命中正向标记（≥50% 才显示，2026-09-08 分层定稿）：VCache 模板
+    // 已带缓存读全量时 badge 只补命中率达标场景；无 VCache 时 badge 的
+    // title 带缓存读全量——主界面保持小数值，审计明细收在悬停。
+    if (line.cacheBadgeText && !hasCacheReadLabelled(parts)) {
+      const badge = { v: line.cacheBadgeText };
+      if (line.cacheReadText) badge.title = `缓存读 ${line.cacheReadText} tok`;
+      parts.push(badge);
+    }
+    if (line.costText) parts.push({ v: line.costText });
   }
-  // 缓存命中正向标记（≥50% 才显示，2026-09-08 分层定稿）：VCache 模板
-  // 已带缓存读全量时 badge 只补命中率达标场景；无 VCache 时 badge 的
-  // title 带缓存读全量——主界面保持小数值，审计明细收在悬停。
-  if (line.cacheBadgeText && !hasCacheReadLabelled(parts)) {
-    const badge = { v: line.cacheBadgeText };
-    if (line.cacheReadText) badge.title = `缓存读 ${line.cacheReadText} tok`;
-    parts.push(badge);
-  }
-  if (line.costText) parts.push({ v: line.costText });
+  if (stamp) parts.push({ v: stamp });
   meta.textContent = '';
   parts.forEach((s) => {
     const seg = document.createElement('span');
@@ -10408,10 +10709,66 @@ function _mountMsgMeta(ph, metrics) {
     seg.appendChild(v);
     meta.appendChild(seg);
   });
-  meta.title = line.titleLines.join('\n');
+  meta.title = line ? line.titleLines.join('\n') : '';
   // 消息级 meta 更新后同步刷会话统计行（覆盖流式 finalize 路径——它不走
   // appendChatMessage 尾部；Task 8）。
   _refreshSessionStats();
+}
+
+const _USER_BUBBLE_CLAMP_MAX_HEIGHT = 320;
+
+function _setUserBubbleClamped(msgDiv, clamped) {
+  if (!msgDiv || !msgDiv.querySelector) return;
+  const bubble = msgDiv.querySelector('.chat-bubble');
+  if (!bubble) return;
+  bubble.classList.toggle('is-bubble-clamped', clamped);
+  msgDiv.classList.toggle('is-bubble-clamped', clamped);
+  const bar = msgDiv.querySelector('.chat-bubble-clamp-bar');
+  if (!bar) return;
+  bar.dataset.expanded = clamped ? '0' : '1';
+  const btn = bar.querySelector('.chat-bubble-clamp-toggle');
+  if (!btn) return;
+  btn.textContent = clamped ? t('chat.user_bubble_expand') : t('common.collapse');
+  btn.setAttribute('aria-expanded', clamped ? 'false' : 'true');
+}
+
+function _ensureUserBubbleClampBar(msgDiv) {
+  let bar = msgDiv.querySelector('.chat-bubble-clamp-bar');
+  if (bar) return bar;
+  const bubble = msgDiv.querySelector('.chat-bubble');
+  if (!bubble) return null;
+  bar = document.createElement('div');
+  bar.className = 'chat-bubble-clamp-bar';
+  bar.dataset.expanded = '0';
+  bar.innerHTML = uiButton({
+    label: t('chat.user_bubble_expand'),
+    role: 'ghost',
+    size: 'sm',
+    className: 'chat-bubble-clamp-toggle',
+    attrs: { 'aria-expanded': 'false' },
+  });
+  const btn = bar.querySelector('.chat-bubble-clamp-toggle');
+  if (btn) {
+    btn.addEventListener('click', () => {
+      _setUserBubbleClamped(msgDiv, !msgDiv.classList.contains('is-bubble-clamped'));
+    });
+  }
+  msgDiv.insertBefore(bar, bubble.nextSibling || null);
+  return bar;
+}
+
+function _applyUserBubbleClamp(msgDiv) {
+  if (!msgDiv || !msgDiv.querySelector) return;
+  const run = () => {
+    if (!msgDiv.isConnected || msgDiv.classList.contains('is-message-editing')) return;
+    const bubble = msgDiv.querySelector('.chat-bubble');
+    if (!bubble) return;
+    if (Number(bubble.scrollHeight) <= _USER_BUBBLE_CLAMP_MAX_HEIGHT) return;
+    const bar = _ensureUserBubbleClampBar(msgDiv);
+    if (bar) _setUserBubbleClamped(msgDiv, true);
+  };
+  if (msgDiv.isConnected) run();
+  else if (typeof requestAnimationFrame === 'function') requestAnimationFrame(run);
 }
 
 function appendChatMessage(message, autoScroll = true, opts = {}) {
@@ -10670,7 +11027,7 @@ function appendChatMessage(message, autoScroll = true, opts = {}) {
 
   const headerHtml = role === 'user'
     ? `<div class="chat-msg-header chat-msg-header-user"><span class="chat-msg-time">${formatTime(message.time || new Date().toISOString())}</span>${a2aRecipientHtml}${a2aVisHtml}</div>`
-    : `<div class="chat-msg-header">${avatarHtml}<span class="chat-msg-from${_isActorDetailTarget(headerActorId) ? ' is-agent-link' : ''}"${_actorLinkAttrs(headerActorId)}>${escapeHtml(headerName)}</span>${execMetaHtml}<span class="chat-msg-time">${formatTime(message.time || new Date().toISOString())}</span>${a2aRecipientHtml}${a2aVisHtml}</div>`;
+    : `<div class="chat-msg-header">${avatarHtml}<span class="chat-msg-from${_isActorDetailTarget(headerActorId) ? ' is-agent-link' : ''}"${_actorLinkAttrs(headerActorId)}>${escapeHtml(headerName)}</span>${a2aRecipientHtml}${a2aVisHtml}${execMetaHtml}</div>`;
   const planAnnHtml = message._plan_announcement
     ? `<div class="chat-plan-announce">${_uiIconHtml('clipboard-list', 'ui-icon chat-plan-announce-icon')}<span>${escapeHtml(t('chat.plan_announce'))}</span></div>` : '';
   // Deliverables mount last inside the bubble as a footer strip. The separate
@@ -10729,10 +11086,11 @@ function appendChatMessage(message, autoScroll = true, opts = {}) {
   else _insertByTimestamp(container, msgDiv);
   if (role === 'user') _moveUserBeforeOrphanLivePlaceholder(container, msgDiv);
   // Token 用量信息条（悬停显示）：历史 gm.metrics 经 _groupMsgToLegacy 透传，
-  // 无 metrics 不产生节点；`msgDiv._msgMetrics` 供会话级统计行（Task 8）读取。
+  // 无 metrics 且无时间不产生节点；`msgDiv._msgMetrics` 供会话级统计行
+  //（Task 8）读取。
   msgDiv._msgMetrics = message.metrics || null;
   msgDiv._msgExecMeta = message.exec_meta || null;
-  _mountMsgMeta(msgDiv, message.metrics);
+  _mountMsgMeta(msgDiv, message.metrics, role === 'user' ? '' : (message.time || ''));
   // 挂载完成后直刷会话统计行（历史重载也覆盖；无 metrics 的消息也走到
   // 这里，保证清空会话/切换会话时统计行随最新 DOM 状态更新。Task 8）。
   _refreshSessionStats();
@@ -10790,10 +11148,6 @@ function appendChatMessage(message, autoScroll = true, opts = {}) {
   if (role === 'assistant' && message.kstar_review_card) {
     const bubble = msgDiv.querySelector('.chat-bubble');
     if (bubble) _mountKstarResultReviewCard(bubble, message.kstar_review_card);
-  }
-  if (role === 'assistant' && message.asset_change_approval_card) {
-    const bubble = msgDiv.querySelector('.chat-bubble');
-    if (bubble) _mountAssetApprovalCard(bubble, message.asset_change_approval_card);
   }
 
   // 资产检索与带入状态卡补全（拍板项 #8，2026-09-28）：带入回执与投影卡
@@ -10864,6 +11218,9 @@ function appendChatMessage(message, autoScroll = true, opts = {}) {
     // '(stopped)' in en, '（已中断）' in zh).
     const isAbortStub = bodyText === '（已中断）' || bodyText === '(stopped)' || bodyText === '';
     const expanded = isAbortStub || isHtmlSnippet;
+    // 普通会话的认知写入回执：历史消息从 process 双轨条目里扫描重建
+    // （与流式同一入口，_mountCognitionWriteFeedback 幂等防重）。
+    _mountCognitionWriteFeedback(msgDiv, _scanCognitionWriteOutcomes(message.process));
     // conv-core：chat-stream 面板接管完成态过程显示（统一过程 UI，老
     // details 折叠卡退役）；面板函数不可用时走老路径兜底。面板默认收起
     // （摘要行，点开看全程），仅空正文异常回合 expanded:true 展开。
@@ -10873,6 +11230,8 @@ function appendChatMessage(message, autoScroll = true, opts = {}) {
           actorName: String(message.from || message._from || message.actor || ''),
           turnId: message.turn_id || (message._msg_id ? `m:${message._msg_id}` : undefined),
           expanded,
+          metrics: message.metrics,
+          status: message.terminal_status,
         })) {
       // 面板已重建，跳过老 details 渲染。
     } else {
@@ -10880,6 +11239,7 @@ function appendChatMessage(message, autoScroll = true, opts = {}) {
     }
   }
 
+  if (role === 'user') _applyUserBubbleClamp(msgDiv);
   if (autoScroll) {
     // Respect the user's scroll position: only follow if they were already
     // pinned to the bottom (sticky on). This preserves the legacy "new
@@ -11143,13 +11503,12 @@ function _renderKstarResultReviewCard(card, review) {
   const declaredSource = String(review.expectedSource || '');
   const expectedText = String(review.expectedResult || '').trim();
   // 判据：只认下发值。三档之外的取值说明这是本次扩展前落库的历史消息（当年没有这个
-  // 字段），按旧版行为呈现：有正文就当预期行照常显示，没有就不摆。
+  // 字段），按旧版行为呈现：有正文就当用户说过的预期。
   const source = (declaredSource === 'user' || declaredSource === 'inferred' || declaredSource === 'none')
     ? declaredSource
     : (expectedText ? 'user' : 'none');
-  // 有来源声明却没有正文（主进程不会这么发）时只省掉预期行、**不改档位**：
-  // 没有内容可核对，就别摆一行空的"预期"。
-  const hasExpected = source !== 'none' && Boolean(expectedText);
+  // 只有用户确实说过的预期才展示；系统推断的预期不摆出来让用户核对。
+  const hasExpected = source === 'user' && Boolean(expectedText);
   const status = String(review.status || 'pending');
   const disposed = status !== 'pending';
   card.dataset.busy = '';
@@ -11157,22 +11516,11 @@ function _renderKstarResultReviewCard(card, review) {
   card.dataset.expectedSource = source;
   card.className = `chat-kstar-review chat-kstar-result-review is-${status}`;
   card.dataset.kstarReviewId = String(review.reviewId || '');
-  // user：预期行照常；inferred：标签就写明"系统推断的预期"，不与用户自述同形；none：不摆预期行。
   const expected = hasExpected
-    ? `<div class="chat-kstar-status"><strong>${escapeHtml(source === 'inferred' ? t('kstar.review.expected_inferred_label') : t('kstar.review.expected'))}</strong> ${escapeHtml(expectedText)}</div>`
+    ? `<div class="chat-kstar-status"><strong>${escapeHtml(t('kstar.review.expected'))}</strong> ${escapeHtml(expectedText)}</div>`
     : '';
-  const expectedNote = source === 'inferred'
-    ? `<div class="chat-kstar-status">${escapeHtml(t('kstar.review.expected_inferred_note'))}</div>`
-    : source === 'none'
-      ? `<div class="chat-kstar-status">${escapeHtml(t('kstar.review.expected_none_note'))}</div>`
-      : '';
   const actual = review.actualResult
     ? `<div class="chat-kstar-status"><strong>${escapeHtml(t('kstar.review.actual'))}</strong> ${escapeHtml(review.actualResult)}</div>` : '';
-  // 没有预期可比时不摆"Agent 评估"（`none` 档，或声明了来源却没有正文）：
-  // 这时"系统已根据预期与实际判定差异"这句本身就是空话（契约 §一：只显示实际结果 + 处置）。
-  const evaluation = hasExpected
-    ? `<div class="chat-kstar-status"><strong>${escapeHtml(t('kstar.review.agent_eval', 'Agent 评估'))}</strong> ${escapeHtml(t('kstar.review.agent_eval_hint', '系统已根据预期与实际自动判定差异；你只需确认事实是否准确。'))}</div>`
-    : '';
   // 已处置态：控件留在原位但**禁用**（不是消失，用户回看时看得见自己处置过什么），
   // 并写明已记录。刷新/历史重放走同一条渲染路径（见 _mountKstarResultReviewCard）。
   const actions = disposed
@@ -11185,7 +11533,7 @@ function _renderKstarResultReviewCard(card, review) {
         ${uiButton({ label: t('kstar.review.confirm'), role: 'primary', size: 'sm', attrs: { 'data-kstar-result-action': 'confirm' } })}
         ${uiButton({ label: t('kstar.review.correct'), size: 'sm', attrs: { 'data-kstar-result-action': 'correct' } })}
       </div>`;
-  card.innerHTML = `<div class="chat-kstar-title">${escapeHtml(t('kstar.review.card_title'))}</div>${evaluation}${expected}${expectedNote}${actual}${actions}`;
+  card.innerHTML = `<div class="chat-kstar-title">${escapeHtml(t('kstar.review.card_title'))}</div>${expected}${actual}<div class="chat-kstar-status">${escapeHtml(t('kstar.review.feedback_use'))}</div>${actions}`;
   // 已处置的卡不再绑处置回调：按钮已 disabled，绑上也只是死按钮。
   if (disposed) return;
   for (const button of card.querySelectorAll('[data-kstar-result-action]')) {
@@ -11195,11 +11543,25 @@ function _renderKstarResultReviewCard(card, review) {
 
 async function _resolveKstarResultReview(card, review, action) {
   if (!card || card.dataset.busy === '1') return;
+  // 「没达到」先补一句原因；取消则保持待处理，不落任何判定。
+  let verdict = 'met';
+  let reason = '';
+  if (action === 'correct') {
+    const input = typeof uiPrompt === 'function'
+      ? await uiPrompt(t('kstar.review.not_met_prompt'), '')
+      : null;
+    if (input === null || input === undefined) return;
+    verdict = 'not_met';
+    reason = String(input).trim().slice(0, 1000);
+  }
   card.dataset.busy = '1';
   card.querySelectorAll('button').forEach((button) => { button.disabled = true; });
   try {
-    const verdict = action === 'correct' ? 'skip' : 'met';
-    const result = await window.cogseed.invoke('kstar.review.confirm', { episodeId: review.episodeId, verdict });
+    const result = await window.cogseed.invoke('kstar.review.confirm', {
+      episodeId: review.episodeId,
+      verdict,
+      ...(reason ? { reason } : {}),
+    });
     if (!result?.ok) throw new Error(result?.error || 'kstar review confirmation failed');
     // 落终态后按「已处置」重绘：控件进禁用态 + 显示已记录（失败则回到可点，见 catch）。
     _renderKstarResultReviewCard(card, { ...review, status: 'confirmed' });
@@ -11208,18 +11570,6 @@ async function _resolveKstarResultReview(card, review, action) {
     card.querySelectorAll('button').forEach((button) => { button.disabled = false; });
     if (typeof uiAlert === 'function') await uiAlert((error && error.message) || String(error));
   }
-}
-
-/* ── 资产审批卡片（specs/008 US-406）──────────────────────────────────────
- * 卡片本体（渲染 / 编辑 / 三态处置）在 `modules/chat-asset-approval.js`——它得能被
- * 真实调用测试，而不是只靠"源码里有这一行"的断言（真机吃过一次亏：卡片渲染抛错被
- * 吞掉，界面上只剩一块空白）。这里只留挂载点，模块缺席要吵，不要静默不挂。 */
-function _mountAssetApprovalCard(host, payload) {
-  if (typeof ChatAssetApproval === 'undefined' || !ChatAssetApproval) {
-    _convLog.warn('chat-asset-approval module missing; approval card not mounted');
-    return;
-  }
-  ChatAssetApproval.mount(host, payload);
 }
 
 function _mountKstarResultReviewCard(host, review) {
@@ -15226,9 +15576,9 @@ async function sendInConversation(cid, content, extra, options = {}) {
   };
   const attachmentCount = Array.isArray(extra && extra.attachments) ? extra.attachments.length : 0;
   if (isConvPending(cid)) {
-    // Historical retry/replacement operations must never enter the ordinary
-    // FIFO queue after a race with a new turn.
-    if (isInternalReplay) {
+    // Historical retries, edits, and welcome actions must not queue behind a
+    // turn that started while their target state was being resolved.
+    if (isInternalReplay || sendOptions.queueIfBusy === false) {
       return {
         started: false,
         queued: false,
@@ -15713,9 +16063,10 @@ function _watchChatScrollOffset(container, lastUser, spacer) {
 }
 
 // Append/remove a sized spacer as the last child of the messages container
-// so a short user message can still scroll to the very top. This is a
-// one-shot positioning helper for send time; streaming output must not keep
-// refreshing the spacer or auto-follow to the bottom.
+// so a short user message can still scroll to the very top. While streaming,
+// the spacer is watched: as the reply consumes it and outgrows the pinned
+// viewport, the pin hands off to the sticky bottom-follow so live output
+// never strands below the fold.
 function _setChatScrollOffset(on, containerOrId = 'chat-history') {
   const container = typeof containerOrId === 'string'
     ? document.getElementById(containerOrId)
@@ -15749,11 +16100,17 @@ function _setChatScrollOffset(on, containerOrId = 'chat-history') {
   const naturalMaxScrollTop = Math.max(0, naturalScrollHeight - container.clientHeight);
   const needed = Math.max(0, targetScrollTop - naturalMaxScrollTop);
   spacer.style.height = `${needed}px`;
-  // Place the sent user message near the top once. Later stream mutations
-  // leave the outer chat scroll alone.
+  _watchChatScrollOffset(container, lastUser, spacer);
   const isStillFollowingPin = Math.abs(container.scrollTop - targetScrollTop) <= 48
     || _isNearBottom(container);
   if (_isStickyPausedByUser(container)) return;
+  if (naturalScrollHeight > targetScrollTop + container.clientHeight) {
+    _setChatScrollOffset(false, container);
+    container._stickyEnabled = true;
+    container._stickyUserPaused = false;
+    _stickBottomIfPinned(container);
+    return;
+  }
   if (!isStillFollowingPin) return;
   const prev = container.style.scrollBehavior;
   container.style.scrollBehavior = 'auto';
@@ -15957,8 +16314,8 @@ function _createStreamingAssistantMessage(container, opts = {}) {
   const msg = document.createElement('div');
   msg.className = 'chat-message assistant';
   // The streaming placeholder mirrors the bubble layout from
-  // appendChatMessage: header strip (sender chip + time) inside the
-  // bubble, then process / thinking / final body. The from chip stays
+  // appendChatMessage: header strip (sender chip + turn clock + exec
+  // meta), then process / thinking / final body. The from chip stays
   // empty until we know which actor (commander vs an agent) produced the
   // first reply — _handleGroupBusEvent.message replaces this whole bubble
   // with a freshly-rendered one carrying the right name.
@@ -15972,8 +16329,8 @@ function _createStreamingAssistantMessage(container, opts = {}) {
     <div class="chat-msg-header">
       <span class="chat-msg-avatar-slot" data-role="from-avatar">${opts.hiddenUntilActor ? _renderActorAvatarHtml('commander') : ''}</span>
       <span class="chat-msg-from" data-role="from-chip"></span>
+      <span class="chat-msg-timer" data-role="msg-timer" hidden></span>
       <span class="chat-msg-exec-meta" data-role="exec-meta" hidden></span>
-      <span class="chat-msg-time">${formatTime(new Date().toISOString())}</span>
     </div>
     <div class="chat-bubble">
       <div class="stream-process" data-role="process-container" style="display:none">
@@ -16005,6 +16362,8 @@ function _createStreamingAssistantMessage(container, opts = {}) {
   msg.dataset.ts = String(Date.now());
   _appendBeforeSpacer(container, msg);
   _streamingUpdateActivity(msg, t('chat.activity_receiving'));
+  _streamingEnsureHeaderTimer(msg);
+  _bindHeaderTimerToggle(msg);
   return msg;
 }
 
@@ -16428,8 +16787,13 @@ function _streamingFinishActivity(msg, text, state) {
     clearInterval(msg._activityTimer);
     msg._activityTimer = null;
   }
+  _streamingStopHeaderTimer(msg);
   const row = msg.querySelector('[data-role="activity"]');
   if (!row) return;
+  if (msg.querySelector('.cs-flow')) {
+    row.style.display = 'none';
+    return;
+  }
   const textEl = row.querySelector('[data-role="activity-text"]');
   if (textEl) textEl.textContent = String(text || '').replace(/\s+/g, ' ').trim();
   row.classList.remove('is-terminal', 'is-completed', 'is-failed', 'is-cancelled');
@@ -16439,6 +16803,75 @@ function _streamingFinishActivity(msg, text, state) {
   _streamingPaintActivityMeta(msg);
   const meta = row.querySelector('[data-role="activity-meta"]');
   if (meta) meta.hidden = true;
+}
+
+function _streamingHeaderTimerStart(msg) {
+  const cid = (msg && msg.dataset && msg.dataset.cid) || '';
+  const state = (typeof pendingConvs !== 'undefined' && pendingConvs.get)
+    ? pendingConvs.get(cid) : null;
+  const t0 = Number(state && state.startedAtMs)
+    || Number(msg && msg.dataset && msg.dataset.localSendMs)
+    || Number(msg && msg.dataset && msg.dataset.msgTimerStart)
+    || Date.now();
+  if (msg && msg.dataset) msg.dataset.msgTimerStart = String(t0);
+  return t0;
+}
+
+function _streamingPaintHeaderTimer(msg) {
+  if (!msg) return;
+  const el = msg.querySelector ? msg.querySelector('[data-role="msg-timer"]') : null;
+  if (!el) return;
+  if (msg.querySelector('.cs-flow-summary')) {
+    _streamingStopHeaderTimer(msg);
+    return;
+  }
+  const secs = Math.max(0, Math.floor((Date.now() - _streamingHeaderTimerStart(msg)) / 1000));
+  const mm = Math.floor(secs / 60);
+  el.textContent = `${mm}:${String(secs % 60).padStart(2, '0')}`;
+  el.hidden = false;
+}
+
+function _streamingEnsureHeaderTimer(msg) {
+  if (!msg || msg._msgTimer) return;
+  _streamingPaintHeaderTimer(msg);
+  msg._msgTimer = setInterval(() => {
+    if (!msg.isConnected) {
+      _streamingStopHeaderTimer(msg);
+      return;
+    }
+    _streamingPaintHeaderTimer(msg);
+  }, 1000);
+}
+
+function _streamingStopHeaderTimer(msg) {
+  if (!msg) return;
+  if (msg._msgTimer) {
+    clearInterval(msg._msgTimer);
+    msg._msgTimer = null;
+  }
+  const el = msg.querySelector ? msg.querySelector('[data-role="msg-timer"]') : null;
+  if (el) el.hidden = true;
+}
+
+function _bindHeaderTimerToggle(msg) {
+  const el = msg && msg.querySelector ? msg.querySelector('[data-role="msg-timer"]') : null;
+  if (!el) return;
+  if (el.dataset) el.dataset.csFlowCollapsed = '0';
+  el.setAttribute('role', 'button');
+  el.setAttribute('tabindex', '0');
+  el.setAttribute('title', (typeof t === 'function' ? t('chat.stream.toggle_process') : '') || '展开/收起执行过程');
+  el.setAttribute('aria-expanded', 'true');
+  const toggle = () => {
+    if (!msg.isConnected) return;
+    if (typeof window.chatStreamToggleFlowCollapsed !== 'function') return;
+    window.chatStreamToggleFlowCollapsed(msg);
+  };
+  el.addEventListener('click', toggle);
+  el.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    e.preventDefault();
+    toggle();
+  });
 }
 
 function _activityMonotonicNow() {
@@ -16485,15 +16918,31 @@ function _activityDurationMs(msg) {
   return Number.isFinite(started) && started > 0 ? Math.max(0, Date.now() - started) : 0;
 }
 
+/** 读写类动作的目标在摘要里只留基名。摘要是一行结论，完整路径属于过程行和
+ *  回执卡：把 /Users/…/userWorkSpace/<会话>/ux-walkthrough.md 整段塞进这一行，
+ *  既挤掉「用时」，也不是用户认得的对象名。命令类目标（run）不走这里——命令
+ *  串里的 "/" 是参数，不是路径。 */
+function _activityTargetLabel(value) {
+  const raw = String(value == null ? '' : value).trim();
+  if (!raw) return '';
+  const normalized = raw.replace(/\\/g, '/').replace(/\/+$/, '');
+  if (!normalized) return '';
+  if (!normalized.includes('/')) return raw;
+  return normalized.slice(normalized.lastIndexOf('/') + 1) || raw;
+}
+
 function _activityTerminalText(msg, state, errorDetail = '') {
   if (state === 'waiting_input') return t('chat.stream_waiting_input');
   const summary = msg && msg._activitySummary && typeof msg._activitySummary === 'object'
     ? msg._activitySummary
     : null;
   const duration = _formatProcessDuration(_activityDurationMs(msg));
-  const target = summary && summary.detail ? summary.detail : '';
   const tool = summary && summary.toolName ? summary.toolName : '';
   const action = summary && summary.action ? summary.action : 'use';
+  const rawTarget = summary && summary.detail ? String(summary.detail) : '';
+  const target = (action === 'read' || action === 'write')
+    ? _activityTargetLabel(rawTarget)
+    : rawTarget;
   if (state === 'completed') {
     if (action === 'read' && target) return t('chat.activity_read_done', { target, duration });
     if (action === 'write' && target) return t('chat.activity_write_done', { target, duration });
@@ -17682,6 +18131,7 @@ function _handleStreamEvent(cid, msg, ev, { archive = false, actorIdentity = fal
         // 执行过程默认折叠（页面高度不增长），点徽章才展开。
         collapseByDefault: !!actorIdentity && !!chatActorId && chatActorId !== 'commander',
       });
+      _stickBottomFromMsg(chatAnchor);
       return;
     }
     if (inner.stream === 'group' && inner.data) {
@@ -17692,6 +18142,8 @@ function _handleStreamEvent(cid, msg, ev, { archive = false, actorIdentity = fal
       _mountCreatedAgentChip(msg, inner.data);
       return;
     }
+    // 入参更正只更新动作摘要（见 _handleGroupBusEvent 同一标记），不重画过程行。
+    if (ev.event && ev.event.data && ev.event.data.correction === true) return;
     _renderAgentEvent(msg, ev.event);
   } else if (ev.type === 'delta') {
     // conv-core：时间线接管时正文不重复写（同上 group 分支）。
@@ -17975,6 +18427,7 @@ function _ensureActorPlaceholder(cid, actorId, fallbackPh, turnId, triggerMsgId,
       // clock keeps ticking after revival instead of freezing at the
       // detach snapshot.
       _streamingEnsureActivityTimer(live);
+      _streamingEnsureHeaderTimer(live);
     }
     _groupPlaceholders.delete(liveK);
     if (tid) live.dataset.turnId = tid;
@@ -18222,10 +18675,6 @@ function _finalizeActorPlaceholder(ph, gm, cid, archive) {
   if (gm.failure_code) ph.dataset.failureCode = String(gm.failure_code);
   _stampRenderedGroupMessage(ph, gm);
 
-  // Update the header timestamp to the message's actual ts (placeholder
-  // showed the moment we started waiting; persisted msg has the real time).
-  const timeEl = ph.querySelector('.chat-msg-time');
-  if (timeEl && gm.ts) timeEl.textContent = formatTime(gm.ts);
   // Keep the live placeholder's DOM position. In long plan runs, users read
   // the conversation in execution-start order; moving the finalized bubble to
   // `gm.ts` completion order makes parallel / resumed steps appear to shuffle.
@@ -18273,11 +18722,11 @@ function _finalizeActorPlaceholder(ph, gm, cid, archive) {
     ph.appendChild(actionsRow);
   }
 
-  // Token 用量信息条（悬停显示）：落盘 gm 带 metrics（Task 4/5）才渲染；
+  // Token 用量信息条（悬停显示）：落盘 gm 带 metrics / 时间才渲染；
   // `ph._msgMetrics` 同步给会话级统计行（Task 8）读取。
   ph._msgMetrics = gm.metrics || null;
   ph._msgExecMeta = gm.exec_meta || null;
-  _mountMsgMeta(ph, gm.metrics);
+  _mountMsgMeta(ph, gm.metrics, gm.ts);
 
   // Created-agent chips (commander quick-create / quick-edit) — same actions row.
   const gmCreated = _normalizeCreatedAgents(gm);
@@ -18346,10 +18795,6 @@ function _finalizeActorPlaceholder(ph, gm, cid, archive) {
     if (bubble) _mountKstarResultReviewCard(bubble, gm.kstar_review_card);
   }
 
-  if (gm.asset_change_approval_card) {
-    const bubble = ph.querySelector('.chat-bubble');
-    if (bubble) _mountAssetApprovalCard(bubble, gm.asset_change_approval_card);
-  }
 
   // Interactive web-app artifacts (chat-app:// iframe). Idempotent — skips
   // ids already mounted in this bubble.
@@ -18665,18 +19110,22 @@ function _handleGroupBusEvent(cid, streamingMsg, evData, { archive = false } = {
           _setPlaceholderExecMeta(target, data.event.data);
           return;
         }
+        const evt = data.event || {};
+        // 工具入参更正（早启动只带截断 path，真正入参稍后补发）：只更新
+        // 动作摘要，不再画一条过程行——同一条工具行已经画过了，重复渲染
+        // 会在过程轨迹里出现两行同名工具。
+        const _evtCorrection = !!(evt.data && evt.data.correction === true);
         const before = _processLineCount(target);
         const _chatPanelOwnsEvt = typeof window.chatStreamHasPanel === 'function'
           && window.chatStreamHasPanel(cid);
-        if (!_chatPanelOwnsEvt) _renderAgentEvent(target, data.event);
-        const evt = data.event || {};
+        if (!_chatPanelOwnsEvt && !_evtCorrection) _renderAgentEvent(target, data.event);
         // 9.1 会话区域统一框架：把 plan 事件实时转发给顶部执行计划轨道
         // （plan-rail.js）。消息流内的 plan-announce 标签保持不变。
         if (evt.stream === 'plan' && typeof window.planRail !== 'undefined'
             && typeof window.planRail.onPlanEvent === 'function') {
           window.planRail.onPlanEvent(cid, evt);
         }
-        if (!_chatPanelOwnsEvt) {
+        if (!_chatPanelOwnsEvt && !_evtCorrection) {
           const line = evt.stream === 'tool' ? _formatEventLine(evt) : null;
           if (line && _processLineCount(target) <= before) {
             _streamingAppendProgress(target, line, _eventProcessKind(evt, line), _processEventName(evt));
@@ -19476,6 +19925,15 @@ function _renderAgentEvent(msg, evt) {
       && String(data?.type || '').toLowerCase() === 'tool-event'
       && data?.phase === 'result';
   const toolResult = stream === 'tool' && data?.phase === 'end';
+  if (toolResult) {
+    // 普通会话的认知写入成败卡片（见 _mountCognitionWriteFeedback 头注释）。
+    const cognitionOutcome = _cognitionWriteOutcomeFromToolEnd(data);
+    if (cognitionOutcome) {
+      _mountCognitionWriteFeedback(msg, cognitionOutcome.ok
+        ? { receipts: _receiptsFromCognitionApplied(cognitionOutcome.result), failures: [] }
+        : { receipts: [], failures: [{ reason: cognitionOutcome.reason, ...(cognitionOutcome.detail ? { detail: cognitionOutcome.detail } : {}) }] });
+    }
+  }
   if (cliResult || toolResult) {
     const path = cliResult
       ? (typeof data?.outputPath === 'string' && data.outputPath ? data.outputPath : '')

@@ -150,6 +150,25 @@ describe('KSTAR requirement closure', () => {
     expect(second.aar?.candidateSeed).toBeTruthy();
   });
 
+  it('lets a user verdict override an evidence-inferred closed review', async () => {
+    const { store, requirement } = await seedRequirement();
+    const forecastId = await seedWorldModelForecast(requirement.id);
+    await store.replaceKstarRequirement('user-a', { ...requirement, forecastId });
+    await writeCompletedEpisode();
+    const closure = await import('../../../../src/main/features/kstar/requirement-closure');
+
+    const inferred = await closure.closeKstarRequirement('user-a', { requirementId: requirement.id });
+    expect(inferred.prmReview).toMatchObject({ outcome: 'met_expected', source: 'completion_evidence' });
+
+    const corrected = await closure.closeKstarRequirement('user-a', {
+      requirementId: requirement.id,
+      userFeedback: { verdict: 'not_met', text: '回归测试其实没跑过' },
+    });
+    expect(corrected.prmReview).toMatchObject({
+      outcome: 'worse_than_expected', deltaR: -1, confidence: 1, source: 'user_feedback',
+    });
+  });
+
   it('closes idempotently without rewriting an existing review', async () => {
     const { requirement } = await seedRequirement();
     const closure = await import('../../../../src/main/features/kstar/requirement-closure');
@@ -159,5 +178,26 @@ describe('KSTAR requirement closure', () => {
 
     expect(second).toEqual(first);
     expect(second.prmReview).toMatchObject({ deltaR: -0.5, outcome: 'worse_than_expected' });
+  });
+
+  it('persists closeReason from completion evidence', async () => {
+    const { store, requirement } = await seedRequirement();
+    const closure = await import('../../../../src/main/features/kstar/requirement-closure');
+    await store.replaceKstarRequirement('user-a', {
+      ...requirement,
+      completionEvidence: { producedFiles: [], acceptanceEvidence: [], closeReason: 'auto_close_quiet' },
+    });
+    const closed = await closure.closeKstarRequirement('user-a', { requirementId: requirement.id });
+    expect(closed.closeReason).toBe('auto_close');
+  });
+
+  it('derives closeReason from an explicit hint when no evidence reason exists', async () => {
+    const { requirement } = await seedRequirement();
+    const closure = await import('../../../../src/main/features/kstar/requirement-closure');
+    const closed = await closure.closeKstarRequirement('user-a', {
+      requirementId: requirement.id,
+      closeReason: 'user moved to a new task',
+    });
+    expect(closed.closeReason).toBe('topic_switch');
   });
 });

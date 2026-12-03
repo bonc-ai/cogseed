@@ -27,6 +27,15 @@ describe('independent capture value decision', () => {
     expect(() => parseCaptureValueJudgment(result, messages, parts([[0, 8], [9, quote.length]]))).toThrow('unsupported');
     expect(() => parseCaptureValueJudgment(result, messages, parts([[0, quote.length]], 'assistant'))).toThrow('unsupported');
   });
+  it('allows assistant explanation for turn captures only when explicitly enabled', () => {
+    const quote = messages[1].text;
+    const summary = { topics: [{ evidence: [{ messageId: 'a1', role: 'assistant', quote, start: 0, end: quote.length }] }] } as CaptureContextSummary;
+    const result = JSON.stringify({ eligible: true, reason: '助手给出的可复用解释',
+      evidence: [{ messageId: 'a1', quote }] });
+    expect(parseCaptureValueJudgment(result, messages, summary, { allowAssistantEvidence: true }))
+      .toMatchObject({ eligible: true, evidence: [{ messageId: 'a1', sourceId: 'source-a1' }] });
+    expect(() => parseCaptureValueJudgment(result, messages, summary)).toThrow('unsupported');
+  });
   it('requires literal user evidence and derives the source ID from the input', () => {
     expect(parseCaptureValueJudgment(JSON.stringify({ eligible: true, reason: '跨任务可复用的来源规则',
       evidence: [{ messageId: 'u1', quote: '保留关键决策的原始来源' }] }), messages))
@@ -50,7 +59,8 @@ describe('independent capture value decision', () => {
     expect(repair).toContain('one JSON object');
     expect(repair).toContain('separate array elements with commas');
     for (const message of ['invalid capture value judgment', 'invalid value evidence',
-      'unsupported capture value evidence', 'positive value judgment requires user evidence'])
+      'unsupported capture value evidence', 'positive value judgment requires user evidence',
+      'positive value judgment requires supplied evidence'])
       expect(captureValueRepairInstruction(new Error(message))).toBe(repair);
     for (const message of ['capture analysis did not complete', 'forbidden to persist',
       'summary required before value decision', 'unexpected response from provider',

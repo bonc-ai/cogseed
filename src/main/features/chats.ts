@@ -35,7 +35,7 @@ import { evictSession, deleteSessionFileForUser } from '../model/core-agent/sess
 import {
   nowIso, genConversationId, genId12, safeId,
   readJson, writeJson, invalidateLineCount, readJsonl, readJsonlPage, readJsonlWindow, appendJsonlAtomic,
-  appendJsonlByIdIdempotent,
+  appendJsonlByIdIdempotent, withJsonlLineLock,
 } from '../storage';
 import { createLogger } from '../logger';
 import {
@@ -48,7 +48,7 @@ import {
   ZH_FILLER_RE, EN_FILLER_RE, TITLE_MAX, findTitleClauseBoundary,
 } from '../util/auto-title';
 import { isExpiredIsoTombstone, pruneExpiredDeletedRecords } from '../util/tombstone_retention';
-import { isSubstantiveTaskText, normalizeTaskRequest, parseSeedModelText } from './session_import/task-context';
+import { isLegacyWelcomePlanDispatch, isSubstantiveTaskText, normalizeTaskRequest, parseSeedModelText } from './session_import/task-context';
 import {
   RECORD_SYNC_DEVICE_FIELD,
   RECORD_SYNC_REV_FIELD,
@@ -215,7 +215,7 @@ export interface A2APendingReceptionBinding {
 
 /** 空间任务引用项（持久化在会话记录上，任务级作用域）。 */
 export interface TaskReference {
-  kind: 'artifact' | 'asset' | 'experience_set';
+  kind: 'artifact' | 'asset';
   /** 展示名（产物 = 文件名；资产 = 标题）。 */
   name: string;
   /** 产物：源会话 + 附件名（走现成跨任务引用链路，LLM 可读文件内容）。 */
@@ -228,14 +228,6 @@ export interface TaskReference {
   asset_id?: string;
   asset_type?: string;
   summary?: string;
-  /** 经验集（specs/016 §6）：@ 历史任务带入的经验快照。只经主进程
-   *  attachToTask 过准入写入（taskRefs.add 白名单刻意不含该 kind，
-   *  渲染层不能绕闸直塞）；读路径透传字段但正文快照按单条上限截断。 */
-  episode_id?: string;
-  requirement_id?: string;
-  experienceIds?: string[];
-  snapshots?: Record<string, { version?: string; title?: string; body?: string; experienceType?: string; taskType?: string }>;
-  addedAt?: string;
 }
 
 /** Persisted record on `<cid>.jsonl`. Aliased for legacy callers; the new
@@ -385,9 +377,7 @@ function _normaliseConversation(raw: any, fallbackCid = ''): Conversation | null
   if (raw.needs_welcome === true) out.needs_welcome = true;
   if (Array.isArray(raw.task_references)) {
     const refs = raw.task_references
-      // experience_set 与既有两 kind 同列透传（specs/016 §6）：写入口唯一
-      // （attachToTask 已过准入并截断），这里只防形状异常与条数上限。
-      .filter((r: any) => r && typeof r === 'object' && (r.kind === 'artifact' || r.kind === 'asset' || r.kind === 'experience_set') && typeof r.name === 'string' && r.name)
+      .filter((r: any) => r && typeof r === 'object' && (r.kind === 'artifact' || r.kind === 'asset') && typeof r.name === 'string' && r.name)
       .map((r: any) => ({
         kind: r.kind,
         name: String(r.name).slice(0, 200),
@@ -399,21 +389,6 @@ function _normaliseConversation(raw: any, fallbackCid = ''): Conversation | null
         ...(typeof r.asset_id === 'string' && r.asset_id ? { asset_id: r.asset_id } : {}),
         ...(typeof r.asset_type === 'string' && r.asset_type ? { asset_type: r.asset_type.slice(0, 60) } : {}),
         ...(typeof r.summary === 'string' && r.summary ? { summary: r.summary.slice(0, 400) } : {}),
-        ...(r.kind === 'experience_set' ? {
-          ...(typeof r.episode_id === 'string' && r.episode_id ? { episode_id: r.episode_id } : {}),
-          ...(typeof r.requirement_id === 'string' && r.requirement_id ? { requirement_id: r.requirement_id } : {}),
-          ...(Array.isArray(r.experienceIds) ? { experienceIds: r.experienceIds.map((id: any) => String(id)).slice(0, 20) } : {}),
-          ...(r.snapshots && typeof r.snapshots === 'object' ? {
-            snapshots: Object.fromEntries(Object.entries(r.snapshots).slice(0, 20).map(([id, snap]: [string, any]) => [id, {
-              ...(typeof snap?.version === 'string' ? { version: snap.version } : {}),
-              ...(typeof snap?.title === 'string' ? { title: snap.title.slice(0, 200) } : {}),
-              ...(typeof snap?.body === 'string' ? { body: snap.body.slice(0, 2000) } : {}),
-              ...(typeof snap?.experienceType === 'string' ? { experienceType: snap.experienceType } : {}),
-              ...(typeof snap?.taskType === 'string' ? { taskType: snap.taskType } : {}),
-            }])),
-          } : {}),
-          ...(typeof r.addedAt === 'string' && r.addedAt ? { addedAt: r.addedAt } : {}),
-        } : {}),
       }))
       .slice(0, 20);
     if (refs.length) out.task_references = refs;
@@ -1092,6 +1067,43 @@ async function _withConversationWrite<T>(userId: string, fn: () => Promise<T>): 
   }
 }
 
+/** Keep a bounded source read + local commit consistent with the real chat
+ * writers. Deletion's existing side-effect lease is registered BEFORE entering
+ * the metadata queue: deletion waits for effects before prepare/purge and thus
+ * cannot hold that queue while waiting for us. No operation mutex is acquired.
+ *
+ * Order: deletion leases -> metadata queue -> sorted JSONL line mutexes.
+ * A2A writers already use queue -> line; group tombstones/append release the
+ * line mutex before metadata effects. Read callbacks must not enqueue chat
+ * mutations or execute model work. Both canonical and legacy read paths are
+ * fenced so promotion cannot bypass the message owner.
+ */
+export async function withConversationSourceConsistency<T>(
+  userId: string,
+  conversationIds: readonly string[],
+  work: () => Promise<T>,
+): Promise<T> {
+  const ids = [...new Set(conversationIds)].sort();
+  if (!ids.length || ids.some(cid => !safeId(cid))) throw new Error('invalid source conversation ids');
+  const { withCogSeedConversationProjectionEffect } = await import('./cogseed_backend/conversation-operation-guard');
+  const queued = () => _withConversationWrite(userId, async () => {
+    // Discard any cached list/index snapshot that raced an earlier writer.
+    // getConversation's targeted uncached read disables backfill persistence,
+    // so it does not recursively enter this non-reentrant queue.
+    _invalidateConversationListCache(userId);
+    const files = [...new Set(ids.flatMap(cid => [
+      conversationMessageFile(userId, cid), conversationMessageReadFile(userId, cid),
+    ]))].sort();
+    const locked = (index: number): Promise<T> => index === files.length ? work()
+      : withJsonlLineLock(files[index], () => locked(index + 1));
+    try { return await locked(0); }
+    finally { _invalidateConversationListCache(userId); }
+  });
+  const leased = (index: number): Promise<T> => index === ids.length ? queued()
+    : withCogSeedConversationProjectionEffect(userId, ids[index], () => leased(index + 1));
+  return leased(0);
+}
+
 async function _repairConversationIndexFromDiskUnlocked(
   userId: string,
   items: Conversation[],
@@ -1415,7 +1427,10 @@ async function _listConversationsUncached(
   return out;
 }
 
-export async function listConversations(userId: string): Promise<Conversation[]> {
+export async function listConversations(userId: string, options?: { persistBackfill?: boolean }): Promise<Conversation[]> {
+  // Source readers may already hold the metadata queue. Never join a cached
+  // in-flight list that can enqueue backfill onto that same queue.
+  if (options?.persistBackfill === false) return _listConversationsUncached(userId, () => false);
   const cached = _conversationListCache.get(userId);
   if (cached && cached.expiresAt > Date.now()) return _cloneConversationList(cached.items);
   const existing = _conversationListInFlight.get(userId);
@@ -2778,6 +2793,7 @@ export async function setConversationSpace(
   cid: string,
   spaceId: string | null,
   projectIdHint?: string | null,
+  guard?: { expectedSpaceId: string | null; signal?: AbortSignal },
 ): Promise<Conversation | null> {
   if (!safeId(cid)) return null;
   if (spaceId !== null && !safeId(spaceId)) return null;
@@ -2786,6 +2802,12 @@ export async function setConversationSpace(
     if (!target || isDeletedConversation(target.conversation)) return null;
     const next = { ...target.conversation };
     const normalized = spaceId || null;
+    if (guard) {
+      const current = target.conversation.space_id || null;
+      if (current !== normalized && current !== guard.expectedSpaceId) return null;
+      if (normalized && !(await (await import('./spaces')).spaceExists(userId, normalized))) return null;
+      if (guard.signal?.aborted) return null;
+    }
     if (normalized) next.space_id = normalized;
     else delete next.space_id;
     if (next.space_id !== target.conversation.space_id) {
@@ -2793,6 +2815,7 @@ export async function setConversationSpace(
       next.updated_at = nowIso();
       _stampConversationSync(userId, next);
       await store.persistTarget(target, next);
+      _spaceIdCache.delete(`${userId}:${cid}`);
       // 工作区随归属迁移（尽力而为；失败由 getConversationWorkspacePath 惰性兜底）
       try {
         const { migrateConversationWorkspace } = await import('./group_chat/conv_workspace');
@@ -3313,6 +3336,103 @@ async function readSeedContext(
   return { summary: '', currentRequest: '' };
 }
 
+async function readLatestContinuationTurn(userId: string, conversation: Conversation): Promise<{
+  request?: GroupMessage;
+  attempt?: GroupMessage;
+  replies: GroupMessage[];
+}> {
+  const replies: GroupMessage[] = [];
+  let attempt: GroupMessage | undefined;
+  let cursor: number | null = null;
+  do {
+    const page = await getMessagesPage(userId, conversation.conversation_id, 50, cursor, conversation.project_id ?? null);
+    for (let index = page.history.length - 1; index >= 0; index -= 1) {
+      const message = page.history[index];
+      if (message.dispatch) continue;
+      if (message.from === 'user') {
+        const legacyDispatch = isLegacyWelcomePlanDispatch((message.text || '').trim());
+        if (!legacyDispatch && (!message.model_text || message.run_id) && isSubstantiveTaskText(message.text)) {
+          return { request: message, attempt: attempt ?? message, replies };
+        }
+        // A retry or an older welcome dispatch can execute a task without
+        // becoming the user's latest goal.
+        if (!attempt && (message.action_request_id || message.run_id) && (message.model_text || legacyDispatch)) {
+          attempt = message;
+        }
+      } else if (message.to?.includes('user') && !message.imported_seed && !message.welcome_resume
+        && !message.plan_announcement && !message.run_summary && message.system_kind !== 'kstar_review'
+        && (!message.turn_id || message.turn_end || message.terminal_status)) {
+        replies.push(message);
+      }
+    }
+    cursor = page.nextCursor;
+  } while (cursor !== null);
+  return { attempt, replies };
+}
+
+type ImportedContinuationRequest =
+  | { ok: false; error: 'not_imported' }
+  | { ok: true; status: 'ready'; currentRequest: string; submitRequestId: string }
+  | { ok: true; status: 'retry'; failedMessageId: string }
+  | { ok: true; status: 'need_request' | 'running' | 'waiting_input' | 'completed' | 'interrupted' };
+
+/** Resolve the welcome action from the live runtime and the persisted turn. */
+export async function getImportedContinuationRequest(
+  userId: string,
+  conversationId: string,
+): Promise<ImportedContinuationRequest> {
+  const conversation = await getConversation(userId, conversationId);
+  if (!conversation?.imported) return { ok: false, error: 'not_imported' };
+  const groupChat = await import('./group_chat');
+  const runtime = await groupChat.runtimeStatus(userId, conversationId, conversation.project_id);
+  if (runtime.processing) return { ok: true, status: 'running' };
+  if (runtime.waiting_approval) return { ok: true, status: 'waiting_input' };
+
+  const { request, attempt, replies } = await readLatestContinuationTurn(userId, conversation);
+  if (attempt) {
+    const claim = attempt.action_request_id && safeId(attempt.action_request_id)
+      ? await groupChat._readSubmitClaim(userId, conversationId, attempt.action_request_id)
+      : null;
+    const turnIds = claim?.message_id === attempt.id ? Object.values(claim.dispatch_turn_ids) : [];
+    const reply = replies.find((row) => {
+      if (row.run_id && attempt.run_id) return row.run_id === attempt.run_id;
+      if (turnIds.length) return !!row.turn_id && turnIds.includes(row.turn_id);
+      return !attempt.run_id && attempt.to?.includes(row.from);
+    });
+    if (reply?.terminal_status === 'waiting_input' || (reply?.wake_requests?.length && !reply.failure_kind)) {
+      return { ok: true, status: 'waiting_input' };
+    }
+    if (reply?.terminal_status === 'cancelled' || reply?.system_kind === 'reply_interrupted') {
+      return { ok: true, status: 'interrupted' };
+    }
+    if (reply?.failure_kind || reply?.failure_code || reply?.terminal_status === 'failed') {
+      if (safeId(reply.id) && (reply.failure_kind || reply.failure_code)
+        && !reply.failure_code?.startsWith('conversation_space_move_')) {
+        return { ok: true, status: 'retry', failedMessageId: reply.id };
+      }
+      return { ok: true, status: 'interrupted' };
+    }
+    if (reply) return { ok: true, status: 'completed' };
+    if (attempt.run_id) {
+      const { readRun } = await import('./group_chat/run_store');
+      const run = await readRun(userId, conversationId, attempt.run_id);
+      if (run?.status === 'completed') return { ok: true, status: 'completed' };
+    }
+    if (attempt.run_id || attempt.action_request_id) return { ok: true, status: 'interrupted' };
+  }
+
+  if (request) {
+    return { ok: true, status: 'ready', currentRequest: request.text.trim(), submitRequestId: 'welcome-continue-message-' + request.id };
+  }
+  const seed = await readSeedContext(userId, conversationId, conversation.project_id);
+  const { readContinuationSnapshot } = await import('./task_continuation');
+  const currentRequest = seed.currentRequest
+    || (await readContinuationSnapshot(userId, conversationId, conversation.project_id ?? null))?.currentRequest;
+  return currentRequest
+    ? { ok: true, status: 'ready', currentRequest, submitRequestId: 'welcome-continue-seed' }
+    : { ok: true, status: 'need_request' };
+}
+
 /**
  * Insert a welcome message into an imported conversation and clear the
  * needs_welcome flag. Called when the user opens an imported conversation
@@ -3338,7 +3458,8 @@ export async function insertWelcomeMessage(
       conversationId,
       spaceId: (conv as any)?.space_id ?? null,
       sessionSummary,
-      currentRequest: seed.currentRequest || undefined,
+      currentRequest: (conv.imported ? (await readLatestContinuationTurn(userId, conv)).request?.text.trim() : undefined)
+        || seed.currentRequest || undefined,
     });
 
     // Build and append the message
@@ -3402,6 +3523,7 @@ export async function getWelcomePanel(
     const seed = await readSeedContext(userId, conversationId, conv.project_id);
     const sessionSummary = seed.summary || undefined;
     const currentRequest = String(options.currentRequest ?? '').trim()
+      || (conv.imported ? (await readLatestContinuationTurn(userId, conv)).request?.text.trim() : undefined)
       || seed.currentRequest
       || undefined;
 
@@ -3491,8 +3613,8 @@ export async function handoffWelcomeReply(
       log.warn('project brief ensure failed', { conversationId, error: String(err) });
     }
 
-    // A request stated in this turn is the strongest target; a bare handoff
-    // phrase ("继续这项工作") is not a task, so fall back to the imported one.
+    // A request stated in this turn is the strongest target. For a bare
+    // handoff, the panel resolves the latest saved user goal before the seed.
     // Pass it into the ONE panel generation below instead of generating the
     // welcome twice (the old path ran the plan model twice per handoff).
     const typedRequest = typeof userText === 'string' && isSubstantiveTaskText(userText)

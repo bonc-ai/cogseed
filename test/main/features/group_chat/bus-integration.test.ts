@@ -183,6 +183,7 @@ const _recordedCalls = vi.hoisted(
       message: string;
       systemPrompt?: string;
       sourceMessageText?: string;
+      workingDir?: string;
       suppliedAbilityAssets?: Array<{ assetId: string; assetVersion: string }>;
     }>,
 );
@@ -220,6 +221,7 @@ vi.mock("../../../../src/main/model/client", () => ({
       sid,
       message: String(opts.message || ""),
       suppliedAbilityAssets: opts.suppliedAbilityAssets,
+      ...(opts.workingDir ? { workingDir: String(opts.workingDir) } : {}),
       ...(opts.systemPrompt ? { systemPrompt: String(opts.systemPrompt) } : {}),
       ...(opts.sourceMessageText ? { sourceMessageText: String(opts.sourceMessageText) } : {}),
     });
@@ -363,7 +365,7 @@ vi.mock("../../../../src/main/features/local_agents/runner", () => ({
 let tmpDir: string;
 let prevWs: string | undefined;
 let prevWakeGate: string | undefined;
-let prevHostRouting: string | undefined;
+
 const TEST_UID = "u1";
 const AGENT_ID = "b8c7d6a5e4f3";
 const AGENT_NAME = "Writer";
@@ -530,12 +532,8 @@ beforeEach(async () => {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cogseed-int-"));
   prevWs = process.env.COGSEED_WORKSPACE_ROOT;
   prevWakeGate = process.env.COGSEED_P3394_WAKE_GATE;
-  prevHostRouting = process.env.COGSEED_KSTAR_HOST_ROUTING;
   process.env.COGSEED_WORKSPACE_ROOT = tmpDir;
   process.env.COGSEED_P3394_WAKE_GATE = "0";
-  // Host routing off by default in bus tests: dispatch-mechanism tests are
-  // not governance tests. The dedicated host-routing describe enables it.
-  process.env.COGSEED_KSTAR_HOST_ROUTING = "0";
   process.env.COGSEED_LEGACY_RUN_WORKER_TEST = "0";
   _resetScripts();
   _recordedCalls.length = 0;
@@ -560,22 +558,6 @@ beforeEach(async () => {
   modelSessionActiveMock.mockReturnValue(true);
   cidsToDrop.clear();
   vi.resetModules();
-  // Default host-routing judge: non-trivial messages are tasks; a new task
-  // never continues an open one (each task-shaped message opens/closes
-  // cleanly). Individual tests may override via _setHostRoutingJudgeForTest.
-  const busModule = await import("../../../../src/main/features/group_chat/bus");
-  busModule._setHostRoutingJudgeForTest(async (message) => ({
-    isTask: true,
-    continuation: false,
-  }));
-  // Default auto-forecast generator: two plausible candidates so host
-  // routing + dispatch tests never hit the real model runner. Individual
-  // tests may override via _setAutoForecastGeneratorForTest.
-  const autoForecast = await import("../../../../src/main/features/kstar/auto-forecast");
-  autoForecast._setAutoForecastGeneratorForTest(async () => JSON.stringify([
-    { id: 'c1', plan: ['Inspect', 'Verify'], expectedTools: ['read_file'], expectedActors: ['commander'], predictedResult: { summary: 'done' } },
-    { id: 'c2', plan: ['Draft', 'Deliver'], expectedTools: ['write_file'], expectedActors: ['commander'], predictedResult: { summary: 'done too' } },
-  ]));
   const users = await import("../../../../src/main/features/users");
   users.activateUser(TEST_UID);
 
@@ -597,9 +579,6 @@ beforeEach(async () => {
 }, BUS_TEST_TIMEOUT_MS);
 
 afterEach(async () => {
-  if (prevHostRouting === undefined) delete process.env.COGSEED_KSTAR_HOST_ROUTING;
-  else process.env.COGSEED_KSTAR_HOST_ROUTING = prevHostRouting;
-
   // Drop conv state so workers terminate before the tmpDir is rm'd —
   // otherwise a half-finished worker writes after dir removal and we get
   // ENOENT log noise.
@@ -3161,178 +3140,6 @@ describe("group_chat bus integration › in-process dispatch (run_worker / dispa
     });
   });
 
-  it.each([false, true])("grants and settles dispatched ability assets (worker=%s)", async worker => {
-    const conversation = await (await import('../../../../src/main/features/chats')).createConversation(TEST_UID, { title: 'Synthetic dispatch adoption' });
-    const cid = conversation.conversation_id;
-    cidsToDrop.add(cid);
-    const state = await import("../../../../src/main/features/group_chat/state");
-    const bus = await import("../../../../src/main/features/group_chat/bus");
-    const candidates = await import("../../../../src/main/features/recall/candidate-service");
-    // This assertion covers both sides of the boundary: the Commander must
-    // receive host-owned Recall context, while the delegated Agent receives
-    // only the explicit dispatch grant. Pin the projection explicitly so this
-    // dispatch-boundary test does not depend on semantic-ranking heuristics.
-
-    const candidate = await createNightlyCandidateFixture(TEST_UID, {
-      judgment: "Never leak asset context into delegated turns unless the Commander grants it.",
-      summary: "Commander-gated asset grant rule",
-      suggestedType: "cognition",
-      contentCategory: "rule",
-      suggestedScope: "review",
-      sourceRefs: [{ kind: "execution", id: "exec-gate" }],
-    });
-    const asset = (await candidates.promoteRecallCandidate(TEST_UID, candidate.id, { actor: "user" })).asset;
-    // 自动投影只接纳 Transfer Verified 及以上。本用例考的是
-    // "资产只经 Commander 分发、不由宿主注入 Agent"的契约，不是成熟度闸门，
-    // 所以先把资产抬到够格的档位。
-    await (await import("../../../../src/main/features/recall/asset-service")).setAbilityAssetMaturity(TEST_UID, asset.id, "transfer_validated");
-    const projections = await import("../../../../src/main/features/recall/context-projection");
-    const projection = await projections.previewContextProjection(TEST_UID, {
-      taskRunId: "task-dispatch-boundary",
-      purpose: "review",
-      authorization: "user_confirmed",
-      explicitAssetIds: [asset.id],
-      confirm: true,
-    });
-    expect(projection.assetIds).toContain(asset.id);
-
-    const AGENT_REPLY = "AGENT-OK-58d2";
-    _setScript(state.buildGconvSessionId(cid), [
-      {
-        type: "__call_tool__",
-        name: worker ? "run_worker" : "dispatch_to",
-        input: worker ? { task: "audit the flow", ability_assets: [asset.id] } : { to: AGENT_NAME, message: "audit the flow", ability_assets: [asset.id] },
-      },
-      { type: "final", text: "Synthesised." },
-    ]);
-    const agentSid = state.buildGmemberSessionId(cid, AGENT_ID);
-    _setScript(worker ? 'gworker-*' : agentSid, [
-      { type: '__complete_execution__', text: AGENT_REPLY },
-      { type: '__emit_asset_usage_claim__', claim: { assetId: asset.id, assetVersion: asset.version, outputExcerpt: AGENT_REPLY } },
-      { type: 'final', text: AGENT_REPLY },
-    ]);
-    const routing = await import('../../../../src/main/features/recall/capture-model-routing');
-    const resultCheck = vi.spyOn(routing, 'runRecallCaptureModel').mockResolvedValue({ result: { text: JSON.stringify({ checks: [
-      { assetId: asset.id, version: asset.version, status: 'complied', outputEvidence: { quote: AGENT_REPLY } },
-    ] }), meta: {} } } as any);
-
-    bus.subscribe(TEST_UID, cid, () => {});
-    await bus.enqueue({
-      uid: TEST_UID,
-      cid,
-      fromActorId: "user",
-      text: "run the audit",
-      committedProjectionId: projection.id,
-    });
-    await waitForQuiescent(TEST_UID, cid);
-
-    // The agent's system prompt received the Commander-granted asset block...
-    const agentCall = _recordedCalls.find((c) => worker ? c.sid.startsWith("gworker-") : c.sid === agentSid);
-    expect(agentCall).toBeTruthy();
-    expect(agentCall!.suppliedAbilityAssets).toContainEqual({ assetId: asset.id, assetVersion: asset.version });
-    expect(agentCall!.systemPrompt).toContain("<commander-dispatched-assets>");
-    expect(agentCall!.systemPrompt).toContain(asset.title);
-    // ...and NEVER the host-side confirmed-assets block.
-    expect(agentCall!.systemPrompt).not.toContain("<confirmed-ability-assets>");
-    // The Commander itself still gets automatic Recall injection.
-    const commanderCall = [..._recordedCalls].reverse().find((c) => c.sid === state.buildGconvSessionId(cid));
-    expect(commanderCall).toBeTruthy();
-    expect(commanderCall!.systemPrompt).toContain("<confirmed-ability-assets>");
-
-    // The dispatched grant landed in the usage ledger with outcome 'dispatched'.
-    const usage = await import("../../../../src/main/features/recall/usage-service");
-    const dispatchedRecords = (await usage.listRecallUsage(TEST_UID, asset.id))
-      .filter((record) => record.outcome === "dispatched");
-    expect(dispatchedRecords.length).toBeGreaterThanOrEqual(1);
-    expect(dispatchedRecords[0]).toMatchObject({
-      assetId: asset.id,
-      assetVersion: asset.version,
-      boundary: "real",
-    });
-    const injections = await (await import('../../../../src/main/features/recall/injection-receipt')).listInjectionReceipts(TEST_UID);
-    const dispatched = injections.find(row => row.assetId === asset.id && row.status === 'dispatched');
-    expect(dispatched?.dispatchBinding).toMatchObject({ conversationId: cid });
-    expect(injections.filter(row => row.taskRunId === dispatched!.taskRunId && row.assetId === asset.id
-      && row.status === 'omitted' && row.channel === 'catalog_hint')).toEqual([]);
-    const observations = await (await import('../../../../src/main/features/recall/asset-usage-receipt')).listAssetUsageReceipts(TEST_UID);
-    expect(observations.filter(row => row.taskRunId === dispatched!.taskRunId)).toEqual([
-      expect.objectContaining({ assetId: asset.id, status: 'applied', projectionId: 'dispatch-turn' }),
-    ]);
-    expect(resultCheck.mock.calls.some(([, input]) => String(input.message).includes(AGENT_REPLY))).toBe(true);
-    resultCheck.mockRestore();
-  }, BUS_TEST_TIMEOUT_MS);
-
-  it("授予不存在的资产 id 仍被拒，且错误不回显 id", async () => {
-    const cid = newCid();
-    const state = await import("../../../../src/main/features/group_chat/state");
-    const bus = await import("../../../../src/main/features/group_chat/bus");
-
-    _setScript(state.buildGconvSessionId(cid), [
-      {
-        type: "__call_tool__",
-        name: "dispatch_to",
-        input: { to: AGENT_NAME, message: "audit the flow", ability_assets: ["aa-does-not-exist"] },
-      },
-      { type: "final", text: "handled" },
-    ]);
-    _setScript(state.buildGmemberSessionId(cid, AGENT_ID), [
-      { type: "final", text: "MUST NOT RUN" },
-    ]);
-
-    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: "user", text: "run the audit" });
-    await waitForQuiescent(TEST_UID, cid);
-
-    const toolResult = _recordedToolResults.find((r) => r.name === "dispatch_to");
-    expect(toolResult?.isError).toBe(true);
-    expect(JSON.parse(toolResult!.content).error).toBe(
-      "Unknown ability asset or unauthorized ability asset.",
-    );
-    expect(toolResult!.content).not.toContain("aa-does-not-exist");
-    // The agent never started.
-    expect(_recordedCalls.filter((c) => c.sid === state.buildGmemberSessionId(cid, AGENT_ID))).toHaveLength(0);
-  }, BUS_TEST_TIMEOUT_MS);
-
-  it("没有投影也能授予目录内资产", async () => {
-    const cid = newCid();
-    const state = await import("../../../../src/main/features/group_chat/state");
-    const bus = await import("../../../../src/main/features/group_chat/bus");
-    const candidates = await import("../../../../src/main/features/recall/candidate-service");
-    const assetService = await import("../../../../src/main/features/recall/asset-service");
-
-    const candidate = await createNightlyCandidateFixture(TEST_UID, {
-      judgment: "Delegated turns can use any catalog asset the Commander picks.",
-      summary: "catalog-wide dispatch grant",
-      suggestedType: "rule",
-      suggestedScope: "review",
-      sourceRefs: [{ kind: "execution", id: "exec-catalog" }],
-    });
-    const asset = (await candidates.promoteRecallCandidate(TEST_UID, candidate.id, { actor: "user" })).asset;
-    await assetService.setAbilityAssetMaturity(TEST_UID, asset.id, "transfer_validated");
-
-    _setScript(state.buildGconvSessionId(cid), [
-      {
-        type: "__call_tool__",
-        name: "dispatch_to",
-        input: { to: AGENT_NAME, message: "audit the flow", ability_assets: [asset.id] },
-      },
-      { type: "final", text: "Synthesised." },
-    ]);
-    _setScript(state.buildGmemberSessionId(cid, AGENT_ID), [{ type: "final", text: "AGENT-OK-CAT" }]);
-
-    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: "user", text: "run the audit" });
-    await waitForQuiescent(TEST_UID, cid, 6000);
-
-    // 会话里没有任何 confirmed 投影，派单仍成立：被派发者只看到显式授予块。
-    const agentCall = _recordedCalls.find((c) => c.sid === state.buildGmemberSessionId(cid, AGENT_ID));
-    expect(agentCall).toBeTruthy();
-    expect(agentCall!.systemPrompt).toContain("<commander-dispatched-assets>");
-    expect(agentCall!.systemPrompt).toContain(asset.title);
-    expect(agentCall!.systemPrompt).not.toContain("<confirmed-ability-assets>");
-    const usage = await import("../../../../src/main/features/recall/usage-service");
-    const dispatched = (await usage.listRecallUsage(TEST_UID, asset.id))
-      .filter((record) => record.outcome === "dispatched");
-    expect(dispatched.length).toBeGreaterThanOrEqual(1);
-  }, 10_000);
 
   it.each(["agent_idle", "tool_idle"] as const)(
     "run_worker classifies coordinator %s aborts as retryable without claiming a user stop",
@@ -6963,124 +6770,85 @@ describe("group_chat bus integration › in-process dispatch (run_worker / dispa
 });
 
 
-describe("group_chat bus integration › Recall asset usage receipt", () => {
-  it("attaches the injected assets as a read-only citation receipt on the commander reply and records usage", async () => {
-    const cid = newCid();
-    const state = await import("../../../../src/main/features/group_chat/state");
-    const bus = await import("../../../../src/main/features/group_chat/bus");
-    const layout = await import("../../../../src/main/util/project-layout");
-    const storage = await import("../../../../src/main/storage");
-    const fs = await import("node:fs");
-    const path = await import("node:path");
-    const candidates = await import("../../../../src/main/features/recall/candidate-service");
-    const projections = await import("../../../../src/main/features/recall/context-projection");
 
-    const candidate = await createNightlyCandidateFixture(TEST_UID, {
-      judgment: "Keep OAuth state checks before token exchange.",
-      summary: "OAuth state check rule",
-      suggestedType: "rule",
-      suggestedScope: "review",
-      sourceRefs: [{ kind: "execution", id: "exec-receipt" }],
-    });
-    const asset = (await candidates.promoteRecallCandidate(TEST_UID, candidate.id, { actor: "user" })).asset;
-    const preview = await projections.previewContextProjection(TEST_UID, {
-      taskRunId: "task-receipt",
-      purpose: "review",
-      authorization: "user_confirmed",
-      explicitAssetIds: [asset.id],
-      confirm: true,
-    });
-    expect(preview.assetIds).toContain(asset.id);
-    const messageFile = layout.conversationMessageFile(TEST_UID, cid);
-    fs.mkdirSync(path.dirname(messageFile), { recursive: true });
-    await storage.appendJsonlAtomic(messageFile, {
-      id: "msg-card", ts: new Date().toISOString(), from: "commander", to: ["user"], text: "confirmed",
-      recall_projection_card: { projectionId: preview.id },
-    });
+describe("group_chat bus integration › model-judged task routing (kstar_task in the turn)", () => {
+  it.each(['switch', 'clarification', 'abandon', 'multiple', 'defer'])(
+    'Task2D real enqueue/factory/drain source ownership: %s', async (scenario) => {
+      const cid = newCid();
+      const state = await import("../../../../src/main/features/group_chat/state");
+      const bus = await import("../../../../src/main/features/group_chat/bus");
+      const store = await import("../../../../src/main/features/kstar/requirement-store");
+      const sid = state.buildGconvSessionId(cid);
+      let firstRequirementId = '';
+      let sourceB = '';
+      let sourceC = '';
+      const openCall = (goal: string) => ({ type: '__call_tool__', name: 'kstar_task', input: { action: 'open', goal } });
+      const events: any[] = [
+        openCall('研究 A'),
+        { type: '__drain_steer__', async beforeDrain() {
+          firstRequirementId = (await store.readConversationTaskState(TEST_UID, cid))!.currentRequirementId!;
+          sourceB = (await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user',
+            forceTo: ['commander'], text: scenario === 'clarification' ? '补充：只看本地文件' : '研究 B' })).id;
+          if (scenario === 'multiple') {
+            sourceC = (await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user',
+              forceTo: ['commander'], text: '研究 C' })).id;
+          }
+          if (scenario === 'defer') {
+            // Invalidate the active source binding; B must remain on enqueue's
+            // original FIFO and execute with a genuine next-turn factory.
+            const runtime = (bus._cidStateForTest(TEST_UID, cid) as any).workers.get('__runtime__');
+            runtime.currentRunId = 'stale-run';
+          }
+        } },
+      ];
+      if (scenario === 'switch' || scenario === 'multiple') {
+        const goal = scenario === 'multiple' ? '研究 C' : '研究 B';
+        events.push(openCall(goal), openCall(goal)); // replay in the same actor turn
+      } else if (scenario === 'abandon') {
+        events.push({ type: '__call_tool__', name: 'kstar_task', input: { action: 'abandon', reason: '用户放弃研究' } });
+      }
+      events.push({ type: 'final', text: 'Local scripted reply' });
+      _setScript(sid, events);
+      if (scenario === 'defer') _setScript(sid, [openCall('研究 B'), { type: 'final', text: 'Deferred local reply' }]);
+      const sourceA = await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', forceTo: ['commander'], text: '研究 A' });
+      await waitForQuiescent(TEST_UID, cid);
+      const results = _recordedToolResults.filter(result => result.name === 'kstar_task');
+      expect(results.every(result => !result.isError), JSON.stringify(results)).toBe(true);
+      expect(_recordedCalls.filter(call => call.sid === sid)).toHaveLength(scenario === 'defer' ? 2 : 1);
+      expect(_recordedSteers[0]).toHaveLength(scenario === 'defer' ? 0 : scenario === 'multiple' ? 2 : 1);
+      const first = await store.readKstarRequirement(TEST_UID, firstRequirementId);
+      expect(first?.userMessageIds).toEqual([sourceA.id]);
+      const finalState = await store.readConversationTaskState(TEST_UID, cid);
+      const tasks = await store.listKstarTasksForConversation(TEST_UID, cid);
+      if (scenario === 'clarification') {
+        expect(tasks).toHaveLength(1);
+        expect(first?.status).toBe('open');
+        expect(finalState?.currentRequirementId).toBe(firstRequirementId);
+        expect(await store.listKstarRequirementsForTask(TEST_UID, tasks[0].id)).toHaveLength(1);
+      } else if (scenario === 'abandon') {
+        expect(tasks).toHaveLength(1);
+        expect(first?.status).toBe('abandoned');
+        expect(finalState?.routingDecisions?.at(-1)).toMatchObject({ kind: 'model_tool_abandon', sourceMessageId: sourceB });
+      } else {
+        expect(tasks).toHaveLength(2);
+        expect(first?.completionEvidence?.finalStatus).toBe('cancelled');
+        const current = await store.readKstarRequirement(TEST_UID, finalState!.currentRequirementId!);
+        expect(current?.userMessageIds).toEqual([sourceC || sourceB]);
+        expect(current?.goalText).toBe(scenario === 'multiple' ? '研究 C' : '研究 B');
+        expect(finalState?.routingDecisions?.filter(d => d.kind === 'model_tool_open' && d.sourceMessageId === (sourceC || sourceB))).toHaveLength(1);
+        if (scenario !== 'defer') expect(JSON.parse(results[1].content)).toEqual(JSON.parse(results[2].content));
+      }
+    }, BUS_TEST_TIMEOUT_MS,
+  );
 
-    _setScript(state.buildGconvSessionId(cid), [
-      { type: "final", text: "done with receipt" },
-    ]);
-    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: "user", text: "run the approved task" });
-    await waitForQuiescent(TEST_UID, cid);
-
-    const messages = await readConversationMessages(cid);
-    const reply = messages.find((message) => message.from === "commander" && message.text === "done with receipt");
-    expect(reply).toBeTruthy();
-    expect(reply!.recall_citations).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ asset_id: asset.id, projection_id: preview.id }),
-      ]),
-    );
-    const usage = await import("../../../../src/main/features/recall/usage-service");
-    const records = await usage.listRecallUsage(TEST_UID, asset.id);
-    expect(records.length).toBeGreaterThanOrEqual(1);
-  }, BUS_TEST_TIMEOUT_MS);
-
-  it("persists the confirmed-projection fallback on the commander reply", async () => {
-    const cid = newCid();
-    const state = await import("../../../../src/main/features/group_chat/state");
-    const bus = await import("../../../../src/main/features/group_chat/bus");
-    const candidates = await import("../../../../src/main/features/recall/candidate-service");
-    const projections = await import("../../../../src/main/features/recall/context-projection");
-    const assets = await import("../../../../src/main/features/recall/asset-service");
-
-    const candidate = await createNightlyCandidateFixture(TEST_UID, {
-      judgment: "Keep the review checklist aligned with the current source.",
-      summary: "Review checklist rule",
-      suggestedType: "rule",
-      suggestedScope: "review",
-      sourceRefs: [{ kind: "execution", id: "exec-fallback" }],
-    });
-    const asset = (await candidates.promoteRecallCandidate(TEST_UID, candidate.id, { actor: "user" })).asset;
-    await assets.setAbilityAssetMaturity(TEST_UID, asset.id, "transfer_validated");
-    const projection = await projections.previewContextProjection(TEST_UID, {
-      taskRunId: "task-fallback",
-      purpose: "review",
-      authorization: "user_confirmed",
-      explicitAssetIds: [asset.id],
-      confirm: true,
-    });
-    // 确认后改正文：冻结版本失效，committed 装配失败并回退自动投影。
-    await assets.updateAbilityAsset(TEST_UID, asset.id, {
-      statement: "Changed after confirmation: the review checklist v2.",
-      actor: "user",
-      reason: "test committed drift fallback",
-    });
-
-    _setScript(state.buildGconvSessionId(cid), [
-      { type: "final", text: "done with fallback" },
-    ]);
-    await bus.enqueue({
-      uid: TEST_UID,
-      cid,
-      fromActorId: "user",
-      text: "run the approved review",
-      committedProjectionId: projection.id,
-    });
-    await waitForQuiescent(TEST_UID, cid);
-
-    const messages = await readConversationMessages(cid);
-    const reply = messages.find((message) => message.from === "commander" && message.text === "done with fallback");
-    expect(reply).toBeTruthy();
-    expect(reply!.recall_fallback).toEqual({
-      projectionId: projection.id,
-      reason: "projection_asset_version_changed",
-    });
-  }, BUS_TEST_TIMEOUT_MS);
-});
-
-describe("group_chat bus integration › deterministic host routing (task turn)", () => {
-  it("opens a governed KStar task + confirmed projection for a task-shaped user message before the model turn", async () => {
-    process.env.COGSEED_KSTAR_HOST_ROUTING = "1";
+  it("opens a governed KStar task + confirmed projection in-turn via the kstar_task tool", async () => {
     const cid = newCid();
     const state = await import("../../../../src/main/features/group_chat/state");
     const bus = await import("../../../../src/main/features/group_chat/bus");
 
-    // The host asks the Commander for a routing judgement first; the script
-    // answers is_task:true (a governed task should open), then the real turn.
+    // 判定属于主回复：模型的第一条动作是 kstar_task open，然后正常回复。
     _setScript(state.buildGconvSessionId(cid), [
-      { type: "final", text: '<kstar-judge>{"is_task":true,"continuation":false}</kstar-judge>' },
+      { type: "__call_tool__", name: "kstar_task", input: { action: "open", goal: "审查一下 bus.ts 的守卫实现" } },
       { type: "final", text: "I will review it." },
     ]);
     await bus.enqueue({ uid: TEST_UID, cid, fromActorId: "user", text: "审查一下 bus.ts 的守卫实现" });
@@ -7094,35 +6862,38 @@ describe("group_chat bus integration › deterministic host routing (task turn)"
     const projections = await import("../../../../src/main/features/recall/context-projection");
     const projection = await projections.readContextProjection(TEST_UID, requirement!.projectionId!);
     expect(projection.status).toBe("confirmed");
+    expect(taskState?.routingDecisions?.some((d) => d.kind === "model_tool_open")).toBe(true);
   }, BUS_TEST_TIMEOUT_MS);
 
-  it("continues an open task without a routing model call", async () => {
-    process.env.COGSEED_KSTAR_HOST_ROUTING = "1";
+  it("explicit continuation and a no-tool turn never disturb the open task", async () => {
     const cid = newCid();
     const state = await import("../../../../src/main/features/group_chat/state");
     const bus = await import("../../../../src/main/features/group_chat/bus");
     const store = await import("../../../../src/main/features/kstar/requirement-store");
-    _setScript(state.buildGconvSessionId(cid), [{ type: "final", text: "I will review it." }]);
+    _setScript(state.buildGconvSessionId(cid), [
+      { type: "__call_tool__", name: "kstar_task", input: { action: "open", goal: "审查一下 bus.ts 的守卫实现" } },
+      { type: "final", text: "I will review it." },
+    ]);
     await bus.enqueue({ uid: TEST_UID, cid, fromActorId: "user", text: "审查一下 bus.ts 的守卫实现" });
     await waitForQuiescent(TEST_UID, cid);
     const opened = await store.readConversationTaskState(TEST_UID, cid);
-    const judge = vi.fn(async () => ({ isTask: true, continuation: false }));
-    bus._setHostRoutingJudgeForTest(judge);
+    // 入口零宿主判断：「继续处理这个任务」直接交给模型；脚本不调工具，
+    // 模型延续当前任务，不再有任何确定性 explicit_continuation 路由记录。
     _setScript(state.buildGconvSessionId(cid), [{ type: "final", text: "Continuing." }]);
     await bus.enqueue({ uid: TEST_UID, cid, fromActorId: "user", text: "继续处理这个任务" });
     await waitForQuiescent(TEST_UID, cid);
     const after = await store.readConversationTaskState(TEST_UID, cid);
-    expect(judge).not.toHaveBeenCalled();
     expect(after?.currentTaskId).toBe(opened?.currentTaskId);
-    expect(after?.routingDecisions?.some(d => d.kind === 'explicit_continuation')).toBe(true);
+    expect(after?.routingDecisions?.some((d) => d.kind === 'explicit_continuation')).toBe(false);
+    // 模型自判不开新任务（脚本不调工具）：状态纹丝不动。
     _setScript(state.buildGconvSessionId(cid), [{ type: "final", text: "New task." }]);
     await bus.enqueue({ uid: TEST_UID, cid, fromActorId: "user", text: "继续开发另一个系统" });
     await waitForQuiescent(TEST_UID, cid);
-    expect(judge).toHaveBeenCalledOnce();
+    const final = await store.readConversationTaskState(TEST_UID, cid);
+    expect(final?.currentTaskId).toBe(opened?.currentTaskId);
   }, BUS_TEST_TIMEOUT_MS);
 
   it("leaves greetings untouched — the trivial gate opens nothing and writes no task state", async () => {
-    process.env.COGSEED_KSTAR_HOST_ROUTING = "1";
     const cid = newCid();
     const state = await import("../../../../src/main/features/group_chat/state");
     const bus = await import("../../../../src/main/features/group_chat/bus");
@@ -7143,44 +6914,47 @@ describe("group_chat bus integration › deterministic host routing (task turn)"
   }, BUS_TEST_TIMEOUT_MS);
 
   it("records an obviously trivial mid-task message without disturbing the open task", async () => {
-    process.env.COGSEED_KSTAR_HOST_ROUTING = "1";
     const cid = newCid();
     const state = await import("../../../../src/main/features/group_chat/state");
     const bus = await import("../../../../src/main/features/group_chat/bus");
     const store = await import("../../../../src/main/features/kstar/requirement-store");
 
-    // Open a governed task first; the beforeEach stub judges it a task.
-    _setScript(state.buildGconvSessionId(cid), [{ type: "final", text: "I will review it." }]);
+    // Open a governed task first: the scripted model calls kstar_task.
+    _setScript(state.buildGconvSessionId(cid), [
+      { type: "__call_tool__", name: "kstar_task", input: { action: "open", goal: "审查一下 bus.ts 的守卫实现" } },
+      { type: "final", text: "I will review it." },
+    ]);
     await bus.enqueue({ uid: TEST_UID, cid, fromActorId: "user", text: "审查一下 bus.ts 的守卫实现" });
     await waitForQuiescent(TEST_UID, cid);
     const opened = await store.readConversationTaskState(TEST_UID, cid);
     expect(opened?.currentTaskId).toBeTruthy();
 
-    // A greeting mid-task. This gate used to short-circuit with no record and
-    // no log, so its hit count could not be measured at all.
+    // A greeting mid-task. The deterministic gate is gone: the message goes
+    // straight to the model (scripted to just reply), which opens nothing.
     _setScript(state.buildGconvSessionId(cid), [{ type: "final", text: "不客气。" }]);
     await bus.enqueue({ uid: TEST_UID, cid, fromActorId: "user", text: "谢谢" });
     await waitForQuiescent(TEST_UID, cid);
 
     const after = await store.readConversationTaskState(TEST_UID, cid);
     const kinds = (after?.routingDecisions ?? []).map((decision) => decision.kind);
-    expect(kinds).toContain("obviously_trivial");
-    // Recording the gate must not change what the gate does: nothing opens and
-    // the tracked task stays exactly as it was.
+    expect(kinds).not.toContain("obviously_trivial");
+    // The tracked task stays exactly as it was.
     expect(after?.currentTaskId).toBe(opened?.currentTaskId);
   }, BUS_TEST_TIMEOUT_MS);
 
   it("still governs a task-shaped request that merely mentions progress", async () => {
-    process.env.COGSEED_KSTAR_HOST_ROUTING = "1";
     const cid = newCid();
     const state = await import("../../../../src/main/features/group_chat/state");
     const bus = await import("../../../../src/main/features/group_chat/bus");
 
     // The status pattern is unanchored, so "进度" matched anywhere in the
-    // message and this request was filtered as obvious trivia: no model call,
-    // no governed task, no requirement. It carries a goal verb, so it has to
-    // reach the judge.
-    _setScript(state.buildGconvSessionId(cid), [{ type: "final", text: "I will compile it." }]);
+    // message and this request was filtered as obvious trivia. It carries a
+    // goal verb, so the deterministic gate must pass it through to the model,
+    // which opens the task with kstar_task.
+    _setScript(state.buildGconvSessionId(cid), [
+      { type: "__call_tool__", name: "kstar_task", input: { action: "open", goal: "整理一下这个季度的进度报告" } },
+      { type: "final", text: "I will compile it." },
+    ]);
     await bus.enqueue({ uid: TEST_UID, cid, fromActorId: "user", text: "整理一下这个季度的进度报告" });
     await waitForQuiescent(TEST_UID, cid);
 
@@ -7189,74 +6963,6 @@ describe("group_chat bus integration › deterministic host routing (task turn)"
     expect(taskState?.currentTaskId).toBeTruthy();
     const kinds = (taskState?.routingDecisions ?? []).map((decision) => decision.kind);
     expect(kinds).not.toContain("obviously_trivial");
-  }, BUS_TEST_TIMEOUT_MS);
-
-  it("records an unavailable judge mid-task instead of leaving the skipped turn invisible", async () => {
-    const prevKey = process.env.ANTHROPIC_API_KEY;
-    // `hasConfiguredModel()` also counts an ambient key, so the test pins the
-    // "no model configured" state instead of inheriting the developer's shell.
-    delete process.env.ANTHROPIC_API_KEY;
-    try {
-      process.env.COGSEED_KSTAR_HOST_ROUTING = "1";
-      const cid = newCid();
-      const state = await import("../../../../src/main/features/group_chat/state");
-      const bus = await import("../../../../src/main/features/group_chat/bus");
-      const store = await import("../../../../src/main/features/kstar/requirement-store");
-
-      _setScript(state.buildGconvSessionId(cid), [{ type: "final", text: "I will review it." }]);
-      await bus.enqueue({ uid: TEST_UID, cid, fromActorId: "user", text: "审查一下 bus.ts 的守卫实现" });
-      await waitForQuiescent(TEST_UID, cid);
-      const opened = await store.readConversationTaskState(TEST_UID, cid);
-      expect(opened?.currentTaskId).toBeTruthy();
-
-      // The judge cannot answer: no configured model. That is a normal
-      // configuration state, not a failure — but the skipped turn has to be
-      // visible, otherwise it looks identical in the trace to a judged one.
-      bus._setHostRoutingJudgeForTest(null);
-      _setScript(state.buildGconvSessionId(cid), [{ type: "final", text: "Still here." }]);
-      await bus.enqueue({ uid: TEST_UID, cid, fromActorId: "user", text: "再检查一下 recall 的投影实现" });
-      await waitForQuiescent(TEST_UID, cid, 6000);
-
-      const after = await store.readConversationTaskState(TEST_UID, cid);
-      const unavailable = (after?.routingDecisions ?? []).filter((decision) => decision.kind === "routing_unavailable");
-      expect(unavailable).toHaveLength(1);
-      expect(unavailable[0].reason).toContain("no configured model");
-      // The safe default is preserved: an unjudged turn opens nothing and
-      // leaves the tracked task alone.
-      expect(after?.currentTaskId).toBe(opened?.currentTaskId);
-    } finally {
-      if (prevKey === undefined) delete process.env.ANTHROPIC_API_KEY;
-      else process.env.ANTHROPIC_API_KEY = prevKey;
-    }
-  }, BUS_TEST_TIMEOUT_MS);
-
-
-  it("records a judge failure instead of dropping the turn's governance silently", async () => {
-    process.env.COGSEED_KSTAR_HOST_ROUTING = "1";
-    const cid = newCid();
-    const state = await import("../../../../src/main/features/group_chat/state");
-    const bus = await import("../../../../src/main/features/group_chat/bus");
-
-    // The judge never answers (runner error / timeout). This used to return
-    // `openedTask:false` with nothing recorded, so a task-shaped message lost
-    // its governance with no trace anywhere.
-    bus._setHostRoutingJudgeForTest(async () => null);
-
-    _setScript(state.buildGconvSessionId(cid), [
-      { type: "final", text: "Answered anyway." },
-    ]);
-    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: "user", text: "审查一下 bus.ts 的守卫实现" });
-    await waitForQuiescent(TEST_UID, cid, 6000);
-
-    const store = await import("../../../../src/main/features/kstar/requirement-store");
-    const taskState = await store.readConversationTaskState(TEST_UID, cid);
-
-    // No task is opened — guessing "task" could strand a task the user never
-    // asked for — but the gap is now visible to the trace.
-    expect(taskState?.currentTaskId).toBeFalsy();
-    const failed = (taskState?.routingDecisions ?? []).filter((decision) => decision.kind === "routing_failed");
-    expect(failed).toHaveLength(1);
-    expect(failed[0].reason).toContain("routing judge unavailable");
   }, BUS_TEST_TIMEOUT_MS);
 });
 
@@ -7389,168 +7095,6 @@ describe("group_chat bus integration › KStar privileged dispatch approval", ()
   }, BUS_TEST_TIMEOUT_MS);
 });
 
-describe("group_chat bus integration › delegated ability asset Projection subset", () => {
-  function genericAuthorizationError(result: { content: string; isError?: boolean } | undefined, forbiddenValues: string[]) {
-    expect(result?.isError).toBe(true);
-    const payload = JSON.parse(result!.content) as { ok: boolean; error: string };
-    expect(payload.ok).toBe(false);
-    expect(payload.error).toBeTruthy();
-    for (const value of forbiddenValues) expect(payload.error).not.toContain(value);
-    return payload.error;
-  }
-
-  it.each(delegatedAssetSurfaces)(
-    "%s allows a grant for an asset in the current confirmed Projection",
-    async (surface) => {
-      const cid = newCid();
-      const seeded = await seedDelegatedProjection(
-        cid,
-        await createDelegatedAbilityAsset(`member-${surface}`),
-      );
-      const run = await runDelegatedSurface(cid, surface, [seeded.asset.id]);
-
-      expect(run.result?.isError).not.toBe(true);
-      if (run.targetSessionId) {
-        const targetCall = _recordedCalls.find((call) => call.sid === run.targetSessionId);
-        expect(targetCall?.systemPrompt).toContain("<commander-dispatched-assets>");
-        expect(targetCall?.systemPrompt).toContain(seeded.asset.title);
-      } else {
-        const workerCall = _recordedCalls.find((call) => call.sid.startsWith("gworker-"));
-        expect(workerCall?.systemPrompt).toContain("<commander-dispatched-assets>");
-        expect(workerCall?.systemPrompt).toContain(seeded.asset.title);
-      }
-    },
-  );
-
-  /** 授予不要求"投影子集"——目录里（存在、可读、过闸）
-   *  的资产都能派。保住的不变量是"授予精确"：被派发者只看到被授予的那几条，
-   *  看不到投影里的其他资产与投影 id。 */
-  function delegatedTargetPrompt(run: { targetSessionId?: string }): string | undefined {
-    return run.targetSessionId
-      ? _recordedCalls.find((call) => call.sid === run.targetSessionId)?.systemPrompt
-      : _recordedCalls.find((call) => call.sid.startsWith("gworker-"))?.systemPrompt;
-  }
-
-  it.each(delegatedAssetSurfaces)(
-    "%s allows an active asset outside the current confirmed Projection, and grants it precisely",
-    async (surface) => {
-      const cid = newCid();
-      const seeded = await seedDelegatedProjection(
-        cid,
-        await createDelegatedAbilityAsset(`member-external-${surface}`),
-      );
-      const external = await createDelegatedAbilityAsset(`external-${surface}`);
-      const run = await runDelegatedSurface(cid, surface, [external.id]);
-
-      expect(run.result?.isError).not.toBe(true);
-      const prompt = delegatedTargetPrompt(run);
-      expect(prompt).toContain("<commander-dispatched-assets>");
-      expect(prompt).toContain(external.title);
-      // 精确授予：投影里那条不出现（该看不到的就看不到）；投影 id 也不泄露。
-      expect(prompt).not.toContain(seeded.asset.title);
-      expect(prompt).not.toContain(seeded.projection.id);
-    },
-  );
-
-  it.each(delegatedAssetSurfaces)(
-    "%s still stops at the host approval gate when the current Projection is not confirmed",
-    async (surface) => {
-      const cid = newCid();
-      const seeded = await seedDelegatedProjection(
-        cid,
-        await createDelegatedAbilityAsset(`preview-${surface}`),
-        "preview",
-      );
-      const run = await runDelegatedSurface(cid, surface, [seeded.asset.id]);
-
-      // 目录资产可授予不等于宿主审批已通过：KStar 投影未确认时仍暂停特权派单。
-      expect(run.result?.isError).toBe(true);
-      const payload = JSON.parse(run.result!.content) as { error_code?: string; error?: string };
-      expect(payload.error_code).toBe("kstar_projection_not_confirmed");
-      expect(run.result!.content).not.toContain(seeded.asset.id);
-      expect(run.targetSessionId
-        ? _recordedCalls.some((call) => call.sid === run.targetSessionId)
-        : _recordedCalls.some((call) => call.sid.startsWith("gworker-"))).toBe(false);
-    },
-  );
-
-  it.each(delegatedAssetSurfaces)(
-    "%s allows an explicit grant when the Projection version has drifted — the receipt pins the version read at dispatch time",
-    async (surface) => {
-      const cid = newCid();
-      const seeded = await seedDelegatedProjection(
-        cid,
-        await createDelegatedAbilityAsset(`drift-${surface}`),
-      );
-      const assetService = await import("../../../../src/main/features/recall/asset-service");
-      const drifted = await assetService.updateAbilityAsset(TEST_UID, seeded.asset.id, {
-        statement: `${seeded.asset.statement} changed after confirmation`,
-        reason: "test version drift",
-        actor: "user",
-      });
-      const run = await runDelegatedSurface(cid, surface, [seeded.asset.id]);
-
-      expect(run.result?.isError).not.toBe(true);
-      expect(delegatedTargetPrompt(run)).toContain(drifted.title);
-      // 版本按派单/读取时刻的在用版记录（不再是投影冻结版本）。
-      const usage = await import("../../../../src/main/features/recall/usage-service");
-      const dispatched = (await usage.listRecallUsage(TEST_UID, drifted.id))
-        .filter((record) => record.outcome === "dispatched");
-      expect(dispatched.length).toBeGreaterThanOrEqual(1);
-      expect(dispatched[0].assetVersion).toBe(drifted.version);
-    },
-  );
-
-  it.each(delegatedAssetSurfaces)(
-    "%s allows an explicit grant when no current Requirement exists",
-    async (surface) => {
-      const cid = newCid();
-      const asset = await createDelegatedAbilityAsset(`without-requirement-${surface}`);
-      const run = await runDelegatedSurface(cid, surface, [asset.id]);
-
-      expect(run.result?.isError).not.toBe(true);
-      expect(delegatedTargetPrompt(run)).toContain(asset.title);
-    },
-  );
-
-  it.each(delegatedAssetSurfaces.flatMap((surface) => [
-    [surface, undefined] as const,
-    [surface, []] as const,
-  ]))(
-    "%s permits a delegated call when ability_assets is %s",
-    async (surface, grant) => {
-      const cid = newCid();
-      const run = await runDelegatedSurface(cid, surface, grant);
-
-      expect(run.result?.isError).not.toBe(true);
-      expect(run.targetSessionId
-        ? _recordedCalls.some((call) => call.sid === run.targetSessionId)
-        : _recordedCalls.some((call) => call.sid.startsWith("gworker-"))).toBe(true);
-    },
-  );
-
-  it.each(delegatedAssetSurfaces)(
-    "%s keeps the existing runtime scope gate after Projection authorization",
-    async (surface) => {
-      const cid = newCid();
-      const seeded = await seedDelegatedProjection(
-        cid,
-        await createDelegatedAbilityAsset(`scope-${surface}`, { purposeTags: ["review"] }),
-      );
-      const run = await runDelegatedSurface(cid, surface, [seeded.asset.id], "migration task");
-
-      genericAuthorizationError(run.result, [
-        seeded.asset.id,
-        seeded.asset.title,
-        seeded.projection.id,
-        "purposeTags",
-      ]);
-      expect(run.targetSessionId
-        ? _recordedCalls.some((call) => call.sid === run.targetSessionId)
-        : _recordedCalls.some((call) => call.sid.startsWith("gworker-"))).toBe(false);
-    },
-  );
-});
 
 describe("group_chat bus integration › task terminal boundary", () => {
   it("emits one completed event only after the whole user-triggered run is quiescent", async () => {
@@ -11970,195 +11514,153 @@ describe("group_chat bus › desktop message broadcaster", () => {
   });
 });
 
-describe("group_chat bus integration › model-selected asset attachment", () => {
-  async function seedCatalogAsset(tag: string) {
-    const candidates = await import("../../../../src/main/features/recall/candidate-service");
-    const assetService = await import("../../../../src/main/features/recall/asset-service");
-    const candidate = await createNightlyCandidateFixture(TEST_UID, {
-      judgment: `Catalog asset for ${tag}: keep the attached set small and justified.`,
-      summary: `catalog-${tag}`,
-      suggestedType: "rule",
-      suggestedScope: "review",
-      sourceRefs: [{ kind: "execution", id: `exec-attach-${tag}` }],
-    });
-    const asset = (await candidates.promoteRecallCandidate(TEST_UID, candidate.id, { actor: "user" })).asset;
-    await assetService.setAbilityAssetMaturity(TEST_UID, asset.id, "transfer_validated");
-    return asset;
-  }
-
-  it("attaches catalog assets to the task: one model-selected projection + a revocable card; re-attach reuses it", async () => {
-    const cid = newCid();
+describe("group_chat › current conversation space changes", () => {
+  it.each(["。", "，"])("finishes the same turn's remaining task after %s in the new workspace", async (separator) => {
+    const chats = await import("../../../../src/main/features/chats");
+    const spaces = await import("../../../../src/main/features/spaces");
+    const groupChat = await import("../../../../src/main/features/group_chat");
     const state = await import("../../../../src/main/features/group_chat/state");
-    const bus = await import("../../../../src/main/features/group_chat/bus");
-    const asset = await seedCatalogAsset("attach1");
-
-    _setScript(state.buildGconvSessionId(cid), [
-      {
-        type: "__call_tool__",
-        name: "attach_assets_to_task",
-        input: { assetIds: [asset.id], reason: "this task needs the attached rule" },
-      },
-      { type: "final", text: "Attached." },
-    ]);
-    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: "user", text: "run the audit" });
-    await waitForQuiescent(TEST_UID, cid, 6000);
-
-    const toolResult = _recordedToolResults.find((r) => r.name === "attach_assets_to_task");
-    expect(toolResult?.isError).not.toBe(true);
-    expect(JSON.parse(toolResult!.content)).toMatchObject({ ok: true, attached: 1 });
-
-    const projection = await import("../../../../src/main/features/recall/context-projection");
-    const created = (await projection.listContextProjections(TEST_UID, { status: "confirmed" }))
-      .filter((item) => item.authorization === "model_selected");
-    expect(created).toHaveLength(1);
-    expect(created[0].assetIds).toContain(asset.id);
-
-    // 会话里投了卡（sidecar 字段）——卡片既是给用户看的，也是后续回合注入的查找依据。
-    const cardMessages = (await readConversationMessages(cid))
-      .filter((message) => message?.recall_projection_card?.projectionId === created[0].id);
-    expect(cardMessages).toHaveLength(1);
-    expect(cardMessages[0]?.recall_projection_card).toMatchObject({
-      projectionId: created[0].id,
-      authorization: 'model_selected',
-      presentation: 'sidecar',
-    });
-    const firstFinal = (await readConversationMessages(cid))
-      .find((message) => message?.turn_end === true && message?.text === 'Attached.');
-    expect(firstFinal?.projection_receipt).toMatchObject({
-      projectionId: created[0].id,
-      authorization: 'model_selected',
-    });
-
-    // 再挂一次：复用同一条投影（追加），不产生第二张卡。
-    _setScript(state.buildGconvSessionId(cid), [
-      {
-        type: "__call_tool__",
-        name: "attach_assets_to_task",
-        input: { assetIds: [asset.id], reason: "again" },
-      },
-      { type: "final", text: "Still attached." },
-    ]);
-    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: "user", text: "继续" });
-    await waitForQuiescent(TEST_UID, cid, 6000);
-    const after = (await projection.listContextProjections(TEST_UID, { status: "confirmed" }))
-      .filter((item) => item.authorization === "model_selected");
-    expect(after).toHaveLength(1);
-    const messagesAfterRepeat = await readConversationMessages(cid);
-    expect(messagesAfterRepeat
-      .filter((message) => message?.recall_projection_card?.projectionId === created[0].id)).toHaveLength(1);
-    const repeatFinal = messagesAfterRepeat
-      .find((message) => message?.turn_end === true && message?.text === 'Still attached.');
-    expect(repeatFinal?.projection_receipt).toMatchObject({
-      projectionId: created[0].id,
-      authorization: 'model_selected',
-    });
-  }, 20_000);
-
-  it("revokes a model-selected projection (confirmed → revoked) and refuses other authorizations", async () => {
+    const { getConversationWorkspacePath } = await import("../../../../src/main/features/group_chat/conv_workspace");
+    const from = await spaces.createSpace(TEST_UID, { name: "职场" });
+    const to = await spaces.createSpace(TEST_UID, { name: "教育" });
+    if (!from.ok || !to.ok) throw new Error("space fixture failed");
     const cid = newCid();
-    const state = await import("../../../../src/main/features/group_chat/state");
-    const bus = await import("../../../../src/main/features/group_chat/bus");
-    const asset = await seedCatalogAsset("revoke1");
-
-    _setScript(state.buildGconvSessionId(cid), [
-      {
-        type: "__call_tool__",
-        name: "attach_assets_to_task",
-        input: { assetIds: [asset.id], reason: "attach then revoke" },
-      },
-      { type: "final", text: "Attached." },
-    ]);
-    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: "user", text: "run the audit" });
-    await waitForQuiescent(TEST_UID, cid, 6000);
-
-    const projection = await import("../../../../src/main/features/recall/context-projection");
-    const created = (await projection.listContextProjections(TEST_UID, { status: "confirmed" }))
-      .find((item) => item.authorization === "model_selected");
-    expect(created).toBeTruthy();
-
-    const revoked = await projection.revokeModelSelectedProjection(TEST_UID, created!.id);
-    expect(revoked.status).toBe("revoked");
-    // 撤销后不再参与注入：confirmed 列表里查不到它。
-    expect((await projection.listContextProjections(TEST_UID, { status: "confirmed" }))
-      .some((item) => item.id === created!.id)).toBe(false);
-
-    // 用户自己确认过的投影（user_confirmed）不在这条撤销线上：避免一键撤销掉
-    // 用户明确的决定。
-    const userOwned = await projection.previewContextProjection(TEST_UID, {
-      taskRunId: "turn-userowned01",
-      purpose: "conversation_reply",
-      authorization: "user_confirmed",
-      confirm: true,
+    await chats.createConversation(TEST_UID, {
+      conversationId: cid, title: "接续任务测试", spaceId: from.space.space_id,
     });
-    await expect(projection.revokeModelSelectedProjection(TEST_UID, userOwned.id))
-      .rejects.toThrow("not model-selected");
-  }, 20_000);
+    const originalDir = await getConversationWorkspacePath(TEST_UID, cid);
+    _scripts.set(state.buildGconvSessionId(cid), [[{ type: "final", text: "这是讨论摘要。" }]]);
+    const request = `把当前会话移到『教育』${separator}然后总结这段讨论。`;
+    const submission = { userId: TEST_UID, cid, text: request, submit_request_id: "submit-space-and-summary" };
+    expect(await groupChat.send(submission)).toMatchObject({ ok: true });
+    await waitForQuiescent(TEST_UID, cid);
+    expect(await groupChat.send(submission)).toMatchObject({ ok: true });
+    expect(await chats.conversationSpaceId(TEST_UID, cid)).toBe(to.space.space_id);
+    expect(_recordedCalls).toHaveLength(1);
+    expect(_recordedCalls[0].message).toContain("然后总结这段讨论。");
+    expect(_recordedCalls[0].message).not.toContain("把当前会话移到");
+    expect(_recordedCalls[0].workingDir).toBe(await getConversationWorkspacePath(TEST_UID, cid));
+    expect(_recordedCalls[0].workingDir).not.toBe(originalDir);
+    const history = await chats.getMessages(TEST_UID, cid);
+    expect(history.filter(row => row.from === "user").map(row => row.text)).toEqual([request]);
+    expect(history.filter(row => row.from === "commander" && row.turn_end).map(row => row.text))
+      .toEqual(["这是讨论摘要。"]);
+  });
+
+  it("moves the existing chat on the reported user request and broadcasts the settled binding", async () => {
+    const chats = await import("../../../../src/main/features/chats");
+    const spaces = await import("../../../../src/main/features/spaces");
+    const groupChat = await import("../../../../src/main/features/group_chat");
+    const bus = await import("../../../../src/main/features/group_chat/bus");
+    const { getConversationWorkspacePath } = await import("../../../../src/main/features/group_chat/conv_workspace");
+    const from = await spaces.createSpace(TEST_UID, { name: "职场" });
+    const to = await spaces.createSpace(TEST_UID, { name: "教育" });
+    if (!from.ok || !to.ok) throw new Error("space fixture failed");
+    const cid = newCid();
+    await chats.createConversation(TEST_UID, {
+      conversationId: cid, title: "场景切换测试", spaceId: from.space.space_id,
+    });
+    const oldWorkspace = await getConversationWorkspacePath(TEST_UID, cid);
+    fs.mkdirSync(oldWorkspace, { recursive: true });
+    fs.writeFileSync(path.join(oldWorkspace, "notes.txt"), "carry this file");
+    expect(await chats.conversationSpaceId(TEST_UID, cid)).toBe(from.space.space_id);
+
+    const broadcasts: Array<import("../../../../src/main/features/group_chat/bus").GroupChatMessageBroadcast> = [];
+    bus.setGroupChatMessageBroadcaster(event => broadcasts.push(event));
+    try {
+      const request = "现在不谈职场工作了，我想开始学习英语口语。请根据聊天内容识别学习场景，并自动把这个对话切换到已有的'教育'工作空间。不要创建新空间，不要编辑配置文件，也不要保存认知；如果不能切换，请如实说明。";
+      const submission = { userId: TEST_UID, cid, text: request, submit_request_id: "submit-space-move" };
+      expect(await groupChat.send(submission)).toMatchObject({ ok: true });
+      await waitForQuiescent(TEST_UID, cid);
+      expect(await groupChat.send(submission)).toMatchObject({ ok: true });
+
+      expect(await chats.conversationSpaceId(TEST_UID, cid)).toBe(to.space.space_id);
+      expect((await chats.listSpaceConversations(TEST_UID, from.space.space_id)).map(row => row.conversation_id)).not.toContain(cid);
+      expect(await chats.listSpaceConversations(TEST_UID, to.space.space_id)).toEqual(
+        expect.arrayContaining([expect.objectContaining({ conversation_id: cid })]),
+      );
+      const newWorkspace = await getConversationWorkspacePath(TEST_UID, cid);
+      expect(newWorkspace).not.toBe(oldWorkspace);
+      expect(fs.readFileSync(path.join(newWorkspace, "notes.txt"), "utf8")).toBe("carry this file");
+      expect(await spaces.listReceptionSpacesReadOnly(TEST_UID)).toHaveLength(2);
+      const history = await chats.getMessages(TEST_UID, cid);
+      expect(history.filter(row => row.text === request)).toHaveLength(1);
+      const result = history.find(row => row.from === "commander" && row.turn_end);
+      expect(result).toMatchObject({ text: expect.stringContaining("教育") });
+      expect(broadcasts.filter(event => event.spaceChanged)).toEqual([
+        expect.objectContaining({ cid, msgId: result?.id, turnEnd: true }),
+      ]);
+      expect(_recordedCalls).toEqual([]);
+    } finally {
+      bus.setGroupChatMessageBroadcaster(null);
+    }
+  });
+
+  it.each([
+    { target: "另一个用户的空间", code: "not_found" },
+    { target: "教育工作空间", code: "ambiguous" },
+  ])("keeps the current binding when $target cannot be uniquely resolved", async ({ target, code }) => {
+    const chats = await import("../../../../src/main/features/chats");
+    const spaces = await import("../../../../src/main/features/spaces");
+    const groupChat = await import("../../../../src/main/features/group_chat");
+    const from = await spaces.createSpace(TEST_UID, { name: "职场" });
+    if (!from.ok) throw new Error("space fixture failed");
+    for (const name of ["教育", "教育工作空间"]) {
+      expect(await spaces.createSpace(TEST_UID, { name })).toMatchObject({ ok: true });
+    }
+    expect(await spaces.createSpace("other-user", { name: "另一个用户的空间" })).toMatchObject({ ok: true });
+    const cid = newCid();
+    await chats.createConversation(TEST_UID, { conversationId: cid, title: "切换安全检查", spaceId: from.space.space_id });
+    expect(await groupChat.send({ userId: TEST_UID, cid, text: "把当前会话移到" + target })).toMatchObject({ ok: true });
+    await waitForQuiescent(TEST_UID, cid);
+    expect(await chats.conversationSpaceId(TEST_UID, cid)).toBe(from.space.space_id);
+    expect(await chats.getMessages(TEST_UID, cid)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ from: "commander", turn_end: true, failure_code: "conversation_space_move_" + code }),
+    ]));
+  });
+
+  it("recovers a saved switch request that was interrupted before reaching the turn queue", async () => {
+    const chats = await import("../../../../src/main/features/chats");
+    const spaces = await import("../../../../src/main/features/spaces");
+    const groupChat = await import("../../../../src/main/features/group_chat");
+    const bus = await import("../../../../src/main/features/group_chat/bus");
+    const to = await spaces.createSpace(TEST_UID, { name: "教育" });
+    if (!to.ok) throw new Error("space fixture failed");
+    const cid = newCid();
+    await chats.createConversation(TEST_UID, { conversationId: cid, title: "切换恢复检查" });
+    const submission = {
+      userId: TEST_UID, cid, text: "请把当前会话移到「教育」", submit_request_id: "submit-space-recovery",
+    };
+    bus._setBeforeQueueDispatchForTest(() => {
+      throw Object.assign(new Error("simulated interrupted dispatch"), { code: "TEST_CRASH_AFTER_MESSAGE_APPEND" });
+    });
+    try {
+      expect(await groupChat.send(submission)).toMatchObject({ ok: false });
+      expect(await chats.conversationSpaceId(TEST_UID, cid)).toBeUndefined();
+    } finally {
+      bus._setBeforeQueueDispatchForTest(null);
+    }
+    expect(await groupChat._readSubmitClaim(TEST_UID, cid, submission.submit_request_id)).toMatchObject({
+      conversation_space_move: true,
+    });
+    expect(await groupChat.send(submission)).toMatchObject({ ok: true });
+    await waitForQuiescent(TEST_UID, cid);
+    const history = await chats.getMessages(TEST_UID, cid);
+    expect({ sid: await chats.conversationSpaceId(TEST_UID, cid), replies: history.filter(row => row.from === "commander").map(row => row.text), modelCalls: _recordedCalls.length })
+      .toEqual({ sid: to.space.space_id, replies: [expect.stringContaining("教育")], modelCalls: 0 });
+    expect((await chats.getMessages(TEST_UID, cid)).filter(row => row.from === "user")).toHaveLength(1);
+  });
+
+  it.each([
+    "请解释「已准备。把当前会话移动到教育工作空间。」的含义。",
+    "请不要把这个对话切换到已有的「教育」工作空间。",
+    "把这个对话切换到已有的「教育」工作空间。不要切换了。",
+    "怎么把当前会话移动到教育工作空间？",
+    "我们想开始学英语口语。",
+  ])("treats %s as ordinary chat text", async (text) => {
+    const { parseConversationSpaceMove } = await import("../../../../src/main/features/group_chat/conversation-space-change");
+    expect(parseConversationSpaceMove(text)).toBeUndefined();
+  });
 });
 
-describe("group_chat bus integration › experience catalog hint ", () => {
-  it("并列注入资产与经验两段目录，且互不污染：资产块零经验条目、经验块零资产条目、正文不硬注入", async () => {
-    const cid = newCid();
-    const state = await import("../../../../src/main/features/group_chat/state");
-    const bus = await import("../../../../src/main/features/group_chat/bus");
-    // 一条在用资产（资产目录可见）+ 一条同类型经验（"报告"命中消息文本的任务类型）。
-    const candidates = await import("../../../../src/main/features/recall/candidate-service");
-    const candidate = await createNightlyCandidateFixture(TEST_UID, {
-      judgment: "Report asset: lead with the conclusion, then evidence.",
-      summary: "report-first rule",
-      suggestedType: "rule",
-      suggestedScope: "review",
-      sourceRefs: [{ kind: "execution", id: "exec-exp-catalog" }],
-    });
-    await candidates.promoteRecallCandidate(TEST_UID, candidate.id, { actor: "user" });
-    const experienceService = await import("../../../../src/main/features/recall/experience-service");
-    const now = new Date().toISOString();
-    await experienceService.createExperience(TEST_UID, {
-      id: "exp-bus-catalog1",
-      source: {
-        episodeId: "kse-exp-bus-catalog1",
-        taskGoal: "写竞品调研报告",
-        taskType: "report",
-        taskStatus: "confirmed",
-      },
-      experienceType: "lesson",
-      title: "报告先给结论再给依据",
-      body: "报告类经验正文：经验正文只应经 read_task_experience 自取，不得硬注入提示词。",
-      scope: "report",
-      verification: { state: "confirmed", outcome: "better_than_expected", deltaR: 0.3, confidence: 0.8 },
-      evidenceRefs: [{ kind: "conversation", id: "conv-exp-bus-1" }],
-      learningProvenance: {
-        projectionId: "prj-exp-bus-1",
-        episodeId: "kse-exp-bus-catalog1",
-        ruleRefs: [],
-        attribution: "execution_gap",
-      },
-      status: "active",
-      createdAt: now,
-      updatedAt: now,
-    });
 
-    _setScript(state.buildGconvSessionId(cid), [{ type: "final", text: "done" }]);
-    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: "user", text: "写一份竞品调研报告" });
-    await waitForQuiescent(TEST_UID, cid, 6000);
-
-    const commanderCall = [..._recordedCalls].reverse().find((c) => c.sid === state.buildGconvSessionId(cid));
-    expect(commanderCall).toBeTruthy();
-    const prompt = String(commanderCall!.systemPrompt || "");
-    // 两段目录都在、并列追加（资产块在前，经验块在后）。
-    const assetIdx = prompt.indexOf("Asset catalog");
-    const expIdx = prompt.indexOf("Experience catalog");
-    expect(assetIdx).toBeGreaterThan(-1);
-    expect(expIdx).toBeGreaterThan(assetIdx);
-    // 互不污染：资产块里零经验条目、经验块里零资产条目（各自只含自家引用前缀）。
-    const assetBlock = prompt.slice(assetIdx, expIdx);
-    const expBlock = prompt.slice(expIdx);
-    expect(assetBlock).not.toContain("[exp:");
-    expect(expBlock).not.toContain("[asset:");
-    // 模型能看见经验清单（单行条目），但正文仍需自取。
-    expect(expBlock).toContain("[exp:exp-bus-catalog1]");
-    expect(expBlock).toContain("read_task_experience");
-    expect(prompt).not.toContain("报告类经验正文：经验正文只应经");
-    // 资产那条仍在资产块里（资产目录不受经验接入影响）。
-    expect(assetBlock).toContain("[asset:");
-  }, BUS_TEST_TIMEOUT_MS);
-});

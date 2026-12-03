@@ -3,6 +3,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+vi.mock('../../../../src/main/features/cognition/ontology/semantic-candidates', () => ({
+  rankOntologyRuleCandidates: async () => ({ candidates: [], degraded: false }),
+}));
+
 let root: string;
 let previousRoot: string | undefined;
 const userId = 'ontology-access-promotion-user';

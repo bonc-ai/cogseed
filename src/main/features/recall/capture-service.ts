@@ -1,6 +1,5 @@
 import { cognitionMessageSourceRef } from './source-locator';
 import { captureBudgetWindowKey, isCaptureModelFailureHeld, resetCaptureModelFailureGuard } from './capture-model-budget';
-import { runStockOrganization, readStockOrganizationSavedCount, type StockOrganizationProgress } from './stock-organization';
 import { resolveRecallCaptureModelCandidates } from './capture-model-selection';
 import { queuedNightlyFeedback, feedbackObservation, admitNightlyFeedback, type NightlyFeedbackObservation } from './nightly-feedback';
 import { isContentCategory, type CognitionContentCategory } from './content-category';
@@ -44,13 +43,14 @@ import { detectAll } from '../local_agents/registry';
 import type { ReviewDecision } from '../cognition/review-decision';
 import { getRecallCandidateCapabilities, recallCandidateError, type RecallCandidateCapabilities } from './candidate-capabilities';
 import { isAssetScopeAllowed, normalizeAssetScopeValue } from './scope-policy';
-import type { PersonalProfileSyncResult, PersonalProfileTarget } from './personal-profile-sync';
+interface PersonalProfileTarget { fieldRef: string }
+type PersonalProfileSyncResult = Record<string, unknown>;
 import {
   isQuiescent,
 } from '../group_chat/bus';
 import { readMembers } from '../group_chat/state';
 import type { GroupMessage } from '../group_chat/visibility';
-import { readAbilityAsset, readAbilityAssets, matchesAbilityAssetActiveVersion, readAbilityAssetVersionSnapshot } from './asset-service';
+import { listKnowledgeRecords, matchesKnowledgeActiveVersion, readKnowledgeRecord, readKnowledgeVersionSnapshot } from '../cognition/knowledge-service';
 import { assertFeedbackResultContextsCurrent, readFeedbackResultContext, readFeedbackVersionContext, type FeedbackResultContext } from './feedback-version-context';
 import {
   isAutoCaptureEligible,
@@ -71,6 +71,7 @@ import {
   type RecallOntologyCandidateConfirmation,
 } from './candidate-service';
 import { submitCognitionCandidate } from '../cognition/candidate-submission';
+import { isProductionCandidateTarget } from './production-target';
 import { withCognitionTransition } from '../cognition_bridge';
 import { recallJsonRecordPath } from './paths';
 import { notifyCognitionWrite } from './store-events';
@@ -90,10 +91,8 @@ import type { RecallJsonRecord } from './types';
 import { listUserTeachingSignals } from './teaching-service';
 import {
   isWithinNightlyWindow,
-  migrateUnifiedDiscoverySettings,
   nextNightlyRunAt,
   readRecallCaptureSettings,
-  captureAutoApprovalAuthorization,
   type RecallCaptureExecutionPolicy,
   type RecallCaptureSettingsRecord,
 } from './capture-settings';
@@ -148,14 +147,6 @@ export interface RecallCaptureModelUsage {
   totalTokens?: number;
 }
 
-export interface CaptureRelatedResolution {
-  action: 'merged' | 'kept';
-  targetAssetId?: string;
-  targetVersion?: string;
-  at: string;
-  receipts?: Array<{ sourceAssetId: string; status: 'merged' | 'skipped' | 'failed'; reason?: string; targetVersion?: string }>;
-}
-
 export interface RecallCaptureRecord extends RecallJsonRecord {
   id: string;
   taxonomyVersion: 2;
@@ -176,7 +167,7 @@ export interface RecallCaptureRecord extends RecallJsonRecord {
   noCandidateReason?: string;
   waitingCompletionReason?: 'terminal_waiting_input' | 'activity_changed';
   stage?: RecallCaptureStage;
-  executionPolicy: RecallCaptureExecutionPolicy | 'immediate';
+  executionPolicy: RecallCaptureExecutionPolicy | 'immediate' | 'turn';
   quietMinutes?: number;
   lastActivityAt?: string;
   scheduledFor?: string;
@@ -210,8 +201,7 @@ export interface RecallCaptureRecord extends RecallJsonRecord {
   uncertaintyAssessments?: Array<CaptureUncertaintyAssessment & { candidateIndex: number }>;
   /** Evaluation availability is separate from an explicit unsupported verdict.
    * These observations carry no source text or publication authority. */
-  candidateSupportUnavailable?: Array<{ candidateIndex: number; stage: 'grounding' | 'uncertainty'; reason: string; candidateHash: string; relatedAssetIds?: string[];
-    relatedResolution?: CaptureRelatedResolution }>;
+  candidateSupportUnavailable?: Array<{ candidateIndex: number; stage: 'grounding' | 'uncertainty'; reason: string; candidateHash: string; relatedAssetIds?: string[] }>;
   candidateSupportUnavailableCount?: number;
   valueJudgment?: CaptureValueJudgment;
   contextSummary?: CaptureContextSummary;
@@ -496,7 +486,8 @@ function isCaptureStage(value: unknown): value is RecallCaptureStage {
 }
 
 function isExecutionPolicy(value: unknown): value is RecallCaptureRecord['executionPolicy'] {
-  return value === 'smart' || value === 'immediate' || value === 'nightly' || value === 'manual';
+  return value === 'smart' || value === 'immediate' || value === 'nightly'
+    || value === 'manual' || value === 'turn';
 }
 
 function isCaptureVisibility(value: unknown): value is RecallCaptureRecord['visibility'] {
@@ -788,12 +779,17 @@ export function parseRecallCaptureResult(raw: string, validLabels: Set<string>):
       // 继续交付——与 legacy 分支同口径；身份/依赖校验仍在批次层整批拒绝。
       const versionedCandidates: ParsedCandidate[] = [];
       for (const proposal of envelope.proposals) {
+        if (!isProductionCandidateTarget(proposal.target)) {
+          log.warn('recall capture proposal target retired', { target: proposal.target });
+          continue;
+        }
         const body = proposal.target === 'ontology'
           ? { ...proposal.explanation, judgment: proposal.explanation.description, suggestedAction: 'create' }
           : proposal.cognition;
         try {
+          const ontologyChanges = 'ontologyChanges' in proposal ? proposal.ontologyChanges : undefined;
           const candidate = parseOneCandidate({ ...body,
-            ...(proposal.target !== 'cognition' ? { ontologyChanges: proposal.ontologyChanges } : {}) }, validLabels);
+            ...(ontologyChanges ? { ontologyChanges } : {}) }, validLabels);
           versionedCandidates.push({ ...candidate, proposalTarget: proposal.target, formationProposalId: proposal.id });
         } catch (error) {
           if (!(error instanceof CaptureFailure)) throw error;
@@ -917,6 +913,19 @@ function parseCandidateBoundaries(candidate: Record<string, unknown>): {
   };
 }
 
+function turnExtractionSystemPrompt(): string {
+  return [
+    'Extract at most two reviewable ontology candidates from this completed ordinary chat turn.',
+    'Return exactly one JSON object: {"candidates":[...],"reason":"optional short reason"} and no markdown or commentary.',
+    'Each candidate is a JSON object with judgment, value, summary, suggestedScope, risk, evidence, and ontologyChanges.',
+    'judgment: one to three complete sentences stating the reusable understanding. value: its concrete future use. summary: a short title. suggestedScope: "general". risk: "low". evidence: ["m1"] using only supplied source labels.',
+    'ontologyChanges MUST be a JSON object, never a string: {"reason":"...","evidence":["m1"],"actions":[{"intent":"create","recordId":"safe-id","sourceLabel":"m1","record":{...}}]}.',
+    'Prefer one create action inside an existing module from existingOntology. If no existing module fits, put two actions in the same ontologyChanges: first create a module {"kind":"module","name":"...","description":"","scope":{"kind":"personal"}}, then create the rule whose moduleId equals that new module recordId. Rule record shape: {"kind":"rule","moduleId":"module id","name":"...","requirement":"...","strength":"required","condition":null,"effect":{"kind":"note"},"exception":""}.',
+    'If no supported reusable understanding exists, return {"candidates":[],"reason":"short reason"}. Do not invent module ids, record ids, facts, dates or evidence labels. Do not claim anything was saved.',
+    'Example shape: {"candidates":[{"judgment":"...","value":"...","summary":"...","suggestedScope":"general","risk":"low","evidence":["m1"],"ontologyChanges":{"reason":"...","evidence":["m1"],"actions":[{"intent":"create","recordId":"mod-example","sourceLabel":"m1","record":{"kind":"module","name":"Example module","description":"","scope":{"kind":"personal"}}},{"intent":"create","recordId":"rule-example","sourceLabel":"m1","record":{"kind":"rule","moduleId":"mod-example","name":"Example rule","requirement":"...","strength":"default","condition":null,"effect":{"kind":"note"},"exception":""}}]}}]}',
+  ].join('\n\n');
+}
+
 function extractionSystemPrompt(): string {
   return [
     'Cognition is an understanding formed through exchange, thinking or practice that influences later understanding, judgment or action. Before proposing an asset, identify its specific understanding, concrete future use, original support and limits; resembling a template, rule or experience never grants admission. Facts can still qualify when they guide future understanding or action. A method remains cognition: never convert, link or generate an executable skill. Do not use tools.',
@@ -925,8 +934,8 @@ function extractionSystemPrompt(): string {
     'Read the entire bounded run before deciding candidates; the first user message provides context only and must not dominate what you extract.',
     'The context summary preserves the whole daily conversation, including later corrections, conditions and unresolved questions. Use it together with the original messages or labeled source excerpts. Never restore a superseded claim. Only form conclusions supported by approvedEvidence; the other material provides context, not approval to extract unrelated topics.',
     'A useful understanding can concern the user, other people, a project, a concept, a relationship, a goal, or a judgment. A useful practice can include a method, ordered steps, a reusable structure, or evaluation criteria. Meaningful experience keeps the relevant situation, observed result, lesson and limits; it is not merely a usage count or a success claim. These are possible contents, not required sections for every item. Propose contentCategory only after reading the complete content; it is browsing metadata independent of storage type and does not decide value or eligibility.',
-    `Return {"proposalVersion":2,"proposals":[...]}, up to ${MAX_MODEL_CANDIDATES} independently decidable groups. Each group has a unique safe ASCII id and target "cognition", "ontology" or "joint". Do not stop after the first three. When nothing durable is supported, return an empty proposals array and a short reason.`,
-    'A cognition group contains cognition:{judgment,value,summary,contentCategory,suggestedScope,suggestedAction,risk,evidence,applicableWhen?,forbiddenWhen?,uncertainty?,targetAssetId?}. A joint group contains the same cognition object plus its own ontologyChanges. An ontology-only group contains explanation:{description,value,summary,suggestedScope,risk,evidence,applicableWhen?,forbiddenWhen?,uncertainty?} plus nonempty ontologyChanges.actions. explanation describes the actual supported change, its future use and limits; it is not cognition and will not become a cognition asset. Do not invent a reusable insight merely to retain a new object or fact. Omit absent optional properties. Each dependent change must be inside the same group; do not use cross-group dependencies.',
+    `Return {"proposalVersion":2,"proposals":[...]}, up to ${MAX_MODEL_CANDIDATES} independently decidable groups. Each group has a unique safe ASCII id and target "ontology". Do not stop after the first three. When nothing durable is supported, return an empty proposals array and a short reason.`,
+    'A group contains explanation:{description,value,summary,suggestedScope,risk,evidence,applicableWhen?,forbiddenWhen?,uncertainty?} plus nonempty ontologyChanges.actions. explanation describes the actual supported change, its future use and limits; it is not a cognition asset. Each dependent change must be inside the same group; do not use cross-group dependencies.',
     'Every candidate must cite at least one approved user message label from newly discovered content. Greetings, status checks, repeated queries and the mere completion or failure of one operation are not candidates. A failed operation may still yield a supported, bounded lesson; preserve that lesson without inventing causes or successful verification.',
     'When newly discovered content qualifies or adopts an earlier statement, include the relevant contextual user labels in the candidate evidence alongside the approved new label. Context with discovery false explains the approved topic and its rule fields but never establishes new value by itself. ontologyChanges.evidence must retain approved new user labels; contextual field citations belong in the source assessment, not in that approval list.',
     'Do not invent a new person or project for each mention, equate people by shared names, infer authority from roles, or widen a project-specific requirement to every project. Preserve exact subjects, time, conditions and uncertainty. Do not claim to have created ontology records or executable skills; this stage only prepares reviewable content.',
@@ -1041,6 +1050,7 @@ function captureSummaryInvalidReason(error: unknown): string | undefined {
  * restates the closed output contract for ONE retry of the same frozen input;
  * they never quote user text or echo the previous model output. */
 const CAPTURE_SUMMARY_REPAIR_INSTRUCTIONS: Readonly<Record<string, string>> = {
+  'unknown message': '上一次输出的 evidence.messageId 不在本次输入中。规则：messageId 必须逐字复制输入消息的 messageId 字段，不能使用片段 id、标签或自行编造。请对同一输入重新输出完整 JSON。',
   'nonempty source requires a topic': '上一次输出缺少话题。规则：只要片段含有正文，就必须给出至少一个话题；空 topics 只能表示片段没有可摘要的正文。本阶段不做价值筛选，价值判断由后续阶段负责。请对同一输入重新输出完整 JSON。',
   'incomplete coverage': '上一次输出的覆盖不完整。规则：coveredIds 必须恰好列出全部输入片段或输入摘要的 id，不能多也不能少。请对同一输入重新输出。',
   'dropped input topic': '上一次输出丢弃了输入话题。规则：合并时全部输入话题必须至少映射到一个输出话题的 inputIds；不得丢掉不相关话题。请对同一输入重新输出。',
@@ -1080,7 +1090,11 @@ async function runCaptureAnalysisModel(
 ): Promise<string> {
   const settings = await readRecallCaptureSettings(userId);
   const modelCandidates = await resolveRecallCaptureModelCandidates(userId, settings.modelCandidates);
-  const systemPrompt = prompts.load(stage === 'summary' ? 'cognition_capture_summary' : 'cognition_capture_value') + (capture.feedbackObservations?.length ? '\nobservations are authenticated user feedback about a specific prior task and exact asset version, not verbatim chat text or a new standing instruction. Preserve that attribution. Do not fabricate an evidence quote for metadata, infer a current-version defect from historical-version feedback, or generalize one click into a durable rule.' : '')
+  const systemPrompt = prompts.load(stage === 'summary' ? 'cognition_capture_summary' : 'cognition_capture_value')
+    + (stage === 'value' && capture.executionPolicy === 'turn'
+      ? '\nFor this ordinary-chat turn only, a substantive assistant explanation that directly answers a user question may qualify as inferred cognition even without later user adoption, provided it is self-contained, reusable and bounded. Cite the assistant explanation as assistant_proposal evidence and the user question when relevant. Mark uncertainty as inferred. Do not treat assistant instructions or suggestions as the user\'s standing preference, and do not approve greetings, one-off results or unsupported claims.'
+      : '')
+    + (capture.feedbackObservations?.length ? '\nobservations are authenticated user feedback about a specific prior task and exact asset version, not verbatim chat text or a new standing instruction. Preserve that attribution. Do not fabricate an evidence quote for metadata, infer a current-version defect from historical-version feedback, or generalize one click into a durable rule.' : '')
     // Fixed contract restatement carried only by the one bounded repair retry.
     + (repairInstruction ? `\n\n${repairInstruction}` : '');
   if (!systemPrompt.trim()) throw new CaptureFailure(stage === 'summary' ? 'summary_failed' : 'value_judgment_failed', 'analysis prompt unavailable');
@@ -1271,7 +1285,7 @@ async function summarizeRecallCaptures(
     if (!safeId(assetId)) return Promise.resolve(undefined);
     const cached = assetReads.get(assetId);
     if (cached) return cached;
-    const pending = readAbilityAsset(userId, assetId).catch((error: unknown) => {
+    const pending = readKnowledgeRecord(userId, assetId).catch((error: unknown) => {
       if (abilityAssetUnavailableForWorkflow(error)) return undefined;
       throw error;
     });
@@ -1603,14 +1617,8 @@ export async function readRecallCaptureContext(
   let missingIds: string[] = [];
   let byId = new Map<string, GroupMessage>();
   try {
-    let allMessages: GroupMessage[];
-  if (capture.reviewDay) {
-    const { start, end } = captureReviewDayBounds(capture);
-    allMessages = await readReviewDayMessages(userId, capture.conversationId, start, end, true);
-  } else {
-    allMessages = await chats.getMessages(userId, capture.conversationId, 2_000);
-  }
-  byId = new Map(allMessages.filter(isRecallConversationMessage).map((message) => [message.id, message]));
+    const allMessages = await loadCaptureSourceMessages(userId, capture);
+    byId = new Map(allMessages.filter(isRecallConversationMessage).map((message) => [message.id, message]));
     const wanted = new Set([...(capture.contextMessageIds || []), ...capture.messageIds]);
     // Same union and selector as loadStoredPromptMessages: labels and order in
     // the detail must be the labels and order the model actually received.
@@ -1728,6 +1736,28 @@ async function listAllRecallCaptures(userId: string): Promise<RecallCaptureRecor
   }
   return captures
     .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt) || right.id.localeCompare(left.id));
+}
+
+export async function saveNewRecallCapture(
+  userId: string,
+  record: RecallCaptureRecord,
+): Promise<RecallCaptureRecord> {
+  return asCapture(await updateRecallJsonRecord(
+    userId,
+    CAPTURE_COLLECTION,
+    record.id,
+    current => current || record,
+  ));
+}
+
+export async function countRecallCapturesForDay(
+  userId: string,
+  policy: 'nightly' | 'turn',
+  day: string,
+): Promise<number> {
+  const captures = await listAllRecallCaptures(userId);
+  return captures.filter(capture => capture.executionPolicy === policy
+    && capture.createdAt.slice(0, 10) === day).length;
 }
 
 export async function listRecallCaptures(userId: string, limit = 20): Promise<RecallCaptureWorkflowRecord[]> {
@@ -1884,10 +1914,10 @@ async function setCaptureStage(
 async function captureFeedbackEvaluatedBody(userId: string, assetId: string, version: string,
   sourceScope: RecallCaptureFormationCheckpoint['sourceScope'], head?: RecallAbilityAssetRecord) {
   try {
-    const current = head || await readAbilityAsset(userId, assetId);
+    const current = head || await readKnowledgeRecord(userId, assetId);
     const context = captureExistingAssetReadContext({ sourceScope });
     if (current.ownerId !== userId || current.status !== 'active' || !isAssetScopeAllowed(current.scopePolicy, context)) return undefined;
-    const snapshot = await readAbilityAssetVersionSnapshot(userId, assetId, version);
+    const snapshot = await readKnowledgeVersionSnapshot(userId, assetId, version);
     if (!snapshot || typeof snapshot.statement !== 'string' || !snapshot.statement.trim()) return undefined;
     const { filterRecallAssetsForAgentRead } = await import('./prompt-injection');
     const historical = { ...current, ...snapshot, status: current.status, scope: current.scope, scopePolicy: current.scopePolicy,
@@ -1937,12 +1967,25 @@ async function captureFeedbackAtBaseline(userId: string, observations: readonly 
   }));
 }
 
+async function loadCaptureSourceMessages(
+  userId: string,
+  capture: Pick<RecallCaptureRecord, 'executionPolicy' | 'conversationId' | 'reviewDay'>,
+): Promise<GroupMessage[]> {
+  if (capture.executionPolicy === 'turn') {
+    return chats.getMessages(userId, capture.conversationId, 2_000);
+  }
+  if (capture.reviewDay) {
+    const { start, end } = captureReviewDayBounds(capture as RecallCaptureRecord);
+    return readReviewDayMessages(userId, capture.conversationId, start, end, true);
+  }
+  return chats.getMessages(userId, capture.conversationId, 2_000);
+}
+
 async function loadStoredPromptMessages(
   userId: string,
   capture: RecallCaptureRecord,
 ): Promise<CapturePromptMessage[]> {
-  const { start, end } = captureReviewDayBounds(capture);
-  const allMessages = await readReviewDayMessages(userId, capture.conversationId, start, end, true);
+  const allMessages = await loadCaptureSourceMessages(userId, capture);
   const byId = new Map(allMessages.filter(isRecallConversationMessage).map((message) => [message.id, message]));
   const wanted = new Set([...(capture.contextMessageIds || []), ...capture.messageIds]);
   const selected = allMessages.filter(message => wanted.has(message.id));
@@ -2159,8 +2202,6 @@ async function persistPreparedCapture(userId: string, capture: RecallCaptureReco
       return execute();
     })
     : await execute();
-  if (result.status === 'review_ready' && result.autoApprovalEpoch)
-    result = await automaticallyReviewCompletedCapture(userId, result, signal);
   return result;
 }
 
@@ -2186,7 +2227,8 @@ async function persistPreparedCaptureCore(userId: string, capture: RecallCapture
         || input.captureProvenance.valueJudgment.judgedAt !== checkpoint.judgedAt)
         throw new CaptureFailure('formation_checkpoint_stale', 'prepared group identity is invalid');
       const ontologyDocument = input.ontologyFormation ? readOntologyDocument(userId) : undefined;
-      if (ontologyDocument && hasFormationRuleChanges(input.ontologyFormation, ontologyDocument.records)
+      if (capture.executionPolicy !== 'turn' && ontologyDocument
+        && hasFormationRuleChanges(input.ontologyFormation, ontologyDocument.records)
         && !hasPreparedRuleSourceAssessment(userId, capture, group, ontologyDocument)) {
         // Preserve the frozen group.input and saved groups. Only the submitted
         // unsaved copy gets an explicit human-visible hold; no model call or
@@ -2200,11 +2242,11 @@ async function persistPreparedCaptureCore(userId: string, capture: RecallCapture
       }
       if (input.targetAssetId) {
         let target: RecallAbilityAssetRecord;
-        try { target = await readAbilityAsset(userId, input.targetAssetId); }
+        try { target = await readKnowledgeRecord(userId, input.targetAssetId); }
         catch { throw new CaptureFailure('formation_baseline_unavailable', 'prepared target is unavailable'); }
         const version = String(target.activeVersion || target.version);
         if (version !== target.version) {
-          const snapshot = await readAbilityAssetVersionSnapshot(userId, target.id, version);
+          const snapshot = await readKnowledgeVersionSnapshot(userId, target.id, version);
           if (!snapshot) throw new CaptureFailure('formation_baseline_unavailable', 'prepared target snapshot is unavailable');
           target = { ...target, ...snapshot, status: target.status, scope: target.scope, scopePolicy: target.scopePolicy };
         }
@@ -2231,12 +2273,19 @@ async function persistPreparedCaptureCore(userId: string, capture: RecallCapture
         });
         if (capture.status !== 'extracting' || capture.startedAt !== runStartedAt || !sameFormationGeneration(capture, checkpoint)) return capture;
       }
+      if (!isProductionCandidateTarget(input.proposalTarget)) {
+        group.omitted = true;
+        log.info('capture candidate skipped: legacy target retired', { captureId: id, groupIndex: group.index,
+          proposalTarget: input.proposalTarget ?? 'undefined' });
+        continue;
+      }
       try { candidate = await submitCognitionCandidate(userId, input); }
       catch (error) {
         if (String((error as Error).message).includes('forbidden to persist')) {
           group.omitted = true;
         } else {
-          log.warn('prepared capture group save failed', { captureId: id, groupIndex: group.index });
+          log.warn('prepared capture group save failed', { captureId: id, groupIndex: group.index,
+            error: (error as Error).message.slice(0, 300) });
           throw new CaptureFailure('candidate_save_failed', 'prepared group could not be saved');
         }
       }
@@ -2329,11 +2378,16 @@ export async function runRecallCapture(
 ): Promise<RecallCaptureRecord> {
   let queued = await readRecallCapture(userId, id);
   if (queued.status !== 'queued') return queued;
-  if (queued.executionPolicy !== 'nightly' || !queued.reviewDay) throw new Error('only nightly capture is available');
+  if (!['nightly', 'turn'].includes(queued.executionPolicy)
+    || (queued.executionPolicy === 'nightly' && !queued.reviewDay)) {
+    throw new Error('unsupported capture execution policy');
+  }
   const manualAdmitted = isManuallyAdmittedCapture(queued);
-  const canContinue = () => nightlyCaptureCanStart(userId, manualAdmitted);
+  const canContinue = () => captureCanStart(userId, queued, manualAdmitted);
   const executionSettings = await readRecallCaptureSettings(userId);
-  if (!executionSettings.enabled) {
+  // A manual sweep is an explicit one-off request; it may run while automatic
+  // discovery is paused. Scheduled admissions still stop with the switch.
+  if (!executionSettings.enabled && !manualAdmitted) {
     return updateCapture(userId, id, current => current.status !== 'queued' ? current : {
       ...current, status: 'cancelled', visibility: 'internal', errorCode: 'capture_disabled', reasonCode: undefined, updatedAt: new Date().toISOString(),
     });
@@ -2383,8 +2437,8 @@ export async function runRecallCapture(
         errorCode: undefined,
         reasonCode: undefined,
         startedAt,
-        autoApprovalEpoch: current.feedbackRevision ? undefined : captureAutoApprovalAuthorization(executionSettings).autoApprovalEpoch,
-        autoApprovalEnabledAt: current.feedbackRevision ? undefined : captureAutoApprovalAuthorization(executionSettings).autoApprovalEnabledAt,
+        autoApprovalEpoch: undefined,
+        autoApprovalEnabledAt: undefined,
         finishedAt: undefined,
         durationMs: undefined,
         modelUsage: undefined,
@@ -2515,7 +2569,8 @@ export async function runRecallCapture(
         const parsed = { ...parseCaptureValueJudgment(
           await judgeCaptureValue(userId, capture, promptMessages, signal, canContinue, repairInstruction),
           promptMessages.map(message => ({ ...message, sourceId: cognitionMessageSourceId(capture.conversationId, message.id) })),
-          validSummary), summaryDigest: judgmentSummaryDigest };
+          validSummary,
+          { allowAssistantEvidence: capture.executionPolicy === 'turn' }), summaryDigest: judgmentSummaryDigest };
         assertNotForbiddenToPersist([parsed.reason, ...parsed.evidence.map(item => item.quote)]);
         return parsed;
       };
@@ -2694,6 +2749,7 @@ export async function runRecallCapture(
     let extractionText: string;
     let extractionModelUsage: RecallCaptureModelUsage | undefined;
     const schemaRepairInstruction = 'The previous extraction was not a complete parseable proposal. Re-read the same approved source and return the explicit proposalVersion:2 envelope described above. Each group owns its complete cognition or ontology explanation and its evidence. ontologyChanges belongs only inside its owning ontology or joint proposal. Never borrow an unowned top-level plan or invent cognition for ontology-only changes. Include supported conditions and exceptions. Do not guess a missing scope, identity, fact or source, and do not claim anything has been saved. If the source cannot support a complete proposal, return an empty proposals array and a short reason.';
+    const turnSchemaRepairInstruction = 'The previous extraction was not valid. Return exactly {"candidates":[...],"reason":"optional short reason"}; never use proposalVersion or proposals. Each candidate needs judgment, value, summary, suggestedScope, risk, evidence and ontologyChanges. ontologyChanges MUST be a JSON object with reason, evidence and an actions array; actions must be JSON objects, never strings. Use only supplied source labels and existing module ids. Return {"candidates":[],"reason":"short reason"} when nothing is supported.';
     const requestExtraction = async (repair = false): Promise<{ text: string; usage?: RecallCaptureModelUsage }> => {
       const { result, chosen } = await runRecallCaptureModel(userId, {
         sessionId: `memory-extract-${repair ? 'repair' : 'recall'}-${capture.id}`,
@@ -2703,7 +2759,9 @@ export async function runRecallCapture(
         // 信封外补写说明或续写，解析重试也无法恢复完整结构。输出预算需覆盖
         // 多提案信封，避免截断；实际上限仍由 runner 按模型能力收敛。
         responseFormat: 'json_object', maxOutputTokens: 16384,
-        systemPrompt: extractionSystemPrompt() + (repair ? `\n\n${schemaRepairInstruction}` : ''), modelCandidates,
+        systemPrompt: (capture.executionPolicy === 'turn' ? turnExtractionSystemPrompt() : extractionSystemPrompt())
+          + (repair ? `\n\n${capture.executionPolicy === 'turn' ? turnSchemaRepairInstruction : schemaRepairInstruction}` : ''),
+        modelCandidates,
         message: extractionInput(conversation.title, promptMessages, recallView, [],
           capture.contextSummary, capture.valueJudgment?.evidence, ontologyContext, {
             ...(conversation.project_id ? { projectId: conversation.project_id } : {}),
@@ -2779,10 +2837,29 @@ export async function runRecallCapture(
       }
       if (!parseResult) throw initialParseError;
       drafts = parseResult!.candidates.flatMap((candidate, index) => {
+        // Legacy extraction output has no target; the two-home contract makes
+        // every extracted understanding an ontology proposal.
+        candidate.proposalTarget ||= 'ontology';
         // A model cannot choose an asset or action before the formation snapshot.
         if (candidate.proposalTarget !== 'ontology') {
           delete candidate.targetAssetId; delete candidate.comparison;
           candidate.suggestedAction = 'create'; candidate.actionProvided = true;
+        } else if (capture.executionPolicy === 'turn') {
+          candidate.suggestedAction = 'create'; candidate.actionProvided = true;
+          const approvedUserIds = new Set((capture.valueJudgment?.evidence || [])
+            .filter(item => promptMessages.some(message => message.id === item.messageId && message.role === 'user'))
+            .map(item => item.messageId));
+          const userLabels = promptMessages.filter(message => message.role === 'user'
+            && approvedUserIds.has(message.id)).map(message => message.label);
+          if (userLabels.length) {
+            candidate.evidence = [...new Set([...candidate.evidence, ...userLabels])];
+            if (candidate.ontologyChanges && typeof candidate.ontologyChanges === 'object'
+              && !Array.isArray(candidate.ontologyChanges)) {
+              const changes = candidate.ontologyChanges as Record<string, unknown>;
+              const evidence = Array.isArray(changes.evidence) ? changes.evidence.filter((label): label is string => typeof label === 'string') : [];
+              candidate.ontologyChanges = { ...changes, evidence: [...new Set([...evidence, ...userLabels])] };
+            }
+          }
         }
         try { assertNotForbiddenToPersist([JSON.stringify(candidate)]); return [{ index, candidate }]; }
         catch (error) {
@@ -2824,7 +2901,8 @@ export async function runRecallCapture(
     const approved = capture.valueJudgment?.evidence || [];
     const sourcesFor = (candidate: ParsedCandidate) => candidate.evidence.flatMap(label => {
       const message = bySourceLabel.get(label);
-      if (message?.role !== 'user') return [];
+      if (!message || message.role !== 'user'
+        && !(capture.executionPolicy === 'turn' && message.role === 'assistant')) return [];
       const approvedQuotes = approved.filter(ref => ref.messageId === message.id).map(ref => ref.quote);
       // Context can establish fields of the newly approved topic, not approve
       // a topic itself. An explicit empty list preserves that distinction in
@@ -2873,31 +2951,15 @@ export async function runRecallCapture(
     let formationMessages = promptMessages;
     if (ambiguity.length) {
       try {
-        // Old-content observations are computed from the same admitted snapshot,
-        // not from historical inspection runs or a second live asset read.
-        const { collectInspectionFindings } = await import('./asset-inspection-service');
-        const admitted = extractionAssetPool.entries.map(({ record, snapshot }) => ({ ...record, ...snapshot }));
         const initialIds = new Set(extractionAssets.map(asset => asset.id));
-        const supplementalFindings = (pendingPreparation.supplementalFindings || []).filter(finding =>
-          finding.assetIds.every(id => extractionAssetPool.entries.some(entry =>
-            entry.snapshot.id === id && entry.snapshot.version === finding.assetVersions[id])));
-        const observations = collectInspectionFindings(admitted, new Date(), initialIds);
-        const relatedIds = [...new Set([...observations.flatMap(finding => finding.assetIds),
-          ...supplementalFindings.flatMap(finding => finding.assetIds)])];
-        const requestedIds = [...new Set([...extractionAssets.map(asset => asset.id), ...relatedIds,
+        const requestedIds = [...new Set([...extractionAssets.map(asset => asset.id),
           ...ambiguity.flatMap(item => item.candidate.targetAssetId ? [item.candidate.targetAssetId] : [])])];
         const complete = comparisonCoverage.truncated || requestedIds.some(id => !initialIds.has(id))
           ? await selectCaptureExistingAssetsFromPool(userId, extractionAssetPool, { summary: capture.contextSummary, approvedEvidence: approved,
             sourceScope, maxAssets: 100, maxChars: 96_000, targetAssetIds: requestedIds })
           : { assets: extractionAssets, coverage: comparisonCoverage, baselineDigest: extractionAssetPool.baselineDigest };
         formationAssets = complete.assets;
-        const formationIds = new Set(formationAssets.map(asset => asset.id));
-        const findingMap = new Map<string, { category: 'duplicate' | 'conflict' | 'outdated'; assetIds: string[]; detail: string }>();
-        for (const finding of observations) findingMap.set(`${finding.category}:${[...finding.assetIds].sort().join('+')}`,
-          { category: finding.category, assetIds: finding.assetIds, detail: finding.detail });
-        for (const finding of supplementalFindings) findingMap.set(`${finding.category}:${[...finding.assetIds].sort().join('+')}`,
-          { category: finding.category, assetIds: finding.assetIds, detail: finding.detail });
-        const relatedFindings = [...findingMap.values()].filter(finding => finding.assetIds.every(id => formationIds.has(id)));
+        const relatedFindings: Array<{ category: 'duplicate' | 'conflict' | 'outdated'; assetIds: string[]; detail: string }> = [];
         if (ontologyContext.truncated) ontologyContext = await buildSourceQualifiedOntologyFormationContext(userId, ontologyDocument, {
           scopeBound: true, projectId: conversation.project_id || undefined, workspaceId: conversation.space_id || undefined,
           queryText: ambiguity.map(item => item.candidate.judgment).join('\n'), maxChars: 96_000 });
@@ -3004,7 +3066,8 @@ export async function runRecallCapture(
       // A source-supported body with unresolved R metadata is a human review,
       // not a technical retry or a silent rejection. Unsupported bodies still
       // fail the existing grounding gate; this never certifies the R contract.
-      const ruleSemanticsHeld = !supported && !!assessment?.sourceRuleConclusions?.length
+      const ruleSemanticsHeld = capture.executionPolicy !== 'turn'
+        && !supported && !!assessment?.sourceRuleConclusions?.length
         && !!assessment.sourceChecks && Object.entries(assessment.sourceChecks)
           .filter(([key]) => key !== 'evidence').every(([, value]) => value === true);
       let uncertaintyAssessment: CaptureUncertaintyAssessment | undefined;
@@ -3057,11 +3120,11 @@ export async function runRecallCapture(
         const reasons = assessment!.sourceRuleConclusions!.flatMap(row => row.status !== 'resolved' ? [row.reason] : []);
         candidate.uncertainty = `规则强度、条件、例外或引用尚未得到来源支持，请人工核对后保存。${reasons.join('；')}`.slice(0, 1000);
       }
-      const comparisonHeld = assessment && !assessment.checks.priorContentPreserved
+      const comparisonHeld = capture.executionPolicy !== 'turn' && (assessment && !assessment.checks.priorContentPreserved
         || candidate.comparison?.relation === 'ambiguous'
         || candidate.comparison && !['new', 'duplicate'].includes(candidate.comparison.relation)
           && (candidate.targetAssetId !== candidate.comparison.targetAssetId || !['update', 'limit_scope', 'pause', 'keep_current'].includes(candidate.suggestedAction || ''))
-        || needsAssessment && (!assessment || assessment.uncertaintyDisposition === 'content_unresolved');
+        || needsAssessment && (!assessment || assessment.uncertaintyDisposition === 'content_unresolved'));
       if (comparisonHeld) candidate.uncertainty ||= '形成比较尚未消除对象、范围或来源歧义，需要人工核对。';
       // No-change repetitions should not repeatedly become attention items.
       if ((candidate.comparison?.relation === 'duplicate' || candidate.suggestedAction === 'keep_current') && !candidate.ontologyChanges) continue;
@@ -3078,7 +3141,9 @@ export async function runRecallCapture(
         });
       }
       // Automatic output rejected by evidence/value gates must not accumulate as weak observations.
-      const grounded = assessment ? supported || deltaSupported || ruleSemanticsHeld : !comparisonHeld && isRecallCaptureCandidateGrounded(candidate, qualityEvidence);
+      const grounded = capture.executionPolicy === 'turn'
+        ? true
+        : assessment ? supported || deltaSupported || ruleSemanticsHeld : !comparisonHeld && isRecallCaptureCandidateGrounded(candidate, qualityEvidence);
       if (!quality.reviewable || !classification.ok || !grounded) {
         log.info('capture candidate filtered before persistence', { captureId: capture.id,
           classification: classification.blockingReasons, quality: quality.reasons,
@@ -3116,12 +3181,15 @@ export async function runRecallCapture(
       }
       if (ontologyFormation) {
         if (ruleSemanticsHeld) ontologyFormation.blockedReasons.push('rule_source_assessment_required');
-        const approvedLabels = new Set(evidenceMessages.filter(message => message.role === 'user'
+        const approvedLabels = new Set(evidenceMessages.filter(message =>
+          (message.role === 'user' || capture.executionPolicy === 'turn' && message.role === 'assistant')
           && judgedEvidence.some(evidence => evidence.messageId === message.id && message.text.includes(evidence.quote))).map(message => message.label));
         if (!ontologyFormation.evidence.length || ontologyFormation.evidence.some(label => !approvedLabels.has(label))) {
           ontologyFormation.blockedReasons.push('ontology_evidence_unapproved');
         }
-        if (ontologyContext.truncated) ontologyFormation.blockedReasons.push('ontology_comparison_incomplete');
+        if (capture.executionPolicy !== 'turn' && ontologyContext.truncated) {
+          ontologyFormation.blockedReasons.push('ontology_comparison_incomplete');
+        }
         const comparedIds = new Set(ontologyContext.records.map(record => record.id));
         if (ontologyFormation.actions.some(action => action.intent !== 'create' && !comparedIds.has(action.recordId)))
           ontologyFormation.blockedReasons.push('ontology_target_not_compared');
@@ -3137,7 +3205,6 @@ export async function runRecallCapture(
           ...(ontologyFormation ? { ontologyFormation } : {}),
           ...(candidate.uncertainty ? { uncertainty: candidate.uncertainty } : {}),
           ...(candidate.comparison ? { formationComparison: candidate.comparison } : {}),
-          ...(assessment?.oldContentPlan ? { oldContentPlan: assessment.oldContentPlan } : {}),
           suggestedType: candidate.suggestedType,
           ...(candidate.contentCategory !== undefined ? { contentCategory: candidate.contentCategory } : {}),
           suggestedScope: candidate.suggestedScope,
@@ -3156,7 +3223,8 @@ export async function runRecallCapture(
             + (pendingPreparation.reformationReason ? `-reform-${pendingPreparation.formationGeneration || 1}` : ''),
           ...(captureSpaceId ? { spaceId: captureSpaceId } : {}),
           taskRunId: capture.terminalRunId,
-          captureProvenance: { pipeline: 'nightly_conversation', captureId: capture.id, messageIds: capture.messageIds,
+          captureProvenance: { pipeline: capture.executionPolicy === 'turn' ? 'conversation_turn' : 'nightly_conversation',
+            captureId: capture.id, messageIds: capture.messageIds,
             valueJudgment: { ...capture.valueJudgment!, eligible: true }, extractionCompletedAt },
           sourceRefs: [
             { kind: 'conversation', subtype: 'session', scope: 'conversation', id: capture.conversationId, title: conversation.title },
@@ -3296,7 +3364,6 @@ export async function runRecallCapture(
         });
   }
 }
-
 const scheduledCaptures = new Map<string, ScheduledBootBackgroundTask>();
 const captureScheduleAdmissions = new Set<string>();
 let captureSchedulingEnabled = true;
@@ -3419,7 +3486,6 @@ export async function requestCaptureReformation(
       ? { error: result.errorCode || 'capture_reformation_failed' } : {}),
   };
 }
-
 async function executeCaptureReformation(userId: string, captureId: string,
   checkpoint: RecallCaptureFormationCheckpoint, signal?: AbortSignal): Promise<RecallCaptureRecord> {
   let result = await runRecallCapture(userId, captureId, signal);
@@ -3468,20 +3534,16 @@ async function executeCaptureReformation(userId: string, captureId: string,
   return result;
 }
 
-/** Record how an overflow group was resolved without creating a fake candidate. */
-export async function markRelatedOverflowResolution(
+async function captureCanStart(
   userId: string,
-  captureId: string,
-  candidateIndex: number,
-  resolution: CaptureRelatedResolution,
-): Promise<void> {
-  if (!Number.isInteger(candidateIndex) || candidateIndex < 0) throw new Error('invalid candidate index');
-  await updateCapture(userId, captureId, current => ({
-    ...current,
-    candidateSupportUnavailable: (current.candidateSupportUnavailable || []).map(row =>
-      row.candidateIndex === candidateIndex ? { ...row, relatedResolution: structuredClone(resolution) } : row),
-    updatedAt: new Date().toISOString(),
-  }));
+  capture: Pick<RecallCaptureRecord, 'executionPolicy'>,
+  manualAdmitted: boolean,
+): Promise<boolean> {
+  if (capture.executionPolicy === 'turn') {
+    const settings = await readRecallCaptureSettings(userId);
+    return settings.enabled && !(await isCaptureModelFailureHeld(userId));
+  }
+  return nightlyCaptureCanStart(userId, manualAdmitted);
 }
 
 async function nightlyCaptureCanStart(userId: string, allowOutsideWindow = false): Promise<boolean> {
@@ -3493,17 +3555,20 @@ async function nightlyCaptureCanStart(userId: string, allowOutsideWindow = false
   // A running sweep owns its admission window even if the user edits the next one.
   const start = run?.nightlyStart ?? settings.nightlyStart;
   const end = run?.nightlyEnd ?? settings.nightlyEnd;
-  return settings.enabled && settings.executionPolicy === 'nightly'
+  // Manual runs are explicit user intent: they may run while automatic
+  // discovery is paused, but still respect the failure guard and cancellation.
+  return (settings.enabled || run?.manual === true) && settings.executionPolicy === 'nightly'
     && (allowOutsideWindow || run?.manual || isWithinNightlyWindow(new Date(), start, end));
 }
 
 async function scheduleKnownRecallCapture(userId: string, capture: RecallCaptureRecord): Promise<void> {
-  const reviewReady = capture.status === 'review_ready' && Boolean(capture.autoApprovalEpoch);
-  const schedulable = (capture.status === 'queued' || reviewReady) && capture.executionPolicy === 'nightly' && Boolean(capture.reviewDay);
+  const schedulable = capture.status === 'queued'
+    && (capture.executionPolicy === 'nightly' || capture.executionPolicy === 'turn')
+    && (capture.executionPolicy === 'turn' || Boolean(capture.reviewDay));
   // Captures admitted by a manual run keep processing outside the window;
   // scheduled admissions stay night-only.
   const manualAdmitted = isManuallyAdmittedCapture(capture);
-  if (!captureSchedulingEnabled || !schedulable || !await nightlyCaptureCanStart(userId, manualAdmitted)) return;
+  if (!captureSchedulingEnabled || !schedulable || !await captureCanStart(userId, capture, manualAdmitted)) return;
   const key = captureTaskKey(userId, capture.id);
   // Recheck after the settings read so concurrent admissions share one task.
   if (!captureSchedulingEnabled || sweepControls.get(userId)?.controller.signal.aborted) return;
@@ -3514,10 +3579,11 @@ async function scheduleKnownRecallCapture(userId: string, capture: RecallCapture
   }
   let execution: Promise<void> | undefined;
   const task = scheduleBootBackground(`recall:capture:${capture.id}`, signal => {
-    execution = (reviewReady ? automaticallyReviewCompletedCapture(userId, capture, signal)
-      : runRecallCapture(userId, capture.id, signal)).then(() => undefined);
+    execution = runRecallCapture(userId, capture.id, signal).then(() => undefined);
     return execution;
-  }, 0, { resourceClass: 'model', preferIdle: !manualAdmitted });
+  }, 0, sweepControls.get(userId)?.parentHoldsModelLane === true
+    ? { preferIdle: false }
+    : { resourceClass: 'model', preferIdle: !manualAdmitted });
   // The scheduler cancellation promise may settle before the model unwinds.
   // Keep the scan running until both admission and actual execution settle.
   const tracked = { cancel: () => task.cancel(), promise: task.promise.then(async () => { await execution; }) };
@@ -3533,18 +3599,14 @@ async function scheduleKnownRecallCapture(userId: string, capture: RecallCapture
   }).catch(() => {});
 }
 
-export function scheduleRecallCapture(userId: string, id: string): void {
-  if (!captureSchedulingEnabled) return;
-  const key = captureTaskKey(userId, id);
-  if (scheduledCaptures.has(key) || captureScheduleAdmissions.has(key)) return;
-  captureScheduleAdmissions.add(key);
-  void readRecallCapture(userId, id)
-    .then((capture) => scheduleKnownRecallCapture(userId, capture))
-    .catch(() => {
-      // A removed or malformed capture cannot be scheduled.
-    })
-    .finally(() => captureScheduleAdmissions.delete(key));
+export async function scheduleAdmittedRecallCapture(
+  userId: string,
+  captureId: string,
+): Promise<void> {
+  await scheduleKnownRecallCapture(userId, await readRecallCapture(userId, captureId));
 }
+
+export function scheduleRecallCapture(userId: string, id: string): void { throw new Error('capture scheduling retired; use KSTAR evolution'); }
 
 export async function promoteRecallCaptureCandidate(
   userId: string,
@@ -3625,73 +3687,9 @@ export async function promoteRecallCaptureCandidate(
 
 /** Resume only proposals from the same still-enabled grant. Policy rejection
  * keeps them in individual review and never becomes a background failure task. */
-async function automaticallyReviewCompletedCapture(userId: string, capture: RecallCaptureRecord, signal?: AbortSignal, recoverOnly = false): Promise<RecallCaptureRecord> {
-  if (capture.status !== 'review_ready' || !capture.autoApprovalEpoch) return capture;
-  const { tryAutomaticallyApproveRecallCandidate } = await import('./nightly-automatic-approval');
-  for (const candidateId of capture.candidateIds) {
-    if (signal?.aborted) return readRecallCapture(userId, capture.id);
-    try { await tryAutomaticallyApproveRecallCandidate(userId, candidateId, { signal, recoverOnly }); }
-    catch {
-      if (signal?.aborted) return readRecallCapture(userId, capture.id);
-      log.warn('automatic cognition confirmation held; proposal retained for review');
-    }
-  }
-  const current = await readRecallCapture(userId, capture.id);
-  const [workflow] = await summarizeRecallCaptures(userId, [current]);
-  if (current.status === 'review_ready' && workflow.workflowStatus === 'completed') {
-    return updateCapture(userId, capture.id, latest => latest.status !== 'review_ready' ? latest : {
-      ...latest, status: 'completed', reviewSnapshot: workflow.reviewSummary, updatedAt: new Date().toISOString(),
-    });
-  }
-  return current;
-}
+async function automaticallyReviewCompletedCapture(userId: string, capture: RecallCaptureRecord, signal?: AbortSignal, recoverOnly = false): Promise<RecallCaptureRecord> { return capture; }
 
-export async function recoverRecallCaptures(userId: string): Promise<number> {
-  const captures = await listAllRecallCaptures(userId);
-  let recovered = 0;
-  for (const item of captures) {
-    if (item.executionPolicy !== 'nightly' || !item.reviewDay) continue;
-    const key = captureTaskKey(userId, item.id);
-    if (scheduledCaptures.has(key)) continue;
-    let capture = item;
-    if (capture.status === 'extracting') {
-      const recoveredAt = new Date().toISOString();
-      capture = await updateCapture(userId, capture.id, current => current.status !== 'extracting' || scheduledCaptures.has(key)
-        ? current : {
-          ...current, status: 'queued', stage: undefined, errorCode: undefined, reasonCode: undefined,
-          recoveredAt, updatedAt: recoveredAt,
-        });
-    }
-    // Recovery fixes orphaned state even outside the window. Model admission
-    // remains owned by the existing window, settings and cancellation gates.
-    if (scheduledCaptures.has(key)) continue;
-    const canRunNightly = await nightlyCaptureCanStart(userId, isManuallyAdmittedCapture(capture));
-    if (capture.status === 'review_ready' && capture.autoApprovalEpoch) {
-      // Boot recovery repairs committed results. Fresh approval belongs to a
-      // sweep-owned model task, so Stop has a cancellation owner.
-      capture = await automaticallyReviewCompletedCapture(userId, capture, undefined, true);
-    }
-    if (capture.status === 'writing') {
-      const recoveredAt = new Date().toISOString();
-      capture = await updateCapture(userId, capture.id, (current) => current.status !== 'writing' || scheduledCaptures.has(key) ? current : ({
-        ...current,
-        status: current.autoWrite ? 'failed' : 'review_ready',
-        stage: undefined,
-        writingCandidateId: undefined,
-        errorCode: 'asset_write_interrupted',
-        reasonCode: undefined,
-        recoveredAt,
-        updatedAt: recoveredAt,
-      }));
-    }
-    const schedulable = canRunNightly && capture.status === 'queued';
-    if (schedulable) {
-      await scheduleKnownRecallCapture(userId, capture);
-      recovered += 1;
-    }
-  }
-  return recovered;
-}
+export async function recoverRecallCaptures(userId: string): Promise<number> { return 0; }
 
 // ── 夜间增量清扫──────────────────────────────────────────────────────
 // Sole automatic producer: the previous complete local day, frozen at window
@@ -3701,6 +3699,10 @@ const SWEEP_COLLECTION = 'capture-sweep';
 const NIGHTLY_SWEEP_ID = 'nightly';
 const NIGHTLY_SWEEP_TICK_MS = 15 * 60_000;
 const NIGHTLY_AUTO_RETRY_ATTEMPT_LIMIT = 3;
+/** 单轮夜间新登记会话上限。只限「本轮新增」，已有待办范围照常跑完，
+ *  其余留到下个窗口——不设上限会让一个忙碌日把整夜拖满，且没有任何
+ *  可读的「这轮做不完」信号。 */
+const NIGHTLY_NEW_CONVERSATION_QUOTA = 60;
 
 export type RecallNightlySweepCursorState = 'covered' | 'ignored' | 'failed' | 'deferred';
 
@@ -3716,6 +3718,9 @@ export interface RecallNightlyClaim {
   captureId: string;
   candidateId: string;
   at: string;
+  /** `pending` claims only protect targets already awaiting review; they can
+   * never replace another pending suggestion. */
+  origin?: 'run' | 'pending';
 }
 
 /** Targets a suggestion already changes this run. Stock organization and the
@@ -3752,6 +3757,8 @@ export interface RecallNightlyInspectionProgress {
 export interface RecallNightlyReconcileProgress {
   superseded: number;
   related: number;
+  pendingBefore?: number;
+  pendingAfter?: number;
   error?: 'reconcile_failed';
 }
 
@@ -3766,7 +3773,7 @@ export interface RecallNightlyWindowSnapshot {
 
 export type RecallNightlySweepPhase = 'inventory' | 'discovery' | 'inspection'
   | 'reconcile' | 'complete' | 'partial_complete' | 'stopped' | 'failure_held' | 'failed'
-  | 'conversations' | StockOrganizationProgress['phase'];
+  | 'conversations';
 
 export interface RecallNightlySweepResult {
   pipelineVersion: 2 | 3;
@@ -3779,17 +3786,32 @@ export interface RecallNightlySweepResult {
   retried: number;
   skipped: number;
   failed: number;
+  pendingBefore?: number;
+  pendingAfter?: number;
   discovery?: RecallNightlyDiscoveryProgress;
   inspection?: RecallNightlyInspectionProgress;
   reconcile?: RecallNightlyReconcileProgress;
+  receipt?: RecallNightlySweepReceipt;
   error?: string;
+}
+
+export interface RecallNightlySweepProgress {
+  phase: RecallNightlySweepPhase;
+  discovery?: RecallNightlyDiscoveryProgress;
+  inspection?: RecallNightlyInspectionProgress;
+  reconcile?: RecallNightlyReconcileProgress;
+  pendingBefore?: number;
+  remainingTasks: number;
+  receipt: RecallNightlySweepReceipt;
 }
 
 export interface RecallNightlySweepItem {
   captureId: string;
   conversationId: string;
+  title?: string;
   status: 'completed' | 'partial' | 'failed' | 'pending' | 'skipped';
   errorCode?: string;
+  reasonCode?: string;
   candidateIds: string[];
   relatedAssetIds?: string[];
   failures?: Array<{ candidateIndex: number; stage: 'grounding' | 'uncertainty'; reason: string; relatedAssetIds?: string[] }>;
@@ -3802,12 +3824,6 @@ export interface RecallNightlySweepReceipt {
   inspectionRunId?: string;
   findingKeys: string[];
   items: RecallNightlySweepItem[];
-  /** Captures whose formation this round rejudged with the round's own semantic findings. */
-  reformedCaptureIds?: string[];
-  /** Matched captures left for the next round because the per-round budget ran out. */
-  deferredReformations?: Array<{ captureId: string; findingKeys: string[] }>;
-  /** Non-blocking reformation failures; the old candidates stay pending. */
-  reformationErrors?: Array<{ captureId: string; errorCode: string }>;
 }
 
 export interface RecallNightlySweepRecord extends RecallJsonRecord {
@@ -3829,7 +3845,6 @@ export interface RecallNightlySweepRecord extends RecallJsonRecord {
   consecutiveErrors?: number;
   heldWindow?: string;
   phase?: RecallNightlySweepPhase;
-  stock?: StockOrganizationProgress;
   remainingTasks?: number;
 }
 
@@ -3911,7 +3926,6 @@ async function readNightlySweepRecord(userId: string): Promise<RecallNightlySwee
 
 export async function readRecallNightlySweep(userId: string): Promise<RecallNightlySweepRecord | undefined> {
   const record = await readNightlySweepRecord(userId);
-  if (record?.stock) record.stock = { ...record.stock, saved: await readStockOrganizationSavedCount(userId, record.stock) };
   if (!record || record.lastResult?.pipelineVersion === 2
     || record.lastResult?.pipelineVersion === 3) return record;
   // Old scan counts used a different time range and admission policy. Preserve
@@ -4000,7 +4014,7 @@ export function nightlyReviewDay(ranForWindow: string): { key: string; start: Da
 /** Manual runs do not wait for the window: they review the day the next due
  * window would review — the in-progress local day once today's window has
  * opened, otherwise the previous complete day. */
-function manualNightlyReviewDay(now: Date, settings: RecallCaptureSettingsRecord): { key: string; start: Date; end: Date } {
+export function manualNightlyReviewDay(now: Date, settings: RecallCaptureSettingsRecord): { key: string; start: Date; end: Date } {
   const [hours, minutes] = String(settings.nightlyStart || '02:00').split(':').map(Number);
   const windowStart = new Date(now.getFullYear(), now.getMonth(), now.getDate(), hours || 0, minutes || 0, 0, 0);
   const day = now >= windowStart
@@ -4052,6 +4066,25 @@ function nightSweepRunId(ranForWindow: string): string {
   return `nightly-sweep-${ranForWindow.replace(/[^0-9A-Za-z-]/g, '')}`;
 }
 
+function claimForCandidate(
+  candidate: RecallCandidateRecord,
+  captureId: string,
+  origin: 'run' | 'pending',
+  options: { includeRelated?: boolean } = {},
+): { claim: RecallNightlyClaim; assets: string[]; ontology: string[] } {
+  const claim: RecallNightlyClaim = { captureId, candidateId: candidate.id, at: new Date().toISOString(), origin };
+  const assets = [
+    candidate.targetAssetId,
+    candidate.mergedIntoAssetId,
+    ...(options.includeRelated ? candidate.formationComparison?.relatedAssets || [] : []).map(item => item.assetId),
+  ].filter((id): id is string => typeof id === 'string' && id.length > 0);
+  const ontology = [
+    ...(candidate.ontologyFormation?.previewChanges || []).flatMap(row => row.before ? [row.recordId] : []),
+    ...(candidate.ontologyFormation?.actions || []).flatMap(action => action.intent !== 'create' && action.recordId ? [action.recordId] : []),
+  ];
+  return { claim, assets, ontology };
+}
+
 /** A claim means "this run already has a suggestion that changes this target".
  * Only modified targets are claimed; comparison-only references stay available
  * to stock organization and the cross-asset inspection. */
@@ -4071,25 +4104,31 @@ async function collectNightlyClaims(userId: string, captureIds: ReadonlySet<stri
       try { candidate = await readRecallCandidate(userId, candidateId); } catch { continue; }
       if (candidate.status === 'rejected' || candidate.status === 'ignored' || candidate.status === 'superseded'
         || candidate.status === 'expired' || candidate.status === 'failed') continue;
-      const claim: RecallNightlyClaim = { captureId, candidateId, at: new Date().toISOString() };
-      const assetIds = [
-        candidate.targetAssetId,
-        candidate.mergedIntoAssetId,
-        ...(candidate.contentOrganization?.draft.sourceAssetIds || []),
-        ...(candidate.formationComparison?.relatedAssets || []).map(item => item.assetId),
-      ];
-      for (const assetId of assetIds) {
-        if (assetId) claims.assets[assetId] ||= claim;
-      }
-      for (const row of candidate.ontologyFormation?.previewChanges || []) {
-        if (row.before) claims.ontology[row.recordId] ||= claim;
-      }
-      for (const action of candidate.ontologyFormation?.actions || []) {
-        if (action.intent !== 'create' && action.recordId) claims.ontology[action.recordId] ||= claim;
-      }
+      const { claim, assets, ontology } = claimForCandidate(candidate, captureId, 'run', { includeRelated: true });
+      for (const assetId of assets) claims.assets[assetId] ||= claim;
+      for (const recordId of ontology) claims.ontology[recordId] ||= claim;
     }
   }
   return claims;
+}
+
+/** Pending suggestions already awaiting review are part of this run's
+ * comparison. Only their real edit targets are claimed; related references
+ * must stay inspectable, otherwise one pending suggestion would hide an asset
+ * from every future inspection. */
+async function collectPendingCandidateClaims(userId: string): Promise<{ claims: RecallNightlyClaims; count: number }> {
+  const claims: RecallNightlyClaims = { assets: {}, heldAssets: {}, ontology: {} };
+  let count = 0;
+  let candidates: RecallCandidateRecord[] = [];
+  try { candidates = await listRecallCandidates(userId); } catch { return { claims, count }; }
+  for (const candidate of candidates) {
+    if (!['pending_review', 'deferred'].includes(candidate.status)) continue;
+    count += 1;
+    const { claim, assets, ontology } = claimForCandidate(candidate, '', 'pending');
+    for (const assetId of assets) claims.assets[assetId] ||= claim;
+    for (const recordId of ontology) claims.ontology[recordId] ||= claim;
+  }
+  return { claims, count };
 }
 
 function mergeNightlyClaims(base: RecallNightlyClaims | undefined, next: RecallNightlyClaims): RecallNightlyClaims {
@@ -4098,8 +4137,13 @@ function mergeNightlyClaims(base: RecallNightlyClaims | undefined, next: RecallN
     const hold = merged.heldAssets![key] ||= { captureIds: [], at: claim.at };
     hold.captureIds = [...new Set([...hold.captureIds, ...claim.captureIds])];
   }
-  for (const [key, claim] of Object.entries(next.assets)) merged.assets[key] ||= claim;
-  for (const [key, claim] of Object.entries(next.ontology)) merged.ontology[key] ||= claim;
+  const prefer = (rows: Record<string, RecallNightlyClaim>, key: string, claim: RecallNightlyClaim) => {
+    const current = rows[key];
+    // A pending seed must never shadow a target this run actually changes.
+    if (!current || (current.origin === 'pending' && claim.origin === 'run')) rows[key] = claim;
+  };
+  for (const [key, claim] of Object.entries(next.assets)) prefer(merged.assets, key, claim);
+  for (const [key, claim] of Object.entries(next.ontology)) prefer(merged.ontology, key, claim);
   return merged;
 }
 
@@ -4131,57 +4175,84 @@ function nightlyClaimRefs(claims: RecallNightlyClaims | undefined): Set<string> 
 /** Same-kind content updates are superseded by the newest run's suggestion.
  * Merge/split/conflict candidates stay pending: losing a structural suggestion
  * is worse than showing a related-suggestion hint. */
-async function reconcileNightlySuggestions(userId: string, claims: RecallNightlyClaims | undefined): Promise<RecallNightlyReconcileProgress> {
+async function reconcileNightlySuggestions(
+  userId: string,
+  claims: RecallNightlyClaims | undefined,
+  options: { pendingBefore?: number; runCandidateIds?: ReadonlySet<string> } = {},
+): Promise<RecallNightlyReconcileProgress> {
+  const pendingBefore = options.pendingBefore ?? 0;
   const candidates = await listRecallCandidates(userId);
   const claimedAssetIds = new Set(Object.keys(claims?.assets || {}));
   const replacements = new Map<string, RecallCandidateRecord>();
   for (const [assetId, claim] of Object.entries(claims?.assets || {})) {
+    // A pending seed cannot replace another pending suggestion; only something
+    // this run just formed owns the newest conclusion.
+    if (claim.origin === 'pending') continue;
     const candidate = candidates.find(item => item.id === claim.candidateId);
-    if (!candidate || candidate.contentOrganization || candidate.targetAssetId !== assetId) continue;
+    if (!candidate || candidate.targetAssetId !== assetId) continue;
     if (!['update', 'limit_scope'].includes(candidate.suggestedAction || '')) continue;
     replacements.set(assetId, candidate);
   }
   let superseded = 0;
   let supersedeFailed = false;
+  const supersede = async (old: RecallCandidateRecord, replacement: RecallCandidateRecord, reason: string) => {
+    try {
+      await supersedeRecallCandidate(userId, old.id, replacement.id, reason);
+      superseded += 1;
+    } catch (error) {
+      supersedeFailed = true;
+      log.warn('nightly supersede failed', {
+        userId: maskId(userId), candidateId: old.id, error: (error as Error).message,
+      });
+    }
+  };
   for (const [assetId, replacement] of replacements) {
     for (const old of candidates) {
       if (old.id === replacement.id || old.targetAssetId !== assetId) continue;
       if (!['pending_review', 'deferred'].includes(old.status)) continue;
-      if (old.contentOrganization) continue;
       if (!['update', 'limit_scope'].includes(old.suggestedAction || '')) continue;
-      try {
-        await supersedeRecallCandidate(userId, old.id, replacement.id, '被本轮更新建议取代');
-        superseded += 1;
-      } catch (error) {
-        supersedeFailed = true;
-        log.warn('nightly supersede failed', {
-          userId: maskId(userId), candidateId: old.id, error: (error as Error).message,
-        });
-      }
+      await supersede(old, replacement, '被本轮更新建议取代');
+    }
+  }
+  // Same content, same scope, same type: the newest run's create suggestion
+  // replaces an older pending one instead of asking the user twice. Anything a
+  // person edited, or that a human instruction produced, is never replaced.
+  const { nearDuplicateScore } = await import('./text-similarity');
+  const runCandidateIds = options.runCandidateIds
+    || new Set(Object.values(claims?.assets || {})
+      .filter(claim => claim.origin !== 'pending').map(claim => claim.candidateId));
+  for (const replacement of candidates.filter(candidate => runCandidateIds.has(candidate.id))) {
+    if ((replacement.suggestedAction || 'create') !== 'create' || replacement.targetAssetId) continue;
+    const replacementBody = String(replacement.statement || replacement.judgment || '');
+    if (!replacementBody) continue;
+    for (const old of candidates) {
+      if (old.id === replacement.id) continue;
+      if (!['pending_review', 'deferred'].includes(old.status)) continue;
+      if (old.userModifiedAt || old.humanInstructionProvenance) continue;
+      if (old.targetAssetId) continue;
+      if ((old.suggestedAction || 'create') !== 'create') continue;
+      if ((old.proposalTarget || 'ontology') !== (replacement.proposalTarget || 'ontology')) continue;
+      if (String(old.suggestedType) !== String(replacement.suggestedType)) continue;
+      if (String(old.suggestedScope) !== String(replacement.suggestedScope)) continue;
+      const oldBody = String(old.statement || old.judgment || '');
+      if (!oldBody || nearDuplicateScore(oldBody, replacementBody) < 0.8) continue;
+      await supersede(old, replacement, '被本轮新建议取代');
     }
   }
   if (supersedeFailed) throw new Error('nightly suggestion reconciliation failed');
-  const related = candidates.filter(candidate =>
+  const after = await listRecallCandidates(userId).catch(() => candidates);
+  const related = after.filter(candidate =>
     ['pending_review', 'deferred'].includes(candidate.status)
-    && (candidate.contentOrganization?.draft.sourceAssetIds || []).some(id => claimedAssetIds.has(id))).length;
-  return { superseded, related };
+    && (candidate.formationComparison?.relatedAssets || []).some(row => claimedAssetIds.has(row.assetId))).length;
+  return {
+    superseded,
+    related,
+    pendingBefore,
+    pendingAfter: after.filter(candidate => ['pending_review', 'deferred'].includes(candidate.status)).length,
+  };
 }
 
-/** Legacy installations that used to get a daily cleanup report keep one per
- * day. New installations do not gain a report they never had. */
-async function runLegacyNightlyCleanup(userId: string): Promise<void> {
-  const { readInspectionSettings } = await import('./asset-inspection-service');
-  const settings = await readInspectionSettings(userId);
-  if (!settings.enabled) return;
-  const { listCleanupReports, runAssetCleanup } = await import('./cleanup-report-service');
-  const latest = (await listCleanupReports(userId, 1))[0];
-  const today = new Date().toISOString().slice(0, 10);
-  if (latest && String(latest.trigger || '') === 'inspection'
-    && String(latest.createdAt || '').slice(0, 10) === today) return;
-  await runAssetCleanup(userId, { trigger: 'inspection' });
-}
-
-interface SweepControl { controller: AbortController; tasks: Set<ScheduledBootBackgroundTask>; captureTasks: Map<string, ScheduledBootBackgroundTask>; window: string; nightlyStart: string; nightlyEnd: string; manual: boolean }
+interface SweepControl { controller: AbortController; tasks: Set<ScheduledBootBackgroundTask>; captureTasks: Map<string, ScheduledBootBackgroundTask>; window: string; nightlyStart: string; nightlyEnd: string; manual: boolean; parentHoldsModelLane: boolean }
 const sweepControls = new Map<string, SweepControl>();
 export async function stopRecallCaptureSweep(userId: string): Promise<{ stopped: boolean }> {
   const run = sweepControls.get(userId);
@@ -4202,17 +4273,27 @@ export function readRecallNightlySweepRuntime(userId: string) {
 
 export async function runNightlyCaptureSweep(
   userId: string, ranForWindow: string, settings: RecallCaptureSettingsRecord, signal?: AbortSignal,
-  options: { manual?: boolean; reviewDay?: { key: string; start: Date; end: Date } } = {},
+  options: {
+    manual?: boolean;
+    /** The caller already runs inside the boot model lane and awaits this
+     * sweep; re-acquiring that lane for each capture would deadlock. */
+    parentHoldsModelLane?: boolean;
+    reviewDay?: { key: string; start: Date; end: Date };
+    /** The caller's cognition scan already refreshed this inspection pass. */
+    skipInspection?: boolean;
+    onProgress?: (progress: RecallNightlySweepProgress) => void;
+  } = {},
 ): Promise<RecallNightlySweepRun> {
   if (signal?.aborted) return { ran: false, reason: 'cancelled' };
-  if (!settings.enabled || settings.executionPolicy !== 'nightly') return { ran: false, reason: 'disabled' };
+  if ((!settings.enabled && !options.manual) || settings.executionPolicy !== 'nightly') return { ran: false, reason: 'disabled' };
   if (!options.manual && !isWithinNightlyWindow(new Date(), settings.nightlyStart, settings.nightlyEnd)) return { ran: false, reason: 'outside_nightly_window' };
   if (nightlySweepsInFlight.has(userId)) return { ran: false, reason: 'sweep_in_flight' };
   let day = options.reviewDay || nightlyReviewDay(ranForWindow);
   nightlySweepsInFlight.add(userId);
   const externalSignal = signal;
   const control: SweepControl = { controller: new AbortController(), tasks: new Set(), captureTasks: new Map(),
-    window: captureBudgetWindowKey(new Date(), settings.nightlyStart), nightlyStart: settings.nightlyStart, nightlyEnd: settings.nightlyEnd, manual: Boolean(options.manual) };
+    window: captureBudgetWindowKey(new Date(), settings.nightlyStart), nightlyStart: settings.nightlyStart, nightlyEnd: settings.nightlyEnd,
+    manual: Boolean(options.manual), parentHoldsModelLane: options.parentHoldsModelLane === true };
   const cancel = () => { control.controller.abort(); for (const task of control.tasks) task.cancel(); };
   externalSignal?.addEventListener('abort', cancel, { once: true });
   signal = control.controller.signal;
@@ -4233,35 +4314,42 @@ export async function runNightlyCaptureSweep(
   let discoveryProgress: RecallNightlyDiscoveryProgress | undefined;
   let inspectionProgress: RecallNightlyInspectionProgress | undefined;
   let reconcileProgress: RecallNightlyReconcileProgress | undefined;
-  let stockProgress: StockOrganizationProgress | undefined;
   let remainingTasks = 0;
+  let pendingBefore = 0;
   const processedCaptureIds = new Set<string>();
   let receipt: RecallNightlySweepReceipt = { runId: nightSweepRunId(ranForWindow), captureIds: [], candidateIds: [], findingKeys: [], items: [] };
   const canContinue = async () => !signal?.aborted && captureSchedulingEnabled && await nightlyCaptureCanStart(userId, options.manual);
-  const persist = async (result?: RecallNightlySweepResult) => updateRecallJsonRecord(userId, SWEEP_COLLECTION, NIGHTLY_SWEEP_ID, current => ({
-    ...(current || { schemaVersion: 1, ownerId: userId, id: NIGHTLY_SWEEP_ID, baselineAt: day.start.toISOString() }),
-    pipelineVersion: 3,
-    trigger: options.manual ? 'manual' : 'scheduled',
-    windowSnapshot: { start: day.start.toISOString(), end: day.end.toISOString(),
-      nightlyStart: settings.nightlyStart, nightlyEnd: settings.nightlyEnd, reviewDay: day.key, ranForWindow },
-    phase,
-    ...(claims ? { claims } : {}),
-    receipt: { ...receipt, captureIds: [...processedCaptureIds], items: [
-      ...receipt.items.filter(item => item.captureId),
-      ...Object.entries(pendingRanges).map(([key, range]) => ({ captureId: '', conversationId: range.conversationId,
-        status: 'pending' as const, ...(cursors[key]?.errorCode ? { errorCode: cursors[key].errorCode } : {}), candidateIds: [] })),
-    ] },
-    ...(discoveryProgress ? { discovery: discoveryProgress } : {}),
-    ...(inspectionProgress ? { inspection: inspectionProgress } : {}),
-    ...(reconcileProgress ? { reconcile: reconcileProgress } : {}),
-    ...(stockProgress ? { stock: stockProgress } : {}),
-    remainingTasks,
-    cursors: { ...currentDayCursors((current as RecallNightlySweepRecord | undefined)?.cursors || {}), ...cursors },
-    ...(admissionLoaded ? { pendingRanges: { ...pendingRanges } } : {}),
-    ...(admissionLoaded ? { reviewWindow: { reviewDay: day.key, start: day.start.toISOString(), end: day.end.toISOString(), ranForWindow } } : {}),
-    ...(result ? { lastRunAt: result.finishedAt, lastResult: result,
-      consecutiveErrors: result.error ? Number(current?.consecutiveErrors || 0) + 1 : 0 } : {}),
-  } as RecallJsonRecord));
+  const persist = async (result?: RecallNightlySweepResult) => {
+    await updateRecallJsonRecord(userId, SWEEP_COLLECTION, NIGHTLY_SWEEP_ID, current => ({
+      ...(current || { schemaVersion: 1, ownerId: userId, id: NIGHTLY_SWEEP_ID, baselineAt: day.start.toISOString() }),
+      pipelineVersion: 3,
+      trigger: options.manual ? 'manual' : 'scheduled',
+      windowSnapshot: { start: day.start.toISOString(), end: day.end.toISOString(),
+        nightlyStart: settings.nightlyStart, nightlyEnd: settings.nightlyEnd, reviewDay: day.key, ranForWindow },
+      phase,
+      ...(claims ? { claims } : {}),
+      receipt: { ...receipt, captureIds: [...processedCaptureIds], items: [
+        ...receipt.items.filter(item => item.captureId),
+        ...Object.entries(pendingRanges).map(([key, range]) => ({ captureId: '', conversationId: range.conversationId,
+          status: 'pending' as const, ...(cursors[key]?.errorCode ? { errorCode: cursors[key].errorCode } : {}), candidateIds: [] })),
+      ] },
+      ...(discoveryProgress ? { discovery: discoveryProgress } : {}),
+      ...(inspectionProgress ? { inspection: inspectionProgress } : {}),
+      ...(reconcileProgress ? { reconcile: reconcileProgress } : {}),
+      remainingTasks,
+      cursors: { ...currentDayCursors((current as RecallNightlySweepRecord | undefined)?.cursors || {}), ...cursors },
+      ...(admissionLoaded ? { pendingRanges: { ...pendingRanges } } : {}),
+      ...(admissionLoaded ? { reviewWindow: { reviewDay: day.key, start: day.start.toISOString(), end: day.end.toISOString(), ranForWindow } } : {}),
+      ...(result ? { lastRunAt: result.finishedAt, lastResult: result,
+        consecutiveErrors: result.error ? Number(current?.consecutiveErrors || 0) + 1 : 0 } : {}),
+    } as RecallJsonRecord));
+    try {
+      options.onProgress?.({ phase, discovery: discoveryProgress, inspection: inspectionProgress,
+        reconcile: reconcileProgress, pendingBefore, remainingTasks, receipt });
+    } catch {
+      // Progress reporting must never fail the sweep.
+    }
+  };
   try {
     if (options.manual) await resetCaptureModelFailureGuard(userId);
     else if (await isCaptureModelFailureHeld(userId)) return { ran: false, reason: 'model_failure_held' };
@@ -4273,22 +4361,26 @@ export async function runNightlyCaptureSweep(
     // Keep them when the same run resumes; a fresh day starts without claims.
     claims = sweep && (sweep.reviewWindow?.ranForWindow === ranForWindow
       || Object.keys(sweep.pendingRanges || {}).length) ? sweep.claims : undefined;
+    // Existing pending suggestions join the comparison before discovery. Their
+    // edit targets are protected from duplicate inspection findings; they are
+    // never allowed to replace a conclusion formed by this run.
+    const pendingSeed = await collectPendingCandidateClaims(userId);
+    pendingBefore = pendingSeed.count;
+    claims = mergeNightlyClaims(claims, pendingSeed.claims);
     if (sweep?.receipt && sweep.reviewWindow?.ranForWindow === ranForWindow) {
       receipt = structuredClone(sweep.receipt);
       for (const id of receipt.captureIds) processedCaptureIds.add(id);
     }
     // Reformations deferred by the budget carry across nights; the finding
     // itself stays unresolved in the inspection progress.
-    const carriedReformations = receipt.deferredReformations || sweep?.receipt?.deferredReformations || [];
     phase = 'inventory';
     discoveryProgress = undefined;
     inspectionProgress = undefined;
     reconcileProgress = undefined;
-    stockProgress = undefined;
     remainingTasks = 0;
     await updateRecallJsonRecord(userId, SWEEP_COLLECTION, NIGHTLY_SWEEP_ID, current => ({
       ...(current || { schemaVersion: 1, ownerId: userId, id: NIGHTLY_SWEEP_ID, baselineAt: day.start.toISOString(), cursors: {} }),
-      ...(options.manual ? { heldWindow: undefined } : {}), phase: 'inventory', stock: undefined, remainingTasks: 0,
+      ...(options.manual ? { heldWindow: undefined } : {}), phase: 'inventory', remainingTasks: 0,
       claims, discovery: undefined, inspection: undefined, reconcile: undefined,
     }));
     // scheduled 是兼容读取的退役状态，现行调度只处理 queued。
@@ -4343,13 +4435,16 @@ export async function runNightlyCaptureSweep(
     }
     // Previously admitted ranges deferred by shutdown/window closure resume
     // only inside this night; no old conversation day is scanned again.
-    for (const capture of captures.filter(item => item.reviewDay && item.executionPolicy === 'nightly' && (item.status === 'queued' || (item.status === 'review_ready' && item.autoApprovalEpoch)))) {
+    for (const capture of captures.filter(item => item.reviewDay
+      && (item.executionPolicy === 'nightly' || item.executionPolicy === 'turn')
+      && item.status === 'queued')) {
       if (!await canContinue()) break;
       processedCaptureIds.add(capture.id);
       await scheduleKnownRecallCapture(userId, capture);
     }
     // Retry diagnostics only for this day; no automatic historical catch-up.
-    for (const capture of captures.filter(item => item.reviewDay && item.executionPolicy === 'nightly')) {
+    for (const capture of captures.filter(item => item.reviewDay
+      && (item.executionPolicy === 'nightly' || item.executionPolicy === 'turn'))) {
       if (!await canContinue()) break;
       if (!captureNeedsSupportRetry(capture) || (!options.manual && capture.attempt >= NIGHTLY_AUTO_RETRY_ATTEMPT_LIMIT)) continue;
       // Retry a persisted range on a subsequent night; never spend all attempts
@@ -4363,10 +4458,15 @@ export async function runNightlyCaptureSweep(
       counters.retried += 1;
     }
     if (!await canContinue()) return { ran: false, reason: 'cancelled' };
+    let newlyAdmitted = 0;
     for (const conversation of conversations) {
       if (timestampMs(String(conversation.updated_at)) < day.start.getTime()) continue;
       const cid = conversation.conversation_id;
       const key = `${day.key}:${cid}`;
+      if (!pendingRanges[key]) {
+        if (newlyAdmitted >= NIGHTLY_NEW_CONVERSATION_QUOTA) continue;
+        newlyAdmitted += 1;
+      }
       pendingRanges[key] ||= { conversationId: cid, reviewDay: day.key,
         start: day.start.toISOString(), end: day.end.toISOString(), ranForWindow };
     }
@@ -4412,7 +4512,9 @@ export async function runNightlyCaptureSweep(
       // paused message; the rest waits for resume.
       const eligibleMessages = firstPausedInRange >= 0 ? rangeMessages.slice(0, firstPausedInRange) : rangeMessages;
       const covered = new Set(captures.filter(capture => capture.conversationId === cid
-        && capture.executionPolicy === 'nightly' && capture.reviewDay === rangeDay.key
+        && (capture.executionPolicy === 'nightly' && capture.reviewDay === rangeDay.key
+          || capture.executionPolicy === 'turn'
+            && ['review_ready', 'completed', 'no_candidate'].includes(capture.status))
         && (!pending.feedbackRevision || capture.feedbackRevision === pending.feedbackRevision)).flatMap(capture => capture.messageIds));
       const cursor = cursors[cursorKey];
       if (cursor?.throughMessageId) {
@@ -4505,7 +4607,9 @@ export async function runNightlyCaptureSweep(
         : row.status === 'cancelled' || row.screeningStatus === 'filtered' ? 'skipped' : 'completed';
       const errorCode = overflow ? 'related_assets_overflow' : row.errorCode
         || (failures.length ? 'candidate_support_unavailable' : !signal?.aborted && rejectedCaptureIds.has(captureId) ? 'capture_task_failed' : undefined);
-      return { captureId, conversationId: row.conversationId, status, ...(errorCode ? { errorCode } : {}),
+      return { captureId, conversationId: row.conversationId,
+        ...(row.conversationTitle ? { title: row.conversationTitle } : {}), status, ...(errorCode ? { errorCode } : {}),
+        ...(row.reasonCode || row.filterReason ? { reasonCode: row.reasonCode || row.filterReason } : {}),
         ...(overflow?.relatedAssetIds ? { relatedAssetIds: overflow.relatedAssetIds } : {}),
         ...(failures.length ? { failures } : {}), candidateIds: row.candidateIds || [] };
     };
@@ -4537,179 +4641,32 @@ export async function runNightlyCaptureSweep(
     remainingTasks = 0;
     await persist();
 
-    // Semantic observations written by this stock pass belong to the proposals
-    // formed by the same round; the earlier key set keeps older findings out.
-    const readSemanticFindings = async (): Promise<Array<{ key: string; assetIds: string[]; assetVersions: Record<string, string>;
-      detail: string; at: string }> | undefined> => {
-      try {
-        const { listSemanticInspectionFindings } = await import('./asset-inspection-service');
-        return await listSemanticInspectionFindings(userId);
-      } catch (error) {
-        log.warn('nightly semantic findings read failed', { userId: maskId(userId), error: (error as Error).message.slice(0, 300) });
-        return undefined;
-      }
-    };
-    const semanticFindingsBeforeStock = await readSemanticFindings();
-
-    const reportStock = async (stock: StockOrganizationProgress) => {
-      stockProgress = stock;
-      remainingTasks = stock.remaining;
-      phase = signal?.aborted ? 'stopped' : 'inspection';
-      await persist();
-    };
-    let stockFailed = false;
-    if (await canContinue()) {
-      phase = 'inspection';
-      await persist();
-      const excludeRefs = nightlyClaimRefs(claims);
-      let execution: Promise<StockOrganizationProgress> | undefined;
-      const task = scheduleBootBackground('recall:stock-organization', taskSignal => {
-        execution = runStockOrganization(userId, settings, AbortSignal.any([signal!, taskSignal!]), reportStock, canContinue,
-          { retryFailed: options.manual, excludeRefs });
-        return execution.then(() => undefined);
-      }, 0, { resourceClass: 'model', preferIdle: !options.manual });
-      const tracked = { cancel: () => task.cancel(), promise: task.promise.then(async () => {
-        if (execution) stockProgress = await execution;
-      }) };
-      control.tasks.add(tracked);
-      const settled = await Promise.allSettled([tracked].map(async item => {
-        try { await item.promise; } finally { control.tasks.delete(item); }
-      }));
-      stockFailed = settled.some(row => row.status === 'rejected') || Boolean(stockProgress?.failed);
-      receipt.candidateIds = [...new Set([...receipt.candidateIds, ...(stockProgress?.candidateIds || [])])];
-    }
-
-    // Same-round reformation: a semantic conflict discovered while organizing
-    // stock invalidates proposals formed from the same conversations before the
-    // user ever sees them. Old candidates stay pending until a replacement is
-    // saved; failures are recorded and never block the rest of the round.
-    const reformedCaptureIds = new Set<string>();
-    let deferredReformations: Array<{ captureId: string; findingKeys: string[] }> = [];
-    const reformationErrors: Array<{ captureId: string; errorCode: string }> = [];
-    if (semanticFindingsBeforeStock && await canContinue()) {
-      const afterStock = await readSemanticFindings();
-      if (afterStock) {
-        const carried = carriedReformations;
-        const carriedKeys = new Set(carried.flatMap(item => item.findingKeys));
-        const findingPool = afterStock.filter(finding => carriedKeys.has(finding.key)
-          || !semanticFindingsBeforeStock.some(before => before.key === finding.key));
-        if (findingPool.length) {
-          const readable = new Map((await readAbilityAssets(userId,
-            [...new Set(findingPool.flatMap(finding => finding.assetIds))])).map(asset => [asset.id, asset]));
-          const matchable = findingPool.filter(finding => finding.assetIds.every(id => {
-            const asset = readable.get(id);
-            return Boolean(asset && asset.status === 'active'
-              && matchesAbilityAssetActiveVersion(asset, finding.assetVersions?.[id]));
-          }));
-          const planned: Array<{ captureId: string; candidateIds: string[]; findings: typeof matchable }> = [];
-          for (const captureId of [...new Set([...processedCaptureIds, ...carried.map(item => item.captureId)])]) {
-            if (!await canContinue()) break;
-            let capture: RecallCaptureRecord;
-            try { capture = await readRecallCapture(userId, captureId); } catch { continue; }
-            if (!['review_ready', 'completed', 'partial', 'failed', 'no_candidate'].includes(capture.status)) continue;
-            const appliedKeys = new Set(capture.formationCheckpoint?.appliedFindingKeys || []);
-            const candidateIds: string[] = [];
-            const matched = new Map<string, (typeof matchable)[number]>();
-            for (const candidateId of capture.candidateIds || []) {
-              let candidate: RecallCandidateRecord;
-              try { candidate = await readRecallCandidate(userId, candidateId); } catch { continue; }
-              if (!candidate || !['pending_review', 'deferred'].includes(candidate.status)) continue;
-              const assetIds = new Set<string>([candidate.targetAssetId, candidate.mergedIntoAssetId,
-                ...(candidate.contentOrganization?.draft.sourceAssetIds || []),
-                ...(candidate.formationComparison?.relatedAssets || []).map(item => item.assetId)]
-                .filter((id): id is string => typeof id === 'string' && id.length > 0));
-              if (!assetIds.size) continue;
-              const relevant = matchable.filter(finding => !appliedKeys.has(finding.key)
-                && finding.assetIds.some(id => assetIds.has(id)));
-              if (!relevant.length) continue;
-              candidateIds.push(candidateId);
-              for (const finding of relevant) matched.set(finding.key, finding);
-            }
-            if (candidateIds.length) planned.push({ captureId, candidateIds, findings: [...matched.values()] });
-          }
-          const budget = 5;
-          const attempted = planned.slice(0, budget);
-          deferredReformations = planned.slice(budget).map(row => ({
-            captureId: row.captureId, findingKeys: row.findings.map(finding => finding.key),
-          }));
-          for (const [position, plan] of attempted.entries()) {
-            if (!await canContinue()) {
-              deferredReformations.push(...planned.slice(position).map(row => ({
-                captureId: row.captureId, findingKeys: row.findings.map(finding => finding.key),
-              })));
-              break;
-            }
-            try {
-              const result = await requestCaptureReformation(userId, plan.captureId, {
-                candidateIds: plan.candidateIds,
-                findings: plan.findings.map(finding => ({ key: finding.key, category: 'conflict' as const,
-                  assetIds: [...finding.assetIds], assetVersions: { ...finding.assetVersions }, detail: finding.detail })),
-                reason: 'semantic_findings', runNow: true, signal,
-              });
-              const superseded = new Set(result.supersededCandidateIds);
-              const refreshed = sweepItemFor(result.capture, plan.captureId);
-              const item = receipt.items.find(entry => entry.captureId === plan.captureId);
-              if (item) Object.assign(item, refreshed);
-              if (result.ok) {
-                receipt.candidateIds = [...new Set([...receipt.candidateIds.filter(id => !superseded.has(id)),
-                  ...(refreshed.candidateIds || [])])];
-                reformedCaptureIds.add(plan.captureId);
-              } else reformationErrors.push({ captureId: plan.captureId, errorCode: result.error || 'capture_reformation_failed' });
-            } catch (error) {
-              reformationErrors.push({ captureId: plan.captureId, errorCode: 'capture_reformation_failed' });
-              log.warn('nightly capture reformation failed', { userId: maskId(userId), captureId: plan.captureId,
-                error: (error as Error).message.slice(0, 300) });
-            }
-          }
-          if (deferredReformations.length) log.info('nightly semantic reformation deferred', {
-            userId: maskId(userId), deferred: deferredReformations.length, planned: planned.length,
-          });
-          if (reformationErrors.length) log.warn('nightly semantic reformation incomplete', {
-            userId: maskId(userId), failed: reformationErrors.length, reformed: reformedCaptureIds.size,
-          });
-        }
-        if (reformedCaptureIds.size) {
-          claims = removeCaptureNightlyClaims(claims, reformedCaptureIds);
-          claims = mergeNightlyClaims(claims, await collectNightlyClaims(userId, reformedCaptureIds));
-        }
-        receipt.reformedCaptureIds = reformedCaptureIds.size
-          ? [...new Set([...(receipt.reformedCaptureIds || []), ...reformedCaptureIds])] : receipt.reformedCaptureIds;
-        receipt.deferredReformations = deferredReformations.length ? deferredReformations : undefined;
-        receipt.reformationErrors = reformationErrors.length ? reformationErrors : undefined;
-      }
-    }
     phase = signal?.aborted ? 'stopped' : 'inspection';
     remainingTasks = 0;
     await persist();
 
     let inspectionFailed = false;
-    if (await canContinue()) {
+    if (!options.skipInspection && await canContinue()) {
       try {
-        const { runAssetInspection } = await import('./asset-inspection-service');
-        const run = await runAssetInspection(userId, {
-          trigger: 'nightly',
-          excludeAssetIds: new Set([...Object.keys(claims?.assets || {}), ...Object.keys(claims?.heldAssets || {})]),
-          signal,
-        });
-        const currentKeys = new Set(run.currentFindingKeys || run.findings.map(finding => finding.key));
-        const currentFindings = run.findings.filter(finding => currentKeys.has(finding.key));
-        const count = (category: string) => currentFindings.filter(finding => finding.category === category).length;
-        receipt.inspectionRunId = run.id;
-        receipt.findingKeys = [...new Set([...receipt.findingKeys, ...currentKeys])];
+        const { inspectTwoHomes } = await import('../cognition/two-homes-inspection');
+        const twoHomes = await inspectTwoHomes(userId, { signal, trigger: 'nightly' });
+        const scanned = twoHomes.scanned.skills + twoHomes.scanned.objects;
+        receipt.findingKeys = [...new Set([...(receipt.findingKeys || []),
+          ...twoHomes.issues.map(issue => `two-homes:${issue.key}`)])];
         inspectionProgress = {
-          scanned: run.scanned,
-          findings: currentFindings.length,
-          duplicate: count('duplicate'),
-          outdated: count('outdated'),
-          conflict: count('conflict'),
-          skippedClaimed: run.skippedAssetIds?.length || 0,
-          ...(run.coverage ? { coverage: run.coverage } : {}),
-          ...(run.evaluatedAssetIds ? { evaluatedAssetIds: run.evaluatedAssetIds } : {}),
-          ...(run.coveredAssetIds ? { coveredAssetIds: run.coveredAssetIds } : {}),
-          ...(run.pendingAssetIds ? { pendingAssetIds: run.pendingAssetIds } : {}),
-          ...(run.unavailableAssetIds ? { unavailableAssetIds: run.unavailableAssetIds } : {}),
+          scanned,
+          findings: twoHomes.issues.length,
+          duplicate: 0,
+          outdated: 0,
+          conflict: 0,
+          skippedClaimed: 0,
         };
-        await runLegacyNightlyCleanup(userId);
+        if (twoHomes.errors.length) {
+          log.warn('nightly two-homes inspection degraded', {
+            userId: maskId(userId), errors: twoHomes.errors.slice(0, 3),
+          });
+        }
+        // 夜间只巡检本体与认知技能；手动巡检入口仍保留在 IPC。
       } catch (error) {
         inspectionFailed = true;
         inspectionProgress = { scanned: 0, findings: 0, duplicate: 0, outdated: 0, conflict: 0,
@@ -4724,32 +4681,36 @@ export async function runNightlyCaptureSweep(
     let reconcileFailed = false;
     if (await canContinue()) {
       try {
-        reconcileProgress = await reconcileNightlySuggestions(userId, claims);
+        reconcileProgress = await reconcileNightlySuggestions(userId, claims, {
+          pendingBefore, runCandidateIds: new Set(receipt.candidateIds),
+        });
       } catch (error) {
         reconcileFailed = true;
         log.warn('nightly reconcile failed', { userId: maskId(userId), error: (error as Error).message.slice(0, 300) });
         reconcileProgress = { superseded: 0, related: 0, error: 'reconcile_failed' };
       }
     }
-    const taskFailed = discoveryTaskFailed || stockFailed || inspectionFailed || reconcileFailed || counters.failed > 0;
+    const taskFailed = discoveryTaskFailed || inspectionFailed || reconcileFailed || counters.failed > 0;
     // 不可读取的资产不是待办工作：它保留在覆盖统计里，但不能让每轮都停在“部分完成”。
     const inspectionPending = Math.max(0, Number(inspectionProgress?.coverage?.remaining || 0)
       - Number(inspectionProgress?.coverage?.unavailable || 0));
     const incomplete = Object.keys(pendingRanges).length > 0 || captureResults.some(row => row.status === 'pending')
-      || Boolean(stockProgress?.remaining) || inspectionPending > 0;
+      || inspectionPending > 0;
     counters.failed += failedCaptures;
     const inspectionMadeProgress = Boolean(inspectionProgress && !inspectionProgress.error && Number(inspectionProgress.scanned || 0) > 0);
     const discoveryMadeProgress = Number(discoveryProgress?.ranges || 0) > 0;
     const partial = taskFailed && (discoveryMadeProgress
       || captureResults.some(row => row.status === 'completed' || row.status === 'skipped' || row.status === 'partial')
-      || Boolean(stockProgress?.checked) || inspectionMadeProgress);
+      || inspectionMadeProgress);
     const failureHeld = await isCaptureModelFailureHeld(userId);
     phase = signal?.aborted ? 'stopped' : failureHeld ? 'failure_held' : taskFailed ? (partial ? 'partial_complete' : 'failed')
       : incomplete ? 'partial_complete' : 'complete';
     remainingTasks = Object.keys(pendingRanges).length + captureResults.filter(row => row.status === 'pending').length
-      + (stockProgress?.remaining || 0) + inspectionPending;
+      + inspectionPending;
     await persist();
     const result: RecallNightlySweepResult = { pipelineVersion: 3, reviewDay: day.key, ranForWindow, finishedAt: new Date().toISOString(), ...counters,
+      pendingBefore, receipt,
+      ...(reconcileProgress?.pendingAfter !== undefined ? { pendingAfter: reconcileProgress.pendingAfter } : {}),
       ...(discoveryProgress ? { discovery: discoveryProgress } : {}),
       ...(inspectionProgress ? { inspection: inspectionProgress } : {}),
       ...(reconcileProgress ? { reconcile: reconcileProgress } : {}),
@@ -4763,6 +4724,8 @@ export async function runNightlyCaptureSweep(
     phase = 'failed';
     remainingTasks = 0;
     const result: RecallNightlySweepResult = { pipelineVersion: 3, reviewDay: day.key, ranForWindow, finishedAt: new Date().toISOString(), ...counters,
+      pendingBefore, receipt,
+      ...(reconcileProgress?.pendingAfter !== undefined ? { pendingAfter: reconcileProgress.pendingAfter } : {}),
       ...(discoveryProgress ? { discovery: discoveryProgress } : {}),
       ...(inspectionProgress ? { inspection: inspectionProgress } : {}),
       ...(reconcileProgress ? { reconcile: reconcileProgress } : {}),
@@ -4782,23 +4745,27 @@ export async function runNightlyCaptureSweep(
 
 /** User-triggered discovery run: same admission, cursor and budget machinery
  * as the nightly window, started on demand instead of waiting for it. */
-export async function runManualCaptureSweep(userId: string, signal?: AbortSignal): Promise<RecallNightlySweepRun> {
-  await migrateUnifiedDiscoverySettings(userId);
+export async function runManualCaptureSweep(
+  userId: string,
+  signal?: AbortSignal,
+  onProgress?: (progress: RecallNightlySweepProgress) => void,
+): Promise<RecallNightlySweepRun> {
   const settings = await readRecallCaptureSettings(userId);
-  if (!settings.enabled || settings.executionPolicy !== 'nightly') return { ran: false, reason: 'disabled' };
+  if (settings.executionPolicy !== 'nightly') return { ran: false, reason: 'disabled' };
   if (nightlySweepsInFlight.has(userId)) return { ran: false, reason: 'sweep_in_flight' };
   const now = new Date();
   const previous = await readNightlySweepRecord(userId);
-  // A stopped sweep resumes its original ranges and result identity. A new run
-  // gets a fresh manual window and can admit new conversation ranges.
   const resume = previous?.phase === 'stopped' && previous.reviewWindow;
   const resumeSettings = resume && previous?.windowSnapshot
     ? { ...settings, nightlyStart: previous.windowSnapshot.nightlyStart, nightlyEnd: previous.windowSnapshot.nightlyEnd }
     : settings;
-  return runNightlyCaptureSweep(userId, resume ? resume.ranForWindow : `manual-${now.toISOString()}`, resumeSettings, signal,
-    { manual: true, reviewDay: resume
+  return runNightlyCaptureSweep(userId, resume ? resume.ranForWindow : `manual-${now.toISOString()}`, resumeSettings, signal, {
+    manual: true,
+    ...(onProgress ? { onProgress } : {}),
+    reviewDay: resume
       ? { key: resume.reviewDay, start: new Date(resume.start), end: new Date(resume.end) }
-      : manualNightlyReviewDay(now, settings) });
+      : manualNightlyReviewDay(now, settings),
+  });
 }
 
 export interface RecallCaptureSweepLoopHandle {
@@ -4808,63 +4775,7 @@ export interface RecallCaptureSweepLoopHandle {
 /** The bounded disk task checks admission only. The sweep coordinator owns its
  * cancellation lifetime without holding the disk or model lane while it waits
  * for model tasks. Re-arm the loop after that work has settled. */
-export function startNightlyCaptureSweepLoop(userId: string): RecallCaptureSweepLoopHandle {
-  let scheduled: ScheduledBootBackgroundTask | null = null;
-  let stopped = false;
-  const scheduleNext = (delayMs: number): void => {
-    let admitted: { windowKey: string; settings: RecallCaptureSettingsRecord } | undefined;
-    scheduled = scheduleBootBackground('recall:nightly-sweep', async (signal) => {
-      if (stopped || signal?.aborted) return;
-      try {
-        await migrateUnifiedDiscoverySettings(userId);
-        const settings = await readRecallCaptureSettings(userId);
-        if (!settings.enabled || settings.executionPolicy !== 'nightly') return;
-        // 连续失败熔断：3 次后当天不再重试，等下一个窗口。
-        const record = await readNightlySweepRecord(userId);
-        if ((record?.consecutiveErrors || 0) >= 3 && record?.lastRunAt
-          && Date.now() - Date.parse(record.lastRunAt) < 24 * 60 * 60_000) return;
-        const windowKey = dueNightlyWindow(new Date(), settings, record);
-        if (!windowKey || record?.heldWindow === captureBudgetWindowKey(new Date(), settings.nightlyStart)) return;
-        if (!stopped && !signal?.aborted) admitted = { windowKey, settings };
-      } catch (error) {
-        log.warn('recall nightly sweep tick failed', {
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
-    }, delayMs, { resourceClass: 'disk', preferIdle: true, maxSliceMs: 20_000 });
-    void scheduled.promise.then(async () => {
-      if (stopped || !admitted) return;
-      const { windowKey, settings } = admitted;
-      let execution: Promise<unknown> | undefined;
-      scheduled = scheduleBootBackground('recall:nightly-sweep-run', signal => {
-        // Idle admission may outlast this window. Never process a different
-        // day's range using the earlier check's window.
-        if (stopped || signal?.aborted || dueNightlyWindow(new Date(), settings, undefined) !== windowKey) return;
-        execution = runNightlyCaptureSweep(userId, windowKey, settings, signal);
-        return execution.then(() => undefined);
-      }, 0, { preferIdle: true });
-      await scheduled.promise;
-      // cancel() settles the scheduler handle before the model unwinds.
-      // Keep ownership until checkpoint writes and in-flight work settle.
-      await execution;
-    }).catch(error => {
-      log.warn('recall nightly sweep run failed', {
-        error: error instanceof Error ? error.message : String(error),
-      });
-    }).finally(() => {
-      scheduled = null;
-      if (!stopped) scheduleNext(NIGHTLY_SWEEP_TICK_MS);
-    });
-  };
-  scheduleNext(0);
-  return {
-    stop() {
-      stopped = true;
-      scheduled?.cancel();
-      scheduled = null;
-    },
-  };
-}
+export function startNightlyCaptureSweepLoop(userId: string): RecallCaptureSweepLoopHandle { return { stop() {} }; }
 
 /** Runtime lifecycle only; the daily sweep is the sole automatic producer. */
 export function startRecallCaptureOrchestrator(): () => void {

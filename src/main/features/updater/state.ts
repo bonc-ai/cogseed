@@ -10,9 +10,11 @@
 import { userUpdaterStateFile } from '../../paths';
 import { readJsonSync, writeJsonSync } from '../../storage';
 import { createLogger } from '../../logger';
+import { compareVersions } from '../../util/app-version-compat';
 import type {
   DownloadedUpdate,
   PartialDownload,
+  PendingAutoInstall,
   PendingBoot,
   PendingInstall,
   UpdateInfo,
@@ -115,6 +117,23 @@ function _sanitizeInstall(value: unknown): PendingInstall | undefined {
   };
 }
 
+/**
+ * A Squirrel install record with no target version is not evidence of anything:
+ * dropping it keeps "unknown" distinct from "installed".
+ */
+function _sanitizeAutoInstall(value: unknown): PendingAutoInstall | undefined {
+  const obj = _asRecord(value);
+  if (!obj) return undefined;
+  if (typeof obj.version !== 'string' || !obj.version.trim()) return undefined;
+  if (typeof obj.from_version !== 'string') return undefined;
+  if (typeof obj.requested_at !== 'number' || !Number.isFinite(obj.requested_at)) return undefined;
+  return {
+    version: obj.version.trim(),
+    from_version: obj.from_version,
+    requested_at: obj.requested_at,
+  };
+}
+
 function _sanitizePendingBoot(value: unknown): PendingBoot | undefined {
   const obj = _asRecord(value);
   if (!obj) return undefined;
@@ -163,6 +182,8 @@ export function readUpdaterState(userId: string): UpdaterState {
   if (install) state.install = install;
   const pendingBoot = _sanitizePendingBoot(obj.pending_boot);
   if (pendingBoot) state.pending_boot = pendingBoot;
+  const autoInstall = _sanitizeAutoInstall(obj.auto_install);
+  if (autoInstall) state.auto_install = autoInstall;
   return state;
 }
 
@@ -253,4 +274,48 @@ export function clearPendingBoot(state: UpdaterState): UpdaterState {
 export function clearInstall(state: UpdaterState): UpdaterState {
   const { install: _dropped, ...rest } = state;
   return rest;
+}
+
+/**
+ * Record a Squirrel (macOS) install right before the app quits.
+ *
+ * The record is the only evidence the next boot has: the swap happens in the
+ * detached `ShipIt` helper, which cancels silently when the app is running again
+ * and never reports back. Written before `quitAndInstall()` because no code runs
+ * after the process exits.
+ */
+export function recordAutoInstall(
+  state: UpdaterState,
+  input: { version: string; fromVersion: string; now: number },
+): UpdaterState {
+  return {
+    ...state,
+    auto_install: {
+      version: input.version,
+      from_version: input.fromVersion,
+      requested_at: input.now,
+    },
+  };
+}
+
+/** Drop the Squirrel install record (applied, superseded by a manual change, or retried). */
+export function clearAutoInstall(state: UpdaterState): UpdaterState {
+  const { auto_install: _dropped, ...rest } = state;
+  return rest;
+}
+
+/**
+ * Has this recorded Squirrel install still not taken effect?
+ *
+ * `running >= target` means the swap applied (or the user moved past it another
+ * way); anything below means it was cancelled or failed. Compared with the repo's
+ * version comparator, not string equality: a feed version written `v1.4.0` or
+ * `1.4.0.0` names the same build as `app.getVersion()`.
+ */
+export function autoInstallUnapplied(
+  record: PendingAutoInstall | undefined,
+  currentVersion: string,
+): boolean {
+  if (!record) return false;
+  return compareVersions(currentVersion, record.version) < 0;
 }

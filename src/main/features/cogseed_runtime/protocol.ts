@@ -1,3 +1,5 @@
+import type { PersistedOutput } from '../../util/persisted-output';
+import type { ToolExecutionUnconfirmed } from '../tool-execution-contract';
 import { TRANSCRIPT_TOOL_DEFINITIONS, type TranscriptCorrectionEvidence } from '../transcript-tool-contract';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -12,6 +14,7 @@ import {
 } from '../../paths';
 import { genId12, safeId } from '../../storage';
 import { isPathAllowed } from '../../util/path-sandbox';
+import { normalizeToolCallBudget } from '../../util/execution-policy';
 import type { RuntimeToolPolicy } from './kernel/types';
 
 export const COGSEED_AGENT_RUNTIME_PROTOCOL_VERSION = 2;
@@ -87,6 +90,22 @@ export interface RuntimeRunRequest {
    *  self-declared by the worker or the model; it decides which kernel tools are
    *  even advertised and what `bash`/`write_file`/`edit_file` may do. */
   tool_policy?: RuntimeToolPolicy;
+  /** Host-pinned execution loop for this run (D10). `legacy` (default) keeps the
+   *  existing stream byte-identical; `joint-v1` enables the in-loop knowledge
+   *  query path and the first-round prediction envelope. A run never switches
+   *  route mid-flight. */
+  execution_route?: 'legacy' | 'joint-v1';
+  /** Optional cap on actually executed tool calls (distinct from tool rounds). */
+  max_tool_calls?: number;
+}
+
+/** Optional single host-call cancellation (capability `host-call-cancel-v1`). */
+export interface RuntimeHostToolCancel {
+  type: 'host_tool_cancel';
+  request_id: string;
+  runtime_session_id: string;
+  call_id: string;
+  reason: 'user_cancel' | 'tool_timeout' | 'run_end';
 }
 
 export interface RuntimeCancelRequest {
@@ -140,7 +159,7 @@ export const RUNTIME_HOST_TOOL_NAMES = Object.freeze([
   // They let an isolated Worker wait for the main-process human approval gate
   // and append the eventual execution outcome to its local audit journal.
   'desktop_connector_list_tools', 'desktop_connector_call_tool',
-  'action_approval_request', 'action_approval_execution', 'ontology_operation_preflight',
+  'action_approval_request', 'action_approval_execution', 'ontology_operation_preflight', 'runtime_result_source_authorize', 'runtime_history_sources_authorize',
 ] as const);
 
 export type RuntimeHostToolName = typeof RUNTIME_HOST_TOOL_NAMES[number];
@@ -159,6 +178,8 @@ export interface RuntimeHostToolCall {
 }
 
 export interface RuntimeHostToolResult {
+  persistedOutput?: PersistedOutput;
+  execution?: ToolExecutionUnconfirmed;
   type: 'host_tool_result';
   request_id: string;
   runtime_session_id: string;
@@ -524,6 +545,19 @@ export function normalizeRuntimeRunRequest(uid: string, raw: unknown, opts: Runt
   if (traceId !== undefined && (typeof traceId !== 'string' || !/^cogseed-task-[A-Za-z0-9_-]{1,80}$/.test(traceId))) {
     return fail('E_RUNTIME_INVALID_ID', 'invalid trace_id');
   }
+  const rawMaxToolCalls = (raw as any).max_tool_calls;
+  let maxToolCalls: number | undefined;
+  if (rawMaxToolCalls !== undefined) {
+    try {
+      maxToolCalls = normalizeToolCallBudget(rawMaxToolCalls);
+    } catch {
+      return fail('E_RUNTIME_INVALID_REQUEST', 'invalid max_tool_calls');
+    }
+  }
+  const executionRoute = (raw as any).execution_route;
+  if (executionRoute !== undefined && executionRoute !== 'legacy' && executionRoute !== 'joint-v1') {
+    return fail('E_RUNTIME_INVALID_REQUEST', 'invalid execution_route');
+  }
   const capabilities = (raw as any).capabilities;
   if (capabilities !== undefined) {
     if (!Array.isArray(capabilities) || capabilities.length > 8
@@ -570,6 +604,8 @@ export function normalizeRuntimeRunRequest(uid: string, raw: unknown, opts: Runt
   if (readOnlyRoots.length) request.read_only_roots = Array.from(new Set(readOnlyRoots));
   if (capabilities?.length) request.capabilities = [...capabilities] as string[];
   if (toolPolicy.value) request.tool_policy = toolPolicy.value;
+  if (executionRoute) request.execution_route = executionRoute;
+  if (maxToolCalls !== undefined) request.max_tool_calls = maxToolCalls;
   return { ok: true, request };
 }
 

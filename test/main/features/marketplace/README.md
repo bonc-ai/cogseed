@@ -24,8 +24,8 @@
 | `C7` | Hub 返回 5xx 或不可达 | `scenarios.test.ts`「T110 `C7`」（已安装可用 + 进行中不中断 + 不擅自改停用）；`test/renderer/marketplace-card-states.test.ts`「T105」（目录页降级文案） | ✅ |
 | `C8` | 某版本被停用，随后恢复 | `disable-enable.test.ts`（阻断新使用 / 不中止运行中 / 恢复回到原有选择） | ✅ |
 | `C9` | 使用需要敏感权限或外部账号 | `sensitive-approval.test.ts`（确认才开始、拒绝不启动、**官方来源不能代替授权**） | ✅ |
-| `C10` | 对官方副本「转为我的版本」并修改 | `test/main/features/skills/fork-to-custom.test.ts`（列表仍一条、`forked_from` 已写入、Hub 更新/停用/事件影响项 0） | ⚠️ **部分**：来源标识「我的 · 派生自 Hub v{version}」的**展示**受阻于 `CC-HUB-OPEN1-US3-US6-FORKED-FROM-READ-001` |
-| `C11` | 派生后重新安装官方版 | `fork-to-custom.test.ts`「T078 / T081」（同名冲突、改名后两条并存、来源可区分） | ⚠️ **部分**：主进程侧已闭环；目录页提示与改名交互随 T103 待决 |
+| `C10` | 对官方副本「转为我的版本」并修改 | `test/main/features/skills/fork-to-custom.test.ts`（原件保留、两份并存且名称/来源区分、`forked_from` 已写入、Hub 更新/停用/事件影响项 0） | ⚠️ **部分**：来源标识「我的 · 派生自 Hub v{version}」的**展示**受阻于 `CC-HUB-OPEN1-US3-US6-FORKED-FROM-READ-001` |
+| `C11` | 派生后重新安装官方版 | `fork-to-custom.test.ts`「T078 / T081」（副本与原件不同名、重装同名检查放行、改名后两条并存） | ⚠️ **部分**：主进程侧已闭环；目录页提示与改名交互随 T103 待决 |
 | `C12` | 安装与随包种子同 ID 的更高版本 | `install.test.ts`「T029 同 ID 内容按 §7.5 单调规则处理，不产生第二份」 | ✅ |
 | `C13` | 已安装 v1 且使用进行中，Hub 发布 v2 | `scenarios.test.ts`「T112 `C13`」（全程读 v1、事件 `version=1.x`、结束后才换 v2） | ✅ |
 

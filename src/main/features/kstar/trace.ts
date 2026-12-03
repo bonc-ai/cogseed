@@ -5,6 +5,7 @@ import { readRecallJsonRecord } from '../recall/store';
 import { readKstarJsonRecord, listKstarJsonRecords } from './episode-store';
 import { readConversationTaskState, readKstarTask, listKstarRequirementsForTask } from './requirement-store';
 import { listKstarFailures } from './failure-service';
+import { listKstarSkipAudits } from './skip-audit';
 import type { KstarTrace, KstarTraceNode, TraceStatus } from './trace-types';
 
 function bounded(value: unknown, max = 240): string | undefined {
@@ -79,12 +80,27 @@ export async function readKstarTrace(
   try { usageReceipts = await listAssetUsageReceipts(userId); } catch { usageLoadFailed = true; }
   if (state?.routingDecisions?.length) {
     for (const decision of state.routingDecisions.slice(-20)) nodes.push(node('routing', {
-      // `routing_failed` means the judge never answered, so the turn opened no
-      // task — that is a gap to see, not an ordinary skip.
-      status: decision.kind === 'routing_failed' ? 'failed' : (decision.isTask === false ? 'skipped' : 'ok'),
+      status: decision.isTask === false ? 'skipped' : 'ok',
       at: decision.at, primaryId: decision.sourceMessageId,
       source: decision.kind, summary: bounded(decision.reason),
     }));
+  }
+  if (!selectedTask) {
+    try {
+      const skipAudits = await listKstarSkipAudits(userId, { conversationId, limit: 20 });
+      for (const audit of skipAudits) {
+        nodes.push(node('routing', {
+          status: 'skipped',
+          at: audit.createdAt,
+          primaryId: audit.turnId,
+          source: 'host_skip_audit',
+          summary: `可验证工作未开 KSTAR：${audit.toolCalls} 次工具调用 · 写工具 ${audit.writeTools.length} 个 · 产出 ${audit.producedFiles.length} 个`,
+          degradedReason: audit.signals.join(','),
+        }));
+      }
+    } catch {
+      // 审计读取失败不能拖垮整条轨迹。
+    }
   }
   for (const currentTask of tasks) {
     if (!currentTask) continue;

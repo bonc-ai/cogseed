@@ -56,7 +56,7 @@ const ASSET_TYPE_TO_FORM: Record<string, InboxItemKind> = {
   rule: 'rule',
   template: 'template',
   skill_method: 'method',
-  fact: 'task_local',
+  fact: 'ontology',
 };
 
 function text(value: unknown): string {

@@ -25,7 +25,6 @@ const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'cognition-bus-replay-')
 fs.cpSync(path.join(recorded.dataRoot, uid), path.join(temporary, uid), { recursive: true });
 process.env.COGSEED_WORKSPACE_ROOT = temporary;
 process.env.CORE_AGENT_AUTH_DIR = path.join(temporary, 'unused-auth');
-delete process.env.COGSEED_KSTAR_HOST_ROUTING;
 delete process.env.COGSEED_P3394_WAKE_GATE;
 for (const key of Object.keys(process.env)) if (/(?:API_KEY|AUTH_TOKEN|ACCESS_TOKEN)$/.test(key)) delete process.env[key];
 app.setPath('userData', path.join(temporary, 'electron'));
@@ -75,9 +74,6 @@ substitute('model/client.ts', {
   abortActiveSession: async () => {}, abortActiveSessionsForConversation: () => 0, hasActiveSession: () => false,
 });
 const bus = load('features/group_chat/bus.ts');
-// Only the routing model's boolean verdict is controlled. Real host routing
-// still creates the task/requirement and resolves automatic projections.
-bus._setHostRoutingJudgeForTest(async () => ({ isTask: true, continuation: false }));
 const allowed = new Set(['user.init', 'prefs.getOnboarding', 'prefs.getTourCompleted', 'config.getLanguage', 'config.getUiLanguage', 'log.record',
   'agents.list', 'spaces.list', 'conversations.titles', 'recall.timeline.forAsset', 'recall.assets.adoptionReceipts', 'recall.assets.list']);
 let window, finishBoot;
@@ -111,6 +107,25 @@ app.whenReady().then(async () => {
     const chats = load('features/chats.ts');
     await chats.createConversation(uid, { conversationId: cid, kind: 'normal', title: '数据库索引技术说明：正常 bus 回放' });
     await chats.updateConversation(uid, cid, { title_manually_set: true });
+    // 任务分量判定已并入主回复：注入/回执断言需要一个回合开始前就开着的
+    // 受管任务（延续回合正是 <asset-context> 注入发生的形态）。预置任务与
+    // 已确认投影，回放的真实回合在其下运行；开任务动作本身由 vitest 的
+    // kstar_task 用例覆盖。
+    const requirementStore = load('features/kstar/requirement-store.ts');
+    const seededTask = requirementStore.createKstarTaskRecord(uid, { conversationId: cid, title: taskText.slice(0, 30) });
+    const seededRequirement = requirementStore.createKstarRequirementRecord(uid, {
+      taskId: seededTask.id, conversationId: cid, userMessageIds: [], title: taskText.slice(0, 30), goalText: taskText,
+    });
+    seededTask.requirementIds = [seededRequirement.id];
+    seededTask.currentRequirementId = seededRequirement.id;
+    await requirementStore.replaceKstarTask(uid, seededTask);
+    await requirementStore.replaceKstarRequirement(uid, seededRequirement);
+    await requirementStore.writeConversationTaskState(uid, {
+      ...requirementStore.createInitialConversationTaskState(uid, cid),
+      currentTaskId: seededTask.id,
+      currentRequirementId: seededRequirement.id,
+    });
+    outcome.seededRequirement = seededRequirement.id;
     const before = await load('features/recall/asset-service.ts').readAbilityAsset(uid, assetId);
     check('checkpoint preserves the actually saved v3 body and all conditions', before.version === '3'
       && before.statement === originalCheckInput.assets[0].content
@@ -138,7 +153,7 @@ app.whenReady().then(async () => {
     check('production bus persisted the unchanged recorded final answer', !!reply && reply.turn_id === call?.turnId);
     const citation = reply?.recall_citations?.find(row => row.asset_id === assetId);
     const automatic = (await load('features/recall/context-projection.ts').listContextProjections(uid))
-      .find(row => row.taskRunId === call?.turnId && row.assetMatches?.some(match => match.assetId === assetId && match.matchMethod === 'standing_preference'));
+      .find(row => row.id === requirement?.projectionId && row.assetMatches?.some(match => match.assetId === assetId && match.matchMethod === 'standing_preference'));
     outcome.automaticProjection = automatic;
     check('automatic current qualification injects complete saved v3 without a pin', citation?.version === '3'
       && !!automatic && automatic.assetVersions[assetId] === '3' && call.systemPrompt.includes(before.statement)
@@ -147,8 +162,8 @@ app.whenReady().then(async () => {
     const taskState = await requirementStore.readConversationTaskState(uid, cid);
     const requirement = taskState?.currentRequirementId && await requirementStore.readKstarRequirement(uid, taskState.currentRequirementId);
     outcome.requirement = requirement;
-    check('real host routing created a governed task from the actual user row', requirement?.goalText === taskText
-      && !!requirement.projectionId && !!taskState.currentTaskId);
+    check('seeded governed task persisted through the real bus turn', taskState?.currentTaskId === seededTask.id
+      && requirement?.id === seededRequirement.id && requirement.goalText === taskText && !!requirement.projectionId);
     if (!reply || !call) throw new Error('missing official bus reply or model request');
     const usage = (await load('features/recall/usage-service.ts').listRecallUsage(uid, assetId)).filter(row => row.taskRunId === call.turnId);
     const injections = await load('features/recall/injection-receipt.ts').listInjectionReceipts(uid, call.turnId);
@@ -174,7 +189,6 @@ app.whenReady().then(async () => {
     outcome.failed.push({ name: error.message, stack: error.stack });
   } finally {
     outcome.deniedNetworkAttempts = denied.length;
-    bus._setHostRoutingJudgeForTest(null);
     await bus.dropConv(uid, cid).catch(() => {});
     persist(); window?.destroy();
     process.stdout.write('@@COGNITION_BUS_REPLAY@@' + JSON.stringify(outcome) + '\n');

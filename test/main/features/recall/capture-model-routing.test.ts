@@ -74,6 +74,12 @@ describe('nightly capture model routing', () => {
     await expect(runRecallCaptureModel('user', { ...options, shouldContinue })).rejects.toMatchObject({ code: 'ABORT_ERR' });
     expect(mocks.buildRunner).toHaveBeenCalledTimes(1);
   });
+  it('gives every capture candidate the same first-event budget as interactive chat', async () => {
+    mocks.run.mockResolvedValueOnce({ text: '', meta: { aborted: false, error: { kind: 'timeout', message: 'request timed out' } } });
+    await runRecallCaptureModel('user', options);
+    expect(mocks.buildRunner.mock.calls.map(([params]) => params.providerFirstEventTimeoutMs)).toEqual([180_000, 180_000]);
+  });
+
   it('applies the system reasoning preference to every fallback', async () => {
     mocks.thinking = 'high';
     mocks.run.mockResolvedValueOnce({ text: '', meta: { aborted: false, error: { kind: 'timeout', message: 'request timed out' } } });

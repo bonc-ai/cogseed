@@ -61,6 +61,9 @@ function loadPage(opts: {
 } = {}) {
   const body = new FakeBody();
   const invoked: string[] = [];
+  // 参数也要能观察：`重新检查` 是否真的请求了一次扫描（force）是页面契约，
+  // 只看 channel 无法区分「扫描」与「重读回执」。
+  const calls: Array<{ channel: string; args: Record<string, unknown> }> = [];
   // 反馈是这一页的契约之一（"点了没反应"是真实报障），所以要能观察 toast 调用。
   const toasts: Array<{ message: string; opts?: Record<string, unknown> }> = [];
   let trustListCalls = 0;
@@ -72,8 +75,9 @@ function loadPage(opts: {
     createElement: () => ({ style: {}, click: () => {}, remove: () => {}, appendChild: () => {} }),
     body: { appendChild: () => {} },
   };
-  const invoke = async (channel: string) => {
+  const invoke = async (channel: string, args: Record<string, unknown> = {}) => {
     invoked.push(channel);
+    calls.push({ channel, args });
     if (channel === 'skills.security.status') {
       if (opts.fail?.status) throw new Error('status unavailable');
       return { status: opts.status ?? healthyStatus };
@@ -149,7 +153,7 @@ function loadPage(opts: {
   }
   vm.runInContext(fs.readFileSync(path.join(root, 'src/renderer/modules/settings-security.js'), 'utf8'),
     context, { filename: 'settings-security.js' });
-  return { window: context.window, body, invoked, toasts };
+  return { window: context.window, body, invoked, toasts, calls };
 }
 
 const healthyStatus = {
@@ -1423,3 +1427,286 @@ describe('security page › locale keys', () => {
     expect(offenders).toEqual([]);
   });
 });
+
+/**
+ * One verdict per skill, everywhere.
+ *
+ * The page used to render the raw receipt: a hashed id as the title, "已拦截" with
+ * no rule, and a「待检查」filter built from `decision: 'unchecked'` receipts that
+ * cannot exist — so the badge said 30 and the table said "no records". Each test
+ * below pins one of those to the surface the user actually reads.
+ */
+describe('security page › one verdict per skill', () => {
+  const scannedAt = '2026-11-19T03:00:00Z';
+
+  it('names the skill and the rule that blocked it', async () => {
+    const { window, body } = loadPage({
+      receipts: [{
+        skillId: 'abc123def', decision: 'blocked', verdictSource: 'local',
+        securityScore: 95, violationCount: 12, scannedAt,
+        topRule: 'no_hardcoded_cloud_or_model_key', topLevel: 'EXTREME',
+      }],
+      skills: [{ id: 'abc123def', name: 'hub-contribution-blocked-demo', source: 'custom' }],
+    });
+    await window.loadSecuritySettings();
+    // The title was a 8-char hash even though the library knows the real name.
+    expect(body.innerHTML).toContain('hub-contribution-blocked-demo');
+    // "已拦截" next to a 95 sends the user hunting for a scoring bug: name the rule.
+    expect(body.innerHTML).toContain('settings.security.row_rule');
+    expect(body.innerHTML).toContain('no_hardcoded_cloud_or_model_key');
+  });
+
+  it('keeps a waived refusal labelled as a block, with its deadline', async () => {
+    const expiresAt = Date.parse('2026-11-26T03:00:00Z');
+    const { window, body } = loadPage({
+      receipts: [{
+        skillId: 'waived', decision: 'blocked', verdictSource: 'local', scannedAt,
+        topRule: 'no_private_key_material', topLevel: 'EXTREME',
+        userOverride: { outcome: 'blocked', at: expired(scannedAt), expiresAt, reason: 'false positive' },
+        // Production always ships this projection; the waiver is resolved in main
+        // (`skill_verdict.securityVerdictOf`) so the table cannot re-decide it.
+        verdict: {
+          key: 'blocked_overridden', loadable: true, rule: 'no_private_key_material',
+          level: 'EXTREME', overrideUntil: expiresAt, overrideReason: 'false positive',
+        },
+      }],
+      skills: [{ id: 'waived', name: 'Waived skill', source: 'custom' }],
+    });
+    await window.loadSecuritySettings();
+    // Not "有提示": a waiver does not turn a refusal into a healthy verdict.
+    expect(body.innerHTML).toContain('settings.security.decision_blocked_local');
+    expect(body.innerHTML).toContain('settings.security.override_active_short');
+  });
+
+  it('lists skills with no receipt under 待检查 instead of an empty table', async () => {
+    const { window, body } = loadPage({
+      receipts: [{ skillId: 'checked', decision: 'pass', securityScore: 100, scannedAt }],
+      skills: [
+        { id: 'checked', name: 'Checked skill', source: 'marketplace' },
+        { id: 'never', name: 'Never checked', source: 'custom' },
+        // External tool folders never get a receipt, so promising a check would lie.
+        { id: 'claude:external-one', name: 'External', source: 'custom', category: 'external' },
+      ],
+    });
+    await window.loadSecuritySettings();
+    window.__securitySettingsInternals.__setState({ filter: 'unchecked' });
+    window.__securitySettingsInternals.__render();
+    expect(body.innerHTML).toContain('data-skill="never"');
+    expect(body.innerHTML).toContain('data-action="check"');
+    expect(body.innerHTML).not.toContain('data-skill="checked"');
+    expect(body.innerHTML).not.toContain('claude:external-one');
+    // The count and the list now come from the same source.
+    expect(window.__securitySettingsInternals.receiptCounts().unchecked).toBe(1);
+  });
+
+  it('renders the library verdict above the fresh scan, with its rule', () => {
+    const { window } = loadPage({ receipts: [] });
+    window.__securitySettingsInternals.__setState({
+      drawer: {
+        skillId: 'blocked-one',
+        loading: false,
+        filter: 'all',
+        acceptances: [],
+        verdict: {
+          key: 'blocked', loadable: false, rule: 'no_hardcoded_cloud_or_model_key', level: 'EXTREME',
+        },
+        evidence: {
+          ...baseEvidence,
+          outcome: 'blocked',
+          recommendation: 'DO_NOT_INSTALL',
+          hardBlocked: true,
+          score: 95,
+        },
+      },
+    });
+    const html = window.__securitySettingsInternals.drawerBodyHtml();
+    // The refusal and the number that refused it are on the same screen.
+    expect(html).toContain('sec-drawer-library');
+    expect(html).toContain('settings.security.library_verdict');
+    expect(html).toContain('no_hardcoded_cloud_or_model_key');
+    // And the scan advice is labelled as this scan's, not as an unqualified verdict.
+    expect(html).toContain('settings.security.field_recommendation_fresh');
+    expect(html).toContain('DO_NOT_INSTALL');
+  });
+
+  it('collapses the limitations list instead of pushing the verdict off-screen', () => {
+    const { window } = loadPage({ receipts: [] });
+    window.__securitySettingsInternals.__setState({
+      drawer: {
+        skillId: 'x', loading: false, filter: 'all', acceptances: [], verdict: null,
+        evidence: { ...baseEvidence, limitations: ['one', 'two', 'three'] },
+      },
+    });
+    const html = window.__securitySettingsInternals.drawerBodyHtml();
+    expect(html).toMatch(/<details class="sec-drawer-section"/);
+    expect(html).toContain('limitations_title');
+  });
+});
+
+/**
+ * 判定优先的首页与"评分不决定判定"的表格。
+ *
+ * 这两条是用户视角的直接回执：首页曾经用大号评分环开场（库内最低分 43，
+ * 而 43 分的那条回执是"通过"），表格曾经把「已拦截」和绿色 95 并排。两者都
+ * 让用户得出"这页在自相矛盾"的结论，所以钉住新的呈现契约：判定是主角，
+ * 分数保留但不再用健康色背书一个它没有参与的决定。
+ */
+describe('security page › verdict-first hero', () => {
+  const scannedAt = '2026-11-20T10:00:00Z';
+  const blockedReceipt = {
+    skillId: 'bad', decision: 'blocked', securityScore: 95, scannedAt,
+    topRule: 'http_url', topLevel: 'EXTREME', verdictSource: 'local',
+  };
+  const passReceipt = { skillId: 'good', decision: 'pass', securityScore: 43, scannedAt };
+
+  it('leads with the blocked count and keeps the score out of a ring', async () => {
+    const { window, body } = loadPage({
+      receipts: [blockedReceipt, passReceipt],
+      skills: [{ id: 'bad' }, { id: 'good' }],
+    });
+    await window.loadSecuritySettings();
+    const html = body.innerHTML;
+    const start = html.indexOf('<section class="sec-hero"');
+    const hero = html.slice(start, html.indexOf('</section>', start));
+
+    expect(html).toContain('class="sec-hero-status"');
+    expect(html).toContain('settings.security.tile_blocked');
+    expect(html).toContain('settings.security.view_blocked');
+    expect(html).toContain('settings.security.scope_readonly');
+    // 分数仍在（真实证据），但不再占据首屏的视觉焦点。
+    expect(hero).toContain('settings.security.score_lowest');
+    expect(hero).toContain('settings.security.score_note');
+    expect(hero).not.toContain('sec-ring');
+  });
+
+  it('keeps the blocked CTA when the only issue is a blocker', async () => {
+    const { window, body } = loadPage({
+      receipts: [blockedReceipt],
+      skills: [{ id: 'bad' }],
+    });
+    await window.loadSecuritySettings();
+    expect(body.innerHTML).toContain('data-action="show-blocked"');
+  });
+});
+
+describe('security page › score is evidence, not a verdict', () => {
+  const scannedAt = '2026-11-20T10:00:00Z';
+  const receipts = [
+    {
+      skillId: 'bad', decision: 'blocked', securityScore: 95, scannedAt,
+      topRule: 'http_url', topLevel: 'EXTREME',
+    },
+    { skillId: 'good', decision: 'pass', securityScore: 95, scannedAt },
+  ];
+
+  it('does not paint a blocked row score as a healthy bar', async () => {
+    const { window, body } = loadPage({ receipts, skills: [{ id: 'bad' }, { id: 'good' }] });
+    await window.loadSecuritySettings();
+    const html = body.innerHTML;
+    const blockedRow = /<tr data-skill="bad"[\s\S]*?<\/tr>/.exec(html)?.[0] || '';
+    const passRow = /<tr data-skill="good"[\s\S]*?<\/tr>/.exec(html)?.[0] || '';
+
+    // 数字保留（它是真实扫描结果），但去掉绿色条与它的"健康"编码。
+    expect(blockedRow).toContain('95');
+    expect(blockedRow).toContain('sec-score-num is-na');
+    expect(blockedRow).not.toContain('sec-score-bar');
+    expect(passRow).toContain('sec-score-bar');
+    expect(html).toContain('settings.security.table_score_legend');
+  });
+
+  it('names the rule in human words instead of printing the raw id', async () => {
+    const { window, body } = loadPage({
+      receipts: [{
+        ...receipts[0], topRule: 'http_url', topLevel: 'MEDIUM',
+      }],
+      skills: [{ id: 'bad' }],
+    });
+    await window.loadSecuritySettings();
+    const row = /<tr data-skill="bad"[\s\S]*?<\/tr>/.exec(body.innerHTML)?.[0] || '';
+    expect(row).toContain('出现了外部网址');
+    expect(row).not.toContain('>http_url<');
+  });
+
+  it('marks the active library filter, so a programmatic filter is visible', async () => {
+    const { window, body } = loadPage({ receipts, skills: [{ id: 'bad' }, { id: 'good' }] });
+    await window.loadSecuritySettings();
+    window.__securitySettingsInternals.__setState({ filter: 'blocked' });
+    window.__securitySettingsInternals.__render();
+    // hero CTA 的入口依赖这一点：筛选后控件必须真的显示「当前在已拦截」。
+    expect(body.innerHTML).toMatch(
+      /aria-pressed="true"><span class="ui-segmented-control__label">settings\.security\.stat_blocked/,
+    );
+  });
+
+  it('formats a finding location instead of leaking the engine context', async () => {
+    const { window } = loadPage();
+    const { formatFindingLocation } = window.__securitySettingsInternals;
+    const loc = formatFindingLocation('SKILL.md:14 (```bash):1', null);
+    expect(loc).not.toContain('```');
+    expect(loc).toContain('SKILL.md');
+    // 行号取第一个数字（14），不把后面的扫描上下文（:1）当成行号。
+    expect(loc).toContain('{"n":"14"}');
+    expect(loc).not.toContain('{"n":"1"}');
+    expect(formatFindingLocation('(skill)', null)).toBe('settings.security.location_skill');
+    expect(formatFindingLocation('(tooling)', null)).toBe('settings.security.location_tooling');
+    expect(formatFindingLocation('scripts/a.py', 12)).toContain('scripts/a.py');
+  });
+});
+
+describe('security page › detail drawer › verdict and evidence order', () => {
+  const drawerState = (evidence: Record<string, unknown>) => ({
+    drawer: {
+      skillId: 'demo', loading: false, filter: 'all', acceptances: [], verdict: null,
+      evidence,
+    },
+  });
+
+  it('does not show a blocked score in the healthy ring colour', () => {
+    const { window } = loadPage();
+    window.__securitySettingsInternals.__setState(drawerState({
+      ...baseEvidence, hardBlocked: true, outcome: 'blocked', score: 95,
+    }));
+    const html = window.__securitySettingsInternals.drawerBodyHtml();
+    expect(html).toContain('sec-ring--bad');
+    expect(html).toContain('settings.security.score_not_decisive_note');
+  });
+
+  it('explains a high finding under a passing verdict', () => {
+    const { window } = loadPage();
+    window.__securitySettingsInternals.__setState(drawerState({
+      ...baseEvidence,
+      severityCounts: { critical: 0, high: 1, medium: 0, low: 0, info: 0 },
+    }));
+    const html = window.__securitySettingsInternals.drawerBodyHtml();
+    expect(html).toContain('settings.security.decision_note_high');
+  });
+
+  it('puts check-quality caveats after the findings, collapsed', () => {
+    const { window } = loadPage();
+    window.__securitySettingsInternals.__setState(drawerState({ ...baseEvidence }));
+    const html = window.__securitySettingsInternals.drawerBodyHtml();
+    expect(html).toContain('sec-drawer-quality');
+    expect(html).toContain('<details class="sec-drawer-quality"');
+    expect(html.indexOf('sec-drawer-quality')).toBeGreaterThan(html.indexOf('sec-findings'));
+    // 说明条仍完整保留，只是不再挡在证据前面。
+    expect(html).toContain('settings.security.notice_not_isolated');
+  });
+});
+
+describe('security page › recheck actually scans', () => {
+  it('requests a forced scan, not a receipt re-read', async () => {
+    const scannedAt = '2026-11-20T10:00:00Z';
+    const page = loadPage({
+      receipts: [{ skillId: 'good', decision: 'pass', securityScore: 100, scannedAt }],
+      skills: [{ id: 'good' }],
+    });
+    await page.window.loadSecuritySettings();
+    await page.window.__securitySettingsInternals.recheckSkill('good');
+    const call = page.calls.find((c) => c.channel === 'skills.trust.reverify');
+    expect(call?.args).toMatchObject({ skillId: 'good', force: true });
+  });
+});
+
+function expired(iso: string): number {
+  return Date.parse(iso) - 1000;
+}

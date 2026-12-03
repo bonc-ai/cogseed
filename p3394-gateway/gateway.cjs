@@ -293,6 +293,20 @@ const PRESETS = {
               // --effort 单次覆盖（--help 实测：minimal, low, medium, high,
               // xhigh, max）。无真"关"档 → off 映射 minimal，effortOff=false。
               effortArgs: '--effort {effort}', effortLevels: { off: 'minimal' } },
+  // DeepSeek Harness：无头一次性任务模式——正文（最终回答）走 stdout，
+  // reasoning 与诊断走 stderr。宿主的 P3394_AGENT_CLI_ARGS 会追加
+  // `--patch <由 CogSeed 生成的覆盖层>`：恢复 headless 预设默认关闭的托管
+  // 凭据存储，并继承 GUI 桌面 profile 的模型路由（否则同一个用户 GUI 能用、
+  // headless 报 AUTH）。此处只留裸模板作兜底。
+  // 无模型/强度模板：DSH 的模型是 `["provider","model"]` 复合值，个别字
+  // 符串参数传不进去，跟随 Harness 自身配置。
+  dsh:      { cli: 'dsh',     args: 'headless {message}',      id: 'dsh' },
+  // ZCode：无头一次性 `-p`，默认 text 输出（stdout = 最终回复，天然可被
+  // sscli-shim 按增量流式转发）。无模型/强度模板（headless 面无 --model/
+  // effort 参数，0.17.0 实测）；会话号只在 json/stream-json 输出里可见，
+  // 通用 shim 不解析 → 不登记 resume，续聊走 transcript 回放（同 gemini/
+  // aider）。宿主注入的 P3394_AGENT_CLI 是 bundle 内 zcode.cjs 的绝对路径。
+  zcode:    { cli: 'zcode',   args: '-p {message}',             id: 'zcode' },
 };
 const PRESET_NAME = (process.env.P3394_AGENT || 'hermes').trim().toLowerCase();
 // 预设只是便捷模板，不是白名单：P3394 面向任意智能体/任意程序，任何名字

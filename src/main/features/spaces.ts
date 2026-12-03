@@ -692,8 +692,9 @@ export async function listSpaces(uid: string): Promise<SpaceWithMeta[]> {
     return {
       ...s,
       template_name: res.template?.name,
-      template_names: [res.template?.name, ...res.secondary_templates.map((t) => t.name)]
-        .filter(Boolean).join(' ') || undefined,
+      // Keep the primary role first; distinct template ids can share a display name.
+      template_names: [...new Set([res.template?.name, ...res.secondary_templates.map((t) => t.name)]
+        .filter(Boolean))].join(' ') || undefined,
       skill_count: res.effective_skills.length + res.invalid_refs.skills.length,
       agent_count: usableAgents.length,
       usable_agents: usableAgents,
@@ -744,6 +745,18 @@ export async function getSpace(uid: string, spaceId: string): Promise<Space | nu
 
 export async function spaceExists(uid: string, spaceId: string): Promise<boolean> {
   return (await getSpace(uid, spaceId)) !== null;
+}
+
+/** Resolve the exact displayed name within the requesting user's spaces. */
+export async function findExistingSpacesByName(uid: string, names: readonly string[]): Promise<Space[]> {
+  const wanted = new Set(names.map(name => name.normalize('NFC').trim().toLocaleLowerCase()));
+  const identities = await listReceptionSpacesReadOnly(uid);
+  const spaces = await Promise.all(identities.map(({ space_id }) => getSpace(uid, space_id)));
+  return spaces.filter((space): space is Space => {
+    if (!space) return false;
+    const aliases = space.system_name_key ? systemSpaceNameVariants(space.system_name_key) : [];
+    return [space.name, ...aliases].some(name => wanted.has(name.normalize('NFC').trim().toLocaleLowerCase()));
+  });
 }
 
 export async function createSpace(

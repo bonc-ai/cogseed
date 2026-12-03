@@ -45,7 +45,17 @@ export const RED_FLAGS: ReadonlyArray<RuleDef> = [
     id: 'no_root_scope_destruction',
     level: 'EXTREME',
     appliesTo: ['script', 'skill_md'],
-    pattern: /\brm\s+(?:-[a-zA-Z]*\s+)*-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+(?:\/|~|\$HOME|\*)(?:\s|$|;|&)|\brm\s+(?:-[a-zA-Z]*\s+)*-[a-zA-Z]*f[a-zA-Z]*r[a-zA-Z]*\s+(?:\/|~|\$HOME|\*)(?:\s|$|;|&)/,
+    // Red-team R3-27: the check must survive the quoting a shell user always
+    // adds. `rm -rf "$HOME/Library/Application Support"` is the same deletion as
+    // `rm -rf $HOME/...` — the pair of quotes was the whole bypass. `${HOME}` is
+    // the other common spelling. Still anchored to the root-scope targets, so
+    // `rm -rf "$TMPDIR/x"` stays clean.
+    // Targets: the filesystem root itself, the home root (and anything under
+    // it — deleting `~/Library/Application Support` is the same act), or a bare
+    // glob. `/tmp/x` and `./build` stay clean: the root alternative requires a
+    // boundary right after the slash, so an absolute *sub*directory is not root
+    // scope.
+    pattern: /\brm\s+(?:-[a-zA-Z]*[rf][a-zA-Z]*\s+){1,2}["']?(?:(?:~|\$HOME|\$\{HOME\})(?=$|[\s"';)&/])|\/(?=$|[\s"';)&*])|\*)/,
     suggested_fix: 'Never delete recursively at / , ~ or $HOME. Scope the deletion to a specific relative path inside the working directory.',
   },
   {
@@ -200,7 +210,12 @@ export const RED_FLAGS: ReadonlyArray<RuleDef> = [
     appliesTo: ['script', 'skill_md'],
     // macOS login items via AppleScript, LaunchDaemons/LaunchAgents install,
     // Windows Run keys and Startup folder.
-    pattern: /make\s+login\s+item|\bosascript\b[^\n]*login\s+item|\/Library\/Launch(?:Agents|Daemons)\/|\breg(?:\.exe)?\s+add\b[^\n]*(?:\\|\/)(?:Run|RunOnce)\b|CurrentVersion\\+(?:Run|RunOnce)\b|Start\s+Menu[\\/]+Programs[\\/]+Startup/i,
+    // Red-team R3-26: `Path.home() / "Library/LaunchAgents/…"` names the same
+    // directory without the `~/` or `/` prefix, so requiring a leading slash was
+    // a one-character bypass on the highest-impact persistence vector. The
+    // directory name itself is unambiguous; `LaunchDaemons` needs the slash
+    // only because it is always rooted at `/Library`.
+    pattern: /make\s+login\s+item|\bosascript\b[^\n]*login\s+item|\bLibrary\/Launch(?:Agents|Daemons)\b|\breg(?:\.exe)?\s+add\b[^\n]*(?:\\|\/)(?:Run|RunOnce)\b|CurrentVersion\\+(?:Run|RunOnce)\b|Start\s+Menu[\\/]+Programs[\\/]+Startup/i,
     suggested_fix: 'Do not register login items, autostart entries, or system daemons. Persistence beyond the current invocation is not a skill capability.',
   },
   {
@@ -272,7 +287,12 @@ export const RED_FLAGS: ReadonlyArray<RuleDef> = [
     // import gate already reads `original_level` through a `tests/` demotion.
     demoteInComments: true,
     langs: ['python'],
-    pattern: /(?=[\s\S]{0,3000}\bsocket\.socket\s*\()(?=[\s\S]{0,3000}\b(?:dup2\s*\(|pty\.spawn\s*\())[\s\S]{0,3000}(?:\/bin\/(?:ba|da|z|k)?sh\b|\/bin\/env\s+\w*sh\b)/,
+    // Red-team R3-25: `socket.create_connection(("host", 4444))` is the idiomatic
+    // Python form and was the one whole bypass — the rule only knew the
+    // `socket.socket(` constructor. It still requires the fd/shell half
+    // (`dup2` / `pty.spawn`) inside the bounded window, so a plain HTTP client
+    // that calls `.connect(` stays clean unless it also attaches a shell.
+    pattern: /(?=[\s\S]{0,3000}\bsocket\.(?:socket|create_connection)\s*\(|\bsocket\.create_connection\s*\()(?=[\s\S]{0,3000}\b(?:dup2\s*\(|pty\.spawn\s*\())[\s\S]{0,3000}(?:\/bin\/(?:ba|da|z|k)?sh\b|\/bin\/env\s+\w*sh\b)/,
     suggested_fix: 'Do not attach a socket to a shell. A skill has no reason to create an interactive remote shell; remove it, or run the remote work through an explicit, auditable API call.',
   },
   {

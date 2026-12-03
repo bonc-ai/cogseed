@@ -192,6 +192,17 @@ export interface WorldModelCandidateForecast {
 export interface WorldModelForecast {
   aHat: WorldModelIntervention;
   rHat: WorldModelPredictedResult;
+  /** KSTAR 预测声明的知识检查结果；旧记录缺省。 */
+  knowledge?: {
+    basis: 'read' | 'checked_empty' | 'not_applicable';
+    refs: Array<{ kind: 'ontology' | 'skill'; id: string; version?: string }>;
+    query?: string;
+    returned?: number;
+    note?: string;
+  };
+  /** Lossless snapshot declarations, including missing/legacy knowledge. The
+   * singular knowledge field remains the first-snapshot compatibility view. */
+  knowledgeDeclarations?: import('../kstar/snapshot-knowledge').KstarSnapshotDeclaration[];
   predictedRisks: PredictedRisk[];
   /** New Forecasts preserve all alternatives; legacy records may omit them. */
   candidates?: WorldModelCandidateForecast[];

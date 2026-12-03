@@ -1,3 +1,5 @@
+import type { PersistedOutput } from '../../util/persisted-output';
+import type { ToolExecutionResult } from '../tool-execution-contract';
 import type { TranscriptToolResult } from '../transcript-tool-contract';
 import { spawn } from 'node:child_process';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
@@ -12,6 +14,7 @@ import {
   isRuntimeTerminalEvent,
   type RuntimeEventEnvelope,
   type RuntimeHostToolCall,
+  type RuntimeHostToolCancel,
   type RuntimeHostToolResult,
   type RuntimeHelloResponse,
   type RuntimeRunRequest,
@@ -45,7 +48,7 @@ export interface RuntimeHostToolHandlerContext {
 export type RuntimeHostToolHandler = (
   call: RuntimeHostToolCall,
   context: RuntimeHostToolHandlerContext,
-) => Promise<TranscriptToolResult>;
+) => Promise<ToolExecutionResult & Pick<TranscriptToolResult, 'correction'> & { persistedOutput?: PersistedOutput }>;
 
 export interface RuntimeWorkerServiceOptions {
   spawnWorker?: () => RuntimeWorkerChild;
@@ -58,6 +61,10 @@ export interface RuntimeWorkerServiceOptions {
 
 interface PendingRun {
   request: RuntimeRunRequest;
+  /** Per host-call controllers so a single-call cancel does not end the run. */
+  callControllers: Map<string, AbortController>;
+  /** Completed ids remain reserved until the run ends: replay never re-executes. */
+  seenCalls: Set<string>;
   queue: RuntimeEventEnvelope[];
   waiters: Array<() => void>;
   done: boolean;
@@ -73,6 +80,8 @@ function defaultSpawnWorker(): RuntimeWorkerChild {
       ...process.env,
       ...typescriptChildEnv(),
       COGSEED_WORKSPACE_ROOT: WS_ROOT,
+      // Keep the worker's stdout reserved for protocol frames.
+      COGSEED_LOG_CONSOLE_TARGET: 'stderr',
     },
   });
 }
@@ -121,22 +130,34 @@ export function createRuntimeWorkerService(options: RuntimeWorkerServiceOptions 
     }
     if (!parsed.request_id || !pending.has(parsed.request_id)) return;
     const run = pending.get(parsed.request_id)!;
+    if (parsed.runtime_session_id !== run.request.runtime_session_id) return;
+    if (parsed.type === 'host_tool_cancel') {
+      const cancel = parsed as RuntimeHostToolCancel;
+      run.callControllers.get(cancel.call_id)?.abort(new Error(`host tool call cancelled: ${cancel.reason}`));
+      return;
+    }
     if (parsed.type === 'host_tool_call') {
       const call = parsed as RuntimeHostToolCall;
       const target = child;
-      if (!target) return;
+      if (!target || typeof call.call_id !== 'string' || !call.call_id || run.seenCalls.has(call.call_id)) return;
+      run.seenCalls.add(call.call_id);
+      const callController = new AbortController();
+      run.callControllers.set(call.call_id, callController);
+      const callSignal = AbortSignal.any([run.hostAbort.signal, callController.signal]);
       void (async () => {
-        let result: TranscriptToolResult;
+        let result: ToolExecutionResult & Pick<TranscriptToolResult, 'correction'> & { persistedOutput?: PersistedOutput };
         try {
           result = options.hostToolHandler
-            ? await options.hostToolHandler(call, { request: run.request, signal: run.hostAbort.signal })
+            ? await options.hostToolHandler(call, { request: run.request, signal: callSignal })
             : { content: '[E_RUNTIME_HOST_TOOL_DISABLED] CogSeed host tools are unavailable', isError: true };
         } catch (error) {
           result = { content: error instanceof Error ? error.message : String(error), isError: true };
+        } finally {
+          run.callControllers.delete(call.call_id);
         }
         const response: RuntimeHostToolResult = {
           type: 'host_tool_result', request_id: call.request_id, runtime_session_id: call.runtime_session_id,
-          call_id: call.call_id, content: result.content, ...(result.correction ? { correction: result.correction } : {}), ...(result.isError ? { is_error: true } : {}),
+          call_id: call.call_id, content: result.content, ...(result.persistedOutput ? { persistedOutput: result.persistedOutput } : {}), ...(result.execution ? { execution: result.execution } : {}), ...(result.correction ? { correction: result.correction } : {}), ...(result.isError ? { is_error: true } : {}),
         };
         if (child === target && !target.killed) writeJsonl(target, response);
       })();
@@ -197,7 +218,7 @@ export function createRuntimeWorkerService(options: RuntimeWorkerServiceOptions 
     handshake = new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('CogSeed Runtime worker handshake timed out')), handshakeTimeoutMs);
       helloWaiters.push({ resolve, reject, timer });
-      writeJsonl(next, { type: 'hello', protocol_version: COGSEED_AGENT_RUNTIME_PROTOCOL_VERSION });
+      writeJsonl(next, { type: 'hello', protocol_version: COGSEED_AGENT_RUNTIME_PROTOCOL_VERSION, capabilities: ['host-call-cancel-v1'] });
     });
     try { await handshake; }
     catch (err) {
@@ -221,7 +242,10 @@ export function createRuntimeWorkerService(options: RuntimeWorkerServiceOptions 
       };
       return;
     }
-    const pendingRun: PendingRun = { request, queue: [], waiters: [], done: false, error: null, hostAbort: new AbortController() };
+    const pendingRun: PendingRun = {
+      request, queue: [], waiters: [], done: false, error: null, seenCalls: new Set(),
+      hostAbort: new AbortController(), callControllers: new Map(),
+    };
     pending.set(request.request_id, pendingRun);
     const onAbort = () => {
       if (!child || pendingRun.done) return;

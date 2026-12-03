@@ -280,4 +280,53 @@ describe('boot guard', () => {
     expect(getBootGuardVerdict(uid)).toBe(verdict);
     expect(getBootGuardVerdict(otherUid)).toBe(otherVerdict);
   });
+
+  /**
+   * Squirrel (macOS) 的安装记录：替换在离线的 ShipIt 里完成，只要安装期间有实例
+   * 在跑就整单取消，而且不回传错误。它必须算「没装上」，但不能当成一次 boot 尝试
+   * ——这次启动跑的是升级前的版本，拿来归因只会误伤。
+   */
+  describe('Squirrel 安装记录（auto_install）', () => {
+    const autoUid = 'boot-guard-auto-user';
+
+    function seedAuto(version: string, fromVersion = '0.0.5') {
+      writeUpdaterState(autoUid, {
+        version: 1,
+        auto_install: { version, from_version: fromVersion, requested_at: 1 },
+      });
+    }
+
+    it('目标版本没跑起来：判定未生效，但不种 boot 尝试、也不清记录', () => {
+      resetBootGuardState(autoUid);
+      seedAuto('0.0.9');
+
+      const verdict = evaluateBootGuard(autoUid, { currentVersion: '0.0.5', now: 2_000 });
+
+      expect(verdict.unstable).toBe(false);
+      // 通用 install_missed 文案属于 Windows 助手通道；这个场景由
+      // `updates.getState` 的 auto_install 投影和专用文案负责。
+      expect(verdict.installMissed).toBe(false);
+      expect(verdict.reason).toBe('auto-install-missed');
+      expect(verdict.fromVersion).toBe('0.0.5');
+      expect(verdict.toVersion).toBe('0.0.9');
+      expect(readUpdaterState(autoUid).pending_boot).toBeUndefined();
+      expect(readUpdaterState(autoUid).auto_install).toMatchObject({ version: '0.0.9' });
+    });
+
+    it('跑起来的是目标版本：记录用完即清，正常进入 boot 判定', () => {
+      resetBootGuardState(autoUid);
+      seedAuto('0.0.9');
+
+      const verdict = evaluateBootGuard(autoUid, { currentVersion: '0.0.9', now: 2_000 });
+
+      expect(verdict.reason).toBeUndefined();
+      expect(verdict.fromVersion).toBe('0.0.5');
+      expect(readUpdaterState(autoUid).auto_install).toBeUndefined();
+      expect(readUpdaterState(autoUid).pending_boot).toMatchObject({
+        from_version: '0.0.5',
+        to_version: '0.0.9',
+        attempts: 1,
+      });
+    });
+  });
 });

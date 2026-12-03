@@ -1,9 +1,10 @@
 /**
  * Expert signals — public API.
  *
- * Two entry points for outer modules:
+ * Entry points for outer modules:
  *   - `emitSignal(uid, input)`  — fire-and-forget write at chokepoints
  *   - `querySignals(filter)`    — read-back for reflection / patch suggester / critic
+ *   - `querySignalsForUser(uid, filter)` — owning read with scan coverage
  *
  * Outer callers must import only from here, never from `./extractors/*` or
  * `./storage.ts` directly. Storage layout, jsonl format, and extractor
@@ -15,12 +16,13 @@
  * triggering logic.
  */
 
-import { appendSignal, querySignals as _querySignals } from './storage';
-import type { Signal, SignalFilter, SignalInput } from './types';
+import { appendSignal, querySignals as _querySignals, querySignalsForUser as _querySignalsForUser } from './storage';
+import type { Signal, SignalFilter, SignalInput, SignalQueryResult } from './types';
 
 export type {
   Signal, SignalFilter, SignalInput,
   SignalType, SignalSource, SignalDelta, SignalContextRef, SignalTextSlice,
+  SignalQueryResult, SkillBodyReadEvidence,
 } from './types';
 export { EXTRACTOR_VERSION } from './types';
 
@@ -35,4 +37,10 @@ export function emitSignal(uid: string, input: SignalInput): void {
 /** Query signals across one or more daily files. */
 export async function querySignals(filter: SignalFilter = {}): Promise<Signal[]> {
   return _querySignals(filter);
+}
+
+/** Immutable owning-user read for asynchronous work. Date/cid only bound IO;
+ * consumers must independently establish task/actor/final-message membership. */
+export async function querySignalsForUser(userId: string, filter: SignalFilter = {}): Promise<SignalQueryResult> {
+  return _querySignalsForUser(userId, filter);
 }

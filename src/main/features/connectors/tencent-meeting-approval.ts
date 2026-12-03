@@ -2,6 +2,7 @@
  * The adapter retains immutable argv behind a random, single-use token. Neither the token
  * nor the host-only prepare/commit/discard actions are exposed to model callers.
  */
+import { dispatchWithUnconfirmedOutcome, ToolExecutionUnconfirmedError } from '../tool-execution-contract';
 import * as crypto from 'node:crypto';
 import { requestActionApproval, recordActionApprovalExecution } from '../action_approval';
 import { getLanguageForUser } from '../config';
@@ -20,6 +21,7 @@ const READ_NAMES = new Set([
 export const isTencentMeetingRead = (name: string): boolean => READ_NAMES.has(name);
 
 interface Connection {
+  isConnected?: boolean;
   callTool(name: string, args: Record<string, unknown>, opts?: { signal?: AbortSignal }): Promise<unknown>;
 }
 
@@ -32,7 +34,7 @@ function unwrap(raw: unknown): { token?: string; preview?: Record<string, string
 
 export async function callApprovedTencentMeetingChange(
   userId: string, connection: Connection, name: string, input: Record<string, unknown>, signal?: AbortSignal,
-  beforeDispatch?: () => Promise<void>,
+  beforeDispatch?: () => Promise<void>, onDispatched?: () => void,
 ): Promise<unknown> {
   const { args } = normalizeAction(name, input);
   if (signal?.aborted) throw new Error('E_ACTION_APPROVAL_CANCELLED');
@@ -72,11 +74,12 @@ export async function callApprovedTencentMeetingChange(
     if (!started.handled) throw new Error('E_ACTION_APPROVAL_NOT_ACTIVE');
     await beforeDispatch?.();
     if (signal?.aborted) throw new Error('E_ACTION_APPROVAL_CANCELLED');
-    const result = await connection.callTool('commit_meeting_change', { token: prepared.token }, { signal });
+    if (connection.isConnected === false) throw new Error('connector not connected');
+    const result = await dispatchWithUnconfirmedOutcome(() => connection.callTool('commit_meeting_change', { token: prepared.token }, { signal }), onDispatched);
     await record(approvalId, (result as { isError?: boolean })?.isError ? 'failed' : 'succeeded');
     return result;
   } catch (error) {
-    if (approvalId) await record(approvalId, 'failed');
+    if (approvalId && !(error instanceof ToolExecutionUnconfirmedError)) await record(approvalId, 'failed');
     throw error;
   } finally {
     // No user data or confirmation receipt survives cancellation, failure, or completion.

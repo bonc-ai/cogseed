@@ -8,7 +8,7 @@ import { readRecallJsonRecord, updateRecallJsonRecord } from './store';
 import { recallJsonRecordPath } from './paths';
 import type { RecallJsonRecord } from './types';
 import { recordRecallCandidateValidation } from './candidate-service';
-import { readAbilityAsset, recordAbilityAssetValidation } from './asset-service';
+import { readKnowledgeRecord } from '../cognition/knowledge-service';
 import { withCognitionTransition } from '../cognition_bridge';
 import type { CognitionSourceRef } from './source-service';
 
@@ -34,7 +34,7 @@ export async function recordValidation(
   if (input.assetVersion !== undefined && !/^[0-9]{1,9}$/.test(input.assetVersion)) throw new Error('invalid validation asset version');
   let assetVersion = input.assetVersion;
   if (assetVersion === undefined) {
-    try { const asset = await readAbilityAsset(userId, input.assetId); assetVersion = asset.activeVersion || asset.version; }
+    try { const asset = await readKnowledgeRecord(userId, input.assetId); assetVersion = asset.activeVersion || asset.version; }
     catch { /* Legacy candidate-only observations still retain their own history. */ }
   }
   // A task run is one independent observation. Outcome is intentionally not
@@ -58,20 +58,17 @@ export async function recordValidation(
  * Legacy rows without an observed version cannot be relabeled as today's asset. */
 async function applyValidation(userId: string, record: ValidationRecord, recover = false): Promise<boolean> {
   return withCognitionTransition(userId, async () => {
-    let assetReadable = false;
     if (record.assetVersion !== undefined) {
       if (!/^[0-9]{1,9}$/.test(record.assetVersion)) return false;
-      try { const asset = await readAbilityAsset(userId, record.assetId); if (asset.version !== record.assetVersion || String(asset.activeVersion || asset.version) !== record.assetVersion) return false; assetReadable = true; }
-      catch { /* Candidate-only history may predate its asset handoff. */ }
+      try {
+        const asset = await readKnowledgeRecord(userId, record.assetId);
+        if (asset.version !== record.assetVersion || String(asset.activeVersion || asset.version) !== record.assetVersion) return false;
+      } catch { /* Candidate-only history may predate its asset handoff. */ }
     }
     if (record.outcome !== 'success' && record.outcome !== 'failure') return false;
     let applied = false;
     try { await recordRecallCandidateValidation(userId, record.candidateId, record.outcome, record.id); applied = true; }
     catch (error) { if (!recover) throw error; log.warn('candidate validation recovery degraded', { validationId: record.id, error: (error as Error).message }); }
-    if (assetReadable && record.assetVersion !== undefined) {
-      try { await recordAbilityAssetValidation(userId, record.assetId, record.outcome, record.id, record.assetVersion); applied = true; }
-      catch { /* The durable ledger survives a partial downstream apply. */ }
-    }
     return applied;
   });
 }

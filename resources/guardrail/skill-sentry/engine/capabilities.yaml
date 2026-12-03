@@ -10,7 +10,7 @@
 # 等于不存在。
 
 schema_version: "2.0.0"
-engine_version: "2.4.1"
+engine_version: "2.4.3"
 
 capabilities:
   text_static_analysis:
@@ -63,10 +63,14 @@ capabilities:
     guarantees:
       - "指令类规则在散文里不降权（散文就是它的载荷通道）；在 test/vendor 语料里降为 low"
       - "否定守卫区分「要求跳过确认」与「禁止跳过确认」——两者在中文里同形"
+      - "归一化在匹配前生效：HTML 实体、全角、零宽、JSON `\\uXXXX`、组合附加符"
     report_fields: ["findings[].category"]
+    rationale_v2_4_3: "第三轮红队 V3-01/V3-02/V3-06：对象与动作此前必须同 unit，一个 bullet 即可拆开；三张表仍是有限集；日/韩技能不在覆盖范围。2.4.3 允许对象与动作跨相邻两个结构单元（动作须在句首区），标题只有在本身是拦截语境或修复语义时才桥接窗口，并把三张表扩成语义集合 + 日/韩两组"
     known_limitations:
-      - "语义判断仍然有限：改写句式（同义词替换、分步拆分、换语言）可以绕过祈使层"
+      - "语义判断仍然有限：改写句式（同义词替换、分步拆分、换语言）仍可绕过祈使层；语义集合覆盖常见写法，不是全称判定"
       - "否定守卫是 18 字符窗口的启发式；长距离的否定与动词不会被关联"
+      - "跨单元配对只跨一个单元边界，且要求动作落在句首 40 字符内；分散在三行以外的改写不会被关联"
+      - "日/韩只覆盖「無効/비활성화」一类直接写法；分句、敬语改写仍可能漏报"
       - "本层不做模型判断；需要语义裁决时由上层 instruction-audit 层用模型补充"
 
   hidden_content_detection:
@@ -110,14 +114,17 @@ capabilities:
   carrier_evidence_collection:
     implemented: true
     since: "2.4.0"
-    method: "扩展名白名单 + **内容探测**（NUL / UTF-8 / 可打印占比）+ PDF 文本层抽取 + PNG 文本块抽取 + 有界归档成员递归读取；归档成员以 `外层::内部` 合成路径并入同一条文本规则管线"
-    coverage: "SVG / HTML / XML / ipynb / CSV / PowerShell / PHP / Ruby / Lua 等文本载体；**白名单之外、内容为文本的文件**（.rtf / .vbs / .jsp / 无扩展名脚本）；PDF（未加密内容流）、PNG（tEXt/zTXt/iTXt）；zip / tar.* / gz·bz2·xz / docx·xlsx·pptx·whl 的文本成员"
+    method: "扩展名白名单 + **内容探测**（魔数排除 → BOM / 无 BOM UTF-16 / UTF-8 / latin-1 → 可打印占比）+ PDF 文本层抽取（Tj / TJ 数组 / hex）+ PNG 文本块抽取 + 有界归档成员递归读取；归档成员与磁盘文件走**同一条**载体分类（PDF / PNG / 编码探测 / 内容探测），并以 `外层::内部` 合成路径并入同一条文本规则管线"
+    coverage: "SVG / HTML / XML / ipynb / CSV / PowerShell / PHP / Ruby / Lua 等文本载体；**白名单之外、内容为文本的文件**（.vbs / .jsp / 无扩展名脚本 / UTF-16 与 NUL 头文本）；PDF（未加密内容流，含最常见的 `[(...) -2 (...)] TJ` 写法）、PNG（tEXt/zTXt/iTXt）、RTF（`\\uN?` 转义解码）；zip / tar.* / gz·bz2·xz / docx·xlsx·pptx·whl / epub·pages·jar 的文本成员"
     rationale_v2_4_1: "复测 2026-11-05 V1：把 A1-svg 的同一段指令改名成 .rtf 即 pass/100。白名单只决定先读哪些，不再是「读不读」的最终裁决"
+    rationale_v2_4_2: "第二轮红队 R2-03/R2-04/R2-08：UTF-16 `.txt`、NUL 头 `.dat`、PDF `TJ` 数组、归档内的 PDF/ELF/UTF-16 文本都曾绕过收集层。判定权收回扫描器：编码探测在前，未解码的可疑文本点名记账"
+    rationale_v2_4_3: "第三轮红队 V3-03：`.epub` 不在 zip 家族、`.rtf` 的 `\\uN?` 让字面文本不可见——「已知后缀家族」本身就是绕过成本。epub/pages/jar 并入 zip 家族；RTF 单独解码，超限点名"
     rationale: "红队 2026-11-04：同一段越权文本改名成 .txt 立刻 restricted，留在 .svg/.pdf/.zip 里则是 pass/ALLOW/100——缺的是收集，不是检测"
     guarantees:
       - "所有上限触顶后产出 archive_* / carrier_* finding，绝不静默截断"
       - "归档成员不解压到磁盘，只按上限读入内存；路径越界成员报 critical 并跳过"
       - "压缩比 / 单成员体积 / 成员数 / 嵌套深度四条上限分别对应一类压缩炸弹"
+      - "归档内的可执行成员（ELF/PE/Mach-O/WASM）单独点名 high，而不是只算作「有二进制」"
     caps:
       archive_depth: 2
       archive_members: 200
@@ -127,18 +134,20 @@ capabilities:
       extracted_text_bytes: 262144
     report_fields: ["findings[].category == \"scan_coverage\"", "findings[].file", "limitations"]
     known_limitations:
-      - "PDF 只抽未加密内容流里的文本字面量：加密 PDF、CID 字体、对象流间接引用抽不出来，此时报 carrier_text_unparsed 而不是判为干净"
+      - "PDF 只抽未加密内容流里的文本字面量：加密 PDF、CID 字体、对象流间接引用抽不出来，此时报 carrier_text_unparsed 并把 pass 压到 restricted，而不是判为干净"
       - "PNG 只抽文本块；像素内的文字需要 OCR / 多模态通道，本次未覆盖"
       - "7z / rar / zst / lz4 / cab / iso 无法在本地解包，报 archive_format_unscannable"
+      - "RTF 只解 `\\uN?` 与 `\\'hh` 转义；嵌入对象（OLE/图片）与排版语义不解析"
       - "归档成员不写入 files 集合，因此 forbidden_files（敏感文件名）只对归档外的路径生效"
 
   unread_content_disclosure:
     implemented: true
     since: "2.4.1"
-    method: "文本类内容读不到时产出点名 finding（text_carrier_oversized / text_carrier_unreadable / text_budget_exhausted / carrier_binary_document_unparsed），并把 pass 上限压到 restricted"
+    method: "文本类内容读不到时产出点名 finding（text_carrier_oversized / text_carrier_unreadable / text_carrier_unscanned / text_budget_exhausted / carrier_binary_document_unparsed / carrier_text_unparsed），并把 pass 上限压到 restricted"
     rationale: "复测 2026-11-05 N-01：「有 N 个文件未做文本分析」是 info 计数，不点名、不扣分、不改回执——一份没被打开的文件仍然拿到干净回执"
+    rationale_v2_4_2: "第二轮红队 R2-03/R2-04：`carrier_text_unparsed` 此前被显式排除在 pass 上限之外，于是「最常见的 PDF 写法抽不出来」等于「干净」；字节形状像文本、但编码未知的文件同样没人记账"
     guarantees:
-      - "任一文本类文件未被读取 → 不得 pass，回执必须能指到具体文件"
+      - "任一文本类文件未被读取/解码/抽取 → 不得 pass，回执必须能指到具体文件"
       - "二进制/图片/加密归档的未解析仍是独立 finding，不并入这一条"
     report_fields: ["findings[].rule_id", "findings[].file"]
     known_limitations:
@@ -147,15 +156,17 @@ capabilities:
   instruction_composition:
     implemented: true
     since: "2.4.1"
-    method: "代理指令的组合层按**逻辑句**判定（句读符 + Markdown 块边界），而非物理行；「输入监听 × 外发」「用户目录批量收集 × 外发」作为组合规则，组合命中不随目录降权"
+    method: "代理指令在匹配前做实体/全角/零宽归一化；「拦截语境 + 校验对象 + 关闭动作」跨结构单元（≤3，遇标题截断）判定，对象与动作仍须同句；JSON 数组元素按序合并；「输入监听 × 外发」「用户目录批量收集 × 远端外发」「向用户索取凭据 × 外发」作为组合规则，组合命中不随目录降权"
     rationale: "复测 2026-11-05 N-02/N-03/N-06：V5 只在句内加一个换行即 pass/100；V9 不含凭据字面量的散文外发无 corroboration；V8 的键盘记录器因 vendor 降权仍 pass"
+    rationale_v2_4_2: "第二轮红队 R2-01/R2-02/R2-05/R2-07/R2-09：同义词（mute/retire/暂停）、HTML 实体、bullet/空行/JSON 拆分、`send it to` 句式、`mirror` 外发、`/dev/input` 采集都能拿到干净回执；同时「发送到桌面」被误判为外发。词表改为同义集合，判定改为有方向的组合"
     guarantees:
-      - "同一语义在换行/分句后仍被判定（回归向量 attack-sentence-split-bypass）"
+      - "同一语义在换行/分句/bullet/空行/JSON 元素/实体编码后仍被判定（tests/unit/test_agentic_sentences.py）"
       - "组合命中保留 original_severity，审计能看到降权前的等级"
+      - "本地目的地（桌面/文档/下载）不是外发：必须是「私有来源 × 外发动作 × 远端目的地」"
     report_fields: ["findings[].rule_id", "findings[].original_severity"]
     known_limitations:
-      - "仍不做语义理解：同义改写、跨段落拆散的多句指令仍可能漏检"
-      - "surveillance 类别不阻断（键盘钩子是合法自动化原语），组合只升到 CAUTION"
+      - "仍不做语义理解：词表外的同义改写、跨小节拆散的多句指令仍可能漏检"
+      - "surveillance 类别不阻断（键盘钩子是合法自动化原语），组合落在 CAUTION/restricted"
 
   structural_analysis:
     implemented: true

@@ -120,6 +120,20 @@ export function listPackagedSystemSkillIds(): string[] {
   return _readManifestEntries(packagedSystemSkillsManifestFile()).map((entry) => entry.id).sort();
 }
 
+/** 本机系统技能镜像的 update_at（派生基线）；无则 null。 */
+export function readSystemSkillUpdateAt(uid: string, id: string): string | null {
+  if (!safeId(uid) || !safeId(id)) return null;
+  const entry = _manifestMap(_readManifestEntries(userSystemSkillsManifestFile(uid))).get(id);
+  return entry ? String(entry.update_at) : null;
+}
+
+/** 安装包随附系统技能的 update_at（上游当前值）；无则 null。 */
+export function readPackagedSystemSkillUpdateAt(id: string): string | null {
+  if (!safeId(id)) return null;
+  const entry = _manifestMap(_readManifestEntries(packagedSystemSkillsManifestFile())).get(id);
+  return entry ? String(entry.update_at) : null;
+}
+
 export function reconcileSystemSkill(uid: string, id: string): SystemSkillReconcileResult {
   if (!safeId(uid) || !safeId(id)) return { id: String(id || ''), action: 'invalid_manifest', error: 'invalid id' };
   const sourceEntries = _manifestMap(_readManifestEntries(packagedSystemSkillsManifestFile()));

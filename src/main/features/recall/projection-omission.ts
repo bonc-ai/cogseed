@@ -14,7 +14,7 @@ const log = createLogger('recall.projection-omission');
  *  `turnTaskRunId` 用**本轮**的 id（不是挂载时的 id）：同一挂载在不同轮次被拦各留
  *  一条，界面才能说明"最近这一轮为什么没带上"。
  *
- *  只存规则标识（`formal-assets/runtime.ts::assetRuntimeBlockRule` 的取值）——
+ *  只存规则标识（`cognition/runtime-eligibility.ts::assetRuntimeBlockRule` 的取值）——
  *  不存原因码原文、不存资产正文。留痕失败不影响注入本身（少一条说明好过整轮失败）。 */
 export async function recordProjectionOmission(
   userId: string,

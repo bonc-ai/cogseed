@@ -10,6 +10,13 @@ let _ctxMenuTrigger = null;
 let _ctxMenuOwner = null;
 let _ctxMenuId = 0;
 
+function _ctxMenuOpener(event, options) {
+  for (const candidate of [options.trigger, event && event.currentTarget, event && event.target]) {
+    if (candidate && typeof candidate.closest === 'function') return candidate;
+  }
+  return null;
+}
+
 function showContextMenu(event, items, options = {}) {
   closeContextMenu(false);
   if (!Array.isArray(items)) return;
@@ -26,10 +33,8 @@ function showContextMenu(event, items, options = {}) {
       attrs: { ...it.attrs, role: 'menuitem', 'data-context-menu-idx': idx },
     })
   )).join('');
-  // A menu opened from a row inside a modal must sit above the modal overlay;
-  // otherwise it opens correctly but is painted behind the dimmer.
-  if (options.trigger && typeof options.trigger.closest === 'function'
-    && options.trigger.closest('.ui-modal, .ui-dialog')) {
+  const opener = _ctxMenuOpener(event, options);
+  if (opener && opener.closest('.ui-modal, .ui-dialog, .modal, [aria-modal="true"]')) {
     menu.classList.add('context-menu--above-modal');
   }
   document.body.appendChild(menu);

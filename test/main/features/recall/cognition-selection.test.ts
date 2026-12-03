@@ -1,4 +1,5 @@
 import { createNightlyCandidateFixture } from '../../../helpers/nightly-formation-fixture';
+import { promoteLegacyCandidateForTest } from '../../../helpers/legacy-asset-fixture';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -197,8 +198,8 @@ describe('scopePolicy 七维全量判定', () => {
     await recordAgentInheritance(UID, {
       agentId: 'ag-scopem2', rolePrompt: '角色', assets: [ok, leaky], createdAt: AT,
     });
-    const assets = await import('../../../../src/main/features/recall/asset-service');
-    vi.spyOn(assets, 'readAbilityAsset').mockImplementation(async (_u: string, id: string) => (
+    const assets = await import('../../../../src/main/features/cognition/knowledge-service');
+    vi.spyOn(assets, 'readKnowledgeRecord').mockImplementation(async (_u: string, id: string) => (
       id === 'aa-scope-ok' ? ok : leaky
     ) as never);
 
@@ -224,8 +225,8 @@ describe('同域与跨域资产的默认使用档', () => {
     await recordAgentInheritance(UID, {
       agentId: 'ag-scope', rolePrompt: '角色', assets: [a], createdAt: AT,
     });
-    const assets = await import('../../../../src/main/features/recall/asset-service');
-    vi.spyOn(assets, 'readAbilityAsset').mockResolvedValue(a);
+    const assets = await import('../../../../src/main/features/cognition/knowledge-service');
+    vi.spyOn(assets, 'readKnowledgeRecord').mockResolvedValue(a);
 
     const same = await selectInheritedCognition(UID, 'ag-scope', { scope: 'delivery' });
     expect(same!.selected[0].usePolicy).toBe('auto');
@@ -265,8 +266,8 @@ describe('端到端：从出生快照算出这次的选择', () => {
       agentId: 'ag-e2e', rolePrompt: '角色', assets: [good, blocked], createdAt: AT,
     });
 
-    const assets = await import('../../../../src/main/features/recall/asset-service');
-    vi.spyOn(assets, 'readAbilityAsset').mockImplementation(async (_u: string, id: string) => (
+    const assets = await import('../../../../src/main/features/cognition/knowledge-service');
+    vi.spyOn(assets, 'readKnowledgeRecord').mockImplementation(async (_u: string, id: string) => (
       id === 'aa-good' ? good : blocked
     ) as never);
 
@@ -286,8 +287,8 @@ describe('端到端：从出生快照算出这次的选择', () => {
       agentId: 'ag-partial', rolePrompt: '角色', assets: [good, gone], createdAt: AT,
     });
 
-    const assets = await import('../../../../src/main/features/recall/asset-service');
-    vi.spyOn(assets, 'readAbilityAsset').mockImplementation(async (_u: string, id: string) => {
+    const assets = await import('../../../../src/main/features/cognition/knowledge-service');
+    vi.spyOn(assets, 'readKnowledgeRecord').mockImplementation(async (_u: string, id: string) => {
       if (id === 'aa-vanish') throw new Error('recall ability asset not found');
       return good as never;
     });
@@ -304,8 +305,8 @@ describe('端到端：从出生快照算出这次的选择', () => {
     await recordAgentInheritance(UID, {
       agentId: 'ag-shape', rolePrompt: '角色', assets: [a], createdAt: AT,
     });
-    const assets = await import('../../../../src/main/features/recall/asset-service');
-    vi.spyOn(assets, 'readAbilityAsset').mockResolvedValue(a);
+    const assets = await import('../../../../src/main/features/cognition/knowledge-service');
+    vi.spyOn(assets, 'readKnowledgeRecord').mockResolvedValue(a);
 
     const result = await selectInheritedCognition(UID, 'ag-shape', { scope: 'delivery' });
     // 决策结果，不是新的资产类型：只有渲染要用的那几个字段。
@@ -346,8 +347,8 @@ describe('跨作用域确认', () => {
     const { recordAgentInheritance } = await import('../../../../src/main/features/agent_inheritance');
     const a = asset({ id: 'aa-cross', maturity: 'bud', crossScopeConfirmedAt: '2026-08-13T00:00:00.000Z' });
     await recordAgentInheritance(UID, { agentId: 'ag-cross', rolePrompt: '角色', assets: [a], createdAt: AT });
-    const assets = await import('../../../../src/main/features/recall/asset-service');
-    vi.spyOn(assets, 'readAbilityAsset').mockResolvedValue(a);
+    const assets = await import('../../../../src/main/features/cognition/knowledge-service');
+    vi.spyOn(assets, 'readKnowledgeRecord').mockResolvedValue(a);
 
     const cross = await selectInheritedCognition(UID, 'ag-cross', { scope: '别的作用域' });
     expect(cross!.selected[0].usePolicy).toBe('prompt');
@@ -364,8 +365,8 @@ describe('跨作用域确认', () => {
     const { recordAgentInheritance } = await import('../../../../src/main/features/agent_inheritance');
     const a = asset({ id: 'aa-nocross', maturity: 'bud' });
     await recordAgentInheritance(UID, { agentId: 'ag-nocross', rolePrompt: '角色', assets: [a], createdAt: AT });
-    const assets = await import('../../../../src/main/features/recall/asset-service');
-    vi.spyOn(assets, 'readAbilityAsset').mockResolvedValue(a);
+    const assets = await import('../../../../src/main/features/cognition/knowledge-service');
+    vi.spyOn(assets, 'readKnowledgeRecord').mockResolvedValue(a);
 
     const cross = await selectInheritedCognition(UID, 'ag-nocross', { scope: '别的作用域' });
     expect(cross!.selected[0].usePolicy).toBe('confirm');
@@ -381,7 +382,7 @@ describe('跨作用域授权的落盘与撤回', () => {
       judgment: '一条会被授权跨域的判断。', summary: '跨域授权样本', suggestedType: 'rule', suggestedScope: 'delivery',
       sourceRefs: [{ kind: 'execution', id: 'exec-cross' }],
     });
-    const { asset: created } = await candidates.promoteRecallCandidate(UID, c.id, { actor: 'user' });
+    const created = await promoteLegacyCandidateForTest(UID, c);
     expect(created.crossScopeConfirmedAt).toBeUndefined();
 
     const confirmed = await assets.setAbilityAssetCrossScopeConfirmation(UID, created.id, true, { actor: 'user', reason: '我确认' });
@@ -389,11 +390,6 @@ describe('跨作用域授权的落盘与撤回', () => {
 
     const withdrawn = await assets.setAbilityAssetCrossScopeConfirmation(UID, created.id, false, { actor: 'user', reason: '收回' });
     expect(withdrawn.crossScopeConfirmedAt).toBeUndefined();
-
-    const audit = await assets.listAbilityAssetAudit(UID, created.id);
-    const actions = audit.map((row) => row.action);
-    expect(actions).toContain('cross_scope_confirmed');
-    expect(actions).toContain('cross_scope_withdrawn');
   });
 
   it('彻底清除时一并清掉授权——不给墓碑留一张跨域许可', async () => {
@@ -403,7 +399,7 @@ describe('跨作用域授权的落盘与撤回', () => {
       judgment: '会被彻底清除的判断。', summary: '清除授权样本', suggestedType: 'rule', suggestedScope: 'delivery',
       sourceRefs: [{ kind: 'execution', id: 'exec-purge-cross' }],
     });
-    const { asset: created } = await candidates.promoteRecallCandidate(UID, c.id, { actor: 'user' });
+    const created = await promoteLegacyCandidateForTest(UID, c);
     await assets.setAbilityAssetCrossScopeConfirmation(UID, created.id, true, { actor: 'user', reason: '先授权' });
     const purged = await assets.purgeAbilityAsset(UID, created.id, { actor: 'user', reason: '彻底清除' });
     expect(purged.crossScopeConfirmedAt).toBeUndefined();

@@ -1,8 +1,9 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { FILE_SYMLINKS_SUPPORTED } from '../../../../helpers/fs-capabilities';
+import { hostShell } from '../../../../helpers/host-shell';
 
 import * as paths from '../../../../../src/main/paths';
 import { DEFAULT_RUNTIME_TOOL_POLICY } from '../../../../../src/main/features/cogseed_runtime/kernel/config';
@@ -12,6 +13,18 @@ import { createRuntimeToolRunner } from '../../../../../src/main/features/cogsee
 import { captureSkillTree } from '../../../../../src/main/features/skills/snapshot-service';
 import { appendFullSkillVersion } from '../../../../../src/main/features/skills/version-store';
 import { ensureSkillRuntimeSnapshot } from '../../../../../src/main/features/skills/runtime-snapshot-service';
+
+// These cases exercise lazy workspace materialization and policy gates, not
+// process-tree settlement. On a loaded Windows runner the read-only CIM
+// normal-exit proof can miss its window and settle a successful command as
+// E_RUNTIME_CLEANUP_PENDING, which flips `isError` for a call that did run.
+// The cleanup contract keeps its own coverage in process-root-tools.
+vi.mock('../../../../../src/main/util/process-tree', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../../../../src/main/util/process-tree')>(),
+  verifyWindowsNormalExit: async () => true,
+  killProcessTree: async () => true,
+  verifyProcessTreeStopped: async () => true,
+}));
 
 const UID = 'runtime-tool-user';
 const SESSION = 'mruntime-tools';
@@ -75,7 +88,7 @@ describe('CogSeed Runtime tool runtime MVP', () => {
   it('materializes a lazy writable shell workspace without creating read-only directories', async () => {
     const root = makeRoot();
     const writable = path.join(root, 'new-conversation');
-    const result = await runner(writable, undefined, { ...SHELL_POLICY, ...WRITE_POLICY, shell: SHELL_POLICY.shell }).run('bash', { command: 'pwd' });
+    const result = await runner(writable, undefined, { ...SHELL_POLICY, ...WRITE_POLICY, shell: SHELL_POLICY.shell }).run('bash', { command: hostShell('pwd', 'cd') });
     expect(result.isError).not.toBe(true);
     expect(fs.statSync(writable).isDirectory()).toBe(true);
     expect(result.content).toContain('new-conversation');
@@ -88,6 +101,7 @@ describe('CogSeed Runtime tool runtime MVP', () => {
 
   it('has a fixed file catalog without group/chat tools', () => {
     expect(getRuntimeToolCatalog().map((tool) => tool.name)).toEqual([
+      'tool_result_search', 'tool_result_read_chunk',
       'transcript_glossary_scan', 'transcript_glossary_apply', 'transcript_glossary_upsert', 'transcript_glossary_list',
       'stat_file',
       'read_file',
@@ -105,7 +119,7 @@ describe('CogSeed Runtime tool runtime MVP', () => {
       'browser_open', 'browser_snapshot', 'browser_click', 'browser_type', 'browser_screenshot',
       'cogseed_delegate', 'publish_outputs', 'cogseed_join', 'cogseed_tasks', 'cogseed_cancel', 'cogseed_retry_step', 'cogseed_skip_step', 'cogseed_resume_workflow', 'cogseed_workflow',
       'messaging_list_targets', 'messaging_send', 'p3394_send',
-      'ontology_graph_read', 'ontology_projection_apply', 'ontology_task_query', 'search_ability_assets',
+      'ontology_graph_read', 'ontology_projection_apply', 'ontology_task_query', 'search_ability_assets', 'kstar_forecast',
     ]);
     expect(JSON.stringify(getRuntimeToolCatalog())).not.toMatch(/group|chat|memory/i);
   });

@@ -7,6 +7,10 @@ import { withCaptureModelBudget, recordCaptureModelOutcome, type CaptureModelBud
 import * as os from 'node:os';
 
 const log = createLogger('recall.capture-model-routing');
+// 与交互聊天相同的首事件预算（client.ts 的 streamIdleTimeout，180s）。
+// 没有它，一个只回了响应头就挂起的候选会占住整条夜间链路直到 SDK 的
+// 1 小时超时，再乘以候选与重试次数。
+const CAPTURE_FIRST_EVENT_TIMEOUT_MS = 180_000;
 type ModelResult = Awaited<ReturnType<Awaited<ReturnType<typeof buildRunner>>['runner']['run']>>;
 
 async function availabilityFailure(error: unknown): Promise<boolean> {
@@ -114,6 +118,7 @@ async function dispatchCaptureModel(userId: string, options: CaptureModelOptions
         let hostDispatchError: unknown;
         const { runner } = await buildRunner({ sessionId: options.sessionId, userId,
           systemPrompt: options.systemPrompt, disableTools: true, ephemeralSession: true, skillList: [],
+          providerFirstEventTimeoutMs: CAPTURE_FIRST_EVENT_TIMEOUT_MS,
           ...(options.budget ? { onModelDispatch: async () => {
             if (options.signal?.aborted || options.shouldContinue && !await options.shouldContinue())
               throw Object.assign(new Error('Capture model run interrupted'), { code: 'ABORT_ERR' });

@@ -1,5 +1,5 @@
-// Production page, controls, event delegation and preload; synthetic IPC only.
-// No scan service, user data or model is loaded by this fixture.
+// Production page, controls, event delegation and preload; synthetic nightly IPC only.
+// No KSTAR service, user data or model is loaded by this fixture.
 const { app, BrowserWindow, ipcMain, session } = require('electron');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -8,14 +8,26 @@ const root = path.resolve(__dirname, '../../..');
 const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'cognition-scan-now-'));
 app.setPath('userData', path.join(temporary, 'electron'));
 const table = JSON.parse(fs.readFileSync(path.join(root, 'src/renderer/locales/zh.json'), 'utf8'));
-let completeBoot, finishScan, scanCalls = 0, stopCalls = 0;
-let settings = { enabled: true, autoApproval: false, nightlyStart: '01:00', nightlyEnd: '05:00',
+let completeBoot;
+let runCalls = 0, stopCalls = 0, readRunCalls = 0, updateCalls = [];
+let settings = { enabled: true, nightlyStart: '01:00', nightlyEnd: '05:00',
   modelCandidates: [{ provider: 'synthetic-one', model: 'glm-5.2' }, { provider: 'synthetic-two', model: 'gpt-5.1' }] };
 const modelSelection = { configured: [
   { provider: 'synthetic-one', model: 'glm-5.2', label: '智谱 · glm-5.2', available: true, configured: true },
   { provider: 'synthetic-two', model: 'gpt-5.1', label: 'OpenAI · gpt-5.1', available: true, configured: true },
 ] };
-let stats = { ok: true, sweep: {}, runtime: { running: false } };
+const counts = (o = {}) => ({ scanned: 0, evaluated: 0, awaiting: 0, skipped: 0, blocked: 0, failed: 0, declined: 0,
+  conversations: 0, candidates: 0, inspected: 0, findings: 0, pendingBefore: 0, superseded: 0, ...o });
+let runtime = { running: false, total: 0, done: 0, stopRequested: false };
+let fastRunNext = false;
+let lastRun = null;
+let recentRuns = [];
+const historicalRun = {
+  id: 'run-history', runId: 'run-history', trigger: 'nightly', startedAt: '2026-01-01T01:00:00.000Z',
+  finishedAt: '2026-01-01T01:10:00.000Z', counts: counts({ scanned: 3, evaluated: 1, awaiting: 1 }),
+  items: [{ requirementId: 'r-history', title: '历史轮任务', outcome: 'awaiting_confirmation', reasons: [], targets: [{ kind: 'ontology', candidateId: 'c-history', status: 'awaiting_confirmation' }], at: '2026-01-01T01:01:00.000Z' }],
+};
+const windowStatus = () => ({ state: runtime.running ? 'running' : 'scheduled', withinWindow: false, nextRunAt: '2026-01-02T01:00:00.000Z' });
 const bootReady = new Promise(resolve => { completeBoot = resolve; });
 ipcMain.handle('cogseed.env', () => ({ ok: true, platform: process.platform, isDev: true }));
 ipcMain.handle('cogseed.ping', () => ({ ok: true }));
@@ -28,15 +40,33 @@ ipcMain.handle('cogseed.invoke', async (_event, { channel, payload }) => {
     if (payload?.module === 'boot' && /^boot total/.test(payload.message)) completeBoot();
     return { ok: true };
   }
-  if (channel === 'recall.captures.settings.get') return { ok: true,
-    settings,
-    capabilities: { autoApproval: true }, modelSelection, model: { channel: 'cli' } };
-  if (channel === 'recall.captures.settings.update') { settings = { ...settings, ...payload }; return { ok: true, settings }; }
-  if (channel === 'recall.captures.sweep.stop') { stopCalls++; stats = { ...stats, runtime: { running: false }, sweep: { ...stats.sweep, phase: 'stopped' } }; return { ok: true, stopped: true }; }
-  if (channel === 'recall.captures.stats') return stats;
-  if (channel === 'recall.captures.sweep.run') {
-    scanCalls++;
-    return new Promise(resolve => { finishScan = resolve; });
+  if (channel === 'kstar.nightly.status') return {
+    ok: true, now: new Date().toISOString(), settings, window: windowStatus(), runtime, lastRun, recentRuns,
+    modelSelection, model: { configured: true, channel: 'api', apiConfigured: true },
+  };
+  if (channel === 'kstar.nightly.settings.update') {
+    updateCalls.push(payload); settings = { ...settings, ...payload }; return { ok: true, settings, modelSelection };
+  }
+  if (channel === 'kstar.nightly.run') {
+    runCalls++;
+    if (fastRunNext) {
+      fastRunNext = false;
+      lastRun = { runId: 'run-manual-fast', trigger: 'manual', status: 'completed',
+        startedAt: '2026-01-01T02:00:00.000Z', finishedAt: '2026-01-01T02:00:00.300Z', counts: counts({}), items: [] };
+      runtime = { running: false, total: 0, done: 0, stopRequested: false };
+      return { ok: true, accepted: true, runId: 'run-manual-fast' };
+    }
+    runtime = { running: true, total: 2, done: 0, stopRequested: false, phase: 'conversations', startedAt: new Date().toISOString(), currentTitle: '第一个任务' };
+    return { ok: true, accepted: true, runId: 'run-manual' };
+  }
+  if (channel === 'kstar.nightly.stop') {
+    stopCalls++;
+    runtime = { ...runtime, stopRequested: true };
+    return { ok: true, stopping: true, runId: 'run-manual' };
+  }
+  if (channel === 'kstar.nightly.run.read') {
+    readRunCalls++;
+    return { ok: true, run: payload?.runId === 'run-history' ? historicalRun : null };
   }
   return { ok: false, error: 'Unrelated channel unavailable in isolated scan fixture' };
 });
@@ -60,20 +90,9 @@ app.whenReady().then(async () => {
       }
     })()`);
     const check = async (name, code) => { if (!(await js(code))) throw new Error(name); };
-    // The production click delegation marks a write action by putting `disabled`
-    // on the clicked node only for as long as that request is pending
-    // (app.js `WRITE_ACTIONS`). Any page rebuild in between replaces the node
-    // and re-derives the button from store state, which does not know about the
-    // in-flight request. Waiting here for the preceding save/reload to finish
-    // and for two render frames is required, otherwise the fixture itself can
-    // race that rebuild: measured locally, the settings toggle's reload finishes
-    // about 30ms after the scan click and re-enables the fresh button, so a fast
-    // host observes `disabled` before the rebuild while a slower Windows shard
-    // asks after it. This only settles the page before the click; the
-    // pending-state assertions below stay exactly as strict.
     const settled = () => js(`(async () => {
       const end = performance.now() + 5000;
-      const idle = () => !CogAssets.store.loading && !CogAssets.store.pendingReload
+      const idle = () => !CogAssets.store.loading
         && !Object.values(CogAssets.store.blockStatus || {}).some(row => row && row.loading);
       for (;;) {
         if (idle()) {
@@ -84,99 +103,73 @@ app.whenReady().then(async () => {
         await new Promise(resolve => setTimeout(resolve, 20));
       }
     })()`);
-    const button = `document.querySelector('[data-act="nightly-scan-now"]')`;
+    const runButton = `document.querySelector('[data-act="nightly-run-now"]')`;
+    const stopButton = `document.querySelector('[data-act="nightly-run-stop"]')`;
+    const switchButton = `document.querySelector('[data-act="nightly-toggle"]')`;
     const visibleDialog = `Array.from(document.querySelectorAll('[role="dialog"]')).find(node => node.getClientRects().length > 0)`;
     const screenshot = async name => {
       if (!process.env.COGSEED_SCAN_SCREENSHOTS) return;
       fs.mkdirSync(process.env.COGSEED_SCAN_SCREENSHOTS, { recursive: true });
       fs.writeFileSync(path.join(process.env.COGSEED_SCAN_SCREENSHOTS, name + '.png'), (await window.webContents.capturePage()).toPNG());
     };
-    const pushStats = next => { stats = next; window.webContents.send('cognition:changed', { collection: 'capture-sweep' }); };
+    let generation = 0;
+    const push = () => { window.webContents.send('cognition:changed', { collection: 'evolution-nightly', generation: ++generation }); };
     await js(`(async () => { await loadRendererFeature('recall'); CogAssets.router.go({ name: 'settings' }); setView('recall'); await CogAssets.loadRoute(); })()`);
-    await until(`${button} && !${button}.disabled`);
-    await check('no separate saved-content switch', `!document.querySelector('[data-act="stock-organization-toggle"]')`);
-    await check('discovery describes the whole workflow', `document.querySelector('.ca-settings-page').textContent.includes('没有新内容时，巡检已有认知与本体')`);
-    const discoverySwitch = `document.querySelector('[data-act="nightly-toggle"]')`;
-    await js(`${discoverySwitch}.click()`);
-    await until(`${button}.disabled && ${discoverySwitch}.getAttribute('aria-checked') === 'false'`);
-    if (settings.enabled || settings.autoApproval) throw new Error('Discovery switch did not persist without changing approval');
-    await js(`${discoverySwitch}.click()`);
-    await until(`(${visibleDialog})?.textContent.includes('整理已有认知与本体')`);
+    await until(`${runButton} && !${runButton}.disabled`);
+    await check('three cards render', `['ca-settings-organize','ca-settings-recent-run','ca-settings-run'].every(id => document.getElementById(id))`);
+    await check('nightly copy describes the sub-chain', `document.querySelector('.ca-settings-page').textContent.includes('查看近期会话')`);
+    await check('old capture copy is gone', `!document.querySelector('.ca-settings-page').textContent.includes('检查新对话与新增消息')`);
+    await js(`${switchButton}.click()`);
+    await until(`${switchButton}.getAttribute('aria-checked') === 'false' && ${runButton} && !${runButton}.disabled`);
+    if (settings.enabled !== false) throw new Error('Switch off did not persist');
+    await js(`${switchButton}.click()`);
+    await until(`(${visibleDialog})?.textContent.includes('开启自动运行')`);
     await js(`Array.from((${visibleDialog}).querySelectorAll('button')).find(node => node.textContent.trim() === '确认').click()`);
-    await until(`!${button}.disabled && ${discoverySwitch}.getAttribute('aria-checked') === 'true'`);
-    if (!settings.enabled || settings.autoApproval || 'stockOrganizationEnabled' in settings) throw new Error('Unexpected discovery settings');
+    await until(`${switchButton}.getAttribute('aria-checked') === 'true' && ${runButton} && !${runButton}.disabled`);
+    if (settings.enabled !== true) throw new Error('Switch on did not persist');
     await settled();
     await screenshot('scan-settings-desktop');
-    await js(`${button}.click()`);
-    await until(`${button}.disabled`);
-    // The old confirmation would leave the IPC counter at zero and a dialog open.
-    await check('scan button opens no confirmation', `!(${visibleDialog})`);
-    if (scanCalls !== 1) throw new Error('One click must issue one scan request without another decision');
-    await js(`${button}.click()`);
-    if (scanCalls !== 1) throw new Error('Pending button allowed duplicate scan');
-    pushStats({ ok: true, sweep: { phase: 'organizing', stock: { total: 2, checked: 1, proposed: 1, saved: 0, remaining: 1, noChange: 0, insufficient: 0 } }, budget: { windowKey: '2026-01-01', recorded: true, calls: 2, inputChars: 200, reportedTokens: 40, unknownUsageCalls: 0, stock: { calls: 2 }, failureGuard: { held: false, consecutiveFailures: 0, limit: 3 } }, runtime: { running: true, startedAt: '2026-01-01T01:00:00Z' } });
-    finishScan({ ok: true, ran: true });
-    await until(`${button}.disabled && ${button}.textContent.includes('扫描中')`);
-    await check('running shows phase progress', `document.querySelector('.ca-run-phases') && document.querySelector('.ca-run-progress-top')?.textContent.includes('巡检')`);
+    await js(`${runButton}.click()`);
+    await until(`${runButton}.textContent.includes('运行中') && ${runButton}.disabled`);
+    await check('run opens no confirmation', `!(${visibleDialog})`);
+    if (runCalls !== 1) throw new Error('One click must issue one run request');
+    await js(`${runButton}.click()`);
+    if (runCalls !== 1) throw new Error('Running button allowed duplicate run');
+    await until(`${stopButton}`);
+    runtime = { running: true, total: 2, done: 1, stopRequested: false, phase: 'conversations', startedAt: runtime.startedAt, currentTitle: '第二个任务' };
+    push();
+    await until(`document.querySelector('[role="progressbar"]')?.getAttribute('aria-valuenow') === '1'`);
+    await check('progress shows current task', `document.querySelector('.ca-run-progress').textContent.includes('第二个任务')`);
     await screenshot('scan-running-desktop');
-    await js(`document.querySelector('[data-act="nightly-scan-stop"]').click()`);
-    await until(`!${button}.disabled && document.querySelector('.ca-settings-page').textContent.includes('本次停止')`);
-    if (stopCalls !== 1 || !settings.enabled || settings.autoApproval) throw new Error('Stop altered discovery policy');
-    pushStats({ ok: true, sweep: { lastResult: { finishedAt: '2026-01-01T01:01:00Z', scanned: 1, queued: 0, failed: 0 } }, runtime: { running: false } });
-    await until(`!${button}.disabled`);
-
-    await js(`(async () => { document.querySelector('#ca-settings-run').scrollIntoView({ block: 'start', behavior: 'instant' });
-      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))); })()`);
-    await screenshot('scan-run-settings-desktop');
-
-    // Resize this hidden synthetic window, never the user's running instance.
-    window.setSize(900, 760);
-    await screenshot('scan-settings-narrow');
-    await js(`(async () => { document.querySelector('#ca-settings-run').scrollIntoView({ block: 'start', behavior: 'instant' });
-      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))); })()`);
-    await screenshot('scan-run-settings-narrow');
-    await settled();
-    await js(`${button}.focus()`);
-    window.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Enter' });
-    window.webContents.sendInputEvent({ type: 'char', keyCode: '\r' });
-    window.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Enter' });
-    await until(`${button}.disabled`);
-    if (scanCalls !== 2) throw new Error('Keyboard activation did not start a scan');
-    finishScan({ ok: false, error: '合成扫描错误：请重试' });
-    await until(`(${visibleDialog})?.textContent.includes('合成扫描错误')`);
-    await screenshot('scan-error-narrow');
-    window.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
-    window.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
-    await until(`!(${visibleDialog}) && !${button}.disabled`);
-    await settled();
-    await js(`${button}.click()`);
-    await until(`${button}.disabled`);
-    if (scanCalls !== 3) throw new Error('Failure did not allow retry');
-    await check('retry opens no confirmation', `!(${visibleDialog})`);
-    finishScan({ ok: true, ran: true });
-    await until(`!${button}.disabled`);
-    pushStats({ ok: true, sweep: { phase: 'failure_held', stock: { total: 113, checked: 0, proposed: 0, saved: 0, remaining: 113, noChange: 0, insufficient: 0, failed: 2 } },
-      budget: { windowKey: '2026-01-01', recorded: true, calls: 12, reportedTokens: 0, unknownUsageCalls: 12, stock: { calls: 12 },
-        failureGuard: { held: true, consecutiveFailures: 3, reason: 'connection', limit: 3 } }, runtime: { running: false } });
-    await until(`document.querySelector('.ca-settings-page').textContent.includes('模型连接失败')`);
-    await check('failure is not described as a spent quota', `!document.querySelector('.ca-settings-page').textContent.includes('额度用完') && !document.querySelector('.ca-settings-page [role="progressbar"]')`);
-    await js(`(async () => {
-      document.querySelector('#ca-settings-recent-run').scrollIntoView({ block: 'center', behavior: 'instant' });
-      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-    })()`);
-    await check('failure explanation fits the viewport after scrolling', `(() => {
-      const card = document.querySelector('#ca-settings-recent-run').getBoundingClientRect();
-      // 亚像素取整会让贴底卡片偶尔多出不到 1px，按 1px 容差判断是否真的溢出。
-      return card.top >= 0 && card.bottom <= innerHeight + 1;
-    })()`);
-    await screenshot('scan-model-failure-narrow');
-    await settled();
-    await js(`${button}.click()`);
-    await until(`${button}.disabled`);
-    if (scanCalls !== 4) throw new Error('Failure guard did not offer explicit retry');
-    finishScan({ ok: true, ran: true });
-    pushStats({ ok: true, sweep: { phase: 'budget_held' }, budget: { calls: 20, stock: { calls: 20 }, reportedTokens: 0, unknownUsageCalls: 20, recorded: true, windowKey: '2026-01-01' }, runtime: { running: false } });
-    await until(`document.querySelector('.ca-settings-page').textContent.includes('旧次数上限已取消')`);
+    await js(`${stopButton}.click()`);
+    await until(`${stopButton}.textContent.includes('正在停止') || ${stopButton}.disabled`);
+    if (stopCalls !== 1) throw new Error('Stop did not reach the nightly channel');
+    runtime = { running: false, total: 2, done: 1, stopRequested: false };
+    lastRun = { runId: 'run-manual', trigger: 'manual', startedAt: runtime.startedAt || '2026-01-01T01:00:00.000Z', lastRunAt: '2026-01-01T01:00:00.000Z', finishedAt: '2026-01-01T01:05:00.000Z', aborted: true,
+      counts: counts({ scanned: 4, awaiting: 3, blocked: 1, skipped: 0, conversations: 2, candidates: 1,
+        inspected: 5, findings: 1, pendingBefore: 2 }),
+      items: [
+        { stage: 'conversation', conversationId: 'conv-a', title: '待确认的会话', outcome: 'awaiting_confirmation', reasons: [], candidateIds: ['c-1'], targets: [], at: '2026-01-01T01:00:30.000Z' },
+        { stage: 'conversation', conversationId: 'conv-b', title: '闲聊', outcome: 'no_change', reasons: [], targets: [], at: '2026-01-01T01:00:40.000Z' },
+        { stage: 'inspection', findingKey: 'duplicate:a+b', title: '两份规则重复', outcome: 'awaiting_confirmation', reasons: [], assetIds: ['a', 'b'], at: '2026-01-01T01:00:50.000Z' },
+        { requirementId: 'r2', title: '阻塞的任务', outcome: 'blocked', reasons: ['retry_exhausted', 'invalid_ontology_proposal'], targets: [], at: '2026-01-01T01:02:00.000Z' },
+      ] };
+    recentRuns = [
+      { runId: 'run-manual', trigger: 'manual', startedAt: lastRun.startedAt, finishedAt: lastRun.finishedAt, aborted: true, counts: lastRun.counts },
+      { runId: 'run-history', trigger: 'nightly', startedAt: historicalRun.startedAt, finishedAt: historicalRun.finishedAt, counts: historicalRun.counts },
+    ];
+    push();
+    await until(`document.querySelector('.ca-settings-page').textContent.includes('待确认的会话')`);
+    await check('completed run shows staged items and reasons', `document.querySelector('.ca-run-metrics') && document.querySelector('.ca-settings-page').textContent.includes('两份规则重复') && document.querySelector('.ca-settings-page').textContent.includes('已达重试上限') && document.querySelector('.ca-settings-page').textContent.includes('此前已有 2 条待确认建议')`);
+    await check('run toast summarizes the result', `document.querySelector('.ui-toast-host')?.textContent.includes('夜间整理完成')`);
+    await screenshot('scan-completed-desktop');
+    await until(`document.querySelector('[data-nightly-run-select]')`);
+    await js(`(() => { const select = document.querySelector('[data-nightly-run-select]'); select.value = 'run-history'; select.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+    await until(`CogAssets.store.nightlyRuns?.['run-history']?.loaded`);
+    if (readRunCalls !== 1) throw new Error('History selection did not read the run receipt');
+    await until(`document.querySelector('.ca-settings-page').textContent.includes('历史轮任务')`);
+    await js(`(() => { const select = document.querySelector('[data-nightly-run-select]'); select.value = 'run-manual'; select.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+    await until(`document.querySelector('.ca-settings-page').textContent.includes('阻塞的任务')`);
     await js(`(() => {
       for (const [field, value] of [['start', '22:00'], ['end', '06:00']]) {
         const input = document.querySelector('[data-window-field="' + field + '"]');
@@ -187,27 +180,22 @@ app.whenReady().then(async () => {
     })()`);
     await until(`document.querySelector('[data-window-field="start"]').value === '22:00'`);
     if (settings.nightlyStart !== '22:00' || settings.nightlyEnd !== '06:00') throw new Error('Window edit was not saved');
-    pushStats({ ok: true, sweep: { phase: 'partial_complete', lastResult: { scanned: 1, queued: 1, failed: 1 },
-      receipt: { runId: 'synthetic-run', candidateIds: [], findingKeys: [], captureIds: [], items: [
-        { captureId: 'failed', conversationId: 'synthetic-conversation', status: 'failed', errorCode: 'invalid_model_output', candidateIds: [] },
-      ] } }, runtime: { running: false } });
-    await until(`document.querySelector('.ca-settings-page').textContent.includes('部分完成')`);
-    await js(`document.querySelector('[data-ui-tab="failures"]').click()`);
-    await until(`document.querySelector('#ca-run-pane')?.textContent.includes('模型结果无法识别')`);
-    await check('failure and continuation shown', `document.querySelector('.ca-settings-page').textContent.includes('模型结果无法识别') && document.querySelector('.ca-settings-page').textContent.includes('点击“立即扫描”继续')`);
-    await js(`(async () => { document.querySelector('#ca-settings-recent-run').scrollIntoView({ block: 'start', behavior: 'instant' });
-      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))); })()`);
-    await screenshot('scan-partial-failures');
-    await js(`(async () => { const scroll = document.getElementById('ca-scroll'); scroll.scrollTop = scroll.scrollHeight;
-      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))); })()`);
-    await screenshot('scan-partial-narrow');
+    await js(`document.querySelectorAll('[data-act="nightly-model-remove"]')[1].click()`);
+    await until(`document.querySelectorAll('[data-act="nightly-model-remove"]').length === 1`);
+    if (settings.modelCandidates.length !== 1) throw new Error('Model order edit was not saved');
+    if (!updateCalls.some(call => call.modelCandidates?.length === 1)) throw new Error('Model order update did not reach settings channel');
     await js(`document.querySelector('[data-act="go-run-review"]').click()`);
     await until(`CogAssets.store.route.name === 'activity'`);
-    await check('view run preserves run identity', `CogAssets.store.route.activityRunId === 'synthetic-run'`);
+    await check('view run preserves run identity', `CogAssets.store.route.activityRunId === 'run-manual'`);
     await until(`document.querySelector('.ca-activity-page [data-act="go-review"]')`);
     await screenshot('scan-run-results-narrow');
     await js(`document.querySelector('.ca-activity-page [data-act="go-review"]').click()`);
     await check('view all clears run filter', `!CogAssets.store.route.activityRunId`);
+    await js(`CogAssets.router.go({ name: 'settings' });`);
+    await until(`${runButton} && !${runButton}.disabled`);
+    fastRunNext = true;
+    await js(`${runButton}.click()`);
+    await until(`document.querySelector('.ui-toast-host')?.textContent.includes('本轮没有新的会话')`);
     console.log('@@SCAN_NOW_PASSED@@');
   } catch (error) {
     failed = true; console.error(error.stack || error);

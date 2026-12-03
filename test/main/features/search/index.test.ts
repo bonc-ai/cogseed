@@ -164,6 +164,42 @@ describe('search › searchChats — group-chat shape end-to-end', () => {
 });
 
 describe('search › searchChats', () => {
+  it('finds a newly synced conversation on the first zero-hit query, sharing one repair across concurrent requests', async () => {
+    writeChat(TEST_UID, 'old', [{ role: 'user', content: 'previous subject', time: 't' }]);
+    const s = await loadSearch();
+    const ix = await import('../../../../src/main/features/search/indexer');
+    await ix.reconcileChatsIndex(TEST_UID);
+    writeChat(TEST_UID, 'new', [{ role: 'user', content: 'quartzmarker', time: 't' }]);
+    fs.writeFileSync(path.join(tmpDir, TEST_UID, 'cloud/chats/_index.json'), JSON.stringify([
+      { conversation_id: 'old', title: 'Old' }, { conversation_id: 'new', title: 'New' },
+    ]));
+    s.invalidateChatsIndex(TEST_UID);
+    const repair = vi.spyOn(ix, 'reconcileChatsIndex');
+    try {
+      const results = await Promise.all([
+        s.searchAll(TEST_UID, 'quartzmarker', { scope: 'chat' }),
+        s.searchAll(TEST_UID, 'quartzmarker', { scope: 'chat' }),
+      ]);
+      for (const result of results) expect(result.results.map((r) => r.cid)).toContain('new');
+      expect(repair).toHaveBeenCalledTimes(1);
+      expect(s.__searchTestHooks.hasPendingChatRepair(TEST_UID)).toBe(false);
+      expect(await s.searchChats(TEST_UID, 'absentmarker')).toEqual([]);
+      expect(repair).toHaveBeenCalledTimes(1); // A genuine miss on a current index is cheap.
+    } finally { repair.mockRestore(); }
+  });
+
+  it('waits for a missing index and surfaces repair failure instead of a misleading empty result', async () => {
+    writeChat(TEST_UID, 'cold', [{ role: 'user', content: 'quartzmarker', time: 't' }]);
+    const s = await loadSearch();
+    const ix = await import('../../../../src/main/features/search/indexer');
+    const repair = vi.spyOn(ix, 'reconcileChatsIndex').mockRejectedValueOnce(new Error('READ_FAILED'));
+    try {
+      await expect(s.searchChats(TEST_UID, 'quartzmarker')).rejects.toThrow('READ_FAILED');
+      expect((await s.searchChats(TEST_UID, 'quartzmarker')).map((r) => r.cid)).toContain('cold');
+      expect(repair).toHaveBeenCalledTimes(2);
+    } finally { repair.mockRestore(); }
+  });
+
   it('fills conv_title from _index.json when present', async () => {
     writeChat('u1', 'c1', [{ role: 'user', content: 'widget question', time: 't' }]);
     const indexFile = path.join(tmpDir, 'u1', 'cloud', 'chats', '_index.json');

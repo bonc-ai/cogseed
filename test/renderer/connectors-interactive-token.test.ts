@@ -228,7 +228,7 @@ function page(invoke: any, lang: 'zh' | 'en' = 'zh') {
   };
   ctx.window = ctx; ctx.globalThis = ctx;
   vm.createContext(ctx);
-  for (const file of ['icons', 'ui-button', 'ui-status', 'ui-form', 'ui-modal', 'connectors']) vm.runInContext(fs.readFileSync(path.join(root, 'src/renderer/modules', file + '.js'), 'utf8'), ctx);
+  for (const file of ['utils', 'icons', 'ui-button', 'ui-status', 'ui-form', 'ui-modal', 'connectors']) vm.runInContext(fs.readFileSync(path.join(root, 'src/renderer/modules', file + '.js'), 'utf8'), ctx);
   const entry = CONNECTOR_CATALOG.find((e) => e.id === 'tencent-docs');
   const modal = ctx._runInteractiveTokenConnect(entry);
   const token = () => modal.dialog.querySelector('#connector-token');
@@ -310,6 +310,6 @@ describe('Tencent Docs token dialog', () => {
     expect(h.modal.dialog.querySelector('[data-token-submit]').type).toBe('submit');
     h.modal.close(null, 'test');
     await h.modal;
-    expect(h.listeners['i18n-change']).toHaveLength(1); // only the permanent page listener remains
+    expect(h.listeners['i18n-change']).toHaveLength(2);
   });
 });

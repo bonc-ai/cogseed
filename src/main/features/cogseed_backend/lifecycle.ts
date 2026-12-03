@@ -97,6 +97,8 @@ export async function transitionCogSeedTask(
       updatedAt: nowIso(),
       ...(nextStatus === 'running' ? { executionStartedAt: nowIso() } : {}),
       ...(isTerminal(nextStatus) ? { terminalAt: nowIso() } : {}),
+      ...(nextStatus === 'completed' && task.executionRoute === 'joint-v1'
+        ? { formationCapture: { requestId: task.lastResumeRequestId ?? task.requestId, status: 'pending' as const, reasons: [] } } : {}),
     };
     delete next.errorCode;
     if (errorCode && (nextStatus === 'failed' || nextStatus === 'recoverable')) next.errorCode = errorCode;
@@ -152,6 +154,8 @@ export async function finalizeCogSeedTaskFromRetainedResult(
       resultDeliveryState: 'pending-recovery',
       updatedAt: timestamp,
       terminalAt: timestamp,
+      ...(nextStatus === 'completed' && task.executionRoute === 'joint-v1'
+        ? { formationCapture: { requestId: task.lastResumeRequestId ?? task.requestId, status: 'pending' as const, reasons: [] } } : {}),
     };
     delete next.errorCode;
     if (nextStatus === 'failed' && errorCode) next.errorCode = errorCode;

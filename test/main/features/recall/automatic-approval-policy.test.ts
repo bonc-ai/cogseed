@@ -12,6 +12,7 @@ describe('automatic approval grants', () => {
     expect((await settings.readRecallCaptureSettings('retired-policy-user')).autoApproval).toBe(false);
     // Validation failures below do not write to the workspace.
     expect(await readRecallJsonRecord('retired-policy-user', 'capture-settings', 'settings')).toBeUndefined();
+    await expect(settings.updateRecallCaptureSettings('retired-policy-user', { autoApproval: true })).rejects.toThrow(/retired/);
     await expect(settings.updateRecallCaptureSettings('retired-policy-user', { reviewPolicy: 'auto' })).rejects.toThrow(/automatic approval/);
     await expect(settings.updateRecallCaptureSettings('retired-policy-user', { executionPolicy: 'smart' })).rejects.toThrow(/only nightly/);
   });

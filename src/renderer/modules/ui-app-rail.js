@@ -10,6 +10,7 @@
     { module: 'contacts', id: 'contacts-btn', icon: 'users', labelKey: 'sidebar.contacts', fallback: '通讯录', badgeId: 'contacts-nav-badge' },
     { module: 'workspace', id: 'workspace-btn', icon: 'folder', labelKey: 'sidebar.workspace', fallback: '空间中心' },
     { module: 'kb', id: 'kb-btn', icon: 'book-open', labelKey: 'sidebar.kb', fallback: '知识库' },
+    // 认知资产入口：两家管线已交付，恢复入口；页面由 cognition-assets 懒加载。
     { module: 'recall', id: 'recall-btn', icon: 'git-branch', labelKey: 'sidebar.recall', fallback: '认知资产' },
     { module: 'auto', id: 'auto-btn', icon: 'clock', labelKey: 'sidebar.auto', fallback: '自动化' },
     { module: 'connections', id: 'connectors-btn', icon: 'plug', labelKey: 'sidebar.connections', fallback: '智能体 / 技能 / 连接' },
@@ -31,6 +32,7 @@
         icon: item.icon,
         label: label(item.labelKey, item.fallback),
         title: false,
+        disabled: item.disabled === true,
         className: `app-rail-btn${isActive ? ' is-active' : ''}`,
         attrs: {
           ...(value.live ? { id: item.id } : {}),

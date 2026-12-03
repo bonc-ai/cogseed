@@ -4,6 +4,12 @@
 const path = require('node:path');
 
 const pcDir = process.env.COGSEED_PC_DIR || path.resolve(__dirname, '..');
+
+// stdout is the host-facing JSONL protocol channel. electron-log caches the
+// original console writers at module load, so the entry's console diversion
+// alone cannot stop its console transport from writing to stdout; tell the
+// logger to send that transport to stderr in this process.
+process.env.COGSEED_LOG_CONSOLE_TARGET = process.env.COGSEED_LOG_CONSOLE_TARGET || 'stderr';
 require(require.resolve('tsx/cjs', { paths: [pcDir] }));
 
 // This child runs with ELECTRON_RUN_AS_NODE=1, where the `electron` package

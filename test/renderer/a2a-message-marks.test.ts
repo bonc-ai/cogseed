@@ -61,6 +61,7 @@ function loadConversation(a2a?: Record<string, unknown>) {
     _msTs: () => 0,
     _stampRenderedGroupMessage: () => {},
     _moveUserBeforeOrphanLivePlaceholder: () => {},
+    _applyUserBubbleClamp: () => {},
     _mountMsgMeta: () => {},
     _refreshSessionStats: () => {},
     _hydrateActorHeaderLinks: () => {},

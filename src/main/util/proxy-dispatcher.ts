@@ -28,6 +28,9 @@ import { logErrorSummary } from './log-redact';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
 import { Readable } from 'node:stream';
+// Keep Electron on the main process's CJS/static loading path. A dynamic
+// import passes through tsx/esm, whose load hook cannot load Electron in ASAR.
+import { net, session } from 'electron';
 
 const log = createLogger('proxy-dispatcher');
 
@@ -177,7 +180,6 @@ export async function resolveProxyRouteForUrl(
   try {
     let resolveProxy = resolveProxyOverride;
     if (!resolveProxy) {
-      const { session } = await import('electron');
       resolveProxy = (url: string) => session.defaultSession.resolveProxy(url);
     }
     return parseResolvedProxyRoute(await resolveProxy(targetUrl));
@@ -263,7 +265,6 @@ function validBridgeToken(actual: string | string[] | undefined, expected: strin
 }
 
 async function electronSystemFetch(): Promise<FetchLike> {
-  const { net } = await import('electron');
   return ((input: Parameters<FetchLike>[0], init?: Parameters<FetchLike>[1]) => {
     const normalized = input instanceof URL ? input.href : input;
     return net.fetch(
@@ -527,7 +528,6 @@ export async function installSystemProxyDispatcher(
       systemFetch = await electronSystemFetch();
     }
     if (!resolveProxy) {
-      const { session } = await import('electron');
       resolveProxy = (url: string) => session.defaultSession.resolveProxy(url);
     }
     _fetchDelegate = createSystemProxyFetch(_baseFetch as FetchLike, systemFetch, resolveProxy);

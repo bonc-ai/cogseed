@@ -1,4 +1,9 @@
+import type { RuntimePromptBlockSnapshot, RuntimePromptControl } from './prompt-transcript';
 import * as fs from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { stablePromptJson } from './prompt-checkpoint';
+import { createReadStream } from 'node:fs';
+import { createInterface } from 'node:readline';
 import * as path from 'node:path';
 
 import {
@@ -21,7 +26,12 @@ export interface NativeRuntimeTurnRecord {
   role: 'user' | 'assistant' | 'tool' | 'system';
   content: string;
   created_at: string;
-  tool?: { name: string; input: Record<string, unknown>; result: import('./tools/file-tools').RuntimeToolResult };
+  /** Host-stamped authority of generated text; missing is legacy/unproven. */
+  prompt_scope_hash?: string;
+  prompt_block?: RuntimePromptBlockSnapshot;
+  control?: RuntimePromptControl;
+  projection_control?: import('./prompt-epoch').ProjectionControl;
+  tool?: { call_id?: string; name: string; input: Record<string, unknown>; result: import('./tools/file-tools').RuntimeToolResult };
 }
 
 export type NativeRuntimeSessionRecord = NativeRuntimeSessionHeader | NativeRuntimeTurnRecord;
@@ -146,6 +156,52 @@ export async function readNativeRuntimeSession(
   return parseNativeSessionRecords(text, runtimeSessionId);
 }
 
+/**
+ * Incremental session read (D06/WP5, AC-P). Reads the header and counts every
+ * raw turn, including system/current/duplicate rows. Validates and hashes the
+ * entire prefix before returning the tail; a cursor alone is never proof of
+ * unchanged source bytes. rawCursor is independent of rendered block count.
+ */
+export async function readNativeRuntimeSessionIncremental(
+  uid: string,
+  runtimeSessionId: string,
+  afterTurnIndex = 0,
+): Promise<{ header: NativeRuntimeSessionHeader; records: NativeRuntimeTurnRecord[]; totalTurns: number; rawCursor: number; prefixDigest: string; sourceDigest: string }> {
+  assertRuntimeSessionId(runtimeSessionId);
+  if (!Number.isInteger(afterTurnIndex) || afterTurnIndex < 0) throw new Error('invalid session record offset');
+  const file = cogseedRuntimeSessionFile(uid, runtimeSessionId);
+  const rl = createInterface({ input: createReadStream(file, { encoding: 'utf8' }), crlfDelay: Infinity });
+  let header: NativeRuntimeSessionHeader | undefined;
+  let turnIndex = 0;
+  const sourceHash = createHash('sha256');
+  let prefixDigest = sourceHash.copy().digest('hex');
+  const records: NativeRuntimeTurnRecord[] = [];
+  try {
+    for await (const line of rl) {
+      const text = line.trim();
+      if (!text) continue;
+      if (!header) {
+        const parsed = parseNativeSessionJsonLine(text, LEGACY_RUNTIME_SESSION_ERROR);
+        if (!isNativeRuntimeSessionHeader(parsed)) throw new Error(LEGACY_RUNTIME_SESSION_ERROR);
+        if (parsed.runtime_session_id !== runtimeSessionId) throw new Error('native runtime session header id mismatch');
+        header = parsed;
+        continue;
+      }
+      const record = parseNativeSessionJsonLine(text, 'invalid native runtime session record');
+      if (!isNativeRuntimeTurnRecord(record)) throw new Error('invalid native runtime session record');
+      sourceHash.update(stablePromptJson(record)).update('\n');
+      if (turnIndex < afterTurnIndex) prefixDigest = sourceHash.copy().digest('hex');
+      else records.push(record);
+      turnIndex += 1;
+    }
+  } finally {
+    rl.close();
+  }
+  if (!header) throw new Error(LEGACY_RUNTIME_SESSION_ERROR);
+  if (afterTurnIndex > turnIndex) throw new Error('session record offset exceeds raw history');
+  return { header, records, totalTurns: turnIndex, rawCursor: turnIndex, prefixDigest, sourceDigest: sourceHash.digest('hex') };
+}
+
 function assertRuntimeSessionId(runtimeSessionId: string): void {
   if (!runtimeSessionId.startsWith('mruntime-') || !safeId(runtimeSessionId)) {
     throw new Error('invalid runtime session id');
@@ -168,11 +224,15 @@ function assertNativeTurnRecord(record: NativeRuntimeTurnRecord): void {
   if (!record || record.type !== 'turn') {
     throw new Error('invalid native runtime turn record');
   }
+  if (record.projection_control && (record.role !== 'system' || record.content !== '' || record.prompt_block || record.control)) {
+    throw new Error('invalid native runtime projection control');
+  }
   assertRequestId(record.request_id);
   if (!VALID_TURN_ROLES.has(record.role)) {
     throw new Error('invalid native runtime turn role');
   }
-  if (typeof record.content !== 'string' || typeof record.created_at !== 'string') {
+  if (typeof record.content !== 'string' || typeof record.created_at !== 'string'
+    || (record.prompt_scope_hash !== undefined && !/^[a-f0-9]{64}$/.test(record.prompt_scope_hash))) {
     throw new Error('invalid native runtime turn record');
   }
 }
@@ -226,7 +286,8 @@ function isNativeRuntimeTurnRecord(value: unknown): value is NativeRuntimeTurnRe
     && typeof record.role === 'string'
     && VALID_TURN_ROLES.has(record.role)
     && typeof record.content === 'string'
-    && typeof record.created_at === 'string';
+    && typeof record.created_at === 'string'
+    && (record.prompt_scope_hash === undefined || (typeof record.prompt_scope_hash === 'string' && /^[a-f0-9]{64}$/.test(record.prompt_scope_hash)));
 }
 
 async function readRequestLedger(filePath: string): Promise<RequestLedger> {

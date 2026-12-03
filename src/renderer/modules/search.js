@@ -132,6 +132,7 @@ function closeGlobalSearch() {
   overlay.style.display = 'none';
   overlay.setAttribute('aria-hidden', 'true');
   if (_searchTimer) { clearTimeout(_searchTimer); _searchTimer = null; }
+  _searchSeq++; // Closed overlays must not accept in-flight responses.
   let returnTarget = _searchPreviousFocus;
   _searchPreviousFocus = null;
   if (returnTarget && (returnTarget.matches?.('[role="dialog"]')
@@ -149,7 +150,16 @@ function closeGlobalSearch() {
 
 function _scheduleSearch(query) {
   if (_searchTimer) clearTimeout(_searchTimer);
-  _searchTimer = setTimeout(() => _runSearchNow(query), 150);
+  _searchTimer = null;
+  _searchSeq++; // Invalidate at input time, including the debounce interval.
+  _searchResults = [];
+  _searchVisibleResults = [];
+  _searchActiveIdx = -1;
+  _searchLastQuery = '';
+  _setSearchTabsVisible(false);
+  if (!query.trim()) { _renderSearchEmptyState(); return; }
+  _renderSearchLoading(query.trim());
+  _searchTimer = setTimeout(() => { _searchTimer = null; _runSearchNow(query); }, 150);
 }
 
 function _activeProjectIdForSearch() {
@@ -168,8 +178,8 @@ function _activeProjectIdForSearch() {
 async function _runSearchNow(queryArg) {
   const input = document.getElementById('search-input');
   const query = (queryArg !== undefined ? queryArg : (input?.value || '')).trim();
-  if (!query) { _setSearchTabsVisible(false); _renderSearchEmptyState(); return; }
   const seq = ++_searchSeq;
+  if (!query) { _setSearchTabsVisible(false); _renderSearchEmptyState(); return; }
   _renderSearchLoading(query);
   try {
     const projectId = _activeProjectIdForSearch();

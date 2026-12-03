@@ -1,7 +1,7 @@
 import { safeId } from '../../storage';
 import { getConversation, getMessages } from '../chats';
 import { readRecallCandidate } from './candidate-service';
-import { readAbilityAsset } from './asset-service';
+import { readKnowledgeRecord } from '../cognition/knowledge-service';
 import { isCognitionSourceEnabled } from './source-control';
 import { normalizeCognitionSourceRef, redactSourceExcerpt, type CognitionSourceRef } from './source-service';
 
@@ -26,21 +26,8 @@ export async function readReviewEvidence(
   const id = query.candidateId || query.assetId;
   if (!safeId(id)) throw new Error('invalid review target id');
   const candidate = query.candidateId ? await readRecallCandidate(userId, query.candidateId) : undefined;
-  const record = candidate || await readAbilityAsset(userId, query.assetId!);
+  const record = candidate || await readKnowledgeRecord(userId, query.assetId!);
   const refs = record.evidenceRefs?.length ? record.evidenceRefs : candidate?.sourceRefs || [];
-  if (!refs.length && candidate?.stockOrganizationProvenance && candidate.ontologyFormation) {
-    const { resolveLegacyOntologySource } = await import('./source-locator');
-    const results: ReviewEvidenceItem[] = [];
-    for (const change of candidate.ontologyFormation.previewChanges) {
-      if (change.before?.source.kind !== 'user') continue;
-      const found = await resolveLegacyOntologySource(userId, change.before.source.label);
-      if (!found.recorded) continue;
-      if (found.refs.length) results.push(...await readReviewEvidenceRefs(userId, found.refs));
-      else results.push({ ref: { kind: 'ontology', subtype: 'artifact', taxonomyVersion: 1, id: change.before.id },
-        state: found.issue || 'unrecorded' });
-    }
-    if (results.length) return results;
-  }
   return readReviewEvidenceRefs(userId, refs, record.createdAt);
 }
 

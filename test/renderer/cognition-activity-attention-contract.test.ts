@@ -70,6 +70,74 @@ describe('系统活动真实需要关注合同', () => {
     expect(loaded.ns.activityModel().attention.map((row: any) => row.key)).toEqual(['candidate:first', 'candidate:second']);
   });
 
+  it('扫描调整项进入关注列表并渲染批准写入动作', () => {
+    const loaded = loadCognitionAssets({
+      candidates: [],
+      inbox: [{
+        id: 'scan:csp-test', kind: 'scan_adjustment', urgency: 'confirm',
+        title: '「重复规则」建议归档', detail: '目标：重复规则', assetIds: ['rule-x'],
+        actions: ['approve', 'reject'], at: '2026-11-20T04:00:00Z',
+      }],
+    }, { name: 'activity' });
+    expect(loaded.ns.activityModel().attention.map((row: any) => row.key)).toEqual(['inbox:scan:csp-test']);
+    loaded.store.route.inboxId = 'scan:csp-test';
+    const html = loaded.render();
+    expect(html).toContain('认知资产调整');
+    expect(html).toContain('确认');
+    expect(html).toContain('data-act="activity-inbox"');
+  });
+
+  it('技能演进待审批进入关注列表并渲染批准/拒绝动作', () => {
+    const id = 'evolution:ppt-visual-design:seu-df7ff842741b3108';
+    const loaded = loadCognitionAssets({
+      candidates: [],
+      inbox: [{
+        id, kind: 'skill_evolution', urgency: 'confirm',
+        title: 'PPT visual design', detail: '给 verify_pptx.py 新增画布越界检查',
+        at: '2026-11-13T02:37:23.699Z', actions: ['approve', 'reject'],
+        evolution: {
+          skillId: 'ppt-visual-design', skillName: 'PPT visual design', proposalId: 'seu-df7ff842741b3108',
+          status: 'staged', baseVersion: '8', patchFile: 'scripts/verify_pptx.py',
+          rationale: '改进点：新增 checks.canvasBounds 检查。', evidenceRefs: ['make_fixtures exit=0'],
+          gates: [{ gate: 'structure', ok: true }, { gate: 'eval_cases', ok: true }, { gate: 'security_scan', ok: true }],
+          createdAt: '2026-11-13T02:37:23.699Z', updatedAt: '2026-11-13T02:37:23.699Z',
+        },
+      }],
+    }, { name: 'activity' });
+    expect(loaded.ns.activityModel().attention.map((row: any) => row.key)).toEqual(['inbox:' + id]);
+    loaded.store.route.inboxId = id;
+    const html = loaded.render();
+    expect(html).toContain('技能演进');
+    expect(html).toContain('批准并晋升');
+    expect(html).toContain('检查结果');
+    expect(html).toContain('data-action="approve"');
+    expect(html).toContain('data-action="reject"');
+    expect(html).toContain('data-act="activity-inbox"');
+  });
+
+  it('已失效的技能演进只提供关闭动作', () => {
+    const id = 'evolution:ppt-visual-design:seu-legacy';
+    const loaded = loadCognitionAssets({
+      candidates: [],
+      inbox: [{
+        id, kind: 'skill_evolution', urgency: 'confirm',
+        title: 'PPT visual design', detail: '旧版整包提案', at: '2026-11-13T02:37:23.699Z', actions: ['reject'],
+        evolution: {
+          skillId: 'ppt-visual-design', skillName: 'PPT visual design', proposalId: 'seu-legacy',
+          status: 'staged', baseVersion: '8', rationale: '旧版整包提案', evidenceRefs: [], gates: [],
+          createdAt: '2026-11-13T02:37:23.699Z', updatedAt: '2026-11-13T02:37:23.699Z',
+          actionable: false, inactiveReason: 'legacy_format', currentVersion: '9',
+        },
+      }],
+    }, { name: 'activity' });
+    loaded.store.route.inboxId = id;
+    const html = loaded.render();
+    expect(html).toContain('已失效');
+    expect(html).toContain('关闭提案');
+    expect(html).not.toContain('批准并晋升');
+    expect(html).toContain('data-action="reject"');
+  });
+
   it('短而完整的来源原句不会被六字下限挡在需要关注之外', () => {
     const ready = candidate('short');
     ready.captureProvenance.valueJudgment.evidence[0].quote = '默认中文';

@@ -61,6 +61,20 @@ const CATALOG: Record<LocalCliType, LocalModel[]> = {
   openclaw: [],
   opencode: [],
   hermes: [],
+  // DeepSeek Harness names a model as the composite `["provider","model"]`
+  // value of its ACP `model` config option (e.g.
+  // `["deepseek-official","deepseek-v4-flash"]`), not as a bare id, and a bare
+  // id passed to session/new is ignored. Advertising a catalog here would
+  // therefore be a lie the backend cannot honor; the agent runs on whatever
+  // the Harness profile is configured with, and the model control stays
+  // hidden (see CLI_EXEC_CONTROL.dsh below).
+  dsh: [],
+  // ZCode's headless `-p` surface exposes no model/effort argument (verified
+  // on 0.17.0: global options carry json/locale/output-format/verbose only),
+  // so runs use whatever model ZCode itself is configured with. Advertising
+  // a catalog here would be a lie the backend cannot honor; the controls
+  // stay hidden (CLI_EXEC_CONTROL.zcode below).
+  zcode: [],
   gemini: [],
   aider: [],
   // WorkBuddy (Tencent) routes models by account; `auto` lets the CLI pick
@@ -173,6 +187,16 @@ const CLI_EXEC_CONTROL: Record<string, CliExecControl> = {
   gemini: { model: true, effort: false, effortOff: false },
   aider: { model: true, effort: false, effortOff: false },
   workbuddy: { model: true, effort: true, effortOff: false },
+  // DeepSeek Harness: both channels exist at the ACP layer, but as
+  // `session/set_config_option` values (`model` = composite ["provider","model"],
+  // `reasoning_effort` = off|low|…), which this ACP client does not speak yet.
+  // The gateway preset injects no `--model`/effort template either, so both
+  // controls stay hidden rather than offering switches that do nothing.
+  dsh: { model: false, effort: false, effortOff: false },
+  // ZCode: no `--model`/effort channel exists on the headless prompt surface
+  // (see CATALOG comment) — the model follows ZCode's own configuration, so
+  // both controls stay hidden rather than offering switches that do nothing.
+  zcode: { model: false, effort: false, effortOff: false },
 };
 export function execControlFor(cli: string): CliExecControl {
   // 未知 CLI 的 model/effort 兜底全开（与渲染层同源）：自定义智能体可用

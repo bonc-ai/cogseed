@@ -56,9 +56,13 @@ function jumpBlock(marker: string): string {
 }
 
 describe('对话跳转认知面板时重取数据（B11 假空态）', () => {
-  it('资产引用卡跳转在路由后补一次 NS.reload，且不阻塞跳转本身', () => {
-    const jump = jumpBlock('window.openCognitionAssetById');
-    expect(jump).toContain("router.go({ name: 'overview'");
+  it('资产引用卡跳转先解析两家落点，打开知识条目后补一次 NS.reload', () => {
+    const legacy = jumpBlock('window.openCognitionAssetById');
+    expect(legacy).toContain("cognition.knowledge.resolve");
+    expect(legacy).toContain('window.openSkillHomeById');
+    expect(legacy).toContain('window.openCognitionObjectById');
+    const jump = jumpBlock('window.openCognitionObjectById');
+    expect(jump).toContain("router.go({ name: 'ontology'");
     expect(jump).toContain('void NS.reload()');
     // void＝不 await：跳转同步返回 true（调用方 conversation.js 靠它决定
     // 是否走懒加载 fallback），数据重取在后台补画。

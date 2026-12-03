@@ -25,6 +25,22 @@ function readFile(relPath: string): string {
 }
 
 describe('prompts ↔ code contract', () => {
+  it.each(['chat_commander', 'chat_agent_in_group'] as const)('%s assembles static cwd rules before runtime injection without blocking explicit materials', async template => {
+    const bus = await import('../../../src/main/features/group_chat/bus');
+    const rendered = await bus._renderPromptWithSharedRulesForTest(template, { working_dir: '/tmp/chat-neutral' }, true);
+    const staticRules = rendered.slice(0, rendered.indexOf('## Runtime injection'));
+    expect(staticRules).toMatch(/working directory.*default.*output.*execution/i);
+    expect(staticRules).toMatch(/directory name.*not evidence.*materials.*exist/i);
+    expect(staticRules).toMatch(/do not scan.*directory name/i);
+    expect(staticRules).toMatch(/explicit.*(?:input|material).*task requires/i);
+    expect(staticRules).toMatch(/explicitly supplied materials.*may be read/i);
+    const cwdRules = staticRules.split('## Working directory semantics\n\n')[1]?.split('\n\n')[0];
+    expect(cwdRules).toBeDefined();
+    expect(cwdRules).not.toContain('/tmp/chat-neutral');
+    expect(rendered).toContain('/tmp/chat-neutral');
+    expect(rendered.match(/^## Runtime injection$/gm)).toHaveLength(1);
+  });
+
   // ─────────────────────────────────────────────────────────────────────
   // Invariant 1: shadow-tap is removed from bus → prompts must not teach it
   // ─────────────────────────────────────────────────────────────────────
@@ -201,7 +217,6 @@ describe('prompts ↔ code contract', () => {
     expect(memoryTool).toContain('preserve proper nouns, commands, file paths, URLs and quoted wording');
     for (const retired of ['handler.add', 'handler.replace', 'handler.remove']) expect(memoryTool).not.toContain(retired);
     expect(runner).toContain('createCrossSessionMemoryTool(memoryHandler');
-    expect(runner).toContain('listCrossSessionMemoryAssets');
     expect(runner).not.toContain('ingestImmediateKnowledge');
     expect(runner).not.toContain('recordTeachingSignalAfterMemoryWrite');
     for (const prompt of [agentPrompt, commanderPrompt]) {
@@ -559,7 +574,17 @@ describe('prompts ↔ code contract', () => {
     // Execution-plan state is injected independently by Session at every
     // model-loop tail, so the host must not maintain a second plan block.
     expect(runner).toContain('splitCommanderOrchestrationBlock');
-    expect(runner).toMatch(/if \(connectorBlock\) parts\.push\(connectorBlock\.trim\(\)\);\s+if \(systemSkillsBlock\) parts\.push\(systemSkillsBlock\.trim\(\)\);\s+if \(skillsBlock\) parts\.push\(skillsBlock\.trim\(\)\);\s+if \(agentsBlock\) parts\.push\(agentsBlock\);/);
+    // Connector advertising now follows tool visibility (`connectorCallable`),
+    // so pin each push independently and assert their relative order.
+    const blockPushes = [
+      /if \(connectorBlock && connectorCallable\) parts\.push\(connectorBlock\.trim\(\)\);/,
+      /if \(systemSkillsBlock\) parts\.push\(systemSkillsBlock\.trim\(\)\);/,
+      /if \(skillsBlock\) parts\.push\(skillsBlock\.trim\(\)\);/,
+      /if \(agentsBlock\) parts\.push\(agentsBlock\);/,
+    ];
+    for (const pattern of blockPushes) expect(runner).toMatch(pattern);
+    const blockPushIndexes = blockPushes.map((pattern) => runner.search(pattern));
+    expect(blockPushIndexes).toEqual([...blockPushIndexes].sort((a, b) => a - b));
     // User-authored project instructions are low-churn configuration and sit
     // in the stable cache prefix: after the agents block, before the
     // runtime-injection region begins.
@@ -595,6 +620,74 @@ describe('prompts ↔ code contract', () => {
 // 易变内容必须垫在最后，否则它后面的一切都落在缓存前缀的分歧点之后、每回合被重算重计费。
 // 既有断言只覆盖"共享规则在 marker 之前 + marker 唯一"；这里补上"marker 之后不得再出现
 // 新的二级标题"——即易变段之后不能又冒出静态章节。
+describe('prompts › tool reuse and parallel order', () => {
+  const commanderPrompt = () => fs.readFileSync(path.join(PROMPTS_DIR, 'chat_commander.md'), 'utf-8');
+
+  it('reuses tool results already in the task instead of re-reading or re-listing', () => {
+    const prompt = commanderPrompt();
+    expect(prompt).toContain('Tool reuse and execution order');
+    expect(prompt).toContain('do not call read_file/list_files again');
+    expect(prompt).toContain('list_files discovers directory contents');
+  });
+
+  it('treats multiple tool calls in one assistant message as parallel, not sequential', () => {
+    const prompt = commanderPrompt();
+    expect(prompt).toContain('parallel');
+    expect(prompt).toMatch(/do not infer a sequential/i);
+    expect(prompt).toContain('structured tool_use grouping');
+  });
+});
+
+describe('prompts › KSTAR knowledge check', () => {
+  const readPrompt = (rel: string) => fs.readFileSync(path.join(PROJECT_ROOT, rel), 'utf-8');
+
+  it('requires the knowledge check before forecast and an explicit none', () => {
+    const prompt = readPrompt('src/main/prompts/chat_commander.md');
+    expect(prompt).toContain('knowledge check');
+    expect(prompt).toContain('basis:"read"');
+    expect(prompt).toContain('basis:"checked_empty"');
+    expect(prompt).toContain('basis:"not_applicable"');
+    expect(prompt).toContain('Projected titles identify candidates only');
+  });
+
+  it('forecast tool teaches declaring read refs or none', () => {
+    const tool = readPrompt('src/main/features/group_chat/kstar-forecast-tool.ts');
+    expect(tool).toContain('basis="read"');
+    expect(tool).toContain('basis="checked_empty"');
+    expect(tool).toContain('Never declare a ref you did not read');
+  });
+});
+
+describe('prompts › stored user knowledge', () => {
+  const readPrompt = (rel: string) => fs.readFileSync(path.join(PROJECT_ROOT, rel), 'utf-8');
+
+  it('applies the retrieval duty to ordinary Commander turns, not only KStar tasks', () => {
+    const prompt = readPrompt('src/main/prompts/chat_commander.md');
+    expect(prompt).toContain('### Stored user knowledge');
+    expect(prompt).toContain('quick questions that need no KStar task');
+    expect(prompt).toContain('call `cognition_ontology_query` with a short topic');
+    expect(prompt).toContain('not in the conversation directory or the working directory');
+    expect(prompt).toContain('no `kstar_task` and no forecast `knowledge` basis');
+  });
+
+  it('keeps the section ahead of the runtime tail, ordered with the other knowledge sources', () => {
+    const prompt = readPrompt('src/main/prompts/chat_commander.md');
+    const library = prompt.indexOf('### Library');
+    const stored = prompt.indexOf('### Stored user knowledge');
+    const history = prompt.indexOf('### Conversation history');
+    const runtime = prompt.indexOf('## Runtime injection');
+    expect(library).toBeGreaterThan(-1);
+    expect(stored).toBeGreaterThan(library);
+    expect(history).toBeGreaterThan(stored);
+    expect(runtime).toBeGreaterThan(history);
+  });
+
+  it('stays Commander-only instead of widening shared or group-agent prompts', () => {
+    expect(readPrompt('src/main/prompts/chat_shared_rules.md')).not.toContain('Stored user knowledge');
+    expect(readPrompt('src/main/prompts/chat_agent_in_group.md')).not.toContain('Stored user knowledge');
+  });
+});
+
 describe('prompts › cache prefix stability', () => {
   const render = async (template: 'chat_commander' | 'chat_agent_in_group' | 'chat_cli_agent', args: Record<string, string | number | boolean>, general: boolean) => {
     const bus = await import('../../../src/main/features/group_chat/bus');

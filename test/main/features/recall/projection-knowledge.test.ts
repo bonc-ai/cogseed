@@ -1,4 +1,3 @@
-import { createNightlyCandidateFixture } from '../../../helpers/nightly-formation-fixture';
 import { seedStoredAbilityAsset } from '../../../helpers/stored-ability-asset';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
@@ -21,28 +20,21 @@ afterEach(() => {
   fs.rmSync(tmp, { recursive: true, force: true });
 });
 
-async function createAsset(input: { judgment: string; summary: string; causal?: boolean }) {
-  const candidates = await import('../../../../src/main/features/recall/candidate-service');
-  const candidate = await createNightlyCandidateFixture('user-a', {
-      spaceId: 'workspace-a',
-    judgment: input.judgment,
-    summary: input.summary,
-    suggestedType: input.causal ? 'rule' : 'skill_method',
-    suggestedScope: 'review',
-    sourceRefs: [{ kind: 'execution', id: `exec-${input.summary.toLowerCase().replace(/[^a-z0-9]+/g, '-')}` }],
-  });
-  return candidates.promoteRecallCandidate('user-a', candidate.id, {
-    actor: 'user',
-    ...(input.causal ? {
-      causalRule: {
-        cause: 'A required validation is omitted',
-        effect: 'The result can be incorrect',
-        mitigation: 'Run the validation before completion',
-        severity: 'high',
-        deltaR: -0.8,
-      },
-    } : {}),
-  });
+let assetSeq = 0;
+async function createAsset(input: { judgment: string; summary: string }) {
+  const service = await import('../../../../src/main/features/cognition/ontology/service');
+  const { readKnowledgeRecord } = await import('../../../../src/main/features/cognition/knowledge-service');
+  const doc = service.readOntologyDocument('user-a');
+  const moduleId = 'mod-projection';
+  const recordId = `rule-projection-${++assetSeq}`;
+  const actions: Array<Record<string, unknown>> = [];
+  if (!doc.records[moduleId]) actions.push({ intent: 'create', recordId: moduleId, sourceLabel: 'test',
+    record: { kind: 'module', name: '投影测试', description: '', scope: { kind: 'personal' } } });
+  actions.push({ intent: 'create', recordId, sourceLabel: 'test',
+    record: { kind: 'rule', moduleId, name: input.summary, requirement: input.judgment,
+      strength: 'required', condition: null, effect: { kind: 'note' }, exception: '' } });
+  await service.commitOntologyCommand('user-a', { commandId: `projection-fixture-${assetSeq}`, expectedRevision: doc.revision, actions });
+  return { asset: await readKnowledgeRecord('user-a', recordId) };
 }
 
 describe('committed projection knowledge', () => {
@@ -72,15 +64,12 @@ describe('committed projection knowledge', () => {
     }
   });
   it('loads only the exact assets frozen by the confirmed projection', async () => {
-    const selected = await createAsset({ judgment: 'Validate OAuth callback state before exchange.', summary: 'OAuth rule', causal: true });
-    const unprojected = await createAsset({ judgment: 'When deploying the billing service, run the migration check first, then deploy, then verify the health endpoint.', summary: 'Billing deploy', causal: false });
+    const selected = await createAsset({ judgment: 'Validate OAuth callback state before exchange.', summary: 'OAuth rule' });
+    const unprojected = await createAsset({ judgment: 'When deploying the billing service, run the migration check first, then deploy, then verify the health endpoint.', summary: 'Billing deploy' });
     const refs = await import('../../../../src/main/features/recall/workspace-refs');
     const projection = await import('../../../../src/main/features/recall/context-projection');
     const knowledge = await import('../../../../src/main/features/recall/projection-knowledge');
     await refs.addWorkspaceAssetReference('user-a', { assetId: selected.asset.id, workspaceId: 'workspace-a', scope: 'review' });
-    // promote 自动挂载的 ref 用候选 scope（review）；测试要模拟"显式收窄到
-    // other"：先移除自动挂载，再手动挂 other。
-    await refs.removeWorkspaceAssetReference('user-a', `war-${unprojected.asset.id}-workspace-a`);
     await refs.addWorkspaceAssetReference('user-a', { assetId: unprojected.asset.id, workspaceId: 'workspace-a', scope: 'other' });
     const preview = await projection.previewContextProjection('user-a', {
       taskRunId: 'task-a', workspaceId: 'workspace-a', purpose: 'review',
@@ -92,17 +81,10 @@ describe('committed projection knowledge', () => {
     expect(loaded.abilityAssetRefs).toEqual([selected.asset.id]);
     expect(loaded.assetVersions).toEqual(confirmed.assetVersions);
     expect(loaded.abilityAssets.map((asset) => asset.id)).not.toContain(unprojected.asset.id);
-    expect(loaded.rules).toEqual([
-      expect.objectContaining({
-        id: `rule:${selected.asset.id}:${selected.asset.version}`,
-        assetId: selected.asset.id,
-        assetVersion: selected.asset.version,
-      }),
-    ]);
   });
 
   it('rejects preview projections as an execution knowledge boundary', async () => {
-    const selected = await createAsset({ judgment: 'When reviewing a callback, check the state parameter first, then verify the redirect target, then confirm the token exchange result.', summary: 'Callback review', causal: false });
+    const selected = await createAsset({ judgment: 'When reviewing a callback, check the state parameter first, then verify the redirect target, then confirm the token exchange result.', summary: 'Callback review' });
     const projection = await import('../../../../src/main/features/recall/context-projection');
     const knowledge = await import('../../../../src/main/features/recall/projection-knowledge');
     const preview = await projection.previewContextProjection('user-a', {
@@ -112,39 +94,6 @@ describe('committed projection knowledge', () => {
 
     await expect(knowledge.loadCommittedProjectionKnowledge('user-a', preview.id))
       .rejects.toMatchObject({ code: 'projection_not_committed' });
-  });
-
-  it('正式个人资产的画像镜像携带真实治理字段，不再伪造 onto-/bud/v1', async () => {
-    const assetService = await import('../../../../src/main/features/recall/asset-service');
-    const now = new Date().toISOString();
-    const created = await seedStoredAbilityAsset('user-a', {
-      schemaVersion: 2, ownerId: 'user-a', id: 'aa-personal-mirror',
-      candidateId: 'cand-personal-mirror', sourceCandidateIds: ['cand-personal-mirror'],
-      reviewDecisionId: 'rd_personal_mirror',
-      type: 'personal', title: '沟通语言', statement: '与该用户对话一律使用中文。',
-      evidenceRefs: [{ kind: 'conversation', id: 'conv-personal-mirror' }],
-      scope: 'general', status: 'active', lifecycleStatus: 'user_confirmed_unverified',
-      maturity: 'bud', version: '1',
-      createdAt: now, updatedAt: now,
-    }, { actor: 'user', reason: 'mirror fidelity test' });
-    // 预存资产初始 maturity 为 bud；抬到 transfer_validated
-    // 走 production 合法入口，制造「库内真实成熟度 ≠ 镜像伪造值」的场景。
-    await assetService.setAbilityAssetMaturity('user-a', created.id, 'transfer_validated');
-
-    const { loadOntologyAssets } = await import('../../../../src/main/features/recall/projection-knowledge');
-    const entries = await loadOntologyAssets('user-a');
-
-    // 镜像必须如实：治理字段取源资产真值。伪造（onto-<sha>/v1/bud）会让注入
-    // 块显示与真实记录矛盾的成熟度。
-    expect(entries).toHaveLength(1);
-    expect(entries[0]).toMatchObject({
-      id: created.id,
-      version: created.version,
-      maturity: 'transfer_validated',
-      title: created.title,
-      scope: created.scope,
-    });
-    expect(entries[0]!.id).not.toMatch(/^onto-/);
   });
 
   it('cuts ontology titles at sentence boundaries instead of mid-word', async () => {

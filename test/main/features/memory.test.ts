@@ -905,7 +905,7 @@ describe('memory › space tier', () => {
   it('rejects traversal space ids at the path layer', async () => {
     const mem = await loadMemory();
     expect(() => mem.addEntry('u1', { space: '../evil' }, 'x')).toThrow(/invalid space id/);
-    expect(() => mem.listEntries('u1', { space: 'a/b' })).toThrow(/invalid space id/);
+    const invalidList = mem.listEntries('u1', { space: 'a/b' }); expect(invalidList.ok).toBe(false); expect(invalidList.error).toMatch(/invalid space id/);
     expect(() => mem.formatForSystemPrompt('u1', 'a1', '..')).toThrow(/invalid space id/);
   });
 });

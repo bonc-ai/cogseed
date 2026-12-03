@@ -29,15 +29,28 @@ export type SignalType =
   | 'agent_dispatched';  // T0: commander dispatched ready plan steps (candidates + dispatched)
 
 /** Which skill catalog produced a `skill_advertised` / `skill_invoked` signal.
- *  Three values, not two — `A.custom` (cloud/skills/) and `A.platform`
- *  (local/marketplace/skills/) live at different roots and patch suggester
- *  treats them differently (cloud edit vs marketplace republish). `B` is
- *  the agent's own SkillStore (`cloud/agents/<aid>/skills/`). */
-export type SkillSystem = 'A.custom' | 'A.platform' | 'B';
+ *  `A.custom` (cloud/skills/) and `A.platform` (local/marketplace/skills/) live
+ *  at different roots and patch suggester treats them differently (cloud edit
+ *  vs marketplace republish). `B` is the agent's own SkillStore
+ *  (`cloud/agents/<aid>/skills/`). `system` (local/system/skills/) and
+ *  `external` (~/.claude/skills、~/.codex/skills) are read-only capabilities:
+ *  usage is recorded for attribution, but they are not cognition knowledge and
+ *  do not self-evolve. */
+export type SkillSystem = 'A.custom' | 'A.platform' | 'B' | 'system' | 'external';
 
-/** How a skill body was reached. Reserved enum — phase 2 template system
- *  may add `subagent_load`. */
-export type SkillInvokeTrigger = 'read_file';
+export const SKILL_SYSTEMS: readonly SkillSystem[] = ['A.custom', 'A.platform', 'B', 'system', 'external'];
+
+/** How a skill body was reached. `bash_path`: the shell command referenced a
+ *  concrete skill package path (read/execute via bash), emitted after success. */
+export type SkillInvokeTrigger = 'read_file' | 'bash_path';
+
+/** Observed readRange result, not an advertised/semantic skill version.
+ * Offsets are UTF-16 characters, zero-based and half-open. */
+export interface SkillBodyReadEvidence {
+  sourceHash: string;
+  range: { charStart: number; charEnd: number };
+  totalChars: number;
+}
 
 /** Source layer of the extractor. Phase 0 is all `event`; phase 1 adds
  *  semantic and `event_then_semantic` (LLM-corrected event signal). */
@@ -67,8 +80,12 @@ export interface SignalDelta {
   skill_ids?: string[];
   /** skill_invoked: which skill was read. (`skill_ids` is plural for advertised; this is singular for invoked.) */
   skill_id?: string;
-  /** skill_invoked: how the body was reached. */
+  /** skill_invoked: how the body was reached (`read_file` or `bash_path`). */
   trigger?: SkillInvokeTrigger;
+  /** skill_invoked: current package version at read time; absent for old signals. */
+  skill_version?: string;
+  /** read_file body evidence; retain distinct digest/ranges, never infer from bash_path. */
+  reads?: SkillBodyReadEvidence[];
   /** agent_dispatched: ready steps the commander considered this dispatch round (aids). */
   candidates?: string[];
   /** agent_dispatched: subset actually woken in this dispatch round. */
@@ -117,6 +134,8 @@ export interface Signal {
    *  (skill_invoked × correction, retry × tool_failure, …). See
    *  `Common/docs/plans/expert-signals-skill-attribution.md` §3.4. */
   turn_id: string;
+  /** KSTAR task run id this signal belongs to (bus item.turnId). */
+  task_run_id?: string;
   pre?: SignalTextSlice;
   post?: SignalTextSlice;
   delta?: SignalDelta;
@@ -135,7 +154,24 @@ export interface SignalFilter {
   aid?: string | null;
   cid?: string;
   turn_id?: string;
+  /** KSTAR task run id (item.turnId), not the agent message id. */
+  task_run_id?: string;
+  /** Optional owner override for background jobs; defaults to active user. */
+  uid?: string;
   limit?: number;           // default 1000; hard cap 10_000
+}
+
+/** Completeness describes the requested storage scan, never task ownership. */
+export interface SignalQueryResult {
+  ownerId: string;
+  signals: Signal[];
+  coverage: {
+    complete: boolean;
+    bounded: boolean;
+    truncated: boolean;
+    invalidLines: number;
+    unreadableFiles: number;
+  };
 }
 
 /** New-signal input — `id` and `ts` are filled by emit. */

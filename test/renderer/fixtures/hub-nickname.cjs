@@ -8,6 +8,10 @@ const tables=Object.fromEntries(['en','zh','ja','pt'].map(lang=>[lang,JSON.parse
 const requests=[]; const rosterTrace=[]; let name='Original'; let peerName='Old peer'; let release; let boot;
 const chipRace=process.argv[2]==='chip-race';
 let holdMe=chipRace, enteredMe, releaseMe;
+// 生成号场景要「先发出的 snapshot 晚回来」：只在这个场景里扣住 snapshot，
+// chip-race 场景仍然扣 me（两个通道的竞争是两件事，不能共用同一个闸）。
+let holdSnapshot=false, enteredSnapshot, releaseSnapshot;
+const snapshotStarted=new Promise(r=>{enteredSnapshot=r;});
 const oldMeStarted=new Promise(r=>{if(chipRace) enteredMe=r;});
 let meReads=0;
 const ready=new Promise(r=>{boot=r;});
@@ -33,6 +37,11 @@ ipcMain.handle('cogseed.invoke',async (event,{channel,payload})=>{
     ...(process.argv[2]==='roster'?[{kind:'agent',id:'unselected-local',name:'Unselected local',joined_at:'unselected-original'}]:[]),
   ]};
   if(channel==='hub-account.status') return {ok:true,status:{signed_in:true,release_enabled:true,account_id:'profile-self',hub_reachable:true}};
+  if(channel==='hub-account.snapshot') {
+    if(holdSnapshot) {holdSnapshot=false;enteredSnapshot();await new Promise(r=>{releaseSnapshot=r;});}
+    return {ok:true,status:{signed_in:true,release_enabled:true,account_id:'profile-self',hub_reachable:true},session:'active',
+      me:{account:{account_id:'profile-self',community_profile:{display_name:name}}},devices:[],consents:[],errors:{}};
+  }
   if(channel==='hub-account.devices') return {ok:true,devices:[]};
   if(channel==='hub-account.consents') return {ok:true,consents:[]};
   if(channel==='hub-account.me') {
@@ -173,10 +182,9 @@ app.whenReady().then(async()=>{
       for(let i=0;i<400 && !document.getElementById('hub-account-edit-name');i++) await new Promise(r=>setTimeout(r,25));
       if(!document.getElementById('hub-account-edit-name')) throw new Error('Settings did not load');
     })()`);
-    const started=new Promise(r=>{enteredMe=r;});
-    holdMe=true;
+    holdSnapshot=true;
     await window.webContents.executeJavaScript('window.t6PendingRender=initHubAccountSettings(); undefined');
-    await started;
+    await snapshotStarted;
     await window.webContents.executeJavaScript(`(async()=>{
       window.t6Trigger=document.getElementById('hub-account-edit-name');
       t6Trigger.focus();t6Trigger.click();
@@ -187,7 +195,7 @@ app.whenReady().then(async()=>{
       await Promise.resolve();
       if(document.querySelector('.ui-form-modal')) throw new Error('Escape did not close');
     })()`);
-    releaseMe();
+    releaseSnapshot();
     outcome.checks=await window.webContents.executeJavaScript(`(async()=>{
       await t6PendingRender;
       if(document.getElementById('hub-account-edit-name')!==t6Trigger || !t6Trigger.isConnected) throw new Error('Late refresh replaced the return-focus trigger');

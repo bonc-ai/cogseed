@@ -192,6 +192,8 @@ interface ApiKeyProfile {
   baseUrl?: string;
   /** Per-profile output-token cap for OpenAI-compatible chat endpoints. */
   maxOutputTokens?: number;
+  /** Explicit cache capability (D07). Absent means unknown/no params. */
+  cacheMode?: 'none' | 'auto_prefix' | 'explicit';
   email?: string;
   createdAt: number;
   lastUsed: number;
@@ -2402,7 +2404,7 @@ function deriveOAuthLabel(creds: Record<string, unknown>): string {
  * phone, etc.) instead of Electron's BrowserWindow. The validator is strict
  * because shell.openExternal delegates to OS applications.
  */
-export function openExternalUrl(url: string): { ok: boolean; error?: string } {
+export async function openExternalUrl(url: string): Promise<{ ok: boolean; error?: string }> {
   const raw = String(url || '').trim();
   if (!raw) return { ok: false, error: 'url required' };
   const target = safeExternalUserActionUrl(raw);
@@ -2411,10 +2413,13 @@ export function openExternalUrl(url: string): { ok: boolean; error?: string } {
   // macOS uses open(1), Windows uses ShellExecuteW, Linux uses
   // xdg-open — supersedes our old hand-rolled shell commands (Windows
   // cmd's `start "" "url"` quoting was prone to breaking under exec()).
-  shell.openExternal(target).catch((err: unknown) => {
+  try {
+    await shell.openExternal(target);
+    return { ok: true };
+  } catch (err: unknown) {
     log.warn('openExternal failed:', (err as Error)?.message || String(err));
-  });
-  return { ok: true };
+    return { ok: false, error: 'external_open_failed' };
+  }
 }
 
 export async function startOAuth(
@@ -2632,6 +2637,8 @@ export interface ChatEntryChoice {
   apiKey: string;
   baseUrl?: string;
   maxOutputTokens?: number;
+  /** Explicit provider cache capability (D07); absent means unknown. */
+  cacheMode?: 'none' | 'auto_prefix' | 'explicit';
   /** Wire protocol this entry speaks; undefined = native pi-ai surface the
    *  CogSeed runtime cannot reach (OpenAI Responses, OpenRouter, zai, ...). */
   protocol?: RuntimeChatProtocol;
@@ -2721,6 +2728,7 @@ export async function pickRuntimeChatEntryForUser(
       ...(apiProfile && isOpenAICompatibleProvider(entry.provider)
         ? { maxOutputTokens: normalizeOpenAICompatibleMaxOutputTokens(entry.provider, apiProfile.maxOutputTokens) }
         : {}),
+      ...(apiProfile?.cacheMode ? { cacheMode: apiProfile.cacheMode } : {}),
     };
   }
   return null;
@@ -2911,6 +2919,7 @@ export async function pickChatEntryGroupForUser(userId: string): Promise<ChatEnt
       ...(apiProfile && isOpenAICompatibleProvider(entry.provider)
         ? { maxOutputTokens: normalizeOpenAICompatibleMaxOutputTokens(entry.provider, apiProfile.maxOutputTokens) }
         : {}),
+      ...(apiProfile?.cacheMode ? { cacheMode: apiProfile.cacheMode } : {}),
     };
     if (cooled) {
       log.info(`holding cooled-down profile ${entry.profileId} as last-resort candidate`);

@@ -3,6 +3,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+vi.mock('../../../../src/main/features/cognition/ontology/semantic-candidates', () => ({
+  rankOntologyRuleCandidates: async () => ({ candidates: [], degraded: false }),
+}));
+
 let root: string;
 let previousRoot: string | undefined;
 const userId = 'ontology-task-query-user';
@@ -152,11 +156,11 @@ describe('runOntologyTaskQuery', () => {
   });
 
   it('reports incomplete source coverage without converting unavailable sources into absent facts', async () => {
-    await seedOntology();
     vi.doMock('../../../../src/main/features/cognition/ontology/source-admission', () => ({
       assessOntologySources: async () => new Map([['project-module', 'allowed'], ['owner-fact', 'unavailable']]),
       ontologyWithAdmittedSources: <T>(doc: T) => doc,
     }));
+    await seedOntology();
     const { runOntologyTaskQuery } = await import('../../../../src/main/features/cognition/ontology/task-query');
     const result = await runOntologyTaskQuery({
       userId,
@@ -215,13 +219,13 @@ describe('runOntologyTaskQuery', () => {
   });
 
   it('reports incomplete coverage when an in-scope source is disabled', async () => {
-    await seedOntology();
     vi.doMock('../../../../src/main/features/cognition/ontology/source-admission', () => ({
       assessOntologySources: async (_userId: string, doc: { records: Record<string, unknown> }) => new Map(
         Object.keys(doc.records).map(id => [id, id === 'owner-fact' ? 'disabled' : 'allowed']),
       ),
       ontologyWithAdmittedSources: <T>(doc: T) => doc,
     }));
+    await seedOntology();
     const { runOntologyTaskQuery } = await import('../../../../src/main/features/cognition/ontology/task-query');
     const result = await runOntologyTaskQuery({
       userId,

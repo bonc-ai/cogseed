@@ -10,15 +10,25 @@ const root = path.resolve(import.meta.dirname, '..');
 const skipDirs = new Set([
   '.git',
   '.cache',
+  '.hub-edu-plugin',
+  '.release-verify',
+  '.worktrees',
   'build',
+  'builds',
   'data',
   'dist',
+  'dist-dev',
   'node_modules',
   'out',
   'venv',
   'workspace',
   'userWorkSpace',
 ]);
+// 带时间戳的程序生成目录（不是本仓库源码）：`.release-verify/`（1.5 GB 量级的
+// 发布验证快照）与 `.wip-bailment-<date>/`（回滚前保留的副本）。后者按日期命名，
+// 写不进上面的精确集合，只能按前缀排除。不排除的话，门禁会在一台验过发布、或做过
+// 一次回滚的机器上长期变红——长期红的门禁等于没有门禁。
+const skipDirPrefixes = ['.release-verify', '.wip-bailment-'];
 const textExts = new Set([
   '.cjs',
   '.conf',
@@ -48,7 +58,7 @@ function isTextFile(name) {
 }
 
 function shouldSkipDir(name) {
-  return skipDirs.has(name);
+  return skipDirs.has(name) || skipDirPrefixes.some((prefix) => name.startsWith(prefix));
 }
 
 function shouldSkipPath(dir) {

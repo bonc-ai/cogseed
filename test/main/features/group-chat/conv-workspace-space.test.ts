@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { createHash } from 'node:crypto';
 
 vi.mock('../../../../src/main/logger', () => ({
   createLogger: () => ({ debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() }),
@@ -12,7 +13,7 @@ let prevWs: string | undefined;
 const UID = 'uWs';
 
 beforeEach(async () => {
-  tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cogseed-ws-space-'));
+  tmpDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'cogseed-ws-space-')));
   prevWs = process.env.COGSEED_WORKSPACE_ROOT;
   process.env.COGSEED_WORKSPACE_ROOT = tmpDir;
   vi.resetModules();
@@ -28,13 +29,111 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
-  process.env.COGSEED_WORKSPACE_ROOT = prevWs;
+  vi.useRealTimers();
+  if (prevWs === undefined) delete process.env.COGSEED_WORKSPACE_ROOT;
+  else process.env.COGSEED_WORKSPACE_ROOT = prevWs;
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
 async function loadConvWs() {
   return import('../../../../src/main/features/group_chat/conv_workspace');
 }
+
+function neutralDir(cid: string): string {
+  return `chat-${createHash('sha256').update(cid).digest('hex').slice(0, 16)}`;
+}
+
+function diskSnapshot(dir = tmpDir): unknown {
+  return fs.readdirSync(dir).sort().map(name => {
+    const file = path.join(dir, name);
+    return [name, fs.statSync(file).isDirectory() ? diskSnapshot(file) : fs.readFileSync(file).toString('base64')];
+  });
+}
+
+describe('conv_workspace › neutral implicit directories', () => {
+  it('keeps concurrent previews and first execution stable across title/date changes and directory creation', async () => {
+    const chats = await import('../../../../src/main/features/chats');
+    const state = await import('../../../../src/main/features/group_chat/state');
+    const convWs = await loadConvWs();
+    const { getWorkspacePath } = await import('../../../../src/main/features/user_workspace');
+    const conv = await chats.createConversation(UID, { title: '做工作量统计时工时怎么算' });
+    const cid = conv.conversation_id;
+    const expected = path.join(getWorkspacePath(UID), neutralDir(cid));
+    vi.useFakeTimers({ toFake: ['Date'] });
+    for (const [title, date] of [
+      ['做工作量统计时工时怎么算', new Date(2026, 10, 18, 23, 59, 59)],
+      ['New conversation', new Date(2026, 10, 19, 0, 0, 1)],
+      ['完全不同的标题', new Date(2027, 0, 1)],
+    ] as const) {
+      vi.setSystemTime(date);
+      await chats.updateConversation(UID, cid, { title });
+      const before = diskSnapshot();
+      const previews = await Promise.all(Array.from({ length: 4 }, () => convWs.resolveReceptionWorkspaceReadOnly(UID, cid)));
+      expect(previews).toEqual(Array(4).fill({ root: expected, source: 'default' }));
+      expect(diskSnapshot()).toEqual(before);
+      expect((await state.readState(UID, cid)).workspace_dir).toBeUndefined();
+      expect(fs.existsSync(expected)).toBe(false);
+    }
+    // A tool may materialize the preview before execution persists the choice.
+    fs.mkdirSync(expected);
+    fs.writeFileSync(path.join(expected, 'keep.txt'), 'keep');
+    const resolved = await Promise.all(Array.from({ length: 4 }, () => convWs.getConversationWorkspacePath(UID, cid)));
+    expect(resolved).toEqual(Array(4).fill(expected));
+    expect(await convWs.resolveReceptionWorkspaceReadOnly(UID, cid)).toEqual({ root: expected, source: 'default' });
+    expect((await state.readState(UID, cid)).workspace_dir).toBe(neutralDir(cid));
+    expect(fs.readFileSync(path.join(expected, 'keep.txt'), 'utf8')).toBe('keep');
+  });
+
+  it.each(['相同标题', 'New conversation', 'CON', '../A:B?🔥'])('uses distinct safe cid names for conversations titled %s without creating directories', async title => {
+    const chats = await import('../../../../src/main/features/chats');
+    const convWs = await loadConvWs();
+    const first = await chats.createConversation(UID, { title });
+    const second = await chats.createConversation(UID, { title });
+    const paths: string[] = [];
+    for (const conv of [first, second]) {
+      const before = diskSnapshot();
+      const preview = await convWs.resolveReceptionWorkspaceReadOnly(UID, conv.conversation_id);
+      expect(diskSnapshot()).toEqual(before);
+      const result = await convWs.getConversationWorkspacePath(UID, conv.conversation_id);
+      expect(preview?.root).toBe(result);
+      expect(path.basename(result)).toBe(neutralDir(conv.conversation_id));
+      expect(path.basename(result)).toMatch(/^chat-[a-f0-9]{16}$/);
+      expect(fs.existsSync(result)).toBe(false);
+      paths.push(result);
+    }
+    expect(paths[0]).not.toBe(paths[1]);
+  });
+
+  it.each(['做工作量统计时工时怎么算', 'chat-2026-11-18-2'])('preserves an existing frozen directory %s and its files', async frozen => {
+    const chats = await import('../../../../src/main/features/chats');
+    const state = await import('../../../../src/main/features/group_chat/state');
+    const convWs = await loadConvWs();
+    const { getWorkspacePath } = await import('../../../../src/main/features/user_workspace');
+    const conv = await chats.createConversation(UID, { title: '新标题' });
+    await state.setWorkspaceDirOnce(UID, conv.conversation_id, frozen);
+    const expected = path.join(getWorkspacePath(UID), frozen);
+    fs.mkdirSync(expected);
+    fs.writeFileSync(path.join(expected, 'keep.txt'), 'keep');
+    const before = diskSnapshot();
+    expect((await convWs.resolveReceptionWorkspaceReadOnly(UID, conv.conversation_id))?.root).toBe(expected);
+    expect(await convWs.getConversationWorkspacePath(UID, conv.conversation_id)).toBe(expected);
+    expect(diskSnapshot()).toEqual(before);
+  });
+
+  it('preserves an explicit directory ahead of an implicit name without writing state or directories', async () => {
+    const chats = await import('../../../../src/main/features/chats');
+    const state = await import('../../../../src/main/features/group_chat/state');
+    const convWs = await loadConvWs();
+    const conv = await chats.createConversation(UID, { title: '做工作量统计时工时怎么算' });
+    const explicit = path.join(tmpDir, 'explicit-materials');
+    fs.mkdirSync(explicit);
+    await state.setCodingProjectDir(UID, conv.conversation_id, explicit, { explicit: true });
+    const before = diskSnapshot();
+    expect(await convWs.resolveReceptionWorkspaceReadOnly(UID, conv.conversation_id)).toEqual({ root: explicit, source: 'explicit' });
+    expect(await convWs.getConversationWorkspacePath(UID, conv.conversation_id)).toBe(explicit);
+    expect(diskSnapshot()).toEqual(before);
+  });
+});
 
 /** 空间内容目录（目录名跟随空间名，经 paths.spaceContentDir 解析）。 */
 async function spaceDirFor(sid: string): Promise<string> {
@@ -57,10 +156,8 @@ describe('conv_workspace › 空间会话工作区按空间分开存放', () => 
     const boundPath = await convWs.getConversationWorkspacePath(UID, bound.conversation_id);
     const orphanPath = await convWs.getConversationWorkspacePath(UID, orphan.conversation_id);
 
-    // 空间会话：spaces/<空间名>/workspace/任务甲（目录名跟随空间名）
-    expect(boundPath).toBe(path.join(await spaceDirFor(created.space.space_id), 'workspace', '任务甲'));
-    // 未绑会话：userWorkSpace/孤儿任务（getWorkspacePath 根）
-    expect(orphanPath).toBe(path.join(getWorkspacePath(UID), '孤儿任务'));
+    expect(boundPath).toBe(path.join(await spaceDirFor(created.space.space_id), 'workspace', neutralDir(bound.conversation_id)));
+    expect(orphanPath).toBe(path.join(getWorkspacePath(UID), neutralDir(orphan.conversation_id)));
   });
 
   it('已有空间会话工作区从 userWorkSpace 惰性迁移到空间目录', async () => {
@@ -97,6 +194,9 @@ describe('conv_workspace › 方案 Y：归属变更工作区随迁（不丢文�
     const created = await spaces.createSpace(UID, { name: spaceName });
     if (!created.ok) throw new Error('create failed');
     const conv = await chats.createConversation(UID, { title: '任务', spaceId: created.space.space_id });
+    // Historical title-based paths retain their migration/collision contract.
+    const { setWorkspaceDirOnce } = await import('../../../../src/main/features/group_chat/state');
+    await setWorkspaceDirOnce(UID, conv.conversation_id, '任务');
     const p = await convWs.getConversationWorkspacePath(UID, conv.conversation_id);
     fs.mkdirSync(p, { recursive: true });
     fs.writeFileSync(path.join(p, '成果.docx'), 'x');

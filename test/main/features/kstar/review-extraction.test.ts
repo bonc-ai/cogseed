@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import type { RecallAbilityAssetRecord } from '../../../../src/main/features/recall/candidate-service';
+import { seedStoredAbilityAsset } from '../../../helpers/stored-ability-asset';
 
 // 标题闸门（设计 3.2）后晋升链对不合规 summary 走 LLM 起标题；本文件的候选
 // 由 KStar 抽取/即时直投内生生成（summary＝模板拼接或正文首句），单测无模型，
@@ -45,6 +47,59 @@ function episode(toolCalls: Array<{ name: string; status?: 'ok' | 'error' | 'unk
 }
 
 describe('KSTAR review and Recall bridge', () => {
+  it('restores a legacy workflow scope from its task evidence under concurrent repairs', async () => {
+    const current = episode([{ name: 'read_file', status: 'ok' }, { name: 'write_file', status: 'ok' }]);
+    const goal = '参照个人偏好安排周末出游';
+    current.t.userGoal = goal;
+    const userId = current.ownerId;
+    const { writeKstarEpisode } = await import('../../../../src/main/features/kstar/episode-store');
+    await writeKstarEpisode(userId, current);
+
+    const { createInitialKstarReview } = await import('../../../../src/main/features/kstar/review-service');
+    const { proposeKstarCandidates } = await import('../../../../src/main/features/kstar/extraction-service');
+    expect(proposeKstarCandidates(current, {
+      ...createInitialKstarReview(current),
+      deltaR: -0.8, deltaA: -0.3, outcome: 'worse_than_expected', attribution: 'execution_gap',
+      reason: 'The workflow is worth reusing.', confidence: 0.9,
+    })[0]).toMatchObject({ suggestedScope: goal, applicableWhen: [goal] });
+
+    const legacy: RecallAbilityAssetRecord = {
+      schemaVersion: 1, id: 'aa-legacy-workflow', ownerId: userId,
+      candidateId: 'legacy-workflow-candidate', reviewDecisionId: 'legacy-untracked',
+      type: 'skill_method', title: '出游建议', statement: '提议出游选项前先了解出行偏好。',
+      evidenceRefs: [{ kind: 'execution', id: current.id }], scope: 'general',
+      forbiddenWhen: ['紧急出行'], status: 'active', lifecycleStatus: 'user_confirmed_unverified',
+      maturity: 'transfer_validated', version: '1', createdAt: current.createdAt, updatedAt: current.updatedAt,
+    };
+    await seedStoredAbilityAsset(userId, legacy);
+    await seedStoredAbilityAsset(userId, {
+      ...legacy, id: 'aa-legacy-rule', type: 'rule', applicableWhen: ['处理通用时'], evidenceRefs: [],
+    });
+    await seedStoredAbilityAsset(userId, {
+      ...legacy, id: 'aa-legacy-unavailable', evidenceRefs: [{ kind: 'execution', id: 'kse-missing' }],
+    });
+    await seedStoredAbilityAsset(userId, { ...legacy, id: 'aa-manual-workflow', origin: 'manual' });
+
+    const { migrateLegacyFreeTextScopes, readAbilityAsset } = await import('../../../../src/main/features/recall/asset-service');
+    const { evaluateRecallAssetRuntimeEligibility } = await import('../../../../src/main/features/recall/prompt-injection');
+    expect(await evaluateRecallAssetRuntimeEligibility(userId, await readAbilityAsset(userId, legacy.id), {
+      operation: 'default_injection', scope: 'general',
+    })).toMatchObject({ eligible: false, reasons: expect.arrayContaining(['scope_mismatch']) });
+
+    const migrated = await Promise.all([migrateLegacyFreeTextScopes(userId), migrateLegacyFreeTextScopes(userId)]);
+    expect(migrated[0] + migrated[1]).toBe(3);
+    expect(await readAbilityAsset(userId, legacy.id)).toMatchObject({
+      scope: goal, applicableWhen: [goal], forbiddenWhen: ['紧急出行'], version: '2',
+    });
+    for (const id of ['aa-legacy-rule', 'aa-legacy-unavailable']) {
+      const asset = await readAbilityAsset(userId, id);
+      expect(asset).toMatchObject({ scope: 'unspecified', version: '2' });
+      expect(asset.applicableWhen).toBeUndefined();
+    }
+    expect(await readAbilityAsset(userId, 'aa-manual-workflow')).toMatchObject({ scope: 'general', version: '1' });
+    expect(await migrateLegacyFreeTextScopes(userId)).toBe(0);
+  });
+
   it('keeps initial review unclear when expectation or verification evidence is missing', async () => {
     const { createInitialKstarReview } = await import('../../../../src/main/features/kstar/review-service');
     expect(createInitialKstarReview(episode())).toMatchObject({
@@ -362,7 +417,7 @@ describe('KSTAR review and Recall bridge', () => {
     ]));
   });
   it('maps CJK task goals to short scope tags (scopeForTask)', async () => {
-    const { scopeForTask } = await import('../../../../src/main/features/recall/experience-taxonomy');
+    const { scopeForTask } = await import('../../../../src/main/features/recall/task-scope');
     expect(scopeForTask('审查 Group Chat 消息路由')).toBe('review');
     expect(scopeForTask('修复 OAuth 回调函数缺陷')).toBe('code');
     expect(scopeForTask('生成一份架构审查报告')).toBe('report');

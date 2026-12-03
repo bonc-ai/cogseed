@@ -79,6 +79,12 @@ export interface UpdaterState {
   install?: PendingInstall;
   /** Set by a post-upgrade boot; cleared once the app reaches a healthy window. */
   pending_boot?: PendingBoot;
+  /**
+   * Squirrel (macOS) install in flight, written right before `quitAndInstall()`.
+   * Cleared by the first boot that runs `version` (applied) or by an explicit
+   * retry — never by a healthy window, which proves nothing about the swap.
+   */
+  auto_install?: PendingAutoInstall;
 }
 
 /** An install the user has approved; the app exits and the helper applies it. */
@@ -100,6 +106,24 @@ export interface PendingBoot {
   to_version: string;
   attempts: number;
   first_seen_at: number;
+}
+
+/**
+ * A Squirrel (macOS) install the user triggered, recorded before the app quits.
+ *
+ * The swap itself happens out of process: `ShipIt` aborts it when any instance
+ * of the app is running — the exact "点了重启并安装，应用退出去又回来，什么也没装"
+ * case — and reports nothing back to the app. Reconstructing the outcome from
+ * the next boot's running version is therefore the only evidence available:
+ * `running >= version` means the swap applied, `running < version` means it was
+ * cancelled or failed.
+ */
+export interface PendingAutoInstall {
+  /** Version the user asked to install. */
+  version: string;
+  /** Version running when the install was requested. */
+  from_version: string;
+  requested_at: number;
 }
 
 /** Byte-level progress of a running download. */

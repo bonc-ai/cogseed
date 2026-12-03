@@ -29,7 +29,7 @@ const legacyRawControlBaseline: Record<string, number> = {
   'chat-input-form.js': 2,
   'chat-lightbox.js': 3,
   'cognition/pages.js': 5,
-  'connectors.js': 2,
+  'connectors.js': 0,
   'context-menu.js': 0,
   'contexts.js': 0,
   'continue-work.js': 3,
@@ -45,7 +45,6 @@ const legacyRawControlBaseline: Record<string, number> = {
   // cognition-assets/views.js: 资产详情总开关（role="switch"，无文字 label）。
   // uiButton 强制可见文字 label，表达不了纯状态控件——与 run-center 的
   // 复合控件豁免同构（2026-09-17 认知资产迭代）。
-  'cognition-assets/views.js': 1,
   // kb-notes.js：24 → 21（2026-09-21，新建/保存/更多三个简单按钮已迁到 uiButton/uiIconButton）。
   // 剩余 19 处裸控件 + 2 处动态控件的分类（见内部《B3 控件迁移分类》）：
   //   · 编辑器工具栏 data-cmd 按钮（富内容：kb-caret / kb-color-bar 子元素 + 命令委托）
@@ -186,7 +185,9 @@ const emojiAsIconBaseline: Record<string, number> = {
   'model-authorization.js': 2,
   'onboarding.js': 8,
   'settings.js': 1,
-  'skills.js': 1,
+  // skills.js: 1 -> 0（2026-11-19 安检盾牌改走 icons.js 的 shield / shield-check）。
+  // emoji 不吃 `color`，状态只能靠 opacity 区分，11px 下 verified 与 risk 看起来一样。
+  'skills.js': 0,
   'touchpoint-settings.js': 1,
   // workspace.js: 11 -> 8（2026-10-08 自 feat/space-project-dir 迁移）。
   // 该分支把注释里的 🔴 强调标记清掉了（emoji 检测按「含 emoji 的行数」计），
@@ -207,7 +208,6 @@ const inlineSvgBaseline: Record<string, number> = {
   'settings-security.js': 1,
   'avatar.js': 4,
   'cognition/pages.js': 1,
-  'cognition-assets/views.js': 1,
   'dashboard.js': 2,
   'import-check-modal.js': 1,
   // kb-workbench.js：4 → 2（2026-09-21）。删掉的 2 处是页面自带的一套 svg path 表

@@ -265,23 +265,41 @@ function resolveDocPath(files: Array<{ rel_path: string }>, doc: string): string
  */
 export function collectReadyDocs(
   userId: string,
-  opts: { dir?: string | null; spaceId?: string | null; doc?: string | null; onMiss?: (info: { reason: string; candidates: number }) => void },
+  opts: { dir?: string | null; spaceId?: string | null; doc?: string | null; docs?: string[] | null; onMiss?: (info: { reason: string; candidates: number }) => void },
 ): Array<{ path: string; text: string }> {
   const dir = opts?.dir || null;
   const spaceId = opts?.spaceId || null;
   const doc = opts?.doc || null;
+  // docs 是批量脑图的硬约束：只允许请求列表里的 ready 文件，绝不回退成整库。
+  const requestedDocs = Array.isArray(opts?.docs)
+    ? opts.docs.map((item) => String(item || '')).filter(Boolean)
+    : null;
   const isSpace = !!spaceId;
+  const requestedReady = (all: Array<{ rel_path: string }>) => {
+    const seen = new Set<string>();
+    const out: Array<{ rel_path: string }> = [];
+    for (const wanted of requestedDocs || []) {
+      const hit = resolveDocPath(all as never, wanted);
+      if (hit && !seen.has(hit)) {
+        seen.add(hit);
+        out.push(all.find((f) => f.rel_path === hit)!);
+      }
+    }
+    return out;
+  };
   let ready;
   if (isSpace) {
     const all = spaceLibrary.listFiles(userId, spaceId).filter((f) => f.status === 'ready');
-    ready = doc
+    if (requestedDocs) ready = requestedReady(all);
+    else ready = doc
       ? all.filter((f) => f.rel_path === resolveDocPath(all, doc)).slice(0, 1)
       : all.slice(0, FILES_CAP);
-    if (doc && !ready.length) opts?.onMiss?.({ reason: 'not-found', candidates: all.length });
+    if ((doc || requestedDocs) && !ready.length) opts?.onMiss?.({ reason: 'not-found', candidates: all.length });
   } else {
     const all = kbVector.listFiles(userId).filter((f) => f.status === 'ready');
-    const scoped = doc ? all : all.filter((f) => !dir || f.rel_path === dir || f.rel_path.startsWith(`${dir}/`));
-    if (doc) {
+    const scoped = doc || requestedDocs ? all : all.filter((f) => !dir || f.rel_path === dir || f.rel_path.startsWith(`${dir}/`));
+    if (requestedDocs) ready = requestedReady(scoped);
+    else if (doc) {
       const hit = resolveDocPath(scoped, doc);
       ready = hit ? scoped.filter((f) => f.rel_path === hit).slice(0, 1) : [];
       if (!ready.length) opts?.onMiss?.({ reason: 'not-found', candidates: scoped.length });

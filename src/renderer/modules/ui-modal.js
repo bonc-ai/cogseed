@@ -87,8 +87,25 @@
       return true;
     }
 
+    // 背景弹层不得继续拦截按键：上层又开了确认框时，Escape / Tab 归属于上层。
+    function isTopmostModal() {
+      if (typeof document.querySelectorAll !== 'function') return true;
+      const roots = Array.from(document.querySelectorAll('[data-ui-modal-root="true"]'));
+      const index = roots.indexOf(overlay);
+      if (index < 0) return true;
+      for (let i = index + 1; i < roots.length; i += 1) {
+        const node = roots[i];
+        if (!node || node.hidden) continue;
+        if (node.style && node.style.display === 'none') continue;
+        if (typeof node.getClientRects === 'function' && node.getClientRects().length === 0) continue;
+        return false;
+      }
+      return true;
+    }
+
     function onKeyDown(event) {
       if (event.isComposing || event.keyCode === 229) return;
+      if (!isTopmostModal()) return;
       // Cmd/Ctrl+K owns its overlay and Escape path while it is visible.
       if (searchIsOpen()) return;
       if (event.key === 'Escape') {
@@ -141,7 +158,8 @@
         : value.initialFocus;
       const fallback = initial || visibleFocusable(dialog)[0] || dialog;
       if (!dialog.hasAttribute('tabindex')) dialog.setAttribute('tabindex', '-1');
-      requestAnimationFrame(() => fallback.focus());
+      // 重绘后复用的业务弹层自己恢复焦点；再次 open 不应把焦点抢回初始控件。
+      if (value.focusOnOpen !== false) requestAnimationFrame(() => fallback.focus());
     }
 
     function close(reason, closeOptions) {

@@ -47,6 +47,7 @@ import {
 } from './collaboration';
 import { buildRetryResumeModelText } from './retry_resume';
 import { detectSequentialIntent, shouldDeferToCommanderForOrder } from './member_scope';
+import { parseConversationSpaceMove, type ConversationSpaceMove } from './conversation-space-change';
 import type { KstarTaskLifecycleSnapshot } from '../kstar/lifecycle-adapter';
 
 /** Re-export so the IPC layer can poll the bus's true quiescent state on
@@ -1082,6 +1083,7 @@ export interface SubmitClaim {
   message_id: string;
   recipient_ids: string[];
   dispatch_turn_ids: Record<string, string>;
+  conversation_space_move?: true;
 }
 
 type SubmitPersistenceHooks = {
@@ -1126,6 +1128,7 @@ export function _normSubmitClaim(raw: unknown, requestId: string): SubmitClaim |
     message_id: r.message_id,
     recipient_ids: Array.from(new Set(r.recipient_ids)),
     dispatch_turn_ids: dispatchTurnIds,
+    ...(r.conversation_space_move === true ? { conversation_space_move: true as const } : {}),
   };
 }
 
@@ -1200,6 +1203,7 @@ async function _recoverPersistedSubmit(
   claim: SubmitClaim,
   msg: GroupMessage,
 ): Promise<void> {
+  const conversationSpaceMove = claim.conversation_space_move ? parseConversationSpaceMove(msg.text) : undefined;
   for (const recipientId of msg.to) {
     if (recipientId === USER_ID) continue;
     const turnId = claim.dispatch_turn_ids[recipientId];
@@ -1211,6 +1215,7 @@ async function _recoverPersistedSubmit(
       actionRequestId: claim.request_id,
       recipientId,
       turnId,
+      ...(recipientId === COMMANDER_ID && conversationSpaceMove ? { conversationSpaceMove } : {}),
     });
   }
 }
@@ -1339,6 +1344,7 @@ export async function send(
   let memberIds: string[] = [];
   let mentionIds: string[] = [];
   let implicitActiveRecipient = '';
+  let conversationSpaceMove: ConversationSpaceMove | undefined;
   let executionConfigs: Record<string, import('./bus').TurnExecutionConfig> | null = null;
   let memberExternalIds: string[] = [];
   try {
@@ -1347,7 +1353,13 @@ export async function send(
       preserveCommander: true,
     });
     if (mentionIds.length && userRoute) throw new Error('mention route conflicts with recipient route');
-    if (!userRoute && !memberIds.length && !mentionIds.length) {
+    if ((!userRoute || userRoute.agentId === COMMANDER_ID) && !memberIds.length
+      && mentionIds.every(id => id === COMMANDER_ID)
+      && !attachments?.length && !references?.length && !use_selections?.length
+      && !model_text && !p3394_envelope && !recall_projection_card && !kstar_review_card) {
+      conversationSpaceMove = parseConversationSpaceMove(text);
+    }
+    if (!conversationSpaceMove && !userRoute && !memberIds.length && !mentionIds.length) {
       const activeRecipient = (await readState(userId, cid)).active_recipient || '';
       if (safeId(activeRecipient) && activeRecipient !== USER_ID) {
         const validated = await _validateAgentIdList(
@@ -1391,6 +1403,8 @@ export async function send(
   } catch (err) {
     return { ok: false, error: (err as Error).message || 'invalid member selection' };
   }
+  const moveOnly = !!conversationSpaceMove && !conversationSpaceMove.followUp;
+  const taskText = conversationSpaceMove?.followUp ?? text;
   await seedReservedActors(userId, cid);
   // Auto-title: the first real user message in a fresh / unnamed
   // conversation overwrites the placeholder title so the sidebar item
@@ -1398,8 +1412,8 @@ export async function send(
   try {
     const chats = await import('../chats');
     const conv = await chats.getConversation(userId, cid);
-    if (conv && !conv.title_manually_set && isPlaceholderTitle(conv.title)) {
-      const mechanicalTitle = chats.autoTitle(text);
+    if (!moveOnly && conv && !conv.title_manually_set && isPlaceholderTitle(conv.title)) {
+      const mechanicalTitle = chats.autoTitle(taskText);
       await chats.updateConversation(
         userId,
         cid,
@@ -1410,7 +1424,7 @@ export async function send(
       // 应用前重新检查：期间用户手动改过（title_manually_set）或标题已被别的
       // 路径改写（≠ mechanicalTitle）就不再动——模型慢也不许覆盖新状态。
       if (typeof text === 'string' && text.trim()) {
-        const sourceText = text;
+        const sourceText = taskText;
         void (async () => {
           try {
             const { generateConversationTitle } = await import('../conversation-title');
@@ -1432,7 +1446,7 @@ export async function send(
   // （conversations.sendStream / groupChat.send IPC）都汇聚到这里，引用才能真正随消息发出。
   // 顺序意图 + 多点名：交给协调者编排（决策 A）——直接并行派发会让"先…再…"没有任何
   // 依赖可依，强约束（设计 §4.4）也就无从校验。
-  const requiresSequential = detectSequentialIntent(text);
+  const requiresSequential = detectSequentialIntent(taskText);
   const deferToCommander = shouldDeferToCommanderForOrder({
     requiresSequential,
     mentionIds,
@@ -1440,7 +1454,11 @@ export async function send(
   let merged: Awaited<ReturnType<typeof _mergeTaskReferences>>;
   let resolvedReferences: ChatMessageReference[];
   try {
-    merged = await _mergeTaskReferences(userId, cid, text, references, model_text);
+    // A move changes the space before execution. Carry the user's remaining
+    // text without adding inferred references from the previous space.
+    merged = conversationSpaceMove
+      ? { refs: undefined, modelText: conversationSpaceMove.followUp, assetRefs: [] }
+      : await _mergeTaskReferences(userId, cid, text, references, model_text);
     resolvedReferences = await _resolveMessageReferences(userId, merged.refs);
   } catch (err) {
     return { ok: false, error: (err as Error).message || 'invalid submission references' };
@@ -1482,6 +1500,7 @@ export async function send(
           message_id: deterministicMessageId,
           recipient_ids: [],
           dispatch_turn_ids: deterministicTurnIds,
+          ...(conversationSpaceMove ? { conversation_space_move: true as const } : {}),
         };
         await _writeSubmitClaim(userId, cid, submitRequestId, claim);
       }
@@ -1507,26 +1526,29 @@ export async function send(
       const alreadyPersisted = await _loadClaimedMessage(userId, cid, claim.message_id);
       if (alreadyPersisted) return acceptPersisted(alreadyPersisted);
 
-      const { readRun } = await import('./run_store');
-      let run = await readRun(userId, cid, claim.run_id);
-      if (!run) {
-        await _submitPersistenceHooksForTest?.beforeRunWrite?.();
-        const createdRunId = await _startRunForSubmit({
-          userId,
-          cid,
-          text,
-          memberIds,
-          mentionIds: runMentionIds,
-          externalIds: memberExternalIds,
-          executionConfigs,
-          attachments: attachments ? [...attachments] : [],
-          references: resolvedReferences,
-          requiresSequential,
-          runId: claim.run_id,
-        });
-        if (createdRunId !== claim.run_id) throw new Error('collaboration run persistence failed');
-        run = await readRun(userId, cid, claim.run_id);
-        if (!run) throw new Error('collaboration run persistence failed');
+      // The host-only command uses the submit claim for idempotency. A turn
+      // with a follow-up task also needs its ordinary collaboration ledger.
+      if (!moveOnly) {
+        const { readRun } = await import('./run_store');
+        if (!await readRun(userId, cid, claim.run_id)) {
+          await _submitPersistenceHooksForTest?.beforeRunWrite?.();
+          const createdRunId = await _startRunForSubmit({
+            userId,
+            cid,
+            text,
+            memberIds,
+            mentionIds: runMentionIds,
+            externalIds: memberExternalIds,
+            executionConfigs,
+            attachments: attachments ? [...attachments] : [],
+            references: resolvedReferences,
+            requiresSequential,
+            runId: claim.run_id,
+          });
+          if (createdRunId !== claim.run_id || !await readRun(userId, cid, claim.run_id)) {
+            throw new Error('collaboration run persistence failed');
+          }
+        }
       }
 
       try {
@@ -1553,7 +1575,8 @@ export async function send(
           ...(mentionIds.length && !deferToCommander ? { forceTo: mentionIds } : {}),
           ...(implicitActiveRecipient ? { forceTo: [implicitActiveRecipient] } : {}),
           ...(deferToCommander ? { forceTo: [COMMANDER_ID] } : {}),
-          runId: claim.run_id,
+          ...(conversationSpaceMove ? { forceTo: [COMMANDER_ID], conversationSpaceMove } : {}),
+          ...(!moveOnly ? { runId: claim.run_id } : {}),
           ...(executionConfig ? { executionConfig } : {}),
           ...(executionConfigs ? { memberConfigs: executionConfigs } : {}),
           ...(memberExternalIds.length
@@ -1594,7 +1617,7 @@ export async function send(
         throw err;
       }
     });
-    if (result.ok) {
+    if (result.ok && !conversationSpaceMove) {
       try {
         const chats = await import('../chats');
         await chats.updateConversation(userId, cid, { task_references: [] });

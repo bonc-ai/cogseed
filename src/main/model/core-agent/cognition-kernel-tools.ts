@@ -14,6 +14,7 @@ import { recordAssetAgentReads } from '../../features/recall/agent-read-accounti
 import type { ResolvePersonalFieldsRequest } from '../../features/cognition_kernel/types';
 import { createTranscriptMemoryTools } from './transcript-memory-tools';
 import { createOntologyTools } from './ontology-tools';
+import { createCognitionStatusTools } from './cognition-status-tools';
 const log = createLogger('cognition-kernel-tools');
 
 const PACK_IDS = Object.keys(TASK_FIELD_PACKS);
@@ -98,10 +99,11 @@ function createFieldsCheckTool(opts: CognitionKernelToolsOpts): AgentTool {
   };
 }
 
-/** Assemble read-only field checks and ontology tools. */
+/** Assemble read-only field checks, asset/pipeline status and ontology tools. */
 export function createCognitionKernelTools(opts: CognitionKernelToolsOpts): AgentTool[] {
   return [
     createFieldsCheckTool(opts),
+    ...createCognitionStatusTools({ userId: opts.userId }),
     ...(opts.allowTranscriptRead === false ? [] : createTranscriptMemoryTools(opts)),
     ...createOntologyTools({ userId: opts.userId, turnId: opts.turnId, cid: opts.cid, context: opts.context,
       sourceMessageId: opts.sourceMessageId, sourceMessageFromUser: opts.sourceMessageFromUser, taskText: opts.taskText }),

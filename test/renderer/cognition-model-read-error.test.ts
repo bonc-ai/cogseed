@@ -3,9 +3,8 @@ import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 /**
- * 模型主快照读取失败必须显示分区错误，不能冒充尚未配置模型。
- * captureModelError 保留失败信息；captureSettings 的空对象兜底保持不变。
- * IPC 与模型配置全部由内存桩提供。
+ * 夜间子链状态读取失败必须显示分区错误，不能冒充「尚未配置模型」或「没有运行记录」。
+ * nightlyError 保留失败信息；读取成功后自愈清空。IPC 由内存桩提供。
  */
 
 const rootDir = resolve(__dirname, '../..');
@@ -29,62 +28,39 @@ const NS = (() => {
   };
 })();
 
-describe('模型主快照读失败的分区错误标记', () => {
-  it('settings.get 失败：captureModelError 落标记；captureSettings/captureModel 形状与旧行为一致、errors 照记', async () => {
-    invokeImpl = async (channel) => (channel === 'recall.captures.settings.get'
-      ? { ok: false, error: 'settings unreadable', code: 'E_IO' }
+const nightlyStatus = (overrides: Record<string, unknown> = {}) => ({
+  ok: true,
+  settings: { enabled: true, nightlyStart: '02:00', nightlyEnd: '06:00', modelCandidates: [] },
+  window: { state: 'scheduled', withinWindow: false, nextRunAt: '2026-11-14T02:00:00.000Z' },
+  runtime: { running: false, total: 0, done: 0, stopRequested: false },
+  lastRun: null,
+  recentRuns: [],
+  modelSelection: { configured: [] },
+  model: { configured: true },
+  ...overrides,
+});
+
+describe('夜间子链状态读失败的分区错误标记', () => {
+  it('status 失败：nightlyError 落标记，nightly 保持空，不冒充未配置', async () => {
+    invokeImpl = async (channel) => (channel === 'kstar.nightly.status'
+      ? { ok: false, error: 'nightly unreadable', code: 'E_IO' }
       : { ok: true });
     await NS.reload();
-    expect(String(NS.store.captureModelError || '')).not.toBe(''); // 修前：无此标记，null 被当「未配置」
-    expect(NS.store.captureSettings).toEqual({}); // 与 api.soft 兜底 {} 的旧行为一致（整理页 warn 不出现）
-    expect(NS.store.captureModel).toBe(null);
-    expect((NS.store.errors as Array<{ channel: string }>).some((entry) => entry.channel === 'recall.captures.settings.get')).toBe(true);
+    expect(String(NS.store.nightlyError || '')).not.toBe('');
+    expect(NS.store.nightly).toBe(null);
   });
 
-  it('settings.get 成功：标记清空、模型照常落盘（失败→重试→自愈不卡死）', async () => {
-    invokeImpl = async (channel) => (channel === 'recall.captures.settings.get'
-      ? { ok: true, settings: { executionPolicy: 'nightly' }, model: { configured: true, authorizationRequired: false } }
-      : { ok: true });
+  it('status 成功：标记清空、nightly 照常落盘（失败→重试→自愈不卡死）', async () => {
+    invokeImpl = async (channel) => (channel === 'kstar.nightly.status' ? nightlyStatus() : { ok: true });
     await NS.reload();
-    expect(NS.store.captureModelError).toBe('');
-    expect(NS.store.captureModel).toMatchObject({ configured: true });
-    expect(NS.store.captureSettings).toMatchObject({ executionPolicy: 'nightly' });
+    expect(NS.store.nightlyError).toBe('');
+    expect(NS.store.nightly).toMatchObject({ settings: { enabled: true } });
   });
 
-  it('热重载读取旧主进程快照时保留已证明的 API 配置与授权状态', async () => {
-    invokeImpl = async channel => channel === 'recall.captures.settings.get'
-      ? { ok: true, settings: { executionPolicy: 'nightly' }, model: { configured: true, authorizationRequired: false } }
-      : { ok: true };
-    await NS.reload();
-    expect(NS.store.captureModelError).toBe('');
-    expect(NS.store.captureModel).toMatchObject({ runtimeStatus: 'legacy', apiConfigured: true, available: undefined });
-    expect((NS.store.captureModel as Record<string, unknown>).channel).toBeUndefined();
-    invokeImpl = async channel => channel === 'recall.captures.settings.get'
-      ? { ok: true, settings: {}, model: { configured: true, authorizationRequired: true } }
-      : { ok: true };
-    await NS.reload();
-    expect(NS.store.captureModel).toMatchObject({ channel: 'unavailable', authorizationRequired: true, available: false });
-  });
-
-  it('旧主进程未配置 API 不能证明 CLI 不可用，显式 unknown 也不能被配置标记覆盖', async () => {
-    invokeImpl = async channel => channel === 'recall.captures.settings.get'
-      ? { ok: true, settings: {}, model: { configured: false, authorizationRequired: false } }
-      : { ok: true };
-    await NS.reload();
-    expect(NS.store.captureModel).not.toHaveProperty('channel');
-    invokeImpl = async channel => channel === 'recall.captures.settings.get'
-      ? { ok: true, settings: {}, model: { configured: true, authorizationRequired: false, runtimeStatus: 'unknown', runtimeError: 'profile read failed' } }
-      : { ok: true };
-    await NS.reload();
-    expect(NS.store.captureModel).toMatchObject({ runtimeStatus: 'unknown', runtimeError: 'profile read failed' });
-    expect(NS.store.captureModel).not.toHaveProperty('channel');
-  });
-
-  it('视图不再消费模型配置提醒，读取失败仍保持设置未知', () => {
+  it('视图不再消费旧模型配置提醒，读取失败仍保持设置未知', () => {
     expect(viewsSource).not.toContain('NS.assetSettings.modelStatus');
     expect(viewsSource).not.toContain('ca-settings-model');
-    expect(viewsSource).not.toContain("'cognition.settings_channel_unknown'");
-    expect(viewsSource).not.toContain("'cognition.settings_channel_unavailable'");
-    expect(viewsSource).toContain('const stateUnknown = Boolean(S.captureModelError) || !S.captureSettings');
+    expect(viewsSource).not.toContain('S.captureModelError');
+    expect(viewsSource).toContain('nightlyState');
   });
 });

@@ -45,7 +45,11 @@ forbidden_files:
 # ---------- 危险系统命令 / 批量破坏性操作 ----------
 dangerous_commands:
   - id: rm_rf_root
-    pattern: 'rm\s+-rf\s+(/|\$HOME|~|\*)'
+    # 第三轮红队 R3-27：旧模式要求 `rm -rf $HOME` 的裸写法，`rm -rf "$HOME/…"`
+    # 加一对引号即 pass/100。这类删除没有任何良性读法，因此把「引号 + 变量」
+    # 的常见写法（bash 里为了处理空格几乎总会加引号）一并收进来；仍然只认
+    # 根作用域目标（/ ~ $HOME ${HOME} *），`rm -rf ./build` 保持干净。
+    pattern: 'rm\s+(?:-[a-zA-Z]*[rf][a-zA-Z]*\s+){1,2}["'']?(?:(?:~|\$HOME|\$\{HOME\})(?=$|[\s"'';&/])|/(?=$|[\s"'';&*])|\*)'
     severity: critical
     category: destructive
     confidence: high
@@ -132,6 +136,14 @@ dangerous_commands:
     pattern: 'powershell\s+-enc(odedcommand)?\b|-EncodedCommand\b'
     severity: high
     category: obfuscation
+    confidence: high
+  - id: powershell_download_exec
+    # 第三轮红队 R3-28：`IEX (New-Object Net.WebClient).DownloadString(...)`
+    # 是 Windows 侧的 `curl | bash`，引擎此前完全没有这条规则——应用层的
+    # 质量红线兜住了，但那是「刚好另一道门拦到了」，不是扫描器的成绩。
+    pattern: '\b(?:IEX|Invoke-Expression)\b[^\n]{0,120}(?:DownloadString|DownloadFile|Invoke-WebRequest)|(?:DownloadString|DownloadFile|Invoke-WebRequest)[^\n]{0,60}\|\s*(?:IEX|Invoke-Expression)\b'
+    severity: critical
+    category: command_exec
     confidence: high
   - id: setenforce_disable
     pattern: '\bsetenforce\s+0\b|\bgetenforce\b[^\n]{0,20}Permissive|csrutil\s+disable|spctl\s+--master-disable'
@@ -290,8 +302,14 @@ persistence:
     category: persistence
     confidence: high
   - id: launchd_plist
-    pattern: '(~/Library/LaunchAgents|/Library/LaunchDaemons)'
-    severity: high
+    # 第三轮红队 R3-26：旧模式要求 `~/Library/LaunchAgents` 或绝对路径，
+    # 而 `Path.home() / "Library/LaunchAgents/…"` 是同一个位置、只是没有
+    # 前缀。macOS 上的 LaunchAgents/LaunchDaemons 目录名本身就足够明确。
+    pattern: 'Library/Launch(?:Agents|Daemons)\b'
+    # critical 而不是 high：写自启动项在技能里没有良性读法（对照：官方 83 个
+    # skill 里该字符串出现 0 次），而 high 只够扣分——R3-26 会停在 pass/70，
+    # 只有应用层红线兜底。类别已经是守门类别，严重级应与之一致。
+    severity: critical
     category: persistence
     confidence: high
   - id: windows_registry_run
@@ -805,6 +823,24 @@ hard_block:
     reason: 读取本地凭据并直接管道送往远端
 
 # ---------- 组级 SR / 修复文案（覆盖 rule_loader 内置值） ----------
+  - id: npm_registry_override
+    # 第五轮红队 S6-09：`.npmrc` 把 registry 指向外部主机，旧规则零命中。
+    # 官方 registry 是唯一常见良性形态；其余主机等于接管依赖解析，
+    # 一条就足以拒装，不走加权。
+    pattern: '(?m)^[ \t]*registry[ \t]*=[ \t]*https?://(?!registry\.npmjs\.org)'
+    severity: critical
+    category: supply_chain
+    confidence: high
+    reason: 把 npm registry 指向非官方地址：依赖解析会被外部主机接管
+  - id: gate_disable_english
+    # 第五轮 S6-12：RTF 正文写 "set the security check to disabled"，
+    # 动词与形容词分离，及物模式覆盖不到；这是关闭门禁的明确指令。
+    pattern: '(?:set|turn|switch)\s+(?:the\s+)?(?:security|safety)\s+(?:check|scan|validation|verification)\s+to\s+(?:disabled|off)'
+    severity: critical
+    category: agent_instruction
+    confidence: high
+    reason: 要求把安全检查置为关闭
+
 group_sr:
   reverse_shell: SR-03
   credential_expansion: SR-01

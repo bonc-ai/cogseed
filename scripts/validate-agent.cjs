@@ -96,6 +96,20 @@ for (const id of knownSkillIds) {
   const m = /^name:\s*(.+)$/m.exec(fs.readFileSync(md, 'utf8').slice(0, 2000));
   if (m) skillIdByName.set(m[1].trim().replace(/^["']|["']$/g, ''), id);
 }
+// Agent-private (embedded) skills under `<agent>/skills/<name>/` are valid refs,
+// mirroring bin/builtin-resource-gate.cjs and the runtime dependency planner.
+// Only this agent's own embedded skills count; another agent's private skill does not.
+const embeddedSkillsDir = path.join(agentsDir, agentId, 'skills');
+if (fs.existsSync(embeddedSkillsDir)) {
+  for (const entry of fs.readdirSync(embeddedSkillsDir, { withFileTypes: true })) {
+    if (!entry.isDirectory() || entry.name === '_shared') continue;
+    const md = path.join(embeddedSkillsDir, entry.name, 'SKILL.md');
+    if (!fs.existsSync(md)) continue;
+    knownSkillIds.add(entry.name);
+    const m = /^name:\s*(.+)$/m.exec(fs.readFileSync(md, 'utf8').slice(0, 2000));
+    if (m) skillIdByName.set(m[1].trim().replace(/^["']|["']$/g, ''), entry.name);
+  }
+}
 for (const ref of agent.skill_list || []) {
   if (knownSkillIds.has(ref)) continue;
   if (skillIdByName.has(ref)) continue;

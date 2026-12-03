@@ -51,6 +51,10 @@
   --color-danger: #A33A2B;
   --color-danger-hover: #8A3024;
   --color-danger-soft: #F8EBE8;
+  --color-diff-add-bg: #CDE9DA;
+  --color-diff-add-ink: #1F4D36;
+  --color-diff-del-bg: #F6D9D1;
+  --color-diff-del-ink: #7E3A2F;
   --color-danger-line: rgba(163, 58, 43, 0.28);
   --color-danger-action-hover: rgba(163, 58, 43, 0.08);
   --color-control-stop: #5B6470;

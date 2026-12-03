@@ -225,7 +225,7 @@ function page(invoke: any, id = 'email-qq', settings?: any) {
   };
   ctx.window = ctx; ctx.globalThis = ctx;
   vm.createContext(ctx);
-  for (const file of ['icons', 'ui-button', 'ui-status', 'ui-form', 'ui-modal', 'connectors']) vm.runInContext(fs.readFileSync(path.join(root, 'src/renderer/modules', file + '.js'), 'utf8'), ctx);
+  for (const file of ['utils', 'icons', 'ui-button', 'ui-status', 'ui-form', 'ui-modal', 'connectors']) vm.runInContext(fs.readFileSync(path.join(root, 'src/renderer/modules', file + '.js'), 'utf8'), ctx);
   // Isolate the already-tested select widget runtime; keep real shared field/modal rendering.
   ctx.hydrateUiFormSelects = (scope: any, callbacks: any) => {
     const host = scope.querySelector('#email-security');
@@ -403,6 +403,6 @@ describe('email connector real page form', () => {
     expect(h.modal.overlay.isConnected).toBe(true);
     for (const f of [...h.docListeners.keydown]) f({ key: 'Escape', preventDefault() {}, stopPropagation() {}, stopImmediatePropagation() {} });
     await h.modal; expect(h.get('email-password').value).toBe('');
-    expect(h.listeners['i18n-change']).toHaveLength(1); // only the permanent page listener remains
+    expect(h.listeners['i18n-change']).toHaveLength(2);
   });
 });

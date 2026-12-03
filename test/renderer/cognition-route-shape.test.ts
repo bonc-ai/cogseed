@@ -18,7 +18,7 @@ function routeKeySets(): { initial: string[]; merged: string[] } {
   const initialMatch = coreSource.match(/route:\s*\{([^}]*)\}/);
   const mergedMatch = coreSource.match(/const merged = Object\.assign\(\s*\{([^}]*)\},\s*target\)/);
   if (!initialMatch || !mergedMatch) throw new Error('route key literals not found');
-  const keys = (body: string) => [...body.matchAll(/([A-Za-z]+):\s*(?:''|'overview')/g)].map((m) => m[1]);
+  const keys = (body: string) => [...body.matchAll(/([A-Za-z]+):\s*(?:''|'overview'|'settings'|'ontology')/g)].map((m) => m[1]);
   return { initial: keys(initialMatch[1]), merged: keys(mergedMatch[1]) };
 }
 

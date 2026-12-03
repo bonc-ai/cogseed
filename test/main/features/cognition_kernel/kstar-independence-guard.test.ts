@@ -45,6 +45,6 @@ describe('KSTAR 可关闭：认知资产层依赖方向钉子', () => {
         if (hits.length) offenders.push(`${path.relative(ROOT, file)} -> ${hits.join(', ')}`);
       }
     }
-    expect(offenders, `认知资产层反向依赖 KSTAR：${offenders.join(' ; ')}——关闭 KSTAR 即断链（FR-001/AC-011）；KSTAR 只能作为统一提取管线的适配器单向依赖认知层，共享符号放认知层（如 recall/experience-taxonomy）`).toEqual([]);
+    expect(offenders, `认知资产层反向依赖 KSTAR：${offenders.join(' ; ')}——关闭 KSTAR 即断链（FR-001/AC-011）；KSTAR 只能作为统一提取管线的适配器单向依赖认知层，共享符号放认知层（如 recall/task-scope）`).toEqual([]);
   });
 });

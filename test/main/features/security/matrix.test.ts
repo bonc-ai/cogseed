@@ -172,8 +172,9 @@ describe('security matrix › shared gate (scan_gate.py)', () => {
   need(pythonOk && engineOk)('hidden-in-tests → blocked despite a CAUTION roll-up', () => {
     const v = gate(materialize(HIDDEN()));
     expect(v.outcome).toBe('blocked');
-    // Proves the block came from the category gate, not the recommendation.
-    expect(v.recommendation).not.toBe('DO_NOT_INSTALL');
+    // 类别门由 blocking_rules 证明：该字段只由 BLOCKING_CATEGORIES 判定产出。
+    // 2.4.x 之后 critical 凭据类发现也把推荐级推到 DO_NOT_INSTALL（更严格），
+    // 因此不再断言 recommendation 非 DO_NOT_INSTALL。
     expect(v.blocking_rules).toContain('cloud_credential_paths');
   }, 200_000);
 

@@ -79,6 +79,10 @@ export interface CogSeedAgentRuntimeInput {
    *  cogseed_backend/runtime-tool-policy.ts). Strictly validated by
    *  `normalizeRuntimeRunRequest`; absent means the kernel keeps deny-all. */
   tool_policy?: import('./kernel/types').RuntimeToolPolicy;
+  /** Host-pinned execution loop for this run. Absent => `legacy`. */
+  execution_route?: 'legacy' | 'joint-v1';
+  /** Optional cap on actually executed tool calls. */
+  max_tool_calls?: number;
 }
 
 export interface RuntimeResultProjector {
@@ -156,8 +160,15 @@ export function createCogSeedAgentRuntime(options: CogSeedAgentRuntimeOptions = 
         const fact = kstarEventFact(projectedEvent);
         if (fact) capturedEvents.push(fact);
         await appendRuntimeRunEvent(uid, runId, projectedEvent);
-        yield projectedEvent;
-        if (projectedEvent.type === 'result' || projectedEvent.type === 'error') {
+        if (projectedEvent.type !== 'result' && projectedEvent.type !== 'error') {
+          yield projectedEvent;
+          continue;
+        }
+        try {
+          yield projectedEvent;
+        } finally {
+          // The controller stops consuming after the terminal event. Persist
+          // the Runtime result and launch capture even if it closes the stream.
           const terminalStatus = projectedEvent.status === 'completed'
             ? 'completed'
             : projectedEvent.status === 'cancelled'
@@ -172,11 +183,11 @@ export function createCogSeedAgentRuntime(options: CogSeedAgentRuntimeOptions = 
             updated_at: nowIso(),
             ...(projectedEvent.error ? { error: projectedEvent.error } : {}),
           });
-          // KSTAR is explicitly best-effort: do not hold result delivery on its disk/Recall work.
+          // KSTAR must not hold result delivery on its disk/Recall work.
           void captureTerminal();
-          if (projectedEvent.type === 'result' && projectedEvent.status === 'completed') {
-            await projectResult?.(uid, projectedEvent, request);
-          }
+        }
+        if (projectedEvent.type === 'result' && projectedEvent.status === 'completed') {
+          await projectResult?.(uid, projectedEvent, request);
         }
       }
     } catch (err) {

@@ -132,6 +132,31 @@ describe('CogSeed Runtime KSTAR capture', () => {
 });
 
 describe('CogSeed Runtime KSTAR terminal behavior', () => {
+  it('settles and captures the result when the host stops reading at the terminal event', async () => {
+    const captured: string[] = [];
+    const runtime = createCogSeedAgentRuntime({
+      allowedRootsForUser: () => [],
+      worker: {
+        async *run(req: RuntimeRunRequest) {
+          yield { type: 'result' as const, request_id: req.request_id, runtime_session_id: req.runtime_session_id,
+            status: 'completed' as const, text: 'done' };
+        },
+        async shutdown() {},
+      },
+      captureClosure: async ({ runId }) => { captured.push(runId); },
+    });
+
+    let runId = '';
+    for await (const event of runtime.run('runtime-facade-user', { task: 'Capture a terminal result.' })) {
+      if (event.type !== 'result') continue;
+      runId = String(event.metadata?.runtime_run_id);
+      break;
+    }
+
+    const meta = JSON.parse(fs.readFileSync(paths.cogseedRuntimeRunMetaFile('runtime-facade-user', runId), 'utf8'));
+    expect({ status: meta.status, captured }).toEqual({ status: 'completed', captured: [runId] });
+  });
+
   it('closes and captures a non-completed terminal result without projecting it as success', async () => {
     const captured: string[] = [];
     const runtime = createCogSeedAgentRuntime({

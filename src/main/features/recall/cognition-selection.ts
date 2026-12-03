@@ -27,8 +27,8 @@ import { isAssetScopeAllowed, type AssetScopeContext, type RecallAbilityAssetSco
 import {
   type AbilityAssetUsePolicy,
 } from './asset-semantics';
-import { resolveAssetUsePolicy } from './formal-assets/policy';
-import { evaluateAssetRuntimeEligibility } from './formal-assets/runtime';
+import { resolveAssetUsePolicy } from '../cognition/runtime-policy';
+import { evaluateAssetRuntimeEligibility } from '../cognition/runtime-eligibility';
 import { inheritedAssetContentHash } from '../agent_inheritance';
 
 /** 一条资产没被带入的原因。**可能同时成立多条**——一条资产完全可以既被暂停、
@@ -249,6 +249,7 @@ export function classifyInheritedAsset(
     status: asset.status,
     maturity: asset.maturity,
     scope: asset.scope,
+    ...(asset.access ? { access: asset.access } : {}),
     ...(asset.crossScopeConfirmedAt ? { crossScopeConfirmedAt: asset.crossScopeConfirmedAt } : {}),
   }, {
     ...(context.scope !== undefined ? { scope: context.scope } : {}),
@@ -276,7 +277,7 @@ function toSelected(
 ): SelectedCognition {
   const sameScope = context.scope === undefined || context.scope === asset.scope;
   const crossScopeConfirmed = !sameScope && Boolean(asset.crossScopeConfirmedAt);
-  // 策略只有一处解释：formal-assets/policy。这里不再自己拼
+  // 策略只有一处解释：cognition/runtime-policy。这里不再自己拼
   // resolveDefaultUsePolicy + applyCrossScopeConfirmation。
   const usePolicy = resolveAssetUsePolicy(asset, sameScope);
   if (usePolicy === 'never') throw new Error('cannot select a cognition whose use policy is never');

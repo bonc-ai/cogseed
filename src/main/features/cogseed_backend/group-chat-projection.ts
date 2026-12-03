@@ -231,11 +231,16 @@ function terminalText(event: CogSeedProjectionEvent): { text: string; failureKin
     // Append the executor's failure detail (when the adapter recorded one)
     // so the conversation bubble shows the actual cause instead of only the
     // generic retry notice.
-    const detail = typeof event.payload.error === 'string' ? event.payload.error.trim().slice(0, 500) : '';
+    const budgetFailure = event.type === 'task.failed' && code === 'tool_call_limit';
+    // A useful budget summary is still a failed terminal reply. Preserve its
+    // code for recovery, and apply the controller's reply bound at this seam too.
+    const reply = budgetFailure && typeof event.payload.reply === 'string'
+      ? event.payload.reply.trim().slice(0, 4000) : '';
+    const detail = reply || (typeof event.payload.error === 'string' ? event.payload.error.trim().slice(0, 500) : '');
     return {
       text: detail ? `${t('cogseed.runtime_failed')}\n\n${detail}` : t('cogseed.runtime_failed'),
       failureKind: 'runtime',
-      failureCode: 'runtime_failed',
+      failureCode: budgetFailure ? 'tool_call_limit' : 'runtime_failed',
     };
   }
   return null;

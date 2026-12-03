@@ -4,7 +4,11 @@
  * re-imported per case to reset its module-level singletons.
  */
 
+import * as fs from 'node:fs';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { readUpdaterState, writeUpdaterState } from '../../../../src/main/features/updater/state';
+import { userUpdaterStateFile } from '../../../../src/main/paths';
 
 type Handler = (...args: unknown[]) => void;
 
@@ -200,5 +204,101 @@ describe('自动更新模块（Squirrel.Mac）', () => {
     expect(electronMock.autoUpdater.setFeedURL).not.toHaveBeenCalled();
     expect(electronMock.autoUpdater.checkForUpdates).not.toHaveBeenCalled();
     expect(electronMock.autoUpdater.quitAndInstall).not.toHaveBeenCalled();
+  });
+
+  /**
+   * 2026-11-02 报障：点「重启并安装」后应用退出又被重新打开，Squirrel 的 ShipIt
+   * 以 "App Still Running" 取消整次替换且不回传错误；客户端重启后又静默重下了
+   * 459 MB（13 分钟，没有进度）。这组用例锁住该场景需要的两件事：
+   * 退出前留下目标版本、重启后判定它没生效并且**不再自动重下**。
+   */
+  describe('「重启并安装」是否生效（Squirrel 的离线替换）', () => {
+    const UID = 'auto-update-install-user';
+
+    function resetAutoInstallState() {
+      try {
+        fs.rmSync(userUpdaterStateFile(UID), { force: true });
+      } catch { /* nothing to clear */ }
+    }
+
+    function seedAutoInstall(version: string, fromVersion = '0.1.0') {
+      writeUpdaterState(UID, {
+        version: 1,
+        auto_install: { version, from_version: fromVersion, requested_at: 1 },
+      });
+    }
+
+    beforeEach(() => {
+      resetAutoInstallState();
+      electronMock.app.isPackaged = true;
+      electronMock.app.getVersion.mockReturnValue('0.1.0');
+    });
+
+    it('上一次安装没生效：启动不再自动检查（否则就是整包重下）', async () => {
+      seedAutoInstall('0.3.0');
+
+      const auto = await freshAuto();
+      const status = auto.initAutoUpdate(undefined, packagedMac, { userId: UID });
+
+      expect(status.state).toBe('idle');
+      expect(electronMock.autoUpdater.checkForUpdates).not.toHaveBeenCalled();
+      // 记录保留：设置页要据此显示「上次没装成」，用户才有机会重试。
+      expect(auto.getPendingAutoInstall()).toMatchObject({ version: '0.3.0' });
+      expect(readUpdaterState(UID).auto_install).toMatchObject({ version: '0.3.0' });
+    });
+
+    it('运行版本已经到了目标版本：记录清掉，检查照常进行', async () => {
+      electronMock.app.getVersion.mockReturnValue('0.3.0');
+      seedAutoInstall('0.3.0');
+
+      const auto = await freshAuto();
+      auto.initAutoUpdate(undefined, packagedMac, { userId: UID });
+
+      expect(electronMock.autoUpdater.checkForUpdates).toHaveBeenCalledTimes(1);
+      expect(readUpdaterState(UID).auto_install).toBeUndefined();
+      expect(auto.getPendingAutoInstall()).toBeNull();
+    });
+
+    it('点「重启并安装」时先落盘目标版本，再退出', async () => {
+      const auto = await freshAuto();
+      auto.initAutoUpdate(undefined, packagedMac, { userId: UID });
+      electronMock.autoUpdater.emit('update-available');
+      electronMock.autoUpdater.emit('update-downloaded', {}, '', '0.3.0');
+
+      auto.installAutoUpdate(UID, 4321);
+
+      expect(electronMock.autoUpdater.quitAndInstall).toHaveBeenCalledTimes(1);
+      // 退出之后没有任何代码还能写这条记录，所以它必须在退出前就位。
+      expect(readUpdaterState(UID).auto_install).toEqual({
+        version: '0.3.0',
+        from_version: '0.1.0',
+        requested_at: 4321,
+      });
+    });
+
+    it('重新下载：清掉未生效记录并重新发起检查', async () => {
+      seedAutoInstall('0.3.0');
+      const auto = await freshAuto();
+      auto.initAutoUpdate(undefined, packagedMac, { userId: UID });
+      expect(electronMock.autoUpdater.checkForUpdates).not.toHaveBeenCalled();
+
+      auto.retryAutoUpdate(UID, packagedMac);
+
+      expect(electronMock.autoUpdater.checkForUpdates).toHaveBeenCalledTimes(1);
+      expect(readUpdaterState(UID).auto_install).toBeUndefined();
+      expect(auto.getPendingAutoInstall()).toBeNull();
+    });
+
+    it('没有活动用户时不记录、也不抑制检查（退回原行为）', async () => {
+      const auto = await freshAuto();
+      auto.initAutoUpdate(undefined, packagedMac, { userId: null });
+      expect(electronMock.autoUpdater.checkForUpdates).toHaveBeenCalledTimes(1);
+
+      electronMock.autoUpdater.emit('update-available');
+      electronMock.autoUpdater.emit('update-downloaded', {}, '', '0.3.0');
+      auto.installAutoUpdate(null);
+      expect(electronMock.autoUpdater.quitAndInstall).toHaveBeenCalledTimes(1);
+      expect(auto.getPendingAutoInstall()).toBeNull();
+    });
   });
 });

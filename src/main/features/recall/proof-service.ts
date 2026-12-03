@@ -5,7 +5,7 @@ import { recallJsonRecordPath } from './paths';
 import { genId12 } from '../../storage';
 import { safeId } from '../../storage';
 import { readAbilityAsset, setAbilityAssetMaturity } from './asset-service';
-import { maturityForEffectivenessOutcome, maturityForTransferOutcome } from './formal-assets/policy';
+import { maturityForEffectivenessOutcome, maturityForTransferOutcome } from '../cognition/runtime-policy';
 import { readContextProjection } from './context-projection';
 import { recordRecallUsage } from './usage-service';
 import { readRecallJsonRecord, updateRecallJsonRecord, writeRecallJsonRecord } from './store';
@@ -16,6 +16,16 @@ import { abilityAssetReferenceMatches } from './asset-reference';
 import { recordValidation } from './validation-service';
 
 const log = createLogger('recall.proofs');
+
+/** 两家知识没有可写的旧资产成熟度；只有尚未迁移的旧记录仍可升档。 */
+async function canAdvanceAssetMaturity(userId: string, assetId: string): Promise<boolean> {
+  try {
+    const asset = await readAbilityAsset(userId, assetId);
+    return asset.home === undefined && (asset as { recordId?: unknown }).recordId === undefined;
+  } catch {
+    return false;
+  }
+}
 
 export type TransferProofStatus = 'prepared' | 'succeeded' | 'degraded' | 'rejected';
 export type EffectivenessOutcome = 'better' | 'no_improvement' | 'worse' | 'insufficient_evidence' | 'invalid' | 'rework';
@@ -175,7 +185,7 @@ async function completeTransferProofRecord(
     const validReceipt = await transferReceiptIsProven(userId, proof.receiptExecutionId, proof.receiptId, proof.assetVersions);
     for (const item of proof.assetVersions) {
       const advanced = validReceipt ? maturityForTransferOutcome(proof.status) : undefined;
-      if (advanced) await setAbilityAssetMaturity(userId, item.assetId, advanced, item.version);
+      if (advanced && await canAdvanceAssetMaturity(userId, item.assetId)) await setAbilityAssetMaturity(userId, item.assetId, advanced, item.version);
       await recordRecallUsage(userId, { assetId: item.assetId, assetVersion: item.version, taskRunId: projection.taskRunId, projectionId: projection.id, ...(projection.workspaceId ? { workspaceId: projection.workspaceId } : {}), outcome: proof.status });
     }
     if (!validReceipt) {
@@ -301,7 +311,9 @@ export async function evaluateEffectivenessProof(userId: string, input: { transf
     }
   }
   if (effectivenessMaturity) {
-    for (const item of transfer.assetVersions) await setAbilityAssetMaturity(userId, item.assetId, effectivenessMaturity, item.version);
+    for (const item of transfer.assetVersions) {
+      if (await canAdvanceAssetMaturity(userId, item.assetId)) await setAbilityAssetMaturity(userId, item.assetId, effectivenessMaturity, item.version);
+    }
   }
   return asEffectiveness(record);
 }

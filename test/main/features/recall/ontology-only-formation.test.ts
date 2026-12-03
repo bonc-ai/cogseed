@@ -36,7 +36,7 @@ afterEach(async () => {
 const create = (recordId: string, record: Record<string, unknown>) => ({ intent: 'create', recordId, record, sourceLabel: 'Synthetic user evidence' });
 const rule = { kind: 'rule', moduleId: 'personal', name: '核对来源', requirement: '项目记录使用可核对的来源。',
   strength: 'suggestion', condition: null, effect: { kind: 'note' }, exception: '' };
-async function fixture(target = 'source-rule', risk: 'low' | 'high' = 'low', autoApproval = false) {
+async function fixture(target = 'source-rule', risk: 'low' | 'high' = 'low') {
   const bridge = await import('../../../../src/main/features/cognition_bridge');
   const ontology = await import('../../../../src/main/features/cognition/ontology/service');
   const formation = await import('../../../../src/main/features/recall/ontology-formation');
@@ -51,15 +51,9 @@ async function fixture(target = 'source-rule', risk: 'low' | 'high' = 'low', aut
   const plan = formation.parseOntologyFormationProposal(ontology.readOntologyDocument(user), 'temporary', raw,
     '新增项目记录来源规则，后续核对记录时使用。', undefined, 'ontology')!;
   expect(plan.blockedReasons).toEqual([]);
-  if (autoApproval) await settings.updateRecallCaptureSettings(user, { autoApproval: true });
   const candidate = await createNightlyCandidateFixture(user, { proposalTarget: 'ontology', formationProposalId: target,
     judgment: '新增项目记录来源规则，后续核对记录时使用。', summary: '本体来源规则', value: '后续项目记录使用可核对的来源，减少错误事实。',
     suggestedType: 'cognition', suggestedScope: 'general', suggestedAction: 'create', risk, sourceRefs: [], ontologyFormation: plan });
-  if (autoApproval) {
-    const store = await import('../../../../src/main/features/recall/store');
-    await store.updateRecallJsonRecord(user, 'captures', candidate.captureProvenance!.captureId, async raw => ({ ...raw!,
-      ...settings.captureAutoApprovalAuthorization(await settings.readRecallCaptureSettings(user)) }));
-  }
   return { bridge, ontology, formation, candidates, candidate, settings };
 }
 describe('independent ontology proposals use the canonical formation chain', () => {
@@ -75,12 +69,18 @@ describe('independent ontology proposals use the canonical formation chain', () 
       source: { kind: 'candidate', recordId: f.candidate.id } });
     expect(document.receipts[f.candidate.ontologyFormation!.commandId].changedIds).toEqual(['source-rule']);
     expect(f.bridge.cognitionCompatibility(user)?.records['ability-assets']).toEqual({});
+    const aliases = Object.keys(f.bridge.cognitionCompatibility(user)?.assetAliases ?? {});
+    expect(aliases).toHaveLength(1);
+    const assets = await import('../../../../src/main/features/recall/asset-service');
+    await expect(assets.readAbilityAsset(user, aliases[0])).resolves.toMatchObject({
+      statement: rule.requirement, ontologyRefs: [expect.objectContaining({ recordId: 'source-rule' })],
+    });
     await f.candidates.confirmRecallOntologyCandidate(user, f.candidate.id);
     expect(f.ontology.readOntologyDocument(user).revision).toBe(document.revision);
   });
   it('cannot be saved as a cognition or mixed into the batch asset path', async () => {
     const f = await fixture();
-    await expect(f.candidates.promoteRecallCandidate(user, f.candidate.id, { actor: 'user' })).rejects.toThrow('ontology-only');
+    await expect(f.candidates.promoteRecallCandidate(user, f.candidate.id, { actor: 'user' })).rejects.toThrow(/资产库已退役/);
     const caps = await import('../../../../src/main/features/recall/candidate-capabilities');
     expect(caps.getRecallCandidateCapabilities(f.candidate)).toMatchObject({ canPromote: true, canBatchSelect: false });
     expect(f.ontology.readOntologyDocument(user).records['source-rule']).toBeUndefined();
@@ -160,15 +160,6 @@ describe('independent ontology proposals use the canonical formation chain', () 
     expect(JSON.parse(after.content).rules.some(row => row.source.recordId === 'required-report')).toBe(false);
     const comparisonAfter = await f.formation.buildSourceQualifiedOntologyFormationContext(user, f.ontology.readOntologyDocument(user), { queryText: '报告风险' });
     expect(comparisonAfter.records.some(row => row.id === 'required-report')).toBe(false);
-    const comparison = await import('../../../../src/main/features/recall/ontology-automatic-comparison');
-    const similarity = await import('../../../../src/main/features/recall/similarity');
-    const embedding = vi.spyOn(similarity, 'embedForDedup');
-    const replacementPlan = f.formation.parseOntologyFormationProposal(f.ontology.readOntologyDocument(user), 'replacement-rule',
-      { reason: 'Synthetic separate rule', evidence: ['m1'], actions: [create('replacement-rule', { ...rule, name: '另一个来源规则' })] },
-      f.candidate.judgment, undefined, 'ontology')!;
-    expect(await comparison.independentOntologyComparisonReasons(user, { ...candidate, ontologyFormation: replacementPlan })).toEqual([]);
-    expect(embedding).not.toHaveBeenCalled();
-    embedding.mockRestore();
     expect(await guard.checkOntologyMarkdownWrite(user, { operation: 'write_file', path: path.join(root, 'report.md'), content: '# 进展\n已完成。' }))
       .toMatchObject({ allowed: true });
   });
@@ -202,86 +193,6 @@ describe('independent ontology proposals use the canonical formation chain', () 
     expect(context.records.map(record => record.id)).not.toContain('private-rule');
     expect(context.truncated).toBe(true);
   });
-  it('automatically confirms a supported independent rule under the fresh grant, without making an asset or granting user review', async () => {
-    const f = await fixture('source-rule', 'low', true);
-    const policy = await import('../../../../src/main/features/recall/nightly-automatic-approval');
-    const result = await policy.tryAutomaticallyApproveRecallCandidate(user, f.candidate.id);
-    expect(result).toMatchObject({ approved: true, candidate: { status: 'integrated', autoReview: { eligible: true } }, reasons: [] });
-    expect(result.asset).toBeUndefined();
-    expect(f.bridge.cognitionCompatibility(user)?.records['ability-assets']).toEqual({});
-    const decisions = await import('../../../../src/main/features/cognition/review-decision');
-    expect(await decisions.readReviewDecision(user, `recall_candidate:${result.candidate.id}`, result.candidate.reviewDecisionId!)).toMatchObject({ actor: 'system' });
-    expect(semanticModel).toHaveBeenCalledTimes(1);
-    expect(JSON.parse(semanticModel.mock.calls[0][1].message).candidate.proposalTarget).toBe('ontology');
-    const repeated = await policy.tryAutomaticallyApproveRecallCandidate(user, f.candidate.id);
-    expect(repeated).toMatchObject({ approved: false, reasons: ['already_confirmed'] });
-    expect(semanticModel).toHaveBeenCalledTimes(1);
-  });
-  it('previews and atomically undoes an independent automatic save while preserving both decisions and history', async () => {
-    const f = await fixture('source-rule', 'low', true);
-    const policy = await import('../../../../src/main/features/recall/nightly-automatic-approval');
-    const approved = await policy.tryAutomaticallyApproveRecallCandidate(user, f.candidate.id);
-    expect(approved.approved).toBe(true);
-    const undo = await import('../../../../src/main/features/recall/automatic-formation-undo');
-    const preview = await undo.previewAutomaticFormationUndo(user, f.candidate.id);
-    expect(preview.assetChange).toBeUndefined();
-    expect(preview.ontologyChanges).toEqual([expect.objectContaining({ before: expect.objectContaining({ status: 'active' }),
-      after: expect.objectContaining({ status: 'archived', version: 2 }) })]);
-    expect(f.ontology.readOntologyDocument(user).records['source-rule'].status).toBe('active');
-    const result = await undo.undoAutomaticFormation(user, f.candidate.id, preview.token);
-    expect(result.candidate.automaticUndo).toMatchObject({ originalDecisionId: approved.candidate.reviewDecisionId });
-    const doc = f.ontology.readOntologyDocument(user);
-    expect(doc.records['source-rule']).toMatchObject({ status: 'archived', version: 2 });
-    expect(doc.receipts[f.candidate.ontologyFormation!.commandId]).toBeDefined();
-    expect(doc.receipts[result.candidate.automaticUndo!.commandId]).toBeDefined();
-    expect(await undo.undoAutomaticFormation(user, f.candidate.id, preview.token)).toMatchObject({ alreadyUndone: true });
-    expect(f.ontology.readOntologyDocument(user).revision).toBe(doc.revision);
-    const decisions = await import('../../../../src/main/features/cognition/review-decision');
-    expect(await decisions.readReviewDecision(user, `recall_candidate:${f.candidate.id}`, result.candidate.automaticUndo!.decisionId))
-      .toMatchObject({ actor: 'user', decision: 'undo_automatic_save', supersedes_ref: approved.candidate.reviewDecisionId });
-    expect(semanticModel).toHaveBeenCalledTimes(1);
-  });
-  it('does not undo a new ontology record that another module now references', async () => {
-    const f = await fixture('source-rule', 'low', true);
-    const policy = await import('../../../../src/main/features/recall/nightly-automatic-approval');
-    await policy.tryAutomaticallyApproveRecallCandidate(user, f.candidate.id);
-    const doc = f.ontology.readOntologyDocument(user);
-    await f.ontology.commitOntologyCommand(user, { commandId: 'later-reference', expectedRevision: doc.revision, actions: [
-      create('other', { kind: 'module', name: 'Later user module', description: '', scope: { kind: 'personal' } }),
-      create('later-rule-reference', { kind: 'reference', moduleId: 'other', targetModuleId: 'personal', targetRecordId: 'source-rule', versionPolicy: 'current' }),
-    ] });
-    const undo = await import('../../../../src/main/features/recall/automatic-formation-undo');
-    await expect(undo.previewAutomaticFormationUndo(user, f.candidate.id)).rejects.toMatchObject({ code: 'invalid_reference' });
-    expect(f.ontology.readOntologyDocument(user).records['source-rule'].status).toBe('active');
-    expect((await f.candidates.readRecallCandidate(user, f.candidate.id)).automaticUndo).toBeUndefined();
-  });
-  it('refuses automatic undo after a later ontology edit without partially changing the candidate', async () => {
-    const f = await fixture('source-rule', 'low', true);
-    const policy = await import('../../../../src/main/features/recall/nightly-automatic-approval');
-    await policy.tryAutomaticallyApproveRecallCandidate(user, f.candidate.id);
-    const undo = await import('../../../../src/main/features/recall/automatic-formation-undo');
-    const preview = await undo.previewAutomaticFormationUndo(user, f.candidate.id);
-    const doc = f.ontology.readOntologyDocument(user);
-    await f.ontology.commitOntologyCommand(user, { commandId: 'later-user-edit', expectedRevision: doc.revision,
-      actions: [{ intent: 'update', recordId: 'source-rule', expectedVersion: 1,
-        patch: { requirement: 'The user has refined this rule after its original save.' }, sourceLabel: 'Later explicit edit' }] });
-    await expect(undo.undoAutomaticFormation(user, f.candidate.id, preview.token)).rejects.toMatchObject({ code: 'baseline_changed' });
-    expect((await f.candidates.readRecallCandidate(user, f.candidate.id)).automaticUndo).toBeUndefined();
-    expect(f.ontology.readOntologyDocument(user).records['source-rule'].version).toBe(2);
-  });
-  it('does not use an old grant after automatic confirmation is disabled during semantic support', async () => {
-    const f = await fixture('source-rule', 'low', true);
-    const accepted = semanticModel.getMockImplementation()!;
-    semanticModel.mockImplementationOnce(async (...args) => {
-      await f.settings.updateRecallCaptureSettings(user, { autoApproval: false });
-      return accepted(...args);
-    });
-    const policy = await import('../../../../src/main/features/recall/nightly-automatic-approval');
-    const result = await policy.tryAutomaticallyApproveRecallCandidate(user, f.candidate.id);
-    expect(result.approved).toBe(false);
-    expect(f.ontology.readOntologyDocument(user).records['source-rule']).toBeUndefined();
-    expect((await f.candidates.readRecallCandidate(user, f.candidate.id)).status).toBe('pending_review');
-  });
   it('concurrent confirmation produces one ontology revision and one receipt', async () => {
     const f = await fixture();
     const captures = await import('../../../../src/main/features/recall/capture-service');
@@ -296,28 +207,5 @@ describe('independent ontology proposals use the canonical formation chain', () 
       receipt => receipt.commandId === f.candidate.ontologyFormation!.commandId,
     );
     expect(receipts).toHaveLength(1);
-  });
-  it('rejects an ontology-only candidate that also carries an old-content plan', async () => {
-    const f = await fixture();
-    await expect(createNightlyCandidateFixture(user, {
-      proposalTarget: 'ontology',
-      formationProposalId: 'ontology-with-old-content',
-      judgment: '新增项目记录来源规则，后续核对记录时使用。',
-      summary: '本体来源规则',
-      value: '后续项目记录使用可核对的来源，减少错误事实。',
-      suggestedType: 'cognition',
-      suggestedScope: 'general',
-      suggestedAction: 'create',
-      sourceRefs: [],
-      ontologyFormation: f.candidate.ontologyFormation,
-      oldContentPlan: {
-        schemaVersion: 1,
-        status: 'ready',
-        assetIds: ['aa-old-content'],
-        baselineVersions: { 'aa-old-content': '1' },
-        items: [],
-        unresolved: [],
-      },
-    })).rejects.toThrow('ontology-only suggestion cannot carry an old-content plan');
   });
 });

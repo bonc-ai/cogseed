@@ -2,6 +2,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
+const electronNetwork = vi.hoisted(() => ({ fetch: vi.fn(), resolveProxy: vi.fn() }));
+vi.mock('electron', () => ({
+  net: { fetch: electronNetwork.fetch },
+  session: { defaultSession: { resolveProxy: electronNetwork.resolveProxy } },
+}));
 import {
   _resetProxyRoutingForTests,
   activeProxy,
@@ -30,6 +35,8 @@ function clearProxyEnv(): void {
 }
 
 beforeEach(() => {
+  electronNetwork.fetch.mockReset();
+  electronNetwork.resolveProxy.mockReset();
   _resetProxyRoutingForTests();
   globalThis.fetch = hostFetch;
   savedEnv = Object.fromEntries(proxyEnvKeys.map((key) => [key, process.env[key]]));
@@ -355,5 +362,22 @@ describe('util/proxy-dispatcher per-request system routing', () => {
     process.env.COGSEED_NO_AUTO_PROXY = '1';
     expect(await installSystemProxyDispatcher(system)).toBe(false);
     expect(system).not.toHaveBeenCalled();
+  });
+
+  it('uses Electron without injected overrides for system routes and child route discovery', async () => {
+    const fallback = vi.fn(async () => new Response('direct'));
+    globalThis.fetch = fallback as typeof fetch;
+    electronNetwork.resolveProxy.mockImplementation(async (url: string) =>
+      url.includes('direct.example') ? 'DIRECT' : 'PROXY proxy.example:8080');
+    electronNetwork.fetch.mockImplementation(async () => new Response('proxied'));
+    expect(await installSystemProxyDispatcher()).toBe(true);
+    expect(await (await fetch('https://direct.example/')).text()).toBe('direct');
+    expect(await (await fetch(new URL('https://proxied.example/'))).text()).toBe('proxied');
+    expect(fallback).toHaveBeenCalledOnce();
+    expect(electronNetwork.fetch).toHaveBeenCalledOnce();
+    expect(electronNetwork.fetch.mock.calls[0][0]).toBe('https://proxied.example/');
+    await expect(resolveProxyRouteForUrl('https://child.example/')).resolves.toEqual({
+      kind: 'proxy', url: 'http://proxy.example:8080',
+    });
   });
 });

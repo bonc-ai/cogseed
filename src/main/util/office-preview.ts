@@ -1,6 +1,3 @@
-import { docxBufferToHtml } from './extract-docx';
-import { pptxBufferToHtml, xlsxBufferToHtml } from './extract-office';
-
 export type OfficePreviewKind = 'word' | 'spreadsheet' | 'presentation';
 
 function escapePreviewHtml(s: string): string {
@@ -219,6 +216,13 @@ export function wrapOfficePreviewHtml(
       font-weight: 600;
       line-height: 1.2;
     }
+    .office-slide:has(img) { padding: 0; overflow: hidden; }
+    .office-slide img {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      display: block;
+    }
     @media (max-width: 720px) {
       .office-preview { padding: 12px; }
       .office-word {
@@ -272,43 +276,4 @@ export function officeEmptyBodyHtml(kind: OfficePreviewKind, buf?: Buffer): stri
   }
   const what = kind === 'word' ? 'Word' : kind === 'spreadsheet' ? '表格' : '演示文稿';
   return `<p class="office-muted">这份 ${what} 里没有可直接提取的文字（内容可能在图片、扫描件或嵌入对象里）。点右上角「在系统中打开」用本机 Office 查看原排版。</p>`;
-}
-
-export function esticogseedOfficePreviewHeight(kind: OfficePreviewKind, fragment: string): number | undefined {
-  if (kind !== 'spreadsheet') return undefined;
-  const sectionRe = /<section class="office-sheet">[\s\S]*?<\/section>/g;
-  const sections = fragment.match(sectionRe) || [];
-  const sheetFragments = sections.length ? sections : [fragment];
-  const tableMaxHeight = 560;
-  const mainPadding = 24;
-  const sheetChrome = 66;
-  const sheetGap = 12;
-  const rowHeight = 35;
-  const sheetHeights = sheetFragments.reduce((total, sheet) => {
-    const rows = Math.max(1, (sheet.match(/<tr>/g) || []).length);
-    return total + sheetChrome + Math.min(tableMaxHeight, rows * rowHeight);
-  }, 0);
-  return mainPadding + sheetHeights + Math.max(0, sheetFragments.length - 1) * sheetGap;
-}
-
-export async function officeBufferToPreviewHtml(
-  kind: OfficePreviewKind,
-  title: string,
-  buf: Buffer,
-): Promise<{ html: string; kind: OfficePreviewKind; previewHeight?: number }> {
-  let fragment = '';
-  if (kind === 'word') {
-    fragment = await docxBufferToHtml(buf);
-  } else if (kind === 'spreadsheet') {
-    fragment = xlsxBufferToHtml(buf);
-  } else {
-    fragment = pptxBufferToHtml(buf);
-  }
-  // 卡片刻意保持空白（见测试断言），说明文案只给整页查看器用
-  const previewHeight = esticogseedOfficePreviewHeight(kind, fragment);
-  return {
-    html: wrapOfficePreviewHtml(kind, title, fragment),
-    kind,
-    ...(previewHeight ? { previewHeight } : {}),
-  };
 }

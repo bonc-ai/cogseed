@@ -133,6 +133,27 @@ describe('workspace navigation and asynchronous ownership', () => {
     expect(h.html()).toMatch(/id="ws-space-tab-artifacts"[^>]*aria-selected="true"/);
   });
 
+  it('shows roles once on cards while keeping outcomes and legacy primary-only labels', async () => {
+    const h = loadWorkspace();
+    h.answers.set('spaces.list:', { spaces: [
+      { space_id: 'roles', name: 'Roles', template_name: 'PRIMARY', template_names: 'PRIMARY SECONDARY' },
+      { space_id: 'outcome', name: 'Outcome', sustained_outcome: 'Ship a useful release', template_name: 'PRIMARY', template_names: 'PRIMARY SECONDARY' },
+      { space_id: 'legacy', name: 'Legacy', template_name: 'LEGACY_PRIMARY' },
+      { space_id: 'blank', name: 'Blank' },
+    ] });
+    await h.enter(); await flush();
+    const cards = [...h.html().matchAll(/<article\b[\s\S]*?<\/article>/g)].map(([card]) => card);
+    const card = (id: string) => cards.find((markup) => markup.includes(`data-space="${id}"`))!;
+    expect(card('roles')).toContain('<p class="ws-space-roles">PRIMARY SECONDARY</p>');
+    expect(card('roles')).not.toContain('class="ws-desc"');
+    expect(card('outcome')).toContain('<p class="ws-desc">Ship a useful release</p>');
+    expect(card('legacy')).toContain('<p class="ws-desc">LEGACY_PRIMARY</p>');
+    expect(card('blank')).not.toContain('class="ws-desc"');
+    expect(card('blank')).not.toContain('class="ws-space-roles"');
+    await h.click('continue', 'space', 'roles');
+    expect(h.invoke).toHaveBeenCalledWith('spaces.conversations.list', expect.objectContaining({ spaceId: 'roles' }));
+  });
+
   it('shows spaces while template reads are still pending, without loading configuration catalogs', async () => {
     const h = loadWorkspace(); const response = deferred();
     h.answers.set('personalOntology.templates.catalog:', response.promise);

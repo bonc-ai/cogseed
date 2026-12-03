@@ -1,3 +1,4 @@
+import type { ToolExecutionUnconfirmed } from "./tool-execution.js";
 /** Unified message content types for LLM interactions. */
 export type TextContent = {
   type: "text";
@@ -38,6 +39,8 @@ export type ToolResultContent = {
   toolUseId: string;
   content: string;
   isError?: boolean;
+  /** Durable host-only execution evidence; omitted from model projections. */
+  execution?: ToolExecutionUnconfirmed;
 };
 
 /** Reasoning / chain-of-thought block emitted by reasoning models.

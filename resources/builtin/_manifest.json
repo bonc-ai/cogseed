@@ -1,16 +1,16 @@
 {
   "schema": 1,
-  "content_tree_sha256": "94ff7e41d9f9a7521c25ec14283fd4d201e88b2d4f46a6176ec42bd58ae217a3",
+  "content_tree_sha256": "08c6e8ea752f848de78566770e2100bce8fe6e03c11d4eca5a28ab4f75d9fc04",
   "files": [
     {
       "path": "marketplace/agents/0fdb4da8a080/agent.json",
-      "bytes": 1219,
-      "sha256": "35891891263e1c607aa6988c3b4f79bbb414a088aaa2459e4fb88a1311b19573"
+      "bytes": 1570,
+      "sha256": "da0ec476d13bbe3a52fc47d70125ca8bc17146e70b991c80eb753827016bf45c"
     },
     {
       "path": "marketplace/agents/1ce66a5d9875/agent.json",
-      "bytes": 1184,
-      "sha256": "336eff8a5d8b1769f94f326cdd9be2c0c3891d9617453f5d8cf12a4b15218c7a"
+      "bytes": 1314,
+      "sha256": "3e442cff8f25ab1cb457fda005c02cec438d9d5cbbf3c94fcf9359f26625fd54"
     },
     {
       "path": "marketplace/agents/287ce6012204/agent.json",
@@ -19,63 +19,63 @@
     },
     {
       "path": "marketplace/agents/2a2d007ec7e2/agent.json",
-      "bytes": 1200,
-      "sha256": "84bf0d4d2ea4229c48be5649adb4d694904de5b389c72714c8dcc35a9ec2d3b2"
+      "bytes": 1310,
+      "sha256": "d22760cc2306bf6f8b7cfc96d58c443f18f715f2085ac79b24d37cb817215b39"
     },
     {
       "path": "marketplace/agents/2ec891859db3/agent.json",
-      "bytes": 1180,
-      "sha256": "9ff73dc4f88d7feaab89019686b00bc0293e41e7dc5455319b2ec20ab8068996"
+      "bytes": 1254,
+      "sha256": "3093dbed70bc0660774a841c27a04aa70a33f9f0f020cd2e7bfa0778852e506b"
     },
     {
       "path": "marketplace/agents/36cb9c97ac31/agent.json",
-      "bytes": 1180,
-      "sha256": "8f931e4e045293a87077dbdf52c826fe0d0b0c13e5b2d3716f4bbacc8132ea68"
+      "bytes": 1279,
+      "sha256": "04620f5f61323505ca18aae2ad0881e4a78a4ea81a8de44ee218f6d5312a5a67"
     },
     {
       "path": "marketplace/agents/37054bcc1740/agent.json",
-      "bytes": 1177,
-      "sha256": "982824936ecfd5e177e569f581ba74114110a8904a56600de5e34a1c80dc837b"
+      "bytes": 1281,
+      "sha256": "f00acd8daabe6b1f20e799fb155a049d09f50eeaf04d7002073312e1634a899f"
     },
     {
       "path": "marketplace/agents/373f22475ab4/agent.json",
-      "bytes": 1192,
-      "sha256": "695758d0990d042f8400c41a269fe598cf4e91354860bd6509b48e76ad0a0be6"
+      "bytes": 1273,
+      "sha256": "f8f5eb854ff6a7ae8b24bca852749e95c63ed4f26fba0a94a9d812a475c676b4"
     },
     {
       "path": "marketplace/agents/39f682807819/agent.json",
-      "bytes": 1215,
-      "sha256": "6eb2789da521e3d0ee51e7af9f6c29ffe09eb54da61d530a0a2f7851968ff1ac"
+      "bytes": 1309,
+      "sha256": "667c36461e40959ac6a305a2537e9689d34865f30904bc3159ebb15fa6b2da51"
     },
     {
       "path": "marketplace/agents/3bf780cd23be/agent.json",
-      "bytes": 1184,
-      "sha256": "be445f8f38a808a57e066b39ff39d2f7ce7b055d3eba03ad741e7627594ea339"
+      "bytes": 1272,
+      "sha256": "2dc8fc934d85b08843a3977b89514bbe712ae4d7903a00ed45aa2983f692e991"
     },
     {
       "path": "marketplace/agents/54f102b6c1ee/agent.json",
-      "bytes": 1160,
-      "sha256": "04cba4adead4ad653d9f2f3b1863c9ca2d99b794f691222864e7349cbdbee2fa"
+      "bytes": 1229,
+      "sha256": "829314443f82bca928e67af0bb75ed96e9271b19f3f729d205588562582b0abf"
     },
     {
       "path": "marketplace/agents/57f6f828af9f/agent.json",
-      "bytes": 1199,
-      "sha256": "8169bbb1a997cc6651234be383018751495ab877910429b54e101284514a9203"
+      "bytes": 1274,
+      "sha256": "dcfc13a16859fe25e577ffb2324d078812340bcde0169a538db59ed4d495705c"
     },
     {
       "path": "marketplace/agents/5a5fe1598ed0/agent.json",
-      "bytes": 1162,
-      "sha256": "436d16796915988246a3b505ea6f3eb2ea97e10035d2a7eda62cc6df04a6a784"
+      "bytes": 1240,
+      "sha256": "aaa1427b4fe98968fb0deb451cd0868a19535138f12fb8ceaa68e667a533c89e"
     },
     {
       "path": "marketplace/agents/662cb1c1de2c/agent.json",
-      "bytes": 1239,
-      "sha256": "088ee05ac35ad29f9dc2f7bc16d77f32df5c286fefbde12a01ef9356ff6f0835"
+      "bytes": 1324,
+      "sha256": "12df0b4e7eca81296847087cb03b415b5965a9683bd321a4e2242215bfd566c5"
     },
     {
       "path": "marketplace/agents/736cc1ac94b4/agent.json",
-      "bytes": 1214,
-      "sha256": "196d05f18376a4c7c6aad8845a619311126fefbbf5b062cc93e241e635c92d3d"
+      "bytes": 1338,
+      "sha256": "b5dacbab6f0ac9de29e166063423260c8502f8d2dccae0152730ed8b062aa410"
     },
     {
       "path": "marketplace/agents/78900d8758bc/_meta.json",
@@ -89,53 +89,53 @@
     },
     {
       "path": "marketplace/agents/78ef7f901e81/agent.json",
-      "bytes": 1236,
-      "sha256": "cffa851e533c52f0e268da6e52160d5360c64d4744065de5eb80a5d1df6a19cb"
+      "bytes": 1333,
+      "sha256": "3be99248493d7efb759699d7df8b897cc818c02f17466d79e062fbb2638b02b8"
     },
     {
       "path": "marketplace/agents/7c3138523589/agent.json",
-      "bytes": 1090,
-      "sha256": "8f10db139e3e93581dcebf893a843c9abb284fff03c3fdc13304afb3df9f0a99"
+      "bytes": 1406,
+      "sha256": "6539f356eebb45969de1de23b2802764d4434eef2cde84c7138b05b00dca0c5e"
     },
     {
       "path": "marketplace/agents/7ece3121592e/agent.json",
-      "bytes": 1231,
-      "sha256": "a3eaa2e1fe8d72ab75369f80466522fd5e3e5a6258abe3d53d27fff74273aafb"
+      "bytes": 1332,
+      "sha256": "3e5954aa27c83243ba81d407a1f9400e086334e6937eb72e507952a8b50468c6"
     },
     {
       "path": "marketplace/agents/876218dd6c3f/agent.json",
-      "bytes": 1194,
-      "sha256": "e3fbf21b4ab3f3d6060c8327b3d9cfcc509681a0f03e51de7ebdac6f1b448289"
+      "bytes": 1278,
+      "sha256": "64ae63094607e21c242c186c5e436a70ce9cf69b6b26f158e908c2034963bc3e"
     },
     {
       "path": "marketplace/agents/8dcba242d360/agent.json",
-      "bytes": 1205,
-      "sha256": "b5f0dfe886c7c247fef3427ea78655e4924fd36f9721855a945b650af7694a49"
+      "bytes": 1579,
+      "sha256": "9648bab4dd652602f143f5c052447599cdd3937337974d0d8b037f0a48780b0e"
     },
     {
       "path": "marketplace/agents/9099ea65848a/agent.json",
-      "bytes": 1183,
-      "sha256": "0eb7ad0393eaf9b50d6d395f507d7feee693aa91a9ae97467e5d97271ceba124"
+      "bytes": 1272,
+      "sha256": "7d14cd87b745ee8c2fce51400caead260e03404f004f70126b577d5d013d5821"
     },
     {
       "path": "marketplace/agents/9a26f9f2336d/agent.json",
-      "bytes": 1203,
-      "sha256": "0f9bf606da1b3451f61e68e599aad02a8e3a6afefd023c72d2f19acb001c29d9"
+      "bytes": 1298,
+      "sha256": "447e5b91c3697159271830413822d412a5c10f1eb07e7f7d229098f5e5426b23"
     },
     {
       "path": "marketplace/agents/a0aaf36d3c37/agent.json",
-      "bytes": 1222,
-      "sha256": "4541aea4c30dbe57455fb3b881cee549ce3ca04d2e4ddac44b0df618d9aae000"
+      "bytes": 1315,
+      "sha256": "c38df7b573b24ab61ad2b81bdb475c9cbef3ae0209478c0b37b06808aa9938b0"
     },
     {
       "path": "marketplace/agents/a37e8dbcc57e/agent.json",
-      "bytes": 1161,
-      "sha256": "158753dea5d566af52eb17ad61d9c7f2d070ad522342d00ef97ac02c46227050"
+      "bytes": 1251,
+      "sha256": "11a219990a6e2ae29da00b45fc6db60bee45cfebd2e67a999c367c04ce90a300"
     },
     {
       "path": "marketplace/agents/bc60fe682b5a/agent.json",
-      "bytes": 1139,
-      "sha256": "5c0eb4ab60efb32246e305fcd7ad5fa97b868165ac29718b21f566dc61804d06"
+      "bytes": 1242,
+      "sha256": "783b768658d306cd5631a2cc2e39dff3f4c87cae5a8d4690b8da973315f3c787"
     },
     {
       "path": "marketplace/agents/bcfcb4921dce/agent.json",
@@ -684,8 +684,8 @@
     },
     {
       "path": "marketplace/agents/c0e5a377b91c/agent.json",
-      "bytes": 1208,
-      "sha256": "776d20e9ff094af76be1aef2f5e2c3c85d8adba9f62eab6fcc17f492f71d6da1"
+      "bytes": 1306,
+      "sha256": "62ebcb7f9ff616dc8ad8099451e74848e0f60cebb3399e6ce8dfb5df5e6d8f42"
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/agent.json",
@@ -1204,13 +1204,13 @@
     },
     {
       "path": "marketplace/agents/fb836f8b51ca/agent.json",
-      "bytes": 1231,
-      "sha256": "33236e484e8a9d3f05fccf7a87425b8f75c35a2dc85f9a391fb57aac53684d86"
+      "bytes": 1324,
+      "sha256": "8ec216db15544453cd332ca8af1927195b49d3e26e23da36dd696ed1da70c8be"
     },
     {
       "path": "marketplace/agents/fce0f5110ab2/agent.json",
-      "bytes": 1164,
-      "sha256": "7875a99d9b0563cce5f13465c87a9d539840daf3d171bfe27611056be7f7e67a"
+      "bytes": 1224,
+      "sha256": "55113105fa814fa94cc71d4ff41ff27ec03d1bd2890c858e0078e303d5a302b5"
     },
     {
       "path": "marketplace/skills/02d958231673/_meta.json",
@@ -1304,8 +1304,8 @@
     },
     {
       "path": "marketplace/skills/058e3bb57bf5/_meta.json",
-      "bytes": 73,
-      "sha256": "11fd4465787ae222e8f5f3eba2c3a2693d3c006e2a2bf76ed5de4a490bcd9f53"
+      "bytes": 64,
+      "sha256": "4de6c74359f4b98c89370240bb68620f5a0358d85e29d395567f6cd88eb6c281"
     },
     {
       "path": "marketplace/skills/058e3bb57bf5/agents/openai.yaml",
@@ -1399,8 +1399,8 @@
     },
     {
       "path": "marketplace/skills/06d69ee5f1bc/_meta.json",
-      "bytes": 73,
-      "sha256": "11fd4465787ae222e8f5f3eba2c3a2693d3c006e2a2bf76ed5de4a490bcd9f53"
+      "bytes": 64,
+      "sha256": "4de6c74359f4b98c89370240bb68620f5a0358d85e29d395567f6cd88eb6c281"
     },
     {
       "path": "marketplace/skills/06d69ee5f1bc/agents/openai.yaml",
@@ -1494,8 +1494,8 @@
     },
     {
       "path": "marketplace/skills/0d95910c7f2f/_meta.json",
-      "bytes": 73,
-      "sha256": "11fd4465787ae222e8f5f3eba2c3a2693d3c006e2a2bf76ed5de4a490bcd9f53"
+      "bytes": 64,
+      "sha256": "4de6c74359f4b98c89370240bb68620f5a0358d85e29d395567f6cd88eb6c281"
     },
     {
       "path": "marketplace/skills/0d95910c7f2f/agents/openai.yaml",
@@ -1589,8 +1589,8 @@
     },
     {
       "path": "marketplace/skills/0e847fc8685e/_meta.json",
-      "bytes": 73,
-      "sha256": "11fd4465787ae222e8f5f3eba2c3a2693d3c006e2a2bf76ed5de4a490bcd9f53"
+      "bytes": 64,
+      "sha256": "4de6c74359f4b98c89370240bb68620f5a0358d85e29d395567f6cd88eb6c281"
     },
     {
       "path": "marketplace/skills/0e847fc8685e/agents/openai.yaml",
@@ -1684,8 +1684,8 @@
     },
     {
       "path": "marketplace/skills/13ac643c3ef9/_meta.json",
-      "bytes": 73,
-      "sha256": "11fd4465787ae222e8f5f3eba2c3a2693d3c006e2a2bf76ed5de4a490bcd9f53"
+      "bytes": 64,
+      "sha256": "4de6c74359f4b98c89370240bb68620f5a0358d85e29d395567f6cd88eb6c281"
     },
     {
       "path": "marketplace/skills/13ac643c3ef9/agents/openai.yaml",
@@ -1779,8 +1779,8 @@
     },
     {
       "path": "marketplace/skills/15af984d02a5/_meta.json",
-      "bytes": 73,
-      "sha256": "11fd4465787ae222e8f5f3eba2c3a2693d3c006e2a2bf76ed5de4a490bcd9f53"
+      "bytes": 64,
+      "sha256": "4de6c74359f4b98c89370240bb68620f5a0358d85e29d395567f6cd88eb6c281"
     },
     {
       "path": "marketplace/skills/15af984d02a5/agents/openai.yaml",
@@ -1874,8 +1874,8 @@
     },
     {
       "path": "marketplace/skills/17b2d5e85d87/_meta.json",
-      "bytes": 73,
-      "sha256": "11fd4465787ae222e8f5f3eba2c3a2693d3c006e2a2bf76ed5de4a490bcd9f53"
+      "bytes": 64,
+      "sha256": "4de6c74359f4b98c89370240bb68620f5a0358d85e29d395567f6cd88eb6c281"
     },
     {
       "path": "marketplace/skills/17b2d5e85d87/agents/openai.yaml",
@@ -1969,8 +1969,8 @@
     },
     {
       "path": "marketplace/skills/181e249741e9/_meta.json",
-      "bytes": 73,
-      "sha256": "11fd4465787ae222e8f5f3eba2c3a2693d3c006e2a2bf76ed5de4a490bcd9f53"
+      "bytes": 64,
+      "sha256": "4de6c74359f4b98c89370240bb68620f5a0358d85e29d395567f6cd88eb6c281"
     },
     {
       "path": "marketplace/skills/181e249741e9/agents/openai.yaml",
@@ -2064,8 +2064,8 @@
     },
     {
       "path": "marketplace/skills/2b7f7c8621d5/_meta.json",
-      "bytes": 73,
-      "sha256": "11fd4465787ae222e8f5f3eba2c3a2693d3c006e2a2bf76ed5de4a490bcd9f53"
+      "bytes": 64,
+      "sha256": "4de6c74359f4b98c89370240bb68620f5a0358d85e29d395567f6cd88eb6c281"
     },
     {
       "path": "marketplace/skills/2b7f7c8621d5/agents/openai.yaml",
@@ -2158,9 +2158,24 @@
       "sha256": "ccc13e40868c83fff0449c0ffdf713a4be68d208a8ddebbc8bfca6583d3c9700"
     },
     {
+      "path": "marketplace/skills/39fc950a4b2e/_meta.json",
+      "bytes": 70,
+      "sha256": "f5f6642985a4f6ca9aa2cc547b25f7a8fb0eed6f652b6875f92f4e92c2b71db3"
+    },
+    {
+      "path": "marketplace/skills/39fc950a4b2e/scripts/audit.mjs",
+      "bytes": 11625,
+      "sha256": "37fbb34284f0245338db1df01cd67c88e662afecc46d78a9eccbfaf4b5cb412c"
+    },
+    {
+      "path": "marketplace/skills/39fc950a4b2e/SKILL.md",
+      "bytes": 4211,
+      "sha256": "edb0f1c5930e7fae1db41676e29b276096dbda3aa75cce7b85e557e145fffba5"
+    },
+    {
       "path": "marketplace/skills/3def7f0eb34a/_meta.json",
-      "bytes": 73,
-      "sha256": "11fd4465787ae222e8f5f3eba2c3a2693d3c006e2a2bf76ed5de4a490bcd9f53"
+      "bytes": 64,
+      "sha256": "4de6c74359f4b98c89370240bb68620f5a0358d85e29d395567f6cd88eb6c281"
     },
     {
       "path": "marketplace/skills/3def7f0eb34a/agents/openai.yaml",
@@ -2254,8 +2269,8 @@
     },
     {
       "path": "marketplace/skills/4334030f8314/_meta.json",
-      "bytes": 73,
-      "sha256": "11fd4465787ae222e8f5f3eba2c3a2693d3c006e2a2bf76ed5de4a490bcd9f53"
+      "bytes": 64,
+      "sha256": "4de6c74359f4b98c89370240bb68620f5a0358d85e29d395567f6cd88eb6c281"
     },
     {
       "path": "marketplace/skills/4334030f8314/agents/openai.yaml",
@@ -2349,8 +2364,8 @@
     },
     {
       "path": "marketplace/skills/464e3f3416cf/_meta.json",
-      "bytes": 73,
-      "sha256": "11fd4465787ae222e8f5f3eba2c3a2693d3c006e2a2bf76ed5de4a490bcd9f53"
+      "bytes": 64,
+      "sha256": "4de6c74359f4b98c89370240bb68620f5a0358d85e29d395567f6cd88eb6c281"
     },
     {
       "path": "marketplace/skills/464e3f3416cf/agents/openai.yaml",
@@ -2444,8 +2459,8 @@
     },
     {
       "path": "marketplace/skills/4a8054f512e9/_meta.json",
-      "bytes": 73,
-      "sha256": "11fd4465787ae222e8f5f3eba2c3a2693d3c006e2a2bf76ed5de4a490bcd9f53"
+      "bytes": 64,
+      "sha256": "4de6c74359f4b98c89370240bb68620f5a0358d85e29d395567f6cd88eb6c281"
     },
     {
       "path": "marketplace/skills/4a8054f512e9/agents/openai.yaml",
@@ -2539,8 +2554,8 @@
     },
     {
       "path": "marketplace/skills/4bb1813c8335/_meta.json",
-      "bytes": 73,
-      "sha256": "11fd4465787ae222e8f5f3eba2c3a2693d3c006e2a2bf76ed5de4a490bcd9f53"
+      "bytes": 64,
+      "sha256": "4de6c74359f4b98c89370240bb68620f5a0358d85e29d395567f6cd88eb6c281"
     },
     {
       "path": "marketplace/skills/4bb1813c8335/agents/openai.yaml",
@@ -2634,8 +2649,8 @@
     },
     {
       "path": "marketplace/skills/4ff31e1cab6f/_meta.json",
-      "bytes": 73,
-      "sha256": "11fd4465787ae222e8f5f3eba2c3a2693d3c006e2a2bf76ed5de4a490bcd9f53"
+      "bytes": 64,
+      "sha256": "4de6c74359f4b98c89370240bb68620f5a0358d85e29d395567f6cd88eb6c281"
     },
     {
       "path": "marketplace/skills/4ff31e1cab6f/agents/openai.yaml",
@@ -2729,8 +2744,8 @@
     },
     {
       "path": "marketplace/skills/577787fb975e/_meta.json",
-      "bytes": 73,
-      "sha256": "11fd4465787ae222e8f5f3eba2c3a2693d3c006e2a2bf76ed5de4a490bcd9f53"
+      "bytes": 64,
+      "sha256": "4de6c74359f4b98c89370240bb68620f5a0358d85e29d395567f6cd88eb6c281"
     },
     {
       "path": "marketplace/skills/577787fb975e/agents/openai.yaml",
@@ -2824,8 +2839,8 @@
     },
     {
       "path": "marketplace/skills/5a131fa3f845/_meta.json",
-      "bytes": 73,
-      "sha256": "11fd4465787ae222e8f5f3eba2c3a2693d3c006e2a2bf76ed5de4a490bcd9f53"
+      "bytes": 64,
+      "sha256": "4de6c74359f4b98c89370240bb68620f5a0358d85e29d395567f6cd88eb6c281"
     },
     {
       "path": "marketplace/skills/5a131fa3f845/agents/openai.yaml",
@@ -2916,6 +2931,421 @@
       "path": "marketplace/skills/5a131fa3f845/SKILL.md",
       "bytes": 4992,
       "sha256": "962ac0781830216430a86866c9f3a5ff146bc8bc889573a60d1863f3a9f529ad"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/_meta.json",
+      "bytes": 70,
+      "sha256": "6cf264eae2be10d70d002aa062ae06ebb9f46ae671db5af2bf39aca198f19e13"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/evals/client-script.md",
+      "bytes": 4153,
+      "sha256": "be77427548601bde4d23a4422a59a641c4f90eb4138b93ef92639ccb0f22ad95"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/evals/README.md",
+      "bytes": 2469,
+      "sha256": "d73e9f08e1156a9caade1b7790475b00139a6632da3f8be45746f799423c6d99"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/evals/run-record-v0.4.3.md",
+      "bytes": 1425,
+      "sha256": "e45d3fa1283d225466bc1858c5f3976d97436731290df04e784e77d0086d5552"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/evals/run-record-v0.5.0.md",
+      "bytes": 1383,
+      "sha256": "f867d3ac1769daaac4fc8744bfe039b8f5f2ce6e88f553acabd600e0200609d5"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/evals/scenario.md",
+      "bytes": 1300,
+      "sha256": "e9970b2e7e1833eb9a3d08543d1eb0c71c8c895bf7c390c69fe9fe384a372c4e"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/evals/scorecard.md",
+      "bytes": 4225,
+      "sha256": "ba53dfed801f692357835d61b141fc9401279097e3536cfb0fd96070c8d28099"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/examples/document-preflight/acceptance.md",
+      "bytes": 3541,
+      "sha256": "ab2ffba93aac5ddc74ae48923299c0c00fc914ad6f73bb72bbc03d8d60cbf35e"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/examples/document-preflight/design.md",
+      "bytes": 4706,
+      "sha256": "c100942e21a34712d472117caa5e012c35e97c51e23047c9a1d76d93e0837db6"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/examples/document-preflight/handoff-package.md",
+      "bytes": 4269,
+      "sha256": "fa3261ec577370d8a6f139c0a7ef1d1030c48682ed5985f735b2b0cd49eb337b"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/examples/document-preflight/README.md",
+      "bytes": 860,
+      "sha256": "bb9a3d2f3692e83a863be514092d706fbeee1b9936e1ffadcf70696d0196bf56"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/examples/reimbursement/capability-map.md",
+      "bytes": 4439,
+      "sha256": "3ee7f9720a004ff782ec89f05bcc96fc252b91f4137b4d9a97daf50609742d78"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/examples/reimbursement/code-map.md",
+      "bytes": 9212,
+      "sha256": "a089da49522aeeb14829658b48d6981c3a6e2cc41f445c473867692a85e85246"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/examples/reimbursement/current-facts-20261020.md",
+      "bytes": 3810,
+      "sha256": "8549280d71e6e1ac7d4b76f2a282e2992a57a4ebd133721f92746b2eebc92b1d"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/examples/reimbursement/integration-test.md",
+      "bytes": 3912,
+      "sha256": "5c7c6fd1a941184cf2a5a3fe69e934c049c89fc0f4b8544de8f4153133073f4d"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/examples/reimbursement/open-decisions.md",
+      "bytes": 9254,
+      "sha256": "3e9bad38fc81c16419dc8af2aec220a3c7a4f4884f5e132546d31fd5c3ab13e0"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/examples/reimbursement/README.md",
+      "bytes": 2608,
+      "sha256": "8d65ab32cbacf4d6a9c09068f8e80371f9b4f1bfaa9d1763d1b9800a84fc6de8"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/examples/reimbursement/task-agent-design.md",
+      "bytes": 4421,
+      "sha256": "b9299e4df984bcab101ce81b863646cb831063e4ff348b3beb45c750d058b9e3"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/examples/reimbursement/task-lifecycle.md",
+      "bytes": 3616,
+      "sha256": "65975fac683f1167f656333ba21b7c778e7ddbd28144a29a85e34bf37b20375c"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/examples/reimbursement/trap-history.md",
+      "bytes": 14624,
+      "sha256": "ef55fd35a58154fb0405bb1a7289653a0dc84b32a58ca055d82b23c6b5d271e1"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/NOTICE.md",
+      "bytes": 2799,
+      "sha256": "8ea362046ae5b0a3f4c48e2e79d617a522c540f69dbf7595efc95f3f8ffa3a08"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/patterns/P01.md",
+      "bytes": 4140,
+      "sha256": "1c4584a602f661459f6c9e9e3c0f4b8237e45f72ab5263dc2c39842fa589b68e"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/patterns/P02.md",
+      "bytes": 4719,
+      "sha256": "d19317f5b5d6db75c68b79eac57a9e61b1c9f90308318b8a23b0ac9e42c03f23"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/patterns/P03.md",
+      "bytes": 4727,
+      "sha256": "98da6975fc1c044a669963e74b99fbdf4204b0db1a456d5e028327af842eedb7"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/patterns/P04.md",
+      "bytes": 4598,
+      "sha256": "0f29d64afb8dd1dffc710b1d44fcae4e630f60f7b867059b2f094a03c71ace2e"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/patterns/P05.md",
+      "bytes": 5095,
+      "sha256": "5ecda3f617ad460e85dcc540bd09b80cba3bc3f4724a0881bb97fe153c03ac60"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/patterns/P06.md",
+      "bytes": 5238,
+      "sha256": "243da45953405afd377b42f8fe2483888f72ef2a416041ff4e85b7f3abc0b5d1"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/patterns/P07.md",
+      "bytes": 5332,
+      "sha256": "3ba2e9d614d3ac13c73d99e6599d7b15b1017b52884fd468b6d6ff501d5ac70e"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/patterns/P08.md",
+      "bytes": 5232,
+      "sha256": "ac4fd33a0ca9336a02fd50d5238c91ae61dadb04407d184db4fd25f6f6eacf31"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/patterns/P09.md",
+      "bytes": 5463,
+      "sha256": "a1b0558b9800ee8c4a0b1097394f9506c93fd5fdf56f120db63b280c92f80f32"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/patterns/P10.md",
+      "bytes": 4908,
+      "sha256": "cb5a1bbf48f10a3c58f0c051e7f2718152f056e36823a48e8939abc4ed3f3873"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/patterns/P11.md",
+      "bytes": 6594,
+      "sha256": "fe02f184381e8aa48c5195c25c63db89fcb33c95aad5d9ff5f0fea013aa04935"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/patterns/P12.md",
+      "bytes": 5829,
+      "sha256": "674cb861c22e71561cac1f5838d0e2b17dc0220752755bc5da0424d9b9b042dd"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/patterns/P13.md",
+      "bytes": 4236,
+      "sha256": "5d1d418bb6d396bf7ee17c682dc98d50ce64853ceae35a9c4ef6b0c9be797f93"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/patterns/P14.md",
+      "bytes": 4000,
+      "sha256": "a55b84af41887fc18a0d74396f44bb357dff3669d1c4da7adc5082df6a7d0aed"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/patterns/README.md",
+      "bytes": 3185,
+      "sha256": "84b03833aa37cbac050782331e2a07b849e11d717cda32660dceca2bc8c4df60"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/prompts/implementer.md",
+      "bytes": 5212,
+      "sha256": "bcf051e7ba4da8ffdf60fd647d401bb0ba9f4d5af652457dd4f02d6db391bf8c"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/prompts/re-review.md",
+      "bytes": 3426,
+      "sha256": "61d524afe4f479c3e2c8bce64021437bb8c74a4b69d74b131ea0f36d8ec3b4a1"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/prompts/reviewer.md",
+      "bytes": 5721,
+      "sha256": "57f6b41674e640bb21703402749eeb79da8bc215d458b56547614de280bb5138"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/README.md",
+      "bytes": 7381,
+      "sha256": "796d41d1be19c674affc8b560a6c7a98e6e46f64d4e49e3b314d9ec050cb774f"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/references/authority-levels.md",
+      "bytes": 4263,
+      "sha256": "80488ba8c04d02f74c2f5e8c111a629e48e0714c478d0d24e056a1b11ab4c5f4"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/references/complexity-levels.md",
+      "bytes": 4413,
+      "sha256": "13604bf8325eb27516e5948bf3259d7a43675b8377c45914e66544c2fe83502e"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/references/eight-step-template-map.md",
+      "bytes": 1878,
+      "sha256": "9f5223cc6f5603333193ab572f72e10f6ffce62fa84959aedb3516b29db6f309"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/references/identity-and-discovery.md",
+      "bytes": 3540,
+      "sha256": "b0c8ef6a8b9d33bfb8ce43f7adfec30df1fddd91a418c99fa7ae2c77ef62895e"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/references/method-evaluation.md",
+      "bytes": 5854,
+      "sha256": "c3c43f6eae0aa7938db832aec95bc41c91ca3a2f0b2aea4c6386807cf9702f30"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/references/methodology.md",
+      "bytes": 10805,
+      "sha256": "49116a1d2ba85bad02eaae943e31aff8eabe5f1fadc714b064b3c3c5e13e2140"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/references/output-evidence-rules.md",
+      "bytes": 3097,
+      "sha256": "33bb29f9e78a1470de789e21e55a3e75c67e91fc4c7f5f2775aac4a66ccfa167"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/references/platform-readiness.md",
+      "bytes": 3192,
+      "sha256": "ef9fe7398fa1370f9880efa48c6e7b19e8ecd08f26603598ac2a5f9d1435a92e"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/references/preflight-and-proof.md",
+      "bytes": 3178,
+      "sha256": "1cdda5b01d2f73abb59e8e9f1b5f675aa2974471f00b524b9915622e2d9a2b15"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/references/red-flags.md",
+      "bytes": 7657,
+      "sha256": "5368b094f29a8f33eb133fdb42c1e0d56ab19b2e64dfe4bcfb880eb45159998c"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/references/reuse-inventory.md",
+      "bytes": 6497,
+      "sha256": "e697c9d6858f962856d2d9676b5a59dd4b512627be9fdd1444497553434b9aab"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/references/task-agent-architecture.md",
+      "bytes": 2901,
+      "sha256": "6cee3b4daffd1bfcd288d5c292903adfd6ace6ea56f9ebfbb7f0b52efeea95b2"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/references/usage-tracks.md",
+      "bytes": 2043,
+      "sha256": "856a7324fa585c8c8dc60d6aef516652750e69e17b7d7c7d4e69d7d7cd5fa237"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/references/validation-levels.md",
+      "bytes": 2282,
+      "sha256": "d882c47d8e04171c5ee27d64e1a0dcf56824be52aea058735db2a9596e044986"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/schemas.json",
+      "bytes": 330,
+      "sha256": "88168b1b2012921fab049cf4310800cc1652c4f594269c97ad0cd0edd417de87"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/SKILL.md",
+      "bytes": 7949,
+      "sha256": "86b1fea5958eada08e33ab78b121fc269530bccd057163f57ae49d4202cfc949"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/skills/acceptance.md",
+      "bytes": 8147,
+      "sha256": "f901ff29ce665aeef4e836eb5b902872275aa54cd98b1191c349e7a0c072de83"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/skills/agent-build-and-integration.md",
+      "bytes": 4892,
+      "sha256": "52130d62ef7208438883b3b707c4afdec0b3c8a66ef1893972cd11816a6ce5ee"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/skills/brainstorming.md",
+      "bytes": 9206,
+      "sha256": "9507f2622cebd67a43aaee862f1ca8f1f3e3acf9dc92bdd757fa84a276b7416b"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/skills/capability-composition.md",
+      "bytes": 2738,
+      "sha256": "36c4e9999516ebf1a2ec3327e61f4cbb7799cf2c145d082015751b14a40f9dd9"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/skills/design.md",
+      "bytes": 1961,
+      "sha256": "5329e7f92df5102f6760ca78f0093a348770375b2e0ed5b6496fafbe689768ae"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/skills/execution.md",
+      "bytes": 8320,
+      "sha256": "7db7f30a1ec8844dd6a8e2a09ade57c0c7a742aab5debf7ccfac91d4f6608ddd"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/skills/implementation-path.md",
+      "bytes": 2139,
+      "sha256": "4122976c4646b108ad4f0e17eaf113ffdc5a9d49135658521dadcf00552bbac7"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/skills/implementation-plan.md",
+      "bytes": 9043,
+      "sha256": "63e7179571a0d32b82ccffa5e2c46b5f2f63a5093eb2d384d5189918baa6b690"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/skills/method-review.md",
+      "bytes": 4425,
+      "sha256": "f92cc660cb11866ea4d25a5697bd77a4de70c0e61fa98a8b793d146e9a1b51c4"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/skills/pattern-selection.md",
+      "bytes": 6830,
+      "sha256": "540309d058b2ed8f77b1219c89e08d0bede71b84f8211bfa66c5cf5ff738fede"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/skills/task-agent-design.md",
+      "bytes": 10195,
+      "sha256": "1fabf3f80f1618942a24380999b02b386b8abeb5e4ac3beb7b3cfd52319ed9a5"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/skills/verification.md",
+      "bytes": 5507,
+      "sha256": "37bb2541747d8a1e8b7d1e68257d9dfb383289b1a7bcda1a13d81285fd3c14c2"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/templates/acceptance.md",
+      "bytes": 3582,
+      "sha256": "bd898a3c5b453c4752d89362570a386b8281367db05bf50ddfa3377d71f3631f"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/templates/capability-map.md",
+      "bytes": 1839,
+      "sha256": "573da098706adecf720e66e5c046a9783b0440ea9cca72333f240ffe6040d78e"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/templates/design.md",
+      "bytes": 2169,
+      "sha256": "522335544a31e75215f11ebfb34e59ba701675cfd8ea1d7f1e30be214cd5ddf9"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/templates/gates.md",
+      "bytes": 1268,
+      "sha256": "49849ee61135ead7d5c2629b2abb3e43c7970fa47e0f064e2e47537d24900352"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/templates/handoff-package.md",
+      "bytes": 3734,
+      "sha256": "7ae5df306dabc87a26f1d0c5f504db3e86af880b7f5b425827aa58a745281060"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/templates/implementation-plan.md",
+      "bytes": 2965,
+      "sha256": "b6e38c0b726edc1f2cb8968c4df06f3e15ac87fccedb908124aaa0653bc7617d"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/templates/integration-test.md",
+      "bytes": 2801,
+      "sha256": "78494db8d5800f90197cf033964fa5b0e65afdf3cba0bf0d40079818fb599272"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/templates/invariant-tests.md",
+      "bytes": 12829,
+      "sha256": "519da047fc5ef329d3f79cd18b27d32c6b54267d8c993ce7794aff3de95c297b"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/templates/ledger.md",
+      "bytes": 1690,
+      "sha256": "6930826f0bd72eecb3fa6bf9a2c3f50f0f1b942406c60263cf0fd2cacf6c532e"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/templates/method-evaluation.md",
+      "bytes": 2407,
+      "sha256": "6e0d528c64996f6b3513f6e3b626bd86d9340dfe6de2d620cceca7992e4a7f4e"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/templates/open-decisions.md",
+      "bytes": 2629,
+      "sha256": "180c80aa273c95202e08d45ae7681f02f6fcca4a2761014b090ac4b12b4ebc04"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/templates/progress-ledger.md",
+      "bytes": 1132,
+      "sha256": "a50c4ace3064cc6648a799afb4a269d04f33a18c444b74d8d40e4784755532e6"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/templates/task-agent-design.md",
+      "bytes": 3827,
+      "sha256": "f0fb25f982caea11a998eb6b943d9031ec7c8c2d81e101723d933301e575ae01"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/templates/task-lifecycle.md",
+      "bytes": 1385,
+      "sha256": "4df25339df22807d90d08a465f88fcd8c40560ffd96936fc9ab276c338d562a9"
+    },
+    {
+      "path": "marketplace/skills/649754b641ea/VERSION",
+      "bytes": 6,
+      "sha256": "a0ad50640139a524f86591157145bf1d4674ea9c065bfea21558f0f7b04430c8"
     },
     {
       "path": "marketplace/skills/6743aa0797a2/_meta.json",
@@ -3014,8 +3444,8 @@
     },
     {
       "path": "marketplace/skills/6ba6255ee930/_meta.json",
-      "bytes": 73,
-      "sha256": "11fd4465787ae222e8f5f3eba2c3a2693d3c006e2a2bf76ed5de4a490bcd9f53"
+      "bytes": 64,
+      "sha256": "4de6c74359f4b98c89370240bb68620f5a0358d85e29d395567f6cd88eb6c281"
     },
     {
       "path": "marketplace/skills/6ba6255ee930/agents/openai.yaml",
@@ -3109,8 +3539,8 @@
     },
     {
       "path": "marketplace/skills/6c5609e76cf0/_meta.json",
-      "bytes": 73,
-      "sha256": "11fd4465787ae222e8f5f3eba2c3a2693d3c006e2a2bf76ed5de4a490bcd9f53"
+      "bytes": 64,
+      "sha256": "4de6c74359f4b98c89370240bb68620f5a0358d85e29d395567f6cd88eb6c281"
     },
     {
       "path": "marketplace/skills/6c5609e76cf0/agents/openai.yaml",
@@ -3204,8 +3634,8 @@
     },
     {
       "path": "marketplace/skills/7432875f93bf/_meta.json",
-      "bytes": 73,
-      "sha256": "11fd4465787ae222e8f5f3eba2c3a2693d3c006e2a2bf76ed5de4a490bcd9f53"
+      "bytes": 64,
+      "sha256": "4de6c74359f4b98c89370240bb68620f5a0358d85e29d395567f6cd88eb6c281"
     },
     {
       "path": "marketplace/skills/7432875f93bf/agents/openai.yaml",
@@ -3299,8 +3729,8 @@
     },
     {
       "path": "marketplace/skills/78967e9cfe10/_meta.json",
-      "bytes": 73,
-      "sha256": "11fd4465787ae222e8f5f3eba2c3a2693d3c006e2a2bf76ed5de4a490bcd9f53"
+      "bytes": 64,
+      "sha256": "4de6c74359f4b98c89370240bb68620f5a0358d85e29d395567f6cd88eb6c281"
     },
     {
       "path": "marketplace/skills/78967e9cfe10/agents/openai.yaml",
@@ -3484,8 +3914,8 @@
     },
     {
       "path": "marketplace/skills/86cea925e282/_meta.json",
-      "bytes": 73,
-      "sha256": "11fd4465787ae222e8f5f3eba2c3a2693d3c006e2a2bf76ed5de4a490bcd9f53"
+      "bytes": 64,
+      "sha256": "4de6c74359f4b98c89370240bb68620f5a0358d85e29d395567f6cd88eb6c281"
     },
     {
       "path": "marketplace/skills/86cea925e282/agents/openai.yaml",
@@ -3759,8 +4189,8 @@
     },
     {
       "path": "marketplace/skills/8f090a1b0c27/_meta.json",
-      "bytes": 73,
-      "sha256": "11fd4465787ae222e8f5f3eba2c3a2693d3c006e2a2bf76ed5de4a490bcd9f53"
+      "bytes": 64,
+      "sha256": "4de6c74359f4b98c89370240bb68620f5a0358d85e29d395567f6cd88eb6c281"
     },
     {
       "path": "marketplace/skills/8f090a1b0c27/agents/openai.yaml",
@@ -3854,8 +4284,8 @@
     },
     {
       "path": "marketplace/skills/90da4ae1fac4/_meta.json",
-      "bytes": 73,
-      "sha256": "11fd4465787ae222e8f5f3eba2c3a2693d3c006e2a2bf76ed5de4a490bcd9f53"
+      "bytes": 64,
+      "sha256": "4de6c74359f4b98c89370240bb68620f5a0358d85e29d395567f6cd88eb6c281"
     },
     {
       "path": "marketplace/skills/90da4ae1fac4/agents/openai.yaml",
@@ -3949,8 +4379,8 @@
     },
     {
       "path": "marketplace/skills/93d7b28fb6b4/_meta.json",
-      "bytes": 73,
-      "sha256": "11fd4465787ae222e8f5f3eba2c3a2693d3c006e2a2bf76ed5de4a490bcd9f53"
+      "bytes": 64,
+      "sha256": "4de6c74359f4b98c89370240bb68620f5a0358d85e29d395567f6cd88eb6c281"
     },
     {
       "path": "marketplace/skills/93d7b28fb6b4/agents/openai.yaml",
@@ -4044,8 +4474,8 @@
     },
     {
       "path": "marketplace/skills/98e6c144f229/_meta.json",
-      "bytes": 73,
-      "sha256": "11fd4465787ae222e8f5f3eba2c3a2693d3c006e2a2bf76ed5de4a490bcd9f53"
+      "bytes": 64,
+      "sha256": "4de6c74359f4b98c89370240bb68620f5a0358d85e29d395567f6cd88eb6c281"
     },
     {
       "path": "marketplace/skills/98e6c144f229/agents/openai.yaml",
@@ -4139,8 +4569,8 @@
     },
     {
       "path": "marketplace/skills/991ac94fc4e1/_meta.json",
-      "bytes": 73,
-      "sha256": "11fd4465787ae222e8f5f3eba2c3a2693d3c006e2a2bf76ed5de4a490bcd9f53"
+      "bytes": 64,
+      "sha256": "4de6c74359f4b98c89370240bb68620f5a0358d85e29d395567f6cd88eb6c281"
     },
     {
       "path": "marketplace/skills/991ac94fc4e1/agents/openai.yaml",
@@ -4234,8 +4664,8 @@
     },
     {
       "path": "marketplace/skills/9a2bc04da822/_meta.json",
-      "bytes": 73,
-      "sha256": "11fd4465787ae222e8f5f3eba2c3a2693d3c006e2a2bf76ed5de4a490bcd9f53"
+      "bytes": 64,
+      "sha256": "4de6c74359f4b98c89370240bb68620f5a0358d85e29d395567f6cd88eb6c281"
     },
     {
       "path": "marketplace/skills/9a2bc04da822/agents/openai.yaml",
@@ -4629,8 +5059,8 @@
     },
     {
       "path": "marketplace/skills/a827416958f6/_meta.json",
-      "bytes": 73,
-      "sha256": "11fd4465787ae222e8f5f3eba2c3a2693d3c006e2a2bf76ed5de4a490bcd9f53"
+      "bytes": 64,
+      "sha256": "4de6c74359f4b98c89370240bb68620f5a0358d85e29d395567f6cd88eb6c281"
     },
     {
       "path": "marketplace/skills/a827416958f6/agents/openai.yaml",
@@ -4724,8 +5154,8 @@
     },
     {
       "path": "marketplace/skills/a988c001dc65/_meta.json",
-      "bytes": 73,
-      "sha256": "11fd4465787ae222e8f5f3eba2c3a2693d3c006e2a2bf76ed5de4a490bcd9f53"
+      "bytes": 64,
+      "sha256": "4de6c74359f4b98c89370240bb68620f5a0358d85e29d395567f6cd88eb6c281"
     },
     {
       "path": "marketplace/skills/a988c001dc65/agents/openai.yaml",
@@ -4819,8 +5249,8 @@
     },
     {
       "path": "marketplace/skills/aef5bf07573f/_meta.json",
-      "bytes": 73,
-      "sha256": "11fd4465787ae222e8f5f3eba2c3a2693d3c006e2a2bf76ed5de4a490bcd9f53"
+      "bytes": 64,
+      "sha256": "4de6c74359f4b98c89370240bb68620f5a0358d85e29d395567f6cd88eb6c281"
     },
     {
       "path": "marketplace/skills/aef5bf07573f/agents/openai.yaml",
@@ -4914,8 +5344,8 @@
     },
     {
       "path": "marketplace/skills/afae324569e2/_meta.json",
-      "bytes": 73,
-      "sha256": "11fd4465787ae222e8f5f3eba2c3a2693d3c006e2a2bf76ed5de4a490bcd9f53"
+      "bytes": 64,
+      "sha256": "4de6c74359f4b98c89370240bb68620f5a0358d85e29d395567f6cd88eb6c281"
     },
     {
       "path": "marketplace/skills/afae324569e2/agents/openai.yaml",
@@ -5009,8 +5439,8 @@
     },
     {
       "path": "marketplace/skills/bc0be37d6755/_meta.json",
-      "bytes": 73,
-      "sha256": "11fd4465787ae222e8f5f3eba2c3a2693d3c006e2a2bf76ed5de4a490bcd9f53"
+      "bytes": 64,
+      "sha256": "4de6c74359f4b98c89370240bb68620f5a0358d85e29d395567f6cd88eb6c281"
     },
     {
       "path": "marketplace/skills/bc0be37d6755/agents/openai.yaml",
@@ -5104,8 +5534,8 @@
     },
     {
       "path": "marketplace/skills/c07c2cab295d/_meta.json",
-      "bytes": 73,
-      "sha256": "11fd4465787ae222e8f5f3eba2c3a2693d3c006e2a2bf76ed5de4a490bcd9f53"
+      "bytes": 64,
+      "sha256": "4de6c74359f4b98c89370240bb68620f5a0358d85e29d395567f6cd88eb6c281"
     },
     {
       "path": "marketplace/skills/c07c2cab295d/agents/openai.yaml",
@@ -5269,8 +5699,8 @@
     },
     {
       "path": "marketplace/skills/c65fa3eae763/_meta.json",
-      "bytes": 73,
-      "sha256": "11fd4465787ae222e8f5f3eba2c3a2693d3c006e2a2bf76ed5de4a490bcd9f53"
+      "bytes": 64,
+      "sha256": "4de6c74359f4b98c89370240bb68620f5a0358d85e29d395567f6cd88eb6c281"
     },
     {
       "path": "marketplace/skills/c65fa3eae763/agents/openai.yaml",
@@ -5364,8 +5794,8 @@
     },
     {
       "path": "marketplace/skills/d3d406dffdbc/_meta.json",
-      "bytes": 73,
-      "sha256": "11fd4465787ae222e8f5f3eba2c3a2693d3c006e2a2bf76ed5de4a490bcd9f53"
+      "bytes": 64,
+      "sha256": "4de6c74359f4b98c89370240bb68620f5a0358d85e29d395567f6cd88eb6c281"
     },
     {
       "path": "marketplace/skills/d3d406dffdbc/agents/openai.yaml",
@@ -5459,8 +5889,8 @@
     },
     {
       "path": "marketplace/skills/d5041e397e79/_meta.json",
-      "bytes": 73,
-      "sha256": "11fd4465787ae222e8f5f3eba2c3a2693d3c006e2a2bf76ed5de4a490bcd9f53"
+      "bytes": 64,
+      "sha256": "4de6c74359f4b98c89370240bb68620f5a0358d85e29d395567f6cd88eb6c281"
     },
     {
       "path": "marketplace/skills/d5041e397e79/agents/openai.yaml",
@@ -5554,8 +5984,8 @@
     },
     {
       "path": "marketplace/skills/d5d2fb6337fb/_meta.json",
-      "bytes": 73,
-      "sha256": "11fd4465787ae222e8f5f3eba2c3a2693d3c006e2a2bf76ed5de4a490bcd9f53"
+      "bytes": 64,
+      "sha256": "4de6c74359f4b98c89370240bb68620f5a0358d85e29d395567f6cd88eb6c281"
     },
     {
       "path": "marketplace/skills/d5d2fb6337fb/agents/openai.yaml",
@@ -5649,8 +6079,8 @@
     },
     {
       "path": "marketplace/skills/e117a4a3afef/_meta.json",
-      "bytes": 73,
-      "sha256": "11fd4465787ae222e8f5f3eba2c3a2693d3c006e2a2bf76ed5de4a490bcd9f53"
+      "bytes": 64,
+      "sha256": "4de6c74359f4b98c89370240bb68620f5a0358d85e29d395567f6cd88eb6c281"
     },
     {
       "path": "marketplace/skills/e117a4a3afef/agents/openai.yaml",
@@ -5744,8 +6174,8 @@
     },
     {
       "path": "marketplace/skills/e12403164f5f/_meta.json",
-      "bytes": 73,
-      "sha256": "11fd4465787ae222e8f5f3eba2c3a2693d3c006e2a2bf76ed5de4a490bcd9f53"
+      "bytes": 64,
+      "sha256": "4de6c74359f4b98c89370240bb68620f5a0358d85e29d395567f6cd88eb6c281"
     },
     {
       "path": "marketplace/skills/e12403164f5f/agents/openai.yaml",
@@ -6124,8 +6554,8 @@
     },
     {
       "path": "marketplace/skills/ffaad9705891/_meta.json",
-      "bytes": 73,
-      "sha256": "11fd4465787ae222e8f5f3eba2c3a2693d3c006e2a2bf76ed5de4a490bcd9f53"
+      "bytes": 64,
+      "sha256": "4de6c74359f4b98c89370240bb68620f5a0358d85e29d395567f6cd88eb6c281"
     },
     {
       "path": "marketplace/skills/ffaad9705891/agents/openai.yaml",
@@ -6219,8 +6649,8 @@
     },
     {
       "path": "system/skills/_system.json",
-      "bytes": 660,
-      "sha256": "c6612957fc37bd6a44089944b6e7a565c2e766a344a569f24e4b3766e5dbaff3"
+      "bytes": 661,
+      "sha256": "2171eb2d0840d0efba2fc84b3112059b9b28bd95accd38dc83a659b529a2a6f3"
     },
     {
       "path": "system/skills/agent-creator/_meta.json",
@@ -6335,7 +6765,7 @@
     {
       "path": "system/skills/personal-ontology-candidate-builder/_meta.json",
       "bytes": 64,
-      "sha256": "b1b7fe0154854da2a048e38acd8eebb02b50cb3787bb59d31533c0a89d6a8486"
+      "sha256": "f1bb467670b72aa6312843d73580aa4b0e359e12300e6c0d38750ad2f58556c5"
     },
     {
       "path": "system/skills/personal-ontology-candidate-builder/agents/openai.yaml",
@@ -6399,8 +6829,8 @@
     },
     {
       "path": "system/skills/personal-ontology-candidate-builder/references/kstar-evolution.md",
-      "bytes": 2599,
-      "sha256": "4995abde99d66aff4001574c4b22bc340a3e5a12256e7162eea7a1a890e0227b"
+      "bytes": 3955,
+      "sha256": "d879ccf7d7f964fd599dd7df2b8dfefbc7c8e1f59955c8f51e2405c2934d961b"
     },
     {
       "path": "system/skills/personal-ontology-candidate-builder/references/ontology-mapping.md",
@@ -6476,7 +6906,7 @@
       },
       {
         "id": "personal-ontology-candidate-builder",
-        "update_at": 1785980806790
+        "update_at": 1794441600000
       },
       {
         "id": "skill-creator",
@@ -6487,10 +6917,10 @@
       {
         "id": "0fdb4da8a080",
         "name": "PRD一致性检查Agent",
-        "version": "0.2.0-review.1",
+        "version": "0.2.1",
         "icon": "target",
         "color": "violet",
-        "updated_at": "2026-08-17T00:00:00",
+        "updated_at": "2026-12-01T00:00:00",
         "skill_list": [
           "577787fb975e",
           "7432875f93bf"
@@ -6503,7 +6933,7 @@
         "version": "1.0.0",
         "icon": "search",
         "color": "violet",
-        "updated_at": "2026-08-17T00:00:00",
+        "updated_at": "2026-12-01T00:00:00",
         "skill_list": [
           "79943922f937",
           "a5c864d6b267"
@@ -6526,7 +6956,7 @@
         "version": "1.0.0",
         "icon": "pen",
         "color": "violet",
-        "updated_at": "2026-08-17T00:00:00",
+        "updated_at": "2026-12-01T00:00:00",
         "skill_list": [
           "02d958231673",
           "8ac59333bc31"
@@ -6536,10 +6966,10 @@
       {
         "id": "2ec891859db3",
         "name": "文档一致性检查Agent",
-        "version": "0.2.0-review.1",
+        "version": "0.2.1",
         "icon": "doc",
         "color": "emerald",
-        "updated_at": "2026-08-17T00:00:00",
+        "updated_at": "2026-12-01T00:00:00",
         "skill_list": [
           "06d69ee5f1bc",
           "d5d2fb6337fb"
@@ -6549,10 +6979,10 @@
       {
         "id": "36cb9c97ac31",
         "name": "代码库探索Agent",
-        "version": "0.2.0-review.1",
+        "version": "0.2.1",
         "icon": "compass",
         "color": "sky",
-        "updated_at": "2026-08-17T00:00:00",
+        "updated_at": "2026-12-01T00:00:00",
         "skill_list": [
           "93d7b28fb6b4",
           "d3d406dffdbc"
@@ -6562,10 +6992,10 @@
       {
         "id": "37054bcc1740",
         "name": "文献综述Agent",
-        "version": "0.2.0-review.1",
+        "version": "0.2.1",
         "icon": "book",
         "color": "emerald",
-        "updated_at": "2026-08-17T00:00:00",
+        "updated_at": "2026-12-01T00:00:00",
         "skill_list": [
           "2b7f7c8621d5",
           "6c5609e76cf0"
@@ -6575,10 +7005,10 @@
       {
         "id": "373f22475ab4",
         "name": "解决方案草案Agent",
-        "version": "0.2.0-review.1",
+        "version": "0.2.1",
         "icon": "clipboard",
         "color": "gold",
-        "updated_at": "2026-08-17T00:00:00",
+        "updated_at": "2026-12-01T00:00:00",
         "skill_list": [
           "464e3f3416cf",
           "90da4ae1fac4",
@@ -6589,10 +7019,10 @@
       {
         "id": "39f682807819",
         "name": "周度状态Agent",
-        "version": "0.2.0-review.1",
+        "version": "0.2.1",
         "icon": "activity",
         "color": "gold",
-        "updated_at": "2026-08-17T00:00:00",
+        "updated_at": "2026-12-01T00:00:00",
         "skill_list": [
           "0d95910c7f2f",
           "4334030f8314"
@@ -6602,10 +7032,10 @@
       {
         "id": "3bf780cd23be",
         "name": "学习研究Agent",
-        "version": "0.2.0-review.1",
+        "version": "0.2.1",
         "icon": "brain",
         "color": "sky",
-        "updated_at": "2026-08-17T00:00:00",
+        "updated_at": "2026-12-01T00:00:00",
         "skill_list": [
           "0e847fc8685e",
           "aef5bf07573f"
@@ -6615,10 +7045,10 @@
       {
         "id": "54f102b6c1ee",
         "name": "学习计划Agent",
-        "version": "0.2.0-review.1",
+        "version": "0.2.1",
         "icon": "graduation-cap",
         "color": "sky",
-        "updated_at": "2026-08-17T00:00:00",
+        "updated_at": "2026-12-01T00:00:00",
         "skill_list": [
           "4a8054f512e9",
           "4bb1813c8335"
@@ -6628,10 +7058,10 @@
       {
         "id": "57f6f828af9f",
         "name": "研究设计评审Agent",
-        "version": "0.2.0-review.1",
+        "version": "0.2.1",
         "icon": "atom",
         "color": "emerald",
-        "updated_at": "2026-08-17T00:00:00",
+        "updated_at": "2026-12-01T00:00:00",
         "skill_list": [
           "2b7f7c8621d5",
           "4ff31e1cab6f"
@@ -6641,10 +7071,10 @@
       {
         "id": "5a5fe1598ed0",
         "name": "练习反馈Agent",
-        "version": "0.2.0-review.1",
+        "version": "0.2.1",
         "icon": "star",
         "color": "sky",
-        "updated_at": "2026-08-17T00:00:00",
+        "updated_at": "2026-12-01T00:00:00",
         "skill_list": [
           "0e847fc8685e",
           "3def7f0eb34a"
@@ -6654,10 +7084,10 @@
       {
         "id": "662cb1c1de2c",
         "name": "项目风险扫描Agent",
-        "version": "0.2.0-review.1",
+        "version": "0.2.1",
         "icon": "flame",
         "color": "gold",
-        "updated_at": "2026-08-17T00:00:00",
+        "updated_at": "2026-12-01T00:00:00",
         "skill_list": [
           "181e249741e9",
           "9a2bc04da822"
@@ -6667,10 +7097,10 @@
       {
         "id": "736cc1ac94b4",
         "name": "客户Context Agent",
-        "version": "0.2.0-review.1",
+        "version": "0.2.1",
         "icon": "archive",
         "color": "gold",
-        "updated_at": "2026-08-17T00:00:00",
+        "updated_at": "2026-12-01T00:00:00",
         "skill_list": [
           "058e3bb57bf5",
           "c65fa3eae763"
@@ -6695,10 +7125,10 @@
       {
         "id": "78ef7f901e81",
         "name": "招聘评估缺口Agent",
-        "version": "0.2.0-review.1",
+        "version": "0.2.1",
         "icon": "users",
         "color": "rose",
-        "updated_at": "2026-08-17T00:00:00",
+        "updated_at": "2026-12-01T00:00:00",
         "skill_list": [
           "78967e9cfe10",
           "98e6c144f229",
@@ -6709,10 +7139,10 @@
       {
         "id": "7c3138523589",
         "name": "竞品研究Agent",
-        "version": "0.2.0-review.1",
+        "version": "0.2.1",
         "icon": "sparkle",
         "color": "violet",
-        "updated_at": "2026-08-17T00:00:00",
+        "updated_at": "2026-12-01T00:00:00",
         "skill_list": [
           "afae324569e2"
         ],
@@ -6721,10 +7151,10 @@
       {
         "id": "7ece3121592e",
         "name": "集成验证Agent",
-        "version": "0.2.0-review.1",
+        "version": "0.2.1",
         "icon": "git-pull-request",
         "color": "sky",
-        "updated_at": "2026-08-17T00:00:00",
+        "updated_at": "2026-12-01T00:00:00",
         "skill_list": [
           "058e3bb57bf5",
           "90da4ae1fac4",
@@ -6735,10 +7165,10 @@
       {
         "id": "876218dd6c3f",
         "name": "代码质量评审Agent",
-        "version": "0.2.0-review.1",
+        "version": "0.2.1",
         "icon": "bulb",
         "color": "sky",
-        "updated_at": "2026-08-17T00:00:00",
+        "updated_at": "2026-12-01T00:00:00",
         "skill_list": [
           "6ba6255ee930",
           "991ac94fc4e1"
@@ -6748,10 +7178,10 @@
       {
         "id": "8dcba242d360",
         "name": "客户需求评估Agent",
-        "version": "0.2.0-review.1",
+        "version": "0.2.1",
         "icon": "presentation",
         "color": "violet",
-        "updated_at": "2026-08-17T00:00:00",
+        "updated_at": "2026-12-01T00:00:00",
         "skill_list": [
           "5a131fa3f845",
           "7432875f93bf",
@@ -6762,10 +7192,10 @@
       {
         "id": "9099ea65848a",
         "name": "测试运行Agent",
-        "version": "0.2.0-review.1",
+        "version": "0.2.1",
         "icon": "rocket",
         "color": "sky",
-        "updated_at": "2026-08-17T00:00:00",
+        "updated_at": "2026-12-01T00:00:00",
         "skill_list": [
           "991ac94fc4e1",
           "a988c001dc65"
@@ -6775,10 +7205,10 @@
       {
         "id": "9a26f9f2336d",
         "name": "文档来源探索Agent",
-        "version": "0.2.0-review.1",
+        "version": "0.2.1",
         "icon": "book-open",
         "color": "emerald",
-        "updated_at": "2026-08-17T00:00:00",
+        "updated_at": "2026-12-01T00:00:00",
         "skill_list": [
           "13ac643c3ef9",
           "c07c2cab295d"
@@ -6788,10 +7218,10 @@
       {
         "id": "a0aaf36d3c37",
         "name": "简历批量解析Agent",
-        "version": "0.2.0-review.1",
+        "version": "0.2.1",
         "icon": "image",
         "color": "rose",
-        "updated_at": "2026-08-17T00:00:00",
+        "updated_at": "2026-12-01T00:00:00",
         "skill_list": [
           "8f090a1b0c27",
           "e117a4a3afef"
@@ -6801,10 +7231,10 @@
       {
         "id": "a37e8dbcc57e",
         "name": "引文核验Agent",
-        "version": "0.2.0-review.1",
+        "version": "0.2.1",
         "icon": "scale",
         "color": "emerald",
-        "updated_at": "2026-08-17T00:00:00",
+        "updated_at": "2026-12-01T00:00:00",
         "skill_list": [
           "6c5609e76cf0",
           "86cea925e282"
@@ -6817,7 +7247,7 @@
         "version": "1.0.0",
         "icon": "chart",
         "color": "violet",
-        "updated_at": "2026-08-17T00:00:00",
+        "updated_at": "2026-12-01T00:00:00",
         "skill_list": [
           "a31023dd51a0"
         ],
@@ -6874,10 +7304,10 @@
       {
         "id": "c0e5a377b91c",
         "name": "项目计划Agent",
-        "version": "0.2.0-review.1",
+        "version": "0.2.1",
         "icon": "flag",
         "color": "gold",
-        "updated_at": "2026-08-17T00:00:00",
+        "updated_at": "2026-12-01T00:00:00",
         "skill_list": [
           "15af984d02a5",
           "181e249741e9"
@@ -6919,10 +7349,10 @@
       {
         "id": "fb836f8b51ca",
         "name": "候选人对比Agent",
-        "version": "0.2.0-review.1",
+        "version": "0.2.1",
         "icon": "compare",
         "color": "rose",
-        "updated_at": "2026-08-17T00:00:00",
+        "updated_at": "2026-12-01T00:00:00",
         "skill_list": [
           "8f090a1b0c27",
           "d5041e397e79",
@@ -6933,10 +7363,10 @@
       {
         "id": "fce0f5110ab2",
         "name": "文档变更影响Agent",
-        "version": "0.2.0-review.1",
+        "version": "0.2.1",
         "icon": "wrench",
         "color": "emerald",
-        "updated_at": "2026-08-17T00:00:00",
+        "updated_at": "2026-12-01T00:00:00",
         "skill_list": [
           "13ac643c3ef9",
           "ffaad9705891"
@@ -6954,104 +7384,116 @@
       {
         "id": "058e3bb57bf5",
         "name": "integration-map",
-        "version": "0.2.1-review.3",
-        "updated_at": "2026-08-11T00:00:00"
+        "version": "0.2.2",
+        "updated_at": "2026-12-01T00:00:00"
       },
       {
         "id": "06d69ee5f1bc",
         "name": "terminology",
-        "version": "0.2.1-review.3",
-        "updated_at": "2026-08-11T00:00:00"
+        "version": "0.2.2",
+        "updated_at": "2026-12-01T00:00:00"
       },
       {
         "id": "0d95910c7f2f",
         "name": "meeting-actions",
-        "version": "0.2.1-review.3",
-        "updated_at": "2026-08-11T00:00:00"
+        "version": "0.2.2",
+        "updated_at": "2026-12-01T00:00:00"
       },
       {
         "id": "0e847fc8685e",
         "name": "guided-learning",
-        "version": "0.2.1-review.3",
-        "updated_at": "2026-08-11T00:00:00"
+        "version": "0.2.2",
+        "updated_at": "2026-12-01T00:00:00"
       },
       {
         "id": "13ac643c3ef9",
         "name": "source-extraction",
-        "version": "0.2.1-review.3",
-        "updated_at": "2026-08-11T00:00:00"
+        "version": "0.2.2",
+        "updated_at": "2026-12-01T00:00:00"
       },
       {
         "id": "15af984d02a5",
         "name": "scope-wbs",
-        "version": "0.2.1-review.3",
-        "updated_at": "2026-08-11T00:00:00"
+        "version": "0.2.2",
+        "updated_at": "2026-12-01T00:00:00"
       },
       {
         "id": "17b2d5e85d87",
         "name": "reproducibility",
-        "version": "0.2.1-review.3",
-        "updated_at": "2026-08-11T00:00:00"
+        "version": "0.2.2",
+        "updated_at": "2026-12-01T00:00:00"
       },
       {
         "id": "181e249741e9",
         "name": "milestone-plan",
-        "version": "0.2.1-review.3",
-        "updated_at": "2026-08-11T00:00:00"
+        "version": "0.2.2",
+        "updated_at": "2026-12-01T00:00:00"
       },
       {
         "id": "2b7f7c8621d5",
         "name": "question-refinement",
-        "version": "0.2.1-review.3",
-        "updated_at": "2026-08-11T00:00:00"
+        "version": "0.2.2",
+        "updated_at": "2026-12-01T00:00:00"
+      },
+      {
+        "id": "39fc950a4b2e",
+        "name": "release-audit",
+        "version": "1.0.0",
+        "updated_at": "2026-11-23T00:00:00+08:00"
       },
       {
         "id": "3def7f0eb34a",
         "name": "weekly-review",
-        "version": "0.2.1-review.3",
-        "updated_at": "2026-08-11T00:00:00"
+        "version": "0.2.2",
+        "updated_at": "2026-12-01T00:00:00"
       },
       {
         "id": "4334030f8314",
         "name": "status-review",
-        "version": "0.2.1-review.3",
-        "updated_at": "2026-08-11T00:00:00"
+        "version": "0.2.2",
+        "updated_at": "2026-12-01T00:00:00"
       },
       {
         "id": "464e3f3416cf",
         "name": "solution-design",
-        "version": "0.2.1-review.3",
-        "updated_at": "2026-08-11T00:00:00"
+        "version": "0.2.2",
+        "updated_at": "2026-12-01T00:00:00"
       },
       {
         "id": "4a8054f512e9",
         "name": "daily-priority",
-        "version": "0.2.1-review.3",
-        "updated_at": "2026-08-11T00:00:00"
+        "version": "0.2.2",
+        "updated_at": "2026-12-01T00:00:00"
       },
       {
         "id": "4bb1813c8335",
         "name": "term-map",
-        "version": "0.2.1-review.3",
-        "updated_at": "2026-08-11T00:00:00"
+        "version": "0.2.2",
+        "updated_at": "2026-12-01T00:00:00"
       },
       {
         "id": "4ff31e1cab6f",
         "name": "design-review",
-        "version": "0.2.1-review.3",
-        "updated_at": "2026-08-11T00:00:00"
+        "version": "0.2.2",
+        "updated_at": "2026-12-01T00:00:00"
       },
       {
         "id": "577787fb975e",
         "name": "prd-user-stories",
-        "version": "0.2.1-review.3",
-        "updated_at": "2026-08-11T00:00:00"
+        "version": "0.2.2",
+        "updated_at": "2026-12-01T00:00:00"
       },
       {
         "id": "5a131fa3f845",
         "name": "requirement-evidence",
-        "version": "0.2.1-review.3",
-        "updated_at": "2026-08-11T00:00:00"
+        "version": "0.2.2",
+        "updated_at": "2026-12-01T00:00:00"
+      },
+      {
+        "id": "649754b641ea",
+        "name": "forge-agent-methodology",
+        "version": "0.5.0",
+        "updated_at": "2026-11-09T21:00:00+08:00"
       },
       {
         "id": "6743aa0797a2",
@@ -7062,26 +7504,26 @@
       {
         "id": "6ba6255ee930",
         "name": "review",
-        "version": "0.2.1-review.3",
-        "updated_at": "2026-08-11T00:00:00"
+        "version": "0.2.2",
+        "updated_at": "2026-12-01T00:00:00"
       },
       {
         "id": "6c5609e76cf0",
         "name": "literature-evidence",
-        "version": "0.2.1-review.3",
-        "updated_at": "2026-08-11T00:00:00"
+        "version": "0.2.2",
+        "updated_at": "2026-12-01T00:00:00"
       },
       {
         "id": "7432875f93bf",
         "name": "acceptance-evaluation",
-        "version": "0.2.1-review.3",
-        "updated_at": "2026-08-11T00:00:00"
+        "version": "0.2.2",
+        "updated_at": "2026-12-01T00:00:00"
       },
       {
         "id": "78967e9cfe10",
         "name": "feedback-summary",
-        "version": "0.2.1-review.3",
-        "updated_at": "2026-08-11T00:00:00"
+        "version": "0.2.2",
+        "updated_at": "2026-12-01T00:00:00"
       },
       {
         "id": "79943922f937",
@@ -7092,8 +7534,8 @@
       {
         "id": "86cea925e282",
         "name": "academic-writing",
-        "version": "0.2.1-review.3",
-        "updated_at": "2026-08-11T00:00:00"
+        "version": "0.2.2",
+        "updated_at": "2026-12-01T00:00:00"
       },
       {
         "id": "8ac59333bc31",
@@ -7110,38 +7552,38 @@
       {
         "id": "8f090a1b0c27",
         "name": "resume-evidence",
-        "version": "0.2.1-review.3",
-        "updated_at": "2026-08-11T00:00:00"
+        "version": "0.2.2",
+        "updated_at": "2026-12-01T00:00:00"
       },
       {
         "id": "90da4ae1fac4",
         "name": "acceptance-evidence",
-        "version": "0.2.1-review.3",
-        "updated_at": "2026-08-11T00:00:00"
+        "version": "0.2.2",
+        "updated_at": "2026-12-01T00:00:00"
       },
       {
         "id": "93d7b28fb6b4",
         "name": "implementation-plan",
-        "version": "0.2.1-review.3",
-        "updated_at": "2026-08-11T00:00:00"
+        "version": "0.2.2",
+        "updated_at": "2026-12-01T00:00:00"
       },
       {
         "id": "98e6c144f229",
         "name": "interview-design",
-        "version": "0.2.1-review.3",
-        "updated_at": "2026-08-11T00:00:00"
+        "version": "0.2.2",
+        "updated_at": "2026-12-01T00:00:00"
       },
       {
         "id": "991ac94fc4e1",
         "name": "testing",
-        "version": "0.2.1-review.3",
-        "updated_at": "2026-08-11T00:00:00"
+        "version": "0.2.2",
+        "updated_at": "2026-12-01T00:00:00"
       },
       {
         "id": "9a2bc04da822",
         "name": "risk-dependency",
-        "version": "0.2.1-review.3",
-        "updated_at": "2026-08-11T00:00:00"
+        "version": "0.2.2",
+        "updated_at": "2026-12-01T00:00:00"
       },
       {
         "id": "9be6fda271a5",
@@ -7164,38 +7606,38 @@
       {
         "id": "a827416958f6",
         "name": "product-metrics",
-        "version": "0.2.1-review.3",
-        "updated_at": "2026-08-11T00:00:00"
+        "version": "0.2.2",
+        "updated_at": "2026-12-01T00:00:00"
       },
       {
         "id": "a988c001dc65",
         "name": "debugging",
-        "version": "0.2.1-review.3",
-        "updated_at": "2026-08-11T00:00:00"
+        "version": "0.2.2",
+        "updated_at": "2026-12-01T00:00:00"
       },
       {
         "id": "aef5bf07573f",
         "name": "reading-notes",
-        "version": "0.2.1-review.3",
-        "updated_at": "2026-08-11T00:00:00"
+        "version": "0.2.2",
+        "updated_at": "2026-12-01T00:00:00"
       },
       {
         "id": "afae324569e2",
         "name": "competitor-market-research",
-        "version": "0.2.1-review.3",
-        "updated_at": "2026-08-11T00:00:00"
+        "version": "0.2.2",
+        "updated_at": "2026-12-01T00:00:00"
       },
       {
         "id": "bc0be37d6755",
         "name": "feature-prioritization",
-        "version": "0.2.1-review.3",
-        "updated_at": "2026-08-11T00:00:00"
+        "version": "0.2.2",
+        "updated_at": "2026-12-01T00:00:00"
       },
       {
         "id": "c07c2cab295d",
         "name": "information-architecture",
-        "version": "0.2.1-review.3",
-        "updated_at": "2026-08-11T00:00:00"
+        "version": "0.2.2",
+        "updated_at": "2026-12-01T00:00:00"
       },
       {
         "id": "c09e11d17a01",
@@ -7206,38 +7648,38 @@
       {
         "id": "c65fa3eae763",
         "name": "context-clarification",
-        "version": "0.2.1-review.3",
-        "updated_at": "2026-08-11T00:00:00"
+        "version": "0.2.2",
+        "updated_at": "2026-12-01T00:00:00"
       },
       {
         "id": "d3d406dffdbc",
         "name": "repo-exploration",
-        "version": "0.2.1-review.3",
-        "updated_at": "2026-08-11T00:00:00"
+        "version": "0.2.2",
+        "updated_at": "2026-12-01T00:00:00"
       },
       {
         "id": "d5041e397e79",
         "name": "match-matrix",
-        "version": "0.2.1-review.3",
-        "updated_at": "2026-08-11T00:00:00"
+        "version": "0.2.2",
+        "updated_at": "2026-12-01T00:00:00"
       },
       {
         "id": "d5d2fb6337fb",
         "name": "technical-writing",
-        "version": "0.2.1-review.3",
-        "updated_at": "2026-08-11T00:00:00"
+        "version": "0.2.2",
+        "updated_at": "2026-12-01T00:00:00"
       },
       {
         "id": "e117a4a3afef",
         "name": "jd-intake",
-        "version": "0.2.1-review.3",
-        "updated_at": "2026-08-11T00:00:00"
+        "version": "0.2.2",
+        "updated_at": "2026-12-01T00:00:00"
       },
       {
         "id": "e12403164f5f",
         "name": "delivery-risk",
-        "version": "0.2.1-review.3",
-        "updated_at": "2026-08-11T00:00:00"
+        "version": "0.2.2",
+        "updated_at": "2026-12-01T00:00:00"
       },
       {
         "id": "e7f5c0e6f1be",
@@ -7254,8 +7696,8 @@
       {
         "id": "ffaad9705891",
         "name": "version-diff",
-        "version": "0.2.1-review.3",
-        "updated_at": "2026-08-11T00:00:00"
+        "version": "0.2.2",
+        "updated_at": "2026-12-01T00:00:00"
       }
     ]
   }

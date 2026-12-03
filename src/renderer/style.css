@@ -1360,7 +1360,7 @@ body.is-sidebar-resizing iframe { pointer-events: none; }
   overflow: hidden;
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-2);
 }
 .project-detail-tabs {
   flex: 0 0 auto;
@@ -1523,7 +1523,7 @@ body.is-sidebar-resizing iframe { pointer-events: none; }
   overflow: hidden;
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-2);
 }
 
 /* Instructions are user-authored rules injected into every conversation in
@@ -2107,7 +2107,7 @@ body.is-sidebar-resizing iframe { pointer-events: none; }
 .project-detail-card {
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-2);
   padding: 14px 16px;
   margin-bottom: 12px;
 }
@@ -3601,6 +3601,49 @@ body.is-sidebar-resizing iframe { pointer-events: none; }
   line-height: var(--line-height-body);
   color: var(--text-body);
   word-break: break-word;
+}
+/* 技能自进化提案（业务内容列表；布局只做间距，控件全部走共享组件）。 */
+.skills-evolution-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+.skills-evolution-item {
+  border: 1px solid var(--line-default);
+  border-radius: var(--radius-card);
+  padding: var(--space-3);
+  background: var(--surface-card);
+}
+.skills-evolution-line {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+.skills-evolution-file {
+  font-size: var(--font-size-caption);
+  color: var(--text-tertiary);
+  font-family: var(--font-mono);
+}
+.skills-evolution-rationale {
+  margin-top: var(--space-2);
+  font-size: var(--font-size-body);
+}
+.skills-evolution-gates {
+  margin-top: var(--space-1);
+  font-size: var(--font-size-caption);
+  color: var(--text-tertiary);
+}
+.skills-evolution-actions {
+  margin-top: var(--space-2);
+  display: flex;
+  gap: var(--space-2);
+}
+.skills-evolution-hint {
+  font-size: var(--font-size-caption);
+  color: var(--text-tertiary);
 }
 #skills-detail-body.skills-detail-body:not(.skills-detail-editing),
 .skills-usage-section > .skills-doc-section-body.markdown-body {
@@ -8318,6 +8361,13 @@ body.is-sidebar-resizing iframe { pointer-events: none; }
   line-height: 1;
 }
 .chat-message.user .chat-msg-attach-icon { color: var(--color-ink-2); }
+/* Folder snapshot dropped onto the composer: read-only, hierarchy preserved;
+   the model reads individual files from it on demand. Dashed border marks it
+   as a container rather than a single file chip. */
+.chat-msg-attach.is-folder {
+  border-style: dashed;
+}
+.chat-msg-attach.is-folder .chat-msg-attach-icon { color: var(--color-ink-2); }
 .chat-msg-attach.is-image {
   padding: 4px;
   flex-direction: column;
@@ -8686,6 +8736,7 @@ body.is-sidebar-resizing iframe { pointer-events: none; }
 }
 .chat-file-viewer-add-library,
 .chat-file-viewer-save-app,
+.chat-file-viewer-office-pdf,
 .chat-file-viewer-reveal {
   height: 28px;
   border-radius: 8px;
@@ -8712,16 +8763,23 @@ body.is-sidebar-resizing iframe { pointer-events: none; }
   width: 28px;
   padding: 0;
 }
+.chat-file-viewer-office-pdf {
+  width: 28px;
+  padding: 0;
+}
 .chat-file-viewer-add-library:disabled,
-.chat-file-viewer-save-app:disabled {
+.chat-file-viewer-save-app:disabled,
+.chat-file-viewer-office-pdf:disabled {
   cursor: default;
   opacity: 0.72;
 }
 .chat-file-viewer-reveal:hover,
+.chat-file-viewer-office-pdf:hover:not(:disabled),
 .chat-file-viewer-add-library:hover:not(:disabled),
 .chat-file-viewer-save-app:hover:not(:disabled) { background: #e2e8f0; color: var(--color-overlay-ink); }
 .chat-file-viewer-add-library svg,
 .chat-file-viewer-save-app svg,
+.chat-file-viewer-office-pdf svg,
 .chat-file-viewer-reveal svg { display: block; }
 .chat-file-viewer-actions > button[data-tooltip] {
   position: relative;
@@ -10223,7 +10281,7 @@ body.is-sidebar-resizing iframe { pointer-events: none; }
   display: flex;
   align-items: center;
   gap: 8px;
-  margin: 0 4px 4px 4px;
+  margin: 0 4px 2px 4px;
   line-height: 1.4;
 }
 .chat-msg-avatar-slot { display: inline-flex; flex-shrink: 0; }
@@ -10259,6 +10317,37 @@ body.is-sidebar-resizing iframe { pointer-events: none; }
   color: var(--text-muted, #9ca3af);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+.chat-msg-timer {
+  font-size: 11px;
+  color: var(--text-muted, #9ca3af);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.chat-msg-timer[data-cs-flow-collapsed] {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0 4px;
+  border-radius: 4px;
+  cursor: pointer;
+  transition: color 0.12s, background 0.12s;
+}
+.chat-msg-timer[data-cs-flow-collapsed]:hover {
+  color: var(--primary, var(--color-brand));
+  background: rgba(14, 159, 110, 0.08);
+}
+.chat-msg-timer[data-cs-flow-collapsed]:focus-visible {
+  outline: 2px solid rgba(14, 159, 110, 0.45);
+  outline-offset: 2px;
+}
+.chat-msg-timer[data-cs-flow-collapsed]::after {
+  content: '▾';
+  font-size: 10px;
+  line-height: 1;
+}
+.chat-msg-timer[data-cs-flow-collapsed="1"]::after {
+  content: '▸';
 }
 
 .chat-message-edit-btn {
@@ -10321,6 +10410,33 @@ body.is-sidebar-resizing iframe { pointer-events: none; }
   box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
   padding: 14px;
 }
+
+.chat-bubble.is-bubble-clamped {
+  position: relative;
+  max-height: 320px;
+  overflow: hidden;
+}
+.chat-bubble.is-bubble-clamped::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 48px;
+  pointer-events: none;
+  background: linear-gradient(180deg, transparent, var(--color-surface-2));
+}
+.chat-bubble-clamp-bar {
+  display: flex;
+  justify-content: flex-end;
+  padding: 2px 4px 0;
+}
+.chat-message.is-message-editing .chat-bubble-clamp-bar { display: none; }
+.chat-message.is-message-editing .chat-bubble.is-bubble-clamped {
+  max-height: none;
+  overflow: visible;
+}
+.chat-message.is-message-editing .chat-bubble.is-bubble-clamped::after { display: none; }
 .chat-message-edit-composer {
   /* 铺满卡片内容宽（2026-09-11 修正）：原 min(620px,100%) 上限让输入框
      和按钮行在卡片右侧留出一条空白（反馈两轮的"右侧空白"即此）。 */
@@ -12403,11 +12519,49 @@ body.is-sidebar-resizing iframe { pointer-events: none; }
 }
 
 .skill-picker-item-name {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
   font-size: 12.5px;
   font-weight: 500;
   color: var(--text);
   line-height: 1.3;
 }
+.skill-picker-item-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* A refused skill stays visible in the picker (hiding it silently is its own
+   kind of lie) but is not attachable: the runtime withholds it at load time. */
+.skill-picker-item.is-refused {
+  cursor: not-allowed;
+  opacity: 0.72;
+}
+.skill-picker-item.is-refused:hover,
+.skill-picker-item.is-refused.active {
+  background: rgba(217, 119, 6, 0.08);
+}
+.skill-picker-item-badge {
+  flex: 0 0 auto;
+  margin-left: 6px;
+  font-size: 11px;
+  font-weight: 500;
+  padding: 0 6px;
+  border-radius: 999px;
+  vertical-align: 1px;
+}
+.skill-picker-item-badge.is-refused {
+  color: #b45309;
+  background: rgba(217, 119, 6, 0.12);
+}
+.skill-picker-item-badge.is-waived {
+  color: #b45309;
+  background: rgba(217, 119, 6, 0.08);
+}
+.skill-picker-item-desc.is-refused { color: #b45309; -webkit-line-clamp: 2; }
 
 .skill-picker-item-desc {
   font-size: var(--font-size-1);
@@ -13243,7 +13397,7 @@ body.is-sidebar-resizing iframe { pointer-events: none; }
 .agent-card {
   background: var(--card);
   border: 1px solid var(--border);
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-2);
   padding: 16px;
   transition: box-shadow 0.15s;
 }
@@ -15485,7 +15639,7 @@ body:has(#panel-settings.active) .main-top-actions {
 .hub-hero {
   background: linear-gradient(160deg, #F0FAF5 0%, var(--surface) 58%);
   border: 1px solid var(--border);
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-2);
   padding: 24px 24px 22px;
   margin-bottom: 6px;
 }
@@ -15687,7 +15841,7 @@ body:has(#panel-settings.active) .main-top-actions {
 .hub-card {
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-2);
   padding: 6px 18px;
 }
 .hub-card-row {
@@ -15730,7 +15884,7 @@ body:has(#panel-settings.active) .main-top-actions {
 .hub-feature-card {
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-2);
   padding: 16px 16px 14px;
   display: flex;
   flex-direction: column;
@@ -16782,7 +16936,7 @@ body:has(#panel-settings.active) .main-top-actions {
 .settings-group {
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-2);
   padding: 16px 20px;
   margin-bottom: 14px;
 }
@@ -16875,6 +17029,8 @@ body:has(#panel-settings.active) .main-top-actions {
   max-height: min(820px, calc(100vh - 40px));
   overflow: auto;
 }
+.settings-custom-provider-actions-spacer { flex: 1 1 auto; }
+.settings-custom-provider-save-key[hidden] { display: none; }
 .settings-custom-provider-modal-subtitle {
   margin: -6px 0 18px;
   color: var(--muted);
@@ -19412,6 +19568,22 @@ body:has(#panel-settings.active) .main-top-actions {
 /* Withheld cards dim like disabled ones, but the name keeps the amber tint so
  * the state is distinguishable at a glance in a grid of disabled cards. The
  * user cannot toggle this one back on. */
+/* Waived refusal — the skill loads again, but the refusal is still on record, so
+ * the chip stays amber (softer than `is-withheld`) and names the expiry. */
+.skill-card-chip.is-overridden {
+  border-color: rgba(217, 119, 6, 0.28);
+  background: rgba(217, 119, 6, 0.05);
+  color: #b45309;
+  cursor: help;
+}
+/* Never-checked — neutral, because nothing is known yet. It exists so "no badge"
+ * stops meaning "nothing wrong". */
+.skill-card-chip.is-unchecked {
+  background: transparent;
+  color: var(--muted);
+  border: 1px dashed var(--border-strong);
+  cursor: help;
+}
 .skill-card.is-withheld { opacity: 0.72; }
 .skill-card.is-withheld .skill-card-name { color: #b45309; }
 
@@ -19421,33 +19593,38 @@ body:has(#panel-settings.active) .main-top-actions {
  * small dim glyph rather than a coloured badge. */
 .skill-card-shield {
   flex: 0 0 auto;
-  font-size: 11px;
-  line-height: 1;
-  margin-right: 4px;
-  /* Now a <button> so the disclosures are reachable by keyboard and touch, not
-     hover only. These four resets strip the default control chrome so it still
-     reads as the inline glyph it was as a <span>. */
-  appearance: none;
+  /* 24×24 hit target: this is the only affordance that opens the evidence panel,
+     and at 11×11 it was both hard to hit and impossible to read state from.
+     The glyph inside stays small so the card header keeps its rhythm. */
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  margin: -4px 2px -4px 0;
+  border-radius: 6px;
   background: none;
   border: 0;
   padding: 0;
-  color: inherit;
+  color: var(--muted);
   font-family: inherit;
   cursor: pointer;
-  opacity: 0.75;
-  filter: grayscale(1);
 }
+.skill-card-shield:hover { background: var(--surface-hover, rgba(15, 23, 42, 0.05)); }
+.skill-card-shield-icon { width: 14px; height: 14px; }
+/* State is carried by colour AND by which glyph is drawn (check vs plain shield),
+   not by `opacity` on an emoji — an emoji ignores `color`, so verified and risk
+   rendered identically and the state was unreadable at a glance. */
+.skill-card-shield.is-verified { color: var(--success, #15803d); }
+.skill-card-shield.is-risk { color: #b45309; }
+.skill-card-shield.is-unchecked { color: var(--muted); opacity: 0.75; }
 /* Keyboard focus must stay visible — this is the only affordance for reaching
    the panel without a pointer. */
 .skill-card-shield:focus-visible {
   outline: 2px solid var(--primary, var(--color-brand));
   outline-offset: 2px;
-  border-radius: 3px;
+  border-radius: 6px;
 }
-.skill-card-shield.is-verified { opacity: 0.6; }
-/* Risk/unchecked keep colour so they read as "look at me" without shouting. */
-.skill-card-shield.is-risk { filter: none; opacity: 0.95; }
-.skill-card-shield.is-unchecked { filter: grayscale(1); opacity: 0.45; }
 
 /* One-line rollup above the skill sections. Deliberately understated: it exists
  * so the checks are visible when nothing is wrong, which means it must not look
@@ -20652,6 +20829,15 @@ body:has(#panel-settings.active) .main-top-actions {
   font-family: inherit;
 }
 .memory-entry-card:hover { border-color: var(--line-strong); box-shadow: var(--shadow-card-hover); }
+/* 认知资产暂停服务：入口卡置灰禁用态。 */
+.memory-entry-card:disabled,
+.memory-entry-card.is-disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  box-shadow: none;
+}
+.memory-entry-card:disabled:hover,
+.memory-entry-card.is-disabled:hover { border-color: var(--line-default); box-shadow: none; }
 .memory-entry-icon {
   flex: 0 0 auto;
   width: var(--control-height-lg);
@@ -21928,153 +22114,7 @@ body:has(#panel-settings.active) .main-top-actions {
 .chat-kstar-title { font-weight: 650; }
 .chat-kstar-status { font-size: 12px; color: var(--muted); }
 .chat-kstar-actions,
-.chat-kstar-experience { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.chat-kstar-experience { padding-top: 8px; border-top: 1px solid var(--border); font-size: 12px; }
 .chat-kstar-review[data-busy="1"] { opacity: .72; }
-
-/* 资产审批卡片：按字段值类型分密度。短值（标签/场景）一行 chip 增删，
-   长值保留「当前 → 拟改」对照；已处置卡收起为一行，正文留在折叠区。 */
-.chat-asset-approval {
-  margin-top: 12px;
-  padding: 8px 10px;
-  border: 1px solid color-mix(in srgb, var(--primary) 26%, var(--border));
-  border-radius: 12px;
-  background: color-mix(in srgb, var(--primary) 4%, var(--surface));
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  min-height: 36px;
-}
-.chat-asset-approval.is-confirmed {
-  border-color: color-mix(in srgb, var(--success) 30%, var(--border));
-  background: color-mix(in srgb, var(--success) 5%, var(--surface));
-}
-.chat-asset-approval.is-rejected,
-.chat-asset-approval.is-deferred { border-color: var(--border); background: var(--surface); }
-.chat-asset-approval-head,
-.chat-asset-approval-summary { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.chat-asset-approval-title {
-  font-weight: 650;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.chat-asset-approval-meta { margin-left: auto; display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }
-.chat-asset-approval-baseline,
-.chat-asset-approval-time { color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
-.chat-asset-approval-caret { display: inline-flex; color: var(--muted); }
-.chat-asset-approval-diff,
-.chat-asset-approval-diff-label,
-.chat-asset-approval-reason-label { color: var(--muted); }
-.chat-asset-approval-diff {
-  font-size: 12px;
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 3;
-  overflow: hidden;
-}
-.chat-asset-approval-diff-label,
-.chat-asset-approval-reason-label { flex: 0 0 auto; }
-.chat-asset-approval-read-failed { font-size: 12px; color: color-mix(in srgb, var(--danger) 72%, var(--text)); }
-.chat-asset-approval-skeleton { padding: 4px 0; }
-.chat-asset-approval-fields {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 8px 10px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: var(--surface-2, var(--surface));
-}
-.chat-asset-approval-fields.is-compact { padding: 0; border: 0; background: transparent; gap: 6px; }
-.chat-asset-approval-row { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
-.chat-asset-approval-compact { gap: 4px; }
-.chat-asset-approval-row + .chat-asset-approval-row {
-  padding-top: 8px;
-  border-top: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
-}
-.chat-asset-approval-row-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
-.chat-asset-approval-label { font-size: 12px; font-weight: 600; color: var(--text-2); }
-.chat-asset-approval-edit-tag { flex: 0 0 auto; }
-.chat-asset-approval-prev { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
-.chat-asset-approval-prev-label { flex: 0 0 auto; }
-.chat-asset-approval-prev-inline {
-  display: inline-flex;
-  align-items: baseline;
-  gap: 4px;
-  min-width: 0;
-  font-size: 12px;
-  color: var(--muted);
-}
-.chat-asset-approval-prev-text,
-.chat-asset-approval-value { white-space: pre-wrap; }
-.chat-asset-approval-value { font-size: 13px; }
-.chat-asset-approval-prev-text.is-clamped,
-.chat-asset-approval-value.is-clamped {
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 3;
-  overflow: hidden;
-}
-.chat-asset-approval-toggle { display: flex; }
-.chat-asset-approval-toggle-btn { height: auto; padding: 0; font-size: 12px; }
-.chat-asset-approval-input { width: 100%; font-size: 13px; line-height: 1.55; resize: vertical; }
-.chat-asset-approval-chips { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
-.chat-asset-approval-chip-list { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
-.chat-asset-approval-chip { display: inline-flex; align-items: center; gap: 2px; }
-.chat-asset-approval-chip-remove { flex: 0 0 auto; }
-.chat-asset-approval-chip-add { flex: 0 0 auto; }
-.chat-asset-approval-chip-input { width: 120px; min-width: 0; font-size: 12px; }
-.chat-asset-approval-chip-empty { font-size: 12px; color: var(--muted); }
-.chat-asset-approval-basis { min-width: 0; }
-.chat-asset-approval-basis-summary {
-  display: flex;
-  align-items: baseline;
-  gap: 6px;
-  min-width: 0;
-  cursor: pointer;
-  list-style: none;
-}
-.chat-asset-approval-basis-summary::-webkit-details-marker { display: none; }
-.chat-asset-approval-basis-text {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 12px;
-  color: var(--muted);
-}
-.chat-asset-approval-basis-body {
-  margin-top: 4px;
-  padding-top: 6px;
-  border-top: 1px solid var(--border);
-  font-size: 12px;
-  color: var(--text-2);
-  white-space: pre-wrap;
-}
-.chat-asset-approval-disposed { min-width: 0; }
-.chat-asset-approval-summary { cursor: pointer; list-style: none; }
-.chat-asset-approval-summary::-webkit-details-marker { display: none; }
-.chat-asset-approval-summary:focus-visible,
-.chat-asset-approval-basis-summary:focus-visible {
-  outline: var(--focus-width, 2px) solid var(--color-accent, var(--primary));
-  outline-offset: 2px;
-  border-radius: 6px;
-}
-.chat-asset-approval-body {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin-top: 6px;
-  padding-top: 6px;
-  border-top: 1px solid var(--border);
-}
-.chat-asset-approval-fact { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; min-width: 0; }
-.chat-asset-approval-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
-.chat-asset-approval-state { font-size: 12px; color: var(--muted); }
-.chat-asset-approval[data-busy="1"] { opacity: .72; }
-
 
 .chat-collaboration-status {
   margin: 10px 12px 12px;
@@ -23609,6 +23649,24 @@ body:has(#panel-settings.active) .main-top-actions {
 .chat-cognition-save-receipt span {
   color: var(--text-secondary, var(--color-muted));
   font-size: 12px;
+}
+
+/* 普通会话 create_cognition 写入反馈（chat-cognition-write-feedback）：
+ * 成功复用上面的回执卡；失败行给醒目状态，用户无需追问"存没存进"。 */
+.chat-cognition-write-feedback {
+  display: grid;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.chat-cognition-write-failed {
+  padding: 10px 12px;
+  border: 1px solid var(--color-danger-line, rgba(163, 58, 43, 0.28));
+  border-radius: 6px;
+  background: var(--color-danger-soft, #F8EBE8);
+  color: var(--color-danger, #A33A2B);
+  font-size: 13px;
+  overflow-wrap: anywhere;
 }
 
 /* ── merged from dev/zhangh: personal ontology + memory group styles ── */
@@ -26338,7 +26396,7 @@ body.is-terminal-resizing {
 .spaces-view .agents-detail-section {
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-2);
   padding: 16px 18px;
   gap: 10px;
 }
@@ -27742,6 +27800,20 @@ body.is-terminal-resizing {
 }
 .sec-live { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
 
+/* 人工放行块：判定旁边的一条「带病上岗」通道，视觉上必须能看见但不抢戏。 */
+.sec-override {
+  display: flex; flex-direction: column; align-items: flex-start; gap: var(--space-2);
+  margin-top: var(--space-3); padding: var(--space-3);
+  border: 1px dashed var(--line-default); border-radius: var(--radius-md);
+  background: var(--surface-subtle);
+}
+.sec-override.is-active {
+  flex-direction: row; align-items: center; flex-wrap: wrap;
+  border-style: solid; border-color: var(--line-default);
+}
+.sec-override .sec-row-note { margin: 0; }
+.sec-override-reason { margin: 0; color: var(--text-secondary); font-size: var(--font-size-2); }
+
 /* ── Hero ───────────────────────────────────────────────────────────── */
 .sec-hero {
   display: flex; gap: var(--space-5); align-items: flex-start; flex-wrap: wrap;
@@ -27750,12 +27822,43 @@ body.is-terminal-resizing {
 }
 .sec-hero[data-kind="warn"] { border-color: var(--state-caution-line); }
 .sec-hero[data-kind="bad"] { border-color: var(--danger); }
+.sec-hero[data-kind="waived"] { border-color: var(--state-caution-line); }
 .sec-hero-main { flex: 1 1 320px; min-width: 0; }
+/* 判定块取代了原来的大号评分环：首屏先回答「有没有事、几件」，
+   分数降级为元信息（评分只是扫描扣分，不决定能否使用）。 */
+.sec-hero-status {
+  flex: none; display: flex; flex-direction: column; align-items: center;
+  justify-content: center; gap: 2px; min-width: 104px;
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--line-subtle); border-radius: var(--radius-card);
+  background: var(--surface-subtle, rgba(15, 23, 42, 0.03));
+}
+.sec-hero-status[data-tone="success"] {
+  color: var(--success); background: var(--success-soft);
+  border-color: color-mix(in srgb, var(--success) 22%, transparent);
+}
+.sec-hero-status[data-tone="attention"] {
+  color: var(--status-warning-text); background: var(--status-warning-bg);
+  border-color: var(--state-caution-line);
+}
+.sec-hero-status[data-tone="critical"] {
+  color: var(--danger); background: var(--status-danger-bg, var(--color-danger-soft));
+  border-color: rgba(239, 68, 68, 0.22);
+}
+.sec-hero-status-icon { display: inline-flex; }
+.sec-hero-status-icon svg { width: 22px; height: 22px; }
+.sec-hero-status-value {
+  font-size: var(--font-size-6); font-weight: 650; line-height: 1.05;
+  font-variant-numeric: tabular-nums;
+}
+.sec-hero-status-label { font-size: var(--font-size-1); color: var(--text-secondary); text-align: center; }
 .sec-hero-title {
   font-size: var(--font-size-title); font-weight: 650; margin: 0;
   display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap;
 }
 .sec-hero-desc { font-size: var(--font-size-caption); color: var(--text-secondary); margin: var(--space-1) 0 0; }
+.sec-hero-scope { margin: var(--space-2) 0 0; font-size: var(--font-size-2); color: var(--text-muted); line-height: 1.5; }
+.sec-hero-score-note { margin: var(--space-1) 0 0; font-size: var(--font-size-1); color: var(--text-muted); }
 .sec-hero-meta { display: flex; gap: var(--space-4); flex-wrap: wrap; margin-top: var(--space-3); }
 .sec-meta-item { display: flex; flex-direction: column; gap: 2px; font-size: var(--font-size-2); }
 .sec-meta-label { color: var(--text-muted); }
@@ -27895,6 +27998,15 @@ tr[data-checking="0"] [data-role="row-cancel"] { display: none; }
   border-radius: var(--radius-window); overflow: hidden;
 }
 .sec-table { width: 100%; border-collapse: collapse; font-size: var(--font-size-3); }
+/* 1199px 窗口下内容区约 740px。表头给出列宽意图，让自动布局优先把空间给
+   名称与结论；此前名称列被挤成四行、结论里的到期日被裁掉。不要用
+   `table-layout: fixed`：动作列是 flex 单元格，固定布局会把它挤出列。 */
+.sec-table th:nth-child(1) { width: 38%; }
+.sec-table th:nth-child(2) { width: 32%; }
+.sec-table th:nth-child(3) { width: 10%; }
+.sec-table th:nth-child(4) { width: 20%; }
+.sec-table .ui-status-pill { white-space: normal; }
+.sec-id-name { overflow-wrap: anywhere; }
 .sec-table th {
   text-align: left; font-weight: 500; color: var(--text-muted);
   font-size: var(--font-size-2); padding: var(--space-3) var(--space-4);
@@ -27925,7 +28037,17 @@ tr[data-checking="0"] [data-role="row-cancel"] { display: none; }
 .sec-score-bar i[data-band="mid"] { background: var(--color-warning); }
 .sec-score-bar i[data-band="bad"] { background: var(--danger); }
 .sec-score-num { color: var(--text-secondary); font-size: var(--font-size-2); font-variant-numeric: tabular-nums; }
-.sec-row-actions { display: flex; gap: var(--space-2); justify-content: flex-end; }
+/* 被拦截行的分数：数字保留，但不再用绿色条背书一个它并未参与的决定。 */
+.sec-score-num.is-na {
+  color: var(--text-muted); cursor: help;
+  border-bottom: 1px dotted var(--line-default);
+}
+.sec-table-legend { margin: 0 0 var(--space-2); }
+.sec-table-legend + .sec-table-wrap { margin-top: 0; }
+.sec-row-actions { white-space: nowrap; }
+/* 动作放在内层 flex 里：td 自己保持 table-cell，否则它的内容宽度不参与列宽
+   计算，动作列会被压到 32px，按钮溢出到评分列。 */
+.sec-row-actions-inner { display: flex; gap: var(--space-2); justify-content: flex-end; }
 .sec-table-foot {
   display: flex; justify-content: space-between; align-items: center; gap: var(--space-2);
   padding: var(--space-3) var(--space-4); border-top: 1px solid var(--line-default);
@@ -28038,6 +28160,36 @@ tr[data-checking="0"] [data-role="row-cancel"] { display: none; }
 }
 .sec-drawer-tech > summary:hover { color: var(--text-secondary); }
 .sec-drawer-tech[open] > summary { margin-bottom: var(--space-2); }
+/* 库内判定：抽屉顶部先讲"列表上那条结论是什么、为什么、放行到哪天"，
+   再讲本次详情扫描。此前只画新鲜扫描，同一屏里能出现「已拦截 + 可以使用」。 */
+.sec-drawer-library {
+  display: grid; gap: var(--space-1);
+  margin: 0 0 var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-control);
+  background: var(--surface-subtle, rgba(15, 23, 42, 0.02));
+}
+.sec-drawer-library[data-verdict="blocked"],
+.sec-drawer-library[data-verdict="blocked_overridden"] {
+  border-color: rgba(239, 68, 68, 0.22);
+  background: var(--status-danger-bg, rgba(239, 68, 68, 0.05));
+}
+.sec-drawer-library-head { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; }
+.sec-drawer-library-label { font-size: var(--font-size-2); color: var(--text-muted); }
+.sec-drawer-library-note { margin: 0; font-size: var(--font-size-2); color: var(--text-body); line-height: 1.5; }
+/* 放行对话框：三问合成一屏后，第一段必须说清"给谁放行、拦的是什么"。 */
+.sec-override-intro { margin: 0 0 var(--space-2); font-size: var(--font-size-3); color: var(--text-heading); }
+.sec-override-rule {
+  margin: 0 0 var(--space-2);
+  font-size: var(--font-size-2);
+  color: var(--status-warning-text);
+  background: var(--status-warning-bg);
+  border-radius: var(--radius-control);
+  padding: var(--space-2) var(--space-3);
+  word-break: break-word;
+}
+.sec-override-warn { margin: 0 0 var(--space-4); font-size: var(--font-size-2); color: var(--text-muted); line-height: 1.55; }
 .sec-drawer-section { margin-top: var(--space-5); }
 .sec-drawer-title { font-size: var(--font-size-3); font-weight: 650; margin: 0 0 var(--space-1); }
 .sec-drawer-sub { font-size: var(--font-size-2); color: var(--text-muted); margin: 0 0 var(--space-3); }
@@ -28054,6 +28206,24 @@ tr[data-checking="0"] [data-role="row-cancel"] { display: none; }
   list-style: none; margin: 0 0 var(--space-3); padding: 0;
   display: grid; gap: var(--space-1); font-size: var(--font-size-2); color: var(--status-warning-text);
 }
+/* 评分与判定脱钩时的一句话：数字保留，但别让它读成"健康"。 */
+.sec-drawer-score-note { margin: var(--space-2) 0 0; font-size: var(--font-size-2); color: var(--text-muted); }
+/* "可以使用"和一条高危命中并排时，必须有一句解释，而不是让用户二选一相信。 */
+.sec-drawer-decision-note {
+  display: flex; gap: var(--space-2); align-items: flex-start;
+  margin: 0 0 var(--space-3); padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-control);
+  background: var(--status-warning-bg); color: var(--status-warning-text);
+  font-size: var(--font-size-2); line-height: 1.5;
+}
+.sec-drawer-decision-note > span:first-child { flex: none; display: inline-flex; margin-top: 2px; }
+/* 覆盖/隔离/工具缺失这些"检查质量"说明，移到发现项之后并默认收起：
+   它们回答的是"结论有多可信"，不是"哪里有问题"。 */
+.sec-drawer-quality { margin-top: var(--space-4); border-top: 1px solid var(--line-subtle); padding-top: var(--space-3); }
+.sec-drawer-quality > summary { cursor: pointer; font-size: var(--font-size-2); color: var(--text-muted); width: fit-content; }
+.sec-drawer-quality > summary:hover { color: var(--text-secondary); }
+.sec-drawer-quality[open] > summary { margin-bottom: var(--space-2); }
+.sec-drawer-quality .sec-drawer-notices { margin-bottom: 0; }
 .sec-drawer-loading { display: grid; gap: var(--space-4); }
 /* 加载态的分工：旋转图标与文案说明「在做什么」，骨架卡说明「会出现什么」。
    两者都不声称进度——主进程一次返回，中间没有可报告的分段。 */
@@ -28153,6 +28323,11 @@ tr[data-checking="0"] [data-role="row-cancel"] { display: none; }
 /* 窄屏：抽屉里的两列网格压缩成一列，避免 1fr 列被挤成不可读宽度。 */
 @media (max-width: 720px) {
   .sec-hero { gap: var(--space-3); }
+  .sec-hero-status {
+    flex-direction: row; gap: var(--space-2); align-self: flex-start;
+    padding: var(--space-2) var(--space-3);
+  }
+  .sec-hero-status-value { font-size: var(--font-size-5); }
   .sec-breakdown li { grid-template-columns: 1fr auto; }
   .sec-breakdown-bar { display: none; }
   .sec-caps { grid-template-columns: 1fr; }
@@ -28485,7 +28660,7 @@ tr[data-checking="0"] [data-role="row-cancel"] { display: none; }
   padding: 10px 14px;
   background: var(--surface);
   border: 1px solid var(--border-strong);
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-2);
   box-shadow: 0 6px 24px rgba(20, 40, 30, 0.14);
 }
 .updater-banner[hidden] { display: none; }
@@ -30961,6 +31136,18 @@ body.kb-wb-resizing .kb-wb-divider { z-index: var(--z-popover); }
 .kb-file-status.is-none { color: var(--kb-text3); }
 .kb-file-actions { display: flex; gap: 2px; opacity: 0; flex: none; }
 .kb-file-row:hover .kb-file-actions { opacity: 1; }
+.kb-dir-caret { color: var(--kb-text3); flex: none; }
+.kb-file-select { display: inline-flex; align-items: center; flex: none; cursor: pointer; }
+.kb-file-select .ui-checkbox { cursor: pointer; }
+.kb-selection-bar {
+  position: sticky; top: 0; z-index: var(--z-raised);
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  margin: 0 8px 8px; padding: 8px 10px;
+  border: 1px solid var(--kb-border); border-radius: var(--radius-3);
+  background: var(--kb-panel); box-shadow: 0 6px 18px color-mix(in srgb, var(--color-black) 8%, transparent);
+}
+.kb-selection-count { font-size: var(--font-size-2); color: var(--kb-text2); white-space: nowrap; }
+.kb-selection-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
 .kb-mini-btn.ui-icon-button { width: 24px; height: 24px; color: var(--kb-text3); }
 .kb-mini-btn.ui-icon-button:hover { background: var(--color-surface-3); color: var(--kb-text); }
 .kb-list-end { text-align: center; font-size: 12px; color: var(--kb-text3); padding: 14px 0 20px; }
@@ -31011,6 +31198,8 @@ body.kb-wb-resizing .kb-wb-divider { z-index: var(--z-popover); }
   white-space: nowrap; overflow: hidden; transition: background .15s, border-color .15s;
 }
 .kb-qa-model-chip:hover { background: var(--kb-hover); border-color: var(--kb-border); }
+.kb-qa-mode-chip { max-width: 112px; }
+.kb-qa-mode-chip[aria-pressed="true"] { color: var(--kb-accent); border-color: color-mix(in srgb, var(--kb-accent) 35%, transparent); background: color-mix(in srgb, var(--kb-accent) 8%, transparent); }
 .kb-qa-model-chip-ico { width: 14px; height: 14px; flex: none; }
 .kb-qa-model-chip-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .kb-qa-model-chip-caret { flex: none; display: inline-flex; color: var(--kb-text3); }
@@ -32244,6 +32433,7 @@ section.kb-wb-right { display: flex; flex-direction: column; min-width: 0; min-h
 .kb-notes-toolbar .kb-ico-svg, .kb-wb-tools .kb-ico-svg, .kb-wb-lib-actions .kb-ico-svg { width: 18px; height: 18px; }
 /* 封面：扁平渐变面性文件夹（替代写实 📁） */
 .kb-wb-cover-svg { width: 26px; height: 26px; }
+.kb-wb-lib-cover.has-img .kb-wb-cover-svg { display: none; }
 /* AI 解析卡：AI 芯片图标（替代花哨 ✨） */
 .kb-wb-ai-chip {
   display: inline-block; width: 14px; height: 14px; margin-right: 7px; vertical-align: -2px;
@@ -32453,6 +32643,72 @@ section.kb-wb-right { display: flex; flex-direction: column; min-width: 0; min-h
 .kb-import-dlg-actions { display: flex; gap: 10px; }
 .kb-import-dlg-actions .ui-button { min-width: 76px; justify-content: center; }
 
+
+/* ── 个人知识库入口选择器：Rail 进入 KB 先新建/选择旧库 ── */
+.kb-library-picker-overlay {
+  z-index: var(--z-modal);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+.kb-library-picker {
+  width: min(520px, calc(100vw - 32px));
+  max-height: min(72vh, 720px);
+  display: flex;
+  flex-direction: column;
+  overscroll-behavior: contain;
+}
+.kb-library-picker-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+  padding: 16px 18px 18px;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.kb-library-picker-actions {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+}
+.kb-library-picker-create { width: 100%; justify-content: center; }
+.kb-library-picker-search { width: 100%; }
+.kb-library-picker-group {
+  font-size: var(--font-size-1);
+  color: var(--color-faint);
+  padding: 2px 2px 0;
+}
+.kb-library-picker-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding-right: 2px;
+}
+.kb-library-picker-item {
+  width: 100%;
+  justify-content: flex-start;
+  text-align: left;
+  border: 1px solid var(--color-surface-3);
+  background: var(--color-surface);
+}
+.kb-library-picker-item:hover:not(.is-disabled) { background: var(--color-surface-2); }
+.kb-library-picker-item.is-selected {
+  border-color: var(--color-brand);
+  background: var(--color-brand-soft);
+  color: var(--color-brand-hover);
+  font-weight: 600;
+}
+.kb-library-picker-loading {
+  padding: 28px 0;
+  text-align: center;
+  color: var(--color-muted);
+  font-size: var(--font-size-2);
+}
+.kb-library-picker-list > .ui-empty-state { padding: 24px 0; }
+
 /* ── 共享知识库分享弹窗（图 2）+ 权限设置弹窗（图 1，对标 ima）── */
 .kb-share-pop-overlay {
   z-index: var(--z-modal-popover);
@@ -32603,6 +32859,150 @@ section.kb-wb-right { display: flex; flex-direction: column; min-width: 0; min-h
 .kb-qa-src-copy.ui-icon-button { flex: none; width: 20px; height: 20px; color: #999; opacity: 0; transition: opacity .12s, color .12s; }
 .kb-qa-src-row:hover .kb-qa-src-copy { opacity: 1; }
 .kb-qa-src-copy:hover { color: var(--kb-accent, #2F6FED); background: rgba(47, 111, 237, .08); }
+.kb-qa-cog-citations {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border: 1px solid rgba(47, 111, 237, .14);
+  border-radius: 8px;
+  background: rgba(247, 250, 255, .72);
+}
+.kb-qa-cog-toggle.ui-button {
+  width: 100%;
+  color: #5d6b82;
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  justify-content: flex-start;
+}
+.kb-qa-cog-toggle.ui-button:hover { color: var(--kb-accent, #2F6FED); background: transparent; }
+.kb-qa-cog-list { margin-top: 8px; display: flex; flex-direction: column; gap: 7px; }
+.kb-qa-cog-list[hidden] { display: none; }
+.kb-qa-cog-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 3px 8px; align-items: start; }
+.kb-qa-cog-link.ui-button {
+  min-width: 0;
+  color: #355f9d;
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  justify-content: flex-start;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.kb-qa-cog-link.ui-button .ui-button__label {
+  display: block;
+  width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.kb-qa-cog-link.ui-button:hover { color: var(--kb-accent, #2F6FED); background: transparent; text-decoration: underline; }
+.kb-qa-cog-link.ui-button.is-static { color: #6e7b8f; cursor: default; text-decoration: none; }
+.kb-qa-cog-badge {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: #fff4d8;
+  color: #91651b;
+  font-size: 10px;
+  white-space: nowrap;
+}
+.kb-qa-cog-row small {
+  grid-column: 1 / -1;
+  color: #7c8799;
+  font-size: 11px;
+  line-height: 1.55;
+}
+.kb-qa-cog-status { color: #9a6a32 !important; }
+.kb-qa-conflict-card {
+  margin-top: 10px;
+  padding: 11px 12px;
+  border: 1px solid rgba(181, 112, 35, .24);
+  border-radius: 8px;
+  background: #fffaf0;
+}
+.kb-qa-conflict-card > strong { color: #87591e; font-size: 12px; }
+.kb-qa-conflict-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin: 9px 0 7px;
+}
+.kb-qa-conflict-grid > div {
+  padding: 8px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, .72);
+  color: #655741;
+  font-size: 11px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+.kb-qa-conflict-card small { display: block; color: #8e6b39; font-size: 11px; line-height: 1.55; }
+.kb-qa-conflict-actions { margin-top: 8px; }
+.kb-qa-conflict-draft-result {
+  margin: 8px 0 0;
+  padding: 8px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, .72);
+  color: #5f533f;
+  font: inherit;
+  font-size: 11px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.kb-qa-conflict-draft-result[hidden] { display: none; }
+@media (max-width: 720px) {
+  .kb-qa-conflict-grid { grid-template-columns: 1fr; }
+}
+
+/* 数学图谱审核：候选节点/边可直接通过或拒绝，确认节点可进入本体 */
+.kb-qa-graph-review {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: 1px solid rgba(47, 111, 237, .22);
+  border-radius: 8px;
+  background: #f6f9ff;
+}
+.kb-qa-graph-review-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.kb-qa-graph-review-status {
+  display: block;
+  margin-top: 7px;
+  color: #54657d;
+  font-size: 11px;
+  line-height: 1.55;
+}
+.kb-qa-graph-review-panel {
+  margin-top: 8px;
+  display: grid;
+  gap: 7px;
+}
+.kb-qa-graph-review-panel[hidden] { display: none; }
+.kb-qa-graph-review-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 8px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, .78);
+  color: #3f5367;
+  font-size: 11px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.kb-qa-graph-review-row-actions {
+  display: flex;
+  flex: none;
+  gap: 5px;
+}
+@media (max-width: 720px) {
+  .kb-qa-graph-review-row { align-items: flex-start; flex-direction: column; }
+}
 
 /* 「生成脑图」主操作按钮：主题色填充，与引用区拉开间距 */
 .kb-qa-mm-action { margin-top: 14px; padding-top: 10px; border-top: 1px solid var(--kb-border, #E4EAE4); }

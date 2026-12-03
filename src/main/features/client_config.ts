@@ -15,6 +15,9 @@ import { desktopPlatform } from '../system_info';
 import { withCommonHeaders } from './api_common';
 import { requireCogSeedApiBase } from './api_base';
 import { PUBLIC_PROVIDER_MODELS, type ProviderModelEntry } from '../model/public_model_catalog';
+// Match the bootstrap's CJS/static Electron path; dynamic import fails under
+// the tsx/esm load hook in ASAR before refresh hooks can be registered.
+import { app, powerMonitor } from 'electron';
 
 export type { ProviderModelEntry } from '../model/public_model_catalog';
 
@@ -409,10 +412,9 @@ async function loadElectronRuntime(): Promise<{
   app: ElectronAppLike;
   powerMonitor: ElectronPowerMonitorLike;
 }> {
-  const mod = await import('electron');
   return {
-    app: mod.app as unknown as ElectronAppLike,
-    powerMonitor: mod.powerMonitor as unknown as ElectronPowerMonitorLike,
+    app: app as unknown as ElectronAppLike,
+    powerMonitor: powerMonitor as unknown as ElectronPowerMonitorLike,
   };
 }
 

@@ -24,9 +24,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from . import (agentic_rules, baseline as baseline_mod, binary_rules, derived_views,
-               external_tools, hidden_content, obfuscation, signatures, structural,
-               supply_chain, text_rules, vulnerability)
+from . import (__version__, agentic_rules, baseline as baseline_mod, binary_rules,
+               derived_views, external_tools, hidden_content, obfuscation, signatures,
+               structural, supply_chain, text_rules, vulnerability)
 from .mappings import framework_summary
 from .path_security import collect_evidence, locate_skill_roots, safe_extract
 from .context import build_contexts
@@ -35,7 +35,18 @@ from .rule_loader import DEFAULT_RULESET_VERSION, load_rules, ruleset_dir
 from .scoring import (classify_risk, compute_score_details, deployment_recommendation,
                       is_confirmed_critical, worst_recommendation)
 
-SCANNER_VERSION = "2.3.0"
+def _read_scanner_version() -> str:
+    """引擎版本，由包在读 ``engine/VERSION`` 时解析一次。
+
+    这里曾经是第二个手写 literal，与包里的那个一起漂移过 2.4.0–2.4.2
+    （报告一直写 2.3.0，而 VERSION、pin 与界面都说别的），而错的
+    ``scanner_version`` 是一句假话——它声称某个构建产出了这条判定。现在两边
+    只读一个来源；``tests/unit/test_version_consistency.py`` 钉住这条不变量。
+    """
+    return __version__
+
+
+SCANNER_VERSION = _read_scanner_version()
 SCHEMA_VERSION = "2.0.0"
 
 #: 类别 → 是否属于「攻击面」三分类之一（供 UI 的分布图使用）。

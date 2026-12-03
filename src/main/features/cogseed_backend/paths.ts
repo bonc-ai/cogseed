@@ -16,6 +16,7 @@ import {
   cogseedAgentCoordinationsDir,
 } from '../../paths';
 import { safeId } from '../../storage';
+import { executionStorageIdentity } from '../../util/execution-identity';
 
 function assertSegment(value: string, label: string, prefix?: string): string {
   if (!safeId(value) || (prefix && !value.startsWith(prefix))) {
@@ -37,7 +38,13 @@ export function assertCogSeedSessionId(sessionId: string): string {
 }
 
 export function assertCogSeedRequestId(requestId: string): string {
-  return assertSegment(requestId, 'request id', 'req-');
+  // Runtime/group request ids are opaque, not path segments. Preserve legacy
+  // safe requests; new opaque forms still require the host's req- namespace.
+  if (typeof requestId !== 'string' || !requestId.startsWith('req-')
+    || (!safeId(requestId) && !/^[A-Za-z0-9][A-Za-z0-9:._-]{0,199}$/.test(requestId))) {
+    throw new Error('invalid CogSeed request id');
+  }
+  return requestId;
 }
 
 export function assertCogSeedConversationId(conversationId: string): string {
@@ -122,7 +129,9 @@ export function cogseedAgentSessionMappingFile(userId: string, conversationId: s
 }
 
 export function cogseedRequestClaimFile(userId: string, requestId: string): string {
-  return path.join(cogseedAgentRequestClaimsDir(assertCogSeedUserId(userId)), `${assertCogSeedRequestId(requestId)}.json`);
+  const raw = assertCogSeedRequestId(requestId);
+  // Existing safe request-claim names have no execution-contract length bound.
+  return path.join(cogseedAgentRequestClaimsDir(assertCogSeedUserId(userId)), `${safeId(raw) ? raw : executionStorageIdentity('', raw)}.json`);
 }
 
 export function assertCogSeedKbSourceId(id: string): string {

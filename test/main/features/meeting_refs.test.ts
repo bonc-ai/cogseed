@@ -13,7 +13,7 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
-import { readAbilityAsset } from '../../../src/main/features/recall/asset-service';
+import { readKnowledgeRecord } from '../../../src/main/features/cognition/knowledge-service';
 import type { RecallAbilityAssetRecord } from '../../../src/main/features/recall/candidate-service';
 import type { CorrectionCandidate } from '../../../src/main/features/transcript_auto_correct';
 import {
@@ -37,8 +37,8 @@ import {
 import { docKeyForDocId } from '../../../src/main/features/meeting_doc';
 import { userMeetingRefsDir } from '../../../src/main/paths';
 
-vi.mock('../../../src/main/features/recall/asset-service', () => ({
-  readAbilityAsset: vi.fn(),
+vi.mock('../../../src/main/features/cognition/knowledge-service', () => ({
+  readKnowledgeRecord: vi.fn(),
 }));
 
 const uid = 'u_meeting_refs_test';
@@ -65,7 +65,7 @@ beforeEach(() => {
   fs.rmSync(userMeetingRefsDir(uid), { recursive: true, force: true });
   assets.clear();
   assets.set('ast_cogseed', assetRecord({ id: 'ast_cogseed', title: 'Cogseed 术语表', version: '3', activeVersion: undefined }));
-  vi.mocked(readAbilityAsset).mockImplementation(async (targetUid: string, assetId: string) => {
+  vi.mocked(readKnowledgeRecord).mockImplementation(async (targetUid: string, assetId: string) => {
     const record = assets.get(assetId);
     if (!record) throw new Error('recall ability asset not found');
     return record;

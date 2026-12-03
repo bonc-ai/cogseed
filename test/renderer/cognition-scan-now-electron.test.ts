@@ -4,7 +4,7 @@ import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 
 const requireCjs = createRequire(import.meta.url);
-it('starts a scan from the settings button without confirmation and retains busy/error recovery', () => {
+it('starts a nightly run from the console without confirmation and retains progress/stop/history recovery', () => {
   const env = { ...process.env }; delete env.ELECTRON_RUN_AS_NODE;
   // Worker hooks in NODE_OPTIONS make this GUI fixture miss the pending scan
   // button. The fixture is a normal Electron window and does not need them.

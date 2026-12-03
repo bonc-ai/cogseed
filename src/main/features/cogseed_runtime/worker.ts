@@ -57,51 +57,64 @@ export function selectRuntimeExecutor(deps: {
 }
 
 export async function runRuntimeWorker(executor?: RuntimeExecutor): Promise<void> {
-  const hostToolClient = createRuntimeHostToolClient(write);
+  let hostCanCancel = false;
+  const hostToolClient = createRuntimeHostToolClient(write, { canCancel: () => hostCanCancel });
   const selectedExecutor = executor ?? (process.env.COGSEED_COGSEED_RUNTIME_TEST_HOST_ECHO === '1'
     ? createHostSmokeExecutor(hostToolClient)
     : selectRuntimeExecutor({ nativeExecutor: createDefaultNativeRuntimeExecutor({ hostToolClient }) }));
   const rl = createInterface({ input: process.stdin });
   const controllers = new Map<string, AbortController>();
-  for await (const line of rl) {
-    if (!line.trim()) continue;
-    let msg: any;
-    try { msg = JSON.parse(line); }
-    catch { continue; }
-    if (msg.type === 'host_tool_result') {
-      hostToolClient.resolve(msg as RuntimeHostToolResult);
-      continue;
-    }
-    if (msg.type === 'hello') {
-      write({ type: 'hello', protocol_version: COGSEED_AGENT_RUNTIME_PROTOCOL_VERSION, capabilities: ['run', 'cancel', 'health', 'shutdown', 'cogseed-host-tools-v1'] });
-      continue;
-    }
-    if (msg.type === 'health') {
-      write({ type: 'event', request_id: msg.request_id || 'health', runtime_session_id: '', status: 'running', text: 'ok' });
-      continue;
-    }
-    if (msg.type === 'shutdown') break;
-    if (msg.type === 'cancel') {
-      controllers.get(msg.request_id)?.abort();
-      continue;
-    }
-    if (msg.type !== 'run') continue;
-    const req = msg as RuntimeRunRequest;
-    if (req.protocol_version !== COGSEED_AGENT_RUNTIME_PROTOCOL_VERSION) {
-      write({ type: 'error', request_id: req.request_id, runtime_session_id: req.runtime_session_id, status: 'failed', error: 'protocol version mismatch' });
-      continue;
-    }
-    const controller = new AbortController();
-    controllers.set(req.request_id, controller);
-    void (async () => {
-      try {
-        for await (const event of selectedExecutor(req, { signal: controller.signal })) write(event);
-      } catch (err) {
-        write({ type: 'error', request_id: req.request_id, runtime_session_id: req.runtime_session_id, status: controller.signal.aborted ? 'cancelled' : 'failed', error: (err as Error).message || String(err) });
-      } finally {
-        controllers.delete(req.request_id);
+  try {
+    for await (const line of rl) {
+      if (!line.trim()) continue;
+      let msg: any;
+      try { msg = JSON.parse(line); }
+      catch { continue; }
+      if (msg.type === 'host_tool_result') {
+        hostToolClient.resolve(msg as RuntimeHostToolResult);
+        continue;
       }
-    })();
+      if (msg.type === 'host_tool_cancel') {
+        hostToolClient.cancel(msg.call_id, msg.reason, msg);
+        continue;
+      }
+      if (msg.type === 'hello') {
+        hostCanCancel = Array.isArray(msg.capabilities) && msg.capabilities.includes('host-call-cancel-v1');
+        write({ type: 'hello', protocol_version: COGSEED_AGENT_RUNTIME_PROTOCOL_VERSION, capabilities: ['run', 'cancel', 'health', 'shutdown', 'cogseed-host-tools-v1', 'host-call-cancel-v1'] });
+        continue;
+      }
+      if (msg.type === 'health') {
+        write({ type: 'event', request_id: msg.request_id || 'health', runtime_session_id: '', status: 'running', text: 'ok' });
+        continue;
+      }
+      if (msg.type === 'shutdown') break;
+      if (msg.type === 'cancel') {
+        controllers.get(msg.request_id)?.abort();
+        continue;
+      }
+      if (msg.type !== 'run') continue;
+      const req = msg as RuntimeRunRequest;
+      if (req.protocol_version !== COGSEED_AGENT_RUNTIME_PROTOCOL_VERSION) {
+        write({ type: 'error', request_id: req.request_id, runtime_session_id: req.runtime_session_id, status: 'failed', error: 'protocol version mismatch' });
+        continue;
+      }
+      const controller = new AbortController();
+      controllers.set(req.request_id, controller);
+      void (async () => {
+        try {
+          for await (const event of selectedExecutor(req, { signal: controller.signal })) write(event);
+        } catch (err) {
+          write({ type: 'error', request_id: req.request_id, runtime_session_id: req.runtime_session_id, status: controller.signal.aborted ? 'cancelled' : 'failed', error: (err as Error).message || String(err) });
+        } finally {
+          controllers.delete(req.request_id);
+        }
+      })();
+    }
+  } finally {
+    for (const controller of controllers.values()) controller.abort();
+    selectedExecutor.dispose?.();
+    hostToolClient.rejectAll(new Error('CogSeed Runtime worker stopped'));
+    rl.close();
+    process.stdin.pause();
   }
-  hostToolClient.rejectAll(new Error('CogSeed Runtime worker stopped'));
 }

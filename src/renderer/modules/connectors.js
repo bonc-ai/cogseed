@@ -4,7 +4,7 @@
 // available below. No tab switching; same shape as the Skills panel's
 // Custom / Built-in split. Both groups hide themselves when empty.
 //
-// Cards with a registered popup use a native title button stretched across the card.
+// Cards with a configured popup use a native title button stretched across the card.
 // It opens usage guidance; authorization still requires the explicit Connect action. Other card
 // buttons sit above the stretched target and retain their independent actions.
 //
@@ -19,27 +19,17 @@ const _CONNECTORS_RENDER_CACHE_VERSION = 3;
 const _CONNECTORS_RENDER_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 let _connectorsLegacyCachePurged = false;
 let _connectorsSearchQuery = '';
-
-function _connectorAttrsHtml(attrs) {
-  return Object.entries(attrs || {})
-    .filter(([, value]) => value != null && value !== false)
-    .map(([key, value]) => ` ${escapeHtml(key)}="${escapeHtml(value === true ? '' : value)}"`)
-    .join('');
-}
+const _connectorCardData = new WeakMap();
+let _connectorCardMenu = null;
 
 function _connectorUiButton(options) {
-  if (typeof uiButton === 'function') return uiButton(options);
-  const role = options.role || 'secondary';
-  const size = options.size || 'md';
-  const classes = `btn ui-button ui-button--${role} ui-button--${size}${options.loading ? ' is-loading' : ''} ${options.className || ''}`;
-  const icon = options.icon && typeof uiIconHtml === 'function' ? uiIconHtml(options.icon, 'ui-button__icon') : '';
-  return `<button type="button" class="${escapeHtml(classes)}"${options.disabled || options.loading ? ' disabled' : ''}${_connectorAttrsHtml(options.attrs)}>${icon}<span class="ui-button__label">${escapeHtml(options.label)}</span></button>`;
+  if (typeof uiButton !== 'function') throw new Error('connectors require uiButton');
+  return uiButton(options);
 }
 
 function _connectorUiIconButton(options) {
-  if (typeof uiIconButton === 'function') return uiIconButton(options);
-  const icon = typeof uiIconHtml === 'function' ? uiIconHtml(options.icon, 'ui-icon') : '';
-  return `<button type="button" class="ui-icon-button ${escapeHtml(options.className || '')}" aria-label="${escapeHtml(options.label)}" title="${escapeHtml(options.title || options.label)}"${_connectorAttrsHtml(options.attrs)}>${icon}</button>`;
+  if (typeof uiIconButton !== 'function') throw new Error('connectors require uiIconButton');
+  return uiIconButton(options);
 }
 
 function _connectorUiInput(options) {
@@ -193,6 +183,7 @@ function _persistConnectorsRenderCache() {
 
 async function loadConnectors() {
   const seq = ++_connectorsLoadSeq;
+  let refreshed = false;
   _purgeLegacyConnectorsRenderCaches();
   _hydrateConnectorsRenderCache();
   _connectorsState.loading = true;
@@ -214,6 +205,7 @@ async function loadConnectors() {
       _connectorsLog.warn('list failed', { error: listRes && (listRes.error && listRes.error.message || listRes.error) });
     }
     _persistConnectorsRenderCache();
+    refreshed = !!(catRes?.ok && Array.isArray(catRes.catalog) && listRes?.ok && Array.isArray(listRes.instances));
   } catch (err) {
     _connectorsLog.warn('list failed', { error: err && err.message });
   } finally {
@@ -222,6 +214,7 @@ async function loadConnectors() {
       _renderConnectorsGrid();
     }
   }
+  return refreshed;
 }
 
 /** Re-verify installed connectors on panel entry, then re-render with the real outcome.
@@ -302,7 +295,7 @@ function _deriveBundleInstance(entry) {
 // as ready, nor pin a composer draft to it.
 function isConnectorLive(id) {
   const entry = (_connectorsState.catalog || []).find(row => row.id === id);
-  if (entry && entry.auth_mode === 'local_mcp' && _isConnectorVisibleDisabled(entry)) return false;
+  if (entry && _connectorAvailability(entry, null).action !== 'connect') return false;
   const inst = _instanceById(id);
   return !!(inst && inst.status && inst.status.kind === 'connected' && inst.enabled !== false);
 }
@@ -327,6 +320,23 @@ function _isConnectorVisibleDisabled(entry) {
  *  reported with the generic 暂不支持 copy. */
 function _isConnectorCliMissing(entry) {
   return _isConnectorVisibleDisabled(entry) && entry.disabled_reason === 'cli_missing';
+}
+
+function _connectorAvailability(entry, instance) {
+  const missing = _isConnectorCliMissing(entry);
+  const blocked = _isConnectorVisibleDisabled(entry) || entry.unavailable_reason === 'oauth_pending';
+  const action = !blocked ? 'connect' : missing && entry.runtime_installable ? 'install'
+    : missing && _connectorHasPopup(entry.id) && (entry.auth_mode === 'local_mcp' || entry.setup?.install_url || entry.setup?.docs_url || entry.setup?.install_command) ? 'guidance' : 'unavailable';
+  const reasonKey = !blocked ? '' : entry.disabled_reason === 'macos_only' ? 'connectors.apple.macos_only'
+    : missing ? entry.auth_mode === 'local_mcp' ? 'connectors.apple.dependency_missing'
+      : entry.runtime_installable ? 'connectors.runtime.required' : 'connectors.availability.cli_missing'
+      : 'connectors.popup.unavailable.desc';
+  return {
+    action,
+    canConnect: action === 'connect' || action === 'install',
+    connected: !blocked && instance?.status?.kind === 'connected',
+    reason: reasonKey ? t(reasonKey, { name: entry.display_name || entry.id }) : '',
+  };
 }
 
 function _showConnectorUnsupportedToast() {
@@ -533,6 +543,7 @@ const _CONNECTOR_AVAILABLE_FEATURED_IDS = new Set([
 function _renderConnectorsGrid() {
   const gridView = document.getElementById('connectors-grid-view');
   if (!gridView) return;
+  _closeConnectorCardMenu();
   // Keep the grid and any open usage popup consistent when a connection or recovery settles.
   gridView.style.display = '';
   _ensureConnectorsToolbar();
@@ -596,12 +607,10 @@ function _renderConnectorsGrid() {
   const visibleAvailableItems = availableItems.filter((item) => _connectorMatchesSearch(item, query, lang));
 
   // Render each group.
-  gridConn.innerHTML = '';
-  for (const it of visibleConnectedItems) gridConn.appendChild(_renderCatalogCard(it.entry, it.instance));
+  _renderConnectorGroup(gridConn, visibleConnectedItems);
   groupConn.style.display = visibleConnectedItems.length ? '' : 'none';
 
-  gridAvail.innerHTML = '';
-  for (const it of visibleAvailableItems) gridAvail.appendChild(_renderCatalogCard(it.entry, it.instance));
+  _renderConnectorGroup(gridAvail, visibleAvailableItems);
   groupAvail.style.display = visibleAvailableItems.length ? '' : 'none';
 
   if (_connectorsState.loading && !_connectorsState.catalog.length) {
@@ -623,11 +632,24 @@ function _renderConnectorsGrid() {
   if (_connectorPopupState) _renderConnectorPopup();
 }
 
+function _renderConnectorGroup(grid, items) {
+  const previous = new Map(Array.from(grid.children, card => [card.dataset.id, card]));
+  const retained = new Set();
+  items.forEach((item, index) => {
+    const next = _renderCatalogCard(item.entry, item.instance);
+    const existing = previous.get(next.dataset.id);
+    const card = existing && existing.outerHTML === next.outerHTML
+      && _connectorCardData.get(existing) === _connectorCardData.get(next) ? existing : next;
+    retained.add(card);
+    if (grid.children[index] !== card) grid.insertBefore(card, grid.children[index] || null);
+  });
+  Array.from(grid.children).forEach(card => { if (!retained.has(card)) card.remove(); });
+}
+
 function _renderCatalogCard(entry, instance) {
   const e = entry || _entryFromInstance(instance);
-  const isOAuthPending = !!(e && e.unavailable_reason === 'oauth_pending');
-  const isVisibleDisabled = _isConnectorVisibleDisabled(e);
-  const connected = !!(instance && instance.status && instance.status.kind === 'connected') && !(e.auth_mode === 'local_mcp' && isVisibleDisabled);
+  const availability = _connectorAvailability(e, instance);
+  const connected = availability.connected;
   const errored = !!(instance && instance.status && instance.status.kind === 'error');
   // Authorized + cached, but the last connect/refresh failed. Stays in this group (a 30s backend
   // blip must not reshuffle every card out of the list) but must never render as connected: the
@@ -640,6 +662,7 @@ function _renderCatalogCard(entry, instance) {
     : true;
 
   const card = document.createElement('div');
+  _connectorCardData.set(card, JSON.stringify([e, instance]));
   card.className = `connector-card ui-resource-card${connected && !enabledFlag ? ' is-disabled' : ''}${degraded ? ' is-unverified' : ''}`;
   card.dataset.id = e.id;
   const hasDetail = !!_connectorHasPopup(e.id);
@@ -718,14 +741,12 @@ function _renderCatalogCard(entry, instance) {
       + _connectorUiButton({ label: t('common.cancel'), role: 'secondary', size: 'sm', attrs: { 'data-act': 'cancel-runtime' } });
   } else if (isConnecting) {
     action = _connectorUiButton({ label: t('connectors.action.connecting'), role: 'primary', size: 'sm', loading: true, attrs: { 'data-act': 'connect' } });
-  } else if (isOAuthPending) {
-    action = _connectorUiButton({ label: t('connectors.action.unavailable'), role: 'secondary', size: 'sm', disabled: true });
-  } else if (_isConnectorCliMissing(e) && e.runtime_installable) {
+  } else if (availability.action === 'install') {
     action = _connectorUiButton({ label: t(_connectorRuntimeErrors.has(_connectorRuntimeKey(e.id)) ? 'connectors.runtime.retry' : 'connectors.runtime.install_connect'), role: 'primary', size: 'sm', icon: 'download', attrs: { 'data-act': 'connect' } });
-  } else if (_isConnectorCliMissing(e) && e.auth_mode === 'local_mcp') {
-    action = _connectorUiButton({ label: t('connectors.apple.setup'), role: 'primary', size: 'sm', icon: 'download', attrs: { 'data-act': 'open-popup' } });
-  } else if (isVisibleDisabled) {
-    action = _connectorUiButton({ label: t(e.disabled_reason === 'macos_only' ? 'connectors.apple.macos_only' : 'connectors.action.connect'), role: 'primary', size: 'sm', icon: 'plug', disabled: e.disabled_reason === 'macos_only', attrs: { 'data-act': 'unsupported-connect' } });
+  } else if (availability.action === 'guidance') {
+    action = _connectorUiButton({ label: t(e.auth_mode === 'local_mcp' ? 'connectors.apple.setup' : 'connectors.availability.setup'), role: 'primary', size: 'sm', icon: 'download', attrs: { 'data-act': 'open-popup' } });
+  } else if (availability.action === 'unavailable') {
+    action = _connectorUiButton({ label: t('connectors.availability.unavailable'), role: 'secondary', size: 'sm', disabled: true, attrs: { 'data-act': 'unsupported-connect' } });
   } else if (connected) {
     const useTitle = formatChatUseLabel({ kind: 'connector', id: e.id, name: e.display_name || e.id });
     action = _connectorUiButton({ label: t('common.use'), role: 'primary', size: 'sm', className: 'connector-card-use', disabled: !enabledFlag, attrs: { 'data-act': 'use-connector', title: useTitle } });
@@ -760,17 +781,14 @@ function _renderCatalogCard(entry, instance) {
   }
 
   let secondaryHtml = '';
-  if (errorMsg) {
+  if (availability.reason) {
+    const reason = runtimeProgress ? _connectorRuntimeLabel(runtimeProgress)
+      : _connectorRuntimeErrors.get(_connectorRuntimeKey(e.id)) || availability.reason;
+    secondaryHtml = uiStatusDot({ label: reason, tone: 'attention', className: 'connector-card-runtime connector-card-account', attrs: { title: reason, 'aria-live': 'polite' } });
+  } else if (errorMsg) {
     secondaryHtml = '<div class="connector-card-error"></div>';
   } else if (degradedMsg) {
     secondaryHtml = '<div class="connector-card-unverified"></div>';
-  } else if (_isConnectorCliMissing(e)) {
-    // The reason is machine-dependent and actionable, so it replaces the account line rather
-    // than hiding behind the generic "unsupported" toast.
-    const runtimeText = runtimeProgress ? _connectorRuntimeLabel(runtimeProgress) : _connectorRuntimeErrors.get(_connectorRuntimeKey(e.id)) || t(e.runtime_installable ? 'connectors.runtime.required' : 'connectors.runtime.platform_unavailable');
-    secondaryHtml = _connectorManagedRuntime(e)
-      ? uiStatusDot({ label: runtimeText, tone: _connectorRuntimeErrors.has(_connectorRuntimeKey(e.id)) ? 'attention' : 'idle', className: 'connector-card-runtime connector-card-account', attrs: { title: runtimeText, 'aria-live': 'polite' } })
-      : '<div class="connector-card-cli-missing muted"></div>';
   } else if (connected) {
     secondaryHtml = uiStatusDot({ label: connectedText, tone: 'success', className: 'connector-card-account', attrs: { title: connectedText } });
   }
@@ -788,22 +806,17 @@ function _renderCatalogCard(entry, instance) {
     <div class="connector-card-foot">${action}</div>
   `;
   card.querySelector('.connector-card-desc').textContent = desc;
-  if (errorMsg) {
+  if (errorMsg && !availability.reason) {
     const el = card.querySelector('.connector-card-error');
     const text = `${t('connectors.status.error')}: ${_formatConnectorStatusError(errorMsg)}`;
     el.textContent = text;
     el.title = text;
-  } else if (degradedMsg) {
+  } else if (degradedMsg && !availability.reason) {
     const el = card.querySelector('.connector-card-unverified');
     const stale = _formatLastVerified(degradedSince);
     const text = stale
       ? `${t('connectors.status.unverified')} · ${stale}: ${_formatConnectorStatusError(degradedMsg)}`
       : `${t('connectors.status.unverified')}: ${_formatConnectorStatusError(degradedMsg)}`;
-    el.textContent = text;
-    el.title = text;
-  } else if (_isConnectorCliMissing(e) && !_connectorManagedRuntime(e)) {
-    const el = card.querySelector('.connector-card-cli-missing');
-    const text = t(e.auth_mode === 'local_mcp' ? 'connectors.apple.dependency_missing' : 'connectors.tencent.runtime_unavailable');
     el.textContent = text;
     el.title = text;
   }
@@ -838,15 +851,15 @@ function _clearConnectorCardMenuState() {
   });
 }
 
+function _closeConnectorCardMenu() {
+  if (_connectorCardMenu) _connectorCardMenu.close();
+}
+
 function _openCardMenu(anchorBtn, entry, instance) {
   const card = anchorBtn.closest('.connector-card');
-  const openCard = document.querySelector('.connector-card.is-menu-open');
-  const existing = document.querySelector('.connector-card-menu-popover');
-  if (existing) {
-    existing.remove();
-    _clearConnectorCardMenuState();
-    if (openCard === card) return;
-  }
+  const sameAnchor = _connectorCardMenu?.anchor === anchorBtn;
+  _closeConnectorCardMenu();
+  if (sameAnchor) return;
   if (card) card.classList.add('is-menu-open');
   anchorBtn.setAttribute('aria-expanded', 'true');
   const rect = anchorBtn.getBoundingClientRect();
@@ -876,13 +889,22 @@ function _openCardMenu(anchorBtn, entry, instance) {
 
   const close = () => {
     pop.remove();
+    if (card) card.classList.remove('is-menu-open');
+    anchorBtn.setAttribute('aria-expanded', 'false');
     _clearConnectorCardMenuState();
     document.removeEventListener('mousedown', onOutside, true);
     document.removeEventListener('keydown', onKey, true);
     window.removeEventListener('scroll', close, true);
+    _connectorCardMenu = null;
   };
-  const onOutside = (ev) => { if (!pop.contains(ev.target) && ev.target !== anchorBtn) close(); };
-  const onKey = (ev) => { if (ev.key === 'Escape') close(); };
+  const onOutside = (ev) => { if (!pop.contains(ev.target) && !anchorBtn.contains(ev.target)) close(); };
+  const onKey = (ev) => {
+    if (ev.key === 'Escape') {
+      if (anchorBtn.isConnected) anchorBtn.focus({ preventScroll: true });
+      close();
+    }
+  };
+  _connectorCardMenu = { anchor: anchorBtn, close };
   document.addEventListener('mousedown', onOutside, true);
   document.addEventListener('keydown', onKey, true);
   window.addEventListener('scroll', close, true);
@@ -1035,7 +1057,7 @@ async function _quickDisconnect(entry, instance) {
 }
 
 // ─── Connector usage popup (registry CONN-PV-003) ──────────────────────
-// Only registered connectors expose this business composition. uiModal owns the overlay,
+// This business composition remains Proposed under CONN-PV-003. uiModal owns the overlay,
 // keyboard behavior and focus trap; all controls reuse the shared factories.
 const _CONNECTOR_POPUP_PROFILES = {
   'apple-reminders': { prefix: 'connectors.apple.reminders.examples', keys: ['query', 'create'] },
@@ -1098,8 +1120,12 @@ function _connectorSetupText(entry) {
   if (!setup) return null;
   const lang = String(typeof getLang === 'function' ? getLang() : 'zh').toLowerCase();
   const zh = lang.startsWith('zh');
+  const steps = (zh ? setup.steps_zh : setup.steps_en) || [];
   return {
-    steps: (zh ? setup.steps_zh : setup.steps_en) || [],
+    steps: _isConnectorCliMissing(entry) && !entry.runtime_installable && entry.auth_mode !== 'local_mcp'
+      ? [t('connectors.availability.manual_steps')]
+      : entry.auth_mode === 'local_cli' && !_isConnectorVisibleDisabled(entry) && steps.length
+        ? [t('connectors.availability.ready_steps'), ...steps.slice(1)] : steps,
     docsUrl: setup.docs_url || '',
     docsLabel: (zh ? setup.docs_label_zh : setup.docs_label_en) || t('connectors.setup.open_docs'),
     install: setup.install_command || '',
@@ -1156,7 +1182,8 @@ function _connectorPopupSetupHtml(entry) {
 
 function _connectorPopupPresentation(entry, instance) {
   const kind = instance && instance.status && instance.status.kind;
-  const connected = kind === 'connected' && !(entry.auth_mode === 'local_mcp' && _isConnectorVisibleDisabled(entry));
+  const availability = _connectorAvailability(entry, instance);
+  const connected = availability.connected;
   const usable = connected && instance.enabled !== false;
   const preparing = _connectorRuntimeProgress(entry);
   const authorizing = (_connectorAuthorizationUrl && _connectorAuthorizationUrl.catalog_id === entry.id)
@@ -1166,7 +1193,7 @@ function _connectorPopupPresentation(entry, instance) {
   let label = t('connectors.popup.not_connected');
   let message = '';
   let tone = 'idle';
-  const connectUnavailable = _isConnectorVisibleDisabled(entry) && !(_isConnectorCliMissing(entry) && entry.runtime_installable);
+  const connectUnavailable = !availability.canConnect;
   let action = { label: t('connectors.action.connect'), role: 'primary', attrs: { 'data-act': 'connect' }, disabled: connectUnavailable };
   if (connected) {
     label = t('connectors.group.connected');
@@ -1180,18 +1207,18 @@ function _connectorPopupPresentation(entry, instance) {
     label = t('connectors.popup.authorizing.title');
     message = t('connectors.popup.authorizing.desc');
     action = { label: t('connectors.action.connecting'), role: 'primary', loading: true };
+  } else if (availability.reason) {
+    label = t(_isConnectorCliMissing(entry) ? 'connectors.onboarding.cli_missing_title' : 'connectors.popup.unavailable.title', { name: entry.display_name || entry.id });
+    message = _connectorRuntimeErrors.get(_connectorRuntimeKey(entry.id)) || availability.reason;
+    action = { label: t(availability.action === 'install' ? 'connectors.runtime.install_connect' : 'connectors.availability.unavailable'), role: 'primary', disabled: busy || connectUnavailable, attrs: { 'data-act': 'connect' } };
+    if (availability.action === 'guidance') {
+      action = { label: t('connectors.availability.recheck'), role: 'primary', loading: busy, disabled: busy, attrs: { 'data-act': 'recheck' } };
+    }
   } else if (kind === 'degraded' || kind === 'error') {
     label = t(kind === 'degraded' ? 'connectors.status.unverified' : 'connectors.status.error');
     tone = kind === 'degraded' ? 'attention' : 'critical';
     message = _formatConnectorStatusError(instance.status.message);
     action = { label: t(kind === 'degraded' ? 'connectors.action.retry' : 'connectors.popup.reconnect'), role: 'primary', disabled: busy || connectUnavailable, attrs: { 'data-act': kind === 'degraded' ? 'retry-degraded' : 'connect' } };
-  } else if (_isConnectorCliMissing(entry)) {
-    label = t('connectors.onboarding.cli_missing_title', { name: entry.display_name || entry.id });
-    message = _connectorRuntimeErrors.get(_connectorRuntimeKey(entry.id)) || t(entry.auth_mode === 'local_mcp' ? 'connectors.apple.dependency_missing' : entry.runtime_installable ? 'connectors.runtime.required' : 'connectors.runtime.platform_unavailable');
-    action = { label: t(entry.runtime_installable ? 'connectors.runtime.install_connect' : 'connectors.action.unavailable'), role: 'primary', disabled: !entry.runtime_installable, attrs: { 'data-act': 'connect' } };
-  } else if (_isConnectorVisibleDisabled(entry)) {
-    label = t('connectors.popup.unavailable.title');
-    message = t(entry.disabled_reason === 'macos_only' ? 'connectors.apple.macos_only' : 'connectors.popup.unavailable.desc');
   }
   const account = String(instance && (instance.email_settings?.address || instance.oauth_grant?.account_label) || '').trim();
   const switchHtml = connected ? `<div class="connector-popup-enable"><span>${escapeHtml(t('connectors.popup.enable'))}</span>${uiSwitch({ label: t('connectors.popup.enable'), checked: instance.enabled !== false, disabled: busy, attrs: { 'data-act': 'toggle-enabled' } })}</div>` : '';
@@ -1202,13 +1229,14 @@ function _connectorPopupPresentation(entry, instance) {
   })).join('');
   const setup = _connectorPopupSetupHtml(entry);
   const guidance = !connected && setup ? uiAccordion({
-    className: 'connector-popup-guidance', defaultOpen: entry.auth_mode === 'local_mcp' && _isConnectorCliMissing(entry) ? [0] : [],
+    className: 'connector-popup-guidance', defaultOpen: availability.action === 'guidance' ? [0] : [],
     items: [{ title: t('connectors.setup.title'), bodyHtml: setup }],
   }) : '';
   const bodyHtml = `<div class="connector-popup-content">
     <p class="connector-popup-description">${escapeHtml(pickDesc(entry, typeof getLang === 'function' ? getLang() : 'en'))}</p>
     <div class="connector-popup-status" role="status" aria-live="polite">${uiStatusPill({ label, tone })}${account ? `<span>${escapeHtml(account)}</span>` : ''}</div>
     ${switchHtml}${message ? `<p class="connector-popup-note">${escapeHtml(message)}</p>` : ''}
+    ${_connectorPopupState?.recheckMessage ? `<p class="connector-popup-note" role="status">${escapeHtml(t(_connectorPopupState.recheckMessage))}</p>` : ''}
     ${_connectorPopupAuthUrlHtml(entry)}
     <section class="connector-popup-examples"><h3>${escapeHtml(t('connectors.popup.examples.title'))}</h3>${examples}</section>
     ${_CONNECTOR_POPUP_PROFILES[entry.id]?.note ? `<p class="connector-popup-note">${escapeHtml(t(_CONNECTOR_POPUP_PROFILES[entry.id].note))}</p>` : ''}
@@ -1344,6 +1372,25 @@ function _bindConnectorPopupActions(host, entry, instance) {
       return;
     }
     if (action === 'use-connector' || action === 'example') return _useConnectorFromPopup(entry, button.dataset.example);
+    if (action === 'recheck') {
+      state.busy = true;
+      state.recheckMessage = '';
+      _renderConnectorPopup();
+      try {
+        const refreshed = await loadConnectors();
+        const current = _connectorsState.catalog.find(row => row.id === entry.id);
+        if (!current && _connectorPopupState === state) {
+          _closeConnectorPopup();
+          return;
+        }
+        state.recheckMessage = !refreshed || !current ? 'connectors.availability.check_failed'
+          : _isConnectorCliMissing(current) ? 'connectors.availability.still_missing' : '';
+      } finally {
+        state.busy = false;
+        if (_connectorPopupState === state) _renderConnectorPopup();
+      }
+      return;
+    }
     if (action === 'copy-auth-url') return _copyConnectorAuthorizationUrl(entry);
     if (action === 'copy-setup-command') return _copyConnectorSetupCommand(entry);
     if (action === 'open-setup-docs') return _openConnectorSetupDocs(entry);
@@ -2193,18 +2240,16 @@ function _formatConnectError(errLike) {
   return msg || t('connectors.errors.connect_failed');
 }
 
-function escapeHtml(s) {
-  return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({
-    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', '\'': '&#39;',
-  })[c]);
-}
-
 function _connectorsViewActive() {
   return currentView === 'connectors' || currentView === 'connections';
 }
 
 window.addEventListener('i18n-change', () => {
   if (_connectorsViewActive()) _renderConnectorsGrid();
+});
+
+window.addEventListener('cogseed:view-changed', () => {
+  _closeConnectorCardMenu();
 });
 
 

@@ -53,6 +53,28 @@ describe('expert_signals.skill_path › positives', () => {
       agent_id: 'agent_x',
     });
   });
+
+  it('system: <uid>/local/system/skills/<id>/SKILL.md', async () => {
+    const { parseSkillPath } = await import('../../../../src/main/features/expert_signals/skill_path');
+    const p = await import('../../../../src/main/paths');
+    const abs = path.join(p.userSystemSkillsDir('uid1'), 'expense-workbench', 'SKILL.md');
+    expect(parseSkillPath(abs, 'uid1')).toEqual({
+      system: 'system',
+      skill_id: 'expense-workbench',
+    });
+  });
+
+  it('external: ~/.claude/skills/<id>/SKILL.md and ~/.codex/skills/<id>/SKILL.md', async () => {
+    const { parseSkillPath } = await import('../../../../src/main/features/expert_signals/skill_path');
+    const p = await import('../../../../src/main/paths');
+    for (const root of p.globalSkillRoots()) {
+      const abs = path.join(root, 'interop-skill', 'SKILL.md');
+      expect(parseSkillPath(abs, 'uid1')).toEqual({
+        system: 'external',
+        skill_id: 'interop-skill',
+      });
+    }
+  });
 });
 
 describe('expert_signals.skill_path › negatives', () => {
@@ -99,6 +121,33 @@ describe('expert_signals.skill_path › negatives', () => {
     expect(parseSkillPath('', 'uid1')).toBeNull();
     expect(parseSkillPath('/some/path/SKILL.md', '')).toBeNull();
     expect(isSkillMdPath('', 'uid1')).toBe(false);
+  });
+});
+
+describe('expert_signals.skill_path › skillReferencesInText', () => {
+  it('extracts distinct custom, platform and agent skill paths from a command', async () => {
+    const { skillReferencesInText } = await import('../../../../src/main/features/expert_signals/skill_path');
+    const rows = skillReferencesInText(
+      'SKD="$HOME/.cogseed/data/uid/cloud/skills/ppt-visual-design"; cat "$SKD/SKILL.md"; ls .cogseed/data/uid/local/marketplace/skills/cognition-editor; cp x .cogseed/data/uid/cloud/agents/w1/skills/helper',
+    );
+    expect(rows).toEqual([
+      { system: 'A.custom', skill_id: 'ppt-visual-design' },
+      { system: 'A.platform', skill_id: 'cognition-editor' },
+      { system: 'B', skill_id: 'helper', agent_id: 'w1' },
+    ]);
+  });
+
+  it('ignores bare skill-root listings and variable-only references', async () => {
+    const { skillReferencesInText } = await import('../../../../src/main/features/expert_signals/skill_path');
+    expect(skillReferencesInText('ls cloud/skills; cat "$SKD/SKILL.md"')).toEqual([]);
+  });
+
+  it('extracts a system skill path from a command', async () => {
+    const { skillReferencesInText } = await import('../../../../src/main/features/expert_signals/skill_path');
+    const rows = skillReferencesInText(
+      'cat .cogseed/data/uid/local/system/skills/expense-workbench/SKILL.md',
+    );
+    expect(rows).toEqual([{ system: 'system', skill_id: 'expense-workbench' }]);
   });
 });
 

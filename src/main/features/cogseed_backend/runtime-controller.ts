@@ -1,3 +1,4 @@
+import { isToolExecutionUnconfirmed } from '../tool-execution-contract';
 import {
   cogseedAgentRuntime,
   type CogSeedAgentRuntimeFacade,
@@ -11,6 +12,7 @@ import { createLogger } from '../../logger';
 import { onBackgroundJobFinished } from '../background-job-settler';
 import { logErrorRef } from '../../util/log-redact';
 import { fileEditLock } from '../../util/locks';
+import { executionRunIdForRequest } from '../kstar/execution-instance-service';
 import {
   markCogSeedTaskRecoverable,
   retryCogSeedTask as retryStoredCogSeedTask,
@@ -70,6 +72,14 @@ export interface StartCogSeedTaskInput {
   /** Space scope persisted on the task for isolation/analytics; never inferred from text. */
   spaceId?: string;
   executionKind?: 'cogseed-native' | 'local-cli';
+  /** Host-pinned KSTAR execution loop for this task's runs. Absent means
+   * `legacy`; a task keeps the route it was started with. */
+  executionRoute?: 'legacy' | 'joint-v1';
+  /** Host-defined acceptance assertions for joint-v1 runs. Never model input;
+   * a task without them has no acceptance-defined terminal gate. */
+  acceptance?: unknown[];
+  /** Host-defined milestone evidence declarations; verified before completion. */
+  milestones?: Array<{ id: string; goal: string; requiredEvidence: string[] }>;
   /** Optional Group Chat collaboration ledger correlation for wake-gated tasks. */
   groupChatRunId?: string;
   allowedSkillIds?: string[];
@@ -129,6 +139,7 @@ export interface CogSeedRuntimeController {
   recoverOrphanedTasks(userId: string): Promise<CogSeedRecoveryReport>;
   scanRuntimeHealth(userId: string): Promise<CogSeedRuntimeHealthScanReport>;
   waitForTaskTurn(userId: string, taskId: string): Promise<void>;
+  hasActiveWork(): boolean;
   runtimeStatus(): Promise<CogSeedRuntimeStatus>;
   restartRuntime(): Promise<{ restarted: true }>;
   shutdown(): Promise<void>;
@@ -157,6 +168,7 @@ function asRuntimeInput(
     capabilities?: string[];
     trace_id?: string;
     toolPolicy?: import('../cogseed_runtime/kernel/types').RuntimeToolPolicy;
+    executionRoute?: 'legacy' | 'joint-v1';
   },
 ): CogSeedAgentRuntimeInput {
   return {
@@ -164,6 +176,7 @@ function asRuntimeInput(
     request_id: input.requestId,
     ...(input.agentId ? { agent_id: input.agentId } : {}),
     ...(input.executionKind ? { execution_kind: input.executionKind } : {}),
+    ...(input.executionRoute ? { execution_route: input.executionRoute } : {}),
     ...(input.allowedSkillIds !== undefined ? { allowed_skill_ids: input.allowedSkillIds } : {}),
     ...(input.skillVersionPins !== undefined ? { skill_version_pins: input.skillVersionPins } : {}),
     ...(input.runtimeSessionId ? { runtime_session_id: input.runtimeSessionId } : {}),
@@ -311,6 +324,13 @@ async function buildTaskExecutionContext(
   input: StartCogSeedTaskInput,
   conversationId?: string,
   ontologyGoal = '',
+  /**
+   * joint-v1 defers the *automatic* KSTAR recall/ontology preloads to the
+   * in-loop knowledge query tools (D02=A). Explicitly dispatched assets stay:
+   * they are a Commander grant for this task, not an automatic prefetch. The
+   * base context, attachments and static rules are untouched either way.
+   */
+  deferKstarContext = false,
 ): Promise<unknown[] | undefined> {
   const context = [...(input.context ?? [])];
   const conversation = conversationId ? await (await import('../chats')).getConversation(userId, conversationId).catch(() => undefined) : undefined;
@@ -329,7 +349,7 @@ async function buildTaskExecutionContext(
       for (const assetId of dispatchedAssembly.assetIds) injectedAssetIds.add(assetId);
     }
   }
-  if (conversationId) {
+  if (conversationId && !deferKstarContext) {
     const assetAssembly = await buildRuntimeAssetContextAssembly(
       userId, conversationId, task.taskId, task.executionId, assetScope,
     );
@@ -343,7 +363,7 @@ async function buildTaskExecutionContext(
     ? await (await import('./runtime-tool-policy'))
       .isA2AReceptionRequest(userId, task.requestId, task.runtimeSessionId).catch(() => true)
     : false;
-  if (conversationId && !childTask && !receptionTask) {
+  if (conversationId && !childTask && !receptionTask && !deferKstarContext) {
     const ontologyPurpose = ontologyGoal || input.task;
     const ontologyItems = await buildRuntimeOntologyContext(userId, task.taskId, {
       taskText: input.task,
@@ -573,6 +593,34 @@ async function mapRuntimeEvent(
       return waiting;
     }
 
+    // WP8/D08: a declared milestone is verified by the host from real files
+    // before the task can report completed. A successful tool call alone is
+    // not evidence.
+    const declaredMilestones = (latest ?? task).milestones ?? [];
+    if (declaredMilestones.length) {
+      const { reconcileMilestoneEvidence } = await import('./milestone-evidence');
+      const missing = await reconcileMilestoneEvidence(userId, event.request_id);
+      if (missing.length) {
+        const code = 'milestone_evidence_missing';
+        const error = `Required milestone evidence is missing: ${missing
+          .map(item => `${item.milestoneId}: ${item.missing.join(', ')}`).join('; ')}`.slice(0, 2000);
+        return finishRuntimeTask(
+          userId,
+          latest ?? task,
+          'failed',
+          { errorCode: code },
+          {
+            eventId: `cogseed-event-terminal-${task.taskId}${task.lastResumeRequestId ? '-' + task.lastResumeRequestId : ''}`,
+            type: 'task.failed',
+            payload: { code, error, missing },
+          },
+          projectTaskEvent,
+          resultDeliveryStore,
+          isCurrentRun,
+        );
+      }
+    }
+
     // 透传 adapter 终态信封携带的用量/模型自报（metadata.metrics）——
     // exec 投影路径落库 metrics 与回读校验的数据源。
     const metricsMeta = event.metadata && typeof (event.metadata as { metrics?: unknown }).metrics === 'object'
@@ -675,6 +723,11 @@ async function mapRuntimeEvent(
       payload: {
         ...(failureDetail ? { error: failureDetail.slice(0, failureCode === 'transcript_confirmation_required' ? 6000 : 2000) } : {}),
         ...(failureCode ? { code: failureCode } : {}),
+        // A budget wrap-up is useful partial output, carried on a FAILED
+        // terminal event. Retention/replay must never promote it to completed.
+        ...(typeof event.metadata?.reply === 'string' && event.metadata.reply.trim()
+          ? { reply: event.metadata.reply.trim().slice(0, 4000) } : {}),
+        ...(event.metadata?.incomplete === true ? { incomplete: true } : {}),
       },
     };
     return finishRuntimeTask(
@@ -706,6 +759,10 @@ async function mapRuntimeEvent(
         ...(event.metadata?.isError === true && toolError ? { error: toolError.slice(0, 2000) } : {}),
       });
       if (stored) await projectTaskEventBestEffort(userId, task, stored, projectTaskEvent);
+    } else if (kernelEvent === 'forecast' || kernelEvent === 'kstar_forecast') {
+      // Forecasts are machine notifications only. PR snapshots are bound by
+      // the current host observer below; retired stream forecasts cannot write
+      // another ledger, replace acceptance or become user-visible prose.
     } else if (kernelEvent === 'artifact') {
       const artifact: Record<string, unknown> = {};
       for (const key of ['uri', 'digest', 'name', 'media_type'] as const) {
@@ -746,6 +803,7 @@ export function createCogSeedRuntimeController(options: CogSeedRuntimeController
   const runtime = options.runtime ?? cogseedAgentRuntime;
   const activeRuns = new Map<string, AbortController>();
   const activeRunPromises = new Map<string, Promise<void>>();
+  let pendingStarts = 0;
   const launchClaims = new Map<string, Promise<CogSeedTaskRecord>>();
   const sourceOperationClaims = new Map<string, {
     kind: 'replacement' | 'resume';
@@ -936,17 +994,211 @@ export function createCogSeedRuntimeController(options: CogSeedRuntimeController
               ...(runtimeAllowedRoots.length ? { allowedRoots: runtimeAllowedRoots } : {}),
             },
           );
+      // joint-v1: the host owns the run's execution instance and its
+      // append-only observation log. A legacy run keeps exactly today's
+      // behaviour and writes none of this.
+      let kstarObserver: import('../kstar/execution-instance-service').InstanceObserver | null = null;
+      if (task.executionRoute === 'joint-v1') {
+        try {
+          const { startOrdinaryInstance, startContinuationInstance, createInstanceObserver } = await import('../kstar/execution-instance-service');
+          const { resolveHostExecutionOrigin } = await import('../kstar/host-execution-origin');
+          const kstarOrigin = input.requestId === task.requestId ? await resolveHostExecutionOrigin(userId, task) : undefined;
+          const instance = input.requestId !== task.requestId
+            ? await startContinuationInstance(userId, { taskId: task.taskId, requestId: input.requestId, runtimeSessionId: task.runtimeSessionId })
+            : await startOrdinaryInstance(userId, {
+                taskId: task.taskId,
+                requestId: task.requestId,
+                runtimeSessionId: task.runtimeSessionId,
+                ...(kstarOrigin === undefined ? {} : { kstarOrigin }),
+                route: 'joint-v1',
+                ...(task.acceptance ? { acceptance: task.acceptance } : {}),
+              });
+          // A recoverable continuation may relaunch the same host request.
+          // Append after its durable sequence instead of colliding with and
+          // silently retaining an earlier successful receipt at sequence 1/2.
+          const previous = instance.continuation
+            ? (await (await import('../kstar/observation-service')).readInstanceObservations(userId, instance.instanceId)).observations
+            : [];
+          const startSequence = previous.reduce((max, observation) => Math.max(max, observation.sequence), 0);
+          kstarObserver = createInstanceObserver(userId, instance, { startSequence });
+        } catch (error) {
+          // Fail closed: a joint-v1 run without its instance/observation ledger
+          // would act without durable intent. The outer handler turns this into
+          // a recoverable task instead of silently running unledgered.
+          log.warn('kstar execution instance start failed', {
+            taskId: task.taskId,
+            error: logErrorRef(error),
+          });
+          throw new Error('kstar execution instance unavailable');
+        }
+      }
+      // A receipt is captured immediately after this run's successful write,
+      // never reconstructed at terminal time from a pre-existing path. Pair by
+      // request/session/call identity and tool name. Keep consumed identities
+      // until the stream ends: replay must never certify a newer file version.
+      // null also fences an unpaired result; the first call's arguments win.
+      const milestoneWrites = new Map<string, { name: string; path: string } | null>();
       for await (const event of stream) {
+        // One host-owned event scope gate precedes every consumer, including
+        // runtimeRunId persistence, terminal transitions and tool evidence.
+        // Resumes use the current launch request while keeping the real session.
+        if (event.request_id !== input.requestId || event.runtime_session_id !== task.runtimeSessionId) continue;
+        if (task.milestones?.length && event.request_id === input.requestId
+          && event.runtime_session_id === task.runtimeSessionId) {
+          const meta = event.metadata;
+          const id = typeof meta?.id === 'string' ? meta.id : '';
+          const name = typeof meta?.name === 'string' ? meta.name : '';
+          const identity = JSON.stringify([event.request_id, event.runtime_session_id, id]);
+          if (meta?.kernel_event === 'tool_call' && id && !milestoneWrites.has(identity)) {
+            const args = meta.arguments as Record<string, unknown> | undefined;
+            milestoneWrites.set(identity,
+              ['write_file', 'edit_file', 'office_create', 'office_edit'].includes(name) && typeof args?.path === 'string'
+                ? { name, path: args.path } : null);
+          } else if (meta?.kernel_event === 'tool_result' && id) {
+            const write = milestoneWrites.get(identity);
+            milestoneWrites.set(identity, null);
+            if (write?.name === name && meta.isError === false) {
+              const { applyMilestoneEvidence } = await import('./milestone-evidence');
+              await applyMilestoneEvidence(userId, input.requestId, { files: [write.path] });
+            }
+          }
+        }
+        if (kstarObserver) {
+          const kernelEvent = event.metadata?.kernel_event;
+          const toolId = typeof event.metadata?.id === 'string' ? event.metadata.id : '';
+          try {
+            const toolName = typeof event.metadata?.name === 'string' ? event.metadata.name : undefined;
+            if (kernelEvent === 'tool_call' && toolId) {
+              await kstarObserver.observeToolCall({ id: toolId, ...(toolName ? { name: toolName } : {}) });
+            } else if (kernelEvent === 'tool_result' && toolId) {
+              await kstarObserver.observeToolResult({
+                id: toolId,
+                ...(toolName ? { name: toolName } : {}),
+                isError: event.metadata?.isError === true,
+                ...(isToolExecutionUnconfirmed(event.metadata?.execution) ? { execution: event.metadata.execution } : {}),
+              });
+            } else if (kernelEvent === 'kstar_forecast'
+              && event.request_id === task.requestId && event.runtime_session_id === task.runtimeSessionId
+              && activeRuns.get(task.taskId) === controller && !controller.signal.aborted) {
+              // The upstream sink has already persisted the PR snapshots. The
+              // event/model's ids, counts and prose are never binding inputs.
+              try {
+                const { bindActionSnapshotsForTask } = await import('../kstar/action-snapshot-binding');
+                await bindActionSnapshotsForTask(userId, {
+                  taskId: task.taskId, requestId: task.requestId, runtimeSessionId: task.runtimeSessionId,
+                  expectedInstanceId: kstarObserver.instance.instanceId,
+                });
+              } catch {
+                // Missing/foreign/unwritable forecast references mean unknown
+                // learning evidence. Actual observations and the terminal host
+                // acceptance gate retain their existing authority.
+                log.warn('kstar snapshot references unavailable', { taskId: task.taskId });
+              }
+            }
+          } catch (error) {
+            const code = (error as { code?: string }).code;
+            if (code === 'OBSERVATION_WRITE_FAILED' || code === 'INSTANCE_BINDING_FAILED') {
+              // A fact/binding that cannot be persisted must stop NEW side effects.
+              log.warn('kstar durable state unavailable; stopping the run', { taskId: task.taskId, code });
+              controller.abort();
+            } else {
+              log.warn('kstar observation skipped', { taskId: task.taskId, error: logErrorRef(error) });
+            }
+          }
+        }
+        let mappedEvent = event;
+        // FK-12: the model's final answer is an input. When the host supplied
+        // acceptance criteria, grade them against the observation ledger before
+        // the terminal state is committed.
+        if (task.executionRoute === 'joint-v1' && event.type === 'result') {
+          try {
+            const { evaluateRunTerminalGate } = await import('../kstar/execution-terminal-gate');
+            const gate = await evaluateRunTerminalGate({
+              userId,
+              requestId: input.requestId,
+              runId: executionRunIdForRequest(input.requestId),
+              runtimeSessionId: task.runtimeSessionId,
+              taskId: task.taskId,
+              expectedInstanceId: kstarObserver?.instance.instanceId,
+              cancelAccepted: controller.signal.aborted,
+            });
+            if (gate?.override) {
+              mappedEvent = {
+                ...event,
+                type: 'error',
+                status: 'failed',
+                error: gate.override.error,
+                metadata: { ...(event.metadata || {}), code: gate.override.code },
+              } as typeof event;
+            }
+          } catch (error) {
+            // The gate could not run: continuing with the original `completed`
+            // event would report success without verifiable evidence. Fail
+            // closed and let the task surface as a recoverable failure.
+            log.warn('kstar terminal acceptance gate failed', {
+              taskId: task.taskId,
+              error: logErrorRef(error),
+            });
+            mappedEvent = {
+              ...event,
+              type: 'error',
+              status: 'failed',
+              error: 'The host acceptance gate could not evaluate this result.',
+              metadata: { ...(event.metadata || {}), code: 'kstar_acceptance_gate_unavailable' },
+            } as typeof event;
+          }
+        }
         current = await mapRuntimeEvent(
           userId,
           current,
-          event,
+          mappedEvent,
           projectTaskEvent,
           resultDeliveryStore,
           controller.signal,
           () => activeRuns.get(task.taskId) === controller,
         );
         if (terminal(current) || current.status === 'recoverable' || current.status === 'waiting_user') break;
+      }
+      // Historical READ compatibility: grade an already-frozen old prediction
+      // against the host's observation ledger. New streams never freeze one.
+      // The verdict is separate from task status (FK-12): it may be unknown
+      // without changing the result; PR prose is not assertion-graded here.
+      if (task.executionRoute === 'joint-v1') {
+        try {
+          const { readActiveExecutionInstance } = await import('../kstar/execution-instance-store');
+          const { readInstanceObservations } = await import('../kstar/observation-service');
+          const { evaluateFrozenForecastForRun } = await import('../kstar/prediction-store');
+          const active = await readActiveExecutionInstance(userId, executionRunIdForRequest(input.requestId));
+          if (active) {
+            const observations = (await readInstanceObservations(userId, active.instance.instanceId)).observations;
+            const evaluation = await evaluateFrozenForecastForRun(userId, {
+              requestId: input.requestId,
+              observations,
+            });
+            if (evaluation) {
+              log.info('kstar forecast evaluated', {
+                taskId: task.taskId,
+                quality: evaluation.quality,
+                met: evaluation.met,
+                missed: evaluation.missed,
+                unknown: evaluation.unknown,
+              });
+            }
+          }
+        } catch (error) {
+          log.warn('kstar forecast evaluation failed', { taskId: task.taskId, error: logErrorRef(error) });
+        }
+      }
+      // Completion already persisted the pending marker in the same task write.
+      // Boot/manual recovery resumes this exact hook after a host exit; settled
+      // held outcomes never become catch-up work when authorization changes.
+      if (task.executionRoute === 'joint-v1') {
+        try {
+          const { reconcileProductionFormationCapture } = await import('../kstar/formation-recovery');
+          await reconcileProductionFormationCapture(userId, task.taskId);
+        } catch {
+          log.warn('kstar formation recovery unavailable', { taskId: task.taskId });
+        }
       }
       const latest = await readCogSeedTask(userId, task.taskId);
       // Terminal safety net: archive the transcript + corrected transcript from
@@ -1209,18 +1461,48 @@ export function createCogSeedRuntimeController(options: CogSeedRuntimeController
   }
 
   async function performStartTaskUnlocked(userId: string, input: StartCogSeedTaskInput): Promise<CogSeedTaskRecord> {
-    const created = await createCogSeedTask(userId, input);
+    // D10: the run route is resolved once, before the task record exists. A
+    // conflicting/hold resolution never opens the new loop implicitly.
+    const { resolveRunRoute } = await import('../kstar/legacy-bridge');
+    const routeResolution = resolveRunRoute({
+      runId: input.requestId,
+      ...(input.executionRoute !== undefined ? { requestedRoute: input.executionRoute } : {}),
+      entry: 'worker',
+      sessionKind: 'mruntime',
+    });
+    const resolvedRoute = routeResolution.ok ? routeResolution.route : 'legacy';
+    if (!routeResolution.ok) {
+      log.warn('kstar run route held; starting on the legacy loop', {
+        requestId: input.requestId,
+        code: routeResolution.ok === false ? routeResolution.code : undefined,
+      });
+    }
+    const created = await createCogSeedTask(userId, {
+      ...input,
+      executionRoute: resolvedRoute,
+    });
     if (!created.created && (created.task.status !== 'created' || created.task.runtimeWorkerId)) return created.task;
     const capabilities = await resolveRuntimeCapabilities(userId, created.task.requestId, created.task.runtimeSessionId);
     const launchInput: StartCogSeedTaskInput & { runtimeSessionId?: string } = {
       ...input,
       ...(created.task.abilityAssetIds ? { abilityAssetIds: created.task.abilityAssetIds } : {}),
       ...(created.task.workingDir ? { workingDir: created.task.workingDir } : {}),
+      // The persisted task owns the route; an initializing caller cannot reopen
+      // a different loop for a task that already started one.
+      ...(created.task.executionRoute ? { executionRoute: created.task.executionRoute } : {}),
+      ...(created.task.acceptance ? { acceptance: created.task.acceptance } : {}),
       capabilities,
     };
     const conversationId = await resolveConversationIdForTask(userId, created.task, input);
     const ontologyGoal = await linkKstarTask(userId, conversationId, created.task.taskId);
-    launchInput.context = await buildTaskExecutionContext(userId, created.task, launchInput, conversationId, ontologyGoal);
+    launchInput.context = await buildTaskExecutionContext(
+      userId,
+      created.task,
+      launchInput,
+      conversationId,
+      ontologyGoal,
+      launchInput.executionRoute === 'joint-v1',
+    );
     return launchTask(userId, created.task, launchInput);
   }
 
@@ -1236,6 +1518,15 @@ export function createCogSeedRuntimeController(options: CogSeedRuntimeController
       input.executionKind,
       () => performStartTask(userId, input),
     );
+  }
+
+  async function trackStart(start: () => Promise<CogSeedTaskRecord>): Promise<CogSeedTaskRecord> {
+    pendingStarts += 1;
+    try {
+      return await start();
+    } finally {
+      pendingStarts -= 1;
+    }
   }
 
   async function startPlannedTask(
@@ -1276,6 +1567,9 @@ export function createCogSeedRuntimeController(options: CogSeedRuntimeController
         ...(retried.agentId ? { agentId: retried.agentId } : {}),
         ...(retried.conversationId ? { conversationId: retried.conversationId } : {}),
         ...(retried.executionKind ? { executionKind: retried.executionKind } : {}),
+        ...(retried.executionRoute ? { executionRoute: retried.executionRoute } : {}),
+        ...(retried.acceptance ? { acceptance: retried.acceptance } : {}),
+        ...(retried.milestones ? { milestones: retried.milestones } : {}),
         ...(retried.allowedSkillIds !== undefined ? { allowedSkillIds: retried.allowedSkillIds } : {}),
         ...(retried.skillVersionPins !== undefined ? { skillVersionPins: retried.skillVersionPins } : {}),
         ...(retried.localCli ? { localCli: retried.localCli } : {}),
@@ -1286,7 +1580,14 @@ export function createCogSeedRuntimeController(options: CogSeedRuntimeController
       };
       const retryConversationId = await resolveConversationIdForTask(userId, retried, retryInput);
       const retryOntologyGoal = await readKstarGoal(userId, retryConversationId);
-      retryInput.context = await buildTaskExecutionContext(userId, retried, retryInput, retryConversationId, retryOntologyGoal);
+      retryInput.context = await buildTaskExecutionContext(
+        userId,
+        retried,
+        retryInput,
+        retryConversationId,
+        retryOntologyGoal,
+        retryInput.executionRoute === 'joint-v1',
+      );
       return launchTask(userId, retried, retryInput);
     };
     return operation();
@@ -1377,7 +1678,7 @@ export function createCogSeedRuntimeController(options: CogSeedRuntimeController
   return {
     async startCogSeedTask(userId, input) {
       watchUser(userId);
-      if (!input.retryOfTaskId) return startTask(userId, input);
+      if (!input.retryOfTaskId) return trackStart(() => startTask(userId, input));
       const requestFingerprint = cogSeedRequestFingerprint('create', input);
       return reserveSourceOperation(
         userId,
@@ -1406,7 +1707,7 @@ export function createCogSeedRuntimeController(options: CogSeedRuntimeController
 
     async startPlannedCogSeedTask(userId, taskId, input) {
       watchUser(userId);
-      return startPlannedTask(userId, taskId, input);
+      return trackStart(() => startPlannedTask(userId, taskId, input));
     },
 
     async retryCogSeedTask(userId, taskId, requestId) {
@@ -1527,6 +1828,8 @@ export function createCogSeedRuntimeController(options: CogSeedRuntimeController
               ...(reserved.agentId ? { agentId: reserved.agentId } : {}),
               ...(reserved.conversationId ? { conversationId: reserved.conversationId } : {}),
               ...(reserved.executionKind ? { executionKind: reserved.executionKind } : {}),
+              ...(reserved.executionRoute ? { executionRoute: reserved.executionRoute } : {}),
+              ...(reserved.acceptance ? { acceptance: reserved.acceptance } : {}),
               ...(reserved.allowedSkillIds !== undefined ? { allowedSkillIds: reserved.allowedSkillIds } : {}),
               ...(reserved.skillVersionPins !== undefined ? { skillVersionPins: reserved.skillVersionPins } : {}),
               ...(reserved.localCli ? { localCli: reserved.localCli } : {}),
@@ -1539,7 +1842,14 @@ export function createCogSeedRuntimeController(options: CogSeedRuntimeController
             };
             const conversationId = await resolveConversationIdForTask(userId, reserved, resumeInput);
             const ontologyGoal = await readKstarGoal(userId, conversationId);
-            resumeInput.context = await buildTaskExecutionContext(userId, reserved, resumeInput, conversationId, ontologyGoal);
+            resumeInput.context = await buildTaskExecutionContext(
+              userId,
+              reserved,
+              resumeInput,
+              conversationId,
+              ontologyGoal,
+              resumeInput.executionRoute === 'joint-v1',
+            );
             return launchTask(userId, reserved, resumeInput);
           };
           return withTaskConversationAdmission(
@@ -1629,6 +1939,10 @@ export function createCogSeedRuntimeController(options: CogSeedRuntimeController
           recoveredAt: nowIso(),
           recoveredTaskIds: taskIds,
         });
+        const { reconcileProductionFormationCapture } = await import('../kstar/formation-recovery');
+        for (const task of await listCogSeedTasks(userId)) {
+          await reconcileProductionFormationCapture(userId, task.taskId);
+        }
         return {
           recoveredCount: taskIds.length,
           workflowStepsReconciled: collaborationRecovery.reconciledCount,
@@ -1653,6 +1967,10 @@ export function createCogSeedRuntimeController(options: CogSeedRuntimeController
         failedCount: 0,
         states: { active: 0, 'slow-but-alive': 0, stale: 0, orphaned: 0 },
       };
+    },
+
+    hasActiveWork() {
+      return pendingStarts > 0 || sourceOperationClaims.size > 0 || activeRunPromises.size > 0;
     },
 
     async runtimeStatus() {

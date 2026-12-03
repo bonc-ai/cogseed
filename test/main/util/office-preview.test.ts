@@ -2,45 +2,43 @@ import { describe, expect, it } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
-import { officeBufferToPreviewHtml, officeEmptyBodyHtml, officeFragmentHasText, wrapOfficePreviewHtml } from '../../../src/main/util/office-preview';
+import { officeEmptyBodyHtml, officeFragmentHasText, wrapOfficePreviewHtml } from '../../../src/main/util/office-preview';
+import { docxBufferToHtml } from '../../../src/main/util/extract-docx';
+import { pptxBufferToHtml, xlsxBufferToHtml } from '../../../src/main/util/extract-office';
 import { makeMinimalDocx } from '../../fixtures/make-minimal-docx';
 import { makeMinimalPptx, makeMinimalXlsx } from '../../fixtures/make-minimal-office';
 
 describe('office-preview', () => {
   it('renders blank Word documents without placeholder text', async () => {
     const docx = makeMinimalDocx({ paragraphs: [] });
-    const preview = await officeBufferToPreviewHtml('word', 'blank.docx', docx);
+    const html = wrapOfficePreviewHtml('word', 'blank.docx', await docxBufferToHtml(docx));
 
-    expect(preview.kind).toBe('word');
-    expect(preview.html).toContain('office-preview office-word');
-    expect(preview.html).not.toContain('(no previewable content)');
+    expect(html).toContain('office-preview office-word');
+    expect(html).not.toContain('(no previewable content)');
   });
 
-  it('renders blank spreadsheets without placeholder text', async () => {
+  it('renders blank spreadsheets without placeholder text', () => {
     const xlsx = makeMinimalXlsx({ rows: [] });
-    const preview = await officeBufferToPreviewHtml('spreadsheet', 'blank.xlsx', xlsx);
+    const html = wrapOfficePreviewHtml('spreadsheet', 'blank.xlsx', xlsxBufferToHtml(xlsx));
 
-    expect(preview.kind).toBe('spreadsheet');
-    expect(preview.html).toContain('office-preview office-spreadsheet');
-    expect(preview.html).not.toContain('(empty sheet)');
+    expect(html).toContain('office-preview office-spreadsheet');
+    expect(html).not.toContain('(empty sheet)');
   });
 
-  it('renders blank slides without placeholder text', async () => {
+  it('renders blank slides without placeholder text', () => {
     const pptx = makeMinimalPptx({ slides: [[]] });
-    const preview = await officeBufferToPreviewHtml('presentation', 'blank.pptx', pptx);
+    const html = wrapOfficePreviewHtml('presentation', 'blank.pptx', pptxBufferToHtml(pptx));
 
-    expect(preview.kind).toBe('presentation');
-    expect(preview.html).toContain('office-preview office-presentation');
-    expect(preview.html).not.toContain('(no text)');
+    expect(html).toContain('office-preview office-presentation');
+    expect(html).not.toContain('(no text)');
   });
 
-  it('renders a presentation with no slides as a blank page', async () => {
+  it('renders a presentation with no slides as a blank page', () => {
     const pptx = makeMinimalPptx({ slides: [] });
-    const preview = await officeBufferToPreviewHtml('presentation', 'empty.pptx', pptx);
+    const html = wrapOfficePreviewHtml('presentation', 'empty.pptx', pptxBufferToHtml(pptx));
 
-    expect(preview.kind).toBe('presentation');
-    expect(preview.html).toContain('class="office-slide office-slide-blank"');
-    expect(preview.html).not.toContain('(no previewable content)');
+    expect(html).toContain('class="office-slide office-slide-blank"');
+    expect(html).not.toContain('(no previewable content)');
   });
 });
 
@@ -75,7 +73,7 @@ describe('office 预览外壳唯一来源（防"改了一份、走的是另一�
     const start = ipcSource.indexOf("'kb.openFile'");
     expect(start).toBeGreaterThan(0);
     const kbBlock = ipcSource.slice(start, ipcSource.indexOf("'kb.openExternal'", start));
-    expect(kbBlock).toContain('wrapOfficePreviewHtml(');
+    expect(kbBlock).toContain('buildOfficePreview(');
   });
 
   it('卡片紧凑模式只调字号留白，图片护栏仍在', () => {

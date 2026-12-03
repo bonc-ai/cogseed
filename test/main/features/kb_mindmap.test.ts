@@ -108,6 +108,26 @@ describe('kb_mindmap', () => {
     expect(rawCollectMock.mock.calls.every((c) => (c[1] as { doc?: string }).doc === 'lib/gone.txt')).toBe(true);
   });
 
+  it('回执 scope=docs 且 files 恰好是请求的多份文件（批量脑图）', async () => {
+    rawCollectMock.mockImplementation((_uid: string, opts: { docs?: string[] }) =>
+      (opts.docs || []).map((path: string) => `## ${path}\n要点`));
+    const complete = completeOk(SAMPLE);
+    const res = await kbMindmap('u1', {
+      spaceId: 'sp1',
+      docs: ['教材/a.pdf', '教材/b.pdf'],
+    }, { complete });
+
+    expect(res.source).toBe('generated');
+    expect(res.scope).toBe('docs');
+    expect(res.files).toEqual(['教材/a.pdf', '教材/b.pdf']);
+    expect(rawCollectMock.mock.calls[0][1]).toMatchObject({
+      spaceId: 'sp1',
+      docs: ['教材/a.pdf', '教材/b.pdf'],
+    });
+    expect(complete.mock.calls[0][0].message).toContain('教材/a.pdf');
+    expect(complete.mock.calls[0][0].message).toContain('教材/b.pdf');
+  });
+
   it('回执 scope=dir 且列出实际纳入的文件（整库脑图）', async () => {
     rawCollectMock.mockReturnValue(['## lib/a.docx\nA', '## lib/b.pdf\nB']);
     const res = await kbMindmap('u1', { dir: 'lib' }, { complete: completeOk(SAMPLE) });

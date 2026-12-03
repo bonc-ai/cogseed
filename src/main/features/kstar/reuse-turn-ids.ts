@@ -1,4 +1,5 @@
 import { safeId } from '../../storage';
+import type { KstarEpisodeRecord } from './types';
 
 export const KSTAR_MAX_REUSE_TURN_IDS = 100;
 export const KSTAR_MAX_REUSE_TURN_ID_LENGTH = 160;
@@ -38,4 +39,16 @@ export function isCanonicalKstarReuseTurnIds(value: unknown): value is string[] 
     && value.length <= KSTAR_MAX_REUSE_TURN_IDS
     && value.every(isKstarReuseTurnId)
     && new Set(value).size === value.length;
+}
+
+/** 回执 run id 的唯一 join 口径：`reuseTurnIds` 优先（空数组也是语义，
+ *  不能回退）；只有没有该字段时才退回裸 `taskRunId`。 */
+export function episodeReceiptRunIds(
+  episode: Pick<KstarEpisodeRecord, 'reuseTurnIds' | 'taskRunId'>,
+): string[] {
+  return episode.reuseTurnIds !== undefined
+    ? episode.reuseTurnIds
+    : episode.taskRunId
+      ? [episode.taskRunId]
+      : [];
 }

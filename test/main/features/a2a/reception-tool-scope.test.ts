@@ -618,8 +618,7 @@ describe('S2 生产链路：真实 bus→runner 把 receptionScope.root 交到�
       'CORE_AGENT_AUTH_DIR',
       'ANTHROPIC_API_KEY',
       'ANTHROPIC_OAUTH_TOKEN',
-      'COGSEED_KSTAR_HOST_ROUTING',
-      'COGSEED_P3394_WAKE_GATE',
+          'COGSEED_P3394_WAKE_GATE',
       'COGSEED_LEGACY_RUN_WORKER_TEST',
     ] as const;
     const previousEnv: Record<string, string | undefined> = {};
@@ -627,7 +626,6 @@ describe('S2 生产链路：真实 bus→runner 把 receptionScope.root 交到�
     process.env.CORE_AGENT_AUTH_DIR = path.join(tmp, 'core-agent-auth');
     process.env.ANTHROPIC_API_KEY = 'sk-ant-s2-tool-scope-placeholder';
     delete process.env.ANTHROPIC_OAUTH_TOKEN;
-    process.env.COGSEED_KSTAR_HOST_ROUTING = '0';
     process.env.COGSEED_P3394_WAKE_GATE = '0';
     process.env.COGSEED_LEGACY_RUN_WORKER_TEST = '0';
 
@@ -708,7 +706,6 @@ describe('S2 生产链路：真实 bus→runner 把 receptionScope.root 交到�
         'cross_session_memory', 'metacognition', 'project_instructions',
         // P1-6 private read-only surfaces (the contract exempts only Library KB)
         'search_ability_assets', 'ontology_query',
-        'list_task_experiences', 'read_task_experience',
         'personal_ontology_fields', 'personal_fields_check',
         'cognition_ontology_query', 'transcript_corrections_query',
         'auto_tasks_list', 'marketplace_search', 'attach_assets_to_task',
@@ -1010,7 +1007,6 @@ const ROUND2_ENV_KEYS = [
   'CORE_AGENT_AUTH_DIR',
   'ANTHROPIC_API_KEY',
   'ANTHROPIC_OAUTH_TOKEN',
-  'COGSEED_KSTAR_HOST_ROUTING',
   'COGSEED_P3394_WAKE_GATE',
   'COGSEED_LEGACY_RUN_WORKER_TEST',
 ] as const;
@@ -1021,7 +1017,6 @@ async function installReceptionProviderEnv(): Promise<Record<string, string | un
   process.env.CORE_AGENT_AUTH_DIR = path.join(tmp, 'core-agent-auth');
   process.env.ANTHROPIC_API_KEY = 'sk-ant-s2-round2-placeholder';
   delete process.env.ANTHROPIC_OAUTH_TOKEN;
-  process.env.COGSEED_KSTAR_HOST_ROUTING = '0';
   process.env.COGSEED_P3394_WAKE_GATE = '0';
   process.env.COGSEED_LEGACY_RUN_WORKER_TEST = '0';
   return previous;

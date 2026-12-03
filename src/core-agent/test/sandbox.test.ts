@@ -82,6 +82,43 @@ describe("SandboxExecutor", () => {
     expect(result.timedOut).toBe(true);
   }, 10000);
 
+  it("stops a command that produces no output for the stall window", async () => {
+    const sandbox = new SandboxExecutor({
+      workingDir: os.tmpdir(),
+      stallTimeoutMs: 800,
+    });
+    const started = Date.now();
+    const result = await sandbox.execute(nodeEvalCommand("setTimeout(() => {}, 30_000)"));
+    expect(result.stalled).toBe(true);
+    expect(result.timedOut).toBe(false);
+    expect(Date.now() - started).toBeLessThan(10_000);
+  }, 20000);
+
+  it("keeps a long command alive while it keeps writing output", async () => {
+    const script = [
+      "let n = 0;",
+      "const t = setInterval(() => { process.stdout.write('.'); if (++n > 8) clearInterval(t); }, 150);",
+    ].join("");
+    const sandbox = new SandboxExecutor({
+      workingDir: os.tmpdir(),
+      stallTimeoutMs: 700,
+    });
+    const result = await sandbox.execute(nodeEvalCommand(script));
+    expect(result.stalled).toBeUndefined();
+    expect(result.stdout).toContain(".");
+  }, 20000);
+
+  it("skips the stall watchdog when the window is disabled", async () => {
+    const sandbox = new SandboxExecutor({
+      workingDir: os.tmpdir(),
+      timeoutMs: 5000,
+      stallTimeoutMs: 0,
+    });
+    const result = await sandbox.execute(nodeEvalCommand("setTimeout(() => {}, 1200)"));
+    expect(result.stalled).toBeUndefined();
+    expect(result.exitCode).toBe(0);
+  }, 20000);
+
   it("times out commands whose background child keeps stdout open", async () => {
     const script = [
       "const { spawn } = require('node:child_process');",
@@ -450,6 +487,35 @@ describe("augmentPath", () => {
     const overridden = buildSandboxEnv({ PYTHONIOENCODING: "gb18030", PYTHONUTF8: "0" }, "win32");
     expect(overridden.PYTHONIOENCODING).toBe("gb18030");
     expect(overridden.PYTHONUTF8).toBe("0");
+  });
+
+  it("forwards host proxy variables while keeping injected overrides and filtering secrets", () => {
+    const prev = {
+      http_proxy: process.env.http_proxy,
+      https_proxy: process.env.https_proxy,
+      NO_PROXY: process.env.NO_PROXY,
+      ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
+    };
+    process.env.http_proxy = "http://127.0.0.1:7897";
+    process.env.https_proxy = "http://127.0.0.1:7897";
+    process.env.NO_PROXY = "localhost,127.0.0.1";
+    process.env.ANTHROPIC_API_KEY = "sk-ant-should-not-leak";
+    try {
+      const env = buildSandboxEnv(undefined, "darwin");
+      expect(env.http_proxy).toBe("http://127.0.0.1:7897");
+      expect(env.https_proxy).toBe("http://127.0.0.1:7897");
+      expect(env.NO_PROXY).toBe("localhost,127.0.0.1");
+      expect(env.ANTHROPIC_API_KEY).toBeUndefined();
+
+      const overridden = buildSandboxEnv({ https_proxy: "http://127.0.0.1:9999" }, "darwin");
+      expect(overridden.https_proxy).toBe("http://127.0.0.1:9999");
+      expect(overridden.http_proxy).toBe("http://127.0.0.1:7897");
+    } finally {
+      for (const [k, v] of Object.entries(prev)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
   });
 
   describe("Windows shell selection", () => {

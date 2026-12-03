@@ -7,6 +7,20 @@
       "reason": "此用例验证直连 CLI 的内存 PID 探活与会话持久化；当前默认网关路径由 P3394 session 保持连续性，尚未提供等价的 PID 数据源和探活接口。",
       "since": "2026-08-24",
       "restore_when": "网关侧 PID 数据源与探活语义补齐后"
+    },
+    {
+      "file": "test/renderer/cognition-scale-electron.test.ts",
+      "title": "meets the desktop scale contract through the real renderer, preload, IPC router and isolated domain data",
+      "reason": "旧资产库界面模块已删除（589ecb93），夹具仍在测量 .ca-library-* 的性能契约；新本体/认知树表面的规模契约尚未迁移，测试暂时保留代码以便移植。",
+      "since": "2026-12-02",
+      "restore_when": "把 1000 资产规模夹具迁移到本体/认知树表面后"
+    },
+    {
+      "file": "test/renderer/cognition-detail-cache-electron.test.ts",
+      "title": "refreshes open cognition detail caches through production Electron IPC without touching real user data",
+      "reason": "旧资产库详情缓存界面已删除（589ecb93）；新本体工作台的详情缓存需要重写夹具后再启用。",
+      "since": "2026-12-02",
+      "restore_when": "本体记录详情缓存路径有等价真机夹具后"
     }
   ]
 }

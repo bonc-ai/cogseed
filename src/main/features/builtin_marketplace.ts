@@ -38,6 +38,7 @@ import {
   type SkillInstall,
 } from './marketplace_installs';
 import { postJson } from './marketplace';
+import { compareMarketplaceSemver } from './marketplace-update-policy';
 import { getSkillMetadata } from './marketplace/metadata-adapter';
 
 const log = createLogger('builtin-marketplace');
@@ -97,29 +98,16 @@ function _agentInstallId(dirName: string, agentJson: Record<string, unknown>): s
   return declared === dirName && /^[0-9a-f]{12}$/.test(declared) ? declared : '';
 }
 
-function _versionTokens(value: unknown): Array<number | string> {
-  const text = typeof value === 'string' ? value.trim() : '';
-  if (!text) return [];
-  return text
-    .replace(/^v/i, '')
-    .split(/[.+_-]/)
-    .filter(Boolean)
-    .map((part) => (/^\d+$/.test(part) ? Number(part) : part.toLowerCase()));
-}
-
+/** SemVer precedence from the single shared comparator (`marketplace-update-policy`).
+ *
+ *  Until 2026-12-01 this was a local `.+_-` tokenizer, and it read a prerelease
+ *  segment as *newer* than the same release (`0.2.0-review.1` > `0.2.0`): a packaged
+ *  review build overwrote published content, and a clean version could never
+ *  supersede it. Unparsable pairs compare equal (0), which sends the caller to its
+ *  `updated_at` fallback — the same branch a version-equal pair takes.
+ */
 function _compareVersions(a: unknown, b: unknown): number {
-  const aa = _versionTokens(a);
-  const bb = _versionTokens(b);
-  if (!aa.length || !bb.length) return 0;
-  const n = Math.max(aa.length, bb.length);
-  for (let i = 0; i < n; i++) {
-    const x = aa[i] ?? 0;
-    const y = bb[i] ?? 0;
-    if (x === y) continue;
-    if (typeof x === 'number' && typeof y === 'number') return x > y ? 1 : -1;
-    return String(x).localeCompare(String(y), undefined, { numeric: true, sensitivity: 'base' });
-  }
-  return 0;
+  return compareMarketplaceSemver(String(a ?? ''), String(b ?? ''));
 }
 
 function _timestampMs(value: unknown): number {

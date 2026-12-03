@@ -37,6 +37,7 @@ import { userConnectorsConfigFile } from '../../paths';
 import { createLogger } from '../../logger';
 import * as localSecrets from '../../util/local-secret-store';
 import type { ConnectorInstance, ConnectorsFile, OAuthGrant, DcrClientCredentials, Transport } from './types';
+import { normalizeConnectorToolMetadata } from './types';
 
 const log = createLogger('connectors:registry');
 const _writeMutex = new Mutex();
@@ -122,7 +123,7 @@ function _hydrateSecrets(uid: string, disk: InstanceOnDisk): { instance: Connect
   // transport is required on ConnectorInstance but absent from the disk shape — it lives in the
   // secrets blob. Cast through; manager.ts handles the no-transport / no-grant case via
   // `_resolveTransport` returning null → status:error.
-  const out = { ...rest } as ConnectorInstance;
+  const out = { ...rest, ...normalizeConnectorToolMetadata(rest) } as ConnectorInstance;
   if (!secrets_enc) return { instance: out, migrated: false };
   const dec = _tryDecrypt(uid, disk.id, secrets_enc);
   if (dec === null) {

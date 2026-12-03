@@ -62,8 +62,9 @@ const _IPC_ROUTES = [
   // 入口**，也从不参与正式认知资产 / 认知树 / runtime 注入。
   //
   // 正式认知资产的 canonical 读口是 `cognition.assets.list`（ipc/index.ts，
-  // 走 recall/formal-assets），治理与编辑走 `recall.assets.*`，沉淀走
-  // `recall.candidates.save`。不要在这里恢复任何 `/api/cognition/assets*` 路由。
+  // 只读本体/SKILL），版本与采用记录走 `cognition.assets.versions.list` /
+  // `cognition.assets.usage.list`，沉淀走 `recall.candidates.save`。不要在这里
+  // 恢复任何 `/api/cognition/assets*` 路由或旧资产写口。
   ['POST',   '/api/skills/pick-import-dir',   'skills.pickImportDir'],
   ['POST',   '/api/skills/create-from-url',   'skills.createFromUrl'],
   ['POST',   '/api/skills/create-from-dir',   'skills.createFromDir'],

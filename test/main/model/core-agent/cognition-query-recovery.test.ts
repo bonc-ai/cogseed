@@ -107,8 +107,9 @@ describe('cognition query recovery', () => {
   it('preserves task query validation and an ungated paged overview instead of turning errors into empty results', async () => {
     const { query } = await setup();
     for (const input of [{ query: 7 }, { query: {} }, { query: '' }, { query: '   ' }, { query: 'a'.repeat(201) },
-      { moduleId: 'module-1' }, { contentCursor: 0 }])
+      { contentCursor: 0 }])
       failure(await query.execute(input), 'invalid_input');
+    failure(await query.execute({ moduleId: 'module-1' }), 'not_found');
     const overview = await query.execute({ limit: 50 });
     expect(overview.isError).toBeUndefined();
     expect(JSON.parse(overview.content)).toMatchObject({ mode: 'inventory', page: expect.any(Object), counts: expect.any(Object) });

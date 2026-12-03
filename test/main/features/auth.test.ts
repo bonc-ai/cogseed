@@ -3,6 +3,8 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
+vi.mock('electron', () => ({ shell: { openExternal: vi.fn(async () => undefined) } }));
+
 // auth.ts has two layers:
 //   - pure helpers (maskKey, FEATURED_PROVIDERS, getConfig, saveConfig)
 //   - core-agent integration (listProviders, listModels, saveApiKey,
@@ -72,13 +74,36 @@ describe('auth › maskKey', () => {
 });
 
 describe('auth › external navigation', () => {
+  it('reports OS launch failures instead of returning success', async () => {
+    const { shell } = await import('electron');
+    vi.mocked(shell.openExternal).mockRejectedValueOnce(new Error('OS refused browser launch'));
+    const auth = await import('../../../src/main/features/auth');
+    expect(await auth.openExternalUrl('https://www.npmjs.com/package/@larksuite/cli')).toEqual({
+      ok: false, error: 'external_open_failed',
+    });
+  });
+
+  it('waits for the OS handler before reporting a successful launch', async () => {
+    const { shell } = await import('electron');
+    let finish!: () => void;
+    vi.mocked(shell.openExternal).mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; }));
+    const auth = await import('../../../src/main/features/auth');
+    let settled = false;
+    const result = Promise.resolve(auth.openExternalUrl('https://www.npmjs.com/package/@larksuite/cli'))
+      .then(value => { settled = true; return value; });
+    await Promise.resolve();
+    expect(settled).toBe(false);
+    finish();
+    expect(await result).toEqual({ ok: true });
+  });
+
   it('rejects non-http and credential-bearing URLs', async () => {
     const a = await import('../../../src/main/features/auth');
-    expect(a.openExternalUrl('javascript:alert(1)')).toEqual({
+    expect(await a.openExternalUrl('javascript:alert(1)')).toEqual({
       ok: false,
       error: 'url must be a safe external link',
     });
-    expect(a.openExternalUrl('https://user:password@example.com/')).toEqual({
+    expect(await a.openExternalUrl('https://user:password@example.com/')).toEqual({
       ok: false,
       error: 'url must be a safe external link',
     });

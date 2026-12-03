@@ -33,6 +33,15 @@ describe('complete source context summaries', () => {
     expect(result.topics[0]).not.toHaveProperty('id');
     expect(result.topics[0].evidence[0]).toMatchObject({ start: 26, end: 63, role: 'user' });
   });
+  it('maps a chunk segment id used as messageId back to its source message', async () => {
+    const messages = [{ id: 'u', role: 'user', text: '中文' }];
+    const result = await summarizeCaptureContext(messages, { run: async json => {
+      const input = JSON.parse(json);
+      return JSON.stringify({ coveredIds: input.segments.map((segment: any) => segment.id),
+        topics: [topic(input.segments[0].id, '中文')] });
+    } });
+    expect(result.topics[0].evidence[0]).toMatchObject({ messageId: 'u', quote: '中文', start: 0, end: 2 });
+  });
   it.each([null, 12, {}, [], '', '  ', 'x'.repeat(201)])('rejects malformed topic annotation %j', async id => {
     await expect(summarizeCaptureContext([{ id: 'u', role: 'user', text: '中文' }], {
       run: async () => JSON.stringify({ coveredIds: ['m0:0'], topics: [{ ...topic('u', '中文'), id }] }),

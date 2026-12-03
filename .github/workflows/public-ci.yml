@@ -71,7 +71,17 @@ jobs:
         with:
           node-version: 24
           cache: npm
+      - name: Cache embedding model
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: resources/embedding-model
+          key: embedding-model-v1-${{ hashFiles('bin/packaged-resource-gate.cjs') }}
+      # onnxruntime-node 的 CPU 二进制随 npm 包自带；Linux x64 的 postinstall 默认
+      # 还会去 GitHub Release 下载 CUDA 版（上游仓库不可达时 404，见 2.0.0 发版记录）。
+      # 只在本 job 跳过 CUDA 下载，不影响 macOS/Windows 的安装。
       - run: npm ci
+        env:
+          ONNXRUNTIME_NODE_INSTALL_CUDA: skip
       - run: npm run test:resources:setup
       - name: Configure Chromium sandbox for Linux fixtures
         run: |
@@ -101,6 +111,11 @@ jobs:
         with:
           node-version: 24
           cache: npm
+      - name: Cache embedding model
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: resources/embedding-model
+          key: embedding-model-v1-${{ hashFiles('bin/packaged-resource-gate.cjs') }}
       - run: npm ci
       - run: npm run test:resources:setup
       - run: npm run test:js -- --maxWorkers=1 --retry=1 --shard=${{ matrix.shard }}/4
@@ -124,6 +139,11 @@ jobs:
         with:
           node-version: 24
           cache: npm
+      - name: Cache embedding model
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: resources/embedding-model
+          key: embedding-model-v1-${{ hashFiles('bin/packaged-resource-gate.cjs') }}
       - run: npm ci --foreground-scripts
         timeout-minutes: 10
       - run: npm run test:resources:setup
@@ -149,6 +169,11 @@ jobs:
         with:
           node-version: 24
           cache: npm
+      - name: Cache embedding model
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: resources/embedding-model
+          key: embedding-model-v1-${{ hashFiles('bin/packaged-resource-gate.cjs') }}
       - run: npm ci
       - run: npm run package:dev:mac && npm run verify:package:dev:mac
 
@@ -164,6 +189,11 @@ jobs:
         with:
           node-version: 24
           cache: npm
+      - name: Cache embedding model
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: resources/embedding-model
+          key: embedding-model-v1-${{ hashFiles('bin/packaged-resource-gate.cjs') }}
       - run: npm ci --foreground-scripts
         timeout-minutes: 10
       - run: node scripts/write-build-info.cjs --channel=ci

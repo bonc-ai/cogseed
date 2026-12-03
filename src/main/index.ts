@@ -249,15 +249,24 @@ import * as taskNotifications from './features/task_notifications';
 import * as contactsNotifications from './features/contacts/notifications';
 import { shouldHideOnClose, startBackgroundRun, type BackgroundRun, type TrayMenuItemSpec } from './features/background_run';
 import * as cogseedBackend from './features/cogseed_backend';
-import { recoverRecallCaptures, startNightlyCaptureSweepLoop, startRecallCaptureOrchestrator } from './features/recall/capture-service';
+import { startKstarNightlyEvolutionLoop } from './features/kstar/nightly-evolution';
+import { createNightlyRunOptions } from './features/kstar/nightly-authorization';
 // Load KSTAR closure orchestration dynamically so its absence does not block
 // main-process startup or cognition workflows.
 type KstarClosureStoppers = Array<() => void>;
 let kstarClosureStoppers: KstarClosureStoppers = [];
 async function startKstarClosureOrchestrators(): Promise<KstarClosureStoppers> {
   try {
-    const { startAutoCloseRecovery, startGroupKstarClosure } = await import('./features/kstar/task-closure');
-    return [startGroupKstarClosure(), startAutoCloseRecovery()];
+    const { startAutoCloseRecovery, startDesktopConversationKstarClosure, reconcileKstarEpisodeMembership, reconcileNoInputEvolutionCards } = await import('./features/kstar/task-closure');
+    // 启动对账：修复历史上"收口已提交、终局 drain 未跑"的任务悬账（幂等）。
+    void import('./features/kstar/task-aggregate')
+      .then((m) => m.reconcileKstarClosingTasks())
+      .catch((error) => log.warn('kstar ledger reconcile unavailable', { error: (error as Error).message }));
+    void reconcileKstarEpisodeMembership()
+      .catch((error) => log.warn('kstar membership reconcile unavailable', { error: (error as Error).message }));
+    void reconcileNoInputEvolutionCards()
+      .catch((error) => log.warn('kstar no-input card reconcile unavailable', { error: (error as Error).message }));
+    return [startDesktopConversationKstarClosure(), startAutoCloseRecovery()];
   } catch (error) {
     log.warn('kstar closure orchestrators unavailable', { error: (error as Error).message });
     return [];
@@ -285,6 +294,9 @@ import * as windowState from './features/window_state';
 let windowsTaskBadgeIcon: ReturnType<typeof nativeImage.createFromDataURL> | null = null;
 let mainRendererAudioPermissionObservation = { checkCount: 0, requestCount: 0 };
 let mainRendererWebContents: WebContents | null = null;
+/** 夜间清扫循环的手柄。切号时必须先停旧的，否则上一个用户的循环会继续
+ *  按旧 uid 跑整夜；退出时也要停，避免在已关闭的写入路径上落数据。 */
+let kstarNightlyHandle: ReturnType<typeof startKstarNightlyEvolutionLoop> | null = null;
 
 /**
  * 主窗口引用。托盘/任务通知/activate/second-instance 都要"呼出主窗口本身"，
@@ -1709,6 +1721,7 @@ if (!gotLock) {
     // 监听器上注册——见下方聚合器处的说明。
     const quitStopHooks: Array<() => void> = [];
     quitStopHooks.push(stopTaskNotifications);
+    quitStopHooks.push(() => { kstarNightlyHandle?.stop(); kstarNightlyHandle = null; });
     // A2A 联系人申请的系统通知（FR-11/FR-21）：只在窗口不在前台时提醒，
     // 点击后跳到通讯录（应用内角标另行维护，见 AC-01）。
     const stopContactNotifications = contactsNotifications.startContactNotifications({
@@ -1802,8 +1815,6 @@ if (!gotLock) {
         },
       });
     }
-    const stopRecallCapture = startRecallCaptureOrchestrator();
-    quitStopHooks.push(stopRecallCapture);
     void startKstarClosureOrchestrators().then((stoppers) => {
       kstarClosureStoppers = stoppers;
     });
@@ -1873,9 +1884,16 @@ if (!gotLock) {
     }, CONNECTORS_BOOTSTRAP_DELAY_MS);
     connectorsTimer.unref?.();
     if (!IS_PACKAGED_SMOKE) {
+      // The active uid scopes the "was the last restart-and-install applied?"
+      // record. Activation has already run at this point; an app that got here
+      // without one keeps the plain check instead of guessing a uid.
+      let autoUpdateUid: string | null = null;
+      try {
+        autoUpdateUid = users.getActiveUserId();
+      } catch { /* no active user: auto-update runs without install bookkeeping */ }
       updatesIpc.initAutoUpdateBridge((channel, payload) => {
         ipc.broadcastToRenderer(channel, payload);
-      });
+      }, autoUpdateUid);
       // Manual download phase changes (downloading / paused / failed / idle) —
       // the settings pane renders these instead of tracking its own flag.
       updatesIpc.initDownloadStateBridge((channel, payload) => {
@@ -1972,6 +1990,7 @@ if (!gotLock) {
 
     configureBootAdmission({
       isRuntimeBusy: () => {
+        if (cogseedBackend.cogseedRuntimeController.hasActiveWork()) return true;
         try {
           // CJS require intentionally shares bus.ts's global Symbol-backed
           // runtime map with the normal send path.
@@ -2048,19 +2067,6 @@ if (!gotLock) {
       void uid;
     });
 
-    // Idempotently replace legacy KStar technical titles with readable titles.
-    registerDeferred('recall:migrate-legacy-titles', async () => {
-      const { migrateLegacyUserFacingTitles } = await import('./features/recall/asset-service');
-      await migrateLegacyUserFacingTitles(users.getActiveUserId());
-    }, 'serial', BOOT_HEAVY_DISK_DELAY_MS, idleDisk);
-    // Normalize legacy free-text scopes to the controlled vocabulary so
-    // confirmed assets remain eligible for automatic projection. The migration
-    // is idempotent and refreshes live committed projections' version snapshots
-    // to preserve strict version validation.
-    registerDeferred('recall:migrate-legacy-scopes', async () => {
-      const { migrateLegacyFreeTextScopes } = await import('./features/recall/asset-service');
-      await migrateLegacyFreeTextScopes(users.getActiveUserId());
-    }, 'serial', BOOT_HEAVY_DISK_DELAY_MS, idleDisk);
     // Candidate record maintenance: content format + legacy defer retirement.
     // Per-record progress lives in candidate-migrations; read paths no longer
     // trigger migrations, and a partial run resumes on the next boot.
@@ -2083,6 +2089,24 @@ if (!gotLock) {
     registerDeferred('recall:purge-version-stream-sweep', async () => {
       const { sweepPurgedAbilityAssetVersionStreams } = await import('./features/recall/asset-service');
       await sweepPurgedAbilityAssetVersionStreams(users.getActiveUserId());
+    }, 'serial', BOOT_HEAVY_DISK_DELAY_MS, idleDisk);
+    registerDeferred('recall:legacy-scope-migration', async (signal) => {
+      const { migrateLegacyFreeTextScopes } = await import('./features/recall/asset-service');
+      await migrateLegacyFreeTextScopes(users.getActiveUserId(), signal);
+    }, 'serial', BOOT_HEAVY_DISK_DELAY_MS, idleDisk);
+    // SKILL 家指针对账：自建技能包确保有本体指针（含何时用一句），幂等。
+    registerDeferred('cognition:skill-reference-reconcile', async () => {
+      const uid = users.getActiveUserId();
+      if (!uid) return;
+      const { reconcileSkillReferencesForUser } = await import('./features/cognition/skill-home');
+      await reconcileSkillReferencesForUser(uid);
+    }, 'serial', BOOT_HEAVY_DISK_DELAY_MS, idleDisk);
+    // 旧自建技能可能从未进过版本账本；补一条基线快照，详情才有真实版本可显示。
+    registerDeferred('cognition:skill-version-baseline', async () => {
+      const uid = users.getActiveUserId();
+      if (!uid) return;
+      const { ensureCognitionSkillVersionBaselines } = await import('./features/cognition/skill-version-reconcile');
+      await ensureCognitionSkillVersionBaselines(uid);
     }, 'serial', BOOT_HEAVY_DISK_DELAY_MS, idleDisk);
     // 旧 USER.md / MEMORY.md 是用户数据，不在启动时自动归属迁移。用户须先
     // 在记忆内容页查看来源和原文、逐条选择并确认；preview 是只读，只有确认
@@ -2120,16 +2144,13 @@ if (!gotLock) {
     registerDeferred('builtin-marketplace:seed', () => seedBuiltinMarketplaceForCurrentUser('startup'));
     registerDeferred('builtin-packages:seed', () => seedBuiltinPackagesForCurrentUser('startup'));
     registerDeferred('auto-tasks:scheduler', () => autoTasks.startScheduler());
-    registerDeferred('recall:capture-recovery', async () => {
+    // 夜间 KSTAR 演进：只补跑已收口 requirement 的 evolution card 和回归观察。
+    registerDeferred('kstar:nightly-evolution', () => {
       const uid = users.getActiveUserId();
-      if (uid) await recoverRecallCaptures(uid);
-    }, 'parallel', BOOT_HEAVY_DISK_DELAY_MS, { resourceClass: 'disk', preferIdle: true });
-    // 夜间增量清扫：低频自续期；窗口内/错过补跑都由内部判定，
-    // 应用未运行不假装完成，恢复可运行后续办。
-    registerDeferred('recall:nightly-sweep', () => {
-      const uid = users.getActiveUserId();
-      if (uid) startNightlyCaptureSweepLoop(uid);
-    }, 'parallel', BOOT_HEAVY_DISK_DELAY_MS, { resourceClass: 'disk', preferIdle: true });
+      // 先停旧循环再按当前账号重起：切号不留上一个账号的整夜演进。
+      kstarNightlyHandle?.stop();
+      kstarNightlyHandle = uid ? startKstarNightlyEvolutionLoop(uid, () => createNightlyRunOptions(uid)) : null;
+    }, 'parallel', BOOT_HEAVY_DISK_DELAY_MS, { resourceClass: 'model', preferIdle: true });
     // 本体整体暂停退役迁移：幂等 no-op 安全，逐版本入历史可恢复。
     registerDeferred('recall:ontology-pause-retirement', async () => {
       const uid = users.getActiveUserId();
@@ -2137,27 +2158,32 @@ if (!gotLock) {
       const { retireOntologyModulePause } = await import('./features/cognition/ontology/service');
       await retireOntologyModulePause(uid);
     }, 'serial', BOOT_HEAVY_DISK_DELAY_MS, idleDisk);
+    // 旧资产壳退役：正文已在主体记录，启动时把壳降为别名并删除；
+    // 已有标记时幂等 no-op，备份目录可恢复。
+    registerDeferred('cognition:legacy-asset-shell-retirement', async () => {
+      const uid = users.getActiveUserId();
+      if (!uid) return;
+      const { retireLegacyAssetShells, verifyLegacyAssetShellRetirement } = await import('./features/cognition/legacy-asset-shell-retirement');
+      const report = await retireLegacyAssetShells(uid, { dryRun: false });
+      if (report.errors.length) {
+        log.warn('legacy asset shell retirement incomplete', { errors: report.errors });
+        return;
+      }
+      if (!report.alreadyRetired) {
+        const verified = await verifyLegacyAssetShellRetirement(uid);
+        if (!verified.ok) log.warn('legacy asset shell retirement verification failed', {
+          differences: verified.differences,
+          errors: verified.errors,
+        });
+      }
+    }, 'serial', BOOT_HEAVY_DISK_DELAY_MS, idleDisk);
     registerDeferred('recall:validation-recovery', async () => {
       const uid = users.getActiveUserId();
       if (!uid) return;
       const { recoverValidationApplications } = await import('./features/recall/validation-service');
       await recoverValidationApplications(uid);
     }, 'serial', BOOT_HEAVY_DISK_DELAY_MS, idleDisk);
-    // 保留期到期清理：启动后跑一轮，此后低频自续期。
-    // 「到期自动彻底删除」的级联清理链见 features/recall/asset-retention-service。
-    registerDeferred('recall:retention-sweep', async () => {
-      const uid = users.getActiveUserId();
-      if (!uid) return;
-      const { startAbilityAssetRetentionLoop } = await import('./features/recall/asset-retention-service');
-      startAbilityAssetRetentionLoop(uid);
-    }, 'serial', BOOT_HEAVY_DISK_DELAY_MS, idleDisk);
     // 只做一次：把已退役的独立巡检开关并入夜间发现。
-    registerDeferred('recall:unified-discovery-migration', async () => {
-      const uid = users.getActiveUserId();
-      if (!uid) return;
-      const { migrateUnifiedDiscoverySettings } = await import('./features/recall/capture-settings');
-      await migrateUnifiedDiscoverySettings(uid);
-    }, 'serial', BOOT_BACKGROUND_DEFER_MS, idleDisk);
     // 旧格式消息引用补坐标：只从记录自身声明的会话按内容标识找回消息，
     // 写回 locator 与内容版本；修好后不再命中，空跑只读。
     registerDeferred('recall:source-coordinate-repair', async () => {

@@ -392,7 +392,7 @@
       && _workspaceActive && _view === 'space' && !!_space();
     const reads = [
       ['tasks', 'spaces.conversations.list', 'conversations'],
-      ['assets', 'recall.assets.listForSpace', 'assets'],
+      ['assets', 'cognition.assets.list', 'assets'],
       ['artifacts', 'spaces.artifacts.list', 'artifacts'],
     ].map(async ([tab, channel, field]) => {
       try {
@@ -475,7 +475,7 @@
   // 空间详情/任务页的三 tab 数据（阶段 2 起接真实 IPC：spaces.conversations/artifacts/assets.list）
   let _sessions = [];        // 任务 = 空间下会话（listSpaceConversations）
   let _artifacts = [];       // 产物 = 附件 + artifact（listSpaceArtifacts）
-  // 资产 = recall 按 spaceId 过滤出的认知资产（recall.assets.listForSpace，见 _loadData）。
+  // 资产 = recall 按 spaceId 过滤出的认知资产（cognition.assets.list，见 _loadData）。
   // 注意**不是** space.json 里的 asset_reference_bindings——那条通道渲染层没有调用方。
   // 这行注释此前写的是 bindings，导致「绑定后不生效」被误判成用户可见缺陷。
   let _assets = [];
@@ -781,7 +781,7 @@
   let _refPickerTargetCid = null;  // null=新建任务待提交；cid=给已有任务补引用
   let _refSearch = '';
   let _artifactCatalog = [];       // 空间产物（spaces.artifacts.list）
-  let _assetCatalog = [];          // 引用选择器资产（recall.assets.listForSpace）
+  let _assetCatalog = [];          // 引用选择器资产（cognition.assets.list）
   let _pendingRefs = [];           // 待提交/编辑的引用（TaskReference 形状）
   let _refBeforeRefs = [];         // 打开选择器时的已存引用（用于对比增删）
   // ── 空间设置抽屉（可编辑：指令 / 能力调整 / 主技能 / 失效清理）─────────────
@@ -1026,7 +1026,8 @@
   function _spaceCardHtml(s) {
     const displayName = _spaceDisplayName(s);
     const typeLabel = _spaceTypeLabel(s.space_type);
-    const desc = s.sustained_outcome || s.template_name || '';
+    // The role row already includes the primary template; do not repeat it as a description.
+    const desc = s.sustained_outcome || (!s.template_names ? s.template_name : '') || '';
     const invalid = s.invalid_count || 0;
     const metaRows = [
       typeLabel ? { k: _t('ws.meta_type', '类型'), v: typeLabel } : null,
@@ -1574,10 +1575,10 @@
     if (!targetCid) _pendingRefs = _pendingRefs || []; // 新建任务：保留已选
     const [artRes, assetRes] = await Promise.all([
       _invoke('spaces.artifacts.list', { spaceId }),
-      _invoke('recall.assets.listForSpace', { spaceId }),
+      _invoke('cognition.assets.list', { spaceId }),
     ]);
     _artifactCatalog = Array.isArray(artRes.artifacts) ? artRes.artifacts : [];
-    // 引用资产 = 本空间沉淀资产（recall.assets.listForSpace，与空间资产 tab / @ 选择器同源）
+    // 引用资产 = 本空间沉淀资产（cognition.assets.list，与空间资产 tab / @ 选择器同源）
     _assetCatalog = Array.isArray(assetRes.assets)
       ? assetRes.assets.map((a) => ({ asset_id: a.id, title: a.title, asset_type: a.type }))
       : [];
@@ -3517,22 +3518,6 @@
       root.querySelectorAll('[data-ws="art-group-mode"]').forEach((el) => el.addEventListener('change', () => { _artifactGroup = el.value; _resetArtScroll(); _reRender(); }));
       root.querySelectorAll('[data-ws="art-sort-mode"]').forEach((el) => el.addEventListener('change', () => { _artifactSort = el.value; _resetArtScroll(); _reRender(); }));
     }
-    // 资产卡 × → 撤销（品牌化确认 → 撤销；撤销后资产从空间列表消失——listAbilityAssetsForSpace 过滤 revoked）
-    root.querySelectorAll('[data-ws="revoke-asset"]').forEach((el) => el.addEventListener('click', async () => {
-      const assetId = el.dataset.asset;
-      if (!assetId) return;
-      const ok = await _wsConfirm({
-        message: _t('ws.revoke_asset_confirm', '撤销该资产？撤销后将从本空间资产列表移除。'),
-        okLabel: _t('ws.revoke_asset_btn', '撤销'),
-      });
-      if (!ok) return;
-      const res = await _invoke('recall.assets.revoke', { assetId, note: 'user revoke' });
-      if (res && res.error) { _stub(_t('ws.revoke_failed', '撤销失败：{reason}', { reason: res.error })); return; }
-      _detailLoadedFor = null;
-      _loadSpaceDetail(_detailSpaceId).then(() => _reRender());
-      if (typeof uiToast === 'function') uiToast(_t('ws.revoked', '已撤销'), { variant: 'warning' });
-    }));
-
     // 任务页
     root.querySelectorAll('[data-ws="back-space"]').forEach((el) => el.addEventListener('click', () => _go('space')));
     root.querySelectorAll('[data-ws="ctx-tab"]').forEach((el) => el.addEventListener('click', () => _stub(_t('ws.task_panel_switch', '任务内容面板切换'))));

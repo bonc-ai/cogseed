@@ -7,7 +7,7 @@ import { buildRunner } from '../../model/core-agent/runner';
 import { safeId } from '../../storage';
 import { getConfiguredModelOAuthExpiredMessage, hasConfiguredModel } from '../auth';
 import * as skills from '../skills';
-import { listAbilityAssets, readAbilityAsset } from './asset-service';
+import { listKnowledgeRecords, readKnowledgeRecord } from '../cognition/knowledge-service';
 import type { RecallAbilityAssetRecord } from './candidate-service';
 import { createAutomaticContextProjection, readContextProjection } from './context-projection';
 import {
@@ -714,7 +714,7 @@ async function buildSkillRecallContext(
   userId: string,
   primaryAsset: RecallAbilityAssetRecord,
 ): Promise<RecallSkillGenerationContext> {
-  const activeAssets = (await listAbilityAssets(userId)).filter((asset) => asset.status === 'active');
+  const activeAssets = (await listKnowledgeRecords(userId)).filter((asset) => asset.status === 'active');
   const catalogFingerprint = createHash('sha256')
     .update(`${primaryAsset.id}\n${activeAssets.map((asset) => `${asset.id}:${asset.version}`).sort().join('\n')}`)
     .digest('hex')
@@ -781,7 +781,7 @@ async function validateSkillRecallContext(
   userId: string,
   context: RecallSkillContextSnapshot,
 ): Promise<void> {
-  const assets = await Promise.all(context.assetIds.map((assetId) => readAbilityAsset(userId, assetId)));
+  const assets = await Promise.all(context.assetIds.map((assetId) => readKnowledgeRecord(userId, assetId)));
   for (const asset of assets) {
     if (asset.status !== 'active' || context.assetVersions[asset.id] !== asset.version) {
       throw new Error(asset.id === context.primaryAssetId
@@ -1023,7 +1023,7 @@ async function persistFailure(
 
 export async function prepareRecallSkillDraft(userId: string, assetId: string): Promise<RecallSkillDraftPreview> {
   if (!safeId(assetId)) throw new Error('invalid recall asset id');
-  const asset = await readAbilityAsset(userId, assetId);
+  const asset = await readKnowledgeRecord(userId, assetId);
   if (asset.type !== 'skill_method') throw new Error('only skill method assets can generate skills');
   if (asset.status !== 'active') throw new Error('only active skill method assets can generate skills');
   const existing = await readRecallSkillDraft(userId, assetId);
@@ -1054,7 +1054,7 @@ export async function prepareRecallSkillDraft(userId: string, assetId: string): 
     try {
       const generated = await generateProposal(userId, asset, recallContext);
       await validateSkillRecallContext(userId, recallContextSnapshot(recallContext));
-      const latestAsset = await readAbilityAsset(userId, asset.id);
+      const latestAsset = await readKnowledgeRecord(userId, asset.id);
       if (latestAsset.version !== asset.version || latestAsset.status !== 'active' || latestAsset.type !== 'skill_method') {
         throw new Error('recall skill asset changed; generate the draft again');
       }
@@ -1235,7 +1235,7 @@ export function confirmRecallSkillDraft(
     }
     if (!record.validation.ok || !validateDraftFiles(record.files).ok) throw new Error('recall skill draft validation failed');
     await validateSkillRecallContext(userId, record.recallContext);
-    const asset = await readAbilityAsset(userId, assetId);
+    const asset = await readKnowledgeRecord(userId, assetId);
     if (asset.version !== record.sourceAssetVersion || asset.status !== 'active' || asset.type !== 'skill_method') {
       throw new Error('recall skill asset changed; generate the draft again');
     }

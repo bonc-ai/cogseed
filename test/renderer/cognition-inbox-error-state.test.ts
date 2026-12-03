@@ -14,7 +14,7 @@ const readableEmptyList = (channel: string) => {
   if (channel === 'recall.candidates.list') return { ok: true, candidates: [] };
   if (channel === 'personalOntology.candidates.list') return { ok: true, candidate_updates: [] };
   if (channel === 'recall.captures.list') return { ok: true, captures: [], counts: {} };
-  if (channel === 'recall.assets.list') return { ok: true, assets: [] };
+  if (channel === 'cognition.assets.list') return { ok: true, assets: [] };
   return { ok: true };
 };
 

@@ -68,7 +68,8 @@ function errorResult(content: string): CogSeedHostToolResult {
   return { content, isError: true };
 }
 
-function resolveRequested(raw: unknown, workingDir: string | undefined): string[] {
+/** Exact publication input normalization, shared with history authorization. */
+export function resolveRuntimePublishRequestedPaths(raw: unknown, workingDir: string | undefined): string[] {
   if (!Array.isArray(raw)) return [];
   const base = workingDir || process.cwd();
   const seen = new Set<string>();
@@ -144,7 +145,7 @@ export async function runPublishRuntimeOutputs(
     return errorResult('[E_RUNTIME_HOST_TOOL_SCOPE] publish_outputs task scope mismatch');
   }
 
-  const requested = resolveRequested(params.input.paths, params.workingDir);
+  const requested = resolveRuntimePublishRequestedPaths(params.input.paths, params.workingDir);
   if (!Array.isArray(params.input.paths)) {
     return errorResult('[E_BAD_INPUT] `paths` must be an array');
   }

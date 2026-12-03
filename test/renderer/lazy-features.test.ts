@@ -77,7 +77,6 @@ describe('renderer lazy feature loader', () => {
     await skills.context.loadRendererFeature('skills');
     // Style entries are `<link>` elements, so they carry `href` instead of `src`.
     expect(skills.appended.map((script) => script.src ?? script.href)).toEqual([
-      './modules/recall-information-architecture.js',
       './modules/import-check-modal.js',
       './modules/skills.js',
       './hub-contributions.css',

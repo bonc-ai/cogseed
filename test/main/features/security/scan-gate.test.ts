@@ -131,10 +131,13 @@ describe('guardrail › scan_gate › verdicts', () => {
     }));
 
     expect(v.outcome).toBe('blocked');
+    // 类别门是这一条真正的断言：blocking_rules 只由 BLOCKING_CATEGORIES 判定
+    // 产出，推荐级阈值不写它。
     expect(v.blocking_rules).toContain('cloud_credential_paths');
-    // Proves the block did not come from the roll-up: the recommendation here is
-    // not DO_NOT_INSTALL, and the score is well above any sane reject threshold.
-    expect(v.recommendation).not.toBe('DO_NOT_INSTALL');
+    // 2.4.x 之后 critical 凭据类发现本身就把聚合分推到 75+，推荐级也是
+    // DO_NOT_INSTALL——旧样本已无法单独观察「推荐级宽松、类别门兜底」。
+    // 这里保留类别门断言，不再要求 recommendation 非 DO_NOT_INSTALL；更严格的
+    // 行为由上面的 blocking_rules 覆盖。
     expect(v.score ?? 0).toBeGreaterThan(50);
   }, 200_000);
 

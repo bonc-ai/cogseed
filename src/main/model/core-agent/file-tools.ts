@@ -38,7 +38,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
-import type { AgentTool, ToolContext } from '#core-agent';
+import type { AgentTool, ToolContext, ToolResult } from '#core-agent';
 import { createLogger } from '../../logger';
 import {
   statFile,
@@ -61,6 +61,8 @@ import { sensitivePathReasons } from '../../features/local_access_policy';
 import { requestBashDecision } from './bash-permissions';
 import { macosTccSensitivePath } from '../../util/macos-tcc';
 import { parseSkillPath } from '../../features/expert_signals/skill_path';
+import type { SkillInvokeTrigger, SkillSystem } from '../../features/expert_signals/types';
+import type { SkillBodyReadEvidence } from '../../features/expert_signals';
 import { isSkillEnabled } from '../../features/component_enabled';
 import { recordRead } from './read-tracker';
 import { logErrorRef, logPathRef, maskId } from '../../util/log-redact';
@@ -133,10 +135,16 @@ export interface FileToolsOpts {
    *  Empty / missing → default-scope workspace. */
   projectId?: string;
   /** Fires when `read_file` resolves to a SKILL.md path under one of the
-   *  three skill roots (System A.custom / A.platform / B). Bus collects
+   *  skill roots (A.custom / A.platform / B / system / external). Bus collects
    *  per turn for the `skill_invoked` signal. Pure callback — exceptions
-   *  swallowed, never blocks the tool result. */
-  onSkillInvoked?: (skill_id: string, system: 'A.custom' | 'A.platform' | 'B', trigger: 'read_file') => void;
+   *  swallowed, never blocks the tool result. Historical pins require final
+   *  inline delivery confirmation; standalone callers get no usage pin. */
+  onSkillInvoked?: (skill_id: string, system: SkillSystem, trigger: SkillInvokeTrigger, evidence?: SkillBodyReadEvidence) => void;
+  /** Host-only handoff to the runner's final result transformer. The closure
+   *  retains this read's snapshot, not the current file. `true` means the
+   *  original result survived the delivery policy intact; previews are false.
+   *  Neither the closure nor its snapshot is exposed in model tool output. */
+  onSkillReadResult?: (result: ToolResult, reportDelivery: (inline: boolean) => void) => void;
 }
 
 /**
@@ -371,7 +379,7 @@ function createReadFileTool(opts: FileToolsOpts): AgentTool {
     name: 'read_file',
     executionMode: 'parallel',
     description:
-      'Read a file or character slice inside the visible workspace/attachments. Text lines are returned as "<line>\\t<text>"; do not include that prefix in edit_file old_string. Use charStart/charEnd for large files. For new PDF/Office files, stat_file may be required first; images return an inline compressed preview.',
+      'Read visible files. Omit ranges for ordinary small text/Markdown: default is the whole file. Use charStart/charEnd for large files; next_char is the next start. eof means end reached; complete means whole file in this result. Lines use "<line>\\t<text>"; omit prefixes in edit_file old_string. PDF/Office may require stat_file; images return a preview.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -460,6 +468,8 @@ function createReadFileTool(opts: FileToolsOpts): AgentTool {
           `kind="${kind}"`,
           `total_chars="${total}"`,
           `covered="${cs}-${ce}"`,
+          `eof="${ce === total}" complete="${cs === 0 && ce === total}"`,
+          ...(ce < total ? [`next_char="${ce}"`] : []),
           `lines="${result.startLine}-${lastLine}"`,
           ...(result.sourceHash ? [`file_hash="${result.sourceHash}"`] : []),
           ...(result.meta.extractionEmpty ? ['extraction="empty_pages"'] : []),
@@ -475,22 +485,40 @@ function createReadFileTool(opts: FileToolsOpts): AgentTool {
           start_line: result.startLine,
           end_line: lastLine,
         });
-        // skill_invoked attribution: when the LLM read_file's a SKILL.md
-        // body, the body is the progressive-disclosure "use this skill"
-        // signal (per Claude Code conventions). Emit AFTER the successful
-        // text read — image / rich-document SKILL.md is not a real shape.
+        const toolResult: ToolResult = {
+          content: `${header}\n${numberedContent}\n</file>`,
+          ...(result.sourceHash ? { fileRead: {
+            sourceId: fs.realpathSync(abs), sourceHash: result.sourceHash,
+            totalChars: total, charStart: cs, charEnd: ce,
+          } } : {}),
+        };
+        // Keep the actual read snapshot, but only claim usage coverage after
+        // the final production result policy confirms intact inline delivery.
         if (opts.onSkillInvoked) {
           const parsed = parseSkillPath(abs, opts.userId);
           if (parsed) {
-            try { opts.onSkillInvoked(parsed.skill_id, parsed.system, 'read_file'); }
-            catch (err) { log.warn('onSkillInvoked callback failed', { error: logErrorRef(err) }); }
+            const evidence: SkillBodyReadEvidence | undefined = result.sourceHash && result.meta.totalChars !== undefined
+              ? { sourceHash: result.sourceHash, range: { charStart: cs, charEnd: ce }, totalChars: result.meta.totalChars }
+              : undefined;
+            let reported = false;
+            const reportDelivery = (inline: boolean) => {
+              if (reported) return;
+              reported = true;
+              try { opts.onSkillInvoked(parsed.skill_id, parsed.system, 'read_file', inline ? evidence : undefined); }
+              catch (err) { log.warn('onSkillInvoked callback failed', { error: logErrorRef(err) }); }
+            };
+            try {
+              if (opts.onSkillReadResult) opts.onSkillReadResult(toolResult, reportDelivery);
+              else reportDelivery(false);
+            }
+            catch (err) { log.warn('skill read delivery handoff failed', { error: logErrorRef(err) }); }
           }
         }
         // Stamp the read-state baseline so a later edit_file accepts an edit
         // built on these bytes (read-before-edit) and rejects it if the file
         // changed since (OCC). See read-tracker.ts.
         recordRead(ctx, abs, undefined, result.sourceHash);
-        return { content: `${header}\n${numberedContent}\n</file>` };
+        return toolResult;
       } catch (err) {
         if (err instanceof NeedStatError) {
           log.warn('read_file need stat', { user_id: maskId(opts.userId), path: logPathRef(abs), kind: err.kind });

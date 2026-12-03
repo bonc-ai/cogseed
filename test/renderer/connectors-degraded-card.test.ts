@@ -112,6 +112,9 @@ function loadConnectorsRenderer(
   context.window.window = context.window;
   context.window.globalThis = context.globalThis;
   vm.createContext(context);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '../../src/renderer/modules/ui-button.js'), 'utf8'), context);
+  context.uiButton = context.window.uiButton;
+  context.uiIconButton = context.window.uiIconButton;
   vm.runInContext(fs.readFileSync(path.join(__dirname, '../../src/renderer/modules/ui-status.js'), 'utf8'), context);
   context.uiStatusDot = context.window.uiStatusDot;
   vm.runInContext(code, context, { filename: 'connectors.js' });
@@ -160,7 +163,8 @@ describe('connectors panel — degraded cards never claim 已连接', () => {
     expect(card.innerHTML).toContain('connectors.apple.macos_only');
     expect(ctx._connectorHasPopup(entry.id)).toBe(true);
     const synced = ctx._renderCatalogCard(entry, { id: entry.id, status: { kind: 'connected' }, enabled: true });
-    expect(synced.innerHTML).not.toContain('connector-card-account');
+    expect(synced.innerHTML).not.toContain('ui-status-dot--success');
+    expect(synced.innerHTML).toContain('connectors.apple.macos_only');
     ctx.__setCatalog([entry]);
     ctx.__setInstances([{ id: entry.id, status: { kind: 'connected' }, enabled: true }]);
     expect(ctx.isConnectorLive(entry.id)).toBe(false);
@@ -168,6 +172,35 @@ describe('connectors panel — degraded cards never claim 已连接', () => {
     await ctx._runConnect(entry);
     expect(invoke).not.toHaveBeenCalled();
     expect(ctx.__alerts).toContain('connectors.apple.macos_only');
+  });
+
+  it('offers manual installation guidance when a missing CLI has official setup', () => {
+    const ctx = loadConnectorsRenderer();
+    const entry = { id: 'feishu', display_name: 'Feishu', auth_mode: 'local_cli',
+      availability: 'visible_disabled', disabled_reason: 'cli_missing', runtime_installable: false,
+      setup: { docs_url: 'https://www.npmjs.com/package/@larksuite/cli' } };
+    const card = ctx._renderCatalogCard(entry, null);
+    expect(card.innerHTML).toContain('connectors.availability.setup');
+    expect(card.innerHTML).not.toContain('connectors.action.unavailable');
+  });
+
+  it('does not invent a recovery entry without setup or for a system restriction', () => {
+    const ctx = loadConnectorsRenderer();
+    for (const disabled_reason of ['cli_missing', 'macos_only', 'unsupported']) {
+      const entry = { id: 'feishu', display_name: 'Feishu', auth_mode: 'local_cli',
+        availability: 'visible_disabled', disabled_reason, runtime_installable: false };
+      expect(ctx._renderCatalogCard(entry, null).innerHTML).toContain('connectors.availability.unavailable');
+    }
+  });
+
+  it('does not ask users to install an already detected CLI', () => {
+    const ctx = loadConnectorsRenderer();
+    const entry = { id: 'feishu', auth_mode: 'local_cli', setup: {
+      steps_en: ['Click Install and connect', 'Authorize in the browser'],
+      steps_zh: ['点击安装并连接', '在浏览器中授权'],
+    } };
+    expect(ctx._connectorSetupText(entry).steps[0]).toBe('connectors.availability.ready_steps');
+    expect(ctx._connectorSetupText(entry).steps).toHaveLength(2);
   });
 
   it('shows Apple dependency guidance rather than the Tencent CLI failure', () => {

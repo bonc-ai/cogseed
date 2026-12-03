@@ -1,6 +1,6 @@
 {
   "name": "cogseed",
-  "version": "1.5.0",
+  "version": "2.0.0",
   "private": true,
   "description": "CogSeed desktop — personal cognition asset workspace",
   "main": "bootstrap.cjs",
@@ -17,6 +17,7 @@
     "dev": "node scripts/dev-watch.cjs",
     "stop": "pkill -9 -f \"$PWD/node_modules/electron/dist\" || true",
     "smoke": "tsx src/main/smoke.ts",
+    "migrate:cognition:two-homes": "tsx scripts/migrate-cognition-two-homes.ts",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
     "class-names:check": "node scripts/check-class-names.mjs",
@@ -55,6 +56,7 @@
     "audit:workspace": "node scripts/audit-local-workspace.mjs",
     "diagnose:agents": "node scripts/diagnose-local-agents.mjs",
     "eval:ontology": "tsx scripts/evaluate-ontology-query.ts",
+    "eval:math": "mkdir -p .tmp-math-eval && COGSEED_WORKSPACE_ROOT=\"$PWD/.tmp-math-eval\" tsx scripts/evaluate-math.ts .build/math-eval-report.json",
     "package:dev:mac": "node scripts/package-dev-mac.cjs",
     "verify:package:dev:mac": "node scripts/verify-packaged-dev.cjs",
     "audit:branch": "node scripts/audit-branch-diff.mjs",

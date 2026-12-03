@@ -269,9 +269,9 @@ describe('external-agent unavailable status copy', () => {
     });
   });
 
-  it('exposes the stable external-agent product contract (six CLIs, incl. opencode)', () => {
+  it('exposes the stable external-agent product contract (eight CLIs, incl. opencode, dsh and zcode)', () => {
     const { externalTypes } = loadStatusHint();
-    expect(externalTypes()).toEqual(['claude', 'codex', 'openclaw', 'opencode', 'hermes', 'workbuddy']);
+    expect(externalTypes()).toEqual(['claude', 'codex', 'openclaw', 'opencode', 'hermes', 'workbuddy', 'dsh', 'zcode']);
   });
 
   it('ships the three recovery messages in every renderer locale', () => {

@@ -61,6 +61,17 @@ describe('系统活动列表与逐项审核', () => {
     expect(html).not.toContain('data-act="cand-adopt-with-form"');
     expect(html).not.toContain('data-act="cand-decide"');
   });
+  it('详情卡打开时再点同一条不触发离开确认', async () => {
+    const loaded = loadCognitionAssets({ candidates: [candidate('a')] }, { name: 'activity', candidateId: 'a' });
+    loaded.render();
+    const card = { dataset: { candId: 'a', candType: 'template' } };
+    loaded.ns.activityController.handleInput({ target: { dataset: { f: 'judgment' }, value: '未保存草稿', closest: () => card } });
+    loaded.ns.confirmUser = vi.fn(async () => false);
+    loaded.ns.router.go = vi.fn();
+    await loaded.ns.activityController.handleClick(button('activity-select', 'candidate:a'));
+    expect(loaded.ns.confirmUser).not.toHaveBeenCalled();
+    expect(loaded.ns.router.go).not.toHaveBeenCalled();
+  });
   it('未保存修改被拒绝离开时保留详情和草稿，允许离开后才更换选择', async () => {
     const loaded = loadCognitionAssets({ candidates: [candidate('a'), candidate('b')] }, { name: 'activity' });
     loaded.render();
@@ -100,50 +111,26 @@ describe('系统活动列表与逐项审核', () => {
     expect(loaded.ns.activityModel().attention.find((row: any) => row.key === 'candidate:a').result).toContain('稍后');
     expect(loaded.ns.router.go).toHaveBeenCalledWith(expect.objectContaining({ name: 'activity', candidateId: 'b' }), { replace: true });
   });
-  it('首次窄屏不自动打开详情，宽屏选中后缩窄也不意外弹出抽屉', async () => {
-    let narrow = false;
-    const loaded = loadCognitionAssets({ candidates: [candidate('a')] }, { name: 'activity' }, { matchMedia: () => ({ matches: narrow }) });
-    loaded.render(); narrow = true;
-    expect(loaded.render()).not.toContain('is-drawer-open');
-    const loadedNarrow = loadCognitionAssets({ candidates: [candidate('a')] }, { name: 'activity' }, { matchMedia: () => ({ matches: true }) });
-    expect(loadedNarrow.render()).not.toContain('is-drawer-open');
-    expect(loadedNarrow.render()).not.toContain('ca-activity-detail');
-    expect(loadedNarrow.render()).not.toContain('选择一项查看详情');
+  it('未选中条目时不显示详情卡', () => {
+    const loaded = loadCognitionAssets({ candidates: [candidate('a')] }, { name: 'activity' }, { matchMedia: () => ({ matches: true }) });
+    expect(loaded.render()).not.toContain('ca-activity-modal');
+    expect(loaded.render()).not.toContain('ca-activity-detail');
+    expect(loaded.render()).not.toContain('选择一项查看详情');
   });
-  it('展开与关闭小详情各自独立，切换展示时保留草稿', async () => {
+  it('宽屏详情在右栏打开，关闭后回到原行并保留草稿', async () => {
     const loaded = loadCognitionAssets({ candidates: [candidate('a')] }, { name: 'activity' });
     expect(loaded.render()).not.toContain('ca-activity-detail');
     await loaded.ns.activityController.handleClick(button('activity-select', 'candidate:a'));
     let html = loaded.render();
-    expect(html).toContain('aria-label="展开详情"');
-    expect(html).toContain('data-act="activity-expand"');
+    expect(html).toContain('class="ui-resource-card is-readonly ca-detail-card ca-activity-detail"');
+    expect(html).not.toContain('ca-activity-modal-overlay');
     expect(html).toContain('data-act="activity-close"');
-    expect(html.indexOf('data-act="activity-expand"')).toBeLessThan(html.indexOf('data-act="activity-close"'));
-    expect(html.indexOf('ca-detail-title-actions')).toBeLessThan(html.indexOf('class="ca-library-facts"'));
+    expect(html).toContain('data-act="activity-expand"');
     expect(html).not.toContain('ca-detail-expand');
     const card = { dataset: { candId: 'a', candType: 'template' } };
-    loaded.ns.activityController.handleInput({ target: { dataset: { f: 'judgment' }, value: '抽屉里的草稿', closest: () => card } });
-    await loaded.ns.activityController.handleClick(button('activity-expand'));
+    loaded.ns.activityController.handleInput({ target: { dataset: { f: 'judgment' }, value: '右栏里的草稿', closest: () => card } });
     html = loaded.render();
-    expect(html).toContain('class="ca-detail-expand"');
-    expect(html).toContain('data-detail-mirror="true"');
-    expect(html).toContain('抽屉里的草稿');
-    expect(html).toContain('data-act="activity-expand-close"');
-    expect(html.indexOf('class="ca-library-facts"')).toBeLessThan(html.indexOf('ca-detail-title-actions'));
-    const escapeExpand = { key: 'Escape', preventDefault: vi.fn(), target: {} };
-    await loaded.ns.activityController.handleKeydown(escapeExpand);
-    html = loaded.render();
-    expect(escapeExpand.preventDefault).toHaveBeenCalled();
-    expect(html).not.toContain('ca-detail-expand');
-    expect(html).toContain('ca-activity-detail');
-    expect(html).toContain('抽屉里的草稿');
-    expect(loaded.store.route.candidateId).toBe('a');
-    await loaded.ns.activityController.handleClick(button('activity-expand'));
-    await loaded.ns.activityController.handleClick(button('activity-expand-close'));
-    html = loaded.render();
-    expect(html).not.toContain('ca-detail-expand');
-    expect(html).toContain('ca-activity-detail');
-    expect(html).toContain('抽屉里的草稿');
+    expect(html).toContain('右栏里的草稿');
     loaded.ns.confirmUser = vi.fn(async () => true);
     loaded.ns.router.go = vi.fn();
     await loaded.ns.activityController.handleClick(button('activity-close'));
@@ -169,10 +156,10 @@ describe('系统活动列表与逐项审核', () => {
     expect(linked).toContain('当前筛选下无其他条目');
     expect(linked).not.toContain('前往整理');
     expect(linked).not.toContain('data-act="go-organize-settings"');
-    const unrecorded = loadCognitionAssets({ candidates: [candidate('src', { evidenceRefs: [], sourceRefs: [], stockOrganizationProvenance: { originalSourceUnrecorded: true, activeVersion: '1' } })] }, { name: 'activity', candidateId: 'src' }).render();
-    const evidenceAt = unrecorded.indexOf('class="ca-review-evidence"');
+    const unrecorded = loadCognitionAssets({ candidates: [candidate('src', { evidenceRefs: [], sourceRefs: [] })] }, { name: 'activity', candidateId: 'src' }).render();
+    const evidenceAt = unrecorded.indexOf('ca-review-evidence');
     expect(evidenceAt).toBeGreaterThanOrEqual(0);
-    expect(unrecorded.slice(evidenceAt, evidenceAt + 500)).toContain('原始来源未记录');
+    expect(unrecorded.slice(evidenceAt, evidenceAt + 500)).toContain('未记录');
   });
   it('关闭小详情保留搜索、处理视角和页码，点击原行重开该条目', async () => {
     const rows = Array.from({ length: 52 }, (_, i) => candidate(String(i).padStart(2, '0'), { summary: `筛选条目 ${i}`, status: 'rejected' }));
@@ -202,20 +189,14 @@ describe('系统活动列表与逐项审核', () => {
     expect(reopened).toContain('data-activity-key="candidate:51"');
     expect(loaded.store.activityRows.map((row: any) => row.key)).toEqual(['candidate:50', 'candidate:51']);
   });
-  it('窄屏抽屉隔离列表，Tab 循环并在 Esc 关闭后恢复原行焦点', async () => {
+  it('窄窗详情铺成覆盖层，Esc 关闭后恢复原行焦点', async () => {
     const loaded = loadCognitionAssets({ candidates: [candidate('a')] }, { name: 'activity', candidateId: 'a' }, { matchMedia: () => ({ matches: true }) });
     const html = loaded.render();
     expect(html).toContain('role="dialog" aria-modal="true"');
     expect(html).toContain('ca-activity-list" inert');
-    const first = { focus: vi.fn(), getAttribute: () => null };
-    const last = { focus: vi.fn(), getAttribute: () => null };
     const row = { dataset: { id: 'candidate:a' }, focus: vi.fn() };
-    loaded.context.document.querySelectorAll = (selector: string) => selector === '[data-act="activity-select"]' ? [row] : [first, last];
+    loaded.context.document.querySelectorAll = (selector: string) => selector === '[data-act="activity-select"]' ? [row] : [];
     loaded.ns.router.go = vi.fn();
-    const tab = { key: 'Tab', target: last, preventDefault: vi.fn() };
-    await loaded.ns.activityController.handleKeydown(tab);
-    expect(tab.preventDefault).toHaveBeenCalled();
-    expect(first.focus).toHaveBeenCalled();
     const escape = { key: 'Escape', preventDefault: vi.fn() };
     await loaded.ns.activityController.handleKeydown(escape);
     expect(escape.preventDefault).toHaveBeenCalled();
@@ -280,12 +261,19 @@ describe('系统活动列表与逐项审核', () => {
     expect(next.list).toEqual({ scrollTop: 210, scrollLeft: 6 });
   });
 
-  it('宽屏直接缩窄后第一次选择即可打开抽屉，不要求先重画页面', async () => {
-    let narrow = false;
-    const loaded = loadCognitionAssets({ candidates: [candidate('a')] }, { name: 'activity' }, { matchMedia: () => ({ matches: narrow }) });
-    loaded.render(); narrow = true;
-    await loaded.ns.activityController.handleClick(button('activity-select', 'candidate:a'));
-    expect(loaded.render()).toContain('is-drawer-open');
+  it('宽屏开右栏、窄窗铺覆盖层，同一份详情两种呈现', async () => {
+    const wide = loadCognitionAssets({ candidates: [candidate('a')] }, { name: 'activity' });
+    wide.render();
+    await wide.ns.activityController.handleClick(button('activity-select', 'candidate:a'));
+    const wideHtml = wide.render();
+    expect(wideHtml).toContain('ca-activity-detail');
+    expect(wideHtml).not.toContain('ca-activity-modal-overlay');
+    const narrow = loadCognitionAssets({ candidates: [candidate('a')] }, { name: 'activity' }, { matchMedia: () => ({ matches: true }) });
+    narrow.render();
+    await narrow.ns.activityController.handleClick(button('activity-select', 'candidate:a'));
+    const narrowHtml = narrow.render();
+    expect(narrowHtml).toContain('ca-activity-modal-overlay');
+    expect(narrowHtml).not.toContain('is-drawer-open');
   });
 
   it('处理 A 的请求期间切到 B 并编辑，A 完成时不跳离 B 或丢失 B 的草稿', async () => {
@@ -414,43 +402,5 @@ describe('活动详情的真实处理记录', () => {
     expect(loaded.ns.activityModel().attention).toHaveLength(0);
     expect(loaded.store.candidates[0].capabilities.ineligibleReasons).toEqual(['evidence_missing']);
     expect(loaded.render()).not.toContain('data-act="cand-adopt-with-form"');
-  });
-  it('巡检发现进入需要关注，按类型筛选后可打开详情并保留、合并或稍后处理', async () => {
-    const item = {
-      id: 'inspection:duplicate:a+b', kind: 'inspection_finding', findingCategory: 'duplicate',
-      assetIds: ['a', 'b'], title: 'a+b', detail: '这两条看字面很像，要不要合并？',
-      actions: ['keep', 'merge', 'reject', 'defer'], urgency: 'low_disturbance',
-    };
-    const loaded = loadCognitionAssets({
-      candidates: [],
-      inbox: [item],
-      assets: [{ id: 'a', title: '资产甲', statement: '甲正文', version: '1' }, { id: 'b', title: '资产乙', statement: '乙正文', version: '2' }],
-    }, { name: 'activity' });
-    const html = loaded.render();
-    expect(html).toContain('资产甲 / 资产乙');
-    expect(html).toContain('id="ca-activity-kind-filter"');
-    expect(html).toContain('巡检发现 · 待处理');
-    await loaded.ns.activityController.handleClick(button('activity-select', 'inbox:inspection:duplicate:a+b'));
-    const detail = loaded.render();
-    expect(detail).toContain('保留这条');
-    expect(detail).toContain('合并到这条');
-    expect(detail).toContain('data-action="keep"');
-    expect(detail).toContain('data-target="a"');
-
-    loaded.ns.router.go = vi.fn();
-    await loaded.ns.activityController.handleClick(button('activity-filter', 'organize'));
-    expect(loaded.ns.router.go).toHaveBeenCalledWith(expect.objectContaining({ name: 'activity', activityFilter: 'organize' }), { replace: true });
-
-    const resolved = loadCognitionAssets({
-      candidates: [], inbox: [],
-      inboxResolved: [{
-        id: 'inspection:outdated:c', kind: 'inspection_finding', findingCategory: 'outdated',
-        assetIds: ['c'], title: 'c', detail: '超过 180 天没有更新', at: '2026-10-20T02:00:00Z', status: 'dismissed',
-      }],
-      assets: [{ id: 'c', title: '资产丙', statement: '丙正文', version: '1' }],
-    }, { name: 'activity', activityView: 'done', activityDone: '1' });
-    const doneHtml = resolved.render();
-    expect(doneHtml).toContain('资产丙');
-    expect(doneHtml).toContain('不再提醒');
   });
 });

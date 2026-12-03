@@ -1,8 +1,30 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { KstarEpisodeRecord } from '../../../../src/main/features/kstar/types';
 
-vi.mock('../../../../src/main/features/recall/asset-service', () => ({
-  readAbilityAsset: vi.fn(async (userId: string, assetId: string) => ({
+vi.mock('../../../../src/main/features/recall/standing-preference-guidance', () => ({
+  readOntologyAssetGuidance: () => ({
+    source: 'ontology', status: 'active',
+    body: 'Keep every architecture decision in the shared decision log.',
+    applicableWhen: [], forbiddenWhen: [],
+  }),
+}));
+vi.mock('../../../../src/main/features/kstar/knowledge-audit', () => ({
+  auditKstarKnowledge: vi.fn(async () => ({
+    schemaVersion: 1,
+    status: 'partial',
+    basis: 'read',
+    declared: { basis: 'read', refs: [{ kind: 'ontology', id: 'rule-a' }] },
+    ontologyRead: [],
+    ontologyMissing: [{ id: 'rule-a' }],
+    skillRead: [],
+    skillsMissing: [],
+    skillsUnverified: [],
+    noneDeclaredWithCandidates: [],
+  })),
+}));
+
+vi.mock('../../../../src/main/features/cognition/knowledge-service', () => ({
+  readKnowledgeRecord: vi.fn(async (userId: string, assetId: string) => ({
     id: assetId, title: 'Decision log rule', type: 'rule', status: 'active',
     statement: 'Keep every architecture decision in the shared decision log.',
     scope: 'general', maturity: 'transfer_validated', evidenceRefs: [], version: '2', activeVersion: '1',
@@ -70,7 +92,7 @@ describe('KSTAR review inference', () => {
     expect(result.review.actualResult).toContain('auth.test.ts');
   });
 
-  it('does not feed ordinary cognition assets into isolated review input（2026-09-16 版本组）', async () => {
+  it('把任务引用的在用版资产带进复盘输入（版本组归因依据）', async () => {
     const inference = await import('../../../../src/main/features/kstar/review-inference');
     let capturedMessage = '';
     const runModel = vi.fn(async ({ message }: { message: string }) => {
@@ -81,13 +103,59 @@ describe('KSTAR review inference', () => {
       k: { memoryRefs: [], contextRefs: [], abilityAssetRefs: ['asset-fuse-1'] },
     }), { runModel });
 
-    expect(capturedMessage).not.toContain('referencedAssets');
-    expect(capturedMessage).not.toContain('asset-fuse-1');
-    expect(capturedMessage).not.toContain('decision log');
+    // 隔离布尔已拆除：复盘需要看到任务当时用的资产，才能判断
+    // asset_outdated 这类归因；读取失败的资产静默跳过，结构仍然在。
+    expect(capturedMessage).toContain('referencedAssets');
+    // 资产正文随引用一起进复盘输入（此前被隔离布尔挡掉）。
+    expect(capturedMessage).toContain('asset-fuse-1');
+    expect(capturedMessage).toContain('Decision log rule');
   });
 
-  it('uses strict model analysis for a completed task without objective verification', async () => {
+  it('downgrades a dialogue-only success claim that has no verifiable evidence', async () => {
     const inference = await import('../../../../src/main/features/kstar/review-inference');
+    const runModel = vi.fn(async () => JSON.stringify({
+      outcome: 'met_expected',
+      attribution: 'unclear',
+      deltaR: 0,
+      deltaA: 0,
+      reason: 'The reply says the request was fully handled.',
+      confidence: 0.9,
+      needsConfirmation: false,
+    }));
+
+    // 纯对话交付：没有产出文件、没有核对记录，模型只能读到自己的回复。
+    const result = await inference.inferKstarReview('user-a', episode({
+      r: { status: 'completed', finalText: '已按你的要求处理完毕。', producedFiles: [] },
+    }), { runModel });
+
+    expect(result.review).toMatchObject({
+      outcome: 'unclear',
+      deltaR: 'unknown',
+      confidence: expect.any(Number),
+    });
+    expect(result.review.confidence).toBeLessThanOrEqual(0.4);
+    expect(result.review.reason).toContain('unverified');
+    // 自述不能进学习原料：置信度低于沉淀闸门且 outcome 不是达成。
+    expect(result.review.outcome).not.toBe('met_expected');
+  });
+
+  it('keeps a model success claim when the task produced an artifact', async () => {
+    const inference = await import('../../../../src/main/features/kstar/review-inference');
+    const runModel = vi.fn(async () => JSON.stringify({
+      outcome: 'met_expected',
+      attribution: 'unclear',
+      deltaR: 0,
+      deltaA: 0,
+      reason: 'The report was produced and matches the request.',
+      confidence: 0.85,
+      needsConfirmation: false,
+    }));
+
+    const result = await inference.inferKstarReview('user-a', episode(), { runModel });
+    expect(result.review).toMatchObject({ outcome: 'met_expected', confidence: 0.85 });
+  });
+
+  it('uses strict model analysis for a completed task without objective verification', async () => {    const inference = await import('../../../../src/main/features/kstar/review-inference');
     const runModel = vi.fn(async () => JSON.stringify({
       outcome: 'worse_than_expected',
       attribution: 'skill_gap',
@@ -337,4 +405,93 @@ describe('KSTAR review inference', () => {
       source: 'deterministic',
     }]);
   });
+  it('把预测声明的知识与读取回执核对结果带进复盘', async () => {
+    const inference = await import('../../../../src/main/features/kstar/review-inference');
+    const runModel = vi.fn(async () => JSON.stringify({
+      outcome: 'worse_than_expected', attribution: 'knowledge_gap', deltaR: -0.4, deltaA: 0.5,
+      reason: 'The rule the forecast declared was never read.', confidence: 0.8, needsConfirmation: false,
+    }));
+    const forecast = {
+      aHat: { plan: ['Apply rule'], expectedTools: ['read_file'], expectedActors: ['commander'] },
+      rHat: { summary: 'Rule applied', acceptanceSignals: [], predictedFiles: [] },
+      predictedRisks: [],
+      knowledge: { basis: 'read' as const, refs: [{ kind: 'ontology' as const, id: 'rule-a' }] },
+    };
+    const result = await inference.inferKstarReview('user-a', episode(), { forecast, runModel });
+    expect(result.review.knowledgeAudit).toMatchObject({ status: 'partial', ontologyMissing: [{ id: 'rule-a' }] });
+    const message = JSON.parse(runModel.mock.calls[0][0].message);
+    expect(message.knowledgeAudit).toMatchObject({ status: 'partial', ontologyMissing: [{ id: 'rule-a' }] });
+    const { auditKstarKnowledge } = await import('../../../../src/main/features/kstar/knowledge-audit');
+    expect(auditKstarKnowledge).toHaveBeenLastCalledWith('user-a', ['run-a'], forecast.knowledge,
+      expect.objectContaining({ episodeId: 'kse-run-a', conversationId: 'cid-a' }));
+    expect(runModel.mock.calls[0][0].systemPrompt).toContain('it is not proof the skill was never read');
+    expect(runModel.mock.calls[0][0].systemPrompt).toContain('Semantic version numbers do not automatically match source digests');
+    expect(runModel.mock.calls[0][0].systemPrompt).toContain('Known cognition-reuse turns are a subset of the aggregate');
+  });
+
+  it('marks a committed forecast without a closing calibration as missing', async () => {
+    const inference = await import('../../../../src/main/features/kstar/review-inference');
+    const runModel = vi.fn(async () => JSON.stringify({
+      outcome: 'unclear',
+      attribution: 'unclear',
+      deltaR: 'unknown',
+      deltaA: 'unknown',
+      reason: 'The executor recorded no closing calibration.',
+      confidence: 0.5,
+      needsConfirmation: false,
+    }));
+    const forecast = {
+      aHat: { plan: ['Apply rule'], expectedTools: ['read_file'], expectedActors: ['commander'] },
+      rHat: { summary: 'Rule applied', acceptanceSignals: ['rule applied'], predictedFiles: [] },
+      predictedRisks: [],
+    };
+    await inference.inferKstarReview('user-a', episode({
+      r: {
+        status: 'completed',
+        finalText: 'Applied the rule.',
+        producedFiles: ['rule.ts'],
+        verification: { source: 'host_close', status: 'unknown', evidence: ['rule file rewritten'], producedFiles: ['rule.ts'] },
+      },
+    }), { forecast, runModel });
+
+    const message = JSON.parse(runModel.mock.calls[0][0].message);
+    expect(message.closingCalibration).toBe('missing');
+    expect(runModel.mock.calls[0][0].systemPrompt).toContain('an absent check is not success');
+  });
+
+  it('marks a committed forecast with a closing calibration as recorded', async () => {
+    const inference = await import('../../../../src/main/features/kstar/review-inference');
+    const runModel = vi.fn(async () => JSON.stringify({
+      outcome: 'unclear',
+      attribution: 'unclear',
+      deltaR: 'unknown',
+      deltaA: 'unknown',
+      reason: 'Calibration recorded.',
+      confidence: 0.5,
+      needsConfirmation: false,
+    }));
+    const forecast = {
+      aHat: { plan: ['Apply rule'], expectedTools: ['read_file'], expectedActors: ['commander'] },
+      rHat: { summary: 'Rule applied', acceptanceSignals: ['rule applied'], predictedFiles: [] },
+      predictedRisks: [],
+    };
+    await inference.inferKstarReview('user-a', episode({
+      r: {
+        status: 'completed',
+        finalText: 'Applied the rule.',
+        producedFiles: ['rule.ts'],
+        verification: {
+          source: 'host_close',
+          status: 'unknown',
+          evidence: ['rule file rewritten'],
+          producedFiles: ['rule.ts'],
+          forecastCheck: { verdict: 'met', items: [{ signal: 'rule applied', verdict: 'met' }] },
+        },
+      },
+    }), { forecast, runModel });
+
+    const message = JSON.parse(runModel.mock.calls[0][0].message);
+    expect(message.closingCalibration).toBe('recorded');
+  });
+
 });

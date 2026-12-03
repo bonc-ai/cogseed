@@ -32,8 +32,10 @@ import * as transcript from '../acp_transcript.js';
 export interface AcpBackendDef {
   /** Logger name. */
   logName: string;
-  /** Subcommand args for the CLI's ACP mode. e.g. `['acp']`. */
-  argv: string[];
+  /** Subcommand args for the CLI's ACP mode. e.g. `['acp']`.
+   *  A function form is resolved per run, for CLIs whose launcher flags depend
+   *  on state that can change between dispatches (dsh's `--patch` overlay). */
+  argv: string[] | (() => string[]);
   /** Identifier we report via `clientInfo.name`. Cosmetic. */
   clientName: string;
   /** Extra env vars to merge with `process.env` when spawning. */
@@ -71,7 +73,8 @@ export function makeAcpBackend(def: AcpBackendDef): LocalBackend {
   return {
     async run(opts: BackendRunOptions): Promise<void> {
       const env = def.extraEnv ? { ...process.env, ...def.extraEnv } : process.env;
-      const child = spawnCli(opts.binPath, def.argv, opts.cwd, env);
+      const argv = typeof def.argv === 'function' ? def.argv() : def.argv;
+      const child = spawnCli(opts.binPath, argv, opts.cwd, env);
       const detachAbort = bindAbort(child, opts.signal);
       const tail = new StderrTail();
       const startedAt = Date.now();
@@ -104,7 +107,7 @@ export function makeAcpBackend(def: AcpBackendDef): LocalBackend {
         pid: child.pid ?? -1,
         cwd: opts.cwd,
         cmd: opts.binPath,
-        args: def.argv,
+        args: argv,
       });
 
       const watchdog = armKillWatchdog(child, {

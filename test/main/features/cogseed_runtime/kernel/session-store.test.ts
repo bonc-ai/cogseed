@@ -8,6 +8,7 @@ import {
   claimRuntimeRequest,
   createNativeRuntimeSession,
   readNativeRuntimeSession,
+  readNativeRuntimeSessionIncremental,
   runtimeRequestLedgerFile,
 } from '../../../../../src/main/features/cogseed_runtime/kernel/session-store';
 
@@ -171,4 +172,37 @@ describe('native Runtime session store', () => {
     await expect(readNativeRuntimeSession(UID, sid)).rejects.toThrow(/legacy core-agent runtime session/);
     await expect(createNativeRuntimeSession(UID, sid, '2026-08-04T00:00:00')).rejects.toThrow(/legacy core-agent runtime session/);
   });
+});
+
+
+it('reads session turns incrementally without re-parsing skipped JSON', async () => {
+  const sid = 'mruntime-incremental';
+  await createNativeRuntimeSession(UID, sid, '2026-08-04T00:00:00');
+  await appendNativeSessionRecord(UID, sid, { type: 'turn', request_id: 'req-1', role: 'user', content: 'a', created_at: '2026-08-04T00:00:01' });
+  await appendNativeSessionRecord(UID, sid, { type: 'turn', request_id: 'req-2', role: 'assistant', content: 'b', created_at: '2026-08-04T00:00:02' });
+  await appendNativeSessionRecord(UID, sid, { type: 'turn', request_id: 'req-3', role: 'assistant', content: 'c', created_at: '2026-08-04T00:00:03' });
+  const incremental = await readNativeRuntimeSessionIncremental(UID, sid, 2);
+  expect(incremental.totalTurns).toBe(3);
+  expect(incremental.records.map(record => record.content)).toEqual(['c']);
+  const all = await readNativeRuntimeSessionIncremental(UID, sid, 0);
+  expect(all.records).toHaveLength(3);
+});
+
+
+it('appends a finalized prompt block with its complete raw row in one JSONL record and never backfills legacy rows', async () => {
+  const { finalizePromptBlock, validPromptBlock } = await import('../../../../../src/main/features/cogseed_runtime/kernel/prompt-transcript');
+  const sid = 'mruntime-b2-atomic';
+  await createNativeRuntimeSession(UID, sid, 'header');
+  const legacy = { type: 'turn' as const, request_id: 'req-legacy', role: 'user' as const, content: 'legacy', created_at: 'old' };
+  await appendNativeSessionRecord(UID, sid, legacy);
+  const original = fs.readFileSync(paths.cogseedRuntimeSessionFile(UID, sid), 'utf8');
+  const row = finalizePromptBlock({ type: 'turn', request_id: 'req-final', role: 'user', content: 'task', created_at: 'FINAL_TIME', prompt_scope_hash: 'a'.repeat(64) }, { role: 'user', content: 'actual safe task + context' });
+  await appendNativeSessionRecord(UID, sid, row);
+  const file = fs.readFileSync(paths.cogseedRuntimeSessionFile(UID, sid), 'utf8');
+  expect(file.startsWith(original)).toBe(true);
+  expect(file.trim().split('\n')).toHaveLength(3);
+  const reloaded = (await readNativeRuntimeSession(UID, sid)).records[2] as typeof row;
+  expect(reloaded).toEqual(row);
+  expect(validPromptBlock(reloaded, 'a'.repeat(64), 1)).toBe(true);
+  expect((await readNativeRuntimeSession(UID, sid)).records[1]).toEqual(legacy);
 });

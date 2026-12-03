@@ -70,46 +70,88 @@ async function exercise({ cid, started, state }) {
   const message = document.querySelector('#chat-history .chat-message[data-msg-id="replayed-message"]');
   const flow = message?.querySelector('.cs-flow');
   check(flow, 'history must mount the process flow');
-  const body = flow.querySelector('.cs-flow-body');
-  const badge = message.querySelector('.cs-badge');
-  const tool = body.querySelector('.cs-toolExecution');
-  check(getComputedStyle(body).display === 'none', 'history starts collapsed');
+  const header = message.querySelector('.chat-msg-header');
+  const summary = message.querySelector('.cs-flow-summary');
+  const headerKids = header ? Array.from(header.children) : [];
+  const nameEl = header ? header.querySelector('.chat-msg-from') : null;
+  check(nameEl && summary && headerKids.indexOf(summary) === headerKids.indexOf(nameEl) + 1,
+    'completion summary follows the agent name in the header');
+  const flowBody = flow.querySelector('.cs-flow-body');
+  const segment = flow.querySelector('.cs-segment');
+  const segmentRows = segment?.querySelector('.cs-segment-body');
+  const segHead = segment?.querySelector('.cs-segment-head');
+  const tool = segmentRows?.querySelector('.cs-toolExecution');
+  check(summary && summary.querySelector('.cs-summary-label')?.textContent === '已完成',
+    'history mounts a completed summary');
+  check(summary.textContent.trim() === '已完成', 'history summary has no fabricated duration');
+  check(flow.dataset.csSummaryCollapsed === '1', 'history starts with the whole process collapsed');
+  check(getComputedStyle(flowBody).display === 'none', 'collapsed summary hides the timeline');
   check(tool?.textContent.includes('minutes.md'), 'production tool summary is rendered');
-  const dispatch = data => _handleStreamEvent(cid, message, { type: 'event', event: { stream: 'chat', data } });
-  if (state === 'expanded' || state === 'collapsed') {
-    badge.focus();
-    badge.click();
-    if (state === 'collapsed') badge.click();
+  check(!header.querySelector('.chat-msg-time'), 'assistant header carries no wall-clock timestamp');
+  check(!header.querySelector('[data-role="msg-timer"]'), 'history assistant header carries no live clock');
+  const metaLine = message.querySelector('.chat-msg-meta');
+  check(metaLine && /\d{4}-\d{2}-\d{2} \d{2}:\d{2}/.test(metaLine.textContent),
+    `assistant meta line carries the message timestamp (${metaLine?.textContent || 'missing'})`);
+
+  if (state === 'default') {
+    summary.click();
+    check(flow.dataset.csSummaryCollapsed === '0', 'summary expands the timeline');
+    check(!visible(tool), 'expanded timeline keeps per-segment rows folded');
+    segHead.click();
+    check(visible(tool), 'segment summary expands its rows');
+    segHead.click();
+    check(!visible(tool), 'segment summary collapses its rows');
+    summary.click();
+    check(!visible(tool), 'summary collapses the whole timeline');
+
+    const livePh = _createStreamingAssistantMessage(document.getElementById('chat-history'), {});
+    const liveTimer = livePh.querySelector('[data-role="msg-timer"]');
+    check(liveTimer && !liveTimer.hidden, 'live placeholder header mounts a turn clock');
+    pendingConvs.set('fixture-timer', { startedAtMs: Date.now() - 65000 });
+    livePh.dataset.cid = 'fixture-timer';
+    delete livePh.dataset.msgTimerStart;
+    _streamingPaintHeaderTimer(livePh);
+    check(/^1:0[4-6]$/.test(liveTimer.textContent),
+      `turn clock counts from the local send (got ${liveTimer.textContent})`);
+    pendingConvs.delete('fixture-timer');
+    _streamingStopHeaderTimer(livePh);
+    livePh.remove();
   }
+  if (state === 'expanded' || state === 'collapsed') {
+    summary.click();
+    if (state === 'collapsed') summary.click();
+  }
+  const dispatch = data => _handleStreamEvent(cid, message, { type: 'event', event: { stream: 'chat', data } });
   if (state === 'started') dispatch(started);
   if (state === 'terminal') dispatch({ type: 'chat.turn.completed', turnId: started.turnId, status: 'completed' });
   dispatch({ type: 'chat.item', turnId: started.turnId, itemId: 'reply', kind: 'text', status: 'inProgress',
     payload: { delta: 'The **minutes** are ready for confirmation.' } });
   await new Promise(requestAnimationFrame);
-  const text = body.querySelector('.cs-text');
+  const text = flow.querySelector('.cs-text');
   check(text?.textContent.includes('The minutes are ready for confirmation.'), 'live reply must reach the same history flow');
   check(message.querySelectorAll('.cs-flow').length === 1, 'live event must reuse the replayed flow');
   if (state === 'terminal') {
-    check(!visible(text) && !flow.classList.contains('running'), 'late event must not revive or expand a terminal flow');
-    check(!badge.querySelector('.cs-badge-live'), 'terminal badge stays settled');
+    check(!flow.classList.contains('running'), 'late event must not revive a terminal flow');
+    check(message.querySelector('.cs-flow-summary') === summary, 'terminal turn keeps its completion summary');
+    check(flow.dataset.csSummaryCollapsed === '1', 'terminal summary stays collapsed');
+    check(!visible(text), 'late text stays inside the collapsed summary');
+    check(flow.querySelector('.cs-seg-live') === null, 'terminal segment stays settled');
     return;
   }
+  check(!message.querySelector('.cs-flow-summary'), 'live events dissolve the completion summary');
   check(flow.classList.contains('running'), 'live event restores running state');
-  check(visible(text) === (state !== 'collapsed'), 'reply visibility must follow default or explicit user disclosure');
-  check(badge.getAttribute('aria-expanded') === String(state === 'expanded'), 'disclosure accessibility state is preserved');
-  if (state === 'expanded' || state === 'collapsed') {
-    check(document.activeElement === badge, 'streaming must not steal disclosure focus');
-  }
-  if (state === 'default' || state === 'started') {
-    check(getComputedStyle(tool).display === 'none', 'old tools remain compact while the reply is visible');
-    badge.click();
-    check(visible(tool) && visible(text), 'badge still expands the complete process');
-    badge.click();
-    dispatch({ type: 'chat.item', turnId: started.turnId, itemId: 'reply', kind: 'text', status: 'inProgress', payload: { delta: ' More detail.' } });
-    check(!visible(text), 'subsequent events preserve explicit collapse');
-  } else if (state === 'expanded') {
-    check(visible(tool), 'explicit expansion keeps tool details visible');
-  }
+  check(visible(text), 'reply text stays visible after resuming');
+  check(!visible(tool), 'previous process segment folds behind the reply');
+  check(visible(segHead), 'segment summary stays readable while running');
+  segHead.click();
+  check(visible(tool), 'segment head expands the individual rows');
+  segHead.focus();
+  dispatch({ type: 'chat.item', turnId: started.turnId, itemId: 'reply', kind: 'text', status: 'inProgress', payload: { delta: ' More detail.' } });
+  check(visible(tool), 'user-opened segment survives further speech');
+  check(document.activeElement === segHead, 'streaming must not steal disclosure focus');
+  segHead.click();
+  check(!visible(tool), 'segment head collapses rows again');
+  check(visible(text), 'reply text remains visible after collapse');
 }
 
 app.whenReady().then(async () => {

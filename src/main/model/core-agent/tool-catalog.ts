@@ -132,6 +132,7 @@ export const TOOL_CATALOG: ToolCatalogEntry[] = [
   { name: 'kb_read',       group: 'kb', summary: 'Read source-text chunks from a Library file that kb_search has hit.' },
   { name: 'material_search', group: 'kb', summary: 'Hybrid (vector + BM25) search over the user Library; returns fused hits with citation anchors (scope/path/chunk).' },
   { name: 'material_list', group: 'kb', summary: 'List the full material boundary for the conversation (Library + attachments + space artifacts), each marked in-scope or out-of-scope.' },
+  { name: 'kb_context', group: 'kb', summary: 'Read a bounded unified projection of knowledge-base chunks, ontology records and KSTAR assets with exact citations and degradation reasons.' },
   { name: 'ask_materials', group: 'kb', summary: 'Grounded Q&A evidence service over the material set (Library + attachments): returns evidence to answer from with citations, or an explicit no-material/low-confidence marker.' },
   { name: 'research_rerank', group: 'kb', ownerAgent: DEEP_RESEARCH_AGENT_IDS, summary: 'Semantically rerank candidate research passages against a sub-question by local embedding similarity — the second stage after the deep-research compress skill\'s lexical filter, surfacing on-topic passages that share no keywords. Read-only, local, no Tool Execution Access. Owned by the deep-research + data-research agents (hidden from the commander).' },
   // ── 会议转写纠错词表（会议工作流：取转写 → 纠错 → 核对新词 → 生成纪要）──────
@@ -145,40 +146,27 @@ export const TOOL_CATALOG: ToolCatalogEntry[] = [
   { name: 'ontology_graph_read', group: 'recall', summary: 'Read the ontology graph by keyword, domain or category (descendants included), or one entity with its one-hop neighbours; returns entity ids for linking meeting records.' },
   { name: 'ontology_projection_apply', group: 'recall', summary: 'Project one confirmed meeting_record.v1 JSON file from the visible workspace into the ontology graph; idempotent, archives instead of deleting, links people/projects/series only by given entity ids.' },
   { name: 'list_ontology_graph', group: 'recall', summary: 'Read saved ontology categories, entities, properties, source references, and explicit relations; supports domain and keyword filters.' },
-  { name: 'search_ability_assets', group: 'recall', summary: 'Semantic search over the user\'s ability asset pool (沉淀的可复用经验/规则/模板/方法；全量只读，含所有空间与全局资产).' },
-  { name: 'ontology_query', group: 'recall', summary: 'Navigate governed ability-asset relations with bounded hops and return auditable evidence paths.' },
+  { name: 'ontology_query', group: 'recall', summary: 'Navigate ontology record relations with bounded hops and return auditable evidence paths.' },
   // 个人字段读取与缺口检查；缺失字段在当前对话中补充。
   { name: 'personal_fields_check', group: 'recall', summary: 'Read which cognition slots a task type needs across three axes (personal fields / ontology facts and rules / method assets), which are bound, and which are missing (pack: weekly_report). Ask the user in the conversation for the missing ones.' },
   { name: 'transcript_corrections_query', group: 'recall', summary: 'Read confirmed conversation/ontology-scene transcript corrections and canonical names before revising a transcript; exclude uncertain identities.' },
-  { name: 'cognition_ontology_query', group: 'recall', summary: 'Read ontology facts and rules by topic, one record by recordId, or the owner-wide paged inventory; topic queries keep private-scope filtering.' },
-
-  // 任务经验：与资产**完全隔离**的第二套集合（exp- 前缀）。
-  // 2 读 + 0 写、无 localExec（读写都在 <uid> 数据域内，不碰 shell/文件系统），
-  // 不按 agent 收窄（与 search_ability_assets 同一面）；同样**不进只读会话白名单**
-  // ——读正文会写 agent_read 回执与流水，不是无副作用（runner.ts:417-434 口径）。
-  { name: 'list_task_experiences', group: 'recall', summary: 'List the user\'s task experiences (lessons/workflows/gaps precipitated from finished tasks — a collection separate from ability assets) as one-line entries filtered by task type; no body text.' },
-  { name: 'read_task_experience', group: 'recall', summary: 'Read one task experience body by id in ≤2000-character chunks (use `chunk` to continue); enforces the same runtime gate and reports blocked state honestly instead of pretending it is missing.' },
+  { name: 'cognition_ontology_query', group: 'recall', summary: 'Read ontology facts and rules by topic, one record by recordId, or the owner-wide paged inventory; topic queries keep private-scope filtering. Query first for questions about the user\'s own prior conclusions, learning weak points or previously discussed topics; report an empty result instead of guessing.' },
+  { name: 'read_cognition_status', group: 'recall', summary: 'Read the current cognition asset landscape and KSTAR pipeline state: ontology modules/record counts, cognition skills, the same pending queue as 待我处理, recent KSTAR requirements with closing calibration, and the nightly evolution subline (last run + evolution cards); pass requirementId for one end-to-end task chain. Read-only.' },
 
   // 资产管家：把既有的资产读写能力暴露给模型。
   // **没有 localExec**（读写都经
   // asset-service 的写函数与 <uid> 数据域，不碰 shell/文件系统），也不受
-  // ownerAgent 限：主会话与 group_chat 各 actor 都能用（与 search_ability_assets 同）。
+  // ownerAgent 限：主会话与 group_chat 各 actor 都能用。
   // 顺序按"最常用优先"：先看全貌、再取正文，然后才是改动类动作。
-  { name: 'list_ability_assets', group: 'recall', summary: 'Page through EVERY ability asset the user owns (title/type/status/tags + total), with optional type/status/space filters — deliberately not capped by the UI catalog page size.' },
-  { name: 'read_ability_asset', group: 'recall', summary: 'Read one ability asset by id in ≤2000-character chunks (use `chunk` to continue); paused/archived bodies are readable with status, while deleted/purged/revoked or source-invalid assets report state without body.' },
-  { name: 'report_ability_asset_usage', group: 'recall', summary: 'Report adoption of one supplied asset version with an exact final-output excerpt; the host verifies the persisted message before recording adoption, never effectiveness.' },
-  { name: 'list_asset_change_proposals', group: 'recall', summary: 'List AI-proposed asset changes still awaiting the user (approval cards): proposed values, current values, reason, state — read-only, because only the user may confirm/reject.' },
+  // 主会话已在 runner 侧停挂这些旧读工具（知识正文走本体查询或 SKILL.md）；
+  // 目录行保留给兼容调用与既有测试，不代表主模型仍可见。
   { name: 'create_cognition', group: 'recall', summary: 'Create user-requested durable cognition, ontology records or a joint shared rule through one complete host confirmation and the governed storage pipeline; returns actual saved IDs and receipt.' },
-  { name: 'edit_cognition', group: 'recall', summary: 'Edit an existing user-named cognition or ontology record, or merge/split named cognitions with complete outputs and archive the originals, preserving source/access boundaries, reviewed user intent and shared rule bodies in one commit; AI rewrites require one complete preview confirmation.' },
-  { name: 'edit_ability_asset', group: 'recall', summary: 'Submit a pending asset improvement with mode=propose (writes a real approval proposal, keeps the current version); or edit on verified user instruction. Only a returned proposal receipt establishes submission; listing proposals is read-only.' },
-  { name: 'merge_ability_assets', group: 'recall', summary: 'Merge a duplicate ability asset into a target asset: both share one version group, the source is archived with a pointer, history stays traceable.' },
-  { name: 'archive_ability_asset', group: 'recall', summary: 'Archive an ability asset: removed from daily lists and recommendations, content + evidence + history kept, restorable.' },
-  { name: 'delete_ability_asset', group: 'recall', summary: 'Delete an ability asset into the 30-day recovery window; restorable within it, then permanently purged (content and records erased).' },
-  { name: 'restore_ability_asset', group: 'recall', summary: 'Restore an archived asset, or a deleted asset still within its retention window, back to active.' },
-  { name: 'rollback_ability_asset', group: 'recall', summary: 'Roll an ability asset back to a historical version by publishing that snapshot as a new version (history never rewinds); the rollback itself is audited.' },
+  { name: 'edit_cognition', group: 'recall', summary: 'Edit one user-named existing ontology record, or batch-organize a user-authorized ontology module (dry-run diff, one confirmation, revision receipt and undo), preserving source/access boundaries and reviewed user intent in one commit. Module records follow the ontology-page lifecycle and legacy projections are read-only; mod-skills references are skill bindings, not organize targets.' },
+  { name: 'edit_cognition_skill', group: 'recall', summary: 'Edit the package text of one user-named cognition skill (SKILL.md or references/*.md); cognition-owned self-built skills only (system skills are read-only), find/replace or full rewrite with an optional version baseline, propose returns a preview without saving.' },
+  { name: 'propose_skill_tree_update', group: 'recall', summary: 'Stage a complete-tree versioned update for an existing self-built skill from a workspace staging directory; never touches live, the user confirms and promotes in the cognition skill page.' },
 
   // Conversation history
-  { name: 'chat_search',   group: 'chat', summary: 'Search prior messages for missing continuity context; project conversations default to same-project history.' },
+  { name: 'chat_search',   group: 'chat', summary: 'Search prior messages for missing continuity context; project conversations default to same-project history. Personal-review questions (prior discussions, recurring confusion, weak points) are not self-contained and need this search before a general-knowledge answer.' },
   { name: 'chat_read',     group: 'chat', summary: 'Read nearby messages from a chat_search hit, or the latest messages from a known conversation.' },
 
   // Image

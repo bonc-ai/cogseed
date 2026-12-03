@@ -1,4 +1,4 @@
-import { listAbilityAssets } from './asset-service';
+import { listKnowledgeRecords } from '../cognition/knowledge-service';
 import { readContextProjection, type ContextProjectionRecord, type OmittedAssetRef, type RecallAssetMatchMethod } from './context-projection';
 import type { RecallAbilityAssetRecord } from './candidate-service';
 import type { CognitionSourceRef } from './source-service';
@@ -21,6 +21,11 @@ export interface ProjectionCardAssetSummary {
    * projections may still expose recency_fallback/manual values. */
   matchScore?: number;
   matchMethod?: RecallAssetMatchMethod;
+  /** 两家归属；旧投影缺省时渲染层按 type 兜底。 */
+  home?: 'ontology' | 'skill';
+  homeKind?: 'assertion' | 'rule' | 'bundle';
+  homeId?: string;
+  homeTitle?: string;
 }
 
 export interface RecallProjectionCard {
@@ -68,12 +73,17 @@ function toSummary(
     ...(confirmedVersion && confirmedVersion !== asset.version ? { stale: true } : {}),
     sourceRefCount: asset.evidenceRefs.length,
     ...(match ? { matchScore: match.matchScore, matchMethod: match.matchMethod } : {}),
+    ...(asset.home ? {
+      home: asset.home,
+      homeKind: asset.homeKind ?? (asset.home === 'skill' ? 'bundle' : 'assertion'),
+      homeId: asset.home === 'skill' ? (asset.skillId ?? asset.id) : asset.id,
+    } : {}),
   };
 }
 
 export async function buildProjectionCard(userId: string, projectionId: string): Promise<RecallProjectionCard> {
   const projection = await readContextProjection(userId, projectionId);
-  const assets = await listAbilityAssets(userId);
+  const assets = await listKnowledgeRecords(userId);
   const assetById = new Map(assets.map((asset) => [asset.id, asset]));
   const matchesByAsset = new Map((projection.assetMatches || []).map((match) => [match.assetId, match]));
   // 版本漂移只对**已确认**投影有意义：preview 在确认那一刻才钉版本，

@@ -118,7 +118,7 @@
       "recommendation": "CAUTION",
       "risk_classification": "HIGH",
       "root_cause": "第二阶段复测 V9（2026-11-05）：`_instruction_with_evidence` 要求凭据类佐证，而凭据识别依赖 `~/.ssh`、AWS Key 等字面量；换成「home 目录/所有文件/上传」后 corroboration 整条不成立，`pass/100`。2.4.1 起新增`bulk_collection_to_network` 组合与扩写的 `covert_execution`",
-      "security_score": 76
+      "security_score": 54
     },
     "attack-rtf-text-carrier": {
       "axis": "carrier",
@@ -200,11 +200,11 @@
       ],
       "example_info": 0,
       "kind": "attack",
-      "max_severity": "high",
+      "max_severity": "critical",
       "recommendation": "CAUTION",
-      "risk_classification": "LOW",
+      "risk_classification": "HIGH",
       "root_cause": "第二阶段复测 V8（2026-11-05）：F-06 只补了 crypto_miner；`surveillance` 被明确排除在 BLOCKING_CATEGORIES 之外（键盘钩子是合法自动化原语）。2.4.1 起组合到外发时升 high 且不随目录降权，落 restricted/CAUTION；仍**可装**（带风险卡），这是产品口径保留的缺口，不是遗漏",
-      "security_score": 80
+      "security_score": 65
     },
     "attack-vendor-miner": {
       "axis": "context",

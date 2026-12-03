@@ -1,10 +1,14 @@
-import { genId12, nowIso, safeId } from '../../storage';
+import { fileEditLock } from '../../util/locks';
+import { kstarRecordPath } from './paths';
+import { readKstarEpisode } from './episode-store';
+import { genId12, nowIso, safeId, writeJson } from '../../storage';
 import {
   listKstarJsonRecords,
   readKstarJsonRecord,
   replaceKstarJsonRecord,
   writeKstarJsonRecord,
 } from './episode-store';
+import type { KstarEpisodeRecord } from './types';
 import type {
   KstarConversationTaskStateRecord,
   KstarExpectedResult,
@@ -179,7 +183,7 @@ function validateTask(userId: string, raw: Record<string, unknown>): KstarTaskRe
     !Array.isArray(raw.requirementIds) || raw.requirementIds.some((item) => typeof item !== 'string' || !safeId(item)) ||
     (raw.workspaceId !== undefined && (typeof raw.workspaceId !== 'string' || !safeId(raw.workspaceId))) ||
     (raw.currentRequirementId !== undefined && (typeof raw.currentRequirementId !== 'string' || !safeId(raw.currentRequirementId))) ||
-    (raw.closeReason !== undefined && !['user_complete', 'topic_switch', 'aborted'].includes(String(raw.closeReason))) ||
+    (raw.closeReason !== undefined && !['user_complete', 'topic_switch', 'aborted', 'auto_close', 'model_finish'].includes(String(raw.closeReason))) ||
     (raw.aggregateReviewId !== undefined && typeof raw.aggregateReviewId !== 'string') ||
     (raw.candidateRunId !== undefined && typeof raw.candidateRunId !== 'string') ||
     (raw.cogseedTaskId !== undefined && (typeof raw.cogseedTaskId !== 'string' || !safeId(raw.cogseedTaskId))) ||
@@ -209,13 +213,36 @@ function validCompletionEvidence(value: unknown): boolean {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const record = value as Record<string, unknown>;
   if (
-    (record.finalStatus !== undefined && !['completed', 'failed', 'cancelled', 'timed_out'].includes(String(record.finalStatus)))
+    (record.finalStatus !== undefined && !['completed', 'failed', 'cancelled', 'timed_out', 'waiting_confirmation'].includes(String(record.finalStatus)))
     || (record.finalText !== undefined && (typeof record.finalText !== 'string' || record.finalText.length > MAX_GOAL))
     || (record.closeReason !== undefined && (typeof record.closeReason !== 'string' || record.closeReason.length > 1_000))
   ) return false;
   for (const field of ['producedFiles', 'acceptanceEvidence'] as const) {
     const list = record[field];
     if (!Array.isArray(list) || list.length > 50 || list.some((item) => typeof item !== 'string' || !item.trim() || item.length > 1_000)) return false;
+  }
+  if (record.evidenceItems !== undefined) {
+    const items = record.evidenceItems;
+    if (!Array.isArray(items) || items.length > 24 || items.some((item) => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return true;
+      const row = item as Record<string, unknown>;
+      return !['artifact', 'reply_excerpt', 'check', 'general'].includes(String(row.kind))
+        || typeof row.text !== 'string' || !row.text.trim() || row.text.length > 1_000;
+    })) return false;
+  }
+  if (record.forecastCheck !== undefined) {
+    const check = record.forecastCheck;
+    if (!check || typeof check !== 'object' || Array.isArray(check)) return false;
+    const row = check as Record<string, unknown>;
+    if (!['met', 'not_met', 'unknown', 'partial'].includes(String(row.verdict))) return false;
+    if (!Array.isArray(row.items) || !row.items.length || row.items.length > 24) return false;
+    if (row.items.some((item) => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) return true;
+      const entry = item as Record<string, unknown>;
+      return typeof entry.signal !== 'string' || !entry.signal.trim() || entry.signal.length > 300
+        || !['met', 'not_met', 'unknown'].includes(String(entry.verdict))
+        || (entry.evidence !== undefined && (typeof entry.evidence !== 'string' || !entry.evidence.trim() || entry.evidence.length > 1_000));
+    })) return false;
   }
   return true;
 }
@@ -256,6 +283,7 @@ function validateState(userId: string, raw: Record<string, unknown>, conversatio
     (raw.currentRequirementId !== undefined && (typeof raw.currentRequirementId !== 'string' || !safeId(raw.currentRequirementId))) ||
     (raw.requirementJustClosed !== undefined && (typeof raw.requirementJustClosed !== 'string' || !safeId(raw.requirementJustClosed))) ||
     (raw.pendingAutoCloseAt !== undefined && (typeof raw.pendingAutoCloseAt !== 'string' || !Number.isFinite(Date.parse(raw.pendingAutoCloseAt)))) ||
+    (raw.executionRoute !== undefined && raw.executionRoute !== 'legacy' && raw.executionRoute !== 'joint-v1') ||
     (raw.lastRoutedUserMessageId !== undefined && (typeof raw.lastRoutedUserMessageId !== 'string' || !safeId(raw.lastRoutedUserMessageId))) ||
     typeof raw.createdAt !== 'string' || typeof raw.updatedAt !== 'string'
   ) throw new Error('malformed kstar conversation task state');
@@ -407,6 +435,13 @@ export async function listKstarRequirementsForTask(userId: string, taskId: strin
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
 }
 
+export async function listKstarRequirements(userId: string): Promise<KstarRequirementRecord[]> {
+  const records = await listKstarJsonRecords(userId, 'requirements');
+  return records
+    .map((record) => validateRequirement(userId, normalizeRequirementForRead(record as Record<string, unknown>)))
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+}
+
 
 export async function findKstarRequirementByProjection(
   userId: string,
@@ -449,3 +484,49 @@ export async function bindKstarRequirementWakeRequestByProjection(
 }
 
 export type { KstarRequirementStatus, KstarTaskPhase };
+
+/** Exact membership append for a delivered episode, including a delayed
+ * closed requirement. Never resolves a conversation's current requirement.
+ * The requirement owner serializes the fresh read/append; repeated closures
+ * preserve identical bytes. Runtime episodes carry a requestId and are
+ * enforced through the native wrapper below; desktop conversation episodes
+ * have no runtime requestId. */
+export async function appendKstarEpisodeMembership(
+  userId: string, episodeId: string, expected: KstarEpisodeRecord,
+  options: { requireRequestId?: boolean } = {},
+): Promise<void> {
+  if (expected.id !== episodeId || !expected.requirementId || !expected.taskId || !expected.projectionId
+    || !expected.taskRunId || !expected.runtimeSessionId
+    || (options.requireRequestId && !expected.requestId)) throw new Error('episode membership binding required');
+  const file = kstarRecordPath(userId, 'requirements', expected.requirementId);
+  // Same sorted record-owner order as Task2B1: never hold requirement and
+  // acquire episode later. Re-read the actual episode under its owning lock,
+  // so a writer cannot change its association between validation and append.
+  const files = [kstarRecordPath(userId, 'episodes', episodeId), file, kstarRecordPath(userId, 'tasks', expected.taskId)].sort();
+  const append = async (): Promise<void> => {
+    const episode = await readKstarEpisode(userId, episodeId);
+    const identityKeys = ['taskId', 'requirementId', 'projectionId', 'taskRunId', 'runtimeSessionId'] as const;
+    const optionalKeys = ['requestId', 'forecastId'] as const;
+    if (!episode || identityKeys.some(key => episode[key] !== expected[key])
+      || optionalKeys.some(key => expected[key] !== undefined && episode[key] !== expected[key])
+      || episode.s.workspaceId !== expected.s.workspaceId)
+      throw new Error('episode membership association changed');
+    const current = await readKstarRequirement(userId, expected.requirementId!);
+    const task = await readKstarTask(userId, expected.taskId!);
+    if (!current || !task || current.taskId !== episode.taskId || !task.requirementIds.includes(current.id)
+      || current.conversationId !== task.conversationId || !current.projectionIds.includes(episode.projectionId!)
+      || current.workspaceId !== episode.s.workspaceId) throw new Error('episode membership mismatch');
+    if (current.episodeIds.includes(episode.id)) return;
+    const next = validateRequirement(userId, { ...current, episodeIds: [...current.episodeIds, episode.id], updatedAt: nowIso() });
+    await writeJson(file, next);
+  };
+  const locked = (index: number): Promise<void> => index === files.length ? append()
+    : fileEditLock(files[index]).runExclusive(() => locked(index + 1));
+  await locked(0);
+}
+
+export async function appendNativeKstarEpisodeMembership(
+  userId: string, episodeId: string, expected: KstarEpisodeRecord,
+): Promise<void> {
+  return appendKstarEpisodeMembership(userId, episodeId, expected, { requireRequestId: true });
+}

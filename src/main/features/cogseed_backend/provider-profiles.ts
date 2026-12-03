@@ -12,6 +12,8 @@ export interface CogSeedProviderProfile {
   apiKey: string;
   baseUrl: string;
   maxOutputTokens?: number;
+  /** Explicit cache capability for this profile; absent => unknown, send nothing. */
+  cacheMode?: 'none' | 'auto_prefix' | 'explicit';
 }
 
 /** Default endpoints for curated providers whose api_key profiles store no
@@ -83,6 +85,7 @@ export async function resolveCogSeedModelProfile(
     apiKey: choice.apiKey,
     baseUrl,
     ...(maxOutputTokens ? { maxOutputTokens } : {}),
+    ...(choice.cacheMode ? { cacheMode: choice.cacheMode } : {}),
   };
 }
 

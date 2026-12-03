@@ -50,7 +50,7 @@ export interface KbMindNode {
 }
 
 /** 脑图作用域。renderer 请求了哪个作用域，就必须收到同一个作用域的回执。 */
-export type KbMindScope = 'doc' | 'dir' | 'space' | 'text';
+export type KbMindScope = 'doc' | 'docs' | 'dir' | 'space' | 'text';
 
 export interface KbMindResult {
   root: KbMindNode;
@@ -174,18 +174,23 @@ export function parseMindJson(text: string): KbMindNode {
 
 export async function kbMindmap(
   userId: string,
-  opts: { dir?: string | null; spaceId?: string | null; doc?: string | null; force?: boolean; text?: string | null },
+  opts: { dir?: string | null; spaceId?: string | null; doc?: string | null; docs?: string[] | null; force?: boolean; text?: string | null },
   deps: KbMindDeps,
 ): Promise<KbMindResult> {
-  // 优先级：显式 text（对话回答 → 脑图）> doc（单文档脑图）> dir/space（整库脑图）
+  // 优先级：显式 text（对话回答 → 脑图）> docs（批量多文件脑图）> doc（单文档脑图）> dir/space（整库脑图）
   const isText = typeof opts?.text === 'string' && !!opts.text.trim();
+  const requestedDocs = Array.isArray(opts?.docs)
+    ? opts.docs.map((item) => String(item || '')).filter(Boolean)
+    : null;
+  const isBatchDocs = !!requestedDocs?.length;
   const doc = opts?.doc || null;
   /** 未命中留痕：这条路径不调模型、不写存档，没有日志就成了"点了没反应"。
    *  （真机 2026-09-16 排查 doc 级脑图失败时，日志里查不到任何痕迹。） */
   const onMiss = (spaceId: string | null) => ({ reason, candidates }: { reason: string; candidates: number }) =>
-    log.warn('kb mindmap doc not found', {
+    log.warn('kb mindmap docs not found', {
       user_id: maskId(userId),
       doc: doc || null,
+      docs: requestedDocs || null,
       space_id: spaceId,
       reason,
       ready_candidates: candidates,
@@ -197,6 +202,7 @@ export async function kbMindmap(
       dir: opts?.dir || null,
       spaceId: resolvedSpaceId,
       doc,
+      docs: requestedDocs,
       onMiss: onMiss(resolvedSpaceId),
     });
   // 文档级兜底：渲染层的 spaceId 可能残留（刚看过共享库就切回个人库并右键文件），
@@ -217,7 +223,7 @@ export async function kbMindmap(
   const docLines = isText
     ? [opts.text!.trim().slice(0, DOC_CHAR_CAP * 8)]
     : docs.map((d) => d.text);
-  const scope: KbMindScope = isText ? 'text' : doc ? 'doc' : (opts?.spaceId ? 'space' : 'dir');
+  const scope: KbMindScope = isText ? 'text' : isBatchDocs ? 'docs' : doc ? 'doc' : (opts?.spaceId ? 'space' : 'dir');
   /** 作用域回执：无论成功还是降级，都必须如实带上"这次读了哪些文件"。 */
   const files = isText ? [] : docs.map((d) => d.path);
   const fp = fingerprint(docLines);

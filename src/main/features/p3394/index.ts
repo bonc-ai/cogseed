@@ -13,10 +13,9 @@ export * from './execution-boundary';
 // 它声明的 13 种事件（created/confirmed/transfer_verified/effectiveness_validated/
 // scope_changed/source_revoked/paused/revoked/rolled_back/workspace_asset_update_*）
 // 已被 canonical 事实链完整覆盖且那条链是活的：
-//   recall/timeline-service.RecallAssetTimelineKind（17 种，渲染层经 recall.timeline.list 真实消费）
+//   knowledge-service 的知识记录与版本（cognition.assets.*）
 //   + review-decision 账本（谁在什么时候接受/修改/拒绝）
-//   + 版本快照（recall.assets.versions / cognition.assets.diff）
-//   + transfer-proofs / effectiveness-proofs / reuse-proofs / usage-records
+//   + 使用记录（cognition.assets.usage.list）
 // 再维护第二套账本只会制造两个可能不一致的事实源。
 // Ability Pack 线已按决策一删除（capability-load.ts 已移除）。这里只剩
 // `CapabilityPackAssetRef` 类型，仍被出生继承与 recall/cognition-selection 真实使用。

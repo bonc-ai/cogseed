@@ -148,6 +148,27 @@ describe('skill_trust › staleness detection', () => {
     expect(isReceiptStale(UID, 's1', dir)).toEqual({ stale: false, reason: null });
   });
 
+  it('an old scanner build re-examines a refusal, but not a pass', () => {
+    // 修掉一个误报之后，旧回执的哈希仍然有效：不重判就等于修复永远追不上它自己
+    // 写下的判定（实测 forge-agent-methodology 卡在「已拦截」）。只对 blocked 生效，
+    // 否则每次引擎升级都要把整个技能库重扫一遍。
+    const blocked = mkSkill('old-blocked', CLEAN);
+    writeReceipt(UID, 'old-blocked', {
+      payloadHash: skillPayloadHash(blocked), decision: 'blocked', violationCount: 2,
+      scanner: 'deep', verdictSource: 'deep', scannerVersion: '0.0.1',
+    });
+    expect(isReceiptStale(UID, 'old-blocked', blocked)).toEqual({
+      stale: true, reason: 'scanner_upgraded',
+    });
+
+    const passed = mkSkill('old-pass', CLEAN);
+    writeReceipt(UID, 'old-pass', {
+      payloadHash: skillPayloadHash(passed), decision: 'pass', violationCount: 0,
+      scanner: 'deep', scannerVersion: '0.0.1',
+    });
+    expect(isReceiptStale(UID, 'old-pass', passed)).toEqual({ stale: false, reason: null });
+  });
+
   it('missing receipt is stale', () => {
     const dir = mkSkill('s1', CLEAN);
     expect(isReceiptStale(UID, 's1', dir)).toEqual({ stale: true, reason: 'no_receipt' });
@@ -611,6 +632,20 @@ describe('skill trust › deep re-verification', () => {
     expect(first.rescanned).toBe(true);
     expect(second.rescanned).toBe(false);
     expect(second.decision).toBe(first.decision);
+  }, 200_000);
+
+  // 用户的「重新检查」是一次请求扫描的动作，不是请求重读上一次结论。没有 force
+  // 时，按钮对刚刚改过内容（或不再信任旧回执）的用户只回一句「已是最新」，
+  // 页面上没有任何强制入口。
+  it.skipIf(!HAS_SCAN_ENGINE)('forces a rescan when the caller explicitly asks', async () => {
+    mkSkill('forced', CLEAN);
+
+    const first = await reverifySkillDeep(UID, 'forced');
+    const forced = await reverifySkillDeep(UID, 'forced', { force: true });
+
+    expect(first.rescanned).toBe(true);
+    expect(forced.rescanned).toBe(true);
+    expect(forced.decision).toBe(first.decision);
   }, 200_000);
 
   it('withholds only the tampered skill when partitioning', async () => {

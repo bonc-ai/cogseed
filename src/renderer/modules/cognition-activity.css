@@ -49,6 +49,8 @@
 #ca-root .ca-app .ca-activity-detail .chips{flex-wrap:wrap}
 #ca-root .ca-app .ca-activity-detail-body>.backlink,#ca-root .ca-app .ca-activity-detail-body>.ca-hero{display:none}
 #ca-root .ca-app .ca-activity-detail-footer{padding:12px 18px;border-top:1px solid var(--border-color,#e2e7e3);display:flex;align-items:center;gap:8px;flex:none;flex-wrap:wrap}
+#ca-root .ca-app .ca-activity-detail-footer .ca-scan-impact{flex:0 0 100%;margin:0}
+#ca-root #ca-scroll:is(.ca-layout-activity,.ca-layout-overview,.ca-layout-settings) .ca-activity-detail-footer .ca-reject-end{margin-left:auto}
 #ca-root .ca-app .ca-activity-processing{padding:12px;background:var(--accent-light,#edf5ee);border-radius:6px;font-size:12px;line-height:1.7;margin-bottom:16px}
 #ca-root .ca-app .ca-activity-processing p{margin:6px 0 0;font-size:11px}
 #ca-root .ca-app .ca-activity-scrim{display:none}

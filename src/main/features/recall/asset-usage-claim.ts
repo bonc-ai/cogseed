@@ -27,8 +27,8 @@ function parseClaim(input: Record<string, unknown>): AssetUsageClaim {
 }
 
 /** 主动读取快照 = 本回合 channel=agent_read 的注入回执。版本是宿主按真实
- *  资产记录写入的，模型不能自报版本；experience 条目（exp-*）与遗留画像
- *  （onto-*）不属于正式资产，不进采用链。 */
+ *  资产记录写入的，模型不能自报版本；遗留画像（onto-*）不属于正式资产，
+ *  不进采用链。 */
 function isAgentReadSnapshot(receipt: InjectionReceipt, assetId: string, assetVersion: string): boolean {
   return receipt.channel === 'agent_read'
     && receipt.status === 'injected'

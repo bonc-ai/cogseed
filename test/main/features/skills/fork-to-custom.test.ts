@@ -45,8 +45,10 @@ const paths = await import('../../../../src/main/paths');
 
 const SRC = path.resolve(__dirname, '../../../../src');
 const CONTENT_ID = 'a1b2c3d4e5f6';
-/** 夹具包的 `SKILL.md` 里 `name: fixture0skill0id` —— 派生后沿用的原名称。 */
+/** 夹具包的 `SKILL.md` 里 `name: fixture0skill0id` —— 原件名称。 */
 const ORIGINAL_NAME = FIXTURE_SKILL_ID;
+/** 认知副本名：原名 + `-my-version` 后缀，与原件区分（避免提示去重遮蔽）。 */
+const FORK_NAME = `${ORIGINAL_NAME}-my-version`;
 
 let uidSeq = 0;
 let UID = '';
@@ -117,6 +119,16 @@ async function landOfficialCopy(version = '1.0.0', manifestVersion = version): P
   await landCurrentInstall(version, manifestVersion);
 }
 
+/** 落一份系统技能本机镜像 + 清单（update_at 作派生基线）。 */
+async function landSystemSkill(id = 'sys-protocol', updateAt: number | string = 100): Promise<void> {
+  const dir = paths.userSystemSkillDir(UID, id);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'SKILL.md'), `---\nname: ${id}\ndescription: system protocol\n---\n\n# body\n`, 'utf8');
+  const manifestFile = paths.userSystemSkillsManifestFile(UID);
+  fs.mkdirSync(path.dirname(manifestFile), { recursive: true });
+  fs.writeFileSync(manifestFile, JSON.stringify([{ id, update_at: updateAt }]), 'utf8');
+}
+
 function customDir(id: string): string {
   return path.join(paths.userSkillsDir(UID), id);
 }
@@ -155,55 +167,46 @@ describe('Phase 9 派生为自定义 Skill（FR-054–FR-060）', () => {
       await expect(fork.forkOfficialSkillToCustom(UID, CONTENT_ID, { confirmed: false })).rejects.toThrow();
 
       expect(officialInstalled()).toBe(true);
-      expect(fs.existsSync(customDir(ORIGINAL_NAME))).toBe(false);
+      expect(fs.existsSync(customDir(FORK_NAME))).toBe(false);
       expect(intentExists()).toBe(false);
     });
 
     it('后果文案由调用方展示：主进程只给文案键，不弹窗', () => {
       expect(fork.FORK_CONSEQUENCE_I18N_KEY).toBe('skills.fork.consequence');
       const zh = JSON.parse(readSrc('main/locales/zh.json')) as Record<string, string>;
-      // 三件事都要说到：可修改、不再自动更新、不受 Hub 停用影响。
+      // 可修改、不再自动更新、不受 Hub 停用影响，且官方版保留。
       expect(zh[fork.FORK_CONSEQUENCE_I18N_KEY]).toContain('修改');
       expect(zh[fork.FORK_CONSEQUENCE_I18N_KEY]).toContain('自动更新');
       expect(zh[fork.FORK_CONSEQUENCE_I18N_KEY]).toContain('停用');
+      expect(zh[fork.FORK_CONSEQUENCE_I18N_KEY]).toContain('保留');
       const code = readSrc('main/features/marketplace/fork-to-custom.ts');
       expect(code).not.toContain('dialog');
       expect(code).not.toContain('BrowserWindow');
     });
   });
 
-  describe('⭐ T075 先卸载官方副本（记 tombstone）再复制（FR-055）', () => {
-    it('派生完成后：官方安装树与清单行都没了，墓碑已记，自定义副本已在', async () => {
+  describe('⭐ T075 保留原件，两份并存（SKILL 处理规则）', () => {
+    it('派生完成后：官方安装树与清单行仍在、无墓碑，认知副本已在', async () => {
       await landOfficialCopy();
 
       const result = await fork.forkOfficialSkillToCustom(UID, CONTENT_ID, { confirmed: true });
 
-      expect(officialInstalled()).toBe(false);
+      expect(officialInstalled()).toBe(true);
       const manifest = await installs.readInstalls(UID);
-      expect(manifest.skills.find((s) => s.id === CONTENT_ID)).toBeUndefined();
-      expect(manifest._deleted_at?.skills?.[CONTENT_ID]).toBeGreaterThan(0);
+      expect(manifest.skills.find((s) => s.id === CONTENT_ID)).toBeDefined();
+      expect(manifest._deleted_at?.skills?.[CONTENT_ID]).toBeUndefined();
       expect(fs.existsSync(customDir(result.customId))).toBe(true);
       expect(intentExists()).toBe(false);
     });
 
-    it('⚠️ T082 顺序不可颠倒：官方副本还在时提升会触发同名禁止', async () => {
-      await landOfficialCopy();
-
-      // 「先复制后卸载」在提升那一步被拒 —— 用的是客户端既有的同名禁止文案。
-      expect(() => fork.assertOfficialCopyAbsent(UID, CONTENT_ID, ORIGINAL_NAME))
-        .toThrow(/conflicts with a marketplace skill|与平台技能冲突/);
-
-      await fork.forkOfficialSkillToCustom(UID, CONTENT_ID, { confirmed: true });
-      // 卸载之后同一判定放行。
-      expect(() => fork.assertOfficialCopyAbsent(UID, CONTENT_ID, ORIGINAL_NAME)).not.toThrow();
-    });
-
-    it('官方副本与派生副本不可能同时存在（「两份」被结构性排除）', async () => {
+    it('官方副本与认知副本同时存在，id 与显示名都不同', async () => {
       await landOfficialCopy();
       const result = await fork.forkOfficialSkillToCustom(UID, CONTENT_ID, { confirmed: true });
 
-      expect(officialInstalled()).toBe(false);
+      expect(officialInstalled()).toBe(true);
       expect(fs.existsSync(customDir(result.customId))).toBe(true);
+      expect(result.customId).not.toBe(CONTENT_ID);
+      expect(result.name).not.toBe(ORIGINAL_NAME);
     });
   });
 
@@ -229,21 +232,21 @@ describe('Phase 9 派生为自定义 Skill（FR-054–FR-060）', () => {
 
       expect(officialInstalled()).toBe(true);
       expect(intentExists()).toBe(false);
-      expect(fs.existsSync(customDir(ORIGINAL_NAME))).toBe(false);
+      expect(fs.existsSync(customDir(FORK_NAME))).toBe(false);
     });
   });
 
-  describe('⭐ T077 新自定义 ID + 沿用原名 + 写 forked_from（FR-057/FR-058）', () => {
-    it('id 是新的自定义 id、名称沿用原名、forked_from 已写入', async () => {
+  describe('⭐ T077 新自定义 ID + 区分名 + 写 forked_from（FR-057/FR-058）', () => {
+    it('id 是新的自定义 id、名称带后缀与原件区分、forked_from 已写入', async () => {
       await landOfficialCopy();
 
       const result = await fork.forkOfficialSkillToCustom(UID, CONTENT_ID, { confirmed: true });
 
       expect(result.customId).not.toBe(CONTENT_ID);
-      expect(result.renamed).toBe(false);
-      expect(result.name).toBe(ORIGINAL_NAME);
+      expect(result.renamed).toBe(true);
+      expect(result.name).toBe(FORK_NAME);
       const listed = await skills.getCustomSkill(result.customId);
-      expect(listed?.name).toBe(ORIGINAL_NAME);
+      expect(listed?.name).toBe(FORK_NAME);
       expect(listed?.source).toBe('custom');
       expect(sidecarOf(result.customId).forked_from).toEqual({ content_id: CONTENT_ID, version: '1.0.0' });
     });
@@ -266,7 +269,7 @@ describe('Phase 9 派生为自定义 Skill（FR-054–FR-060）', () => {
       expect(store.isHubManagedContent(UID, result.customId)).toBe(false);
     });
 
-    it('`forked_from` 只由贡献来源预填边界读取，不进入运行或更新分派', () => {
+    it('`forked_from` 只由贡献来源预填与夜间上游整合读取，不进入运行或更新分派', () => {
       const walk = (dir: string, out: string[] = []): string[] => {
         for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
           const full = path.join(dir, e.name);
@@ -284,15 +287,22 @@ describe('Phase 9 派生为自定义 Skill（FR-054–FR-060）', () => {
         .map((f) => path.relative(SRC, f).split(path.sep).join('/'));
       expect(readers.sort()).toEqual([
         'main/features/contribution/declarations.ts',
+        'main/features/skills.ts',
         'main/ipc/contribution.ts',
       ]);
     });
   });
 
   describe('⭐ T078 / T081 重装官方版时同名先提示改名（FR-060，`C11`）', () => {
-    it('同名时抛 SkillNameConflictError，带冲突方与建议名称', async () => {
+    it('派生副本与原件不同名，重装同名检查自然放行', async () => {
       await landOfficialCopy();
-      const result = await fork.forkOfficialSkillToCustom(UID, CONTENT_ID, { confirmed: true });
+      await fork.forkOfficialSkillToCustom(UID, CONTENT_ID, { confirmed: true });
+
+      await expect(fork.assertOfficialReinstallNameIsFree(ORIGINAL_NAME)).resolves.toBeUndefined();
+    });
+
+    it('另有同名自定义 Skill 时抛 SkillNameConflictError，带冲突方与建议名称', async () => {
+      await skills.createCustomSkillForUser(UID, ORIGINAL_NAME);
 
       await expect(fork.assertOfficialReinstallNameIsFree(ORIGINAL_NAME))
         .rejects.toBeInstanceOf(fork.SkillNameConflictError);
@@ -300,7 +310,7 @@ describe('Phase 9 派生为自定义 Skill（FR-054–FR-060）', () => {
         await fork.assertOfficialReinstallNameIsFree(ORIGINAL_NAME);
       } catch (err) {
         const conflict = err as InstanceType<typeof fork.SkillNameConflictError>;
-        expect(conflict.conflictingSkillIds).toEqual([result.customId]);
+        expect(conflict.conflictingSkillIds).toEqual([ORIGINAL_NAME]);
         expect(conflict.suggestedName).not.toBe(ORIGINAL_NAME);
         expect(conflict.suggestedName).toBeTruthy();
       }
@@ -311,23 +321,15 @@ describe('Phase 9 派生为自定义 Skill（FR-054–FR-060）', () => {
       await expect(fork.assertOfficialReinstallNameIsFree('')).resolves.toBeUndefined();
     });
 
-    it('改名后重装放行：两条并存且来源可区分', async () => {
+    it('改名后两条并存且来源可区分', async () => {
       await landOfficialCopy();
       const result = await fork.forkOfficialSkillToCustom(UID, CONTENT_ID, { confirmed: true });
 
       const renamedId = await fork.renameForkedCustomSkill(result.customId, `${ORIGINAL_NAME}b`);
       expect(renamedId).toBe(`${ORIGINAL_NAME}b`);
-      await expect(fork.assertOfficialReinstallNameIsFree(ORIGINAL_NAME)).resolves.toBeUndefined();
-
-      // 重装官方版（落回 current install）后两条并存。
-      await landCurrentInstall('1.0.0');
       expect(officialInstalled()).toBe(true);
       expect(fs.existsSync(customDir(renamedId))).toBe(true);
-      // 来源可区分：派生副本带 forked_from，官方副本在 marketplace 树下。
       expect(sidecarOf(renamedId).forked_from).toEqual({ content_id: CONTENT_ID, version: '1.0.0' });
-      // 重装清墓碑（既有行为）。
-      const manifest = await installs.readInstalls(UID);
-      expect(manifest._deleted_at?.skills?.[CONTENT_ID]).toBeUndefined();
     });
 
     it('同名检查只挂在显式重装上，自动撒种与周期更新不受影响', () => {
@@ -342,16 +344,21 @@ describe('Phase 9 派生为自定义 Skill（FR-054–FR-060）', () => {
     });
   });
 
-  describe('⭐ T079 列表仍是一条（`C10`）', () => {
-    it('派生后该名称在列表里恰好一条，来源为 custom', async () => {
+  describe('⭐ T079 列表两条并存，来源可区分（`C10`）', () => {
+    it('派生后原件与副本各一条，名称与来源都不同', async () => {
       await landOfficialCopy();
       const result = await fork.forkOfficialSkillToCustom(UID, CONTENT_ID, { confirmed: true });
 
       skills.clearSkillListCache();
-      const listed = (await skills.listSkills()).filter((s) => s.name === ORIGINAL_NAME);
-      expect(listed).toHaveLength(1);
-      expect(listed[0].id).toBe(result.customId);
-      expect(listed[0].source).toBe('custom');
+      const all = await skills.listSkills();
+      const official = all.filter((s) => s.name === ORIGINAL_NAME);
+      expect(official).toHaveLength(1);
+      expect(official[0].id).toBe(CONTENT_ID);
+      expect(official[0].source).toBe('marketplace');
+      const copy = all.filter((s) => s.name === FORK_NAME);
+      expect(copy).toHaveLength(1);
+      expect(copy[0].id).toBe(result.customId);
+      expect(copy[0].source).toBe('custom');
     });
   });
 
@@ -410,37 +417,22 @@ describe('Phase 9 派生为自定义 Skill（FR-054–FR-060）', () => {
     });
   });
 
-  describe('⭐ 崩溃恢复：既不留两份，也不永久留零份', () => {
-    it('崩在卸载之后、提升之前 → 启动恢复把派生做完', async () => {
+  describe('⭐ 崩溃恢复：官方全程保留，副本要么做完要么放弃', () => {
+    it('崩在复制之后、提升之前 → 启动恢复把派生做完，官方副本不动', async () => {
       await landOfficialCopy();
-      // 复刻中断状态：意图已落盘、官方副本已卸载、自定义副本还没有。
-      const marketplace = await import('../../../../src/main/features/marketplace');
+      // 复刻中断状态：意图已落盘、认知副本还没有，官方副本仍在。
       fs.writeFileSync(paths.userMarketplaceForkIntentFile(UID, CONTENT_ID), JSON.stringify({
-        content_id: CONTENT_ID, version: '1.0.0', name: ORIGINAL_NAME, created_at: Date.now(),
+        content_id: CONTENT_ID, version: '1.0.0', name: FORK_NAME, created_at: Date.now(),
       }));
-      await marketplace.uninstallMarketplaceSkill(CONTENT_ID);
-      expect(fs.existsSync(customDir(ORIGINAL_NAME))).toBe(false);
+      expect(fs.existsSync(customDir(FORK_NAME))).toBe(false);
 
       const report = await fork.recoverInterruptedForks(UID);
 
       expect(report.completed).toEqual([CONTENT_ID]);
-      expect(fs.existsSync(customDir(ORIGINAL_NAME))).toBe(true);
-      expect(sidecarOf(ORIGINAL_NAME).forked_from).toEqual({ content_id: CONTENT_ID, version: '1.0.0' });
+      expect(fs.existsSync(customDir(FORK_NAME))).toBe(true);
+      expect(sidecarOf(FORK_NAME).forked_from).toEqual({ content_id: CONTENT_ID, version: '1.0.0' });
       expect(intentExists()).toBe(false);
-    });
-
-    it('崩在卸载之前 → 丢弃意图，不产生副本（官方副本还在，什么都没丢）', async () => {
-      await landOfficialCopy();
-      fs.writeFileSync(paths.userMarketplaceForkIntentFile(UID, CONTENT_ID), JSON.stringify({
-        content_id: CONTENT_ID, version: '1.0.0', name: ORIGINAL_NAME, created_at: Date.now(),
-      }));
-
-      const report = await fork.recoverInterruptedForks(UID);
-
-      expect(report.discarded).toEqual([CONTENT_ID]);
       expect(officialInstalled()).toBe(true);
-      expect(fs.existsSync(customDir(ORIGINAL_NAME))).toBe(false);
-      expect(intentExists()).toBe(false);
     });
 
     it('派生其实已完成、只是意图没清 → 清意图，不产生第二份', async () => {
@@ -461,13 +453,13 @@ describe('Phase 9 派生为自定义 Skill（FR-054–FR-060）', () => {
     it('版本副本也没了 → 放弃并清意图，不猜内容', async () => {
       fs.mkdirSync(paths.userSkillsDir(UID), { recursive: true });
       fs.writeFileSync(paths.userMarketplaceForkIntentFile(UID, CONTENT_ID), JSON.stringify({
-        content_id: CONTENT_ID, version: '1.0.0', name: ORIGINAL_NAME, created_at: Date.now(),
+        content_id: CONTENT_ID, version: '1.0.0', name: FORK_NAME, created_at: Date.now(),
       }));
 
       const report = await fork.recoverInterruptedForks(UID);
 
       expect(report.discarded).toEqual([CONTENT_ID]);
-      expect(fs.existsSync(customDir(ORIGINAL_NAME))).toBe(false);
+      expect(fs.existsSync(customDir(FORK_NAME))).toBe(false);
       expect(intentExists()).toBe(false);
     });
 
@@ -501,9 +493,9 @@ describe('Phase 9 派生为自定义 Skill（FR-054–FR-060）', () => {
       expect(path.dirname(customDir(result.customId))).toBe(paths.userSkillsDir(UID));
     });
 
-    it('卸载、墓碑、自定义 Skill 落地都走既有实现', () => {
+    it('保留原件：不卸载官方，自定义 Skill 落地走既有实现', () => {
       const code = readSrc('main/features/marketplace/fork-to-custom.ts');
-      expect(code).toContain('uninstallMarketplaceSkill');
+      expect(code).not.toContain('uninstallMarketplaceSkill');
       expect(code).toContain('adoptCustomSkillFromStagedTree');
       // 不自己删清单行、不自己写墓碑、不自己实现第二套安装。
       expect(code).not.toContain('removeSkillInstall');
@@ -516,6 +508,48 @@ describe('Phase 9 派生为自定义 Skill（FR-054–FR-060）', () => {
       expect(code).toContain('export function assertCustomSkillIdAvailable');
       // 既有三处（create / rename / commander create）与自动纠正都仍在同一层。
       expect((code.match(/skills\.errors\.builtin_conflict/g) || []).length).toBeGreaterThanOrEqual(3);
+    });
+  });
+
+  describe('系统自带能力派生（原件保留，source:system）', () => {
+    it('派生后系统原件仍在，认知副本带 source:system 与后缀名', async () => {
+      await landSystemSkill('sys-protocol', 100);
+
+      const result = await fork.forkSystemSkillToCustom(UID, 'sys-protocol', { confirmed: true });
+
+      expect(result.customId).toBe('sys-protocol-my-version');
+      expect(result.forkedFrom).toEqual({ content_id: 'sys-protocol', version: '100', source: 'system' });
+      expect(fs.existsSync(paths.userSystemSkillDir(UID, 'sys-protocol'))).toBe(true);
+      expect(fs.existsSync(customDir(result.customId))).toBe(true);
+      expect(sidecarOf(result.customId).forked_from).toEqual({ content_id: 'sys-protocol', version: '100', source: 'system' });
+      const { readSkillCognitionMetaForUser } = await import('../../../../src/main/features/skills');
+      expect(readSkillCognitionMetaForUser(UID, result.customId).cognitionOwned).toBe(true);
+    });
+
+    it('未确认或无系统源时拒绝，不动磁盘', async () => {
+      await expect(fork.forkSystemSkillToCustom(UID, 'sys-protocol')).rejects.toThrow();
+      await landSystemSkill('sys-protocol', 100);
+      await expect(fork.forkSystemSkillToCustom(UID, 'sys-protocol', { confirmed: false })).rejects.toThrow();
+      await expect(fork.forkSystemSkillToCustom(UID, 'absent-sys', { confirmed: true })).rejects.toThrow();
+      expect(fs.existsSync(customDir('sys-protocol-my-version'))).toBe(false);
+    });
+
+    it('系统派生不锁贡献来源 derived_from_hub', async () => {
+      await landSystemSkill('sys-protocol', 100);
+      const result = await fork.forkSystemSkillToCustom(UID, 'sys-protocol', { confirmed: true });
+      const { prefillOrigin } = await import('../../../../src/main/features/contribution/declarations');
+      const prefill = prefillOrigin({ dir: customDir(result.customId) } as never);
+      expect(prefill.locked).toBe(false);
+      expect(prefill.type).toBeNull();
+    });
+
+    it('非 ASCII 原名的系统技能可派生，副本名回退 ASCII 前缀', async () => {
+      await landSystemSkill('sys-cn', 100);
+      fs.writeFileSync(path.join(paths.userSystemSkillDir(UID, 'sys-cn'), 'SKILL.md'), '---\nname: 中文技能\ndescription: system\n---\n\n# body\n', 'utf8');
+      const result = await fork.forkSystemSkillToCustom(UID, 'sys-cn', { confirmed: true });
+      expect(result.customId).toBe('fork-sys-cn-my-version');
+      expect(fs.existsSync(customDir(result.customId))).toBe(true);
+      expect(fs.existsSync(paths.userSystemSkillDir(UID, 'sys-cn'))).toBe(true);
     });
   });
 });

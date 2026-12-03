@@ -2,6 +2,7 @@
 import { createHash } from 'node:crypto';
 import { OntologyError, isCalendarDate, type OntologyAssertion, type OntologyDocument, type OntologyModule, type OntologyRecord } from './model';
 import { buildOntologyReferenceIndex, moduleCanUse, resolveOntologyRecordForModule } from './commands';
+import { normalizeOntologySearchText, ontologySearchScore } from './search-text';
 
 /** 任务侧上下文的最小结构（与 cognition_kernel 的 RecallAgentReadContextLike 同形）。 */
 export interface OntologyTaskScopeContext { projectId?: string; workspaceId?: string }
@@ -335,9 +336,10 @@ export function searchOntologyRecordsWithMeta(
   moduleId?: string,
   options: OntologySearchOptions = {},
 ): OntologySearchResult {
-  const q = query.trim().toLowerCase();
+  const q = normalizeOntologySearchText(query);
   if (!q) return { rows: [], truncated: false };
   const limit = Number.isSafeInteger(options.limit) && Number(options.limit) > 0 ? Number(options.limit) : 100;
+  const scores = new Map<string, number>();
   const rows = Object.values(doc.records).filter(r => {
     if (r.status !== 'active' || (r.kind !== 'module' && doc.records[r.moduleId]?.status !== 'active')
       || (moduleId && (r.kind === 'module' ? r.id !== moduleId : r.moduleId !== moduleId))) return false;
@@ -350,13 +352,20 @@ export function searchOntologyRecordsWithMeta(
     const targetRecord = r.kind === 'reference' && r.targetRecordId ? doc.records[r.targetRecordId] : undefined;
     const searchable = [r.id, r.kind === 'module' || r.kind === 'definition' || r.kind === 'entity' || r.kind === 'rule' ? r.name : '',
       'description' in r ? r.description : '', 'aliases' in r ? r.aliases.join(' ') : '', 'requirement' in r ? r.requirement : '',
+      'conversationGuidance' in r ? r.conversationGuidance : '',
+      'applicableWhen' in r ? r.applicableWhen.join(' ') : '',
+      'forbiddenWhen' in r ? r.forbiddenWhen.join(' ') : '',
       r.kind === 'reference' && targetModule?.kind === 'module' ? targetModule.name : '',
       r.kind === 'reference' && targetRecord ? (targetRecord.kind === 'entity' || targetRecord.kind === 'definition' || targetRecord.kind === 'rule' ? targetRecord.name : targetRecord.id) : '',
       r.kind === 'assertion' && subject?.kind === 'entity' ? subject.name : '',
+      r.kind === 'assertion' && subject?.kind === 'entity' ? subject.aliases.join(' ') : '',
       r.kind === 'assertion' && definition?.kind === 'definition' ? definition.name : '',
-      r.kind === 'assertion' && value && typeof value === 'object' && 'name' in value ? value.name : value]
+      r.kind === 'assertion' && value && typeof value === 'object' && 'name' in value ? value.name : value,
+      r.kind === 'assertion' && value && typeof value === 'object' && 'aliases' in value ? value.aliases.join(' ') : '']
       .filter(value => value != null).map(String);
-    return searchable.some(value => value.toLowerCase().includes(q));
+    const score = ontologySearchScore(searchable, query);
+    if (score > 0) scores.set(r.id, score);
+    return score > 0;
   }).map(r => {
     const subject = r.kind === 'assertion' ? doc.records[r.subjectId] : undefined;
     const definition = r.kind === 'assertion' ? doc.records[r.definitionId] : undefined;
@@ -370,7 +379,8 @@ export function searchOntologyRecordsWithMeta(
       ...(r.kind === 'module' ? {} : { moduleId: r.moduleId }), status: r.status,
       description: 'description' in r ? r.description : r.kind === 'rule' ? r.requirement : r.kind === 'assertion' ? `${r.validity.from || 'unknown'} → ${r.validity.until || 'open'}` : '' };
   });
-  rows.sort((a, b) => Number(b.id.toLowerCase() === q) - Number(a.id.toLowerCase() === q)
+  rows.sort((a, b) => (scores.get(b.id) || 0) - (scores.get(a.id) || 0)
+    || Number(b.id.toLowerCase() === q) - Number(a.id.toLowerCase() === q)
     || compareSearchText(a.name, b.name) || compareSearchText(a.id, b.id));
   return { rows: rows.slice(0, limit), truncated: rows.length > limit };
 }

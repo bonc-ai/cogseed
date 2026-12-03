@@ -51,6 +51,21 @@ describe('candidate detail reflects the candidate lifecycle', () => {
     expect(html).not.toContain('确认内容，也确认它该在什么范围生效');
   });
 
+  it('shows a retired old-asset candidate as read-only with the next home', () => {
+    const html = renderCognition(
+      { name: 'review', candidateId: 'candidate-retired' },
+      { candidates: [candidate({
+        id: 'candidate-retired',
+        status: 'pending_review',
+        proposalTarget: 'cognition',
+        capabilities: { ...terminalCapabilities('retired'), disabledReason: 'candidate_retired_target' },
+      })] },
+    );
+    expect(html).toContain('旧资产候选');
+    expect(html).toContain('请在「本体」或「SKILL」里重新保存');
+    expect(html).not.toContain('data-act="cand-adopt-with-form"');
+  });
+
   it('shows an ignored duplicate as processed and links to the surviving suggestion', () => {
     const html = renderCognition(
       { name: 'review', candidateId: 'candidate-done' },

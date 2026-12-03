@@ -94,47 +94,6 @@ const TOUR_STEPS = [
     position: 'bottom',
     checkComplete: () => !!(_tourState && (_tourState.recallReviewed || _tourState.capturesTabClicked)),
   },
-  {
-    id: 'recall-assets',
-    titleKey: 'tour.recall_assets.title',
-    descriptionKey: 'tour.recall_assets.description',
-    title: '确认后，认知归你',
-    description: '你确认的认知会沉淀为正式能力资产。点开「能力资产」这页，看看攒下了什么。',
-    resolveTarget: () => {
-      const panel = document.getElementById('panel-recall');
-      const visible = !!panel && panel.offsetParent !== null;
-      if (!visible) return document.getElementById('recall-btn');
-      return (
-        document.querySelector('#panel-recall .skills-cognition-tab[data-cognition-page="assets"]')
-        || document.querySelector('#sidebar-recall-nav [data-cognition-page-link="assets"]')
-      );
-    },
-    position: 'bottom',
-    checkComplete: () => {
-      if (!_tourState) return false;
-      if (_tourState.assetsOpened) return true;
-      return !!document.querySelector('#panel-recall .skills-cognition-tab[data-cognition-page="assets"].is-active');
-    },
-  },
-  {
-    id: 'recall-asset-detail',
-    titleKey: 'tour.recall_asset_detail.title',
-    descriptionKey: 'tour.recall_asset_detail.description',
-    title: '一条资产里有什么',
-    description: '点开任意一条：能看到它的版本、来源，以及下次任务时会怎样用上它。',
-    resolveTarget: () => {
-      const panel = document.getElementById('panel-recall');
-      const visible = !!panel && panel.offsetParent !== null;
-      if (!visible) return document.getElementById('recall-btn');
-      return (
-        // 新认知资产页的资产行是 data-go-asset（旧 UI 的 data-ability-asset-id
-        // 已随 skills.js 瘦身消失，2026-09-14 补上新选择器）。
-        document.querySelector('#panel-recall [data-go-asset]')
-      );
-    },
-    position: 'right',
-    checkComplete: () => !!(_tourState && _tourState.assetDetailViewed),
-  },
   // 第六步「左下角注册」预留：注册入口融合后追加
   // { id: 'signup', title: '注册 CogSeed', description: '…', resolveTarget: () => …, position: 'top', checkComplete: … },
 ];
@@ -180,8 +139,6 @@ async function startTour() {
     recallOpened: false,
     recallReviewed: false,
     capturesTabClicked: false,
-    assetsOpened: false,
-    assetDetailViewed: false,
     completed: false,
   };
 
@@ -266,15 +223,6 @@ function _setupTourListeners() {
       _tourState.capturesTabClicked = true;
       _checkStepComplete();
       return;
-    }
-    if (node.closest('#sidebar-recall-nav [data-cognition-page-link="assets"], #sidebar-recall-nav .ca-tab[data-id="overview"]')) {
-      _tourState.assetsOpened = true;
-      _checkStepComplete();
-      return;
-    }
-    if (node.closest('#panel-recall [data-go-asset], #panel-recall [data-ability-asset-id]')) {
-      _tourState.assetDetailViewed = true;
-      _checkStepComplete();
     }
   };
   document.addEventListener('click', _tourState.onTourClick, true);

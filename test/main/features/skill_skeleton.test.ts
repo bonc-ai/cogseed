@@ -62,6 +62,10 @@ describe('features › skill_skeleton › ensureSkillSkeleton', () => {
     expect(spec).toContain('production_release_allowed: false');
     const gov = fs.readFileSync(path.join(dir, 'references/governance-boundaries.md'), 'utf8');
     expect(gov).toContain('binding_resolved_by: agent_layer');
+    const evolution = fs.readFileSync(path.join(dir, 'references/kstar-evolution.md'), 'utf8');
+    expect(evolution).toContain('evolution card');
+    expect(evolution).toContain('pre-image');
+    expect(evolution).toContain('self-built');
   });
 
   it('evals.json is valid JSON with an author note', () => {

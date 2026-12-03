@@ -4,6 +4,7 @@ import { editOntologyDocument } from '../features/cognition/ontology/document-ed
 import { buildOntologyExport } from '../features/cognition/ontology/export';
 import { listOntologyUsageReceipts } from '../features/cognition/ontology/usage-receipt';
 import { listGraphSnapshotEntries, type OntologyGraphScope } from '../features/cognition/ontology/graph-snapshot';
+import { SYSTEM_ONTOLOGY_MODULE_IDS } from '../features/cognition/skill-home';
 import { requestGraphGeneration } from '../features/cognition/ontology/graph-generation';
 import { ontologyRecordsKnownAt, searchOntologyRecords } from '../features/cognition/ontology/query';
 import { OntologyError } from '../features/cognition/ontology/model';
@@ -85,7 +86,14 @@ export const invokeHandlers = {
   'cognition.ontology.snapshot': async (_payload: Payload, ctx: IpcContext) => ({
     ontology: await readOntologyView(ctx.userId),
     graphSnapshots: await listGraphSnapshotEntries(ctx.userId),
+    systemModuleIds: [...SYSTEM_ONTOLOGY_MODULE_IDS],
   }),
+  'cognition.knowledge.resolve': async (payload: Payload, ctx: IpcContext) => {
+    const id = String(payload.assetId || payload.id || '');
+    if (!safeId(id)) throw new OntologyError('invalid_input', 'invalid knowledge id');
+    const { resolveKnowledgeTarget } = await import('../features/cognition/object-compat');
+    return { target: resolveKnowledgeTarget(ctx.userId, id) ?? null };
+  },
   'cognition.ontology.graph.snapshot': async (_payload: Payload, ctx: IpcContext) => ({
     entries: await listGraphSnapshotEntries(ctx.userId),
   }),

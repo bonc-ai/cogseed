@@ -117,6 +117,29 @@ describe('KStar Commander control service', () => {
     });
   });
 
+  it('topic switch settles the previous task and requirement immediately instead of deferring to a later drain', async () => {
+    const service = await import('../../../../src/main/features/kstar/control-service');
+    const { store, task, requirement } = await seedOpenControlState();
+
+    const result = await service.executeKstarControl(hostContext(), {
+      operation: 'upsert_state',
+      idempotencyKey: 'turn-switch:create',
+      task: { operation: 'create', title: 'New focus' },
+      requirement: { operation: 'create', goalText: 'New focus goal' },
+    });
+
+    expect(result).toMatchObject({ ok: true, status: 'state_committed' });
+    // 旧任务/旧需求当场终局：话题切换后本会话未必还有回合一一收尾，把账
+    // 挂给"回合结束时的 drain"就是历史 14 个任务卡 closing 的根因。
+    await expect(store.readKstarTask('user-a', task.id)).resolves.toMatchObject({ status: 'closed', closeReason: 'topic_switch' });
+    await expect(store.readKstarRequirement('user-a', requirement.id)).resolves.toMatchObject({ status: 'closed' });
+    const state = await store.readConversationTaskState('user-a', 'cid-a');
+    expect(state?.currentTaskId).not.toBe(task.id);
+    expect(state?.currentRequirementId).not.toBe(requirement.id);
+    expect(state?.requirementJustClosed).toBeUndefined();
+    expect(state?.taskComplete).toBe(false);
+  });
+
   it('self-heals an empty upsert_state from the triggering user message (host routing fallback)', async () => {
     const service = await import('../../../../src/main/features/kstar/control-service');
     const result = await service.executeKstarControl({
@@ -218,6 +241,50 @@ describe('KStar Commander control service', () => {
         requirementJustClosed: seeded.requirement.id,
         taskComplete: true,
       });
+  });
+
+  it('records an unevidenced quiet close as waiting_confirmation and propagates the real close reason', async () => {
+    const seeded = await seedOpenControlState();
+    const service = await import('../../../../src/main/features/kstar/control-service');
+
+    const result = await service.executeKstarControl(hostContext(), {
+      operation: 'finish',
+      idempotencyKey: 'turn-a:finish-unevidenced',
+      result: {
+        finalStatus: 'completed',
+        finalText: 'Auto-closed after a quiet period (no further user input).',
+        producedFiles: [],
+        acceptanceEvidence: [],
+        closeReason: 'auto_close_quiet',
+      },
+    });
+
+    expect(result).toMatchObject({ ok: true, status: 'finished' });
+    const requirement = await seeded.store.readKstarRequirement('user-a', seeded.requirement.id);
+    expect(requirement?.completionEvidence?.finalStatus).toBe('waiting_confirmation');
+    expect(requirement?.completionEvidence?.closeReason).toBe('auto_close_quiet');
+    expect(requirement?.closeReason).toBe('auto_close');
+    await expect(seeded.store.readKstarTask('user-a', seeded.task.id))
+      .resolves.toMatchObject({ status: 'closing', closeReason: 'auto_close' });
+  });
+
+  it('keeps negative terminal states without acceptance evidence', async () => {
+    const seeded = await seedOpenControlState();
+    const service = await import('../../../../src/main/features/kstar/control-service');
+
+    await service.executeKstarControl(hostContext(), {
+      operation: 'finish',
+      idempotencyKey: 'turn-a:finish-failed',
+      result: {
+        finalStatus: 'failed',
+        finalText: 'Model call exhausted.',
+        producedFiles: [],
+        acceptanceEvidence: [],
+      },
+    });
+
+    await expect(seeded.store.readKstarRequirement('user-a', seeded.requirement.id))
+      .resolves.toMatchObject({ completionEvidence: { finalStatus: 'failed' } });
   });
 
   it('records the close reason when a task is abandoned', async () => {
@@ -465,5 +532,41 @@ describe('KStar Commander control service', () => {
       constraints: ['No public API change'],
       acceptanceCriteria: ['Tests pass'],
     }));
+  });
+
+  it('persists closing calibration and keeps a not-met forecast out of completed', async () => {
+    const seeded = await seedOpenControlState();
+    const service = await import('../../../../src/main/features/kstar/control-service');
+    const result = await service.executeKstarControl(hostContext(), {
+      operation: 'finish',
+      idempotencyKey: 'turn-a:finish-calibration',
+      result: {
+        finalStatus: 'completed',
+        finalText: 'Report written; the user has not confirmed yet.',
+        producedFiles: ['report.md'],
+        acceptanceEvidence: ['report.md 已生成'],
+        evidenceItems: [
+          { kind: 'artifact', text: 'report.md' },
+          { kind: 'reply_excerpt', text: '交付说明：报告已生成' },
+        ],
+        forecastCheck: {
+          verdict: 'not_met',
+          items: [
+            { signal: '报告文件存在', verdict: 'met', evidence: 'report.md' },
+            { signal: '用户确认收到', verdict: 'not_met', evidence: '用户尚未回复' },
+          ],
+        },
+      },
+    });
+    expect(result).toMatchObject({ ok: true, status: 'finished' });
+    const requirement = await seeded.store.readKstarRequirement('user-a', seeded.requirement.id);
+    expect(requirement?.completionEvidence).toMatchObject({
+      finalStatus: 'waiting_confirmation',
+      evidenceItems: [
+        { kind: 'artifact', text: 'report.md' },
+        { kind: 'reply_excerpt', text: '交付说明：报告已生成' },
+      ],
+      forecastCheck: { verdict: 'not_met' },
+    });
   });
 });

@@ -1,7 +1,7 @@
-import { summaryCoversUserQuote, type CaptureContextSummary } from './capture-context-summary';
+import { summaryCoversQuote, summaryCoversUserQuote, type CaptureContextSummary } from './capture-context-summary';
 
 /** Value decision after context summarization. Evidence must be literal new
- * user-authored text; an extraction response cannot pass here. */
+ * source text; ordinary-chat turn captures may also cite assistant explanations. */
 export interface CaptureValueJudgment {
   eligible: boolean;
   reason: string;
@@ -29,6 +29,7 @@ const VALUE_CONTRACT_ERRORS = new Set([
   'invalid value evidence',
   'unsupported capture value evidence',
   'positive value judgment requires user evidence',
+  'positive value judgment requires supplied evidence',
 ]);
 const VALUE_REPAIR_INSTRUCTION = 'The previous output was not valid for this contract. Return only one JSON object '
   + '{"eligible":boolean,"reason":"short explanation","evidence":[...]}. Each evidence entry is one object with '
@@ -49,6 +50,7 @@ export function parseCaptureValueJudgment(
   raw: string,
   messages: readonly { id: string; sourceId: string; role: string; text: string; discovery?: boolean }[],
   summary?: CaptureContextSummary,
+  options: { allowAssistantEvidence?: boolean } = {},
 ): CaptureValueJudgment {
   const text = raw.trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
   const result = JSON.parse(text);
@@ -62,14 +64,25 @@ export function parseCaptureValueJudgment(
   const evidence = result.evidence.map((item: unknown) => {
     if (!item || typeof item !== 'object' || Array.isArray(item)) throw new Error('invalid value evidence');
     const value = item as Record<string, unknown>;
-    const message = messages.find(message => message.id === value.messageId && message.role === 'user' && message.discovery !== false);
+    const message = messages.find(message => message.id === value.messageId
+      && (message.role === 'user' || options.allowAssistantEvidence === true && message.role === 'assistant')
+      && message.discovery !== false);
+    const covered = summary && message
+      ? (options.allowAssistantEvidence === true
+        ? summaryCoversQuote(summary, message.id, String(value.quote || ''))
+        : summaryCoversUserQuote(summary, message.id, String(value.quote || '')))
+      : true;
     if (!message || typeof value.quote !== 'string' || !value.quote.trim()
       || value.quote.length > 1_000 || !message.text.includes(value.quote)
-      || (summary && !summaryCoversUserQuote(summary, message.id, value.quote))) {
+      || !covered) {
       throw new Error('unsupported capture value evidence');
     }
     return { messageId: message.id, sourceId: message.sourceId, quote: value.quote };
   });
-  if (result.eligible && !evidence.length) throw new Error('positive value judgment requires user evidence');
+  if (result.eligible && !evidence.length) {
+    throw new Error(options.allowAssistantEvidence === true
+      ? 'positive value judgment requires supplied evidence'
+      : 'positive value judgment requires user evidence');
+  }
   return { eligible: result.eligible, reason: result.reason.trim(), evidence, judgedAt: new Date().toISOString() };
 }

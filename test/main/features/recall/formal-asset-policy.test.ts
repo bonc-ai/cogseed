@@ -6,7 +6,7 @@ import {
   isUserConfirmed,
   resolveAssetLifecycle,
   resolveAssetUsePolicy,
-} from '../../../../src/main/features/recall/formal-assets/policy';
+} from '../../../../src/main/features/cognition/runtime-policy';
 
 const active = { status: 'active' as const };
 
