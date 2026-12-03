@@ -163,7 +163,6 @@ app.whenReady().then(async () => {
     await activate('[data-activity-disclosure] > summary');
     await js(`document.querySelector('.ca-detail-body').scrollTop=0`);
     await activate('[data-act="activity-edit"]');
-    // The edit card replaces the reading card on the next render pass.
     // The edit card replaces the reading card on a later render pass, and its
     // container may still move focus while mounting: settle before asserting.
     await waitFor('edit form focus', () => js(`document.activeElement?.dataset?.f === 'judgment'`));

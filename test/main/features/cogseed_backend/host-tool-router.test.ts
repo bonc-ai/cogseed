@@ -57,6 +57,17 @@ vi.mock('../../../../src/main/features/cogseed_backend/cogseed-control-service',
 vi.mock('../../../../src/main/features/cogseed_backend/publish-runtime-outputs', () => ({
   runPublishRuntimeOutputs: publishRuntimeOutputs,
 }));
+// Process-tree settlement is not what this suite measures. On a loaded Windows CI
+// runner the read-only CIM normal-exit proof can miss its window, which settles a
+// successful command as E_RUNTIME_CLEANUP_PENDING and flips `isError` for a call
+// that actually ran. Stub the proof so the routing/approval assertions stay about
+// routing; the cleanup contract keeps its own coverage in process-root-tools.
+vi.mock('../../../../src/main/util/process-tree', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../../../src/main/util/process-tree')>(),
+  verifyWindowsNormalExit: async () => true,
+  killProcessTree: async () => true,
+  verifyProcessTreeStopped: async () => true,
+}));
 
 const context: any = { request: { user_id: 'router-user', request_id: 'req-parent', runtime_session_id: 'mruntime-parent', read_only_roots: ['/tmp'], writable_roots: ['/tmp'], working_dir: '/tmp' }, signal: new AbortController().signal };
 

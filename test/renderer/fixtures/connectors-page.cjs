@@ -114,6 +114,9 @@ app.whenReady().then(async () => {
         for (let i = 0; i < 100 && !condition(); i++) await settle();
         return condition();
       };
+      // A platform-specific mismatch must name the failing step instead of
+      // aborting the whole page run with an opaque "null.textContent".
+      try {
       document.querySelectorAll('.panel.active').forEach(el => el.classList.remove('active'));
       document.getElementById('panel-connections').classList.add('active');
       currentView = 'connections';
@@ -768,6 +771,11 @@ app.whenReady().then(async () => {
       await modal;
       modal.setBusy(false); modal.setFeedback('late failure');
       assert('cancel settles and late feedback cannot reopen', !modal.dialog.isConnected);
+      } catch (error) {
+        // Name the last check that completed: the next statement is what threw.
+        const last = checks.length ? checks[checks.length - 1].name : '(nothing yet)';
+        checks.push({ name: 'threw after "' + last + '": ' + String(error && error.message || error), ok: false });
+      }
       return checks;
     })()`);
     for (const check of sharedChecks) {
