@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -13,6 +13,18 @@ import { createRuntimeToolRunner } from '../../../../../src/main/features/cogsee
 import { captureSkillTree } from '../../../../../src/main/features/skills/snapshot-service';
 import { appendFullSkillVersion } from '../../../../../src/main/features/skills/version-store';
 import { ensureSkillRuntimeSnapshot } from '../../../../../src/main/features/skills/runtime-snapshot-service';
+
+// These cases exercise lazy workspace materialization and policy gates, not
+// process-tree settlement. On a loaded Windows runner the read-only CIM
+// normal-exit proof can miss its window and settle a successful command as
+// E_RUNTIME_CLEANUP_PENDING, which flips `isError` for a call that did run.
+// The cleanup contract keeps its own coverage in process-root-tools.
+vi.mock('../../../../../src/main/util/process-tree', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../../../../src/main/util/process-tree')>(),
+  verifyWindowsNormalExit: async () => true,
+  killProcessTree: async () => true,
+  verifyProcessTreeStopped: async () => true,
+}));
 
 const UID = 'runtime-tool-user';
 const SESSION = 'mruntime-tools';
