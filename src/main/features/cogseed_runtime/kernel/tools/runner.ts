@@ -1,7 +1,14 @@
+import type { RuntimeHistoryAuthorizer, RuntimeHistoryAuthorization } from '../prompt-transcript';
+import { createRuntimeResultTools } from './result-tools';
+import type { ResultReadAuthority, ResultReadResponse } from '../../../../util/tool-result-reader';
+import { unconfirmedConnectorResult } from '../../../tool-execution-contract';
+import { toolExceptionContent } from '../../../../util/tool-failure-identity';
 import { capToolResult, DEFAULT_INLINE_RESULT_TOKENS } from '../../../../util/tool-result-cap';
+import { parseConnectorSchemaSelection, connectorSchemaResult, connectorSchemaUnavailable } from '../../../../util/connector-schema-selection';
 import type { RuntimeToolPolicy } from '../types';
 import { TOOL_CATALOG, type RuntimeToolCatalogEntry, type RuntimeToolName, getRuntimeToolCatalog, filterRuntimeToolCatalogByCapabilities, filterRuntimeToolCatalogByPolicy } from './catalog';
 import { RUNTIME_FILE_TOOLS, runRuntimeFileTool, type RuntimeToolCallContext, type RuntimeToolResult } from './file-tools';
+import { createReadReuseCache } from '../read-reuse';
 import { normalizeRuntimeRoots } from './permissions';
 import { runRuntimeBashTool } from './shell-tools';
 import { runRuntimeSkillTool } from './skill-tools';
@@ -13,7 +20,12 @@ import type { RuntimeHostToolName } from '../../protocol';
 import type { RuntimeSkillVersionPin } from '../../protocol';
 import type { RuntimeHostToolClient } from './host-tools';
 
+export interface RuntimeResultEvidence extends ResultReadAuthority { ref: string }
+export interface RuntimeResultStep { epoch: number; evidence: readonly RuntimeResultEvidence[]; restoredReads?: readonly NonNullable<ResultReadResponse['retrieval']>[] }
+
 export interface RuntimeToolRunnerOptions {
+  authorizeHistorySources?: RuntimeHistoryAuthorizer;
+  authorizeResultSource?: (ref: string, signal?: AbortSignal | null) => Promise<ResultReadAuthority | null>;
   userId: string;
   runtimeSessionId: string;
   requestId?: string;
@@ -35,6 +47,8 @@ export interface RuntimeToolRunnerOptions {
 }
 
 export interface RuntimeToolRunner {
+  authorizeHistorySources?: RuntimeHistoryAuthorizer;
+  beginModelStep?(input: RuntimeResultStep): void;
   readonly catalog: readonly RuntimeToolCatalogEntry[];
   run(name: string, input: Record<string, unknown>, opts?: { signal?: AbortSignal | null }): Promise<RuntimeToolResult>;
 }
@@ -46,10 +60,8 @@ function isRuntimeFileTool(name: string): name is RuntimeToolName {
 export function createRuntimeToolRunner(options: RuntimeToolRunnerOptions): RuntimeToolRunner {
   // 目录 = 全局目录 → capability 门控 → 有效策略过滤。第二道过滤保证模型看不到
   // 「策略必然拒绝」的工具（bash / write_file / edit_file / run_skill / 读文件）。
-  const catalog = filterRuntimeToolCatalogByPolicy(
-    filterRuntimeToolCatalogByCapabilities(getRuntimeToolCatalog(), options.capabilities),
-    options.toolPolicy,
-  );
+  const capabilityCatalog = filterRuntimeToolCatalogByCapabilities(getRuntimeToolCatalog(), options.capabilities);
+  const catalog = filterRuntimeToolCatalogByPolicy(capabilityCatalog, options.toolPolicy);
   const allowedRoots = normalizeRuntimeRoots(options.allowedRoots);
   const writableRoots = normalizeRuntimeRoots(options.writableRoots ?? []);
   const actionApproval = createRuntimeActionApprovalClient({
@@ -58,6 +70,7 @@ export function createRuntimeToolRunner(options: RuntimeToolRunnerOptions): Runt
     runtimeSessionId: options.runtimeSessionId,
     actor: options.agentId || 'CogSeed Agent',
   });
+  const readReuse = createReadReuseCache();
   const callContext: RuntimeToolCallContext = {
     userId: options.userId,
     runtimeSessionId: options.runtimeSessionId,
@@ -69,6 +82,9 @@ export function createRuntimeToolRunner(options: RuntimeToolRunnerOptions): Runt
     allowedSkillIds: options.allowedSkillIds ?? [],
     skillVersionPins: options.skillVersionPins ?? [],
     actionApproval,
+    readReuse,
+    // File tools reuse only formatting, keyed by each real text read's hash.
+    // A cache hit still performs I/O and remains an executed tool call.
   };
   callContext.beforeAction = async (toolName, input, signal) => {
     if (!options.hostToolClient || !options.requestId)
@@ -94,10 +110,45 @@ export function createRuntimeToolRunner(options: RuntimeToolRunnerOptions): Runt
     { maxInlineTokens: capTokens, toolResultsDir },
   ) as RuntimeToolResult;
 
+  const resultTools = createRuntimeResultTools({ toolResultsDir, authorize: options.authorizeResultSource ?? (options.hostToolClient ? async (ref, signal) => {
+    const response = await options.hostToolClient!.call({ requestId: options.requestId ?? `req-${options.runtimeSessionId.replace(/^mruntime-/, '')}`,
+      runtimeSessionId: options.runtimeSessionId, name: 'runtime_result_source_authorize', input: { ref }, signal });
+    if (response.isError) return null;
+    const value = JSON.parse(response.content);
+    return value && ['complete', 'incomplete', 'unknown'].includes(value.sourceStatus)
+      && typeof value.sourceIsError === 'boolean' && typeof value.sourceUnconfirmed === 'boolean'
+      && (value.sourceVersion === undefined || /^[a-f0-9]{64}$/.test(value.sourceVersion)) ? value as ResultReadAuthority : null;
+  } : undefined) });
   return {
+    beginModelStep: resultTools.beginModelStep,
+    async authorizeHistorySources(sources, signal) {
+      if (signal?.aborted) return null;
+      if (options.authorizeHistorySources) return options.authorizeHistorySources(sources, signal);
+      if (!options.hostToolClient) return null;
+      try {
+        const response = await options.hostToolClient.call({ requestId: options.requestId ?? `req-${options.runtimeSessionId.replace(/^mruntime-/, '')}`,
+          runtimeSessionId: options.runtimeSessionId, name: 'runtime_history_sources_authorize', input: { sources }, signal });
+        if (response.isError || signal?.aborted) return null;
+        const value = JSON.parse(response.content) as RuntimeHistoryAuthorization;
+        const requested = new Set(sources.map(s => s.rawIndex));
+        if (!value || !Array.isArray(value.allowed) || !Array.isArray(value.denied)
+          || !value.allowed.every(id => Number.isSafeInteger(id) && requested.has(id))
+          || !value.denied.every(d => d && requested.has(d.rawIndex) && ['record_changed', 'source_unavailable'].includes(d.reason))) return null;
+        const ids = [...value.allowed, ...value.denied.map(d => d.rawIndex)];
+        return ids.length === requested.size && new Set(ids).size === requested.size ? value : null;
+      } catch { return null; }
+    },
     catalog,
     async run(name: string, input: Record<string, unknown>, _opts: { signal?: AbortSignal | null } = {}): Promise<RuntimeToolResult> {
+      // Unknown side effects may happen even when a shell/skill/connector fails.
+      // Invalidate before dispatch so a partial mutation cannot leave a snapshot valid.
+      if (['bash', 'run_skill', 'call_connector_tool'].includes(name)) readReuse.invalidateScope({ userId: options.userId, scopeHash: options.runtimeSessionId });
       const entry = catalog.find((item) => item.name === name);
+      if (!entry) {
+        const code = capabilityCatalog.some(item => item.name === name) ? 'E_RUNTIME_PERMISSION_DENIED' : 'E_RUNTIME_UNKNOWN_TOOL';
+        return { content: `[${code}] Tool is unavailable in the current catalog.`, isError: true };
+      }
+      if (entry.kind === 'result') return capRuntimeResult(name, await resultTools.run(name, input, _opts.signal));
       if (entry?.kind === 'host') {
         if (!options.hostToolClient) return { content: '[E_RUNTIME_HOST_TOOL_DISABLED] CogSeed host tools are unavailable', isError: true };
         try {
@@ -109,7 +160,7 @@ export function createRuntimeToolRunner(options: RuntimeToolRunnerOptions): Runt
             signal: _opts.signal,
           }));
         } catch (error) {
-          return { content: error instanceof Error ? error.message : String(error), isError: true };
+          return { content: toolExceptionContent(error, name), isError: true };
         }
       }
       if (name === 'bash') {
@@ -130,15 +181,22 @@ export function createRuntimeToolRunner(options: RuntimeToolRunnerOptions): Runt
       }
       if (name === 'list_connector_tools') {
         if (callContext.toolPolicy.connectors !== 'enabled' || (!options.connectorManager && !options.hostToolClient)) return { content: '[E_RUNTIME_CONNECTOR_DISABLED] CogSeed connectors are disabled', isError: true };
+        const discovery = parseConnectorSchemaSelection(input);
+        if (discovery.error) return discovery.error;
         if (options.hostToolClient) return capRuntimeResult(name, await options.hostToolClient.call({
           requestId: options.requestId ?? `req-${options.runtimeSessionId.replace(/^mruntime-/, '')}`,
           runtimeSessionId: options.runtimeSessionId, name: 'desktop_connector_list_tools', input, signal: _opts.signal,
         }));
-        const connectorId = typeof input.connector_id === 'string' ? input.connector_id : undefined;
-        const tools = connectorId
-          ? await options.connectorManager!.listTools(options.userId, connectorId, _opts)
-          : await options.connectorManager!.listAllTools(options.userId, _opts);
-        return capRuntimeResult('list_connector_tools', { content: JSON.stringify(tools.map((tool) => ({ connector_id: tool.connectorId, tool_name: tool.name, exposed_name: tool.exposedName, description: tool.description, input_schema: tool.input_schema }))) });
+        const connectorId = discovery.selection?.connectorId ?? (typeof input.connector_id === 'string' ? input.connector_id : undefined);
+        try {
+          const tools = connectorId
+            ? await options.connectorManager!.listTools(options.userId, connectorId, _opts)
+            : await options.connectorManager!.listAllTools(options.userId, _opts);
+          return capRuntimeResult(name, connectorSchemaResult(tools.map((tool) => ({ connector_id: tool.connectorId, tool_name: tool.name, exposed_name: tool.exposedName, description: tool.description, input_schema: tool.input_schema })), discovery.selection));
+        } catch (error) {
+          if (discovery.selection) return connectorSchemaUnavailable();
+          throw error;
+        }
       }
       if (name === 'call_connector_tool') {
         if (callContext.toolPolicy.connectors !== 'enabled' || (!options.connectorManager && !options.hostToolClient)) return { content: '[E_RUNTIME_CONNECTOR_DISABLED] CogSeed connectors are disabled', isError: true };
@@ -165,22 +223,22 @@ export function createRuntimeToolRunner(options: RuntimeToolRunnerOptions): Runt
           execution: { connector_id: connectorId, tool_name: toolName, arguments: args },
         }, async () => {
           try {
-            const raw = await options.connectorManager!.callTool(options.userId, connectorId, toolName, args, _opts);
-            // Meeting transcripts arrive twice (paragraph objects + flat text) and
-            // quickly exceed the inline cap. Persist the flat text in the task
-            // workspace and return transcript_path so the correction tools can
-            // read it by path instead of the model re-reading spilled chunks.
+            // Retain at the manager's first loss boundary, while preserving the
+            // specialized transcript spill before any generic marker is built.
             const { spillConnectorTranscript } = await import('../../../cogseed_backend/connector-transcript-spill');
-            const spilled = spillConnectorTranscript(
-              { content: JSON.stringify(raw) },
+            let retained: RuntimeToolResult | undefined;
+            const retainResult = (raw: unknown): RuntimeToolResult => capRuntimeResult('call_connector_tool', spillConnectorTranscript(
+              { content: typeof raw === 'string' ? raw : JSON.stringify(raw), ...((raw as { isError?: unknown })?.isError === true ? { isError: true } : {}) },
               {
                 workingDir: options.workspaceRoot ?? options.allowedRoots[0] ?? '',
                 writableRoots: options.writableRoots ?? options.allowedRoots,
               },
-            );
-            return capRuntimeResult('call_connector_tool', spilled);
+            ));
+            const raw = await options.connectorManager!.callTool(options.userId, connectorId, toolName, args,
+              { ..._opts, retainResult: (value: unknown) => (retained = retainResult(value)) });
+            return retained && raw === retained ? retained : retainResult(raw);
           } catch (error) {
-            return { content: (error instanceof Error ? error.message : String(error)), isError: true };
+            return unconfirmedConnectorResult(error) ?? { content: toolExceptionContent(error, name), isError: true };
           }
         }, _opts.signal);
       }
@@ -188,13 +246,13 @@ export function createRuntimeToolRunner(options: RuntimeToolRunnerOptions): Runt
         if (!options.kbManager) return { content: '[E_RUNTIME_KB_DISABLED] CogSeed KB is unavailable', isError: true };
         if (typeof input.query !== 'string' || !input.query.trim()) return { content: '[E_RUNTIME_KB_INPUT] query is required', isError: true };
         try { return capRuntimeResult('search_mate_kb', { content: JSON.stringify(await options.kbManager.search(options.userId, input.query, { k: typeof input.k === 'number' ? input.k : 10 })) }); }
-        catch (error) { return { content: (error instanceof Error ? error.message : String(error)), isError: true }; }
+        catch (error) { return { content: toolExceptionContent(error, name), isError: true }; }
       }
       if (name === 'read_mate_kb') {
         if (!options.kbManager) return { content: '[E_RUNTIME_KB_DISABLED] CogSeed KB is unavailable', isError: true };
         if (typeof input.source_id !== 'string') return { content: '[E_RUNTIME_KB_INPUT] source_id is required', isError: true };
         try { return capRuntimeResult('read_mate_kb', { content: JSON.stringify(await options.kbManager.readSource(options.userId, input.source_id)) }); }
-        catch (error) { return { content: (error instanceof Error ? error.message : String(error)), isError: true }; }
+        catch (error) { return { content: toolExceptionContent(error, name), isError: true }; }
       }
       if (!isRuntimeFileTool(name)) {
         return { content: `[E_RUNTIME_UNKNOWN_TOOL] unknown runtime tool: ${name}`, isError: true };

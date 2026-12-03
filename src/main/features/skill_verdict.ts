@@ -79,3 +79,132 @@ export function securityNotableOf(receipt: VerdictFields): boolean {
   if (isConventionRule(receipt.topRule || '')) return false;
   return receipt.topLevel === 'EXTREME' || receipt.topLevel === 'MEDIUM';
 }
+
+/**
+ * What one receipt means for the user, as a single object every surface renders.
+ *
+ * The 安全与信任 page used to derive this itself from `decision` + `topRule` +
+ * `userOverride`, while the skills library derived it again from
+ * `partitionSkillsByTrust` and a fresh report derived it a third time. That is
+ * how one skill could read "已拦截" in the table, "可以使用" in the drawer and
+ * "未通过安检" on its card at the same time. Keys are rendered verbatim; no
+ * surface re-derives them.
+ */
+export type SecurityVerdictKey =
+  /** Refused, and the refusal is in force: the load gate holds this skill back. */
+  | 'blocked'
+  /** Refused, but a dated user waiver keeps it loadable. The refusal is not erased. */
+  | 'blocked_overridden'
+  /** Substantive finding below the refusal line. */
+  | 'risk'
+  /** Bookkeeping only (missing `_meta.json` category, frontmatter shape, …). */
+  | 'declaration'
+  | 'pass'
+  /** No receipt on record: nothing was checked yet. */
+  | 'unchecked'
+  /**
+   * Held back for a reason that is not a finding — the bytes moved after install,
+   * or the rules that produced the receipt are gone. Not loadable, and not the
+   * same sentence as "a scan refused this".
+   */
+  | 'paused';
+
+export interface SecurityVerdict {
+  key: SecurityVerdictKey;
+  /** Rule behind a blocked/risk verdict, when the receipt recorded one. */
+  rule?: string;
+  level?: 'EXTREME' | 'MEDIUM' | 'LOW';
+  /**
+   * Epoch ms until which a manual waiver keeps a refused skill loadable.
+   *
+   * Present only while the waiver is in force; an expired one is not carried
+   * forward, because "waived" must stop being true the moment it lapses.
+   */
+  overrideUntil?: number;
+  /** Epoch ms when the waiver was granted, for the audit line. */
+  overrideAt?: number;
+  /** The user's stated reason, shown next to the waiver. */
+  overrideReason?: string;
+  /** Whether the load gate would admit this skill right now. */
+  loadable: boolean;
+}
+
+/** Receipt fields this module reads. Structural, so callers need no import. */
+export interface VerdictOverrideFields {
+  userOverride?: {
+    outcome?: string;
+    at?: number;
+    expiresAt?: number;
+    reason?: string;
+  } | null;
+}
+
+export interface VerdictInputFields extends VerdictFields, VerdictOverrideFields {}
+
+function activeOverride(
+  override: VerdictOverrideFields['userOverride'],
+  now: number,
+): { until?: number; at?: number; reason?: string } | null {
+  if (!override) return null;
+  // No expiry means an install-time consent, which does not lapse.
+  if (typeof override.expiresAt === 'number' && now >= override.expiresAt) return null;
+  return {
+    ...(typeof override.expiresAt === 'number' ? { until: override.expiresAt } : {}),
+    ...(typeof override.at === 'number' && override.at > 0 ? { at: override.at } : {}),
+    ...(typeof override.reason === 'string' && override.reason.trim()
+      ? { reason: override.reason.trim() } : {}),
+  };
+}
+
+/**
+ * Narrow a persisted level to the three values the UI knows.
+ *
+ * `VerdictFields.topLevel` is a loose string because it comes off disk; an
+ * unknown value stays unlabeled rather than reaching a renderer that switches
+ * on it.
+ */
+function knownLevel(value: unknown): 'EXTREME' | 'MEDIUM' | 'LOW' | undefined {
+  return value === 'EXTREME' || value === 'MEDIUM' || value === 'LOW' ? value : undefined;
+}
+
+/**
+ * Resolve one receipt into the verdict a surface should render.
+ *
+ * `unchecked` is returned for a missing receipt — including receipts written
+ * before `topLevel` existed, which are still verdicts, so they pass through the
+ * normal branch.
+ */
+export function securityVerdictOf(
+  receipt: VerdictInputFields | null | undefined,
+  now = Date.now(),
+): SecurityVerdict {
+  if (!receipt) return { key: 'unchecked', loadable: true };
+  const override = activeOverride(receipt.userOverride, now);
+  const level = knownLevel(receipt.topLevel);
+  const ruleBits: Pick<SecurityVerdict, 'rule' | 'level'> = {
+    ...(receipt.topRule ? { rule: receipt.topRule } : {}),
+    ...(level ? { level } : {}),
+  };
+  if (receipt.decision === 'blocked') {
+    if (override) {
+      return {
+        key: 'blocked_overridden',
+        ...ruleBits,
+        ...(override.until ? { overrideUntil: override.until } : {}),
+        ...(override.at ? { overrideAt: override.at } : {}),
+        ...(override.reason ? { overrideReason: override.reason } : {}),
+        loadable: true,
+      };
+    }
+    return { key: 'blocked', ...ruleBits, loadable: false };
+  }
+  if (receipt.decision === 'risk') {
+    return securityNotableOf(receipt)
+      ? { key: 'risk', ...ruleBits, loadable: true }
+      : { key: 'declaration', ...ruleBits, loadable: true };
+  }
+  if (receipt.decision === 'pass') return { key: 'pass', loadable: true };
+  // An unexpected decision is not a pass. Reading it as one is how a future
+  // state silently becomes "fine" in every surface at once.
+  return { key: 'unchecked', loadable: true };
+}

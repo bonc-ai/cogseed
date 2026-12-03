@@ -5,6 +5,7 @@ import type {
   RuntimeKernelSessionSummary,
 } from './types';
 import { readNativeRuntimeSession } from './session-store';
+import { DEFAULT_RUNTIME_KERNEL_CONFIG } from './config';
 import { createRuntimeSessionRunner, type RuntimeSessionRunnerDeps } from './session-runner';
 
 export interface CogSeedAgentKernel {
@@ -26,14 +27,17 @@ async function* unsupportedNativeRun(request: RuntimeKernelRequest): AsyncIterab
 }
 
 export function createCogSeedAgentKernel(deps: CogSeedAgentKernelDeps = {}): CogSeedAgentKernel {
+  // Forward EVERY runner dependency. Hand-copying a subset silently dropped
+  // `timing`/`prediction` here: the executor built them, the factory discarded
+  // them, and the default production entry behaved differently from a direct
+  // loop call (independent acceptance defect KACC-01). A spread keeps future
+  // dependencies connected by construction.
   const runner = deps.modelAdapter && deps.toolRunner
     ? createRuntimeSessionRunner({
+      ...deps,
       modelAdapter: deps.modelAdapter,
       toolRunner: deps.toolRunner,
-      maxToolRounds: deps.maxToolRounds,
-      ...(deps.maxParallelToolCalls !== undefined ? { maxParallelToolCalls: deps.maxParallelToolCalls } : {}),
-      ...(deps.toolTimeoutMs !== undefined ? { toolTimeoutMs: deps.toolTimeoutMs } : {}),
-      ...(deps.toolHistoryBudget !== undefined ? { toolHistoryBudget: deps.toolHistoryBudget } : {}),
+      maxToolRounds: deps.maxToolRounds ?? DEFAULT_RUNTIME_KERNEL_CONFIG.maxToolRounds,
     })
     : null;
   const active = new Map<string, AbortController>();

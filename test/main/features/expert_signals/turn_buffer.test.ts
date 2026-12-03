@@ -91,6 +91,21 @@ describe('expert_signals.turn_hooks › SkillTurnBuffer', () => {
     }
   });
 
+  it('skill_invoked: bash_path and read_file reach paths stay separate signals', async () => {
+    const buf = createSkillTurnBuffer();
+    buf.recordInvoked('summary-writer', 'A.custom', 'read_file');
+    buf.recordInvoked('summary-writer', 'A.custom', 'bash_path');
+    buf.recordInvoked('summary-writer', 'A.custom', 'bash_path'); // dup
+
+    const cid = 'cid-buf-triggers';
+    buf.drainAndEmit({ uid: UID, cid, aid: null, turn_id: 'm_44', msg_ids: ['m_44'] });
+    const sigs = await waitForSignals(
+      () => querySignals({ types: ['skill_invoked'], cid }),
+      2,
+    );
+    expect(sigs.map((s) => s.delta!.trigger).sort()).toEqual(['bash_path', 'read_file']);
+  });
+
   it('drops without turn_id (silent turn protection)', async () => {
     const buf = createSkillTurnBuffer();
     buf.recordAdvertised('summary-writer', 'A.custom');

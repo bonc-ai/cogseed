@@ -1,16 +1,17 @@
 /**
  * cognition_kernel/object-model — 统一认知库的对象模型。
  *
- * 四类内容里的三类在本库物理存储：
- *   assertion（关于我的断言）｜rule（规则）｜bundle（能力包：模板+方法）
- * experience 物理留 KSTAR 线、task_local 留项目作用域——两者只经 resolve()
- * 联合读，不进本库。
+ * 知识只有两个永久家：
+ *   ontology（陈述性：结构化本体记录 + 扁平 assertion/rule）
+ *   skill（程序性：SKILL 正文留磁盘，本体只存描述/指针）
+ * 旧 7 家经 home-aliases 归一；退役 home 只读保留、写路径拒绝。
  *
  * 生命周期语义吸收自 recall 资产线（版本链/软删/并入去向），断言语义吸收自
  * po v2 的 PoValue（asOf/verified/restricted/groupId+fieldName 槽位）。
  */
 
-import type { CandidatePool, ContentHome, DeltaEvidenceRef } from './types';
+import type { CandidatePool, ContentHome, DeltaEvidenceRef, DeltaTarget } from './types';
+import { resolveHome } from './home-aliases';
 import { validateOntologyDocument, type OntologyDocument } from '../cognition/ontology/model';
 
 export type CognitionObjectKind = 'assertion' | 'rule' | 'bundle';
@@ -19,74 +20,37 @@ export type CognitionObjectStatus = 'active' | 'paused' | 'archived' | 'deleted'
 
 /** 家注册表条目：判据文案 + 落池 + 存储映射，全部是数据（可加自定义家，不改代码）。 */
 export interface HomeRegistryEntry {
-  /** 家 id（内置六家 = ContentHome 字面量；自定义家是合法 id 串）。 */
+  /** 家 id（内置两家 = ContentHome 字面量；自定义家是合法 id 串）。 */
   home: string;
   label: string;
   definition: string;
   examples: string[];
   pool: CandidatePool;
-  /** 存储映射；缺省 = 不进统一库（experience/task_local 语义，只判不存）。 */
+  /** 单一默认存储映射；缺省 = 不进统一库（如 skill，正文走磁盘）。 */
   store?: { kind: CognitionObjectKind; bundleKind?: BundleKind };
+  /** 一家可承载的多种对象形态（ontology: assertion+rule）。 */
+  stores?: { kind: CognitionObjectKind; bundleKind?: BundleKind }[];
   builtin?: true;
 }
 
 /** 内置归属：出厂默认的判据、落池位置与存储形态。 */
 export const DEFAULT_HOME_REGISTRY: readonly HomeRegistryEntry[] = [
   {
-    home: 'cognition', label: '认知',
-    definition: '由可核对来源形成的独立认识或做法，保留条件和局限，暂不分类。',
-    examples: ['部署决定应记录适用条件和证据，条件变化后重新核对。'], pool: 'recall', store: { kind: 'assertion' }, builtin: true,
-  },
-  {
-    home: 'personal_fact',
-    label: '关于我',
-    definition: '关于用户本人的、跨任务长期成立的短句事实（身份、归属、联系方式、稳定偏好与边界）。',
-    examples: ['我在开源项目组', '我的银行卡号是…', '我回复偏好用简短中文'],
+    home: 'ontology',
+    label: '本体',
+    definition: '一切陈述性知识：事实、规则、偏好、概念、关系，以及技能的描述与指针。',
+    examples: ['我负责本体与认知资产模块', '对外报价不要承诺交期', '认知资产内容模板（技能描述指针）'],
     pool: 'ontology',
     store: { kind: 'assertion' },
+    stores: [{ kind: 'assertion' }, { kind: 'rule' }],
     builtin: true,
   },
   {
-    home: 'rule',
-    label: '规则',
-    definition: '带适用/禁止边界的判断、约束或做法；被违反时应当能指出"违反了哪一条"。',
-    examples: ['对外报价不要承诺交期', '报销住宿按城市封顶'],
+    home: 'skill',
+    label: 'SKILL',
+    definition: '可执行体：流程、模板、范例与技能正文；正文随技能包留磁盘目录。',
+    examples: ['整理材料五步法：先分类→合并→标注→复核→输出清单', '周报按进展/风险/下周计划三段写'],
     pool: 'recall',
-    store: { kind: 'rule' },
-    builtin: true,
-  },
-  {
-    home: 'template',
-    label: '模板',
-    definition: '可复用的结构、检查表、范例（填进去就能用的骨架）。',
-    examples: ['周报按进展/风险/下周计划三段写'],
-    pool: 'recall',
-    store: { kind: 'bundle', bundleKind: 'template' },
-    builtin: true,
-  },
-  {
-    home: 'method',
-    label: '方法',
-    definition: '有目标、步骤与适用范围的可执行做法（"怎么做"的一套流程）。',
-    examples: ['整理材料五步法：先分类→合并→标注→复核→输出清单'],
-    pool: 'recall',
-    store: { kind: 'bundle', bundleKind: 'method' },
-    builtin: true,
-  },
-  {
-    home: 'task_local',
-    label: '任务/项目事实',
-    definition: '只对当前项目、任务或协作关系成立的临时事实；会过期，不进长期档案。',
-    examples: ['本周上线支付网关', '这个项目由张三对接'],
-    pool: 'task_local',
-    builtin: true,
-  },
-  {
-    home: 'experience',
-    label: '经验',
-    definition: '某一次任务的情境、结果与教训（复盘所得，不是可复用规则本身）。',
-    examples: ['上次那张发票被退回，因为抬头写成了简称'],
-    pool: 'experience',
     builtin: true,
   },
 ];
@@ -97,13 +61,35 @@ export function findHomeEntry(homes: readonly HomeRegistryEntry[], home: string)
   return homes.find((entry) => entry.home === home);
 }
 
-/** 家 → 存储映射（按注册表）；不在注册表或不可存 → null。 */
+/** 家 → 默认存储映射（按注册表）；无 store 或退役 → null。 */
 export function storeShapeForHomes(
   homes: readonly HomeRegistryEntry[],
   home: string,
 ): { kind: CognitionObjectKind; bundleKind?: BundleKind } | null {
-  const entry = findHomeEntry(homes, home);
-  return entry?.store ? { ...entry.store } : null;
+  const resolved = resolveHome(home);
+  if (resolved === 'retired') return null;
+  const entry = findHomeEntry(homes, resolved ?? home);
+  if (!entry) return null;
+  const shape = entry.stores?.[0] ?? entry.store;
+  return shape ? { ...shape } : null;
+}
+
+/** 按 delta 的目标形态选存储映射；无 kind 时取该家首个形态。 */
+export function storeShapeForDelta(
+  homes: readonly HomeRegistryEntry[],
+  target: Pick<DeltaTarget, 'home' | 'kind'>,
+): { kind: CognitionObjectKind; bundleKind?: BundleKind } | null {
+  const resolved = resolveHome(target.home);
+  if (resolved === 'retired') return null;
+  const entry = findHomeEntry(homes, resolved ?? target.home);
+  if (!entry) return null;
+  if (entry.stores?.length) {
+    const shape = target.kind
+      ? entry.stores.find((item) => item.kind === target.kind)
+      : entry.stores[0];
+    return shape ? { ...shape } : null;
+  }
+  return entry.store ? { ...entry.store } : null;
 }
 
 export function validateHomeRegistry(homes: readonly HomeRegistryEntry[]): { ok: true } | { ok: false; reason: string } {
@@ -113,12 +99,13 @@ export function validateHomeRegistry(homes: readonly HomeRegistryEntry[]): { ok:
     if (!id || !/^[a-z][a-z0-9_]{1,40}$/.test(id)) return { ok: false, reason: `家 id 非法：${id || '(空)'}` };
     if (seen.has(id)) return { ok: false, reason: `家 id 重复：${id}` };
     seen.add(id);
-    if (entry.store) {
-      const kind = entry.store.kind;
+    const shapes = entry.stores ?? (entry.store ? [entry.store] : []);
+    for (const shape of shapes) {
+      const kind = shape.kind;
       if (kind !== 'assertion' && kind !== 'rule' && kind !== 'bundle') {
         return { ok: false, reason: `家 ${id} 的存储映射非法：${String(kind)}` };
       }
-      if (kind === 'bundle' && entry.store.bundleKind !== 'template' && entry.store.bundleKind !== 'method') {
+      if (kind === 'bundle' && shape.bundleKind !== 'template' && shape.bundleKind !== 'method') {
         return { ok: false, reason: `家 ${id} 的 bundle 映射缺 template/method` };
       }
     }
@@ -130,33 +117,70 @@ export function validateHomeRegistry(homes: readonly HomeRegistryEntry[]): { ok:
   return { ok: true };
 }
 
-/** 防御性归一：字段容错；内置六家缺失或损坏 → 默认条目补位（判据文案以出厂为准可被覆盖）。 */
+const HOME_ID_PATTERN = /^[a-z][a-z0-9_]{1,40}$/;
+
+function normalizeStoreShapes(raw: unknown): HomeRegistryEntry['stores'] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const shapes = raw
+    .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object' && !Array.isArray(item))
+    .map((item) => ({
+      kind: item.kind as CognitionObjectKind,
+      ...(item.bundleKind ? { bundleKind: item.bundleKind as BundleKind } : {}),
+    }));
+  return shapes.length ? shapes : undefined;
+}
+
+/** 防御性归一：旧 7 家经别名归一到两家；退役家丢弃但自定义未知家原样保留。 */
 export function normalizeHomeRegistry(raw: unknown): HomeRegistryEntry[] {
   const merged = new Map<string, HomeRegistryEntry>();
-  for (const entry of DEFAULT_HOME_REGISTRY) merged.set(entry.home, { ...entry });
+  for (const entry of DEFAULT_HOME_REGISTRY) {
+    merged.set(entry.home, { ...entry, examples: [...entry.examples], ...(entry.stores ? { stores: entry.stores.map((shape) => ({ ...shape })) } : {}) });
+  }
   if (Array.isArray(raw)) {
     for (const item of raw) {
       if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
       const r = item as Record<string, unknown>;
-      const home = typeof r.home === 'string' ? r.home.trim() : '';
-      if (!home) continue;
-      merged.set(home, {
-        home,
-        label: typeof r.label === 'string' && r.label.trim() ? r.label : home,
-        definition: typeof r.definition === 'string' ? r.definition : '',
-        examples: Array.isArray(r.examples) ? r.examples.filter((e) => typeof e === 'string') : [],
-        pool: (typeof r.pool === 'string' ? r.pool : 'recall') as CandidatePool,
-        ...(r.store && typeof r.store === 'object' && !Array.isArray(r.store)
-          ? {
-              store: {
-                kind: (r.store as Record<string, unknown>).kind as CognitionObjectKind,
-                ...((r.store as Record<string, unknown>).bundleKind
-                  ? { bundleKind: (r.store as Record<string, unknown>).bundleKind as BundleKind }
-                  : {}),
-              },
-            }
-          : {}),
-        ...(r.builtin === true ? { builtin: true as const } : {}),
+      const rawHome = typeof r.home === 'string' ? r.home.trim() : '';
+      if (!rawHome) continue;
+      const resolved = resolveHome(rawHome);
+      if (resolved === 'retired' || resolved === undefined) {
+        // 未知自定义家原样保留；退役家不再进入判定注册表。
+        if (resolved === undefined && HOME_ID_PATTERN.test(rawHome)) {
+          merged.set(rawHome, {
+            home: rawHome,
+            label: typeof r.label === 'string' && r.label.trim() ? r.label : rawHome,
+            definition: typeof r.definition === 'string' ? r.definition : '',
+            examples: Array.isArray(r.examples) ? r.examples.filter((e): e is string => typeof e === 'string') : [],
+            pool: (typeof r.pool === 'string' && (r.pool === 'ontology' || r.pool === 'recall') ? r.pool : 'recall') as CandidatePool,
+            ...(normalizeStoreShapes(r.stores) ? { stores: normalizeStoreShapes(r.stores) } : {}),
+            ...(r.store && typeof r.store === 'object' && !Array.isArray(r.store)
+              ? {
+                  store: {
+                    kind: (r.store as Record<string, unknown>).kind as CognitionObjectKind,
+                    ...((r.store as Record<string, unknown>).bundleKind
+                      ? { bundleKind: (r.store as Record<string, unknown>).bundleKind as BundleKind }
+                      : {}),
+                  },
+                }
+              : {}),
+            ...(r.builtin === true ? { builtin: true as const } : {}),
+          });
+        }
+        continue;
+      }
+      const builtin = DEFAULT_HOME_REGISTRY.find((entry) => entry.home === resolved);
+      merged.set(resolved, {
+        home: resolved,
+        label: typeof r.label === 'string' && r.label.trim() ? r.label : (builtin?.label ?? resolved),
+        definition: typeof r.definition === 'string' ? r.definition : (builtin?.definition ?? ''),
+        examples: Array.isArray(r.examples)
+          ? r.examples.filter((e): e is string => typeof e === 'string')
+          : [...(builtin?.examples ?? [])],
+        // 内置家的落池与存储映射以出厂为准，不允许被旧数据漂移。
+        pool: builtin?.pool ?? (typeof r.pool === 'string' && (r.pool === 'ontology' || r.pool === 'recall') ? r.pool : 'recall'),
+        ...(builtin?.store ? { store: { ...builtin.store } } : {}),
+        ...(builtin?.stores ? { stores: builtin.stores.map((shape) => ({ ...shape })) } : {}),
+        ...(builtin ? { builtin: true as const } : {}),
       });
     }
   }
@@ -183,8 +207,8 @@ export interface CognitionObject {
   asOf?: string;
   verified?: boolean | 'independent';
   ruleKind?: 'operation' | 'preference' | 'constraint';
-  applicableWhen?: string;
-  forbiddenWhen?: string;
+  applicableWhen?: string[];
+  forbiddenWhen?: string[];
   bundleKind?: BundleKind;
   sensitivity?: 'normal' | 'sensitive';
   restricted?: boolean;
@@ -198,6 +222,30 @@ export interface CognitionObject {
   mergedIntoId?: string;
   /** 来源管理对象只由兼容桥更新，禁止 Delta 与旧业务同时写。 */
   managedSource?: string;
+  /** 管理面的稳定类型（旧六类）；与 kind 正交，供呈现层与运行时读取。 */
+  assetType?: 'cognition' | 'personal' | 'rule' | 'template' | 'skill_method' | 'fact';
+  contentCategory?: string;
+  /** 具体未来用途；评审上下文，不是授权范围。 */
+  value?: string;
+  scopePolicy?: Record<string, unknown>;
+  spaceId?: string;
+  maturity?: 'seed' | 'bud' | 'transfer_validated' | 'effectiveness_validated';
+  lifecycleStatus?: 'user_confirmed_unverified' | 'automatically_extracted_unverified' | 'system_precipitated_unverified';
+  candidateId?: string;
+  reviewDecisionId?: string;
+  /** 长期回答偏好的本人授权指纹；缺失 = 未授权自动带入。 */
+  standingPreferenceAuthority?: Record<string, unknown>;
+  recommendedAction?: 'pause' | 'rework';
+  recommendationReason?: string;
+  /** 在用版本指针；缺省=跟随最新 version。 */
+  activeVersion?: string;
+  purgedAt?: string;
+  tags?: string[];
+  familyName?: string;
+  relations?: Array<Record<string, unknown>>;
+  ontologyRefs?: Array<Record<string, unknown>>;
+  /** 管理面罕见字段兜底；与对象同一条记录，不是第二份正文。 */
+  assetMeta?: Record<string, unknown>;
 }
 
 /** 兼容契约：保留完整来源形状。业务 API 不变，存储权威可逐用户切换。
@@ -211,6 +259,26 @@ export interface CognitionCompatibilityState {
   pendingProjection: boolean;
   /** Absent with pending=true means full recovery (legacy markers remain compatible). */
   projectionChanges?: { records: Record<string, string[]>; po?: boolean; ontologyCandidates?: boolean };
+  /** 两家迁移完成标记：ability-assets 转只读，SKILL 类资产不再投影为对象。 */
+  twoHomes?: { version: 1; at: string; templateAssetId?: string; migratedAssetIds: string[] };
+  /** 旧资产读口退休标记：存在时 ability-assets 读/写只走 doc.objects，兼容记录不再使用。 */
+  assetRetirement?: {
+    version: 1;
+    at: string;
+    backupDir?: string;
+    retiredIds: string[];
+    templateSkillId?: string;
+  };
+  /** 旧资产壳退役后的身份/管理元数据；正文、条件不再存这里。 */
+  assetAliases?: Record<string, Record<string, unknown>>;
+  /** 旧资产壳退役标记：objects 已删除，读取按别名解析到本体记录。 */
+  assetShellRetirement?: {
+    version: 1;
+    at: string;
+    backupDir?: string;
+    retiredObjectIds: string[];
+    aliasIds: string[];
+  };
   migratedAt: string;
 }
 
@@ -220,7 +288,7 @@ export interface CognitionStoreDocument {
   ontology?: OntologyDocument;
   compatibility?: CognitionCompatibilityState;
   objects: Record<string, CognitionObject>;
-  /** 家注册表（数据化：可加自定义家；内置六家出厂种子、不可删）。 */
+  /** 家注册表（数据化：内置两家出厂种子、不可删；旧 7 家归一后读入）。 */
   homes: HomeRegistryEntry[];
   /** 已落地 Delta 的精确重放索引：deltaId → true（有界 FIFO；防同一 Delta 双提交/崩溃重试双落地）。 */
   appliedDeltas: Record<string, true>;
@@ -240,7 +308,6 @@ export function homeToObjectShape(
 ): { kind: CognitionObjectKind; bundleKind?: BundleKind } | null {
   return storeShapeForHomes(DEFAULT_HOME_REGISTRY, home);
 }
-
 export function emptyCognitionStore(): CognitionStoreDocument {
   return {
     schemaVersion: COGNITION_STORE_SCHEMA_VERSION,
@@ -261,6 +328,26 @@ function optionalStr(value: unknown): string | undefined {
   return s ? s : undefined;
 }
 
+function optionalStrArray(value: unknown): string[] | undefined {
+  if (typeof value === 'string') {
+    const s = value.trim();
+    return s ? [s] : undefined;
+  }
+  if (!Array.isArray(value)) return undefined;
+  const rows = value.filter((row): row is string => typeof row === 'string' && Boolean(row.trim())).map((row) => row.trim());
+  return rows.length ? rows : undefined;
+}
+
+function optionalRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+}
+
+function optionalRecordArray(value: unknown): Array<Record<string, unknown>> | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const rows = value.filter((row): row is Record<string, unknown> => Boolean(row) && typeof row === 'object' && !Array.isArray(row));
+  return rows.length ? rows : undefined;
+}
+
 /** 防御性归一：字段级容错（单字段坏不拖垮整档），形状不对的对象剔除。 */
 export function normalizeCognitionObject(raw: unknown): CognitionObject | null {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
@@ -269,10 +356,12 @@ export function normalizeCognitionObject(raw: unknown): CognitionObject | null {
   const kind = str(r.kind);
   if (!id || (kind !== 'assertion' && kind !== 'rule' && kind !== 'bundle')) return null;
   const status = str(r.status, 'active');
+  const rawHome = str(r.home);
+  const resolvedHome = resolveHome(rawHome);
   return {
     id,
     kind,
-    home: str(r.home) as ContentHome,
+    home: (resolvedHome === 'ontology' || resolvedHome === 'skill' ? resolvedHome : rawHome) as ContentHome,
     title: str(r.title),
     statement: str(r.statement),
     origin: str(r.origin, 'import'),
@@ -287,8 +376,8 @@ export function normalizeCognitionObject(raw: unknown): CognitionObject | null {
     ...(optionalStr(r.ruleKind) && ['operation', 'preference', 'constraint'].includes(str(r.ruleKind))
       ? { ruleKind: str(r.ruleKind) as CognitionObject['ruleKind'] }
       : {}),
-    ...(optionalStr(r.applicableWhen) ? { applicableWhen: optionalStr(r.applicableWhen) } : {}),
-    ...(optionalStr(r.forbiddenWhen) ? { forbiddenWhen: optionalStr(r.forbiddenWhen) } : {}),
+    ...(optionalStrArray(r.applicableWhen) ? { applicableWhen: optionalStrArray(r.applicableWhen) } : {}),
+    ...(optionalStrArray(r.forbiddenWhen) ? { forbiddenWhen: optionalStrArray(r.forbiddenWhen) } : {}),
     ...(optionalStr(r.bundleKind) && ['template', 'method'].includes(str(r.bundleKind))
       ? { bundleKind: str(r.bundleKind) as BundleKind }
       : {}),
@@ -301,6 +390,29 @@ export function normalizeCognitionObject(raw: unknown): CognitionObject | null {
     ...(optionalStr(r.managedSource) ? { managedSource: optionalStr(r.managedSource) } : {}),
     ...(optionalStr(r.deletedAt) ? { deletedAt: optionalStr(r.deletedAt) } : {}),
     ...(optionalStr(r.mergedIntoId) ? { mergedIntoId: optionalStr(r.mergedIntoId) } : {}),
+    ...(optionalStr(r.assetType) && ['cognition', 'personal', 'rule', 'template', 'skill_method', 'fact'].includes(str(r.assetType))
+      ? { assetType: str(r.assetType) as CognitionObject['assetType'] } : {}),
+    ...(optionalStr(r.contentCategory) ? { contentCategory: optionalStr(r.contentCategory) } : {}),
+    ...(optionalStr(r.value) ? { value: optionalStr(r.value) } : {}),
+    ...(optionalRecord(r.scopePolicy) ? { scopePolicy: optionalRecord(r.scopePolicy) } : {}),
+    ...(optionalStr(r.spaceId) ? { spaceId: optionalStr(r.spaceId) } : {}),
+    ...(optionalStr(r.maturity) && ['seed', 'bud', 'transfer_validated', 'effectiveness_validated'].includes(str(r.maturity))
+      ? { maturity: str(r.maturity) as CognitionObject['maturity'] } : {}),
+    ...(optionalStr(r.lifecycleStatus) && ['user_confirmed_unverified', 'automatically_extracted_unverified', 'system_precipitated_unverified'].includes(str(r.lifecycleStatus))
+      ? { lifecycleStatus: str(r.lifecycleStatus) as CognitionObject['lifecycleStatus'] } : {}),
+    ...(optionalStr(r.candidateId) ? { candidateId: optionalStr(r.candidateId) } : {}),
+    ...(optionalStr(r.reviewDecisionId) ? { reviewDecisionId: optionalStr(r.reviewDecisionId) } : {}),
+    ...(optionalRecord(r.standingPreferenceAuthority) ? { standingPreferenceAuthority: optionalRecord(r.standingPreferenceAuthority) } : {}),
+    ...(optionalStr(r.recommendedAction) === 'pause' || optionalStr(r.recommendedAction) === 'rework'
+      ? { recommendedAction: optionalStr(r.recommendedAction) as CognitionObject['recommendedAction'] } : {}),
+    ...(optionalStr(r.recommendationReason) ? { recommendationReason: optionalStr(r.recommendationReason) } : {}),
+    ...(optionalStr(r.activeVersion) ? { activeVersion: optionalStr(r.activeVersion) } : {}),
+    ...(optionalStr(r.purgedAt) ? { purgedAt: optionalStr(r.purgedAt) } : {}),
+    ...(optionalStrArray(r.tags) ? { tags: optionalStrArray(r.tags) } : {}),
+    ...(optionalStr(r.familyName) ? { familyName: optionalStr(r.familyName) } : {}),
+    ...(optionalRecordArray(r.relations) ? { relations: optionalRecordArray(r.relations) } : {}),
+    ...(optionalRecordArray(r.ontologyRefs) ? { ontologyRefs: optionalRecordArray(r.ontologyRefs) } : {}),
+    ...(optionalRecord(r.assetMeta) ? { assetMeta: optionalRecord(r.assetMeta) } : {}),
   };
 }
 
@@ -338,9 +450,32 @@ export function normalizeCognitionStoreDocument(raw: unknown): CognitionStoreDoc
     const c = r.compatibility as CognitionCompatibilityState;
     if (!c || (c.mode !== 'mirror' && c.mode !== 'unified') || !Number.isSafeInteger(c.revision)
       || c.revision < 1 || !c.records || typeof c.records !== 'object' || Array.isArray(c.records)
-      || !c.records['ability-assets'] || !c.records.candidates || !c.po || !Array.isArray(c.po.groups) || !Array.isArray(c.po.trash)
+      || (!c.records['ability-assets'] && !c.assetRetirement) || !c.records.candidates
+      || !c.po || !Array.isArray(c.po.groups) || !Array.isArray(c.po.trash)
       || (c.ontologyCandidates !== undefined && !Array.isArray(c.ontologyCandidates))
-      || typeof c.pendingProjection !== 'boolean' || typeof c.migratedAt !== 'string') {
+      || typeof c.pendingProjection !== 'boolean' || typeof c.migratedAt !== 'string'
+      || (c.assetRetirement !== undefined && (
+        c.assetRetirement.version !== 1
+        || typeof c.assetRetirement.at !== 'string'
+        || !Array.isArray(c.assetRetirement.retiredIds)
+        || c.assetRetirement.retiredIds.some((id) => typeof id !== 'string' || !/^[A-Za-z0-9_-]+$/.test(id))
+        || (c.assetRetirement.backupDir !== undefined && typeof c.assetRetirement.backupDir !== 'string')
+        || (c.assetRetirement.templateSkillId !== undefined && typeof c.assetRetirement.templateSkillId !== 'string')
+      ))
+      || (c.assetAliases !== undefined && (!c.assetAliases || typeof c.assetAliases !== 'object' || Array.isArray(c.assetAliases)
+        || Object.entries(c.assetAliases).some(([id, alias]) => !/^[A-Za-z0-9_-]+$/.test(id)
+          || !alias || typeof alias !== 'object' || Array.isArray(alias)
+          || typeof (alias as Record<string, unknown>).recordId !== 'string'
+          || !(alias as Record<string, unknown>).recordId)))
+      || (c.assetShellRetirement !== undefined && (
+        c.assetShellRetirement.version !== 1
+        || typeof c.assetShellRetirement.at !== 'string'
+        || !Array.isArray(c.assetShellRetirement.retiredObjectIds)
+        || c.assetShellRetirement.retiredObjectIds.some((id) => typeof id !== 'string' || !/^[A-Za-z0-9_-]+$/.test(id))
+        || !Array.isArray(c.assetShellRetirement.aliasIds)
+        || c.assetShellRetirement.aliasIds.some((id) => typeof id !== 'string' || !/^[A-Za-z0-9_-]+$/.test(id))
+        || (c.assetShellRetirement.backupDir !== undefined && typeof c.assetShellRetirement.backupDir !== 'string')
+      ))) {
       throw new Error('invalid cognition compatibility state');
     }
     if (c.projectionChanges) {

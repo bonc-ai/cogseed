@@ -101,7 +101,10 @@ if (process.platform === 'win32') {
       const isTempTree = resolved === tempRoot || resolved.startsWith(`${tempRoot}${path.sep}`);
       if (isTempTree && options?.recursive && options.maxRetries === undefined) {
         try {
-          return originalRmSync(target, { ...options, maxRetries: 10, retryDelay: 50 });
+          // Windows 的 8.3 短名（RUNNER~1）放在 `\\?\` 扩展长度前缀下会报
+          // ERROR_INVALID_NAME（"The name of the file cannot be resolved by the
+          // system"）。临时树路径都很短，用剥掉前缀的普通路径删除即可。
+          return originalRmSync(ordinaryTarget, { ...options, maxRetries: 10, retryDelay: 50 });
         } catch (err) {
           // The tree is inside the OS temp root, so it is a disposable
           // per-test fixture. Windows can keep sqlite/WAL, log, or cache
@@ -109,7 +112,7 @@ if (process.platform === 'win32') {
           // change the product result. Leave the leftover for the OS temp
           // reaper instead of failing an otherwise-green test in afterEach.
           const code = (err as NodeJS.ErrnoException).code;
-          if (options.force && ['EPERM', 'EBUSY', 'ENOTEMPTY'].includes(String(code))) {
+          if (options.force && ['EPERM', 'EBUSY', 'ENOTEMPTY', 'EINVAL', 'ENOTDIR', 'ENOENT'].includes(String(code))) {
             process.stderr.write(`[setup-env] leaving disposable Windows temp tree after rm retries (${code}): ${resolved}\n`);
             return;
           }

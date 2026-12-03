@@ -33,6 +33,9 @@ const UPDATER_IDS = [
   'updater-progress-bar',
   'updater-progress-text',
   'updater-progress-actions',
+  'updater-notice-row',
+  'updater-notice-text',
+  'updater-notice-actions',
   'updater-auto-row',
   'updater-auto-text',
   'updater-auto-install-btn',
@@ -149,6 +152,8 @@ function buildHarness(options: {
   download?: Record<string, unknown>;
   /** `updates.check` 的返回（默认"有新版本"）。 */
   check?: Record<string, unknown>;
+  /** 上一次「重启并安装」没有生效的目标版本（主进程投影 `{ version }`）。 */
+  autoInstall?: { version: string } | null;
 } = {}) {
   const registry = new Map<string, FakeElement>();
   const staticIds = new Set(UPDATER_IDS);
@@ -180,6 +185,8 @@ function buildHarness(options: {
     downloaded: null as unknown,
     has_update: options.hasUpdate !== false,
     install_ready: options.installReady === true,
+    // 可变：`updates.autoRetry` 之后主进程里这条记录就没了，重拉快照必须是 null。
+    autoInstall: options.autoInstall ?? null,
     download: (options.download
       || { phase: 'idle', received: 0, total: 0, percent: 0 }) as Record<string, unknown>,
   };
@@ -193,9 +200,16 @@ function buildHarness(options: {
         has_update: server.has_update,
         install_ready: server.install_ready,
         download: { ...server.download },
+        auto_install: server.autoInstall,
       };
     }
     if (channel === 'updates.autoStatus') return { ok: true, status: options.autoStatus ?? null };
+    // 「重新下载并安装」：主进程清掉未生效记录后重新检查。真机这里会再走一次
+    // getState，所以返回值只给状态，随后由页面自己重拉权威快照。
+    if (channel === 'updates.autoRetry') {
+      server.autoInstall = null;
+      return { ok: true, status: { state: 'checking' } };
+    }
     if (channel === 'updates.check') {
       return options.check || {
         ok: true, checked: true, has_update: true, info: LATEST_INFO, current_version: '1.1.2',
@@ -583,5 +597,53 @@ describe('settings about pane update actions follow main', () => {
     expect(h.el('updater-status-text').textContent).toBe(
       tFor('settings.updates.error', { message: tFor('settings.updates.errors.verify_failed') }),
     );
+  });
+
+  /**
+   * 2026-11-02 报障：点「重启并安装」后应用退出又被打开，Squirrel 的 ShipIt 静默
+   * 取消替换；页面重启后只剩一句「正在下载更新」，用户既不知道上次没装成，也没
+   * 有任何入口。这组用例锁住：记录存在时说明行要说清「上次没生效」并给出重试入口。
+   */
+  it('says the last install did not take effect instead of pretending nothing happened', async () => {
+    const h = buildHarness({
+      autoStatus: { state: 'idle' },
+      autoInstall: { version: '1.2.0' },
+    });
+    await flush();
+
+    expect(h.el('updater-notice-row').hidden).toBe(false);
+    expect(h.el('updater-notice-text').textContent).toBe(
+      tFor('updates.auto_install_pending', { version: '1.2.0' }),
+    );
+    // 动作由共享 uiButton 注入空容器，页面里不写死按钮。
+    expect(h.el('updater-notice-actions').innerHTML).toContain('updater-notice-retry-btn');
+    // 自动更新行停在 idle：没有「下载中」的假状态抢这句话的位置。
+    expect(h.el('updater-auto-row').hidden).toBe(true);
+  });
+
+  it('retries through the auto channel and drops the notice once the record is cleared', async () => {
+    const h = buildHarness({
+      autoStatus: { state: 'idle' },
+      autoInstall: { version: '1.2.0' },
+    });
+    await flush();
+
+    await h.el('updater-notice-retry-btn').click();
+    await flush();
+
+    const channels = h.invoke.mock.calls.map((call) => call[0]);
+    expect(channels).toContain('updates.autoRetry');
+    // 主进程清掉记录后，重拉快照不能再把说明行拉回页面。
+    expect(h.el('updater-notice-row').hidden).toBe(true);
+    expect(h.el('updater-notice-text').textContent).toBe('');
+    expect(channels.filter((c) => c === 'updates.getState').length).toBeGreaterThan(1);
+  });
+
+  it('leaves the notice row out when no install record is pending', async () => {
+    const h = buildHarness({ autoStatus: { state: 'idle' } });
+    await flush();
+
+    expect(h.el('updater-notice-row').hidden).toBe(true);
+    expect(h.el('updater-notice-actions').innerHTML).toBe('');
   });
 });

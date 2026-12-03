@@ -22,6 +22,13 @@
 import type { AgentTool, HistoryResource } from "#core-agent";
 import type { ChatResolvedRuntime, CognitionSaveReceipt } from "../../model/client";
 import { validateReasoningEffort } from "../../model/reasoning_effort";
+import { buildKstarForecastTool } from "./kstar-forecast-tool";
+import { buildKstarTaskTool, type KstarTaskSource } from "./kstar-task-tool";
+import { auditSkippedKstarTurn, collectKstarToolSignals } from "../kstar/skip-audit";
+import { projectActorRunTerminal } from "./turn-terminal";
+import {
+  buildTaskTerminalAuditEvent, buildTaskTerminalAuditSnapshot, projectProcessEventEnvelope,
+} from "./execution-event-projection";
 
 import { createLogger } from "../../logger";
 import { logErrorRef, logPathRef, maskId } from "../../util/log-redact";
@@ -84,6 +91,7 @@ import {
   projectMessageForActorSlice,
   readSlice,
   buildReplayPrefix,
+  modelHistoryText,
   type ChatUseSelection,
   type ChatMessageReference,
   type GroupMessageFailureKind,
@@ -93,6 +101,8 @@ import {
   type RecallMessageCitation,
   type WakeRequestSummary,
 } from "./visibility";
+import type { ConversationSpaceMove } from "./conversation-space-change";
+import { formatImportedBackground, parseSeedModelText } from "../session_import/task-context";
 import type { RunRecord } from "./run_store";
 import {
   applyActiveContextPatches,
@@ -335,7 +345,7 @@ import {
   type PersistedChatEntry,
   type ProcessCollector,
 } from "../chat_events/process-persist";
-import type { AssetRuntimeContext } from "../recall/formal-assets/runtime";
+import type { AssetRuntimeContext } from "../cognition/runtime-eligibility";
 import { recordRecallUsage } from "../recall/usage-service";
 
 const log = createLogger("group_chat.bus");
@@ -374,6 +384,8 @@ export interface GroupChatMessageBroadcast {
   msgId?: string;
   /** Existing deterministic row that was revised or durably repaired. */
   revisionOf?: string;
+  /** The persisted message reports a host-owned conversation space change. */
+  spaceChanged?: true;
   from: string;
   turnEnd: boolean;
 }
@@ -1364,9 +1376,11 @@ interface QueueItem {
    * auto-close cancellation, no KStar host routing (see the commander turn
    * gate). */
   internalControl?: boolean;
-  /** Exact visible user text, kept separate from the LLM payload so teaching
-   * intent cannot be inferred from injected references or attachment metadata. */
+  /** User-authored task text, with any already handled workspace command
+   * removed. Injected references and attachments cannot supply teaching intent. */
   sourceMessageText?: string;
+  /** Workspace command and remaining user text parsed by the local composer submission. */
+  conversationSpaceMove?: ConversationSpaceMove;
   /** P3394 信封（翻译官模式）：渠道入站消息投影出的统一信封，随派发 item
    * 运行时携带，不持久化到 GroupMessage。 */
   /** Composed runtime payload — what the worker actually feeds the LLM,
@@ -1611,9 +1625,6 @@ function cidKey(uid: string, cid: string): string {
   return `${uid}:${cid}`;
 }
 let _enqueueAdmissionGateForTest: (() => Promise<void>) | null = null;
-let _hostRoutingJudgeForTest:
-  ((message: string, openRequirement?: { requirementId: string; goalText: string }) => Promise<ModelRoutingVerdict | null>) | null =
-  null;
 let _actorTurnPreBodyHookForTest:
   ((state: CidState, actor: Actor, item: QueueItem) => Promise<void>) | null =
   null;
@@ -1639,12 +1650,6 @@ export function _setEnqueueAdmissionGateForTest(
   gate: (() => Promise<void>) | null,
 ): void {
   _enqueueAdmissionGateForTest = gate;
-}
-
-export function _setHostRoutingJudgeForTest(
-  judge: ((message: string, openRequirement?: { requirementId: string; goalText: string }) => Promise<ModelRoutingVerdict | null>) | null,
-): void {
-  _hostRoutingJudgeForTest = judge;
 }
 
 export function _setActorTurnPreBodyHookForTest(
@@ -2111,53 +2116,36 @@ function _emitTaskRunTerminalIfQuiescent(
       : waitingForUser
         ? "waiting_input"
         : run.status || "failed";
-  const frozenReuseTurnIds: readonly string[] | undefined = run.reuseTurnIds === undefined
-    ? undefined
-    : Object.freeze([...run.reuseTurnIds]);
-  const terminalSnapshot = Object.freeze({
+  const terminalSnapshot = buildTaskTerminalAuditSnapshot({
     runId: run.runId,
     startedAtMs: run.startedAtMs,
     finishedAtMs: Date.now(),
     status,
-    anchorMessageId: run.anchorMessageId,
-    lastMessageId: run.lastMessageId,
-    logicalRunId: run.logicalRunId,
-    taskId: run.taskId,
-    requirementId: run.requirementId,
-    executionId: run.executionId,
-    projectionId: run.projectionId,
-    forecastId: run.forecastId,
-    wakeRequestId: run.wakeRequestId,
-    cogseedTaskId: run.cogseedTaskId,
-    reuseTurnIds: frozenReuseTurnIds,
-    reuseTurnIdsTruncated: run.reuseTurnIdsTruncated,
+    ...(run.anchorMessageId ? { anchorMessageId: run.anchorMessageId } : {}),
+    ...(run.lastMessageId ? { lastMessageId: run.lastMessageId } : {}),
+    ...(run.logicalRunId ? { logicalRunId: run.logicalRunId } : {}),
+    ...(run.taskId ? { taskId: run.taskId } : {}),
+    ...(run.requirementId ? { requirementId: run.requirementId } : {}),
+    ...(run.executionId ? { executionId: run.executionId } : {}),
+    ...(run.projectionId ? { projectionId: run.projectionId } : {}),
+    ...(run.forecastId ? { forecastId: run.forecastId } : {}),
+    ...(run.wakeRequestId ? { wakeRequestId: run.wakeRequestId } : {}),
+    ...(run.cogseedTaskId ? { cogseedTaskId: run.cogseedTaskId } : {}),
+    ...(run.reuseTurnIds !== undefined ? { reuseTurnIds: run.reuseTurnIds } : {}),
+    ...(run.reuseTurnIdsTruncated ? { reuseTurnIdsTruncated: true } : {}),
   });
+  const event = buildTaskTerminalAuditEvent(terminalSnapshot, {
+    userId: state.uid,
+    conversationId: state.cid,
+  }) as unknown as TaskTerminalEvent;
+  // The event projector copies the snapshot's frozen receipt list. Freeze
+  // that emitted copy too, before releasing the run or notifying any listener.
+  if (event.reuse_turn_ids !== undefined) Object.freeze(event.reuse_turn_ids);
   // Freeze every terminal-owned fact before release. Later runs may now start,
   // but background consumers only see this detached immutable snapshot.
   state.taskRun = undefined;
   const listeners = [..._taskTerminalListeners];
   trackBackgroundWrite(state, (async () => {
-    const event: TaskTerminalEvent = Object.freeze({
-      run_id: terminalSnapshot.runId,
-      user_id: state.uid,
-      conversation_id: state.cid,
-      status: terminalSnapshot.status,
-      started_at_ms: terminalSnapshot.startedAtMs,
-      finished_at_ms: terminalSnapshot.finishedAtMs,
-      ...(terminalSnapshot.anchorMessageId ? { anchor_message_id: terminalSnapshot.anchorMessageId } : {}),
-      ...(terminalSnapshot.lastMessageId ? { finished_message_id: terminalSnapshot.lastMessageId } : {}),
-      logical_run_id: terminalSnapshot.logicalRunId || terminalSnapshot.taskId || terminalSnapshot.runId,
-      execution_id: terminalSnapshot.executionId || terminalSnapshot.runId,
-      ...(terminalSnapshot.taskId ? { task_id: terminalSnapshot.taskId } : {}),
-      ...(terminalSnapshot.requirementId ? { requirement_id: terminalSnapshot.requirementId } : {}),
-      ...(terminalSnapshot.projectionId ? { projection_id: terminalSnapshot.projectionId } : {}),
-      ...(terminalSnapshot.forecastId ? { forecast_id: terminalSnapshot.forecastId } : {}),
-      ...(terminalSnapshot.wakeRequestId ? { wake_request_id: terminalSnapshot.wakeRequestId } : {}),
-      ...(terminalSnapshot.reuseTurnIds !== undefined
-        ? { reuse_turn_ids: terminalSnapshot.reuseTurnIds as string[] }
-        : {}),
-      ...(terminalSnapshot.reuseTurnIdsTruncated ? { reuse_turn_ids_truncated: true as const } : {}),
-    });
     if (terminalSnapshot.cogseedTaskId) {
       await observedTaskBridge().finishTask({
         userId: state.uid,
@@ -2428,13 +2416,13 @@ export async function appendProjectedProcessEvent(input: ProjectedGroupProcessIn
     });
     await _syncStateStatus(state, true);
   }
-  emit(state, {
-    type: 'process',
+  emit(state, projectProcessEventEnvelope({
     cid: input.cid,
-    actor: input.agentId,
-    turn_id: input.turnId,
+    agentId: input.agentId,
+    turnId: input.turnId,
+    kind,
     data: input.data,
-  });
+  }) as unknown as Parameters<typeof emit>[1]);
   if (kind === 'task.cancelled' || kind === 'task.recoverable') {
     state.backendTurns.delete(input.turnId);
     _recordTaskRunOutcome(state, kind === 'task.cancelled' ? 'cancelled' : 'waiting_input');
@@ -2526,10 +2514,9 @@ async function recordProjectedMemberRunTerminal(
 ): Promise<void> {
   if (!input.runId) return;
   const { recordRunActorTerminal } = await import('./run_store');
-  const failed = input.terminalStatus === 'failed' || !!input.failureKind;
+  const terminal = projectActorRunTerminal(input);
   await recordRunActorTerminal(input.uid, input.cid, input.runId, input.agentId, {
-    terminal: failed ? 'failed' : input.terminalStatus === 'waiting_input' ? 'blocked' : 'done',
-    ...(failed ? { reason: input.failureCode || 'runtime_failed' } : input.terminalStatus === 'waiting_input' ? { reason: 'waiting_user' } : {}),
+    ...terminal,
     messages: message ? 1 : 0,
     artifacts: message?.produced || [],
   });
@@ -2826,6 +2813,8 @@ export interface EnqueueParams {
    * structured fields. When true, prose `@display-name` text stays inert;
    * direct bus callers without this marker retain historical parsing. */
   structuredUserSubmission?: boolean;
+  conversationSpaceMove?: ConversationSpaceMove;
+  conversationSpaceChanged?: true;
   /** Host-internal control message (Commander-only, e.g. review request /
    *  continuation judge): must NOT open a new taskRun (fromActorId is USER_ID
    *  for routing but this is not a user action) — otherwise each control
@@ -3273,6 +3262,13 @@ async function _enqueueBody(
     if (cur.status === "aborted") {
       await setStatus(uid, cid, "idle");
     }
+  }
+  // KSTAR 复盘的用户反应结算：对话型交付收口时复盘多为「未验证」，用户的
+  // 下一条消息是真实表态，结算一次即封口。只读复盘、改写结论，不阻塞发送。
+  if (params.fromActorId === USER_ID) {
+    void import("../kstar/review-reaction")
+      .then(({ settleReviewReactionsOnUserMessage }) => settleReviewReactionsOnUserMessage(uid, cid, text))
+      .catch(() => undefined);
   }
 
   await seedReservedActors(uid, cid, undefined, params.isCurrent);
@@ -3994,6 +3990,7 @@ async function _enqueueBody(
         msgId,
         from: fromActorId,
         turnEnd: params.turn_end === true,
+        ...(params.conversationSpaceChanged ? { spaceChanged: true } : {}),
       });
       log.info(`desktop message broadcast uid=${uid} cid=${cid} msg=${msgId} from=${fromActorId}`);
     } catch {
@@ -4025,15 +4022,10 @@ async function _enqueueBody(
   // continuation is a separate question, so the hook runs for both owners. It
   // is best-effort: a broken recovery hook must never fail the user's message.
   if (fromKind === 'user' && followupAgentId && followupTaskId) {
-    try {
-      const { restoreLegacyGlossaryConfirmation } = await import('../transcript-confirmation-recovery');
-      await restoreLegacyGlossaryConfirmation(uid, cid, followupAgentId, followupTaskId);
-      const { resolveGlossaryTextReply } = await import('../transcript-confirmation');
-      resolveGlossaryTextReply(uid, { cid, agentId: followupAgentId, taskId: followupTaskId,
-        text: String(msg.text || '').trim() });
-    } catch (err) {
-      log.warn(`transcript confirmation reply hook failed cid=${cid}: ${(err as Error).message}`);
-    }
+    const { restoreMeetingContinuationBeforeDispatch } = await import('./business-continuation');
+    await restoreMeetingContinuationBeforeDispatch({
+      uid, cid, agentId: followupAgentId, taskId: followupTaskId, text: String(msg.text || ''),
+    }, (message) => log.warn(message));
   }
   let backendFollowupHandled = false;
   if (backendFollowupAgentId) {
@@ -4175,6 +4167,9 @@ async function _enqueueBody(
       }
     }
     assertEnqueueCurrent(params);
+    const conversationSpaceMove = fromActorId === USER_ID && recipientId === COMMANDER_ID
+      && params.structuredUserSubmission && !params.internalControl && !params.externalInbound
+      ? params.conversationSpaceMove : undefined;
     w.queue.push({
       actor,
       turnId: dispatchTurnId,
@@ -4183,7 +4178,8 @@ async function _enqueueBody(
       ...(params.externalInbound && fromActorId.startsWith('a2a_')
         ? { receptionSourceActorId: fromActorId } : {}),
       ...(params.internalControl ? { internalControl: true } : {}),
-      ...(fromActorId === USER_ID ? { sourceMessageText: msg.text } : {}),
+      ...(fromActorId === USER_ID ? { sourceMessageText: conversationSpaceMove?.followUp ?? msg.text } : {}),
+      ...(conversationSpaceMove ? { conversationSpaceMove } : {}),
       llmPayload: composeLlmTurnPayload(uid, fromActorId, recipientMsg, recipientId, memberScopeTemplate),
       ...(recipientMsg.p3394?.recipient_epochs[recipientId] !== undefined
         ? { incomingEpoch: recipientMsg.p3394.recipient_epochs[recipientId] }
@@ -4254,6 +4250,7 @@ async function _enqueueBody(
 }
 
 export interface RecoverPersistedUserDispatchInput {
+  conversationSpaceMove?: ConversationSpaceMove;
   uid: string;
   cid: string;
   messageId: string;
@@ -4550,18 +4547,21 @@ export async function recoverPersistedUserDispatch(
           throw new Error(`collaboration dispatch persistence failed: ${ledgerRunId}`);
         }
       }
+      const conversationSpaceMove = input.recipientId === COMMANDER_ID ? input.conversationSpaceMove : undefined;
+      const followUp = conversationSpaceMove?.followUp;
       runtime.queue.push({
         actor,
         turnId: input.turnId,
         msgId: msg.id,
         fromActorId: USER_ID,
-        sourceMessageText: msg.text,
+        sourceMessageText: followUp ?? msg.text,
+        ...(conversationSpaceMove ? { conversationSpaceMove } : {}),
         llmPayload: composeLlmTurnPayload(
           input.uid,
           USER_ID,
           projectMessageForRecipientBoundary(
             input.recipientId,
-            recoveredScopeMessage,
+            followUp ? { ...recoveredScopeMessage, model_text: followUp } : recoveredScopeMessage,
             recoveredExternalIds,
             recoveredSourceConfigs,
           ),
@@ -5160,6 +5160,39 @@ async function runWorkerLoop(state: CidState, w: WorkerState): Promise<void> {
   }
 }
 
+/** Host-only KSTAR source ledger for one actor execution. Every folded member
+ * keeps its real message/queued-turn identity. At an operation boundary the
+ * latest FIFO member owns the operation (never a payload-derived aggregate).
+ * Other dispatcher closures deliberately retain their original source binding.
+ */
+export function createKstarTaskSource(w: WorkerState, actor: Actor, item: QueueItem) {
+  const uid = w.uid;
+  const cid = w.cid;
+  const actorId = actor.id;
+  const turnId = item.turnId;
+  const runId = item.runId;
+  const messages = [{ messageId: item.msgId, turnId: item.turnId }];
+  const isCurrent = () => (
+    w.uid === uid && w.cid === cid && w.actor.id === actorId
+    && w.running && w.currentTurnId === turnId
+    && (w.currentRunId ?? undefined) === runId
+    && !!w.abortController && !w.abortController.signal.aborted
+    && item.fromActorId === USER_ID && !item.internalControl && !item.nested
+  );
+  return {
+    resolveSource: (): KstarTaskSource | undefined => isCurrent()
+      ? { uid, cid, actorId, turnId, runId, messages: messages.map(member => ({ ...member })) }
+      : undefined,
+    retainSteer: (q: QueueItem): boolean => {
+      if (!isCurrent() || q.internalControl || q.nested || q.fromActorId !== USER_ID
+        || q.actor.id !== actorId || q.runId !== runId || q.attachments?.length
+        || !safeId(q.msgId) || !safeId(q.turnId)) return false;
+      messages.push({ messageId: q.msgId, turnId: q.turnId });
+      return true;
+    },
+  };
+}
+
 /** interrupt-steer: pull pending USER messages aimed at the running actor
  *  off the FIFO so the runner can fold them into the current run (as user turns)
  *  instead of running them as a separate follow-up turn. Only plain text-only
@@ -5173,6 +5206,7 @@ export function drainSteerInto(
   w: WorkerState,
   actor: Actor,
   runId?: string,
+  retainSource?: (item: QueueItem) => boolean,
 ): string[] {
   const folded: string[] = [];
   for (let i = 0; i < w.queue.length;) {
@@ -5183,6 +5217,9 @@ export function drainSteerInto(
       q.actor.id === actor.id &&
       q.runId === runId &&
       !(q.attachments && q.attachments.length)
+      // A failed host retention leaves the original enqueue item for its own
+      // actor turn. No cancellation, synthetic source or second scheduler.
+      && (!retainSource || retainSource(q))
     ) {
       folded.push(q.llmPayload);
       w.queue.splice(i, 1);
@@ -5558,6 +5595,50 @@ async function wakeDeclaredWaitAlreadyAnswered(
   }
 }
 
+async function applyConversationSpaceMove(
+  state: CidState, w: WorkerState, item: QueueItem, move: ConversationSpaceMove,
+): Promise<ActorTurnResult | null> {
+  const { uid, cid, actor } = w;
+  const { names } = move;
+  const busy = state.backendTurns.size > 0
+    || [...state.workers.values()].some(worker => worker !== w && worker.running);
+  const { moveCurrentConversationToExistingSpace } = await import('./conversation-space-change');
+  const result = busy
+    ? { status: 'busy' as const }
+    : await moveCurrentConversationToExistingSpace(uid, cid, names, w.abortController?.signal);
+  const succeeded = 'name' in result;
+  const cancelled = result.status === 'cancelled';
+  const continueTurn = succeeded && !!move.followUp;
+  const text = succeeded
+    ? t(result.status === 'moved' ? 'chat.conv_space_bound' : 'chat.conv_space_move_already_there', { name: escapeHtmlForBubble(result.name) })
+    : t(`chat.conv_space_move_${result.status}`, { name: escapeHtmlForBubble(names[0]) });
+  const outcome: planExecutor.TurnOutcome = {
+    kind: 'persist', text,
+    ...(!succeeded && !cancelled ? {
+      failureKind: 'validation' as const, failureCode: `conversation_space_move_${result.status}`,
+    } : {}),
+  };
+  const terminalStatus = succeeded ? 'completed' : cancelled ? 'cancelled' : 'failed';
+  if (!continueTurn) {
+    await markInFlight(uid, cid, actor.id, false);
+    await emitStateChanged(state);
+  }
+  const persistedMsg = await enqueue({
+    uid, cid, fromActorId: actor.id, forceTo: [USER_ID], text,
+    ...(outcome.failureKind ? { failure_kind: outcome.failureKind, failure_code: outcome.failureCode } : {}),
+    ...(result.status === 'moved' ? { conversationSpaceChanged: true } : {}),
+    ...(item.runId ? { runId: item.runId } : {}),
+    turn_id: item.turnId, source_msg_id: item.msgId,
+    ...(!continueTurn ? { turn_end: true, terminal_status: terminalStatus } : {}),
+  });
+  if (continueTurn) return null;
+  return {
+    kind: 'completed', text, produced: [], outcome, persistedMsg,
+    ...(cancelled ? { aborted: true } : {}),
+    terminalStatus,
+  };
+}
+
 async function runActorTurnBody(
   state: CidState,
   w: WorkerState,
@@ -5566,12 +5647,15 @@ async function runActorTurnBody(
   coordinator: CoordinatorTurnContext,
   chatCollector: ProcessCollector,
 ): Promise<ActorTurnResult> {
-  // 目录相关资产集合在注入时赋值、回合收尾时算差集，跨分支共享。
-  let catalogRelevantIds: ReadonlySet<string> = new Set();
   const { uid, cid, actor } = w;
   const { processItems, lease: coordinatorLease } = coordinator;
   const sessionId = actorSessionId(cid, actor);
   const isCommander = actor.kind === "commander";
+  if (isCommander && item.conversationSpaceMove) {
+    const result = await applyConversationSpaceMove(state, w, item, item.conversationSpaceMove);
+    if (result) return result;
+  }
+  const kstarTaskSource = createKstarTaskSource(w, actor, item);
   // Per-conv subdir under the user's root workspace — keeps repeat
   // agent runs writing the same basename grouped together instead of
   // littering the root with `requirements-2.md / -3.md / ...`. Lazy:
@@ -5972,30 +6056,22 @@ async function runActorTurnBody(
   // process trail: prep/control-plane tools may precede hand_off_to, and that
   // brittle classification is what repeatedly recreated empty tail bubbles.
   let terminalHandoffCompleted = false;
-  // True only when the host's model-judged routing ACTUALLY opened a KStar
-  // task + projection for this turn's user message. The Commander hint must
-  // not claim tracked state that doesn't exist (see call site below).
-  let hostOpenedTaskThisTurn = false;
-  let hostOpenedRequirementId: string | undefined;
-  let hostForecastStarted = false;
   if (isCommander) {
     // 空间模式会话（kind=space_builder）：用户↔构建师的一对一引导对话。
     // 构建师不派活不写文件——零额外工具，数据全部走 Runtime injection 快照。
     const convKind = turnConversationKind || await getConversationKindSafe(uid, cid);
     turnConversationKind = convKind;
-    // 宿主在模型回合前为任务建立 KStar 状态与已确认投影，不依赖模型构造控制参数。
-    // 空间构建与非任务回合不写 KStar 状态。
+    // 任务分量判定属于主回复——Commander 在自己的思考里决定，
+    // 开/关任务经 kstar_task 工具在回合内执行。
     if (
       convKind !== "space_builder"
       && item.fromActorId === USER_ID
       && !item.internalControl
-      && process.env.COGSEED_KSTAR_HOST_ROUTING !== '0'
     ) {
       // 用户新消息到达：清除该会话的 pending 自动闭环。
-      // 之后 hostRouteTaskTurn 的 judge 判定 continuation 决定任务去留。
+      // 任务去留由模型在回合内经 kstar_task 决定。
       const { cancelAutoClose } = await import('../kstar/task-closure');
       await cancelAutoClose(uid, cid);
-      const routing = await hostRouteTaskTurn(uid, cid, item.sourceMessageText, item.msgId, turnSpaceId ?? turnProjectId, w.abortController.signal);
       if (w.abortController.signal.aborted) {
         await markInFlight(uid, cid, actor.id, false);
         emit(state, { type: 'turn_silent', cid, actor: actor.id, turn_id: item.turnId, source_msg_id: item.msgId });
@@ -6003,36 +6079,6 @@ async function runActorTurnBody(
           kind: 'completed', text: '', produced: [], outcome: { kind: 'silent' },
           persistedMsg: null, aborted: true, terminalStatus: 'cancelled',
         };
-      }
-      // The hint must reflect what the host ACTUALLY did. The old hint
-      // unconditionally claimed "the host has already tracked this task"
-      // while the routing judgement could silently no-op (parser/prompt
-      // contract mismatch) — so the Commander was told to skip
-      // upsert_state on a task that never existed, then its commit_forecast
-      // failed with "forecast proposal is required". Only advertise the
-      // tracked state when it is true.
-      hostOpenedTaskThisTurn = routing.openedTask;
-      hostOpenedRequirementId = routing.requirementId;
-      if (routing.requirementId) {
-        try {
-          const store = await import('../kstar/requirement-store');
-          const requirement = await store.readKstarRequirement(uid, routing.requirementId);
-          const task = requirement ? await store.readKstarTask(uid, requirement.taskId) : null;
-          if (requirement && task) {
-            _recordTaskRunKstarProvenance(state, {
-              taskId: task.id,
-              requirementId: requirement.id,
-              ...(requirement.projectionId ? { projectionId: requirement.projectionId } : {}),
-              ...(requirement.forecastId ? { forecastId: requirement.forecastId } : {}),
-              ...(requirement.wakeRequestId ? { wakeRequestId: requirement.wakeRequestId } : {}),
-            });
-          }
-        } catch (error) {
-          log.warn('kstar run provenance capture degraded', {
-            cid: maskId(cid),
-            error: logErrorRef(error),
-          });
-        }
       }
     }
     if (convKind === "space_builder") {
@@ -6070,6 +6116,8 @@ async function runActorTurnBody(
           _terminalHandoffObserverForTest?.();
         },
         item.receptionSourceActorId,
+        item.fromActorId === USER_ID && !item.internalControl && !receptionTurn,
+        kstarTaskSource.resolveSource,
       );
     }
     // skillList stays undefined for commander — every skill is globally
@@ -6181,6 +6229,10 @@ async function runActorTurnBody(
         ? authoredSkills
         : _appendSkillRefs(authoredSkills, selectedSkillRefs);
       extraTools = [buildSkillSearchTool(uid)];
+      if (item.runId) {
+        const provenance = await _kstarForecastProvenance(uid, cid, skillList);
+        extraTools.push(buildKstarForecastTool({ uid, cid, runId: item.runId, actorId: agent.agent_id, turnId: item.turnId, ...provenance }));
+      }
     }
   }
 
@@ -6194,16 +6246,9 @@ async function runActorTurnBody(
   let recallFallback: RecallFallbackInfo | undefined;
   // 收尾时为画像注入逐条记录 channel='profile_memory' 的 InjectionReceipt。
   let recallProfileMemory: Array<{ id: string; source: string; version: string }> = [];
-  // 授权块、画像块与目录文本在目录建成后合为一个 <asset-context> 块。
-  let recallAuthorizedBlock = '';
   let recallProfileBlock = '';
   let recallAnswerEvidence: OntologyAnswerEvidenceBundle | undefined;
   let recallTaskGoal = '';
-  let taskOntologyBlock = '';
-  let taskOntologyReadRefs: Array<{
-    moduleId: string; recordId: string; recordVersion: number;
-    kind: 'assertion' | 'rule'; sourceKind: 'user' | 'candidate' | 'legacy';
-  }> = [];
   // Commander-granted assets actually injected into a delegated turn, kept for
   // the same usage ledger the Commander injection uses (outcome 'dispatched').
   let dispatchedUsage: Array<{ assetId: string; assetVersion: string }> = [];
@@ -6217,11 +6262,40 @@ async function runActorTurnBody(
   let turnReuseReceiptPrepared = false;
   if (!cliAgent) {
     // Trusted inbound A2A reception: the commander's automatic Recall/asset
-    // context (authorized assets, profile assets, catalog, experience catalog,
-    // reuse receipts, KStar lifecycle reads) is receiver-private host context
+    // context (authorized assets, profile assets, catalog, reuse receipts,
+    // KStar lifecycle reads) is receiver-private host context
     // and must not be injected into a visitor-visible prompt.
     if (isCommander && !receptionTurn) {
       try {
+        // D10: one run pins one execution loop. joint-v1 defers the automatic
+        // Recall prefetch so the first model dispatch is not blocked by it; the
+        // Commander's in-loop search_ability_assets / ontology tools serve
+        // retrieval instead. Committed/user-confirmed projections still render.
+        const { readConversationExecutionRoute } = await import('../kstar/execution-route-store');
+        const { decideTurnRecallPrefetch } = await import('../kstar/task-route');
+        const routeResolution = await readConversationExecutionRoute(uid, cid);
+        // D03: the host validates the turn kind before spending the prefetch.
+        // No model call is added: the proposal is absent here and the
+        // deterministic light-turn check is deliberately conservative
+        // (greeting/thanks only, never a request with an attachment).
+        const prefetchDecision = decideTurnRecallPrefetch({
+          executionRoute: routeResolution.route,
+          entry: 'commander_text',
+          userText: String(item.sourceMessageText || item.llmPayload || ''),
+          ...(turnAttachmentMetadata.attachmentTypes.length
+            ? { attachmentKinds: turnAttachmentMetadata.attachmentTypes }
+            : {}),
+        });
+        const deferRecallPrefetch = !prefetchDecision.prefetch;
+        if (deferRecallPrefetch) {
+          log.info('kstar turn defers automatic recall prefetch', {
+            cid: maskId(cid),
+            route: routeResolution.route,
+            routeSource: routeResolution.source,
+            turnKind: prefetchDecision.turn,
+            reason: prefetchDecision.reason,
+          });
+        }
         // 同一任务只产生一次权威能力资产选择。未显式携带 committedProjectionId 时，
         // 从当前 requirement 的 lifecycle 读取 confirmed projection 并注入 Commander。
         // 无投影或投影无效时，buildRecallTurnPromptContext 回退 automatic projection。
@@ -6252,7 +6326,7 @@ async function runActorTurnBody(
             : {}),
           ...(committedProjectionId ? { committedProjectionId } : {}),
           ...(item.forecastId ? { forecastId: item.forecastId } : {}),
-        });
+        }, deferRecallPrefetch ? { deferAutomaticRetrieval: true } : {});
         // 回退事实与本轮是否带入资产无关：空回退也要让用户知道确认投影未生效。
         if (committedProjectionId && recallContext.committedFallbackReason) {
           recallFallback = { projectionId: committedProjectionId, reason: recallContext.committedFallbackReason };
@@ -6261,7 +6335,6 @@ async function runActorTurnBody(
         // 授权块与画像块暂存，等目录建成后合成单一 <asset-context>，不在此处重复追加。
           recallCitations = recallContext.citations;
           recallProfileMemory = recallContext.profileMemoryEntries ?? [];
-          recallAuthorizedBlock = recallContext.authorizedAssetsBlock ?? '';
           recallProfileBlock = recallContext.profileAssetsBlock ?? '';
           const currentTaskText = String(item.sourceMessageText || item.llmPayload || '').trim();
           const validationTaskText = [
@@ -6301,142 +6374,78 @@ async function runActorTurnBody(
             // receipt 落库失败不阻断回合——只是这次不产生迁移凭证。
           }
         }
-        try {
-          const { buildTaskOntologyContext } = await import('../cognition/ontology/task-context');
-          const ontology = await buildTaskOntologyContext({
-            userId: uid,
-            taskText,
-            context: {
-              taskText,
-              ...(recallTaskGoal ? { purpose: recallTaskGoal } : {}),
-              agentId: actor.id,
-              ...(turnProjectId ? { projectId: turnProjectId } : {}),
-              ...(turnSpaceId ? { workspaceId: turnSpaceId } : {}),
-              ...(turnConversationKind ? { conversationKind: turnConversationKind } : {}),
-              ...(turnAttachmentMetadata.attachmentTypes.length
-                ? { fileKinds: turnAttachmentMetadata.attachmentTypes } : {}),
-            },
-            ...(recallTaskGoal ? { purpose: recallTaskGoal, topicQuery: recallTaskGoal } : {}),
-            injectedAssetIds: recallCitations.map(citation => citation.assetId),
-          });
-          taskOntologyBlock = ontology.promptBlock;
-          taskOntologyReadRefs = ontology.readRefs;
-          if (ontology.errorCode) log.warn(`task ontology context unavailable code=${ontology.errorCode} cid=${cid}`);
-        } catch (error) {
-          log.warn(`task ontology context failed cid=${cid}: ${(error as Error).message}`);
-        }
+        // 本体预注入已退役（判断 7）：检索走环内 cognition_ontology_query，
+        // 读取回执由该工具在正文进入上下文时记录。
       } catch (error) {
         log.warn(`Recall prompt injection failed cid=${cid}: ${(error as Error).message}`);
       }
-        // 目录提示用于发现未注入的可用资产；选择仍由模型负责，提示构建使用 TTL 缓存。
-      let catalogText = '';
-      try {
-        const { assetCatalogForPromptWithRelevance } = await import('../recall/asset-catalog-hint');
-        // 目录带当轮相关度（★标记+排序）：
-        // 复用上面 recallContext 同源的当轮任务文本。
-        // 场景因子：会话的项目/空间归属（回合顶部解析、会话级
-        // 冻结）传进目录排序——命中 spaceId===turnSpaceId 或
-        // scopePolicy.{projectIds,workspaceIds} 的资产给正分；两者都缺省时该因子
-        // 整体缺席（≠0 分），排序行为接近现状。
-        // 注入块已带入的资产（committed/模型自选/画像镜像）
-        // 在目录行尾标注 [attached]——目录保持可用全集语义但不再对已注入内容
-        // 装作未知，模型不必重复翻找已到手的东西。
-        const attachedAssetIds = new Set<string>([
-          ...recallCitations.map((citation) => citation.assetId),
-          ...recallProfileMemory.map((entry) => entry.id),
-        ]);
-        const catalog = await assetCatalogForPromptWithRelevance(uid, cid, Date.now(), String(item.sourceMessageText || item.llmPayload || ''), {
-          ...(turnProjectId ? { turnProjectId } : {}),
-          ...(turnSpaceId ? { turnSpaceId } : {}),
-        }, actor.id, item.turnId, attachedAssetIds);
-        catalogText = catalog.text;
-        if (catalogText) {
-          const { recordCatalogObservations } = await import('../recall/catalog-observation');
-          await recordCatalogObservations(uid, { turnId: item.turnId, cid, stage: 'prompt_included', assets: catalog.shown });
+
+      // 判断 7 的普通回合补充：只给本轮适用规则的指针，正文与读取回执仍由
+      // cognition_ontology_query 产生；自动投影被 joint-v1 跳过时同样可用。
+      // 续跑/恢复挂起任务时（如用户切回主智能体仅发“你好/继续”），把活跃任务目标与
+      // 挂起账本指令一并纳入匹配上下文，避免期间新增的认知规则在续跑回合失明。
+      let rulePointerBlock = '';
+      let semanticRulePointerBlock = '';
+      if (item.fromActorId === USER_ID) {
+        try {
+          const { selectApplicableRulePointersWithSemantic, renderRulePointerLines } =
+            await import('../cognition/ontology/rule-pointers');
+          const rawRuleTurnText = String(item.sourceMessageText || item.llmPayload || '').trim();
+          const ledgerResumeText = await readState(uid, cid)
+            .then((sf) => String(sf?.orchestration_ledger?.resume_instruction || '').trim().slice(0, 1_000))
+            .catch(() => '');
+          const resumedContextParts = [recallTaskGoal, ledgerResumeText]
+            .filter((part) => Boolean(part) && !rawRuleTurnText.includes(part));
+          const rulePointerTurnText = [rawRuleTurnText, ...resumedContextParts].filter(Boolean).join('\n');
+          const selection = await selectApplicableRulePointersWithSemantic(
+            uid,
+            rulePointerTurnText,
+            {
+              ...(turnProjectId ? { projectId: turnProjectId } : {}),
+              ...(turnSpaceId ? { workspaceId: turnSpaceId } : {}),
+            },
+          );
+          rulePointerBlock = renderRulePointerLines(selection);
+          semanticRulePointerBlock = selection.semanticPointers.length
+            ? renderRulePointerLines({ pointers: selection.semanticPointers })
+            : '';
+          if (rulePointerBlock || semanticRulePointerBlock) {
+            log.debug('commander rule pointers injected', {
+              cid: maskId(cid), rules: selection.pointers.length,
+              semanticRules: selection.semanticPointers.length, truncated: selection.truncated,
+            });
+          }
+        } catch (error) {
+          log.warn(`rule pointer injection failed cid=${cid}: ${(error as Error).message}`);
         }
-        catalogRelevantIds = catalog.relevantIds;
-      } catch {
-        // 目录块拿不到不影响回合。
       }
 
-      // 授权资产/画像/目录合成单一 <asset-context>
-      // 块一次追加——选择分层与通道记账原样不动；目录建失败时授权/画像子区
-      // 照常合成。经验目录块保持并列，不并入本块。
+      // 判断 7：知识检索不预注入。授权资产只留指针（本体记录用 recordId，技能用 skill id，
+      // 过滤已退役无本体归位的旧 aa-* 避免模型查库必报 not_found），正文由模型用环内工具取。
       try {
-        const { composeAssetContextBlock } = await import('../recall/prompt-injection');
+        const { composeAssetContextBlock, formatKnowledgePointerLines } = await import('../recall/prompt-injection');
+        const knowledgePointers = recallCitations.length
+          ? formatKnowledgePointerLines(recallCitations, 12)
+          : '';
         const assetContext = composeAssetContextBlock({
-          ...(recallAuthorizedBlock ? { authorized: recallAuthorizedBlock } : {}),
+          ...(knowledgePointers ? { pointers: knowledgePointers } : {}),
+          ...(rulePointerBlock ? { rulePointers: rulePointerBlock } : {}),
+          ...(semanticRulePointerBlock ? { semanticRulePointers: semanticRulePointerBlock } : {}),
           ...(recallProfileBlock ? { profile: recallProfileBlock } : {}),
-          ...(catalogText ? { catalog: catalogText } : {}),
         });
         if (assetContext) systemPrompt = `${systemPrompt}\n\n${assetContext}`;
       } catch (error) {
         // 合成失败时回退旧形态直接拼接，注入不丢。
         log.warn(`asset context compose failed cid=${cid}: ${(error as Error).message}`);
-        if (recallAuthorizedBlock || recallProfileBlock) {
-          systemPrompt = `${systemPrompt}\n\n${[recallAuthorizedBlock, recallProfileBlock].filter(Boolean).join('\n\n')}`;
-        }
-        if (catalogText) systemPrompt = `${systemPrompt}\n\n${catalogText}`;
+        if (recallProfileBlock) systemPrompt = `${systemPrompt}\n\n${recallProfileBlock}`;
+        if (rulePointerBlock) systemPrompt = `${systemPrompt}\n\n${rulePointerBlock}`;
+        if (semanticRulePointerBlock) systemPrompt = `${systemPrompt}\n\n${semanticRulePointerBlock}`;
       }
 
-      // 本体背景是独立兄弟块：不进入 <asset-context>，也不进资产 citations /
-      // reuse refs。只有真正拼进 systemPrompt 后才登记本体读取回执。
-      if (taskOntologyBlock) {
-        systemPrompt = `${systemPrompt}\n\n${taskOntologyBlock}`;
-        if (taskOntologyReadRefs.length) {
-          try {
-            const { recordOntologyQueryReadReceipt } = await import('../cognition/ontology/query-receipt');
-            await recordOntologyQueryReadReceipt(uid, item.turnId, taskOntologyReadRefs);
-          } catch (error) {
-            log.warn(`task ontology read receipt failed cid=${cid}: ${(error as Error).message}`);
-          }
-        }
-      }
-
-      // 任务经验与资产目录并列追加，集合和过滤语义独立。
-      // 清单只给单行条目，正文由模型通过 read_task_experience 读取；
-      // 清单读取失败不阻断回合。
-      try {
-        const { experienceCatalogForPrompt } = await import('../recall/experience-catalog-hint');
-        // 挂载集（@ 带入的经验集引用）作为第 5 参传入：清单据此对「已挂载但
-        // 本轮被拦」的经验各写一条 omitted 回执，不传则该路
-        // 径静默缺失——读取失败不阻塞回合，与清单本身同一条降级线。
-        let experienceMounted: { taskRunId?: string; experienceIds: string[] } | undefined;
-        try {
-          const { listExperienceSetReferences } = await import('../recall/experience-reference');
-          const refs = await listExperienceSetReferences(uid, cid);
-          const mountedIds = [...new Set(refs.flatMap((ref) => ref.experienceIds ?? []))];
-          if (mountedIds.length) experienceMounted = { experienceIds: mountedIds };
-        } catch {
-          // 挂载集读不到只影响 omitted 回执，不影响清单。
-        }
-        const experienceCatalog = await experienceCatalogForPrompt(
-          uid,
-          cid,
-          Date.now(),
-          String(item.sourceMessageText || item.llmPayload || ''),
-          experienceMounted,
-          {
-            agentId: actor.id,
-            ...(turnSpaceId ? { workspaceId: turnSpaceId } : {}),
-          },
-        );
-        if (experienceCatalog) systemPrompt = `${systemPrompt}\n\n${experienceCatalog}`;
-      } catch {
-        // 经验清单拿不到不影响回合。
-      }
-
-      // Layer 1 routing uplift: deterministic task-intent detection adds an
-      // advisory hint so an ordinary user request is not silently skipped.
-      // Advisory only — no state writes. The world model owns governance
-      // (task/projection/forecast all host-side), so the hint only informs
-      // the Commander that the task is tracked; it never instructs a
-      // kstar_control call (that tool no longer exists for the Commander).
-      if (item.fromActorId === USER_ID) {
-        const { taskIntentHint } = await import('../kstar/task-intent');
-        const hint = taskIntentHint(item.sourceMessageText, { hostOpenedTask: hostOpenedTaskThisTurn });
-        if (hint) systemPrompt = `${systemPrompt}\n\n${hint}`;
-      }
+      // 本体背景与经验清单预注入已退役（判断 7）：知识取数一律走环内工具，
+      // 读取回执由工具在正文进入模型上下文时记录。
+      // 入口零宿主判断（用户已拍板）：用户消息不再追加任何宿主侧
+      // 任务判定提示，开不开任务完全由模型自己决定。
     } else if (item.dispatchedAssetIds?.length && !receptionTurn) {
       // Commander-granted assets only — no host-side Recall selection.
       try {
@@ -7166,7 +7175,11 @@ async function runActorTurnBody(
           (cliAgent.runtime.kind === "cli" || cliAgent.runtime.kind === "p3394-gateway")
           ? cliAgent.runtime.cli
           : "";
-        errText = t("cli_agent.run_failed_detail", {
+        // 超时与崩溃分开说：跑满本回合上限被停时，用户该做的是拆小任务/
+        // 重试，不是去查 CLI 有没有登录。文案映射单独成模块（无依赖），
+        // 免得被 vi.mock 掉 turn runner 的用例连坐成 cli_exception。
+        const { gatewayFailureMessageKey } = await import("../p3394_bridge/gateway-failure-copy");
+        errText = t(gatewayFailureMessageKey(cliOut.error), {
           name: cliAgent.name || failedCli,
           cli: failedCli,
         });
@@ -7392,21 +7405,6 @@ async function runActorTurnBody(
         onResolvedRuntime: (runtime: ChatResolvedRuntime) => {
           if (isCommander) {
             commanderResolvedRuntime = runtime;
-            if (hostOpenedRequirementId && !hostForecastStarted) {
-              hostForecastStarted = true;
-              const requirementId = hostOpenedRequirementId;
-              void import('../kstar/auto-forecast').then(({ autoForecastForRequirement }) => (
-                autoForecastForRequirement(uid, cid, requirementId, {
-                  allowedToolNames: new Set(runtime.toolNames),
-                })
-              )).catch((error) => {
-                log.warn('kstar auto-forecast async degraded', {
-                  cid: maskId(cid),
-                  requirementId,
-                  error: (error as Error).message,
-                });
-              });
-            }
           }
           turnExecMeta = {
             provider: runtime.providerId,
@@ -7444,8 +7442,8 @@ async function runActorTurnBody(
         onArtifactCreated,
         executionLifecycle,
         onSkillAdvertised: (id, sys) => skillBuffer.recordAdvertised(id, sys),
-        onSkillInvoked: (id, sys, trig) =>
-          skillBuffer.recordInvoked(id, sys, trig),
+        onSkillInvoked: (id, sys, trig, evidence) =>
+          skillBuffer.recordInvoked(id, sys, trig, evidence),
         cacheRetention: "short",
         abortSignal: w.abortController.signal,
         ...turnExecutionPolicy,
@@ -7462,7 +7460,8 @@ async function runActorTurnBody(
         // workers) get no steer — the user can't address a worker, and their
         // synthetic queue is empty anyway.
         ...(item.nested ? {} : {
-          drainSteer: () => drainSteerInto(w, actor, item.runId),
+          drainSteer: () => drainSteerInto(w, actor, item.runId,
+            isCommander ? kstarTaskSource.retainSteer : undefined),
         }),
         ...(turnToolExtraRoots.length
           ? { extraRoots: turnToolExtraRoots }
@@ -7638,7 +7637,14 @@ async function runActorTurnBody(
             // 只在思考文本造成真正段落截断前 flush。usage/runtime 等收尾事件不能
             // 把最终段再次写进过程轨迹，否则重放会与正文重复。
             if (text) flushTextSegmentForPersist();
-            chatCollector.feed({ type: "progress", text: text || "" });
+            // 保留 origin/event：投影器据此区分模型思考与宿主状态行
+            // （context/compaction 等），状态行不得落盘成 reasoning。
+            chatCollector.feed({
+              type: "progress",
+              text: text || "",
+              ...((ev as { origin?: string }).origin === "thinking" ? { origin: "thinking" as const } : {}),
+              ...(event ? { event } : {}),
+            });
           } else if (ev.type === "event") {
             const event = processEventForPersistence(
               (ev as { event?: unknown }).event,
@@ -8464,20 +8470,39 @@ async function runActorTurnBody(
       };
     }
     const tailProcessItems = processItems.slice(segState.processStart);
-    const persistedRecallCitations: RecallMessageCitation[] = (
-      !outcome.failureKind && !errText && !aborted
-        ? recallCitations
-        : []
-    ).map((citation) => ({
-      asset_id: citation.assetId,
-      title: citation.title,
-      type: citation.type,
-      version: citation.version,
-      scope: citation.scope,
-      projection_id: citation.projectionId,
-      ...(citation.forecastId ? { forecast_id: citation.forecastId } : {}),
-      ...(citation.matchScore !== undefined ? { match_score: citation.matchScore } : {}),
-      match_method: citation.matchMethod,
+    const visibleRecallCitations = !outcome.failureKind && !errText && !aborted ? recallCitations : [];
+    const citationHomes = await import('../cognition/citation-homes');
+    const persistedRecallCitations: RecallMessageCitation[] = await Promise.all(visibleRecallCitations.map(async (citation) => {
+      // 实时消息与历史消息同一口径：缺归属的记录在落盘前补一次，直播卡
+      // 不再回退到旧 type/scope 文案。
+      const resolved = citation.home
+        ? { home: citation.home, homeLabel: citation.homeLabel, title: citation.homeTitle }
+        : citationHomes.resolveCitationHome(uid, citation.assetId);
+      const homeKind = citation.homeKind
+        ?? (resolved?.home === 'skill' ? 'bundle'
+          : resolved?.homeLabel === '本体·规则' ? 'rule'
+            : resolved?.homeLabel === '本体·模板包' ? 'bundle' : 'assertion');
+      return {
+        asset_id: citation.assetId,
+        ...(citation.recordId || resolved?.recordId
+          ? { record_id: citation.recordId ?? resolved?.recordId }
+          : {}),
+        title: citation.title,
+        type: citation.type,
+        version: citation.version,
+        scope: citation.scope,
+        projection_id: citation.projectionId,
+        ...(citation.forecastId ? { forecast_id: citation.forecastId } : {}),
+        ...(citation.matchScore !== undefined ? { match_score: citation.matchScore } : {}),
+        match_method: citation.matchMethod,
+        ...(resolved ? {
+          home: resolved.home,
+          home_label: resolved.homeLabel,
+          home_kind: homeKind,
+          home_id: citation.homeId ?? citation.assetId,
+          home_title: resolved.title ?? citation.title,
+        } : {}),
+      };
     }));
     const persistedRecallFallback = !outcome.failureKind && !errText && !aborted ? recallFallback : undefined;
       // While dispatched actors are pending, this is an interim answer.
@@ -8596,17 +8621,7 @@ async function runActorTurnBody(
         log.warn(`Recall usage persistence partially failed cid=${cid} failed=${failedUsageWrites.length}`);
       }
       const { recordInjectionReceipt } = await import('../recall/injection-receipt');
-      // 「为什么排前」拆解随回执留痕：拆解只出自当轮目录
-      // 构建的那一次 rankAssets（asset-catalog-hint 按 userId+cid 记住的
-      // ranked 视图，见上方 catalog 调用同键）——这里查表透传，不在写侧
-      // 重算（排序唯一处）。资产不在当轮 ranked 视图里时不带 ranking，
-      // 读取侧（recall.catalog.ranking）按 explainable:false 如实说
-      // 「没有记录」，不编造。
-      const { lastCatalogRankedForTurn } = await import('../recall/asset-catalog-hint');
-      const { explainRanking } = await import('../recall/asset-ranking');
-      const rankedThisTurn = lastCatalogRankedForTurn(uid, cid, item.turnId);
       await Promise.allSettled(persistedRecallCitations.map((citation) => {
-        const rankedRow = rankedThisTurn.get(String(citation.asset_id || ''));
         return recordInjectionReceipt(uid, {
           assetId: citation.asset_id,
           assetVersion: citation.version,
@@ -8616,7 +8631,6 @@ async function runActorTurnBody(
           boundary: 'real',
           status: 'injected',
           channel: 'projection',
-          ...(rankedRow ? { ranking: explainRanking(rankedRow) } : {}),
         });
       }));
     }
@@ -8647,35 +8661,6 @@ async function runActorTurnBody(
         });
       } catch (error) {
         log.warn(`Recall profile-memory persistence failed cid=${cid} error=${(error as Error).message}`);
-      }
-    }
-        // 目录标了相关但本回合未注入、读取或派发的资产，各记 omitted/catalog_hint
-        // 回执；时间线呈现该差集，不替模型作选择。
-    if (catalogRelevantIds.size > 0) {
-      try {
-        const usedThisTurn = new Set<string>(persistedRecallCitations.map((citation) => String((citation as { asset_id?: string }).asset_id || (citation as { assetId?: string }).assetId || '')));
-        for (const grant of dispatchedUsage) usedThisTurn.add(grant.assetId);
-        const { listInjectionReceipts, recordInjectionReceipt } = await import('../recall/injection-receipt');
-        for (const receipt of await listInjectionReceipts(uid, item.turnId)) {
-          // 派发使用的回执形态是 status='dispatched' + channel='projection'
-          //（channel 枚举里没有 'dispatched'，此前拿它当 channel 比较恒假——
-          // 被 commander 派给 agent 实际用了的 ★ 资产仍被误记「相关而未用」）。
-          if (receipt.status === 'dispatched' || (receipt.status === 'injected' && receipt.channel === 'agent_read')) {
-            usedThisTurn.add(String(receipt.assetId));
-          }
-        }
-        const unused = [...catalogRelevantIds].filter((assetId) => !usedThisTurn.has(assetId));
-        await Promise.allSettled(unused.map((assetId) => recordInjectionReceipt(uid, {
-          assetId,
-          assetVersion: '0',
-          taskRunId: item.turnId,
-          messageId: persistedMsg.id,
-          boundary: 'real',
-          status: 'omitted',
-          channel: 'catalog_hint',
-        })));
-      } catch {
-        // 审计是增强：写不进不影响回合。
       }
     }
       // 派发资产按回合统一结算；匿名 worker 没有持久化消息，不能依赖 visible 分支。
@@ -8824,6 +8809,7 @@ async function runActorTurnBody(
       cid,
       aid: actor.kind === "commander" ? null : actor.id,
       turn_id: persistedMsg.id,
+      task_run_id: item.turnId,
       msg_ids: [persistedMsg.id],
       errText: errText || undefined,
       aborted,
@@ -8844,10 +8830,25 @@ async function runActorTurnBody(
   if (actor.kind === "agent" && !resumeAfterHandback && !resumeAfterForm) {
     try {
       const currentLedger = await readState(uid, cid);
-      const sourceTool = currentLedger.orchestration_ledger?.source_tool;
+      const activeLedger = currentLedger.orchestration_ledger;
+      const sourceTool = activeLedger?.source_tool;
       if (sourceTool === "dispatch_to" || sourceTool === "run_worker") {
         const ledger = await takeOrchestrationLedgerForAgent(uid, cid, actor.id);
         if (ledger) resumeAfterAgent = { ledger, agentResult: workingText };
+      } else if (
+        sourceTool === "hand_off_to"
+        && errText
+        && activeLedger?.status === "waiting_for_agent"
+        && activeLedger.owner_agent_id === actor.id
+      ) {
+        // Sync handed-off subagent failure back to the orchestration ledger so
+        // Commander never misreports the handoff as still pending approval.
+        await markOrchestrationInterrupted(
+          uid,
+          cid,
+          `Handed-off agent ${actor.name || actor.id} failed: ${errText}`,
+          actor.id,
+        );
       }
     } catch (err) {
       log.warn(
@@ -8944,6 +8945,39 @@ async function runActorTurnBody(
       (errText ? ` err=${errText}` : "") +
       (aborted ? " aborted=1" : ""),
   );
+
+  // 跳环审计（非阻塞）：用户直发的命令官回合确实做了可验证工作，却没有
+  // 开/收 KSTAR、也没有遗留开放环时，记录一条审计供任务复盘轨迹查看。
+  // 只记录，不拦截回复、不改任务状态。
+  if (
+    isCommander
+    && item.fromActorId === USER_ID
+    && !item.internalControl
+    && !item.tap
+    && !item.nested
+    && !aborted
+    && !errText
+    && !turnFailureKind
+  ) {
+    const toolSignals = collectKstarToolSignals(processItems);
+    const reportedToolCalls = Number(agentRunTimingData?.tool_calls);
+    void auditSkippedKstarTurn({
+      userId: uid,
+      conversationId: cid,
+      turnId: item.turnId,
+      actorId: actor.id,
+      ...(item.msgId ? { sourceMessageId: item.msgId } : {}),
+      ...(item.sourceMessageText ? { userText: item.sourceMessageText } : {}),
+      toolCalls: Number.isFinite(reportedToolCalls) && reportedToolCalls > 0
+        ? reportedToolCalls
+        : toolSignals.toolCalls,
+      toolNames: toolSignals.toolNames,
+      producedFiles: turnFinalCandidates,
+      finalTextChars: workingText.trim().length,
+    }).catch((err) => {
+      log.warn(`kstar skip audit failed cid=${cid} turn=${item.turnId}: ${(err as Error).message}`);
+    });
+  }
 
   // 状态由**记录**决定，不由模型的话决定：模型可以自称 waiting_input，但若这条
   // 等待所依据的唤醒请求已经有结论（approved/executed/rejected/expired），那这个
@@ -9831,30 +9865,12 @@ async function guardKstarPrivilegedDispatch(
     );
   }
   if (!lifecycle.requirement.forecastId) {
-    // The world model owns prediction: forecast is generated by the host
-    // (auto-forecast over the committed projection knowledge). It is
-    // advisory for execution gating — if generation failed (model
-    // unavailable, no candidates), the dispatch still proceeds rather than
-    // demanding a kstar_control call the Commander no longer has.
-    try {
-      const { markMissingForecastForExecution } = await import('../kstar/auto-forecast');
-      await markMissingForecastForExecution(
-        state.uid,
-        lifecycle.requirement.id,
-        'auto-forecast unavailable before dispatch',
-      );
-    } catch (error) {
-      log.warn('kstar missing forecast marker failed', {
-        cid: maskId(state.cid),
-        requirementId: lifecycle.requirement.id,
-        error: logErrorRef(error),
-      });
-    }
-    log.warn('kstar execution without forecast record (auto-forecast unavailable)', {
+    // 预测是环内思考的一部分，不是 dispatch 门：这里不再同步写 skipped 标记，
+    // 也不阻塞；任务/需求/投影 provenance 照常返回。
+    log.warn('kstar execution without a pre-action forecast record yet', {
       cid: maskId(state.cid),
       requirementId: lifecycle.requirement.id,
     });
-    return { provenance: {} };
   }
   const provenance = {
     ...(lifecycle.task?.id ? { taskId: lifecycle.task.id, logicalRunId: lifecycle.task.id } : {}),
@@ -11955,444 +11971,6 @@ function _toolError(error: string): { content: string; isError: true } {
 
 
 /**
- * The host opens a detected task and confirms its projection before the model
- * turn; routing does not rely on the Commander constructing control payloads.
- * The forecast guard still governs privileged execution. Greetings, status and
- * trivia write no task state, and an already-open task is not duplicated.
- */
-/** Parse the Commander's routing judgement in tagged or bare JSON form.
- *  Also accept {"kstar-judge":{...}} and {"kstar_judge":{...}} wrappers.
- *  Return null when the verdict is absent or malformed. */
-export function parseContinuationJudgement(text: string | undefined): { isTask: boolean; continuation: boolean } | null {
-  const raw = String(text || '').trim();
-  const tagged = raw.match(/<kstar-judge>\s*([\s\S]*?)\s*<\/kstar-judge>/);
-  const payload = (tagged ? tagged[1] : raw).trim();
-  const jsonStart = payload.search(/[{[]/);
-  if (jsonStart < 0) return null;
-  const candidate = payload.slice(jsonStart);
-  // Trim trailing prose (e.g. "Sure: {...} here.") by progressively cutting
-  // the suffix until the prefix parses as JSON; the first successful parse
-  // is authoritative.
-  for (let end = candidate.length; end > 0; end -= 1) {
-    try {
-      const parsed = JSON.parse(candidate.slice(0, end)) as Record<string, unknown>;
-      const value = unwrapRoutingJudgement(parsed);
-      if (!value || typeof value.is_task !== 'boolean') continue;
-      return {
-        isTask: value.is_task,
-        continuation: value.continuation === true,
-      };
-    } catch {
-      /* keep trimming */
-    }
-  }
-  return null;
-}
-
-/** Peel model-output wrappers off a routing judgement object. Accepts the
- *  canonical flat `{is_task, continuation}` and the wrapped
- *  `{"kstar-judge": {...}}` / `{"kstar_judge": {...}}` shapes. */
-function unwrapRoutingJudgement(parsed: Record<string, unknown>): { is_task?: unknown; continuation?: unknown } | null {
-  if (typeof parsed.is_task === 'boolean') return parsed;
-  for (const key of ['kstar-judge', 'kstar_judge', 'judge', 'routing']) {
-    const nested = parsed[key];
-    if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
-      const candidate = nested as Record<string, unknown>;
-      if (typeof candidate.is_task === 'boolean') return candidate;
-    }
-  }
-  return null;
-}
-
-export interface ModelRoutingVerdict {
-  isTask: boolean;
-  continuation: boolean;
-}
-
-const ROUTING_JUDGE_PROMPT = [
-  'You are the routing judge for a single user message.',
-  'Decide whether the message is a real task, and (when a tracked task is open) whether it CONTINUES that task or starts a NEW one.',
-  'Reply with EXACTLY one <kstar-judge>{"is_task":true|false,"continuation":true|false}</kstar-judge> block and nothing else around it.',
-  'is_task=false for greetings, thanks, acknowledgements, status questions, and small talk.',
-  'continuation=true when the message refines/follows-up/corrects the open task ("这个报告再加一节"); continuation=false when it is a different request while an older task exists ("帮我写个 Python 脚本" while a report task is open).',
-  'A task does not need a strong verb: "帮我看看这个文件哪里不对" is a task.',
-].join('\n');
-
-/**
- * Why the routing judge produced no verdict.
- *
- * `unavailable` is a by-design state (no model configured): routing simply is
- * not possible, and it is not an anomaly.
- * `failed` is an anomaly — a timeout, runner error, unparsable output, or a
- * throw on the way in. The caller must not treat it as "not a task": the
- * message may well have been one, and swallowing that silently is how a task
- * loses its governance with nothing recorded.
- */
-type ModelRoutingJudgeOutcome =
-  | { status: 'verdict'; verdict: ModelRoutingVerdict }
-  | { status: 'cancelled' }
-  | { status: 'unavailable' }
-  | { status: 'failed'; reason: 'timeout' | 'runner_error' | 'unparsable' | 'exception' };
-
-/**
- * Model-judged routing (mixed deterministic + model): for any non-trivial
- * user message, a dedicated model request (NOT the busy commander turn — a bus
- * enqueue would deadlock because the current turn holds the queue) judges
- * whether the message is a task and, when one is open, whether it continues
- * it. Returns a discriminated outcome so the caller can tell "the model said
- * no" apart from "we never got an answer".
- *
- * The shared model client owns cancellation, the first-content wait and the
- * stream idle watchdog; there is no separate total wall-clock ceiling. Calling
- * runner.run directly here used to bypass those guards and the user's Stop.
- * A cancelled judge must never open a task or start the Commander model call.
- */
-async function judgeModelRouting(
-  uid: string,
-  cid: string,
-  newMessage: string,
-  openRequirement?: { requirementId: string; goalText: string },
-  signal?: AbortSignal,
-): Promise<ModelRoutingJudgeOutcome> {
-  if (signal?.aborted) return { status: 'cancelled' };
-  if (_hostRoutingJudgeForTest) {
-    const verdict = await _hostRoutingJudgeForTest(newMessage, openRequirement);
-    return verdict ? { status: 'verdict', verdict } : { status: 'failed', reason: 'runner_error' };
-  }
-  // A0 instrumentation: the judge sits on the critical path (the main turn
-  // cannot start until the verdict lands), yet it previously logged only a
-  // total. Split it so the cost model is measurable before optimising:
-  //   auth   — dynamic import + configured-model check
-  //   run    — shared model client preflight + provider round trip; its own
-  //            logs retain the build/provider breakdown
-  const startedAt = Date.now();
-  let authMs = 0;
-  let runMs = 0;
-  try {
-    const authStartedAt = Date.now();
-    const { hasConfiguredModelForUser } = await import('../auth');
-    if (!hasConfiguredModelForUser(uid).configured) {
-      log.warn('kstar model routing skipped: no configured model', { cid: maskId(cid) });
-      return { status: 'unavailable' };
-    }
-    authMs = Date.now() - authStartedAt;
-    const { streamChatWithModel } = await import('../../model/client');
-    const runStartedAt = Date.now();
-    let text = '';
-    let error: string | undefined;
-    let timedOut = false;
-    for await (const event of streamChatWithModel({
-      sessionId: `kstar-routing-${cid}`,
-      userId: uid,
-      systemPrompt: ROUTING_JUDGE_PROMPT,
-      disableTools: true,
-      ephemeralSession: true,
-      skillList: [],
-      message: JSON.stringify({
-        newMessage: String(newMessage || '').slice(0, 2_000),
-        ...(openRequirement ? { openTaskGoal: String(openRequirement.goalText).slice(0, 1_000) } : {}),
-      }),
-      thinkingLevel: 'off',
-      cacheRetention: 'none',
-      abortSignal: signal,
-    })) {
-      if (signal?.aborted || event.aborted) return { status: 'cancelled' };
-      if (event.type === 'final') text = event.text || '';
-      if (event.type === 'error') {
-        error = event.text || 'routing model failed';
-        timedOut = event.failureCode === 'idle_timeout' || event.failureCode === 'provider_no_first_event';
-      }
-    }
-    runMs = Date.now() - runStartedAt;
-    if (signal?.aborted) return { status: 'cancelled' };
-    if (error) {
-      log.warn('kstar model routing runner failed', {
-        cid: maskId(cid),
-        error,
-        auth_ms: authMs,
-        run_ms: runMs,
-        total_ms: Date.now() - startedAt,
-      });
-      return { status: 'failed', reason: timedOut ? 'timeout' : 'runner_error' };
-    }
-    const verdict = parseContinuationJudgement(text);
-    if (!verdict) {
-      log.warn('kstar model routing judge output unparsable', { cid: maskId(cid), text: text.slice(0, 200) });
-      return { status: 'failed', reason: 'unparsable' };
-    }
-    log.info('kstar model routing verdict', {
-      cid: maskId(cid),
-      isTask: verdict.isTask,
-      continuation: verdict.continuation,
-      hasOpenRequirement: !!openRequirement,
-      messagePreview: String(newMessage || '').replace(/\s+/g, ' ').slice(0, 80),
-      auth_ms: authMs,
-      run_ms: runMs,
-      total_ms: Date.now() - startedAt,
-    });
-    return { status: 'verdict', verdict };
-  } catch (error) {
-    if (signal?.aborted) return { status: 'cancelled' };
-    log.warn(`kstar model routing degraded cid=${cid}: ${(error as Error).message}`);
-    return { status: 'failed', reason: 'exception' };
-  }
-}
-
-async function hostRouteTaskTurn(
-  uid: string,
-  cid: string,
-  messageText: string | undefined,
-  sourceMessageId: string | undefined,
-  workspaceId?: string,
-  signal?: AbortSignal,
-): Promise<{ openedTask: boolean; requirementId?: string }> {
-  // Mixed routing: fast deterministic filter skips OBVIOUS trivial messages
-  // (greetings/status/emoji) with zero model calls and zero KStar writes;
-  // everything else goes to the model judgement which decides is_task AND
-  // continuation in one call with full conversation context.
-  const { isObviouslyTrivial, isClosingIntent, isAnswerLikeConfirmation, isExplicitTaskContinuation } = await import('../kstar/task-intent');
-  if (signal?.aborted) return { openedTask: false };
-  const recordRouting = async (
-    decision: import('../kstar/requirement-types').KstarRoutingDecision,
-    options?: { requireExistingState?: boolean },
-  ): Promise<void> => {
-    await import('../kstar/requirement-store')
-      .then((store) => store.recordKstarRoutingDecision(uid, cid, decision, options))
-      .catch(() => undefined);
-  };
-  if (isClosingIntent(messageText)) {
-    await recordRouting({ at: nowIso(), kind: 'closing_intent', isTask: true, continuation: true, reason: 'closing intent', ...(sourceMessageId ? { sourceMessageId } : {}) });
-    // Deterministic closing intent ("完成/搞定/结束"): close the open task
-    // via the finish path (requirement precipitation runs) and NEVER open a
-    // new task from it. Checked before the trivial filter so it cannot be
-    // swallowed as small talk, and before the model judgement so a misjudged
-    // "new task" cannot be created for a closing message.
-    try {
-      const { readKstarTaskLifecycle } = await import('../kstar/lifecycle-adapter');
-      const lifecycle = await readKstarTaskLifecycle(uid, cid);
-      const openRequirement = lifecycle.requirement && lifecycle.requirement.status === 'open'
-        ? { requirementId: lifecycle.requirement.id, goalText: lifecycle.requirement.goalText }
-        : undefined;
-      if (openRequirement) {
-        const { executeKstarControl } = await import('../kstar/control-service');
-        await executeKstarControl(
-          {
-            userId: uid,
-            conversationId: cid,
-            ...(sourceMessageId ? { sourceMessageId } : {}),
-            ...(workspaceId ? { workspaceId } : {}),
-            allowedToolNames: new Set(['kstar_control']),
-          },
-          {
-            operation: 'finish',
-            idempotencyKey: `host-close-${cid}-${sourceMessageId || Date.now()}`,
-            result: {
-              finalStatus: 'completed',
-              finalText: String(messageText || '').slice(0, 4_000),
-              producedFiles: [],
-              acceptanceEvidence: [],
-              closeReason: 'user_complete',
-            },
-          },
-        );
-        log.info('kstar closing intent closed open task', {
-          cid: maskId(cid),
-          requirementId: openRequirement.requirementId,
-        });
-      }
-    } catch (error) {
-      log.warn(`kstar closing intent degraded cid=${cid}: ${(error as Error).message}`);
-    }
-    return { openedTask: false };
-  }
-  if (isObviouslyTrivial(messageText)) {
-    // This gate used to short-circuit with no record and no log, so its hit
-    // count could not be measured at all — the cheapest gate was the only
-    // invisible one. Same rule as the answer-like gate below: a non-task
-    // message must never be what brings KStar state into existence, so the
-    // record lands only once the conversation already has state. The log
-    // covers the stateless case, where there is no open task to disturb.
-    await recordRouting(
-      {
-        at: nowIso(),
-        kind: 'obviously_trivial',
-        isTask: false,
-        reason: 'obviously trivial (greeting/status/emoji); no model call',
-        ...(sourceMessageId ? { sourceMessageId } : {}),
-      },
-      { requireExistingState: true },
-    );
-    log.info('kstar routing filtered an obviously trivial message', { cid: maskId(cid) });
-    return { openedTask: false };
-  }
-  // Answer-like confirmations ("1"、"第一个和第三个"、"是的"、"需要") answer a
-  // question the assistant just asked. They cannot start or switch a task, so
-  // the model round trip only re-derives "no task write". Suppressing them
-  // here also cannot disturb an open task: nothing below runs, so the task
-  // stays exactly as it was — the projection for this turn is resolved
-  // independently further down (committedProjectionId reads the lifecycle
-  // directly), so an open task still gets its recall context injected.
-  //
-  // The decision is recorded only when this conversation already has task
-  // state. A non-task message must not be what brings KStar state into
-  // existence; mid-task it still lands in the log so the trace can attribute
-  // which gate decided.
-  if (isAnswerLikeConfirmation(messageText)) {
-    await recordRouting(
-      {
-        at: nowIso(),
-        kind: 'answer_confirmation',
-        isTask: false,
-        reason: 'answer-like confirmation (selection/ack); no task write',
-        ...(sourceMessageId ? { sourceMessageId } : {}),
-      },
-      { requireExistingState: true },
-    );
-    return { openedTask: false };
-  }
-  try {
-    const { readKstarTaskLifecycle } = await import('../kstar/lifecycle-adapter');
-    const lifecycle = await readKstarTaskLifecycle(uid, cid);
-    const openRequirement = lifecycle.requirement && lifecycle.requirement.status === 'open'
-      ? { requirementId: lifecycle.requirement.id, goalText: lifecycle.requirement.goalText }
-      : undefined;
-    if (signal?.aborted) return { openedTask: false };
-    if (openRequirement && isExplicitTaskContinuation(messageText)) {
-      await recordRouting({
-        at: nowIso(), kind: 'explicit_continuation', isTask: true, continuation: true,
-        reason: 'explicit continuation of an existing open requirement',
-        ...(sourceMessageId ? { sourceMessageId } : {}),
-      }, { requireExistingState: true });
-      return { openedTask: false };
-    }
-    const outcome = await judgeModelRouting(uid, cid, messageText, openRequirement, signal);
-    if (signal?.aborted || outcome.status === 'cancelled') return { openedTask: false };
-    if (outcome.status === 'unavailable') {
-      // No configured model: routing is simply not possible. This is a normal
-      // configuration state, not an anomaly, so it is still not recorded as a
-      // failure — but it is now recorded at all. Otherwise a turn that skipped
-      // routing for lack of a model was indistinguishable in the trace from
-      // one that was actually judged, and the gate distribution was blind to
-      // the whole configuration.
-      await recordRouting(
-        {
-          at: nowIso(),
-          kind: 'routing_unavailable',
-          isTask: false,
-          reason: 'no configured model; routing not possible',
-          ...(sourceMessageId ? { sourceMessageId } : {}),
-        },
-        { requireExistingState: true },
-      );
-      return { openedTask: false };
-    }
-    if (outcome.status === 'failed') {
-      // The judge never answered, so we cannot tell a task from small talk.
-      // Returning quietly is how a task lost its governance with no trace: the
-      // message is answered, but it opens no task, gets no projection and never
-      // enters the learning loop. Record it so the gap is visible, and keep the
-      // safe default of opening nothing (guessing "task" could strand a task
-      // that the user never asked for).
-      await recordRouting({
-        at: nowIso(),
-        kind: 'routing_failed',
-        isTask: false,
-        reason: `routing judge unavailable (${outcome.reason})`,
-        ...(sourceMessageId ? { sourceMessageId } : {}),
-      });
-      log.warn('kstar model routing produced no verdict; this turn runs ungoverned', {
-        cid: maskId(cid),
-        reason: outcome.reason,
-        hadOpenRequirement: !!openRequirement,
-      });
-      return { openedTask: false };
-    }
-    const verdict = outcome.verdict;
-    if (!verdict.isTask) return { openedTask: false }; // model says not a task → zero KStar writes
-    await recordRouting({ at: nowIso(), kind: 'model_judged', isTask: true, continuation: verdict.continuation, reason: 'model routing verdict', ...(sourceMessageId ? { sourceMessageId } : {}) });
-
-    if (openRequirement && verdict.continuation === false) {
-      // Model judged: user moved to a NEW task while one was open. Close the
-      // old task via the finish path (requirement precipitation runs) and
-      // let this message open a fresh task below.
-      const { executeKstarControl } = await import('../kstar/control-service');
-      await executeKstarControl(
-        {
-          userId: uid,
-          conversationId: cid,
-          ...(sourceMessageId ? { sourceMessageId } : {}),
-          ...(workspaceId ? { workspaceId } : {}),
-          allowedToolNames: new Set(['kstar_control']),
-        },
-        {
-          operation: 'finish',
-          idempotencyKey: `host-continuation-${cid}-${sourceMessageId || Date.now()}`,
-          result: {
-            finalStatus: 'completed',
-            finalText: String(messageText || '').slice(0, 4_000),
-            producedFiles: [],
-            acceptanceEvidence: [],
-            closeReason: 'user moved to a new task',
-          },
-        },
-      );
-      log.info('kstar model routing judged NEW task; old task closed', {
-        cid: maskId(cid),
-        requirementId: openRequirement.requirementId,
-      });
-    } else if (openRequirement && verdict.continuation === true) {
-      return { openedTask: false }; // continues the open task → keep it
-    }
-    const { executeKstarControl } = await import('../kstar/control-service');
-    const goal = String(messageText || '').replace(/\s+/g, ' ').trim().slice(0, 4_000);
-    if (!goal) return { openedTask: false };
-    const created = await executeKstarControl(
-      {
-        userId: uid,
-        conversationId: cid,
-        ...(sourceMessageId ? { sourceMessageId } : {}),
-        ...(workspaceId ? { workspaceId } : {}),
-        allowedToolNames: new Set(['kstar_control']),
-      },
-      {
-        operation: 'upsert_state',
-        idempotencyKey: `host-route-${cid}-${sourceMessageId || Date.now()}`,
-        task: { operation: 'create', title: goal.slice(0, 200) },
-        requirement: { operation: 'create', goalText: goal },
-      },
-    );
-    if (!created.ok || created.status !== 'state_committed') return { openedTask: false };
-    await executeKstarControl(
-      {
-        userId: uid,
-        conversationId: cid,
-        ...(sourceMessageId ? { sourceMessageId } : {}),
-        ...(workspaceId ? { workspaceId } : {}),
-        allowedToolNames: new Set(['kstar_control']),
-      },
-      {
-        operation: 'request_projection',
-        idempotencyKey: `host-route-proj-${cid}-${sourceMessageId || Date.now()}`,
-        projection: {
-          requirementId: created.requirementId,
-          purpose: 'review',
-          taskText: goal,
-        },
-      },
-    );
-    log.info('kstar host routing opened task', {
-      cid: maskId(cid),
-      requirementId: created.requirementId,
-      sourceMessageId: sourceMessageId ? maskId(sourceMessageId) : undefined,
-    });
-    return { openedTask: true, requirementId: created.requirementId };
-  } catch (error) {
-    log.warn(`kstar host routing degraded cid=${cid}: ${(error as Error).message}`);
-    return { openedTask: false };
-  }
-}
-
-/**
  * Layer 2 routing uplift: dispatch IS a task. When the Commander dispatches a
  * NAMED agent (dispatch_to / hand_off_to / named run_worker) and no KStar
  * task is open, the host auto-creates the task + auto-confirmed projection
@@ -12453,20 +12031,11 @@ async function ensureKstarTaskForDispatch(
       },
     );
     if (!state2.ok || state2.status !== 'projection_confirmed') return { created: true };
-    // World-model prediction: forecast is generated by the host (dedicated
-    // runner), ASYNC so the dispatch turn is not gated by the 10-30s
-    // generation call.
-    const { autoForecastForRequirement } = await import('../kstar/auto-forecast');
-    void autoForecastForRequirement(uid, cid, result.requirementId, { allowedToolNames }).catch((error) => {
-      log.warn('kstar auto-forecast async degraded', {
-        cid: maskId(cid),
-        requirementId: result.requirementId,
-        error: (error as Error).message,
-      });
-    });
+    // 预测已改由环内 kstar_forecast 工具在思考启动后冻结；这里不再触发
+    // 独立的宿主生成线，也不同步/异步等待预测。
     return {
       created: true,
-      hint: `The host auto-tracked this dispatch as a KStar task (projection confirmed) and generated the world-model forecast automatically.`,
+      hint: `The host auto-tracked this dispatch as a KStar task (projection confirmed). The forecast is produced inside the task loop, not before dispatch.`,
     };
   } catch (error) {
     log.warn(`kstar auto-task for dispatch degraded cid=${cid}: ${(error as Error).message}`);
@@ -12802,6 +12371,40 @@ async function blockedByCollaborationGateToolResult(
   }
 }
 
+/** 预测快照的知识 pin：只 pin 本轮纳入认知且启用的技能版本 + 当前 KSTAR
+ *  任务引用。技能库里的工具技能是能力，不是知识底座，不参与知识归因。
+ *  读取失败只降级为空 pin，不影响回合。 */
+async function _kstarForecastProvenance(
+  uid: string,
+  cid: string,
+  skillIds?: string[],
+): Promise<{ skillVersionPins: Array<{ skillId: string; version: string }>; traceId?: string }> {
+  const pinsPromise = (async () => {
+    try {
+      const { listCognitionSkillsForUser } = await import('../skills');
+      const all = await listCognitionSkillsForUser(uid);
+      const wanted = skillIds && skillIds.length ? new Set(skillIds.map(String)) : undefined;
+      return all
+        .filter((s) => s && s.id && s.enabled !== false && Boolean(s.version) && (!wanted || wanted.has(String(s.id))))
+        .slice(0, 100)
+        .map((s) => ({ skillId: String(s.id), version: String(s.version) }));
+    } catch {
+      return [] as Array<{ skillId: string; version: string }>;
+    }
+  })();
+  const taskRefPromise = (async () => {
+    try {
+      const { readKstarTaskLifecycle } = await import('../kstar/lifecycle-adapter');
+      const lifecycle = await readKstarTaskLifecycle(uid, cid);
+      return lifecycle.task?.id;
+    } catch {
+      return undefined;
+    }
+  })();
+  const [skillVersionPins, taskRef] = await Promise.all([pinsPromise, taskRefPromise]);
+  return { skillVersionPins, ...(taskRef ? { traceId: taskRef } : {}) };
+}
+
 async function buildCommanderExtraTools(
   state: CidState,
   w: WorkerState,
@@ -12829,14 +12432,39 @@ async function buildCommanderExtraTools(
   // delivery signal for turn finalization; process-tool name heuristics are not.
   onTerminalHandoff?: () => void,
   receptionSourceActorId?: string,
+  /** 用户消息轮挂载 kstar_task（模型自判任务分量）；其余轮不挂。 */
+  mountKstarTaskTool?: boolean,
+  resolveKstarTaskSource?: () => KstarTaskSource | undefined,
 ): Promise<AgentTool[]> {
   const { uid, cid } = w;
   const { getConversationWorkspacePath } = await import("./conv_workspace");
   const coordinatorWorkingDir = await getConversationWorkspacePath(uid, cid);
   const tools: AgentTool[] = [];
-  // kstar_control is not exposed to the Commander. Host routing opens tasks and
-  // projections, and auto-forecast uses committed projection knowledge. The
-  // Commander executes the work rather than constructing lifecycle payloads.
+  // 任务分量判定属于主回复：Commander 在自己的思考里决定开/关任务，
+  // 经 kstar_task 工具在回合内执行。接待轮与内部控制消息不挂载。
+  if (mountKstarTaskTool) {
+    let kstarTaskOpen = false;
+    try {
+      const { readKstarTaskLifecycle } = await import('../kstar/lifecycle-adapter');
+      const lifecycle = await readKstarTaskLifecycle(uid, cid);
+      kstarTaskOpen = lifecycle.requirement?.status === 'open';
+    } catch {
+      // The in-turn open/finish result still updates the runner's work phase.
+    }
+    tools.push(buildKstarTaskTool({
+      uid,
+      cid,
+      taskOpen: kstarTaskOpen,
+      actorId: w.actor.id,
+      turnId: w.currentTurnId || undefined,
+      runId: currentRunId,
+      resolveSource: resolveKstarTaskSource,
+      ...(currentSourceMessageId ? { sourceMessageId: currentSourceMessageId } : {}),
+      ...(currentSourceMessageText ? { sourceMessageText: currentSourceMessageText } : {}),
+      ...(currentRecallScope.workspaceId ? { workspaceId: currentRecallScope.workspaceId } : {}),
+      onOpened: (provenance) => _recordTaskRunKstarProvenance(state, provenance),
+    }));
+  }
   tools.push({
     name: "auto_tasks_list",
     description: [
@@ -13085,16 +12713,23 @@ async function buildCommanderExtraTools(
 
   tools.push(buildSkillSearchTool(uid));
 
+  // 行动前预测：思考启动后由模型主动冻结，宿主只做校验与落盘。与委派代理
+  // 共用同一个构造，避免两条路径各写一份。
+  if (currentRunId) {
+    const provenance = await _kstarForecastProvenance(uid, cid);
+    tools.push(buildKstarForecastTool({ uid, cid, runId: currentRunId, turnId: w.currentTurnId || undefined, ...provenance }));
+  }
+
     // 模型明确选择的资产追加到当前任务的 model_selected confirmed 投影，并向用户
     // 提供可撤销卡片；保留宿主自动投影，不替换它。
   tools.push({
     name: "attach_assets_to_task",
     description: [
-      "Attach reusable ability assets to THIS task so they keep applying to its later turns and to delegated work.",
-      "Use it after consulting the asset catalog (search_ability_assets) when the task genuinely needs specific assets.",
-      "The host's own preloaded selection stays unchanged; this only ADDS assets for the current task.",
+      "Attach ontology knowledge records to THIS task so they keep applying to its later turns and to delegated work.",
+      "Use it after cognition_ontology_query when the task genuinely needs specific ontology records or task-confirmed knowledge pointers.",
+      "The host's own preloaded selection stays unchanged; this only ADDS records for the current task.",
       "The user sees a card in the conversation and can revoke the whole attachment with one click — so keep the set small and justified.",
-      "At most 6 assets per call.",
+      "At most 6 records per call.",
     ].join(" "),
     executionMode: "parallel",
     inputSchema: {
@@ -13103,7 +12738,7 @@ async function buildCommanderExtraTools(
         assetIds: {
           type: "array",
           items: { type: "string" },
-          description: "Ability asset ids (from search_ability_assets: catalog / full-text results).",
+          description: "Ontology object ids (from cognition_ontology_query or task-confirmed knowledge pointers).",
         },
         reason: {
           type: "string",
@@ -15563,7 +15198,8 @@ async function _buildCliPrompt(
   const sliceLines: string[] = [];
   for (const m of history) {
     const to = (m.to || []).join(",") || "-";
-    const text = (m.text || "").replace(/\r/g, "").trim();
+    if (m.imported_seed) continue; // The seed is added once, separately below.
+    const text = modelHistoryText(m, false).replace(/\r/g, "").trim();
     if (!text) continue;
     sliceLines.push(`[${m.from} → ${to}] ${text}`);
   }
@@ -15579,10 +15215,10 @@ async function _buildCliPrompt(
   const importedSummary = await _extractImportedCliContext(uid, cid);
   if (importedSummary) {
     sliceLines.unshift(
-      `[commander → user] (导入会话接续上下文) ${importedSummary}`,
+      `[commander → user] ${formatImportedBackground(importedSummary)}`,
     );
     sliceLines.push(
-      `[系统] 接续上下文已在上方完整提供（目标、约束、已完成工作、下一步）。直接执行用户的当前任务即可，不要重新扫描工作区、不要重读历史日志、不要运行完整测试套件来“恢复上下文”——只为当前任务做最小必要的检查。`,
+      `[系统] 以上导入内容为背景。以本次派发的任务为准，只为当前任务做必要的检查。`,
     );
     log.info(`cli prompt: injected imported context cid=${cid} agent=${agent.agent_id} chars=${importedSummary.length}`);
   }
@@ -15664,8 +15300,12 @@ async function _extractImportedCliContext(uid: string, cid: string): Promise<str
     const page = await chats.getMessagesPage(uid, cid, 2000, null, projectId || null);
     const messages = page.history;
     for (const m of messages) {
-      const modelText = (m as any)?.model_text;
+      const modelText = m.model_text;
       if (m.from !== "commander" || typeof modelText !== "string") continue;
+      if (m.imported_seed || modelText.startsWith('以下是用户从')) {
+        const parsed = parseSeedModelText(modelText);
+        if (parsed.summary || parsed.currentRequest) return parsed.summary;
+      }
       const match = re.exec(modelText);
       const summary = (match && match[1]) ? match[1].trim() : "";
       if (summary) return summary;
@@ -15704,18 +15344,6 @@ export interface EnqueueCommanderControlInput {
     type: 'kstar_review_request';
     episodeId: string;
     evidence: Record<string, unknown>;
-  } | {
-    /** Model-judged routing (mixed deterministic+model): for any non-trivial
-     *  user message, the host asks the Commander to judge BOTH whether the
-     *  message is a task AND (when a task is open) whether it continues it.
-     *  Reply: <kstar-judge>{"is_task":true|false,"continuation":true|false}</kstar-judge>.
-     *  is_task=false → zero KStar writes (trivial/boundary chat);
-     *  continuation=false closes the old task (precipitation) and the
-     *  message opens a fresh task. */
-    type: 'kstar_continuation_judge';
-    requirementId?: string;
-    currentGoal?: string;
-    newMessage: string;
   };
 }
 

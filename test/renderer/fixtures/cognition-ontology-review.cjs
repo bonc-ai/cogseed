@@ -53,6 +53,22 @@ async function activate(selector) {
   await js(`document.querySelector(${JSON.stringify(selector)}).click()`);
   await delay();
 }
+/**
+ * Resize to a layout viewport, not to a window frame.
+ *
+ * A desktop smaller than the request clamps the window at creation (the Windows
+ * CI runner is 1024x768, so a 1512x949 request lands near 1008x689 and drops the
+ * layout into its narrow branch). `setContentSize` is honoured there, and the
+ * measured viewport is checked so a host that refuses fails loudly instead of
+ * silently asserting the wrong layout.
+ */
+async function setViewport(width, height) {
+  window.setContentSize(width, height);
+  await delay(150);
+  const actual = window.getContentBounds();
+  if (actual.width !== width || actual.height !== height)
+    throw new Error(`viewport ${actual.width}x${actual.height} cannot be pinned to ${width}x${height}`);
+}
 async function capture(name) {
   await js('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))');
   const file = path.join(temporary, name + '.png');
@@ -62,7 +78,7 @@ app.whenReady().then(async () => {
   try {
     load('features/users.ts').activateUser(uid); load('features/onboarding_state.ts').setOnboardingCompleted(true);
     load('i18n.ts').setCurrentLang('zh'); load('i18n.ts').setCurrentUiLang('zh');
-    const at = new Date().toISOString(), store = load('features/recall/store.ts');
+    const at = new Date().toISOString();
     await load('features/cognition_bridge.ts').replaceCognitionSources(uid, { mode: 'unified', revision: 1,
       records: { 'ability-assets': {}, candidates: {} }, po: { groups: [], trash: [] }, pendingProjection: false, migratedAt: at });
     const ontology = load('features/cognition/ontology/service.ts');
@@ -72,54 +88,49 @@ app.whenReady().then(async () => {
       { intent: 'create', recordId: 'def-review', sourceLabel: '合成设备规范', record: { kind: 'definition', moduleId: 'module-review', name: '设备维护、交接与异常处置期间的检查周期及记录要求', description: '', definitionKind: 'attribute',
         subjectTypes: ['type-review'], objectTypes: [], valueType: 'text', cardinality: 'one', cardinalityAnchor: 'subject' } },
     ] });
-    const unit = (await load('features/recall/stock-organization.ts').inventoryStockOrganization(uid)).find(unit => unit.editableIds.includes('def-review'));
-    if (!unit) throw new Error('Synthetic ontology unit missing');
     const candidates = load('features/recall/candidate-service.ts'), jobId = 'ontology-review-job';
     const candidateId = candidates.candidateIdForCaptureKey(jobId);
     const description = '记录设备检查的周期，按维护计划填写。';
     const plan = load('features/recall/ontology-formation.ts').parseOntologyFormationProposal(ontology.readOntologyDocument(uid), candidateId,
-      { reason: '为检查周期补充说明，保留设备类型、文本取值和使用权限。', evidence: ['stored-version'],
-        actions: [{ intent: 'update', recordId: 'def-review', expectedVersion: 1, sourceLabel: '合成设备规范', patch: { description } }] }, '补充说明', at, 'ontology');
-    const prepared = { proposalTarget: 'ontology', captureKey: jobId, judgment: '补充属性描述，不改变结构。', summary: '检查周期',
+      { reason: '为检查周期补充说明，保留设备类型、文本取值和使用权限。', evidence: ['m1'],
+        actions: [{ intent: 'update', recordId: 'def-review', expectedVersion: 1, sourceLabel: 'Synthetic user evidence', patch: { description } }] }, '补充说明', at, 'ontology');
+    const { createNightlyCandidateFixture } = require(path.join(repo, 'test/helpers/nightly-formation-fixture.ts'));
+    await createNightlyCandidateFixture(uid, { proposalTarget: 'ontology', captureKey: jobId, judgment: '补充属性描述，不改变结构。', summary: '检查周期',
       evidenceSummary: '补充含义说明', suggestedType: 'cognition', suggestedScope: 'general', suggestedAction: 'create', risk: 'low', sourceRefs: [], evidenceRefs: [],
-      ontologyFormation: plan, stockOrganizationProvenance: { kind: 'stock_organization', schemaVersion: 1, ownerId: uid, jobId, unitKey: unit.key,
-        policyVersion: 1, checkedAt: at, originalSourceUnrecorded: true } };
-    await store.writeRecallJsonRecord(uid, 'stock-organization', jobId, { schemaVersion: 1, ownerId: uid, id: jobId, unit,
-      fingerprint: 'synthetic-checkpoint', state: 'prepared', candidateId, prepared, updatedAt: at });
-    await load('features/recall/stock-organization-provenance.ts').withStockOrganizationWrite(uid, prepared, () => candidates.saveRecallCandidate(uid, prepared));
+      ontologyFormation: plan });
     session.defaultSession.webRequest.onBeforeRequest({ urls: ['http://*/*', 'https://*/*'] }, (_details, callback) => callback({ cancel: true }));
     // `useContentSize` pins the *layout* viewport to 1512x949 instead of letting window
     // chrome decide it; `enableLargerThanScreen` (macOS) stops a small CI screen from
-    // clamping the hidden window into the renderer's narrow drawer layout. The type-scale
-    // check below still verifies whichever documented layout mode actually renders.
+    // clamping the hidden window. A Windows desktop smaller than the request still
+    // clamps it at creation, so the viewport is re-applied and verified below.
     window = new BrowserWindow({ show: false, width: 1512, height: 949, useContentSize: true, enableLargerThanScreen: true, webPreferences: { sandbox: true, contextIsolation: true, backgroundThrottling: false, preload: path.join(repo, 'src/main/preload.js') } });
+    await setViewport(1512, 949);
     load('features/recall/store-events.ts').setCognitionChangeBroadcaster(notice => window.webContents.send('cognition:changed', notice));
     await window.loadFile(path.join(repo, 'src/renderer/index.html'));
     await Promise.race([bootReady, delay(15000).then(() => { throw new Error('Renderer boot did not complete'); })]);
     await js(`(async()=>{await loadRendererFeature('recall');setView('recall');await CogAssets.loadRoute();CogAssets.router.go({name:'activity',candidateId:${JSON.stringify(candidateId)}});})()`);
     await waitFor('ontology review', () => js(`!!document.querySelector('[data-act="cand-adopt-with-form"]:not([disabled])')`));
     check('read view shows actual result, previous value and update identity without empty cognition fields', await js(`(() => { const card=document.querySelector('.ca-activity-detail');const facts=card.querySelector('.ca-library-facts').textContent;return card.textContent.includes(${JSON.stringify(description)}) && facts.includes('本体记录') && facts.includes('基于 v1') && Array.from(card.querySelectorAll('.ca-library-facts .tag')).some(t=>t.textContent.includes('建议更新')) && card.textContent.includes('未记录') && !card.querySelector('input,textarea,select') && !card.textContent.includes('使用边界') && !card.querySelector('.ca-review-changes').textContent.includes('允许的主体类型'); })()`));
+    check('review leads with changes and uses the fixed save label', await js(`(() => { const body=document.querySelector('.ca-activity-detail-body').textContent, button=document.querySelector('[data-act="cand-adopt-with-form"]');return body.indexOf('本次变化')>=0 && body.indexOf('本次变化')<body.indexOf('拟保存内容') && button.textContent.trim() === '确认保存'; })()`));
     check('footer has four named actions and result is visible above the fold', await js(`(() => { const buttons=[...document.querySelectorAll('.ca-activity-detail-footer button')];const body=document.querySelector('.ca-review-ontology-change .content-text').getBoundingClientRect();return buttons.length===4 && buttons.every(b=>b.textContent.trim()) && body.bottom<document.querySelector('.ca-activity-detail-footer').getBoundingClientRect().top; })()`));
-    // The detail-card contract is a relationship, not one machine's pixels: the card
-    // width is the documented width for the layout mode the renderer
-    // actually chose (400px desktop; `min(480px, 94vw)` drawer at ≤1100px wide or ≤500px
-    // high), and the type scale is the card's own semantic tokens (18/14/15/13) plus the
-    // documented 1.6 line-height ratio. The previous `width===400` literal failed on CI
-    // runners whose 1024px virtual screen clamps the 1512px window into the documented
-    // narrow layout; the typography there is identical.
+    // 宽屏（>1100px 且 >500px 高）详情是原始比例的右栏（400px、整栏高度）；窄屏按产品
+    // 既有契约铺成覆盖层（min(900px, 100vw-48px)）。小屏 Windows runner 会落到窄屏分支，
+    // 断言按实际视口选择对应形态，而不是强求宽屏。类型层级沿用卡片的语义 token。
     const typeScale = await js(`(() => {
       const q=s=>document.querySelector(s), css=s=>getComputedStyle(q(s));
       const card=q('.ca-activity-detail'), cardStyle=getComputedStyle(card);
       const token=name=>cardStyle.getPropertyValue(name).trim();
       const viewport={ width:innerWidth, height:innerHeight, pixelRatio:devicePixelRatio };
-      const narrow=viewport.width<=1100||viewport.height<=500;
       const contentStyle=css('.ca-review-ontology-change .content-text');
       const contentSize=Number.parseFloat(contentStyle.fontSize);
+      const wide=innerWidth>1100&&innerHeight>500;
       return {
-        viewport, narrow,
+        viewport,
         cardWidth:card.getBoundingClientRect().width,
-        expectedWidth:narrow?Math.min(480,viewport.width*0.94):400,
-        drawerOpen:card.classList.contains('is-drawer-open'),
+        expectedWidth:wide?400:Math.min(900,innerWidth-48),
+        expectedMode:wide?'panel':'modal',
+        panelOpen:!!card.closest('.ca-activity-layout'),
+        modalOpen:!!card.closest('.ca-activity-modal-overlay'),
         titleToken:token('--detail-title'), headingToken:token('--detail-heading'),
         bodyToken:token('--detail-body'), labelToken:token('--detail-label'),
         titleSize:Number.parseFloat(css('.ca-detail-head h2').fontSize),
@@ -133,8 +144,12 @@ app.whenReady().then(async () => {
       };
     })()`);
     outcome.typeScale = typeScale;
+    const detailModeMatches = typeScale.expectedMode === 'panel'
+      ? typeScale.panelOpen && !typeScale.modalOpen
+      : typeScale.modalOpen && !typeScale.panelOpen;
     check('detail type scale and white reading surface match the library contract',
-      Math.abs(typeScale.cardWidth - typeScale.expectedWidth) <= 1
+      detailModeMatches
+      && Math.abs(typeScale.cardWidth - typeScale.expectedWidth) <= 1
       && typeScale.titleToken === '18px' && typeScale.headingToken === '14px'
       && typeScale.bodyToken === '15px' && typeScale.labelToken === '13px'
       && typeScale.titleSize === 18 && typeScale.headingSize === 14 && typeScale.bodySize === 15
@@ -155,13 +170,16 @@ app.whenReady().then(async () => {
     await activate('[data-activity-disclosure] > summary');
     await js(`document.querySelector('.ca-detail-body').scrollTop=0`);
     await activate('[data-act="activity-edit"]');
+    // The edit card replaces the reading card on a later render pass, and its
+    // container may still move focus while mounting: settle before asserting.
+    await waitFor('edit form focus', () => js(`document.activeElement?.dataset?.f === 'judgment'`));
     check('edit mode names the instructions and keeps confirmation out of the editor', await js(`!!document.querySelector('[data-f="judgment"]') && !document.querySelector('[data-act="cand-adopt-with-form"]') && document.activeElement.dataset.f==='judgment'`));
     await js(`(()=>{const f=document.querySelector('[data-f="judgment"]');f.value='保留设备类型，不增加频率示例。';f.dispatchEvent(new Event('input',{bubbles:true}));})()`);
     await activate('[data-act="activity-edit-cancel"]');
     await waitFor('unsaved prompt', () => js(`!!document.querySelector('.ui-modal-overlay')`));
     check('cancel protects unsaved instructions', await js(`document.querySelector('.ui-modal-overlay').textContent.includes('尚未保存')`));
     await js(`[...document.querySelectorAll('.ui-modal-overlay button')].find(button=>button.textContent.trim()==='取消').click()`); await delay();
-    window.setSize(900, 740); await delay(150); await activate('[data-act="activity-select"]');
+    await setViewport(900, 740); await activate('[data-act="activity-select"]');
     check('narrow editor retains draft and reachable save', await js(`document.querySelector('[data-f="judgment"]').value==='保留设备类型，不增加频率示例。' && document.querySelector('[data-act="activity-save-draft"]').getBoundingClientRect().bottom<=innerHeight`));
     await capture('ontology-edit-narrow');
     await activate('[data-act="activity-edit-cancel"]');
@@ -169,12 +187,12 @@ app.whenReady().then(async () => {
     await js(`[...document.querySelectorAll('.ui-modal-overlay button')].find(button=>button.textContent.trim()==='确认').click()`); await delay();
     check('discard returns focus to edit and leaves source untouched', await js(`document.activeElement.dataset.act==='activity-edit' && !document.querySelector('[data-f="judgment"]')`) && ontology.readOntologyDocument(uid).records['def-review'].version === 1);
     await capture('ontology-review-narrow');
-    window.setSize(1200, 480); await delay(150);
+    await setViewport(1200, 480);
     check('low window keeps content scrollable and actions reachable', await js(`(() => {const body=document.querySelector('.ca-activity-detail-body');return body.scrollHeight>body.clientHeight && [...document.querySelectorAll('.ca-activity-detail-footer button')].every(b=>b.getBoundingClientRect().bottom<=innerHeight && b.getBoundingClientRect().height>=32);})()`));
     await capture('ontology-review-low');
     await key('Escape');
-    check('escape closes drawer and restores list focus', await js(`!document.querySelector('.is-drawer-open') && document.activeElement.dataset.act==='activity-select'`));
-    window.setSize(1512, 949); await delay(150); await activate('[data-act="activity-select"]');
+    check('escape closes the detail card and restores list focus', await js(`!document.querySelector('.ca-activity-modal-overlay') && document.activeElement.dataset.act==='activity-select'`));
+    await setViewport(1512, 949); await activate('[data-act="activity-select"]');
     await activate('[data-act="cand-adopt-with-form"]');
     await waitFor('saved ontology', async () => ontology.readOntologyDocument(uid).records['def-review'].version === 2);
     const saved = await candidates.readRecallCandidate(uid, candidateId);
@@ -183,30 +201,6 @@ app.whenReady().then(async () => {
     await waitFor('saved readonly view', () => js(`document.querySelector('.ca-activity-detail')?.textContent.includes('本次保存内容')`));
     check('processed view retains content without editing or confirmation', await js(`document.querySelector('.ca-activity-detail').textContent.includes(${JSON.stringify(description)}) && !document.querySelector('[data-act="activity-edit"],[data-act="cand-adopt-with-form"]')`));
     await capture('ontology-review-saved');
-    // Same production detail template, with long prose, boundaries and a source quote.
-    const asset = { schemaVersion: 2, ownerId: uid, id: 'detail-style-asset', candidateId: 'synthetic-style-source', type: 'cognition', contentCategory: 'rule',
-      title: '设备检查记录规范', statement: '检查前核对设备编号。\n温度超过 80°C 时停止检查，不跳过记录。', value: '安排检查任务，核对设备状态与处置记录。',
-      applicableWhen: ['设备检查与交接'], forbiddenWhen: ['缺少编号时不作出放行结论'], scope: 'general', origin: 'manual',
-      status: 'active', maturity: 'seed', version: '1', activeVersion: '1', createdAt: at, updatedAt: at,
-      evidenceRefs: [{ kind: 'conversation', id: 'detail-style-source', title: '合成检查说明', excerpt: '检查前核对设备编号。温度超过 80°C 时停止检查。' }] };
-    await load('features/chats.ts').createConversation(uid, { conversationId: 'detail-style-source', kind: 'normal', title: '合成检查说明' });
-    await store.writeRecallJsonRecord(uid, 'ability-assets', asset.id, asset);
-    await js(`(async()=>{await CogAssets.reload();CogAssets.router.go({name:'overview',assetId:'detail-style-asset'});})()`);
-    await waitFor('asset style',()=>js(`document.querySelector('.ca-library-detail .ca-asset-body')?.textContent.includes('80°C')`));
-    check('cognition detail shares prose, heading and boundary styles', await js(`(() => {
-      const card=document.querySelector('.ca-library-detail'), css=s=>getComputedStyle(card.querySelector(s));
-      return css('h2').fontSize==='18px' && css('h3').fontSize==='14px' && css('.ca-asset-body').fontSize==='15px'
-        && css('dt').fontSize==='13px' && css('dd p').fontSize==='15px' && card.querySelector('.ca-detail-body').scrollWidth<=card.querySelector('.ca-detail-body').clientWidth;
-    })()`));
-    await capture('cognition-detail-desktop');
-    await js(`(()=>{const body=document.querySelector('.ca-library-detail-body');body.scrollTop=body.scrollHeight;})()`);
-    check('sources and open history retain readable text and reachable actions', await js(`(() => {
-      const body=document.querySelector('.ca-detail-body'), quote=body.querySelector('blockquote');
-      for(const detail of body.querySelectorAll('details')) detail.open=true;
-      return !!quote && getComputedStyle(quote).fontSize==='15px' && getComputedStyle(body.querySelector('summary')).fontSize==='13px'
-        && [...document.querySelectorAll('.ca-detail-footer button')].every(b=>b.getBoundingClientRect().bottom<=innerHeight);
-    })()`));
-    await capture('cognition-detail-history');
     await js(`CogAssets.openPersonalOntology({moduleId:'module-review',recordId:'def-review'})`);
     await waitFor('ontology inline inspector',()=>js(`!!document.querySelector('.ont-inspector.ca-detail-card')`));
     check('ontology inspector shares the field contract without changing its inline position',await js(`(() => {
@@ -216,6 +210,20 @@ app.whenReady().then(async () => {
         && getComputedStyle(panel.querySelector('.ca-detail-title-row')).borderTopWidth==='0px';
     })()`));
     await capture('ontology-inline-detail');
+    check('ontology document stacks conclusions above structure and sources in a wide content container', await js(`(() => {
+      const scroll=document.querySelector('.ont-is-document .ont-document-scroll'), doc=document.querySelector('.ont-scan-document'), main=document.querySelector('.ont-scan-main'), side=document.querySelector('.ont-scan-side');
+      return getComputedStyle(doc).display==='block' && main.getBoundingClientRect().bottom<=side.getBoundingClientRect().top
+        && doc.querySelector('#ontology-doc-conclusions') && side.querySelector('#ontology-doc-sources') && scroll.scrollWidth<=scroll.clientWidth;
+    })()`));
+    await capture('ontology-document-wide');
+    await setViewport(900,740);
+    check('ontology document returns to one column without horizontal overflow in a narrow container', await js(`(() => {
+      const scroll=document.querySelector('.ont-is-document .ont-document-scroll'), doc=document.querySelector('.ont-scan-document');
+      return getComputedStyle(doc).display==='block' && scroll.scrollWidth<=scroll.clientWidth
+        && doc.querySelector('#ontology-doc-conclusions') && doc.querySelector('#ontology-doc-sources');
+    })()`));
+    await capture('ontology-document-narrow');
+    await setViewport(1512,949);
     await activate('.ont-inspector [data-ontology-action="record-details"]');
     await waitFor('ontology history detail',()=>js(`!!document.querySelector('.ca-detail-record-page .ontology-ws-history')`));
     check('ontology version details keep the same paragraph and label roles',await js(`(() => {
@@ -229,6 +237,11 @@ app.whenReady().then(async () => {
     if (window) { outcome.pageError = await js(`Array.from(document.querySelectorAll('[role=dialog], .ui-toast')).map(el=>el.textContent).join('\\n')`).catch(()=>''); await capture('ontology-review-failure').catch(()=>{}); }
   } finally {
     fs.writeFileSync(path.join(temporary, 'result.json'), JSON.stringify(outcome, null, 2));
-    window?.destroy(); process.stdout.write('@@ONTOLOGY_REVIEW_UI@@' + JSON.stringify(outcome) + '\n', () => app.exit(outcome.failed.length ? 1 : 0));
+    // Same exit contract as the other renderer fixtures: flush the result line,
+    // then exit immediately. Destroying the window first tears the renderer down
+    // while Chromium may still be posting to its IO completion port, which aborts
+    // the process (STATUS_BREAKPOINT, 0x80000003) after a fully passing run.
+    process.stdout.write('@@ONTOLOGY_REVIEW_UI@@' + JSON.stringify(outcome) + '\n',
+      () => app.exit(outcome.failed.length ? 1 : 0));
   }
 });

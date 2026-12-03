@@ -1,6 +1,7 @@
 import type { AbilityAssetType } from '../recall/candidate-service';
 import type { CognitionSourceRef } from '../recall/source-service';
 import type { ActionDeltaDetail, ResultDeltaDetail } from '../recall/world-model-types';
+import type { SkillSystem } from '../expert_signals/types';
 
 export const KSTAR_SCHEMA_VERSION = 1;
 
@@ -77,6 +78,18 @@ export interface KstarEpisodeRecord extends KstarJsonRecord {
     plan?: unknown;
     toolCalls: KstarToolCall[];
     agentActions: KstarAgentAction[];
+    /** Derived, versioned summary of the run's frozen first-round prediction.
+     *  It is a projection of the append-only forecast ledger, never the
+     *  authoritative forecast and never a completion signal. Old episodes omit
+     *  it; a multi-prediction run keeps every id in `forecastRefs`. */
+    predicted?: {
+      forecastId: string;
+      summary: string;
+      assertionCount: number;
+      horizonKind: string;
+    };
+    /** Frozen forecast ids that belong to this run, newest last. */
+    forecastRefs?: string[];
   };
   r: {
     status: KstarTaskStatus;
@@ -97,7 +110,7 @@ export interface KstarEpisodeRecord extends KstarJsonRecord {
 }
 
 export type KstarReviewState = 'inferred' | 'needs_confirmation' | 'confirmed' | 'unknown';
-export type KstarReviewInferenceMethod = 'deterministic' | 'model' | 'commander' | 'user' | 'unknown';
+export type KstarReviewInferenceMethod = 'deterministic' | 'model' | 'commander' | 'user' | 'auto' | 'unknown';
 export type KstarEvidenceLayer = 'fact' | 'inference' | 'experience';
 export type KstarReviewStatus = 'pending' | 'confirmed' | 'rejected' | 'skipped';
 
@@ -124,9 +137,33 @@ export interface KstarAttributionDetail {
   source: 'deterministic' | 'model' | 'user';
 }
 
+export interface KstarSkillUsageEntry {
+  skillId: string;
+  version: string;
+  revisionId?: string;
+  system: SkillSystem;
+  invokedTurns: number;
+  lastInvokedAt: string;
+  source: 'signal' | 'session_path' | 'pin_fallback';
+}
+
+export type KstarSkillUsage = Record<string, KstarSkillUsageEntry>;
+
+export interface KstarSkillTarget {
+  mode: 'existing' | 'new' | 'none';
+  skillId?: string;
+  version?: string;
+  suggestedSkillId?: string;
+  reason?: string;
+}
+
 export interface KstarReviewRecord extends KstarJsonRecord {
   schemaVersion: 1;
   episodeId: string;
+  /** 会话 id（来自 episode.sessionId）；旧复盘缺省。用户下一条消息结算据此归位。 */
+  conversationId?: string;
+  /** outcome 为 unclear 的复盘等待用户下一条消息表态；结算后置 true。旧复盘缺省=不等待。 */
+  reactionSettled?: boolean;
   expectedResult?: string;
   actualResult?: string;
   deltaR: number | 'unknown';
@@ -150,6 +187,16 @@ export interface KstarReviewRecord extends KstarJsonRecord {
   /** Optional evidence-bound secondary cause(s). Legacy Reviews omit this
    *  field and remain readable. */
   attributionDetails?: KstarAttributionDetail[];
+  /** 预测声明的知识 vs 本轮读取回执的核对结果；旧复盘缺省。 */
+  knowledgeAudit?: import('./knowledge-audit').KstarKnowledgeAudit;
+  /** 这次任务实际用过的认知技能与版本（来自行动前快照）；
+   *  技能演进据此指到具体技能，旧复盘缺省。 */
+  skillVersionPins?: Record<string, string>;
+  /** 这次任务实际读过的技能（来自 skill_invoked 信号）；旧复盘缺省。 */
+  skillUsage?: KstarSkillUsage;
+  /** 复盘指名的技能目标；旧复盘缺省。 */
+  skillTarget?: KstarSkillTarget;
+  knowledgeAudits?: import('./snapshot-knowledge').KstarSnapshotKnowledgeAudit[];
   evidenceRefs: CognitionSourceRef[];
   createdAt: string;
   updatedAt: string;
@@ -209,9 +256,6 @@ export interface KstarExtractionRunRecord extends KstarJsonRecord {
   status: 'created' | 'partial' | 'degraded' | 'failed';
   /** Result ids are populated when the requirement-level extraction pass runs. */
   createdAssetIds?: string[];
-  /** 经验条目产出（specs/016 T014，加法式可选）：create 型提案分流写入
-   *  `experiences` 集合的 id。旧记录没有该字段，读取零影响。 */
-  experienceIds?: string[];
   mergedIntoIds?: string[];
   updateCandidateIds?: string[];
   failureIds?: string[];

@@ -9,10 +9,14 @@ import {
   NEAR_DUP_LOOP_WARN,
   NEAR_DUP_LOOP_HARD,
   MAX_INLINE_TOOL_RESULT_TOKENS_PER_ROUND,
+  MAX_LEAKED_TOOL_MARKUP_RETRIES,
   MIN_COMPACTION_EPOCHS_PER_RUN,
   calculateToolResultInlineBudget,
   compactionRunCaps,
+  detectLeakedToolCallMarkup,
+  findLeakedToolMarkupStart,
   runConvergenceSoftToolLoopThreshold,
+  trailingLeakedToolMarkupPrefixLength,
 } from "../src/agent/runner.js";
 import { createConfig } from "../src/config/loader.js";
 import { ProviderRegistry } from "../src/providers/registry.js";
@@ -869,6 +873,194 @@ describe("AgentRunner", () => {
     const done = events.find((ev) => ev.type === "done");
     expect(done?.result.text).toBe("Handing off now.");
     expect(done?.result.text).not.toContain("must not be reached");
+  });
+
+  it("finalizeWithPrompt closes the tool phase and generates the reply afterwards", async () => {
+    const requests: CompletionParams[] = [];
+    const mockProvider = createMockProvider([
+      {
+        content: [
+          { type: "text", text: "working notes — trace, not the reply" },
+          { type: "tool_use", id: "k1", name: "kstar_finish", input: {} },
+          { type: "tool_use", id: "w1", name: "write_after", input: {} },
+        ],
+        stopReason: "tool_use",
+        usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+        model: "mock-model",
+      },
+      {
+        content: [{ type: "text", text: "FINAL ANSWER: the complete deliverable." }],
+        stopReason: "end_turn",
+        usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+        model: "mock-model",
+      },
+    ], (params) => requests.push(params));
+
+    const registry = new ProviderRegistry();
+    registry.registerFactory("mock", () => mockProvider);
+
+    let finishExecuted = false;
+    let writeExecuted = false;
+    const finishTool = defineTool({
+      name: "kstar_finish",
+      description: "Close the loop",
+      inputSchema: { type: "object", properties: {} },
+      async execute() {
+        finishExecuted = true;
+        return {
+          content: JSON.stringify({ ok: true }),
+          finalizeWithPrompt: "KSTAR loop closed. Write the final reply now.",
+        };
+      },
+    });
+    const writeAfterTool = defineTool({
+      name: "write_after",
+      description: "Must not run after the loop closed",
+      inputSchema: { type: "object", properties: {} },
+      async execute() {
+        writeExecuted = true;
+        return { content: "wrote" };
+      },
+    });
+
+    const config = createConfig({ agent: { defaultProvider: "mock", defaultModel: "mock-model" } });
+    const runner = new AgentRunner({ config, providers: registry, tools: [finishTool, writeAfterTool] });
+    const events: any[] = [];
+    for await (const ev of runner.runStream({ message: "do the task" })) events.push(ev);
+
+    expect(finishExecuted).toBe(true);
+    expect(writeExecuted).toBe(false);
+    // Round 0 = work (text + finish), round 1 = tool-free delivery.
+    expect(requests).toHaveLength(2);
+    expect(requests[1].tools).toBeUndefined();
+    expect(JSON.stringify(requests[1].messages)).toContain("KSTAR loop closed. Write the final reply now.");
+    const skipped = events.find((ev) => ev.type === "tool_end" && ev.id === "w1");
+    expect(skipped).toMatchObject({ name: "write_after", isError: true });
+    expect(String(skipped?.result || '')).toContain("closed the execution loop");
+    const done = events.find((ev) => ev.type === "done");
+    expect(done?.result.text).toBe("FINAL ANSWER: the complete deliverable.");
+    expect(done?.result.text).not.toContain("working notes");
+  });
+
+  it("stops a long premature answer while the tracked task is still open", async () => {
+    const requests: CompletionParams[] = [];
+    const longPremature = "premature answer ".repeat(80);
+    const mockProvider = createMockProvider([
+      {
+        content: [{ type: "text", text: longPremature }],
+        stopReason: "end_turn",
+        usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+        model: "mock-model",
+      },
+      {
+        content: [{ type: "tool_use", id: "k1", name: "kstar_finish", input: {} }],
+        stopReason: "tool_use",
+        usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+        model: "mock-model",
+      },
+      {
+        content: [{ type: "text", text: "FINAL ANSWER: " + "complete deliverable ".repeat(40) }],
+        stopReason: "end_turn",
+        usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+        model: "mock-model",
+      },
+    ], (params) => requests.push(params));
+
+    const registry = new ProviderRegistry();
+    registry.registerFactory("mock", () => mockProvider);
+    const workGate = defineTool({
+      name: "work_gate",
+      description: "Marks the run as starting in an open tracked task",
+      inputSchema: { type: "object", properties: {} },
+      workPhase: true,
+      async execute() { return { content: "noop" }; },
+    });
+    const finishTool = defineTool({
+      name: "kstar_finish",
+      description: "Close the loop",
+      inputSchema: { type: "object", properties: {} },
+      async execute() {
+        return {
+          content: JSON.stringify({ ok: true }),
+          finalizeWithPrompt: "KSTAR loop closed. Write the final reply now.",
+          workPhase: false,
+        };
+      },
+    });
+
+    const config = createConfig({ agent: { defaultProvider: "mock", defaultModel: "mock-model" } });
+    const runner = new AgentRunner({ config, providers: registry, tools: [workGate, finishTool] });
+    const events: any[] = [];
+    for await (const ev of runner.runStream({ message: "do the task" })) events.push(ev);
+
+    // Round 0 = premature text-only answer (stopped mid-stream), round 1 =
+    // finish while the task is open, round 2 = the one delivery reply.
+    expect(requests).toHaveLength(3);
+    expect(JSON.stringify(requests[1].messages)).toContain("premature answer");
+    expect(requests[2].tools).toBeUndefined();
+    const done = events.find((ev) => ev.type === "done");
+    expect(done?.result.text).toContain("FINAL ANSWER:");
+    expect(done?.result.text).not.toContain("premature answer");
+  });
+
+  it.each([false, true])("bounds sustained work-phase overruns and keeps usage honest (reported=%s)", async (reported) => {
+    const requests: CompletionParams[] = [];
+    const provider = createMockProvider([{
+      content: [{ type: "text", text: "premature answer ".repeat(80) }],
+      stopReason: "end_turn", usage: {}, model: "mock-model",
+    }], (params) => {
+      requests.push(params);
+      // Test sentinel: the real runner must terminate before a fourth overrun.
+      if (requests.length > 4) throw new Error("TEST_SENTINEL: unbounded work-phase retries");
+    });
+    const originalStream = provider.stream.bind(provider);
+    provider.stream = async function* (params) {
+      if (reported) yield { type: "message_end", stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 5 } };
+      yield* originalStream(params);
+    };
+    const registry = new ProviderRegistry();
+    registry.registerFactory("mock", () => provider);
+    const workGate = defineTool({ name: "work_gate", description: "Tracked work is open",
+      inputSchema: { type: "object", properties: {} }, workPhase: true,
+      async execute() { throw new Error("should not execute"); } });
+    const config = createConfig({ agent: { defaultProvider: "mock", defaultModel: "mock-model", maxToolLoops: 1 } });
+    const runner = new AgentRunner({ config, providers: registry, tools: [workGate] });
+    const events: AgentRunEvent[] = [];
+    for await (const event of runner.runStream({ message: "Do the work." })) events.push(event);
+    expect(requests).toHaveLength(3);
+    for (const req of requests.slice(1)) {
+      expect((JSON.stringify(req.messages).match(/The host stopped a premature answer/g) ?? [])).toHaveLength(1);
+    }
+    const done = events.find(event => event.type === "done");
+    expect(done?.result.meta.error).toMatchObject({ code: "WORK_PHASE_TEXT_LIMIT" });
+    expect(done?.result.meta.error?.message).toContain("incomplete");
+    expect(done?.result.text).toBe("");
+    expect(done?.result.meta.toolLoops).toBe(0);
+    expect(done?.result.meta.usage).toEqual(reported ? { inputTokens: 30, outputTokens: 15 } : {});
+    expect(done?.result.meta.lastCallUsage).toEqual(reported ? { inputTokens: 10, outputTokens: 5 } : {});
+    expect(events.some(event => event.type === "text_delta")).toBe(false);
+  });
+
+  it("prioritizes cancellation on the last allowed work-phase overrun", async () => {
+    const controller = new AbortController();
+    let calls = 0;
+    const provider = createMockProvider([{
+      content: [{ type: "text", text: "premature answer ".repeat(80) }],
+      stopReason: "end_turn", usage: {}, model: "mock-model",
+    }], () => { if (++calls === 3) controller.abort();
+      if (calls > 4) throw new Error("TEST_SENTINEL: cancellation ignored"); });
+    const registry = new ProviderRegistry();
+    registry.registerFactory("mock", () => provider);
+    const workGate = defineTool({ name: "work_gate", description: "Tracked work is open",
+      inputSchema: { type: "object", properties: {} }, workPhase: true,
+      async execute() { return { content: "unused" }; } });
+    const config = createConfig({ agent: { defaultProvider: "mock", defaultModel: "mock-model" } });
+    const runner = new AgentRunner({ config, providers: registry, tools: [workGate] });
+    const events: AgentRunEvent[] = [];
+    for await (const event of runner.runStream({ message: "Do the work.", signal: controller.signal })) events.push(event);
+    const done = events.find(event => event.type === "done");
+    expect(calls).toBe(3);
+    expect(done?.result.meta).toMatchObject({ aborted: true, error: { code: "ABORT_ERR" } });
   });
 
   it("handles unknown tool gracefully", async () => {
@@ -3283,5 +3475,154 @@ describe("AgentRunner", () => {
     await runner.run({ message: "no env" });
 
     expect(captured).toBeUndefined();
+  });
+
+  describe("leaked DSML tool-call markup recovery", () => {
+    it("detects raw DSML tool-call markup in prose while ignoring fenced and inline code quotes", () => {
+      expect(detectLeakedToolCallMarkup('<|DSML| calls> <|DSML| invoke name="bash">echo hi</|DSML| invoke>')).toBe(true);
+      expect(detectLeakedToolCallMarkup('<｜DSML｜function_calls>\n<｜DSML｜invoke name="read_file">')).toBe(true);
+      expect(detectLeakedToolCallMarkup('Normal reply discussing `<|DSML| invoke name="bash">` inline.')).toBe(false);
+      expect(detectLeakedToolCallMarkup('Example:\n```xml\n<|DSML| calls>\n<|DSML| invoke name="bash">\n```')).toBe(false);
+      expect(detectLeakedToolCallMarkup('Regular text with <div>html</div> and a < b.')).toBe(false);
+      expect(findLeakedToolMarkupStart('prefix <|DSML| calls>')).toBe(7);
+      expect(trailingLeakedToolMarkupPrefixLength('hello <|DS')).toBe(4);
+      expect(trailingLeakedToolMarkupPrefixLength('hello <div>')).toBe(0);
+    });
+
+    it("withholds chunk-split DSML leakage from streamed text, retries automatically, and recovers", async () => {
+      let callCount = 0;
+      const seenMessages: Message[][] = [];
+      const provider: LLMProvider = {
+        id: "mock",
+        name: "Mock Provider",
+        async complete(): Promise<CompletionResult> {
+          throw new Error("unused");
+        },
+        async *stream(params: CompletionParams) {
+          seenMessages.push(params.messages);
+          callCount++;
+          if (callCount === 1) {
+            const full = '<|DSML| calls> <|DSML| invoke name="echo_tool"><|DSML| parameter name="msg">hi</|DSML| parameter></|DSML| invoke>';
+            yield { type: "message_start" as const };
+            // Split right across the marker boundary to test streaming lookahead withholding.
+            yield { type: "text_delta" as const, text: "<|DS" };
+            yield { type: "text_delta" as const, text: full.slice(4) };
+            yield {
+              type: "message_end" as const,
+              stopReason: "end_turn" as const,
+              usage: { inputTokens: 10, outputTokens: 15, totalTokens: 25 },
+              content: [{ type: "text", text: full }],
+              model: "mock-model",
+            };
+            return;
+          }
+          if (callCount === 2) {
+            const content: CompletionResult["content"] = [{
+              type: "tool_use",
+              id: "call-1",
+              name: "echo_tool",
+              input: { msg: "hi" },
+            }];
+            yield { type: "message_start" as const };
+            yield { type: "tool_use_start" as const, id: "call-1", name: "echo_tool" };
+            yield { type: "tool_use_delta" as const, id: "call-1", input: '{"msg":"hi"}' };
+            yield { type: "tool_use_end" as const, id: "call-1" };
+            yield {
+              type: "message_end" as const,
+              stopReason: "tool_use" as const,
+              usage: { inputTokens: 12, outputTokens: 8, totalTokens: 20 },
+              content,
+              model: "mock-model",
+            };
+            return;
+          }
+          yield { type: "message_start" as const };
+          yield { type: "text_delta" as const, text: "echoed: hi" };
+          yield {
+            type: "message_end" as const,
+            stopReason: "end_turn" as const,
+            usage: { inputTokens: 15, outputTokens: 4, totalTokens: 19 },
+            content: [{ type: "text", text: "echoed: hi" }],
+            model: "mock-model",
+          };
+        },
+        async validateAuth() {
+          return true;
+        },
+      };
+
+      const registry = new ProviderRegistry();
+      registry.registerFactory("mock", () => provider);
+      const echoTool = defineTool({
+        name: "echo_tool",
+        description: "echo test tool",
+        inputSchema: { type: "object", properties: { msg: { type: "string" } } },
+        async execute(input) {
+          return { content: `ok:${String(input.msg)}` };
+        },
+      });
+      const session = new Session();
+      const config = createConfig({ agent: { defaultProvider: "mock", defaultModel: "mock-model" } });
+      const runner = new AgentRunner({ config, providers: registry, tools: [echoTool], session });
+
+      const events: AgentRunEvent[] = [];
+      for await (const ev of runner.runStream({ message: "run echo" })) {
+        events.push(ev);
+      }
+
+      const streamedText = events
+        .filter((e): e is Extract<AgentRunEvent, { type: "text_delta" }> => e.type === "text_delta")
+        .map((e) => e.text)
+        .join("");
+      expect(streamedText).not.toContain("DSML");
+      expect(streamedText).toContain("echoed: hi");
+
+      const retries = events.filter((e): e is Extract<AgentRunEvent, { type: "retry" }> => e.type === "retry");
+      expect(retries).toEqual([{ type: "retry", attempt: 1, reason: "tool_call_markup_leaked" }]);
+
+      const done = events.find((e): e is Extract<AgentRunEvent, { type: "done" }> => e.type === "done")!;
+      expect(done.result.meta.error).toBeUndefined();
+      expect(done.result.text).toBe("echoed: hi");
+      expect(JSON.stringify(seenMessages[1])).toContain("raw tool-call markup");
+      expect(JSON.stringify(session.getMessages())).not.toContain("DSML");
+    });
+
+    it("returns a clean error instead of raw markup when DSML leakage persists past retry limit", async () => {
+      const leaked = '<｜DSML｜function_calls><｜DSML｜invoke name="echo_tool"></｜DSML｜invoke></｜DSML｜function_calls>';
+      const provider = createMockProvider([{
+        content: [{ type: "text", text: leaked }],
+        stopReason: "end_turn",
+        usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+        model: "mock-model",
+      }]);
+      const registry = new ProviderRegistry();
+      registry.registerFactory("mock", () => provider);
+      const echoTool = defineTool({
+        name: "echo_tool",
+        description: "echo test tool",
+        inputSchema: { type: "object", properties: {} },
+        async execute() { return { content: "ok" }; },
+      });
+      const config = createConfig({ agent: { defaultProvider: "mock", defaultModel: "mock-model" } });
+      const runner = new AgentRunner({ config, providers: registry, tools: [echoTool] });
+
+      const events: AgentRunEvent[] = [];
+      for await (const ev of runner.runStream({ message: "run echo" })) {
+        events.push(ev);
+      }
+
+      const streamedText = events
+        .filter((e): e is Extract<AgentRunEvent, { type: "text_delta" }> => e.type === "text_delta")
+        .map((e) => e.text)
+        .join("");
+      expect(streamedText).not.toContain("DSML");
+
+      const retries = events.filter((e): e is Extract<AgentRunEvent, { type: "retry" }> => e.type === "retry");
+      expect(retries).toHaveLength(MAX_LEAKED_TOOL_MARKUP_RETRIES);
+
+      const done = events.find((e): e is Extract<AgentRunEvent, { type: "done" }> => e.type === "done")!;
+      expect(done.result.meta.error?.code).toBe("MALFORMED_TOOL_CALL_MARKUP");
+      expect(done.result.text).not.toContain("DSML");
+    });
   });
 });

@@ -75,7 +75,7 @@ function fixture() {
   return { root, preload, resourceRoot: path.join(root, 'resources/embedding-model') };
 }
 
-function run(root: string, preload: string, mode = '') {
+function run(root: string, preload: string, mode = '', extraEnv: Record<string, string> = {}) {
   return spawnSync(process.env.COGSEED_TEST_NODE || process.execPath, [
     '--require', preload, path.join(root, 'scripts/fetch-embedding-model.mjs'),
   ], {
@@ -84,6 +84,7 @@ function run(root: string, preload: string, mode = '') {
       ...process.env,
       COGSEED_MODEL_FIXTURE_DIR: path.resolve('resources/embedding-model/fast-bge-small-zh-v1.5'),
       COGSEED_MODEL_TEST_MODE: mode,
+      ...extraEnv,
     },
     encoding: 'utf8',
     timeout: 30_000,
@@ -102,6 +103,30 @@ describe('fetch-embedding-model CLI', () => {
   it('follows a relative redirect from the pinned fallback source', () => {
     const { root, preload, resourceRoot } = fixture();
     const result = run(root, preload, 'redirect');
+    expect(result.status, result.stderr).toBe(0);
+    expect(verifyEmbeddingModelRoot(resourceRoot))
+      .toBe('resource:embedding-model:fast-bge-small-zh-v1.5');
+  });
+
+  it('uses a mirror override for the archive source when the pinned upstream is unreachable', () => {
+    const { root, preload, resourceRoot } = fixture();
+    const mirror = 'https://mirror.example/embedding-model.tar.gz';
+    const result = run(root, preload, '', { COGSEED_EMBEDDING_MODEL_SOURCE: mirror });
+    expect(result.stdout).toContain(mirror);
+    // The override only moves the source: the pinned bytes still have to verify.
+    expect(result.status, result.stderr).toBe(0);
+    expect(verifyEmbeddingModelRoot(resourceRoot))
+      .toBe('resource:embedding-model:fast-bge-small-zh-v1.5');
+  });
+
+  it('tries the project mirror and an explicit file mirror before the upstream file source', () => {
+    const { root, preload, resourceRoot } = fixture();
+    const mirror = 'https://files.example/embedding-model-v1';
+    const result = run(root, preload, '', { COGSEED_EMBEDDING_MODEL_FILE_SOURCE: mirror });
+    expect(result.stderr).toContain(`file source failed (${mirror})`);
+    // The contract mirror is still attempted after the explicit override...
+    expect(result.stderr).toContain('releases/download/embedding-model-v1');
+    // ...and the pinned upstream remains the last resort that makes it install.
     expect(result.status, result.stderr).toBe(0);
     expect(verifyEmbeddingModelRoot(resourceRoot))
       .toBe('resource:embedding-model:fast-bge-small-zh-v1.5');

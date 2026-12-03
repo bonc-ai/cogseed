@@ -86,6 +86,38 @@
   text-align: start;
 }
 #ca-root #ca-scroll .ca-detail-card .ca-detail-body :is(.content-text,.ca-asset-body) { white-space: pre-wrap; }
+#ca-root #ca-scroll .ca-detail-card .ca-detail-body .ca-library-scope-title {
+  display: block;
+  color: var(--text-secondary);
+  font-size: var(--detail-label);
+  font-weight: var(--font-weight-medium);
+}
+#ca-root #ca-scroll .ca-detail-card .ca-detail-body .ca-library-template-slots > ol {
+  margin: var(--space-1) 0 0;
+  padding: 0;
+  list-style: none;
+  counter-reset: template-slot;
+  border-top: 1px solid var(--line-subtle);
+}
+#ca-root #ca-scroll .ca-detail-card .ca-detail-body .ca-library-template-slots > ol > li {
+  counter-increment: template-slot;
+  display: grid;
+  grid-template-columns: var(--space-5) minmax(0, 1fr);
+  gap: var(--space-2);
+  padding: var(--space-2) 0;
+  border-bottom: 1px solid var(--line-subtle);
+}
+#ca-root #ca-scroll .ca-detail-card .ca-detail-body .ca-library-template-slots > ol > li::before {
+  content: counter(template-slot);
+  color: var(--text-secondary);
+  font-size: var(--detail-meta);
+}
+#ca-root #ca-scroll .ca-detail-card .ca-detail-body .ca-library-template-slots code {
+  font-family: var(--font-mono);
+  font-size: var(--detail-label);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 #ca-root #ca-scroll .ca-detail-card .ca-detail-body :is(dl,.ca-approval-fact) { display: block; padding: 0; }
 #ca-root #ca-scroll .ca-detail-card .ca-detail-body :is(dt,.field > span,.ui-field__label,.ui-field__label-row > label,.ontology-ws-detail-row > b,.ontology-ws-provenance > b) {
   margin: 0;
@@ -210,11 +242,21 @@
 #ca-root #ca-scroll .ca-detail-card .ca-detail-body .ontology-ws-history { padding: var(--space-4); }
 #ca-root #ca-scroll .ca-detail-card .ca-detail-body h2 { margin: 0; font-size: var(--detail-heading); line-height: var(--line-height-body); font-weight: var(--font-weight-semibold); }
 
+/* Both list-side inspectors share one footer control geometry; page skins keep
+ * their role colors only. */
+#ca-root #ca-scroll .ca-detail-card:is(.ca-activity-detail,.ca-library-detail) .ca-detail-footer button {
+  height: var(--space-6);
+  min-height: var(--space-6);
+  padding: 0 var(--space-3);
+  font-size: var(--detail-label);
+}
+
 /* Compact reading spacing belongs to the two list-side inspectors, not the
  * ontology inspector or standalone version pages. Keep text and controls sized. */
-#ca-root #ca-scroll .ca-detail-card:is(.ca-activity-detail,.ca-library-detail) .ca-detail-head { padding: var(--space-3) var(--space-4); }
-#ca-root #ca-scroll .ca-detail-card:is(.ca-activity-detail,.ca-library-detail) .ca-library-detail-title { margin-bottom: var(--space-2); }
-#ca-root #ca-scroll .ca-detail-card:is(.ca-activity-detail,.ca-library-detail) .ca-library-facts { margin-top: 0; }
+#ca-root #ca-scroll .ca-detail-card:is(.ca-activity-detail,.ca-library-detail) .ca-detail-head { padding: var(--space-2) var(--space-4); }
+#ca-root #ca-scroll .ca-detail-card:is(.ca-activity-detail,.ca-library-detail) .ca-library-detail-title { margin-bottom: var(--space-1); }
+#ca-root #ca-scroll .ca-detail-card:is(.ca-activity-detail,.ca-library-detail) .ca-library-facts { margin-top: 0; gap: var(--space-2); }
+#ca-root #ca-scroll .ca-detail-card:is(.ca-activity-detail,.ca-library-detail) .ca-detail-footer { padding: var(--space-2) var(--space-4); gap: var(--space-2); }
 #ca-root #ca-scroll .ca-detail-card:is(.ca-activity-detail,.ca-library-detail) .ca-detail-body { padding-top: var(--space-3); gap: var(--space-3); }
 #ca-root #ca-scroll .ca-detail-card:is(.ca-activity-detail,.ca-library-detail) .ca-detail-body details[open] > summary { margin-bottom: 0; }
 #ca-root #ca-scroll .ca-detail-card:is(.ca-activity-detail,.ca-library-detail) .ca-detail-body .ca-review-evidence { padding-top: var(--space-2); }

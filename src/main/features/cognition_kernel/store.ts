@@ -39,7 +39,7 @@ import {
   emptyCognitionStore,
   findAssertionSlot,
   normalizeCognitionStoreDocument,
-  storeShapeForHomes,
+  storeShapeForDelta,
   validateHomeRegistry,
 } from './object-model';
 
@@ -251,6 +251,7 @@ function applyCognitionDeltaAtReceiptCount(doc: CognitionStoreDocument, delta: C
   if (checked.ok === false) {
     return { applied: false, reason: `invalid delta: ${checked.reason}` };
   }
+  delta = checked.delta;
   if (delta.status !== 'applied') {
     return { applied: false, reason: `delta status '${delta.status}' not appliable (proposed 属候选池)` };
   }
@@ -266,9 +267,9 @@ function applyCognitionDeltaAtReceiptCount(doc: CognitionStoreDocument, delta: C
   if (objectId0 && !safeId(objectId0)) {
     return { applied: false, reason: 'invalid objectId' };
   }
-  const shape = storeShapeForHomes(doc.homes, delta.target.home);
+  const shape = storeShapeForDelta(doc.homes, delta.target);
   if (!shape) {
-    return { applied: false, reason: `家 '${delta.target.home}' 不可存（experience/task_local 类只判不存，走各自支撑位）` };
+    return { applied: false, reason: `家 '${delta.target.home}' 不可存（无存储映射，或 SKILL 正文只走技能包）` };
   }
   const now = new Date().toISOString();
 
@@ -366,7 +367,13 @@ function summary(text: string): string {
  * 唯一写入口：文件锁内 加载→坏档门→逐个纯落地→原子写主档→版本流→台账。
  * 全批原子语义：任何一个 Delta 非法/失败都不落盘（要么全生效，要么全不动）。
  */
-type CognitionDocumentBatch = { kind: 'document'; edit: (doc: CognitionStoreDocument) => void | false };
+type CognitionDocumentBatch = {
+  kind: 'document';
+  edit: (doc: CognitionStoreDocument) => void | false;
+  /** 管理面自己维护版本账本时（旧资产账本迁入 cognition/asset-versions），
+   *  文档写入不再生成对象版本行，避免同一版本两份历史。 */
+  skipVersionJournal?: boolean;
+};
 export type OntologyDeltaBatch = { kind: 'ontology'; command: unknown; sourceOverride?: OntologyCommandSourceOverride; userEditDecision?: CognitionEditDecision };
 
 /** Retry projections under the same store lock. The durable main-file journal is authoritative until drained. */
@@ -413,17 +420,19 @@ export async function applyCognitionDeltas(uid: string, deltas: readonly Cogniti
       const batch = deltas as OntologyDeltaBatch | CognitionDocumentBatch;
       if (batch.kind === 'document') {
         if (batch.edit(draft) === false) return { ok: true, results, appliedCount: 0 };
-        const commitKey = createHash('sha256').update(JSON.stringify([doc, draft])).digest('hex');
-        for (const id of new Set([...Object.keys(doc.objects), ...Object.keys(draft.objects)])) {
-          const before = doc.objects[id], after = draft.objects[id];
-          if (JSON.stringify(before) === JSON.stringify(after)) continue;
-          draft.pendingJournal.push({ key: `document-${commitKey}-${id}`, objectId: id, line: {
-            at: new Date().toISOString(), deltaId: `document-${commitKey}-${id}`, op: after ? before ? 'update' : 'add' : 'remove',
-            version: after?.version ?? (before.version + 1), origin: 'projection', before: before?.statement, after: after?.statement,
-            evidenceRefs: after?.evidenceRefs ?? before?.evidenceRefs ?? [],
-          } });
+        if (!batch.skipVersionJournal) {
+          const commitKey = createHash('sha256').update(JSON.stringify([doc, draft])).digest('hex');
+          for (const id of new Set([...Object.keys(doc.objects), ...Object.keys(draft.objects)])) {
+            const before = doc.objects[id], after = draft.objects[id];
+            if (JSON.stringify(before) === JSON.stringify(after)) continue;
+            draft.pendingJournal.push({ key: `document-${commitKey}-${id}`, objectId: id, line: {
+              at: new Date().toISOString(), deltaId: `document-${commitKey}-${id}`, op: after ? before ? 'update' : 'add' : 'remove',
+              version: after?.version ?? (before.version + 1), origin: 'projection', before: before?.statement, after: after?.statement,
+              evidenceRefs: after?.evidenceRefs ?? before?.evidenceRefs ?? [],
+            } });
+          }
+          draft.pendingJournal.push({ key: `document-${commitKey}`, line: { at: new Date().toISOString(), kind: 'compatibility', commitKey } });
         }
-        draft.pendingJournal.push({ key: `document-${commitKey}`, line: { at: new Date().toISOString(), kind: 'compatibility', commitKey } });
         appliedCount = 1;
       } else {
       const current = draft.ontology ?? emptyOntologyDocument(uid);
@@ -756,9 +765,10 @@ export function listCognitionVersions(uid: string, objectId: string): CognitionV
  * 变更不会伪造新内容版本；版本/审计 JSONL 由既有资产业务服务维护。 */
 export async function editCognitionDocument(
   uid: string, edit: (doc: CognitionStoreDocument) => void | false,
+  options: { skipVersionJournal?: boolean } = {},
 ): Promise<void> {
   if (!safeId(uid)) throw new Error('invalid uid');
-  const outcome = await applyCognitionDeltas(uid, { kind: 'document', edit });
+  const outcome = await applyCognitionDeltas(uid, { kind: 'document', edit, ...(options.skipVersionJournal ? { skipVersionJournal: true } : {}) });
   if (!outcome.ok) throw new Error(outcome.error || 'cognition document commit failed');
 }
 

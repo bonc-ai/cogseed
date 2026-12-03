@@ -32,16 +32,13 @@ export type { AnswerAssetEvidence, AnswerRelationEvidence, AnswerRelationPathEvi
 export { assessOntologyJevRollout, collectOntologyEvaluationDataset, DEFAULT_ONTOLOGY_ROLLOUT_THRESHOLDS, evaluateOntologyQueryDataset, ONTOLOGY_EVALUATION_ROUTES, ONTOLOGY_EVALUATION_SCENARIOS, ontologyEvaluationDatasetSchema } from './ontology-query-evaluation';
 export type { OntologyEvaluationCase, OntologyEvaluationDataset, OntologyEvaluationExecutor, OntologyEvaluationReport, OntologyEvaluationRoute, OntologyEvaluationRouteMetrics, OntologyEvaluationRun, OntologyEvaluationRunObservation, OntologyEvaluationScenario, OntologyRolloutAssessment, OntologyRolloutThresholds } from './ontology-query-evaluation';
 
-export { listRecallCaptures, queryRecallCaptures, readRecallCapture, readRecallCaptureWorkflow, readRecallNightlySweep, recoverRecallCaptures, runNightlyCaptureSweep, runRecallCapture, scheduleRecallCapture, startNightlyCaptureSweepLoop, startRecallCaptureOrchestrator } from './capture-service';
+export { listRecallCaptures, queryRecallCaptures, readRecallCapture, readRecallCaptureWorkflow, readRecallNightlySweep } from './capture-service';
 export type { CapturePromptMessage, ListRecallCapturesQuery, RecallCaptureCandidatePromotion, RecallCaptureConfirmedAssetReceipt, RecallCaptureCounts, RecallCaptureModelUsage, RecallCaptureNextAction, RecallCapturePage, RecallCaptureQueryStatus, RecallCaptureRecord, RecallCaptureReviewSummary, RecallCaptureStage, RecallCaptureStatus, RecallCaptureWorkflowRecord, RecallCaptureWorkflowStatus, RecallNightlySweepCursor, RecallNightlySweepCursorState, RecallNightlySweepRecord, RecallNightlySweepResult, RecallNightlySweepRun } from './capture-service';
 export { readRecallCaptureStats } from './capture-stats';
 export type { RecallCaptureStatsRecord, RecallCaptureStatsTotals } from './capture-stats';
 
 export { isWithinNightlyWindow, nextNightlyRunAt, readRecallCaptureSettings, updateRecallCaptureSettings } from './capture-settings';
 export type { RecallCaptureExecutionPolicy, RecallCaptureSettingsRecord, UpdateRecallCaptureSettingsInput } from './capture-settings';
-
-export { archiveAbilityAsset, deleteAbilityAsset, downgradeAbilityAssetMaturityForRevokedEvidence, initializeAbilityAsset, listAbilityAssetAudit, listAbilityAssetVersions, listAbilityAssets, pauseAbilityAsset, purgeAbilityAsset, readAbilityAsset, recordAbilityAssetValidation, recommendAbilityAssetAction, restoreAbilityAsset, resumeAbilityAsset, revokeAbilityAsset, rollbackAbilityAsset, setAbilityAssetCrossScopeConfirmation, setAbilityAssetMaturity, updateAbilityAsset } from './asset-service';
-export type { AbilityAssetActor, AbilityAssetAuditRecord, AbilityAssetRecommendedAction, AbilityAssetUserActionInput, AbilityAssetVersionRecord, RecommendAbilityAssetActionInput, UpdateAbilityAssetInput } from './asset-service';
 
 export { confirmRecallSkillDraft, decideRecallSkillDraft, prepareRecallSkillDraft, readInstalledSkillForAsset, readRecallSkillDraft } from './skill-draft-service';
 export type { RecallSkillDraftFile, RecallSkillDraftPreview, RecallSkillDraftRecord, RecallSkillDraftValidation } from './skill-draft-service';
@@ -65,11 +62,7 @@ export { listRecallUsage, recordRecallUsage } from './usage-service';
 export { recordRecallMessageFeedback } from './usage-feedback-service';
 export type { RecallMessageFeedback, RecordRecallMessageFeedbackInput, RecordRecallMessageFeedbackResult } from './usage-feedback-service';
 export type { RecallUsageRecord, RecordRecallUsageInput } from './usage-service';
-export { COGNITION_TREE_CONTRACT, COGNITION_TREE_CONTRACT_VERSION, readCognitionTree, rebuildCognitionTree } from './tree-service';
-export type { CognitionTreeAssetNode, CognitionTreeAssetNodeId, CognitionTreeCandidateNode, CognitionTreeCandidateNodeId, CognitionTreeEdge, CognitionTreeNode, CognitionTreeNodeId, CognitionTreeRecord } from './tree-service';
 
-export { listAbilityAssetTimeline, listRecallTimeline, REAL_USAGE_KINDS } from './timeline-service';
-export type { RecallAssetTimelineItem, RecallAssetTimelineKind } from './timeline-service';
 export { buildProjectionCard } from './projection-card';
 export type { RecallProjectionCard, ProjectionCardAssetSummary } from './projection-card';
 export { postProjectionCardMessage, previewAndPostProjectionCard, previewAndPostProjectionCardForNextTask, reviseAndPostProjectionCard } from './projection-message';
@@ -77,9 +70,6 @@ export type { PostProjectionCardMessageInput, PostProjectionCardMessageResult, P
 export { buildConfirmedProjectionPromptBlock, findConfirmedProjectionForTaskRun, listConfirmedProjectionIdsForConversation, projectionIdsForConversation } from './prompt-injection';
 export { handleRecallTaskTerminal } from './terminal-proof';
 export type { RecallTaskTerminalEvent, RecallTaskTerminalStatus } from './terminal-proof';
-export { recordEffectivenessFeedback, recordTaskEffectivenessFeedback } from './effectiveness-feedback';
-export type { RecallEffectivenessFeedback, RecordEffectivenessFeedbackInput, RecordTaskEffectivenessFeedbackInput } from './effectiveness-feedback';
-
 export { applyCausalRules, buildWorldModelForecastRecord, collectWorldSnapshot, readWorldModelForecast, reconcileWorldModel, saveWorldModelForecast } from './world-model';
 export { normalizeCausalRule } from './world-model-types';
 export type { WorldModelReconciliationOptions } from './world-model-reconciliation';

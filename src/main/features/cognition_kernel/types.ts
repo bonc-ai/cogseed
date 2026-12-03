@@ -10,25 +10,25 @@
  * 数据来源（适配层见 resolve.ts 的 loadPersonalSourceSnapshot）。
  */
 
-/** 一个内容只有一个归属；保留历史分类供旧记录读取。 */
+/** 知识两个永久家：本体（陈述性）与 SKILL（程序性）。 */
 export type ContentHome =
-  /** 新认知统一归属，保留历史归属用于兼容读取。 */
+  /** 陈述性知识：结构化本体记录 + 扁平 assertion/rule。 */
+  | 'ontology'
+  /** 程序性知识：SKILL 正文留磁盘，本体只存描述与指针。 */
+  | 'skill';
+
+/** 历史分类：只用于旧记录读取与迁移换算，新写入不再产生。 */
+export type LegacyContentHome =
   | 'cognition'
-  /** 关于我的短句事实 → 个人本体字段值 */
   | 'personal_fact'
-  /** 带适用/禁止边界的判断与约束 → rule 资产 */
   | 'rule'
-  /** 可复用结构 / 检查表 / 范例 → template 资产 */
   | 'template'
-  /** 有目标与步骤的可执行方法 → skill_method 资产 */
   | 'method'
-  /** 项目 / 任务 / 当前协作事实 → 局部支撑，不进个人档案 */
   | 'task_local'
-  /** 只对某一次任务成立的情境与教训 → 经验条目 */
   | 'experience';
 
-/** 落哪个候选池（写入路由的出口；两池互斥）。 */
-export type CandidatePool = 'ontology' | 'recall' | 'experience' | 'task_local';
+/** 落哪个候选池（写入路由的出口；退役后只留两池）。 */
+export type CandidatePool = 'ontology' | 'recall';
 
 // ── 统一读接口（resolve）────────────────────────────────────────────────────
 
@@ -154,8 +154,8 @@ export const PERSONAL_FIELD_POLICY_VERSION = 'kernel-1';
 /** 收件箱条目的来源池：本体候选 / 资产候选。 */
 export type InboxHome = 'ontology' | 'recall';
 
-/** 收件箱条目的内容形态（与归属表同构，另加 unknown 兜底）。 */
-export type InboxItemKind = ContentHome | 'unknown';
+/** 收件箱条目的展示形态：旧分类保留为展示标签，落库归属按两家收敛。 */
+export type InboxItemKind = ContentHome | LegacyContentHome | 'unknown';
 
 // ── 变更集（Delta）─────────────────────────────────────────────────────────
 
@@ -169,6 +169,8 @@ export type DeltaStatus = 'proposed' | 'applied' | 'rejected' | 'rolled_back';
 
 export interface DeltaTarget {
   home: ContentHome;
+  /** 本体家可承载多种对象形态；缺省取注册表的首个 store。 */
+  kind?: 'assertion' | 'rule' | 'bundle';
   /** 被改对象的稳定 id（本体值 id / 资产 id / 组 id）。 */
   objectId?: string;
   groupId?: string;

@@ -94,6 +94,8 @@ export function prefillOrigin(staging?: ContributionStaging): {
     if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
       const value = raw as Record<string, unknown>;
       if (typeof value.content_id === 'string' && typeof value.version === 'string' && value.content_id && value.version) {
+        // 系统自带能力派生不是 Hub 内容，不锁 derived_from_hub；来源由贡献者自行声明。
+        if (value.source === 'system') return { type: null, forked_from: null, locked: false };
         return {
           type: 'derived_from_hub',
           forked_from: { content_id: value.content_id, version: value.version },

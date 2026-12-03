@@ -59,3 +59,29 @@ describe('Tencent Survey lifecycle', () => {
   const inst = await refreshTencentSurvey('alice'); expect(inst.status.kind).toBe('error'); expect(inst.tools_cache).toEqual([]);
  });
 });
+
+it('keeps the survey early branch inside the final gate and preserves uncertainty without replay', async () => {
+  m.list.mockResolvedValue([{ ...business, name: 'create_survey' }]);
+  await connectTencentSurvey('alice');
+  const onDispatched = vi.fn(() => { expect(m.call).not.toHaveBeenCalled(); });
+  const beforeDispatch = vi.fn(async () => { throw new Error('pre-dispatch denied'); });
+  await expect(callTencentSurvey('alice', 'create_survey', {}, undefined, beforeDispatch, onDispatched)).rejects.toThrow('pre-dispatch denied');
+  expect(m.call).not.toHaveBeenCalled();
+  expect(onDispatched).not.toHaveBeenCalled();
+  m.call.mockRejectedValue(new Error('response lost after submission'));
+  await expect(callTencentSurvey('alice', 'create_survey', {}, undefined, undefined, onDispatched)).rejects.toMatchObject({ name: 'ToolExecutionUnconfirmedError' });
+  expect(m.call).toHaveBeenCalledTimes(1);
+  expect(onDispatched).toHaveBeenCalledOnce();
+});
+
+it('preserves unknown even if post-dispatch status repair fails', async () => {
+  await connectTencentSurvey('alice');
+  m.call.mockRejectedValue(new Error('response lost'));
+  // Simulate a storage repair failure without a network or model call.
+  const registry = await import('../../../../src/main/features/connectors/registry');
+  const repair = vi.spyOn(registry, 'update').mockRejectedValueOnce(new Error('status write failed'));
+  try {
+    await expect(callTencentSurvey('alice', 'get_survey', {})).rejects.toMatchObject({ name: 'ToolExecutionUnconfirmedError' });
+    expect(m.call).toHaveBeenCalledTimes(1);
+  } finally { repair.mockRestore(); }
+});

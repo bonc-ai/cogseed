@@ -82,7 +82,7 @@
         ? `<span class="ui-accordion__status">${String(item.statusHtml)}</span>`
         : (item.meta ? `<span class="ui-accordion__meta">${escapeText(item.meta)}</span>` : '');
       const isOpen = item.open === true || open.has(index);
-      return `<details class="ui-accordion__item"${tone ? ` data-tone="${tone}"` : ''}${isOpen ? ' open' : ''}><summary><span class="ui-accordion__chevron" aria-hidden="true"></span>${icon}<span class="ui-accordion__title">${escapeText(title)}</span>${status}</summary><div class="ui-accordion__body">${String(item.bodyHtml || '')}</div></details>`;
+      return `<details class="ui-accordion__item"${tone ? ` data-tone="${tone}"` : ''}${isOpen ? ' open' : ''}><summary><span class="ui-accordion__chevron" aria-hidden="true">${root.uiIconHtml('chevron-right')}</span>${icon}<span class="ui-accordion__title">${escapeText(title)}</span>${status}</summary><div class="ui-accordion__body">${String(item.bodyHtml || '')}</div></details>`;
     }).join('');
     const classes = ['ui-accordion', value.className || ''].filter(Boolean).join(' ');
     return `<div class="${escapeText(classes)}"${renderAttrs(value.attrs)}>${rows}</div>`;

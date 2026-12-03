@@ -29,6 +29,7 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { format as formatUtil } from 'node:util';
 
 import log from 'electron-log/main';
 import type { LogMessage } from 'electron-log';
@@ -232,6 +233,20 @@ export function sweepLogs(now: Date = new Date()): {
 
 // ── Bootstrap ────────────────────────────────────────────────────────────
 
+// The isolated Runtime worker owns stdout for its JSONL protocol. electron-log
+// caches the ORIGINAL console methods at module load, so worker-entry's console
+// diversion cannot catch its console transport; the stray line then corrupts the
+// protocol stream (`invalid runtime worker json`). Route that transport to stderr
+// at MODULE LOAD, before any scoped logger can write. `bin/cogseed-runtime-worker.cjs`
+// and the worker spawner set this env var for the worker process.
+if (process.env.COGSEED_LOG_CONSOLE_TARGET === 'stderr') {
+  log.transports.console.writeFn = ({ message }: { message?: { data?: unknown[] } }) => {
+    try {
+      process.stderr.write(`${formatUtil(...((message?.data ?? []) as string[]))}\n`);
+    } catch { /* stderr already closed */ }
+  };
+}
+
 let _initialized = false;
 
 /**
@@ -263,6 +278,7 @@ export function initLogger(): void {
 
   log.transports.file.format    = '[{y}-{m}-{d} {h}:{i}:{s}.{ms}] [{level}] [{scope}] {text}';
   log.transports.console.format = '[{h}:{i}:{s}.{ms}] [{level}] [{scope}] {text}';
+
 
   // Redaction hook — runs for every record before formatting. Walk the
   // `data` array (the arguments passed to log.info(...) etc.) and mask

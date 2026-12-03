@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach } from 'vitest';
-import { createRotatingProvider, type RotatingCandidate } from '../../../../src/main/model/core-agent/rotating-provider';
+import { createRotatingProvider, resolveFirstEventTimeoutMs, FALLBACK_FIRST_EVENT_TIMEOUT_MS, type RotatingCandidate } from '../../../../src/main/model/core-agent/rotating-provider';
 import type { LLMProvider, StreamEvent, CompletionParams } from '#core-agent';
 import { _clearAll, getCooldown } from '../../../../src/main/model/core-agent/profile-cooldown';
 
@@ -58,6 +58,16 @@ const PARAMS: CompletionParams = {
   model: 'test-model',
   messages: [{ role: 'user', content: [{ type: 'text', text: 'ping' }] }],
 };
+
+describe('rotating-provider › 首事件预算（有后备时收紧）', () => {
+  it('多候选把过长预算收到 20s，单候选保持原值', () => {
+    expect(resolveFirstEventTimeoutMs(180_000, 2)).toBe(FALLBACK_FIRST_EVENT_TIMEOUT_MS);
+    expect(resolveFirstEventTimeoutMs(180_000, 1)).toBe(180_000);
+    expect(resolveFirstEventTimeoutMs(15_000, 2)).toBe(15_000);
+    expect(resolveFirstEventTimeoutMs(0, 2)).toBe(0);
+    expect(resolveFirstEventTimeoutMs(undefined, 2)).toBeUndefined();
+  });
+});
 
 describe('rotating-provider › stream 成功路径', () => {
   beforeEach(() => _clearAll());
@@ -127,6 +137,19 @@ describe('rotating-provider › stream 可轮转失败', () => {
     });
     await collect(p.stream(PARAMS));
     expect(getCooldown('p1')?.kind).toBe('balance');
+  });
+
+  it('只有一个候选时，凭证失败不发出 provider_fallback（没有备用可切）', async () => {
+    const balanceErr = new Error('账户余额不足，请充值');
+    const p = createRotatingProvider({
+      providerId: 'test',
+      candidates: [candidate('p1', { throwBefore: balanceErr })],
+    });
+    const events: any[] = [];
+    await expect((async () => {
+      for await (const ev of p.stream(PARAMS)) events.push(ev);
+    })()).rejects.toMatchObject({ code: 'PROVIDER_BALANCE_EXHAUSTED' });
+    expect(events.filter((ev) => ev.type === 'provider_fallback')).toHaveLength(0);
   });
 
   it('build() 阶段抛出 key 失败（如 external provider 初始化错）也能轮转', async () => {
@@ -524,6 +547,32 @@ describe('rotating-provider › 首事件超时(firstEventTimeoutMs)', () => {
     });
     const err: unknown = await collect(p.stream(PARAMS)).then(() => null, (e) => e);
     expect((err as { code?: string })?.code).toBe('PROVIDER_NO_FIRST_EVENT_TIMEOUT');
+  });
+
+  it('只收到响应头（message_start）后卡住 → 仍按首事件超时轮转，不提前 commit', async () => {
+    // pi-provider 把 pi-ai 的 'start' 转发成 'message_start'。它只是响应头，
+    // 不是内容；若把它当内容事件，首事件预算会被提前清掉，挂起直到 SDK 超时。
+    const headersThenStall: LLMProvider = {
+      id: 'p1',
+      name: 'p1',
+      async *stream() {
+        yield { type: 'message_start' } as any;
+        await new Promise(() => { /* never resolves */ });
+      },
+      async complete() { throw new Error('not used'); },
+      async validateAuth() { return true; },
+    };
+    const p = createRotatingProvider({
+      providerId: 'test',
+      firstEventTimeoutMs: 40,
+      candidates: [
+        { profileId: 'p1', providerId: 'test', modelId: 'm', build: async () => headersThenStall },
+        candidate('p2', { streamEvents: [{ type: 'text_delta', text: 'ok' } as any] }),
+      ],
+    });
+    const events = await collect(p.stream(PARAMS));
+    expect(events).toContainEqual({ type: 'provider_fallback', reason: 'no_first_event_timeout', providerId: 'test' });
+    expect((events[events.length - 1] as any).text).toBe('ok');
   });
 
   it('preamble 之后卡住也按超时处理（预算覆盖整个首事件阶段）', async () => {

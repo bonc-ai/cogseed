@@ -68,6 +68,21 @@ describe('夜间两阶段形成证明', () => {
     expect(f.refs[1].excerpt!.length).toBeLessThan(f.proof.valueJudgment.evidence[0].quote.length);
     await expect(f.service.verifyCaptureProvenanceForWrite('alice', f.proof, f.refs)).resolves.toEqual(f.proof);
   });
+  it('accepts a host-admitted conversation turn capture', async () => {
+    const f = await fixture();
+    const capture = {
+      ...f.capture,
+      id: 'capture-turn-a',
+      executionPolicy: 'turn',
+    };
+    await f.store.writeRecallJsonRecord('alice', 'captures', capture.id, capture);
+    const proof = {
+      ...f.proof,
+      pipeline: 'conversation_turn' as const,
+      captureId: capture.id,
+    };
+    await expect(f.service.verifyCaptureProvenanceForWrite('alice', proof, f.refs)).resolves.toEqual(proof);
+  });
   it('历史读取允许无证明，新写必须提供证明', async () => {
     const f = await fixture();
     expect(f.service.normalizeCaptureProvenance(undefined)).toBeUndefined();

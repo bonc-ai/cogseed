@@ -46,6 +46,7 @@ import {
   readGroups,
 } from './personal_ontology_template_files';
 import { listGroups } from './personal_ontology_groups';
+import { loadCognitionStoreSync } from './cognition_kernel/store';
 import { loadPoDocSync } from './po/store';
 import {
   findFieldIdentityAnywhere,
@@ -339,6 +340,25 @@ export function getRoleScenario(scenarioId: string): RoleScenarioSummary | undef
  * 语义（沿用收归前 spaces.ts::formatRoleProfileForSystemPrompt，产品行为不变）：
  * 主角色在前、副角色在后，按传入顺序；空坑不注入；全空 → ''；任何异常 → ''。
  */
+/** 角色模板只定义字段；空字段的值优先从个人本体 mod-personal 的 active 断言取。
+ *  模板里已有的历史值保留，避免覆盖用户已填内容。 */
+function ontologyPersonalValues(uid: string): Map<string, string[]> {
+  const values = new Map<string, string[]>();
+  const records = loadCognitionStoreSync(uid).ontology?.records;
+  if (!records) return values;
+  for (const record of Object.values(records)) {
+    if (record.kind !== 'assertion' || record.moduleId !== 'mod-personal' || record.subjectId !== 'ent-user'
+      || record.status !== 'active' || record.access !== 'task' || record.certainty === 'unknown') continue;
+    const definition = records[record.definitionId];
+    if (!definition || definition.kind !== 'definition' || definition.status !== 'active') continue;
+    const value = record.object.kind === 'literal' ? String(record.object.value).trim() : '';
+    const fieldName = definition.name.trim();
+    if (!value || !fieldName) continue;
+    values.set(fieldName, [...(values.get(fieldName) || []), value]);
+  }
+  return values;
+}
+
 export async function getRoleProfileForRuntime(
   uid: string,
   templateIds: ReadonlyArray<string>,
@@ -366,6 +386,7 @@ export async function getRoleProfileForRuntime(
     }
     const seen = new Set<string>();
     const allLines: string[] = [];
+    const ontologyValues = ontologyPersonalValues(uid);
     for (const tid of templateIds) {
       if (!tid || seen.has(tid)) continue;
       seen.add(tid);
@@ -388,6 +409,7 @@ export async function getRoleProfileForRuntime(
             const current = projectedAssets.get(value.assetId);
             return current ? [current] : [];
           });
+        if (!visibleValues.length) visibleValues.push(...(ontologyValues.get(field.name) || []));
         sections.get(section)!.set(field.name, visibleValues);
       }
       for (const [section, fields] of sections) {
@@ -401,7 +423,7 @@ export async function getRoleProfileForRuntime(
     if (!allLines.length) return '';
     return [
       `## 当前角色画像`,
-      `本空间绑定了以下角色模板；以下为已记录的个人画像（来源：个人本体角色模板文件，随候选确认更新）：`,
+      `本空间绑定了以下角色模板；字段定义来自模板，值来自个人本体断言（模板历史值保留）：`,
       ...allLines,
     ].join('\n');
   } catch (err) {

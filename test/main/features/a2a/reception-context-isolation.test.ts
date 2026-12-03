@@ -382,7 +382,6 @@ const ENV_KEYS = [
   'CORE_AGENT_AUTH_DIR',
   'ANTHROPIC_API_KEY',
   'ANTHROPIC_OAUTH_TOKEN',
-  'COGSEED_KSTAR_HOST_ROUTING',
   'COGSEED_P3394_WAKE_GATE',
   'COGSEED_LEGACY_RUN_WORKER_TEST',
 ] as const;
@@ -398,7 +397,6 @@ beforeEach(async () => {
   process.env.ANTHROPIC_API_KEY = 'sk-ant-s1-context-isolation-placeholder';
   // OAuth token 在 pi-ai 里优先于 API key；删掉保证走同一个 API-key 路径。
   delete process.env.ANTHROPIC_OAUTH_TOKEN;
-  process.env.COGSEED_KSTAR_HOST_ROUTING = '0';
   process.env.COGSEED_P3394_WAKE_GATE = '0';
   process.env.COGSEED_LEGACY_RUN_WORKER_TEST = '0';
 

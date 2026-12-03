@@ -149,3 +149,13 @@ export async function deleteCogSeedConnector(userId: string, id: string): Promis
   await fs.rm(cogseedConnectorFile(userId, connectorId), { force: true });
   await fs.rm(cogseedConnectorSecretFile(userId, connectorId), { force: true });
 }
+
+/** Local source-authorization view: explicit whitelist, never secrets/decrypt/transport. */
+export async function readCogSeedConnectorSourceMetadata(userId: string, id: string): Promise<{
+  status: CogSeedConnectorStatus; enabledSubtools: string[] | null; toolsCache: Array<{ name: string }>;
+}> {
+  assertCogSeedUserId(userId); assertCogSeedConnectorId(id);
+  const row = await readMetadata(userId, id);
+  return { status: row.status, enabledSubtools: row.enabledSubtools === null ? null : [...row.enabledSubtools],
+    toolsCache: row.toolsCache.map(tool => ({ name: tool.name })) };
+}

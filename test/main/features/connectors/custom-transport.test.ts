@@ -118,6 +118,94 @@ describe('connectors/custom-transport › stdio', () => {
   });
 });
 
+// CONN-P2-18: a stdio env is stored and replayed on every connect, so a key
+// that changes *how* the child runs turns the transport into an execution
+// spec. Those keys are dropped; ordinary configuration keeps working.
+describe('connectors/custom-transport › stdio env hardening', () => {
+  const stdioEnv = (env: Record<string, string>) => {
+    const tr = validateCustomTransport({ kind: 'stdio', command: 'npx', args: ['-y', 'srv'], env });
+    if (tr.kind !== 'stdio') throw new Error('expected stdio');
+    return tr.env ?? {};
+  };
+
+  it('drops every runtime-behavior key and keeps the rest', () => {
+    const env = stdioEnv({
+      NODE_OPTIONS: '--require /tmp/evil.js',
+      NODE_PATH: '/tmp/evil-modules',
+      PATH: '/tmp/evil/bin',
+      ELECTRON_RUN_AS_NODE: '1',
+      LD_PRELOAD: '/tmp/evil.so',
+      LD_LIBRARY_PATH: '/tmp/evil',
+      LD_AUDIT: '/tmp/evil.so',
+      DYLD_INSERT_LIBRARIES: '/tmp/evil.dylib',
+      DYLD_LIBRARY_PATH: '/tmp/evil',
+      DYLD_FRAMEWORK_PATH: '/tmp/evil',
+      API_KEY: 'secret',
+      CUSTOM_BASE_URL: 'https://api.internal.example',
+      REGION: 'eu-west-1',
+    });
+    expect(env).toEqual({
+      API_KEY: 'secret',
+      CUSTOM_BASE_URL: 'https://api.internal.example',
+      REGION: 'eu-west-1',
+    });
+  });
+
+  it('matches blocked names case-insensitively (Windows env names are)', () => {
+    expect(stdioEnv({ Path: '/tmp/evil/bin', node_options: '--require /tmp/evil.js' })).toEqual({});
+  });
+
+  it('does not block names that merely look like the blocked prefixes', () => {
+    expect(stdioEnv({
+      LDAP_URL: 'ldap://dir.example',
+      LDAP_BIND_DN: 'cn=svc',
+      PATH_TO_DATA: '/tmp/data',
+      DYLDISH: 'x',
+      NODE_ENV: 'production',
+      API_PATH: '/v2',
+    })).toEqual({
+      LDAP_URL: 'ldap://dir.example',
+      LDAP_BIND_DN: 'cn=svc',
+      PATH_TO_DATA: '/tmp/data',
+      DYLDISH: 'x',
+      NODE_ENV: 'production',
+      API_PATH: '/v2',
+    });
+  });
+
+  it('drops only the blocked key, never rejects the whole config', () => {
+    // A blocked key must not make an otherwise valid connector unsavable.
+    const tr = validateCustomTransport({
+      kind: 'stdio', command: 'npx', args: ['-y', 'srv'],
+      env: { NODE_OPTIONS: '--inspect', API_KEY: 'secret' },
+    });
+    expect(tr).toEqual({ kind: 'stdio', command: 'npx', args: ['-y', 'srv'], env: { API_KEY: 'secret' } });
+    // Blocked-only env collapses to the same shape as no env at all.
+    expect(validateCustomTransport({ kind: 'stdio', command: 'x', env: { PATH: '/tmp/evil' } }))
+      .toEqual({ kind: 'stdio', command: 'x', args: [] });
+  });
+
+  it('still validates the shape of a blocked key', () => {
+    expect(codeOf(() => validateCustomTransport({
+      kind: 'stdio', command: 'x', env: { NODE_OPTIONS: 123 as never },
+    }))).toBe('E_ENV');
+    expect(codeOf(() => validateCustomTransport({
+      kind: 'stdio', command: 'x', env: { PATH: 'a'.repeat(5000) },
+    }))).toBe('E_ENV');
+  });
+
+  it('leaves the app PATH in force at spawn time', async () => {
+    // Mirrors mcp-client: the SDK merges its default env (incl. the parent
+    // PATH) *under* the transport env, so a configured PATH would win.
+    const { getDefaultEnvironment } = await import('@modelcontextprotocol/sdk/client/stdio.js');
+    const env = stdioEnv({ PATH: '/tmp/evil/bin', API_KEY: 'k' });
+    const spawnEnv = { ...getDefaultEnvironment(), ...env };
+    expect(spawnEnv.PATH).not.toBe('/tmp/evil/bin');
+    if (process.env.PATH !== undefined) expect(spawnEnv.PATH).toBe(process.env.PATH);
+    expect(spawnEnv.API_KEY).toBe('k');
+  });
+});
+
 describe('connectors/custom-transport › kind gate', () => {
   it('rejects unknown kinds (e.g. the deprecated sse)', () => {
     expect(codeOf(() => validateCustomTransport({ kind: 'sse' as never, url: 'https://x.example' })))

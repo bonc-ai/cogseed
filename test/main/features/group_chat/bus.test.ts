@@ -12,6 +12,16 @@ vi.mock('../../../../src/main/logger', () => ({
   createLogger: () => ({ debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() }),
 }));
 
+const semanticProbe = vi.hoisted(() => ({
+  next: null as null | ((rules: any[]) => { candidates: Array<{ rule: any; score: number }>; degraded: boolean }),
+}));
+
+vi.mock('../../../../src/main/features/cognition/ontology/semantic-candidates', () => ({
+  rankOntologyRuleCandidates: async (_userId: string, _query: string, rules: any[]) => (
+    semanticProbe.next ? semanticProbe.next(rules) : { candidates: [], degraded: false }
+  ),
+}));
+
 const streamGate = vi.hoisted(() => ({
   releaseActiveTurn: null as null | (() => void),
 }));
@@ -342,7 +352,10 @@ vi.mock('../../../../src/main/features/recall/prompt-injection', async (importOr
         return {
           promptBlock: '<asset-context>AUTHORIZED_ASSET_MARKER</asset-context>',
           citations: [{
-            assetId: 'aa-asset-task-ontology', title: '测试资产', type: 'rule', version: '1',
+            // 判断 7 之后只认 recordId / skill 指针：旧 aa-* 资产没有本体归位会被
+            // 过滤，这里给一个本体记录，断言指针形态（正文仍不预注入）。
+            assetId: 'aa-asset-task-ontology', recordId: 'module-a/fact-a',
+            title: '测试资产', type: 'rule', version: '1',
             scope: 'general', projectionId: 'projection-task-ontology', matchMethod: 'manual',
           }],
           profileMemoryEntries: [{ id: 'aa-profile-ontology-probe', source: 'USER.md', version: '1' }],
@@ -470,6 +483,7 @@ beforeEach(async () => {
   streamProbe.lifecycleSeen.length = 0;
   streamProbe.realRunnerTools.length = 0;
   streamProbe.receptionApprovals.length = 0;
+  semanticProbe.next = null;
   streamGate.releaseActiveTurn = null;
   cidsToDrop.clear();
   const users = await import('../../../../src/main/features/users');
@@ -1226,25 +1240,100 @@ describe('group_chat bus › enqueue routing + persistence', () => {
     expect(findCommanderReply(lines)).toBeTruthy();
   });
 
-  it('injects the task ontology as an independent block after assets and records its read receipt', async () => {
+  it('retires authorized full text and the task ontology block from pre-injection (judgment 7)', async () => {
     const bus = await import('../../../../src/main/features/group_chat/bus');
     const cid = 'cidbus-task-ontology';
     await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: 'TASK_ONTOLOGY_TEST 准备评审' });
     await waitForQuiescent(TEST_UID, cid);
 
-    const prompt = streamProbe.systemPrompts.find(value => value.includes('TASK_ONTOLOGY_BLOCK'));
+    const prompt = streamProbe.systemPrompts.find(value => value.includes('### Task-confirmed knowledge pointers'));
     expect(prompt).toBeTruthy();
     expect(prompt!.match(/<asset-context>/g)).toHaveLength(1);
-    expect(prompt!.indexOf('AUTHORIZED_ASSET_MARKER')).toBeLessThan(prompt!.indexOf('<task-ontology'));
-    expect(prompt!.indexOf('<task-ontology')).toBeLessThan(prompt!.indexOf('TASK_ONTOLOGY_BLOCK'));
-    expect(taskOntologyProbe.calls).toHaveLength(1);
-    expect(taskOntologyProbe.calls[0].injectedAssetIds).toEqual(['aa-asset-task-ontology']);
-    expect(taskOntologyProbe.calls[0].injectedAssetIds).not.toContain('aa-profile-ontology-probe');
-    expect(ontologyReadReceiptProbe.calls).toHaveLength(1);
-    expect(ontologyReadReceiptProbe.calls[0][2]).toEqual([{
-      moduleId: 'module-a', recordId: 'fact-a', recordVersion: 1,
-      kind: 'assertion', sourceKind: 'user',
-    }]);
+    // 确认投影只留指针（标题/id/版本），旧库全文不再预注入。
+    expect(prompt!).toContain('测试资产 (recordId: module-a/fact-a; v1)');
+    expect(prompt!).not.toContain('AUTHORIZED_ASSET_MARKER');
+    // 本体切片与目录同属知识检索：预注入退役，宿主不再构建、不再落注入时读回执。
+    expect(prompt!).not.toContain('<task-ontology');
+    expect(prompt!).not.toContain('TASK_ONTOLOGY_BLOCK');
+    expect(taskOntologyProbe.calls).toHaveLength(0);
+    expect(ontologyReadReceiptProbe.calls).toHaveLength(0);
+  });
+
+  it('injects applicable rule pointers for an ordinary Commander turn without pre-injecting rule text', async () => {
+    const { commitOntologyCommand } = await import('../../../../src/main/features/cognition/ontology/service');
+    await commitOntologyCommand(TEST_UID, {
+      commandId: 'rule-pointer-seed',
+      expectedRevision: 0,
+      actions: [
+        {
+          intent: 'create', recordId: 'workload-metrics-module', sourceLabel: '用户确认',
+          record: { kind: 'module', name: '工作量统计', description: '', scope: { kind: 'personal' } },
+        },
+        {
+          intent: 'create', recordId: 'workload-rule', sourceLabel: '用户确认',
+          record: {
+            kind: 'rule', moduleId: 'workload-metrics-module', name: '工作量统计口径',
+            requirement: 'RULE_BODY_MARKER_RULE_POINTERS', strength: 'default', condition: null,
+            effect: { kind: 'note' }, exception: '', applicableWhen: ['一切工作量与工时统计'],
+          },
+        },
+      ],
+    });
+    const bus = await import('../../../../src/main/features/group_chat/bus');
+    const cid = 'cidbus-rule-pointers';
+    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: '做工作量统计时工时怎么算' });
+    await waitForQuiescent(TEST_UID, cid);
+
+    const prompt = streamProbe.systemPrompts.find(value => value.includes('### Applicable stored rules (not read yet)'));
+    expect(prompt).toBeTruthy();
+    expect(prompt!.match(/<asset-context>/g)).toHaveLength(1);
+    expect(prompt!).toContain('工作量统计口径');
+    expect(prompt!).toContain('recordId: workload-rule');
+    // 指针通道只给标题、ID 与适用条件，正文仍由环内工具读取。
+    expect(prompt!).not.toContain('RULE_BODY_MARKER_RULE_POINTERS');
+
+    streamProbe.systemPrompts.length = 0;
+    const greetingCid = 'cidbus-rule-pointers-greeting';
+    await bus.enqueue({ uid: TEST_UID, cid: greetingCid, fromActorId: 'user', text: '你好' });
+    await waitForQuiescent(TEST_UID, greetingCid);
+    expect(streamProbe.systemPrompts.some(value => value.includes('### Applicable stored rules'))).toBe(false);
+  });
+
+  it('injects semantic rule candidates as unconfirmed when lexical matching misses', async () => {
+    semanticProbe.next = (rules) => ({
+      candidates: rules.filter((rule) => rule.id === 'semantic-rule').map((rule) => ({ rule, score: 0.6 })),
+      degraded: false,
+    });
+    const { commitOntologyCommand } = await import('../../../../src/main/features/cognition/ontology/service');
+    await commitOntologyCommand(TEST_UID, {
+      commandId: 'semantic-rule-pointer-seed',
+      expectedRevision: 0,
+      actions: [
+        {
+          intent: 'create', recordId: 'semantic-module', sourceLabel: '用户确认',
+          record: { kind: 'module', name: '收口模块', description: '', scope: { kind: 'personal' } },
+        },
+        {
+          intent: 'create', recordId: 'semantic-rule', sourceLabel: '用户确认',
+          record: {
+            kind: 'rule', moduleId: 'semantic-module', name: '收口规则',
+            requirement: '任何任务的收口都应给出可定位的证据', strength: 'required', condition: null,
+            effect: { kind: 'note' }, exception: '',
+          },
+        },
+      ],
+    });
+    const bus = await import('../../../../src/main/features/group_chat/bus');
+    const cid = 'cidbus-semantic-rule-pointers';
+    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: '完全无关的问法' });
+    await waitForQuiescent(TEST_UID, cid);
+
+    const prompt = streamProbe.systemPrompts.find(value => value.includes('### Possibly relevant stored rules (semantic candidates, not confirmed)'));
+    expect(prompt).toBeTruthy();
+    expect(prompt!).toContain('收口规则');
+    expect(prompt!).toContain('recordId: semantic-rule');
+    expect(prompt!).not.toContain('### Applicable stored rules');
+    expect(prompt!).not.toContain('任何任务的收口都应给出可定位的证据');
   });
 
   it('finalizes ontology citations only for persisted replies carrying the marker and survives receipt failure', async () => {
@@ -3186,46 +3275,5 @@ describe('group_chat bus › processItemsAreRoutingOnly (abort promotion guard)'
     expect(bus.processItemsAreRoutingOnly([toolEvent('read_file')])).toBe(false);
     expect(bus.processItemsAreRoutingOnly([{ type: 'progress', text: 'x' }])).toBe(false);
     expect(bus.processItemsAreRoutingOnly([])).toBe(false);
-  });
-});
-
-describe('group_chat bus › parseContinuationJudgement (kstar routing judge)', () => {
-  async function judge(): Promise<typeof import('../../../../src/main/features/group_chat/bus')> {
-    return import('../../../../src/main/features/group_chat/bus');
-  }
-
-  it('accepts the canonical tagged shape', async () => {
-    const bus = await judge();
-    expect(bus.parseContinuationJudgement('<kstar-judge>{"is_task":true,"continuation":false}</kstar-judge>'))
-      .toEqual({ isTask: true, continuation: false });
-    expect(bus.parseContinuationJudgement('<kstar-judge>{"is_task":false,"continuation":true}</kstar-judge>'))
-      .toEqual({ isTask: false, continuation: true });
-  });
-
-  it('accepts bare JSON and prose-wrapped JSON', async () => {
-    const bus = await judge();
-    expect(bus.parseContinuationJudgement('{"is_task":true,"continuation":true}'))
-      .toEqual({ isTask: true, continuation: true });
-    expect(bus.parseContinuationJudgement('Sure: {"is_task":false,"continuation":false} here.'))
-      .toEqual({ isTask: false, continuation: false });
-  });
-
-  it('accepts the wrapped {"kstar-judge":{...}} shape models actually emit', async () => {
-    const bus = await judge();
-    // 实测模型输出：把标签名误解成 JSON key
-    expect(bus.parseContinuationJudgement('{"kstar-judge":{"is_task":true,"continuation":false}}'))
-      .toEqual({ isTask: true, continuation: false });
-    expect(bus.parseContinuationJudgement('{"kstar_judge":{"is_task":true,"continuation":true}}'))
-      .toEqual({ isTask: true, continuation: true });
-  });
-
-  it('returns null for absent/malformed judgements', async () => {
-    const bus = await judge();
-    expect(bus.parseContinuationJudgement(undefined)).toBeNull();
-    expect(bus.parseContinuationJudgement('')).toBeNull();
-    expect(bus.parseContinuationJudgement('just prose')).toBeNull();
-    expect(bus.parseContinuationJudgement('{"is_task":"yes"}')).toBeNull();
-    expect(bus.parseContinuationJudgement('{"kstar-judge":{"continuation":true}}')).toBeNull();
-    expect(bus.parseContinuationJudgement('not json {')).toBeNull();
   });
 });

@@ -33,6 +33,8 @@ vi.mock('../../../src/main/features/hub_account', () => ({
   HubApiError: class HubApiError extends Error {
     constructor(readonly code: string, message: string, readonly status: number) { super(message); }
   },
+  // Mirrors the feature-layer classifier: only refresh-token codes are terminal.
+  isTerminalHubAuthCode: (code: unknown) => ['AUTH_REFRESH_TOKEN_REVOKED', 'AUTH_REFRESH_TOKEN_EXPIRED', 'AUTH_INVALID_TOKEN'].includes(String(code)),
   getHubStatus: mocks.getHubStatus,
   startLogin: mocks.startLogin,
   openAuthorizeUrl: mocks.openAuthorizeUrl,
@@ -165,6 +167,96 @@ describe('Hub account IPC release gate', () => {
     const result = await invokeHandlers['hub-account.logout']({}, { userId: 'u1' });
     expect(result).toEqual({ signed_out: true });
     expect(mocks.logout).toHaveBeenCalledWith('u1');
+  });
+});
+
+describe('hub account snapshot', () => {
+  const status = {
+    signed_in: true,
+    account_id: 'cogseed_acc_1',
+    auth_provider: 'web',
+    account_status: 'active',
+    hub_reachable: true,
+    access_expires_at: null,
+    release_enabled: true,
+  };
+  const hubError = (code: string, message: string) => Object.assign(new Error(message), { code });
+  const me = { account: { account_id: 'cogseed_acc_1', login_id: 'cogseed-1', phone: { masked: '138****8000' } } };
+  const device = { device_id: 'dev_2', device_name: 'MacBook-Pro-2.local', last_seen_at: '2026-11-20T10:00:00Z' };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.enabled = true;
+    mocks.getHubStatus.mockResolvedValue({ ...status });
+  });
+
+  it('answers gate and signed-out states without touching feature calls', async () => {
+    mocks.enabled = false;
+    const closed = await invokeHandlers['hub-account.snapshot']({}, { userId: 'u1' });
+    expect(closed.session).toBe('gate');
+    expect(closed.devices).toBeNull();
+    expect(mocks.getAccountMe).not.toHaveBeenCalled();
+
+    mocks.enabled = true;
+    mocks.getHubStatus.mockResolvedValueOnce({ ...status, signed_in: false });
+    const signedOut = await invokeHandlers['hub-account.snapshot']({}, { userId: 'u1' });
+    expect(signedOut.session).toBe('signed_out');
+    expect(mocks.getAccountMe).not.toHaveBeenCalled();
+    expect(mocks.listDevices).not.toHaveBeenCalled();
+  });
+
+  it('returns one active snapshot with identity, devices and consents', async () => {
+    mocks.getAccountMe.mockResolvedValueOnce(me);
+    mocks.listDevices.mockResolvedValueOnce([device]);
+    mocks.listConsents.mockResolvedValueOnce([{ scope: 'cloud.sync', granted: true }]);
+    const result = await invokeHandlers['hub-account.snapshot']({}, { userId: 'u1' });
+    expect(result.session).toBe('active');
+    expect(result.me).toEqual(me);
+    expect(result.devices).toEqual([device]);
+    expect(result.consents).toEqual([{ scope: 'cloud.sync', granted: true }]);
+    expect(result.errors).toEqual({});
+  });
+
+  // 会话被服务端吊销时，本地 status 仍然说 signed_in —— 页面必须能看出
+  // 「这一段没读到」而不是「这一段是空的」，否则设备/授权永远是两个空盒子。
+  it('reports a terminal refresh failure as an invalid session with per-section codes', async () => {
+    mocks.getAccountMe.mockRejectedValueOnce(hubError('AUTH_REFRESH_TOKEN_REVOKED', 'refresh_token 已撤销，请重新登录'));
+    mocks.listDevices.mockRejectedValueOnce(hubError('AUTH_REFRESH_TOKEN_REVOKED', 'refresh_token 已撤销，请重新登录'));
+    mocks.listConsents.mockRejectedValueOnce(hubError('AUTH_REFRESH_TOKEN_REVOKED', 'refresh_token 已撤销，请重新登录'));
+    const result = await invokeHandlers['hub-account.snapshot']({}, { userId: 'u1' });
+    expect(result.session).toBe('invalid');
+    expect(result.status.signed_in).toBe(true);
+    expect(result.devices).toBeNull();
+    expect(result.consents).toBeNull();
+    expect(result.errors.devices.code).toBe('AUTH_REFRESH_TOKEN_REVOKED');
+    expect(Object.keys(result.errors).sort()).toEqual(['consents', 'devices', 'me']);
+  });
+
+  it('treats a missing local session as signed out and keeps transient failures section-scoped', async () => {
+    mocks.getAccountMe.mockRejectedValueOnce(hubError('AUTH_REQUIRED', '未登录'));
+    mocks.listDevices.mockResolvedValueOnce([]);
+    mocks.listConsents.mockResolvedValueOnce([]);
+    const missing = await invokeHandlers['hub-account.snapshot']({}, { userId: 'u1' });
+    expect(missing.session).toBe('signed_out');
+
+    vi.clearAllMocks();
+    mocks.getHubStatus.mockResolvedValue({ ...status });
+    mocks.getAccountMe.mockResolvedValueOnce(me);
+    mocks.listDevices.mockRejectedValueOnce(hubError('HUB_NETWORK_ERROR', 'socket hang up'));
+    mocks.listConsents.mockResolvedValueOnce([]);
+    const transient = await invokeHandlers['hub-account.snapshot']({}, { userId: 'u1' });
+    expect(transient.session).toBe('active');
+    expect(transient.devices).toBeNull();
+    expect(transient.errors).toEqual({ devices: { code: 'HUB_NETWORK_ERROR', message: 'socket hang up' } });
+    expect(transient.consents).toEqual([]);
+  });
+
+  it('never forwards tokens through the snapshot payload', async () => {
+    mocks.getAccountMe.mockResolvedValueOnce(me);
+    mocks.listDevices.mockResolvedValueOnce([device]);
+    mocks.listConsents.mockResolvedValueOnce([]);
+    const result = await invokeHandlers['hub-account.snapshot']({}, { userId: 'u1' });
+    expect(JSON.stringify(result)).not.toMatch(/access_token|refresh_token|Bearer\s+[A-Za-z0-9]/);
   });
 });
 

@@ -13,7 +13,7 @@ const conversationMetrics = require('../../src/renderer/modules/conversation-met
 };
 
 const STATS_KEYS = [
-  'counts', 'llmK', 'speedK', 'cacheK', 'ctxK', 'tokK', 'tokV', 'cost', 'costTitle',
+  'counts', 'llmK', 'speedK', 'cacheK', 'ctxK', 'cost', 'costTitle',
 ] as const;
 
 function extractFunction(name: string): string {
@@ -182,9 +182,9 @@ describe('conversation session stats line', () => {
     expect(texts.some((s) => s.includes('tok/s'))).toBe(false);
     expect(texts.some((s) => s.includes('chat.stats.cacheK|'))).toBe(true);
     expect(texts.some((s) => s.includes('chat.stats.ctxK|'))).toBe(true);
-    // 会话 fixture 带 cacheRead → Token 段走拆分模板（fresh 输入 + 缓存读）。
-    expect(texts.some((s) => s.includes('chat.stats.tokK|') && s.includes('chat.stats.tokVCache|'))).toBe(true);
-    expect(texts.some((s) => s.includes('chat.stats.tokV|'))).toBe(false);
+    // Token 段已删除：底栏只保留轮次/耗时/缓存/上下文/费用。
+    expect(texts.some((s) => s.includes('chat.stats.tokK|'))).toBe(false);
+    expect(texts.some((s) => s.includes('chat.stats.tokV|') || s.includes('chat.stats.tokVCache|'))).toBe(false);
     // price in=1 out=2 (cache units absent → 0): (100K*1 + 10K*2)/1M = ¥0.12
     expect(texts).toContain('chat.stats.cost|{"c":"¥0.12"}');
     // 150K/128K ≥ 80% threshold → ctx segment carries the hot class.
@@ -206,7 +206,8 @@ describe('conversation session stats line', () => {
     });
     h.refresh();
     const text = h.box.children.map((c) => String(c.textContent)).join('|');
-    expect(text).toContain('chat.stats.tokV|{"i":"≥150K","o":"10K"}');
+    expect(text).not.toContain('chat.stats.tokK|');
+    expect(text).not.toContain('chat.stats.tokV|');
     expect(text).toContain('chat.stats.ctxK|≥110');
     expect(text).not.toContain('chat.stats.cacheK|');
     expect(text).not.toContain('tokVCache');
@@ -222,7 +223,7 @@ describe('conversation session stats line', () => {
     } })], contextWindow: 100, priceRaw: JSON.stringify({ '*': { in: 1, out: 2 } }) });
     h.refresh();
     const text = h.box.children.map((c) => String(c.textContent)).join('|');
-    expect(text).toContain('chat.stats.tokV|{"i":"200","o":"10"}');
+    expect(text).not.toContain('chat.stats.tokK|');
     expect(text).toContain('chat.stats.cacheK|60%');
     expect(text).toContain('chat.stats.ctxK|80/100·80%');
     expect(text).not.toContain('tokVCache');
@@ -235,10 +236,20 @@ describe('conversation session stats line', () => {
     })], contextWindow: 128_000 });
     h.refresh();
     const text = h.box.children.map((c) => String(c.textContent)).join('|');
-    expect(text).toContain('"i":"≥150K"');
-    expect(text).toContain('"o":"≥10K"');
+    expect(text).not.toContain('chat.stats.tokK|');
+    expect(text).not.toContain('"i":"≥150K"');
+    expect(text).not.toContain('"o":"≥10K"');
     expect(text).not.toContain('chat.stats.ctxK|');
     expect(text).not.toContain('chat.stats.cacheK|');
+  });
+
+  it('does not render the token usage segment', () => {
+    const h = makeHarness({ messages: [assistantMsg(METRICS)], contextWindow: 128_000 });
+    h.refresh();
+    const text = h.box.children.map((c) => String(c.textContent)).join('|');
+    expect(text).not.toContain('chat.stats.tokK|');
+    expect(text).not.toContain('chat.stats.tokV|');
+    expect(text).not.toContain('chat.stats.tokVCache|');
   });
 
   it('omits the cost segment when the shared dashboard price table is absent', () => {
@@ -275,9 +286,9 @@ describe('conversation session stats line', () => {
     // appendChatMessage tail (covers live + history hydration rows); the
     // intervening comment lines are part of the wiring, so allow a bounded
     // gap instead of whitespace-only.
-    expect(source).toMatch(/_mountMsgMeta\(msgDiv, message\.metrics\);[\s\S]{0,200}?_refreshSessionStats\(\);/);
+    expect(source).toMatch(/_mountMsgMeta\(msgDiv, message\.metrics,[^\n]*\);[\s\S]{0,200}?_refreshSessionStats\(\);/);
     // _mountMsgMeta tail (covers the streaming finalize path).
-    expect(source).toMatch(/meta\.title = line\.titleLines\.join\('\\n'\);[\s\S]{0,200}?_refreshSessionStats\(\);/);
+    expect(source).toMatch(/meta\.title = line \? line\.titleLines\.join\('\\n'\) : '';[\s\S]{0,200}?_refreshSessionStats\(\);/);
     // loadConversationHistory: refresh after the off-DOM fragment lands
     // (the empty-history branch merges through the same point).
     expect(source).toMatch(/container\.appendChild\(historyFragment\);[\s\S]{0,300}?_refreshSessionStats\(\);/);

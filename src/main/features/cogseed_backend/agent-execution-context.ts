@@ -3,21 +3,22 @@ import * as path from 'node:path';
 
 import type { Agent, AgentRuntime } from '../agents';
 import { isAgentEnabled } from '../component_enabled';
+import { isDispatchableCliType } from '../local_agents/registry';
 import { assertCogSeedAgentId, assertCogSeedConversationId, assertCogSeedUserId } from './paths';
 import type { RuntimeTextContext } from '../cogseed_runtime/protocol';
 
 const MAX_AGENT_CONTEXT_CHARS = 24_000;
-const COGSEED_EXECUTABLE_CLI_RUNTIMES = new Set([
-  'claude',
-  'codex',
-  'openclaw',
-  'opencode',
-  'hermes',
-  'workbuddy',
-]);
 
+/**
+ * A CogSeed Agent bound to a local CLI is admitted only when that CLI has a
+ * dispatch backend. `dsh` (DeepSeek Harness) and friends were added to the
+ * registry but this gate kept a private copy of the list, so every agent
+ * pointing at them died at wake approval with "runtime is not executable".
+ * Read the registry instead of restating it.
+ */
 export function isCogSeedAgentRuntimeSupported(runtime: AgentRuntime | null | undefined): boolean {
-  return !runtime || runtime.kind === 'in_process' || COGSEED_EXECUTABLE_CLI_RUNTIMES.has(runtime.cli);
+  if (!runtime || runtime.kind === 'in_process') return true;
+  return isDispatchableCliType(runtime.cli);
 }
 
 export interface CogSeedAgentExecutionContext {

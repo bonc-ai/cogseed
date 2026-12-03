@@ -15,6 +15,9 @@
  * Pure-function util: Node stdlib only, never imports features/ or model/.
  */
 
+import { isGovernedCognitionResult, resolveToolResultRef } from './tool-result-ref';
+export { isGovernedCognitionResult } from './tool-result-ref';
+import type { PersistedOutput } from './persisted-output';
 import * as fs from 'fs';
 import * as path from 'path';
 import { createHash } from 'crypto';
@@ -33,11 +36,6 @@ const log = createLogger('util/tool-result-cap');
  * retrieval tools retain their own stricter 2K/4K limits. */
 export const DEFAULT_INLINE_RESULT_TOKENS = 8_000;
 
-/** These readers must recheck current domain permissions for every further
- * read. A session Result Store ref is not a lasting source-read capability. */
-export function isGovernedCognitionResult(toolName: string): boolean {
-  return toolName === 'cognition_ontology_query' || toolName === 'read_ability_asset';
-}
 function sourceReadDeferred(toolName: string): ToolResult {
   return { isError: true, content: JSON.stringify({ code: 'E_SOURCE_READ_OUTPUT_BUDGET', tool: toolName,
     contentDelivered: false, retrySameCursor: true,
@@ -52,6 +50,10 @@ export const TOOL_RESULT_INLINE_LEDGER_STATE_KEY = 'toolResultInlineLedger';
 export type ToolResultInlineLedger = {
   initialTokens: number;
   remainingTokens: number;
+  /** Optional reserve held for governed cognition reads in the same parallel
+   *  tool round so bulky ordinary reads spill instead of starving them into
+   *  E_SOURCE_READ_OUTPUT_BUDGET. Always bounded by remainingTokens. */
+  governedReserveTokens?: number;
 };
 
 /** Backward-compatible ASCII-sized threshold used by CLI tests/callers. The
@@ -59,6 +61,7 @@ export type ToolResultInlineLedger = {
 export const PERSIST_THRESHOLD = DEFAULT_INLINE_RESULT_TOKENS * 4;
 
 export const PERSISTED_PREVIEW_TOKENS = 600;
+const PREVIEW_DELIVERY_NOTICE = '[Preview only: embedded ranges, EOF and completeness describe the producer output, not delivered coverage.]';
 /** New refs retain the full SHA-256 digest. The reader still accepts legacy
  *  16-hex refs so existing persisted markers remain usable. */
 export const TOOL_RESULT_REF_HASH_HEX = 64;
@@ -78,6 +81,40 @@ export interface WrapOpts {
   toolResultsDir: string;
 }
 
+// Provider fields are data, never authority. Only receipts minted here or
+// received on the identity-checked host wire can be considered for reuse.
+const trustedReceipts = new WeakMap<ToolResult, PersistedOutput>();
+export function trustHostToolResult<T extends ToolResult>(result: T): T {
+  if (result.persistedOutput) {
+    result.persistedOutput = Object.freeze({ ...result.persistedOutput });
+    trustedReceipts.set(result, result.persistedOutput);
+  }
+  return result;
+}
+
+function reusableReceipt(result: ToolResult, dir: string): PersistedOutput | null {
+  const receipt = trustedReceipts.get(result);
+  if (!receipt || result.persistedOutput !== receipt
+    || (receipt.sourceVersion !== undefined && !/^[a-f0-9]{64}$/.test(receipt.sourceVersion))) return null;
+  try {
+    const root = fs.realpathSync(path.resolve(dir));
+    const file = fs.realpathSync(receipt.path);
+    if (path.dirname(file) !== root || path.resolve(path.dirname(receipt.path)) !== path.resolve(dir)
+      || receipt.ref !== toolResultRefForPath(file)
+      || !/^[a-zA-Z0-9_-]+\.(?:[a-f0-9]{16}|[a-f0-9]{64})$/.test(receipt.ref)
+      || !fs.lstatSync(receipt.path).isFile()) return null;
+    const hash = createHash('sha256');
+    const fd = fs.openSync(file, 'r');
+    const buffer = Buffer.allocUnsafe(64 * 1024);
+    try {
+      for (;;) { const n = fs.readSync(fd, buffer, 0, buffer.length, null); if (!n) break; hash.update(buffer.subarray(0, n)); }
+    } finally { fs.closeSync(fd); }
+    const sourceVersion = hash.digest('hex');
+    if (receipt.sourceVersion !== undefined && receipt.sourceVersion !== sourceVersion) return null;
+    return { ...receipt, sourceVersion, sourceStatus: receipt.sourceStatus ?? 'unknown' };
+  } catch { return null; }
+}
+
 /** Apply the result policy after any tool has executed. Kept separate from the
  * decorator so AgentRunner can transform its own late-added tools (notably
  * skill_manage) at the final execution boundary as well. */
@@ -87,10 +124,38 @@ export function capToolResult(
   ctx: ToolContext,
   opts: WrapOpts,
 ): ToolResult {
+  if (trustedReceipts.has(result)) {
+    // A retained preview never grants fresh domain-read authority, regardless
+    // of the current wrapper tool or historical chunk/search ancestry.
+    if (isGovernedCognitionResult(toolName)) return sourceReadDeferred(toolName);
+    const source = resolveToolResultRef(opts.toolResultsDir, trustedReceipts.get(result)!.ref);
+    if (source.ok === false && source.code === 'E_RESULT_SOURCE_RECHECK_REQUIRED') return sourceReadDeferred(toolName);
+    const receipt = reusableReceipt(result, opts.toolResultsDir);
+    if (!receipt) {
+      const { persistedOutput: _invalid, ...rest } = result;
+      return { ...rest, isError: true, content: '[E_RESULT_SOURCE_UNAVAILABLE] The retained source is missing, changed or outside this session. Its preview cannot recover the original result; obtain a fresh source.' };
+    }
+    // Reuse does not buy extra inline/round budget. Keep the original receipt
+    // even if no reference text fits; never spill a preview as a fresh source.
+    const ledger = ctx.state[TOOL_RESULT_INLINE_LEDGER_STATE_KEY] as Partial<ToolResultInlineLedger> | undefined;
+    const remaining = Number.isFinite(ledger?.remainingTokens) ? Math.max(0, Math.floor(ledger!.remainingTokens!)) : Infinity;
+    const budget = Math.max(0, Math.min(1_000, Math.floor(opts.maxInlineTokens), remaining));
+    const status = receipt.sourceStatus ?? 'unknown';
+    const reference = `<persisted-output ref="${escapeAttr(receipt.ref)}" source_status="${status}" source_truncated="${status === 'incomplete'}" source_is_error="${!!result.isError}" source_unconfirmed="${result.execution?.outcome === 'unknown'}" delivery="withheld" complete="false"/>`;
+    const content = esticogseedToolResultTokens(result.content) <= budget ? result.content
+      : esticogseedToolResultTokens(reference) <= budget ? reference : '';
+    claimRoundInlineBudget(ctx, esticogseedToolResultTokens(content));
+    return trustHostToolResult({ ...result, persistedOutput: receipt, content });
+  }
+  if (result.persistedOutput) {
+    const { persistedOutput: _untrusted, ...withoutReceipt } = result;
+    result = withoutReceipt;
+  }
   if (result.streamedOutput) {
     if (isGovernedCognitionResult(toolName)) return sourceReadDeferred(toolName);
     const { streamedOutput, ...resultWithoutStreamPath } = result;
     const sid = path.basename(opts.toolResultsDir);
+    const sourceStatus = streamedOutput.sourceTruncated ? 'incomplete' : streamedOutput.sourceStatus ?? 'unknown';
     try {
       const persisted = persistStreamedToolResult(
         opts.toolResultsDir,
@@ -103,12 +168,13 @@ export function capToolResult(
         size: persisted.chars,
         size_bytes: persisted.bytes,
         estimated_tokens: persisted.estimatedTokens,
-        source_truncated: !!streamedOutput.sourceTruncated,
+        source_truncated: sourceStatus === 'incomplete',
         is_error: !!result.isError,
         path: logPathRef(persisted.path),
       });
-      return {
+      return trustHostToolResult({
         ...resultWithoutStreamPath,
+        fileRead: undefined,
         content: buildPersistedOutputMarkerFromPreview(
           persisted.path,
           toolName,
@@ -117,15 +183,19 @@ export function capToolResult(
             sizeChars: persisted.chars,
             estimatedTokens: persisted.estimatedTokens,
             isError: !!result.isError,
-            sourceTruncated: !!streamedOutput.sourceTruncated,
+            sourceTruncated: sourceStatus === 'incomplete',
+            sourceStatus,
+            sourceUnconfirmed: result.execution?.outcome === 'unknown',
           },
         ),
         persistedOutput: {
           path: persisted.path,
           size: persisted.chars,
           ref: toolResultRefForPath(persisted.path),
+          sourceVersion: persisted.sourceVersion,
+          sourceStatus,
         },
-      };
+      });
     } catch (err) {
       log.warn('streamed tool result adoption failed; returning bounded preview', {
         tool: toolName,
@@ -135,8 +205,9 @@ export function capToolResult(
       });
       return {
         ...resultWithoutStreamPath,
+        fileRead: undefined,
         content:
-          buildBoundedPreview(result.content, PERSISTED_PREVIEW_TOKENS) +
+          PREVIEW_DELIVERY_NOTICE + '\n' + buildBoundedPreview(result.content, PERSISTED_PREVIEW_TOKENS) +
           '\n\n[ERROR: streamed output adoption failed; the full output was not preserved. Retry with a narrower command or query.]',
         isError: true,
       };
@@ -146,10 +217,11 @@ export function capToolResult(
   const content = result.content || '';
   const len = content.length;
   const estimatedTokens = esticogseedToolResultTokens(content);
+  const governed = isGovernedCognitionResult(toolName);
   const exceedsPerResultBudget = estimatedTokens > opts.maxInlineTokens;
-  const exceedsRoundBudget = !exceedsPerResultBudget && !claimRoundInlineBudget(ctx, estimatedTokens);
+  const exceedsRoundBudget = !exceedsPerResultBudget && !claimRoundInlineBudget(ctx, estimatedTokens, governed);
   if (!exceedsPerResultBudget && !exceedsRoundBudget) return result;
-  if (isGovernedCognitionResult(toolName)) return sourceReadDeferred(toolName);
+  if (governed) return sourceReadDeferred(toolName);
 
   const sid = path.basename(opts.toolResultsDir);
   try {
@@ -164,15 +236,18 @@ export function capToolResult(
       is_error: !!result.isError,
       path: logPathRef(absPath),
     });
-    return {
+    return trustHostToolResult({
       ...result,
-      content: buildPersistedOutputMarker(absPath, toolName, content, result.isError),
+      fileRead: undefined,
+      content: buildPersistedOutputMarker(absPath, toolName, content, result.isError, result.execution?.outcome === 'unknown'),
       persistedOutput: {
         path: absPath,
         size: content.length,
         ref: toolResultRefForPath(absPath),
+        sourceVersion: createHash('sha256').update(content, 'utf8').digest('hex'),
+        sourceStatus: 'complete',
       },
-    };
+    });
   } catch (err) {
     log.warn('tool result persist failed; falling back to bounded preview', {
       tool: toolName,
@@ -182,8 +257,9 @@ export function capToolResult(
     });
     return {
       ...result,
+      fileRead: undefined,
       content:
-        buildBoundedPreview(content, PERSISTED_PREVIEW_TOKENS) +
+        PREVIEW_DELIVERY_NOTICE + '\n' + buildBoundedPreview(content, PERSISTED_PREVIEW_TOKENS) +
         '\n\n[ERROR: oversized output persistence failed; the full output was not preserved. Retry with a narrower command or query.]',
       isError: true,
     };
@@ -212,14 +288,21 @@ export function wrapToolWithCap(tool: AgentTool, opts: WrapOpts): AgentTool {
   };
 }
 
-function claimRoundInlineBudget(ctx: ToolContext, estimatedTokens: number): boolean {
+function claimRoundInlineBudget(ctx: ToolContext, estimatedTokens: number, isGoverned = false): boolean {
   const value = ctx.state[TOOL_RESULT_INLINE_LEDGER_STATE_KEY];
   if (!value || typeof value !== 'object') return true;
   const ledger = value as Partial<ToolResultInlineLedger>;
   if (!Number.isFinite(ledger.remainingTokens)) return true;
   const remaining = Math.max(0, Math.floor(ledger.remainingTokens!));
-  if (estimatedTokens > remaining) return false;
+  const reserve = !isGoverned && Number.isFinite(ledger.governedReserveTokens)
+    ? Math.max(0, Math.min(remaining, Math.floor(ledger.governedReserveTokens!)))
+    : 0;
+  const available = remaining - reserve;
+  if (estimatedTokens > available) return false;
   ledger.remainingTokens = remaining - estimatedTokens;
+  if (isGoverned && Number.isFinite(ledger.governedReserveTokens) && ledger.governedReserveTokens! > 0) {
+    ledger.governedReserveTokens = Math.max(0, Math.floor(ledger.governedReserveTokens!) - estimatedTokens);
+  }
   return true;
 }
 
@@ -282,7 +365,7 @@ export function persistStreamedToolResult(
   toolResultsDir: string,
   toolName: string,
   sourcePath: string,
-): { path: string; bytes: number; chars: number; estimatedTokens: number } {
+): { path: string; bytes: number; chars: number; estimatedTokens: number; sourceVersion: string } {
   fs.mkdirSync(toolResultsDir, { recursive: true });
   const root = fs.realpathSync(path.resolve(toolResultsDir));
   const source = fs.realpathSync(path.resolve(sourcePath));
@@ -293,6 +376,7 @@ export function persistStreamedToolResult(
   if (!st.isFile()) throw new Error('streamed output is not a regular file');
 
   const hash = createHash('sha256').update(toolName).update('\0');
+  const sourceHash = createHash('sha256');
   const decoder = new StringDecoder('utf8');
   const fd = fs.openSync(source, 'r');
   const buf = Buffer.allocUnsafe(64 * 1024);
@@ -313,6 +397,7 @@ export function persistStreamedToolResult(
       const chunk = buf.subarray(0, read);
       bytes += read;
       hash.update(chunk);
+      sourceHash.update(chunk);
       countDecoded(decoder.write(chunk));
     }
     countDecoded(decoder.end());
@@ -349,6 +434,7 @@ export function persistStreamedToolResult(
   }
   return {
     path: abs,
+    sourceVersion: sourceHash.digest('hex'),
     bytes,
     chars,
     estimatedTokens: Math.ceil(cjk * 1.5 + other / 4),
@@ -410,7 +496,7 @@ export function maybeSpillToolResult(opts: {
       error: logErrorRef(err),
     });
     return {
-      output: `${buildBoundedPreview(output, PERSISTED_PREVIEW_TOKENS)}\n\n[ERROR: oversized output spill failed; the full output was not preserved.]`,
+      output: `${PREVIEW_DELIVERY_NOTICE}\n${buildBoundedPreview(output, PERSISTED_PREVIEW_TOKENS)}\n\n[ERROR: oversized output spill failed; the full output was not preserved.]`,
     };
   }
 }
@@ -420,12 +506,15 @@ export function buildPersistedOutputMarker(
   toolName: string,
   content: string,
   isError = false,
+  sourceUnconfirmed = false,
 ): string {
   return buildPersistedOutputMarkerFromPreview(absPath, toolName, content, {
     sizeChars: content.length,
     estimatedTokens: esticogseedToolResultTokens(content),
     isError,
     sourceTruncated: false,
+    sourceStatus: 'complete',
+    sourceUnconfirmed,
   });
 }
 
@@ -438,15 +527,19 @@ export function buildPersistedOutputMarkerFromPreview(
     estimatedTokens: number;
     isError: boolean;
     sourceTruncated: boolean;
+    sourceStatus?: PersistedOutput['sourceStatus'];
+    sourceUnconfirmed?: boolean;
   },
 ): string {
   const ref = toolResultRefForPath(absPath);
   const body = buildBoundedPreview(preview, PERSISTED_PREVIEW_TOKENS);
-  const sourceWarning = meta.sourceTruncated
+  const sourceStatus = meta.sourceTruncated ? 'incomplete' : meta.sourceStatus ?? 'unknown';
+  const sourceWarning = sourceStatus === 'incomplete'
     ? '[WARNING: The producer exceeded its hard safety limit. The stored file is an incomplete prefix; do not treat it as a lossless full result.]\n'
     : '';
   return (
-    `<persisted-output ref="${escapeAttr(ref)}" tool="${escapeAttr(toolName)}" size="${meta.sizeChars}" estimated_tokens="${meta.estimatedTokens}" status="${meta.isError ? 'error' : 'success'}" source_truncated="${meta.sourceTruncated ? 'true' : 'false'}">\n` +
+    `<persisted-output ref="${escapeAttr(ref)}" tool="${escapeAttr(toolName)}" size="${meta.sizeChars}" estimated_tokens="${meta.estimatedTokens}" status="${meta.sourceUnconfirmed ? 'unknown' : meta.isError ? 'error' : 'success'}" source_truncated="${sourceStatus === 'incomplete' ? 'true' : 'false'}" source_status="${sourceStatus}" source_is_error="${meta.isError}" source_unconfirmed="${!!meta.sourceUnconfirmed}" delivery="preview" complete="false">\n` +
+    `${PREVIEW_DELIVERY_NOTICE}\n` +
     sourceWarning +
     `${body}\n` +
     `[Full content is stored under result ref ${ref}. Use tool_result_search(ref, query) first, or tool_result_read_chunk(ref, cursor, maxTokens) for an exact bounded slice. Do not use read_file on the stored path.]\n` +

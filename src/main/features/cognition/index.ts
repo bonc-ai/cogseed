@@ -1000,11 +1000,10 @@ export * from './types';
 export * from './gate';
 export * from './candidates-adapter';
 export * from './receipts-adapter';
-export * from './assets-adapter';
 export * from './inbox-adapter';
 // P-r1-23（2026-10-01 死代码真删批）：version-diff-adapter（资产版本 diff 读口）
 // 已删——其唯一出口是 cognition.assets.diff 通道，渲染层零调用（版本治理页的
-// 版本 diff 走 cognition.skills.diff），该读口还吞一切读错误伪装成「没有变更」。
+// 版本 diff 走 skills.versions.diff），该读口还吞一切读错误伪装成「没有变更」。
 // recall 侧 buildAssetVersionDiffs 实现与其测试（formal-assets-version-diff）
 // 不受影响。
 // 「已处理历史」只需要这一个读口；决定的写入路径仍走 review-decision 自身，

@@ -2,7 +2,12 @@
 
 Skill: `personal-ontology-candidate-builder`  ·  Level: `L3`  ·  Owner: `CogSeed Team`
 
-本技能在重要候选提炼运行前记录预测（A_hat/R_hat），执行后记录实际结果并计算差异（DeltaA/DeltaR），作为学习信号。
+本文件说明两件事，不要混为一谈：
+
+1. **本技能自己的写入边界**：单次运行只写候选池与阻断项，不直接改本体或技能包。
+2. **宿主侧 KSTAR 演进**：任务收口后由宿主统一消费学习记录，自动写本体内容、结构一次人审、版本化晋升自建 SKILL。
+
+判断"系统能不能自进化"看「宿主侧演进」一节，不要用本技能的文件写入边界推断系统能力。
 
 ## KSTAR 框架
 
@@ -48,14 +53,22 @@ Skill: `personal-ontology-candidate-builder`  ·  Level: `L3`  ·  Owner: `CogSe
 - 缺来源追溯 → 工作流或输出契约。
 - 用户觉得输出太重 → 工作流或评测。
 
-## 更新候选边界（Update Candidate Boundary）
+## 宿主侧演进（KSTAR 驱动）
 
-单次 episode 只产生候选更新，不直接改技能/本体。持续变更需要:
-- 至少 3 条可信 KSTAR episode。
-- EvolutionCampaign（回放/回归 + `best` checkpoint 选择）。
-- `auto_adopt=false`（候选不自动生效）。
+- **触发**：requirement 收口且复盘落库后，宿主创建一张 evolution card（`kev-<requirementId>`）。夜间 KSTAR 子链路只补跑已收口 requirement 的 card 与回归观察，不创建 capture 候选。
+- **归因到本体**：内容（规则/事实/断言）经取证后由宿主自动写入；结构（模块/定义/引用）保留一次人工确认。
+- **归因到 SKILL**：只对本次真实调用过、且为本机自建的技能。有界补丁过 eval-cases 结构门、安全扫描、staged 封顶后，由 KSTAR 晋升为 live 版本；晋升前保留 pre-image，观察期内复盘退化（`worse_than_expected` + `skill_gap` + 置信度 ≥ 0.7）回滚到晋升前版本。
+- **旧链路退役**：capture 引擎与夜间自动审批不再是写入方。
+- **实现为准**：`src/main/features/kstar/evolution-card.ts`、`evolution-ontology.ts`、`evolution-skill.ts`、`nightly-evolution.ts`、`src/main/features/skill_evolution/service.ts`。
+
+## 本技能的输出边界
+
+- 单次运行仍只产出候选池/阻断项；候选是否进入记忆由用户在确认面板决定。
+- `auto_adopt: false` 只约束本技能的输出，不描述宿主侧 KSTAR 演进。
+- 持续变更不再要求"至少 3 条 episode"或 EvolutionCampaign；宿主以一次已收口的 requirement 为最小学习单元。
 
 ## 运行台账
 
-- 候选与阻断：`$COGSEED_WORKSPACE_ROOT/$COGSEED_UID/local/ontology_candidates/`（candidates.md / blocked_items.md / kstar_episodes.md）。
+- 候选与阻断：`$COGSEED_WORKSPACE_ROOT/$COGSEED_UID/local/ontology_candidates/`（candidates.md / blocked_items.md）。
 - 台账为人读 markdown，追加不覆盖。
+

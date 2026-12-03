@@ -11,6 +11,8 @@ export interface OntologyBase {
   access: OntologyAccess;
   /** Undefined is legacy confirmed; new conversation writes explicitly distinguish uncertainty. */
   certainty?: 'confirmed' | 'inferred' | 'unknown';
+  /** Optional domain classification preserved from graph / high-math sources. */
+  domainKind?: 'theorem' | 'formula' | 'method' | 'mistake-rule' | 'concept' | 'example' | 'exercise' | 'fact';
   createdAt: string | null; updatedAt: string | null;
   source: { kind: 'user' | 'candidate' | 'legacy'; label: string; recordId?: string;
     refs?: OntologySourceRef[] };
@@ -58,10 +60,17 @@ export interface OntologyRule extends OntologyBase {
   strength: 'required' | 'default' | 'suggestion' | 'logic';
   condition: OntologyCondition | null; effect: OntologyEffect;
   exception: string;
+  /** 自然语言适用/禁用触发条件；缺失=没有记录条件，不是“无限制”。 */
+  applicableWhen?: string[];
+  forbiddenWhen?: string[];
+  /** 对话注入正文；缺失时回落到 requirement。 */
+  conversationGuidance?: string;
 }
 export interface OntologyReference extends OntologyBase {
   kind: 'reference'; moduleId: string; targetModuleId: string; targetRecordId?: string;
   versionPolicy: 'current' | 'pinned'; targetVersion?: number;
+  /** 描述性元数据：何时用一句（判断 3；技能指针用，正文仍留在技能包）。 */
+  description?: string;
 }
 export type OntologyRecord = OntologyModule | OntologyDefinition | OntologyEntity
   | OntologyAssertion | OntologyRule | OntologyReference;
@@ -101,8 +110,12 @@ const validity = z.object({
   from: z.string().nullable(), until: z.string().nullable(),
   precision: z.enum(['day', 'month']), timezone: z.string().min(1).max(100),
 }).strict().superRefine((v, ctx) => {
-  if ([v.from, v.until].some(date => date !== null && !isCalendarDate(date, v.precision)))
-    ctx.addIssue({ code: 'custom', message: 'invalid validity date' });
+  const expected = v.precision === 'month' ? 'YYYY-MM' : 'YYYY-MM-DD';
+  for (const field of ['from', 'until'] as const) {
+    const date = v[field];
+    if (date !== null && !isCalendarDate(date, v.precision))
+      ctx.addIssue({ code: 'custom', path: [field], message: `invalid validity date "${date}" for precision "${v.precision}" (expected ${expected})` });
+  }
   if (v.from !== null && v.until !== null && v.from >= v.until)
     ctx.addIssue({ code: 'custom', message: 'empty or reversed validity interval' });
   try { new Intl.DateTimeFormat('en', { timeZone: v.timezone }); }
@@ -127,6 +140,7 @@ const base = {
   id, version: z.number().int().positive(), status: z.enum(['active', 'paused', 'archived', 'corrected']),
   access: z.enum(['task', 'owner_only']).default('task'),
   certainty: z.enum(['confirmed', 'inferred', 'unknown']).optional(),
+  domainKind: z.enum(['theorem', 'formula', 'method', 'mistake-rule', 'concept', 'example', 'exercise', 'fact']).optional(),
   createdAt: stamp.nullable(), updatedAt: stamp.nullable(),
   source: z.object({ kind: z.enum(['user', 'candidate', 'legacy']), label: name, recordId: id.optional(),
     refs: z.array(z.object({ kind: z.enum(['asset', 'candidate', 'legacy']), id }).strict()).max(100).optional() }).strict(),
@@ -162,9 +176,13 @@ const recordSchema = z.discriminatedUnion('kind', [
       z.object({ kind: z.literal('choice'), key: name, value: text(1000) }).strict(),
       z.object({ kind: z.literal('note') }).strict(),
     ]), exception: text(),
+    applicableWhen: z.array(z.string().trim().min(1).max(1000)).max(32).optional(),
+    forbiddenWhen: z.array(z.string().trim().min(1).max(1000)).max(32).optional(),
+    conversationGuidance: text(10000).optional(),
   }).strict(),
   z.object({ ...base, kind: z.literal('reference'), moduleId: id, targetModuleId: id,
     targetRecordId: id.optional(), versionPolicy: z.enum(['current', 'pinned']), targetVersion: z.number().int().positive().optional(),
+    description: z.string().min(1).max(400).optional(),
   }).strict(),
 ]);
 

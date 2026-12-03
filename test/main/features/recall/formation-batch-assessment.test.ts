@@ -513,47 +513,4 @@ describe('bounded formation JSON repair', () => {
     expect(run).toHaveBeenCalledTimes(2);
   });
 
-  it('binds a source-covered old-content plan to the exact related snapshot and replays it', async () => {
-    const related = [
-      { id: 'asset-a', title: '报告来源要求', statement: '提交报告前核对来源。', type: 'rule' as const, scope: 'report', version: '2', evidenceRefs: [] },
-      { id: 'asset-b', title: '报告结论要求', statement: '提交报告前写结论与下一步。', type: 'rule' as const, scope: 'report', version: '3', evidenceRefs: [] },
-    ];
-    const comparison = { relation: 'ambiguous' as const, reason: '两条旧内容需要一并核对。',
-      relatedAssets: related.map(asset => ({ assetId: asset.id, version: asset.version, quote: asset.statement })) };
-    const oldContentPlan = {
-      items: [{ action: 'merge', reasonCode: 'merge_complementary', assetIds: ['asset-a', 'asset-b'], targetAssetId: 'asset-a',
-        reason: '两条要求共同约束报告提交。', merged: { statement: '提交报告前核对来源，并写结论与下一步。',
-          excerpts: [{ assetId: 'asset-a', quote: '核对来源' }, { assetId: 'asset-b', quote: '写结论与下一步' }] } }],
-    };
-    run.mockResolvedValue({ result: { text: JSON.stringify({ assessments: [{ index: 0, checks,
-      uncertaintyDisposition: 'none', comparison, oldContentPlan }] }), meta: {} } });
-    const base = { ...input(), items: [item(0)], existing: { assets: related,
-      coverage: { total: 2, selected: 2, truncated: false, unavailable: 0 } } };
-    const first = await assessFormationBatch('user-a', base);
-    expect(first.assessments[0].oldContentPlan).toMatchObject({ status: 'ready',
-      baselineVersions: { 'asset-a': '2', 'asset-b': '3' },
-      items: [{ itemId: 'old-1', targetAssetId: 'asset-a', expectedVersions: { 'asset-a': '2', 'asset-b': '3' },
-        merged: { evidenceAssetIds: ['asset-a', 'asset-b'] } }] });
-    expect(JSON.stringify(first.assessments[0].oldContentPlan)).not.toContain('excerpts');
-    const replayed = await assessFormationBatch('user-a', { ...base, checkpoint: first });
-    expect(replayed).toEqual(first);
-    expect(run).toHaveBeenCalledTimes(1);
-  });
-
-  it('keeps the new-content row when the old-content plan is malformed', async () => {
-    const related = [
-      { id: 'asset-a', title: '甲', statement: '甲正文', type: 'cognition' as const, scope: 'general', version: '1', evidenceRefs: [] },
-      { id: 'asset-b', title: '乙', statement: '乙正文', type: 'cognition' as const, scope: 'general', version: '1', evidenceRefs: [] },
-    ];
-    run.mockResolvedValue({ result: { text: JSON.stringify({ assessments: [{ index: 0, checks,
-      uncertaintyDisposition: 'none', comparison: { relation: 'ambiguous', reason: '需要核对。',
-        relatedAssets: related.map(asset => ({ assetId: asset.id, version: asset.version, quote: asset.statement })) },
-      oldContentPlan: { items: [{ action: 'delete', reasonCode: 'merge_complementary', assetIds: ['asset-a'], reason: '错误动作' }] } }] }), meta: {} } });
-    const result = await assessFormationBatch('user-a', { ...input(), items: [item(0)],
-      existing: { assets: related, coverage: { total: 2, selected: 2, truncated: false, unavailable: 0 } } });
-    expect(result.assessments).toHaveLength(1);
-    expect(result.assessments[0].checks.supported).toBe(true);
-    expect(result.assessments[0].oldContentPlan).toMatchObject({ status: 'unavailable', items: [],
-      unresolved: [{ reasonCode: 'evidence_insufficient', assetIds: ['asset-a', 'asset-b'] }] });
-  });
 });

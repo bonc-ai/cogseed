@@ -47,10 +47,12 @@ describe('modal close control consistency', () => {
 
   it('uses the shared control in static and dynamically mounted dialogs', () => {
     for (const source of dialogSources) {
+      // The shared close control is either the legacy icon span or a shared
+      // icon button; the label may be a translated variable, and some dialogs
+      // tag the control with their own class instead of modal-close-btn.
       expect(
         source.includes('modal-close-icon')
-          || source.includes("uiIconButton({ label: t('common.close'), icon: 'x'")
-          || source.includes("_iconButton({ label: t('common.close'), icon: 'x'"),
+          || /(?:uiIconButton|_iconButton)\(\{[^}]*icon: 'x'/.test(source),
       ).toBe(true);
     }
   });
@@ -58,7 +60,7 @@ describe('modal close control consistency', () => {
   it('keeps viewer function buttons on the same small corner radius', () => {
     expect(styleSource).toMatch(/\.chat-lightbox-add-library,\s*\.chat-lightbox-reveal\s*\{[\s\S]*?border-radius: 8px;/);
     expect(styleSource).toMatch(/\.chat-file-viewer-md-actions \.ctx-viewer-action-icon-btn\s*\{[\s\S]*?border-radius: 8px;/);
-    expect(styleSource).toMatch(/\.chat-file-viewer-add-library,\s*\.chat-file-viewer-save-app,\s*\.chat-file-viewer-reveal\s*\{[\s\S]*?border-radius: 8px;/);
+    expect(styleSource).toMatch(/\.chat-file-viewer-add-library,[\s\S]*?\.chat-file-viewer-reveal\s*\{[\s\S]*?border-radius: 8px;/);
   });
 
   it('uses one title, body, and action-button sizing contract', () => {

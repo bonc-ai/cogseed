@@ -326,6 +326,15 @@ export function pptxBufferToMarkdown(buf: Buffer): string {
   return `${sections.join('\n').trim()}\n`;
 }
 
+/** Total slide count from the same parser the text preview uses. */
+export function pptxSlideCount(buf: Buffer): number {
+  try {
+    return parsePresentationSlides(buf).length;
+  } catch {
+    return 0;
+  }
+}
+
 export function pptxBufferToHtml(buf: Buffer): string {
   const slides = parsePresentationSlides(buf);
   if (!slides.length) {

@@ -249,7 +249,7 @@
   // 排序对齐 profile-block 三档：72h 内新沉淀 > 用户确认过 > 其余；出身前缀
   // 让「谁说的」在页面上可见。
   async function _pocLoadProfile() {
-    const res = await _pocInvoke('recall.assets.list', {});
+    const res = await _pocInvoke('cognition.assets.list', {});
     if (!res || res.ok === false || !Array.isArray(res.assets)) {
       _pocProfile = {
         entries: [],
@@ -1100,7 +1100,7 @@
   /** 本体候选池（回流候选在这里确认）。 */
   /** 三盒数据（v2）：一次 po.snapshot + 资产库 + 冲突台账 + 图谱，域页共用。 */
   async function _pocLoadBoxData() {
-    const assetsRes = await _pocInvoke('recall.assets.list', {});
+    const assetsRes = await _pocInvoke('cognition.assets.list', {});
     const sourceAssets = assetsRes && Array.isArray(assetsRes.assets)
       ? assetsRes.assets.filter((asset) => asset && asset.id)
       : [];

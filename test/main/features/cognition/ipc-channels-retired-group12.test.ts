@@ -21,6 +21,13 @@ const RETIRED_CHANNELS = [
   'cognition.receipts.read',
   'cognition.reviewDecisions.list',
   'cognition.skills.audit',
+  // 扫描入口/审批的唯一渲染路径是夜间总链与 cognition.inbox.*；这组骨架期
+  // 直连通道零消费方，2026-11-20 下线。
+  'cognition.scan.run',
+  'cognition.scan.stop',
+  'cognition.scan.status',
+  'cognition.scan.proposals.list',
+  'cognition.scan.proposal.resolve',
 ];
 
 const ipcSource = readFileSync(resolve(__dirname, '../../../../src/main/ipc/index.ts'), 'utf8');
@@ -33,7 +40,7 @@ describe('渲染零调用通道退役', () => {
   beforeEach(() => { vi.resetModules(); });
   afterEach(() => { vi.resetModules(); });
 
-  it('ipc/index.ts 不得再注册已退役的 10 条通道', () => {
+  it('ipc/index.ts 不得再注册已退役的通道', () => {
     const registered = [...ipcSource.matchAll(/^  '([A-Za-z0-9_.-]+)':/gm)].map((m) => m[1]);
     const revived = RETIRED_CHANNELS.filter((name) => registered.includes(name));
     expect(revived, '已退役通道被复活，需重审渲染零调用前提并同步基线 fixture').toEqual([]);

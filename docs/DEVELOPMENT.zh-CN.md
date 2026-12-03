@@ -235,6 +235,7 @@ Electron。只有使用需要凭证的功能时才需要 API Key 和 Provider �
 ```bash
 npm run typecheck
 npm run lint
+npm run class-names:check
 npm test
 npm run readme:check
 ```
@@ -249,6 +250,7 @@ npm run readme:check
 | `run.cmd` | 在 Windows 上启动源码版应用 |
 | `npm run typecheck` | 执行 TypeScript 类型检查，不生成文件 |
 | `npm run lint` | 检查源代码、测试和脚本 |
+| `npm run class-names:check` | 校验 Renderer 类名与样式表一致（同时是 CI 门禁） |
 | `npm test` | 运行 JavaScript 和资源测试，并管理原生 ABI |
 | `npm run test:js -- <file>` | 通过仓库运行器执行单个 JavaScript/TypeScript 测试文件 |
 | `npm run test:resources` | 运行 Python 资源测试 |

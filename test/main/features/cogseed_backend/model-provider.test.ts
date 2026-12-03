@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { createRuntimeModelAdapter, type RuntimeModelRequest } from '../../../../src/main/features/cogseed_runtime/kernel/model-adapter';
+import { createRuntimeModelAdapter, type RuntimeModelRequest, type RuntimePromptMessage } from '../../../../src/main/features/cogseed_runtime/kernel/model-adapter';
 import type { CogSeedProviderProfile } from '../../../../src/main/features/cogseed_backend/provider-profiles';
 import {
   createCogSeedAnthropicProvider,
@@ -47,6 +47,64 @@ describe('Runtime cache usage contract', () => {
     expect(usage).toMatchObject({ usage: { inputTokens: 12, outputTokens: 3, totalTokens: 15 } });
     if (cached === 0 || cached === 7) expect(usage).toMatchObject({ usage: { cacheReadTokens: cached } });
     else expect(usage && 'usage' in usage ? usage.usage.cacheReadTokens : undefined).toBeUndefined();
+  });
+
+  it.each([
+    { cached: undefined, hit: 7, expected: 7 },
+    { cached: undefined, hit: 0, expected: 0 },
+    { cached: 0, hit: 7, expected: 0 },
+    { cached: 4, hit: 7, expected: 4 },
+    { cached: null, hit: 7, expected: 7 },
+    { cached: -1, hit: 7, expected: 7 },
+    { cached: 1.5, hit: 7, expected: 7 },
+    { cached: '4', hit: 7, expected: 7 },
+    { cached: Number.MAX_SAFE_INTEGER + 1, hit: 7, expected: 7 },
+    { cached: undefined, hit: undefined, expected: undefined },
+    { cached: -1, hit: null, expected: undefined },
+    { cached: undefined, hit: -1, expected: undefined },
+    { cached: undefined, hit: 1.5, expected: undefined },
+    { cached: undefined, hit: '7', expected: undefined },
+    { cached: undefined, hit: Number.MAX_SAFE_INTEGER + 1, expected: undefined },
+  ])('reads Chat cache counts with standard precedence: $cached / $hit → $expected', async ({ cached, hit, expected }) => {
+    // A compatible relay can return DeepSeek usage without a DeepSeek URL/model.
+    const provider = createCogSeedOpenAICompatibleProvider({
+      resolveProfile: async () => PROFILE,
+      fetchImpl: async () => sseResponse([
+        `data: ${JSON.stringify({
+          id: 'chatcmpl-cache', object: 'chat.completion.chunk',
+          choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+          usage: {
+            prompt_tokens: 12, completion_tokens: 3, total_tokens: 15,
+            prompt_cache_hit_tokens: hit, prompt_cache_miss_tokens: 5,
+            ...(cached !== undefined ? { prompt_tokens_details: { cached_tokens: cached } } : {}),
+          },
+        })}\n\n`,
+        'data: [DONE]\n\n',
+      ]),
+    });
+    const events = await collect(provider(REQUEST));
+    expect(events).toEqual([{
+      type: 'usage',
+      usage: {
+        inputTokens: 12, outputTokens: 3, totalTokens: 15,
+        ...(expected !== undefined ? { cacheReadTokens: expected } : {}),
+      },
+    }]);
+  });
+
+  it('preserves repeated cumulative DeepSeek usage snapshots without adding counts', async () => {
+    const provider = createCogSeedOpenAICompatibleProvider({
+      resolveProfile: async () => PROFILE,
+      fetchImpl: async () => sseResponse([
+        'data: {"id":"chatcmpl-cache","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":3,"total_tokens":15,"prompt_cache_hit_tokens":7,"prompt_cache_miss_tokens":5}}\n\n',
+        'data: {"id":"chatcmpl-cache","object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":12,"completion_tokens":3,"total_tokens":15,"prompt_cache_hit_tokens":7,"prompt_cache_miss_tokens":5}}\n\n',
+        'data: [DONE]\n\n',
+      ]),
+    });
+    expect(await collect(provider(REQUEST))).toEqual([
+      { type: 'usage', usage: { inputTokens: 12, outputTokens: 3, totalTokens: 15, cacheReadTokens: 7 } },
+      { type: 'usage', usage: { inputTokens: 12, outputTokens: 3, totalTokens: 15, cacheReadTokens: 7 } },
+    ]);
   });
 
   it('includes Anthropic cache reads and writes in total input without double counting cumulative updates', async () => {
@@ -109,11 +167,167 @@ function sseResponse(frames: string[]): Response {
   });
 }
 
-async function collect<T>(iterable: AsyncIterable<T>): Promise<T[]> {
+async function collectAll<T>(iterable: AsyncIterable<T>): Promise<T[]> {
   const out: T[] = [];
   for await (const item of iterable) out.push(item);
   return out;
 }
+
+// Existing response/usage contracts exclude the new internal metadata event.
+async function collect<T>(iterable: AsyncIterable<T>): Promise<T[]> {
+  return (await collectAll(iterable)).filter(item => (item as any).type !== 'request_diagnostic');
+}
+
+const CANONICAL_MESSAGES: readonly RuntimePromptMessage[] = [
+  { role: 'user', content: 'TASK_BLOCK' },
+  { role: 'user', content: 'TOOL_OBSERVATION_BLOCK' },
+  { role: 'assistant', content: 'FINAL_BLOCK' },
+  { role: 'user', content: 'FOLLOW_UP_BLOCK' },
+];
+
+const PROMPT_PROTOCOLS = [
+  { protocol: 'openai-completions', factory: createCogSeedOpenAICompatibleProvider, endpoint: '/chat/completions' },
+  { protocol: 'anthropic', factory: createCogSeedAnthropicProvider, endpoint: '/v1/messages' },
+  { protocol: 'gemini', factory: createCogSeedGeminiProvider, endpoint: '/v1beta/models/cogseed-test-model:streamGenerateContent?alt=sse' },
+  { protocol: 'openai-responses', factory: createCogSeedOpenAIResponsesProvider, endpoint: '/responses' },
+] as const;
+
+function assertPromptBody(
+  body: Record<string, unknown>,
+  protocol: typeof PROMPT_PROTOCOLS[number]['protocol'],
+  messages: readonly RuntimePromptMessage[],
+): void {
+  if (protocol === 'openai-completions') {
+    expect(body.messages).toEqual([{ role: 'system', content: REQUEST.systemPrompt }, ...messages]);
+  } else if (protocol === 'anthropic') {
+    expect(body.messages).toEqual(messages);
+    expect(body.system).toEqual([{ type: 'text', text: REQUEST.systemPrompt, cache_control: { type: 'ephemeral' } }]);
+  } else if (protocol === 'gemini') {
+    expect(body.contents).toEqual(messages.map(({ role, content }) => ({
+      role: role === 'assistant' ? 'model' : 'user', parts: [{ text: content }],
+    })));
+    expect(body.systemInstruction).toEqual({ role: 'system', parts: [{ text: REQUEST.systemPrompt }] });
+  } else {
+    expect(body.input).toEqual(messages);
+    expect(body.instructions).toBe(REQUEST.systemPrompt);
+    expect(body.store).toBe(false);
+  }
+  expect(JSON.stringify(body)).not.toContain('LEGACY_MESSAGE_SENTINEL');
+  expect(body).not.toHaveProperty('previous_response_id');
+  expect(body).not.toHaveProperty('prompt_cache_key');
+  expect(body).not.toHaveProperty('prompt_cache_retention');
+  if (protocol !== 'anthropic') expect(JSON.stringify(body)).not.toContain('cache_control');
+}
+
+describe.each(PROMPT_PROTOCOLS)('canonical Runtime prompt: $protocol', ({ protocol, factory, endpoint }) => {
+  describe.each([
+    { entry: 'direct', createProvider: factory },
+    { entry: 'dispatcher', createProvider: createCogSeedRuntimeProvider },
+  ])('$entry', ({ createProvider }) => {
+    it.each([undefined, 1200])('maps authoritative messages and preserves wire options with output cap %s', async (maxOutputTokens) => {
+      const calls: Array<{ url: string; init?: RequestInit }> = [];
+      const provider = createProvider({
+        resolveProfile: async (userId, profileId) => {
+          expect(userId).toBe(REQUEST.userId);
+          expect(profileId).toBe('selected-profile');
+          return { ...PROFILE, protocol, cacheMode: 'explicit' };
+        },
+        fetchImpl: async (url, init) => {
+          calls.push({ url: String(url), init });
+          return sseResponse(['data: {"type":"response.completed"}\n\n']);
+        },
+      });
+      await collect(provider({
+        ...REQUEST, modelProfile: 'selected-profile', maxOutputTokens,
+        message: 'LEGACY_MESSAGE_SENTINEL', messages: CANONICAL_MESSAGES,
+      }));
+      expect(calls).toHaveLength(1);
+      expect(calls[0].url).toBe(`${PROFILE.baseUrl}${endpoint}`);
+      const body = JSON.parse(String(calls[0].init?.body));
+      assertPromptBody(body, protocol, CANONICAL_MESSAGES);
+      expect(calls[0].init?.headers).toMatchObject({
+        'x-opencode-session': `cogseed-${PROFILE.model}`,
+        ...(protocol === 'anthropic' ? { 'x-api-key': PROFILE.apiKey, 'anthropic-version': '2023-06-01' }
+          : protocol === 'gemini' ? { 'x-goog-api-key': PROFILE.apiKey }
+            : { Authorization: `Bearer ${PROFILE.apiKey}` }),
+      });
+      const { name, description, parameters } = REQUEST.tools[0];
+      const cap = maxOutputTokens ?? PROFILE.maxOutputTokens;
+      if (protocol === 'gemini') {
+        expect(body.generationConfig).toEqual({ maxOutputTokens: cap });
+        expect(body.tools).toEqual([{ functionDeclarations: [{ name, description, parametersJsonSchema: parameters }] }]);
+      } else {
+        expect(body.model).toBe(PROFILE.model);
+        expect(body.stream).toBe(true);
+        if (protocol === 'anthropic') {
+          expect(body.max_tokens).toBe(cap);
+          expect(body.tools).toEqual([{ name, description, input_schema: parameters }]);
+        } else if (protocol === 'openai-responses') {
+          expect(body.max_output_tokens).toBe(cap);
+          expect(body.tools).toEqual([{ type: 'function', name, description, parameters }]);
+        } else {
+          expect(body.max_tokens).toBe(cap);
+          expect(body.tools).toEqual([{ type: 'function', function: { name, description, parameters } }]);
+        }
+      }
+    });
+
+    it('captures caller-owned blocks before awaiting profile resolution', async () => {
+      const messages = CANONICAL_MESSAGES.map((message) => ({ ...message }));
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => { release = resolve; });
+      let entered!: () => void;
+      const started = new Promise<void>((resolve) => { entered = resolve; });
+      let body: Record<string, unknown> = {};
+      const provider = createProvider({
+        resolveProfile: async () => {
+          entered();
+          await gate;
+          return { ...PROFILE, protocol, cacheMode: 'explicit' };
+        },
+        fetchImpl: async (_url, init) => {
+          body = JSON.parse(String(init?.body));
+          return sseResponse(['data: {"type":"response.completed"}\n\n']);
+        },
+      });
+      const request = { ...REQUEST, message: 'LEGACY_MESSAGE_SENTINEL', messages };
+      const pending = collect(provider(request));
+      await started;
+      messages[0].content = 'MUTATED';
+      messages[2].role = 'user';
+      messages.push({ role: 'user', content: 'INJECTED' });
+      request.messages = [{ role: 'user', content: 'REPLACED' }];
+      release();
+      await pending;
+      assertPromptBody(body, protocol, CANONICAL_MESSAGES);
+    });
+
+    it('rejects malformed canonical input before profile or network access', async () => {
+      let resolutions = 0;
+      let fetches = 0;
+      const provider = createProvider({
+        resolveProfile: async () => { resolutions += 1; return { ...PROFILE, protocol }; },
+        fetchImpl: async () => { fetches += 1; return sseResponse(['data: {"type":"response.completed"}\n\n']); },
+      });
+      const invalidInputs = [
+        null, [], {}, 'text', { length: 1, 0: { role: 'user', content: 'text' } },
+        [null], [undefined], ['text'], new Array(1),
+        [{ role: 'system', content: 'text' }], [{ role: 'tool', content: 'text' }],
+        [{ content: 'text' }], [{ role: 'user' }],
+        [{ role: 'assistant', content: null }], [{ role: 'user', content: 42 }],
+        [{ role: 'user', content: [{ type: 'text', text: 'text' }] }],
+        [{ role: 'user', content: 'valid prefix' }, { role: 'system', content: 'invalid suffix' }],
+      ];
+      for (const messages of invalidInputs) {
+        await expect(collect(provider({
+          ...REQUEST, messages: messages as unknown as RuntimePromptMessage[],
+        }))).rejects.toThrow('E_RUNTIME_PROMPT_INVALID');
+      }
+      expect(resolutions).toBe(0);
+      expect(fetches).toBe(0);
+    });
+  });
+});
 
 describe('CogSeed OpenAI-compatible Model Provider', () => {
   it('posts a scoped streaming request and aggregates fragmented tool calls', async () => {
@@ -559,4 +773,122 @@ describe('CogSeed OpenAI Responses Model Provider', () => {
     expect(JSON.stringify(events)).not.toContain('sk-secret-responses-key');
   });
 });
+});
+
+describe('Runtime provider cache capability', () => {
+  it('adds an Anthropic cache breakpoint only for an explicit profile capability', async () => {
+    for (const cacheMode of ['explicit', undefined] as const) {
+      let body: Record<string, unknown> = {};
+      const provider = createCogSeedAnthropicProvider({
+        resolveProfile: async () => ({ ...PROFILE, protocol: 'anthropic', ...(cacheMode ? { cacheMode } : {}) }),
+        fetchImpl: async (_url, init) => { body = JSON.parse(String(init?.body)); return sseResponse([]); },
+      });
+      await collect(provider(REQUEST));
+      if (cacheMode === 'explicit') {
+        expect(body.system).toEqual([{ type: 'text', text: REQUEST.systemPrompt, cache_control: { type: 'ephemeral' } }]);
+      } else {
+        expect(body.system).toBe(REQUEST.systemPrompt);
+      }
+    }
+  });
+
+  it.each([
+    ['openai-completions', createCogSeedOpenAICompatibleProvider],
+    ['openai-responses', createCogSeedOpenAIResponsesProvider],
+    ['gemini', createCogSeedGeminiProvider],
+  ] as const)('never sends cache_control on %s', async (protocol, factory) => {
+    let raw = '';
+    const provider = factory({
+      resolveProfile: async () => ({ ...PROFILE, protocol }),
+      fetchImpl: async (_url, init) => {
+        raw = String(init?.body ?? '');
+        return sseResponse(protocol === 'openai-responses' ? ['data: {"type":"response.completed"}\n\n'] : []);
+      },
+    });
+    await collect(provider(REQUEST));
+    expect(raw, raw.slice(0, 800)).not.toContain('cache_control');
+  });
+});
+
+
+describe('actual submitted request diagnostics', () => {
+  const diagnostic = (events: any[]) => events.find(e => e.type === 'request_diagnostic')?.diagnostic;
+  it.each(PROMPT_PROTOCOLS)('observes the same serialized $protocol body, including role and tool order', async ({ protocol, factory }) => {
+    const bodies: any[] = [];
+    const provider = factory({ resolveProfile: async () => ({ ...PROFILE, protocol, cacheMode: 'explicit' }), fetchImpl: async (_url, init) => {
+      bodies.push(JSON.parse(String(init?.body)));
+      return sseResponse(protocol === 'openai-responses' ? ['data: {"type":"response.completed"}\n\n'] : ['data: [DONE]\n\n'].filter(() => protocol === 'openai-completions'));
+    } });
+    const messages = [{ role: 'user' as const, content: 'PRIVATE_PROMPT_SENTINEL' }, { role: 'assistant' as const, content: 'same' }];
+    const first = diagnostic(await collectAll(provider({ ...REQUEST, messages })));
+    expect(first?.reasons).toEqual(['initial']);
+    const second = diagnostic(await collectAll(provider({ ...REQUEST, messages: [messages[0], { role: 'user', content: 'same' }] })));
+    expect(second?.reasons).toContain('history_mismatch');
+    expect(second?.firstMismatchIndex).toBe(1);
+    expect(second?.matchedChars).toBe('PRIVATE_PROMPT_SENTINEL'.length);
+    assertPromptBody(bodies[0], protocol, messages);
+    const empty = diagnostic(await collectAll(provider({ ...REQUEST, messages: [messages[0], { role: 'user', content: 'same' }], tools: [] })));
+    expect(empty?.reasons).toEqual(['tool_schema_changed']);
+    expect(bodies[2]).not.toHaveProperty('tools');
+    const reordered = { ...REQUEST.tools[0], parameters: { additionalProperties: false, required: ['path'], properties: { path: { type: 'string' } }, type: 'object' } };
+    expect(diagnostic(await collectAll(provider({ ...REQUEST, messages, tools: [reordered] })))?.reasons).toContain('tool_schema_changed');
+    expect(JSON.stringify(second)).not.toContain('PRIVATE_PROMPT_SENTINEL');
+  });
+
+  it.each(PROMPT_PROTOCOLS)('B4 SPEC route uses only the actual $protocol endpoint', async ({ protocol, factory }) => {
+    let baseUrl = 'https://example.invalid/v1';
+    const calls: Array<{ url: string; body: string }> = [];
+    const provider = factory({ resolveProfile: async () => ({ ...PROFILE, protocol, baseUrl }), fetchImpl: async (url, init) => {
+      calls.push({ url: String(url), body: String(init?.body) });
+      return sseResponse(protocol === 'openai-responses' ? ['data: {"type":"response.completed"}\n\n'] : []);
+    } });
+    expect(diagnostic(await collectAll(provider(REQUEST)))?.reasons).toEqual(['initial']);
+    baseUrl += '/';
+    const next = diagnostic(await collectAll(provider(REQUEST)));
+    expect(calls[1]).toEqual(calls[0]);
+    expect(next?.reasons).toEqual(['append']);
+    baseUrl = 'https://example.invalid/actually-different';
+    expect(diagnostic(await collectAll(provider(REQUEST)))?.reasons).toContain('route_changed');
+  });
+
+  it('shares the owning baseline across routes and uses the actual second resolved profile', async () => {
+    let profile: any = PROFILE;
+    let resolutions = 0;
+    const provider = createCogSeedRuntimeProvider({ resolveProfile: async () => { resolutions++; return resolutions % 2 ? { ...profile, model: 'dispatcher-only' } : profile; },
+      fetchImpl: async () => sseResponse(profile.protocol === 'openai-responses' ? ['data: {"type":"response.completed"}\n\n'] : ['data: [DONE]\n\n']) });
+    expect(diagnostic(await collectAll(provider(REQUEST)))?.reasons).toEqual(['initial']);
+    profile = { ...PROFILE, protocol: 'openai-responses', model: 'wire-new-model' };
+    expect(diagnostic(await collectAll(provider(REQUEST)))?.reasons).toEqual(expect.arrayContaining(['model_changed', 'route_changed']));
+    provider.disposeSession?.(REQUEST.userId, REQUEST.runtimeSessionId);
+    expect(diagnostic(await collectAll(provider(REQUEST)))?.reasons).toEqual(['initial']);
+  });
+
+  it('isolates concurrent users and sessions while retaining cross-turn append', async () => {
+    const provider = createCogSeedRuntimeProvider({ resolveProfile: async () => PROFILE, fetchImpl: async () => sseResponse(['data: [DONE]\n\n']) });
+    const initial = await Promise.all(['a', 'b'].map(userId => collectAll(provider({ ...REQUEST, userId }))));
+    expect(initial.map(diagnostic).map(d => d?.reasons)).toEqual([['initial'], ['initial']]);
+    expect(diagnostic(await collectAll(provider({ ...REQUEST, userId: 'a', messages: [{ role: 'user', content: REQUEST.message }, { role: 'assistant', content: 'answer' }, { role: 'user', content: 'next' }] })))?.reasons).toEqual(['append']);
+    expect(diagnostic(await collectAll(provider({ ...REQUEST, userId: 'a', runtimeSessionId: 'other' })))?.reasons).toEqual(['initial']);
+  });
+
+  it.each(['reject', 'http', 'sync'] as const)('records failed submitted %s attempts, handles early return, and skips pre-fetch cancellation', async failure => {
+    let calls = 0;
+    const provider = createCogSeedOpenAICompatibleProvider({ resolveProfile: async () => PROFILE, fetchImpl: () => {
+      calls++;
+      if (calls > 1) return Promise.resolve(sseResponse(['data: [DONE]\n\n']));
+      if (failure === 'sync') throw new Error('network unavailable');
+      return failure === 'reject' ? Promise.reject(new Error('network unavailable')) : Promise.resolve(new Response('', { status: 503 }));
+    } });
+    const iterator = provider(REQUEST)[Symbol.asyncIterator]();
+    const first = await iterator.next();
+    expect(calls).toBe(1); // emission cannot suspend before submission
+    expect(diagnostic([first.value])?.reasons).toEqual(['initial']);
+    if (failure === 'reject') await iterator.return?.(); // rejected promise must already have a handler
+    else await expect(iterator.next()).rejects.toThrow();
+    expect(diagnostic(await collectAll(provider(REQUEST)))?.reasons).toEqual(['append']);
+    const controller = new AbortController(); controller.abort();
+    await expect(collectAll(provider({ ...REQUEST, runtimeSessionId: 'cancelled', signal: controller.signal }))).rejects.toThrow();
+    expect(calls).toBe(2);
+    expect(diagnostic(await collectAll(provider({ ...REQUEST, runtimeSessionId: 'cancelled' })))?.reasons).toEqual(['initial']);
+  });
 });

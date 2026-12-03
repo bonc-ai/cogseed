@@ -44,7 +44,10 @@ describe('source-qualified owner content inventory', () => {
     const managed = JSON.parse((await env.tool.execute({ recordId: 'record-001' })).content);
     expect(managed.record.access).toBe('owner_only');
     const store = await import('../../../src/main/features/recall/store');
-    expect(await store.listRecallJsonlRecords(uid, 'ontology-query-receipts', 'events', 0)).toEqual([]);
+    const readReceipts = await store.listRecallJsonlRecords(uid, 'ontology-query-receipts', 'events', 0);
+    expect(readReceipts.length).toBeGreaterThan(0);
+    const usage = await import('../../../src/main/features/recall/asset-usage-receipt');
+    expect(await usage.listAssetUsageReceipts(uid)).toEqual([]);
     expect(env.ontology.readOntologyDocument(uid).records['record-000'].status).toBe('paused');
     await expect(import('../../../src/main/features/cognition/edit-service').then(m => m.assertCognitionManagementTarget(host(), managed.record, env.ontology.readOntologyDocument(uid)))).rejects.toThrow();
   });
@@ -96,22 +99,6 @@ describe('source-qualified owner content inventory', () => {
     expect(partial.coverage).toMatchObject({ totalKnown: false, legacy: 'unavailable' });
   });
 
-  it('reads a large asset contract in chunks regardless of task eligibility; fresh reads stay open after pausing', async () => {
-    await setup(); const store = await import('../../../src/main/features/recall/store');
-    const conditions = Array.from({ length: 32 }, (_, i) => `合成条件${i}` + '保留'.repeat(60));
-    await store.writeRecallJsonRecord(uid, 'ability-assets', 'aa-task', { schemaVersion: 2, ownerId: uid, id: 'aa-task', candidateId: 'synthetic', reviewDecisionId: 'synthetic', type: 'cognition', title: '合成任务资产', statement: 'task body', evidenceRefs: [], origin: 'manual', status: 'active', maturity: 'seed', scope: 'general', version: '1', applicableWhen: conditions, forbiddenWhen: conditions, createdAt: at, updatedAt: at });
-    const { createAssetStewardTools } = await import('../../../src/main/model/core-agent/asset-steward-tools');
-    const tool = createAssetStewardTools({ userId: uid, taskText: '独立任务，不是全库管理请求' }).find(x => x.name === 'read_ability_asset')!;
-    const first = await tool.execute({ assetId: 'aa-task', contentCursor: 0 }); expect(first.isError).toBeUndefined();
-    const part = JSON.parse(first.content); expect(part.nextContentCursor).toBeTruthy();
-    await store.updateRecallJsonRecord(uid, 'ability-assets', 'aa-task', row => ({ ...row, status: 'paused' }));
-    expect((await tool.execute({ assetId: 'aa-task', contentCursor: part.nextContentCursor })).isError).toBe(true);
-    let freshText = '', freshCursor: string | number = 0;
-    do { const fresh = JSON.parse((await tool.execute({ assetId: 'aa-task', contentCursor: freshCursor })).content);
-      freshText += fresh.content; freshCursor = fresh.nextContentCursor; } while (freshCursor);
-    expect(freshText).toContain('"paused"');
-    expect(freshText).toContain('task body');
-  });
 
   it('keeps full legacy text separate from its bounded projection and invalidates cursors when the old source changes', async () => {
     const env = await setup(), full = '旧来源原文😀'.repeat(1_300);
@@ -127,25 +114,6 @@ describe('source-qualified owner content inventory', () => {
     expect((await env.tool.execute({ recordId: args.recordId, contentCursor: firstCursor })).isError).toBe(true);
   });
 
-  it('opens paused reads for the owner while deleted and revoked bodies stay withheld, preserving 32 conditions through source-bound chunks', async () => {
-    const env = await setup(), { writeRecallJsonRecord, readRecallJsonRecord } = await import('../../../src/main/features/recall/store');
-    const body = '合成资产完整正文😀'.repeat(500), conditions = Array.from({ length: 32 }, (_, i) => `条件${i}：` + '全部保留'.repeat(50));
-    for (const status of ['active', 'paused', 'deleted']) await writeRecallJsonRecord(uid, 'ability-assets', `aa-${status}`, { schemaVersion: 2, ownerId: uid, id: `aa-${status}`, candidateId: 'synthetic', reviewDecisionId: 'synthetic', type: 'cognition', contentCategory: 'preference', title: `合成${status}`, statement: body, evidenceRefs: [], origin: 'manual', status, maturity: 'seed', lifecycleStatus: 'automatically_extracted_unverified', scope: 'general', version: '1', applicableWhen: conditions, forbiddenWhen: conditions, createdAt: at, updatedAt: at });
-    const { createAssetStewardTools } = await import('../../../src/main/model/core-agent/asset-steward-tools');
-    const tool = createAssetStewardTools(host()).find(x => x.name === 'read_ability_asset')!;
-    const pausedPlain = await tool.execute({ assetId: 'aa-paused' });
-    expect(pausedPlain.isError).toBeUndefined();
-    expect(String(pausedPlain.content)).toContain('requires_chunk_read');
-    expect((await tool.execute({ assetId: 'aa-deleted', contentCursor: 0 })).isError).toBe(true);
-    const first = JSON.parse((await tool.execute({ assetId: 'aa-paused', contentCursor: 0 })).content);
-    let text = first.content, cursor = first.nextContentCursor;
-    while (cursor) { const part = JSON.parse((await tool.execute({ assetId: 'aa-paused', contentCursor: cursor })).content); text += part.content; cursor = part.nextContentCursor; }
-    expect(JSON.parse(text).asset).toMatchObject({ statement: body, applicableWhen: conditions, forbiddenWhen: conditions, status: 'paused' });
-    await writeRecallJsonRecord(uid, 'ability-assets', 'aa-paused', { ...(await readRecallJsonRecord(uid, 'ability-assets', 'aa-paused')), status: 'revoked' });
-    expect((await tool.execute({ assetId: 'aa-paused', contentCursor: first.nextContentCursor })).isError).toBe(true);
-    expect((await readRecallJsonRecord(uid, 'ability-assets', 'aa-active')).status).toBe('active');
-    expect(env.ontology.readOntologyDocument(uid).revision).toBe(0);
-  });
 
   it('withholds source-revoked ontology content and rejects an earlier content cursor after current-source revocation', async () => {
     const env = await setup(), store = await import('../../../src/main/features/recall/store');
@@ -177,9 +145,8 @@ describe('source-qualified owner content inventory', () => {
       () => store.updateRecallJsonRecord(uid, 'ability-assets', 'aa-task-source', old => ({ ...old })));
     const { createOntologyTools } = await import('../../../src/main/model/core-agent/ontology-tools');
     const task = createOntologyTools({ userId: uid, turnId: 'task-large-query', context: { taskText: '普通任务，不是管理盘点' } })[0];
-    const raw = await task.execute({ query: '合成', at: '2026-10-16' });
-    const { capToolResult } = await import('../../../src/main/util/tool-result-cap');
-    expect(capToolResult('cognition_ontology_query', raw, { state: {} }, { maxInlineTokens: 8_000, toolResultsDir: path.join(root, 'results') }).isError).toBe(true);
+    const raw = JSON.parse((await task.execute({ query: '合成', at: '2026-10-16' })).content);
+    expect(raw).toMatchObject({ contentState: 'requires_chunk_read', managementRead: { mode: 'task', query: '合成', contentCursor: 0 } });
     let cursor: string | number = 0, text = '', firstCursor: string | undefined;
     do { const result = await task.execute({ query: '合成', at: '2026-10-16', contentCursor: cursor }); expect(result.isError).toBeUndefined();
       const part = JSON.parse(result.content); expect(part.mode).toBe('task'); expect(part.contentRange.start).toBe(text.length);
@@ -191,5 +158,29 @@ describe('source-qualified owner content inventory', () => {
     expect(revoked.isError).toBe(true); expect(revoked.content).not.toContain('任务范围完整正文');
     expect(fs.existsSync(path.join(root, 'results'))).toBe(false);
     expect((await task.execute({ recordId: 'task-rule' })).isError).toBe(true);
+  });
+
+  it('filters inventory by module subtree and kind with a filter-bound cursor', async () => {
+    const env = await setup();
+    await env.ontology.commitOntologyCommand(uid, { commandId: 'filter-setup', expectedRevision: 0, actions: [
+      create('module-a', { ...moduleRecord(), name: '甲模块' }),
+      create('module-b', { ...moduleRecord(), name: '乙模块' }),
+      create('rule-a', rule('module-a', '甲规则')),
+      create('rule-b', rule('module-b', '乙规则')),
+    ] });
+    const subtree = JSON.parse((await env.tool.execute({ moduleId: 'module-a' })).content);
+    expect(subtree.filter).toEqual({ moduleId: 'module-a' });
+    expect(subtree.records.map((row: any) => row.record?.id ?? row.id).sort()).toEqual(['module-a', 'rule-a']);
+    expect(subtree.counts.total).toBe(2);
+    const rules = JSON.parse((await env.tool.execute({ moduleId: 'module-a', kind: 'rule' })).content);
+    expect(rules.filter).toEqual({ moduleId: 'module-a', kind: 'rule' });
+    expect(rules.records).toHaveLength(1);
+    expect(rules.records[0].record.id).toBe('rule-a');
+    expect((await env.tool.execute({ moduleId: 'missing-module' })).isError).toBe(true);
+    const first = JSON.parse((await env.tool.execute({ moduleId: 'module-a', limit: 1 })).content);
+    expect(first.page.nextCursor).toBeTruthy();
+    const crossFilter = await env.tool.execute({ moduleId: 'module-b', cursor: first.page.nextCursor });
+    expect(crossFilter.isError).toBe(true);
+    expect(JSON.parse((await env.tool.execute({ kind: 'module' })).content).records).toHaveLength(2);
   });
 });

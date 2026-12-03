@@ -121,7 +121,7 @@ export async function buildRuntimeAssetContextAssembly(
   conversationId: string,
   taskId?: string,
   executionId?: string,
-  runtimeContext: import('../recall/formal-assets/runtime').AssetRuntimeContext = {},
+  runtimeContext: import('../cognition/runtime-eligibility').AssetRuntimeContext = {},
 ): Promise<RuntimeAssetContextAssembly> {
   let block: string;
   let citations: Array<{ assetId: string; version: string; projectionId: string }> = [];
@@ -197,7 +197,7 @@ export async function buildRuntimeAssetContext(
   conversationId: string,
   taskId?: string,
   executionId?: string,
-  runtimeContext: import('../recall/formal-assets/runtime').AssetRuntimeContext = {},
+  runtimeContext: import('../cognition/runtime-eligibility').AssetRuntimeContext = {},
 ): Promise<RuntimeContextItem[]> {
   return (await buildRuntimeAssetContextAssembly(userId, conversationId, taskId, executionId, runtimeContext)).items;
 }

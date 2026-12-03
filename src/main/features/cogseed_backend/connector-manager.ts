@@ -1,3 +1,4 @@
+import { dispatchWithUnconfirmedOutcome } from '../tool-execution-contract';
 import { McpConnection } from '../connectors/mcp-client';
 import type { ToolSchema, Transport } from '../connectors/types';
 import { listCogSeedConnectors, readCogSeedConnector, updateCogSeedConnectorTools } from './connector-store';
@@ -23,6 +24,8 @@ export interface CogSeedConnectorManagerOptions {
 }
 
 export interface CogSeedConnectorCallOptions {
+  /** Internal owning-host boundary: retain full delivered bytes before preview loss. */
+  retainResult?: (value: unknown) => unknown;
   beforeDispatch?: () => Promise<void>;
   signal?: AbortSignal;
   scope?: CogSeedCapabilityScope;
@@ -98,8 +101,9 @@ export function createCogSeedConnectorManager(options: CogSeedConnectorManagerOp
       if (!connector.toolsCache.length) await updateCogSeedConnectorTools(userId, connector.id, tools, 'connected');
       await opts.beforeDispatch?.();
       if (opts.signal?.aborted) throw new Error('connector action cancelled');
-      const result = await current.callTool(toolName, args, opts);
-      return capCapabilityValue(result, `${connector.id}.${toolName}`);
+      if (!current.isConnected) throw new Error('connector not connected');
+      const result = await dispatchWithUnconfirmedOutcome(() => current.callTool(toolName, args, opts));
+      return opts.retainResult ? opts.retainResult(result) : capCapabilityValue(result, `${connector.id}.${toolName}`);
     },
 
     async close(userId: string, connectorId: string): Promise<void> {

@@ -106,6 +106,9 @@ function loadConnectorsRenderer(
   context.window.window = context.window;
   context.window.globalThis = context.globalThis;
   vm.createContext(context);
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '../../src/renderer/modules/ui-button.js'), 'utf8'), context);
+  context.uiButton = context.window.uiButton;
+  context.uiIconButton = context.window.uiIconButton;
   vm.runInContext(fs.readFileSync(path.join(__dirname, '../../src/renderer/modules/ui-status.js'), 'utf8'), context);
   context.uiStatusDot = context.window.uiStatusDot;
   vm.runInContext(code, context, { filename: 'connectors.js' });

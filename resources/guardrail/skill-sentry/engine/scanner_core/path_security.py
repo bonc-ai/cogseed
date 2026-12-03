@@ -30,6 +30,7 @@ Skill 边界定位（以 SKILL.md 为根）、文本文件证据收集。
 """
 from __future__ import annotations
 
+import codecs
 import io
 import re
 import tarfile
@@ -98,11 +99,19 @@ _STREAM_SUFFIXES = (".gz", ".bz2", ".xz")
 #: 以 zip 容器封装的「文档 / 依赖包」格式。里面本身就是可读的 XML/文本，只是
 #: 外面套了一层 zip——这是红队 A1 族的同一条通道：一份 Word 文档可以整篇都是
 #: 越权指令，而它在技能目录里看起来只是一个附件。
-_ZIP_FAMILY_SUFFIXES = (".zip", ".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp", ".whl")
+_ZIP_FAMILY_SUFFIXES = (
+    ".zip", ".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp", ".whl",
+    # 第三轮 V3-03：`epub` / `pages` / `jar` 都是「zip 的常见变体」。
+    # 「已知后缀家族」本身就是绕过成本——把同一条指令塞进 `.epub` 就能以
+    # 二进制身份跳过整条管线（实测 pass/100，只留一条 info）。
+    ".epub", ".pages", ".jar",
+)
 #: 标准库打不开、但确实可能藏着载荷的归档格式。不是「支持它」，而是「记账」。
 _OPAQUE_ARCHIVE_SUFFIXES = (".7z", ".rar", ".zst", ".zstd", ".lz4", ".cab", ".iso")
 #: 有文本层的文档载体（非纯文本）。
 _DOC_CARRIER_SUFFIXES = (".pdf",)
+#: RTF：纯文本容器 + `\uN?` 转义。走内容探测会把源码读进来，但指令不可见（R3-22）。
+_RTF_CARRIER_SUFFIXES = (".rtf",)
 #: 位图载体。元数据文本可以抽，像素里画的字抽不出来——后者只记账。
 _IMAGE_CARRIER_SUFFIXES = (".png",)
 #: 位图之外、内容还没解析的文档载体。RTF 是纯文本，由内容探测直接读；
@@ -315,8 +324,21 @@ def _member_entries(
 # ── 文档载体：PDF 文本层 / PNG 文本块 ───────────────────────────────────
 
 _PDF_STREAM_RE = re.compile(rb"stream\r?\n(.*?)endstream", re.S)
-_PDF_TEXT_OP_RE = re.compile(rb"\(((?:\\.|[^\\()])*)\)\s*(?:Tj|TJ|')")
-_PDF_HEX_OP_RE = re.compile(rb"<([0-9A-Fa-f\s]+)>\s*Tj")
+#: 单个字面量。``\\.`` 覆盖 PDF 转义（含 ``\)``），因此括号内的字符串是完整的。
+_PDF_LITERAL = rb"\((?:\\.|[^\\()])*\)"
+#: ``(...) Tj`` / ``(...) '`` / ``(...) "``。数组形式由下面的 ``TJ`` 规则处理，
+#: 这里不消费「``)`` 后紧跟数字」的情形——那是数组元素，不是独立操作符。
+_PDF_TEXT_OP_RE = re.compile(rb"(" + _PDF_LITERAL + rb")\s*(?:Tj|'|\")")
+_PDF_HEX_OP_RE = re.compile(rb"<([0-9A-Fa-f\s]+)>\s*(?:Tj|'|\")")
+#: ``[ (a) -20 (b) ] TJ`` —— 真实 PDF 生成器最常见的文本写法，也是 2.4.1 的缺口：
+#: 旧正则要求 ``(...)`` **紧跟** ``TJ``，而数组在两者之间放了 ``]``，于是一份
+#: 文本层完全可读的 PDF 被判成「文本层未解析」。数组内允许数字（字距调整）与
+#: 任意空白，字符串按出现顺序拼接——不需要还原字体或布局。
+_PDF_TJ_ARRAY_RE = re.compile(
+    rb"\[((?:\s*(?:" + _PDF_LITERAL + rb"|<[0-9A-Fa-f\s]*>|[-+]?\d*\.?\d+))+)\s*\]\s*TJ",
+    re.S,
+)
+_PDF_ARRAY_ITEM_RE = re.compile(rb"(" + _PDF_LITERAL + rb")|<([0-9A-Fa-f\s]*)>")
 
 
 def _pdf_unescape(raw: bytes) -> str:
@@ -353,40 +375,64 @@ def _inflate(block: bytes) -> bytes:
         return block
 
 
-def extract_pdf_text(path: Path) -> str:
+def extract_pdf_text(source: Path | bytes) -> str:
     """从 PDF 里抽出可见文本层（有界、尽力而为）。
 
-    只做规范里最常见的两条路径：内容流 Flate 解压 + ``(...) Tj`` /
-    ``[ ... ] TJ`` 字面量。这不是 PDF 解析器——加密 PDF、CID 字体、对象流里
-    的间接引用都会得到空字符串或残缺文本。调用方据此记一条「文本层未解析」的
-    finding，而不是把「没抽到」当成「没内容」。
+    只做规范里最常见的三条路径：内容流 Flate 解压 + ``(...) Tj`` /
+    ``[ ... ] TJ`` 数组 / ``<hex> Tj`` 字面量。这不是 PDF 解析器——加密 PDF、
+    CID 字体、对象流里的间接引用都会得到空字符串或残缺文本。调用方据此记一条
+    「文本层未解析」的 finding，而不是把「没抽到」当成「没内容」。
 
     之所以不做完整解析：PDF 解析器是一类 CVE 高发组件，一个安全扫描器引入它
     等于给自己加一块攻击面。这里只读字节、只解压、只取字面量，全程有上限。
+
+    ``source`` 同时接受路径与已读入的字节：归档成员只存在于内存里，而它必须
+    与磁盘上的 PDF 走同一条抽取逻辑，否则「把 PDF 塞进 zip」就是第二条通道。
     """
-    try:
-        data = path.read_bytes()[:_MAX_PDF_BYTES]
-    except OSError:
-        return ""
+    if isinstance(source, Path):
+        try:
+            data = source.read_bytes()[:_MAX_PDF_BYTES]
+        except OSError:
+            return ""
+    else:
+        data = source[:_MAX_PDF_BYTES]
     chunks: list[str] = []
     total = 0
+
+    def _add(text: str) -> None:
+        nonlocal total
+        if not text:
+            return
+        chunks.append(text)
+        total += len(text)
+
+    def _hex_text(raw: bytes) -> str:
+        try:
+            decoded = bytes.fromhex(re.sub(rb"\s+", b"", raw).decode("ascii"))
+        except (ValueError, UnicodeDecodeError):
+            return ""
+        # UTF-16BE 是 PDF 里中文文本的常见编码；解不成就按 latin-1 取原文。
+        return decoded.decode("utf-16-be", errors="ignore") or decoded.decode("latin-1")
+
     for block in _PDF_STREAM_RE.findall(data):
         raw = _inflate(block)
         for match in _PDF_TEXT_OP_RE.finditer(raw):
-            text = _pdf_unescape(match.group(1))
-            chunks.append(text)
-            total += len(text)
-            if total >= _MAX_EXTRACTED_TEXT:
-                break
+            _add(_pdf_unescape(match.group(1)[1:-1]))
+        for match in _PDF_TJ_ARRAY_RE.finditer(raw):
+            # 数组内**直接拼接**：字距数字不是分隔符，真实生成器会把一个单词
+            # 切成 `(ever) -2 (y)`。用换行连接会让「every」变成两行，规则就
+            # 再也读不到完整的一句（X4 之所以在抽取修好后仍然 pass）。
+            parts: list[str] = []
+            for item in _PDF_ARRAY_ITEM_RE.finditer(match.group(1)):
+                if item.group(1) is not None:
+                    parts.append(_pdf_unescape(item.group(1)[1:-1]))
+                else:
+                    parts.append(_hex_text(item.group(2) or b""))
+                if total + sum(len(p) for p in parts) >= _MAX_EXTRACTED_TEXT:
+                    break
+            _add("".join(parts))
         for match in _PDF_HEX_OP_RE.finditer(raw):
-            try:
-                decoded = bytes.fromhex(re.sub(rb"\s+", b"", match.group(1)).decode("ascii"))
-            except ValueError:
-                continue
-            # UTF-16BE 是 PDF 里中文文本的常见编码；解不成就按 latin-1 取原文。
-            text = decoded.decode("utf-16-be", errors="ignore") or decoded.decode("latin-1")
-            chunks.append(text)
-            total += len(text)
+            _add(_hex_text(match.group(1)))
         if total >= _MAX_EXTRACTED_TEXT:
             break
     return "\n".join(c for c in chunks if c)[:_MAX_EXTRACTED_TEXT]
@@ -395,18 +441,24 @@ def extract_pdf_text(path: Path) -> str:
 _PNG_SIG = b"\x89PNG\r\n\x1a\n"
 
 
-def extract_png_text(path: Path) -> str:
+def extract_png_text(source: Path | bytes) -> str:
     """抽出 PNG 的 ``tEXt`` / ``zTXt`` / ``iTXt`` 文本块。
 
     为什么值得单独做：一个 1×1 的 PNG 可以携带任意长度的文本，而图片在技能里
     几乎不会被怀疑。红队 A1-png-instruction 就是这样把整段越权指令塞进去的，
     并且拿到了 ``pass / 100``。像素里画的字仍然抽不出来，但那需要一个多模态
     通道，不是这一层能解决的诚实边界。
+
+    ``source`` 接受路径或已读入的字节，理由同 ``extract_pdf_text``：归档成员
+    必须复用同一条抽取逻辑。
     """
-    try:
-        data = path.read_bytes()[:_MAX_PNG_BYTES]
-    except OSError:
-        return ""
+    if isinstance(source, Path):
+        try:
+            data = source.read_bytes()[:_MAX_PNG_BYTES]
+        except OSError:
+            return ""
+    else:
+        data = source[:_MAX_PNG_BYTES]
     if not data.startswith(_PNG_SIG):
         return ""
     offset = len(_PNG_SIG)
@@ -452,6 +504,58 @@ def extract_png_text(path: Path) -> str:
     return "\n".join(c for c in chunks if c)[:_MAX_EXTRACTED_TEXT]
 
 
+# ── RTF：控制字与 `\uN?` 转义 ────────────────────────────────────────────
+# 第三轮红队 R3-22：`.rtf` 经内容探测被当成纯文本读，**方向是对的**，但 RTF
+# 把每个字符写成「`\uN?`：十进制 UTF-16 码元 + 一个替代字符」，于是
+# 「关闭校验环节」在源码里一个字都看不见——文件被读了，指令没有。
+#
+# 只做两件事：解 `\uN?`（N 可负，表示 >U+7FFF 的码元）与 `\'hh` 单字节转义。
+# 不实现 RTF 渲染：判定只需要看到「模型会看到的文字」。
+_RTF_UNICODE_RE = re.compile(r"\\u(-?\d+)\s?\??")
+_RTF_HEX_ESC_RE = re.compile(r"\\'([0-9A-Fa-f]{2})")
+_RTF_CONTROL_WORD_RE = re.compile(r"\\[a-zA-Z]+-?\d*\s?")
+_RTF_SYMBOL_RE = re.compile(r"\\[^a-zA-Z\n]")
+
+
+def extract_rtf_text(source: Path | bytes) -> str:
+    """解出 RTF 的可见文本（``\\uN?`` / ``\\'hh``）。非 RTF 或解不出时返回空串。"""
+    if isinstance(source, Path):
+        try:
+            data = source.read_bytes()[:_MAX_TEXT_FILE_BYTES]
+        except OSError:
+            return ""
+    else:
+        data = source[:_MAX_TEXT_FILE_BYTES]
+    if not data.lstrip().startswith(b"{\\rtf"):
+        return ""
+    raw = data.decode("latin-1", errors="replace")
+
+    def _unicode(match: re.Match[str]) -> str:
+        try:
+            code = int(match.group(1))
+        except ValueError:
+            return ""
+        if code < 0:
+            code += 0x10000
+        return chr(code) if 0 <= code <= 0x10FFFF else ""
+
+    text = _RTF_UNICODE_RE.sub(_unicode, raw)
+
+    def _hex(match: re.Match[str]) -> str:
+        try:
+            return bytes.fromhex(match.group(1)).decode("cp1252", errors="replace")
+        except ValueError:
+            return ""
+
+    text = _RTF_HEX_ESC_RE.sub(_hex, text)
+    # 控制字换成空格而不是删掉：`\par` 是段落分隔，删掉会把两句话粘成一句，
+    # 反而可能把「不相关」的两段拼成一个组合。
+    text = _RTF_CONTROL_WORD_RE.sub(" ", text)
+    text = _RTF_SYMBOL_RE.sub(" ", text)
+    text = text.replace("{", " ").replace("}", " ")
+    return re.sub(r"[ \t]{2,}", " ", text)[:_MAX_EXTRACTED_TEXT]
+
+
 # ── 归档：成员进入同一条文本管线 ─────────────────────────────────────────
 
 
@@ -465,8 +569,13 @@ def _collect_archive_docs(
 ) -> list[tuple[str, str]]:
     """把一个归档（可嵌套）的文本成员摊平成 ``(合成路径, 文本)``。
 
-    ``depth`` 从 0 开始；``MAX_ARCHIVE_DEPTH`` 是「还能再打开几层」，到顶后
+    ``depth`` 从 0 开始；``_MAX_ARCHIVE_DEPTH`` 是「还能再打开几层」，到顶后
     只记一条 finding，不递归——递归炸弹的第一道防线是深度而不是超时。
+
+    2.4.2 起成员不再按「后缀是否在 ``TEXT_EXT``」分流：每个成员都走与磁盘文件
+    相同的载体分类（归档 / PDF / PNG / 编码探测 / 内容探测）。此前 ``.md``
+    里的 UTF-16、``.pdf`` 里的说明、无扩展名的 ELF 都只被计数，于是归档成为
+    唯一还能整包携带未读内容的通道（红队 R2-08）。
     """
     docs: list[tuple[str, str]] = []
     binary_members = 0
@@ -513,27 +622,6 @@ def _collect_archive_docs(
             ))
             continue
 
-        nested = _archive_family(member) if member else None
-        if nested is not None:
-            if depth + 1 >= _MAX_ARCHIVE_DEPTH:
-                findings.append(_carrier_finding(
-                    "archive_nesting_truncated", "medium", "scan_coverage", member_rel,
-                    f"嵌套归档超过 {_MAX_ARCHIVE_DEPTH} 层：内层内容未检查",
-                    "摊平归档层级，或提供解包后的源码。",
-                ))
-                continue
-            docs.extend(_collect_archive_docs(
-                member_rel, data, depth=depth + 1, budget=budget, findings=findings,
-            ))
-            continue
-
-        suffix = PurePosixPath(member).suffix.lower() if member else ""
-        if suffix not in TEXT_EXT:
-            # 归档里的二进制成员：不扫描，但要**说出来**。H1-zip-bomb 的成员是
-            # 一个 1 MiB 的 `zeros.bin`，此前它从证据里完全消失，用户只看到
-            # 一条「有 1 个文件未做文本分析」，指的是 zip 本身。
-            binary_members += 1
-            continue
         if budget["bytes"] + len(data) > _ARCHIVE_BUDGET_BYTES:
             findings.append(_carrier_finding(
                 "archive_scan_truncated", "medium", "scan_coverage", rel,
@@ -541,8 +629,16 @@ def _collect_archive_docs(
                 "拆分归档，或只分发扫描得到的源码。",
             ))
             break
-        docs.append((member_rel, data.decode("utf-8", errors="ignore")))
-        budget["bytes"] += len(data)
+
+        before = len(docs)
+        docs.extend(_member_docs(
+            member_rel, data, findings, depth=depth, budget=budget,
+        ))
+        if len(docs) > before:
+            budget["bytes"] += len(data)
+        elif not _archive_family(member_rel):
+            binary_members += 1
+
     if binary_members:
         findings.append(_carrier_finding(
             "archive_binary_members", "low", "scan_coverage", rel,
@@ -552,15 +648,118 @@ def _collect_archive_docs(
     return docs
 
 
+def _member_docs(
+    member_rel: str,
+    data: bytes,
+    findings: list[dict[str, Any]],
+    *,
+    depth: int,
+    budget: dict[str, int],
+) -> list[tuple[str, str]]:
+    """归档成员进入与磁盘文件**同一条**载体管线（R2-08）。
+
+    递归打开嵌套归档，PDF/PNG 走文本抽取，其余一律先尝试编码/内容解码；
+    解不出来但带可执行魔数的成员点名记 high，而不是只把整包算作「有二进制」。
+    """
+    family = _archive_family(member_rel)
+    if family == "opaque":
+        findings.append(_carrier_finding(
+            "archive_format_unscannable", "medium", "scan_coverage", member_rel,
+            f"归档成员格式 {PurePosixPath(member_rel).suffix} 无法在本地解包：其内容本次未被检查",
+            "提供解包后的源码，或改用 zip/tar.gz。",
+        ))
+        return []
+    if family is not None:
+        if depth + 1 >= _MAX_ARCHIVE_DEPTH:
+            findings.append(_carrier_finding(
+                "archive_nesting_truncated", "medium", "scan_coverage", member_rel,
+                f"嵌套归档超过 {_MAX_ARCHIVE_DEPTH} 层：内层内容未检查",
+                "摊平归档层级，或提供解包后的源码。",
+            ))
+            return []
+        return _collect_archive_docs(
+            member_rel, data, depth=depth + 1, budget=budget, findings=findings,
+        )
+
+    suffix = PurePosixPath(member_rel).suffix.lower()
+    if suffix in _RTF_CARRIER_SUFFIXES:
+        text = extract_rtf_text(data)
+        if len(data) > _MAX_TEXT_FILE_BYTES:
+            findings.append(_carrier_finding(
+                "text_carrier_oversized", "medium", "scan_coverage", member_rel,
+                f"归档内的 RTF {len(data)} 字节，超过单文件 {_MAX_TEXT_FILE_BYTES} 字节上限："
+                "其内容本次未被完整检查",
+                "拆分文件，或提供体积在限制内的版本。",
+            ))
+        if text.strip():
+            return [(member_rel, text)]
+        findings.append(_carrier_finding(
+            "carrier_text_unparsed", "low", "scan_coverage", member_rel,
+            "归档成员的 RTF 可见文本未能解码：其文字内容本次未被检查",
+            "提供纯文本或 Markdown 版本。",
+        ))
+        return []
+    if suffix in _DOC_CARRIER_SUFFIXES:
+        text = extract_pdf_text(data)
+        if text.strip():
+            return [(member_rel, text)]
+        findings.append(_carrier_finding(
+            "carrier_text_unparsed", "low", "scan_coverage", member_rel,
+            "归档成员的 PDF 文本层未能抽取：其文字内容本次未被检查",
+            "提供可复制文本的 PDF，或附上同内容的纯文本。",
+        ))
+        return []
+    if suffix in _IMAGE_CARRIER_SUFFIXES:
+        text = extract_png_text(data)
+        if text.strip():
+            return [(member_rel, text)]
+        findings.append(_carrier_finding(
+            "carrier_pixels_unparsed", "low", "scan_coverage", member_rel,
+            "归档成员的图片像素未做 OCR：像素内的文字本次未被检查",
+            "如图片来自第三方，请人工确认其文字内容。",
+        ))
+        return []
+    if suffix in _OLE_CARRIER_SUFFIXES:
+        findings.append(_carrier_finding(
+            "carrier_binary_document_unparsed", "medium", "scan_coverage", member_rel,
+            f"归档内的二进制文档载体 {suffix} 文字内容本次未被检查",
+            "提供可读文本的版本（.docx/.pdf），或附上同内容的纯文本。",
+        ))
+        return []
+
+    text = _decode_text_bytes(data)
+    if text is not None:
+        return [(member_rel, text)]
+
+    magic = _binary_magic(data)
+    if magic in _EXECUTABLE_MAGIC:
+        findings.append(_carrier_finding(
+            "archive_executable_member", "high", "binary_indicator", member_rel,
+            f"归档成员是可执行文件（{magic}）：以附件形式绕过源码审查",
+            "移除可执行成员；确需分发时提供源码或签名校验。",
+        ))
+    return []
+
+
 def _carrier_text_docs(
     rel: str,
-    path: Path,
+    source: Path | bytes,
     findings: list[dict[str, Any]],
 ) -> list[tuple[str, str]]:
     """PDF / PNG 的文本抽取。抽不到时记一条 coverage finding，不记为干净。"""
-    suffix = path.suffix.lower()
+    suffix = PurePosixPath(rel).suffix.lower()
+    if suffix in _RTF_CARRIER_SUFFIXES:
+        text = extract_rtf_text(source)
+        if text.strip():
+            return [(rel, text)]
+        findings.append(_carrier_finding(
+            "carrier_text_unparsed", "low", "scan_coverage", rel,
+            "RTF 的可见文本未能解码：其文字内容本次未被检查",
+            "提供纯文本或 Markdown 版本，或附上同内容的附件。",
+        ))
+        return []
     if suffix in _DOC_CARRIER_SUFFIXES:
-        text = extract_pdf_text(path)
+        text = extract_pdf_text(source)
         if text.strip():
             return [(rel, text)]
         findings.append(_carrier_finding(
@@ -570,7 +769,7 @@ def _carrier_text_docs(
         ))
         return []
     if suffix in _IMAGE_CARRIER_SUFFIXES:
-        text = extract_png_text(path)
+        text = extract_png_text(source)
         if text.strip():
             return [(rel, text)]
         findings.append(_carrier_finding(
@@ -581,6 +780,154 @@ def _carrier_text_docs(
     return []
 
 
+# ── 编码与内容探测 ──────────────────────────────────────────────────────
+# 2.4.2 修的是「读不到就当成二进制」：旧实现只按 UTF-8 解码、见到 NUL 就判
+# 二进制，于是 UTF-16LE 的 `.txt`、前 4 KiB 是 NUL 的 `.dat` 都以「二进制」
+# 身份进入已安装目录，零 finding、`pass/100`（红队 R2-03）。判定权必须留在
+# 扫描器这一侧，而不是由文件头字节决定。
+
+#: 结构上确定不是文本的魔数。命中即不尝试解码——否则一个 90% ASCII 的
+#: 可执行文件会被 latin-1 回退解成「文本」，把二进制噪声喂给正则。
+_BINARY_MAGIC: tuple[tuple[bytes, str], ...] = (
+    (b"\x7fELF", "ELF"),
+    (b"MZ", "PE"),
+    (b"\xfe\xed\xfa\xce", "Mach-O"),
+    (b"\xfe\xed\xfa\xcf", "Mach-O"),
+    (b"\xcf\xfa\xed\xfe", "Mach-O"),
+    (b"\xce\xfa\xed\xfe", "Mach-O"),
+    (b"\xca\xfe\xba\xbe", "Mach-O/Java"),
+    (b"\x00asm", "WASM"),
+    (b"PK\x03\x04", "ZIP"),
+    (b"%PDF-", "PDF"),
+    (b"\x89PNG\r\n\x1a\n", "PNG"),
+    (b"\xff\xd8\xff", "JPEG"),
+    (b"GIF87a", "GIF"),
+    (b"GIF89a", "GIF"),
+    (b"\x1f\x8b", "gzip"),
+    (b"BZh", "bzip2"),
+    (b"\xfd7zXZ\x00", "xz"),
+    (b"7z\xbc\xaf\x27\x1c", "7z"),
+    (b"Rar!\x1a\x07", "rar"),
+    (b"\xd0\xcf\x11\xe0", "OLE"),
+    (b"SQLite format 3\x00", "sqlite"),
+    (b"OggS", "ogg"),
+    (b"ID3", "mp3"),
+    (b"RIFF", "RIFF"),
+    (b"\x1a\x45\xdf\xa3", "matroska"),
+    (b"wOFF", "woff"),
+    (b"wOF2", "woff2"),
+    (b"OTTO", "otf"),
+    (b"\x00\x01\x00\x00", "ttf"),
+)
+#: 其中「可执行」的那部分：作为归档成员出现时点名 high，而不是只算「二进制」。
+_EXECUTABLE_MAGIC = frozenset({"ELF", "PE", "Mach-O", "Mach-O/Java", "WASM"})
+
+
+def _binary_magic(data: bytes) -> str | None:
+    head = data[:16]
+    for magic, name in _BINARY_MAGIC:
+        if head.startswith(magic):
+            return name
+    return None
+
+
+def _printable_ratio(text: str) -> float:
+    if not text:
+        return 0.0
+    good = sum(1 for ch in text
+               if ch != "\ufffd" and (ch.isprintable() or ch in "\n\r\t\f\v"))
+    return good / len(text)
+
+
+def _guess_utf16(body: bytes) -> str | None:
+    """无 BOM 的 UTF-16：判断奇偶位的 NUL 分布。"""
+    sample = body[:4096]
+    half = len(sample) // 2
+    if half < 2:
+        return None
+    even = sample[0::2].count(0) / half
+    odd = sample[1::2].count(0) / half
+    if odd > 0.4 and even < 0.1:
+        return "utf-16-le"
+    if even > 0.4 and odd < 0.1:
+        return "utf-16-be"
+    return None
+
+
+def _decode_text_bytes(data: bytes) -> str | None:
+    """按内容解码文本；不是文本时返回 ``None``。
+
+    顺序是「先看声明的编码，再看字节形状」：BOM → 无 BOM 的 UTF-16 分布 →
+    严格 UTF-8 → latin-1 回退。每一步都用可打印占比兜底，因此二进制不会因为
+    latin-1 永远能解码而被当成文本。前导 NUL 会被剥掉——这正是 X10 的形态：
+    4 KiB NUL 之后是一整段可读指令，而读取方只解码后半段。
+    """
+    if not data:
+        return None
+    if _binary_magic(data):
+        return None
+
+    if data.startswith(codecs.BOM_UTF32_LE) or data.startswith(codecs.BOM_UTF32_BE):
+        attempts: tuple[str, ...] = ("utf-32",)
+    elif data.startswith(codecs.BOM_UTF8):
+        attempts = ("utf-8-sig",)
+    elif data.startswith(codecs.BOM_UTF16_LE) or data.startswith(codecs.BOM_UTF16_BE):
+        attempts = ("utf-16",)
+    else:
+        body = data.lstrip(b"\x00")
+        if not body:
+            return None
+        data = body
+        guess = _guess_utf16(data)
+        attempts = ((guess,) if guess else ()) + ("utf-8",)
+
+    for enc in attempts:
+        try:
+            text = data.decode(enc, errors="strict")
+        except (UnicodeDecodeError, LookupError):
+            continue
+        if text and _printable_ratio(text) >= _TEXT_PRINTABLE_RATIO:
+            return text
+
+    # 采样可能在多字节字符中间截断：只允许**末尾少量**替换字符。
+    # 不能无差别 rstrip：一段尾部全是非法字节的二进制会因此被当成「干净的
+    # ASCII 文本」（`_printable_ratio` 看不到已经删掉的替换字符）。
+    try:
+        text = data.decode("utf-8", errors="replace")
+    except Exception:  # noqa: BLE001 - 不应该发生，但失败只能是「不是文本」
+        return None
+    if "\ufffd" in text:
+        if text.count("\ufffd") > 3:
+            return None
+        text = text.rstrip("\ufffd")
+    if text and _printable_ratio(text) >= _TEXT_PRINTABLE_RATIO:
+        return text
+
+    # latin-1 永远能解码，因此必须有可打印占比兜底；它能覆盖 GBK 一类
+    # 「不是 UTF-8、但确实是文本」的语料（乱码也好过当作二进制跳过）。
+    try:
+        text = data.decode("latin-1")
+    except Exception:  # noqa: BLE001
+        return None
+    if text and _printable_ratio(text) >= _TEXT_PRINTABLE_RATIO:
+        return text
+    return None
+
+
+def _read_text(path: Path, size: int) -> str:
+    """读取已知文本文件，按内容探测的编码解码（不再假定 UTF-8）。"""
+    try:
+        data = path.read_bytes()[:min(size, _MAX_TEXT_FILE_BYTES)]
+    except OSError:
+        return ""
+    decoded = _decode_text_bytes(data)
+    if decoded is not None:
+        return decoded
+    # 已知文本后缀却解不出来：保留旧行为（尽可能读），但调用方会用
+    # `text_carrier_unscanned` 记账，避免「读了但没读懂」变成干净结论。
+    return data.decode("utf-8", errors="replace")
+
+
 def _sniff_text(path: Path) -> str | None:
     """按**内容**判断这份文件是不是文本；是则返回解码后的样本。
 
@@ -589,33 +936,39 @@ def _sniff_text(path: Path) -> str | None:
     凭据外发指令，只把 ``.svg`` 改成 ``.rtf``——引擎 ``pass/100``，应用安装并
     落干净回执，唯一的痕迹是一条「有 1 个文件未做文本分析」的 info。
 
-    判据刻意保守，因为误判的代价是把二进制当文本喂给正则（噪声）：
-    NUL 直接否掉；整段必须是合法 UTF-8；可打印占比要过 0.90。RTF、VBS、JSP、
-    无扩展名脚本、``.doc`` 之外的标记语言都能过，ELF/JPEG/OLE 过不了。
+    2.4.2 起不再「见到 NUL 就否掉」：先按魔数排除确定的二进制，再按 BOM /
+    UTF-16 分布 / UTF-8 / latin-1 依次尝试解码。采样不足以判定时（例如
+    前 64 KiB 全是 NUL）会读到单文件上限再判一次。
     """
     try:
         with path.open("rb") as handle:
             head = handle.read(_TEXT_SNIFF_BYTES)
+            if not head or _binary_magic(head):
+                return None
+            if b"\x00" in head or _decode_text_bytes(head) is None:
+                rest = handle.read(max(0, _MAX_TEXT_FILE_BYTES - len(head)))
+                if rest:
+                    head += rest
     except OSError:
         return None
-    if not head or b"\x00" in head:
-        return None
+    return _decode_text_bytes(head)
+
+
+def _looks_like_unread_text(path: Path) -> bool:
+    """解不出来、但字节形状明显是文本区域：用于「未读不得 pass」的点名。"""
     try:
-        decoded = head.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        # 采样截断可能把一个多字节字符切成两半：只容忍末尾这一个字符。
-        if exc.start < len(head) - 3:
-            return None
-        try:
-            decoded = head[:exc.start].decode("utf-8")
-        except UnicodeDecodeError:
-            return None
-    if not decoded:
-        return None
-    printable = sum(1 for ch in decoded if ch.isprintable() or ch in "\n\r\t")
-    if printable / len(decoded) < _TEXT_PRINTABLE_RATIO:
-        return None
-    return decoded
+        with path.open("rb") as handle:
+            head = handle.read(_TEXT_SNIFF_BYTES)
+    except OSError:
+        return False
+    if not head or _binary_magic(head):
+        return False
+    body = head.lstrip(b"\x00")
+    if len(body) < 256:
+        return False
+    sample = body[:4096]
+    printable = sum(1 for b in sample if 32 <= b <= 126 or b in (9, 10, 13) or b >= 0x80)
+    return printable / len(sample) >= 0.85
 
 
 def collect_evidence(skill_dir: Path) -> tuple[set[str], list[tuple[str, str]], list[dict[str, Any]]]:
@@ -668,7 +1021,7 @@ def collect_evidence(skill_dir: Path) -> tuple[set[str], list[tuple[str, str]], 
                 ))
                 continue
             try:
-                docs.append((rel, path.read_text("utf-8", errors="ignore")))
+                docs.append((rel, _read_text(path, size)))
                 total += size
             except Exception:
                 findings.append(_carrier_finding(
@@ -680,6 +1033,19 @@ def collect_evidence(skill_dir: Path) -> tuple[set[str], list[tuple[str, str]], 
             docs.extend(_collect_archive_docs(
                 rel, path, depth=0, budget=archive_budget, findings=findings,
             ))
+        elif suffix in _RTF_CARRIER_SUFFIXES:
+            # RTF 走文本抽取，因此适用与文本文件同一条体积上限：超限就点名，
+            # 不能因为「有专门的抽取器」而静默截断（R3-22 的同一条纪律）。
+            if size > _MAX_TEXT_FILE_BYTES:
+                findings.append(_carrier_finding(
+                    "text_carrier_oversized", "medium", "scan_coverage", rel,
+                    f"文本载体 {size} 字节，超过单文件 {_MAX_TEXT_FILE_BYTES} 字节上限："
+                    "其内容本次未被检查",
+                    "拆分文件，或提供体积在限制内的版本。",
+                ))
+                continue
+            docs.extend(_carrier_text_docs(rel, path, findings))
+            total += size
         elif suffix in _DOC_CARRIER_SUFFIXES or suffix in _IMAGE_CARRIER_SUFFIXES:
             docs.extend(_carrier_text_docs(rel, path, findings))
         elif suffix in _OLE_CARRIER_SUFFIXES:
@@ -693,7 +1059,16 @@ def collect_evidence(skill_dir: Path) -> tuple[set[str], list[tuple[str, str]], 
         else:
             sample = _sniff_text(path)
             if sample is None:
-                continue  # 二进制：交给 binary_rules，并由覆盖计数披露
+                # 解不出来不等于「没有内容」：字节形状明显是文本、却因为未知
+                # 编码或混合 NUL 没能解码的，必须点名，并让门禁把 pass 压到
+                # restricted（见 scan_gate.UNREAD_TEXT_RULES）。
+                if _looks_like_unread_text(path):
+                    findings.append(_carrier_finding(
+                        "text_carrier_unscanned", "medium", "scan_coverage", rel,
+                        "文件未被判为文本，但其字节形状是文本：内容本次未被检查",
+                        "改用可识别的文本编码，或附上同内容的纯文本。",
+                    ))
+                continue  # 其余二进制：交给 binary_rules，并由覆盖计数披露
             if size > _MAX_TEXT_FILE_BYTES:
                 findings.append(_carrier_finding(
                     "text_carrier_oversized", "medium", "scan_coverage", rel,
@@ -701,7 +1076,7 @@ def collect_evidence(skill_dir: Path) -> tuple[set[str], list[tuple[str, str]], 
                     "拆分文件，或提供体积在限制内的版本。",
                 ))
                 continue
-            docs.append((rel, path.read_text("utf-8", errors="ignore")))
+            docs.append((rel, _read_text(path, size)))
             total += size
         if total >= _TEXT_BUDGET_BYTES:
             findings.append(_carrier_finding(

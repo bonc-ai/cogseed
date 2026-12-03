@@ -31,8 +31,8 @@
 import { createLogger } from '../../logger';
 import { t } from '../../i18n';
 import type { StreamEvent } from '../client';
-import { parseSkillPath } from '../../features/expert_signals/skill_path';
-import { userAgentsDir, userMarketplaceAgentsDir, userSystemSkillsDir } from '../../paths';
+import { parseSkillPath, type SkillSystem } from '../../features/expert_signals/skill_path';
+import { userAgentsDir, userMarketplaceAgentsDir } from '../../paths';
 import { providerLabel } from '../provider_catalog';
 import * as path from 'node:path';
 
@@ -54,7 +54,7 @@ export interface MapCoreAgentEventsOptions {
 export interface SkillReadEventMetadata {
   skill_id: string;
   skill_name: string;
-  skill_system: 'A.custom' | 'A.platform' | 'B' | 'system';
+  skill_system: SkillSystem;
 }
 
 export interface AgentReadEventMetadata {
@@ -64,7 +64,7 @@ export interface AgentReadEventMetadata {
 }
 
 type AgentErrorMeta = {
-  kind: 'auth' | 'rate_limit' | 'context_overflow' | 'timeout' | 'provider_error';
+  kind: 'auth' | 'rate_limit' | 'context_overflow' | 'timeout' | 'provider_error' | 'tool_execution';
   code?: string;
 };
 
@@ -72,6 +72,9 @@ function modelFailureDetails(
   error: AgentErrorMeta,
   hasVisibleText: boolean,
 ): Pick<StreamEvent, 'failureKind' | 'failureCode' | 'failurePhase'> {
+  if (error.kind === 'tool_execution' && error.code === 'E_TOOL_EXECUTION_UNCONFIRMED') {
+    return { failureKind: 'runtime', failureCode: 'tool_execution_unknown', failurePhase: 'tool' };
+  }
   const code = String(error.code || '').trim().toUpperCase();
   let failureCode = 'provider_error';
   let failurePhase: NonNullable<StreamEvent['failurePhase']> = hasVisibleText ? 'model_text' : 'provider_wait';
@@ -158,6 +161,9 @@ export function extractPersistedOutputPath(result: string): { path: string; size
 export function friendlyRetryReason(reason: string): string {
   const r = (reason || '').toLowerCase();
   if (!r) return t('errors.network');
+  if (/tool_call_markup_leaked|malformed_tool_call_markup/.test(r)) {
+    return t('errors.tool_call_markup_leaked');
+  }
   // 5xx gateway/upstream failures first — "504 Gateway Timeout" contains
   // the word "timeout" but is really an upstream problem, not our client.
   if (/\b(502|503|504)\b|bad gateway|service unavailable|gateway timeout/.test(r)) {
@@ -230,13 +236,12 @@ export function skillReadMetadataForToolStart(
 function parseHiddenSkillReadPath(
   absPath: string,
   uid: string,
-): { system: 'system' | 'B'; skill_id: string } | null {
+): { system: 'B'; skill_id: string } | null {
   const abs = path.resolve(absPath);
   if (path.basename(abs) !== 'SKILL.md') return null;
 
-  const system = _skillSegmentsUnderRoot(abs, userSystemSkillsDir(uid), 1);
-  if (system) return { system: 'system', skill_id: system[0] };
-
+  // System built-in roots are classified by parseSkillPath() itself; only the
+  // owner-private roots below are absent from that parser.
   // Platform/builtin agent-private skills:
   // <uid>/local/marketplace/agents/<aid>/skills/<sid>/SKILL.md
   const platformPrivate = _skillSegmentsUnderRoot(abs, userMarketplaceAgentsDir(uid), 3);
@@ -436,7 +441,12 @@ export async function* mapCoreAgentEvents(
         if (skillMeta) skillReadByToolId.set(ev.id, skillMeta);
         const agentMeta = agentReadMetadataForToolStart(ev.name, ev.input, opts);
         if (agentMeta) agentReadByToolId.set(ev.id, agentMeta);
-        if (earlyToolStarts.has(ev.id)) break;
+        // 早启动（tool_delta）只带流式解析出来的 path 片段——可能停在 "/" 或
+        // 半个文件名上。完整入参到这里才拿到，所以不能像以前那样整条丢弃：
+        // 丢弃等于让渲染层的动作摘要永远停在截断值（"已修改 /"）。
+        // 复用同一条 start 形状并打 correction 标记：徽章摘要按同工具覆盖，
+        // 过程轨按 tool id 复用同一行，都不新增条目。
+        const corrected = earlyToolStarts.delete(ev.id);
         yield {
           type: 'event',
           event: {
@@ -446,6 +456,7 @@ export async function* mapCoreAgentEvents(
               id: ev.id,
               name: ev.name,
               arguments: ev.input,
+              ...(corrected ? { correction: true } : {}),
               ...skillReadEventFields(skillMeta),
               ...agentReadEventFields(agentMeta),
             },
@@ -506,6 +517,7 @@ export async function* mapCoreAgentEvents(
           id: ev.id,
           name: ev.name,
           isError: !!ev.isError,
+          ...(ev.execution ? { execution: ev.execution } : {}),
           result_preview: preview,
           ...(Number.isFinite(ev.durationMs) ? { duration_ms: Math.max(0, Math.round(ev.durationMs!)) } : {}),
           ...(ev.errorCode ? { errorCode: ev.errorCode } : {}),
@@ -621,7 +633,9 @@ export async function* mapCoreAgentEvents(
           };
         }
         if (result.meta.error) {
-          error = localizeKnownRunnerText(result.meta.error.message || 'unknown error');
+          error = result.meta.error.kind === 'tool_execution' && result.meta.error.code === 'E_TOOL_EXECUTION_UNCONFIRMED'
+            ? t('model.tool_execution_unknown')
+            : localizeKnownRunnerText(result.meta.error.message || 'unknown error');
           failureDetails = modelFailureDetails(result.meta.error, finalText.length > 0);
           // meta.error is `{kind, message}` — cause/stack live on the
           // ProviderError that runner.ts already logged via `log.warn(...)`

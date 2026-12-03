@@ -1,4 +1,4 @@
-import type { KstarExpectedResult } from './requirement-types';
+import type { KstarEvidenceItem, KstarExpectedResult, KstarForecastCheck } from './requirement-types';
 
 export type KstarControlOperation =
   | 'upsert_state'
@@ -42,10 +42,12 @@ export interface KstarForecastProposal {
 }
 
 export interface KstarResultProposal {
-  finalStatus?: 'completed' | 'failed' | 'cancelled' | 'timed_out';
+  finalStatus?: 'completed' | 'failed' | 'cancelled' | 'timed_out' | 'waiting_confirmation';
   finalText?: string;
   producedFiles?: string[];
   acceptanceEvidence?: string[];
+  evidenceItems?: KstarEvidenceItem[];
+  forecastCheck?: KstarForecastCheck;
   closeReason?: string;
 }
 

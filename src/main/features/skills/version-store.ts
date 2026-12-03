@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import * as fsSync from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 
@@ -7,7 +8,7 @@ import { safeId, writeJson } from '../../storage';
 import { fileEditLock } from '../../util/locks';
 import { snapshotSkillFiles, type SkillSnapshotFile } from './snapshot-service';
 
-export type SkillVersionOperation = 'install' | 'upgrade' | 'manual_edit' | 'rollback' | 'migration';
+export type SkillVersionOperation = 'install' | 'upgrade' | 'manual_edit' | 'rollback' | 'migration' | 'evolution';
 export type SkillRollbackScope = 'full_tree' | 'skill_md_only';
 
 export interface SkillVersionSecurity {
@@ -20,12 +21,21 @@ export interface SkillVersionSecurity {
 }
 
 export interface SkillVersionSource {
-  kind: 'recall_asset' | 'manual_edit' | 'rollback' | 'migration';
+  kind: 'recall_asset' | 'manual_edit' | 'rollback' | 'migration' | 'skill_evolution';
   assetId?: string;
   assetVersion?: string;
   draftHash?: string;
   restoredFromVersion?: string;
   runId?: string;
+  proposalId?: string;
+  cardId?: string;
+  reviewIds?: string[];
+  baseRevisionId?: string;
+  /** Existing evolution proposal, distinct from candidate formation. */
+  evolutionMode?: 'human' | 'kstar';
+  evolutionPhase?: 'promotion' | 'rollback';
+  /** Explicit publication action, retained in the actual immutable receipt. */
+  acknowledgedAt?: string;
 }
 
 export interface SkillVersionRecord {
@@ -39,6 +49,8 @@ export interface SkillVersionRecord {
   operation: SkillVersionOperation;
   files?: SkillSnapshotFile[];
   manifestHash?: string;
+  /** Final complete tree identity, including ignored metadata and file modes. */
+  treeOwnershipHash?: string;
   content?: string;
   source: SkillVersionSource;
   security: SkillVersionSecurity;
@@ -52,6 +64,8 @@ export interface SkillVersionEnvelope {
   currentRevisionId?: string;
   records: SkillVersionRecord[];
   legacy?: boolean;
+  /** Create rollback keeps the ledger but records why the live package retired. */
+  retirement?: { at: string; reason: string; proposalId?: string; revisionId?: string; treeOwnershipHash?: string };
 }
 
 export interface AppendFullSkillVersionInput {
@@ -61,7 +75,8 @@ export interface AppendFullSkillVersionInput {
   files: ReadonlyArray<SkillSnapshotFile>;
   source: SkillVersionSource;
   security: SkillVersionSecurity;
-  expectedCurrentRevisionId?: string;
+  expectedCurrentRevisionId?: string | null;
+  treeOwnershipHash?: string;
 }
 
 function versionsDir(uid: string): string {
@@ -133,6 +148,7 @@ function asV2Record(row: unknown): SkillVersionRecord | null {
     ...(typeof item.runId === 'string' ? { runId: item.runId } : {}),
     operation: typeof item.operation === 'string' ? item.operation as SkillVersionOperation : 'migration',
     ...(files ? { files, manifestHash: snapshotSkillFiles(files).manifestHash } : {}),
+    ...(typeof item.treeOwnershipHash === 'string' ? { treeOwnershipHash: item.treeOwnershipHash } : {}),
     ...(content !== undefined ? { content } : {}),
     source,
     security,
@@ -161,6 +177,9 @@ async function readEnvelopeUnlocked(uid: string, skillId: string): Promise<Skill
         skillId,
         ...(typeof raw.currentRevisionId === 'string' ? { currentRevisionId: raw.currentRevisionId } : {}),
         records,
+        ...(raw.retirement && typeof raw.retirement === 'object' && !Array.isArray(raw.retirement)
+          ? { retirement: raw.retirement as NonNullable<SkillVersionEnvelope['retirement']> }
+          : {}),
       };
     }
   }
@@ -185,6 +204,18 @@ export async function writeSkillVersionEnvelope(
   await fileEditLock(file).runExclusive(() => writeJson(file, envelope));
 }
 
+/** Stamp an actual archived creation without replacing later version history. */
+export async function markSkillVersionRetired(uid: string, skillId: string,
+  retirement: NonNullable<SkillVersionEnvelope['retirement']> & { revisionId: string }): Promise<boolean> {
+  const file = skillVersionsPath(uid, skillId);
+  return fileEditLock(file).runExclusive(async () => {
+    const envelope = await readEnvelopeUnlocked(uid, skillId);
+    if (envelope.currentRevisionId !== retirement.revisionId) return false;
+    await writeJson(file, { ...envelope, retirement });
+    return true;
+  });
+}
+
 export async function listSkillVersions(uid: string, skillId: string): Promise<SkillVersionRecord[]> {
   const envelope = await readEnvelopeUnlocked(uid, skillId);
   return envelope.records;
@@ -200,8 +231,51 @@ export async function readSkillVersion(
     || records.find((record) => record.version === revisionOrVersion);
 }
 
-export function nextVersion(records: SkillVersionRecord[]): string {
-  const highest = records.reduce((max, record) => {
+/** Asynchronous sibling of readCurrentSkillVersionSync for normal callers. */
+export async function readCurrentSkillVersionForUser(uid: string, skillId: string): Promise<{
+  version: string;
+  revisionId?: string;
+  manifestHash?: string;
+}> {
+  try {
+    const envelope = await readSkillVersionEnvelope(uid, skillId);
+    const current = envelope.records.find((record) => record.revisionId === envelope.currentRevisionId)
+      || envelope.records[0];
+    if (!current) return { version: '' };
+    return {
+      version: current.version || '',
+      ...(current.revisionId ? { revisionId: current.revisionId } : {}),
+      ...(current.manifestHash ? { manifestHash: current.manifestHash } : {}),
+    };
+  } catch {
+    return { version: '' };
+  }
+}
+
+/** Synchronous read for signal/metric call sites that cannot await. */
+export function readCurrentSkillVersionSync(uid: string, skillId: string): {
+  version: string;
+  revisionId?: string;
+  manifestHash?: string;
+} {
+  try {
+    if (!safeId(uid) || !safeId(skillId)) return { version: '' };
+    const raw = fsSync.readFileSync(skillVersionsPath(uid, skillId), 'utf8');
+    const envelope = JSON.parse(raw) as SkillVersionEnvelope;
+    const current = envelope.records.find((record) => record.revisionId === envelope.currentRevisionId)
+      || envelope.records[0];
+    if (!current) return { version: '' };
+    return {
+      version: current.version || '',
+      ...(current.revisionId ? { revisionId: current.revisionId } : {}),
+      ...(current.manifestHash ? { manifestHash: current.manifestHash } : {}),
+    };
+  } catch {
+    return { version: '' };
+  }
+}
+
+export function nextVersion(records: SkillVersionRecord[]): string {  const highest = records.reduce((max, record) => {
     const value = /^[0-9]+$/.test(record.version) ? Number(record.version) : 0;
     return Number.isSafeInteger(value) ? Math.max(max, value) : max;
   }, 0);
@@ -217,7 +291,7 @@ export async function appendFullSkillVersion(
   return fileEditLock(file).runExclusive(async () => {
     const envelope = await readEnvelopeUnlocked(uid, skillId);
     if (entry.expectedCurrentRevisionId !== undefined
-      && envelope.currentRevisionId !== entry.expectedCurrentRevisionId) {
+      && (envelope.currentRevisionId ?? null) !== entry.expectedCurrentRevisionId) {
       throw new Error('skill version changed');
     }
     const snapshot = snapshotSkillFiles(entry.files);
@@ -235,6 +309,7 @@ export async function appendFullSkillVersion(
       operation: entry.operation,
       files: snapshot.files,
       manifestHash: snapshot.manifestHash,
+      ...(entry.treeOwnershipHash ? { treeOwnershipHash: entry.treeOwnershipHash } : {}),
       source: entry.source,
       security: entry.security,
       rollbackScope: 'full_tree',

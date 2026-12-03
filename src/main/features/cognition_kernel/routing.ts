@@ -12,10 +12,11 @@
 import type { CandidatePool, ContentHome } from './types';
 import { DEFAULT_HOME_REGISTRY, type HomeRegistryEntry } from './object-model';
 
-/** 每个家固定落到哪个候选池（两池互斥）——派生自家注册表数据。 */
-export const POOL_BY_HOME: Record<ContentHome, CandidatePool> = Object.fromEntries(
-  DEFAULT_HOME_REGISTRY.map((entry) => [entry.home, entry.pool]),
-) as Record<ContentHome, CandidatePool>;
+/** 每个家可落的候选池：本体既有字段值候选，也有资产候选；SKILL 走资产候选链。 */
+export const POOL_BY_HOME: Record<ContentHome, readonly CandidatePool[]> = {
+  ontology: ['ontology', 'recall'],
+  skill: ['recall'],
+};
 
 /** 家的定义：既是判定 prompt 的判据，也是界面文案的唯一来源。 */
 export interface HomeDefinition {
@@ -38,8 +39,8 @@ export const HOME_DEFINITIONS: readonly HomeDefinition[] = DEFAULT_HOME_REGISTRY
 export type { HomeRegistryEntry };
 
 /** 对外可读的路由表（文档/界面/日志共用一份，避免三处漂移）。 */
-export const CONTENT_ROUTE_TABLE: ReadonlyArray<{ home: ContentHome; pool: CandidatePool; label: string }> =
-  HOME_DEFINITIONS.map((entry) => ({ home: entry.home, pool: POOL_BY_HOME[entry.home], label: entry.label }));
+export const CONTENT_ROUTE_TABLE: ReadonlyArray<{ home: ContentHome; pools: readonly CandidatePool[]; label: string }> =
+  HOME_DEFINITIONS.map((entry) => ({ home: entry.home, pools: POOL_BY_HOME[entry.home], label: entry.label }));
 
 /** 判定不出来的合法出口：不猜、不进任何家（未分类待整理）。 */
 export const UNCLASSIFIED = 'unclassified' as const;

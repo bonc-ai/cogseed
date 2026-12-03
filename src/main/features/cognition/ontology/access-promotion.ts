@@ -221,7 +221,7 @@ export async function promoteOntologyAccess(userId: string, moduleIds: readonly 
     try {
       const outcome = await commitOntologyCommand(userId, {
         commandId, expectedRevision: doc.revision, actions,
-      }, undefined, undefined, { scheduleGraphGeneration: false });
+      });
       batches.push({ commandId, revision: outcome.receipt.revision, changedIds: outcome.receipt.changedIds });
       doc = readOntologyDocument(userId);
       for (const id of outcome.receipt.changedIds) {
@@ -240,14 +240,6 @@ export async function promoteOntologyAccess(userId: string, moduleIds: readonly 
       errorCode = error instanceof OntologyError ? error.code : 'unexpected';
       break;
     }
-  }
-
-  if (batches.length) {
-    const changedIds = batches.flatMap(batch => batch.changedIds);
-    const revision = readOntologyDocument(userId).revision;
-    void import('./graph-generation')
-      .then(module => module.scheduleGraphGenerationForOntologyChange(userId, changedIds, revision))
-      .catch(() => undefined);
   }
 
   return {

@@ -16,6 +16,11 @@
  *   opencode  → ~/.local/share/opencode/auth.json ({ "<provider>": {type,key} })
  *   workbuddy → ~/.workbuddy/app/sessions.json (app-managed sign-in record)
  *
+ * ZCode is deliberately absent: its login state has no readable file —
+ * credentials live in the OS keychain (~/.zcode holds only config/state
+ * JSON with no auth marker) — so `detectCliAuth` reports the honest
+ * "unknown / not signed in" default rather than guessing.
+ *
  * A file's presence means the user signed in through the official flow; an
  * `api`-typed opencode entry means a raw key was configured. Absence of the
  * file is "not signed in" — a CLI can still exist on disk without any
@@ -51,6 +56,10 @@ function opencodeAuthFile(home: string): string {
 
 function workbuddyAuthFile(home: string): string {
   return path.join(home, '.workbuddy', 'app', 'sessions.json');
+}
+
+function dshCredentialsFile(home: string): string {
+  return path.join(home, '.dsh', '.credentials.yaml');
 }
 
 /**
@@ -136,6 +145,15 @@ export function detectCliAuth(type: string, home = os.homedir()): CliAuthState {
       return workbuddyLoggedIn(home)
         ? { loggedIn: true, mode: 'oauth' }
         : { loggedIn: false, mode: 'unknown' };
+    case 'dsh':
+      // DeepSeek Harness keeps the account sign-in in its own credential store
+      // (~/.dsh/.credentials.yaml, owner-only 0600). Presence is the fact; the
+      // value is never read. `DEEPSEEK_API_KEY` in the launching environment is
+      // the documented fallback the store ranks below, so either makes a run
+      // possible (the `acp` profile this backend drives keeps the store on).
+      if (fs.existsSync(dshCredentialsFile(home))) return { loggedIn: true, mode: 'oauth' };
+      if ((process.env.DEEPSEEK_API_KEY || '').trim()) return { loggedIn: true, mode: 'api' };
+      return { loggedIn: false, mode: 'unknown' };
     default:
       return { loggedIn: false, mode: 'unknown' };
   }

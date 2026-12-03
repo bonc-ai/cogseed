@@ -59,6 +59,7 @@ import {
   partitionAgentPrivateSkillsByTrustDeep,
   partitionSkillsByTrust,
   partitionSkillsByTrustDeep,
+  withheldSkillDetailsForUser,
 } from '../../features/skill_reverify';
 import { getLanguage, getGlobalSkillRootsEnabled } from '../../features/config';
 import { descriptionLang, getCurrentLang } from '../../i18n';
@@ -997,6 +998,20 @@ export async function blockedSkillIdsForUser(uid: string, skillIds: readonly str
   const probe = skillIds.map((id) => ({ id }));
   const allowed = new Set((await _withholdUntrustedSpecsForUser(uid, probe)).map((s) => s.id));
   return new Set(skillIds.filter((id) => !allowed.has(id)));
+}
+
+/**
+ * Blocked ids plus *why* each one is blocked, for callers whose message to the
+ * user has to name the cause (the bash guard's withheld-skill error).
+ *
+ * Shares the verdict cache with the gate above, so this costs nothing extra on
+ * the hot path. Fail open per id — diagnostics must not change what is blocked.
+ */
+export function blockedSkillDetailsForUser(
+  uid: string,
+  skillIds: readonly string[],
+): ReturnType<typeof withheldSkillDetailsForUser> {
+  return withheldSkillDetailsForUser(uid, skillIds);
 }
 
 /**

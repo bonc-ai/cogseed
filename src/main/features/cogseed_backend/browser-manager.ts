@@ -58,7 +58,7 @@ const MAX_TYPE_CHARS = 20_000;
 function key(userId: string, runtimeSessionId: string) { return `${userId}\0${runtimeSessionId}`; }
 function fail(code: string, message: string): CogSeedHostToolResult { return { content: `[${code}] ${message}`, isError: true }; }
 
-function publicUrl(raw: string): URL | null {
+export function publicUrl(raw: string): URL | null {
   let parsed: URL;
   try { parsed = new URL(raw); } catch { return null; }
   if (!['http:', 'https:'].includes(parsed.protocol) || parsed.username || parsed.password) return null;
@@ -68,6 +68,13 @@ function publicUrl(raw: string): URL | null {
   if (v4 && (v4.some((n) => n > 255) || v4[0] === 10 || v4[0] === 127 || v4[0] === 0 || (v4[0] === 169 && v4[1] === 254) || (v4[0] === 172 && v4[1] >= 16 && v4[1] <= 31) || (v4[0] === 192 && v4[1] === 168))) return null;
   if (host.includes(':') && (/^(?:fc|fd|fe8|fe9|fea|feb)/i.test(host) || host === '::')) return null;
   return parsed;
+}
+
+/** Pure admission shared with history receipts; does not create a browser. */
+export function browserScreenshotPathAllowed(rawOutput: string | undefined, scope: CogSeedHostToolScope): boolean {
+  if (!rawOutput) return true; // Session-owned default output, never a caller path.
+  const output = path.resolve(scope.workingDir ?? '.', rawOutput);
+  return scope.writableRoots.length > 0 && isPathAllowed(output, scope.writableRoots);
 }
 
 const SNAPSHOT_SCRIPT = String.raw`(() => {
@@ -198,7 +205,7 @@ export function createCogSeedBrowserManager(deps: CogSeedBrowserManagerDeps = {}
     async screenshot(scope, rawOutput, beforeAction) {
       const state = current(scope); if (!state) return fail('E_BROWSER_SESSION', 'open a page before taking a screenshot');
       const output = rawOutput ? path.resolve(scope.workingDir ?? '.', rawOutput) : path.join(cogseedRuntimeSessionToolResultsDir(scope.userId, scope.runtimeSessionId), `browser-${Date.now().toString(36)}.png`);
-      if (rawOutput && (!scope.writableRoots.length || !isPathAllowed(output, scope.writableRoots))) return fail('E_PATH_OUT_OF_SCOPE', 'browser screenshot path is outside writable Runtime roots');
+      if (!browserScreenshotPathAllowed(rawOutput, scope)) return fail('E_PATH_OUT_OF_SCOPE', 'browser screenshot path is outside writable Runtime roots');
       if (path.extname(output).toLowerCase() !== '.png') return fail('E_BROWSER_INPUT', 'browser screenshot output must be .png');
       try {
         await beforeAction?.();

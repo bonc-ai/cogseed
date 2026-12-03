@@ -182,3 +182,26 @@ describe('cognition_migration — 三源迁移', () => {
     expect(pool.loadPoolSync(UID).items.length).toBe(poolBefore);
   });
 });
+
+describe('cognition_migration — 首写惰性统一主档自愈', () => {
+  it('空库（无 compatibility）首写前建立 unified，幂等且不吞非 unified 态', async () => {
+    const { mig, store } = await mods();
+    // 空环境：cognition-store.json 不存在，等效两库形态存量（homes + objects 空、无 compatibility）。
+    expect(store.loadCognitionStoreSync(UID).compatibility).toBeUndefined();
+
+    await mig.ensureUnifiedCompatibilityForWrite(UID);
+    const doc = store.loadCognitionStoreSync(UID);
+    expect(doc.compatibility?.mode).toBe('unified');
+
+    // 幂等：unified 后再调一次不产生新迁移轮次。
+    const revision = doc.compatibility?.revision;
+    await mig.ensureUnifiedCompatibilityForWrite(UID);
+    expect(store.loadCognitionStoreSync(UID).compatibility?.revision).toBe(revision);
+
+    // 已有非 unified 态不自动切权威：报错指向迁移通道而不是静默改写。
+    const manual = JSON.parse(JSON.stringify(store.loadCognitionStoreSync(UID))) as ReturnType<typeof store.loadCognitionStoreSync>;
+    manual.compatibility!.mode = 'mirror';
+    fs.writeFileSync(store.cognitionStorePath(UID), JSON.stringify(manual), 'utf8');
+    await expect(mig.ensureUnifiedCompatibilityForWrite(UID)).rejects.toThrow(/migrate to unified/);
+  });
+});

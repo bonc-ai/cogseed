@@ -1,3 +1,4 @@
+import type { ToolExecutionUnconfirmed } from "../shared/tool-execution.js";
 import type { Usage, StopReason, MessageContent } from "../shared/types.js";
 import type { HistoryResource } from "./session.js";
 
@@ -140,10 +141,10 @@ export type AgentRunMeta = {
   /** Host-enforced execution boundary. The response text is a partial receipt,
    * not a successful completion. Separate from provider/model errors and never
    * inferred from assistant prose, tags, or individual tool failures. */
-  terminationReason?: "tool_call_limit" | "read_only_limit";
+  terminationReason?: "tool_call_limit" | "read_only_limit" | "tool_execution_unknown";
   /** Error info if the run failed. */
   error?: {
-    kind: "auth" | "rate_limit" | "context_overflow" | "timeout" | "provider_error";
+    kind: "auth" | "rate_limit" | "context_overflow" | "timeout" | "provider_error" | "tool_execution";
     message: string;
     /** Machine-readable provider/runtime code. Host adapters must map this to
      * a bounded telemetry taxonomy before reporting it externally. */
@@ -171,8 +172,9 @@ export type AgentRunEvent =
       name: string;
       id: string;
       result: string;
-      persistedOutput?: { path: string; size: number; ref: string };
+      persistedOutput?: { path: string; size: number; ref: string; sourceVersion?: string; sourceStatus?: 'complete' | 'incomplete' | 'unknown' };
       isError?: boolean;
+      execution?: ToolExecutionUnconfirmed;
       errorCode?: string;
       errorSeverity?: "recoverable" | "error";
       durationMs?: number;

@@ -8,12 +8,67 @@
  * 预算对齐原 USER 档（1500 字量级）：条数封顶 + 单条截断 + 总长封顶。
  */
 
+import { loadCognitionStoreSync } from '../cognition_kernel/store';
+import type { CognitionStoreDocument } from '../cognition_kernel/object-model';
+import type { OntologyAssertion } from '../cognition/ontology/model';
 import type { RecallAbilityAssetRecord } from './candidate-service';
-import { filterRecallAssetsForDefaultInjection, type RecallAgentReadContext } from './prompt-injection';
+import type { RecallAgentReadContext } from './prompt-injection';
 
 export const PROFILE_BLOCK_MAX_ENTRIES = 6;
 export const PROFILE_ENTRY_MAX_CHARS = 500;
 export const PROFILE_BLOCK_TOTAL_CHARS = 1_600;
+const PROFILE_MODULE_ID = 'mod-personal';
+
+function finalizeEntries(texts: readonly string[]): string[] {
+  return texts
+    .slice(0, PROFILE_BLOCK_MAX_ENTRIES)
+    .map((text) => String(text || '').replace(/\s+/g, ' ').trim())
+    .filter(Boolean)
+    .map((text) => (text.length > PROFILE_ENTRY_MAX_CHARS ? `${text.slice(0, PROFILE_ENTRY_MAX_CHARS - 1)}…` : text))
+    .reduce<{ entries: string[]; total: number }>((acc, text) => {
+      if (acc.total + text.length > PROFILE_BLOCK_TOTAL_CHARS) return acc;
+      return { entries: [...acc.entries, text], total: acc.total + text.length };
+    }, { entries: [], total: 0 })
+    .entries;
+}
+
+/** 个人画像事实只认本体：personal 模块里关于用户本人的 active assertion。
+ *  有任何个人事实记录时就不回退旧资产——全部暂停/归档时画像应为空，
+ *  不能让兼容资产绕过本体状态继续注入。 */
+function ontologyProfileFacts(doc: CognitionStoreDocument): { texts: string[]; hasFacts: boolean } {
+  const records = doc.ontology?.records;
+  if (!records) return { texts: [], hasFacts: false };
+  // 个人画像只认 mod-personal；共享事实等其它 personal 作用域模块不并入画像。
+  const personalModuleIds = new Set([PROFILE_MODULE_ID]);
+  const facts = Object.values(records).filter((record): record is OntologyAssertion => (
+    record.kind === 'assertion'
+    && personalModuleIds.has(record.moduleId)
+    && record.subjectId === 'ent-user'
+  ));
+  if (!facts.length) return { texts: [], hasFacts: false };
+  const active = facts
+    .filter((record) => record.status === 'active' && record.access === 'task' && record.certainty !== 'unknown')
+    .filter((record) => {
+      const module = records[record.moduleId];
+      return module?.kind === 'module' && module.status === 'active' && module.access === 'task';
+    })
+    .sort((left, right) => (Date.parse(right.updatedAt || '') || 0) - (Date.parse(left.updatedAt || '') || 0)
+      || left.id.localeCompare(right.id));
+  const texts = active.map((record) => {
+    const definition = records[record.definitionId];
+    if (!definition || definition.kind !== 'definition' || definition.status !== 'active') return '';
+    const value = record.object.kind === 'literal'
+      ? String(record.object.value)
+      : (() => {
+          const entity = records[record.object.id];
+          return entity?.kind === 'entity' ? entity.name : '';
+        })();
+    if (!value.trim()) return '';
+    const label = definition.name.trim();
+    return label ? `${label}：${value.trim()}` : value.trim();
+  }).filter(Boolean);
+  return { texts, hasFacts: true };
+}
 
 export async function loadAssetProfileEntriesWithAvailability(
   userId: string,
@@ -23,44 +78,16 @@ export async function loadAssetProfileEntriesWithAvailability(
     readContext?: RecallAgentReadContext;
   } = {},
 ): Promise<{ entries: string[]; hasPersonalAssets: boolean }> {
+  const doc = loadCognitionStoreSync(userId);
+  const ontologyProfile = ontologyProfileFacts(doc);
+  if (ontologyProfile.hasFacts) {
+    return { entries: finalizeEntries(ontologyProfile.texts), hasPersonalAssets: true };
+  }
+  // 画像只认本体 personal assertion；没有个人事实就保持为空，不再回退旧资产。
   const { listAbilityAssets } = await import('./asset-service');
-  const { loadAssetUsageStats } = await import('./asset-catalog');
   const listAssets = deps.listAssets || ((uid: string) => listAbilityAssets(uid));
   const records = await listAssets(userId);
-  const personalRecords = records.filter((asset) => asset.type === 'personal');
-  const activePersonal = personalRecords.filter((asset) => asset.status === 'active');
-  const assets = await filterRecallAssetsForDefaultInjection(userId, activePersonal, deps.readContext || {});
-  if (!assets.length) return { entries: [], hasPersonalAssets: personalRecords.length > 0 };
-  const usageCounts = deps.usageCounts
-    ? await deps.usageCounts(userId)
-    : new Map([...await loadAssetUsageStats(userId)].map(([id, stat]) => [id, stat.count]));
-  // 两档排序（2026-09-20 出身收敛）：刚沉淀的（72h 内）最优先——刚教的偏好
-  // 立即生效，不被"用得少"压出块；其余一档。同档内使用次数为主、新近为辅。
-  // 来源不作为排序权重；确认、验证与默认使用资格由共同准入决定。
-  const RECENT_MS = 72 * 3600 * 1_000;
-  const now = Date.now();
-  const tierOf = (asset: RecallAbilityAssetRecord): number => {
-    const updatedAt = Date.parse(asset.updatedAt || '') || 0;
-    return now - updatedAt < RECENT_MS ? 2 : 1;
-  };
-  const scoreOf = (asset: RecallAbilityAssetRecord): number => {
-    const uses = usageCounts.get(asset.id) || 0;
-    const recency = Date.parse(asset.updatedAt || '') || 0;
-    return uses * 1_000_000_000_000 + recency;
-  };
-  const entries = assets
-    .slice()
-    .sort((left, right) => (tierOf(right) - tierOf(left)) || (scoreOf(right) - scoreOf(left)))
-    .slice(0, PROFILE_BLOCK_MAX_ENTRIES)
-    .map((asset) => String(asset.statement || '').replace(/\s+/g, ' ').trim())
-    .filter(Boolean)
-    .map((text) => (text.length > PROFILE_ENTRY_MAX_CHARS ? `${text.slice(0, PROFILE_ENTRY_MAX_CHARS - 1)}…` : text))
-    .reduce<{ entries: string[]; total: number }>((acc, text) => {
-      if (acc.total + text.length > PROFILE_BLOCK_TOTAL_CHARS) return acc;
-      return { entries: [...acc.entries, text], total: acc.total + text.length };
-    }, { entries: [], total: 0 })
-    .entries;
-  return { entries, hasPersonalAssets: personalRecords.length > 0 };
+  return { entries: [], hasPersonalAssets: records.some((asset) => asset.type === 'personal') };
 }
 
 export async function loadAssetProfileEntries(

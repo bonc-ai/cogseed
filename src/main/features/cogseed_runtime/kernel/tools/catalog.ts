@@ -1,18 +1,21 @@
+import { RESULT_TOOL_DEFINITIONS } from '../../../../util/tool-result-definitions';
 import { TRANSCRIPT_TOOL_DEFINITIONS, type TranscriptToolName } from '../../../transcript-tool-contract';
 import { MEETING_RECORD_TEMPLATE } from '../../../meeting-record-contract';
+import { KSTAR_FORECAST_PARAMETERS, KSTAR_FORECAST_TOOL } from '../kstar-forecast';
 import type { RuntimeModelToolDefinition } from '../model-adapter';
 import type { RuntimeToolPolicy } from '../types';
 
-export type RuntimeToolName = TranscriptToolName | 'stat_file' | 'read_file' | 'search_files' | 'grep_files' | 'write_file' | 'edit_file' | 'bash' | 'run_skill' | 'list_connector_tools' | 'call_connector_tool' | 'search_mate_kb' | 'read_mate_kb' | 'office_read' | 'office_create' | 'office_edit' | 'office_render' | 'browser_open' | 'browser_snapshot' | 'browser_click' | 'browser_type' | 'browser_screenshot' | 'cogseed_delegate' | 'cogseed_join' | 'cogseed_tasks' | 'publish_outputs' | 'cogseed_cancel' | 'cogseed_retry_step' | 'cogseed_skip_step' | 'cogseed_resume_workflow' | 'cogseed_workflow' | 'messaging_list_targets' | 'messaging_send' | 'p3394_send' | 'ontology_graph_read' | 'ontology_projection_apply' | 'ontology_task_query' | 'search_ability_assets';
+export type RuntimeToolName = TranscriptToolName | 'tool_result_search' | 'tool_result_read_chunk' | 'stat_file' | 'read_file' | 'search_files' | 'grep_files' | 'write_file' | 'edit_file' | 'bash' | 'run_skill' | 'list_connector_tools' | 'call_connector_tool' | 'search_mate_kb' | 'read_mate_kb' | 'office_read' | 'office_create' | 'office_edit' | 'office_render' | 'browser_open' | 'browser_snapshot' | 'browser_click' | 'browser_type' | 'browser_screenshot' | 'cogseed_delegate' | 'cogseed_join' | 'cogseed_tasks' | 'publish_outputs' | 'cogseed_cancel' | 'cogseed_retry_step' | 'cogseed_skip_step' | 'cogseed_resume_workflow' | 'cogseed_workflow' | 'messaging_list_targets' | 'messaging_send' | 'p3394_send' | 'ontology_graph_read' | 'ontology_projection_apply' | 'ontology_task_query' | 'search_ability_assets' | typeof KSTAR_FORECAST_TOOL;
 
 export interface RuntimeToolCatalogEntry {
   name: RuntimeToolName;
   summary: string;
-  kind: 'file' | 'shell' | 'skill' | 'host';
+  kind: 'file' | 'shell' | 'skill' | 'host' | 'result';
   parameters: RuntimeModelToolDefinition['parameters'];
 }
 
 export const TOOL_CATALOG = Object.freeze<readonly RuntimeToolCatalogEntry[]>([
+  ...RESULT_TOOL_DEFINITIONS.map(tool => ({ name: tool.name, summary: tool.description, kind: 'result' as const, parameters: { ...tool.inputSchema, additionalProperties: false } })),
   ...TRANSCRIPT_TOOL_DEFINITIONS.map((tool) => ({ name: tool.name, summary: tool.description, kind: 'host' as const, parameters: tool.inputSchema })),
   {
     name: 'stat_file',
@@ -22,9 +25,21 @@ export const TOOL_CATALOG = Object.freeze<readonly RuntimeToolCatalogEntry[]>([
   },
   {
     name: 'read_file',
-    summary: 'Read a visible file or character slice from an explicit runtime root.',
+    summary: 'Read a visible file. Omit ranges for ordinary small text/Markdown (default: whole file). For large slices use next_char as the next start. eof means end reached; complete means whole file in this result.',
     kind: 'file',
-    parameters: { type: 'object', properties: { path: { type: 'string' }, charStart: { type: 'integer', minimum: 0 }, charEnd: { type: 'integer', minimum: 0 } }, required: ['path'], additionalProperties: false },
+    parameters: {
+      type: 'object',
+      properties: {
+        path: { type: 'string' },
+        charStart: { type: 'integer', minimum: 0 },
+        charEnd: { type: 'integer', minimum: 0 },
+        // D08/WP7: `verify` forces a real read; the run-scoped cache stays
+        // closed until the host can prove an immutable content version.
+        freshness: { type: 'string', enum: ['allow_snapshot', 'verify'] },
+      },
+      required: ['path'],
+      additionalProperties: false,
+    },
   },
   {
     name: 'search_files',
@@ -84,9 +99,13 @@ export const TOOL_CATALOG = Object.freeze<readonly RuntimeToolCatalogEntry[]>([
   },
   {
     name: 'list_connector_tools',
-    summary: 'List tools exposed by the user-enabled CogSeed connectors.',
+    summary: 'List tools exposed by the user-enabled CogSeed connectors. Omit tool_names for full discovery (connector_id is optional). To retrieve only selected schemas, provide an explicit connector_id and exact action names in tool_names. All selected actions must be currently visible or the whole request fails. Reuse schemas already learned in this conversation unless an action or schema changes; do not rediscover before every call.',
     kind: 'skill',
-    parameters: { type: 'object', properties: { connector_id: { type: 'string' } }, additionalProperties: false },
+    parameters: { type: 'object', properties: {
+      connector_id: { type: 'string' },
+      tool_names: { type: 'array', items: { type: 'string', minLength: 1 }, minItems: 1,
+        description: 'Optional exact action names whose full schemas are needed. Requires connector_id. Omit for all visible actions.' },
+    }, additionalProperties: false },
   },
   {
     name: 'call_connector_tool',
@@ -164,7 +183,7 @@ export const TOOL_CATALOG = Object.freeze<readonly RuntimeToolCatalogEntry[]>([
   },
   {
     name: 'ontology_task_query',
-    summary: 'Query the task-scoped cognitive ontology for facts, rules and conflicts. Read-only; the host re-derives task scope from the persisted session and records a query read receipt. Returns the JSON query result with citations.',
+    summary: 'Query the task-scoped cognitive ontology for facts, rules and conflicts. Read-only; the host re-derives task scope from the persisted session and records a query read receipt. Returns the JSON query result with citations. A fact whose conflictedWith is non-empty is disputed: do not treat it as a single settled fact — surface the conflict or ask, never pick one side silently.',
     kind: 'host',
     parameters: {
       type: 'object',
@@ -198,6 +217,12 @@ export const TOOL_CATALOG = Object.freeze<readonly RuntimeToolCatalogEntry[]>([
       },
       additionalProperties: false,
     },
+  },
+  {
+    name: KSTAR_FORECAST_TOOL,
+    summary: 'Before acting, record a structured prediction of the next actions and expected result. The host freezes it as a pre-action snapshot for later ΔA/ΔR learning; it never gates execution and is never shown to the user.',
+    kind: 'host',
+    parameters: KSTAR_FORECAST_PARAMETERS,
   },
 ]);
 

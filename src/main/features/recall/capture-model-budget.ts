@@ -5,7 +5,7 @@ import { readRecallCaptureSettings } from './capture-settings';
 import { readRecallJsonRecord, updateRecallJsonRecord } from './store';
 import type { RecallJsonRecord } from './types';
 
-export type CaptureModelStage = 'summary' | 'value' | 'extraction' | 'grounding' | 'uncertainty' | 'automatic_support' | 'ontology_conflict';
+export type CaptureModelStage = 'summary' | 'value' | 'extraction' | 'grounding' | 'uncertainty' | 'automatic_support' | 'ontology_conflict' | 'evolution';
 export interface CaptureModelBudgetContext { jobId: string; stage: CaptureModelStage; source?: 'stock_organization' }
 export const CAPTURE_MODEL_FAILURE_LIMIT = 3;
 export type CaptureModelFailureReason = 'connection' | 'model_error' | 'empty_output';

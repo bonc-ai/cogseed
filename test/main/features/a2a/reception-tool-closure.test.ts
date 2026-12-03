@@ -320,7 +320,7 @@ describe('S2 reception closure › runner assembly (P2-1 / P1-6 / P2-2)', () => 
     }
     for (const blocked of [
       // private read-only surfaces (P1-6)
-      'search_ability_assets', 'ontology_query', 'list_task_experiences', 'read_task_experience',
+      'search_ability_assets', 'ontology_query',
       'personal_ontology_fields', 'personal_fields_check', 'cognition_ontology_query',
       'transcript_corrections_query', 'auto_tasks_list',
       // bypass surfaces

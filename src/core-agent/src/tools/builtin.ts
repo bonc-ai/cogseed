@@ -1,5 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
+import { createHash } from "node:crypto";
 import { defineTool, type AgentTool, type ToolContext } from "./base.js";
 import { SandboxExecutor } from "../sandbox/executor.js";
 import { discardStreamedToolOutput } from "../sandbox/output-capture.js";
@@ -21,16 +22,30 @@ export const readFileTool: AgentTool = defineTool({
   async execute(input, ctx) {
     const filePath = path.resolve(ctx.workingDir ?? ".", input.path as string);
     try {
-      let content = await fs.readFile(filePath, "utf-8");
+      const sourceId = await fs.realpath(filePath);
+      const snapshot = await fs.readFile(sourceId, "utf-8");
+      let content = snapshot;
+      let charEnd = snapshot.length;
       const maxLines = input.maxLines as number | undefined;
       if (maxLines && maxLines > 0) {
         const lines = content.split("\n");
         content = lines.slice(0, maxLines).join("\n");
+        // Coverage includes only source text, not the synthetic truncation notice.
+        charEnd = content.length;
         if (lines.length > maxLines) {
           content += `\n... (${lines.length - maxLines} more lines)`;
         }
       }
-      return { content };
+      return {
+        content,
+        fileRead: {
+          sourceId,
+          sourceHash: `sha256:${createHash("sha256").update(snapshot, "utf8").digest("hex")}`,
+          totalChars: snapshot.length,
+          charStart: 0,
+          charEnd,
+        },
+      };
     } catch (err) {
       return { content: `Error reading file: ${(err as Error).message}`, isError: true };
     }
@@ -146,6 +161,19 @@ export const bashTool: AgentTool = defineTool({
       discardStreamedToolOutput(result.stdoutStreamedOutput);
       discardStreamedToolOutput(result.stderrStreamedOutput);
       return { content: `Command timed out after ${timeoutMs}ms`, isError: true };
+    }
+
+    if (result.stalled) {
+      discardStreamedToolOutput(result.stdoutStreamedOutput);
+      discardStreamedToolOutput(result.stderrStreamedOutput);
+      const shownCommand = command.replace(/\s+/g, ' ').trim().slice(0, 80);
+      return {
+        content: `[E_BASH_STALLED] Command \`${shownCommand}\` produced no output for the stall window and was stopped. `
+          + 'It is most likely blocked on a network connection or a hung child process. '
+          + 'Retry with a command that reports progress, add an explicit timeout to the network call, '
+          + 'or pass a larger stall window via COGSEED_BASH_STALL_MS when the silence is expected.',
+        isError: true,
+      };
     }
 
     if (result.exitCode !== 0) {

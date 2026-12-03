@@ -23,6 +23,14 @@ import { app, autoUpdater } from 'electron';
 import { createLogger } from '../../logger';
 import { compareVersions } from '../../util/app-version-compat';
 import { requireCogSeedApiBase } from '../api_base';
+import {
+  autoInstallUnapplied,
+  clearAutoInstall,
+  readUpdaterState,
+  recordAutoInstall,
+  writeUpdaterState,
+} from './state';
+import type { PendingAutoInstall } from './types';
 
 const log = createLogger('updater-auto');
 
@@ -43,9 +51,22 @@ export type AutoUpdateRuntime = Readonly<{
   platform: NodeJS.Platform;
 }>;
 
+/**
+ * Boot-time inputs the module cannot derive on its own.
+ *
+ * `userId` is the owner of the machine-private updater state that holds the
+ * pending install record; `null` for "no active user yet" (the record then
+ * cannot be reconciled and behaviour falls back to a plain check).
+ */
+export type AutoUpdateOptions = Readonly<{
+  userId?: string | null;
+}>;
+
 let _status: AutoUpdateStatus = { state: 'idle' };
 let _listener: AutoUpdateListener | null = null;
 let _initialized = false;
+/** Record reconciled at boot: an install the user approved that has not taken effect. */
+let _pendingInstall: PendingAutoInstall | null = null;
 
 function _setStatus(status: AutoUpdateStatus): void {
   _status = status;
@@ -168,13 +189,54 @@ function _wireEvents(): void {
 }
 
 /**
+ * Reconcile the install recorded before the previous quit.
+ *
+ * Returns `true` when an approved install has still not taken effect: the
+ * caller must then NOT start a new check, because Squirrel cannot reuse what it
+ * already downloaded — it would silently fetch the whole artifact again (measured
+ * 2026-11-02: 459 MB, 13 minutes, no progress, no failure the user can see).
+ * The pane surfaces the record instead and lets the user decide; see
+ * `retryAutoUpdate` for the explicit path.
+ */
+function _reconcilePendingInstall(options: AutoUpdateOptions): boolean {
+  const userId = options.userId;
+  if (!userId) return false;
+  const state = readUpdaterState(userId);
+  const record = state.auto_install;
+  if (!record) return false;
+  const current = _currentVersion();
+  if (!autoInstallUnapplied(record, current)) {
+    // The swap applied (or the user moved past it by other means): the record has
+    // done its job and must not keep nagging on later boots.
+    log.info('recorded auto install is running now; clearing the record', {
+      target: record.version,
+      running: current,
+    });
+    writeUpdaterState(userId, clearAutoInstall(state));
+    return false;
+  }
+  _pendingInstall = record;
+  log.warn('previous auto install did not take effect; not re-downloading automatically', {
+    target: record.version,
+    running: current,
+    requestedAt: record.requested_at,
+  });
+  _setStatus({ state: 'idle' });
+  return true;
+}
+
+/**
  * 初始化自动更新：打包后的 macOS 应用设置 feed 并静默检查；
  * 开发模式和不支持的平台返回 disabled。
  * 幂等：重复调用不会重复注册事件或触发多次检查。
+ *
+ * 例外：上一次「重启并安装」没有生效时**不发起检查**（见 `_reconcilePendingInstall`）。
+ * 事件仍然接线，用户点「重新检查更新」后照常工作。
  */
 export function initAutoUpdate(
   listener?: AutoUpdateListener,
   runtime: AutoUpdateRuntime = _runtime(),
+  options: AutoUpdateOptions = {},
 ): AutoUpdateStatus {
   if (listener) _listener = listener;
   if (_initialized) return _status;
@@ -188,18 +250,29 @@ export function initAutoUpdate(
 
   try {
     _wireEvents();
-    // macOS 上 Squirrel.Mac 始终自动下载；安装由用户点「重启并安装」触发
-    // （autoInstallOnAppQuit 为 Windows 专用属性，macOS 不适用）。
+    // Feed 必须在抑制判定之前设好：用户点「重新下载并安装」时走的是同一个
+    // Squirrel 实例，没有 feed URL 的 `checkForUpdates()` 只会抛错——那样「重试」
+    // 就成了一个点了没反应的按钮。
     const url = _feedUrl();
     log.info('auto-update feed', { url });
     autoUpdater.setFeedURL({ url });
+    // 上一次「重启并安装」没有生效时不发起检查（见 `_reconcilePendingInstall`）：
+    // 否则每次启动都会把整包重下一遍。
+    if (_reconcilePendingInstall(options)) return _status;
     // 启动即静默检查；失败仅记录状态，不打扰用户。
+    // macOS 上 Squirrel.Mac 发现更新后总是自动下载，安装由用户点「重启并安装」触发
+    // （autoInstallOnAppQuit 为 Windows 专用属性，macOS 不适用）。
     autoUpdater.checkForUpdates();
   } catch (err) {
     log.warn('auto-update init failed', { error: (err as Error)?.message });
     _setStatus({ state: 'error', message: String((err as Error)?.message || err) });
   }
   return _status;
+}
+
+/** 未生效的安装记录（启动时判定），供设置页显示；没有则 null。 */
+export function getPendingAutoInstall(): PendingAutoInstall | null {
+  return _pendingInstall;
 }
 
 /** 设置页「立即检查」：手动触发一次检查（开发模式和不支持的平台为 no-op）。 */
@@ -217,11 +290,46 @@ export function checkAutoUpdate(runtime: AutoUpdateRuntime = _runtime()): AutoUp
   return _status;
 }
 
+/**
+ * 用户明确选择「重新下载并安装」。
+ *
+ * 清掉未生效的安装记录再发起检查：记录不清，下次启动仍会被判定成「装过但没成
+ * 功」而继续抑制检查。Squirrel 没有断点续传，这一步必然重下整包——界面文案必须
+ * 先把成本说清楚，这也是本入口只由用户点击、不在启动时自动触发的原因。
+ */
+export function retryAutoUpdate(
+  userId?: string | null,
+  runtime: AutoUpdateRuntime = _runtime(),
+): AutoUpdateStatus {
+  _pendingInstall = null;
+  if (userId) {
+    const state = readUpdaterState(userId);
+    if (state.auto_install) {
+      log.info('clearing unapplied auto install record on retry', {
+        target: state.auto_install.version,
+      });
+      writeUpdaterState(userId, clearAutoInstall(state));
+    }
+  }
+  return checkAutoUpdate(runtime);
+}
+
 /** 「重启并安装」：仅在 update-downloaded 之后调用。 */
-export function installAutoUpdate(): AutoUpdateStatus {
+export function installAutoUpdate(userId?: string | null, now: number = Date.now()): AutoUpdateStatus {
   if (_status.state !== 'downloaded') {
     log.warn('installAutoUpdate called without downloaded update');
     return _status;
+  }
+  // 必须在退出前落盘：quitAndInstall 之后没有任何代码还能写这条记录，而它正是
+  // 下一次启动判断「到底装上了没有」的唯一凭据（Squirrel 的替换在离线的 ShipIt
+  // 里完成，取消时也不会回传错误）。
+  if (userId) {
+    const state = readUpdaterState(userId);
+    writeUpdaterState(userId, recordAutoInstall(state, {
+      version: _status.version,
+      fromVersion: _currentVersion(),
+      now,
+    }));
   }
   // 退出前让渲染层有机会展示（quitAndInstall 会关闭全部窗口并重启应用）。
   autoUpdater.quitAndInstall();

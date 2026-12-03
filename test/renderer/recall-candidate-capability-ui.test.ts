@@ -224,32 +224,6 @@ describe('confirmed candidate exits into the formal asset version chain', () => 
   });
 });
 
-describe('governance page carries the asset revision entry', () => {
-  it('shows the edit entry for an asset whose content can still change', () => {
-    // 2026-09-17 重构：暂停/恢复合并为标题旁总开关（data-action 动态二值），
-    // 恢复入口保留在 deleted 态；编辑入口=版本行的「基于此版修改」。
-    expect(viewsSource).toContain('const switchEl = window.uiSwitch({');
-    expect(viewsSource).toContain("'data-action': statusOn ? 'pause' : 'resume'");
-    expect(viewsSource).toContain("data: { action: 'restore' }");
-  });
-
-  it('edits statement, scope and boundaries and says a new version will be created', () => {
-    expect(viewsSource).toContain('asset.statement');
-  });
-
-  it('refuses to open a blank form when the authoritative record is missing', () => {
-    expect(viewsSource).toContain('function assetDetail(asset, route, options = {})');
-    expect(viewsSource).not.toContain('blank form');
-  });
-
-  it('offers no content editing for a revoked asset', () => {
-    // 2026-09-17：编辑表单回到界面（就地编辑，用户口径），但编辑态门口
-    // 限定 active/paused——revoked/archived 等终态只读（断言改判门口条件，
-    // 源码级"无表单字样"已随功能恢复失效）。
-    expect(viewsSource).toContain("['active', 'paused'].includes(String(asset.status || 'active'))");
-  });
-});
-
 describe('asset revision binding actually reads the edit fields', () => {
   it('reads judgment and scope from the candidate form fields', () => {
     expect(viewsSource).toContain("'data-f': 'judgment'");

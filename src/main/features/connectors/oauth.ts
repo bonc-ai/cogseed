@@ -38,6 +38,8 @@ const log = createLogger('connectors:oauth');
 
 // 10 minutes — comfortably covers a slow provider consent screen + 2FA. The Server side enforces
 // its own short TTLs on state / exchange_code (see Server/biz/connectors/oauth_flow_mgr.py).
+// `local-cli-auth.ts` uses the same window: both are the same browser-login experience, and a user
+// who has to install a CLI or pick an account must not get less time than an OAuth user.
 const FLOW_TIMEOUT_MS = 10 * 60 * 1000;
 const OAUTH_HTTP_TIMEOUT_MS = 60_000;
 const REFRESH_BUFFER_MS = 5 * 60 * 1000;
@@ -391,10 +393,11 @@ export async function refreshIfStale(
   if (entry.oauth?.provider_id === 'github') {
     return refreshGithubServerManaged(entry, grant, opts);
   }
-  if (!grant.expires_at) return grant;
-  if (grant.expires_at - Date.now() > REFRESH_BUFFER_MS) return grant;
+  // A provider may reject a token before its advertised expiry (or omit the
+  // expiry entirely). The manager's 401 recovery must actually refresh it.
+  if (!opts.force && (!grant.expires_at || grant.expires_at - Date.now() > REFRESH_BUFFER_MS)) return grant;
   if (!grant.refresh_token) {
-    throw new Error('access_token expired and no refresh_token available; reconnect required');
+    throw new Error('access_token expired or rejected and no refresh_token available; reconnect required');
   }
   if (!entry.oauth) throw new Error('no oauth config');
   const res = await postConnectorBridgeJson(

@@ -1,0 +1,7 @@
+cases:
+  - id: default-light
+    input: 做一份公开演示用的 PPT
+    expected: light warm-white pages with visual layers and PDF/PNG delivery
+  - id: preview-text-only
+    input: 预览只看到纯文字
+    expected: diagnose the preview, deliver PDF/PNG, do not rebuild blindly

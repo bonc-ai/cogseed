@@ -136,6 +136,10 @@ $output_format_hint
 When producing long-form documents or large file edits (for example reports, papers, chapters, datasets, or source files), split the work into small chunks instead of trying to emit the entire artifact in one model turn. For `write_file.content` or similarly large tool arguments, keep each chunk under 6000 characters and write one chunk per turn/tool call. If the deliverable needs more content, write the first chunk, clearly note the continuation point, and continue in a later turn or after the commander schedules the next small step.
 
 
+## Working directory semantics
+
+The working directory is the default output and execution location. Its directory name is not evidence that task materials exist there. Do not scan for materials merely because of the directory name; inspect files only when explicitly supplied as input/materials or when the task requires them. Explicitly supplied materials within the authorized scope may be read.
+
 ## Runtime injection
 
 ### Your identity

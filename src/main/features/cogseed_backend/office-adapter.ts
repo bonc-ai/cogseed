@@ -1,8 +1,11 @@
+import type { PersistedOutput } from '../../util/persisted-output';
+import type { ToolExecutionResult } from '../tool-execution-contract';
 import type { TranscriptCorrectionEvidence } from '../transcript-tool-contract';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
 import { cogseedRuntimeSessionToolResultsDir } from '../../paths';
+import { capToolResult } from '../../util/tool-result-cap';
 import { isPathAllowed } from '../../util/path-sandbox';
 import {
   closeOfficeFile as defaultCloseOfficeFile,
@@ -24,7 +27,7 @@ export interface CogSeedHostToolScope {
   workingDir?: string;
 }
 
-export interface CogSeedHostToolResult { content: string; isError?: boolean; correction?: TranscriptCorrectionEvidence }
+export interface CogSeedHostToolResult extends ToolExecutionResult { persistedOutput?: PersistedOutput; correction?: TranscriptCorrectionEvidence }
 
 export interface CogSeedOfficeAdapterDeps {
   officeCliAvailable?: () => boolean;
@@ -42,18 +45,17 @@ export interface CogSeedOfficeAdapter {
 
 const OFFICE_EXTENSIONS = new Set(['.docx', '.xlsx', '.pptx']);
 const MAX_OPERATIONS = 500;
-const MAX_RESULT_CHARS = 24_000;
 
 function error(code: string, message: string): CogSeedHostToolResult {
   return { content: `[${code}] ${message}`, isError: true };
 }
 
-function resolvePath(raw: unknown, scope: CogSeedHostToolScope): string | null {
+export function resolveRuntimeOfficePath(raw: unknown, scope: CogSeedHostToolScope): string | null {
   if (typeof raw !== 'string' || !raw.trim() || raw.length > 4_000) return null;
   return path.resolve(scope.workingDir ?? '.', raw);
 }
 
-function pathError(file: string | null, roots: readonly string[], action: string): CogSeedHostToolResult | null {
+export function runtimeOfficePathError(file: string | null, roots: readonly string[], action: string): CogSeedHostToolResult | null {
   if (!file) return error('E_OFFICE_INPUT', 'path is required');
   if (!OFFICE_EXTENSIONS.has(path.extname(file).toLowerCase())) return error('E_OFFICE_INPUT', 'only .docx, .xlsx, and .pptx are supported');
   if (!roots.length || !isPathAllowed(file, roots)) return error('E_PATH_OUT_OF_SCOPE', `Office ${action} path is outside the Runtime scope`);
@@ -100,10 +102,6 @@ function normalizeOperations(value: unknown): Array<Record<string, unknown>> {
   });
 }
 
-function bounded(text: string): string {
-  return text.length <= MAX_RESULT_CHARS ? text : `${text.slice(0, MAX_RESULT_CHARS)}\n[truncated]`;
-}
-
 function normalizeParagraphs(input: Record<string, unknown>): Array<Record<string, unknown>> {
   const paragraphs = Array.isArray(input.paragraphs) ? input.paragraphs : [];
   return paragraphs.slice(0, 500).map((paragraph, index) => {
@@ -143,7 +141,7 @@ export function createCogSeedOfficeAdapter(deps: CogSeedOfficeAdapterDeps = {}):
     const output = path.join(outputDir, `office-preview-${Date.now().toString(36)}.png`);
     await beforeAction?.();
     const result = await runOfficeCli(['view', file, 'screenshot', '-o', output, '--page', String(page)], { cwd: path.dirname(file), ...(signal ? { signal } : {}) });
-    if (result.code !== 0 || !fs.existsSync(output)) return error('E_OFFICE_RENDER_FAILED', bounded(result.stderr || result.stdout || `exit ${result.code}`));
+    if (result.code !== 0 || !fs.existsSync(output)) return error('E_OFFICE_RENDER_FAILED', result.stderr || result.stdout || `exit ${result.code}`);
     const previewArtifactId = await registerOutput(scope, output, 'office-preview', true);
     return { content: JSON.stringify({ sourcePath: file, path: output, page, bytes: fs.statSync(output).size, previewArtifactId }) };
   }
@@ -153,10 +151,10 @@ export function createCogSeedOfficeAdapter(deps: CogSeedOfficeAdapterDeps = {}):
     fs.mkdirSync(cwd, { recursive: true });
     await beforeAction?.();
     const created = await runOfficeCli(['create', file, '--force'], { cwd, ...(signal ? { signal } : {}) });
-    if (created.code !== 0) return error('E_OFFICE_CREATE_FAILED', bounded(created.stderr || created.stdout || `exit ${created.code}`));
+    if (created.code !== 0) return error('E_OFFICE_CREATE_FAILED', created.stderr || created.stdout || `exit ${created.code}`);
     await beforeAction?.();
     const batch = await runOfficeCli(['batch', file], { cwd, stdin: JSON.stringify(operations), ...(signal ? { signal } : {}) });
-    if (batch.code !== 0) return error('E_OFFICE_BATCH_FAILED', bounded(batch.stderr || batch.stdout || `exit ${batch.code}`));
+    if (batch.code !== 0) return error('E_OFFICE_BATCH_FAILED', batch.stderr || batch.stdout || `exit ${batch.code}`);
     const artifactId = await registerOutput(scope, file, 'office-output', false);
     if (preview) {
       const previewResult = await render(file, scope, 1, signal);
@@ -170,7 +168,7 @@ export function createCogSeedOfficeAdapter(deps: CogSeedOfficeAdapterDeps = {}):
     const cwd = path.dirname(file);
     await beforeAction?.();
     const batch = await runOfficeCli(['batch', file, '--stop-on-error'], { cwd, stdin: JSON.stringify(operations), ...(signal ? { signal } : {}) });
-    if (batch.code !== 0) return error('E_OFFICE_EDIT_FAILED', bounded(batch.stderr || batch.stdout || `exit ${batch.code}`));
+    if (batch.code !== 0) return error('E_OFFICE_EDIT_FAILED', batch.stderr || batch.stdout || `exit ${batch.code}`);
     const artifactId = await registerOutput(scope, file, 'office-output', false);
     if (preview) {
       const previewResult = await render(file, scope, 1, signal);
@@ -180,11 +178,11 @@ export function createCogSeedOfficeAdapter(deps: CogSeedOfficeAdapterDeps = {}):
     return { content: JSON.stringify({ path: file, operations: operations.length, ...(artifactId ? { artifactId } : {}) }) };
   }
 
-  async function runOffice(name: Extract<RuntimeHostToolName, `office_${string}`>, input: Record<string, unknown>, scope: CogSeedHostToolScope, opts: { signal?: AbortSignal | null; beforeAction?: () => Promise<void> } = {}): Promise<CogSeedHostToolResult> {
+  async function executeOffice(name: Extract<RuntimeHostToolName, `office_${string}`>, input: Record<string, unknown>, scope: CogSeedHostToolScope, opts: { signal?: AbortSignal | null; beforeAction?: () => Promise<void> } = {}): Promise<CogSeedHostToolResult> {
     if (!officeCliAvailable()) return error('E_OFFICE_ENGINE_MISSING', 'the built-in Office engine is unavailable');
-    const file = resolvePath(input.path, scope);
+    const file = resolveRuntimeOfficePath(input.path, scope);
     const roots = name === 'office_create' || name === 'office_edit' ? scope.writableRoots : [...scope.readOnlyRoots, ...scope.writableRoots];
-    const scopeError = pathError(file, roots, name === 'office_create' ? 'write' : 'read');
+    const scopeError = runtimeOfficePathError(file, roots, name === 'office_create' ? 'write' : 'read');
     if (scopeError || !file) return scopeError ?? error('E_OFFICE_INPUT', 'path is required');
     if (isRuntimeProtectedPath(scope.userId, file, name === 'office_create' || name === 'office_edit' ? 'write' : 'read')) {
       return error('E_RUNTIME_COGNITION_PATH', 'Office tools cannot access CogSeed private cognition data');
@@ -200,7 +198,7 @@ export function createCogSeedOfficeAdapter(deps: CogSeedOfficeAdapterDeps = {}):
         const args = mode === 'get' ? ['get', file, target || '/', '--json'] : mode === 'query' ? ['query', file, target, '--json'] : ['view', file, mode];
         if (mode === 'query' && !target) return error('E_OFFICE_INPUT', 'query mode requires target');
         const result = await runOfficeCli(args, { cwd, ...(opts.signal ? { signal: opts.signal } : {}) });
-        return result.code === 0 ? { content: bounded(result.stdout || '(empty)') } : error('E_OFFICE_READ_FAILED', bounded(result.stderr || result.stdout || `exit ${result.code}`));
+        return result.code === 0 ? { content: result.stdout || '(empty)' } : error('E_OFFICE_READ_FAILED', result.stderr || result.stdout || `exit ${result.code}`);
       }
       if (name === 'office_render') {
         const page = Number.isInteger(input.page) && Number(input.page) > 0 ? Number(input.page) : 1;
@@ -218,6 +216,14 @@ export function createCogSeedOfficeAdapter(deps: CogSeedOfficeAdapterDeps = {}):
     } finally {
       await closeOfficeFile(file, cwd).catch(() => {});
     }
+  }
+
+  async function runOffice(...args: Parameters<typeof executeOffice>): Promise<CogSeedHostToolResult> {
+    const [name, , scope] = args;
+    return capToolResult(name, await executeOffice(...args), { state: {} }, {
+      maxInlineTokens: 6_000,
+      toolResultsDir: cogseedRuntimeSessionToolResultsDir(scope.userId, scope.runtimeSessionId),
+    });
   }
 
   return {

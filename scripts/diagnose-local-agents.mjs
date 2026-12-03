@@ -48,7 +48,7 @@ import { fileURLToPath } from 'node:url';
 // ─────────────────────────────────────────────────────────────────────────────
 
 /** 规范 CLI 类型名。 */
-export const CLI_TYPES = Object.freeze(['claude', 'codex', 'openclaw', 'opencode', 'hermes', 'workbuddy', 'gemini', 'aider']);
+export const CLI_TYPES = Object.freeze(['claude', 'codex', 'openclaw', 'opencode', 'hermes', 'workbuddy', 'dsh', 'zcode', 'gemini', 'aider']);
 
 /** 每种 CLI 的默认可执行文件名。 */
 export const BIN_NAMES = Object.freeze({
@@ -59,6 +59,10 @@ export const BIN_NAMES = Object.freeze({
   hermes: 'hermes',
   // WorkBuddy 的 CLI 是 App 内置的 `codebuddy`，不在 PATH 上。
   workbuddy: 'codebuddy',
+  // DeepSeek Harness 的 launcher 在 App 包内，只有用户手动装命令行工具才进 PATH。
+  dsh: 'dsh',
+  // ZCode 的 CLI 是 App 包内 `Resources/glm/zcode.cjs`（node shebang），从不装进 PATH。
+  zcode: 'zcode.cjs',
   gemini: 'gemini',
   aider: 'aider',
 });
@@ -71,6 +75,8 @@ export const ENV_KEYS = Object.freeze({
   opencode: 'COGSEED_OPENCODE_PATH',
   hermes: 'COGSEED_HERMES_PATH',
   workbuddy: 'COGSEED_WORKBUDDY_PATH',
+  dsh: 'COGSEED_DSH_PATH',
+  zcode: 'COGSEED_ZCODE_PATH',
   gemini: 'COGSEED_GEMINI_PATH',
   aider: 'COGSEED_AIDER_PATH',
 });
@@ -84,6 +90,8 @@ export const VERSION_PROBES = Object.freeze({
   // hermes 的 `version` 子命令在无 TTY 时可能挂起，`--version` 必须排第一。
   hermes: [['--version'], ['version']],
   workbuddy: [['--version']],
+  dsh: [['--version']],
+  zcode: [['--version']],
   gemini: [['--version']],
   aider: [['--version']],
 });
@@ -92,6 +100,7 @@ export const VERSION_PROBES = Object.freeze({
 export const MIN_VERSIONS = Object.freeze({
   claude: '2.0.0',
   codex: '0.100.0',
+  zcode: '0.17.0',
 });
 
 /** 版本探测超时（与 App 一致）。 */
@@ -181,6 +190,26 @@ export function localCliSearchDirs(type, platform = process.platform, env = proc
       dirs.push(path.win32.join(localAppData, 'Programs', 'WorkBuddy', 'cli', 'bin'));
       dirs.push(path.win32.join(localAppData, 'WorkBuddy', 'cli', 'bin'));
     }
+    if (type === 'dsh') {
+      const installRoots = [
+        localAppData ? path.win32.join(localAppData, 'Programs', 'DeepSeek Harness') : '',
+        localAppData ? path.win32.join(localAppData, 'DeepSeek Harness') : '',
+        env.ProgramFiles ? path.win32.join(env.ProgramFiles, 'DeepSeek Harness') : '',
+      ];
+      for (const root of installRoots) {
+        if (root) dirs.push(path.win32.join(root, 'resources', 'runtime', 'cli', 'bin'));
+      }
+    }
+    if (type === 'zcode') {
+      const installRoots = [
+        localAppData ? path.win32.join(localAppData, 'Programs', 'ZCode') : '',
+        localAppData ? path.win32.join(localAppData, 'ZCode') : '',
+        env.ProgramFiles ? path.win32.join(env.ProgramFiles, 'ZCode') : '',
+      ];
+      for (const root of installRoots) {
+        if (root) dirs.push(path.win32.join(root, 'resources', 'glm'));
+      }
+    }
     if (type === 'gemini' && home) dirs.push(path.win32.join(home, '.gemini', 'bin'));
     if (type === 'aider' && home) dirs.push(path.win32.join(home, '.local', 'bin'));
     return dirs;
@@ -208,6 +237,16 @@ export function localCliSearchDirs(type, platform = process.platform, env = proc
     dirs.push('/Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/cli/bin');
     dirs.push(pathApi.join(home, 'Applications', '*.app', 'Contents', 'Resources', 'app.asar.unpacked', 'cli', 'bin'));
     dirs.push('/Applications/*.app/Contents/Resources/app.asar.unpacked/cli/bin');
+  }
+  if (type === 'dsh' && platform === 'darwin') {
+    dirs.push('/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin');
+    dirs.push(pathApi.join(home, 'Applications', '*.app', 'Contents', 'Resources', 'runtime', 'cli', 'bin'));
+    dirs.push('/Applications/*.app/Contents/Resources/runtime/cli/bin');
+  }
+  if (type === 'zcode' && platform === 'darwin') {
+    dirs.push('/Applications/ZCode.app/Contents/Resources/glm');
+    dirs.push(pathApi.join(home, 'Applications', '*.app', 'Contents', 'Resources', 'glm'));
+    dirs.push('/Applications/*.app/Contents/Resources/glm');
   }
   if (type === 'gemini' && home) dirs.push(pathApi.join(home, '.local', 'bin'));
   if (type === 'aider' && home) dirs.push(pathApi.join(home, '.local', 'bin'));

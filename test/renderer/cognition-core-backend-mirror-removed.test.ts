@@ -48,6 +48,5 @@ describe('渲染层不再暴露后端判定镜像', () => {
     expect(NS.api && typeof (NS.api as { call?: unknown }).call).toBe('function');
     expect(NS.store).toBeTruthy();
     expect(typeof (NS as unknown as { loadKstarEpisode?: unknown }).loadKstarEpisode).toBe('function');
-    expect(typeof (NS as unknown as { loadExperiences?: unknown }).loadExperiences).toBe('function');
   });
 });

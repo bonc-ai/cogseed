@@ -1,4 +1,4 @@
-import { createNightlyCandidateFixture } from '../../../helpers/nightly-formation-fixture';
+import { seedStoredAbilityAsset } from '../../../helpers/stored-ability-asset';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -7,9 +7,55 @@ let tmp: string; let previous: string | undefined;
 const RULE_BOUNDARY = { applicableWhen: ['reviewing governed work'], forbiddenWhen: ['outside the review scope'] };
 beforeEach(() => { vi.resetModules(); tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cogseed-recall-proof-')); previous = process.env.COGSEED_WORKSPACE_ROOT; process.env.COGSEED_WORKSPACE_ROOT = tmp; });
 afterEach(() => { if (previous === undefined) delete process.env.COGSEED_WORKSPACE_ROOT; else process.env.COGSEED_WORKSPACE_ROOT = previous; fs.rmSync(tmp, { recursive: true, force: true }); });
-async function modules() { const [candidates, refs, projection, proofs, assets] = await Promise.all([import('../../../../src/main/features/recall/candidate-service'), import('../../../../src/main/features/recall/workspace-refs'), import('../../../../src/main/features/recall/context-projection'), import('../../../../src/main/features/recall/proof-service'), import('../../../../src/main/features/recall/asset-service')]); return { candidates, refs, projection, proofs, assets }; }
-async function confirmedProjection() { const { candidates, refs, projection } = await modules(); const candidate = await createNightlyCandidateFixture('user-a', { judgment: 'Record decision evidence.', summary: 'Evidence record habit', suggestedType: 'rule', ...RULE_BOUNDARY, suggestedScope: 'review', spaceId: 'workspace-a', sourceRefs: [{ kind: 'execution', id: 'exec-a' }] }); const { asset } = await candidates.promoteRecallCandidate('user-a', candidate.id, { actor: 'user' }); await refs.addWorkspaceAssetReference('user-a', { assetId: asset.id, workspaceId: 'workspace-a', scope: 'review' }); const preview = await projection.previewContextProjection('user-a', { taskRunId: 'task-a', workspaceId: 'workspace-a', purpose: 'review', authorization: 'user_confirmed' }); return { asset, projection: await projection.confirmContextProjection('user-a', preview.id) }; }
+async function modules() { const [projection, proofs, assets] = await Promise.all([import('../../../../src/main/features/recall/context-projection'), import('../../../../src/main/features/recall/proof-service'), import('../../../../src/main/features/recall/asset-service')]); return { projection, proofs, assets }; }
+async function confirmedProjection() {
+  const { projection } = await modules();
+  const now = new Date().toISOString();
+  const asset = await seedStoredAbilityAsset('user-a', {
+    schemaVersion: 1, ownerId: 'user-a', id: 'aa-proof-1', candidateId: 'cand-proof-1', reviewDecisionId: 'rd_proof_1',
+    type: 'rule', title: 'Evidence record habit', statement: 'Record decision evidence.', ...RULE_BOUNDARY,
+    evidenceRefs: [], scope: 'review', status: 'active', maturity: 'seed', version: '1',
+    lifecycleStatus: 'user_confirmed_unverified', createdAt: now, updatedAt: now,
+  }, { actor: 'system', reason: 'seed' });
+  const preview = await projection.previewContextProjection('user-a', {
+    taskRunId: 'task-a', purpose: 'review', explicitAssetIds: [asset.id], authorization: 'user_confirmed',
+  });
+  return { asset, projection: await projection.confirmContextProjection('user-a', preview.id) };
+}
 async function realReceipt(assetId: string, executionId: string) { const receipts = await import('../../../../src/main/features/p3394/context-reuse-receipt'); return receipts.prepareReceipt('user-a', { executionId, targetSessionId: `session-${executionId}`, reusedRefs: [`asset:${assetId}@v1`], omittedRefs: [], permissionMode: 'read-only', allowedScopes: ['cognition:inherited'], boundary: 'real' }, { sessionId: `session-${executionId}` }); }
+
+function seedAliasAsset(): string {
+  const assetId = 'aa-proof-alias';
+  const now = new Date().toISOString();
+  const store = {
+    schemaVersion: 1, objects: {}, homes: [], appliedDeltas: {}, appliedOrder: [], updatedAt: now,
+    compatibility: {
+      mode: 'unified', revision: 1, migratedAt: now, pendingProjection: false,
+      records: { 'ability-assets': {}, candidates: {} }, po: { groups: [], trash: [] },
+      assetAliases: { [assetId]: {
+        schemaVersion: 2, ownerId: 'user-a', id: assetId, type: 'rule', title: 'Evidence record habit', scope: 'general',
+        status: 'active', version: '1', activeVersion: '1', createdAt: now, updatedAt: now, recordId: 'rule-proof-alias',
+        candidateId: 'cand-proof-alias', reviewDecisionId: 'rd_proof_alias', evidenceRefs: [],
+        ontologyRefs: [{ groupId: 'mod-proof', moduleId: 'mod-proof', recordId: 'rule-proof-alias', versionPolicy: 'current' }],
+      } },
+    },
+    ontology: {
+      schemaVersion: 1, ownerId: 'user-a', revision: 1,
+      records: {
+        'mod-proof': { id: 'mod-proof', kind: 'module', version: 1, status: 'active', access: 'task', createdAt: now, updatedAt: now,
+          source: { kind: 'legacy', label: 'seed' }, name: '验证', description: '', scope: { kind: 'personal' } },
+        'rule-proof-alias': { id: 'rule-proof-alias', kind: 'rule', moduleId: 'mod-proof', version: 1, status: 'active', access: 'task',
+          createdAt: now, updatedAt: now, source: { kind: 'legacy', label: 'seed' }, name: 'Evidence record habit',
+          requirement: 'Record decision evidence.', strength: 'required', condition: null, effect: { kind: 'note' }, exception: '' },
+      },
+      history: [], receipts: {},
+    },
+  };
+  const dir = path.join(tmp, 'user-a', 'cloud', 'cognition');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'cognition-store.json'), JSON.stringify(store, null, 2));
+  return assetId;
+}
 
 
 describe('Recall transfer and effectiveness proofs', () => {
@@ -99,5 +145,22 @@ describe('Recall transfer and effectiveness proofs', () => {
 
     const stored = await receipts.readReceipt('user-a', receipt.executionId);
     expect(stored.status).toBe('prepared');
+  });
+
+  it('completes proofs for retired alias identities without writing legacy maturity', async () => {
+    const { projection, proofs } = await modules();
+    const assetId = seedAliasAsset();
+    const preview = await projection.previewContextProjection('user-a', {
+      taskRunId: 'task-alias', purpose: 'review', explicitAssetIds: [assetId], authorization: 'user_confirmed',
+    });
+    const confirmed = await projection.confirmContextProjection('user-a', preview.id);
+    const prepared = await proofs.prepareTransferProof('user-a', { projectionId: confirmed.id, executionId: 'exec-alias', expectedResultSnapshot: 'Expected result.' });
+    const receipt = await realReceipt(assetId, 'receipt-exec-alias');
+
+    const completed = await proofs.completeTransferProofWithReceipt('user-a', prepared.id, {
+      status: 'succeeded', receiptExecutionId: receipt.executionId, observedTransfer: 'Evidence was injected.',
+    });
+    expect(completed.status).toBe('succeeded');
+    expect(fs.existsSync(path.join(tmp, 'user-a', 'cloud', 'recall', 'records', 'ability-assets', `${assetId}.json`))).toBe(false);
   });
 });

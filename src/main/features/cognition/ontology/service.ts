@@ -1,6 +1,7 @@
 /** 本体提交与读取复用认知主档、transition → document锁和坏档拒写。
  * 读取直接复用 store 缓存中 normalize 已校验的 ontology；同版本对象共享，调用方只读。 */
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { safeId } from '../../../storage';
 import { withCognitionTransition } from '../../cognition_bridge';
 import { cognitionStorePath, applyCognitionDeltas, loadCognitionStoreSync, assertCognitionCommitActive, archiveCognitionOntologyHistory } from '../../cognition_kernel/store';
 import { corruptRecordFor } from '../../../util/corrupt-guard';
@@ -28,30 +29,32 @@ export async function readOntologyView(userId: string): Promise<OntologyDocument
 export function previewOntologyCommand(userId: string, input: unknown): OntologyCommandOutcome {
   return applyOntologyCommand(readOntologyDocument(userId), input, new Date().toISOString());
 }
-export interface OntologyCommitOptions {
-  /** Bulk callers commit several commands in a row; they schedule one graph
-   * regeneration after the final batch instead of one per command. */
-  scheduleGraphGeneration?: boolean;
+function sharedBodyStillBound(store: ReturnType<typeof loadCognitionStoreSync>, record: OntologyRecord | undefined): boolean {
+  const refs = record?.source.refs;
+  if (!refs?.length) return false;
+  const assets = store.compatibility?.records['ability-assets'];
+  return refs.some((ref) => ref.kind === 'asset'
+    && (Object.hasOwn(store.objects, ref.id) || (assets !== undefined && Object.hasOwn(assets, ref.id))));
 }
-
-export async function commitOntologyCommand(userId: string, input: unknown, sourceOverride?: OntologyCommandSourceOverride, userEditDecision?: CognitionEditDecision, options?: OntologyCommitOptions): Promise<Omit<OntologyCommandOutcome, 'document'>> {
+export async function commitOntologyCommand(userId: string, input: unknown, sourceOverride?: OntologyCommandSourceOverride, userEditDecision?: CognitionEditDecision): Promise<Omit<OntologyCommandOutcome, 'document'>> {
   let result: OntologyCommandOutcome;
   try {
     const outcome = await withCognitionTransition(userId, () => {
       const current = readOntologyDocument(userId);
+      const store = loadCognitionStoreSync(userId);
       const command = validateOntologyCommand(input);
       for (const action of command.actions) {
         if (action.intent === 'create') continue;
         if (action.intent === 'undo_command' && current.history.some(row => row.commandId === action.originalCommandId
-          && row.after.kind === 'rule' && current.records[row.after.id]?.source.refs?.some(ref => ref.kind === 'asset')))
+          && row.after.kind === 'rule' && sharedBodyStillBound(store, current.records[row.after.id])))
           throw new OntologyError('shared_body_requires_cognition', 'shared rule undo requires its cognition in the same commit');
         const rule = current.records[action.recordId];
-        if (rule?.kind === 'rule' && rule.source.refs?.some(ref => ref.kind === 'asset')
+        if (rule?.kind === 'rule' && sharedBodyStillBound(store, rule)
           && ((action.intent === 'update' && ['requirement', 'status'].some(key => Object.hasOwn(action.patch, key)))
             || ['archive', 'delete', 'restore', 'undo_command'].includes(action.intent)))
           throw new OntologyError('shared_body_requires_cognition', 'shared rule text and lifecycle must be changed with its cognition');
       }
-      const compatibility = loadCognitionStoreSync(userId).compatibility;
+      const compatibility = store.compatibility;
       if (compatibility && command.actions.some(action => action.intent !== 'create' && action.intent !== 'change' && action.intent !== 'correct')) {
         const previewOutcome = applyOntologyCommand(current, command, new Date().toISOString(), sourceOverride);
         const preview = previewOutcome.document;
@@ -61,9 +64,11 @@ export async function commitOntologyCommand(userId: string, input: unknown, sour
           if (!changed.has(record.id) && !(record.kind !== 'module' && changedModules.has(record.moduleId))) continue;
           const assetId = record.source.refs?.find(ref => ref.kind === 'asset')?.id
             ?? (record.source.kind === 'candidate' && record.source.recordId
-              ? compatibility.records.candidates[record.source.recordId]?.promotedAssetId : undefined);
+              ? compatibility.records.candidates?.[record.source.recordId]?.promotedAssetId : undefined);
           if (typeof assetId !== 'string') continue;
-          const policy = compatibility.records['ability-assets'][assetId]?.scopePolicy as RecallAbilityAssetScopePolicy | undefined;
+          // 退休后兼容表里已没有 ability-assets；范围策略改读本体对象。
+          const policy = (compatibility.records['ability-assets']?.[assetId]?.scopePolicy
+            ?? store.objects?.[assetId]?.scopePolicy) as RecallAbilityAssetScopePolicy | undefined;
           if (ontologyScopeViolations(preview, [record], policy).length)
             throw new OntologyError('formation_blocked', 'ontology edits would exceed the linked cognition scope');
         }
@@ -80,18 +85,101 @@ export async function commitOntologyCommand(userId: string, input: unknown, sour
     if (corruptRecordFor(cognitionStorePath(userId))) throw new OntologyError('store_corrupt', 'cognition store corrupt; ontology write refused');
     throw new OntologyError('commit_failed', 'ontology commit failed');
   }
-  if (!result.duplicate) {
-    notifyCognitionWrite(userId, 'ontology', 'update');
-    // Graph layout is a sidecar projection; save success never waits for the
-    // model. The generator rechecks the revision before it replaces a snapshot.
-    if (options?.scheduleGraphGeneration !== false
-      && (process.env.NODE_ENV !== 'test' || process.env.COGSEED_GRAPH_GENERATION_IN_TEST === '1')) {
-      void import('./graph-generation')
-        .then(module => module.scheduleGraphGenerationForOntologyChange(userId, result.receipt.changedIds, result.receipt.revision))
-        .catch(() => undefined);
+  if (!result.duplicate) notifyCognitionWrite(userId, 'ontology', 'update');
+  return { receipt: result.receipt, duplicate: result.duplicate };
+}
+
+/** Bounded system rollback for one committed forward command. Each record is
+ *  reverted through its own undo command; verification of history, later edits
+ *  and references stays inside applyOntologyCommand. Failures are reported,
+ *  never retried here. */
+export async function revertOntologyCommand(
+  userId: string,
+  input: { commandId: string; recordIds: readonly string[] },
+): Promise<{
+  rolledBack: string[];
+  blocked: Array<{ recordId: string; code: string; message?: string }>;
+}> {
+  if (!safeId(userId) || typeof input.commandId !== 'string' || !input.commandId.trim()
+    || !Array.isArray(input.recordIds) || !input.recordIds.length || input.recordIds.length > 50)
+    throw new OntologyError('invalid_input', 'invalid ontology revert input');
+  const recordIds = [...new Set(input.recordIds)].filter((id) => safeId(id));
+  if (!recordIds.length) throw new OntologyError('invalid_input', 'ontology revert has no eligible records');
+  const rolledBack: string[] = [];
+  const blocked: Array<{ recordId: string; code: string; message?: string }> = [];
+  for (const recordId of recordIds) {
+    try {
+      const doc = readOntologyDocument(userId);
+      const record = doc.records[recordId];
+      if (!record) throw new OntologyError('invalid_reference', 'revert target is unavailable');
+      const commandId = 'undo-kstar-' + createHash('sha256')
+        .update(`${userId}:${input.commandId}:${recordId}`).digest('hex').slice(0, 32);
+      await commitOntologyCommand(userId, {
+        commandId,
+        expectedRevision: doc.revision,
+        actions: [{
+          intent: 'undo_command',
+          recordId,
+          expectedVersion: record.version,
+          originalCommandId: input.commandId,
+          sourceLabel: 'KSTAR observation rollback',
+        }],
+      });
+      rolledBack.push(recordId);
+    } catch (error) {
+      const code = error instanceof OntologyError ? error.code : 'rollback_failed';
+      blocked.push({
+        recordId,
+        code,
+        ...(error instanceof Error ? { message: error.message.slice(0, 300) } : {}),
+      });
     }
   }
-  return { receipt: result.receipt, duplicate: result.duplicate };
+  return { rolledBack, blocked };
+}
+
+/** Strict memory stores have no entry-count cap. Clear may therefore require
+ * several <=50-action canonical commands. Apply them to one store draft so a
+ * failure never exposes a partly-cleared store. This seam only accepts the two
+ * dedicated memory assertion shapes, never shared rules or arbitrary records. */
+export async function commitOntologyMemoryClear(userId: string, input: {
+  scope: 'memory' | 'user'; expectedRevision: number; entries: Array<{ id: string; version: number }>;
+}): Promise<void> {
+  await withCognitionTransition(userId, async () => {
+    const moduleId = input.scope === 'memory' ? 'mod-shared-memory' : 'mod-personal';
+    const definitionId = input.scope === 'memory' ? 'def-shared-memory-fact' : 'def-personal-memory-note';
+    const entityId = input.scope === 'memory' ? 'ent-shared-memory' : 'ent-user';
+    if (!['memory', 'user'].includes(input.scope) || !input.entries.length
+      || input.entries.length > 25000 || new Set(input.entries.map(entry => entry.id)).size !== input.entries.length)
+      throw new OntologyError('invalid_input', 'invalid memory clear membership');
+    const outcome = await applyCognitionDeltas(userId, { kind: 'document', edit: draft => {
+      let document = draft.ontology;
+      if (!document || document.ownerId !== userId || document.revision !== input.expectedRevision)
+        throw new OntologyError('baseline_changed', 'memory ontology changed before clear');
+      for (const entry of input.entries) {
+        const record = document.records[entry.id];
+        if (!record || record.kind !== 'assertion' || record.moduleId !== moduleId
+          || record.definitionId !== definitionId || record.subjectId !== entityId
+          || record.status !== 'active' || record.access !== 'task' || record.version !== entry.version)
+          throw new OntologyError('baseline_changed', 'memory clear entry ownership changed');
+      }
+      const seed = document.revision;
+      for (let offset = 0; offset < input.entries.length; offset += 50) {
+        const actions = input.entries.slice(offset, offset + 50).map(entry => ({ intent: 'delete' as const,
+          recordId: entry.id, expectedVersion: entry.version, sourceLabel: 'memory entry clear' }));
+        const commandId = 'memory-clear-' + createHash('sha256').update(JSON.stringify([userId, input.scope, seed, actions])).digest('hex').slice(0, 32);
+        const result = applyOntologyCommand(document, { commandId, expectedRevision: document.revision, actions }, new Date().toISOString());
+        document = result.document;
+        draft.pendingJournal ??= [];
+        draft.pendingJournal.push({ key: `ontology-${result.receipt.commandId}`, line: { at: result.receipt.recordedAt, kind: 'ontology', receipt: result.receipt } });
+      }
+      if (Buffer.byteLength(JSON.stringify(document), 'utf8') > 16 * 1024 * 1024)
+        throw new OntologyError('capacity_exceeded', 'ontology document exceeds size limit');
+      draft.ontology = document;
+    } });
+    if (!outcome.ok) throw new OntologyError('commit_failed', outcome.error || 'memory clear failed');
+  });
+  notifyCognitionWrite(userId, 'ontology', 'update');
 }
 
 /**

@@ -257,3 +257,51 @@ describe('KSTAR task aggregation', () => {
     expect(nextState?.currentRequirementId).toBeUndefined();
   });
 });
+
+describe('KSTAR closing-ledger reconciliation', () => {
+  it('settles a stuck closing task whose requirements are all terminal, and leaves an unsettled one alone', async () => {
+    const store = await import('../../../../src/main/features/kstar/requirement-store');
+    const closure = await import('../../../../src/main/features/kstar/requirement-closure');
+    const aggregate = await import('../../../../src/main/features/kstar/task-aggregate');
+
+    // 悬账形态（真实数据 14 例）：话题切换/静默收口把任务置 closing，需求
+    // 后来由夜间维护关闭，任务本体永远没人落终局，且会话已无待 drain 状态。
+    const stuckTask = store.createKstarTaskRecord('user-a', { conversationId: 'cid-stuck', title: 'Stuck topic switch' });
+    const stuckRequirement = store.createKstarRequirementRecord('user-a', {
+      taskId: stuckTask.id, conversationId: 'cid-stuck', userMessageIds: ['msg-stuck'],
+      title: 'Stuck requirement', goalText: 'Stuck requirement',
+    });
+    await store.replaceKstarRequirement('user-a', { ...stuckRequirement, status: 'waiting_review' });
+    await closure.closeKstarRequirement('user-a', { requirementId: stuckRequirement.id });
+    await store.replaceKstarTask('user-a', { ...stuckTask, requirementIds: [stuckRequirement.id], status: 'closing', closeReason: 'topic_switch' });
+
+    // 对照：需求仍在 waiting_review 的 closing 任务不动，交给自动收口/夜间维护。
+    const liveTask = store.createKstarTaskRecord('user-a', { conversationId: 'cid-live', title: 'Still settling' });
+    const liveRequirement = store.createKstarRequirementRecord('user-a', {
+      taskId: liveTask.id, conversationId: 'cid-live', userMessageIds: ['msg-live'],
+      title: 'Live requirement', goalText: 'Live requirement',
+    });
+    await store.replaceKstarRequirement('user-a', { ...liveRequirement, status: 'waiting_review' });
+    await store.replaceKstarTask('user-a', { ...liveTask, requirementIds: [liveRequirement.id], status: 'closing', closeReason: 'user_complete' });
+
+    const stats = await aggregate.reconcileKstarClosingTasks('user-a');
+
+    expect(stats.settledTasks).toBe(1);
+    await expect(store.readKstarTask('user-a', stuckTask.id)).resolves.toMatchObject({ status: 'closed', candidateRunId: `kstc-${stuckTask.id}` });
+    await expect(store.readKstarTask('user-a', liveTask.id)).resolves.toMatchObject({ status: 'closing' });
+  });
+
+  it('drains a pending taskComplete state left by a path without a following turn', async () => {
+    const { store, task, requirement } = await seedClosedTask();
+    const aggregate = await import('../../../../src/main/features/kstar/task-aggregate');
+
+    const stats = await aggregate.reconcileKstarClosingTasks('user-a');
+
+    expect(stats.drainedStates).toBe(1);
+    await expect(store.readKstarTask('user-a', task.id)).resolves.toMatchObject({ status: 'closed' });
+    await expect(store.readKstarRequirement('user-a', requirement.id)).resolves.toMatchObject({ status: 'closed' });
+    const cleared = await store.readConversationTaskState('user-a', 'cid-a');
+    expect(cleared?.taskComplete).toBe(false);
+    expect(cleared?.currentTaskId).toBeUndefined();
+  });
+});

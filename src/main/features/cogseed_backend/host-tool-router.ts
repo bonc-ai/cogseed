@@ -1,4 +1,5 @@
-import { buildBoundedPreview } from '../../util/tool-result-cap';
+import * as paths from '../../paths';
+import { capToolResult } from '../../util/tool-result-cap';
 import { t } from '../../i18n';
 import { isRuntimeHostToolName, type RuntimeHostToolCall } from '../cogseed_runtime/protocol';
 import type { RuntimeHostToolHandlerContext } from '../cogseed_runtime/worker-process';
@@ -23,11 +24,6 @@ export function createCogSeedHostToolRouter(deps: CogSeedHostToolRouterDeps = {}
     cancelTask: async (userId, taskId) => (await import('./runtime-controller')).cogseedRuntimeController.cancelCogSeedTask(userId, taskId),
   });
 
-  function cap(result: CogSeedHostToolResult): CogSeedHostToolResult {
-    if (result.content.length <= 24_000) return result;
-    return { ...result, content: `${buildBoundedPreview(result.content, 5_500)}\n[host tool result truncated]` };
-  }
-
   return {
     async handle(call: RuntimeHostToolCall, context: RuntimeHostToolHandlerContext): Promise<CogSeedHostToolResult> {
       const request = context.request;
@@ -42,6 +38,13 @@ export function createCogSeedHostToolRouter(deps: CogSeedHostToolRouterDeps = {}
         readOnlyRoots: request.read_only_roots ?? [], writableRoots: request.writable_roots ?? [],
         ...(request.working_dir ? { workingDir: request.working_dir } : {}),
       };
+      // Bound to this validated invocation, never shared across requests/tools.
+      const cap = (result: CogSeedHostToolResult): CogSeedHostToolResult => capToolResult(
+        call.name, result, { state: {} }, {
+          maxInlineTokens: 6_000,
+          toolResultsDir: paths.cogseedRuntimeSessionToolResultsDir(request.user_id, request.runtime_session_id),
+        },
+      );
       const ontologyPreflight = async (toolName: string, input: Record<string, unknown>, finalPayload = false): Promise<CogSeedHostToolResult | undefined> => {
         const { readCogSeedTaskByRequestId } = await import('./task-store');
         const { readCogSeedSession } = await import('./session-store');
@@ -115,6 +118,28 @@ export function createCogSeedHostToolRouter(deps: CogSeedHostToolRouterDeps = {}
           return { content: JSON.stringify({ allowed: true }) };
         } catch { return { content: '[E_ONTOLOGY_OPERATION_PRECONDITION_UNAVAILABLE] current required conditions unavailable', isError: true }; }
       }
+      if (call.name === 'runtime_history_sources_authorize') {
+        if (context.signal?.aborted || Object.keys(call.input).length !== 1 || !Array.isArray(call.input.sources))
+          return { content: '[E_RUNTIME_HISTORY_AUTHORIZATION_REQUIRED] Invalid history source request.', isError: true };
+        try {
+          const { authorizeRuntimeHistorySources } = await import('./result-source-authorization');
+          const { runtimeKernelRequestFromProtocol } = await import('../cogseed_runtime/runtime-executor');
+          const authority = await authorizeRuntimeHistorySources(request.user_id, runtimeKernelRequestFromProtocol(request), call.input.sources);
+          return authority && !context.signal?.aborted ? { content: JSON.stringify(authority) }
+            : { content: '[E_RUNTIME_HISTORY_AUTHORIZATION_REQUIRED] Current history authority unavailable.', isError: true };
+        } catch { return { content: '[E_RUNTIME_HISTORY_AUTHORIZATION_REQUIRED] Current history authority unavailable.', isError: true }; }
+      }
+      if (call.name === 'runtime_result_source_authorize') {
+        if (context.signal?.aborted || Object.keys(call.input).length !== 1 || typeof call.input.ref !== 'string')
+          return { content: '[E_RESULT_SOURCE_RECHECK_REQUIRED] Invalid result source request.', isError: true };
+        try {
+          const { authorizeRuntimeResultSource } = await import('./result-source-authorization');
+          const { runtimeKernelRequestFromProtocol } = await import('../cogseed_runtime/runtime-executor');
+          const authority = await authorizeRuntimeResultSource(request.user_id, runtimeKernelRequestFromProtocol(request), call.input.ref);
+          return authority && !context.signal?.aborted ? { content: JSON.stringify(authority) }
+            : { content: '[E_RESULT_SOURCE_RECHECK_REQUIRED] Current source authority unavailable.', isError: true };
+        } catch { return { content: '[E_RESULT_SOURCE_RECHECK_REQUIRED] Current source authority unavailable.', isError: true }; }
+      }
       if (isTranscriptToolName(call.name)) {
         const { runTranscriptHostTool } = await import('./transcript-host-adapter');
         // Keep full text until the normal Runtime cap can spill it; the generic
@@ -129,7 +154,7 @@ export function createCogSeedHostToolRouter(deps: CogSeedHostToolRouterDeps = {}
             if (denied) throw new Error(denied.content);
           };
           const result = await runDesktopConnectorTool(request.user_id, call.name, call.input, request, context.signal,
-            call.name === 'desktop_connector_call_tool' ? beforeDispatch : undefined);
+            call.name === 'desktop_connector_call_tool' ? beforeDispatch : undefined, cap);
           if (call.name !== 'desktop_connector_call_tool') return cap(result);
           const { spillConnectorTranscript } = await import('./connector-transcript-spill');
           return cap(spillConnectorTranscript(result, scope));
@@ -232,7 +257,7 @@ export function createCogSeedHostToolRouter(deps: CogSeedHostToolRouterDeps = {}
         const { runOntologyHostTool } = await import('./ontology-host-adapter');
         return cap(await runOntologyHostTool(call.name, call.input, scope));
       }
-      if (call.name === 'ontology_task_query' || call.name === 'search_ability_assets') {
+      if (call.name === 'ontology_task_query') {
         const { runCognitionQueryHostTool } = await import('./cognition-query-host-adapter');
         return cap(await runCognitionQueryHostTool(call.name, call.input || {}, scope));
       }
@@ -243,14 +268,25 @@ export function createCogSeedHostToolRouter(deps: CogSeedHostToolRouterDeps = {}
         // per-file outcome instead of a fire-and-forget acknowledgement.
         if (call.name === 'publish_outputs') {
           const { runPublishRuntimeOutputs } = await import('./publish-runtime-outputs');
-          return cap(await runPublishRuntimeOutputs({
+          const published = await runPublishRuntimeOutputs({
             userId: request.user_id,
             requestId: request.request_id,
             runtimeSessionId: request.runtime_session_id,
             ...(request.working_dir ? { workingDir: request.working_dir } : {}),
             writableRoots: request.writable_roots ?? [],
             input: call.input,
-          }));
+          });
+          // WP8/AC-D: host-verified publish results feed milestone evidence.
+          try {
+            const parsed = JSON.parse(published.content) as { results?: Array<{ status?: string; path?: string; reason?: string }> };
+            const files = (parsed.results ?? []).filter(item => (item.status === 'added' || (item.status === 'skipped' && (item.reason === undefined || item.reason === 'exists'))) && typeof item.path === 'string')
+              .map(item => item.path as string);
+            if (files.length) {
+              const { applyMilestoneEvidence } = await import('./milestone-evidence');
+              await applyMilestoneEvidence(request.user_id, request.request_id, { files });
+            }
+          } catch { /* milestone bookkeeping never changes the tool result */ }
+          return cap(published);
         }
         // Delegation is the parent's authority. The catalog already hides it
         // from a child, but the host re-derives the grant so a worker that
@@ -312,6 +348,11 @@ export function createCogSeedHostToolRouter(deps: CogSeedHostToolRouterDeps = {}
             { ...(ids.length ? { taskIds: ids } : {}), ...(timeoutMs !== undefined ? { timeoutMs } : {}) },
             { signal: context.signal },
           );
+          // WP8/AC-D: a joined structured child is evidence for `join:<taskId>`.
+          try {
+            const { applyMilestoneEvidence } = await import('./milestone-evidence');
+            await applyMilestoneEvidence(request.user_id, request.request_id, { joinedTasks: joined.tasks });
+          } catch { /* never changes the join result */ }
           return cap({ content: JSON.stringify(joined) });
         }
         if (call.name === 'cogseed_tasks') {

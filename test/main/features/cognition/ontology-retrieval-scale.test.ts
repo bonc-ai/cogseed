@@ -8,6 +8,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+vi.mock('../../../../src/main/features/cognition/ontology/semantic-candidates', () => ({
+  rankOntologyRuleCandidates: async () => ({ candidates: [], degraded: false }),
+}));
+
 let root: string;
 let previousRoot: string | undefined;
 const userId = 'ontology-retrieval-scale-user';
@@ -129,6 +133,7 @@ function buildFixture(moduleCount: number): ScaleFixture {
 
 interface CaseResult {
   kind: string;
+  query: string;
   ms: number;
   ctxMs: number;
   moduleHit: boolean | null;
@@ -227,7 +232,7 @@ describe('ontology retrieval at scale', () => {
         const targetCitation = task.targetFactRecordId
           ? `[[ontology:${task.targetModuleId}/${task.targetFactRecordId}@1]]` : null;
         results.push({
-          kind: task.kind, ms: queryMs, ctxMs,
+          kind: task.kind, query: task.query, ms: queryMs, ctxMs,
           moduleHit: targetModuleHit, factHit: targetFactHit, ruleHit: targetRuleHit,
           factModules: factModuleIds.size,
           truncatedFacts: result.truncated.facts, truncatedRules: result.truncated.rules, truncatedModules: result.truncated.modules,
@@ -329,8 +334,8 @@ describe('ontology retrieval at scale', () => {
           const rows = grouped.get(kind) || [];
           for (const row of rows) {
             expect(row.moduleHit, `${kind} module recall`).toBe(true);
-            expect(row.factHit ?? row.ruleHit, `${kind} target recall`).toBe(true);
-            expect(row.ctxCited ?? true, `${kind} context citation`).toBe(true);
+            expect(row.factHit ?? row.ruleHit, `${kind} target recall query=${row.query}`).toBe(true);
+            expect(row.ctxCited ?? true, `${kind} context citation query=${row.query}`).toBe(true);
           }
         }
       }

@@ -2,10 +2,14 @@
  * Connector types (MCP-based).
  *
  * A connector instance = one configured MCP server connection. Same service can have multiple
- * instances (gmail-personal + gmail-work) with distinct ids. Tool calls flow through the MCP
- * client manager (`manager.ts`); the tool schema cache lives on the instance so the LLM tools[]
- * array can be assembled without waiting on a live server (cold-start instances surface a stale
- * cache; reconcile happens on first successful reconnect).
+ * instances (gmail-personal + gmail-work) with distinct ids.
+ *
+ * Connector tools are **not** flattened into the model's `tools[]`: since 2026-05 the model
+ * reaches them through the `list_connector_tools` / `call_connector_tool` umbrella meta-tools
+ * (`model/core-agent/connector-meta-tools.ts`), and `tools-adapter.ts::resolveVisibleConnectors`
+ * decides which instances those meta-tools may surface. The per-instance tool schema cache lives
+ * on the instance so `list_connector_tools` can answer without waiting on a live server
+ * (cold-start instances surface a stale cache; reconcile happens on first successful reconnect).
  */
 
 export type Transport =
@@ -30,10 +34,31 @@ export interface StreamableHttpTransport {
 }
 
 export interface ToolSchema {
-  /** Tool name as reported by the MCP server (unprefixed). */
+  /** Tool name exactly as the MCP server reported it, and exactly what
+   *  `call_connector_tool` takes back as `tool_name`. Never prefixed with the instance id. */
   name: string;
   description: string;
   input_schema: Record<string, unknown>;
+}
+
+/** Normalize legacy/cache metadata without inventing permission. Only explicit
+ * null enables all tools; missing/invalid subsets expose none, [] stays empty.
+ * An absent cache means no discovered tools. This is a read-time view, not a
+ * migration: the registry does not rewrite user data just for these defaults. */
+export function normalizeConnectorToolMetadata(value: {
+  enabled_subtools?: unknown;
+  tools_cache?: unknown;
+}): { enabled_subtools: string[] | null; tools_cache: ToolSchema[] } {
+  return {
+    enabled_subtools: value.enabled_subtools === null ? null
+      : Array.isArray(value.enabled_subtools)
+        ? value.enabled_subtools.filter((name): name is string => typeof name === 'string' && !!name.trim())
+        : [],
+    tools_cache: Array.isArray(value.tools_cache)
+      ? value.tools_cache.filter((tool): tool is ToolSchema => tool && typeof tool === 'object'
+        && typeof tool.name === 'string' && !!tool.name.trim())
+      : [],
+  };
 }
 
 /** Connector status. Every value records an outcome that actually happened — no state here is
@@ -93,8 +118,10 @@ export interface ConnectorAuthError {
 }
 
 export interface ConnectorInstance {
-  /** Stable id chosen by the user at install time (e.g. "github-personal"). Becomes the prefix on
-   *  every tool name emitted into the AgentRunner tool list: `<id>__<tool_name>`. */
+  /** Stable id chosen by the user at install time (e.g. "github-personal"). This is the
+   *  `connector_id` the model passes to `list_connector_tools` / `call_connector_tool` — it is
+   *  **not** a tool-name prefix; connector tools never enter the model's `tools[]` (see the file
+   *  header). */
   id: string;
   display_name: string;
   /** Where the instance came from. Missing/undefined = 'catalog' (pre-existing rows).
@@ -104,10 +131,11 @@ export interface ConnectorInstance {
    *  docs/plans/open-ecosystem-architecture.md §C. */
   origin?: 'catalog' | 'custom';
   transport: Transport;
-  /** Tool subset to expose. `null` = all reported tools; `string[]` = whitelist of tool names. */
+  /** Which of this connector's advertised tools the model may see. `null` = all reported tools;
+   *  `string[]` = whitelist of tool names. Applied in `resolveVisibleConnectors`. */
   enabled_subtools: string[] | null;
-  /** Last-known tool schemas; used to assemble the LLM tools[] array without waiting for live
-   *  reconnect. Refreshed on every successful `list_tools` call. */
+  /** Last-known tool schemas, served to the model by `list_connector_tools` without waiting for a
+   *  live reconnect. Refreshed on every successful `list_tools` call. */
   tools_cache: ToolSchema[];
   tools_cached_at: number;
   status: ConnectorStatus;

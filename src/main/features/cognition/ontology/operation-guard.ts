@@ -11,7 +11,7 @@ import { readOntologyDocument } from './service';
 import { ontologyModuleVisibleToTask, queryOntologyRules, type OntologyTaskScopeContext } from './query';
 import { OntologyError, type OntologyCondition, type OntologyDocument, type OntologyRule } from './model';
 import { assessOntologySources } from './source-admission';
-import type { AssetRuntimeContext } from '../../recall/formal-assets/runtime';
+import type { AssetRuntimeContext } from '../../cognition/runtime-eligibility';
 
 export interface OntologyMarkdownWriteInput {
   operation: 'write_file' | 'edit_file'; path: string; content: string;

@@ -184,6 +184,41 @@ describe('file_indexer › readRange on text', () => {
     expect(r.content).toBe('');
     expect(r.range).toEqual({ charStart: 5, charEnd: 5 });
   });
+
+  it.each([
+    { name: 'growth with default full range', before: 'abc', after: 'abcdef中文', options: {}, start: 0, end: 8 },
+    { name: 'growth with explicit prefix', before: 'abc', after: 'abcdef', options: { charEnd: 3 }, start: 0, end: 3 },
+    { name: 'shrink with clamped empty tail', before: 'abcdefgh', after: 'xy', options: { charStart: 4, charEnd: 99 }, start: 2, end: 2 },
+  ])('SPEC r1 snapshot $name uses actual body for digest/total/range/content', async ({ before, after, options, start, end }) => {
+    const m = await loadMod();
+    const { createHash } = await import('node:crypto');
+    const { createRequire, syncBuiltinESMExports } = await import('node:module');
+    const mutableFs = createRequire(import.meta.url)('node:fs') as typeof fs;
+    const abs = writeWorkspaceFile('racy-body.md', before);
+    const realRead = fs.readFileSync;
+    let sourceReads = 0;
+    const spy = vi.spyOn(mutableFs, 'readFileSync').mockImplementation(((file, opts) => {
+      const body = realRead(file, opts);
+      if (file === abs && ++sourceReads === 1) {
+        // Mutate after metadata's source read, before readRange's later body
+        // read across its ensureFresh await; never mutate in the callback.
+        fs.writeFileSync(abs, after);
+      }
+      return body;
+    }) as typeof fs.readFileSync);
+    syncBuiltinESMExports();
+    try {
+      const result = await m.readRange(UID, abs, options);
+      expect(sourceReads).toBe(2);
+      expect(result).toMatchObject({
+        content: after.slice(start, end), meta: { totalChars: after.length },
+        sourceHash: `sha256:${createHash('sha256').update(after).digest('hex')}`,
+        range: { charStart: start, charEnd: end },
+      });
+      expect(result.content.length).toBe(result.range.charEnd - result.range.charStart);
+      if ('charEnd' in options) expect(result.range.charEnd).toBeLessThanOrEqual(result.meta.totalChars!);
+    } finally { spy.mockRestore(); syncBuiltinESMExports(); }
+  });
 });
 
 describe('file_indexer › readRange on pdf/docx', () => {

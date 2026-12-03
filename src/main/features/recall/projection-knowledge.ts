@@ -6,7 +6,7 @@ import { userMemoryFile, userProfileFile } from '../../paths';
 import { loadOntologyRules } from './ontology-rules';
 import { loadOntologyTaxonomy } from './ontology-taxonomy';
 import { normalizeCognitionSourceRefs } from './source-service';
-import { readAbilityAsset } from './asset-service';
+import { readKnowledgeRecord } from '../cognition/knowledge-service';
 import type { RecallAbilityAssetRecord } from './candidate-service';
 import { readGroups, listGroupFields, isStaleAsOf } from '../personal_ontology_groups';
 import { readLiveConflicts } from './ontology-conflicts';
@@ -294,7 +294,7 @@ export async function loadCommittedProjectionKnowledge(
   const assetSnapshot = new Map<string, RecallAbilityAssetRecord>();
   for (const assetId of projection.assetIds.slice(0, MAX_ASSETS)) {
     try {
-      assetSnapshot.set(assetId, await readAbilityAsset(userId, assetId));
+      assetSnapshot.set(assetId, await readKnowledgeRecord(userId, assetId));
     } catch {
       // 快照缺席交给 validate 的回退读取判定，不在预读层另行分类。
     }
@@ -306,7 +306,7 @@ export async function loadCommittedProjectionKnowledge(
     // 仍有效且版本一致的子集，避免同一投影中的单条暂停使其他资产也不可用。
     if (!Object.prototype.hasOwnProperty.call(assetVersions, assetId)) continue;
     // 快照命中是常态；miss（预读瞬时失败而 validate 回退成功）罕见，才回退直读。
-    assets.push(assetSnapshot.get(assetId) ?? await readAbilityAsset(userId, assetId));
+    assets.push(assetSnapshot.get(assetId) ?? await readKnowledgeRecord(userId, assetId));
   }
   const completeAssets: WorldModelAbilityAsset[] = assets.map((asset) => ({
     id: asset.id,

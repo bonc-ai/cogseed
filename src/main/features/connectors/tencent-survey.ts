@@ -3,6 +3,7 @@
  * serializes tools, refresh and removal; disconnect aborts device authorization before waiting.
  * Token-bearing fields use registry.secrets_enc. No refresh/revoke endpoint is assumed.
  */
+import { dispatchWithUnconfirmedOutcome, ToolExecutionUnconfirmedError } from '../tool-execution-contract';
 import { Mutex } from 'async-mutex';
 import { McpConnection } from './mcp-client';
 import * as registry from './registry';
@@ -101,7 +102,7 @@ export async function removeTencentSurvey(uid: string): Promise<boolean> {
   cancelTencentSurveyAuth(uid);
   return lock(uid).runExclusive(async () => { await close(uid); return registry.remove(uid, ID); });
 }
-export async function callTencentSurvey(uid: string, name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
+export async function callTencentSurvey(uid: string, name: string, args: Record<string, unknown>, signal?: AbortSignal, beforeDispatch?: () => Promise<void>, onDispatched?: () => void): Promise<unknown> {
   return lock(uid).runExclusive(async () => {
     signal?.throwIfAborted();
     let inst = registry.load(uid).connections[ID];
@@ -112,16 +113,26 @@ export async function callTencentSurvey(uid: string, name: string, args: Record<
     if (!conn || inst.status.kind !== 'connected') throw surveyError('survey_not_connected');
     if (!inst.tools_cache.some(t => t.name === name)) throw surveyError('survey_tool_disabled');
     signal?.throwIfAborted();
+    await beforeDispatch?.();
+    signal?.throwIfAborted();
+    if (!conn.isConnected) throw surveyError('survey_not_connected');
     try {
-      const result = await conn.callTool(name, args, { signal }) as { isError?: boolean; content?: Array<{ text?: string }> };
+      const result = await dispatchWithUnconfirmedOutcome(() => conn.callTool(name, args, { signal }), onDispatched) as { isError?: boolean; content?: Array<{ text?: string }> };
       if (result.isError && errorCode(result.content?.map(c => c.text || '').join('\n')) === 'survey_reauthorize') throw surveyError('survey_reauthorize');
       return result; // Business errors keep their schema guidance; never retry non-idempotent writes.
     } catch (err) {
-      await close(uid);
-      if (signal?.aborted) throw surveyError('user_cancelled');
-      const code = errorCode(err);
-      await registry.update(uid, ID, cur => ({ ...cur, tools_cache: [],
-        status: { kind: 'error', message: code, at: Date.now() }, updated_at: new Date().toISOString() }));
+      const code = signal?.aborted ? 'user_cancelled' : errorCode(err);
+      try {
+        await close(uid);
+        if (!signal?.aborted) await registry.update(uid, ID, cur => ({ ...cur, tools_cache: [],
+          status: { kind: 'error', message: code, at: Date.now() }, updated_at: new Date().toISOString() }));
+      } catch (cleanupError) {
+        if (!(err instanceof ToolExecutionUnconfirmedError)) throw cleanupError;
+      }
+      if (err instanceof ToolExecutionUnconfirmedError) {
+        err.message = code;
+        throw err;
+      }
       throw surveyError(code);
     }
   });

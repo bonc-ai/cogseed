@@ -11,7 +11,7 @@
  * raw payloads.
  */
 
-import type { SignalInput, SkillSystem, SkillInvokeTrigger } from '../types';
+import type { SignalInput, SkillSystem, SkillInvokeTrigger, SkillBodyReadEvidence } from '../types';
 import { EXTRACTOR_VERSION } from '../types';
 
 // ── retry / skip ────────────────────────────────────────────────────────
@@ -147,6 +147,7 @@ export function buildSkillAdvertisedSignal(args: {
   system: SkillSystem;
   skill_ids: string[];
   msg_ids?: string[];
+  task_run_id?: string;
 }): SignalInput {
   return {
     type: 'skill_advertised',
@@ -154,6 +155,7 @@ export function buildSkillAdvertisedSignal(args: {
     cid: args.cid,
     aid: args.aid,
     turn_id: args.turn_id,
+    ...(args.task_run_id ? { task_run_id: args.task_run_id } : {}),
     context_ref: { msg_ids: args.msg_ids || [] },
     extractor_version: EXTRACTOR_VERSION.skill_attribution,
     delta: { system: args.system, skill_ids: args.skill_ids.slice() },
@@ -174,6 +176,8 @@ export function buildSkillIneffectiveSignal(args: {
   skill_id: string;
   error_excerpt: string;
   msg_ids?: string[];
+  task_run_id?: string;
+  skill_version?: string;
 }): SignalInput {
   return {
     type: 'skill_ineffective',
@@ -181,9 +185,14 @@ export function buildSkillIneffectiveSignal(args: {
     cid: args.cid,
     aid: args.aid,
     turn_id: args.turn_id,
+    ...(args.task_run_id ? { task_run_id: args.task_run_id } : {}),
     context_ref: { msg_ids: args.msg_ids || [] },
     extractor_version: EXTRACTOR_VERSION.skill_attribution,
-    delta: { system: args.system, skill_id: args.skill_id },
+    delta: {
+      system: args.system,
+      skill_id: args.skill_id,
+      ...(args.skill_version ? { skill_version: args.skill_version } : {}),
+    },
     metadata: {
       error_excerpt: args.error_excerpt.slice(0, 200),
       error_kind: 'permanent',
@@ -191,9 +200,10 @@ export function buildSkillIneffectiveSignal(args: {
   };
 }
 
-/** Emitted when the agent's `read_file` resolves to a SKILL.md path inside
- *  one of the three skill roots. Same turn can produce multiple invoked
- *  signals for distinct skills; consumers de-dup by (turn_id, system, skill_id). */
+/** Emitted for read_file delivery or observational bash_path reach inside
+ *  one of the three skill roots. Dedup by (turn_id, system, skill_id, trigger);
+ *  only read_file carries historical body digest/range evidence. A shell path
+ *  reference never establishes that the model received the skill body. */
 export function buildSkillInvokedSignal(args: {
   cid: string;
   aid: string | null;
@@ -201,7 +211,10 @@ export function buildSkillInvokedSignal(args: {
   system: SkillSystem;
   skill_id: string;
   trigger: SkillInvokeTrigger;
+  reads?: SkillBodyReadEvidence[];
   msg_ids?: string[];
+  task_run_id?: string;
+  skill_version?: string;
 }): SignalInput {
   return {
     type: 'skill_invoked',
@@ -209,9 +222,17 @@ export function buildSkillInvokedSignal(args: {
     cid: args.cid,
     aid: args.aid,
     turn_id: args.turn_id,
+    ...(args.task_run_id ? { task_run_id: args.task_run_id } : {}),
     context_ref: { msg_ids: args.msg_ids || [] },
     extractor_version: EXTRACTOR_VERSION.skill_attribution,
-    delta: { system: args.system, skill_id: args.skill_id, trigger: args.trigger },
+    delta: {
+      system: args.system,
+      skill_id: args.skill_id,
+      trigger: args.trigger,
+      ...(args.skill_version ? { skill_version: args.skill_version } : {}),
+      ...(args.trigger === 'read_file' && args.reads?.length
+        ? { reads: args.reads.map(read => ({ ...read, range: { ...read.range } })) } : {}),
+    },
   };
 }
 

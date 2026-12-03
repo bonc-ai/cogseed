@@ -16,7 +16,7 @@ import * as fsp from 'node:fs/promises';
 import * as path from 'node:path';
 import * as crypto from 'node:crypto';
 import { createLogger } from '../logger';
-import { projectMetaFile, userCloudRoot, userRecycleDir, userSyncRecycleDir } from '../paths';
+import { projectMetaFile, spaceContentDir, spaceMetaFile, userCloudRoot, userRecycleDir, userSyncRecycleDir } from '../paths';
 import {
   cloudRelForAbs,
   conversationMessageReadFile,
@@ -542,11 +542,22 @@ function compactDetail(parts: Array<string | undefined | null>): string | undefi
   return text || undefined;
 }
 
-async function readTextIfSmall(file: string): Promise<string | null> {
+async function readTextIfSmall(file: string, allowPrefix = false): Promise<string | null> {
   try {
     const st = await fsp.stat(file);
-    if (!st.isFile() || st.size > MAX_DISPLAY_TEXT_BYTES) return null;
-    return await fsp.readFile(file, 'utf-8');
+    if (!st.isFile()) return null;
+    if (st.size <= MAX_DISPLAY_TEXT_BYTES) return await fsp.readFile(file, 'utf-8');
+    if (!allowPrefix) return null;
+    // A large conversation can still have a title in its first few records.
+    // Bound the read; the JSONL parser below ignores an incomplete final line.
+    const handle = await fsp.open(file, 'r');
+    try {
+      const buffer = Buffer.alloc(MAX_DISPLAY_TEXT_BYTES);
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+      return buffer.subarray(0, bytesRead).toString('utf8');
+    } finally {
+      await handle.close();
+    }
   } catch {
     return null;
   }
@@ -562,30 +573,42 @@ function parseJsonText(text: string | null): Record<string, any> | null {
   }
 }
 
-async function readRecycleText(uid: string, batchId: string | undefined, relPath: string): Promise<string | null> {
+// Listing legacy batches may consult only their archived snapshot. Creation and
+// delete previews retain the existing live-file fallback for related resources.
+type DisplaySource = string | { archiveId: string } | undefined;
+
+async function readRecycleText(uid: string, batchId: DisplaySource, relPath: string, allowPrefix = false): Promise<string | null> {
   if (!batchId || !isSafeCloudRelPath(relPath)) return null;
   try {
-    return await readTextIfSmall(recycleFileAbs(uid, batchId, relPath));
+    const id = typeof batchId === 'string' ? batchId : batchId.archiveId;
+    const file = recycleFileAbs(uid, id, relPath);
+    if (typeof batchId === 'object') {
+      const root = await fsp.realpath(path.join(batchDir(uid, id), FILES_DIR));
+      const relative = path.relative(root, await fsp.realpath(file));
+      if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) return null;
+    }
+    return await readTextIfSmall(file, allowPrefix);
   } catch {
     return null;
   }
 }
 
-async function readCloudText(uid: string, relPath: string): Promise<string | null> {
+async function readCloudText(uid: string, relPath: string, allowPrefix = false): Promise<string | null> {
   if (!isSafeCloudRelPath(relPath)) return null;
   try {
-    return await readTextIfSmall(resolveCloudRelPath(userCloudRoot(uid), relPath));
+    return await readTextIfSmall(resolveCloudRelPath(userCloudRoot(uid), relPath), allowPrefix);
   } catch {
     return null;
   }
 }
 
-async function readDisplayText(uid: string, batchId: string | undefined, relPath: string): Promise<string | null> {
-  return await readRecycleText(uid, batchId, relPath)
-    ?? await readCloudText(uid, relPath);
+async function readDisplayText(uid: string, batchId: DisplaySource, relPath: string, allowPrefix = false): Promise<string | null> {
+  const archived = await readRecycleText(uid, batchId, relPath, allowPrefix);
+  if (archived !== null || typeof batchId === 'object') return archived;
+  return readCloudText(uid, relPath, allowPrefix);
 }
 
-async function readDisplayJson(uid: string, batchId: string | undefined, relPath: string): Promise<Record<string, any> | null> {
+async function readDisplayJson(uid: string, batchId: DisplaySource, relPath: string): Promise<Record<string, any> | null> {
   return parseJsonText(await readDisplayText(uid, batchId, relPath));
 }
 
@@ -617,11 +640,12 @@ function metadataProjectTitle(metadata: SyncRecycleMetadata | undefined, pid: st
   return titleFromJson(row, ['name', 'title']);
 }
 
-async function chatJsonlTitle(uid: string, batchId: string | undefined, cid: string, pid?: string): Promise<string> {
+async function chatJsonlTitle(uid: string, batchId: DisplaySource, cid: string, pid?: string): Promise<string> {
   const text = await readDisplayText(
     uid,
     batchId,
     pid ? `cloud/projects/${pid}/chats/${cid}.jsonl` : `cloud/chats/${cid}.jsonl`,
+    true,
   );
   if (!text) return '';
   let firstUserText = '';
@@ -642,7 +666,7 @@ async function chatJsonlTitle(uid: string, batchId: string | undefined, cid: str
 
 async function conversationTitle(
   uid: string,
-  batchId: string | undefined,
+  batchId: DisplaySource,
   metadata: SyncRecycleMetadata | undefined,
   cid: string,
   pid?: string,
@@ -662,7 +686,7 @@ async function conversationTitle(
 
 async function projectTitle(
   uid: string,
-  batchId: string | undefined,
+  batchId: DisplaySource,
   metadata: SyncRecycleMetadata | undefined,
   pid: string,
 ): Promise<string> {
@@ -672,7 +696,7 @@ async function projectTitle(
     || pid;
 }
 
-async function autoTaskTitle(uid: string, batchId: string | undefined, taskId: string, pid?: string): Promise<string> {
+async function autoTaskTitle(uid: string, batchId: DisplaySource, taskId: string, pid?: string): Promise<string> {
   if (!taskId) return '';
   const cfg = await readDisplayJson(
     uid,
@@ -684,25 +708,25 @@ async function autoTaskTitle(uid: string, batchId: string | undefined, taskId: s
     || taskId;
 }
 
-async function agentTitle(uid: string, batchId: string | undefined, agentId: string): Promise<string> {
+async function agentTitle(uid: string, batchId: DisplaySource, agentId: string): Promise<string> {
   if (!agentId) return '';
   const obj = await readDisplayJson(uid, batchId, `cloud/agents/${agentId}/agent.json`);
   return titleFromJson(obj, ['name']) || agentId;
 }
 
-async function skillTitle(uid: string, batchId: string | undefined, skillId: string): Promise<string> {
+async function skillTitle(uid: string, batchId: DisplaySource, skillId: string): Promise<string> {
   if (!skillId) return '';
   const md = await readDisplayText(uid, batchId, `cloud/skills/${skillId}/SKILL.md`);
   return parseSkillName(md, skillId);
 }
 
-async function savedAppTitle(uid: string, batchId: string | undefined, appId: string): Promise<string> {
+async function savedAppTitle(uid: string, batchId: DisplaySource, appId: string): Promise<string> {
   if (!appId) return '';
   const obj = await readDisplayJson(uid, batchId, `cloud/saved_apps/${appId}/__cogseed-meta.json`);
   return titleFromJson(obj, ['title']) || appId;
 }
 
-async function artifactTitle(uid: string, batchId: string | undefined, cid: string, artifactId: string, pid?: string): Promise<string> {
+async function artifactTitle(uid: string, batchId: DisplaySource, cid: string, artifactId: string, pid?: string): Promise<string> {
   if (!cid || !artifactId) return '';
   const obj = await readDisplayJson(
     uid,
@@ -795,7 +819,7 @@ function collapseDisplayItems(items: RecycleDisplayItem[]): RecycleDisplayItem[]
 
 async function buildRecycleDisplayItems(
   uid: string,
-  batchId: string | undefined,
+  batchId: DisplaySource,
   items: SyncRecycleItem[],
   metadata: SyncRecycleMetadata | undefined,
   kind?: RecycleKind,
@@ -1526,6 +1550,14 @@ function normalizeBatch(raw: any): SyncRecycleBatch | null {
   };
 }
 
+// Older batches sometimes persisted a filename/id as though it were a title.
+// Refresh only those placeholders; keep genuine saved display titles intact.
+function isLegacyDisplayPlaceholder(item: RecycleDisplayItem): boolean {
+  if (item.category !== 'conversation' && item.category !== 'auto_task') return false;
+  return item.title === item.id
+    || Boolean(item.path && item.title === basenameFromRelPath(item.path));
+}
+
 async function readBatch(uid: string, batchId: string): Promise<SyncRecycleBatch | null> {
   try {
     const raw = JSON.parse(await fsp.readFile(batchMetaFile(uid, batchId), 'utf-8'));
@@ -1538,16 +1570,36 @@ async function readBatch(uid: string, batchId: string): Promise<SyncRecycleBatch
       });
       return null;
     }
-    if (batch.kind === 'project' || !batch.display_items?.length) {
+    if (batch.kind === 'project' || !batch.display_items?.length
+        || batch.display_items.some(isLegacyDisplayPlaceholder)) {
+      // Response-only enrichment from the saved snapshot. A deleted path may
+      // have been reused in cloud storage, so live content is not historical evidence.
       const displayItems = await buildRecycleDisplayItems(
         uid,
-        batch.id,
+        { archiveId: batchId },
         batch.items,
         batch.metadata,
         batch.kind,
         batch.label,
       );
-      if (displayItems.length) batch.display_items = displayItems;
+      if (displayItems.length) {
+        batch.display_items = batch.kind === 'project' || !batch.display_items?.length
+          ? displayItems
+          : batch.display_items.map((item) => {
+            if (!isLegacyDisplayPlaceholder(item)) return item;
+            return displayItems.find((candidate) => (
+              (item.path && candidate.path === item.path)
+              || (item.id && candidate.id === item.id && candidate.category === item.category)
+            )) || item;
+          });
+      }
+    }
+    // A legacy derived batch heading must not hide a now-resolved item title.
+    // Explicit labels are user-owned and retain their existing precedence.
+    if (batch.display_title
+        && batch.items.some((item) => basenameFromRelPath(item.path) === batch.display_title)
+        && batch.display_items?.some((item) => item.title !== batch.display_title && !isLegacyDisplayPlaceholder(item))) {
+      delete batch.display_title;
     }
     return batch;
   } catch (err: any) {
@@ -1811,6 +1863,30 @@ export async function createAppRecycleBatchForCloudEntry(
   kind: RecycleKind = 'other',
 ): Promise<SyncRecycleBatch | null> {
   return createAppRecycleBatch(uid, [relPath], { kind });
+}
+
+/** 工作空间知识库删除前的整库归档：空间元数据（<sid>.json / origin）+ 内容目录
+ *  （contexts/chats/MEMORY 等全部文件）进入同一批次，恢复时原位回拷即可让空间
+ *  重新出现在列表；选中后索引 reconcile 会自动重建向量索引。 */
+export async function createAppRecycleBatchForSpace(
+  uid: string,
+  spaceId: string,
+): Promise<SyncRecycleBatch | null> {
+  if (!safeId(spaceId)) return null;
+  const rels = [
+    cloudRelForAbs(uid, spaceMetaFile(uid, spaceId)),
+    // 说明：spaces 私有的 *.origin.json（空间来源辅助信息）不归档，
+    // 元数据 json + 内容目录已覆盖恢复空间身份与全部内容所需。
+    cloudRelForAbs(uid, spaceContentDir(uid, spaceId)),
+  ];
+  // 回收站展示标签：优先用空间元数据里的名称
+  let label = spaceId;
+  try {
+    const raw = await fsp.readFile(spaceMetaFile(uid, spaceId), 'utf8');
+    const meta = JSON.parse(raw);
+    if (meta && typeof meta.name === 'string' && meta.name.trim()) label = meta.name.trim();
+  } catch { /* 元数据缺失：用 sid 作标签 */ }
+  return createAppRecycleBatch(uid, rels, { kind: 'workspace', label });
 }
 
 export async function createAppRecycleBatchForAgent(

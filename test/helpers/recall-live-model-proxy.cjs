@@ -89,7 +89,7 @@ req('tsx/esm/api').register();
   const modelCandidates = await resolveRecallCaptureModelCandidates(uid, settings.modelCandidates);
   let response, toolCalls = [];
   if (input.tools !== undefined) {
-    const allowed = new Set(['read_ability_asset', 'cognition_ontology_query', 'edit_cognition', 'search_ability_assets']);
+    const allowed = new Set(['cognition_ontology_query', 'edit_cognition', 'search_ability_assets']);
     if (!Array.isArray(input.tools) || !input.tools.length || input.tools.length > 4
       || new Set(input.tools.map(tool => tool.name)).size !== input.tools.length
       || input.tools.some(tool => !allowed.has(tool.name) || typeof tool.description !== 'string' || !tool.inputSchema || typeof tool.inputSchema !== 'object')) throw new Error('invalid native tool relay');

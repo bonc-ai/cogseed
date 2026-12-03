@@ -1,11 +1,17 @@
 import { describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
+
+/** 私仓维护的渲染层结构登记表；开源快照不导出 `docs/`，缺失时跳过登记断言。 */
+const STRUCTURAL_REGISTRY = path.resolve(__dirname, '../../docs/renderer-structural-registry.md');
 import * as path from 'node:path';
 // 渲染层统一 Markdown 管线（index.html 在 kb-workbench 之前加载 utils.js）。
 // 这里注入真函数而不是替身，保证 chip/标题断言跑在真管线上。
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const { renderMarkdown: realRenderMarkdown } = require('../../src/renderer/modules/utils.js') as {
   renderMarkdown: (md: string) => string;
+};
+const { uiEmptyState: realUiEmptyState } = require('../../src/renderer/modules/ui-empty.js') as {
+  uiEmptyState: (options: any) => string;
 };
 import * as vm from 'node:vm';
 
@@ -82,8 +88,15 @@ function fakeEl(id: string) {
 function fakeCreatedEl() {
   const el = fakeEl('');
   const child = fakeEl('__child__');
-  el.querySelector = vi.fn(() => child);
-  return { el, child };
+  let pickerList: any = null;
+  el.querySelector = vi.fn((selector: string) => {
+    if (selector === '.kb-library-picker-list') {
+      if (!pickerList) pickerList = fakeEl('kb-library-picker-list');
+      return pickerList;
+    }
+    return child;
+  });
+  return { el, child, get pickerList() { return pickerList; } };
 }
 
 const TREE = [
@@ -128,7 +141,7 @@ const MINDMAP_ROOT = {
   ],
 };
 
-function loadScript(options: { narrow?: boolean; width?: number; height?: number; storage?: Record<string, string>; mindmapRoot?: unknown; extraGlobals?: Record<string, unknown> } = {}) {
+function loadScript(options: { narrow?: boolean; width?: number; height?: number; storage?: Record<string, string>; mindmapRoot?: unknown; tree?: unknown; spaces?: unknown; spaceFiles?: unknown[]; contextsTreeError?: boolean; libMeta?: Record<string, unknown>; extraGlobals?: Record<string, unknown> } = {}) {
   const source = fs.readFileSync(path.join(__dirname, '../../src/renderer/modules/kb-workbench.js'), 'utf8').replace(/\r\n/g, '\n');
   const els: Record<string, any> = {};
   const created: any[] = [];
@@ -175,13 +188,17 @@ function loadScript(options: { narrow?: boolean; width?: number; height?: number
       matches: Boolean(options.narrow),
       addEventListener: vi.fn(),
     })),
-    t: vi.fn((key: string) => ({
-      'kb.workbench.external_feishu': '飞书 Wiki',
-      'kb.workbench.external_source': '外部来源',
-      'kb.workbench.group_external': '外部来源',
-      'kb.workbench.group_personal': '个人知识库',
-      'kb.workbench.group_shared': '待开发',
-    } as Record<string, string>)[key] || key),
+    t: vi.fn((key: string, vars?: Record<string, unknown>) => {
+      const raw = ({
+        'kb.workbench.external_feishu': '飞书 Wiki',
+        'kb.workbench.external_source': '外部来源',
+        'kb.workbench.group_external': '外部来源',
+        'kb.workbench.group_personal': '个人知识库',
+        'kb.workbench.group_shared': '工作空间知识库',
+        'kb.workbench.selection_count': '已选择 {count} 个文件',
+      } as Record<string, string>)[key] || key;
+      return String(raw).replace(/\{([a-zA-Z0-9_]+)\}/g, (_m, name) => String(vars?.[name] ?? ''));
+    }),
     uiToast: vi.fn(),
     uiPrompt: vi.fn(() => Promise.resolve(null)),
     // 「去设置管理模型」的官方跳转缝（boot.js 暴露的 setView + settings_tabs 暴露的
@@ -197,10 +214,15 @@ function loadScript(options: { narrow?: boolean; width?: number; height?: number
     uiIconButton: (o: any) => `<button type="button" class="ui-icon-button ${o.className || ''}"${o.disabled ? ' disabled' : ''} aria-label="${o.label}"${renderStubAttrs(o.attrs)}></button>`,
     uiInput: (o: any) => `<input class="form-input ui-control ui-input ${o.className || ''}" id="${o.id || ''}" type="${o.type || 'text'}" value="${o.value || ''}"${o.disabled ? ' disabled' : ''}${renderStubAttrs(o.attrs)} />`,
     uiTextarea: (o: any) => `<textarea class="form-input ui-control ui-textarea ${o.className || ''}" id="${o.id || ''}"${o.placeholder ? ` placeholder="${o.placeholder}"` : ''}>${o.value || ''}</textarea>`,
+    uiCheckbox: (o: any) => `<input class="ui-checkbox ${o.className || ''}" id="${o.id}" type="checkbox" aria-label="${o.label}"${o.checked ? ' checked' : ''}${renderStubAttrs(o.attrs)} />`,
+    uiConfirmDanger: vi.fn(async () => true),
     uiEmptyState: (options: any) => `<section class="ui-empty-state ui-empty-state--${String(options.kind || 'quiet')}"><h3>${String(options.title || '')}</h3>${options.hint ? `<p>${String(options.hint)}</p>` : ''}${options.action ? `<button id="${String(options.action.attrs?.id || '')}">${String(options.action.label || '')}</button>` : ''}</section>`,
     cogseed: {
       invoke: vi.fn(async (ch: string) => {
-        if (ch === 'contexts.tree') return { tree: TREE };
+        if (ch === 'contexts.tree') {
+          if (options.contextsTreeError) throw new Error('tree unavailable');
+          return { tree: options.tree ?? TREE };
+        }
         if (ch === 'kb.status') return { files: KB_FILES };
         if (ch === 'contexts.mkdir') return { ok: true };
         if (ch === 'contexts.pickAndUpload') return { ok: true };
@@ -211,10 +233,13 @@ function loadScript(options: { narrow?: boolean; width?: number; height?: number
           ] };
         }
         if (ch === 'spaces.list') {
-          return { spaces: [{ space_id: 'sp1', name: '团队空间' }] };
+          return { spaces: options.spaces ?? [{ space_id: 'sp1', name: '团队空间' }] };
+        }
+        if (ch === 'contexts.getLibMeta') {
+          return { ok: true, ...(options.libMeta ?? {}) };
         }
         if (ch === 'spaces.files.status') {
-          return { files: [
+          return { files: options.spaceFiles ?? [
             { name: '白皮书.pdf', path: '白皮书.pdf', kind: 'pdf', status: 'ready', chunks: 3, bytes: 5, mtime: 1 },
           ] };
         }
@@ -253,6 +278,7 @@ function loadScript(options: { narrow?: boolean; width?: number; height?: number
     uiTextarea: windowMock.uiTextarea,
     uiToast: windowMock.uiToast,
     uiPrompt: windowMock.uiPrompt,
+    uiConfirmDanger: windowMock.uiConfirmDanger,
     document: documentMock,
     window: windowMock,
     localStorage: localStorageMock,
@@ -265,6 +291,8 @@ function loadScript(options: { narrow?: boolean; width?: number; height?: number
   vm.runInContext(source, context, { filename: 'kb-workbench.js' });
   return { context, els, windowMock, created, localStorage: localStorageMock, winHandlers };
 }
+
+
 
 describe('KB workbench (S1 skeleton)', () => {
   it('opens file rows in the real source viewer instead of the S2 placeholder toast', () => {
@@ -326,13 +354,449 @@ describe('KB workbench (S1 skeleton)', () => {
     });
     expect(els['kb-wb-tree'].innerHTML).toContain('挑战资料');
     expect(els['kb-wb-tree'].innerHTML).toContain('个人知识库');
-    // 共享知识库已暂停：库树里的这个**分组标签**统一标"待开发"（9.17 会议 P1）
-    expect(els['kb-wb-tree'].innerHTML).toMatch(/kb-tree-group-name">待开发</);
+    // 工作空间知识库：分组标签不再使用"待开发"，语义对齐空间/情境空间
+    expect(els['kb-wb-tree'].innerHTML).toMatch(/kb-tree-group-name">工作空间知识库</);
     // 注：分组右侧的「+ 创建共享知识库」按钮本轮不动（它是动作入口，不在本次两条 P1 范围内）
     expect(els['kb-wb-tree'].innerHTML).toContain('外部来源');
     expect(els['kb-wb-tree'].innerHTML).toContain('飞书 Wiki');
     expect(els['kb-wb-tree'].innerHTML).not.toContain('data-kb-lib="external"');
     expect(els['kb-wb-tree'].innerHTML).not.toContain('订阅知识库');
+  });
+
+  it('renders file dates with the localized month and day', async () => {
+    const mtime = Math.floor(new Date(2026, 10, 27, 12, 0, 0).getTime() / 1000);
+    const { windowMock, els } = loadScript({
+      tree: [{
+        name: '日期库', path: '日期库', type: 'dir',
+        children: [{ name: '日期文档.pdf', path: '日期库/日期文档.pdf', type: 'file', bytes: 10, mtime }],
+      }],
+    });
+    windowMock.t = vi.fn((key: string, vars?: Record<string, unknown>) => (
+      key === 'kb.workbench.file_date_md'
+        ? `${vars?.month} 月 ${vars?.day} 日`
+        : key
+    ));
+    windowMock.renderKbWorkbench();
+    await vi.waitFor(() => {
+      expect(els['kb-wb-files'].innerHTML).toContain('11 月 27 日');
+    });
+    expect(els['kb-wb-files'].innerHTML).not.toContain('>11/27<');
+  });
+
+  it('opens the picker during the first workbench render when requested', async () => {
+    const { windowMock, created } = loadScript();
+    windowMock.renderKbWorkbench({ openLibraryPicker: true });
+    await vi.waitFor(() => {
+      const picker = created.find((item: any) => item.el.className === 'ui-modal-overlay kb-library-picker-overlay');
+      expect(picker?.el.innerHTML).toContain('选择知识库');
+    });
+    const picker = created.find((item: any) => item.el.className === 'ui-modal-overlay kb-library-picker-overlay')!;
+    await vi.waitFor(() => {
+      expect(picker.pickerList.innerHTML).toContain('data-kb-picker-lib="班级建设资料"');
+    });
+  });
+
+  it('opens the library picker with personal libraries but not external or shared libraries', async () => {
+    const { windowMock, els, created } = loadScript();
+    windowMock.renderKbWorkbench();
+    await vi.waitFor(() => expect(els['kb-wb-lib-name'].textContent).toBe('班级建设资料'));
+
+    const overlay = windowMock.openKbLibraryPicker();
+    const list = created[created.length - 1].pickerList;
+    expect(overlay.className).toBe('ui-modal-overlay kb-library-picker-overlay');
+    expect(overlay.innerHTML).toContain('选择知识库');
+    expect(overlay.innerHTML).toContain('新建个人知识库');
+    expect(overlay.innerHTML).toContain('选择旧的个人知识库');
+    await vi.waitFor(() => {
+      expect(list.innerHTML).toContain('data-kb-picker-lib="班级建设资料"');
+      expect(list.innerHTML).toContain('data-kb-picker-lib="挑战资料"');
+    });
+    expect(list.innerHTML).not.toContain('data-kb-picker-lib="external"');
+    expect(list.innerHTML).not.toContain('data-kb-picker-lib="external/feishu-wiki"');
+    expect(overlay.innerHTML).not.toContain('data-kb-picker-space');
+    expect(overlay.hidden).toBe(false);
+  });
+
+  it('selects an existing personal library and closes the picker', async () => {
+    const { windowMock, els, created } = loadScript();
+    windowMock.renderKbWorkbench();
+    await vi.waitFor(() => expect(els['kb-wb-lib-name'].textContent).toBe('班级建设资料'));
+
+    const overlay = windowMock.openKbLibraryPicker();
+    const list = created[created.length - 1].pickerList;
+    await vi.waitFor(() => {
+      expect(list.querySelectorAll('[data-kb-picker-lib]')).toHaveLength(2);
+      expect(list._listeners.click).toBeTypeOf('function');
+    });
+    const rows = list.querySelectorAll('[data-kb-picker-lib]');
+    expect(rows.map((row: any) => row.dataset.kbPickerLib)).toEqual(['班级建设资料', '挑战资料']);
+    list._listeners.click({ target: { closest: (selector: string) => (
+      selector === '[data-kb-picker-lib]' ? rows[1] : null
+    ) } });
+    await vi.waitFor(() => expect(els['kb-wb-lib-name'].textContent).toBe('挑战资料'));
+    expect(overlay.remove).toHaveBeenCalled();
+  });
+
+  it('creates a personal library from the picker dialog and enters the new library', async () => {
+    const { windowMock, els, created } = loadScript();
+    windowMock.renderKbWorkbench();
+    await vi.waitFor(() => expect(els['kb-wb-lib-name'].textContent).toBe('班级建设资料'));
+
+    const overlay = windowMock.openKbLibraryPicker();
+    const create = created[created.length - 1].child;
+    create._listeners.click();
+    // 与共享知识库一致：创建个人知识库走弹窗（名称*/封面/描述），不再用 prompt
+    expect(windowMock.uiPrompt).not.toHaveBeenCalled();
+    const dlg = created.map((item: any) => item.el).find((el: any) => String(el.className || '').includes('kb-lib-create-overlay'));
+    expect(dlg).toBeTruthy();
+    expect(dlg.innerHTML).toContain('创建个人知识库');
+    expect(dlg.innerHTML).toContain('名称');
+    expect(dlg.innerHTML).toContain('封面');
+    expect(dlg.innerHTML).toContain('描述');
+    expect(dlg.innerHTML).not.toContain('加入方式');
+    expect(dlg.innerHTML).not.toContain('成员权限');
+    expect(dlg.innerHTML).not.toContain('推荐问题');
+
+    const dlgWrap = created.find((item: any) => item.el === dlg);
+    dlgWrap.child.value = '数学复习资料';
+    dlgWrap.child._listeners.click();
+    await vi.waitFor(() => {
+      expect(windowMock.cogseed.invoke).toHaveBeenCalledWith('contexts.mkdir', { path: '数学复习资料' });
+      expect(windowMock.cogseed.invoke).toHaveBeenCalledWith('contexts.setLibMeta', expect.objectContaining({ name: '数学复习资料' }));
+      expect(els['kb-wb-lib-name'].textContent).toBe('数学复习资料');
+    });
+    expect(overlay.remove).toHaveBeenCalled();
+  });
+
+  it('opens the shared style creation dialog from the personal library empty state', async () => {
+    const { windowMock, els, created } = loadScript({ tree: [] });
+    windowMock.renderKbWorkbench();
+    await vi.waitFor(() => expect(els['kb-empty-create']._listeners.click).toBeTruthy());
+    els['kb-empty-create']._listeners.click();
+    const dlg = created.map((item: any) => item.el).find((el: any) => String(el.className || '').includes('kb-lib-create-overlay'));
+    expect(dlg).toBeTruthy();
+    expect(dlg.innerHTML).toContain('创建个人知识库');
+    expect(dlg.innerHTML).toContain('名称');
+    expect(dlg.innerHTML).toContain('上传或更换知识库封面');
+    expect(dlg.innerHTML).toContain('为你的个人知识库填写描述');
+    expect(dlg.innerHTML).not.toContain('加入方式');
+    expect(dlg.innerHTML).not.toContain('成员权限');
+    expect(dlg.innerHTML).not.toContain('推荐问题');
+    expect(windowMock.uiPrompt).not.toHaveBeenCalled();
+  });
+
+  it('routes workspace deletion to the recycle bin with workspace wording', () => {
+    const source = fs.readFileSync(path.join(__dirname, '../../src/renderer/modules/kb-workbench.js'), 'utf8').replace(/\r\n/g, '\n');
+    const deleteSpaceSlice = source.slice(
+      source.indexOf('async function _kbDeleteSpace('),
+      source.indexOf('async function _kbDeleteSpace(') + 1700,
+    );
+    // 工作空间删除进回收站：文案统一叫工作空间知识库，且明确可恢复
+    expect(deleteSpaceSlice).toContain("delete_shared_lib', '删除工作空间知识库'");
+    expect(deleteSpaceSlice).not.toContain('删除共享知识库');
+    expect(deleteSpaceSlice).toContain('删除后可在回收站恢复');
+    expect(deleteSpaceSlice).not.toContain('删除后不可恢复');
+    expect(deleteSpaceSlice).toContain("space_deleted', '已删除，可在设置 → 回收站恢复'");
+  });
+
+  it('unifies qa answering into a single agent pipeline without the mode chip', () => {
+    const source = fs.readFileSync(path.join(__dirname, '../../src/renderer/modules/kb-workbench.js'), 'utf8').replace(/\r\n/g, '\n');
+    // 双模式合一：问答始终走智能体管道（自带统一上下文 + 引用校验 + 无据直说），切换器移除
+    expect(source).not.toContain('id="kb-qa-mode"');
+    expect(source).not.toContain('qa_mode_strict');
+    expect(source).not.toContain('_toggleQaMode');
+    expect(source).not.toContain('_kbQaMode');
+    expect(source).not.toContain('QA_MODE_STORE_KEY');
+    expect(source).not.toContain("'kbqa.askStream'");
+    expect(source).toContain('useAgentMode = true');
+  });
+
+  it('labels the workspace creation dialog as workspace, not shared', () => {
+    const source = fs.readFileSync(path.join(__dirname, '../../src/renderer/modules/kb-workbench.js'), 'utf8').replace(/\r\n/g, '\n');
+    const dialogSlice = source.slice(
+      source.indexOf('function _createSharedSpace()'),
+      source.indexOf('function _kbShareCloseDialog()'),
+    );
+    // 「待开发 → 工作空间知识库」改名后的延续：创建弹窗文案统一叫工作空间知识库
+    expect(dialogSlice).toContain("create_shared_title', '创建工作空间知识库'");
+    expect(dialogSlice).not.toContain('创建共享知识库');
+    expect(dialogSlice).toContain("create_shared_close', '关闭创建工作空间知识库弹窗'");
+    expect(dialogSlice).toContain("field_desc_placeholder', '为你的工作空间知识库填写描述'");
+    expect(dialogSlice).not.toContain('为你的共享知识库填写描述');
+    expect(dialogSlice).toContain("space_created', '工作空间知识库已创建'");
+    expect(dialogSlice).not.toContain('共享知识库已创建');
+  });
+
+  it('shows the created description under the personal library name', async () => {
+    const { windowMock, els } = loadScript({ libMeta: { description: '采样定理与傅里叶变换复习重点' } });
+    windowMock.renderKbWorkbench();
+    await vi.waitFor(() => expect(els['kb-wb-lib-name'].textContent).toBe('班级建设资料'));
+    // 创建弹窗写入的描述要显示在库名下方的描述行（与共享库一致）
+    await vi.waitFor(() => {
+      expect(els['kb-wb-lib-desc'].textContent).toBe('采样定理与傅里叶变换复习重点');
+    });
+    expect(els['kb-wb-lib-desc'].classList.contains('is-empty')).toBe(false);
+  });
+
+  it('keeps the placeholder when a personal library has no description', async () => {
+    const { windowMock, els } = loadScript({ libMeta: {} });
+    windowMock.renderKbWorkbench();
+    await vi.waitFor(() => expect(els['kb-wb-lib-name'].textContent).toBe('班级建设资料'));
+    await vi.waitFor(() => {
+      expect(els['kb-wb-lib-desc'].textContent).toContain('快来填写描述吧');
+    });
+    expect(els['kb-wb-lib-desc'].classList.contains('is-empty')).toBe(true);
+  });
+
+  it('shows the uploaded cover on the selected personal library header', async () => {
+    const { windowMock, els } = loadScript({ libMeta: { cover: 'data:image/png;base64,COVERDATA' } });
+    windowMock.renderKbWorkbench();
+    await vi.waitFor(() => expect(els['kb-wb-lib-name'].textContent).toBe('班级建设资料'));
+    await vi.waitFor(() => {
+      expect(String(els['kb-wb-lib-cover'].style.background || '')).toContain('COVERDATA');
+    });
+    expect(els['kb-wb-lib-cover'].classList.contains('has-img')).toBe(true);
+  });
+
+  it('subscribes space index events and refreshes the file list live', async () => {
+    const files = [
+      { name: 'a.pdf', path: 'a.pdf', kind: 'pdf', status: 'ready', chunks: 1, bytes: 5, mtime: 1 },
+    ];
+    const { windowMock, els } = loadScript({ spaceFiles: files });
+    windowMock.renderKbWorkbench();
+    await vi.waitFor(() => expect(els['kb-wb-tree'].innerHTML).toContain('团队空间'));
+    const statusCalls = () => windowMock.cogseed.invoke.mock.calls.filter((c: any[]) => c[0] === 'spaces.files.status').length;
+    const before = statusCalls();
+
+    const [spaceRow] = els['kb-wb-tree'].querySelectorAll('[data-kb-space]');
+    spaceRow._listeners.click();
+    await vi.waitFor(() => expect(els['kb-wb-lib-name'].textContent).toBe('团队空间'));
+    // 进入空间即订阅该空间的索引事件流
+    const sub = windowMock.cogseed.stream.mock.calls.find((c: any[]) => c[0] === 'space.kb.events');
+    expect(sub).toBeDefined();
+    expect(sub[1]).toEqual({ spaceId: 'sp1' });
+    const afterSelect = statusCalls();
+
+    // 模拟主进程推送一条索引完成事件 → 列表自动重拉（去抖）
+    const onEvent = sub[2];
+    onEvent({ type: 'event', event: { spaceId: 'sp1', name: 'a.pdf', relPath: 'a.pdf', status: 'ready', kind: 'pdf' } });
+    await vi.waitFor(() => expect(statusCalls()).toBeGreaterThan(afterSelect), { timeout: 2000 });
+    await vi.waitFor(() => expect(els['kb-wb-files'].innerHTML).toContain('a.pdf'));
+  });
+
+  it('excludes explicitly unchecked files from batch mindmap under a selected folder', async () => {
+    // 状态模型 bug 回归：父目录勾选后取消勾选子文件，列表显示未选中，
+    // 但批量脑图仍把该子文件并入（真机：选教材却生成题库脑图）。
+    const files = [
+      { name: '数字信号处理/教材/a.pdf', path: '数字信号处理/教材/a.pdf', kind: 'pdf', status: 'ready', chunks: 2, bytes: 10, mtime: 1 },
+      { name: '数字信号处理/教材/b.pdf', path: '数字信号处理/教材/b.pdf', kind: 'pdf', status: 'ready', chunks: 2, bytes: 10, mtime: 2 },
+      { name: '数字信号处理/题库.pdf', path: '数字信号处理/题库.pdf', kind: 'pdf', status: 'ready', chunks: 9, bytes: 10, mtime: 3 },
+    ];
+    const { windowMock, els } = loadScript({ spaceFiles: files });
+    windowMock.renderKbWorkbench();
+    await vi.waitFor(() => expect(els['kb-wb-tree'].innerHTML).toContain('团队空间'));
+    const [spaceRow] = els['kb-wb-tree'].querySelectorAll('[data-kb-space]');
+    spaceRow._listeners.click();
+    await vi.waitFor(() => expect(els['kb-wb-files'].innerHTML).toContain('data-kb-space-check="数字信号处理"'));
+
+    // 勾选父目录 = 全选子孙（含题库）
+    const rootInput = els['kb-wb-files'].querySelectorAll('[data-kb-space-check]').find((node: any) => node.dataset.kbSpaceCheck === '数字信号处理');
+    rootInput.checked = true;
+    rootInput._listeners.change({ target: rootInput });
+    await vi.waitFor(() => expect(els['kb-wb-files'].innerHTML).toContain('已选择 3 个文件'));
+
+    // 导入/刷新后文件夹自动展开（4b651024），子项复选框直接可见，
+    // 不需要用户再点开父目录。
+    await vi.waitFor(() => expect(els['kb-wb-files'].innerHTML).toContain('data-kb-space-check="数字信号处理/题库.pdf"'));
+
+    // 明确取消勾选题库 → 批量集合必须排除它
+    const quizInput = els['kb-wb-files'].querySelectorAll('[data-kb-space-check]').find((node: any) => node.dataset.kbSpaceCheck === '数字信号处理/题库.pdf');
+    quizInput.checked = false;
+    quizInput._listeners.change({ target: quizInput });
+    await vi.waitFor(() => expect(els['kb-wb-files'].innerHTML).toContain('已选择 2 个文件'));
+
+    const mindButton = els['kb-wb-files'].querySelectorAll('[data-kb-selection-action]').find((node: any) => node.dataset.kbSelectionAction === 'mindmap');
+    mindButton._listeners.click();
+    await vi.waitFor(() => {
+      expect(windowMock.cogseed.invoke).toHaveBeenCalledWith('kb.mindmap', {
+        docs: ['数字信号处理/教材/a.pdf', '数字信号处理/教材/b.pdf'],
+        spaceId: 'sp1',
+      });
+    });
+    const mindCall = windowMock.cogseed.invoke.mock.calls.find((c: any[]) => c[0] === 'kb.mindmap');
+    expect(mindCall[1].docs.some((doc: string) => doc.includes('题库'))).toBe(false);
+  });
+
+  it('excludes explicitly unchecked files from personal batch mindmap too', async () => {
+    const tree = [{
+      name: '笔记库', path: '笔记库', type: 'dir', children: [
+        { name: '第一章', path: '笔记库/第一章', type: 'dir', children: [
+          { name: 'a.pdf', path: '笔记库/第一章/a.pdf', type: 'file', bytes: 5, mtime: 1 },
+          { name: 'b.pdf', path: '笔记库/第一章/b.pdf', type: 'file', bytes: 5, mtime: 2 },
+          { name: '错题.pdf', path: '笔记库/第一章/错题.pdf', type: 'file', bytes: 5, mtime: 3 },
+        ] },
+      ],
+    }];
+    const { windowMock, els } = loadScript({ tree });
+    windowMock.renderKbWorkbench();
+    await vi.waitFor(() => expect(els['kb-wb-files'].innerHTML).toContain('data-kb-lib-check="笔记库/第一章"'));
+    const dirInput = els['kb-wb-files'].querySelectorAll('[data-kb-lib-check]').find((node: any) => node.dataset.kbLibCheck === '笔记库/第一章');
+    dirInput.checked = true;
+    dirInput._listeners.change({ target: dirInput });
+    await vi.waitFor(() => expect(els['kb-wb-files'].innerHTML).toContain('已选择 3 个文件'));
+
+    // 展开第一章目录让子项复选框可见
+    const dirRow = els['kb-wb-files'].querySelectorAll('[data-kb-dir]').find((row: any) => row.dataset.kbDir === '笔记库/第一章');
+    dirRow._listeners.click();
+    await vi.waitFor(() => expect(els['kb-wb-files'].innerHTML).toContain('data-kb-lib-check="笔记库/第一章/错题.pdf"'));
+
+    const wrongInput = els['kb-wb-files'].querySelectorAll('[data-kb-lib-check]').find((node: any) => node.dataset.kbLibCheck === '笔记库/第一章/错题.pdf');
+    wrongInput.checked = false;
+    wrongInput._listeners.change({ target: wrongInput });
+    await vi.waitFor(() => expect(els['kb-wb-files'].innerHTML).toContain('已选择 2 个文件'));
+
+    const mindButton = els['kb-wb-files'].querySelectorAll('[data-kb-selection-action]').find((node: any) => node.dataset.kbSelectionAction === 'mindmap');
+    mindButton._listeners.click();
+    await vi.waitFor(() => {
+      const call = windowMock.cogseed.invoke.mock.calls.find((c: any[]) => c[0] === 'kb.mindmap');
+      expect(call[1].docs).toEqual(['笔记库/第一章/a.pdf', '笔记库/第一章/b.pdf']);
+    });
+  });
+
+  it('closes the previous space index stream when switching spaces', async () => {
+    const closeA = vi.fn();
+    const closeB = vi.fn();
+    const files = [
+      { name: 'a.pdf', path: 'a.pdf', kind: 'pdf', status: 'ready', chunks: 1, bytes: 5, mtime: 1 },
+    ];
+    const { windowMock, els } = loadScript({
+      spaceFiles: files,
+      spaces: [{ space_id: 'sp1', name: '空间甲' }, { space_id: 'sp2', name: '空间乙' }],
+    });
+    // 长连接语义：订阅 promise 保持 pending，只有 close 才结束
+    windowMock.cogseed.stream = vi.fn((_channel: string, payload: any) => ({
+      promise: new Promise(() => {}),
+      close: payload?.spaceId === 'sp1' ? closeA : closeB,
+    }));
+    windowMock.renderKbWorkbench();
+    await vi.waitFor(() => expect(els['kb-wb-tree'].innerHTML).toContain('空间甲'));
+    // 两个空间
+    const rows = els['kb-wb-tree'].querySelectorAll('[data-kb-space]');
+    expect(rows.length).toBeGreaterThanOrEqual(2);
+    rows[0]._listeners.click();
+    await vi.waitFor(() => expect(windowMock.cogseed.stream.mock.calls.some((c: any[]) => c[1]?.spaceId === 'sp1')).toBe(true));
+    rows[1]._listeners.click();
+    await vi.waitFor(() => expect(windowMock.cogseed.stream.mock.calls.some((c: any[]) => c[1]?.spaceId === 'sp2')).toBe(true));
+    // 切换空间后旧订阅必须关闭
+    expect(closeA).toHaveBeenCalled();
+  });
+
+  it('shows the shared space cover on the workspace header', async () => {
+    const files = [
+      { name: '白皮书.pdf', path: '白皮书.pdf', kind: 'pdf', status: 'ready', chunks: 1, bytes: 5, mtime: 1 },
+    ];
+    const { windowMock, els } = loadScript({
+      spaceFiles: files,
+      spaces: [{ space_id: 'sp1', name: '团队空间', cover: 'data:image/png;base64,SPCOVER', description: '说明' }],
+    });
+    windowMock.renderKbWorkbench();
+    await vi.waitFor(() => expect(els['kb-wb-tree'].innerHTML).toContain('团队空间'));
+    const [spaceRow] = els['kb-wb-tree'].querySelectorAll('[data-kb-space]');
+    spaceRow._listeners.click();
+    await vi.waitFor(() => expect(els['kb-wb-lib-name'].textContent).toBe('团队空间'));
+    await vi.waitFor(() => {
+      expect(String(els['kb-wb-lib-cover'].style.background || '')).toContain('SPCOVER');
+    });
+  });
+
+  it('shows a create-only empty state and retry state in the picker', async () => {
+    const loadOptions = { tree: [] as unknown, contextsTreeError: false };
+    const { windowMock, created } = loadScript(loadOptions as any);
+    (globalThis as any).uiIconHtml = windowMock.uiIconHtml;
+    (globalThis as any).uiButton = windowMock.uiButton;
+    windowMock.uiEmptyState = realUiEmptyState;
+    windowMock.renderKbWorkbench();
+    await vi.waitFor(() => expect(windowMock.cogseed.invoke).toHaveBeenCalledWith('contexts.tree'));
+
+    const emptyOverlay = windowMock.openKbLibraryPicker();
+    const emptyList = created[created.length - 1].pickerList;
+    await vi.waitFor(() => expect(emptyList.innerHTML).toContain('暂无个人知识库'));
+    expect(emptyOverlay.innerHTML).toContain('data-kb-picker-create');
+    emptyOverlay.remove();
+
+    loadOptions.contextsTreeError = true;
+    const errorOverlay = windowMock.openKbLibraryPicker();
+    const errorList = created[created.length - 1].pickerList;
+    await vi.waitFor(() => expect(errorList.innerHTML).toContain('知识库列表加载失败'));
+    expect(errorList.innerHTML).toContain('id="kb-library-picker-retry"');
+    loadOptions.contextsTreeError = false;
+    loadOptions.tree = TREE;
+    const retryAction = fakeEl('kb-library-picker-retry');
+    retryAction.dataset.kbPickerRetry = 'true';
+    errorList._listeners.click({ target: { closest: (selector: string) => (
+      selector === '[data-kb-picker-retry]' ? retryAction : null
+    ) } });
+    await vi.waitFor(() => expect(errorList.innerHTML).toContain('data-kb-picker-lib="班级建设资料"'));
+  });
+
+  it('relabels an open picker error state when the language changes', async () => {
+    const loadOptions = { tree: [] as unknown, contextsTreeError: true };
+    const { windowMock, created, winHandlers } = loadScript(loadOptions as any);
+    windowMock.renderKbWorkbench();
+    await vi.waitFor(() => expect(windowMock.cogseed.invoke).toHaveBeenCalledWith('contexts.tree'));
+    const overlay = windowMock.openKbLibraryPicker();
+    const list = created[created.length - 1].pickerList;
+    await vi.waitFor(() => expect(list.innerHTML).toContain('知识库列表加载失败'));
+
+    windowMock.t = vi.fn((key: string) => ({
+      'kb.workbench.library_picker_load_failed': 'Could not load knowledge bases',
+      'kb.workbench.library_picker_load_failed_hint': 'Check local data and retry',
+      'kb.workbench.library_picker_retry': 'Retry',
+    } as Record<string, string>)[key] || key);
+    (winHandlers['i18n-change'] || []).forEach((handler) => handler());
+
+    await vi.waitFor(() => {
+      expect(list.innerHTML).toContain('Could not load knowledge bases');
+      expect(list.innerHTML).toContain('Retry');
+    });
+  });
+
+  it('replaces the previous picker instead of stacking dialogs', async () => {
+    const { windowMock, els } = loadScript();
+    windowMock.renderKbWorkbench();
+    await vi.waitFor(() => expect(els['kb-wb-lib-name'].textContent).toBe('班级建设资料'));
+
+    const first = windowMock.openKbLibraryPicker();
+    const second = windowMock.openKbLibraryPicker();
+    expect(first.remove).toHaveBeenCalled();
+    expect(second.className).toBe('ui-modal-overlay kb-library-picker-overlay');
+    expect(windowMock.openKbLibraryPicker).toBeTypeOf('function');
+  });
+
+  it('does not auto-open the picker from the Rail Knowledge Base route', () => {
+    const boot = fs.readFileSync(path.join(__dirname, '../../src/renderer/modules/boot.js'), 'utf8').replace(/\r\n/g, '\n');
+    const route = boot.slice(
+      boot.indexOf("} else if (view === 'kb') {"),
+      boot.indexOf("} else if (view === 'settings') {"),
+    );
+    expect(route).toContain('renderKbWorkbench();');
+    expect(route).not.toContain('openLibraryPicker: true');
+  });
+
+  it('styles the picker as a compact modal with list scrolling and selected state', () => {
+    const css = fs.readFileSync(path.join(__dirname, '../../src/renderer/style.css'), 'utf8').replace(/\r\n/g, '\n');
+    expect(css).toMatch(/\.kb-library-picker\s*\{[\s\S]*?width:\s*min\(520px, calc\(100vw - 32px\)\);/);
+    expect(css).toMatch(/\.kb-library-picker\s*\{[\s\S]*?overscroll-behavior:\s*contain;/);
+    expect(css).toMatch(/\.kb-library-picker-list\s*\{[\s\S]*?overflow:\s*auto;/);
+    expect(css).toMatch(/\.kb-library-picker-item\.is-selected\s*\{/);
+    expect(css).not.toMatch(/\.kb-library-picker[^\{]*\{[^\}]*z-index:\s*\d/);
+  });
+
+  it.skipIf(!fs.existsSync(STRUCTURAL_REGISTRY))('registers the KB library picker in the private structural registry', () => {
+    const registry = fs.readFileSync(STRUCTURAL_REGISTRY, 'utf8');
+    expect(registry).toContain('KB-M-012');
+    expect(registry).toContain('`kb-workbench.js` personal library picker dialog');
+    expect(registry).toContain('`uiModalController(...)`');
   });
 
   it('opens Feishu Wiki as a read-only top-level source and renders imported files', async () => {
@@ -440,20 +904,20 @@ describe('KB workbench (S1 skeleton)', () => {
     const streamMock = windowMock.cogseed.stream;
     expect(streamMock).toHaveBeenCalled();
     const calls = streamMock.mock.calls;
-    const kbCall = calls.find((c: any[]) => c[0] === 'kbqa.askStream');
+    // 统一回答模式：问答始终走智能体通道（统一上下文 KB+本体+KSTAR）
+    const kbCall = calls.find((c: any[]) => c[0] === 'kbqa.agentStream');
     expect(kbCall).toBeDefined();
     expect(kbCall[1].question).toBe('alpha protocol?');
+    expect(kbCall[1].mode).toBe('kb_agent');
     const cb = kbCall[2];
     cb({ type: 'delta', text: '基于 ' });
     // delta 不创建元素：此时最后一个 createElement 是 AI 气泡
     // （_ask 内顺序：hint → user 气泡 → AI 气泡）
     const ai = created[created.length - 1];
     const streamBody = ai.el.querySelector('.kb-qa-stream');
-    cb({ type: 'final', text: '基于 引用回答。', evidence: [
-      { source: 'library', scope: 'global', path: 'notes/a.md', chunkIdx: 2, snippet: 's', score: 0.02 },
-    ] });
+    cb({ type: 'final', text: '基于 引用回答。' });
     expect(streamBody.innerHTML).toContain('基于 引用回答。');
-    // final 追加了引用 chips（appendChild 被调用）
+    // final 追加了末尾操作按钮（appendChild 被调用）
     expect(streamBody.appendChild).toHaveBeenCalled();
     // typing 态已移除
     expect(ai.el.classList.contains('is-typing')).toBe(false);
@@ -663,19 +1127,19 @@ describe('KB workbench (S1 skeleton)', () => {
     expect(src).toContain("invoke('kb.mindmap'");
   });
 
-  it('文档级脑图：文件菜单给入口，且 doc 作用域下沉到 kb.mindmap', () => {
+  it('文档级脑图：个人库保留菜单入口，且 doc 作用域下沉到 kb.mindmap', () => {
     const src = fs.readFileSync(path.join(__dirname, '../../src/renderer/modules/kb-workbench.js'), 'utf8').replace(/\r\n/g, '\n');
-    // 两个入口：个人库文件行右键/… + 共享库文件菜单
-    const entries = src.match(/生成脑图（本文档）/g) || [];
-    expect(entries.length).toBeGreaterThanOrEqual(2);
+    // 个人库右键与共享库文件菜单都保留单文件脑图入口（交互对齐）。
+    const entries = src.match(/_tr\('kb\.workbench\.menu_mindmap', '生成脑图（本文档）'\)/g) || [];
+    expect(entries.length).toBe(2);
     expect(src).toContain('function _kbMindmapForDoc');
-    expect(src).toMatch(/if \(act === 'mind'\) _kbMindmapForDoc\(path\)/);
+    expect(src).toMatch(/if \(!isDir\) items\.unshift\(\{ key: 'mindmap', label: _tr\('kb\.workbench\.menu_mindmap', '生成脑图（本文档）'\)/);
     // 有 doc 时不再传 dir：作用域必须下沉到单文档，否则根主题还是"这个库是什么"。
     // spaceId 仍要带上——共享库的文件得去共享库索引里找。
     expect(src).toContain('? { doc, spaceId: _state.spaceId || null }');
     expect(src).not.toMatch(/invoke\('kb\.mindmap', doc[\s\S]{0,200}?\? \{ doc \}/);
     // 快照 key 以主进程回执的真实作用域为准，避免"请求本文档、实际整库"的错误脑图也顶着 doc: 存档
-    expect(src).toMatch(/function _mmSnapshotKey\(doc, scope\)/);
+    expect(src).toMatch(/function _mmSnapshotKey\(docOrDocs, scope\)/);
     expect(src).toMatch(/const base = \(doc && \(!scope \|\| scope === 'doc'\)\)/);
     // 降级提示按作用域区分（文档级别说成"当前知识库没有文档"）
     expect(src).toMatch(/function _mmDegradedHtml\(reason, doc\)/);
@@ -684,24 +1148,25 @@ describe('KB workbench (S1 skeleton)', () => {
   it('作用域回执校验：主进程没按「本文档」生成时必须丢弃结果并提示重启', () => {
     const src = fs.readFileSync(path.join(__dirname, '../../src/renderer/modules/kb-workbench.js'), 'utf8').replace(/\r\n/g, '\n');
     // 请求了 doc 就必须拿到 scope==='doc'；否则不渲染、不存档
-    expect(src).toMatch(/const scopeMismatch = Boolean\(doc\) && res\.scope !== 'doc';/);
-    expect(src).toMatch(/if \(doc && !_mmSameDoc\(res\.files, doc\)\)/);
+    expect(src).toMatch(/const docScopeMismatch = Boolean\(doc\) && res\.scope !== 'doc';/);
+    expect(src).toMatch(/const docsFilesMismatch = Boolean\(batchDocs\) && !_mmSameDocs\(res\.files, batchDocs\);/);
     // 顺序契约：**降级提示必须排在"文件是否同一份"校验之前**。
     // not-found 的降级响应 files 是空的，若先判 files 就会把"这份文档没索引到"
     // 误报成"作用域不匹配，请重启"（2026-09-16 真机就此误报，用户以为功能坏了）。
-    const guardIdx = src.indexOf("const scopeMismatch = Boolean(doc)");
+    const guardIdx = src.indexOf('const docScopeMismatch = Boolean(doc)');
     const degradedIdx = src.indexOf("if (res.source === 'degraded')", guardIdx);
-    const filesIdx = src.indexOf('if (doc && !_mmSameDoc(res.files, doc))', guardIdx);
+    const filesIdx = src.indexOf('const docFilesMismatch = Boolean(doc)', guardIdx);
     expect(guardIdx).toBeGreaterThan(-1);
     expect(degradedIdx).toBeGreaterThan(guardIdx);
     expect(filesIdx).toBeGreaterThan(degradedIdx);
-    const anchor = src.indexOf('主进程没有按「本文档」作用域生成');
+    const anchor = src.indexOf('主进程没有按所选作用域生成');
     expect(anchor).toBeGreaterThan(-1);
     expect(src).toContain('完全退出 CogSeed 后重新启动');
     // 该分支必须 return，不能继续走渲染/写历史
     expect(src.slice(anchor, anchor + 900)).toMatch(/return;/);
     // 刷新(⟳)与保存(💾)沿用同一作用域，不能把本文档脑图换成整库脑图/存到库档位
     expect(src).toMatch(/function _mmRefreshMindmap\(\)[\s\S]{0,1200}\(s && s\.doc\)/);
+    expect(src).toMatch(/function _mmCurrentKey\(\)[\s\S]{0,400}scope === 'docs' && Array\.isArray\(s\.docs\)/);
     expect(src).toMatch(/function _mmCurrentKey\(\)[\s\S]{0,400}scope === 'doc'\) return `doc:\$\{s\.doc\}`/);
     expect(src).toContain('mmScope: null');
   });
@@ -710,6 +1175,7 @@ describe('KB workbench (S1 skeleton)', () => {
     const src = fs.readFileSync(path.join(__dirname, '../../src/renderer/modules/kb-workbench.js'), 'utf8').replace(/\r\n/g, '\n');
     // 存档 key ←→ 作用域 双向可逆
     expect(src).toMatch(/function _mmScopeFromKey\(key\)/);
+    expect(src).toMatch(/if \(k\.startsWith\('docs:'\)\) \{/);
     expect(src).toMatch(/if \(k\.startsWith\('doc:'\)\) return \{ doc: k\.slice\(4\)\.split\('#'\)\[0\], scope: 'doc' \}/);
     // 三条渲染路径都把作用域挂到画布上
     expect(src).toMatch(/canvas\._mmScope = _state\.mmScope/); // 文件/整库生成 + 回答生成
@@ -728,7 +1194,7 @@ describe('KB workbench (S1 skeleton)', () => {
       expect(els['kb-wb-tree'].innerHTML).toContain('团队空间');
     });
     expect(els['kb-wb-tree'].innerHTML).toContain('data-kb-space="sp1"');
-    expect(els['kb-wb-tree'].innerHTML).toContain('待开发');
+    expect(els['kb-wb-tree'].innerHTML).toContain('工作空间知识库');
     expect(els['kb-wb-tree'].innerHTML).not.toContain('空间库 · S4 上线');
   });
 
@@ -741,11 +1207,11 @@ describe('KB workbench (S1 skeleton)', () => {
     });
     expect(els['kb-wb-share-wrap'].style.display).toBe('none');
 
-    // 切到共享知识库（空间）：入口回来，且库头标签统一标"待开发"
+    // 切到共享知识库（空间）：入口回来，且库头标签标"工作空间知识库"
     const [spaceRow] = els['kb-wb-tree'].querySelectorAll('[data-kb-space]');
     spaceRow._listeners.click();
     await vi.waitFor(() => {
-      expect(els['kb-wb-lib-tag'].textContent).toBe('待开发');
+      expect(els['kb-wb-lib-tag'].textContent).toBe('工作空间知识库');
     });
     expect(els['kb-wb-share-wrap'].style.display).toBe('');
   });
@@ -832,23 +1298,40 @@ describe('KB workbench (S1 skeleton)', () => {
     expect(fileRows).not.toMatch(/<button\b/);
   });
 
-  it('renders knowledge-base context menu actions through shared buttons and icons', () => {
+  it('cleans stale media and heals the drag shield in the file viewer', () => {
     const source = fs.readFileSync(path.join(__dirname, '../../src/renderer/modules/kb-workbench.js'), 'utf8').replace(/\r\n/g, '\n');
-    const menus = source.slice(
-      source.indexOf('function _kbMenuShow('),
-      source.indexOf('async function _kbRenameSpaceFile('),
+    // ① 切换文件时必须把上一个文件的图片/音视频也清掉：
+    //    只清 .kb-fv-frame 会让浏览过的微信图片永久叠在之后打开的每个 PDF 上（真机反馈）。
+    expect(source).toMatch(/body\.querySelectorAll\('\.kb-fv-frame, \.kb-fv-media'\)\.forEach/);
+    // ② 拖拽事件罩自愈：mouseup 落进 PDF 独立进程时主窗口收不到，罩会永久卡住
+    //    并挡住一切点击（真机反馈「x 点击没反应」）→ 罩自己监听抬起即自愈。
+    const shieldFn = source.slice(
+      source.indexOf('function _fvBeginDragShield'),
+      source.indexOf('function _fvEndDragShield'),
     );
+    expect(shieldFn).toMatch(/addEventListener\('(pointerup|mouseup)'/);
+    // ③ 拖拽/缩放改用指针捕获：setPointerCapture 保证松开鼠标落在 iframe 上时
+    //    事件仍送回拖拽把手，罩不再有机会卡死。
+    expect(source).toMatch(/setPointerCapture\(e\.pointerId\)/);
+  });
 
-    expect(menus).toContain("role: it.danger ? 'danger' : 'ghost'");
-    expect(menus).toContain("icon: 'edit-pencil'");
-    expect(menus).toContain("icon: 'users'");
-    expect(menus).toContain("icon: 'trash-2'");
-    // 断言钉在 i18n 键上（文案随语言变，键不变）
-    expect(menus).toContain("_uiButton({ label: _tr('kb.workbench.menu_pin', '置顶'), icon: 'pin'");
-    expect(menus).toContain("_uiButton({ label: _tr('kb.workbench.menu_tag', '编辑标签'), icon: 'tag'");
-    expect(menus).toContain("_icon('lock', 'kb-ctx-menu-icon')");
-    expect(menus).not.toMatch(/[✏️🗑📂👥📌🏷🔐➡⧉▸✓]/u);
-    expect(menus).not.toMatch(/<button\b/);
+  it('keeps legacy shared-file menu actions hidden while restoring the personal style menu', () => {
+    const source = fs.readFileSync(path.join(__dirname, '../../src/renderer/modules/kb-workbench.js'), 'utf8').replace(/\r\n/g, '\n');
+
+    // 共享库文件菜单恢复为与个人知识库一致的四项；旧占位能力（置顶/编辑标签/
+    // 成员权限/移动到/复制到）继续不出现。
+    const menuIdx = source.indexOf('function _kbSpaceFileMenu');
+    expect(menuIdx).toBeGreaterThan(-1);
+    const menuBody = source.slice(menuIdx, source.indexOf('function _kbRevealSpaceFile', menuIdx));
+    expect(menuBody).not.toContain("_tr('kb.workbench.menu_pin'");
+    expect(menuBody).not.toContain("_tr('kb.workbench.menu_tag'");
+    expect(menuBody).not.toContain('data-fm="perm"');
+    expect(menuBody).not.toContain('data-fm="move"');
+    expect(menuBody).not.toContain('data-fm="copy"');
+    expect(menuBody).toContain("key: 'mindmap'");
+    expect(menuBody).toContain("key: 'rename'");
+    expect(menuBody).toContain("key: 'delete'");
+    expect(menuBody).toContain("key: 'reveal'");
   });
 
   it('keeps the note submenu open when hover is followed by click', () => {
@@ -926,8 +1409,11 @@ describe('KB workbench (S1 skeleton)', () => {
     for (const id of ['kb-qa-popout', 'kb-qa-history', 'kb-qa-clear', 'kb-qa-attach', 'kb-qa-send']) {
       expect(qaMarkup).toMatch(new RegExp(`_uiIconButton\\(\\{[\\s\\S]*?id: '${id}'`));
     }
+    // The QA markup has one intentionally native chip: the model picker
+    // （严格/智能体双模式已合并为统一回答，模式切换 chip 移除）.
     expect((qaMarkup.match(/<button\b/g) || [])).toHaveLength(1);
     expect(qaMarkup).toContain('class="kb-qa-model-chip"');
+    expect(qaMarkup).not.toContain('id="kb-qa-mode"');
     expect(attachments).toContain("_uiIconButton({ label: _tr('kb.workbench.qa_attach_remove', '移除附件'), icon: 'x', variant: 'danger'");
     expect(historyPanel).toContain("_uiButton({ label: _tr('kb.workbench.qa_new_session', '新建对话')");
     expect(historyPanel).toContain("_uiIconButton({ label: _tr('kb.workbench.qa_history_delete', '删除会话'), icon: 'trash-2', variant: 'danger'");
@@ -1009,6 +1495,304 @@ describe('KB workbench (S1 skeleton)', () => {
     expect(source).toMatch(/getElementById\('kb-qa-history-panel'\) \|\| document\.querySelector\('\.kb-import-dlg-overlay'\)/);
   });
 
+  it('renders workspace files with selection checkboxes and personal style per file actions', async () => {
+    const files = [
+      { name: '教材/a.pdf', path: '教材/a.pdf', kind: 'pdf', status: 'ready', chunks: 2, bytes: 10, mtime: 3 },
+      { name: '教材/b.pdf', path: '教材/b.pdf', kind: 'pdf', status: 'ready', chunks: 2, bytes: 10, mtime: 3 },
+      { name: '题库.pdf', path: '题库.pdf', kind: 'pdf', status: 'ready', chunks: 3, bytes: 10, mtime: 4 },
+    ];
+    const { windowMock, els } = loadScript({ spaceFiles: files });
+    windowMock.renderKbWorkbench();
+    await vi.waitFor(() => expect(els['kb-wb-tree'].innerHTML).toContain('团队空间'));
+
+    const [spaceRow] = els['kb-wb-tree'].querySelectorAll('[data-kb-space]');
+    spaceRow._listeners.click();
+    await vi.waitFor(() => expect(els['kb-wb-files'].innerHTML).toContain('题库.pdf'));
+
+    const entries = els['kb-wb-files'].querySelectorAll('[data-kb-space-entry]');
+    expect(entries.map((row: any) => row.dataset.kbSpaceEntry)).toEqual([
+      '教材', '教材/a.pdf', '教材/b.pdf', '题库.pdf',
+    ]);
+    expect(els['kb-wb-files'].querySelectorAll('[data-kb-space-check]').length).toBeGreaterThanOrEqual(2);
+    expect(els['kb-wb-files'].innerHTML).not.toContain('data-fm="pin"');
+    expect(els['kb-wb-files'].innerHTML).not.toContain('data-fm="tag"');
+    expect(els['kb-wb-files'].innerHTML).not.toContain('data-fm="perm"');
+    expect(els['kb-wb-files'].innerHTML).not.toContain('data-fm="move"');
+    expect(els['kb-wb-files'].innerHTML).not.toContain('data-fm="copy"');
+    // 与个人知识库一致：文件行保留 生成思维导图（S3）+ 更多 两个行内按钮
+    expect(els['kb-wb-files'].innerHTML).toContain('aria-label="生成思维导图（S3）"');
+    expect(els['kb-wb-files'].innerHTML).toContain('aria-label="更多"');
+  });
+
+  it('opens the personal style per file menu for shared library files', async () => {
+    const files = [
+      { name: '题库.pdf', path: '题库.pdf', kind: 'pdf', status: 'ready', chunks: 3, bytes: 10, mtime: 4 },
+    ];
+    const { windowMock, context, els, created } = loadScript({ spaceFiles: files });
+    context.uiPrompt = vi.fn(() => Promise.resolve('复习资料.pdf'));
+    windowMock.renderKbWorkbench();
+    await vi.waitFor(() => expect(els['kb-wb-tree'].innerHTML).toContain('团队空间'));
+    const [spaceRow] = els['kb-wb-tree'].querySelectorAll('[data-kb-space]');
+    spaceRow._listeners.click();
+    await vi.waitFor(() => expect(els['kb-wb-files'].innerHTML).toContain('data-kb-space-file="题库.pdf"'));
+
+    const fileRow = els['kb-wb-files'].querySelectorAll('[data-kb-space-entry]').find((row: any) => row.dataset.kbSpaceEntry === '题库.pdf');
+    fileRow._listeners.contextmenu({ preventDefault() {}, stopPropagation() {}, clientX: 12, clientY: 12 });
+    const menuEl = created.map((item: any) => item.el).find((el: any) => String(el.className || '').includes('kb-ctx-menu'));
+    expect(menuEl).toBeTruthy();
+    // 与个人知识库右键菜单一致：生成脑图（本文档）/重命名/删除到回收站/在文件夹中显示
+    expect(menuEl.innerHTML).toContain('生成脑图（本文档）');
+    expect(menuEl.innerHTML).toContain('重命名');
+    expect(menuEl.innerHTML).toContain('删除到回收站');
+    expect(menuEl.innerHTML).toContain('在文件夹中显示');
+
+    menuEl._listeners.click({
+      target: { closest: (sel: string) => (sel === '.kb-ctx-menu-item' ? { dataset: { kbCtx: 'rename' } } : null) },
+    });
+    await vi.waitFor(() => {
+      expect(windowMock.cogseed.invoke).toHaveBeenCalledWith('spaces.files.rename', {
+        spaceId: 'sp1', oldName: '题库.pdf', name: '复习资料.pdf',
+      });
+    });
+
+    fileRow._listeners.contextmenu({ preventDefault() {}, stopPropagation() {}, clientX: 12, clientY: 12 });
+    const revealMenu = created.map((item: any) => item.el).reverse().find((el: any) => String(el.className || '').includes('kb-ctx-menu'));
+    revealMenu._listeners.click({
+      target: { closest: (sel: string) => (sel === '.kb-ctx-menu-item' ? { dataset: { kbCtx: 'reveal' } } : null) },
+    });
+    await vi.waitFor(() => {
+      expect(windowMock.cogseed.invoke).toHaveBeenCalledWith('spaces.files.reveal', {
+        spaceId: 'sp1', name: '题库.pdf',
+      });
+    });
+  });
+
+  it('batch generates one mind map from a selected folder and its files', async () => {
+    const files = [
+      { name: '教材/a.pdf', path: '教材/a.pdf', kind: 'pdf', status: 'ready', chunks: 2, bytes: 10, mtime: 3 },
+      { name: '教材/b.pdf', path: '教材/b.pdf', kind: 'pdf', status: 'ready', chunks: 2, bytes: 10, mtime: 3 },
+      { name: '题库.pdf', path: '题库.pdf', kind: 'pdf', status: 'ready', chunks: 3, bytes: 10, mtime: 4 },
+    ];
+    const { windowMock, els } = loadScript({ spaceFiles: files });
+    windowMock.renderKbWorkbench();
+    await vi.waitFor(() => expect(els['kb-wb-tree'].innerHTML).toContain('团队空间'));
+    const [spaceRow] = els['kb-wb-tree'].querySelectorAll('[data-kb-space]');
+    spaceRow._listeners.click();
+    await vi.waitFor(() => expect(els['kb-wb-files'].innerHTML).toContain('data-kb-space-check="教材"'));
+
+    const folderInput = els['kb-wb-files'].querySelectorAll('[data-kb-space-check]').find((node: any) => node.dataset.kbSpaceCheck === '教材');
+    folderInput.checked = true;
+    folderInput._listeners.change({ target: folderInput });
+    await vi.waitFor(() => expect(els['kb-wb-files'].innerHTML).toContain('已选择 2 个文件'));
+    expect(els['kb-wb-files'].innerHTML).toContain('生成脑图（多个文件）');
+    expect(els['kb-wb-files'].innerHTML).not.toContain('置顶');
+    expect(els['kb-wb-files'].innerHTML).not.toContain('编辑标签');
+    expect(els['kb-wb-files'].innerHTML).not.toContain('成员权限');
+    expect(els['kb-wb-files'].innerHTML).not.toContain('移动到');
+    expect(els['kb-wb-files'].innerHTML).not.toContain('复制到');
+
+    const mindButton = els['kb-wb-files'].querySelectorAll('[data-kb-selection-action]').find((node: any) => node.dataset.kbSelectionAction === 'mindmap');
+    mindButton._listeners.click();
+    await vi.waitFor(() => {
+      expect(windowMock.cogseed.invoke).toHaveBeenCalledWith('kb.mindmap', {
+        docs: ['教材/a.pdf', '教材/b.pdf'],
+        spaceId: 'sp1',
+      });
+    });
+  });
+
+  it('batch deletes a selected folder once instead of deleting descendants repeatedly', async () => {
+    const files = [
+      { name: '教材/a.pdf', path: '教材/a.pdf', kind: 'pdf', status: 'ready', chunks: 2, bytes: 10, mtime: 3 },
+      { name: '教材/b.pdf', path: '教材/b.pdf', kind: 'pdf', status: 'ready', chunks: 2, bytes: 10, mtime: 3 },
+    ];
+    const { windowMock, els } = loadScript({ spaceFiles: files });
+    windowMock.renderKbWorkbench();
+    await vi.waitFor(() => expect(els['kb-wb-tree'].innerHTML).toContain('团队空间'));
+    const [spaceRow] = els['kb-wb-tree'].querySelectorAll('[data-kb-space]');
+    spaceRow._listeners.click();
+    await vi.waitFor(() => expect(els['kb-wb-files'].innerHTML).toContain('data-kb-space-check="教材"'));
+    const folderInput = els['kb-wb-files'].querySelectorAll('[data-kb-space-check]').find((node: any) => node.dataset.kbSpaceCheck === '教材');
+    folderInput.checked = true;
+    folderInput._listeners.change({ target: folderInput });
+    await vi.waitFor(() => expect(els['kb-wb-files'].innerHTML).toContain('已选择 2 个文件'));
+
+    els['kb-wb-files'].querySelectorAll('[data-kb-selection-action]').find((node: any) => node.dataset.kbSelectionAction === 'delete')._listeners.click();
+    await vi.waitFor(() => {
+      const calls = windowMock.cogseed.invoke.mock.calls.filter((call: any) => call[0] === 'spaces.files.delete');
+      expect(calls).toEqual([['spaces.files.delete', { spaceId: 'sp1', name: '教材' }]]);
+    });
+  });
+
+  it('auto-expands imported workspace folders so imported files are visible', async () => {
+    const files = [
+      { name: '数字信号处理/题库.pdf', path: '数字信号处理/题库.pdf', kind: 'pdf', status: 'ready', chunks: 3, bytes: 10, mtime: 4 },
+      { name: '数字信号处理/教材/a.pdf', path: '数字信号处理/教材/a.pdf', kind: 'pdf', status: 'ready', chunks: 2, bytes: 10, mtime: 3 },
+      { name: '数字信号处理/教材/b.pdf', path: '数字信号处理/教材/b.pdf', kind: 'pdf', status: 'ready', chunks: 2, bytes: 10, mtime: 3 },
+    ];
+    const { windowMock, els } = loadScript({ spaceFiles: files });
+    windowMock.renderKbWorkbench();
+    await vi.waitFor(() => expect(els['kb-wb-tree'].innerHTML).toContain('团队空间'));
+    const [spaceRow] = els['kb-wb-tree'].querySelectorAll('[data-kb-space]');
+    spaceRow._listeners.click();
+    await vi.waitFor(() => expect(els['kb-wb-files'].innerHTML).toContain('数字信号处理'));
+    expect(els['kb-wb-files'].innerHTML).toContain('题库.pdf');
+    expect(els['kb-wb-files'].innerHTML).toContain('a.pdf');
+    expect(els['kb-wb-files'].innerHTML).toContain('b.pdf');
+    expect(els['kb-wb-files'].innerHTML).toContain('data-kb-space-entry="数字信号处理/教材"');
+  });
+
+  it('only offers rename when exactly one workspace item is selected', async () => {
+    const files = [
+      { name: '题库.pdf', path: '题库.pdf', kind: 'pdf', status: 'ready', chunks: 3, bytes: 10, mtime: 4 },
+    ];
+    const { windowMock, context, els } = loadScript({ spaceFiles: files });
+    context.uiPrompt = vi.fn(() => Promise.resolve('复习资料.pdf'));
+    windowMock.renderKbWorkbench();
+    await vi.waitFor(() => expect(els['kb-wb-tree'].innerHTML).toContain('团队空间'));
+    const [spaceRow] = els['kb-wb-tree'].querySelectorAll('[data-kb-space]');
+    spaceRow._listeners.click();
+    await vi.waitFor(() => expect(els['kb-wb-files'].innerHTML).toContain('data-kb-space-check="题库.pdf"'));
+    const input = els['kb-wb-files'].querySelectorAll('[data-kb-space-check]').find((node: any) => node.dataset.kbSpaceCheck === '题库.pdf');
+    input.checked = true;
+    input._listeners.change({ target: input });
+    await vi.waitFor(() => expect(els['kb-wb-files'].innerHTML).toContain('已选择 1 个文件'));
+    expect(els['kb-wb-files'].innerHTML).not.toContain('生成脑图（多个文件）');
+    const renameButton = els['kb-wb-files'].querySelectorAll('[data-kb-selection-action]').find((node: any) => node.dataset.kbSelectionAction === 'rename');
+    expect(renameButton).toBeTruthy();
+    renameButton._listeners.click();
+    await vi.waitFor(() => {
+      expect(windowMock.cogseed.invoke).toHaveBeenCalledWith('spaces.files.rename', {
+        spaceId: 'sp1', oldName: '题库.pdf', name: '复习资料.pdf',
+      });
+    });
+  });
+
+  it('renders personal library selection checkboxes while keeping per-row actions', async () => {
+    const { windowMock, els } = loadScript();
+    windowMock.renderKbWorkbench();
+    await vi.waitFor(() => expect(els['kb-wb-lib-name'].textContent).toBe('班级建设资料'));
+
+    const html = els['kb-wb-files'].innerHTML;
+    expect(html).toContain('data-kb-lib-check="班级建设资料/子目录"');
+    expect(html).toContain('data-kb-lib-check="班级建设资料/a.pdf"');
+    expect(html).toContain('data-kb-lib-check="班级建设资料/b.xlsx"');
+    // 原有单项能力保留：目录行保留展开按钮，文件行保留生成脑图与更多按钮
+    expect(html).toContain('aria-label="展开"');
+    expect(html).toContain('aria-label="生成思维导图（S3）"');
+    expect(html).toContain('aria-label="更多"');
+  });
+
+  it('batch selects a personal folder and generates one mind map from it', async () => {
+    const tree = [{
+      name: '教材库', path: '教材库', type: 'dir', children: [
+        { name: '第一章', path: '教材库/第一章', type: 'dir', children: [
+          { name: 'a.pdf', path: '教材库/第一章/a.pdf', type: 'file', bytes: 5, mtime: 1 },
+          { name: 'b.pdf', path: '教材库/第一章/b.pdf', type: 'file', bytes: 5, mtime: 2 },
+        ] },
+      ],
+    }];
+    const { windowMock, els } = loadScript({ tree });
+    windowMock.renderKbWorkbench();
+    await vi.waitFor(() => expect(els['kb-wb-files'].innerHTML).toContain('data-kb-lib-check="教材库/第一章"'));
+    const folderInput = els['kb-wb-files'].querySelectorAll('[data-kb-lib-check]').find((node: any) => node.dataset.kbLibCheck === '教材库/第一章');
+    folderInput.checked = true;
+    folderInput._listeners.change({ target: folderInput });
+    await vi.waitFor(() => expect(els['kb-wb-files'].innerHTML).toContain('已选择 2 个文件'));
+
+    const mindButton = els['kb-wb-files'].querySelectorAll('[data-kb-selection-action]').find((node: any) => node.dataset.kbSelectionAction === 'mindmap');
+    mindButton._listeners.click();
+    await vi.waitFor(() => {
+      expect(windowMock.cogseed.invoke).toHaveBeenCalledWith('kb.mindmap', {
+        docs: ['教材库/第一章/a.pdf', '教材库/第一章/b.pdf'],
+        spaceId: null,
+      });
+    });
+  });
+
+  it('batch deletes a selected personal folder once to the recycle bin', async () => {
+    const tree = [{
+      name: '教材库', path: '教材库', type: 'dir', children: [
+        { name: '第一章', path: '教材库/第一章', type: 'dir', children: [
+          { name: 'a.pdf', path: '教材库/第一章/a.pdf', type: 'file', bytes: 5, mtime: 1 },
+          { name: 'b.pdf', path: '教材库/第一章/b.pdf', type: 'file', bytes: 5, mtime: 2 },
+        ] },
+      ],
+    }];
+    const { windowMock, els } = loadScript({ tree });
+    windowMock.renderKbWorkbench();
+    await vi.waitFor(() => expect(els['kb-wb-files'].innerHTML).toContain('data-kb-lib-check="教材库/第一章"'));
+    const folderInput = els['kb-wb-files'].querySelectorAll('[data-kb-lib-check]').find((node: any) => node.dataset.kbLibCheck === '教材库/第一章');
+    folderInput.checked = true;
+    folderInput._listeners.change({ target: folderInput });
+    await vi.waitFor(() => expect(els['kb-wb-files'].innerHTML).toContain('已选择 2 个文件'));
+
+    els['kb-wb-files'].querySelectorAll('[data-kb-selection-action]').find((node: any) => node.dataset.kbSelectionAction === 'delete')._listeners.click();
+    await vi.waitFor(() => {
+      const calls = windowMock.cogseed.invoke.mock.calls.filter((call: any) => call[0] === 'contexts.delete');
+      expect(calls).toEqual([['contexts.delete', { path: '教材库/第一章' }]]);
+    });
+  });
+
+  it('offers personal rename only when exactly one item is selected', async () => {
+    const tree = [{
+      name: '笔记库', path: '笔记库', type: 'dir', children: [
+        { name: '笔记.pdf', path: '笔记库/笔记.pdf', type: 'file', bytes: 3, mtime: 1 },
+      ],
+    }];
+    const { windowMock, context, els } = loadScript({ tree });
+    context.uiPrompt = vi.fn(() => Promise.resolve('读书笔记.pdf'));
+    windowMock.renderKbWorkbench();
+    await vi.waitFor(() => expect(els['kb-wb-files'].innerHTML).toContain('data-kb-lib-check="笔记库/笔记.pdf"'));
+    const input = els['kb-wb-files'].querySelectorAll('[data-kb-lib-check]').find((node: any) => node.dataset.kbLibCheck === '笔记库/笔记.pdf');
+    input.checked = true;
+    input._listeners.change({ target: input });
+    await vi.waitFor(() => expect(els['kb-wb-files'].innerHTML).toContain('已选择 1 个文件'));
+    expect(els['kb-wb-files'].innerHTML).not.toContain('kb.workbench.selection_mindmap');
+
+    const renameButton = els['kb-wb-files'].querySelectorAll('[data-kb-selection-action]').find((node: any) => node.dataset.kbSelectionAction === 'rename');
+    expect(renameButton).toBeTruthy();
+    renameButton._listeners.click();
+    await vi.waitFor(() => {
+      expect(windowMock.cogseed.invoke).toHaveBeenCalledWith('contexts.rename', { src: '笔记库/笔记.pdf', dst: '笔记库/读书笔记.pdf' });
+    });
+  });
+
+  it('renders only name, cover and description when creating a shared knowledge base', () => {
+    const source = fs.readFileSync(path.join(__dirname, '../../src/renderer/modules/kb-workbench.js'), 'utf8').replace(/\r\n/g, '\n');
+    const createDialog = source.slice(
+      source.indexOf('function _createSharedSpace()'),
+      source.indexOf('async function _kbShareSubmit()'),
+    );
+    const submit = source.slice(
+      source.indexOf('async function _kbShareSubmit()'),
+      source.indexOf('  // ── 知识库成员弹窗', source.indexOf('async function _kbShareSubmit()')),
+    );
+
+    expect(createDialog).toContain("_uiInput({ id: 'kb-share-name', className: 'kb-share-input'");
+    expect(createDialog).toContain("_uiIconButton({ label: _tr('kb.workbench.cover_upload', '上传或更换知识库封面'), icon: 'edit-pencil'");
+    expect(createDialog).toContain("_uiTextarea({ id: 'kb-share-desc', className: 'kb-share-input'");
+    expect(createDialog).not.toContain("id: 'kb-share-join'");
+    expect(createDialog).not.toContain("id: 'kb-share-perm'");
+    expect(createDialog).not.toContain("id: 'kb-share-questions'");
+    expect(createDialog).not.toContain("_tr('kb.workbench.field_join_mode'");
+    expect(createDialog).not.toContain("_tr('kb.workbench.menu_perm'");
+    expect(createDialog).not.toContain("_tr('kb.workbench.field_questions'");
+    expect(createDialog).not.toContain('window.hydrateUiFormSelects(overlay)');
+
+    expect(submit).toContain("invoke('spaces.create', {");
+    expect(submit).toContain('name,');
+    expect(submit).toContain('shared: true,');
+    expect(submit).toContain('description: desc || undefined,');
+    expect(submit).toContain('cover: _kbShareCover || undefined,');
+    expect(submit).not.toContain('join_mode:');
+    expect(submit).not.toContain('member_permission:');
+    expect(submit).not.toContain('recommended_questions:');
+    expect(submit).not.toContain("_uiSelectValue(overlay, 'kb-share-join'");
+    expect(submit).not.toContain(".kb-share-perm-item.is-selected");
+    expect(submit).not.toContain("overlay.querySelector('#kb-share-questions'");
+  });
+
   it('adopts shared controls and modal behavior for knowledge-base sharing dialogs', () => {
     const source = fs.readFileSync(path.join(__dirname, '../../src/renderer/modules/kb-workbench.js'), 'utf8').replace(/\r\n/g, '\n');
     const createDialog = source.slice(
@@ -1031,14 +1815,13 @@ describe('KB workbench (S1 skeleton)', () => {
     expect(createDialog).toContain('class="ui-modal__header"');
     expect(createDialog).toContain('class="ui-modal__body kb-share-dlg-body"');
     expect(createDialog).toContain('class="ui-modal__footer kb-share-dlg-actions"');
-    expect(createDialog).toContain("_uiIconButton({ label: _tr('kb.workbench.create_shared_close', '关闭创建共享知识库弹窗'), icon: 'x'");
+    expect(createDialog).toContain("_uiIconButton({ label: _tr('kb.workbench.create_shared_close', '关闭创建工作空间知识库弹窗'), icon: 'x'");
     expect(createDialog).toContain("_uiIconButton({ label: _tr('kb.workbench.cover_upload', '上传或更换知识库封面'), icon: 'edit-pencil'");
     expect(createDialog).toContain("_uiInput({ id: 'kb-share-name', className: 'kb-share-input'");
     expect(createDialog).toContain("_uiTextarea({ id: 'kb-share-desc', className: 'kb-share-input'");
-    expect(createDialog).toContain("_uiTextarea({ id: 'kb-share-questions', className: 'kb-share-input'");
-    expect(createDialog).toContain("_uiSelect({");
-    expect(createDialog).toContain("id: 'kb-share-join'");
-    expect(createDialog).toContain("window.hydrateUiFormSelects(overlay)");
+    expect(createDialog).not.toContain("id: 'kb-share-questions'");
+    expect(createDialog).not.toContain("id: 'kb-share-join'");
+    expect(createDialog).not.toContain('window.hydrateUiFormSelects(overlay)');
     expect(createDialog).toContain("_uiButton({ label: _tr('kb.workbench.cancel', '取消'), role: 'secondary'");
     expect(createDialog).toContain("_uiButton({ label: _tr('kb.workbench.confirm', '确定'), role: 'primary'");
     expect(createDialog).not.toMatch(/[✕📁✎▾✓]/u);
@@ -2101,7 +2884,7 @@ describe('kb answer body rendering (引用 chip / 标题)', () => {
     });
     els['kb-qa-input'].value = '聚类原则是什么？';
     els['kb-qa-send']._listeners.click();
-    const kbCall = windowMock.cogseed.stream.mock.calls.find((c: any[]) => c[0] === 'kbqa.askStream');
+    const kbCall = windowMock.cogseed.stream.mock.calls.find((c: any[]) => c[0] === 'kbqa.agentStream');
     const cb = kbCall[2];
     const answer = `- 访谈记录 [来源：1](${PATH}#chunk 1)`;
     // 先发一个 delta 以捕获 AI 气泡（final 会额外创建引用区元素，created 尾部会变）
@@ -2562,5 +3345,80 @@ describe('排版类原文依据高亮：摘录被行内元素切开（跨文本�
 
     expect(windowMock.__kbFvUtils.highlightContainer(container, '检索改写要先用词表兜住转写错词')).toBe(true);
     expect(marked()).toBe('检索改写要先用词表兜住转写错词');
+  });
+});
+
+describe('KB answer cognition citations', () => {
+  it('groups cited sources and marks candidate experience and graph rows', () => {
+    const { windowMock } = loadScript();
+    const rows = windowMock.__kbAnswerUtils.cognitionCitationRows({
+      traceId: 'trace-citation',
+      sources: [
+        { source: 'kb', citation: 'notes/a.md#chunk 2', title: 'a.md', statement: 'KB evidence', path: 'notes/a.md', chunkIdx: 2, scope: 'global' },
+        { source: 'ontology', citation: '[[ontology:math/theorem@3]]', title: 'theorem', statement: '定理', targetId: 'theorem', moduleId: 'math', version: 3 },
+        { source: 'kstar', citation: 'kstar:asset-endpoint@1', title: '端点比较', statement: '必须比较端点', status: 'candidate', kind: 'mistake-rule', targetId: 'asset-endpoint' },
+        { source: 'mathGraph', citation: 'mathgraph:node:n1', title: '驻点', statement: '候选节点', status: 'needs_review', kind: 'concept', targetId: 'n1' },
+      ],
+      counts: { kb: 1, ontology: 1, kstar: 1, mathGraph: 1 },
+      conflicts: [{
+        key: 'endpoint-policy',
+        state: 'confirmed',
+        values: ['必须比较端点', '无需比较端点'],
+        sources: [
+          { value: '必须比较端点', match: 'matched', recordId: 'method-a', moduleId: 'math', version: 4, sourceKind: 'user' },
+          { value: '无需比较端点', match: 'matched', recordId: 'rule-b', moduleId: 'math', version: 1, sourceKind: 'user' },
+        ],
+        omittedSourceCount: 0,
+        recommendation: 'review_sources',
+      }],
+      verification: { status: 'rewrite', candidateCitations: ['kstar:asset-endpoint@1'], issues: ['candidate_citation_not_disclosed'] },
+      degradation: { mathGraph: 'graph_empty' },
+    });
+
+    expect(rows).toHaveLength(4);
+    expect(rows.map((row: any) => row.source)).toEqual(['kb', 'ontology', 'kstar', 'mathGraph']);
+    expect(rows.find((row: any) => row.source === 'kstar')).toMatchObject({
+      targetId: 'asset-endpoint',
+      status: 'candidate',
+      candidate: true,
+    });
+    expect(rows.find((row: any) => row.source === 'mathGraph')).toMatchObject({
+      status: 'needs_review',
+      candidate: true,
+    });
+    const compact = windowMock.__kbAnswerUtils.compactCognitionCitations({
+      sources: rows,
+      counts: { kb: 1, ontology: 1, kstar: 1, mathGraph: 1 },
+      conflicts: [{
+        key: 'endpoint-policy',
+        state: 'confirmed',
+        values: ['必须比较端点', '无需比较端点'],
+        sources: [],
+        recommendation: 'review_sources',
+      }],
+      verification: { status: 'rewrite', candidateCitations: [], issues: [] },
+      degradation: { mathGraph: 'graph_empty' },
+    });
+    expect(compact.sources).toHaveLength(4);
+    expect(compact.conflicts[0]).toMatchObject({ key: 'endpoint-policy', state: 'confirmed' });
+    expect(compact.sources[0].statement.length).toBeLessThanOrEqual(500);
+    expect(windowMock.__kbAnswerUtils.compactCognitionCitations({
+      sources: [],
+      verification: { status: 'no-answer', candidateCitations: [], issues: [] },
+      degradation: { kb: 'no_material' },
+    })).toMatchObject({
+      sources: [],
+      conflicts: [],
+      verification: { status: 'no-answer' },
+      degradation: { kb: 'no_material' },
+    });
+
+    const sourceText = fs.readFileSync(path.join(__dirname, '../../src/renderer/modules/kb-workbench.js'), 'utf8');
+    expect(sourceText).toContain("window.cogseed.invoke('kb.conflict.draftCandidate'");
+    expect(sourceText).toContain("card.className = 'kb-qa-conflict-card'");
+    expect(sourceText).toContain("window.cogseed.invoke('kb.mathGraph.review.list'");
+    expect(sourceText).toContain("window.cogseed.invoke('kb.mathGraph.review.row'");
+    expect(sourceText).toContain("window.cogseed.invoke('kb.mathGraph.syncOntology'");
+    expect(sourceText).toContain("section.className = 'kb-qa-graph-review'");
   });
 });

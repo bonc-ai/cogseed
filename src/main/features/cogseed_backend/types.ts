@@ -56,6 +56,37 @@ export interface CogSeedTaskSkillVersionPin {
   revisionId?: string;
 }
 
+/** At most one current receipt per declared evidence entry (8 per milestone). */
+export interface CogSeedMilestoneReceipt {
+  evidenceId: string;
+  taskId: string;
+  runtimeSessionId: string;
+  workingDir: string;
+  kind: 'file' | 'join';
+  version: string;
+  realPath?: string;
+}
+
+export interface CogSeedMilestone {
+  id: string;
+  goal: string;
+  /** File paths relative to the task working directory, verified by the host. */
+  requiredEvidence: string[];
+  receipts?: CogSeedMilestoneReceipt[];
+  status?: 'pending' | 'running' | 'verified' | 'incomplete';
+  verifiedAt?: string;
+}
+
+/** Completion-owned draft capture progress. Missing means historical/unmanaged;
+ * only pending can be reconciled, never a settled held/failed outcome. */
+export interface CogSeedFormationCapture {
+  /** Actual completed host launch request; resume differs from source request. */
+  requestId: string;
+  status: 'pending' | 'built' | 'held' | 'failed' | 'no_instance';
+  referenceId?: string;
+  reasons: string[];
+}
+
 export interface CogSeedTaskRecord {
   schemaVersion: typeof COGSEED_AGENT_BACKEND_SCHEMA_VERSION;
   taskId: string;
@@ -82,6 +113,17 @@ export interface CogSeedTaskRecord {
   backgroundJobId?: string;
   agentId?: string;
   executionKind?: CogSeedTaskExecutionKind;
+  /** Host-pinned KSTAR execution loop for this task's runs (D10). Absent means
+   * `legacy`, which keeps the pre-existing stream and context behaviour. A
+   * resume/retry reuses the persisted value so one run never changes route. */
+  executionRoute?: 'legacy' | 'joint-v1';
+  formationCapture?: CogSeedFormationCapture;
+  /** Host-defined acceptance assertions for joint-v1 runs. The model never
+   * supplies these; the terminal gate grades them against host evidence. */
+  acceptance?: unknown[];
+  /** Optional milestone evidence declarations (D08/WP8). Verified against real
+   *  files before the task may report completed. */
+  milestones?: CogSeedMilestone[];
   /** Delivery of the terminal result into the bound CogSeed conversation.
    * Raw output remains in the execution path and is never copied into dashboard DTOs. */
   resultDeliveryState?: CogSeedResultDeliveryState;

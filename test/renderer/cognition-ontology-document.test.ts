@@ -219,4 +219,38 @@ describe('ontology document projection', () => {
     expect(openConclusion).toMatch(/data-document-details="conclusion:1"[^>]*open/);
     expect(openConclusion).not.toMatch(/data-document-details="conclusion:0"[^>]*open/);
   });
+
+  it('keeps conclusions before structure/sources in vertical reading order without losing anchors', () => {
+    const html = render(fixture());
+    const mainAt = html.indexOf('class="ont-scan-main"');
+    const sideAt = html.indexOf('class="ont-scan-side"');
+    const conclusionsAt = html.indexOf('id="ontology-doc-conclusions"');
+    expect(mainAt).toBeGreaterThan(-1); expect(sideAt).toBeGreaterThan(mainAt);
+    expect(conclusionsAt).toBeGreaterThan(mainAt); expect(conclusionsAt).toBeLessThan(sideAt);
+    for (const id of ['ontology-doc-tbox', 'ontology-doc-rbox', 'ontology-doc-abox', 'ontology-doc-sources']) {
+      expect(html.indexOf(`id="${id}"`)).toBeGreaterThan(sideAt);
+    }
+    expect(html).not.toContain('class="ont-scan-capability"');
+    expect(html).toContain('class="ont-rule-callout"');
+    expect(html).toContain('data-ontology-action="document-disclosure"');
+  });
+
+  it('keeps rule execution status in the R section and puts the conclusion hint in the heading row', () => {
+    const records = fixture();
+    records.module.summaryPoints = [{ text: '甲与乙通过协作相连。', evidenceIds: ['fact'] }];
+    const html = render(records);
+    const header = html.slice(html.indexOf('<header class="ont-doc-heading'), html.indexOf('</header>'));
+    expect(header).not.toContain('未接入写入前检查');
+    expect(header).toContain('本体说明');
+    expect(html).not.toContain('class="ont-scan-capability"');
+    expect(html).toContain('class="ont-rule-callout"');
+    const headingStart = html.indexOf('<div class="ont-scan-section-heading"><h2>结论');
+    const heading = html.slice(headingStart, html.indexOf('</div>', headingStart));
+    expect(heading).toContain('点击任一条可以展开它引用的记录。');
+    expect(heading).toContain('class="ont-section-hint"');
+    expect(html).not.toContain('<p class="ont-section-note">点击任一条');
+    const empty = render(fixture());
+    expect(empty).not.toContain('ont-section-hint');
+    expect(empty).toContain('还没有整理结论。');
+  });
 });

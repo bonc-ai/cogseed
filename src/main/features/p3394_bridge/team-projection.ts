@@ -49,6 +49,16 @@ const KNOWN_CLIS: Record<string, { name: string; description_zh: string; descrip
     description_zh: '本地代码研发智能体——通过 P3394 协议接入（WorkBuddy 内置 CodeBuddy CLI），实现功能、修 bug、重构、写测试，在对话里 @ 它即可协作。',
     description_en: 'Local coding agent connected over the P3394 protocol (WorkBuddy CodeBuddy CLI) — features, fixes, refactors and tests; @ it in any conversation to collaborate.',
   },
+  dsh: {
+    name: 'DeepSeek Harness',
+    description_zh: '本地代码研发智能体——通过 P3394 协议接入本机 DeepSeek Harness（dsh 无头模式），实现功能、修 bug、重构、写测试、查代码库，在对话里 @ 它即可协作。',
+    description_en: 'Local coding agent connected over the P3394 protocol (DeepSeek Harness headless) — features, fixes, refactors, tests and codebase questions; @ it in any conversation to collaborate.',
+  },
+  zcode: {
+    name: 'ZCode',
+    description_zh: '本地代码研发智能体——通过 P3394 协议接入本机 ZCode（无头模式），实现功能、修 bug、重构、写测试，在对话里 @ 它即可协作。',
+    description_en: 'Local coding agent connected over the P3394 protocol (ZCode headless) — features, fixes, refactors and tests; @ it in any conversation to collaborate.',
+  },
 };
 
 interface ProjectionFile { schema_version: number; projections: Record<string, { agent_id: string; at: string }> }

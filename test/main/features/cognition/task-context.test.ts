@@ -187,7 +187,7 @@ describe('buildTaskOntologyContext', () => {
     const withoutAsset = await buildTaskOntologyContext({
       userId, taskText: 'CogSeed 王工', context: { projectId: 'project-a' },
     });
-    expect(withoutAsset.promptBlock).toContain('sponsor-fact');
+    expect(withoutAsset.promptBlock).toContain('owner-fact');
 
     const withAsset = await buildTaskOntologyContext({
       userId, taskText: 'CogSeed 王工', context: { projectId: 'project-a' }, injectedAssetIds: ['asset-alpha'],

@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { readFeedbackVersionContext } from '../../../../src/main/features/recall/feedback-version-context';
 const { read, snapshot, filter } = vi.hoisted(() => ({ read: vi.fn(), snapshot: vi.fn(), filter: vi.fn() }));
-vi.mock('../../../../src/main/features/recall/asset-service', () => ({ readAbilityAsset: read, readAbilityAssetVersionSnapshot: snapshot }));
+vi.mock('../../../../src/main/features/cognition/knowledge-service', () => ({ readKnowledgeRecord: read, readKnowledgeVersionSnapshot: snapshot }));
 vi.mock('../../../../src/main/features/chats', () => ({ getConversation: async () => ({ project_id: 'project-a' }) }));
 vi.mock('../../../../src/main/features/recall/prompt-injection', () => ({ filterRecallAssetsForAgentRead: filter }));
 const observation = { id: 'nf-a', messageId: 'reply-a', assetId: 'asset-a', assetVersion: '1', taskRunId: 'task-a', feedback: 'negative' as const, updatedAt: '2026-10-15T00:00:00Z' };

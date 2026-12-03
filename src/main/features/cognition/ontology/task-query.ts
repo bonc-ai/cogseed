@@ -4,6 +4,8 @@ import { isCalendarDate, OntologyError, validateOntologyId, type OntologyDocumen
 import { readOntologyView } from './service';
 import { assessOntologySources, ontologyWithAdmittedSources, type OntologySourceContext } from './source-admission';
 import { ontologyModuleVisibleToTask, queryOntologyFacts, queryOntologyRules, searchOntologyRecordsWithMeta } from './query';
+import { matchesOntologySearch, ontologySearchScore } from './search-text';
+import { rankOntologyRuleCandidates } from './semantic-candidates';
 import { resolveOntologyRecordForModule } from './commands';
 import type { OntologyQueryReadRef } from './query-receipt';
 
@@ -35,6 +37,7 @@ export interface OntologyQueryFactRow {
   validity: OntologyValidity;
   module: { id: string; name?: string };
   citation: string;
+  domainKind?: OntologyRecord['domainKind'];
   source: { recordId: string; version: number; label: string; kind: OntologyRecord['source']['kind'] };
 }
 
@@ -44,10 +47,16 @@ export interface OntologyQueryRuleRow {
   strength: OntologyRule['strength'];
   match: 'matched' | 'not_matched' | 'unknown';
   exception: string;
+  applicableWhen?: string[];
+  forbiddenWhen?: string[];
+  conversationGuidance?: string;
+  domainKind?: OntologyRecord['domainKind'];
   effect: OntologyRule['effect'] & { entityName?: string };
   module: { id: string; name: string };
   citation: string;
   source: { recordId: string; version: number; label: string; kind: OntologyRecord['source']['kind'] };
+  retrieval?: 'lexical' | 'semantic';
+  semanticScore?: number;
 }
 
 export interface OntologyQueryConflict {
@@ -71,6 +80,11 @@ export interface OntologyTaskQueryResult {
   query: string;
   at: string;
   modules: Array<{ id: string; name: string; scope: { kind: 'personal' | 'project' | 'workspace'; id?: string } }>;
+  /** Populated only when a topic query matches zero modules while active,
+   *  task-visible modules exist in this scope, so the model can inspect
+   *  available topics and retry by moduleId or shorter keyword instead of
+   *  concluding no rules exist. Never includes owner_only or other-scope modules. */
+  availableModules?: Array<{ id: string; name: string; scope: { kind: 'personal' | 'project' | 'workspace'; id?: string } }>;
   revision: number;
   records: OntologyRecord[];
   facts: OntologyQueryFactRow[];
@@ -110,10 +124,6 @@ function normalizedLimits(input: Partial<OntologyTaskQueryLimits> = {}): Ontolog
 
 function citation(moduleId: string, recordId: string, version: number): string {
   return `[[ontology:${moduleId}/${recordId}@${version}]]`;
-}
-
-function contains(value: unknown, needle: string): boolean {
-  return String(value ?? '').toLowerCase().includes(needle.toLowerCase());
 }
 
 function compareText(left: string, right: string): number {
@@ -214,6 +224,21 @@ export async function runOntologyTaskQuery(
   const searchTruncated = coverageSearchResults.some(result => result.truncated);
   const candidateRows = coverageSearchResults.flatMap(result => result.rows)
     .filter(row => Boolean(doc.records[row.id]));
+  let semanticRuleCandidates: Array<{ rule: OntologyRule; score: number }> = [];
+  if (!candidateRows.length && !moduleId) {
+    const semanticRules = Object.values(doc.records).filter((record): record is OntologyRule => {
+      if (record.kind !== 'rule' || record.status !== 'active' || record.access !== 'task') return false;
+      const module = doc.records[record.moduleId];
+      if (!module || module.kind !== 'module' || module.status !== 'active'
+        || !ontologyModuleVisibleToTask(module, request.context)) return false;
+      const status = sourceStatuses.get(record.id);
+      return !status || status === 'allowed';
+    });
+    const ranked = await rankOntologyRuleCandidates(request.userId, queries[0], semanticRules, { limit: 3 });
+    semanticRuleCandidates = ranked.candidates;
+  }
+  const semanticRuleIds = new Set(semanticRuleCandidates.map(candidate => candidate.rule.id));
+  const semanticScores = new Map(semanticRuleCandidates.map(candidate => [candidate.rule.id, candidate.score]));
   const modules = Object.values(doc.records).filter((row): row is Extract<OntologyRecord, { kind: 'module' }> => (
     row.kind === 'module' && row.status === 'active' && ontologyModuleVisibleToTask(row, request.context)
   )).sort((left, right) => compareText(left.id, right.id));
@@ -226,9 +251,11 @@ export async function runOntologyTaskQuery(
   } else {
     const moduleIds = new Set(candidateRows.flatMap(row => [row.kind === 'module' ? row.id : row.moduleId]
       .filter((value): value is string => Boolean(value))));
+    for (const candidate of semanticRuleCandidates) moduleIds.add(candidate.rule.moduleId);
     targetModules = modules.filter(module => moduleIds.has(module.id));
   }
   for (const module of targetModules) coverageModuleIds.add(module.id);
+  for (const candidate of semanticRuleCandidates) coverageModuleIds.add(candidate.rule.moduleId);
   const queryModules = targetModules.slice(0, limits.maxModules);
   const visibleModuleIds = new Set(modules.map(module => module.id));
   const scopedCandidateRows = candidateRows.filter(row => visibleModuleIds.has(
@@ -239,8 +266,9 @@ export async function runOntologyTaskQuery(
   const definitionIds = new Set(scopedCandidateRows.filter(row => row.kind === 'definition').map(row => row.id));
   const facts: OntologyQueryFactRow[] = [];
   const uncertain: OntologyQueryFactRow[] = [];
+  const factPriority = new Map<string, number>();
   const rules: OntologyQueryRuleRow[] = [];
-  const visible = (value: unknown) => queries.some(query => contains(value, query));
+  const visible = (value: unknown) => queries.some(query => matchesOntologySearch([typeof value === 'string' || typeof value === 'number' ? value : String(value ?? '')], query));
   const resolvedRecords = new Map<string, ReturnType<typeof resolveOntologyRecordForModule>>();
   const resolveRecord = (targetModuleId: string, recordId: string) => {
     const key = `${targetModuleId}\0${recordId}`;
@@ -270,11 +298,21 @@ export async function runOntologyTaskQuery(
       const definition = resolveRecord(module.id, assertion.definitionId);
       const object = assertion.object.kind === 'entity'
         ? resolveRecord(module.id, assertion.object.id) : null;
+      const exact = queries.some(query => ontologySearchScore([
+        subject?.kind === 'entity' ? subject.name : '',
+        subject?.kind === 'entity' ? subject.aliases.join(' ') : '',
+        definition?.kind === 'definition' ? definition.name : '',
+        object?.kind === 'entity' ? object.name : '',
+        object?.kind === 'entity' ? object.aliases.join(' ') : '',
+        assertion.object.kind === 'literal' ? String(assertion.object.value) : '',
+      ], query) >= 1);
+      factPriority.set(assertion.id, exact ? 1 : 0);
       return {
         match,
         statement: `${subject?.kind === 'entity' ? subject.name : assertion.subjectId} · ${definition?.kind === 'definition' ? definition.name : assertion.definitionId} · ${object?.kind === 'entity' ? object.name : assertion.object.kind === 'literal' ? assertion.object.value : assertion.object.id}`,
         validity: assertion.validity,
         module: { id: assertion.moduleId, name: (doc.records[assertion.moduleId] as { name?: string })?.name },
+        ...(assertion.domainKind ? { domainKind: assertion.domainKind } : {}),
         citation: citation(assertion.moduleId, assertion.id, assertion.version),
         source: { recordId: assertion.id, version: assertion.version, label: assertion.source.label, kind: assertion.source.kind },
       };
@@ -294,6 +332,9 @@ export async function runOntologyTaskQuery(
       if (!sourceModule || sourceModule.kind !== 'module' || !ontologyModuleVisibleToTask(sourceModule, request.context)) continue;
       if (!moduleId && result.match === 'not_matched'
         && !visible(result.rule.name) && !visible(result.rule.requirement)) continue;
+      if (semanticRuleCandidates.length && !semanticRuleIds.has(result.rule.id)) continue;
+      const semanticOnly = semanticRuleIds.has(result.rule.id);
+      const match = semanticOnly ? 'unknown' : result.match;
       const effect = result.rule.effect.kind === 'include_recipient'
         ? { ...result.rule.effect, entityName: (() => {
             const recipient = resolveRecord(module.id, result.rule.effect.entityId);
@@ -304,8 +345,13 @@ export async function runOntologyTaskQuery(
         name: result.rule.name,
         requirement: result.rule.requirement,
         strength: result.rule.strength,
-        match: result.match,
+        match,
+        ...(semanticOnly ? { retrieval: 'semantic' as const, semanticScore: semanticScores.get(result.rule.id) } : {}),
         exception: result.rule.exception,
+        ...(result.rule.applicableWhen?.length ? { applicableWhen: [...result.rule.applicableWhen] } : {}),
+        ...(result.rule.forbiddenWhen?.length ? { forbiddenWhen: [...result.rule.forbiddenWhen] } : {}),
+        ...(result.rule.conversationGuidance ? { conversationGuidance: result.rule.conversationGuidance } : {}),
+        ...(result.rule.domainKind ? { domainKind: result.rule.domainKind } : {}),
         effect,
         module: { id: result.rule.moduleId, name: sourceModule.name },
         citation: citation(result.rule.moduleId, result.rule.id, result.rule.version),
@@ -314,8 +360,11 @@ export async function runOntologyTaskQuery(
     }
   }
 
-  facts.sort(byCitation);
-  uncertain.sort(byCitation);
+  const factOrder = (left: OntologyQueryFactRow, right: OntologyQueryFactRow) =>
+    (factPriority.get(right.source.recordId) || 0) - (factPriority.get(left.source.recordId) || 0)
+    || byCitation(left, right);
+  facts.sort(factOrder);
+  uncertain.sort(factOrder);
   rules.sort(byRuleOrder);
   const visibleFacts = facts.slice(0, limits.maxFacts);
   const visibleUncertainFacts = uncertain.slice(0, limits.maxUncertainFacts);
@@ -375,10 +424,15 @@ export async function runOntologyTaskQuery(
     && conflictGroups.length <= limits.maxConflicts
     && conflicts.every(conflict => conflict.omittedSourceCount === 0);
 
+  const availableModules = !moduleId && queryModules.length === 0 && modules.length > 0
+    ? modules.slice(0, 20).map(module => ({ id: module.id, name: module.name, scope: module.scope }))
+    : undefined;
+
   return {
     query: request.query,
     at,
     modules: queryModules.map(module => ({ id: module.id, name: module.name, scope: module.scope })),
+    ...(availableModules ? { availableModules } : {}),
     revision: doc.revision,
     records: relatedRecords.slice(0, limits.maxRecords),
     facts: visibleFacts,

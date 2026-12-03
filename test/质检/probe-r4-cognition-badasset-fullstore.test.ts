@@ -1,6 +1,6 @@
 /**
  * 红队探针 r4：cognition assets.json 一条坏资产使整库读通道全部拒绝
- * （数据完整性兜底面，对照刚修的 experience-service 同款问题）。
+ * （数据完整性兜底面）。
  *
  * 靶点（读码推演）：
  * - readStore（cognition/index.ts:666-695）对每条资产 parseAsset+validateAssetState
@@ -9,8 +9,7 @@
  *   listActiveCognitionSourceIds、invalidateCognitionMemorySources 全部 rejects；
  * - 消费面：core-agent/runner.ts:1287 每回合调 listActiveCognitionSourceIds，
  *   坏档时 catch 降级空集（fail closed）——用户的全部认知记忆注入静默停摆；
- * - 对照：experience-service.ts:388-413（2026-09-30 r3 修复）已把同款问题
- *   改成「形状错逐条降级跳过、IO 错（errno）上抛」——cognition 未跟进口径。
+ * - 口径：形状错逐条降级跳过、IO 错（errno）上抛。
  *
  * 预言：好+坏两资产落盘 → listCognitionAssetPage rejects（好资产也列不出、
  * 错误只带 index 无法定位自救）；只留好资产 → 正常。

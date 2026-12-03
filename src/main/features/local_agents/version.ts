@@ -23,6 +23,10 @@ export const MIN_VERSIONS: Record<string, string> = {
   claude: '2.0.0',
   // codex `app-server --listen stdio://` was added in 0.100.0.
   codex: '0.100.0',
+  // zcode headless stream-json event vocabulary (model.streaming kinds,
+  // tool.updated kinds, terminal `result` envelope) was verified on 0.17.0;
+  // the protocol is internal to ZCode and carries no cross-version promise.
+  zcode: '0.17.0',
 };
 
 const VERSION_RE = /v?(\d+)\.(\d+)\.(\d+)/;

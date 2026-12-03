@@ -1,6 +1,7 @@
 import { nowIso } from '../../storage';
 import { createLogger } from '../../logger';
 import { normalizeCognitionSourceRefs } from '../recall/source-service';
+import { SKILL_SYSTEMS, type SkillSystem } from '../expert_signals/types';
 import type { ActionDeltaDetail, ResultDeltaDetail } from '../recall/world-model-types';
 import {
   listKstarJsonRecords,
@@ -10,6 +11,8 @@ import {
   writeKstarJsonRecord,
 } from './episode-store';
 import { normalizeKstarAttributionDetails } from './secondary-attribution';
+import { isSnapshotKnowledgeAudits } from './snapshot-knowledge';
+import { isKstarKnowledgeAudit } from './knowledge-audit';
 import type {
   KstarAttribution,
   KstarEpisodeRecord,
@@ -39,7 +42,16 @@ export interface SaveKstarReviewInput {
   /** Model-reasoned reusable lesson; persisted and used as the precipitation
    *  judgment instead of a fixed template sentence. */
   lesson?: string;
+  /** 预测知识声明与读取回执的核对结果；留档供审计与后续归因。 */
+  knowledgeAudit?: import('./knowledge-audit').KstarKnowledgeAudit;
+  knowledgeAudits?: import('./snapshot-knowledge').KstarSnapshotKnowledgeAudit[];
   attributionDetails?: unknown;
+  /** 这次任务实际用过的认知技能与版本；旧调用可省略。 */
+  skillVersionPins?: unknown;
+  /** 实际 skill_invoked 回执聚合；旧调用可省略。 */
+  skillUsage?: unknown;
+  /** 复盘指名的技能目标；旧调用可省略。 */
+  skillTarget?: unknown;
   evidenceRefs: unknown[];
 }
 
@@ -73,6 +85,58 @@ function validateConfidence(value: number): number {
   return value;
 }
 
+function isSkillVersionPins(value: unknown): value is Record<string, string> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const entries = Object.entries(value as Record<string, unknown>);
+  return entries.length <= 50
+    && entries.every(([skillId, version]) => skillId.length > 0
+      && typeof version === 'string' && version.trim().length > 0);
+}
+
+function normalizeSkillVersionPins(value: unknown): Record<string, string> | undefined {
+  if (value === undefined) return undefined;
+  if (!isSkillVersionPins(value)) throw new Error('invalid kstar skill version pins');
+  const entries = Object.entries(value).map(([skillId, version]) => [skillId, version.trim()] as const);
+  return entries.length ? Object.fromEntries(entries) : undefined;
+}
+
+function isSkillUsage(value: unknown): value is import('./types').KstarSkillUsage {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  return Object.entries(value as Record<string, unknown>).length <= 50
+    && Object.entries(value as Record<string, unknown>).every(([key, raw]) => {
+      if (!key || !raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+      const row = raw as Record<string, unknown>;
+      return typeof row.skillId === 'string' && row.skillId.length > 0
+        && typeof row.version === 'string' && row.version.length > 0
+        && SKILL_SYSTEMS.includes(String(row.system) as SkillSystem)
+        && typeof row.invokedTurns === 'number' && Number.isFinite(row.invokedTurns) && row.invokedTurns >= 0
+        && typeof row.lastInvokedAt === 'string'
+        && ['signal', 'session_path', 'pin_fallback'].includes(String(row.source));
+    });
+}
+
+function normalizeSkillUsage(value: unknown): import('./types').KstarSkillUsage | undefined {
+  if (value === undefined) return undefined;
+  if (!isSkillUsage(value)) throw new Error('invalid kstar skill usage');
+  return value;
+}
+
+function isSkillTarget(value: unknown): value is import('./types').KstarSkillTarget {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const row = value as Record<string, unknown>;
+  if (!['existing', 'new', 'none'].includes(String(row.mode))) return false;
+  return (row.skillId === undefined || (typeof row.skillId === 'string' && row.skillId.length > 0))
+    && (row.version === undefined || typeof row.version === 'string')
+    && (row.suggestedSkillId === undefined || (typeof row.suggestedSkillId === 'string' && row.suggestedSkillId.length > 0))
+    && (row.reason === undefined || (typeof row.reason === 'string' && row.reason.length <= 2_000));
+}
+
+function normalizeSkillTarget(value: unknown): import('./types').KstarSkillTarget | undefined {
+  if (value === undefined) return undefined;
+  if (!isSkillTarget(value)) throw new Error('invalid kstar skill target');
+  return value;
+}
+
 export function createInitialKstarReview(episode: KstarEpisodeRecord): KstarReviewRecord {
   const reason = episode.r.status === 'completed'
     ? 'No explicit expectation or verification evidence was recorded.'
@@ -83,6 +147,7 @@ export function createInitialKstarReview(episode: KstarEpisodeRecord): KstarRevi
     ownerId: episode.ownerId,
     id: `ksr-${episode.id}`,
     episodeId: episode.id,
+    ...(episode.sessionId ? { conversationId: episode.sessionId } : {}),
     deltaR: 'unknown',
     deltaA: 'unknown',
     outcome: 'unclear',
@@ -122,6 +187,7 @@ export async function saveKstarReview(
     ownerId: userId,
     id: `ksr-${episode.id}`,
     episodeId: episode.id,
+    ...(episode.sessionId ? { conversationId: episode.sessionId } : {}),
     ...(optionalReviewText(input.expectedResult, 'expected result') ? { expectedResult: optionalReviewText(input.expectedResult, 'expected result') } : {}),
     ...(optionalReviewText(input.actualResult, 'actual result') ? { actualResult: optionalReviewText(input.actualResult, 'actual result') } : {}),
     deltaR: reviewNumber(input.deltaR, 'deltaR'),
@@ -139,6 +205,22 @@ export async function saveKstarReview(
     reviewStatus: input.reviewStatus || (input.reviewState === 'confirmed' ? 'confirmed' : input.reviewState === 'unknown' ? 'skipped' : 'pending'),
     ...(input.confirmedAt ? { confirmedAt: input.confirmedAt } : {}),
     ...(input.lesson?.trim() ? { lesson: boundedReason(input.lesson) } : {}),
+    ...(input.knowledgeAudit !== undefined
+      ? { knowledgeAudit: validateKnowledgeAudit(input.knowledgeAudit) }
+      : {}),
+    ...(() => {
+      const skillVersionPins = normalizeSkillVersionPins(input.skillVersionPins);
+      return skillVersionPins ? { skillVersionPins } : {};
+    })(),
+    ...(() => {
+      const skillUsage = normalizeSkillUsage(input.skillUsage);
+      return skillUsage ? { skillUsage } : {};
+    })(),
+    ...(() => {
+      const skillTarget = normalizeSkillTarget(input.skillTarget);
+      return skillTarget ? { skillTarget } : {};
+    })(),
+    ...(input.knowledgeAudits !== undefined ? { knowledgeAudits: validateSnapshotAudits(input.knowledgeAudits) } : {}),
     evidenceRefs: normalizeCognitionSourceRefs(input.evidenceRefs),
     ...(input.attributionDetails !== undefined
       ? { attributionDetails: normalizeKstarAttributionDetails(input.attributionDetails, episode.evidenceRefs) }
@@ -148,6 +230,16 @@ export async function saveKstarReview(
   };
   if (!record.evidenceRefs.length) throw new Error('kstar review evidence is required');
   return saveKstarReviewRecord(userId, record, episode.evidenceRefs);
+}
+
+function validateSnapshotAudits(value: unknown): import('./snapshot-knowledge').KstarSnapshotKnowledgeAudit[] {
+  if (!isSnapshotKnowledgeAudits(value)) throw new Error('malformed kstar snapshot knowledge audits');
+  return value;
+}
+
+function validateKnowledgeAudit(value: unknown): import('./knowledge-audit').KstarKnowledgeAudit {
+  if (!isKstarKnowledgeAudit(value)) throw new Error('malformed kstar knowledge audit');
+  return value;
 }
 
 function validateStoredReview(
@@ -168,22 +260,136 @@ function validateStoredReview(
     (raw.actionDelta !== undefined && (typeof raw.actionDelta !== 'object' || raw.actionDelta === null || Array.isArray(raw.actionDelta))) ||
     (raw.resultDelta !== undefined && (typeof raw.resultDelta !== 'object' || raw.resultDelta === null || Array.isArray(raw.resultDelta))) ||
     (raw.reviewState !== undefined && !['inferred', 'needs_confirmation', 'confirmed', 'unknown'].includes(String(raw.reviewState))) ||
-    (raw.inferenceMethod !== undefined && !['deterministic', 'model', 'commander', 'user', 'unknown'].includes(String(raw.inferenceMethod))) ||
+    (raw.inferenceMethod !== undefined && !['deterministic', 'model', 'commander', 'user', 'auto', 'unknown'].includes(String(raw.inferenceMethod))) ||
     (raw.needsConfirmation !== undefined && typeof raw.needsConfirmation !== 'boolean') ||
     (raw.evidenceLayer !== undefined && !['fact', 'inference', 'experience'].includes(String(raw.evidenceLayer))) ||
     (raw.reviewStatus !== undefined && !['pending', 'confirmed', 'rejected', 'skipped'].includes(String(raw.reviewStatus))) ||
     (raw.confirmedAt !== undefined && typeof raw.confirmedAt !== 'string') ||
     (raw.lesson !== undefined && typeof raw.lesson !== 'string') ||
+    (raw.knowledgeAudit !== undefined && !isKstarKnowledgeAudit(raw.knowledgeAudit)) ||
+    (raw.skillVersionPins !== undefined && !isSkillVersionPins(raw.skillVersionPins)) ||
+    (raw.skillUsage !== undefined && !isSkillUsage(raw.skillUsage)) ||
+    (raw.skillTarget !== undefined && !isSkillTarget(raw.skillTarget)) ||
+    (raw.knowledgeAudits !== undefined && !isSnapshotKnowledgeAudits(raw.knowledgeAudits)) ||
     !Number.isFinite(raw.confidence) || raw.confidence < 0 || raw.confidence > 1 ||
     !Array.isArray(raw.evidenceRefs) || typeof raw.createdAt !== 'string' || typeof raw.updatedAt !== 'string'
   ) throw new Error('malformed kstar review');
   const attributionDetails = raw.attributionDetails === undefined
     ? undefined
     : normalizeKstarAttributionDetails(raw.attributionDetails, episodeEvidenceRefs || raw.evidenceRefs);
+  const skillVersionPins = normalizeSkillVersionPins(raw.skillVersionPins);
   return {
     ...raw,
     ...(attributionDetails !== undefined ? { attributionDetails } : {}),
+    ...(skillVersionPins ? { skillVersionPins } : {}),
   } as KstarReviewRecord;
+}
+
+/** A review may steer ontology writes only after the user confirms the result card. */
+export function isKstarReviewEvolutionReady(review: KstarReviewRecord): boolean {
+  return review.reviewStatus === 'confirmed' && review.reviewState === 'confirmed'
+    && review.needsConfirmation !== true;
+}
+
+/** Unconfirmed reviews may be drafted into a change candidate. The draft is
+ * evidence-bound but cannot be promoted until the review is confirmed. */
+export function isKstarReviewDraftEligible(review: KstarReviewRecord): boolean {
+  return review.reviewStatus === 'pending'
+    && review.reviewState === 'inferred'
+    && review.needsConfirmation !== true
+    && typeof review.lesson === 'string' && review.lesson.trim().length > 0;
+}
+
+export type KstarReviewSettlementAction = 'pending' | 'confirm' | 'skip';
+
+export interface KstarReviewSettlement {
+  action: KstarReviewSettlementAction;
+  fields?: Pick<KstarReviewRecord, 'reviewState' | 'reviewStatus' | 'needsConfirmation' | 'inferenceMethod'>
+    & Partial<Pick<KstarReviewRecord, 'confirmedAt' | 'deltaR' | 'deltaA' | 'outcome' | 'attribution' | 'confidence'>>;
+}
+
+function skippedReviewFields(): NonNullable<KstarReviewSettlement['fields']> {
+  return {
+    reviewState: 'unknown',
+    reviewStatus: 'skipped',
+    needsConfirmation: false,
+    inferenceMethod: 'auto',
+    deltaR: 'unknown',
+    deltaA: 'unknown',
+    outcome: 'unclear',
+    attribution: 'unclear',
+    confidence: 0,
+  };
+}
+
+/** 系统结案策略：只有「明确要求用户裁定」的复盘才留在 pending。
+ *  有可用证据的自动确认，判不出的自动跳过；两者都不阻塞下游。 */
+export function decideReviewSettlement(
+  review: Pick<KstarReviewRecord, 'needsConfirmation' | 'outcome' | 'deltaR' | 'deltaA' | 'confidence'>,
+): KstarReviewSettlement {
+  if (review.needsConfirmation === true) return { action: 'pending' };
+  const usable = review.outcome !== 'unclear'
+    && review.confidence >= 0.5
+    && (review.deltaR !== 'unknown' || review.deltaA !== 'unknown');
+  if (usable) {
+    return {
+      action: 'confirm',
+      fields: {
+        reviewState: 'confirmed',
+        reviewStatus: 'confirmed',
+        needsConfirmation: false,
+        inferenceMethod: 'auto',
+        confirmedAt: nowIso(),
+      },
+    };
+  }
+  return { action: 'skip', fields: skippedReviewFields() };
+}
+
+/** 落系统终态；pending 原样返回，不产生第二次写入。 */
+export async function settleKstarReviewForSystem(
+  userId: string,
+  review: KstarReviewRecord,
+): Promise<{ review: KstarReviewRecord; action: KstarReviewSettlementAction }> {
+  const settlement = decideReviewSettlement(review);
+  if (settlement.action === 'pending' || !settlement.fields) return { review, action: 'pending' };
+  const settled = await saveKstarReviewRecord(userId, { ...review, ...settlement.fields });
+  return { review: settled, action: settlement.action };
+}
+
+/** 结果卡长期无人回答时自动作废，避免整条演进链被一张卡永久阻塞。 */
+export async function expireStaleReviewConfirmations(
+  userId: string,
+  cutoffIso: string,
+  limit = 100,
+): Promise<number> {
+  const cutoff = Date.parse(cutoffIso);
+  const records = await listKstarJsonRecords(userId, 'reviews');
+  let expired = 0;
+  for (const raw of records) {
+    if (expired >= limit) break;
+    const episodeId = typeof raw.episodeId === 'string'
+      ? raw.episodeId
+      : typeof raw.id === 'string' && raw.id.startsWith('ksr-') ? raw.id.slice(4) : '';
+    if (!episodeId) continue;
+    let review: KstarReviewRecord | null = null;
+    try {
+      review = await readKstarReview(userId, episodeId);
+    } catch {
+      continue;
+    }
+    if (!review || review.needsConfirmation !== true) continue;
+    if (Date.parse(review.updatedAt || review.createdAt) >= cutoff) continue;
+    try {
+      await saveKstarReviewRecord(userId, { ...review, ...skippedReviewFields() });
+      expired += 1;
+    } catch (error) {
+      log.warn('kstar stale review confirmation expiry failed', {
+        userId, episodeId, error: (error as Error).message,
+      });
+    }
+  }
+  return expired;
 }
 
 export async function readKstarReview(userId: string, episodeId: string): Promise<KstarReviewRecord | null> {
@@ -196,69 +402,4 @@ export async function readKstarReview(userId: string, episodeId: string): Promis
     throw new Error('kstar episode not found for attribution evidence');
   }
   return validateStoredReview(userId, episodeId, raw, episodeEvidenceRefs);
-}
-
-export interface KstarExperienceSummary {
-  id: string;
-  episodeId: string;
-  /** 提炼出的经验正文（review.lesson）。 */
-  lesson: string;
-  confidence: number;
-  outcome: KstarOutcome;
-  reviewState: 'inferred' | 'needs_confirmation' | 'confirmed' | 'unknown';
-  /** 来源任务的目标（episode.t.userGoal）。 */
-  goal: string;
-  taskStatus: string;
-  createdAt: string;
-  /** 是否已通过 extraction-run 沉淀成候选。 */
-  precipitated: boolean;
-  candidateCount: number;
-}
-
-/** 列出"提炼出的经验"（lesson 非空的 review），并 join 来源任务与沉淀状态。
- *  注意：只有真正带 lesson 的记录才会出现在这里——episode 任务流水不在本列表
- *  语义内（另有 kstar.episodes.list）。
- *  已知行为（暂不修改）：用户手动确认 review 会重建记录且不带 lesson，
- *  经验列表可能随确认而减少，属现有语义。 */
-export async function listKstarExperiences(
-  userId: string,
-  limit?: number,
-): Promise<{ total: number; experiences: KstarExperienceSummary[] }> {
-  const records = await listKstarJsonRecords(userId, 'reviews');
-  const lessons: Array<{ review: KstarReviewRecord; lesson: string }> = [];
-  for (const raw of records) {
-    const episodeId = String(raw.episodeId || '');
-    if (!episodeId) continue;
-    try {
-      const review = validateStoredReview(userId, episodeId, raw);
-      const lesson = String(review.lesson || '').trim();
-      if (lesson) lessons.push({ review, lesson });
-    } catch (error) {
-      log.warn('skipping degraded kstar review', { episodeId, error: (error as Error).message });
-    }
-  }
-  lessons.sort((a, b) => String(b.review.createdAt).localeCompare(String(a.review.createdAt)));
-  const capped = Number.isFinite(limit) && Number(limit) > 0 ? Math.min(Number(limit), 200) : 100;
-  const experiences: KstarExperienceSummary[] = [];
-  for (const { review, lesson } of lessons.slice(0, capped)) {
-    const episode = await readKstarEpisode(userId, review.episodeId).catch(() => null);
-    const run = await readKstarJsonRecord(userId, 'extraction-runs', `ksx-${review.episodeId}`).catch(() => null);
-    const candidateIds = run && Array.isArray(run.candidateIds)
-      ? run.candidateIds.filter((value): value is string => typeof value === 'string')
-      : [];
-    experiences.push({
-      id: review.id,
-      episodeId: review.episodeId,
-      lesson: lesson.slice(0, 500),
-      confidence: review.confidence,
-      outcome: review.outcome,
-      reviewState: review.reviewState || 'unknown',
-      goal: String((episode && episode.t && episode.t.userGoal) || '').slice(0, 200),
-      taskStatus: String((episode && episode.r && episode.r.status) || 'unknown'),
-      createdAt: String(review.createdAt),
-      precipitated: candidateIds.length > 0,
-      candidateCount: candidateIds.length,
-    });
-  }
-  return { total: lessons.length, experiences };
 }

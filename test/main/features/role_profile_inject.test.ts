@@ -34,6 +34,58 @@ async function loadTmpl() {
   return import('../../../src/main/features/personal_ontology_template_files');
 }
 
+async function seedOntologyValue(fieldName: string, value: string) {
+  const service = await import('../../../src/main/features/cognition/ontology/service');
+  const doc = service.readOntologyDocument(UID);
+  await service.commitOntologyCommand(UID, {
+    commandId: 'seed-role-profile-field',
+    expectedRevision: doc.revision,
+    actions: [
+      {
+        intent: 'create', recordId: 'mod-personal',
+        record: { kind: 'module', name: '个人画像', description: '个人画像。', scope: { kind: 'personal' } },
+        sourceLabel: 'test',
+      },
+      {
+        intent: 'create', recordId: 'type-person',
+        record: {
+          kind: 'definition', moduleId: 'mod-personal', name: '人物', description: '人物类型。',
+          definitionKind: 'type', subjectTypes: [], objectTypes: [],
+          valueType: 'text', cardinality: 'one', cardinalityAnchor: 'subject',
+        },
+        sourceLabel: 'test',
+      },
+      {
+        intent: 'create', recordId: 'ent-user',
+        record: {
+          kind: 'entity', moduleId: 'mod-personal', typeId: 'type-person', name: '用户本人',
+          description: '用户本人。', aliases: ['本人'], identityStatus: 'confirmed',
+        },
+        sourceLabel: 'test',
+      },
+      {
+        intent: 'create', recordId: 'def-role-profile-field',
+        record: {
+          kind: 'definition', moduleId: 'mod-personal', name: fieldName, description: '角色画像字段。',
+          definitionKind: 'attribute', subjectTypes: ['type-person'], objectTypes: [],
+          valueType: 'text', cardinality: 'many', cardinalityAnchor: 'subject',
+        },
+        sourceLabel: 'test',
+      },
+      {
+        intent: 'create', recordId: 'assert-role-profile-field',
+        record: {
+          kind: 'assertion', moduleId: 'mod-personal', subjectId: 'ent-user', definitionId: 'def-role-profile-field',
+          object: { kind: 'literal', valueType: 'text', value },
+          validity: { from: null, until: null, precision: 'day', timezone: 'Asia/Shanghai' },
+          certainty: 'confirmed',
+        },
+        sourceLabel: 'test',
+      },
+    ],
+  });
+}
+
 describe('spaces › formatRoleProfileForSystemPrompt（空间内角色画像自动注入）', () => {
   /** 建学生空间 + 模板文件安装 + 填两个字段值。 */
   async function makeStudentSpace() {
@@ -86,6 +138,25 @@ describe('spaces › formatRoleProfileForSystemPrompt（空间内角色画像自
     if (!created.ok) throw new Error('create failed');
     await tmpl.installTemplateFile(UID, 'student'); // 只有空坑
     expect(await spaces.formatRoleProfileForSystemPrompt(UID, created.space.space_id)).toBe('');
+  });
+
+  it('模板空字段从本体 personal assertion 补值', async () => {
+    const spaces = await loadSpaces();
+    const tmpl = await loadTmpl();
+    const created = await spaces.createSpace(UID, { name: '学生', template_id: 'student' });
+    if (!created.ok) throw new Error('create failed');
+    await tmpl.installTemplateFile(UID, 'student');
+    await seedOntologyValue('教育阶段', '博士');
+    const block = await spaces.formatRoleProfileForSystemPrompt(UID, created.space.space_id);
+    expect(block).toContain('学习背景 · 教育阶段: 博士');
+  });
+
+  it('模板已有值优先，本体只补空字段', async () => {
+    const { spaces, sid } = await makeStudentSpace();
+    await seedOntologyValue('教育阶段', '博士');
+    const block = await spaces.formatRoleProfileForSystemPrompt(UID, sid);
+    expect(block).toContain('学习背景 · 教育阶段: 硕士');
+    expect(block).not.toContain('教育阶段: 博士');
   });
 
   it('空间不存在 → 空串（降级）', async () => {

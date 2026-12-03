@@ -6,12 +6,7 @@ import { readFileSync } from 'node:fs';
 import * as path from 'node:path';
 
 import { safeId } from '../../storage';
-import {
-  downgradeAbilityAssetMaturityForRevokedEvidence,
-  pauseAbilityAssetForRevokedEvidence,
-  listAbilityAssets,
-  revokeAbilityAsset,
-} from './asset-service';
+import { listKnowledgeRecords } from '../cognition/knowledge-service';
 import { recallJsonRecordPath } from './paths';
 import {
   COGNITION_SOURCE_TYPES,
@@ -250,55 +245,16 @@ export async function listDisabledCognitionMessageIds(
 export async function removeCognitionSource(
   userId: string,
   sourceInput: CognitionSourceRef,
-  revokeAssets: boolean,
+  _revokeAssets: boolean,
 ): Promise<RemoveCognitionSourceResult> {
   const source = requireCatalogSource(sourceInput);
   const control = await setSourceControl(userId, source, 'removed');
-  const assets = await listAbilityAssets(userId);
+  const assets = await listKnowledgeRecords(userId);
   const affected = assets.filter(asset => asset.evidenceRefs.some(ref => cognitionSourceDependsOn(ref, source)));
   const affectedAssetIds = affected.map((asset) => asset.id);
-  if (!revokeAssets) {
-    const [downgrades, pauses] = await Promise.all([
-      Promise.all(affected.map((asset) => (
-        downgradeAbilityAssetMaturityForRevokedEvidence(userId, asset.id, source)
-      ))),
-      Promise.all(affected.map((asset) => (
-        pauseAbilityAssetForRevokedEvidence(userId, asset.id, source)
-      ))),
-    ]);
-    return {
-      control,
-      affectedAssetIds,
-      downgradedAssetIds: affected.filter((_, index) => downgrades[index].downgraded).map((asset) => asset.id),
-      pausedAssetIds: affected.filter((_, index) => pauses[index].paused).map((asset) => asset.id),
-      revokedAssetIds: [],
-      failedAssetIds: [],
-    };
-  }
-
-  const downgradedAssetIds: string[] = [];
-  const revokedAssetIds: string[] = [];
-  const failedAssetIds: string[] = [];
-  for (const asset of affected) {
-    try {
-      const downgrade = await downgradeAbilityAssetMaturityForRevokedEvidence(userId, asset.id, source);
-      if (downgrade.downgraded) downgradedAssetIds.push(asset.id);
-      if (asset.status !== 'revoked') {
-        await revokeAbilityAsset(userId, asset.id, {
-          actor: 'user',
-          reason: `source_removed:${source.kind}:${source.id}`,
-        });
-      }
-      revokedAssetIds.push(asset.id);
-    } catch {
-      failedAssetIds.push(asset.id);
-    }
-  }
-  if (failedAssetIds.length) {
-    const failedControl = await setSourceControl(userId, source, 'removed', 'asset_revoke_partial');
-    return { control: failedControl, affectedAssetIds, downgradedAssetIds, revokedAssetIds, failedAssetIds };
-  }
-  return { control, affectedAssetIds, downgradedAssetIds, revokedAssetIds, failedAssetIds };
+  // 旧资产生命周期已只读；注入时由 source availability 直接判定不可用。
+  return { control, affectedAssetIds, downgradedAssetIds: [], pausedAssetIds: [],
+    revokedAssetIds: [], failedAssetIds: [] };
 }
 
 export async function previewCognitionSourceRemoval(
@@ -306,7 +262,7 @@ export async function previewCognitionSourceRemoval(
   sourceInput: CognitionSourceRef,
 ): Promise<CognitionSourceRemovalImpact> {
   const source = requireCatalogSource(sourceInput);
-  const assets = await listAbilityAssets(userId);
+  const assets = await listKnowledgeRecords(userId);
   const affected = assets.filter(asset => asset.evidenceRefs.some(ref => cognitionSourceDependsOn(ref, source)));
   return {
     affectedAssetCount: affected.length,

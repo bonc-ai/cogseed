@@ -6,9 +6,9 @@
  * revision when the archive cannot be downloaded. Both sources must satisfy
  * the same file hashes. Idempotent: verified existing files require no download.
  *
- * Runs as a postinstall hook so clone → `npm install` → dev-ready. Binary
+ * Runs as a postinstall hook so clone 鈫?`npm install` 鈫?dev-ready. Binary
  * is gitignored (95MB, too big for git), but the installer picks it up via
- * electron-builder's `extraResources` → shipped to users with zero download
+ * electron-builder's `extraResources` 鈫?shipped to users with zero download
  * at first run.
  *
  * Offline-tolerant: if the download fails AND the files are already present,
@@ -32,7 +32,19 @@ const {
 const destDir = path.join(pcRoot, 'resources', 'embedding-model');
 const MODEL = EMBEDDING_MODEL_CONTRACT.id;
 const modelDir = path.join(destDir, MODEL);
-const tarballUrl = EMBEDDING_MODEL_CONTRACT.source;
+// Both pinned sources are overridable so a network that cannot reach the
+// default upstream can still install. Integrity is unaffected: every byte is
+// still checked against the contract's sizes/sha256 below, so an override only
+// changes *where* the same pinned payload comes from.
+const tarballUrl = process.env.COGSEED_EMBEDDING_MODEL_SOURCE || EMBEDDING_MODEL_CONTRACT.source;
+// Per-file sources are tried in order until one delivers a verified set: an
+// explicit override first, then the project-controlled mirror, then the pinned
+// upstream. A mirror that is not published yet simply 404s and falls through.
+const fileSources = [
+  process.env.COGSEED_EMBEDDING_MODEL_FILE_SOURCE,
+  ...(EMBEDDING_MODEL_CONTRACT.fileMirrors || []),
+  EMBEDDING_MODEL_CONTRACT.fileSource,
+].filter(Boolean);
 const tarballPath = path.join(destDir, `${MODEL}.tar.gz`);
 
 function allFilesPresent() {
@@ -104,14 +116,27 @@ async function downloadModelFiles() {
   // fallback must never replace an existing payload or leave partial files.
   const stagingRoot = fs.mkdtempSync(path.join(path.dirname(destDir), '.embedding-model-'));
   const stagingModel = path.join(stagingRoot, MODEL);
+  const failures = [];
   try {
-    fs.mkdirSync(stagingModel);
-    for (const { name } of EMBEDDING_MODEL_CONTRACT.files) {
-      await download(`${EMBEDDING_MODEL_CONTRACT.fileSource}/${name}`, path.join(stagingModel, name));
+    for (const base of fileSources) {
+      // Each attempt starts from an empty staging tree so a partial download
+      // from one mirror can never be completed by files from another.
+      fs.rmSync(stagingModel, { recursive: true, force: true });
+      fs.mkdirSync(stagingModel);
+      try {
+        for (const { name } of EMBEDDING_MODEL_CONTRACT.files) {
+          await download(`${base}/${name}`, path.join(stagingModel, name));
+        }
+        verifyEmbeddingModelRoot(stagingRoot);
+        fs.rmSync(modelDir, { recursive: true, force: true });
+        fs.renameSync(stagingModel, modelDir);
+        return;
+      } catch (err) {
+        failures.push(`${base}: ${err.message}`);
+        console.warn(`[embedding-model] file source failed (${base}): ${err.message}`);
+      }
     }
-    verifyEmbeddingModelRoot(stagingRoot);
-    fs.rmSync(modelDir, { recursive: true, force: true });
-    fs.renameSync(stagingModel, modelDir);
+    throw new Error(`no pinned file source delivered a verified model (${failures.join('; ')})`);
   } finally {
     fs.rmSync(stagingRoot, { recursive: true, force: true });
   }
@@ -132,7 +157,7 @@ async function main() {
       await download(tarballUrl, tarballPath);
       archiveDownloaded = true;
     } catch (err) {
-      console.warn(`[embedding-model] archive download failed: ${err.message}; fetching pinned files from ${EMBEDDING_MODEL_CONTRACT.fileSource}`);
+      console.warn(`[embedding-model] archive download failed: ${err.message}; fetching pinned files from ${fileSources.join(', ')}`);
       await downloadModelFiles();
     }
     if (archiveDownloaded) {
@@ -158,5 +183,9 @@ async function main() {
 
 main().catch((err) => {
   console.error(`[embedding-model] ERROR: ${err.message}`);
+  console.error('[embedding-model] neither pinned source could be reached. Point the installer at a mirror of the');
+  console.error('[embedding-model] same pinned bytes with COGSEED_EMBEDDING_MODEL_SOURCE (archive) and/or');
+  console.error('[embedding-model] COGSEED_EMBEDDING_MODEL_FILE_SOURCE (per-file base URL). Sizes and hashes from');
+  console.error('[embedding-model] bin/packaged-resource-gate.cjs are still verified, so a mirror cannot change the payload.');
   process.exit(1);
 });

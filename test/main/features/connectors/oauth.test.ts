@@ -35,6 +35,44 @@ afterEach(() => {
 });
 
 describe('features/connectors/oauth', () => {
+  it.each(['fresh', 'unknown'] as const)('refreshes a rejected non-GitHub token with %s expiry when forced', async expiry => {
+    const fetchMock = vi.fn<typeof fetch>(async () => new Response(JSON.stringify({
+      code: 0, access_token: 'replacement', refresh_token: 'rotated', expires_in: 3600,
+    })));
+    vi.stubGlobal('fetch', fetchMock);
+    const { refreshIfStale } = await import('../../../../src/main/features/connectors/oauth');
+    const { findCatalogEntry } = await import('../../../../src/main/features/connectors/catalog');
+    const grant = {
+      access_token: 'rejected', refresh_token: 'original',
+      expires_at: expiry === 'fresh' ? Date.now() + 3_600_000 : null,
+      scopes: ['webmaster.read'], token_type: 'Bearer', account_label: 'fixture',
+    };
+
+    // Background checks remain cheap; only the explicit 401 recovery forces refresh.
+    expect(await refreshIfStale('u1', findCatalogEntry('bing-webmaster')!, grant)).toBe(grant);
+    expect(fetchMock).not.toHaveBeenCalled();
+    const next = await refreshIfStale('u1', findCatalogEntry('bing-webmaster')!, grant, { force: true });
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(fetchMock.mock.calls[0][0]).toBe('https://api.test/connectors/oauth/refresh');
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body as string)).toMatchObject({ refresh_token: 'original' });
+    expect(next).toMatchObject({
+      access_token: 'replacement', refresh_token: 'rotated', scopes: grant.scopes, account_label: 'fixture',
+    });
+    expect(next.expires_at).toBeGreaterThan(Date.now());
+    expect(grant.access_token).toBe('rejected');
+  });
+
+  it('requires reconnection when forced refresh has no refresh token, even with a future expiry', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    const { refreshIfStale } = await import('../../../../src/main/features/connectors/oauth');
+    const { findCatalogEntry } = await import('../../../../src/main/features/connectors/catalog');
+    await expect(refreshIfStale('u1', findCatalogEntry('bing-webmaster')!, {
+      access_token: 'rejected', expires_at: Date.now() + 3_600_000, scopes: [], token_type: 'Bearer',
+    }, { force: true })).rejects.toThrow('reconnect required');
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it('rejects a server-bridge connector grant when the user unchecked a required scope', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => ({
       ok: true,

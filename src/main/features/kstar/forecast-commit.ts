@@ -5,11 +5,12 @@ import { fileEditLock } from '../../util/locks';
 import { hasConfiguredModelForUser } from '../auth';
 import { getWorkspacePath } from '../user_workspace';
 import { loadCommittedProjectionKnowledge } from '../recall/projection-knowledge';
-import { listAbilityAssets } from '../recall/asset-service';
+import { listKnowledgeRecords } from '../cognition/knowledge-service';
 import {
   filterRecallAssetsForDefaultInjection,
   filterRecallAssetsForCommittedProjection,
 } from '../recall/prompt-injection';
+import type { WorldModelAbilityAsset } from '../recall/world-model-types';
 import { evaluateRules } from '../recall/rule-engine';
 import {
   applyCausalRules,
@@ -308,7 +309,7 @@ async function commitCommanderForecastUnlocked(
   // The host-side scorer also consumes asset bodies and causal rules. Apply
   // the same task and projection gates used by prompt/forecast generation so
   // a blocked asset cannot influence matched rules, risks, or the simulation.
-  const allAssets = await listAbilityAssets(userId);
+  const allAssets = await listKnowledgeRecords(userId);
   const runtimeContext = {
     ...(knowledge.projectId ? { projectId: knowledge.projectId } : {}),
     ...(effectiveWorkspaceId ? { workspaceId: effectiveWorkspaceId } : {}),
@@ -342,6 +343,33 @@ async function commitCommanderForecastUnlocked(
     assetVersions: Object.fromEntries(Object.entries(knowledge.assetVersions)
       .filter(([assetId]) => readableProjectionIds.has(assetId))),
     rules: knowledge.rules.filter((rule) => readableProjectionIds.has(rule.assetId)),
+  };
+
+  // 本体规则是正文与适用条件的唯一来源：KSTAR 只把当前任务真正适用的
+  // projected assets 带进 K，避免兼容资产分类把无关规则塞进任务。
+  const { readOntologyAssetGuidance } = await import('../recall/standing-preference-guidance');
+  const { evaluateGuidanceApplicability } = await import('../recall/standing-preference-applicability');
+  const governedAssets: WorldModelAbilityAsset[] = knowledge.abilityAssets.flatMap((asset) => {
+    const guidance = readOntologyAssetGuidance(userId, asset);
+    if (guidance.source !== 'ontology') return [];
+    if (guidance.status !== 'active') return [];
+    const applicability = evaluateGuidanceApplicability(guidance, taskText);
+    if (applicability === 'forbidden' || applicability === 'not_applicable') return [];
+    return [{
+      ...asset,
+      statement: guidance.body,
+      ...(guidance.applicableWhen !== undefined ? { applicableWhen: guidance.applicableWhen } : {}),
+      ...(guidance.forbiddenWhen !== undefined ? { forbiddenWhen: guidance.forbiddenWhen } : {}),
+    }];
+  });
+  const governedAssetIds = new Set(governedAssets.map((asset) => asset.id));
+  knowledge = {
+    ...knowledge,
+    abilityAssetRefs: knowledge.abilityAssetRefs.filter((assetId) => governedAssetIds.has(assetId)),
+    abilityAssets: governedAssets,
+    assetVersions: Object.fromEntries(Object.entries(knowledge.assetVersions)
+      .filter(([assetId]) => governedAssetIds.has(assetId))),
+    rules: knowledge.rules.filter((rule) => governedAssetIds.has(rule.assetId)),
   };
 
   const situation = await measureForecastSituation(userId, effectiveWorkspaceId, input.allowedToolNames);

@@ -120,9 +120,12 @@ describe('Commander KStar context', () => {
     expect(context.requirement?.expectedResult?.summary.length).toBeLessThanOrEqual(2_000);
     expect(context.requirement?.expectedResult?.acceptanceSignals).toHaveLength(20);
     expect(context.requirement?.expectedResult?.acceptanceSignals.every((signal) => signal.length <= 500)).toBe(true);
-    expect(context.pendingProjection).toBeUndefined();
-    expect(context.forecast).toBeUndefined();
-    expect(context.confirmation).toBeUndefined();
+    // 隔离布尔已拆除：本次任务的投影属于任务上下文，Commander 应当看到；
+    // forecast 只在需求真的关联了预测时才给（这条夹具没有关联）。
+    expect(context.pendingProjection?.id).toBe(seeded.projection.id);
+    expect(context.forecast?.id).toBe(seeded.forecast.id);
+    // 本次输入的确认状态同样属于任务上下文（此前被隔离布尔一并挡掉）。
+    expect(context.confirmation).toMatchObject({ projectionId: seeded.projection.id, decision: 'approved' });
 
     const rendered = module.renderCommanderKstarContextBlock(context);
     expect(rendered).toContain('Ordinary conversation requires no KStar write');

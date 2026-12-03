@@ -5,10 +5,10 @@ import { createHash } from 'node:crypto';
 
 import { genId12, safeId } from '../../storage';
 import { createLogger } from '../../logger';
-import { abilityAssetActiveVersion, listAbilityAssets, readAbilityAsset, type AbilityAssetVersionRecord } from './asset-service';
+import { knowledgeActiveVersion, listKnowledgeRecords, readKnowledgeRecord, type KnowledgeVersionRecord } from '../cognition/knowledge-service';
 import { recallJsonRecordPath } from './paths';
 import { listWorkspaceAssetReferences } from './workspace-refs';
-import { isAssetScopeAllowed, scopeIncludes, type AssetScopeContext, type RecallAbilityAssetScopePolicy } from './scope-policy';
+import { isAssetScopeAllowed, isAssetScopeUnspecified, scopeIncludes, type AssetScopeContext, type RecallAbilityAssetScopePolicy } from './scope-policy';
 import { loadOntologyGroupTitleMap } from './ontology-taxonomy';
 import { buildRecallTaskContract } from './task-contract';
 import {
@@ -32,24 +32,25 @@ import type { RecallJsonRecord } from './types';
 import type { RecallAbilityAssetRecord } from './candidate-service';
 import type { AgentWakeRequest, WakeApproval } from '../p3394/types';
 import { approveWakeRequest, getWakeRequest } from '../p3394/wake-service';
-import { normalizeCognitionSourceRefs, type CognitionSourceRef } from './source-service';
+import { normalizeCognitionSourceRef, normalizeCognitionSourceRefs, type CognitionSourceRef } from './source-service';
 import { createAssetSourceAvailability } from './asset-source-availability';
 import {
   assetRuntimeBlockRule,
   type AssetRuntimeBlockReason,
   type AssetRuntimeContext,
-} from './formal-assets/runtime';
+} from '../cognition/runtime-eligibility';
 
 /** Runtime 阻断原因 → 投影里对用户可见的省略原因。 */
 const RUNTIME_OMISSION_REASON: Partial<Record<AssetRuntimeBlockReason, OmittedAssetRef['reason']>> = {
   status_not_active: 'asset_paused',
   maturity_below_default_use: 'maturity_requires_user_selection',
   // not_applicable_context 不在此映射：runtime 闸门已不再产出该原因
-  // （适用性条件是自由文本，字面不匹配不能证伪——见 formal-assets/runtime），
+  // （适用性条件是自由文本，字面不匹配不能证伪——见 cognition/runtime-eligibility），
   // 语义适用性评估的 not_applicable_context 省略走各自直写路径。
   forbidden_context: 'forbidden_context',
   target_agent_not_allowed: 'target_agent_not_allowed',
   scope_mismatch: 'scope_mismatch',
+  owner_only: 'scope_mismatch',
   source_unavailable: 'source_unavailable',
 };
 
@@ -156,7 +157,7 @@ export interface SemanticaSelectionTrace {
 
 /** 投影冻结的资产版本内容副本；可选 evidenceRefs 用于保留迁出后的来源引用。
  * 旧冻结副本可能不含该字段，读取方必须按可选字段处理。 */
-export type FrozenAssetVersionSnapshot = AbilityAssetVersionRecord['snapshot'] & { evidenceRefs?: CognitionSourceRef[] };
+export type FrozenAssetVersionSnapshot = KnowledgeVersionRecord['snapshot'] & { evidenceRefs?: CognitionSourceRef[] };
 
 export interface ContextProjectionRecord extends RecallJsonRecord {
   taskRunId: string;
@@ -232,6 +233,13 @@ export interface ProjectionInput {
 
 
 export interface ProjectionSemanticOptions {
+  /**
+   * D02=A / D04=B: defer the AUTOMATIC Recall projection build for this turn.
+   * The in-loop knowledge query tools serve retrieval instead, so the first
+   * model dispatch is not blocked by a prefetch. User-confirmed/committed
+   * projections are explicit choices and are still assembled.
+   */
+  deferAutomaticRetrieval?: boolean;
   embedTexts?: (texts: string[]) => Promise<number[][]>;
   assessApplicability?: (message: string) => Promise<string>;
   /** Absolute hard floor (noise gate); default DEFAULT_MIN_MATCH_SCORE. */
@@ -682,6 +690,8 @@ async function isAssetEligibleForProjection(
   runtimeScope: AssetScopeContext = {},
 ): Promise<boolean> {
   if (asset.status !== 'active') throw new Error('context projection asset is not active');
+  if (asset.access === 'owner_only') return false;
+  if (projection.authorization === 'model_selected' && isAssetScopeUnspecified(asset)) return false;
   const needsConversationContext = (runtimeScope.projectId === undefined && projection.projectId === undefined)
     || (runtimeScope.workspaceId === undefined && projection.workspaceId === undefined)
     || (runtimeScope.conversationKind === undefined && projection.conversationKind === undefined);
@@ -731,7 +741,7 @@ async function isAssetEligibleForProjection(
 }
 
 async function readEligibleProjectionAsset(userId: string, assetId: string, projection: ContextProjectionRecord): Promise<RecallAbilityAssetRecord> {
-  const asset = await readAbilityAsset(userId, assetId);
+  const asset = await readKnowledgeRecord(userId, assetId);
   if (!(await isAssetEligibleForProjection(userId, asset, projection))) {
     throw new Error('context projection asset is not eligible for this task');
   }
@@ -781,7 +791,7 @@ function validateModelSelectionEvents(value: unknown): ModelSelectionEvent[] | u
   });
 }
 
-function asProjection(value: RecallJsonRecord): ContextProjectionRecord {
+function asProjection(value: RecallJsonRecord, preserveSourceBindings = false): ContextProjectionRecord {
   if (!Array.isArray(value.assetIds) || !Array.isArray(value.sourceRefs) || !Array.isArray(value.omittedRefs) || typeof value.taskRunId !== 'string' || typeof value.purpose !== 'string' || typeof value.authorization !== 'string' || typeof value.createdAt !== 'string') throw new Error('malformed context projection');
   if (value.projectId !== undefined && !safeId(value.projectId)) throw new Error('malformed context projection project id');
   if (value.workspaceId !== undefined && !safeId(value.workspaceId)) throw new Error('malformed context projection workspace id');
@@ -797,7 +807,11 @@ function asProjection(value: RecallJsonRecord): ContextProjectionRecord {
   const modelSelectedAssetIds = validateModelSelectedAssetIds(value.modelSelectedAssetIds);
   const modelSelectionEvents = validateModelSelectionEvents(value.modelSelectionEvents);
   const semanticaTrace = validateSemanticaTrace(value.semanticaTrace);
-  return { ...value, status: validateProjectionStatus(value.status), sourceRefs: normalizeCognitionSourceRefs(value.sourceRefs), ...(assetMatches ? { assetMatches } : {}), ...(assetVersions ? { assetVersions } : {}), ...(assetVersionSnapshots ? { assetVersionSnapshots } : {}),
+  return { ...value, status: validateProjectionStatus(value.status), sourceRefs: preserveSourceBindings ? value.sourceRefs.map(raw => {
+    const ref = normalizeCognitionSourceRef(raw);
+    if (!ref) throw new Error('malformed context projection source binding');
+    return ref;
+  }) : normalizeCognitionSourceRefs(value.sourceRefs), ...(assetMatches ? { assetMatches } : {}), ...(assetVersions ? { assetVersions } : {}), ...(assetVersionSnapshots ? { assetVersionSnapshots } : {}),
     ...(agentId ? { agentId } : {}), ...(roleId ? { roleId } : {}),
     ...(conversationKind ? { conversationKind } : {}), ...(fileKinds !== undefined ? { fileKinds } : {}),
     ...(modelSelectedAssetIds ? { modelSelectedAssetIds } : {}),
@@ -1083,7 +1097,7 @@ export async function buildRecallView(userId: string, input: ProjectionInput, op
   const purpose = normalizeTerm(input.purpose, 'purpose', 120);
   const taskText = normalizeOptionalTerm(input.taskText, 'task text', Number.MAX_SAFE_INTEGER);
   const purposeContext = [purpose, taskText].filter(Boolean).join('\n');
-  const assets = await listAbilityAssets(userId);
+  const assets = await listKnowledgeRecords(userId);
   const refs = input.workspaceId ? await listWorkspaceAssetReferences(userId) : [];
   const refsByAsset = new Map(refs.filter((ref) => !input.workspaceId || ref.workspaceId === input.workspaceId).map((ref) => [ref.assetId, ref]));
   const includedAssets: RecallAbilityAssetRecord[] = [];
@@ -1091,6 +1105,10 @@ export async function buildRecallView(userId: string, input: ProjectionInput, op
   for (const asset of assets) {
     const inactiveReason = inactiveAssetOmissionReason(asset.status);
     if (inactiveReason) { omittedRefs.push({ assetId: asset.id, reason: inactiveReason }); continue; }
+    if (isAssetScopeUnspecified(asset)) {
+      omittedRefs.push({ assetId: asset.id, reason: 'scope_mismatch' });
+      continue;
+    }
     if (!isAssetScopeAllowed(asset.scopePolicy, {
       purpose: purposeContext,
       ...(input.agentId ? { agentId: input.agentId } : {}),
@@ -1151,7 +1169,7 @@ export async function buildRecallView(userId: string, input: ProjectionInput, op
   }
   return {
     assetIds: orderedAssets.map((asset) => asset.id),
-    assetVersions: Object.fromEntries(orderedAssets.map((asset) => [asset.id, abilityAssetActiveVersion(asset)])),
+    assetVersions: Object.fromEntries(orderedAssets.map((asset) => [asset.id, knowledgeActiveVersion(asset)])),
     ...(assetMatches ? { assetMatches } : {}),
     sourceRefs,
     omittedRefs,
@@ -1170,6 +1188,7 @@ const ATTACH_BLOCKING_REASONS: ReadonlySet<AssetRuntimeBlockReason> = new Set([
   'status_not_active',
   'source_unavailable',
   'maturity_below_default_use',
+  'owner_only',
 ]);
 
 function explicitAttachError(
@@ -1182,7 +1201,7 @@ function explicitAttachError(
 
 /** 具体规则标识：`code` 只够分类（inactive / ineligible / source_unavailable），
  *  用户要的是"到底哪条规则拦的我"。映射收敛在
- *  `formal-assets/runtime.ts::assetRuntimeBlockRule`，与每轮注入的 omitted 留痕
+ *  `cognition/runtime-eligibility.ts::assetRuntimeBlockRule`，与每轮注入的 omitted 留痕
  *  共用同一份——两处说法才不会打架。 */
 function explicitBlockError(
   reasons: readonly AssetRuntimeBlockReason[],
@@ -1209,12 +1228,12 @@ async function buildExplicitAssetView(
 ): Promise<BuildRecallViewResult> {
   const ids = [...new Set(assetIds)].slice(0, 12);
   if (!ids.length) throw new Error('explicit projection requires at least one asset');
-  const { readAbilityAsset } = await import('./asset-service');
+  const { readKnowledgeRecord } = await import('../cognition/knowledge-service');
   const assets = [];
   for (const id of ids) {
-    let asset: Awaited<ReturnType<typeof readAbilityAsset>>;
+    let asset: Awaited<ReturnType<typeof readKnowledgeRecord>>;
     try {
-      asset = await readAbilityAsset(userId, id);
+      asset = await readKnowledgeRecord(userId, id);
     } catch (err) {
       // 保留原消息（既有断言与日志口径），只补码与规则标识：界面据此说「资产
       // 不存在或已彻底删除」，而不是把英文原文甩给用户。
@@ -1242,7 +1261,7 @@ async function buildExplicitAssetView(
   }
   return {
     assetIds: assets.map((asset) => asset.id),
-    assetVersions: Object.fromEntries(assets.map((asset) => [asset.id, abilityAssetActiveVersion(asset)])),
+    assetVersions: Object.fromEntries(assets.map((asset) => [asset.id, knowledgeActiveVersion(asset)])),
     sourceRefs: assets.flatMap((asset) => (asset.evidenceRefs || []).slice(0, 3).map((ref) => ({ kind: ref.kind, id: ref.id }))),
     omittedRefs: [] as OmittedAssetRef[],
     assetMatches: assets.map((asset) => ({ assetId: asset.id, matchScore: 1, matchMethod: 'manual' as const })),
@@ -1369,9 +1388,11 @@ export async function createAutomaticContextProjection(
   // both automatic reuse paths are disabled.
   const generalSelectionEnabled = !standingOnly && (baselineEnabled || isSemanticaEnabled(userId));
   const { isStandingPreferenceAsset, hasUserAuthorizedStandingPreference } = await import('./standing-preference');
+  const { readStandingPreferenceGuidance } = await import('./standing-preference-guidance');
+  const { evaluateStandingPreferenceApplicability } = await import('./standing-preference-applicability');
 
   const sourcesAvailable = createAssetSourceAvailability(userId);
-  const allAssets = await listAbilityAssets(userId);
+  const allAssets = await listKnowledgeRecords(userId);
   const workspaceRefs = workspaceId ? await listWorkspaceAssetReferences(userId) : [];
   const workspaceRefsByAsset = new Map(
     workspaceRefs
@@ -1381,11 +1402,20 @@ export async function createAutomaticContextProjection(
   const eligibleAssets: RecallAbilityAssetRecord[] = [];
   const standingPreferences: RecallAbilityAssetRecord[] = [];
   const omittedRefs: OmittedAssetRef[] = [];
+  const standingOmissions: Array<{
+    asset: RecallAbilityAssetRecord;
+    reason: 'not_applicable_context' | 'forbidden_context' | 'asset_paused' | 'asset_archived';
+  }> = [];
   for (const asset of allAssets) {
     if (!generalSelectionEnabled && !isStandingPreferenceAsset(asset)) continue;
     const inactiveReason = inactiveAssetOmissionReason(asset.status);
     if (inactiveReason) {
       omittedRefs.push({ assetId: asset.id, reason: inactiveReason });
+      continue;
+    }
+    const guidance = readStandingPreferenceGuidance(userId, asset);
+    if (guidance.source !== 'ontology') {
+      omittedRefs.push({ assetId: asset.id, reason: 'source_unavailable' });
       continue;
     }
     const workspaceRef = workspaceRefsByAsset.get(asset.id);
@@ -1415,13 +1445,55 @@ export async function createAutomaticContextProjection(
       ...(fileKinds !== undefined ? { fileKinds } : {}),
     }, sourcesAvailable);
     if (!runtime.eligible) {
-      omittedRefs.push({ assetId: asset.id, reason: RUNTIME_OMISSION_REASON[runtime.reasons[0]] || 'source_unavailable' });
+      const reason = RUNTIME_OMISSION_REASON[runtime.reasons[0]] || 'source_unavailable';
+      omittedRefs.push({ assetId: asset.id, reason });
+      // 禁用条件由 runtime 闸门先命中；长期偏好同样要留可审的省略回执，
+      // 不能只留在投影的 omittedRefs 里。
+      if (reason === 'forbidden_context' && isStandingPreferenceAsset(asset)
+        && await hasUserAuthorizedStandingPreference(userId, asset)) {
+        standingOmissions.push({ asset, reason: 'forbidden_context' });
+      }
       continue;
     }
-    if (await hasUserAuthorizedStandingPreference(userId, asset)) standingPreferences.push(asset);
-    else if (generalSelectionEnabled) eligibleAssets.push(asset);
+    if (await hasUserAuthorizedStandingPreference(userId, asset)) {
+      if (guidance.status !== 'active') {
+        const reason = guidance.status === 'paused' ? 'asset_paused' : 'asset_archived';
+        omittedRefs.push({ assetId: asset.id, reason });
+        standingOmissions.push({ asset, reason });
+        continue;
+      }
+      // 未知（任务文本为空）仍带条件进入，由模型在回答时判断；只有明确的
+      // 非适用/禁用命中才不进入本轮投影。
+      const applicability = evaluateStandingPreferenceApplicability(guidance, taskText);
+      if (applicability === 'forbidden' || applicability === 'not_applicable') {
+        const reason = applicability === 'forbidden' ? 'forbidden_context' : 'not_applicable_context';
+        omittedRefs.push({ assetId: asset.id, reason });
+        standingOmissions.push({ asset, reason });
+        continue;
+      }
+      standingPreferences.push(asset);
+    } else if (generalSelectionEnabled) eligibleAssets.push(asset);
   }
-  if (!eligibleAssets.length && !standingPreferences.length) return undefined;
+  const recordStandingOmissions = async (projectionId?: string): Promise<void> => {
+    if (!standingOmissions.length) return;
+    const { recordInjectionReceipt } = await import('./injection-receipt');
+    for (const omission of standingOmissions) {
+      await recordInjectionReceipt(userId, {
+        taskRunId,
+        ...(projectionId ? { projectionId } : {}),
+        assetId: omission.asset.id,
+        assetVersion: knowledgeActiveVersion(omission.asset),
+        status: 'omitted',
+        boundary: 'real',
+        channel: 'projection',
+        reason: omission.reason,
+      });
+    }
+  };
+  if (!eligibleAssets.length && !standingPreferences.length) {
+    await recordStandingOmissions();
+    return undefined;
+  }
 
   const selection: SemanticSelection = eligibleAssets.length
     ? await applySemanticSelection(userId, eligibleAssets, taskText, options, omittedRefs, input.taskText, workspaceId, projectId,
@@ -1442,11 +1514,14 @@ export async function createAutomaticContextProjection(
     for (const ref of semanticOmissions) {
       const asset = eligibleAssets.find(asset => asset.id === ref.assetId)!;
       await recordInjectionReceipt(userId, { taskRunId, ...(selectedAssets.length ? { projectionId: id } : {}),
-        assetId: asset.id, assetVersion: abilityAssetActiveVersion(asset),
+        assetId: asset.id, assetVersion: knowledgeActiveVersion(asset),
         status: 'omitted', boundary: 'real', channel: 'projection', reason: 'prompt_budget' });
     }
   }
-  if (!selectedAssets.length) return undefined;
+  if (!selectedAssets.length) {
+    await recordStandingOmissions();
+    return undefined;
+  }
 
   const now = projectionNowIso();
   const selectedIds = new Set(selectedAssets.map((asset) => asset.id));
@@ -1467,7 +1542,7 @@ export async function createAutomaticContextProjection(
     purpose: 'conversation_reply',
     authorization: 'not_required',
     assetIds: selectedAssets.map((asset) => asset.id),
-    assetVersions: Object.fromEntries(selectedAssets.map((asset) => [asset.id, abilityAssetActiveVersion(asset)])),
+    assetVersions: Object.fromEntries(selectedAssets.map((asset) => [asset.id, knowledgeActiveVersion(asset)])),
     assetMatches: [...standingPreferences.filter(asset => selectedIds.has(asset.id)).map(asset => ({ assetId: asset.id, matchScore: 1, matchMethod: 'standing_preference' as const })),
       ...(selection.assetMatches || []).filter(match => selectedIds.has(match.assetId))],
     sourceRefs: sourceRefsForAssets(selectedAssets),
@@ -1478,10 +1553,11 @@ export async function createAutomaticContextProjection(
     decidedAt: now,
   };
   await writeRecallJsonRecord(userId, 'projections', record.id, record);
+  await recordStandingOmissions(record.id);
   if (overflow.length) {
     const { recordInjectionReceipt } = await import('./injection-receipt');
     for (const asset of overflow) await recordInjectionReceipt(userId, { taskRunId, projectionId: record.id,
-      assetId: asset.id, assetVersion: abilityAssetActiveVersion(asset), status: 'omitted', boundary: 'real', channel: 'projection', reason: 'prompt_budget' });
+      assetId: asset.id, assetVersion: knowledgeActiveVersion(asset), status: 'omitted', boundary: 'real', channel: 'projection', reason: 'prompt_budget' });
   }
   return record;
 }
@@ -1516,7 +1592,7 @@ async function validateFrozenProjectionAssets(
     try {
       // 快照预载：调用链上游本轮已读过的记录直接复用，miss 才回退直读
       // （预读瞬时失败而资产实际存在时，这里仍按原语义读到并继续判定）。
-      asset = assetsById?.get(assetId) ?? await readAbilityAsset(userId, assetId);
+      asset = assetsById?.get(assetId) ?? await readKnowledgeRecord(userId, assetId);
     } catch {
       throw projectionKnowledgeError('projection_asset_missing');
     }
@@ -1527,17 +1603,17 @@ async function validateFrozenProjectionAssets(
       if (requireCommitted) continue;
       throw projectionKnowledgeError('projection_asset_inactive');
     }
-    // 版本口径与写入侧一致取在用版（abilityAssetActiveVersion）：select 切过
+    // 版本口径与写入侧一致取在用版（knowledgeActiveVersion）：select 切过
     // 旧版后 head 计数不动、在用版变了，此时必须报 version_changed，否则
     // 投影会拿着旧口径继续注入。
-    if (expected[assetId] !== abilityAssetActiveVersion(asset)) {
+    if (expected[assetId] !== knowledgeActiveVersion(asset)) {
       let frozen = projection.purpose === 'user_pinned';
       if (frozen) {
         const cached = projection.assetVersionSnapshots?.[assetId];
         frozen = cached?.version === expected[assetId];
         if (!frozen) {
-          const { readAbilityAssetVersionSnapshot } = await import('./asset-service');
-          frozen = Boolean(await readAbilityAssetVersionSnapshot(userId, assetId, expected[assetId]));
+          const { readKnowledgeVersion } = await import('../cognition/knowledge-service');
+          frozen = Boolean(await readKnowledgeVersion(userId, assetId, expected[assetId]));
         }
       }
       if (!frozen) throw projectionKnowledgeError('projection_asset_version_changed');
@@ -1834,7 +1910,7 @@ export async function reviseContextProjection(
       ...(nextModelIds.length ? { modelSelectedAssetIds: nextModelIds } : { modelSelectedAssetIds: undefined }),
       ...(modelSelectionEvents.length ? { modelSelectionEvents } : { modelSelectionEvents: undefined }),
       assetIds: nextAssetIds,
-      assetVersions: Object.fromEntries(finalAssets.map((asset) => [asset.id, abilityAssetActiveVersion(asset)])),
+      assetVersions: Object.fromEntries(finalAssets.map((asset) => [asset.id, knowledgeActiveVersion(asset)])),
       ...(assetMatches.length ? { assetMatches } : { assetMatches: undefined }),
       sourceRefs: sourceRefsForAssets(finalAssets),
       omittedRefs: current.omittedRefs.filter((ref) => !finalAssetIdSet.has(ref.assetId)),
@@ -1843,10 +1919,12 @@ export async function reviseContextProjection(
   return asProjection(updated);
 }
 
-export async function readContextProjection(userId: string, projectionId: string): Promise<ContextProjectionRecord> {
+/** Formation admission must inspect every persisted binding before deduplication.
+ * Ordinary reads retain their historical normalization behavior. */
+export async function readContextProjection(userId: string, projectionId: string, options?: { preserveSourceBindings?: boolean }): Promise<ContextProjectionRecord> {
   const raw = await readRecallJsonRecord(userId, 'projections', projectionId);
   if (!raw) throw new Error('context projection not found');
-  return asProjection(raw);
+  return asProjection(raw, options?.preserveSourceBindings);
 }
 
 async function readContextProjections(userId: string): Promise<ContextProjectionRecord[]> {
@@ -1905,7 +1983,7 @@ export async function listAvailableProjectionAssets(userId: string, projectionId
   const projection = await readContextProjection(userId, projectionId);
   if (projection.status !== 'preview') return [];
   const included = new Set(projection.assetIds);
-  const assets = await listAbilityAssets(userId);
+  const assets = await listKnowledgeRecords(userId);
   const out: AvailableProjectionAssetSummary[] = [];
   for (const asset of assets) {
     if (included.has(asset.id) || asset.status !== 'active') continue;
@@ -1997,7 +2075,7 @@ export async function listConversationOmissions(
   for (const omission of omissions) {
     let title = '';
     try {
-      title = String((await readAbilityAsset(userId, omission.assetId)).title || '');
+      title = String((await readKnowledgeRecord(userId, omission.assetId)).title || '');
     } catch {
       // 资产已删/读不到：标题留空，由界面给泛称——绝不回落内部 id。
       title = '';
@@ -2030,7 +2108,7 @@ export async function listUserPinnedAssets(
     for (const assetId of projection.assetIds) {
       let title = '';
       try {
-        title = String((await readAbilityAsset(userId, assetId)).title || '');
+        title = String((await readKnowledgeRecord(userId, assetId)).title || '');
       } catch {
         // 资产已删/读不到：标题留空，由界面给泛称——绝不回落内部 id。
         title = '';

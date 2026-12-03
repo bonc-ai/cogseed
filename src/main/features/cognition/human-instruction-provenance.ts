@@ -15,6 +15,7 @@ import { normalizeCognitionSourceRefsForWrite, type CognitionSourceRef } from '.
 import { normalizeAbilityAssetScopePolicy, resolveScopeForAsset } from '../recall/scope-policy';
 import { readAbilityAssetSemantics } from '../recall/asset-semantics';
 import { verifyCaptureProvenanceForPromotion, verifyCaptureProvenanceForCommittedCandidate } from '../recall/capture-provenance';
+import { verifyKstarFormationCandidate } from '../recall/kstar-formation-provenance';
 import type { RecallCandidateRecord, SaveRecallCandidateInput } from '../recall/candidate-service';
 import type { GroupMessage } from '../group_chat/visibility';
 
@@ -95,19 +96,17 @@ export async function withHumanInstructionCreation<T>(userId: string, proof: Hum
   const permit = { uid: userId, proof, active: true };
   try { return await permits.run(permit, work); } finally { permit.active = false; }
 }
-export async function verifyCandidateFormationForPromotion(userId: string, candidate: RecallCandidateRecord): Promise<void> {
-  if (candidate.contentOrganization) {
-    if (!candidate.organizationReceipt) await (await import('../recall/content-organization')).verifyContentOrganization(userId, candidate);
-  }
-  else if (candidate.stockOrganizationProvenance) await (await import('../recall/stock-organization-provenance')).verifyStockOrganizationCandidate(userId, candidate);
-  else if (candidate.humanInstructionProvenance) await verifyHumanInstructionCandidate(userId, candidate);
+export async function verifyCandidateFormationForPromotion(
+  userId: string,
+  candidate: RecallCandidateRecord,
+  options: { pendingDraftReview?: boolean } = {},
+): Promise<void> {
+  if (candidate.humanInstructionProvenance) await verifyHumanInstructionCandidate(userId, candidate);
+  else if (candidate.kstarProvenance) await verifyKstarFormationCandidate(userId, candidate, options);
   else await verifyCaptureProvenanceForPromotion(userId, candidate);
 }
 export async function verifyCandidateFormationForCommittedRead(userId: string, candidate: RecallCandidateRecord): Promise<void> {
-  if (candidate.contentOrganization) {
-    if (!candidate.organizationReceipt) await (await import('../recall/content-organization')).verifyContentOrganization(userId, candidate);
-  }
-  else if (candidate.stockOrganizationProvenance) await (await import('../recall/stock-organization-provenance')).verifyStockOrganizationCandidate(userId, candidate, { committed: true });
-  else if (candidate.humanInstructionProvenance) await verifyHumanInstructionCandidate(userId, candidate, { committed: true });
+  if (candidate.humanInstructionProvenance) await verifyHumanInstructionCandidate(userId, candidate, { committed: true });
+  else if (candidate.kstarProvenance) await verifyKstarFormationCandidate(userId, candidate, { committed: true });
   else await verifyCaptureProvenanceForCommittedCandidate(userId, candidate);
 }

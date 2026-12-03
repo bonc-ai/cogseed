@@ -54,33 +54,6 @@ describe('historical teaching signals after formation retirement', () => {
     const candidates = await import('../../../../src/main/features/recall/candidate-service');
     expect((await candidates.readRecallCandidate('user-a', candidate.id)).status).toBe('rejected');
   });
-  it('pauses and downgrades an already promoted asset when its historical evidence is revoked', async () => {
-    const signal = await historicalSignal(); const candidate = await historicalCandidate(signal.id);
-    await historicalSignal(signal.id, [candidate.id]);
-    const candidates = await import('../../../../src/main/features/recall/candidate-service');
-    const assets = await import('../../../../src/main/features/recall/asset-service');
-    // This asset was already confirmed before producer retirement.
-    const asset = await seedStoredAbilityAsset('user-a', {
-      schemaVersion: 2, ownerId: 'user-a', id: 'legacy-teaching-asset', candidateId: candidate.id,
-      type: 'rule', title: candidate.summary, statement: candidate.judgment,
-      scope: 'project', status: 'active', lifecycleStatus: 'user_confirmed_unverified', maturity: 'bud', version: '1',
-      reviewDecisionId: 'legacy-teaching-confirmation', evidenceRefs: candidate.evidenceRefs,
-      applicableWhen: candidate.applicableWhen, forbiddenWhen: candidate.forbiddenWhen,
-      createdAt: '2026-09-28T10:00:00.000Z', updatedAt: '2026-09-28T10:00:00.000Z',
-    }, { actor: 'user', reason: 'pre-existing teaching asset' });
-    const store = await import('../../../../src/main/features/recall/store');
-    await store.updateRecallJsonRecord('user-a', 'candidates', candidate.id, raw => ({ ...raw!, status: 'confirmed', promotedAssetId: asset.id }));
-    await assets.setAbilityAssetMaturity('user-a', asset.id, 'transfer_validated');
-    const service = await import('../../../../src/main/features/recall/teaching-service');
-    await service.revokeUserTeachingSignal('user-a', signal.id);
-    expect(await assets.readAbilityAsset('user-a', asset.id)).toMatchObject({ status: 'paused', maturity: 'bud' });
-    const audit = await assets.listAbilityAssetAudit('user-a', asset.id);
-    expect(audit).toContainEqual(expect.objectContaining({ action: 'maturity_downgraded', note: `evidence_revoked:user_teaching_signal:${signal.id}` }));
-    expect(audit).toContainEqual(expect.objectContaining({ action: 'paused', note: `evidence_revoked:user_teaching_signal:${signal.id}` }));
-    await service.revokeUserTeachingSignal('user-a', signal.id);
-    expect((await assets.readAbilityAsset('user-a', asset.id)).status).toBe('paused');
-    expect((await assets.listAbilityAssetAudit('user-a', asset.id)).filter(row => row.action === 'paused')).toHaveLength(1);
-  });
   it('preserves real totals, limit behavior, and conversation/status filtering', async () => {
     for (let index = 0; index < 25; index++) await historicalSignal(`legacy-total-${index}`, [], index < 6 ? 'conv-subset' : 'conv-a');
     const service = await import('../../../../src/main/features/recall/teaching-service');

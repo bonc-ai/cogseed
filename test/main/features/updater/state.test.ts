@@ -9,12 +9,15 @@ import { describe, expect, it } from 'vitest';
 
 import {
   REMIND_THROTTLE_MS,
+  autoInstallUnapplied,
   beginInstall,
+  clearAutoInstall,
   clearInstall,
   clearPendingBoot,
   defaultUpdaterState,
   markReminded,
   readUpdaterState,
+  recordAutoInstall,
   recordBootAttempt,
   shouldRemind,
   writeUpdaterState,
@@ -443,5 +446,60 @@ describe('install and boot-guard state', () => {
     }));
     // The later hand-off resumes counting from what the record kept.
     expect(readUpdaterState(uid).install).toMatchObject({ attempts: 2 });
+  });
+
+  /**
+   * Squirrel 的安装记录决定了「重启后要不要再问一次 / 要不要抑制重下」，所以
+   * 持久化与版本判定都必须可测：坏记录不能被当成「装过」，判定也不能被 `v` 前缀
+   * 或四段版本骗过去（否则每次启动都会误报「上次没装成」并停掉自动检查）。
+   */
+  describe('Squirrel 安装记录（auto_install）', () => {
+    it('round-trips the record and drops malformed ones', () => {
+      const uid = `${UID}-auto-install-roundtrip`;
+      writeUpdaterState(uid, recordAutoInstall(defaultUpdaterState(), {
+        version: '1.4.0',
+        fromVersion: '1.3.0',
+        now: 9_000,
+      }));
+      expect(readUpdaterState(uid).auto_install).toEqual({
+        version: '1.4.0',
+        from_version: '1.3.0',
+        requested_at: 9_000,
+      });
+
+      // 没有目标版本 = 不是证据：读回来必须是「没有记录」，不能变成撒气筒。
+      writeUpdaterState(uid, { version: 1, auto_install: { from_version: '1.3.0', requested_at: 1 } });
+      expect(readUpdaterState(uid).auto_install).toBeUndefined();
+    });
+
+    it('clears the record without touching install or boot bookkeeping', () => {
+      const state = recordAutoInstall(beginInstall(defaultUpdaterState(), {
+        version: '1.4.0',
+        fromVersion: '1.3.0',
+        installerPath: '/tmp/x.dmg',
+        sha256: 'a'.repeat(64),
+        now: 1,
+      }), { version: '1.4.0', fromVersion: '1.3.0', now: 2 });
+
+      const cleared = clearAutoInstall(state);
+      expect(cleared.auto_install).toBeUndefined();
+      expect(cleared.install).toMatchObject({ version: '1.4.0' });
+    });
+
+    it.each([
+      ['同版本（已生效）', '1.4.0', false],
+      ['更高版本（已生效）', '1.5.0', false],
+      ['带 v 前缀的同版本', 'v1.4.0', false],
+      ['四段版本等价', '1.4.0.0', false],
+      ['更低版本（没装成）', '1.3.0', true],
+      ['预发布更低版本（没装成）', '1.3.9', true],
+    ])('%s：running=%s → 未生效=%s', (_name, running, unapplied) => {
+      const record = { version: '1.4.0', from_version: '1.3.0', requested_at: 1 };
+      expect(autoInstallUnapplied(record, running)).toBe(unapplied);
+    });
+
+    it('treats a missing record as "nothing pending", not as installed', () => {
+      expect(autoInstallUnapplied(undefined, '1.3.0')).toBe(false);
+    });
   });
 });

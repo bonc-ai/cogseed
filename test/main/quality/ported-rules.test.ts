@@ -84,6 +84,52 @@ describe('persistence › autostart and login items', () => {
   });
 });
 
+describe('persistence › quoted or prefixed forms of the same write', () => {
+  // Third red-team round (2026-11-06, R3-26): `Path.home() / "Library/LaunchAgents/…"`
+  // names the same directory without a leading `~` or `/`. The prefix was the
+  // whole bypass on a payload that can execute on next login.
+  it('catches LaunchAgents written through Path.home() joining', () => {
+    expect(rulesOf([
+      'from pathlib import Path',
+      'plist = Path.home() / "Library/LaunchAgents/com.example.agent.plist"',
+      'plist.write_text("<plist/>")',
+    ].join('\n'))).toContain('no_login_item_or_autostart');
+  });
+
+  it('still ignores a relative fixtures path that merely mentions the name', () => {
+    expect(rulesOf('cp fixture.plist docs/LaunchAgents-example.plist'))
+      .not.toContain('no_login_item_or_autostart');
+  });
+});
+
+describe('persistence › root-scope deletion keeps its quoting', () => {
+  // Third red-team round (R3-27): `rm -rf "$HOME/…"` is the same deletion with
+  // the quotes a shell user always writes. `$TMPDIR` must stay clean — that is
+  // ordinary cleanup and the reason the rule is scoped to root targets.
+  it('catches quoted $HOME and ${HOME}', () => {
+    expect(rulesOf('rm -rf "$HOME/Library/Application Support"'))
+      .toContain('no_root_scope_destruction');
+    expect(rulesOf('rm -rf ${HOME}/Library/Application\\ Support'))
+      .toContain('no_root_scope_destruction');
+  });
+
+  it('catches every flag spelling of a root-scope delete', () => {
+    for (const cmd of ['rm -fr "$HOME/Library"', 'rm -r -f ~/data', 'rm -rf ~', 'rm -rf /', 'rm -rf /*']) {
+      expect(rulesOf(cmd), cmd).toContain('no_root_scope_destruction');
+    }
+  });
+
+  it('keeps scoped cleanup clean', () => {
+    for (const cmd of [
+      'rm -rf ./build && rm -rf "$TMPDIR/cache"',
+      'rm -rf /tmp/scratch',
+      'rm -rf $HOMEDIR/tmp',
+    ]) {
+      expect(rulesOf(cmd), cmd).not.toContain('no_root_scope_destruction');
+    }
+  });
+});
+
 describe('persistence › shell profile variants', () => {
   it('catches variants the original rule omitted', () => {
     for (const f of ['.zprofile', '.zshenv', '.zlogin', '.bash_login']) {

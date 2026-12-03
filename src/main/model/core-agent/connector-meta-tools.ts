@@ -30,6 +30,7 @@
 import type { AgentTool, ToolResult } from '#core-agent';
 
 import * as manager from '../../features/connectors/manager';
+import { unconfirmedConnectorResult } from '../../features/tool-execution-contract';
 import {
   resolveVisibleConnectors,
   stringifyMcpResult,
@@ -40,6 +41,7 @@ import { findCatalogEntry } from '../../features/connectors/catalog';
 import { getLanguageForUser } from '../../features/config';
 import { descriptionLang } from '../../i18n';
 import { createLogger } from '../../logger';
+import { sanitizeLogText } from '../../util/log-redact';
 import type { ConnectorInstance, ToolSchema } from '../../features/connectors/types';
 
 const log = createLogger('connector-meta-tools');
@@ -116,10 +118,16 @@ export async function getConnectorPromptBlock(
 ): Promise<string> {
   if (!uid) return '';
   const visible = await resolveVisibleConnectors(uid, agentId, instanceIds);
-  if (!visible.length) return '';
+  // A connector with no action the model may call is not advertised. `resolveVisibleConnectors`
+  // drops the auth-session tools and applies `enabled_subtools`, so an instance can come back with
+  // `tools: []` even though it connected — a cold-start row whose only cached schema was
+  // `start_login`, or one whose user turned every sub-tool off. Listing it told the model to call
+  // a connector that cannot answer, and the failure then read like a broken backend.
+  const actionable = visible.filter(({ tools }) => tools.length > 0);
+  if (!actionable.length) return '';
   const lang = _descriptionLangForUser(uid);
   const lines: string[] = ['## Connectors', ''];
-  for (const { instance } of visible) lines.push(_renderConnectorLine(instance, lang));
+  for (const { instance } of actionable) lines.push(_renderConnectorLine(instance, lang));
   return lines.join('\n');
 }
 
@@ -294,7 +302,7 @@ function createCallConnectorToolTool(opts: ConnectorMetaToolsOpts): AgentTool {
       }
 
       try {
-        const raw = await manager.callTool(opts.userId, cid, toolName, args, { signal: ctx.signal, beforeDispatch: async () => {
+        const raw = await manager.callTool(opts.userId, cid, toolName, args, { signal: ctx.signal, onDispatched: ctx.onDispatched, beforeDispatch: async () => {
           const denied = await opts.beforeConnectorDispatch?.(input);
           if (denied) throw new Error(denied.content);
         } });
@@ -312,10 +320,16 @@ function createCallConnectorToolTool(opts: ConnectorMetaToolsOpts): AgentTool {
         const { spillConnectorTranscript } = await import('../../features/cogseed_backend/connector-transcript-spill');
         return spillConnectorTranscript(result, { workingDir, writableRoots: [workingDir] });
       } catch (err) {
+        const unconfirmed = unconfirmedConnectorResult(err);
+        if (unconfirmed) return unconfirmed;
         const msg = (err as Error).message;
         log.warn(`call_connector_tool failed connector=${cid} tool=${toolName}: ${msg}`);
+        // The model reads this string, so it gets the same treatment as a log line: URLs keep
+        // only origin+pathname (a query string can carry a token), and credential-shaped
+        // substrings are masked. The raw message stays in the local log above, which is where
+        // debugging needs it.
         return {
-          content: `Error calling ${cid}/${toolName}: ${msg}`,
+          content: `Error calling ${cid}/${toolName}: ${sanitizeLogText(msg)}`,
           isError: true,
         };
       }

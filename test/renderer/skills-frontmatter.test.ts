@@ -8,7 +8,7 @@ import { renderCognition } from './helpers/cognition-renderer';
 
 /** 候选桩的能力取自主进程的真实映射，测试桩与 IPC DTO 用同一套判据。 */
 const CAPS = (status: string, risk?: 'low' | 'medium' | 'high') =>
-  getRecallCandidateCapabilities({ status: status as never, ...(risk ? { risk } : {}) });
+  getRecallCandidateCapabilities({ status: status as never, proposalTarget: 'skill', ...(risk ? { risk } : {}) });
 
 function cognitionCandidate(overrides: Record<string, unknown> = {}) {
   return {

@@ -1,3 +1,4 @@
+import type { ToolExecutionUnconfirmed } from "../shared/tool-execution.js";
 import type { ToolDefinition } from "../providers/base.js";
 import { createLogger } from "../shared/logger.js";
 
@@ -7,6 +8,11 @@ const log = createLogger("tool-definitions");
 export type ToolContext = {
   workingDir?: string;
   signal?: AbortSignal;
+  /** Host-only synchronous acknowledgement at the actual dispatch boundary,
+   * after approval/authorization and abort checks. Marks that an action may have
+   * begun, so idle timeout has an unknown outcome. Does not defer cancellation
+   * or wait for a receipt. Never call for preparation, discovery or approval. */
+  onDispatched?: () => void;
   /** Host-only handshake immediately before an irreversible atomic save.
    * Once called, cancellation waits for this tool's real result/receipt.
    * Preparation, approval and lock waits must remain cancellable. */
@@ -42,9 +48,22 @@ export type ToolResultImage = {
   readonlyPath?: string;
 };
 
+/** Host-observed text snapshot, never derived from proposed offsets or model text.
+ * Offsets use JS UTF-16 characters, matching the file reader's slice operation.
+ * Candidate evidence only: policies must discard it if the body is not intact. */
+export type FileReadEvidence = {
+  sourceId: string;
+  sourceHash: string;
+  totalChars: number;
+  charStart: number;
+  charEnd: number;
+};
+
 /** Result returned from a tool execution. */
 export type ToolResult = {
   content: string;
+  /** Host-only actual read coverage; never serialized into model messages. */
+  fileRead?: FileReadEvidence;
   /** Host-only handoff for process output that was streamed to a session temp
    * file instead of being truncated at the in-memory capture threshold. The
    * final host result transformer must content-address/adopt this file before
@@ -53,22 +72,35 @@ export type ToolResult = {
     path: string;
     size: number;
     sourceTruncated?: boolean;
+    /** Producer proof for the captured source; absence is unknown. */
+    sourceStatus?: 'complete' | 'incomplete' | 'unknown';
   };
   /** Host-only metadata for an oversized result persisted outside model
    *  context. The runner forwards it to UI events, but only `content` enters
    *  the conversation, so the model never learns the backing path. */
-  persistedOutput?: { path: string; size: number; ref: string };
+  persistedOutput?: { path: string; size: number; ref: string; sourceVersion?: string; sourceStatus?: 'complete' | 'incomplete' | 'unknown' };
   /** Optional image payload. Delivered to the model as a user message
    *  immediately following the tool_result message (works across providers
    *  even when the provider's tool_result channel doesn't accept images). */
   images?: ToolResultImage[];
   isError?: boolean;
+  /** Host-owned evidence, never copied from raw provider output. Stops incomplete. */
+  execution?: ToolExecutionUnconfirmed;
   /** Terminal tool: end the run after committing this result, WITHOUT a
    *  follow-up inference. The model's text streamed in the same round becomes
    *  the final reply; no synthesis call is made. Used for actions that are the
    *  deliberate last act of a turn — e.g. handing the conversation off to
    *  another agent, where a commander "synthesis" turn would be wasted. */
   endTurn?: boolean;
+  /** Control-plane tool: after committing this result, close the tool phase and
+   *  run exactly one final, tool-free inference carrying this control prompt.
+   *  That round's text is the delivered reply. Used when a loop must finish
+   *  before the answer is written (e.g. KSTAR closure). */
+  finalizeWithPrompt?: string;
+  /** Host-only task phase. `true` means the tracked task is still open: the
+   *  runner withholds long assistant text and rejects a final answer until a
+   *  later tool result closes the phase. Never sent to the model. */
+  workPhase?: boolean;
 };
 
 /** A tool that can be called by the agent during an LLM interaction. */
@@ -80,6 +112,10 @@ export interface AgentTool {
   /** JSON Schema for the tool's input parameters. */
   readonly inputSchema: Record<string, unknown>;
 
+  /** Host-only initial phase for an already-open tracked task. Assistant text
+   *  before the task closes is working trace; the runner caps/discards it and
+   *  requires the task to close before a final reply. Never sent to the model. */
+  readonly workPhase?: boolean;
   /** Whether this tool may run concurrently with ADJACENT same-mode tool
    *  calls in one tool-use batch. Defaults to "sequential". Only
    *  side-effect-free, `ctx.state`-non-mutating tools (read / list / grep /
@@ -188,6 +224,7 @@ export function defineTool(opts: {
   description: string;
   inputSchema: Record<string, unknown>;
   executionMode?: "sequential" | "parallel";
+  workPhase?: boolean;
   execute: (input: Record<string, unknown>, ctx: ToolContext) => Promise<ToolResult>;
 }): AgentTool {
   return {
@@ -195,6 +232,7 @@ export function defineTool(opts: {
     description: opts.description,
     inputSchema: opts.inputSchema,
     ...(opts.executionMode ? { executionMode: opts.executionMode } : {}),
+    ...(opts.workPhase !== undefined ? { workPhase: opts.workPhase } : {}),
     execute: opts.execute,
   };
 }

@@ -49,6 +49,7 @@ let _viewerBody = null;
 let _viewerTitle = null;
 let _viewerRevealBtn = null;
 let _viewerAddLibraryBtn = null;
+let _viewerOfficePdfBtn = null;
 let _viewerMdActions = null;
 let _viewerKeyHandler = null;
 let _viewerCurrentPath = null;
@@ -231,7 +232,9 @@ function _ensureViewer() {
   const closeLabel = _viewerLabel('chat.preview_close_title', 'Close');
   const revealLabel = _viewerLabel('chat.preview_reveal_title', 'Open in folder');
   const addLibraryLabel = _viewerLabel('chat.preview_add_library_title', 'Add to Library');
+  const officePdfLabel = _viewerLabel('chat.preview_office_pdf_title', 'Open as PDF');
   const folderIcon = _viewerUiIconHtml('folder', 'chat-file-viewer-folder-icon');
+  const officePdfIcon = _viewerUiIconHtml('pdf', 'chat-file-viewer-office-pdf-icon');
   root.innerHTML = `
     <div class="chat-file-viewer-backdrop"></div>
     <div class="chat-file-viewer-stage">
@@ -239,11 +242,12 @@ function _ensureViewer() {
         <span class="chat-file-viewer-title"></span>
         <div class="chat-file-viewer-actions">
           <div class="chat-file-viewer-md-actions"></div>
+          <button type="button" class="chat-file-viewer-office-pdf" hidden aria-label="${officePdfLabel}" title="${officePdfLabel}" data-tooltip="${officePdfLabel}">${officePdfIcon}</button>
           <button type="button" class="chat-file-viewer-add-library" aria-label="${addLibraryLabel}" title="${addLibraryLabel}" data-tooltip="${addLibraryLabel}">
             ${_viewerAddLibraryButtonHtml(addLibraryLabel)}
           </button>
           <button type="button" class="chat-file-viewer-reveal" aria-label="${revealLabel}" title="${revealLabel}" data-tooltip="${revealLabel}">${folderIcon}</button>
-          <button type="button" class="modal-close-btn chat-file-viewer-close" aria-label="${closeLabel}" title="${closeLabel}" data-tooltip="${closeLabel}">${_viewerUiIconHtml('x', 'modal-close-icon')}</button>
+          ${window.uiIconButton({ label: closeLabel, icon: 'x', className: 'modal-close-btn chat-file-viewer-close', attrs: { 'data-tooltip': closeLabel } })}
         </div>
       </div>
       <div class="chat-file-viewer-body"></div>
@@ -256,6 +260,7 @@ function _ensureViewer() {
   _viewerTitle = root.querySelector('.chat-file-viewer-title');
   _viewerRevealBtn = root.querySelector('.chat-file-viewer-reveal');
   _viewerAddLibraryBtn = root.querySelector('.chat-file-viewer-add-library');
+  _viewerOfficePdfBtn = root.querySelector('.chat-file-viewer-office-pdf');
   _viewerMdActions = root.querySelector('.chat-file-viewer-md-actions');
 
   // i18n change → re-label the icon-only buttons. Same lazy listener pattern
@@ -266,11 +271,14 @@ function _ensureViewer() {
     const c = _viewerEl.querySelector('.chat-file-viewer-close');
     const r = _viewerEl.querySelector('.chat-file-viewer-reveal');
     const a = _viewerEl.querySelector('.chat-file-viewer-add-library');
+    const op = _viewerEl.querySelector('.chat-file-viewer-office-pdf');
     const cl = _viewerLabel('chat.preview_close_title', 'Close');
     const rl = _viewerLabel('chat.preview_reveal_title', 'Open in folder');
     const al = _viewerLabel('chat.preview_add_library_title', 'Add to Library');
+    const opl = _viewerLabel('chat.preview_office_pdf_title', 'Open as PDF');
     _setViewerButtonLabel(c, cl);
     _setViewerButtonLabel(r, rl);
+    _setViewerButtonLabel(op, opl);
     if (a) {
       _setViewerButtonLabel(a, al);
       if (!a.disabled) a.innerHTML = _viewerAddLibraryButtonHtml(al);
@@ -280,6 +288,7 @@ function _ensureViewer() {
   root.querySelector('.chat-file-viewer-close').addEventListener('click', closeChatFileViewer);
   _viewerRevealBtn.addEventListener('click', _onRevealClick);
   _viewerAddLibraryBtn.addEventListener('click', _onAddLibraryClick);
+  if (_viewerOfficePdfBtn) _viewerOfficePdfBtn.addEventListener('click', _onOfficePdfClick);
 
   return root;
 }
@@ -395,6 +404,30 @@ function _viewerFileActionPayload(path) {
   return payload;
 }
 
+// Office viewer header: hand the source file to OfficeCLI for a full-deck PDF
+// export and open the result in the OS viewer. Rendering runs in main (see
+// produced.officePreviewPdf) with the same path scope as the HTML preview.
+async function _onOfficePdfClick() {
+  const p = _viewerCurrentPath;
+  if (!p || !_viewerOfficePdfBtn || _viewerOfficePdfBtn.disabled) return;
+  _viewerOfficePdfBtn.disabled = true;
+  try {
+    const res = await window.cogseed.invoke('produced.officePreviewPdf', _viewerFileActionPayload(p));
+    if (!res || !res.ok) throw new Error((res && res.error) || 'failed');
+  } catch (err) {
+    const reason = String(err && err.message || err);
+    _viewerLog.warn('office pdf export failed', { path: p, error: reason });
+    if (typeof uiAlert === 'function') {
+      const message = _viewerLabelVars('chat.preview_office_pdf_failed', `Failed to generate PDF: ${reason}`, { reason });
+      await uiAlert(message);
+    }
+  } finally {
+    setTimeout(() => {
+      if (_viewerOfficePdfBtn) _viewerOfficePdfBtn.disabled = false;
+    }, 800);
+  }
+}
+
 
 async function _openViewerShell(displayName, opts) {
   const el = _ensureViewer();
@@ -410,6 +443,7 @@ async function _openViewerShell(displayName, opts) {
   _viewerCurrentProjectId = projectId;
   _viewerLibraryProjectScoped = !!projectId || _viewerConversationIsProjectScoped(cid);
   if (_viewerRevealBtn) _viewerRevealBtn.hidden = !absPath;
+  if (_viewerOfficePdfBtn) _viewerOfficePdfBtn.hidden = kind !== 'office';
   if (_viewerAddLibraryBtn) {
     _viewerAddLibraryBtn.hidden = !cid || !_viewerCanAddToLibrary(absPath || displayName || kind, {
       projectScoped: _viewerLibraryProjectScoped,
@@ -454,6 +488,7 @@ async function closeChatFileViewer(opts) {
   _viewerCurrentCid = null;
   _viewerCurrentProjectId = null;
   if (_viewerAddLibraryBtn) _viewerAddLibraryBtn.hidden = true;
+  if (_viewerOfficePdfBtn) _viewerOfficePdfBtn.hidden = true;
   if (_viewerKeyHandler) {
     document.removeEventListener('keydown', _viewerKeyHandler);
     _viewerKeyHandler = null;

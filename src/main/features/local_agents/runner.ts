@@ -27,6 +27,8 @@ import { openclawBackend } from './backends/openclaw.js';
 import { opencodeBackend } from './backends/opencode.js';
 import { hermesBackend } from './backends/hermes.js';
 import { workbuddyBackend } from './backends/workbuddy.js';
+import { dshBackend } from './backends/dsh.js';
+import { zcodeBackend } from './backends/zcode.js';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { type LocalBackend, type LocalEvent, killProcessTree } from './backends/base.js';
 import {
@@ -161,6 +163,8 @@ const BACKENDS: Partial<Record<LocalCliType, LocalBackend>> = {
   opencode: opencodeBackend,
   hermes: hermesBackend,
   workbuddy: workbuddyBackend,
+  dsh: dshBackend,
+  zcode: zcodeBackend,
 };
 
 /** CLIs that can be held to a `read-only` session on their own: codex gets a

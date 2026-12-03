@@ -24,7 +24,7 @@ function extractFunction(name: string): string {
 }
 
 describe('KSTAR lightweight result review card', () => {
-  it('renders agent evaluation guidance and confirms through IPC without exposing internal fields', async () => {
+  it('renders the acceptance question and confirms through IPC without exposing internal fields', async () => {
     const calls: unknown[][] = [];
     const handlers = new Map<string, () => Promise<void> | void>();
     const buttons = ['confirm', 'correct'].map((action) => ({
@@ -52,7 +52,8 @@ describe('KSTAR lightweight result review card', () => {
 
     expect(card.innerHTML).toContain('kstar.review.card_title');
     expect(card.innerHTML).toContain('Fix &lt;login>');
-    expect(card.innerHTML).toContain('kstar.review.agent_eval');
+    expect(card.innerHTML).not.toContain('kstar.review.agent_eval');
+    expect(card.innerHTML).toContain('kstar.review.feedback_use');
     expect(card.innerHTML).toContain('data-kstar-result-action="confirm"');
     expect(card.innerHTML).toContain('data-kstar-result-action="correct"');
     expect(card.innerHTML).not.toContain('deltaR');
@@ -113,7 +114,7 @@ function reviewCardDouble(handlers: Map<string, ReviewClickHandler>, registratio
 }
 
 /** 渲染 + 处置沙箱：与既有用例同款，但取词用真 zh 词条。 */
-function reviewSandbox() {
+function reviewSandbox(promptResult: string | null = null) {
   const calls: unknown[][] = [];
   const registrations: string[] = [];
   const handlers = new Map<string, ReviewClickHandler>();
@@ -127,6 +128,7 @@ function reviewSandbox() {
         },
       },
     },
+    uiPrompt: async () => promptResult,
     t: reviewText,
     escapeHtml: fakeEscapeHtml,
   };
@@ -214,10 +216,10 @@ describe('KSTAR review card — expectedSource 三档措辞', () => {
     expect(card.innerHTML).not.toContain(INFERRED_ROW);
     expect(card.innerHTML).not.toContain(zhReview['kstar.review.expected_inferred_note']);
     expect(card.innerHTML).not.toContain(zhReview['kstar.review.expected_none_note']);
-    expect(card.innerHTML).toContain(zhReview['kstar.review.agent_eval']);
+    expect(card.innerHTML).not.toContain(zhReview['kstar.review.agent_eval']);
   });
 
-  it('inferred 档：明示"你没做预测、这是系统推断的预期"，且不与用户自述预期同形', () => {
+  it('inferred 档：系统推断的预期不展示，不冒充用户自述', () => {
     const { card, context } = reviewSandbox();
     context.render(card, reviewFixture({
       expectedSource: 'inferred',
@@ -225,14 +227,11 @@ describe('KSTAR review card — expectedSource 三档措辞', () => {
     }));
 
     expect(card.dataset.expectedSource).toBe('inferred');
-    // 标签本身就不是「预期」（同形即失真：用户没做预测，不能被摆成他自己写的预期）。
-    expect(card.innerHTML).toContain(`${INFERRED_ROW} 按任务目标推断：测试全绿`);
+    expect(card.innerHTML).not.toContain(INFERRED_ROW);
     expect(card.innerHTML).not.toContain(USER_ROW);
-    // 文案必须说清两件事：你没做预测（来源）+ 这是系统推断的（不许冒充用户自述）。
-    const note = zhReview['kstar.review.expected_inferred_note'];
-    expect(card.innerHTML).toContain(note);
-    expect(note).toContain('你没做预测');
-    expect(note).toContain('系统按任务目标推断');
+    expect(card.innerHTML).not.toContain('按任务目标推断：测试全绿');
+    expect(card.innerHTML).not.toContain(zhReview['kstar.review.expected_inferred_note']);
+    expect(card.innerHTML).not.toContain(zhReview['kstar.review.agent_eval']);
   });
 
   it('none 档：不显示预期行（含载荷省略 expectedResult 的真实形态），只留实际结果与处置', () => {
@@ -243,11 +242,10 @@ describe('KSTAR review card — expectedSource 三档措辞', () => {
     context.render(card, payload);
 
     expect(card.dataset.expectedSource).toBe('none');
-    expect(card.innerHTML).toContain(zhReview['kstar.review.expected_none_note']);
+    expect(card.innerHTML).not.toContain(zhReview['kstar.review.expected_none_note']);
     expect(card.innerHTML).not.toContain(USER_ROW);
     expect(card.innerHTML).not.toContain(INFERRED_ROW);
     expect(card.innerHTML).not.toContain(zhReview['kstar.review.expected_inferred_note']);
-    // 没有预期可比时不摆"系统已根据预期与实际判定差异"这句空话。
     expect(card.innerHTML).not.toContain(zhReview['kstar.review.agent_eval']);
     // 实际结果与处置按钮照常。
     expect(card.innerHTML).toContain(`${zhReview['kstar.review.actual']}</strong> 登录已修好`);
@@ -286,16 +284,27 @@ describe('KSTAR review card — 已处置态', () => {
     expect(registrations).toEqual(['confirm', 'correct']);
   });
 
-  it('点「纠正说明」送 verdict skip，同样落到已处置态', async () => {
-    const { card, context, handlers, calls } = reviewSandbox();
+  it('点「没达到」补一句原因并送 verdict not_met，落到已处置态', async () => {
+    const { card, context, handlers, calls } = reviewSandbox('登录页没出来');
     context.render(card, reviewFixture({ expectedSource: 'inferred', expectedResult: '按任务目标推断：测试全绿' }));
 
     await handlers.get('correct')?.();
 
-    expect(calls).toEqual([['kstar.review.confirm', { episodeId: 'kse-tier', verdict: 'skip' }]]);
+    expect(calls).toEqual([['kstar.review.confirm', { episodeId: 'kse-tier', verdict: 'not_met', reason: '登录页没出来' }]]);
     expect(card.dataset.status).toBe('confirmed');
     expect((card.innerHTML.match(/is-disabled/g) || []).length).toBe(2);
     expect(card.innerHTML).toContain(zhReview['kstar.review.confirmed']);
+  });
+
+  it('取消原因输入：不落判定，卡片保持待处理', async () => {
+    const { card, context, handlers, calls } = reviewSandbox(null);
+    context.render(card, reviewFixture({ expectedSource: 'none' }));
+
+    await handlers.get('correct')?.();
+
+    expect(calls).toEqual([]);
+    expect(card.dataset.status).toBe('pending');
+    expect(card.dataset.busy).toBe('');
   });
 
   it('刷新/历史重放：review 记录已是终态时卡片补进已处置态（不留可点的待处理卡）', async () => {

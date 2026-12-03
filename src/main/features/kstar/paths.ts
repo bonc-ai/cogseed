@@ -49,3 +49,13 @@ export function kstarConversationTaskStatePath(userId: string, conversationId: s
   if (!safeId(conversationId)) throw new Error('invalid kstar conversation id');
   return kstarRecordPath(userId, 'task-states', conversationId);
 }
+
+/** Append-only per-instance observation stream. A JSONL log, not a record: the
+ * derived episode/review summaries never replace the raw observation order. */
+export function kstarObservationLogPath(userId: string, instanceId: string): string {
+  return path.join(
+    kstarRoot(safeSegment(userId, 'user id')),
+    'observations',
+    `${safeSegment(instanceId, 'instance id')}.jsonl`,
+  );
+}

@@ -112,7 +112,7 @@ describe('CogSeed Runtime worker process service', () => {
 
     expect(events.map((e) => e.type)).toEqual(['event', 'result']);
     expect(events.every((e) => e.request_id === 'req-A')).toBe(true);
-    expect(children[0].sent[0]).toEqual({ type: 'hello', protocol_version: COGSEED_AGENT_RUNTIME_PROTOCOL_VERSION });
+    expect(children[0].sent[0]).toEqual({ type: 'hello', protocol_version: COGSEED_AGENT_RUNTIME_PROTOCOL_VERSION, capabilities: ['host-call-cancel-v1'] });
     await service.shutdown();
   });
 
@@ -226,4 +226,71 @@ describe('CogSeed Runtime worker process service', () => {
     await service.shutdown();
   });
 
+});
+
+it('validates host call/cancel identity and executes duplicate calls only once', async () => {
+  const req = request('req-host-matrix');
+  let count = 0;
+  let signal: AbortSignal | undefined;
+  let release!: () => void;
+  let entered!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const started = new Promise<void>(resolve => { entered = resolve; });
+  let child!: FakeChild;
+  const frame = { type: 'host_tool_call', request_id: req.request_id, runtime_session_id: req.runtime_session_id,
+    call_id: 'call-matrix', name: 'publish_outputs', input: {} };
+  const service = createRuntimeWorkerService({
+    spawnWorker: () => (child = makeChild((msg, target) => {
+      if (msg.type === 'hello') write(target, { type: 'hello', protocol_version: COGSEED_AGENT_RUNTIME_PROTOCOL_VERSION, capabilities: ['run', 'host-call-cancel-v1'] });
+      if (msg.type === 'run') {
+        write(target, { ...frame, runtime_session_id: 'foreign' });
+        write(target, frame); write(target, frame);
+      }
+    })),
+    hostToolHandler: async (_call, ctx) => { count++; signal = ctx.signal; entered(); await gate; return { content: 'ok' }; },
+  });
+  const consume = collect(service.run(req));
+  try {
+    await started;
+    for (const override of [{ request_id: 'foreign' }, { runtime_session_id: 'foreign' }, { call_id: 'foreign' }]) {
+      write(child, { ...frame, type: 'host_tool_cancel', reason: 'user_cancel', ...override });
+    }
+    expect(signal!.aborted).toBe(false);
+    write(child, { ...frame, type: 'host_tool_cancel', reason: 'user_cancel' });
+    expect(signal!.aborted).toBe(true);
+    release();
+    // Wait for the authoritative response, then replay the already-completed call.
+    await new Promise<void>(resolve => {
+      const receive = (chunk: Buffer) => {
+        if (!String(chunk).includes('host_tool_result')) return;
+        child.stdin.off('data', receive); resolve();
+      };
+      child.stdin.on('data', receive);
+    });
+    write(child, frame);
+    write(child, { type: 'result', request_id: req.request_id, runtime_session_id: req.runtime_session_id, status: 'completed' });
+    await consume;
+    expect(count).toBe(1);
+  } finally { release(); await service.shutdown(); await consume.catch(() => undefined); }
+});
+
+it('preserves host-owned unknown execution evidence in the actual JSONL response', async () => {
+  const req = request('req-b3a-wire');
+  const execution = { outcome: 'unknown', reasonCode: 'connector_dispatch_unconfirmed' };
+  const persistedOutput = { path: '/host/session/result.txt', size: 99, ref: 'result', sourceVersion: 'a'.repeat(64), sourceStatus: 'unknown' };
+  let response: any;
+  const service = createRuntimeWorkerService({
+    spawnWorker: () => makeChild((msg, child) => {
+      if (msg.type === 'hello') write(child, { type: 'hello', protocol_version: COGSEED_AGENT_RUNTIME_PROTOCOL_VERSION, capabilities: ['run'] });
+      if (msg.type === 'run') write(child, { type: 'host_tool_call', request_id: req.request_id, runtime_session_id: req.runtime_session_id,
+        call_id: 'b3a-call', name: 'desktop_connector_call_tool', input: {} });
+      if (msg.type === 'host_tool_result') {
+        response = msg;
+        write(child, { type: 'error', request_id: req.request_id, runtime_session_id: req.runtime_session_id, status: 'failed' });
+      }
+    }),
+    hostToolHandler: async () => ({ content: 'unconfirmed', isError: true, execution, persistedOutput } as any),
+  });
+  try { await collect(service.run(req)); expect(response).toMatchObject({ execution, is_error: true, persistedOutput }); }
+  finally { await service.shutdown(); }
 });

@@ -1,6 +1,6 @@
 /** Model-assisted graph organization over the authoritative ontology projection.
  * The model chooses groups, labels and coordinates; it may not invent formal
- * nodes or edges. Suggestions are stored separately as pending review items. */
+ * nodes or edges. Suggestions are stored separately and are not shown in the graph. */
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { createLogger } from '../../../logger';
@@ -337,27 +337,4 @@ export function requestGraphGeneration(request: GraphGenerationRequest): Promise
   })();
   inFlight.set(key, promise);
   return promise;
-}
-
-/** Called after an ontology commit. The test environment opts out so fixture
- * commits never trigger real model calls; product runs generate in the background. */
-export async function scheduleGraphGenerationForOntologyChange(
-  userId: string,
-  changedIds: readonly string[],
-  _revision: number,
-): Promise<void> {
-  if (process.env.NODE_ENV === 'test' && process.env.COGSEED_GRAPH_GENERATION_IN_TEST !== '1') return;
-  const doc = await readOntologyView(userId);
-  const moduleIds = new Set<string>();
-  for (const id of changedIds) {
-    const record = doc.records[id];
-    if (!record) continue;
-    const moduleId = record.kind === 'module' ? record.id : record.moduleId;
-    if (moduleId) moduleIds.add(moduleId);
-    if (record.kind === 'reference') moduleIds.add(record.targetModuleId);
-  }
-  const scopes: OntologyGraphScope[] = [{ kind: 'global' }, ...[...moduleIds].map(moduleId => ({ kind: 'module' as const, moduleId }))];
-  for (const scope of scopes) {
-    void requestGraphGeneration({ userId, scope, at: localCalendarDay(), contentScale: 'instances' });
-  }
 }

@@ -1,4 +1,3 @@
-import { requireNightlyAutomaticApproval } from './nightly-automatic-approval';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { readReviewDecision } from '../cognition/review-decision';
@@ -38,7 +37,7 @@ export async function verifyNightlyAssetCreation(userId: string, asset: RecallAb
   // not appear to precede the capture's ISO timestamp with milliseconds.
   const extractionSecond = Math.floor(Date.parse(candidate.humanInstructionProvenance?.confirmedAt || candidate.captureProvenance!.extractionCompletedAt) / 1000);
   const decisionSecond = decision ? Math.floor(Date.parse(decision.timestamp) / 1000) : NaN;
-  if (actor === 'system') await requireNightlyAutomaticApproval(userId, candidate);
+  if (actor === 'system') throw new Error('automatic asset creation is retired');
   const checks = {
     creation_actor: actor === 'user' || actor === 'system',
     journal_present: Boolean(decision),

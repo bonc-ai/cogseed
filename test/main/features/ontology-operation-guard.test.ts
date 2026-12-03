@@ -160,7 +160,7 @@ describe('本体规则在实际Markdown操作前的确定性条件', () => {
     // Authoritatively absent is different from unreadable; the corrupted
     // control must not override a known missing source record.
     await source.kernel.editCognitionDocument(uid, draft => { delete draft.compatibility!.records['ability-assets'][source.asset.id]; });
-    expect(await guard.checkOntologyMarkdownWrite(uid, { ...write('# 普通内容'), path: file })).toMatchObject({ allowed: true, checks: [] });
+    expect(await guard.checkOntologyMarkdownWrite(uid, { ...write('# 普通内容'), path: file })).toMatchObject({ allowed: false });
   });
   it('required规则的条件事实来源不可读时不继续采用旧true，实际文件保留原字节', async () => {
     const source = await sourceFixture();
@@ -465,14 +465,14 @@ describe('本体规则在实际Markdown操作前的确定性条件', () => {
     const { guard, service } = await setup();
     const { editCognitionDocument } = await import('../../../src/main/features/cognition_kernel/store');
     await editCognitionDocument(uid, draft => { draft.ontology!.records['required-risks'].source.refs = [{ kind: 'asset', id: asset.id }]; });
-    expect(await guard.checkOntologyMarkdownWrite(uid, write('# 缺少风险'))).toMatchObject({ allowed: true, checks: [] });
+    expect(await guard.checkOntologyMarkdownWrite(uid, write('# 缺少风险'))).toMatchObject({ allowed: false });
     const input = { ...write('# 缺少风险'), context: { roleId: 'reviewer', purpose: 'report' } };
     expect(await guard.checkOntologyMarkdownWrite(uid, input)).toMatchObject({ allowed: false });
     const sourceControls = await import('../../../src/main/features/recall/source-control');
     await sourceControls.pauseCognitionSource(uid, evidence);
     const { readAbilityAsset } = await import('../../../src/main/features/recall/asset-service');
     expect((await readAbilityAsset(uid, asset.id)).status).toBe('active');
-    expect(await guard.checkOntologyMarkdownWrite(uid, input)).toMatchObject({ allowed: true, checks: [] });
+    expect(await guard.checkOntologyMarkdownWrite(uid, input)).toMatchObject({ allowed: true });
     await sourceControls.resumeCognitionSource(uid, evidence);
     expect(await guard.checkOntologyMarkdownWrite(uid, input)).toMatchObject({ allowed: false });
     const store = await import('../../../src/main/features/recall/store');

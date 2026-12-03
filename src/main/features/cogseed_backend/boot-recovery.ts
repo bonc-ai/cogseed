@@ -71,6 +71,11 @@ export async function recoverCogSeedTasksAtBoot(userId: string): Promise<CogSeed
   // killed turn (task state alone could not tell the user that).
   const runActorRecovery = await closeStaleRunActorsAtBoot(userId);
 
+  const { reconcileProductionFormationCapture } = await import('../kstar/formation-recovery');
+  for (const task of await listCogSeedTasks(userId)) {
+    await reconcileProductionFormationCapture(userId, task.taskId);
+  }
+
   log.info('CogSeed retained-result boot recovery completed', {
     recovered: retainedResultsRecovered,
     pending: retainedResultsPending,

@@ -42,6 +42,8 @@ const QUERY_HARD_LIMIT = 10_000;
 export interface SkillMetricRow {
   skill_id: string;
   skill_system: SkillSystem;
+  /** Package version at invocation time; `unversioned` for old/advertised-only signals. */
+  skill_version: string;
   display_name: string;
   health_status: SkillHealthStatus;
   health_score: number;
@@ -102,9 +104,8 @@ export async function aggregateSkillMetrics(
     };
   }
 
-  // Per-skill counts keyed by `${system}::${skill_id}` — `::` is safe
-  // because neither system labels (A.custom / A.platform / B) nor skill
-  // ids (kebab / snake / 12-hex per CLAUDE.md §6) contain it.
+  // Per-skill counts keyed by `${system}::${skill_id}` for advertised (no
+  // version) and `${system}::${id}::${version}` for invoked/ineffective.
   const advert = new Map<string, number>();
   const invoke = new Map<string, number>();
   const ineffective = new Map<string, number>();
@@ -126,7 +127,8 @@ export async function aggregateSkillMetrics(
       const system = sig.delta?.system;
       const id = sig.delta?.skill_id;
       if (!system || !id) continue;
-      const k = `${system}::${id}`;
+      const version = String(sig.delta?.skill_version || 'unversioned');
+      const k = `${system}::${id}::${version}`;
       invoke.set(k, (invoke.get(k) || 0) + 1);
       // Buffer for the per-turn JOIN below.
       let set = turnInvokes.get(sig.turn_id);
@@ -138,7 +140,8 @@ export async function aggregateSkillMetrics(
       const system = sig.delta?.system;
       const id = sig.delta?.skill_id;
       if (!system || !id) continue;
-      const k = `${system}::${id}`;
+      const version = String(sig.delta?.skill_version || 'unversioned');
+      const k = `${system}::${id}::${version}`;
       ineffective.set(k, (ineffective.get(k) || 0) + 1);
     }
   }
@@ -167,17 +170,22 @@ export async function aggregateSkillMetrics(
     log.warn(`listSkills failed (display names will fall back to ids): ${(err as Error).message}`);
   }
 
-  const keys = new Set<string>([...advert.keys(), ...invoke.keys(), ...ineffective.keys()]);
+  const versionedKeys = new Set<string>([...invoke.keys(), ...ineffective.keys()]);
+  const keys = new Set<string>([
+    ...versionedKeys,
+    ...[...advert.keys()].filter((key) => ![...versionedKeys].some((versioned) => versioned.startsWith(`${key}::`))),
+  ]);
   const rows: SkillMetricRow[] = [];
   for (const k of keys) {
-    const [system, id] = _decodeKey(k);
-    const ad = advert.get(k) || 0;
+    const [system, id, version = 'unversioned'] = _decodeKey(k);
+    const ad = advert.get(`${system}::${id}`) || 0;
     const iv = invoke.get(k) || 0;
     const moh = modifiedAfterHit.get(k) || 0;
     const ineff = ineffective.get(k) || 0;
     const base = {
       skill_id: id,
       skill_system: system,
+      skill_version: version,
       display_name: nameMap.get(id) || id,
       advertised: ad,
       invoked: iv,
@@ -216,9 +224,9 @@ export async function aggregateSkillMetrics(
   };
 }
 
-function _decodeKey(k: string): [SkillSystem, string] {
-  const i = k.indexOf('::');
-  return [k.slice(0, i) as SkillSystem, k.slice(i + 2)];
+function _decodeKey(k: string): [SkillSystem, string, string?] {
+  const parts = k.split('::');
+  return [parts[0] as SkillSystem, parts[1] || '', parts[2]];
 }
 
 function _emptyHealthSummary(): SkillMetricsReport['summary'] {

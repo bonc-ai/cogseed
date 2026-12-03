@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { evaluateAssetRuntimeEligibility } from '../../../../src/main/features/recall/formal-assets/runtime';
+import { evaluateAssetRuntimeEligibility } from '../../../../src/main/features/cognition/runtime-eligibility';
 
 const active = { status: 'active' as const, scope: 'review' };
 

@@ -73,7 +73,7 @@ import {
   satisfiesMinAppVersion,
   type MinAppVersionSource,
 } from '../util/app-version-compat';
-import { decideMarketplaceContentUpdate } from './marketplace-update-policy';
+import { compareMarketplaceSemver, decideMarketplaceContentUpdate } from './marketplace-update-policy';
 
 const log = createLogger('marketplace_reconcile');
 const MARKETPLACE_AGENT_JSON_DOWNLOAD_TIMEOUT_MS = 60_000;
@@ -1127,29 +1127,14 @@ function _builtinSyncBlocksServerPull(
   return _compareVersions(meta.version, row.version) > 0;
 }
 
-function _versionTokens(value: unknown): Array<number | string> {
-  const text = typeof value === 'string' ? value.trim() : '';
-  if (!text) return [];
-  return text
-    .replace(/^v/i, '')
-    .split(/[.+_-]/)
-    .filter(Boolean)
-    .map((part) => (/^\d+$/.test(part) ? Number(part) : part.toLowerCase()));
-}
-
+/** SemVer precedence from the single shared comparator (`marketplace-update-policy`).
+ *
+ *  Local tokenizer duplicate removed 2026-12-01: it read `0.2.0-review.1` as newer
+ *  than `0.2.0`, the opposite of SemVer. Only `_builtinSyncBlocksServerPull` (itself
+ *  disabled) called it, but a second subtly different comparator is a trap.
+ */
 function _compareVersions(a: unknown, b: unknown): number {
-  const aa = _versionTokens(a);
-  const bb = _versionTokens(b);
-  if (!aa.length || !bb.length) return 0;
-  const n = Math.max(aa.length, bb.length);
-  for (let i = 0; i < n; i++) {
-    const x = aa[i] ?? 0;
-    const y = bb[i] ?? 0;
-    if (x === y) continue;
-    if (typeof x === 'number' && typeof y === 'number') return x > y ? 1 : -1;
-    return String(x).localeCompare(String(y), undefined, { numeric: true, sensitivity: 'base' });
-  }
-  return 0;
+  return compareMarketplaceSemver(String(a ?? ''), String(b ?? ''));
 }
 
 interface InstallMeta {

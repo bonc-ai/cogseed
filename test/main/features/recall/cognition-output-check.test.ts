@@ -15,7 +15,7 @@ const submitClaim = vi.fn();
 vi.mock('../../../../src/main/features/kstar/requirement-store', () => ({ readKstarTask: (...args: unknown[]) => hostTask(...args), readKstarRequirement: (...args: unknown[]) => hostRequirement(...args) }));
 vi.mock('../../../../src/main/features/group_chat', () => ({ _readSubmitClaim: (...args: unknown[]) => submitClaim(...args) }));
 vi.mock('../../../../src/main/features/recall/capture-model-routing', () => ({ runRecallCaptureModel: (...args: unknown[]) => runModel(...args) }));
-vi.mock('../../../../src/main/features/recall/asset-service', () => ({ readAbilityAssetVersionSnapshot: (...args: unknown[]) => snapshot(...args), readAbilityAsset: (...args: unknown[]) => current(...args) }));
+vi.mock('../../../../src/main/features/cognition/knowledge-service', () => ({ readKnowledgeVersionSnapshot: (...args: unknown[]) => snapshot(...args), readKnowledgeRecord: (...args: unknown[]) => current(...args) }));
 vi.mock('../../../../src/main/features/recall/context-projection', () => ({ readContextProjection: (...args: unknown[]) => projection(...args) }));
 vi.mock('../../../../src/main/features/recall/prompt-injection', () => ({ filterRecallAssetsForAgentRead: (...args: unknown[]) => readable(...args) }));
 let root: string;
@@ -258,8 +258,8 @@ describe('model-assisted cognition compliance observations', () => {
     const { listAssetUsageReceipts, listAppliedUsageReceipts } = await import('../../../../src/main/features/recall/asset-usage-receipt');
     expect(await listAssetUsageReceipts('user-a')).toEqual([expect.objectContaining({ status: 'usage_unknown', evidenceKind: 'final_output' })]);
     expect(await listAppliedUsageReceipts('user-a', { taskRunIds: ['turn-a'] })).toEqual([]);
-    const { loadAssetAdoptionStats } = await import('../../../../src/main/features/recall/asset-catalog');
-    expect((await loadAssetAdoptionStats('user-a')).get('aa-pref')?.contradictedCount || 0).toBe(0);
+    const { listAssetUsageReceipts: receipts } = await import('../../../../src/main/features/recall/asset-usage-receipt');
+    expect((await receipts('user-a')).filter(row => row.status === 'contradicted')).toHaveLength(0);
   });
 
   it('corrects an earlier agent adoption claim using the exact persisted output check', async () => {

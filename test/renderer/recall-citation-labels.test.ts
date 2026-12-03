@@ -1,16 +1,11 @@
-// 「本轮带入的相关资产」卡标签的词表门禁（2026-09-29）。
+// 「本次关联的知识」卡标签的词表门禁（2026-11-11 两家切换）。
 //
-// 病灶：卡上「类型 · 范围」的白话词表只认类型 personal/rule/template/skill_method
-// 与范围 global/project/agent/personal——而资产的权威取值是类型五枚
-// （candidate-service.ts::AbilityAssetType，IPC recall.candidates.save 同集校验）
-// 与范围契约五枚（prompts/recall_candidate_contract.md：general | report | code |
-// review | product）。没进词表的取值会原样上屏（用户截图里「模板 · general」）。
-//
-// 本文件遍历两份权威枚举 + 历史范围值，钉三件事：
-//   1) 已带入行（历史字段名 citations）每个取值都命中词表（渲染时真的请求了词条 key）；
-//   2) 投影行（projection.assetSummaries）与已带入行同一套白话；
-//   3) 上述 key 四语齐全（zh/en/ja/pt——缺一门只会退回代码兜底，中文界面看不出来）。
-// 枚举从源文件解析而不是硬编码：将来加第六个取值而忘了词表，这里先红。
+// 旧卡按资产 type/scope 上屏；切到两家后，引用行只认 home/homeKind：
+//   本体·陈述 / 本体·规则 / 本体·模板包 / SKILL；解析不到才显示「未归属」。
+// 本文件钉三件事：
+//   1) 已带入行与投影行都请求同一套 home 词条，不再请求旧 type/scope；
+//   2) 没有归属的历史消息走「未归属」，不回流旧文案；
+//   3) 新词条四语齐全。
 import { describe, expect, it } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -24,24 +19,11 @@ const LOCALES = ['zh', 'en', 'ja', 'pt'].map((name) => ({
   table: JSON.parse(fs.readFileSync(path.join(ROOT, `src/renderer/locales/${name}.json`), 'utf8')) as Record<string, string>,
 }));
 
-function parseAssetTypes(): string[] {
-  const source = fs.readFileSync(path.join(ROOT, 'src/main/features/recall/candidate-service.ts'), 'utf8');
-  const match = source.match(/export type AbilityAssetType = ([^;]+);/);
-  expect(match, 'AbilityAssetType 枚举行没找到（candidate-service.ts 改了定义形态？）').toBeTruthy();
-  return [...match![1].matchAll(/'([^']+)'/g)].map((m) => m[1]);
-}
-
-function parseContractScopes(): string[] {
-  const source = fs.readFileSync(path.join(ROOT, 'src/main/prompts/recall_candidate_contract.md'), 'utf8');
-  const match = source.match(/"suggestedScope":\s*"([^"]+)"/);
-  expect(match, 'suggestedScope 契约行没找到（recall_candidate_contract.md 改了形状？）').toBeTruthy();
-  return match![1].split('|').map((value) => value.trim()).filter(Boolean);
-}
-
-/** 历史数据容错的范围值（卡上原有映射，不许丢）：transcript 纠错流程仍写
- *  suggestedScope='personal'（ipc/transcript.ts），global/project/agent 是更早期
- *  口径，存量资产里可能出现。 */
-const LEGACY_SCOPES = ['global', 'project', 'agent', 'personal'];
+const HOME_CASES = [
+  { home: 'ontology', homeKind: 'assertion', key: 'cognition.home_ontology_assertion' },
+  { home: 'ontology', homeKind: 'rule', key: 'cognition.home_ontology_rule' },
+  { home: 'ontology', homeKind: 'bundle', key: 'cognition.home_ontology_bundle' },
+] as const;
 
 function loadCard() {
   const requested: string[] = [];
@@ -72,8 +54,6 @@ function loadCard() {
     },
     document: {},
     escapeHtml: (value: unknown) => String(value ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
-    // 记录 + 假译：返回值 ≠ key，让标签函数走出「取到译文」分支；命中词表与否
-    // 由 requested 里有没有对应 key 断言，不依赖输出文本。
     t: (key: string) => { requested.push(key); return `«${key}»`; },
     uiAlert: () => {},
     console,
@@ -84,52 +64,43 @@ function loadCard() {
   return { context, host, card, hits: () => requested };
 }
 
-describe('引用行标签词表（类型·范围）', () => {
-  const types = parseAssetTypes();
-  const contractScopes = parseContractScopes();
-
-  it('枚举解析到了真实取值（防解析失效后变空断言）', () => {
-    expect(types.length).toBeGreaterThanOrEqual(5);
-    expect(types).toContain('fact');
-    expect(contractScopes.length).toBeGreaterThanOrEqual(5);
-    expect(contractScopes).toContain('general');
-    expect(contractScopes).toContain('review');
-  });
-
-  it('已带入行：每个类型/范围取值都命中词表', () => {
+describe('引用行标签词表（两家归属）', () => {
+  it('已带入行：按 home/homeKind 请求两家词条，不再请求旧 type/scope', () => {
     const { context, hits } = loadCard();
-    // _validCitations 每卡最多 12 条，分两批渲染。
-    context.window.recallMemoryCardHtml(types.map((type, i) => ({
-      asset_id: `aa-t${i}`, title: `类型 ${type}`, type, scope: 'general',
-    })));
-    context.window.recallMemoryCardHtml([...contractScopes, ...LEGACY_SCOPES].map((scope, i) => ({
-      asset_id: `aa-s${i}`, title: `范围 ${scope}`, type: 'rule', scope,
-    })));
+    context.window.recallMemoryCardHtml([
+      ...HOME_CASES.map((row, i) => ({
+        asset_id: `aa-h${i}`, title: `归属 ${row.homeKind}`, type: 'rule', scope: 'general',
+        home: row.home, home_kind: row.homeKind, home_label: '', home_title: `归属 ${row.homeKind}`,
+      })),
+      { asset_id: 'aa-skill', title: '认知资产内容模板', type: 'template', scope: 'general',
+        home: 'skill', home_kind: 'bundle', home_label: 'SKILL', home_title: '认知资产内容模板' },
+      { asset_id: 'aa-legacy', title: '旧消息', type: 'rule', scope: 'project' },
+    ]);
     const seen = hits();
-    for (const type of types) expect(seen).toContain(`chat.recall.type_${type}`);
-    for (const scope of contractScopes) expect(seen).toContain(`cognition.capture.scope_${scope}`);
-    for (const scope of LEGACY_SCOPES) expect(seen).toContain(`chat.recall.scope_${scope}`);
+    for (const row of HOME_CASES) expect(seen).toContain(row.key);
+    expect(seen).toContain('cognition.home_unresolved');
+    expect(seen.some((key) => key.startsWith('chat.recall.type_'))).toBe(false);
+    expect(seen.some((key) => key.startsWith('chat.recall.scope_') || key.startsWith('cognition.capture.scope_'))).toBe(false);
   });
 
   it('投影行与已带入行同一套白话', async () => {
     const lab = loadCard();
     lab.card.assetSummaries = [
-      ...types.map((type, i) => ({ assetId: `aa-t${i}`, title: `类型 ${type}`, type, status: 'active', scope: 'general', version: '1' })),
-      ...contractScopes.map((scope, i) => ({ assetId: `aa-s${i}`, title: `范围 ${scope}`, type: 'fact', status: 'active', scope, version: '1' })),
+      ...HOME_CASES.map((row, i) => ({
+        assetId: `aa-h${i}`, title: `归属 ${row.homeKind}`, type: 'fact', status: 'active', scope: 'general', version: '1',
+        home: row.home, homeKind: row.homeKind,
+      })),
+      { assetId: 'aa-unresolved', title: '旧投影', type: 'fact', status: 'active', scope: 'general', version: '1' },
     ];
     lab.card.totalAssetCount = (lab.card.assetSummaries as unknown[]).length;
     await lab.context.window.mountRecallProjectionCard(lab.host, { projectionId: 'proj-labels' }, { cid: 'c1', onlyModelSelected: true });
     const seen = lab.hits();
-    for (const type of types) expect(seen).toContain(`chat.recall.type_${type}`);
-    for (const scope of contractScopes) expect(seen).toContain(`cognition.capture.scope_${scope}`);
+    for (const row of HOME_CASES) expect(seen).toContain(row.key);
+    expect(seen).toContain('cognition.home_unresolved');
   });
 
   it('上述词表 key 四语齐全', () => {
-    const keys = [
-      ...types.map((type) => `chat.recall.type_${type}`),
-      ...contractScopes.map((scope) => `cognition.capture.scope_${scope}`),
-      ...LEGACY_SCOPES.map((scope) => `chat.recall.scope_${scope}`),
-    ];
+    const keys = [...HOME_CASES.map((row) => row.key), 'cognition.home_unresolved'];
     const gaps = keys.flatMap((key) => LOCALES
       .filter((locale) => !(key in locale.table))
       .map((locale) => `${locale.name}:${key}`));

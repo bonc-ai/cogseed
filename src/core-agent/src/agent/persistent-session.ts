@@ -109,6 +109,11 @@ export class PersistentSession extends Session {
       return;
     }
 
+    // Replay into a complete canonical snapshot, not through addMessage(): its
+    // rolling-window trim runs before the sidecar can protect active turns.
+    // Healing a trimmed replay would then flush that window over the full log.
+    const loaded: Message[] = [];
+    let skippedMessageRows = false;
     const lines = raw.split("\n");
     for (const line of lines) {
       const trimmed = line.trim();
@@ -119,24 +124,32 @@ export class PersistentSession extends Session {
           (obj.role === "user" || obj.role === "assistant" || obj.role === "system") &&
           Array.isArray(obj.content)
         ) {
-          super.addMessage(
-            obj.role as Message["role"],
-            obj.content as MessageContent[],
-            Number.isInteger(obj.turnId) && (obj.turnId as number) > 0
-              ? obj.turnId as number
-              : undefined,
-          );
+          loaded.push({
+            role: obj.role as Message["role"],
+            content: obj.content as MessageContent[],
+            ...(Number.isInteger(obj.turnId) && (obj.turnId as number) > 0
+              ? { turnId: obj.turnId as number }
+              : {}),
+          });
+        } else {
+          skippedMessageRows = true;
         }
       } catch {
         // Skip corrupt line — keep going rather than throwing away everything.
+        skippedMessageRows = true;
       }
     }
+    this.replaceMessagesPreservingContext(loaded);
+    // Sidecar indices describe the pre-normalization transcript (and may be
+    // relative to its retained window). Restore them before changing row counts.
+    this.loadContextFromDisk(skippedMessageRows);
 
     // Heal orphan `tool_use` entries — see `healOrphanToolUses` for why.
     // Runs after all lines parse so it operates on the full, loaded history
     // rather than one line at a time.
     if (this.healOrphanToolUses()) {
       this.flushToDisk();
+      this.writeContextToDisk();
       const report = this.lastToolProtocolRepairReport;
       const detail = { sessionId: this.getSessionId(), ...report };
       if (report.synthesizedOrphanResults || report.droppedUnmatchedResults) {
@@ -145,7 +158,9 @@ export class PersistentSession extends Session {
         log.info("normalized parallel tool results", detail);
       }
     }
-    this.loadContextFromDisk();
+    // The durable repair is complete. Apply the original memory policy only
+    // after restoring turn metadata; never persist the trimmed memory view.
+    this.trimHistory();
   }
 
   /**
@@ -394,8 +409,8 @@ export class PersistentSession extends Session {
     if (!changed) return false;
 
     // Preserve the rolling summary + resources across the merge — clearing and
-    // re-adding would null turnState and drop them (see method doc). On the load
-    // path turnState is still null here, so this is a plain message swap.
+    // re-adding would null turnState and drop them (see method doc). Active
+    // checkpoint boundaries must follow the same rewrite as the message rows.
     this.replaceMessagesPreservingContext(fixed, {
       // Counts alone cannot prove equivalence: ordering or image placement may
       // also change during a merge. Session verifies the complete ordered
@@ -531,15 +546,25 @@ export class PersistentSession extends Session {
     }
   }
 
-  private loadContextFromDisk(): void {
+  private loadContextFromDisk(discardActiveCheckpoint = false): void {
     if (!fs.existsSync(this.contextFile)) {
       this.restoreContextState(null);
       return;
     }
     try {
       const raw = JSON.parse(fs.readFileSync(this.contextFile, "utf-8")) as SerializedSessionContextState;
+      // Skipped rows break the sidecar's index mapping, even if the original
+      // user anchor survives. A same-turn steer cannot prove that mapping.
+      // Replay valid history instead; keep the other summary/ledger state.
+      let discardedCheckpoint = false;
+      if (discardActiveCheckpoint && raw.activeTurn) {
+        discardedCheckpoint = raw.activeTurn.checkpointSummary !== undefined
+          || raw.activeTurn.checkpointThroughMessageIndex !== undefined;
+        delete raw.activeTurn.checkpointSummary;
+        delete raw.activeTurn.checkpointThroughMessageIndex;
+      }
       const repaired = this.restoreContextState(raw);
-      if (repaired) {
+      if (repaired || discardedCheckpoint) {
         const report = this.lastToolProtocolRepairReport;
         const benignParallelNormalization = report.changed
           && report.synthesizedOrphanResults === 0

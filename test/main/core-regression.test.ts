@@ -51,6 +51,17 @@ vi.mock('../../src/main/features/sync', () => ({
   markDirty: vi.fn(),
 }));
 
+// 空间库索引器依赖 better-sqlite3（Electron ABI），单测环境不可加载 → 打桩。
+// 索引队列的入队/出队不属于本文件被测行为。
+vi.mock('../../src/main/features/project_library_indexer', () => ({
+  enqueue: vi.fn(),
+  reconcile: vi.fn(async () => ({ enqueuedUpsert: 0, enqueuedDelete: 0, unchanged: 0, recovered_processing: 0 })),
+  listFiles: vi.fn(() => []),
+  statusSummary: vi.fn(() => ({})),
+  readFileChunks: vi.fn(() => []),
+  spaceLibraryEvents: { on: vi.fn(), off: vi.fn(), emit: vi.fn() },
+}));
+
 vi.mock('../../src/main/features/file_indexer', () => ({
   invalidateFileCache: vi.fn(),
   purgeFileCacheByCid: vi.fn(async () => 0),
@@ -291,6 +302,62 @@ describe('PC core regression unit coverage', () => {
 
     expect(contexts.deleteContextTarget('regression/renamed.md').ok).toBe(true);
     expect(kbEnqueueCalls).toContainEqual({ userId: TEST_UID, relPath: 'regression/renamed.md', op: 'delete' });
+  });
+
+  it('[PC-KB-SPACE-RECYCLE] archives deleted workspace into recycle bin and restores it', async () => {
+    const spaces = await import('../../src/main/features/spaces');
+    const recycleBin = await import('../../src/main/features/recycle_bin');
+    const projectFiles = await import('../../src/main/features/project_files');
+
+    const created = await spaces.createSpace(TEST_UID, { name: '回收演练空间' });
+    expect(created.ok).toBe(true);
+    const sid = (created as { ok: true; space: { space_id: string } }).space.space_id;
+
+    // 放一个可恢复的内容文件（含子目录）
+    const srcPdf = path.join(tmpDir, 'sample.pdf');
+    fs.writeFileSync(srcPdf, Buffer.from('%PDF-1.4 mock'));
+    const imp = await projectFiles.importSpaceFileFromPath(TEST_UID, sid, '教材/复习.pdf', srcPdf);
+    expect(imp.ok).toBe(true);
+
+    // 删除前整库归档到回收站：元数据 + 内容目录全部入批次
+    const batch = await recycleBin.createAppRecycleBatchForSpace(TEST_UID, sid);
+    expect(batch).toBeTruthy();
+    expect(batch!.kind).toBe('workspace');
+    const batchPaths = batch!.items.map((item: any) => item.path);
+    expect(batchPaths).toContain(`cloud/spaces/${sid}.json`);
+    expect(batchPaths.some((p: string) => p.includes('复习.pdf'))).toBe(true);
+
+    // 删除空间
+    expect((await spaces.deleteSpace(TEST_UID, sid)).ok).toBe(true);
+    expect(await spaces.spaceExists(TEST_UID, sid)).toBe(false);
+
+    // 回收站恢复 → 元数据与内容文件原位回位，空间重新存在
+    const restored = await recycleBin.restoreRecycleBatch(TEST_UID, batch!.id);
+    expect(restored.failed_paths).toEqual([]);
+    expect(restored.restored_paths.length).toBeGreaterThan(0);
+    expect(await spaces.spaceExists(TEST_UID, sid)).toBe(true);
+    const back = await projectFiles.resolveSpaceFileAbsPath(TEST_UID, sid, '教材/复习.pdf');
+    expect(back.ok).toBe(true);
+
+    // 清场
+    await spaces.deleteSpace(TEST_UID, sid);
+  });
+
+  it('[PC-KB-LIB-META] persists personal library cover and description metadata safely', async () => {
+    const contexts = await import('../../src/main/features/contexts');
+
+    expect(contexts.createContextDir('meta测试库').ok).toBe(true);
+    expect(contexts.setContextLibMeta('meta测试库', { description: '描述A', cover: 'data:image/png;base64,AAA' }).ok).toBe(true);
+    // 第二次只改描述 → 与首次的 cover 合并，不丢字段
+    expect(contexts.setContextLibMeta('meta测试库', { description: '描述B' }).ok).toBe(true);
+    const meta = contexts.getContextLibMeta('meta测试库');
+    expect(meta).toEqual({ description: '描述B', cover: 'data:image/png;base64,AAA' });
+    // 不存在的库 → 无元数据
+    expect(contexts.getContextLibMeta('不存在库')).toBeNull();
+    // 危险/隐藏名称 → 拒绝写入
+    expect(contexts.setContextLibMeta('.kb', { description: 'x' }).ok).toBe(false);
+    expect(contexts.setContextLibMeta('../evil', { description: 'x' }).ok).toBe(false);
+    expect(contexts.setContextLibMeta('a/b', { description: 'x' }).ok).toBe(false);
   });
 
   it('[PC-PROJ-001][PC-PROJ-002][PC-WORK-001][PC-COLLAB-004] keeps space conversations scoped on disk', async () => {

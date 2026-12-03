@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { isCognitionSourceEnabled, listDisabledCognitionMessageIds } from './source-control';
-import { captureContextSourceDigest, summaryCoversUserQuote, type CaptureContextSummary } from './capture-context-summary';
+import { captureContextSourceDigest, summaryCoversQuote, summaryCoversUserQuote, type CaptureContextSummary } from './capture-context-summary';
 import type { RecallCandidateRecord } from './candidate-service';
 import { readJsonl, safeId } from '../../storage';
 import { conversationMessageReadFile } from '../../util/project-layout';
@@ -15,7 +15,7 @@ import type { NightlyFeedbackObservation } from './nightly-feedback';
 
 /** Evidence of the value decision and extraction; not a grant to publish. */
 export interface RecallCaptureProvenance {
-  pipeline: 'nightly_conversation';
+  pipeline: 'nightly_conversation' | 'conversation_turn';
   captureId: string;
   messageIds: string[];
   valueJudgment: {
@@ -41,7 +41,7 @@ export function normalizeCaptureProvenance(value: unknown): RecallCaptureProvena
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('invalid capture provenance');
   const proof = value as RecallCaptureProvenance;
   const judgment = proof.valueJudgment;
-  if (proof.pipeline !== 'nightly_conversation' || !safeId(proof.captureId)
+  if ((proof.pipeline !== 'nightly_conversation' && proof.pipeline !== 'conversation_turn') || !safeId(proof.captureId)
     || !Array.isArray(proof.messageIds) || !proof.messageIds.length
     || proof.messageIds.some(id => !safeId(id)) || new Set(proof.messageIds).size !== proof.messageIds.length
     || !judgment || judgment.eligible !== true || typeof judgment.reason !== 'string'
@@ -82,7 +82,9 @@ function assertCompleteSummary(capture: Record<string, unknown>, proof: RecallCa
       || topic.evidence.some(item => !allIds.includes(item.messageId) || typeof item.quote !== 'string' || !item.quote.trim()
         || !Number.isInteger(item.start) || item.start < 0 || item.end !== item.start + item.quote.length))
     || proof.valueJudgment.summaryDigest !== captureSummaryDecisionDigest(summary)
-    || proof.valueJudgment.evidence.some(item => !summaryCoversUserQuote(summary, item.messageId, item.quote))) {
+    || proof.valueJudgment.evidence.some(item => !(proof.pipeline === 'conversation_turn'
+      ? summaryCoversQuote(summary, item.messageId, item.quote)
+      : summaryCoversUserQuote(summary, item.messageId, item.quote)))) {
     throw new Error('capture formation requires a complete matching context summary');
   }
 }
@@ -99,8 +101,11 @@ async function verifyFormation(
       || (purpose === 'committed_read' && capture.status === 'completed'))
       && Array.isArray(capture.candidateIds) && capture.candidateIds.includes(candidateId)
     : capture?.status === 'extracting';
+  const expectedPolicy = proof.pipeline === 'conversation_turn' ? 'turn' : 'nightly';
   if (!capture || capture.ownerId !== userId || capture.id !== proof.captureId
-    || capture.executionPolicy !== 'nightly' || typeof capture.reviewDay !== 'string'
+    || capture.executionPolicy !== expectedPolicy
+    || (proof.pipeline === 'conversation_turn' && !capture.id.startsWith('capture-turn-'))
+    || typeof capture.reviewDay !== 'string'
     || !/^\d{4}-\d{2}-\d{2}$/.test(capture.reviewDay) || !validState
     || capture.extractionCompletedAt !== proof.extractionCompletedAt
     || !isDeepStrictEqual(capture.messageIds, proof.messageIds)

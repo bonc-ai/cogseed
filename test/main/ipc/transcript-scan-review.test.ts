@@ -317,11 +317,11 @@ describe('情景信号进扫描与降级如实标注', () => {
 
 // ── 资产规范名进纠错依据──────────────────────────────
 describe('资产规范名进纠错依据', () => {
-  /** mock 资产库（meeting_refs 与 scan 组装处都经 readAbilityAsset 读它）。 */
+  /** mock 资产库（meeting_refs 与 scan 组装处都经 readKnowledgeRecord 读它）。 */
   function mockAssetStore() {
     const assets = new Map<string, Record<string, unknown>>();
-    vi.doMock('../../../src/main/features/recall/asset-service', async () => ({
-      readAbilityAsset: vi.fn(async (_uid: string, assetId: string) => {
+    vi.doMock('../../../src/main/features/cognition/knowledge-service', async () => ({
+      readKnowledgeRecord: vi.fn(async (_uid: string, assetId: string) => {
         const record = assets.get(assetId);
         if (!record) throw new Error('recall ability asset not found');
         return record;

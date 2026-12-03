@@ -57,6 +57,10 @@ function view(asset: RecallAbilityAssetRecord, row: AbilityAssetVersionRecord): 
     if (!(key in row.snapshot)) delete value[key];
   return value as RecallAbilityAssetRecord;
 }
+async function readAuthorityVersions(uid: string, assetId: string): Promise<AbilityAssetVersionRecord[]> {
+  const { listAbilityAssetVersions, assertUnambiguousAssetVersions } = await import('./asset-service');
+  return assertUnambiguousAssetVersions(await listAbilityAssetVersions(uid, assetId));
+}
 async function rootValid(uid: string, asset: RecallAbilityAssetRecord, root: Root, rows: AbilityAssetVersionRecord[]): Promise<boolean> {
   if (root.rootKind === 'edit') {
     const row = rows.find(value => value.version === root.rootVersion);
@@ -128,7 +132,7 @@ function unchangedVersionContract(asset: RecallAbilityAssetRecord, rows: Ability
   const start = rows.find(row => row.version === from);
   if (!start || Number(through) < Number(from) || standingGuidanceHash(view(asset, start)) !== guidanceHash) return false;
   const intervening = rows.filter(row => Number(row.version) > Number(from) && Number(row.version) <= Number(through));
-  return intervening.length === Number(through) - Number(from)
+  return new Set(intervening.map(row => row.version)).size === Number(through) - Number(from)
     && intervening.every(row => standingGuidanceHash(view(asset, row)) === guidanceHash);
 }
 async function validateProof(uid: string, asset: RecallAbilityAssetRecord, proof: StandingPreferenceAuthority,
@@ -188,8 +192,7 @@ export async function hasCommittedStandingPreferenceAuthority(uid: string, asset
     const proof = parseProof(asset.standingPreferenceAuthority, asset);
     if (!proof || !eligibleShape(asset, proof.rootKind === 'edit') || asset.ownerId !== uid || asset.status !== 'active'
       || String(asset.activeVersion || asset.version) !== asset.version || standingGuidanceHash(asset) !== proof.guidanceHash) return false;
-    const { listAbilityAssetVersions } = await import('./asset-service');
-    const rows = await listAbilityAssetVersions(uid, asset.id);
+    const rows = await readAuthorityVersions(uid, asset.id);
     if (!await validateProof(uid, asset, proof, rows)) return false;
     // Metadata-only version advances preserve authority only while every
     // intervening immutable contract is unchanged. Reverts cannot launder edits.
@@ -205,8 +208,7 @@ export async function hasOriginalHumanStandingPreferenceAuthority(uid: string, a
     if (!eligibleShape(asset) || asset.ownerId !== uid || asset.status !== 'active'
       || asset.lifecycleStatus !== 'user_confirmed_unverified' || !asset.reviewDecisionId
       || String(asset.activeVersion || asset.version) !== asset.version) return false;
-    const { listAbilityAssetVersions } = await import('./asset-service');
-    const rows = await listAbilityAssetVersions(uid, asset.id);
+    const rows = await readAuthorityVersions(uid, asset.id);
     const row = rows.find(value => value.actor === 'user' && value.reason === `review_decision:${asset.reviewDecisionId}`);
     if (!row) return false;
     const { readRecallCandidate } = await import('./candidate-service');
@@ -219,7 +221,7 @@ export async function hasOriginalHumanStandingPreferenceAuthority(uid: string, a
       const guidance = standingGuidanceHash(view(asset, row));
       if (standingGuidanceHash(asset) !== guidance) return false;
       const intervening = rows.filter(value => Number(value.version) > Number(row.version) && Number(value.version) <= Number(asset.version));
-      return Number(asset.version) >= Number(row.version) && intervening.length === Number(asset.version) - Number(row.version)
+      return Number(asset.version) >= Number(row.version) && new Set(intervening.map(value => value.version)).size === Number(asset.version) - Number(row.version)
         && intervening.every(value => standingGuidanceHash(view(asset, value)) === guidance)
         && rows.some(value => value.version === asset.version);
     }
@@ -231,8 +233,7 @@ async function runPermit<T>(permit: Permit | undefined, work: () => Promise<T>):
   try { return await permits.run(permit, work); } finally { permit.active = false; }
 }
 export async function withHumanStandingPreferenceDetailsSave<T>(uid: string, asset: RecallAbilityAssetRecord, work: () => Promise<T>): Promise<T> {
-  const { listAbilityAssetVersions } = await import('./asset-service');
-  const rows = await listAbilityAssetVersions(uid, asset.id);
+  const rows = await readAuthorityVersions(uid, asset.id);
   const existing = parseProof(asset.standingPreferenceAuthority, asset);
   let root = eligibleShape(asset, existing?.rootKind === 'edit') && asset.ownerId === uid ? await findRoot(uid, asset, rows) : undefined;
   if (root) {
@@ -258,8 +259,7 @@ export async function withHumanInstructionEdit<T>(uid: string, asset: RecallAbil
   cognitionEditDecisionSchema.parse(decision);
   if (decision.ownerId !== uid || decision.targetId !== asset.id || decision.previousVersion !== asset.version
     || decision.previousActiveVersion !== String(asset.activeVersion || asset.version)) throw new Error('edit decision baseline changed');
-  const { listAbilityAssetVersions } = await import('./asset-service');
-  const rows = await listAbilityAssetVersions(uid, asset.id);
+  const rows = await readAuthorityVersions(uid, asset.id);
   const root = decision.method === 'full_preview'
     ? { rootKind: 'edit' as const, rootCandidateId: asset.candidateId, rootDecisionId: decision.id, rootVersion: decision.committedVersion }
     : await findRoot(uid, asset, rows);
@@ -280,11 +280,11 @@ export async function hasReviewedStandingContract(uid: string, asset: RecallAbil
 export async function withAutomaticStandingPreferenceUpdate<T>(uid: string, candidate: RecallCandidateRecord,
   decisionId: string, epoch: string, work: () => Promise<T>): Promise<T> {
   if (candidate.suggestedAction !== 'update' || candidate.suggestedType !== 'cognition' || candidate.contentCategory !== 'preference' || !candidate.targetAssetId) return work();
-  const { readAbilityAsset, listAbilityAssetVersions } = await import('./asset-service');
+  const { readAbilityAsset } = await import('./asset-service');
   const asset = await readAbilityAsset(uid, candidate.targetAssetId);
   const { hasUserAuthorizedStandingPreference } = await import('./standing-preference');
   if (!await hasUserAuthorizedStandingPreference(uid, asset)) return work();
-  const root = await findRoot(uid, asset, await listAbilityAssetVersions(uid, asset.id));
+  const root = await findRoot(uid, asset, await readAuthorityVersions(uid, asset.id));
   if (!root) return work();
   const { readVerifiedPendingNightlySupport, nightlySemanticCandidateDigest } = await import('./nightly-automatic-support');
   const support = await readVerifiedPendingNightlySupport(uid, candidate, epoch);

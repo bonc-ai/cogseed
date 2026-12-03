@@ -10,6 +10,6 @@ it('reads ontology results, protects instructions and confirms the displayed ver
   expect(line, `${result.stdout}\n${result.stderr}\n${result.error || ''}`).toBeTruthy();
   const outcome = JSON.parse(line!.slice('@@ONTOLOGY_REVIEW_UI@@'.length));
   process.stdout.write(`ONTOLOGY_REVIEW_UI ${JSON.stringify(outcome)}\n`);
-  expect(outcome.failed).toEqual([]); expect(outcome.passed).toHaveLength(16);
+  expect(outcome.failed).toEqual([]); expect(outcome.passed).toHaveLength(17);
   expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
 }, 70_000);

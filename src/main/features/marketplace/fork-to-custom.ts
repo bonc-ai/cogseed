@@ -1,39 +1,39 @@
 /**
- * 「转为我的版本」—— 把一份 Hub 官方副本派生为用户自定义 Skill。
+ * 「转为我的版本」—— 把一份 Hub 官方副本派生为用户自定义（认知）Skill，**原件保留**。
  *
- * 契约：specs/010 `data-model.md` §7｜需求：FR-054～FR-060（`[FROZEN]` 为主）
+ * 契约：SKILL 处理规则「转为认知技能不删除原件：原件继续接收上游更新，认知副本独立改进，
+ * 两份并存」。本模块只做**编排**：内容复制与自定义 Skill 落地复用既有能力
+ * （`skills.ts::adoptCustomSkillFromStagedTree`），不新增第二套 Skill 身份或命名空间。
  *
- * 本模块只做**编排**：卸载、墓碑、内容复制、自定义 Skill 落地全部复用既有能力
- * （`marketplace.ts::uninstallMarketplaceSkill`、`marketplace_installs.ts` 的墓碑、
- * `skills.ts::adoptCustomSkillFromStagedTree`）。**不新增第二套 Skill 身份或命名空间。**
- *
- * ## 顺序是硬要求（FR-055）
+ * ## 顺序
  *
  * ```
  * ① 提示后果 → 用户确认        ← 未确认不动任何磁盘状态
  * ② 记派生意图（intent journal） ← 只记意图，不记内容
- * ③ 卸载官方副本（记 tombstone） ← current install 被删，版本副本保留
- * ④ 从【版本副本】复制内容树     ← FR-056：③已删 current install，无处可读
- * ⑤ 原子提升为自定义 Skill      ← 同名禁止在此把关：官方副本还在就拒绝
- * ⑥ 清除派生意图
+ * ③ 从【版本副本】复制内容树到暂存 ← 官方安装树原封不动
+ * ④ 原子提升为自定义 Skill      ← 写 forked_from，指向原件
+ * ⑤ 清除派生意图
  * ```
  *
- * ## 为什么不会出现「两份」或「零份」
+ * ## 两份并存
  *
- * - **两份**：⑤ 之前自定义副本根本不存在（内容停在 `cloud/skills/.fork-*`，点号前缀对
- *   列表不可见），而 ⑤ 会在官方安装目录仍存在时直接拒绝。因此官方副本与派生副本
- *   **不可能同时存在**。
- * - **零份**：③ 与 ⑤ 之间崩溃会短暂两头都没有。意图记录在 ② 就已落盘，且版本副本按
- *   FR-048 不随卸载删除（卸载后 current 判不出，回收的三条件第二条即不满足），
- *   所以下次启动的恢复扫描能**接着把 ④⑤ 做完**。版本副本也不在了才放弃，此时
- *   如实记日志并清除意图——用户仍可重新安装官方版（显式安装会清墓碑）。
+ * 官方副本（`local/marketplace/skills/<content_id>`）始终保留，继续接收 Hub 上游更新；
+ * 认知副本（`cloud/skills/<customId>`）独立改进。两者 id 不同（`customId` 恒不等于
+ * `content_id`），显示名也不同——认知副本带 `-my-version` 后缀，避免模型提示按显示名
+ * 去重时被官方副本遮蔽（来源排序 builtin/platform 先于 custom）。`forked_from` 记录
+ * 副本指向的原件与版本，供夜间链路提案整合上游更新，不静默覆盖。
  *
- * ## 派生之后与 Hub 的隔离（FR-059）
+ * ## 派生之后与 Hub 的隔离
  *
- * 隔离是**结构性**的，不靠调用方记得跳过：派生副本的 id 是新生成的自定义 id，
- * 与 `content_id` 不同名，因此 `isHubManagedContent()` 对它恒为 false —— 更新、停用、
- * pin 来源分派与 `hub_content_used` 全都判定不到它。这也是派生 id **必须**不同于
- * `content_id` 的原因：若沿用 `content_id`，版本副本仍在的事实会让它继续被判为 Hub 内容。
+ * 隔离是**结构性**的：派生副本的 id 是新生成的自定义 id，与 `content_id` 不同名，
+ * 因此 `isHubManagedContent()` 对它恒为 false —— 更新、停用、pin 来源分派与
+ * `hub_content_used` 全都判定不到它。原件则继续按 Hub 内容正常更新。
+ *
+ * ## 崩溃恢复
+ *
+ * 意图在 ② 已落盘，版本副本按 FR-048 不随卸载删除。③④ 之间崩溃时，启动恢复扫描凭
+ * 意图与仍可校验的版本副本接着把复制与提升做完；版本副本也不在了才放弃并清意图。
+ * 官方副本全程不动，不存在「零份」风险。
  */
 
 import { randomBytes } from 'node:crypto';
@@ -46,9 +46,10 @@ import { createLogger } from '../../logger';
 import {
   userMarketplaceDir,
   userMarketplaceForkIntentFile,
-  userMarketplaceSkillDir,
   userSkillsDir,
+  userSystemSkillDir,
 } from '../../paths';
+import { NAME_DISPLAY_MAX_UNITS } from '../../util/name-limit';
 import { installedVersionOf } from './installed-version';
 import { resolveVersionCopy, verifyVersionCopy } from './version-store';
 
@@ -60,19 +61,30 @@ const log = createLogger('marketplace/fork-to-custom');
  */
 export const FORK_CONSEQUENCE_I18N_KEY = 'skills.fork.consequence';
 
+/** 认知副本显示名后缀：与原件区分，避免提示去重遮蔽。自定义 Skill 名须 ASCII（skill_id.ts）。 */
+const FORK_NAME_SUFFIX = '-my-version';
+
+function forkBaseName(originalName: string, fallbackId: string): string {
+  const asciiName = /^[A-Za-z][A-Za-z0-9_-]*$/.test(originalName) ? originalName : `fork-${fallbackId}`;
+  const stem = asciiName.slice(0, Math.max(1, NAME_DISPLAY_MAX_UNITS - FORK_NAME_SUFFIX.length));
+  return `${stem}${FORK_NAME_SUFFIX}`;
+}
+
 export interface ForkedFrom {
   content_id: string;
   version: string;
+  /** 缺省为市场（Hub）派生；系统自带能力派生标 system，version 为系统清单 update_at。 */
+  source?: 'marketplace' | 'system';
 }
 
 export interface ForkToCustomResult {
   ok: true;
-  /** 新生成的自定义 id。**恒不等于 `content_id`**（见文件头 FR-059 一节）。 */
+  /** 新生成的自定义 id。**恒不等于 `content_id`**。 */
   customId: string;
-  /** 沿用的原名称；`renamed` 为 true 时是去重后的名称。 */
+  /** 副本名称（带 `-my-version` 后缀，必要时再按同名规则去重）。 */
   name: string;
   forkedFrom: ForkedFrom;
-  /** 原名称已被别的自定义 Skill 占用，按现有同名规则去重过。 */
+  /** 副本名相对原名改过（带后缀即为 true）。 */
   renamed: boolean;
 }
 
@@ -143,37 +155,18 @@ function clearForkIntent(uid: string, contentId: string): void {
   catch (err) { log.warn('failed to clear fork intent', { contentId, error: String(err) }); }
 }
 
-/**
- * ⑤ 的前半：同名禁止把关。**导出以便测试直接验证「顺序不可颠倒」。**
- *
- * ⚠️ **顺序不可颠倒的落点就在这里**：官方安装目录仍存在即抛出客户端既有的同名禁止错误。
- * 先复制后卸载会在这一步被拒绝，因此不存在「官方副本与派生副本同时存在」的中间态。
- *
- * 官方安装目录名是 `content_id`，而派生副本的 id 是新生成的自定义 id —— 两者不在同一
- * 命名空间，`skills.ts` 的既有 id 级把关**看不到**这组冲突，故在此按同一条规则、
- * 用同一条错误文案补上 `content_id` 侧的判定。
- */
-export function assertOfficialCopyAbsent(uid: string, contentId: string, desiredId: string): void {
-  if (fs.existsSync(userMarketplaceSkillDir(uid, contentId))) {
-    throw new Error(t('skills.errors.builtin_conflict', { name: desiredId }));
-  }
-}
-
-/** ⑤ 提升：把关通过后原子落地为自定义 Skill，并写入 `forked_from`。 */
+/** ④ 提升：原子落地为自定义 Skill，并写入 `forked_from`。官方副本保留，不做并存禁止。 */
 async function promoteForkStaging(
-  uid: string,
-  contentId: string,
   stagingDir: string,
   desiredId: string,
   forkedFrom: ForkedFrom,
 ): Promise<void> {
-  assertOfficialCopyAbsent(uid, contentId, desiredId);
   const skills = await import('../skills');
   const adopted = await skills.adoptCustomSkillFromStagedTree({ stagingDir, desiredId, forkedFrom });
   if (!adopted) throw new Error(t('skills.errors.create_failed'));
 }
 
-/** ④ 复制：源**必须**是版本副本。返回暂存目录。 */
+/** ③ 复制：源**必须**是版本副本。返回暂存目录。 */
 async function stageForkTree(uid: string, treeDir: string, desiredId: string): Promise<string> {
   const root = userSkillsDir(uid);
   await fsp.mkdir(root, { recursive: true });
@@ -198,7 +191,7 @@ function rewriteStagedSkillName(stagingDir: string, name: string): void {
 }
 
 /**
- * 把一份 Hub 官方副本派生为自定义 Skill。
+ * 把一份 Hub 官方副本派生为认知 Skill，原件保留、两份并存。
  *
  * @param opts.confirmed 用户已看过 {@link FORK_CONSEQUENCE_I18N_KEY} 的后果提示并确认（FR-054）。
  */
@@ -212,9 +205,8 @@ export async function forkOfficialSkillToCustom(
   // ① 未确认：不动任何磁盘状态。
   if (opts.confirmed !== true) throw new Error(t('skills.errors.fork_not_confirmed'));
 
-  // 版本取**本机实际已安装版本**（FR-056 的复制源身份）——走 `installed-version.ts` 单一入口，
-  // 读的是已成功原子落盘的本地事实。**绝不取目录页/清单里的目标版本**：那可能领先于本机内容，
-  // 会把用户没有的版本写进 `forked_from`，也会指向一份本机不存在的副本。
+  // 版本取**本机实际已安装版本**——走 `installed-version.ts` 单一入口，读已成功原子落盘的
+  // 本地事实。绝不取目录页/清单里的目标版本：那可能领先于本机内容。
   const version = installedVersionOf(uid, contentId);
   if (!version) throw new Error(t('skills.errors.fork_source_unavailable'));
   if (!verifyVersionCopy(uid, contentId, version)) throw new Error(t('skills.errors.fork_source_unavailable'));
@@ -227,26 +219,21 @@ export async function forkOfficialSkillToCustom(
   if (!originalName) throw new Error(t('skills.errors.fork_source_unavailable'));
 
   const skills = await import('../skills');
-  const nameError = skills.validateSkillName(originalName);
+  const baseName = forkBaseName(originalName, contentId);
+  const nameError = skills.validateSkillName(baseName);
   if (nameError) throw new Error(nameError);
-  // 沿用原名称（FR-057）。被别的自定义 Skill 占用时按**现有同名规则**去重，
-  // 并在结果里如实报告改过名。
-  const customId = skills.reserveFreeCustomSkillId(originalName);
+  const customId = skills.reserveFreeCustomSkillId(baseName);
   const forkedFrom: ForkedFrom = { content_id: contentId, version };
 
-  // ② 意图先落盘，③④⑤ 之间崩溃才有恢复依据。
+  // ② 意图先落盘，③④ 之间崩溃才有恢复依据。
   writeForkIntent(uid, { ...forkedFrom, name: customId, created_at: Date.now() });
 
   let staging = '';
   try {
-    // ③ 卸载官方副本（内部记 tombstone；版本副本按 FR-048 保留）。
-    const marketplace = await import('../marketplace');
-    await marketplace.uninstallMarketplaceSkill(contentId);
-
-    // ④ 复制源是版本副本 —— ③ 之后 current install 已不存在。
+    // ③ 复制源是版本副本；官方安装树原封不动，继续接收上游更新。
     staging = await stageForkTree(uid, treeDir, customId);
-    // ⑤ 原子提升 + 写 forked_from。
-    await promoteForkStaging(uid, contentId, staging, customId, forkedFrom);
+    // ④ 原子提升 + 写 forked_from。
+    await promoteForkStaging(staging, customId, forkedFrom);
     staging = '';
   } catch (err) {
     // 暂存残留一律删：它不是「上一个可用版本」，重做一遍即可从版本副本再复制。
@@ -257,9 +244,57 @@ export async function forkOfficialSkillToCustom(
     throw err;
   }
 
-  // ⑥ 派生已完成，意图不再需要。
+  // ⑤ 派生已完成，意图不再需要。
   clearForkIntent(uid, contentId);
-  log.info('forked official copy to custom skill', { contentId, version, customId });
+  log.info('forked official copy to custom skill (official retained)', { contentId, version, customId });
+  return { ok: true, customId, name: customId, forkedFrom, renamed: customId !== originalName };
+}
+
+/**
+ * 把一份系统自带能力派生为认知 Skill，原件保留、两份并存。
+ *
+ * 系统技能不在 marketplace 树下，没有 Hub 版本副本；源是本机系统镜像
+ * `local/system/skills/<id>`，基线版本取系统清单 `update_at`（上游更新由安装包
+ * 刷新镜像体现，区别于市场的 semver 比较）。系统源始终在本机，无需意图日志恢复，
+ * 崩溃残留由启动期 `.fork-*` 清理兜底。派生副本标 `forked_from.source:'system'`，
+ * 贡献来源不锁 derived_from_hub。
+ */
+export async function forkSystemSkillToCustom(
+  uid: string,
+  skillId: string,
+  opts: { confirmed?: boolean } = {},
+): Promise<ForkToCustomResult> {
+  if (!uid) throw new Error('uid required');
+  if (!skillId) throw new Error('skillId required');
+  if (opts.confirmed !== true) throw new Error(t('skills.errors.fork_not_confirmed'));
+
+  const treeDir = userSystemSkillDir(uid, skillId);
+  if (!fs.existsSync(path.join(treeDir, 'SKILL.md'))) throw new Error(t('skills.errors.fork_source_unavailable'));
+  const { readSystemSkillUpdateAt } = await import('../system_skills');
+  const updateAt = readSystemSkillUpdateAt(uid, skillId);
+  if (!updateAt) throw new Error(t('skills.errors.fork_source_unavailable'));
+
+  let originalName = '';
+  try { originalName = readSkillNameFromTree(treeDir); }
+  catch { throw new Error(t('skills.errors.fork_source_unavailable')); }
+  if (!originalName) throw new Error(t('skills.errors.fork_source_unavailable'));
+
+  const skills = await import('../skills');
+  const baseName = forkBaseName(originalName, skillId);
+  const nameError = skills.validateSkillName(baseName);
+  if (nameError) throw new Error(nameError);
+  const customId = skills.reserveFreeCustomSkillId(baseName);
+  const forkedFrom: ForkedFrom = { content_id: skillId, version: updateAt, source: 'system' };
+
+  const staging = await stageForkTree(uid, treeDir, customId);
+  try {
+    await promoteForkStaging(staging, customId, forkedFrom);
+  } catch (err) {
+    await fsp.rm(staging, { recursive: true, force: true }).catch(() => { /* residue */ });
+    log.warn('fork system skill to custom failed', { skillId, updateAt, error: (err as Error).message });
+    throw err;
+  }
+  log.info('forked system skill to custom skill (original retained)', { skillId, updateAt, customId });
   return { ok: true, customId, name: customId, forkedFrom, renamed: customId !== originalName };
 }
 
@@ -267,9 +302,10 @@ export async function forkOfficialSkillToCustom(
  * 重新安装官方版前的同名检查（FR-060）。
  *
  * 只在**显式重装**时判定：自动撒种与周期更新不受影响。命中时抛
- * {@link SkillNameConflictError}，让上层按客户端现有同名规则**先提示为派生副本改名**。
+ * {@link SkillNameConflictError}，让上层按客户端现有同名规则**先提示改名**。
+ * 派生副本带 `-my-version` 后缀，正常不会与原件同名；此检查兜底任何同名的自定义 Skill。
  *
- * ⚠️ 判据是**显示名称**，不是 `forked_from`——`forked_from` 在迭代一**只写不读**（FR-057）。
+ * ⚠️ 判据是**显示名称**，不是 `forked_from`——`forked_from` 只写不读（FR-057）。
  */
 export async function assertOfficialReinstallNameIsFree(officialName: string): Promise<void> {
   const name = (officialName || '').trim();
@@ -301,13 +337,10 @@ export interface ForkRecoveryReport {
 }
 
 /**
- * 启动期恢复被打断的派生。
- *
- * 四种处置，都是「能证明什么就做什么」：
+ * 启动期恢复被打断的派生。官方副本全程保留，恢复只关心副本是否落地：
  *   - 派生副本已存在 → 派生其实已完成，只是意图没来得及清 → 清意图；
- *   - 官方副本仍在 → 崩在卸载之前，什么都没丢 → 清意图，用户可重试；
  *   - 版本副本仍可校验 → **接着把复制与提升做完**（用户已确认过的意图）；
- *   - 版本副本也没了 → 无从完成 → 清意图并如实记日志（用户仍可重新安装官方版）。
+ *   - 版本副本也没了 → 无从完成 → 清意图并如实记日志（官方副本仍在，用户可重试）。
  *
  * 形态参照 `marketplace.ts::cleanupOrphanedStagingDirs`：只碰点号前缀的残留，
  * 任何一条失败都不影响其余，也不抛给启动流程。
@@ -348,11 +381,6 @@ export async function recoverInterruptedForks(uid: string): Promise<ForkRecovery
         clearForkIntent(uid, contentId);
         continue;
       }
-      if (fs.existsSync(userMarketplaceSkillDir(uid, contentId))) {
-        clearForkIntent(uid, contentId);
-        report.discarded.push(contentId);
-        continue;
-      }
       const treeDir = verifyVersionCopy(uid, contentId, intent.version)
         ? resolveVersionCopy(uid, contentId, intent.version)
         : null;
@@ -367,7 +395,7 @@ export async function recoverInterruptedForks(uid: string): Promise<ForkRecovery
       const customId = skills.reserveFreeCustomSkillId(intent.name);
       const staging = await stageForkTree(uid, treeDir, customId);
       try {
-        await promoteForkStaging(uid, contentId, staging, customId, {
+        await promoteForkStaging(staging, customId, {
           content_id: contentId, version: intent.version,
         });
       } catch (err) {

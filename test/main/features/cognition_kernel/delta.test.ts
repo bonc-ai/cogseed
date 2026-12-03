@@ -9,10 +9,10 @@ import {
 
 describe('cognition_kernel/delta — 任何改动都是一个变更集', () => {
   it('幂等键按"槽位"稳定：同槽位恒同键，换字段/来源就变', () => {
-    const a = deltaIdempotencyKey({ origin: 'gap', home: 'personal_fact', groupId: 'g1', fieldName: '银行卡号' });
-    const b = deltaIdempotencyKey({ origin: 'gap', home: 'personal_fact', groupId: 'g1', fieldName: '银行卡号' });
-    const c = deltaIdempotencyKey({ origin: 'gap', home: 'personal_fact', groupId: 'g1', fieldName: '审批人' });
-    const d = deltaIdempotencyKey({ origin: 'kstar', home: 'personal_fact', groupId: 'g1', fieldName: '银行卡号' });
+    const a = deltaIdempotencyKey({ origin: 'gap', home: 'ontology', groupId: 'g1', fieldName: '银行卡号' });
+    const b = deltaIdempotencyKey({ origin: 'gap', home: 'ontology', groupId: 'g1', fieldName: '银行卡号' });
+    const c = deltaIdempotencyKey({ origin: 'gap', home: 'ontology', groupId: 'g1', fieldName: '审批人' });
+    const d = deltaIdempotencyKey({ origin: 'kstar', home: 'ontology', groupId: 'g1', fieldName: '银行卡号' });
     expect(a).toBe(b);
     expect(a).not.toBe(c);
     expect(a).not.toBe(d);
@@ -22,14 +22,14 @@ describe('cognition_kernel/delta — 任何改动都是一个变更集', () => {
   it('用户手改 → applied；系统提议 → proposed', () => {
     const user = buildDelta({
       op: 'add',
-      target: { home: 'personal_fact', groupId: 'g1', fieldName: '银行卡号' },
+      target: { home: 'ontology', groupId: 'g1', fieldName: '银行卡号' },
       origin: 'user',
       after: '6217-0000-0000-1234',
       now: '2026-10-02T00:00:00.000Z',
     });
     const system = buildDelta({
       op: 'add',
-      target: { home: 'personal_fact', groupId: 'g1', fieldName: '审批人' },
+      target: { home: 'ontology', groupId: 'g1', fieldName: '审批人' },
       origin: 'gap',
       after: '示例审批人',
       now: '2026-10-02T00:00:00.000Z',
@@ -45,7 +45,7 @@ describe('cognition_kernel/delta — 任何改动都是一个变更集', () => {
   it('合法 delta 通过校验', () => {
     const delta = buildDelta({
       op: 'add',
-      target: { home: 'personal_fact', groupId: 'g1', fieldName: '银行卡号' },
+      target: { home: 'ontology', groupId: 'g1', fieldName: '银行卡号' },
       origin: 'gap',
       after: '6217',
       evidenceRefs: [{ kind: 'session', id: 's1' }],
@@ -68,7 +68,7 @@ describe('cognition_kernel/delta — 任何改动都是一个变更集', () => {
   ])('拒绝：%s', (_label, patch) => {
     const base = buildDelta({
       op: 'add',
-      target: { home: 'personal_fact', groupId: 'g1', fieldName: 'f' },
+      target: { home: 'ontology', groupId: 'g1', fieldName: 'f' },
       origin: 'gap',
       after: 'v',
       evidenceRefs: [],
@@ -81,7 +81,7 @@ describe('cognition_kernel/delta — 任何改动都是一个变更集', () => {
   it('删除操作允许 after 为空', () => {
     const delta = buildDelta({
       op: 'remove',
-      target: { home: 'personal_fact', objectId: 'v1' },
+      target: { home: 'ontology', objectId: 'v1' },
       origin: 'user',
       after: null,
       now: '2026-10-02T00:00:00.000Z',

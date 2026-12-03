@@ -96,40 +96,4 @@ describe('cross-session memory end-to-end journey', () => {
 
   });
 
-  it('reads preserved personal assets while retired memory writes cannot create or edit them', async () => {
-    const original = '我长期偏好简洁回答。';
-    const corrected = '我长期偏好先给结论，再解释原因。';
-    const candidates = await import('../../../../src/main/features/recall/candidate-service');
-    const assets = await import('../../../../src/main/features/recall/asset-service');
-    // This scenario starts from a historical user-authored asset; no removed
-    // creation path is used to manufacture it.
-    const { seedStoredAbilityAsset } = await import('../../../helpers/stored-ability-asset');
-    const { writeReviewDecision } = await import('../../../../src/main/features/cognition/review-decision');
-    await writeReviewDecision(USER_ID, { targetRef: 'recall_candidate:cand-existing-user-profile',
-      antecedentRef: 'cand-existing-user-profile', decisionType: 'accept', decision: 'accept', actor: 'user',
-      scope: 'general', decisionId: 'rd_existing_profile_fixture' });
-    const now = new Date().toISOString();
-    const asset = await seedStoredAbilityAsset(USER_ID, {
-      schemaVersion: 2, ownerId: USER_ID, id: 'aa-existing-user-profile-fixture',
-      candidateId: 'cand-existing-user-profile', sourceCandidateIds: ['cand-existing-user-profile'],
-      reviewDecisionId: 'rd_existing_profile_fixture', type: 'personal', title: '简洁回答偏好', statement: original,
-      origin: 'manual', scope: 'general', evidenceRefs: [], version: '1', activeVersion: '1',
-      maturity: 'bud', lifecycleStatus: 'user_confirmed_unverified', status: 'active',
-      createdAt: now, updatedAt: now,
-    });
-    const next = await buildRunner('帮我整理一份说明。', 'gconv-memory-existing-next');
-    expect(next.resolvedSystemPrompt).toContain(original);
-    const listed = await invokeMemoryTool('列出已有记忆。', 'gconv-memory-existing-list', { action: 'list', target: 'user' });
-    expect(listed.result.ok).toBe(true);
-    expect(listed.result.entries.join('\n')).toContain(original);
-    for (const action of ['add', 'replace', 'remove']) {
-      expect((await invokeMemoryTool('请修改这条记忆。', `gconv-memory-retired-${action}`,
-        { action, target: 'user', old_text: original, content: corrected })).result.ok).toBe(false);
-    }
-    expect((await assets.readAbilityAsset(USER_ID, asset.id)).statement).toBe(original);
-    const revised = await assets.updateAbilityAsset(USER_ID, asset.id, { statement: corrected, actor: 'user', reason: 'Edit an existing asset through its management service.' });
-    expect((await buildRunner('继续整理。', 'gconv-memory-edited')).resolvedSystemPrompt).toContain(corrected);
-    await assets.pauseAbilityAsset(USER_ID, asset.id, { actor: 'user', reason: 'Pause preserved asset.', expectedVersion: revised.version });
-    expect((await buildRunner('继续整理。', 'gconv-memory-paused')).resolvedSystemPrompt).not.toContain(corrected);
-  });
 });

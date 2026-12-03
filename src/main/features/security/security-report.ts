@@ -32,6 +32,7 @@ import {
   skillSecurityReport,
   type SecurityEvidence,
 } from './evidence';
+import { securityVerdictOf, type SecurityVerdict } from '../skill_verdict';
 
 export { skillSecurityReport };
 
@@ -74,14 +75,33 @@ export async function reportForSkill(uid: string, skillId: string): Promise<{
   ok: boolean;
   reason?: string;
   evidence?: SecurityEvidence;
+  /**
+   * The verdict on record for this skill, resolved from its receipt.
+   *
+   * The drawer renders a *fresh* scan, and that scan answered a different
+   * question (and sometimes a different way) from the receipt the table shows.
+   * Carrying the library verdict alongside the evidence is what lets one panel
+   * say both things without contradicting itself.
+   */
+  verdict?: SecurityVerdict;
 }> {
   const resolved = await resolveSkillForScan(uid, skillId);
   if (!resolved) return { ok: false, reason: 'skill_not_found' };
   try {
     const evidence = await skillSecurityReport(resolved.dir, skillId);
+    // 人工放行记录跟判定一起返回：抽屉要在「不要安装」旁边说清「这个技能已经
+    // 被人工放行到哪天」，否则刷新一次页面就看不出它为什么还能用。
+    const { readReceipt } = await import('../skill_trust');
+    const override = readReceipt(uid, skillId)?.userOverride;
+    const verdict = securityVerdictOf(readReceipt(uid, skillId) || null);
     return {
       ok: true,
-      evidence: { ...evidence, ...(isExternalSkillId(skillId) ? { externalSkill: true } : {}) },
+      evidence: {
+        ...evidence,
+        ...(isExternalSkillId(skillId) ? { externalSkill: true } : {}),
+        ...(override ? { override } : {}),
+      },
+      verdict,
     };
   } catch (err) {
     log.warn('security report failed', { skillId, error: (err as Error).message });
@@ -123,8 +143,50 @@ export function serializeReport(
   }
 }
 
-/** The baseline file the engine reads, relative to the skill directory. */
-const BASELINE_FILE = '.skill-sentry-baseline.json';
+/**
+ * Page-level export: one summary row per receipt.
+ *
+ * Built in the main process rather than assembled in the renderer for one
+ * concrete reason: the previous implementation wrote the file through a blob
+ * `<a download>` anchor, which Electron cancels silently when no
+ * `will-download` handler exists. The toast said "exported" and no file
+ * existed anywhere on disk. Writing from main also states the projection once,
+ * and it stays redacted by construction — counts and levels, never matched
+ * source text.
+ */
+export async function serializeReceiptsReport(uid: string): Promise<{
+  content: string;
+  filename: string;
+  mime: string;
+}> {
+  // Dynamic import: `skill_trust` pulls in the scanner adapter on demand, and a
+  // static edge from the report path would make that import graph cyclic.
+  const { listReceipts } = await import('../skill_trust');
+  const payload = listReceipts(uid).map((r) => ({
+    skillId: r.skillId,
+    decision: r.decision,
+    verdictSource: r.verdictSource,
+    scannedAt: r.scannedAt,
+    securityScore: r.securityScore,
+    scanner: r.scanner,
+    scannerVersion: r.scannerVersion,
+    rulesetVersion: r.rulesetVersion,
+    isolated: r.isolated,
+    rulesDegraded: r.rulesDegraded,
+    attackSurface: r.attackSurface,
+    violationCount: r.violationCount,
+    topRule: r.topRule,
+    topLevel: r.topLevel,
+  }));
+  const stamp = new Date().toISOString().slice(0, 10);
+  return {
+    content: JSON.stringify(payload, null, 2),
+    filename: `cogseed-security-receipts-${stamp}.json`,
+    mime: 'application/json',
+  };
+}
+
+/** The baseline file the engine reads, relative to the skill directory. */const BASELINE_FILE = '.skill-sentry-baseline.json';
 const MAX_BASELINE_DAYS = 365;
 
 interface BaselineEntry {

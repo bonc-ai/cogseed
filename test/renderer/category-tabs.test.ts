@@ -64,6 +64,7 @@ function loadCategoryRenderers() {
       'agents.placeholder_unset': '未设置',
       'agents.unnamed': '未命名',
       'skills.custom_group': '自定义',
+      'skills.cognition_asset_chip': '认知资产',
       'skills.builtin_group': '平台',
       'skills.use_tooltip': '使用',
       'skills.more_actions': '更多',
@@ -563,6 +564,40 @@ describe('agent and skill category tabs', () => {
     expect(html).not.toContain('Disabled Package');
   });
 
+  it('marks a refused skill in the mention picker and makes it unselectable', () => {
+    // The runtime withholds a refused skill at load time. Showing it as an
+    // ordinary row meant the user attached it, the model never received it, and
+    // nothing on screen said why.
+    const { context, el } = loadCategoryRenderers();
+    vm.runInContext(`
+      _skillsCache = [
+        { id: 'blocked-one', name: 'Blocked Skill', source: 'custom', enabled: true,
+          security: { status: 'withheld', reason: 'blocked_by_findings',
+            verdict: { key: 'blocked', loadable: false, rule: 'no_hardcoded_cloud_or_model_key', level: 'EXTREME' } } },
+        { id: 'waived-one', name: 'Waived Skill', source: 'custom', enabled: true,
+          security: { status: 'risk',
+            verdict: { key: 'blocked_overridden', loadable: true, rule: 'no_private_key_material',
+              level: 'EXTREME', overrideUntil: Date.UTC(2026, 10, 26) } } },
+        { id: 'healthy-one', name: 'Healthy Skill', source: 'custom', enabled: true,
+          security: { status: 'verified', verdict: { key: 'pass', loadable: true } } }
+      ];
+      _openSkillsCache = [];
+      _renderSkillPickerList(document.getElementById('agent-picker-list'), '', 'new-chat-recipient-chip');
+    `, context);
+
+    const html = el('agent-picker-list').innerHTML;
+    // Visible, but not attachable.
+    expect(html).toContain('Blocked Skill');
+    expect(html).toMatch(/data-id="blocked-one"\s+data-name="Blocked Skill"\s+data-disabled="1"/);
+    // The rule is named in the row's reason line (rendered through i18n).
+    expect(html).toContain('chat.mention_skill_blocked_rule');
+    // A waiver is stated, and stays selectable.
+    expect(html).toContain('waived-one');
+    expect(html).not.toMatch(/data-id="waived-one"[^>]*data-disabled/);
+    // A healthy skill is unchanged.
+    expect(html).not.toMatch(/data-id="healthy-one"[^>]*data-disabled/);
+  });
+
   it('keeps the reimbursement agent available in ordinary recipient pickers', () => {
     const { context, el } = loadCategoryRenderers();
     vm.runInContext(`
@@ -650,11 +685,11 @@ describe('agent and skill category tabs', () => {
       setChatSkill = (target, id, name) => { pickedSkillCalls.push([target, id, name]); };
     `, context);
 
-    // Commander: no space selected → agents/skills/assets/tasks tabs (connectors /
-    // library / ontology removed; artifacts stay space-only — US-601 AC1;
-    // tasks = 经验集带入页签，specs/016 T027).
+    // Commander: no space selected → agents/skills/assets (connectors / library /
+    // ontology removed; artifacts stay space-only — US-601 AC1; 任务页签随
+    // 「完全下线任务经验第三套存储」一并移除，05fa224d 2026-11-11).
     expect(vm.runInContext('_agentPickerVisibleTabs("new-chat-recipient-chip")', context))
-      .toEqual(['agents', 'skills', 'assets', 'tasks']);
+      .toEqual(['agents', 'skills', 'assets']);
     await context._triggerPickerItem('skill', 'global-helper', 'Global Helper', 'new-chat-recipient-chip');
     expect(context.pickedSkillCalls).toEqual([['new-chat', 'global-helper', 'Global Helper']]);
 
@@ -663,22 +698,22 @@ describe('agent and skill category tabs', () => {
     context.pickedSkillCalls = [];
     context.getChatRecipient = () => ({ kind: 'agent', id: 'agent-1', name: 'Agent One' });
     expect(vm.runInContext('_agentPickerVisibleTabs("new-chat-recipient-chip")', context))
-      .toEqual(['agents', 'skills', 'assets', 'tasks']);
+      .toEqual(['agents', 'skills', 'assets']);
     await context._triggerPickerItem('skill', 'trusted', 'Trusted Skill', 'new-chat-recipient-chip');
     expect(context.pickedSkillCalls).toEqual([['new-chat', 'trusted', 'Trusted Skill']]);
   });
 
-  it('shows artifacts/assets/tasks tabs for a space-scoped picker anchor', () => {
+  it('shows artifacts/assets tabs for a space-scoped picker anchor', () => {
     const { context } = loadCategoryRenderers();
-    // new-chat chip 选中空间 → 空间会话 tab 集合（智能体/技能/产物/资产/任务）
+    // new-chat chip 选中空间 → 空间会话 tab 集合（智能体/技能/产物/资产）
     context.window.getNewChatSpaceId = () => 'spc-test-1';
     expect(vm.runInContext('_agentPickerVisibleTabs("new-chat-recipient-chip")', context))
-      .toEqual(['agents', 'skills', 'artifacts', 'assets', 'tasks']);
-    // 普通新建任务（无空间）→ 智能体/技能/资产/任务（US-601 AC1；产物仍限空间会话）
+      .toEqual(['agents', 'skills', 'artifacts', 'assets']);
+    // 普通新建任务（无空间）→ 智能体/技能/资产（US-601 AC1；产物仍限空间会话）
     context.window.getNewChatSpaceId = () => '';
     expect(vm.runInContext('_agentPickerVisibleTabs("new-chat-recipient-chip")', context))
-      .toEqual(['agents', 'skills', 'assets', 'tasks']);
-    // Auto 恒为智能体/技能（自动任务无资产/经验集引用落地通道，2026-09-25 Owner 拍板不放开）
+      .toEqual(['agents', 'skills', 'assets']);
+    // Auto 恒为智能体/技能（自动任务无资产引用落地通道，2026-09-25 Owner 拍板不放开）
     expect(vm.runInContext('_agentPickerVisibleTabs("auto-recipient-chip")', context))
       .toEqual(['agents', 'skills']);
   });
@@ -811,6 +846,58 @@ describe('skills grid › withheld (failed security check) cards', () => {
     expect(html).toContain('重新安装可恢复');
   });
 
+  it('says "not checked" instead of leaving the state blank', () => {
+    // "No badge" used to mean "never scanned", which reads as "nothing wrong".
+    // The chip exists so absence stops being a claim.
+    const { context, el } = loadCategoryRenderers();
+    context.renderSkillsGrid([
+      { id: 'new-one', name: 'Never Checked', source: 'marketplace', category: '', enabled: true,
+        security: { status: 'unchecked', verdict: { key: 'unchecked', loadable: true } } },
+    ]);
+
+    const html = el('skills-grid').innerHTML;
+    expect(html).toContain('skill-card-chip is-unchecked');
+    expect(html).toContain('未检查');
+    // Not an alarm: nothing is known yet, so the card stays usable.
+    expect(html).not.toMatch(/class="[^"]*skill-card-use[^"]*" disabled/);
+  });
+
+  it('keeps a waived refusal visible on the card, with its deadline', () => {
+    const { context, el } = loadCategoryRenderers();
+    context.renderSkillsGrid([
+      { id: 'waived', name: 'Waived Skill', source: 'marketplace', category: '', enabled: true,
+        security: {
+          status: 'risk',
+          verdict: {
+            key: 'blocked_overridden', loadable: true, rule: 'no_private_key_material',
+            level: 'EXTREME', overrideUntil: Date.UTC(2026, 10, 26),
+          },
+        } },
+    ]);
+
+    const html = el('skills-grid').innerHTML;
+    // The skill loads again, but the card must not look like a clean pass.
+    expect(html).toContain('skill-card-chip is-overridden');
+    // Rendered through i18n with the deadline; the harness returns the key.
+    expect(html).toContain('skills.security_override_chip');
+    expect(html).not.toMatch(/class="[^"]*skill-card-use[^"]*" disabled/);
+  });
+
+  it('shows the shield state with an icon rather than a coloured emoji', () => {
+    // An emoji ignores `color`, so verified and risk rendered identically and the
+    // gap was carried by opacity alone (0.6 vs 0.95 — unreadable at 11px).
+    const { context, el } = loadCategoryRenderers();
+    context.renderSkillsGrid([
+      { id: 'ok', name: 'Verified', source: 'marketplace', category: '', enabled: true,
+        security: { status: 'verified', scannedAt: '2026-03-01T00:00:00Z', verdict: { key: 'pass', loadable: true } } },
+    ]);
+
+    const html = el('skills-grid').innerHTML;
+    expect(html).toContain('data-state="verified"');
+    expect(html).toContain('<svg');
+    expect(html).not.toContain('🛡');
+  });
+
   it('leaves a normal skill card untouched', () => {
     const { context, el } = loadCategoryRenderers();
     context.renderSkillsGrid([
@@ -894,7 +981,7 @@ describe('skills grid › security badge and summary', () => {
     expect(html).toContain('仅本地规则，覆盖较弱');
   });
 
-  it('does not double-mark a withheld skill with a shield', () => {
+  it('keeps the shield on a withheld skill as the entry to its evidence', () => {
     const { context, el } = loadCategoryRenderers();
     context.renderSkillsGrid([
       { id: 'bad', name: 'Tampered', source: 'marketplace', category: '', enabled: true,
@@ -902,9 +989,12 @@ describe('skills grid › security badge and summary', () => {
     ]);
 
     const html = el('skills-grid').innerHTML;
-    // The worded chip already explains it; a shield too would be noise.
+    // The worded chip explains the state; the shield is how the user reaches
+    // the evidence panel. Suppressing it removed the only security entry from
+    // exactly the skill that needs inspection most.
     expect(html).toContain('未通过安检');
-    expect(html).not.toContain('skill-card-shield');
+    expect(html).toContain('skill-card-shield');
+    expect(html).toContain('is-risk');
   });
 
   it('summarizes counts and stays calm when nothing is withheld', () => {
@@ -1109,6 +1199,35 @@ describe('S4 我的智能体 / 我的技能（specs/009 FR-017～021）', () => 
     expect(html.indexOf('Own Skill')).toBeLessThan(html.indexOf('Pkg'));
     expect(html.indexOf('Pkg')).toBeLessThan(html.indexOf('Global Helper'));
     expect(html).not.toContain('Platform Skill');
+  });
+
+  it('我的技能只数自建；认知技能带认知资产标，本机已有单独计数', () => {
+    const { context, el } = loadCategoryRenderers();
+    vm.runInContext(`
+      _skillsSubView = 'mine';
+      _skillsMineOrigin = '';
+      _openSkillsCache = [{ id: 'helper', name: 'Global Helper', source: 'global', enabled: true }];
+    `, context);
+    context.renderSkillsGrid([{ id: 'own', name: 'Own Skill', source: 'custom', category: 'general', enabled: true, cognitionOwned: true }]);
+    expect(el('skills-grid').innerHTML).toContain('认知资产');
+    expect(el('skills-categories').innerHTML).toContain('自定义 · 1');
+    expect(el('skills-categories').innerHTML).toContain('本机已有 · 1');
+  });
+
+  it('自定义筛选不把外部扫描混进来', () => {
+    const { context, el } = loadCategoryRenderers();
+    vm.runInContext(`
+      _skillsSubView = 'mine';
+      _skillsMineOrigin = 'custom';
+      _openSkillsCache = [];
+      _packagesCache = [];
+    `, context);
+    context.renderSkillsGrid([
+      { id: 'own', name: 'Own Skill', source: 'custom', category: 'general', enabled: true },
+      { id: 'ext', name: 'External Skill', source: 'custom', category: 'external', enabled: true },
+    ]);
+    expect(el('skills-grid').innerHTML).toContain('Own Skill');
+    expect(el('skills-grid').innerHTML).not.toContain('External Skill');
   });
 
   it('按来源筛：全部 / 自定义 / 本机已有，不按分类', () => {

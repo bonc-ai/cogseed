@@ -45,6 +45,33 @@ afterEach(() => {
 });
 
 describe('features/connectors/registry', () => {
+  it('reads legacy tool metadata without widening permission or rewriting the file', async () => {
+    const uid = 'uid-legacy-tools';
+    const file = path.join(tmpDir, uid, 'cloud', 'config', 'connectors.json');
+    const tool = { name: 'search', description: 'Search', input_schema: { type: 'object' } };
+    // Persist metadata only: legacy shapes should not depend on secret migration.
+    const metadata = { id: 'legacy', status: { kind: 'connected', since: 1 } };
+    const original = JSON.stringify({ version: 2, connections: {
+      missing: metadata,
+      cacheOnly: { ...metadata, tools_cache: [tool] },
+      malformed: { ...metadata, enabled_subtools: 'search', tools_cache: {} },
+      none: { ...metadata, enabled_subtools: [], tools_cache: [tool] },
+      all: { ...metadata, enabled_subtools: null, tools_cache: [null, {}, tool] },
+      subset: { ...metadata, enabled_subtools: [null, '', 'search', 5], tools_cache: [tool] },
+    } });
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, original);
+    const { load } = await import('../../../../src/main/features/connectors/registry');
+    const { connections } = load(uid);
+    expect(connections.missing).toMatchObject({ enabled_subtools: [], tools_cache: [] });
+    expect(connections.cacheOnly).toMatchObject({ enabled_subtools: [], tools_cache: [tool] });
+    expect(connections.malformed).toMatchObject({ enabled_subtools: [], tools_cache: [] });
+    expect(connections.none).toMatchObject({ enabled_subtools: [], tools_cache: [tool] });
+    expect(connections.all).toMatchObject({ enabled_subtools: null, tools_cache: [tool] });
+    expect(connections.subset).toMatchObject({ enabled_subtools: ['search'], tools_cache: [tool] });
+    expect(fs.readFileSync(file, 'utf8')).toBe(original);
+  });
+
   it('writes a tombstone on remove and clears it when reconnecting the same id', async () => {
     const uid = 'uid-delete';
     const file = path.join(tmpDir, uid, 'cloud', 'config', 'connectors.json');

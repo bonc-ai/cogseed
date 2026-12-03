@@ -12,8 +12,8 @@ const modelMocks = vi.hoisted(() => ({
 vi.mock('../../../../src/main/features/auth', () => ({
   hasConfiguredModel: modelMocks.hasConfiguredModel,
 }));
-vi.mock('../../../../src/main/features/recall/asset-service', () => ({
-  listAbilityAssets: vi.fn(async () => []),
+vi.mock('../../../../src/main/features/cognition/knowledge-service', () => ({
+  listKnowledgeRecords: vi.fn(async () => []),
 }));
 vi.mock('../../../../src/main/features/projects', () => ({
   getProject: vi.fn(async () => null),
@@ -45,7 +45,7 @@ vi.mock('../../../../src/main/features/cli_fallback', () => ({
 }));
 
 import { generateWelcomeMessage } from '../../../../src/main/features/session_import/welcome-message';
-import { listAbilityAssets } from '../../../../src/main/features/recall/asset-service';
+import { listKnowledgeRecords } from '../../../../src/main/features/cognition/knowledge-service';
 import { getSpace } from '../../../../src/main/features/spaces';
 import { getRoleTemplate } from '../../../../src/main/features/role_templates';
 import { listSkills } from '../../../../src/main/features/skills';
@@ -59,7 +59,7 @@ describe('generateWelcomeMessage — v1.6 structured resume template', () => {
     modelMocks.runCliAgent.mockResolvedValue({ status: 'failed', error: 'not used' });
     modelMocks.pickBestCliForFallback.mockResolvedValue(null);
     modelMocks.getCliFallback.mockReturnValue('');
-    vi.mocked(listAbilityAssets).mockResolvedValue([]);
+    vi.mocked(listKnowledgeRecords).mockResolvedValue([]);
     vi.mocked(getSpace).mockResolvedValue(null);
     vi.mocked(getRoleTemplate).mockReturnValue(undefined);
     vi.mocked(listSkills).mockResolvedValue([]);
@@ -285,7 +285,7 @@ describe('generateWelcomeMessage — v1.6 structured resume template', () => {
   });
 
   it('produces the「准备携带」strip from real confirmed assets', async () => {
-    vi.mocked(listAbilityAssets).mockResolvedValueOnce([
+    vi.mocked(listKnowledgeRecords).mockResolvedValueOnce([
       { id: 'a1', type: 'personal', title: '我是产品经理', statement: '偏好', status: 'active' } as any,
       { id: 'a2', type: 'skill_method', title: '方案审查', statement: '步骤', status: 'active' } as any,
     ]);
@@ -308,14 +308,14 @@ describe('generateWelcomeMessage — v1.6 structured resume template', () => {
   });
 
   it('uses the empty carry strip when nothing is confirmed', async () => {
-    vi.mocked(listAbilityAssets).mockResolvedValueOnce([]);
+    vi.mocked(listKnowledgeRecords).mockResolvedValueOnce([]);
     const out = await generateWelcomeMessage({ userId: 'u1', conversationId: 'c1', sessionSummary: '' });
     expect(out.text).toContain('工作空间可用能力：无');
     expect(out.carry).toEqual([]);
   });
 
   it('emits structured localization facts for every carry source', async () => {
-    vi.mocked(listAbilityAssets).mockResolvedValueOnce([
+    vi.mocked(listKnowledgeRecords).mockResolvedValueOnce([
       { id: 'p1', type: 'personal', title: '产品经理', status: 'active' } as any,
       { id: 'a1', type: 'skill_method', title: '方案审查', status: 'active' } as any,
     ]);

@@ -35,9 +35,21 @@ describe('cognition_ontology_query', () => {
       ...Array.from({ length: 31 }, (_, index) => action(`extra-weekly-rule-${index}`, { kind: 'rule', moduleId: 'project-module', name: `周报附加项${index}`, requirement: `附加检查${index}`, strength: 'suggestion', condition: { kind: 'task', field: 'purpose', equals: 'weekly_report' }, effect: { kind: 'note' }, exception: '' })),
     ] });
     const [tool] = createOntologyTools({ userId, turnId: 'turn-ontology-query-1', context: { projectId: 'project-a', taskText: '准备 CogSeed 周报' } });
-    const result = await tool.execute({ query: 'CogSeed', purpose: 'weekly_report', at: '2026-10-05' });
-    expect(result.isError).toBeUndefined();
-    const payload = JSON.parse(result.content) as { modules: Array<{ id: string }>; facts: Array<{ source: { recordId: string; version: number }; citation: string }>; rules: Array<{ source: { recordId: string }; strength: string; match: string; citation: string }>; conflicts: Array<{ key: string; values: string[]; state: string }>; conflictsComplete: boolean; uncertainFacts: unknown[]; readReceipt: { status: string; id?: string }; truncated: { rules: number }; usageReceiptPolicy: string; useBoundary: string };
+    const hint = await tool.execute({ query: 'CogSeed', purpose: 'weekly_report', at: '2026-10-05' });
+    expect(hint.isError).toBeUndefined();
+    expect(JSON.parse(hint.content)).toMatchObject({ contentState: 'requires_chunk_read',
+      managementRead: { mode: 'task', query: 'CogSeed', purpose: 'weekly_report', at: '2026-10-05', contentCursor: 0 } });
+    let chunkCursor: string | number | null = 0;
+    let chunkedText = '';
+    let firstReadReceipt: { status: string; id?: string } | undefined;
+    do {
+      const part = JSON.parse((await tool.execute({ query: 'CogSeed', purpose: 'weekly_report', at: '2026-10-05', contentCursor: chunkCursor })).content);
+      expect(part.contentRange.start).toBe(chunkedText.length);
+      firstReadReceipt ||= part.readReceipt;
+      chunkedText += part.content;
+      chunkCursor = part.nextContentCursor;
+    } while (chunkCursor);
+    const payload = JSON.parse(chunkedText) as { modules: Array<{ id: string }>; facts: Array<{ source: { recordId: string; version: number }; citation: string }>; rules: Array<{ source: { recordId: string }; strength: string; match: string; citation: string }>; conflicts: Array<{ key: string; values: string[]; state: string }>; conflictsComplete: boolean; uncertainFacts: unknown[]; truncated: { rules: number }; usageReceiptPolicy: string; useBoundary: string };
     expect(payload.modules.map(m => m.id)).toEqual(['project-module']);
     expect(payload.facts.some(f => f.source.recordId === 'owner-fact' && f.source.version === 1)).toBe(true);
     expect(payload.facts.find(f => f.source.recordId === 'owner-fact')?.citation).toBe('[[ontology:project-module/owner-fact@1]]');
@@ -51,7 +63,7 @@ describe('cognition_ontology_query', () => {
     // 不证明外部动作已执行或生效——这两句被删改时测试必须失败。
     expect(payload.usageReceiptPolicy).toContain('does not prove external action execution or effectiveness');
     expect(payload.useBoundary).toContain('A rule match does not mean rule execution');
-    expect(payload.readReceipt.status).toBe('recorded');
+    expect(firstReadReceipt?.status).toBe('recorded');
     const { listRecallJsonlRecords } = await import('../../../../src/main/features/recall/store');
     const receipts = await listRecallJsonlRecords(userId, 'ontology-query-receipts', 'events', 0);
     expect(receipts).toHaveLength(1);
@@ -70,7 +82,17 @@ describe('cognition_ontology_query', () => {
 
     const [emptyTool] = createOntologyTools({ userId, turnId: 'turn-ontology-empty', context: { projectId: 'project-a' } });
     const emptyResult = await emptyTool.execute({ query: '不存在的主题', at: '2026-10-05' });
-    expect(JSON.parse(emptyResult.content).readReceipt.status).toBe('no_result_refs');
+    const emptyPayload = JSON.parse(emptyResult.content);
+    expect(emptyPayload.readReceipt.status).toBe('no_result_refs');
+    expect(emptyPayload.emptyResult).toBe(true);
+    expect(emptyPayload.emptyResultHint).toContain('not proof');
+    expect(emptyPayload.emptyResultHint).toContain('availableModules');
+    expect(emptyPayload.availableModules).toEqual([
+      expect.objectContaining({ id: 'project-module', name: '研发项目' }),
+    ]);
+    expect(JSON.stringify(emptyPayload.availableModules)).not.toContain('other-module');
+    expect(typeof emptyPayload.queryAttemptId).toBe('string');
+    expect(await listRecallJsonlRecords(userId, 'ontology-query-attempts', 'events', 0)).toHaveLength(1);
     const [noTurnTool] = createOntologyTools({ userId, context: { projectId: 'project-a' } });
     const noTurnResult = await noTurnTool.execute({ query: 'CogSeed', at: '2026-10-05' });
     expect(JSON.parse(noTurnResult.content).readReceipt.status).toBe('no_turn_id');
@@ -82,5 +104,67 @@ describe('cognition_ontology_query', () => {
     const refs = Array.from({ length: 151 }, (_, index) => ({ moduleId: 'module-1', recordId: `record-${index}`, recordVersion: 1,
       kind: 'assertion' as const, sourceKind: 'user' as const }));
     await expect(recordOntologyQueryReadReceipt(userId, 'turn-ontology-cap', refs)).rejects.toThrow(/exceeds result limit/);
+  });
+
+  it('records an empty query under the KSTAR task id so the closing audit verifies checked_empty', async () => {
+    const [{ createOntologyTools }, { listRecallJsonlRecords }, { auditKstarKnowledge }] = await Promise.all([
+      import('../../../../src/main/model/core-agent/ontology-tools'),
+      import('../../../../src/main/features/recall/store'),
+      import('../../../../src/main/features/kstar/knowledge-audit'),
+    ]);
+    const [tool] = createOntologyTools({ userId, turnId: 'turn-receipt-key', receiptRunId: 'kst-receipt-task', context: { projectId: 'project-a' } });
+    const result = JSON.parse((await tool.execute({ query: '不存在的主题', at: '2026-10-05' })).content);
+    expect(result.emptyResult).toBe(true);
+    const attempts = await listRecallJsonlRecords(userId, 'ontology-query-attempts', 'events', 0);
+    expect(attempts).toHaveLength(1);
+    expect(attempts[0].taskRunId).toBe('kst-receipt-task');
+    await expect(auditKstarKnowledge(userId, ['kst-receipt-task'], {
+      basis: 'checked_empty', refs: [], query: '不存在的主题', returned: 0,
+    })).resolves.toMatchObject({ status: 'complete', checkedEmptyVerified: true });
+  });
+
+  it('records inventory reads so module and rule declarations audit as complete', async () => {
+    const [{ createOntologyTools }, { commitOntologyCommand }, { auditKstarKnowledge }, { listRecallJsonlRecords }] = await Promise.all([
+      import('../../../../src/main/model/core-agent/ontology-tools'),
+      import('../../../../src/main/features/cognition/ontology/service'),
+      import('../../../../src/main/features/kstar/knowledge-audit'),
+      import('../../../../src/main/features/recall/store'),
+    ]);
+    await commitOntologyCommand(userId, { commandId: 'inventory-read-seed', expectedRevision: 0, actions: [
+      { intent: 'create', recordId: 'module-a', sourceLabel: '验收', record: { kind: 'module', name: '整理模块', description: '', scope: { kind: 'personal' }, access: 'task' } },
+      { intent: 'create', recordId: 'rule-a', sourceLabel: '验收', record: { kind: 'rule', moduleId: 'module-a', name: '整理规则',
+        requirement: '规则正文', strength: 'required', condition: null, effect: { kind: 'note' }, exception: '', access: 'task' } },
+    ] });
+    const [tool] = createOntologyTools({ userId, turnId: 'turn-inventory-read', receiptRunId: 'kst-inventory-read' });
+    const page = JSON.parse((await tool.execute({ moduleId: 'module-a' })).content);
+    expect(page.records).toHaveLength(2);
+    await expect(auditKstarKnowledge(userId, ['kst-inventory-read'], { basis: 'read', refs: [
+      { kind: 'ontology', id: 'module-a', version: '1' },
+      { kind: 'ontology', id: 'rule-a', version: '1' },
+    ] })).resolves.toMatchObject({ status: 'complete', ontologyRead: ['module-a', 'rule-a'], ontologyMissing: [] });
+    const receipts = await listRecallJsonlRecords(userId, 'ontology-query-receipts', 'events', 0);
+    expect(receipts.at(-1)?.recordRefs).toEqual(expect.arrayContaining([
+      expect.objectContaining({ recordId: 'module-a', kind: 'module' }),
+      expect.objectContaining({ recordId: 'rule-a', kind: 'rule' }),
+    ]));
+  });
+
+  it('records a recordId read so a rule declaration audits as complete', async () => {
+    const [{ createOntologyTools }, { commitOntologyCommand }, { auditKstarKnowledge }] = await Promise.all([
+      import('../../../../src/main/model/core-agent/ontology-tools'),
+      import('../../../../src/main/features/cognition/ontology/service'),
+      import('../../../../src/main/features/kstar/knowledge-audit'),
+    ]);
+    await commitOntologyCommand(userId, { commandId: 'record-read-seed', expectedRevision: 0, actions: [
+      { intent: 'create', recordId: 'module-a', sourceLabel: '验收', record: { kind: 'module', name: '读取模块', description: '', scope: { kind: 'personal' }, access: 'task' } },
+      { intent: 'create', recordId: 'rule-a', sourceLabel: '验收', record: { kind: 'rule', moduleId: 'module-a', name: '读取规则',
+        requirement: '规则正文', strength: 'required', condition: null, effect: { kind: 'note' }, exception: '', access: 'task' } },
+    ] });
+    const [tool] = createOntologyTools({ userId, turnId: 'turn-record-read', receiptRunId: 'kst-record-read' });
+    const record = JSON.parse((await tool.execute({ recordId: 'rule-a' })).content).record;
+    expect(record).toMatchObject({ id: 'rule-a', kind: 'rule', version: 1 });
+    await expect(auditKstarKnowledge(userId, ['kst-record-read'], { basis: 'read', refs: [
+      { kind: 'ontology', id: 'rule-a', version: '1' },
+    ] })).resolves.toMatchObject({ status: 'complete', ontologyRead: ['rule-a'], ontologyMissing: [] });
   });
 });

@@ -25,7 +25,15 @@
 
 import { createLogger } from '../../logger';
 import { compareVersions } from '../../util/app-version-compat';
-import { clearInstall, clearPendingBoot, readUpdaterState, recordBootAttempt, writeUpdaterState } from './state';
+import {
+  autoInstallUnapplied,
+  clearAutoInstall,
+  clearInstall,
+  clearPendingBoot,
+  readUpdaterState,
+  recordBootAttempt,
+  writeUpdaterState,
+} from './state';
 
 const log = createLogger('updater:boot-guard');
 const UNSTABLE_ATTEMPT_THRESHOLD = 2;
@@ -41,7 +49,7 @@ export interface BootGuardVerdict {
   /** A pending install record exists but the running version is not its target. */
   installMissed?: boolean;
   /** Why this verdict was reached; undefined for a clean boot. */
-  reason?: 'install-missed' | 'install-stale' | 'unknown-from-version' | 'unstable';
+  reason?: 'install-missed' | 'install-stale' | 'unknown-from-version' | 'unstable' | 'auto-install-missed';
   fromVersion?: string;
   toVersion?: string;
 }
@@ -99,9 +107,40 @@ export function evaluateBootGuard(
       fromVersion: install.from_version || undefined,
     });
   }
+  // Squirrel (macOS) install the user approved: the swap runs in the detached
+  // ShipIt helper, which cancels silently whenever any instance of the app is
+  // running — the app relaunches at the OLD version and nothing reported an
+  // error. That is missed-install evidence, but NOT an instability streak: this
+  // boot runs a version that predates the upgrade, so counting it would blame
+  // the build that never got installed. The record is kept (clearing it here
+  // would also erase "the last install did not happen", which is exactly what
+  // `updates.getState` and the settings notice report).
+  const autoInstall = state.auto_install;
+  if (autoInstall && autoInstallUnapplied(autoInstall, input.currentVersion)) {
+    log.warn('auto install (Squirrel) has not taken effect', {
+      expected: autoInstall.version,
+      running: input.currentVersion,
+    });
+    return _remember(userId, {
+      unstable: false,
+      installMissed: false,
+      reason: 'auto-install-missed',
+      fromVersion: autoInstall.from_version || undefined,
+      toVersion: autoInstall.version,
+    });
+  }
+  // The swap applied (or the user moved past it): the record is spent. It is
+  // dropped in the same write that seeds this boot — a separate write would be
+  // undone by the boot-attempt record, whose snapshot still carries the field.
+  // Its `from_version` is still the only partner the first post-upgrade boot can
+  // attribute an instability streak to, so it is read below before the clear.
+  const baseState = autoInstall ? clearAutoInstall(state) : state;
   // First boot after an install: seed from the approved install record. Later boots reuse it.
-  const fromVersion = state.pending_boot?.from_version ?? state.install?.from_version ?? '';
-  const next = recordBootAttempt(state, {
+  const fromVersion = baseState.pending_boot?.from_version
+    ?? baseState.install?.from_version
+    ?? autoInstall?.from_version
+    ?? '';
+  const next = recordBootAttempt(baseState, {
     from_version: fromVersion,
     to_version: input.currentVersion,
     now,

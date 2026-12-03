@@ -86,8 +86,18 @@ async function loadSettings(options = {}) {
   if (typeof initSettingsTabs === 'function') initSettingsTabs();
   const requestedTab = options.tab || options.settingsTab;
   const requestedAnchor = options.anchor || options.settingsAnchor;
+  let activeTab = '';
   if (requestedTab && typeof activateSettingsTab === 'function') {
-    activateSettingsTab(requestedTab, { anchor: requestedAnchor });
+    activeTab = activateSettingsTab(requestedTab, { anchor: requestedAnchor }) || '';
+  }
+  // 安全页是懒加载的独立模块，且只在它的 tab 被点击时自取数据。深链
+  // （setView('settings', {tab:'security'})，例如从技能卡片跳进来）不会产生
+  // 那次点击，于是页面会停在空壳上。这里补上第一次读取；普通点击仍走模块自己的
+  // listener，不重复加载。
+  if (activeTab === 'security' && typeof window.loadSecuritySettings === 'function') {
+    try {
+      await window.loadSecuritySettings();
+    } catch (_) { /* 安全页自己渲染失败态；设置页其余部分不受影响 */ }
   }
   _settingsBindConfiguredToggle();
   _settingsBindLanguageOnce();
@@ -1483,7 +1493,7 @@ function _settingsRenderRecycle() {
     return `<div class="settings-recycle-row">
       <div class="settings-recycle-row-head">
         <div class="settings-recycle-main">
-          <div class="settings-recycle-name">${escapeHtml(_settingsRecycleTitle(b))}</div>
+          <div class="settings-recycle-name" title="${escapeHtml((b.paths_preview || []).join('\n'))}">${escapeHtml(_settingsRecycleTitle(b))}</div>
           <div class="settings-recycle-meta">${escapeHtml(_settingsRecycleMeta(b))}</div>
         </div>
         <div class="settings-recycle-actions">
@@ -1902,6 +1912,8 @@ function _settingsCustomProviderModelToggle(provider, model) {
 function _settingsOpenCustomProviderMenu(provider, event) {
   if (typeof showContextMenu !== 'function') return;
   const enabled = provider.enabled !== false;
+  const trigger = event && event.currentTarget && typeof event.currentTarget.closest === 'function'
+    ? event.currentTarget : null;
   showContextMenu(event, [
     {
       label: t('settings.custom_providers.fetch_models'),
@@ -1928,7 +1940,7 @@ function _settingsOpenCustomProviderMenu(provider, event) {
       icon: 'trash',
       onClick: () => { void _settingsRemoveCustomProvider(provider); },
     },
-  ]);
+  ], { trigger });
 }
 function _settingsOpenCustomProviderDetails(provider, options = {}) {
   const overlay = document.getElementById('settings-custom-provider-modal');
@@ -2063,11 +2075,6 @@ function _settingsOpenCustomProviderDetails(provider, options = {}) {
     validate: (value) => (_settingsIsValidCustomProviderUrl(value) ? '' : t('settings.custom_providers.error_base_url')),
     patch: (value) => ({ baseUrl: value }),
   });
-  _settingsWireCustomProviderField(body, apiKeyId, {
-    provider,
-    skip: (value) => !value,
-    patch: (value) => ({ apiKey: value }),
-  });
   if (typeof hydrateUiFormSelects === 'function') {
     hydrateUiFormSelects(body, {
       [protocolId]: (value) => {
@@ -2143,10 +2150,50 @@ function _settingsOpenCustomProviderDetails(provider, options = {}) {
   }
 
   actions.innerHTML = '';
+  const saveKeyButton = _settingsElementFromSharedMarkup(uiButton({
+    label: t('common.save'),
+    role: 'primary',
+    className: 'settings-custom-provider-save-key',
+    attrs: { 'data-custom-provider-action-key': 'save-api-key' },
+  }));
+  const actionsSpacer = document.createElement('span');
+  actionsSpacer.className = 'settings-custom-provider-actions-spacer';
   const closeButton = _settingsElementFromSharedMarkup(uiButton({ label: t('common.close') }));
-  if (!closeButton) return;
+  if (!saveKeyButton || !closeButton) return;
+  saveKeyButton.hidden = true;
   closeButton.addEventListener('click', () => _settingsCloseModal(overlay));
+  actions.appendChild(saveKeyButton);
+  actions.appendChild(actionsSpacer);
   actions.appendChild(closeButton);
+
+  const apiKeyInput = body.querySelector('#' + apiKeyId) || document.getElementById(apiKeyId);
+  const syncSaveKeyButton = () => {
+    saveKeyButton.hidden = !String(apiKeyInput?.value || '').trim();
+  };
+  const saveApiKey = async () => {
+    const value = String(apiKeyInput?.value || '').trim();
+    if (!value) return;
+    apiKeyInput?.blur();
+    saveKeyButton.disabled = true;
+    _settingsCustomProviderModalStatus('', t('settings.custom_providers.saving'));
+    const res = await _settingsCommitCustomProviderPatch(provider, { apiKey: value });
+    saveKeyButton.disabled = false;
+    if (!res.ok) {
+      _settingsCustomProviderModalStatus('error', res.error);
+      return;
+    }
+    _settingsCustomProviderModalStatus('', t('settings.custom_providers.api_key_updated'));
+  };
+  if (apiKeyInput) {
+    apiKeyInput.dataset.escResets = '1';
+    apiKeyInput.addEventListener('input', syncSaveKeyButton);
+    apiKeyInput.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Enter') { e.preventDefault(); void saveApiKey(); }
+      if (e.key === 'Escape') { apiKeyInput.value = ''; syncSaveKeyButton(); apiKeyInput.blur(); }
+    });
+  }
+  saveKeyButton.addEventListener('click', () => { void saveApiKey(); });
   _settingsCustomProviderModalStatus('', '');
   if (!overlay.classList.contains('open')) _settingsOpenModal(overlay);
 }

@@ -1,7 +1,10 @@
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 import { createCollaborationEngine } from '../collaboration_control/engine';
 import { createCogSeedCollaborationStore } from './collaboration-store-adapter';
 import { createCogSeedCollaborationDispatcher } from './collaboration-dispatcher';
 import { readCogSeedCoordination } from './coordinator';
+import { assertRuntimePathAllowed } from '../cogseed_runtime/kernel/tools/protected-paths';
 import type { WakeDispatcher } from '../p3394/wake-dispatcher';
 import type { AgentWakeRequest } from '../p3394/types';
 import type { CogSeedLocalCliConfig } from './types';
@@ -12,6 +15,35 @@ import {
 
 function taskText(request: AgentWakeRequest): string {
   return request.dispatch_payload.model_text?.trim() || request.dispatch_payload.text;
+}
+
+const MAX_REFERENCED_FILES = 8;
+
+/** 提取移交任务文本中显式指明的本地只读文件路径（跳过 URL、不存在路径与受保护路径），
+ *  使获批唤醒的原生子智能体可直接 read_file 读取用户提供的外部材料，不授予写权限。 */
+export function extractReadableReferencedFiles(userId: string, text: string, excludeRoot?: string): string[] {
+  const found: string[] = [];
+  const seen = new Set<string>();
+  const resolvedExclude = excludeRoot ? path.resolve(excludeRoot) : '';
+  const pattern = /(^|[\s:："'([{（【`])((?:[A-Za-z]:[\\/]|[\\/])(?:[^\s"'`<>|\\/，。！？；：）】》]+[\\/])+[^\s"'`<>|\\/，。！？；：）】》]+)/g;
+  for (const match of String(text || '').matchAll(pattern)) {
+    const raw = match[2];
+    if (!raw || raw.startsWith('//')) continue;
+    const resolved = path.resolve(raw);
+    if (seen.has(resolved)) continue;
+    if (resolvedExclude && (resolved === resolvedExclude || resolved.startsWith(`${resolvedExclude}${path.sep}`))) continue;
+    try {
+      const stat = fs.statSync(resolved);
+      if (!stat.isFile()) continue;
+      assertRuntimePathAllowed(userId, resolved, 'read');
+      seen.add(resolved);
+      found.push(resolved);
+      if (found.length >= MAX_REFERENCED_FILES) break;
+    } catch {
+      // 不存在、不可访问或属于受保护路径：静默跳过，绝不阻断唤醒。
+    }
+  }
+  return found;
 }
 
 /**
@@ -170,6 +202,13 @@ export const cogseedWakeDispatcher: WakeDispatcher = {
           // item is the explicit root the protocol normalizes.
           ...(!localCli && workingDir
             ? [{ type: 'file' as const, path: workingDir, label: 'working directory' }]
+            : []),
+          ...(!localCli
+            ? extractReadableReferencedFiles(userId, taskText(request), workingDir).map((filePath) => ({
+              type: 'file' as const,
+              path: filePath,
+              label: 'referenced file',
+            }))
             : []),
         ],
         ...(request.dispatch_payload.attachments?.length ? { attachments: request.dispatch_payload.attachments } : {}),

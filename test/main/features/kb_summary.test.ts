@@ -326,4 +326,38 @@ describe('kb_summary › collectReadyDocLines 作用域', () => {
     spaceListMock.mockReturnValue([readyFile('lib/b.docx')]);
     expect(collectReadyDocs('u1', { spaceId: 'sp1', doc: 'lib/a.docx' })).toEqual([]);
   });
+
+  it('docs 参数锁定多份文件且保持请求顺序（批量脑图作用域）', () => {
+    spaceListMock.mockReturnValue([
+      readyFile('教材/a.pdf'),
+      readyFile('教材/b.pdf'),
+      readyFile('题库.pdf'),
+    ]);
+    spaceChunksMock.mockImplementation((_u: string, _sid: string, rel: string) => [
+      { chunk_idx: 1, title: null, content: `${rel} 要点` },
+    ]);
+
+    const docs = collectReadyDocs('u1', {
+      spaceId: 'sp1',
+      docs: ['题库.pdf', '教材/a.pdf'],
+    });
+    expect(docs.map((d) => d.path)).toEqual(['题库.pdf', '教材/a.pdf']);
+    expect(docs[0].text).toContain('题库.pdf 要点');
+    expect(docs[1].text).toContain('教材/a.pdf 要点');
+    expect(spaceChunksMock).toHaveBeenCalledWith('u1', 'sp1', '题库.pdf');
+    expect(spaceChunksMock).toHaveBeenCalledWith('u1', 'sp1', '教材/a.pdf');
+    expect(spaceChunksMock).not.toHaveBeenCalledWith('u1', 'sp1', '教材/b.pdf');
+  });
+
+  it('docs 里有缺失文件时不回退整库', () => {
+    spaceListMock.mockReturnValue([readyFile('教材/a.pdf'), readyFile('教材/b.pdf')]);
+    spaceChunksMock.mockReturnValue([{ chunk_idx: 1, title: null, content: '要点' }]);
+
+    const docs = collectReadyDocs('u1', {
+      spaceId: 'sp1',
+      docs: ['教材/a.pdf', '教材/gone.pdf'],
+    });
+    expect(docs.map((d) => d.path)).toEqual(['教材/a.pdf']);
+  });
+
 });

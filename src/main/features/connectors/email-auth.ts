@@ -2,6 +2,7 @@
  * Each mailbox operation creates an IMAP connection inside the stdio adapter; no background monitor.
  * Serialize per user/instance so reconnect/remove cannot resurrect old credentials or tools.
  */
+import { dispatchWithUnconfirmedOutcome, ToolExecutionUnconfirmedError } from '../tool-execution-contract';
 import { Mutex } from 'async-mutex';
 import { McpConnection } from './mcp-client';
 import * as registry from './registry';
@@ -116,7 +117,7 @@ export async function refreshEmail(uid: string, id: string): Promise<ConnectorIn
 export async function removeEmail(uid: string, id: string): Promise<boolean> {
   return mutex(uid, id).runExclusive(async () => { await close(uid, id); return registry.remove(uid, id); });
 }
-export async function callEmail(uid: string, id: string, name: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
+export async function callEmail(uid: string, id: string, name: string, args: Record<string, unknown>, signal?: AbortSignal, beforeDispatch?: () => Promise<void>, onDispatched?: () => void): Promise<unknown> {
   return mutex(uid, id).runExclusive(async () => {
     if (signal?.aborted) throw new Error('email_cancelled');
     let inst = registry.load(uid).connections[id];
@@ -126,18 +127,30 @@ export async function callEmail(uid: string, id: string, name: string, args: Rec
     if (!connections.get(key(uid, id))?.isConnected) inst = await verify(uid, id);
     const conn = connections.get(key(uid, id));
     if (!conn || inst.status.kind !== 'connected') throw new Error('email_not_connected');
+    await beforeDispatch?.();
+    signal?.throwIfAborted();
+    if (!conn.isConnected) throw new Error('email_not_connected');
     try {
-      const result = await conn.callTool(name, args, { signal }) as { isError?: boolean; content?: Array<{ text?: string }> };
+      const result = await dispatchWithUnconfirmedOutcome(() => conn.callTool(name, args, { signal }), onDispatched) as { isError?: boolean; content?: Array<{ text?: string }> };
       if (result.isError) {
         const code = emailErrorCode(result.content?.[0]?.text);
         if (['email_connection_failed', 'email_auth_failed', 'email_tls_failed'].includes(code)) throw new Error(code);
       }
       return result;
     } catch (err) {
-      await close(uid, id);
       const code = signal?.aborted ? 'email_cancelled' : emailErrorCode(err);
-      if (!signal?.aborted) await registry.update(uid, id, cur => ({ ...cur, tools_cache: [],
-        status: { kind: 'error', message: code, at: Date.now() }, updated_at: new Date().toISOString() }));
+      try {
+        await close(uid, id);
+        if (!signal?.aborted) await registry.update(uid, id, cur => ({ ...cur, tools_cache: [],
+          status: { kind: 'error', message: code, at: Date.now() }, updated_at: new Date().toISOString() }));
+      } catch (cleanupError) {
+        // Repair failure cannot turn a lost response into a confirmed error.
+        if (!(err instanceof ToolExecutionUnconfirmedError)) throw cleanupError;
+      }
+      if (err instanceof ToolExecutionUnconfirmedError) {
+        err.message = code;
+        throw err;
+      }
       throw new Error(code);
     }
   });

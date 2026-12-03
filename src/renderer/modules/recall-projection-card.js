@@ -108,56 +108,34 @@
 
   // ── 引用行（原 conversation.js 记忆卡的内容行，随两卡合并迁入本文件）──────
 
-  /** 类型枚举 = candidate-service.ts::AbilityAssetType（IPC recall.candidates.save
-   *  同集校验）。fact 的措辞与资产页 cognition.asset_category_fact（事实与知识）
-   *  同词，不另造第三种叫法。 */
-  function _citationTypeLabel(type) {
-    const normalized = String(type || '').trim().toLowerCase();
-    const key = normalized === 'cognition' ? 'chat.recall.type_cognition'
-      : normalized === 'personal' ? 'chat.recall.type_personal'
-      : normalized === 'rule' ? 'chat.recall.type_rule'
-      : normalized === 'template' ? 'chat.recall.type_template'
-      : normalized === 'skill_method' ? 'chat.recall.type_skill_method'
-      : normalized === 'fact' ? 'chat.recall.type_fact'
-      : '';
-    if (!key) return String(type || '').trim();
-    const value = typeof t === 'function' ? t(key) : key;
-    return value && value !== key ? value : normalized === 'cognition' ? '认知' : String(type || '').trim();
-  }
-
-  /** 范围有两套取值：现行契约五枚（prompts/recall_candidate_contract.md：
-   *  general | report | code | review | product）与历史值（global/project/agent/
-   *  personal——含 transcript 纠错流程仍在写的 'personal'）。契约五枚直接复用
-   *  整理表单的 cognition.capture.scope_* 词条（与 review-candidate.js 的
-   *  candidateScopeField/A7 同源，三处同词）；历史值沿用本卡旧键做存量容错。 */
-  function _citationScopeLabel(scope) {
-    const normalized = String(scope || '').trim().toLowerCase();
-    const keys = {
-      general: 'cognition.capture.scope_general',
-      report: 'cognition.capture.scope_report',
-      code: 'cognition.capture.scope_code',
-      review: 'cognition.capture.scope_review',
-      product: 'cognition.capture.scope_product',
-      global: 'chat.recall.scope_global',
-      project: 'chat.recall.scope_project',
-      agent: 'chat.recall.scope_agent',
-      personal: 'chat.recall.scope_personal',
-    };
-    const key = Object.prototype.hasOwnProperty.call(keys, normalized) ? keys[normalized] : '';
-    if (!key) return String(scope || '').trim();
-    const value = typeof t === 'function' ? t(key) : key;
-    return value && value !== key ? value : String(scope || '').trim();
-  }
-
-  function _assetLinkButton(title, assetId, className) {
+  function _assetLinkButton(title, assetId, className, home, targetId) {
+    const attrs = { 'data-asset-citation': assetId };
+    if (home) attrs['data-citation-home'] = home;
+    if (targetId) attrs['data-citation-target'] = targetId;
     if (typeof window.uiButton !== 'function') return `<strong>${_escape(title)}</strong>`;
     return window.uiButton({
       label: title,
       role: 'ghost',
       size: 'sm',
       className,
-      attrs: { 'data-asset-citation': assetId },
+      attrs,
     });
+  }
+
+  /** 两家标签：有 home/homeKind 用它，旧记录/旧消息才走未归属兜底。 */
+  function _homeLabelOf(asset) {
+    const home = String(asset?.home || '');
+    if (home === 'skill') return 'SKILL';
+    if (home === 'ontology') {
+      const kind = String(asset?.homeKind || '');
+      if (kind === 'rule') return _label('cognition.home_ontology_rule', '本体·规则');
+      if (kind === 'bundle') return _label('cognition.home_ontology_bundle', '本体·模板包');
+      return _label('cognition.home_ontology_assertion', '本体·陈述');
+    }
+    return '';
+  }
+  function _unresolvedHomeLabel() {
+    return _label('cognition.home_unresolved', '未归属');
   }
 
   /** 逐行反馈：反馈对象是用户看得见、评得出的具体资产，
@@ -184,12 +162,19 @@
     const assetId = String(citation?.asset_id || '');
     const title = String(citation?.title || '').trim();
     if (!assetId || !title) return '';
+    // 两家世界：能解析归属的行用新家类别（本体·规则 / SKILL），不再显示旧资产
+    // 类型与旧作用域；解析不到的（未迁移/已删除）保留原文案。
+    const home = String(citation?.home || '');
+    const homeLabel = String(citation?.home_label || '')
+      || _homeLabelOf({ home, homeKind: citation?.home_kind })
+      || _unresolvedHomeLabel();
     const meta = [
-      _citationTypeLabel(citation.type),
-      _citationScopeLabel(citation.scope),
-      showInjectedMark ? _label('chat.recall.memory_card_injected', '已进入模型上下文') : '',
+      homeLabel,
+      showInjectedMark ? _label('chat.recall.memory_card_injected', '已关联') : '',
     ].filter(Boolean).join(' · ');
-    return `<div class="chat-recall-citation is-injected" data-recall-asset-id="${_escape(assetId)}">${_assetLinkButton(title, assetId, 'chat-recall-citation-open')}${meta ? `<span>${_escape(meta)}</span>` : ''}${_rowFeedbackHtml(assetId, feedbackAssetIds?.has(assetId))}</div>`;
+    const shownTitle = String(citation?.home_title || title);
+    const targetId = home === 'skill' ? String(citation?.home_id || citation?.skill_id || assetId) : assetId;
+    return `<div class="chat-recall-citation is-injected" data-recall-asset-id="${_escape(assetId)}">${_assetLinkButton(shownTitle, assetId, 'chat-recall-citation-open', home, targetId)}${meta ? `<span>${_escape(meta)}</span>` : ''}${_rowFeedbackHtml(assetId, feedbackAssetIds?.has(assetId))}</div>`;
   }
 
   /** 投影选中的资产行（projection.assetSummaries）。若没有对应注入回执，
@@ -204,8 +189,9 @@
       asset?.status && asset.status !== 'active' ? _assetStatusLabel(asset.status) : '',
       asset?.recommendedAction ? _assetRecommendationLabel(asset.recommendedAction) : '',
     ].filter(Boolean).join(' · ');
-    // 投影行与已带入行使用同一套本地化资产信息词表。
-    const meta = [_citationTypeLabel(asset?.type), _citationScopeLabel(asset?.scope), shownVersion ? `v${shownVersion}` : ''].filter(Boolean).join(' · ');
+    // 投影行与已带入行使用同一套两家词表；解析不到才显示未归属。
+    const home = String(asset?.home || '');
+    const meta = [_homeLabelOf(asset) || _unresolvedHomeLabel(), shownVersion ? `v${shownVersion}` : ''].filter(Boolean).join(' · ');
     // 版本钉住是有意的（不在用户背后换掉他确认过的内容），所以这里只告知，
     // 不提供"就地升到新版"——已确认投影不可再改，新版本要靠下次重新选择。
     const stale = asset?.stale
@@ -216,7 +202,8 @@
         ))}</span>`
       : '';
     const selectionStatus = _label('chat.recall.memory_card_selected_unverified', '已选中 · 带入状态未确认');
-    return `<div class="chat-recall-citation" data-recall-projection-asset="${_escape(id)}">${_assetLinkButton(title, id, 'chat-recall-citation-open')}${meta ? `<span>${_escape(meta)}${governance ? ` · ${_escape(governance)}` : ''}</span>` : ''}<small>${_escape(selectionStatus)}</small>${stale}</div>`;
+    const targetId = home === 'skill' ? String(asset?.homeId || asset?.skillId || id) : id;
+    return `<div class="chat-recall-citation" data-recall-projection-asset="${_escape(id)}">${_assetLinkButton(String(asset?.homeTitle || title), id, 'chat-recall-citation-open', home, targetId)}${meta ? `<span>${_escape(meta)}${governance ? ` · ${_escape(governance)}` : ''}</span>` : ''}<small>${_escape(selectionStatus)}</small>${stale}</div>`;
   }
 
   /** 「本轮未带入」行（US-604 AC4/AC7）：发送前重检被拦不再静默——灰显并说明
@@ -281,14 +268,14 @@
     const summaryLine = card
       ? [
           _label('chat.recall.memory_card_selected', '投影已选中 {n} 条', { n: String(Number(card.totalAssetCount ?? assets.length)) }),
-          _label('chat.recall.memory_card_brought', '已进入模型上下文 {n} 条', { n: String(injectedList.length) }),
+          _label('chat.recall.memory_card_brought', '关联 {n} 条', { n: String(injectedList.length) }),
           omittedCount > 0 ? _label('chat.recall.memory_card_omitted', '省略 {n} 条', { n: String(omittedCount) }) : '',
           hasModelLedger
             ? _label('chat.recall.memory_card_model_picked', '其中模型挑 {n} 条', { n: String(card.modelSelectedCount ?? modelIds.length) })
             : '',
         ].filter(Boolean).join(' · ')
       : injectedList.length > 0
-        ? _label('chat.recall.memory_card_brought', '已进入模型上下文 {n} 条', { n: String(injectedList.length) })
+        ? _label('chat.recall.memory_card_brought', '关联 {n} 条', { n: String(injectedList.length) })
         : '';
     // 行内「已进入模型上下文」标注只在混排（存在未带入的选中行）时提供。
     const hasUnverifiedSelection = card
@@ -337,7 +324,7 @@
     return `<div class="chat-recall-citations-head" role="button" tabindex="0" aria-expanded="${collapsed ? 'false' : 'true'}">
         ${_headIconHtml('brain-circuit', 'chat-recall-citations-icon')}
         <div class="chat-recall-citations-title">
-          <strong>${_escape(_label('chat.recall.memory_card_title', card ? '本轮资产检索与带入状态' : '本轮带入上下文的资产'))}</strong>
+          <strong>${_escape(_label('chat.recall.memory_card_title', '本次关联的知识'))}</strong>
         </div>
         ${badge ? `<span class="chat-recall-projection-badge">${_escape(badge)}</span>` : ''}
         ${statusLabel ? `<span class="chat-recall-projection-status">${_escape(statusLabel)}</span>` : ''}

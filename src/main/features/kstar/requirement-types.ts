@@ -57,6 +57,8 @@ export interface KstarRequirementPrmReview {
   actionDelta?: ActionDeltaDetail;
   resultDelta?: ResultDeltaDetail;
   evidenceRefs: CognitionSourceRef[];
+  /** 评审来源：用户判定优先于证据推断（R04）；存量记录可能缺失。 */
+  source?: 'user_feedback' | 'completion_evidence';
 }
 
 export interface KstarTaskRecord extends KstarJsonRecord {
@@ -67,7 +69,7 @@ export interface KstarTaskRecord extends KstarJsonRecord {
   status: KstarTaskPhase;
   requirementIds: string[];
   currentRequirementId?: string;
-  closeReason?: 'user_complete' | 'topic_switch' | 'aborted';
+  closeReason?: 'user_complete' | 'topic_switch' | 'aborted' | 'auto_close' | 'model_finish';
   aggregateReviewId?: string;
   candidateRunId?: string;
   /** Durable bridge to the CogSeed backend task, when this requirement uses it. */
@@ -102,6 +104,7 @@ export interface KstarRequirementRecord extends KstarJsonRecord {
   wakeRequestId?: string;
   /** Commander-submitted terminal evidence via kstar_control.finish/abandon. */
   completionEvidence?: KstarCompletionEvidence;
+  closeReason?: 'user_complete' | 'topic_switch' | 'aborted' | 'auto_close' | 'model_finish';
   prmReview?: KstarRequirementPrmReview;
   aar?: KstarAfterActionReview;
   closedAt?: string;
@@ -109,11 +112,30 @@ export interface KstarRequirementRecord extends KstarJsonRecord {
   updatedAt: string;
 }
 
+export interface KstarEvidenceItem {
+  /** artifact=产物/写回执；reply_excerpt=最终回复里可定位的片段；check=通过的检查；general=其它旁证。 */
+  kind: 'artifact' | 'reply_excerpt' | 'check' | 'general';
+  text: string;
+}
+
+export interface KstarForecastCheckItem {
+  signal: string;
+  verdict: 'met' | 'not_met' | 'unknown';
+  evidence?: string;
+}
+
+export interface KstarForecastCheck {
+  verdict: 'met' | 'not_met' | 'unknown' | 'partial';
+  items: KstarForecastCheckItem[];
+}
+
 export interface KstarCompletionEvidence {
-  finalStatus?: 'completed' | 'failed' | 'cancelled' | 'timed_out';
+  finalStatus?: 'completed' | 'failed' | 'cancelled' | 'timed_out' | 'waiting_confirmation';
   finalText?: string;
   producedFiles: string[];
   acceptanceEvidence: string[];
+  evidenceItems?: KstarEvidenceItem[];
+  forecastCheck?: KstarForecastCheck;
   closeReason?: string;
 }
 
@@ -130,29 +152,20 @@ export interface KstarProjectionDecisionMarker {
  * Routing-decision kinds — the single source of truth.
  *
  * The type below is derived from this array and `normalizeRoutingDecisions`
- * filters against it, so a kind can no longer exist in the type while being
- * dropped by the store. That divergence is exactly how `answer_confirmation`
- * silently failed to persist when it was added: the array is checked on both
- * write and read.
+ * filters against it on both write and read: a kind absent from the array is
+ * dropped on the way to disk and never reaches the trace.
  *
- * `trivial` and `dispatch_auto` were removed rather than kept as legacy: no
- * commit in this repository's history ever wrote them, so no persisted record
- * can contain them. (`obviously_trivial` below is the live gate, named after
- * `isObviouslyTrivial`; it is not a revival of that dead `trivial` string.)
- *
- * The two silent gates were added last: `obviously_trivial` short-circuited
- * with no record and no log at all, and `routing_unavailable` (no configured
- * model) was logged but never persisted. Without them the gate distribution
- * was not countable — only the gates that happened to log could be seen.
+ * Only the live model-tool kinds remain. The retired host gates
+ * (`closing_intent` / `obviously_trivial` / `answer_confirmation` /
+ * `explicit_continuation`) and the removed host judge kinds (`model_judged` /
+ * `routing_failed` / `routing_unavailable`) have no writer left in this
+ * repository, so historical records carrying them are dropped on read
+ * instead of being kept parseable forever.
  */
 export const KSTAR_ROUTING_KINDS = [
-  'closing_intent',
-  'obviously_trivial',
-  'answer_confirmation',
-  'explicit_continuation',
-  'model_judged',
-  'routing_failed',
-  'routing_unavailable',
+  'model_tool_open',
+  'model_tool_finish',
+  'model_tool_abandon',
 ] as const;
 
 export type KstarRoutingKind = (typeof KSTAR_ROUTING_KINDS)[number];
@@ -170,6 +183,9 @@ export interface KstarConversationTaskStateRecord extends KstarJsonRecord {
   schemaVersion: 1;
   conversationId: string;
   currentTaskId?: string;
+  /** Execution loop pinned for this conversation's runs (D10). Absent = legacy.
+   * Written by the host only; a run never changes route mid-flight. */
+  executionRoute?: 'legacy' | 'joint-v1';
   currentRequirementId?: string;
   requirementJustClosed?: string;
   taskComplete: boolean;

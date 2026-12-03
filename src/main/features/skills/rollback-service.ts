@@ -1,4 +1,4 @@
-import { getCustomSkill, writeSkillFileForEdit } from '../skills';
+import { getCustomSkillForUser, writeSkillFileForEdit } from '../skills';
 import { refreshBindingsForSkill } from '../recall/skill-binding-service';
 import { applySkillTreeVersion } from './version-mutation-service';
 import {
@@ -55,7 +55,7 @@ export async function rollbackSkillToVersion(
   // selected historical record; it creates a new current record instead.
   const fullTarget = target as SkillVersionRecord;
   if (Array.isArray(fullTarget.files) && fullTarget.rollbackScope === 'full_tree') {
-    const currentSkill = await getCustomSkill(skillId);
+    const currentSkill = await getCustomSkillForUser(uid, skillId);
     if (!currentSkill?.dir) throw new Error('skill is not installed');
     let current = await captureSkillTree(currentSkill.dir);
     let currentRevisionId = (versions[0] as { revisionId?: string } | undefined)?.revisionId;
@@ -126,7 +126,7 @@ export async function rollbackSkillToVersion(
     || input.appendVersionFn !== undefined
     || input.listVersionsFn !== undefined;
   if (!hasInjectedLegacySeam && typeof target.content === 'string') {
-    const currentSkill = await getCustomSkill(skillId);
+    const currentSkill = await getCustomSkillForUser(uid, skillId);
     if (!currentSkill?.dir) throw new Error('skill is not installed');
     const current = await captureSkillTree(currentSkill.dir);
     const files = current.files.map((file) => (

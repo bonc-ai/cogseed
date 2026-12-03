@@ -31,6 +31,7 @@ vi.mock('../../../../src/main/features/p3394_bridge/external-gateways', () => ({
 }));
 
 import { runP3394GatewayTurn } from '../../../../src/main/features/p3394_bridge/p3394-gateway-turn';
+import { gatewayFailureMessageKey } from '../../../../src/main/features/p3394_bridge/gateway-failure-copy';
 
 const baseInput = {
   uid: 'user-1',
@@ -334,5 +335,16 @@ describe('P3394 gateway turn runner', () => {
     const result = await runP3394GatewayTurn({ ...baseInput });
     expect(result.error).toBeUndefined();
     expect(result.text).toContain('[p3394_gateway_error]');
+  });
+
+  // 2026-10-30 真机：dsh 跑满 8 分钟被网关 SIGTERM（`p3394_agent_timeout`），
+  // 界面却提示「请确认对应 CLI 已登录」——把人赶去排查一个没坏的东西。
+  it('tells a deadline cutoff apart from a crashed run', () => {
+    expect(gatewayFailureMessageKey('p3394_agent_timeout')).toBe('cli_agent.timeout_detail');
+    expect(gatewayFailureMessageKey('p3394_sscli_timeout')).toBe('cli_agent.timeout_detail');
+    expect(gatewayFailureMessageKey('p3394_reply_timeout')).toBe('cli_agent.timeout_detail');
+    expect(gatewayFailureMessageKey('spawn workbuddy ENOENT')).toBe('cli_agent.run_failed_detail');
+    expect(gatewayFailureMessageKey('Unexpected model version')).toBe('cli_agent.run_failed_detail');
+    expect(gatewayFailureMessageKey(undefined)).toBe('cli_agent.run_failed_detail');
   });
 });

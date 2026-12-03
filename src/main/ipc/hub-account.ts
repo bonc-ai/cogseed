@@ -3,6 +3,9 @@
  * `window.cogseed.invoke('hub-account.*', payload)`.
  *
  *   hub-account.status         → { status }              (renderer-safe snapshot, no tokens)
+ *   hub-account.snapshot       → { status, session, me, devices, consents, errors }
+ *                                (one account-page read; per-section failures stay
+ *                                 distinguishable from a genuinely empty list)
  *   hub-account.start_login    → { started, authorize_url }
  *   hub-account.logout         → { signed_out }
  *   hub-account.me             → { me }
@@ -21,7 +24,7 @@
  * forwards `code` + message to the renderer.
  */
 import * as hubAccount from '../features/hub_account';
-import { HubApiError } from '../features/hub_account';
+import { HubApiError, isTerminalHubAuthCode } from '../features/hub_account';
 import { assertHubAccountReleaseEnabled, isHubAccountReleaseEnabled } from '../features/hub_account/gate';
 import { broadcastHubStateChanged } from '../features/hub_account/account-events';
 import { createLogger } from '../logger';
@@ -37,6 +40,26 @@ function requireReleaseGate(): void {
   assertHubAccountReleaseEnabled();
 }
 
+/** Renderer-safe call failure: the Hub error code plus its message, never tokens. */
+interface HubCallError {
+  code: string;
+  message: string;
+}
+
+function toHubCallError(error: unknown): HubCallError {
+  const record = error && typeof error === 'object' ? (error as { code?: unknown }) : null;
+  const code = typeof record?.code === 'string' && record.code ? record.code : 'HUB_UNKNOWN_ERROR';
+  return { code, message: error instanceof Error ? error.message : String(error || '') };
+}
+
+function settledValue<T>(result: PromiseSettledResult<T>): T | null {
+  return result.status === 'fulfilled' ? result.value : null;
+}
+
+function firstSettledError(result: PromiseSettledResult<unknown>): HubCallError | null {
+  return result.status === 'rejected' ? toHubCallError(result.reason) : null;
+}
+
 export const invokeHandlers = {
   'hub-account.status': async (_payload: unknown, ctx: { userId: string }) => ({
     // release_enabled 由本地发布 Gate 判定（渲染端据此决定展示登录卡还是关闭提示）；
@@ -46,6 +69,57 @@ export const invokeHandlers = {
       release_enabled: isHubAccountReleaseEnabled(),
     },
   }),
+
+  // 账号页的一次性快照：状态 + 身份 + 设备 + 授权 + 每段的失败原因。
+  //
+  // 拆成四次调用时渲染端拿不到「这一段是空还是读失败」，只能把失败画成空列表；
+  // 刷新令牌被服务端吊销后，页面仍显示「已登录」，设备/授权却永远是空的，
+  // 用户既看不出原因也没有恢复入口。这里把四段合成一次读取，并显式区分
+  // active / invalid（本地有会话、服务端不认）/ signed_out / gate。
+  'hub-account.snapshot': async (_payload: unknown, ctx: { userId: string }) => {
+    const status = {
+      ...(await hubAccount.getHubStatus(ctx.userId)),
+      release_enabled: isHubAccountReleaseEnabled(),
+    };
+    if (!status.release_enabled) {
+      return { status, session: 'gate', me: null, devices: null, consents: null, errors: {} };
+    }
+    if (!status.signed_in) {
+      return { status, session: 'signed_out', me: null, devices: null, consents: null, errors: {} };
+    }
+
+    const [meResult, devicesResult, consentsResult] = await Promise.allSettled([
+      hubAccount.getAccountMe(ctx.userId),
+      hubAccount.listDevices(ctx.userId),
+      hubAccount.listConsents(ctx.userId),
+    ]);
+
+    const errors: Record<string, HubCallError> = {};
+    const meError = firstSettledError(meResult);
+    if (meError) errors.me = meError;
+    const devicesError = firstSettledError(devicesResult);
+    if (devicesError) errors.devices = devicesError;
+    const consentsError = firstSettledError(consentsResult);
+    if (consentsError) errors.consents = consentsError;
+
+    const codes = Object.values(errors).map((entry) => entry.code);
+    // 终端刷新令牌错误：本地还留着会话，服务端已经不认了 → 只能重新登录。
+    // AUTH_REQUIRED：本地会话也没了 → 按未登录处理，让页面回到登录卡。
+    const session = codes.some((code) => isTerminalHubAuthCode(code))
+      ? 'invalid'
+      : codes.includes('AUTH_REQUIRED')
+        ? 'signed_out'
+        : 'active';
+
+    return {
+      status,
+      session,
+      me: settledValue(meResult),
+      devices: settledValue(devicesResult),
+      consents: settledValue(consentsResult),
+      errors,
+    };
+  },
 
   'hub-account.start_login': async (_payload: unknown, ctx: { userId: string }) => {
     requireReleaseGate();

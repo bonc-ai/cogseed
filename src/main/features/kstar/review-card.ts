@@ -56,7 +56,8 @@ export function buildKstarReviewCard(review: KstarReviewRecord): KstarReviewCard
 }
 
 export function reviewCardText(review: KstarReviewRecord): string {
-  const expected = bounded(review.expectedResult, 600);
+  // 系统推断的预期不进消息正文：不把系统的猜测摆成用户说过的话。
+  const expected = deriveExpectedSource(review) === 'user' ? bounded(review.expectedResult, 600) : '';
   const actual = bounded(review.actualResult, 600);
   return [
     t('kstar.review.confirm_prompt'),

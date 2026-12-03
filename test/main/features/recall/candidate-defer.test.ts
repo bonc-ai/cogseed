@@ -26,7 +26,7 @@ async function fixture() {
   const candidate = await createNightlyCandidateFixture('activity-user', {
     judgment: '每次项目周报按本周进展、风险与下周计划组织，并为每项行动标注负责人。',
     summary: '项目周报组织模板', value: '让后续周报保持一致的结构和可追踪的行动责任。',
-    suggestedType: 'template', suggestedScope: '项目周报', sourceRefs: [],
+    suggestedType: 'template', suggestedScope: '项目周报', proposalTarget: 'skill', sourceRefs: [],
   });
   return { candidates, deferRecallCandidate, candidate };
 }

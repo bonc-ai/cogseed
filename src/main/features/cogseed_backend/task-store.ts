@@ -4,6 +4,7 @@ import * as path from 'node:path';
 import { genId12, nowIso, safeId, writeJson } from '../../storage';
 import { appendCogSeedTaskEvent, readCogSeedTaskEvents } from './event-store';
 import { fileEditLock } from '../../util/locks';
+import { parseMilestones } from './milestone-evidence';
 import {
   assertCogSeedRequestId,
   assertCogSeedAgentId,
@@ -41,7 +42,8 @@ import {
 } from '../marketplace/version-store';
 import { readDisabledSets } from '../component_enabled';
 import { isContentDisabled } from '../marketplace/installed-version';
-import { cogSeedRequestFingerprint } from './request-fingerprint';
+import { canonicalCogSeedRequestJson, cogSeedRequestFingerprint } from './request-fingerprint';
+import { parseHostAcceptance } from '../kstar/execution-contract';
 
 const COGSEED_TASK_STATUSES = new Set<string>([
   'planned',
@@ -76,6 +78,12 @@ export interface CreateCogSeedTaskInput {
   conversationId?: string;
   agentId?: string;
   executionKind?: 'cogseed-native' | 'local-cli' | 'group-chat';
+  /** Host-pinned KSTAR execution loop; absent means `legacy`. */
+  executionRoute?: 'legacy' | 'joint-v1';
+  /** Host-defined acceptance assertions; the model cannot supply these. */
+  acceptance?: unknown[];
+  /** Host-defined milestone evidence declarations (D08/WP8). */
+  milestones?: Array<{ id: string; goal: string; requiredEvidence: string[] }>;
   groupChatRunId?: string;
   groupChatTurnId?: string;
   groupChatSourceMessageId?: string;
@@ -238,6 +246,20 @@ function validateTask(userId: string, value: unknown, expectedTaskId?: string): 
   if (row.kstarRequirementId !== undefined && (typeof row.kstarRequirementId !== 'string' || !safeId(row.kstarRequirementId))) throw new Error('malformed CogSeed task');
   if (row.kstarProjectionId !== undefined && (typeof row.kstarProjectionId !== 'string' || !safeId(row.kstarProjectionId))) throw new Error('malformed CogSeed task');
   if (row.kstarForecastId !== undefined && (typeof row.kstarForecastId !== 'string' || !safeId(row.kstarForecastId))) throw new Error('malformed CogSeed task');
+  if (row.formationCapture !== undefined) {
+    const capture = row.formationCapture as Record<string, unknown>;
+    if (!capture || typeof capture !== 'object' || Array.isArray(capture)
+      || typeof capture.requestId !== 'string'
+      || (capture.requestId !== row.requestId && capture.requestId !== row.lastResumeRequestId)
+      || typeof capture.status !== 'string' || !['pending', 'built', 'held', 'failed', 'no_instance'].includes(capture.status)
+      || !Array.isArray(capture.reasons) || capture.reasons.length > 64
+      || capture.reasons.some(reason => typeof reason !== 'string' || reason.length > 120 || !/^[a-z][a-z0-9_]*$/.test(reason))
+      || (capture.referenceId !== undefined && (typeof capture.referenceId !== 'string'
+        || !capture.referenceId.startsWith('fref:') || !capture.referenceId.slice(5).trim() || capture.referenceId.length > 4096))
+      || (capture.status === 'built' && capture.referenceId === undefined)) {
+      throw new Error('malformed CogSeed formation capture');
+    }
+  }
   if (row.conversationId !== undefined) assertCogSeedConversationId(String(row.conversationId));
   if (row.agentId !== undefined) assertCogSeedAgentId(String(row.agentId));
   if (row.abilityAssetIds !== undefined) {
@@ -338,6 +360,26 @@ function validateTask(userId: string, value: unknown, expectedTaskId?: string): 
   if (typeof row.task !== 'string' || typeof row.status !== 'string' || !COGSEED_TASK_STATUSES.has(row.status)
     || typeof row.createdAt !== 'string' || typeof row.updatedAt !== 'string') {
     throw new Error('malformed CogSeed task');
+  }
+  // Optional receipt extension keeps schema v1 records intact. Only new receipt
+  // fields are bounded/validated; legacy milestones are not rewritten on read.
+  if (Array.isArray(row.milestones)) {
+    for (const item of row.milestones) {
+      const milestone = item as Record<string, unknown>;
+      if (!milestone || milestone.receipts === undefined) continue;
+      if (!Array.isArray(milestone.receipts) || milestone.receipts.length > 8) throw new Error('malformed CogSeed milestone receipts');
+      const seen = new Set<string>();
+      for (const receipt of milestone.receipts) {
+        if (!receipt || typeof receipt !== 'object' || Array.isArray(receipt)
+          || !['file', 'join'].includes(receipt.kind)
+          || ['evidenceId', 'taskId', 'runtimeSessionId', 'workingDir', 'version'].some(key => typeof receipt[key] !== 'string' || receipt[key].length > 4096)
+          || seen.has(receipt.evidenceId)
+          || (receipt.realPath !== undefined && (typeof receipt.realPath !== 'string' || receipt.realPath.length > 4096))) {
+          throw new Error('malformed CogSeed milestone receipts');
+        }
+        seen.add(receipt.evidenceId);
+      }
+    }
   }
   return row as unknown as CogSeedTaskRecord;
 }
@@ -903,6 +945,20 @@ export async function createCogSeedTask(userId: string, input: CreateCogSeedTask
   const requestId = assertCogSeedRequestId(String(input.requestId || ''));
   const task = String(input.task || '').trim();
   if (!task) throw new Error('CogSeed task is required');
+  // Validate before creating sessions, claims or task records. All criteria
+  // must survive persistence unchanged; silently slicing weakens the gate.
+  const acceptance = parseHostAcceptance(input.acceptance);
+  const milestones = parseMilestones(input.milestones);
+  // Older fingerprints did not include executionRoute/acceptance. Compare
+  // persisted contracts separately so old identical replays still work, but
+  // the same request cannot silently acquire different completion criteria.
+  const assertSameExecutionContract = (existing: CogSeedTaskRecord): void => {
+    if ((input.executionRoute !== undefined && input.executionRoute !== (existing.executionRoute ?? 'legacy'))
+      || canonicalCogSeedRequestJson(parseHostAcceptance(existing.acceptance)) !== canonicalCogSeedRequestJson(acceptance)
+      || canonicalCogSeedRequestJson((existing.milestones ?? []).map(({ id, goal, requiredEvidence }) => ({ id, goal, requiredEvidence }))) !== canonicalCogSeedRequestJson(milestones)) {
+      throw new Error('CogSeed request ID execution contract conflict');
+    }
+  };
   if (input.executionKind === 'local-cli' && !String(input.localCli?.cli || '').trim()) {
     throw new Error('CogSeed local CLI configuration is required');
   }
@@ -954,6 +1010,7 @@ export async function createCogSeedTask(userId: string, input: CreateCogSeedTask
       if (!claim.requestFingerprint && existing.requestFingerprint) {
         await writeJson(claimFile, requestClaimForTask(userId, existing, existing.requestFingerprint));
       }
+      assertSameExecutionContract(existing);
       await repairTaskCreationArtifacts(userId, existing);
       return { task: existing, created: false };
     } catch (error) {
@@ -969,6 +1026,7 @@ export async function createCogSeedTask(userId: string, input: CreateCogSeedTask
     }
     if (orphaned.length === 1) {
       const existing = orphaned[0];
+      assertSameExecutionContract(existing);
       if (!existing.requestFingerprint) {
         throw new Error('CogSeed orphan task request fingerprint is unavailable');
       }
@@ -1039,6 +1097,9 @@ export async function createCogSeedTask(userId: string, input: CreateCogSeedTask
       ...(requestedConversationId ? { conversationId: requestedConversationId } : {}),
       ...(requestedAgentId ? { agentId: requestedAgentId } : {}),
       ...(input.executionKind ? { executionKind: input.executionKind } : {}),
+      ...(input.executionRoute ? { executionRoute: input.executionRoute } : {}),
+      ...(acceptance.length ? { acceptance } : {}),
+      ...(milestones.length ? { milestones } : {}),
       ...(initialStatus === 'planned'
         ? { resultDeliveryState: 'not-applicable' as const }
         : requestedConversationId && requestedAgentId && input.executionKind !== 'group-chat'

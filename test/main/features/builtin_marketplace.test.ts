@@ -290,6 +290,85 @@ describe('builtin marketplace seed', () => {
     });
   });
 
+  it('does not treat a packaged prerelease as newer than the same release already installed', async () => {
+    // Regression: the packaged-overlay comparator used to tokenize `-review` and read
+    // `0.2.0-review.1` as NEWER than `0.2.0`, so a review build overwrote a published
+    // release and a clean version could never supersede it.
+    writeBuiltinAgent(TEST_AGENT_ID, {
+      agent_id: TEST_AGENT_ID,
+      version: '0.2.0',
+      name: 'Writer',
+      description: 'Writes things',
+      category: 'general',
+      workflow: 'Published release.',
+      updated_at: '2026-01-01T00:00:00Z',
+    });
+
+    const seed = await import('../../../src/main/features/builtin_marketplace');
+    const paths = await import('../../../src/main/paths');
+    await seed.seedBuiltinMarketplaceForUser('u1');
+
+    writeBuiltinAgent(TEST_AGENT_ID, {
+      agent_id: TEST_AGENT_ID,
+      version: '0.2.0-review.1',
+      name: 'Writer',
+      description: 'Writes things',
+      category: 'general',
+      workflow: 'Review build.',
+      updated_at: '2026-01-02T00:00:00Z',
+    });
+
+    await expect(seed.seedBuiltinMarketplaceForUser('u1')).resolves.toMatchObject({
+      seeded_agents: 0,
+      manifest_agents: 0,
+    });
+
+    const agentJson = JSON.parse(fs.readFileSync(
+      path.join(paths.userMarketplaceAgentDir('u1', TEST_AGENT_ID), 'agent.json'),
+      'utf8',
+    ));
+    expect(agentJson.version).toBe('0.2.0');
+    expect(agentJson.workflow).toBe('Published release.');
+  });
+
+  it('refreshes an installed prerelease when the packaged patch is numerically higher', async () => {
+    writeBuiltinAgent(TEST_AGENT_ID, {
+      agent_id: TEST_AGENT_ID,
+      version: '0.2.0-review.1',
+      name: 'Writer',
+      description: 'Writes things',
+      category: 'general',
+      workflow: 'Review build.',
+      updated_at: '2026-01-01T00:00:00Z',
+    });
+
+    const seed = await import('../../../src/main/features/builtin_marketplace');
+    const paths = await import('../../../src/main/paths');
+    await seed.seedBuiltinMarketplaceForUser('u1');
+
+    writeBuiltinAgent(TEST_AGENT_ID, {
+      agent_id: TEST_AGENT_ID,
+      version: '0.2.1',
+      name: 'Writer',
+      description: 'Writes things',
+      category: 'general',
+      workflow: 'Renumbered release.',
+      updated_at: '2026-01-02T00:00:00Z',
+    });
+
+    await expect(seed.seedBuiltinMarketplaceForUser('u1')).resolves.toMatchObject({
+      seeded_agents: 1,
+      manifest_agents: 0,
+    });
+
+    const agentJson = JSON.parse(fs.readFileSync(
+      path.join(paths.userMarketplaceAgentDir('u1', TEST_AGENT_ID), 'agent.json'),
+      'utf8',
+    ));
+    expect(agentJson.version).toBe('0.2.1');
+    expect(agentJson.workflow).toBe('Renumbered release.');
+  });
+
   it('refreshes builtin agent content when version is equal but packaged updated_at is newer', async () => {
     writeBuiltinAgent(TEST_AGENT_ID, {
       agent_id: TEST_AGENT_ID,
