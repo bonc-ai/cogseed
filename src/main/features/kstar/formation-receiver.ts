@@ -94,7 +94,8 @@ async function readLedger(userId: string, day: string): Promise<IntakeLedger | n
 }
 async function syncLedger(userId: string, day: string): Promise<void> {
   const file = ledgerFile(userId, day);
-  const handle = await fs.open(file, 'r');
+  // Windows rejects fsync on a read-only handle (EPERM), so open for write.
+  const handle = await fs.open(file, 'r+');
   try { await handle.sync(); } finally { await handle.close(); }
   // Windows cannot open/sync directories with this API. POSIX also syncs the
   // parent of the new intake directory so first-publication mkdir is durable.

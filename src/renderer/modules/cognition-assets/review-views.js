@@ -926,14 +926,25 @@
           activityEditors.delete(id);
         }
         NS.notify();
-        const restoreFocus = () => {
+        // notify 先替换详情 DOM，页面焦点恢复再落一次；等两帧确保编辑/阅读切换的焦点已定。
+        // 编辑卡（尤其宽布局的侧栏）可能还要晚一帧才挂上，焦点没落到位就再试；
+        // 否则焦点会停在被替换掉的按钮上，用户拿到的不是要编辑的字段。
+        const restoreFocus = (attempt = 0) => {
           const detail = document.querySelector?.('.ca-activity-detail');
           const body = detail?.querySelector('.ca-activity-detail-body');
           if (body) body.scrollTop = act === 'activity-edit' ? 0 : activityReadingPositions.get(id) || 0;
-          detail?.querySelector(act === 'activity-edit' ? candidate.proposalTarget === 'ontology' ? '[data-f="judgment"]' : '[data-f]' : '[data-act="activity-edit"]')?.focus({ preventScroll: act !== 'activity-edit' });
+          const target = detail?.querySelector(act === 'activity-edit' ? candidate.proposalTarget === 'ontology' ? '[data-f="judgment"]' : '[data-f]' : '[data-act="activity-edit"]');
+          if (!target) {
+            if (attempt < 6 && typeof window.requestAnimationFrame === 'function') window.requestAnimationFrame(() => restoreFocus(attempt + 1));
+            return;
+          }
+          target.focus({ preventScroll: act !== 'activity-edit' });
+          // 侧栏/弹窗在挂载后还会把焦点交给自己的首个控件；确认落点还在编辑字段上，
+          // 被抢走就再落一次，避免用户从错误的控件开始。
+          if (attempt < 6 && typeof window.requestAnimationFrame === 'function')
+            window.requestAnimationFrame(() => { if (document.activeElement !== target) restoreFocus(attempt + 1); });
         };
-        // notify 先替换详情 DOM，页面焦点恢复再落一次；等两帧确保编辑/阅读切换的焦点已定。
-        if (typeof window.requestAnimationFrame === 'function') window.requestAnimationFrame(() => window.requestAnimationFrame(restoreFocus));
+        if (typeof window.requestAnimationFrame === 'function') window.requestAnimationFrame(() => window.requestAnimationFrame(() => restoreFocus()));
         else restoreFocus();
         return true;
       }

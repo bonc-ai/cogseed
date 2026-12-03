@@ -10,6 +10,7 @@ import { observeProcess } from '../../../src/main/util/process-lifecycle';
 import { killProcessTree, verifyProcessTreeStopped } from '../../../src/main/util/process-tree';
 import { cogseedRuntimeRoot } from '../../../src/main/paths';
 import * as isolation from '../../../src/main/features/cogseed_runtime/kernel/execution-isolation';
+import { DIRECTORY_LINK_TYPE, DIRECTORY_LINKS_SUPPORTED } from '../../helpers/fs-capabilities';
 
 vi.mock('node:fs', async (original) => {
   const actual = await original<typeof import('node:fs')>();
@@ -147,9 +148,9 @@ describe('active lifecycle quarantine', () => {
     await expect(lease.ready).rejects.toThrow();
     await expect(isolation.cleanupConflict('u1', root)).resolves.toBeTruthy();
   });
-  it('recognizes a symlink alias as the same workspace', async () => {
+  it.skipIf(!DIRECTORY_LINKS_SUPPORTED)('recognizes a symlink alias as the same workspace', async () => {
     const real = path.join(root, 'real'); fs.mkdirSync(real);
-    const alias = path.join(root, 'alias'); fs.symlinkSync(real, alias, 'dir');
+    const alias = path.join(root, 'alias'); fs.symlinkSync(real, alias, DIRECTORY_LINK_TYPE);
     await isolation.recordCleanupPending('u1', { ...record(), workspaceRoot: real });
     await expect(isolation.cleanupConflict('u1', alias)).resolves.toBeTruthy();
   });

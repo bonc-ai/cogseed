@@ -43,7 +43,14 @@ beforeEach(async () => {
     capabilities: [], executionKind: 'cogseed-native', allowedSkillIds: [], skillVersionPins: [] };
   await createNativeRuntimeSession(uid, sid, 'fixture');
 });
-afterEach(() => { vi.restoreAllMocks(); fs.rmSync(root, { recursive: true, force: true }); });
+afterEach(() => {
+  vi.restoreAllMocks();
+  // Electron's recursive rm cannot delete a junction that resolves back into the
+  // tree it is deleting (Windows reports ERROR_CANT_RESOLVE_FILENAME as an
+  // unknown error), so drop the self-referential escape link first.
+  try { fs.unlinkSync(path.join(workspace, 'escape')); } catch { /* case did not create it */ }
+  fs.rmSync(root, { recursive: true, force: true });
+});
 
 function legacyCanonicalScopeHash(): string {
   // Frozen pre-P2 wire shape. Fixture cwd/roots were realpathed at setup;

@@ -26,6 +26,12 @@ const EMBEDDING_MODEL_CONTRACT = Object.freeze({
   kind: 'embedding-model',
   id: 'fast-bge-small-zh-v1.5',
   source: 'https://storage.googleapis.com/qdrant-fastembed/fast-bge-small-zh-v1.5.tar.gz',
+  // Project-controlled first: publish the pinned files once with
+  // `node scripts/publish-embedding-model.mjs` and installation stops depending
+  // on the upstream GCS bucket, which no longer allows anonymous reads.
+  fileMirrors: Object.freeze([
+    'https://github.com/bonc-ai/cogseed/releases/download/embedding-model-v1',
+  ]),
   fileSource: 'https://huggingface.co/Qdrant/bge-small-zh-v1.5/resolve/46fbe35fd4374a00fee7de77dfddaeb6dd6a2c59',
   archive: Object.freeze({
     bytes: 54_584_282,

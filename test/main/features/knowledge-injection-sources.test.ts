@@ -35,7 +35,9 @@ function walk(dir: string, out: string[] = []): string[] {
   for (const entry of fs.readdirSync(path.join(ROOT, dir), { withFileTypes: true })) {
     const rel = path.join(dir, entry.name);
     if (entry.isDirectory()) walk(rel, out);
-    else if (entry.name.endsWith('.ts')) out.push(rel);
+    // Registry modules are written POSIX-style; report walked paths the same way
+    // so the containment check means the same thing on Windows.
+    else if (entry.name.endsWith('.ts')) out.push(rel.split(path.sep).join('/'));
   }
   return out;
 }

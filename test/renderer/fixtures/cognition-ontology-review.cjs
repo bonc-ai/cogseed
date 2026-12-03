@@ -53,6 +53,22 @@ async function activate(selector) {
   await js(`document.querySelector(${JSON.stringify(selector)}).click()`);
   await delay();
 }
+/**
+ * Resize to a layout viewport, not to a window frame.
+ *
+ * A desktop smaller than the request clamps the window at creation (the Windows
+ * CI runner is 1024x768, so a 1512x949 request lands near 1008x689 and drops the
+ * layout into its narrow branch). `setContentSize` is honoured there, and the
+ * measured viewport is checked so a host that refuses fails loudly instead of
+ * silently asserting the wrong layout.
+ */
+async function setViewport(width, height) {
+  window.setContentSize(width, height);
+  await delay(150);
+  const actual = window.getContentBounds();
+  if (actual.width !== width || actual.height !== height)
+    throw new Error(`viewport ${actual.width}x${actual.height} cannot be pinned to ${width}x${height}`);
+}
 async function capture(name) {
   await js('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))');
   const file = path.join(temporary, name + '.png');
@@ -85,9 +101,10 @@ app.whenReady().then(async () => {
     session.defaultSession.webRequest.onBeforeRequest({ urls: ['http://*/*', 'https://*/*'] }, (_details, callback) => callback({ cancel: true }));
     // `useContentSize` pins the *layout* viewport to 1512x949 instead of letting window
     // chrome decide it; `enableLargerThanScreen` (macOS) stops a small CI screen from
-    // clamping the hidden window. The detail is a centered card at every width; the
-    // type-scale check below measures the actual rendering.
+    // clamping the hidden window. A Windows desktop smaller than the request still
+    // clamps it at creation, so the viewport is re-applied and verified below.
     window = new BrowserWindow({ show: false, width: 1512, height: 949, useContentSize: true, enableLargerThanScreen: true, webPreferences: { sandbox: true, contextIsolation: true, backgroundThrottling: false, preload: path.join(repo, 'src/main/preload.js') } });
+    await setViewport(1512, 949);
     load('features/recall/store-events.ts').setCognitionChangeBroadcaster(notice => window.webContents.send('cognition:changed', notice));
     await window.loadFile(path.join(repo, 'src/renderer/index.html'));
     await Promise.race([bootReady, delay(15000).then(() => { throw new Error('Renderer boot did not complete'); })]);
@@ -146,13 +163,17 @@ app.whenReady().then(async () => {
     await activate('[data-activity-disclosure] > summary');
     await js(`document.querySelector('.ca-detail-body').scrollTop=0`);
     await activate('[data-act="activity-edit"]');
+    // The edit card replaces the reading card on the next render pass.
+    // The edit card replaces the reading card on a later render pass, and its
+    // container may still move focus while mounting: settle before asserting.
+    await waitFor('edit form focus', () => js(`document.activeElement?.dataset?.f === 'judgment'`));
     check('edit mode names the instructions and keeps confirmation out of the editor', await js(`!!document.querySelector('[data-f="judgment"]') && !document.querySelector('[data-act="cand-adopt-with-form"]') && document.activeElement.dataset.f==='judgment'`));
     await js(`(()=>{const f=document.querySelector('[data-f="judgment"]');f.value='保留设备类型，不增加频率示例。';f.dispatchEvent(new Event('input',{bubbles:true}));})()`);
     await activate('[data-act="activity-edit-cancel"]');
     await waitFor('unsaved prompt', () => js(`!!document.querySelector('.ui-modal-overlay')`));
     check('cancel protects unsaved instructions', await js(`document.querySelector('.ui-modal-overlay').textContent.includes('尚未保存')`));
     await js(`[...document.querySelectorAll('.ui-modal-overlay button')].find(button=>button.textContent.trim()==='取消').click()`); await delay();
-    window.setSize(900, 740); await delay(150); await activate('[data-act="activity-select"]');
+    await setViewport(900, 740); await activate('[data-act="activity-select"]');
     check('narrow editor retains draft and reachable save', await js(`document.querySelector('[data-f="judgment"]').value==='保留设备类型，不增加频率示例。' && document.querySelector('[data-act="activity-save-draft"]').getBoundingClientRect().bottom<=innerHeight`));
     await capture('ontology-edit-narrow');
     await activate('[data-act="activity-edit-cancel"]');
@@ -160,12 +181,12 @@ app.whenReady().then(async () => {
     await js(`[...document.querySelectorAll('.ui-modal-overlay button')].find(button=>button.textContent.trim()==='确认').click()`); await delay();
     check('discard returns focus to edit and leaves source untouched', await js(`document.activeElement.dataset.act==='activity-edit' && !document.querySelector('[data-f="judgment"]')`) && ontology.readOntologyDocument(uid).records['def-review'].version === 1);
     await capture('ontology-review-narrow');
-    window.setSize(1200, 480); await delay(150);
+    await setViewport(1200, 480);
     check('low window keeps content scrollable and actions reachable', await js(`(() => {const body=document.querySelector('.ca-activity-detail-body');return body.scrollHeight>body.clientHeight && [...document.querySelectorAll('.ca-activity-detail-footer button')].every(b=>b.getBoundingClientRect().bottom<=innerHeight && b.getBoundingClientRect().height>=32);})()`));
     await capture('ontology-review-low');
     await key('Escape');
     check('escape closes the detail card and restores list focus', await js(`!document.querySelector('.ca-activity-modal-overlay') && document.activeElement.dataset.act==='activity-select'`));
-    window.setSize(1512, 949); await delay(150); await activate('[data-act="activity-select"]');
+    await setViewport(1512, 949); await activate('[data-act="activity-select"]');
     await activate('[data-act="cand-adopt-with-form"]');
     await waitFor('saved ontology', async () => ontology.readOntologyDocument(uid).records['def-review'].version === 2);
     const saved = await candidates.readRecallCandidate(uid, candidateId);
@@ -189,14 +210,14 @@ app.whenReady().then(async () => {
         && doc.querySelector('#ontology-doc-conclusions') && side.querySelector('#ontology-doc-sources') && scroll.scrollWidth<=scroll.clientWidth;
     })()`));
     await capture('ontology-document-wide');
-    window.setSize(900,740); await delay(150);
+    await setViewport(900,740);
     check('ontology document returns to one column without horizontal overflow in a narrow container', await js(`(() => {
       const scroll=document.querySelector('.ont-is-document .ont-document-scroll'), doc=document.querySelector('.ont-scan-document');
       return getComputedStyle(doc).display==='block' && scroll.scrollWidth<=scroll.clientWidth
         && doc.querySelector('#ontology-doc-conclusions') && doc.querySelector('#ontology-doc-sources');
     })()`));
     await capture('ontology-document-narrow');
-    window.setSize(1512,949); await delay(150);
+    await setViewport(1512,949);
     await activate('.ont-inspector [data-ontology-action="record-details"]');
     await waitFor('ontology history detail',()=>js(`!!document.querySelector('.ca-detail-record-page .ontology-ws-history')`));
     check('ontology version details keep the same paragraph and label roles',await js(`(() => {
@@ -210,6 +231,11 @@ app.whenReady().then(async () => {
     if (window) { outcome.pageError = await js(`Array.from(document.querySelectorAll('[role=dialog], .ui-toast')).map(el=>el.textContent).join('\\n')`).catch(()=>''); await capture('ontology-review-failure').catch(()=>{}); }
   } finally {
     fs.writeFileSync(path.join(temporary, 'result.json'), JSON.stringify(outcome, null, 2));
-    window?.destroy(); process.stdout.write('@@ONTOLOGY_REVIEW_UI@@' + JSON.stringify(outcome) + '\n', () => app.exit(outcome.failed.length ? 1 : 0));
+    // Same exit contract as the other renderer fixtures: flush the result line,
+    // then exit immediately. Destroying the window first tears the renderer down
+    // while Chromium may still be posting to its IO completion port, which aborts
+    // the process (STATUS_BREAKPOINT, 0x80000003) after a fully passing run.
+    process.stdout.write('@@ONTOLOGY_REVIEW_UI@@' + JSON.stringify(outcome) + '\n',
+      () => app.exit(outcome.failed.length ? 1 : 0));
   }
 });

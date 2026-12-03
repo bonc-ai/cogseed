@@ -292,9 +292,10 @@ export async function runRuntimeSkillTool(
         else if (result.reason === 'spawn_error') status = '[E_RUNTIME_TOOL_FAILED] runtime run_skill failed to spawn';
         const isError = !!status || result.exitCode !== 0;
         const output = formatProcessOutput(result.stdout!, result.stderr!, 'run_skill', isError);
-        const completionNotice = result.cleanupReason === 'normal_exit_cim_snapshot'
-          ? '[PROCESS_CAPABILITY] Windows normal completion: read-only CIM found no current root PID or discoverable live descendants; vanished intermediate ancestry is not reconstructed.' : '';
-        return capRuntimeResult('run_skill', { content: [status, completionNotice, output || (isError ? `run-skill exited with code ${result.exitCode}` : '')].filter(Boolean).join('\n'),
+        // `cleanupReason === 'normal_exit_cim_snapshot'` is host evidence that the
+        // Windows process tree was proved empty. It stays on the settlement result
+        // for diagnostics and never enters model-visible content.
+        return capRuntimeResult('run_skill', { content: [status, output || (isError ? `run-skill exited with code ${result.exitCode}` : '')].filter(Boolean).join('\n'),
           ...(isError ? { isError: true } : {}) }, opts);
       } catch (error) {
         return formatError((error as { code?: string }).code || 'E_RUNTIME_TOOL_FAILED', (error as Error).message);

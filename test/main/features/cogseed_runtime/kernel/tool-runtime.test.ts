@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { FILE_SYMLINKS_SUPPORTED } from '../../../../helpers/fs-capabilities';
+import { hostShell } from '../../../../helpers/host-shell';
 
 import * as paths from '../../../../../src/main/paths';
 import { DEFAULT_RUNTIME_TOOL_POLICY } from '../../../../../src/main/features/cogseed_runtime/kernel/config';
@@ -75,7 +76,7 @@ describe('CogSeed Runtime tool runtime MVP', () => {
   it('materializes a lazy writable shell workspace without creating read-only directories', async () => {
     const root = makeRoot();
     const writable = path.join(root, 'new-conversation');
-    const result = await runner(writable, undefined, { ...SHELL_POLICY, ...WRITE_POLICY, shell: SHELL_POLICY.shell }).run('bash', { command: 'pwd' });
+    const result = await runner(writable, undefined, { ...SHELL_POLICY, ...WRITE_POLICY, shell: SHELL_POLICY.shell }).run('bash', { command: hostShell('pwd', 'cd') });
     expect(result.isError).not.toBe(true);
     expect(fs.statSync(writable).isDirectory()).toBe(true);
     expect(result.content).toContain('new-conversation');

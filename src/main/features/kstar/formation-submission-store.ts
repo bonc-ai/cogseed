@@ -153,7 +153,9 @@ export async function writeFormationSubmission(
     await writeJson(file, { ...state, ...(existing?.consumer && !state.consumer ? { consumer: existing.consumer } : {}), schemaVersion: 1, ownerId: userId, id: recordId(state.referenceId) });
     // writeJson provides atomic replacement. Sync intent bytes before any
     // enqueue, and sync its directory on POSIX so rename survives host failure.
-    const handle = await fs.open(file, 'r');
+    // Windows rejects fsync on a read-only handle (EPERM), so open for write;
+    // the directory sync below is POSIX-only for the same platform reason.
+    const handle = await fs.open(file, 'r+');
     try { await handle.sync(); } finally { await handle.close(); }
     if (process.platform !== 'win32') {
       const directory = await fs.open(path.dirname(file), 'r');

@@ -71,6 +71,11 @@ jobs:
         with:
           node-version: 24
           cache: npm
+      - name: Cache embedding model
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: resources/embedding-model
+          key: embedding-model-v1-${{ hashFiles('bin/packaged-resource-gate.cjs') }}
       - run: npm ci
       - run: npm run test:resources:setup
       - name: Configure Chromium sandbox for Linux fixtures
@@ -101,6 +106,11 @@ jobs:
         with:
           node-version: 24
           cache: npm
+      - name: Cache embedding model
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: resources/embedding-model
+          key: embedding-model-v1-${{ hashFiles('bin/packaged-resource-gate.cjs') }}
       - run: npm ci
       - run: npm run test:resources:setup
       - run: npm run test:js -- --maxWorkers=1 --retry=1 --shard=${{ matrix.shard }}/4
@@ -124,6 +134,11 @@ jobs:
         with:
           node-version: 24
           cache: npm
+      - name: Cache embedding model
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: resources/embedding-model
+          key: embedding-model-v1-${{ hashFiles('bin/packaged-resource-gate.cjs') }}
       - run: npm ci --foreground-scripts
         timeout-minutes: 10
       - run: npm run test:resources:setup
@@ -149,6 +164,11 @@ jobs:
         with:
           node-version: 24
           cache: npm
+      - name: Cache embedding model
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: resources/embedding-model
+          key: embedding-model-v1-${{ hashFiles('bin/packaged-resource-gate.cjs') }}
       - run: npm ci
       - run: npm run package:dev:mac && npm run verify:package:dev:mac
 
@@ -164,6 +184,11 @@ jobs:
         with:
           node-version: 24
           cache: npm
+      - name: Cache embedding model
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: resources/embedding-model
+          key: embedding-model-v1-${{ hashFiles('bin/packaged-resource-gate.cjs') }}
       - run: npm ci --foreground-scripts
         timeout-minutes: 10
       - run: node scripts/write-build-info.cjs --channel=ci

@@ -282,7 +282,7 @@ describe('自动更新模块（Squirrel.Mac）', () => {
       auto.initAutoUpdate(undefined, packagedMac, { userId: UID });
       expect(electronMock.autoUpdater.checkForUpdates).not.toHaveBeenCalled();
 
-      auto.retryAutoUpdate(UID);
+      auto.retryAutoUpdate(UID, packagedMac);
 
       expect(electronMock.autoUpdater.checkForUpdates).toHaveBeenCalledTimes(1);
       expect(readUpdaterState(UID).auto_install).toBeUndefined();
