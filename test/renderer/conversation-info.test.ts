@@ -18,6 +18,7 @@ type RenderFilesResult = {
 
 function renderFilesResult(snapshot: {
   history: any[];
+  historyError?: boolean;
   files: any;
   attachments?: any[];
   actors?: any[];
@@ -28,6 +29,10 @@ function renderFilesResult(snapshot: {
   protocolError?: string;
   protocolResponse?: any;
   executions?: any[];
+  nativeProjection?: any;
+  nativeDetail?: any;
+  selectedTaskId?: string;
+  invokeHook?: (channel: string, payload: any) => any;
   receipts?: Record<string, any>;
   conversationTitle?: string;
   syncEnabled?: boolean;
@@ -65,6 +70,7 @@ function renderFilesResult(snapshot: {
   const focusCalls: Array<[string, string, string]> = [];
 
   const context: any = {
+    currentUserId: 'account-a',
     console,
     setTimeout,
     clearTimeout,
@@ -86,6 +92,7 @@ function renderFilesResult(snapshot: {
     conversations: [{ conversation_id: 'c1', title: 'Current title' }],
     apiFetch: async (url: string) => {
       urls.push(url);
+      if (url.includes('/history') && snapshot.historyError) throw new Error('Synthetic history read unavailable');
       return ({
       json: async () => {
         if (url.includes('/history')) return { ok: true, conversation: { title: snapshot.conversationTitle || 'Current title' }, history: snapshot.history };
@@ -122,6 +129,12 @@ function renderFilesResult(snapshot: {
           getEnabled: async () => ({ ok: true, enabled: snapshot.syncEnabled === true }),
         },
         invoke: async (channel: string, payload?: any) => {
+          if (snapshot.invokeHook) {
+            const result = snapshot.invokeHook(channel, payload);
+            if (result !== undefined) return result;
+          }
+          if (channel === 'cogseed.task.conversation') return snapshot.nativeProjection || { conversationId: 'c1', tasks: [], roots: [] };
+          if (channel === 'cogseed.session.read') return snapshot.nativeDetail || { collaboration: null };
           if (channel === 'p3394.execution.list') {
             return { ok: true, executions: snapshot.executions || [] };
           }
@@ -152,7 +165,7 @@ function renderFilesResult(snapshot: {
   vm.runInContext(policySource, context);
   const source = fs.readFileSync(path.join(__dirname, '../../src/renderer/modules/conversation-info.js'), 'utf8');
   vm.runInContext(source, context);
-  context.window.ConversationInfo.bind('c1');
+  context.window.ConversationInfo.bind('c1', { taskId: snapshot.selectedTaskId });
   // 面板默认关闭（index.html: <aside hidden>），数据在 _setOpen(true) →
   // refresh → _load 时才加载。旧 harness 假设「bind 已保证打开」导致注入的
   // snapshot（collaboration/protocolEvents/executions）从未进入渲染状态——
@@ -1384,5 +1397,495 @@ describe('ConversationInfo files tab', () => {
       expect(dismissKeys).toHaveLength(1);
       expect(dismissKeys[0][0]).toContain('c1');
     });
+  });
+});
+
+
+// W2: exercise the public panel and IPC boundary, including source failures.
+const nativeTask = (over: any = {}) => ({
+  taskId: 'cogseed-task-59b11a416384', rootTaskId: 'cogseed-task-59b11a416384',
+  executionId: 'cogseed-exec-741d199fd9d2', conversationId: 'c1',
+  agentId: 'ecc7d75d6355', status: 'completed', title: 'Acceptance 1128',
+  executionKind: 'cogseed-native', sourceKind: 'agent-conversation',
+  createdAt: '2026-11-28T00:00:00Z', updatedAt: '2026-11-28T00:01:00Z',
+  outputs: [], children: [], ...over,
+});
+const nativePage = (roots = [nativeTask()], more?: number) => ({
+  conversationId: 'c1', roots, tasks: roots.flatMap(row => [row, ...row.children]),
+  ...(more === undefined ? {} : { nextRootOffset: more }),
+});
+const panelSnapshot = (over: any = {}) => ({ history: [], files: { items: [] },
+  actors: [{ id: 'ecc7d75d6355', name: 'Acceptance assistant' }],
+  nativeProjection: nativePage(), nativeDetail: { collaboration: {
+    task: nativeTask(), tasks: [nativeTask()], actors: [], timeline: [],
+  } }, ...over });
+const panelClick = (ctx: any, selector: string) => ctx.document.getElementById('conversation-info-body').onclick({
+  target: { closest: (value: string) => value === selector ? {} : null }, preventDefault() {}, stopPropagation() {},
+});
+const tick = () => new Promise(resolve => setTimeout(resolve, 10));
+
+describe('native task details (W2)', () => {
+  it('cold-opens a completed native task without inventing receipts, tools or permissions', async () => {
+    const calls: string[] = [];
+    const result = await renderFilesResult(panelSnapshot({ invokeHook: (channel: string) => { calls.push(channel); } }));
+    expect(result.html).toContain('Acceptance 1128');
+    expect(result.html).toContain('Acceptance assistant');
+    expect(result.html).toContain('已完成');
+    expect(result.html).toContain('原生任务');
+    expect(result.html).toContain('暂无可用的工具或文件证据');
+    expect(result.html).not.toContain('本会话暂无执行记录');
+    expect(result.html).not.toContain('只读 ·');
+    expect(result.html).not.toContain('data-receipt-execution-id');
+    expect(calls).toContain('cogseed.session.read');
+    expect(calls).not.toContain('p3394.contextReuseReceipt.read');
+  });
+
+  it.each(['cogseed.task.conversation', 'p3394.execution.list', 'cogseed.session.read'])('distinguishes %s failure and recovers through refresh', async channel => {
+    let broken = true;
+    const result = await renderFilesResult(panelSnapshot({ invokeHook: (name: string) => {
+      if (broken && name === channel) return Promise.reject(new Error('private failure payload'));
+    } }), async ctx => {
+      const html = ctx.document.getElementById('conversation-info-body').innerHTML;
+      expect(html).toContain('部分执行明细暂时无法读取');
+      expect(html).not.toContain('本会话暂无执行记录');
+      expect(html).not.toContain('private failure payload');
+      if (channel !== 'cogseed.task.conversation') expect(html).toContain('已完成');
+      broken = false;
+      await ctx.window.ConversationInfo.refreshExecutions('c1');
+    });
+    expect(result.html).toContain('Acceptance 1128');
+    expect(result.html).not.toContain('部分执行明细暂时无法读取');
+  });
+
+  it('counts roots once, groups descendants, and joins receipts only with stable ids', async () => {
+    const child = nativeTask({ taskId: 'child', rootTaskId: nativeTask().taskId, executionId: 'child-exec', title: 'Child work' });
+    const result = await renderFilesResult(panelSnapshot({ nativeProjection: nativePage([nativeTask({ children: [child] })]),
+      executions: [
+        { conversationId: 'c1', executionId: nativeTask().executionId, receiptId: 'receipt-a', status: 'completed' },
+        { conversationId: 'c1', executionId: 'unrelated', agentId: 'ecc7d75d6355', status: 'completed', kind: 'codex' },
+        { conversationId: 'other', executionId: 'foreign', status: 'failed' },
+      ] }));
+    expect(result.html).toContain('共 2 次运行'); // native root + unjoined CLI, never child
+    expect(result.html).toContain('Child work');
+    expect(result.html.match(/Acceptance 1128/g)).toHaveLength(1);
+    expect(result.html).toContain('data-receipt-execution-id="cogseed-exec-741d199fd9d2"');
+    expect(result.html).not.toContain('data-receipt-execution-id="cogseed-task-');
+    expect(result.html).toContain('CLI');
+  });
+
+  it('loads older root pages using the provided rootOffset and preserves earlier roots', async () => {
+    const roots = Array.from({ length: 20 }, (_, i) => nativeTask({ taskId: 'root-' + i, rootTaskId: 'root-' + i, executionId: undefined, title: 'Root ' + i }));
+    const offsets: number[] = [];
+    const result = await renderFilesResult(panelSnapshot({ nativeProjection: nativePage(roots, 20), invokeHook: (channel: string, payload: any) => {
+      if (channel === 'cogseed.task.conversation') {
+        offsets.push(payload.rootOffset || 0);
+        return payload.rootOffset === 20 ? nativePage([nativeTask({ title: 'Older root' })]) : nativePage(roots, 20);
+      }
+      if (channel === 'cogseed.session.read') return { collaboration: { task: roots[0], actors: [], tasks: roots } };
+    } }), async ctx => {
+      expect(ctx.document.getElementById('conversation-info-body').innerHTML).toContain('data-native-runs-more');
+      panelClick(ctx, '[data-carried-runs-toggle]');
+      panelClick(ctx, '[data-native-runs-more]');
+      await tick();
+    });
+    expect(offsets).toEqual([0, 20]);
+    expect(result.html).toContain('Older root');
+    expect(result.html).toContain('Root 0');
+    expect(result.html).not.toContain('data-native-runs-more');
+  });
+
+  it('honors a selected native task outside the first page via its session projection', async () => {
+    const selected = nativeTask({ taskId: 'selected', rootTaskId: 'selected', title: 'Selected old task' });
+    const result = await renderFilesResult(panelSnapshot({ selectedTaskId: 'selected', nativeDetail: {
+      collaboration: { task: selected, tasks: [selected], actors: [] },
+    } }));
+    expect(result.html.indexOf('Selected old task')).toBeGreaterThan(-1);
+    expect(result.html.indexOf('Selected old task')).toBeLessThan(result.html.indexOf('Acceptance 1128'));
+  });
+
+  it('rejects mismatched conversation projections and detail bindings', async () => {
+    const result = await renderFilesResult(panelSnapshot({ nativeProjection: { ...nativePage(), conversationId: 'foreign' } }));
+    expect(result.html).toContain('部分执行明细暂时无法读取');
+    expect(result.html).not.toContain('Acceptance 1128');
+    const detail = await renderFilesResult(panelSnapshot({ nativeDetail: { collaboration: {
+      task: nativeTask({ conversationId: 'foreign' }), actors: [{ actorId: 'ecc7d75d6355', displayName: 'Foreign name' }],
+    } } }));
+    expect(detail.html).toContain('已完成');
+    expect(detail.html).toContain('部分执行明细暂时无法读取');
+    expect(detail.html).not.toContain('Foreign name');
+  });
+
+  it.each(['cid', 'account', 'request'])('ignores late responses after a %s boundary change', async boundary => {
+    await renderFilesResult(panelSnapshot(), async ctx => {
+      let release!: (value: any) => void;
+      const original = ctx.window.cogseed.invoke;
+      ctx.window.cogseed.invoke = (channel: string, payload: any) => channel === 'cogseed.task.conversation'
+        ? new Promise(resolve => { release = resolve; }) : original(channel, payload);
+      const pending = ctx.window.ConversationInfo.refreshExecutions('c1');
+      await tick();
+      if (boundary === 'cid') ctx.window.ConversationInfo.bind('c2');
+      if (boundary === 'account') ctx.currentUserId = 'account-b';
+      if (boundary === 'request') {
+        ctx.window.cogseed.invoke = original;
+        await ctx.window.ConversationInfo.refresh('c1');
+      }
+      const before = ctx.document.getElementById('conversation-info-body').innerHTML;
+      release(nativePage([nativeTask({ title: 'Late task' })]));
+      await pending;
+      expect(ctx.document.getElementById('conversation-info-body').innerHTML).toBe(before);
+    });
+  });
+
+  it('coalesces token bursts but eventually applies a terminal event inside the throttle window', async () => {
+    let status = 'running';
+    let reads = 0;
+    const result = await renderFilesResult(panelSnapshot({ invokeHook: (channel: string) => {
+      if (channel === 'cogseed.task.conversation') { reads++; return nativePage([nativeTask({ status })]); }
+    } }), async ctx => {
+      await ctx.window.ConversationInfo.refreshExecutions('c1');
+      const afterFirst = reads;
+      status = 'completed';
+      const pending = Array.from({ length: 12 }, () => ctx.window.ConversationInfo.refreshExecutions('c1'));
+      await Promise.all(pending);
+      expect(reads - afterFirst).toBe(1);
+    });
+    expect(result.html).toContain('已完成');
+  });
+});
+
+
+describe('native task evidence retention and dedupe (W2)', () => {
+  it('does not count duplicated copies of a joined execution as another root', async () => {
+    const record = { conversationId: 'c1', executionId: nativeTask().executionId, receiptId: 'r', status: 'completed' };
+    const result = await renderFilesResult(panelSnapshot({ executions: [record, { ...record }] }));
+    expect(result.html).toContain('共 1 次运行');
+    expect(result.html.match(/data-receipt-execution-id=/g)).toHaveLength(1);
+  });
+
+  it('retains the last known native status during a failed refresh, then accepts a successful empty response', async () => {
+    let mode = 'ready';
+    const result = await renderFilesResult(panelSnapshot({ invokeHook: (channel: string) => {
+      if (channel === 'cogseed.task.conversation' && mode === 'failed') return { ok: false };
+      if (channel === 'cogseed.task.conversation' && mode === 'empty') return nativePage([]);
+    } }), async ctx => {
+      mode = 'failed';
+      await ctx.window.ConversationInfo.refreshExecutions('c1');
+      const body = ctx.document.getElementById('conversation-info-body');
+      expect(body.innerHTML).toContain('Acceptance 1128');
+      expect(body.innerHTML).toContain('已完成');
+      expect(body.innerHTML).toContain('部分执行明细暂时无法读取');
+      mode = 'empty';
+      await ctx.window.ConversationInfo.refreshExecutions('c1');
+    });
+    expect(result.html).toContain('本会话暂无执行记录');
+    expect(result.html).not.toContain('Acceptance 1128');
+  });
+
+  it('keeps a selected truncated descendant under its existing projection root', async () => {
+    const root = nativeTask({ childrenTruncated: true });
+    const selected = nativeTask({ taskId: 'selected-child', parentTaskId: root.taskId, title: 'Selected truncated child' });
+    const result = await renderFilesResult(panelSnapshot({ selectedTaskId: selected.taskId, nativeProjection: nativePage([root]),
+      nativeDetail: { collaboration: { task: selected, tasks: [root, selected], actors: [] } } }));
+    expect(result.html).toContain('Selected truncated child');
+    expect(result.html).toContain('共 1 次运行');
+    expect(result.html).toContain('此视图已省略更多子任务');
+  });
+
+  it('rejects a foreign row even when the projection envelope matches this conversation', async () => {
+    const result = await renderFilesResult(panelSnapshot({ nativeProjection: nativePage([nativeTask({ conversationId: 'foreign', title: 'Foreign row' })]) }));
+    expect(result.html).toContain('部分执行明细暂时无法读取');
+    expect(result.html).not.toContain('Foreign row');
+  });
+
+  it('uses positive tool/file evidence without treating collection failure as execution failure', async () => {
+    const task = nativeTask({ outputs: [{ name: 'result.md', collection: { status: 'failed' } }] });
+    const result = await renderFilesResult(panelSnapshot({ nativeProjection: nativePage([task]), nativeDetail: { collaboration: {
+      task, tasks: [task], actors: [], timeline: [{ taskId: task.taskId, toolName: 'publish_outputs' }],
+    } } }));
+    expect(result.html).toContain('result.md');
+    expect(result.html).toContain('publish_outputs');
+    expect(result.html).toContain('已完成');
+    expect(result.html).not.toContain('暂无可用的工具或文件证据');
+  });
+});
+
+
+describe('W2 spec-review regressions', () => {
+  it.each(['page-first', 'terminal-first'])('replays a queued terminal trigger across pagination (%s)', async order => {
+    const running = nativeTask({ status: 'running' });
+    const completed = nativeTask();
+    const older = nativeTask({ taskId: 'older-root', rootTaskId: 'older-root', executionId: undefined, title: 'Preserved older task' });
+    const deferred = () => { let resolve!: (value: any) => void; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
+    const detailRead = deferred();
+    const pageRead = deferred();
+    let leadingReads = 0;
+    let heldDetail = false;
+    const result = await renderFilesResult(panelSnapshot({ nativeProjection: nativePage([running], 20) }), async ctx => {
+      const original = ctx.window.cogseed.invoke;
+      ctx.window.cogseed.invoke = (channel: string, payload: any) => {
+        if (channel === 'cogseed.task.conversation') {
+          if (payload.rootOffset === 20) return pageRead.promise;
+          leadingReads++;
+          return nativePage([leadingReads === 1 ? running : completed], 20);
+        }
+        if (channel === 'cogseed.session.read') {
+          if (!heldDetail) { heldDetail = true; return detailRead.promise; }
+          return { collaboration: { task: completed, tasks: [completed], actors: [] } };
+        }
+        return original(channel, payload);
+      };
+      const leading = ctx.window.ConversationInfo.refreshExecutions('c1');
+      await tick();
+      const trailing = ctx.window.ConversationInfo.refreshExecutions('c1');
+      panelClick(ctx, '[data-native-runs-more]');
+      // Advance only this VM's clock so the trailing window is due, without sleeping.
+      ctx.Date = class extends Date { static now() { return Date.now() + 3000; } };
+      const oldPage = nativePage([running, older]); // overlap from a shifted root page
+      const oldDetail = { collaboration: { task: running, tasks: [running], actors: [] } };
+      if (order === 'page-first') {
+        pageRead.resolve(oldPage); await tick(); detailRead.resolve(oldDetail);
+        await Promise.all([leading, trailing]);
+      } else {
+        detailRead.resolve(oldDetail); await Promise.all([leading, trailing]);
+        pageRead.resolve(oldPage); await tick();
+      }
+      expect(leadingReads).toBe(2);
+    });
+    expect(result.html).toContain('Preserved older task');
+    expect(result.html).toContain('共 2 次运行');
+    expect(result.html).toContain('is-completed');
+    expect(result.html).not.toContain('is-running');
+  });
+
+  it('replays the pending terminal trigger after a same-binding full refresh supersedes it', async () => {
+    const running = nativeTask({ status: 'running' });
+    let release!: (value: any) => void;
+    let sourceReads = 0;
+    let detailReads = 0;
+    const result = await renderFilesResult(panelSnapshot({ nativeProjection: nativePage([running]) }), async ctx => {
+      const original = ctx.window.cogseed.invoke;
+      ctx.window.cogseed.invoke = (channel: string, payload: any) => {
+        if (channel === 'cogseed.task.conversation') {
+          sourceReads++;
+          return nativePage([sourceReads < 3 ? running : nativeTask()]);
+        }
+        if (channel === 'cogseed.session.read') {
+          if (++detailReads === 1) return new Promise(resolve => { release = resolve; });
+          return { collaboration: { task: sourceReads < 3 ? running : nativeTask(), tasks: [], actors: [] } };
+        }
+        return original(channel, payload);
+      };
+      const leading = ctx.window.ConversationInfo.refreshExecutions('c1');
+      await tick();
+      const terminal = ctx.window.ConversationInfo.refreshExecutions('c1');
+      await ctx.window.ConversationInfo.refresh('c1');
+      ctx.Date = class extends Date { static now() { return Date.now() + 3000; } };
+      release({ collaboration: { task: running, tasks: [running], actors: [] } });
+      await Promise.all([leading, terminal]);
+      expect(sourceReads).toBe(3);
+    });
+    expect(result.html).toContain('is-completed');
+    expect(result.html).not.toContain('is-running');
+  });
+
+  it.each([undefined, 'real-receipt'])('preserves allowlisted joined execution facts with receipt %s', async receiptId => {
+    const result = await renderFilesResult(panelSnapshot({ executions: [{
+      conversationId: 'c1', executionId: nativeTask().executionId, receiptId,
+      status: 'failed', title: 'Wrong execution title', agentId: 'Wrong execution actor',
+      permissionMode: 'all_files_approval', boundary: 'real', artifactIds: ['one', 'two'],
+    }] }));
+    expect(result.html).toContain('权限 · 常规');
+    expect(result.html).toContain('真实');
+    expect(result.html).toContain('2 个产物');
+    expect(result.html).toContain('本会话最近一次执行的权限模式：常规');
+    expect(result.html).toContain('执行回执 / CLI');
+    expect(result.html).not.toContain('未记录权限模式');
+    expect(result.html).toContain('Acceptance 1128');
+    expect(result.html).not.toContain('Wrong execution');
+    expect(result.html).not.toContain('is-failed');
+    expect(result.html).toContain('共 1 次运行');
+    expect((result.html.match(/data-receipt-execution-id=/g) || []).length).toBe(receiptId ? 1 : 0);
+  });
+
+  it('recovers task facts and then true emptiness independently of a retained history error', async () => {
+    const result = await renderFilesResult(panelSnapshot(), async ctx => {
+      const fetch = ctx.apiFetch;
+      ctx.apiFetch = (url: string) => url.includes('/history') ? Promise.reject(new Error('history-only failure')) : fetch(url);
+      await ctx.window.ConversationInfo.refresh('c1');
+      await ctx.window.ConversationInfo.refreshExecutions('c1');
+      const body = ctx.document.getElementById('conversation-info-body');
+      expect(body.innerHTML).toContain('会话历史暂时无法读取');
+      expect(body.innerHTML).toContain('Acceptance 1128');
+      expect(body.innerHTML).toContain('is-completed');
+      const invoke = ctx.window.cogseed.invoke;
+      ctx.window.cogseed.invoke = (channel: string, payload: any) => channel === 'cogseed.task.conversation' ? nativePage([]) : invoke(channel, payload);
+      ctx.Date = class extends Date { static now() { return Date.now() + 3000; } };
+      await ctx.window.ConversationInfo.refreshExecutions('c1');
+    });
+    expect(result.html).toContain('会话历史暂时无法读取');
+    expect(result.html).toContain('本会话暂无执行记录');
+    expect(result.html).not.toContain('Acceptance 1128');
+  });
+});
+
+
+describe('W2 quality-review regressions', () => {
+  it('reconciles fresh selected child status in an already cached older group without losing projection fields', async () => {
+    const child = nativeTask({ taskId: 'cached-selected-child', rootTaskId: 'older-selected-root', parentTaskId: 'older-selected-root',
+      executionId: 'selected-child-exec', status: 'running', title: 'Projection child title', outputs: [{ name: 'preserved-output.md' }] });
+    const older = nativeTask({ taskId: 'older-selected-root', rootTaskId: 'older-selected-root', executionId: undefined,
+      title: 'Projection older root', children: [child] });
+    let done = false;
+    const result = await renderFilesResult(panelSnapshot({ selectedTaskId: child.taskId, nativeProjection: nativePage([nativeTask()], 20),
+      invokeHook: (channel: string, payload: any) => {
+        if (channel === 'cogseed.task.conversation') return payload.rootOffset === 20 ? nativePage([older]) : nativePage([nativeTask()], 20);
+        if (channel === 'cogseed.session.read') {
+          const selected = done ? { ...child, status: 'completed', title: 'Generic session title', rootTaskId: undefined,
+            parentTaskId: undefined, outputs: undefined, children: undefined } : child;
+          return { collaboration: { task: selected, tasks: [older, selected], actors: [] } };
+        }
+      } }), async ctx => {
+      panelClick(ctx, '[data-native-runs-more]'); await tick();
+      const body = ctx.document.getElementById('conversation-info-body');
+      const before = body.innerHTML.split('<div class="conversation-info-carried-run ').find((row: string) => row.includes('Projection child title'));
+      expect(before).toMatch(/^is-running"/);
+      done = true;
+      await ctx.window.ConversationInfo.refreshExecutions('c1');
+    });
+    const row = result.html.split('<div class="conversation-info-carried-run ').find(value => value.includes('Projection child title'));
+    expect(row).toMatch(/^is-completed"/);
+    expect(result.html).toContain('preserved-output.md');
+    expect(result.html).toContain('Projection older root');
+    expect(result.html).toContain('协作子任务');
+    expect(result.html).toContain('共 2 次运行');
+    expect(result.html.match(/Projection child title/g)).toHaveLength(1);
+    expect(result.html).not.toContain('Generic session title');
+  });
+
+  it.each(['completed', 'empty', 'unavailable'])('cold-opens independent task facts with history unavailable (%s)', async mode => {
+    let taskReads = 0;
+    let brokenNative = mode === 'unavailable';
+    const snapshot = panelSnapshot({ historyError: true, invokeHook: (channel: string) => {
+      if (channel === 'cogseed.task.conversation') {
+        taskReads++;
+        return brokenNative ? { ok: false } : mode === 'empty' ? nativePage([]) : nativePage();
+      }
+    } });
+    const result = await renderFilesResult(snapshot, async ctx => {
+      const html = ctx.document.getElementById('conversation-info-body').innerHTML;
+      expect(taskReads).toBe(1); // the cold opening itself must carry the successful results
+      expect(html).toContain('会话历史暂时无法读取');
+      if (mode === 'completed') {
+        expect(html).toContain('Acceptance 1128');
+        expect(html).toContain('is-completed');
+        expect(html).not.toContain('本会话暂无执行记录');
+      } else if (mode === 'empty') {
+        expect(html).toContain('本会话暂无执行记录');
+        expect(html).not.toContain('部分执行明细暂时无法读取');
+      } else {
+        expect(html).toContain('部分执行明细暂时无法读取');
+        expect(html).not.toContain('本会话暂无执行记录');
+        brokenNative = false;
+        await ctx.window.ConversationInfo.refreshExecutions('c1');
+        expect(ctx.document.getElementById('conversation-info-body').innerHTML).toContain('Acceptance 1128');
+        expect(ctx.document.getElementById('conversation-info-body').innerHTML).toContain('会话历史暂时无法读取');
+      }
+      snapshot.historyError = false;
+      await ctx.window.ConversationInfo.refresh('c1');
+    });
+    expect(result.html).not.toContain('会话历史暂时无法读取');
+    expect(result.html).not.toContain('部分执行明细暂时无法读取');
+    if (mode !== 'empty') expect(result.html).toContain('Acceptance 1128');
+  });
+});
+
+
+describe('W2 page/detail ownership regressions', () => {
+  it.each(['completed', 'failed', 'running'])('keeps a fresh completed page row over prior running detail when new detail is %s', async outcome => {
+    const child = nativeTask({ taskId: 'ownership-child', rootTaskId: 'ownership-root', parentTaskId: 'ownership-root',
+      title: 'Page-owned child title', executionId: 'ownership-exec', status: 'running', outputs: [{ name: 'page-owned-output.md' }] });
+    const root = nativeTask({ taskId: 'ownership-root', rootTaskId: 'ownership-root', title: 'Ownership root', children: [child] });
+    let paging = false;
+    const result = await renderFilesResult(panelSnapshot({ selectedTaskId: child.taskId, invokeHook: (channel: string, payload: any) => {
+      if (channel === 'cogseed.task.conversation') return payload.rootOffset === 20
+        ? nativePage([{ ...root, children: [{ ...child, status: 'completed' }] }]) : nativePage([nativeTask()], 20);
+      if (channel === 'cogseed.session.read') {
+        if (paging && outcome === 'failed') return { ok: false };
+        return { collaboration: { task: { ...child, status: paging ? outcome : 'running' }, tasks: [root, child], actors: [] } };
+      }
+    } }), async ctx => {
+      expect(ctx.document.getElementById('conversation-info-body').innerHTML).toContain('is-running');
+      paging = true;
+      panelClick(ctx, '[data-native-runs-more]'); await tick();
+    });
+    const row = result.html.split('<div class="conversation-info-carried-run ').find(value => value.includes('Page-owned child title'));
+    expect(row).toMatch(/^is-completed"/);
+    expect(result.html).toContain('page-owned-output.md');
+    expect(result.html).toContain('共 2 次运行');
+    expect(result.html.match(/Page-owned child title/g)).toHaveLength(1);
+    if (outcome === 'failed') expect(result.html).toContain('部分执行明细暂时无法读取');
+  });
+
+  it('keeps the default focus task when pagination reads a different root page', async () => {
+    const focus = nativeTask();
+    const older = nativeTask({ taskId: 'different-older-root', rootTaskId: 'different-older-root', title: 'Different older root' });
+    const detailIds: string[] = [];
+    const result = await renderFilesResult(panelSnapshot({ invokeHook: (channel: string, payload: any) => {
+      if (channel === 'cogseed.task.conversation') return payload.rootOffset === 20 ? nativePage([older]) : nativePage([focus], 20);
+      if (channel === 'cogseed.session.read') {
+        detailIds.push(payload.taskId);
+        return { collaboration: { task: payload.taskId === focus.taskId ? focus : older, tasks: [focus, older], actors: [] } };
+      }
+    } }), async ctx => { panelClick(ctx, '[data-native-runs-more]'); await tick(); });
+    expect(detailIds).toEqual([focus.taskId, focus.taskId]);
+    expect(result.html).toContain('Different older root');
+    expect(result.html).toContain('Acceptance 1128');
+  });
+
+  it('rejects late page detail as an authority over a newer terminal selected detail', async () => {
+    const child = nativeTask({ taskId: 'late-page-child', rootTaskId: 'late-page-root', parentTaskId: 'late-page-root',
+      title: 'Late-page selected child', status: 'running' });
+    const root = nativeTask({ taskId: 'late-page-root', rootTaskId: 'late-page-root', children: [child] });
+    let phase = 'open';
+    let release!: (value: any) => void;
+    const result = await renderFilesResult(panelSnapshot({ selectedTaskId: child.taskId, invokeHook: (channel: string, payload: any) => {
+      if (channel === 'cogseed.task.conversation') return payload.rootOffset === 20 ? nativePage([root]) : nativePage([nativeTask()], 20);
+      if (channel === 'cogseed.session.read') {
+        if (phase === 'page') return new Promise(resolve => { release = resolve; });
+        const selected = { ...child, status: phase === 'terminal' ? 'completed' : 'running' };
+        return { collaboration: { task: selected, tasks: [root, selected], actors: [] } };
+      }
+    } }), async ctx => {
+      phase = 'page'; panelClick(ctx, '[data-native-runs-more]'); await tick();
+      phase = 'terminal'; await ctx.window.ConversationInfo.refreshExecutions('c1');
+      release({ collaboration: { task: child, tasks: [root, child], actors: [] } }); await tick();
+    });
+    const row = result.html.split('<div class="conversation-info-carried-run ').find(value => value.includes('Late-page selected child'));
+    expect(row).toMatch(/^is-completed"/);
+    expect(result.html).toContain('共 2 次运行');
+  });
+});
+
+
+describe('hosted personal current-run inspector', () => {
+  it('keeps native cards unique and moves recorded execution, permission and context details to existing proof tab', async () => {
+    const task = nativeTask();
+    const result = await renderFilesResult(panelSnapshot({ executions: [{ conversationId: 'c1',
+      taskId: task.taskId, executionId: task.executionId, status: 'completed', kind: 'codex',
+      receiptId: 'recorded-receipt', contextId: 'private-context-id', permissionMode: 'read-only', startedAt: task.createdAt }] }), async ctx => {
+      ctx.window.personalBotNavigation = { isHosted: () => true, infoVisibility() {} };
+      const body = ctx.document.getElementById('chat-side-workbench-body');
+      body.querySelectorAll = () => [{ dataset: { personalBotTaskId: task.taskId } }];
+      body.querySelector = () => ({});
+      ctx.window.ConversationInfo.refreshPresentation();
+    });
+    const runs = result.html.split('data-run-context-pane="runs">')[1].split('data-run-context-pane="source"')[0];
+    const proof = result.html.split('data-run-context-pane="proof"')[1];
+    expect(runs).not.toContain('private-context-id');
+    expect(runs).not.toContain('conversation-info-carried-run');
+    expect(runs).not.toContain('conversation-info-carried-permission');
+    expect(proof).toContain('private-context-id');
+    expect(proof).toContain('data-receipt-execution-id="' + task.executionId + '"');
+    expect(result.html.match(/data-receipt-execution-id=/g)).toHaveLength(1);
   });
 });

@@ -81,6 +81,11 @@ export function buildMemberScopeBlock(input: MemberScopeInput): string {
 
   const lines: string[] = [];
   lines.push(`- Available collaborators: ${memberList}`);
+  if (snapshot.personal_bot_owner_id) {
+    lines.push(`- Primary assistant: ${label(input.nameOf, snapshot.personal_bot_owner_id)}. This assistant owns the business conversation and final delivery.`);
+    lines.push('- Coordinate only the frozen collaborators. Use process dispatches for bounded contributions; settle each required collaborator, then use hand_off_to the primary assistant to review the evidence and deliver the result in this conversation. An earlier process reply from the primary assistant is not final delivery. Do not replace that delivery with your own closing summary. Preserve blocked, partial and failed outcomes.');
+    lines.push('- In the final handoff, distinguish each assistant\'s own execution from coordination across the workflow. dispatch_to and hand_off_to are coordination actions. A recipient using no business tools does not prove global zero tools, delegation, or file writes. Treat prose claims as unverified without host receipts; missing business-tool or file-write evidence is unknown.');
+  }
   lines.push(mentions.length
     ? `- Required executors: ${mentions.map((id) => label(input.nameOf, id)).join('、')}`
     : '- Required executors: none named — continue from the task context and the current division of work.');

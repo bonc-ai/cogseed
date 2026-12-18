@@ -16,7 +16,6 @@ import {
   type AgentTool,
 } from '../../../../src/core-agent/src/tools';
 import { createCrossSessionMemoryTool } from '../../../../src/core-agent/src/tools/memory-tool';
-import { createMetacognitionTool } from '../../../../src/core-agent/src/tools/metacognition-tool';
 import { createLocalTools, createFileTools } from '../../../../src/main/model/core-agent/local-tools';
 import { createKbTools } from '../../../../src/main/model/core-agent/kb-tools';
 import { createKbContextTool } from '../../../../src/main/model/core-agent/cognition-context-tool';
@@ -56,7 +55,7 @@ function agentJsonPath(spec: typeof RERANK_OWNER_AGENT_RESOURCES[number]): strin
 
 /**
  * Collect the tool names runner.ts injects under "everything available"
- * conditions (uid known + metacognition enabled + permission granted + cid).
+ * conditions (uid known + permission granted + cid).
  *
  * Avoid buildRunner here because that pulls in auth / session / network; call
  * the same factories runner.ts uses to assemble allTools.
@@ -82,19 +81,12 @@ function enumerateAllInjectedTools(): AgentTool[] {
     clear: () => {},
   }));
 
-  // injected (memory + metacognition)
+  // injected (memory)
   tools.push(
     createCrossSessionMemoryTool({
       list: () => ({ ok: true, entries: [], usage: { current: 0, limit: 1 } }),
     }, { includeProjectTier: true }), // Enumerate the largest real description, including space conversations.
   );
-  tools.push(
-    createMetacognitionTool({
-      read: () => ({ ok: true, content: '', usage: { current: 0, limit: 1 } }),
-      write: () => ({ ok: true, usage: { current: 0, limit: 1 } }),
-    }, { competence: 3000, strategies: 2500 }),
-  );
-
   // local + file + kb + image gen.
   // Pass cid + onArtifactCreated so `create_artifact` is included — runner.ts
   // wires both through for group-chat turns (see local-tools.createLocalTools).
@@ -212,7 +204,7 @@ describe('tool-catalog', () => {
   it('retired conversation formation tools are absent from both catalog and factories', () => {
     const names = TOOL_CATALOG.map(entry => entry.name);
     const injected = enumerateAllInjectedToolNames();
-    for (const retired of ['personal_field_remember', 'ontology_slot_remember', 'cognition_ontology_save', 'transcript_remember_correction']) {
+    for (const retired of ['metacognition', 'personal_field_remember', 'ontology_slot_remember', 'cognition_ontology_save', 'transcript_remember_correction']) {
       expect(names).not.toContain(retired);
       expect(injected.has(retired)).toBe(false);
     }
@@ -278,7 +270,6 @@ describe('tool-catalog', () => {
       create_xlsx: ['rows', 'sheets', 'formula', 'path'],
       create_pptx: ['slides', 'shapes', 'images', 'path'],
       cross_session_memory: ['read-only', 'agent', 'shared', 'user', 'language', 'proper nouns', 'list'],
-      metacognition: ['competence', 'strategies', 'content limits', 'rejected', 'condense', 'read', 'write'],
     };
 
     const missing: string[] = [];
@@ -405,7 +396,6 @@ describe('isToolVisibleToAgent (ownerAgent gate)', () => {
    * regressions and remove frozen entries once they fit within the budget. */
   it('keeps the over-budget description set frozen and shrinking', () => {
     const FROZEN_OVER_BUDGET: Record<string, string> = {
-      metacognition: '同上：vendored core-agent 包内',
       bash: '保留输出目录约定和 Windows shell 条件',
       edit_office: 'operations 三态表属于调用契约',
       office_read: '元素路径语法说明（/body/p[3] 等）',

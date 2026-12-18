@@ -1,4 +1,4 @@
-// Pin the bare URL autolink behavior in `src/renderer/modules/utils.js`.
+// Pin the bare URL autolink behavior in `the React document formatter`.
 //
 // Set A — URLs that MUST end at the right boundary:
 //   ASCII whitespace, fullwidth punctuation (comma / period / colon /
@@ -17,9 +17,7 @@
 // case was reported; that gap is what this file closes.
 
 import { describe, it, expect } from 'vitest';
-// eslint-disable-next-line @typescript-eslint/no-var-requires
-const utils = require('../../src/renderer/modules/utils.js');
-const {
+import {
   _BARE_URL_RE,
   _linkifyBareUrls,
   inlineFormat,
@@ -28,16 +26,7 @@ const {
   _markdownAudioHtml,
   _chatMediaLocalPathFromUrl,
   _chatVideoNativeControlsHit,
-} = utils as {
-  _BARE_URL_RE: RegExp;
-  _linkifyBareUrls: (text: string) => string;
-  inlineFormat: (text: string) => string;
-  _markdownImageHtml: (src: string, alt: string, title?: string) => string;
-  _markdownVideoHtml: (src: string, label: string, title?: string) => string;
-  _markdownAudioHtml: (src: string, label: string, title?: string) => string;
-  _chatMediaLocalPathFromUrl: (src: string) => string;
-  _chatVideoNativeControlsHit: (clientY: number, rectTop: number, rectBottom: number) => boolean;
-};
+} from '../../src/renderer-next/src/components/markdown';
 
 const A = (url: string) =>
   `<a href="${url}" target="_blank" rel="noopener">${url}</a>`;

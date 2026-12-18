@@ -163,19 +163,6 @@ export const bashTool: AgentTool = defineTool({
       return { content: `Command timed out after ${timeoutMs}ms`, isError: true };
     }
 
-    if (result.stalled) {
-      discardStreamedToolOutput(result.stdoutStreamedOutput);
-      discardStreamedToolOutput(result.stderrStreamedOutput);
-      const shownCommand = command.replace(/\s+/g, ' ').trim().slice(0, 80);
-      return {
-        content: `[E_BASH_STALLED] Command \`${shownCommand}\` produced no output for the stall window and was stopped. `
-          + 'It is most likely blocked on a network connection or a hung child process. '
-          + 'Retry with a command that reports progress, add an explicit timeout to the network call, '
-          + 'or pass a larger stall window via COGSEED_BASH_STALL_MS when the silence is expected.',
-        isError: true,
-      };
-    }
-
     if (result.exitCode !== 0) {
       const useStderr = result.stderrStreamedOutput?.sourceTruncated === true
         || (result.stdoutStreamedOutput?.sourceTruncated !== true && result.stderrBytes > 0);

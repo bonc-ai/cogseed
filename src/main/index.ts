@@ -14,7 +14,7 @@
  *      The env var name is core-agent's public API — kept as
  *      `AUTH_DIR` for stability even though the dir now also holds
  *      `user.json` and `web-search-cache.json`.
- *   3. Create BrowserWindow loading renderer/index.html.
+ *   3. Create BrowserWindow loading the built BOT renderer.
  *   4. IPC handlers serve invoke + stream calls from the renderer.
  *
  * File location: `PC/src/main/index.ts`. `bootstrap.cjs`'s
@@ -45,6 +45,8 @@ import {
 import { formatBuildIdentityLabel, resolveBuildIdentity } from './util/build-identity';
 import { buildStaleMainReport } from './util/source-stamp';
 import { resolveContainedProtocolFile } from './util/protocol-path';
+import { bindMainRendererIpc, isTrustedIpcSender } from './ipc/security';
+import { withBotDesktopProtocol } from './features/hub_account/bot-desktop-access';
 
 const WINDOWS_TASK_BADGE_DATA_URL = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAPklEQVR4nGNgoAX4jwNQpJkoQ2CK3ru4YMV4DSGkGa8hxGrGacioAVQwgOJopEpCQjcEF8CrmZAhRGkmFQAAcdLnkJb3ml4AAAAASUVORK5CYII=';
 const PACKAGED_LAUNCH_SMOKE_FILE = app.isPackaged
@@ -222,9 +224,8 @@ setFetchImplementation((input, init) => net.fetch(input as Parameters<typeof net
 import { prompts } from './prompts/loader';
 import * as ipc from './ipc';
 import * as users from './features/users';
-import { maybeStartP3394Bridge, stopP3394Bridge, type P3394AppBridgeHandle } from './features/p3394_bridge/app-wiring';
+import { maybeStartP3394Bridge, stopP3394Bridge } from './features/p3394_bridge/app-wiring';
 
-let p3394AppBridge: P3394AppBridgeHandle | null = null;
 import * as skillsFeature from './features/skills';
 import * as agentsFeature from './features/agents';
 import * as contextsFeature from './features/contexts';
@@ -233,10 +234,10 @@ import * as searchFeature from './features/search';
 import * as projectFilesFeature from './features/project_files';
 import * as appConfig from './features/config';
 import { getRendererBootTables } from './i18n';
-import * as reflectionOrchestrator from './features/reflection-orchestrator';
 import * as autoTasks from './features/auto_tasks';
 import * as systemSkills from './features/system_skills';
 import * as builtinMarketplaceStartup from './features/builtin_marketplace_startup';
+import { initProductAnalytics } from './features/product_analytics/boot';
 import * as builtinPackagesStartup from './features/builtin_packages_startup';
 import type { BuiltinMarketplaceSeedResult } from './features/builtin_marketplace';
 import * as chatAttachments from './features/chat_attachments';
@@ -249,6 +250,7 @@ import * as taskNotifications from './features/task_notifications';
 import * as contactsNotifications from './features/contacts/notifications';
 import { shouldHideOnClose, startBackgroundRun, type BackgroundRun, type TrayMenuItemSpec } from './features/background_run';
 import * as cogseedBackend from './features/cogseed_backend';
+import { cogseedRuntimeController } from './features/cogseed_backend/runtime-controller';
 import { startKstarNightlyEvolutionLoop } from './features/kstar/nightly-evolution';
 import { createNightlyRunOptions } from './features/kstar/nightly-authorization';
 // Load KSTAR closure orchestration dynamically so its absence does not block
@@ -257,16 +259,13 @@ type KstarClosureStoppers = Array<() => void>;
 let kstarClosureStoppers: KstarClosureStoppers = [];
 async function startKstarClosureOrchestrators(): Promise<KstarClosureStoppers> {
   try {
-    const { startAutoCloseRecovery, startDesktopConversationKstarClosure, reconcileKstarEpisodeMembership, reconcileNoInputEvolutionCards } = await import('./features/kstar/task-closure');
+    const { startAutoCloseRecovery, startGroupKstarClosure } = await import('./features/kstar/task-closure');
+    const { startRecallCaptureOrchestrator } = await import('./features/recall/capture-service');
     // 启动对账：修复历史上"收口已提交、终局 drain 未跑"的任务悬账（幂等）。
     void import('./features/kstar/task-aggregate')
       .then((m) => m.reconcileKstarClosingTasks())
       .catch((error) => log.warn('kstar ledger reconcile unavailable', { error: (error as Error).message }));
-    void reconcileKstarEpisodeMembership()
-      .catch((error) => log.warn('kstar membership reconcile unavailable', { error: (error as Error).message }));
-    void reconcileNoInputEvolutionCards()
-      .catch((error) => log.warn('kstar no-input card reconcile unavailable', { error: (error as Error).message }));
-    return [startDesktopConversationKstarClosure(), startAutoCloseRecovery()];
+    return [startRecallCaptureOrchestrator(), startGroupKstarClosure(), startAutoCloseRecovery()];
   } catch (error) {
     log.warn('kstar closure orchestrators unavailable', { error: (error as Error).message });
     return [];
@@ -372,8 +371,6 @@ function createWindow(): BrowserWindow {
   const wecomPopupPartition = `wecom-quick-create-${randomUUID()}`;
   installDenyAllRemotePermissionGate(session.fromPartition(wecomPopupPartition));
   const win = new BrowserWindow({
-    width: 1280,
-    height: 800,
     ...restored.bounds,
     title: '',
     // macOS: hiddenInset 标题栏——无原生标题栏（也就没有分割线），红绿灯
@@ -458,8 +455,9 @@ function createWindow(): BrowserWindow {
   windowState.watchWindowState(win);
   if (restored.isMaximized) win.maximize();
 
-  const rendererFile = path.join(paths.SRC_ROOT, 'renderer', 'index.html');
+  const rendererFile = path.join(paths.SRC_ROOT, 'renderer-next', 'dist', 'index.html');
   mainRendererWebContents = win.webContents;
+  bindMainRendererIpc(win.webContents, rendererFile);
   mainRendererAudioPermissionObservation = installMainRendererAudioPermissionGate(
     session.defaultSession,
     win.webContents,
@@ -585,12 +583,17 @@ function registerIpc(): void {
       if (recorded) return { ok: true };
       const owner = BrowserWindow.fromWebContents(event.sender);
       const readyState = String(payload?.rendererReadyState || '');
-      if (!owner || owner.isDestroyed()) throw new Error('launch smoke sender is not an active BrowserWindow');
+      if (!owner || owner.isDestroyed() || !isTrustedIpcSender(event.sender, event.senderFrame)) {
+        throw new Error('launch smoke sender is not the bound main renderer');
+      }
       if (payload?.preloadLoaded !== true || payload?.ping !== 'pong') {
         throw new Error('launch smoke preload/IPC proof is incomplete');
       }
       if (readyState !== 'interactive' && readyState !== 'complete') {
         throw new Error(`launch smoke renderer is not ready: ${readyState || '(missing)'}`);
+      }
+      if (payload?.assistantDirectoryReady !== true && payload?.localOnboardingVerified !== true) {
+        throw new Error('React renderer did not verify local onboarding or read the assistant directory through IPC');
       }
       const appAsar = path.join(process.resourcesPath, 'app.asar');
       // Electron's patched `fs` exposes an ASAR as a virtual directory, so
@@ -609,6 +612,9 @@ function registerIpc(): void {
         rendererLoaded: true,
         ipcPing: 'pong',
         rendererReadyState: readyState,
+        rendererEntry: 'react',
+        assistantDirectoryReady: payload?.assistantDirectoryReady === true,
+        localOnboardingVerified: payload?.localOnboardingVerified === true,
         version: app.getVersion(),
         platform: process.platform,
         arch: process.arch,
@@ -1323,7 +1329,7 @@ function serveFileRange(
 }
 
 function registerKbFileProtocol(): void {
-  protocol.handle('kb-file', async (request) => {
+  protocol.handle('kb-file', withBotDesktopProtocol(async (request, uid) => {
     const reqUrl = request.url;
     try {
       // Two route shapes, dispatched by URL host:
@@ -1334,7 +1340,6 @@ function registerKbFileProtocol(): void {
       // (`kb-file://<seg>/...`, `kb-file:///…`) by extracting the pathname
       // via `new URL`; standard-scheme URLs parse cleanly once a host is
       // present.
-      const uid = users.getActiveUserId();
       let root: string;
       let resolveUrl = reqUrl;
       let u: URL;
@@ -1378,7 +1383,7 @@ function registerKbFileProtocol(): void {
       log.warn('kb-file serve failed', { reqUrl, error: (err as Error).message });
       return new Response('error', { status: 500 });
     }
-  });
+  }));
 }
 
 // `chat-media://cid/<encCid>/<encName>` — streams a single attachment file for
@@ -1413,10 +1418,11 @@ function _statusFor(code: string | undefined): number {
 }
 
 function registerChatMediaProtocol(): void {
-  protocol.handle('chat-media', async (request) => {
+  protocol.handle('chat-media', withBotDesktopProtocol(async (request, uid) => {
     const reqUrl = request.url;
     try {
-      // Two route shapes, dispatched by URL host:
+      // Routes dispatched by URL host:
+      //   chat-media://output/<cid>/<id> — recorded assistant output only
       //   chat-media://cid/<encCid>/<encName>      — per-conversation attachment
       //   chat-media://local/<abs-path-no-leading-slash>  — any local media file
       let u: URL;
@@ -1427,6 +1433,16 @@ function registerChatMediaProtocol(): void {
       }
       const host = u.host.toLowerCase();
 
+      if (host === 'output') {
+        try {
+          const { resolvePersonalBotPreviewMedia } = await import('./features/personal_bot_artifacts');
+          const file = await resolvePersonalBotPreviewMedia(uid, reqUrl);
+          file.assertCurrent();
+          return serveFileRange(request, file.path, file.mime, file.size);
+        } catch {
+          return new Response('unavailable output', { status: 403 });
+        }
+      }
       if (host === 'cid') {
         const segs = decodeURIComponent(u.pathname || '')
           .replace(/^\/+/, '')
@@ -1437,7 +1453,6 @@ function registerChatMediaProtocol(): void {
           log.warn('chat-media/cid: bad URL', { reqUrl });
           return new Response('bad request', { status: 400 });
         }
-        const uid = users.getActiveUserId();
         const resolved = chatAttachments.resolveAttachmentAbsPath(uid, cid, name);
         if (!resolved.ok) {
           const code = (resolved as { code?: string }).code;
@@ -1457,6 +1472,14 @@ function registerChatMediaProtocol(): void {
         // terminal, so we don't mask a real error by re-checking under a
         // different bucket.
         const abs = _pathnameToAbsPath(u.pathname || '');
+        const { isPublishedOutputStoragePath, isPublishedOutputSnapshot } = await import('./features/cogseed_backend/published-output-snapshots');
+        if (isPublishedOutputStoragePath(abs)) {
+          const cid = u.searchParams.get('snapshotCid') || '';
+          const chats = await import('./features/chats');
+          if (!isPublishedOutputSnapshot(uid, cid, abs) || !await chats.getConversation(uid, cid)) {
+            return new Response('forbidden', { status: 403 });
+          }
+        }
         let resolved: ReturnType<typeof chatAttachments.resolveLocalMediaPath>
           | ReturnType<typeof chatAttachments.resolveLocalPreviewPath>
           = chatAttachments.resolveLocalMediaPath(abs);
@@ -1485,7 +1508,7 @@ function registerChatMediaProtocol(): void {
       log.warn('chat-media serve failed', { reqUrl, error: (err as Error).message });
       return new Response('error', { status: 500 });
     }
-  });
+  }));
 }
 
 // `chat-app://cid/<encCid>/<encArtifactId>/<relpath...>` streams LLM-generated
@@ -1507,7 +1530,7 @@ function _withArtifactCors(resp: Response): Response {
 }
 
 function registerChatAppProtocol(): void {
-  protocol.handle('chat-app', async (request) => {
+  protocol.handle('chat-app', withBotDesktopProtocol(async (request, uid) => {
     const reqUrl = request.url;
     try {
       let u: URL;
@@ -1544,7 +1567,6 @@ function registerChatAppProtocol(): void {
         }));
       }
 
-      const uid = users.getActiveUserId();
       const resolved = chatArtifacts.resolveArtifactFilePath(uid, cid, artifactId, relPath);
       if (!resolved.ok) {
         // Cast in the error branch — `strictNullChecks: false` keeps the
@@ -1561,7 +1583,7 @@ function registerChatAppProtocol(): void {
       log.warn('chat-app serve failed', { reqUrl, error: (err as Error).message });
       return new Response('error', { status: 500 });
     }
-  });
+  }));
 }
 
 // `cogseed-plugin://<pkgName>/<relpath>` serves a plugin-provided UI out of
@@ -1579,7 +1601,7 @@ function registerChatAppProtocol(): void {
 // plugin's UI assets cross-origin. Least privilege: cross-origin reads stay
 // blocked by default.
 function registerPluginProtocol(): void {
-  protocol.handle('cogseed-plugin', async (request) => {
+  protocol.handle('cogseed-plugin', withBotDesktopProtocol(async (request, uid) => {
     const reqUrl = request.url;
     try {
       let u: URL;
@@ -1599,7 +1621,6 @@ function registerPluginProtocol(): void {
         log.warn('cogseed-plugin: bad URL (empty path)', { reqUrl });
         return new Response('bad request', { status: 400 });
       }
-      const uid = users.getActiveUserId();
       const ui = await import('./features/plugin_ui');
       // Reserved virtual path: the runtime bridge script (not on disk).
       if (relPath === ui.PLUGIN_BRIDGE_RELPATH) {
@@ -1621,7 +1642,7 @@ function registerPluginProtocol(): void {
       log.warn('cogseed-plugin serve failed', { reqUrl, error: (err as Error).message });
       return new Response('error', { status: 500 });
     }
-  });
+  }));
 }
 
 // Single-instance lock prevents double-launch from duplicating the backend.
@@ -1929,6 +1950,10 @@ if (!gotLock) {
       preferIdle: true,
       maxSliceMs: 20_000,
     });
+    // S6 产品统计：订阅运行终态并注册补发。采集在同意 scope 获批前不会生成事件，
+    // 所以这里装配空转是预期状态，不是缺陷。
+    if (!IS_PACKAGED_SMOKE) initProductAnalytics();
+
     // In-app update check. Silent by design: failures are logged and swallowed
     // inside the feature; a surfaced reminder is broadcast to the renderer.
     // Skipped in the packaged launch smoke so the smoke run never touches the
@@ -1953,10 +1978,9 @@ if (!gotLock) {
     // before the renderer can finish loading and clear it as healthy. The verdict
     // is retained in memory for the updates IPC layer to report.
     registerImmediate('updater:boot-guard', runBootGuardOnce);
-    // P3394 bridge (opt-in): starts a loopback HTTP channel bound to the real
-    // runtime controller when COGSEED_P3394_PORT is set; no-op otherwise.
+    // Only enabled external assistants and nodes need the loopback transport.
     registerImmediate('p3394:bridge', () => {
-      void maybeStartP3394Bridge().then((handle) => { p3394AppBridge = handle; });
+      void maybeStartP3394Bridge();
     }, 'serial');
     // 模型窗口/输出的用户本地覆盖：把存储层解析器装进模型层（runner 只问
     // "这个 (provider, model) 被覆盖了吗"，不自己读用户数据）。
@@ -1990,7 +2014,7 @@ if (!gotLock) {
 
     configureBootAdmission({
       isRuntimeBusy: () => {
-        if (cogseedBackend.cogseedRuntimeController.hasActiveWork()) return true;
+        if (cogseedRuntimeController.hasActiveWork()) return true;
         try {
           // CJS require intentionally shares bus.ts's global Symbol-backed
           // runtime map with the normal send path.
@@ -2071,28 +2095,38 @@ if (!gotLock) {
     // Per-record progress lives in candidate-migrations; read paths no longer
     // trigger migrations, and a partial run resumes on the next boot.
     registerDeferred('recall:candidate-record-migrations', async (signal) => {
+      const uid = users.getActiveUserId();
+      if (!uid) return;
       const { runCandidateRecordMigrations } = await import('./features/recall/candidate-service');
-      await runCandidateRecordMigrations(users.getActiveUserId(), signal);
+      await runCandidateRecordMigrations(uid, signal);
     }, 'serial', BOOT_HEAVY_DISK_DELAY_MS, idleDisk);
     // Recover pending cognition journals and remove legacy version streams
     // whose asset is tombstoned or absent. Purge and append share a lock;
     // startup recovery is idempotent and tolerates individual failures.
     registerDeferred('cognition:compatibility-recovery', async () => {
+      const uid = users.getActiveUserId();
+      if (!uid) return;
       const { recoverCognitionProjection } = await import('./features/cognition_bridge');
       const { applyCognitionDeltas } = await import('./features/cognition_kernel/store');
-      const journal = await applyCognitionDeltas(users.getActiveUserId(), []);
+      const journal = await applyCognitionDeltas(uid, []);
       if (!journal.ok || journal.pendingHistory) log.warn('cognition journal recovery incomplete', { error: journal.error || 'history projection pending' });
-      await recoverCognitionProjection(users.getActiveUserId());
+      await recoverCognitionProjection(uid);
       const { recoverAbilityAssetVersionJournals } = await import('./features/recall/asset-service');
-      await recoverAbilityAssetVersionJournals(users.getActiveUserId());
+      await recoverAbilityAssetVersionJournals(uid);
+    }, 'serial', BOOT_HEAVY_DISK_DELAY_MS, idleDisk);
+    // 将旧版结构化本体（cognition-store.json）在启动后一次性迁移至 ONTOLOGY.md，
+    // 确保升级用户无需先点开本体页即可参与对话召回；空库仅写标记不误报。
+    registerDeferred('cognition:ontology-md-migration', async () => {
+      const uid = users.getActiveUserId();
+      if (!uid) return;
+      const { ensureOntologyMdMigrated } = await import('./features/cognition/ontology-md/migrate');
+      await ensureOntologyMdMigrated(uid);
     }, 'serial', BOOT_HEAVY_DISK_DELAY_MS, idleDisk);
     registerDeferred('recall:purge-version-stream-sweep', async () => {
+      const uid = users.getActiveUserId();
+      if (!uid) return;
       const { sweepPurgedAbilityAssetVersionStreams } = await import('./features/recall/asset-service');
-      await sweepPurgedAbilityAssetVersionStreams(users.getActiveUserId());
-    }, 'serial', BOOT_HEAVY_DISK_DELAY_MS, idleDisk);
-    registerDeferred('recall:legacy-scope-migration', async (signal) => {
-      const { migrateLegacyFreeTextScopes } = await import('./features/recall/asset-service');
-      await migrateLegacyFreeTextScopes(users.getActiveUserId(), signal);
+      await sweepPurgedAbilityAssetVersionStreams(uid);
     }, 'serial', BOOT_HEAVY_DISK_DELAY_MS, idleDisk);
     // SKILL 家指针对账：自建技能包确保有本体指针（含何时用一句），幂等。
     registerDeferred('cognition:skill-reference-reconcile', async () => {
@@ -2100,13 +2134,6 @@ if (!gotLock) {
       if (!uid) return;
       const { reconcileSkillReferencesForUser } = await import('./features/cognition/skill-home');
       await reconcileSkillReferencesForUser(uid);
-    }, 'serial', BOOT_HEAVY_DISK_DELAY_MS, idleDisk);
-    // 旧自建技能可能从未进过版本账本；补一条基线快照，详情才有真实版本可显示。
-    registerDeferred('cognition:skill-version-baseline', async () => {
-      const uid = users.getActiveUserId();
-      if (!uid) return;
-      const { ensureCognitionSkillVersionBaselines } = await import('./features/cognition/skill-version-reconcile');
-      await ensureCognitionSkillVersionBaselines(uid);
     }, 'serial', BOOT_HEAVY_DISK_DELAY_MS, idleDisk);
     // 旧 USER.md / MEMORY.md 是用户数据，不在启动时自动归属迁移。用户须先
     // 在记忆内容页查看来源和原文、逐条选择并确认；preview 是只读，只有确认
@@ -2128,9 +2155,13 @@ if (!gotLock) {
       idleProcess,
     );
 
-    // Maintenance that can scan hundreds of sessions or invoke model-backed
-    // reflection starts after the measured 30-second startup window. The two
-    // tasks share a serial cohort so their disk walks cannot overlap.
+    // Keep session scans serial and outside the measured startup window.
+    registerDeferred('kstar:episode-membership-and-noinput-reconcile', async (signal) => {
+      const uid = users.getActiveUserId();
+      if (!uid) return;
+      const { reconcileNoInputEvolutionCards } = await import('./features/kstar/task-closure');
+      await reconcileNoInputEvolutionCards(uid, { signal });
+    }, 'serial', BOOT_POST_STARTUP_DELAY_MS, idleDisk);
     registerDeferred('chats:index-repair', async (signal) => {
       await chatsFeature.repairConversationIndex(users.getActiveUserId(), signal);
     }, 'serial', BOOT_POST_STARTUP_DELAY_MS, idleDisk);
@@ -2138,9 +2169,6 @@ if (!gotLock) {
       const mod = await import('./features/sessions_sweep');
       await mod.sweepSessions(users.getActiveUserId(), signal);
     }, 'serial', BOOT_POST_STARTUP_DELAY_MS, idleDisk);
-    registerDeferred('reflection:loop', () => {
-      reflectionOrchestrator.startReflectionLoop(users.getActiveUserId());
-    }, 'serial', BOOT_POST_STARTUP_DELAY_MS);
     registerDeferred('builtin-marketplace:seed', () => seedBuiltinMarketplaceForCurrentUser('startup'));
     registerDeferred('builtin-packages:seed', () => seedBuiltinPackagesForCurrentUser('startup'));
     registerDeferred('auto-tasks:scheduler', () => autoTasks.startScheduler());
@@ -2151,31 +2179,12 @@ if (!gotLock) {
       kstarNightlyHandle?.stop();
       kstarNightlyHandle = uid ? startKstarNightlyEvolutionLoop(uid, () => createNightlyRunOptions(uid)) : null;
     }, 'parallel', BOOT_HEAVY_DISK_DELAY_MS, { resourceClass: 'model', preferIdle: true });
-    // 本体整体暂停退役迁移：幂等 no-op 安全，逐版本入历史可恢复。
-    registerDeferred('recall:ontology-pause-retirement', async () => {
-      const uid = users.getActiveUserId();
-      if (!uid) return;
-      const { retireOntologyModulePause } = await import('./features/cognition/ontology/service');
-      await retireOntologyModulePause(uid);
-    }, 'serial', BOOT_HEAVY_DISK_DELAY_MS, idleDisk);
-    // 旧资产壳退役：正文已在主体记录，启动时把壳降为别名并删除；
-    // 已有标记时幂等 no-op，备份目录可恢复。
+    // 旧资产壳退役：6 表写入路径已随 ONTOLOGY.md 迁出而退役，启动时保留空操作注册与只读标记检查。
     registerDeferred('cognition:legacy-asset-shell-retirement', async () => {
       const uid = users.getActiveUserId();
       if (!uid) return;
-      const { retireLegacyAssetShells, verifyLegacyAssetShellRetirement } = await import('./features/cognition/legacy-asset-shell-retirement');
-      const report = await retireLegacyAssetShells(uid, { dryRun: false });
-      if (report.errors.length) {
-        log.warn('legacy asset shell retirement incomplete', { errors: report.errors });
-        return;
-      }
-      if (!report.alreadyRetired) {
-        const verified = await verifyLegacyAssetShellRetirement(uid);
-        if (!verified.ok) log.warn('legacy asset shell retirement verification failed', {
-          differences: verified.differences,
-          errors: verified.errors,
-        });
-      }
+      const { legacyAssetShellMarkerPath } = await import('./features/cognition/legacy-asset-shell-retirement');
+      legacyAssetShellMarkerPath(uid);
     }, 'serial', BOOT_HEAVY_DISK_DELAY_MS, idleDisk);
     registerDeferred('recall:validation-recovery', async () => {
       const uid = users.getActiveUserId();
@@ -2241,6 +2250,7 @@ if (!gotLock) {
     // watchdog 同时生效，任何一处挂住都会在 8 s 内以 `app.exit(0)` 结束。
     quitWatchdog.arm();
     if (shutdownPromise) return shutdownPromise;
+    ipc.stopRendererStreams();
     const quitStartedAt = Date.now();
     shutdownPromise = Promise.resolve().then(async () => {
       await withDeadline('search index flush', QUIT_PHASE_TIMEOUT_MS, () => searchFeature.flushAll(), log);

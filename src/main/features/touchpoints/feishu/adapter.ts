@@ -47,7 +47,7 @@ export function renderFeishuTouchpointText(intent: TouchpointIntent): string {
   return parts.join('\n\n').slice(0, 12_000);
 }
 
-export function createFeishuTouchpointAdapter(options: { instanceId: string }): TouchpointChannelAdapter {
+export function createFeishuTouchpointAdapter(options: { instanceId: string; confirmTestDelivery?: boolean }): TouchpointChannelAdapter {
   const instanceId = typeof options.instanceId === 'string' ? options.instanceId.trim() : '';
   if (!instanceId) throw new FeishuTouchpointAdapterError('instance_not_found', 'Feishu messaging instance is required.');
   return {
@@ -74,12 +74,23 @@ export function createFeishuTouchpointAdapter(options: { instanceId: string }): 
         // signed receipt envelopes; read-only intents stay plain text.
         // 渠道原生投递：触点是 CogSeed 自身功能，直连 messaging 层幂等投递
         // 台账。（2026-08-26 理清：此前经 P3394 信封绕路，属叙事耦合。）
-        const { entry } = await manager.sendProactive(userId, {
-          instanceId,
-          recipientId: instance.ownerExternalUserId,
+        const payload = {
           text: renderFeishuTouchpointText(renderedIntent),
           ...(renderedIntent.actionContract ? { card: buildTouchpointCard(renderedIntent) as unknown as Record<string, import('../../messaging/types').JsonCompatibleValue> } : {}),
           sourceKey: `touchpoint:${renderedIntent.intentId}`,
+        };
+        if (options.confirmTestDelivery) {
+          // A manual test is an actual external send. Show the rendered
+          // template and authorize it through the same one-shot gate.
+          const { sendToSelf } = await import('../../messaging/proactive');
+          const result = await sendToSelf(userId,
+            { target: 'self', instance_id: instanceId, scene: 'task_approval', text: payload.text },
+            { cid: intent.intentId, sourceKey: payload.sourceKey, card: payload.card });
+          if (result.status === 'sent' && result.delivery_id) return { externalDeliveryId: result.delivery_id };
+          throw new FeishuTouchpointAdapterError('delivery_failed', 'Test delivery was not confirmed or did not complete.');
+        }
+        const { entry } = await manager.sendProactive(userId, {
+          instanceId, recipientId: instance.ownerExternalUserId, ...payload,
         });
         if (!entry.externalDeliveryId) {
           throw new FeishuTouchpointAdapterError('delivery_receipt_missing', 'Feishu delivery receipt is missing.', true);

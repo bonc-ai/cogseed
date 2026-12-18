@@ -3,6 +3,7 @@ import { trustedIpcSender } from '../../helpers/trusted-ipc-sender';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { EventEmitter } from 'node:events';
 
 type StreamStartFn = (
   event: { sender: { getURL: () => string; isDestroyed: () => boolean; send: (channel: string, payload: unknown) => void } },
@@ -344,6 +345,29 @@ describe('ipc › conversations.sendStream', () => {
     }
   });
 
+  it('requires the original pin for a mixed composer batch and preserves the exact locators through the stream', async () => {
+    if (!streamStartHandler) throw new Error('stream handler not registered');
+    const adapter = await import('../../../src/main/features/personal_bot_thread_submission');
+    const guard = () => true;
+    const capture = vi.spyOn(adapter, 'capturePersonalBotThreadDispatch').mockResolvedValue(guard);
+    const composer_references = [{ kind: 'asset', source: 'md-rule:manual:Policy' },
+      { kind: 'artifact', source: 'source-cid', name: '明细.xlsx' }];
+    const sender = trustedIpcSender({ isDestroyed: () => false, send: vi.fn() });
+    const payload = { cid: 'c123abc', content: 'review', submit_request_id: 'req-batch', composer_references };
+    try {
+      await streamStartHandler({ sender }, { requestId: 'no-pin', channel: 'conversations.sendStream', payload });
+      expect(groupChatMock.sendCalls).toEqual([]);
+      const run = streamStartHandler({ sender }, { requestId: 'with-pin', channel: 'conversations.sendStream',
+        payload: { ...payload, personal_bot_thread_request_id: payload.submit_request_id } });
+      await waitFor(() => groupChatMock.sendCalls.length === 1, 2000);
+      expect(capture).toHaveBeenCalledWith(TEST_UID, payload.submit_request_id, expect.objectContaining({ composer_references }));
+      expect(groupChatMock.sendCalls[0]).toMatchObject({ composer_references, isCurrent: expect.any(Function) });
+      groupChatMock.quiescent = true;
+      groupChatMock.releaseSend?.();
+      await run;
+    } finally { capture.mockRestore(); }
+  });
+
   it('forwards a submit request id and rejects malformed ones (EC-07)', async () => {
     if (!streamStartHandler) throw new Error('stream handler not registered');
     const run = streamStartHandler(
@@ -548,6 +572,39 @@ describe('ipc › conversations.sendStream', () => {
     groupChatMock.releaseSend?.();
   });
 
+  it.each(['destroyed', 'render-process-gone', 'quit'] as const)('releases a pending send subscription on %s', async termination => {
+    if (!streamStartHandler) throw new Error('stream handler not registered');
+    const events = new EventEmitter();
+    let destroyed = false;
+    const owner = trustedIpcSender({
+      isDestroyed: () => destroyed,
+      send: vi.fn(),
+      once: events.once.bind(events),
+      removeListener: events.removeListener.bind(events),
+    });
+    const run = streamStartHandler(
+      { sender: owner },
+      { requestId: 'closing-window', channel: 'conversations.sendStream', payload: { cid: 'c123abc', content: 'go' } },
+    );
+    try {
+      await groupChatMock.sendStarted;
+      expect(groupChatMock.subscribers.size).toBe(1);
+      if (termination === 'quit') {
+        (await import('../../../src/main/ipc/index')).stopRendererStreams();
+      } else {
+        destroyed = termination === 'destroyed';
+        events.emit(termination);
+      }
+      await waitFor(() => groupChatMock.subscribers.size === 0);
+      if (termination === 'quit') expect(owner.send).toHaveBeenLastCalledWith('stream:closing-window', { type: 'done' });
+      else expect(owner.send).not.toHaveBeenCalled();
+    } finally {
+      groupChatMock.quiescent = true;
+      groupChatMock.releaseSend?.();
+      await run;
+    }
+  });
+
   it('rejects a duplicate request id without replacing the original owner', async () => {
     if (!streamStartHandler || !streamCancelHandler) throw new Error('stream handlers not registered');
     const first = trustedIpcSender({ isDestroyed: () => false, send: vi.fn() });
@@ -657,4 +714,33 @@ describe('ipc › conversations.sendStream', () => {
 
     expect(sent.at(-1)).toEqual({ channel: 'stream:req2', payload: { type: 'done' } });
   });
+});
+
+it('binds cancel to the account generation and fences the old stream terminal', async () => {
+  if (!streamStartHandler || !streamCancelHandler) throw new Error('stream handlers not registered');
+  const sent: Array<{ channel: string; payload: any }> = [];
+  const owner = trustedIpcSender({
+    isDestroyed: () => false,
+    send: (channel: string, payload: unknown) => sent.push({ channel, payload }),
+  });
+  let settled = false;
+  const run = streamStartHandler(
+    { sender: owner },
+    { requestId: 'account-stream', channel: 'conversations.sendStream', payload: { cid: 'c123abc', content: 'go' } },
+  ).finally(() => { settled = true; });
+  await groupChatMock.sendStarted;
+
+  const users = await import('../../../src/main/features/users');
+  users.activateUser('u2');
+  streamCancelHandler({ sender: owner }, 'account-stream');
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  expect(settled).toBe(false);
+
+  groupChatMock.quiescent = true;
+  groupChatMock.releaseSend?.();
+  await run;
+  expect(settled).toBe(true);
+  expect(sent.some(({ payload }) => payload?.type === 'error'
+    && /account generation changed/.test(String(payload.text)))).toBe(true);
+  expect(sent.at(-1)?.payload).toEqual({ type: 'done' });
 });

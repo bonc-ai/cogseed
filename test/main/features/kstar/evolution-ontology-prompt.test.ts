@@ -1,32 +1,33 @@
 import { describe, expect, it } from 'vitest';
 import { buildOntologyEvolutionSystemPrompt } from '../../../../src/main/features/kstar/evolution-ontology';
-import { parseOntologyFormationProposal } from '../../../../src/main/features/recall/ontology-formation';
-import { emptyOntologyDocument } from '../../../../src/main/features/cognition/ontology/model';
+import { buildOntologyMdEvolutionPrompt } from '../../../../src/main/features/kstar/evolution-ontology-md';
 
 describe('ontology evolution proposal contract', () => {
-  it('asks for the flat proposal the parser actually accepts', () => {
+  it('delegates to the Markdown-first ONTOLOGY.md evolution prompt', () => {
     const prompt = buildOntologyEvolutionSystemPrompt();
-    for (const key of ['"reason"', '"evidence"', '"actions"', '"refs"', '"identityEvidence"']) {
+    expect(prompt).toBe(buildOntologyMdEvolutionPrompt());
+    expect(prompt).toContain('ONTOLOGY.md');
+    expect(prompt).toContain('{"skip":true}');
+    for (const key of ['"ontologyId"', '"summary"', '"evidence"', '"mutation"']) {
       expect(prompt).toContain(key);
     }
-    expect(prompt).not.toContain('proposalVersion');
-    expect(prompt).not.toContain('"explanation"');
-    expect(prompt).not.toContain('ontologyChanges');
-    expect(prompt).not.toContain('"proposals"');
+    for (const kind of ['"upsertRule"', '"deleteRule"', '"upsertEntity"', '"upsertConcept"']) {
+      expect(prompt).toContain(kind);
+    }
   });
 
-  it('rejects the envelope shape and accepts the flat shape', () => {
-    const doc = emptyOntologyDocument('user-ontology-prompt-test');
-    const envelope = parseOntologyFormationProposal(doc, 'candidate-prompt-test', {
-      proposalVersion: 2,
-      explanation: { description: 'x' },
-      ontologyChanges: { reason: 'r', evidence: ['e'], actions: [], refs: [], identityEvidence: [] },
-    }, '', undefined, 'ontology');
-    expect(envelope?.blockedReasons).toContain('invalid_ontology_proposal');
-
-    const flat = parseOntologyFormationProposal(doc, 'candidate-prompt-test', {
-      reason: 'r', evidence: ['e'], actions: [], refs: [], identityEvidence: [],
-    }, '', undefined, 'ontology');
-    expect(flat?.blockedReasons).toEqual([]);
+  it('does not ask for retired 6-table command fields or envelope shapes', () => {
+    const prompt = buildOntologyEvolutionSystemPrompt();
+    for (const retired of [
+      '"actions"',
+      '"refs"',
+      '"identityEvidence"',
+      'proposalVersion',
+      '"explanation"',
+      'ontologyChanges',
+      '"proposals"',
+    ]) {
+      expect(prompt).not.toContain(retired);
+    }
   });
 });

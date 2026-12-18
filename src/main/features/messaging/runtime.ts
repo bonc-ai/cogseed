@@ -14,6 +14,7 @@ import type { GroupMessage, WakeRequestSummary } from '../group_chat/visibility'
 import { COMMANDER_ID, USER_ID } from '../group_chat/state';
 import { listAgents } from '../agents';
 import * as ledger from './ledger';
+import { readConversationSourceSync } from '../chats';
 import type {
   DeliveryLedgerEntry,
   InboundEnvelope,
@@ -207,8 +208,17 @@ export class RuntimeInstance {
    *  否则入站路径的幂等检查会让旧任务的订阅一直占着 key。 */
   private readonly listenerCids = new Map<string, string>();
   readonly outboundDeliveries = new Set<Promise<void>>();
-  private readonly deliveryPreflights = new Map<string, () => Promise<void>>();
-  setDeliveryPreflight(key: string, gate: () => Promise<void>): void { this.deliveryPreflights.set(key, gate); }
+  private readonly deliveryPreflights = new Map<string, {
+    gate: () => Promise<void>;
+    signal: AbortSignal;
+    beforeFilePost?: () => Promise<void>;
+  }>();
+  setDeliveryPreflight(
+    key: string, gate: () => Promise<void>, task?: AbortSignal | null, beforeFilePost?: () => Promise<void>,
+  ): void {
+    const signal = task ? AbortSignal.any([this.controller.signal, task]) : this.controller.signal;
+    this.deliveryPreflights.set(key, { gate, signal, beforeFilePost });
+  }
   active = true;
   statusWrite: Promise<void> = Promise.resolve();
   readonly bindingContexts = new Map<string, MessagingBinding>();
@@ -287,16 +297,43 @@ export class RuntimeInstance {
 
   // ── Outbound delivery ────────────────────────────────────────────────────
 
+  /** Check the authoritative index at the send boundary, including debounce
+   * timers, async turn finalization and ledger retries. A cached sidebar row
+   * or a previous successful subscription does not establish current scope. */
+  private canRelay(source: { key: string; cid: string }): boolean {
+    const live = this.bindingContexts.get(source.key);
+    if (!this.isCurrent() || this.controller.signal.aborted || !live || live.unboundedAt
+      || live.cid !== source.cid || this.listenerCids.get(source.key) !== source.cid) return false;
+    if (this.instance.workspace.type === 'space' && !this.instance.workspace.spaceId) return false;
+    const expected = this.instance.workspace.type === 'space' ? this.instance.workspace.spaceId : undefined;
+    if ((live.spaceId ?? live.projectId) !== expected) return false;
+    try {
+      const row = readConversationSourceSync(this.uid, source.cid);
+      return !!row && (row.space_id || undefined) === expected;
+    } catch {
+      log.warn('messaging conversation scope unavailable', { instanceId: this.instanceId });
+      return false;
+    }
+  }
+
   /** One ledger-backed send attempt. Success finishes the delivery; failure
    * schedules a bounded retry, or a terminal `failed` when attempts are
    * exhausted. A stopped runtime cancels the delivery instead of retrying. */
   async attemptDelivery(key: string, entry: DeliveryLedgerEntry): Promise<void> {
     if (!this.isCurrent()) return;
+    const preflight = this.deliveryPreflights.get(key);
+    const signal = preflight?.signal ?? this.controller.signal;
     try {
+      signal.throwIfAborted();
       if (entry.requiresOperationPreflight) {
-        const gate = this.deliveryPreflights.get(key);
+        const gate = preflight?.gate;
         if (!gate) throw Object.assign(new Error('current host operation context is unavailable after recovery'), { code: 'E_ONTOLOGY_OPERATION_PRECONDITION_UNAVAILABLE' });
         await gate();
+        if (!this.isCurrent() || signal.aborted) throw new Error('instance stopped');
+      }
+      if (entry.replyBinding && !this.canRelay(entry.replyBinding)) {
+        await ledger.finishDelivery(this.uid, key, { status: 'cancelled', error: 'conversation binding changed' });
+        return;
       }
       // Interactive-card sends (touchpoint intents) replay through sendCard;
       // file sends go through sendFile when the adapter supports it;
@@ -306,7 +343,7 @@ export class RuntimeInstance {
         ? await this.adapter.sendCard(
           entry.recipientId,
           entry.card,
-          this.controller.signal,
+          signal,
           deliveryContext(entry),
         )
         : entry.file && typeof this.adapter.sendFile === 'function'
@@ -314,13 +351,13 @@ export class RuntimeInstance {
             entry.recipientId,
             entry.file.path,
             entry.file.name,
-            this.controller.signal,
-            deliveryContext(entry),
+            signal,
+            { ...deliveryContext(entry), beforeFilePost: preflight?.beforeFilePost },
           )
           : await this.adapter.sendMessage(
             entry.recipientId,
             entry.text || '',
-            this.controller.signal,
+            signal,
             deliveryContext(entry),
           );
       this.deliveryPreflights.delete(key);
@@ -329,15 +366,17 @@ export class RuntimeInstance {
         ...(receipt.deliveryId ? { externalDeliveryId: receipt.deliveryId } : {}),
       });
     } catch (error) {
-      if (!this.isCurrent() || this.controller.signal.aborted) {
+      if (!this.isCurrent() || signal.aborted) {
+        this.deliveryPreflights.delete(key);
         await ledger.finishDelivery(this.uid, key, {
           status: 'cancelled',
-          error: 'delivery cancelled because messaging instance stopped',
+          error: 'delivery cancelled because task or messaging instance stopped',
         });
         return;
       }
       const messageText = (error as Error).message || 'delivery failed';
-      if (String((error as { code?: unknown }).code || '').startsWith('E_ONTOLOGY_OPERATION_')
+      if ((error as { code?: unknown }).code === 'E_MESSAGING_CONSENT_EXPIRED'
+        || String((error as { code?: unknown }).code || '').startsWith('E_ONTOLOGY_OPERATION_')
         || messageText.includes('E_ONTOLOGY_OPERATION_')) {
         this.deliveryPreflights.delete(key);
         await ledger.finishDelivery(this.uid, key, { status: 'failed', error: 'delivery blocked: current required operation conditions are unavailable or unresolved' });
@@ -351,6 +390,7 @@ export class RuntimeInstance {
     const entry = await ledger.getDelivery(this.uid, key);
     if (!entry) return;
     if (entry.attempts >= OUTBOUND_MAX_ATTEMPTS) {
+      this.deliveryPreflights.delete(key);
       await ledger.finishDelivery(this.uid, key, { status: 'failed', error: messageText });
       log.warn('messaging delivery failed after retries', {
         instanceId: this.instanceId,
@@ -409,14 +449,17 @@ export class RuntimeInstance {
     message: OutboundMessage,
     turnSourceMsgId?: string,
   ): Promise<void> {
-    if (!this.isCurrent()) return;
+    if (!this.canRelay(binding)) return;
     const sourceMessageId = typeof message.id === 'string' && message.id ? message.id : '';
     const text = typeof message.text === 'string' ? message.text.trim().slice(0, 12_000) : '';
     if (!sourceMessageId || !text || message.dispatch || message.from === 'user') return;
     const key = ledger.deliveryKey(this.instanceId, sourceMessageId);
     const begun = await ledger.beginDelivery(
       this.uid,
-      beginDeliveryEntry(this.instanceId, binding, message, text, undefined, this.resolveTurnContextTokenRef(turnSourceMsgId, binding)),
+      {
+        ...beginDeliveryEntry(this.instanceId, binding, message, text, undefined, this.resolveTurnContextTokenRef(turnSourceMsgId, binding)),
+        replyBinding: { key: binding.key, cid: binding.cid },
+      },
     );
     if (begun.duplicate) return;
     if (!this.isCurrent() || this.controller.signal.aborted) {
@@ -507,6 +550,7 @@ export class RuntimeInstance {
       if (this.listenerCids.get(binding.key) === binding.cid) return;
       this.detachBindingListener(binding.key);
     }
+    this.bindingContexts.set(binding.key, binding);
     const streamingEnabled = this.instance.responseMode === 'streaming_card' && isCardAdapter(this.adapter);
     log.info('messaging binding listener attached', { instanceId: this.instanceId, key: binding.key, cid: binding.cid, streamingEnabled });
     const unsubscribe = subscribe(this.uid, binding.cid, (event: GroupEvent) => {
@@ -528,7 +572,7 @@ export class RuntimeInstance {
       // 直到 /new 换绑。命令即时回声（deliverText 直发路径，不走本
       // listener）不受影响——/unbind 的确认本身要送达。醒审批卡属
       // 交互请求，解绑渠道不应再收：一并抑制。
-      if (currentBinding.unboundedAt) {
+      if (currentBinding.unboundedAt || currentBinding.cid !== binding.cid || this.listenerCids.get(binding.key) !== binding.cid) {
         log.info('messaging bus event dropped: binding unbound', {
           instanceId: this.instanceId,
           key: currentBinding.key,
@@ -638,7 +682,7 @@ export class RuntimeInstance {
     request: WakeRequestSummary,
   ): Promise<void> {
     const adapter = this.adapter;
-    if (!isCardAdapter(adapter) || !adapter.sendApprovalCard) return;
+    if (!isCardAdapter(adapter) || !adapter.sendApprovalCard || !this.canRelay(binding)) return;
     const agentLabel = request.agent_name || request.agent_id;
     await adapter.sendApprovalCard(binding.externalChatId, {
       wakeId: request.id,
@@ -670,10 +714,11 @@ export class RuntimeInstance {
     // 的 live 版本复查（manager 在 unbind 后刷新该表），解绑即停推并清
     // 掉该 turn 的卡片状态。
     const liveBinding = this.bindingContexts.get(binding.key) || binding;
-    if (liveBinding.unboundedAt) {
+    if (!this.canRelay(binding)) {
       this.clearCardTimer(state);
       this.cardStates.delete(key);
-      log.info('messaging streaming card dropped: binding unbound', {
+      this.clearToolLinesForTurn(key.split('\u0000')[1] || '');
+      log.info('messaging streaming card dropped: binding unavailable', {
         instanceId: this.instanceId,
         key: liveBinding.key,
       });
@@ -797,6 +842,11 @@ export class RuntimeInstance {
       finalTextLen: finalText.length,
       accumulatedLen: state.accumulated.length,
     });
+    if (!this.canRelay(binding)) {
+      this.cardStates.delete(key);
+      this.clearToolLinesForTurn(turnId);
+      return true;
+    }
     if (state.messageId && finalText) {
       const adapter = this.adapter;
       if (isCardAdapter(adapter)) {

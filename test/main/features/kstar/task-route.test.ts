@@ -95,17 +95,14 @@ describe('route proposal validation', () => {
 });
 
 describe('first-round KSTAR context', () => {
-  it('keeps the legacy route exactly as it is today', () => {
-    for (const turn of ['lightweight', 'task'] as const) {
-      expect(decideFirstRoundKstarContext({
-        executionRoute: 'legacy', turn, hasValidBinding: true,
-      })).toEqual({ prefetch: true, queryBeforeFirstDispatch: true, reason: 'legacy_route_prefetch' });
-    }
-  });
-
   it('never blocks the first dispatch on new retrieval for joint-v1 tasks', () => {
     expect(decideFirstRoundKstarContext({
       executionRoute: 'joint-v1', turn: 'task', hasValidBinding: false,
+    })).toEqual({
+      prefetch: false, queryBeforeFirstDispatch: false, reason: 'joint_v1_deferred_retrieval',
+    });
+    expect(decideFirstRoundKstarContext({
+      turn: 'task', hasValidBinding: false,
     })).toEqual({
       prefetch: false, queryBeforeFirstDispatch: false, reason: 'joint_v1_deferred_retrieval',
     });
@@ -127,29 +124,24 @@ describe('first-round KSTAR context', () => {
 });
 
 describe('Commander turn recall prefetch', () => {
-  it('keeps the prefetch for a legacy task turn', () => {
-    expect(decideTurnRecallPrefetch({
-      executionRoute: 'legacy', entry: 'commander_text', userText: '核对库存差异',
-    })).toMatchObject({ prefetch: true, turn: 'task' });
-  });
-
-  it('skips the prefetch for a greeting on every route', () => {
-    for (const executionRoute of ['legacy', 'joint-v1'] as const) {
-      const decision = decideTurnRecallPrefetch({
-        executionRoute, entry: 'commander_text', userText: '你好！',
-      });
-      expect(decision.prefetch).toBe(false);
-      expect(decision.turn).toBe('lightweight');
-    }
+  it('skips the prefetch for a greeting on joint-v1', () => {
+    const decision = decideTurnRecallPrefetch({
+      executionRoute: 'joint-v1', entry: 'commander_text', userText: '你好！',
+    });
+    expect(decision).toMatchObject({
+      prefetch: false,
+      turn: 'lightweight',
+      executionRoute: 'joint-v1',
+    });
   });
 
   it('never treats a request with an attachment or a multi-step text as lightweight', () => {
     expect(decideTurnRecallPrefetch({
-      executionRoute: 'legacy', entry: 'commander_text', userText: '谢谢', attachmentKinds: ['pdf'],
-    }).prefetch).toBe(true);
+      executionRoute: 'joint-v1', entry: 'commander_text', userText: '谢谢', attachmentKinds: ['pdf'],
+    })).toMatchObject({ prefetch: false, turn: 'task', executionRoute: 'joint-v1', reason: 'joint_v1_deferred_retrieval' });
     expect(decideTurnRecallPrefetch({
-      executionRoute: 'legacy', entry: 'commander_text', userText: '1. 查库存\n2. 生成报表',
-    }).prefetch).toBe(true);
+      executionRoute: 'joint-v1', entry: 'commander_text', userText: '1. 查库存\n2. 生成报表',
+    })).toMatchObject({ prefetch: false, turn: 'task', executionRoute: 'joint-v1', reason: 'joint_v1_deferred_retrieval' });
   });
 
   it('defers the prefetch for every joint-v1 turn', () => {
@@ -157,7 +149,7 @@ describe('Commander turn recall prefetch', () => {
       executionRoute: 'joint-v1', entry: 'commander_text', userText: '核对库存差异',
     });
     expect(decision).toMatchObject({
-      prefetch: false, turn: 'task', reason: 'joint_v1_deferred_retrieval',
+      prefetch: false, turn: 'task', executionRoute: 'joint-v1', reason: 'joint_v1_deferred_retrieval',
     });
   });
 });

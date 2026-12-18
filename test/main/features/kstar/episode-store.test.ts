@@ -139,4 +139,43 @@ describe('KSTAR episode store', () => {
     await expect(store.readKstarEpisode('kstar-user-a', 'kse-corrupt')).rejects.toThrow(/invalid JSON/i);
     await expect(store.readKstarEpisode('kstar-user-a', 'kse-future')).rejects.toThrow(/future schema/i);
   });
+
+  it('accepts ONTOLOGY.md record IDs in abilityAssetVersions while rejecting malformed keys', async () => {
+    const { store } = await modules();
+    const record = {
+      ...sampleEpisode('kstar-user-a', 'kse-run-ontmd'),
+      k: {
+        memoryRefs: [],
+        contextRefs: [],
+        abilityAssetRefs: [
+          'asset-legacy',
+          'md:personal',
+          'md-rule:personal:公开演示PPT须有高设计感',
+          'md-entity:personal:示例成员（用户本人）',
+          'md-concept:personal:人物',
+        ],
+        abilityAssetVersions: {
+          'asset-legacy': '2',
+          'md:personal': '4',
+          'md-rule:personal:公开演示PPT须有高设计感': '4',
+          'md-entity:personal:示例成员（用户本人）': '4',
+          'md-concept:personal:人物': '4',
+        },
+      },
+    };
+    await expect(store.writeKstarEpisode('kstar-user-a', record)).resolves.toEqual(record);
+    await expect(store.readKstarEpisode('kstar-user-a', record.id)).resolves.toEqual(record);
+
+    for (const badKey of ['bad key!', 'md-rule:../etc:x', 'md-rule:personal:../x', 'md-rule:personal:']) {
+      await expect(store.writeKstarEpisode('kstar-user-a', {
+        ...sampleEpisode('kstar-user-a', 'kse-run-bad-key'),
+        k: {
+          memoryRefs: [],
+          contextRefs: [],
+          abilityAssetRefs: [badKey],
+          abilityAssetVersions: { [badKey]: '1' },
+        },
+      })).rejects.toThrow(/malformed kstar episode/i);
+    }
+  });
 });

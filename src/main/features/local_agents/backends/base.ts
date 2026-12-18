@@ -71,6 +71,8 @@ export interface LocalEvent {
 }
 
 export interface BackendRunOptions {
+  /** Host-only source fence; never copied into args/env/protocol. */
+  beforeDispatch?: () => void;
   binPath: string;
   prompt: string;
   cwd: string;
@@ -242,6 +244,7 @@ export function spawnCli(
    *  MAX_THINKING_TOKENS from thinkingLevel). Applied last, after
    *  providerEnv, and never allowed to touch PATH. */
   effortEnv?: Record<string, string>,
+  beforeDispatch?: () => void,
 ): ChildProcessWithoutNullStreams {
   // The CLI needs a real cwd to start in — child_process.spawn does NOT
   // create it, and a missing cwd surfaces as `spawn <bin> ENOENT` (same
@@ -270,6 +273,7 @@ export function spawnCli(
   for (const [key, value] of Object.entries(launch.envPatch || {})) {
     childEnv[key] = value;
   }
+  beforeDispatch?.();
   const child = spawn(launch.command, launch.args, {
     cwd,
     env: childEnv,

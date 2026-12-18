@@ -43,15 +43,12 @@ function loadModule(
   route: Record<string, unknown>,
   state: Record<string, unknown>,
   windowStubs: Record<string, unknown> = {},
-): { cogAssets: any; root: { innerHTML: string; hidden: boolean }; pageHeader: { innerHTML: string }; context: any } {
+): { cogAssets: any; root: { innerHTML: string; hidden: boolean }; context: any } {
   const root = { innerHTML: '', hidden: false };
-  const pageHeader = { innerHTML: '' };
   const context: any = {
     console,
     document: {
-      readyState: 'complete',
-      getElementById: (id: string) => (id === 'ca-root' ? root : id === 'cognition-page-header' ? pageHeader : null),
-      querySelectorAll: () => [],
+      getElementById: (id: string) => (id === 'ca-root' ? root : null),
     },
     window: {
       addEventListener() {},
@@ -67,7 +64,7 @@ function loadModule(
 
   // ui-structure.js 提供 uiAccordion：设置页（含 2026-09-28 挪入的旧记忆迁移
   // 工具卡）的高级设置折叠用它。
-  for (const file of ['ui-button.js', 'ui-card.js', 'ui-form.js', 'ui-empty.js', 'ui-status.js', 'ui-segmented-control.js', 'ui-structure.js', 'ui-sidebar-tools.js', 'ui-page-header.js']) {
+  for (const file of ['ui-button.js', 'ui-card.js', 'ui-form.js', 'ui-empty.js', 'ui-status.js', 'ui-segmented-control.js', 'ui-structure.js']) {
     vm.runInContext(
       fs.readFileSync(path.join(rendererRoot, 'modules', file), 'utf8'),
       context,
@@ -83,11 +80,11 @@ function loadModule(
   }
 
   Object.assign(context.window.CogAssets.store, storeDefaults, state, {
-    blockStatus: state.blockStatus || Object.fromEntries(['assets', 'ontology', 'candidates', 'captures', 'nightly', 'timeline', 'inbox', 'summarySkills', 'sources']
+    blockStatus: state.blockStatus || Object.fromEntries(['assets', 'ontology', 'candidates', 'captures', 'nightly', 'timeline', 'inbox']
       .map(name => [name, { loaded: state.loaded !== false, loading: Boolean(state.loading) }])),
     route: { ...routeDefaults, ...route },
   });
-  return { cogAssets: context.window.CogAssets, root, pageHeader, context };
+  return { cogAssets: context.window.CogAssets, root, context };
 }
 
 export function renderCognition(
@@ -106,15 +103,14 @@ export function loadCognitionAssets(
   state: Record<string, unknown> = {},
   route: Record<string, unknown> = {},
   windowStubs: Record<string, unknown> = {},
-): { ui: any; ns: any; store: any; window: any; context: any; pageHeader: { innerHTML: string }; render: () => string } {
-  const { cogAssets, root, pageHeader, context } = loadModule(route, state, windowStubs);
+): { ui: any; ns: any; store: any; window: any; context: any; render: () => string } {
+  const { cogAssets, root, context } = loadModule(route, state, windowStubs);
   return {
     ui: cogAssets.ui,
     ns: cogAssets,
     store: cogAssets.store,
     window: context.window,
     context,
-    pageHeader,
     render: () => {
       cogAssets.render();
       return root.innerHTML;

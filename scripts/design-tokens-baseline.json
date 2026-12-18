@@ -5,22 +5,21 @@
     "radius": 11
   },
   "plugins.css": {
-    "color": 17,
-    "fontSize": 4
+    "fontSize": 1
   },
   "recall-local.css": {
-    "color": 458,
+    "color": 452,
     "fontSize": 13,
     "radius": 4
   },
   "style.css": {
-    "color": 1376,
-    "zIndex": 7,
-    "fontSize": 308,
-    "radius": 245
+    "color": 1141,
+    "zIndex": 6,
+    "fontSize": 297,
+    "radius": 235
   },
   "workspace.css": {
-    "color": 307,
+    "color": 306,
     "fontSize": 6,
     "radius": 38
   }

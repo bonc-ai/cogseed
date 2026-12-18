@@ -3,12 +3,16 @@ import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { createHash } from 'node:crypto';
 
-import { genId12, safeId } from '../../storage';
+import { genId12, readJsonl, safeId } from '../../storage';
+import { MAX_COMPOSER_REFERENCES } from '../../../shared/personal-bot-thread-contract';
+import type { GroupMessage } from '../group_chat/visibility';
 import { createLogger } from '../../logger';
 import { knowledgeActiveVersion, listKnowledgeRecords, readKnowledgeRecord, type KnowledgeVersionRecord } from '../cognition/knowledge-service';
+import { MD_RECORD_REF_RE } from '../cognition/ontology-md/ref-id';
 import { recallJsonRecordPath } from './paths';
 import { listWorkspaceAssetReferences } from './workspace-refs';
 import { isAssetScopeAllowed, isAssetScopeUnspecified, scopeIncludes, type AssetScopeContext, type RecallAbilityAssetScopePolicy } from './scope-policy';
+import { affiliationTier, orderByAffiliation } from './affiliation';
 import { loadOntologyGroupTitleMap } from './ontology-taxonomy';
 import { buildRecallTaskContract } from './task-contract';
 import {
@@ -351,7 +355,9 @@ const DEFERRED_PROJECTION_PURPOSE_LABELS = new Set([
   'user_pinned',
 ]);
 
-type ProjectionConversationContext = Pick<AssetScopeContext, 'projectId' | 'workspaceId' | 'conversationKind'>;
+type ProjectionConversationContext = Pick<AssetScopeContext, 'projectId' | 'workspaceId' | 'conversationKind'> & {
+  resolvedWorkspaceId?: string | null;
+};
 
 function projectionPurposeIsDeferred(
   authorization: ProjectionAuthorization | undefined,
@@ -382,8 +388,9 @@ async function resolveProjectionConversationContext(
   try {
     const { getConversation } = await import('../chats');
     const conversation = await getConversation(userId, conversationId);
-    if (!conversation) return {};
+    if (!conversation || conversation.deleted_at) return {};
     return {
+      resolvedWorkspaceId: conversation.space_id || null,
       // `conversation.agent_id` is only the starting-agent suggestion; group
       // membership and the actual recipient are dynamic. Only a caller that
       // knows the current target may bind an Agent scope to this projection.
@@ -397,16 +404,23 @@ async function resolveProjectionConversationContext(
   }
 }
 
+function isValidProjectionAssetId(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  if (safeId(value)) return true;
+  if (value.startsWith('skill:') && safeId(value.slice(6))) return true;
+  return MD_RECORD_REF_RE.test(value);
+}
+
 function validateAssetMatches(value: unknown): RecallAssetMatch[] | undefined {
   if (value === undefined) return undefined;
   if (!Array.isArray(value)) throw new Error('malformed context projection matches');
   return value.map((raw) => {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('malformed context projection matches');
     const match = raw as Record<string, unknown>;
-    if (typeof match.assetId !== 'string' || !safeId(match.assetId)) throw new Error('malformed context projection matches');
+    if (!isValidProjectionAssetId(match.assetId)) throw new Error('malformed context projection matches');
     if (typeof match.matchScore !== 'number' || !Number.isFinite(match.matchScore) || match.matchScore < 0 || match.matchScore > 1) throw new Error('malformed context projection matches');
     if (match.matchMethod !== 'semantic' && match.matchMethod !== 'ontology' && match.matchMethod !== 'semantic_ontology' && match.matchMethod !== 'recency_fallback' && match.matchMethod !== 'manual' && match.matchMethod !== 'standing_preference') throw new Error('malformed context projection matches');
-    if (match.entryAssetId !== undefined && (typeof match.entryAssetId !== 'string' || !safeId(match.entryAssetId))) throw new Error('malformed context projection match entry');
+    if (match.entryAssetId !== undefined && !isValidProjectionAssetId(match.entryAssetId)) throw new Error('malformed context projection match entry');
     if (match.distance !== undefined && (typeof match.distance !== 'number' || !Number.isInteger(match.distance) || match.distance < 0 || match.distance > 32)) throw new Error('malformed context projection match distance');
     const relationKinds = new Set<AbilityAssetRelationKind>(['refines', 'depends_on', 'replaces', 'conflicts_with', 'related_to', 'same_family']);
     if (match.relationKind !== undefined && !relationKinds.has(match.relationKind as AbilityAssetRelationKind)) throw new Error('malformed context projection match relation');
@@ -418,7 +432,7 @@ function validateAssetMatches(value: unknown): RecallAssetMatch[] | undefined {
         if (!rawEdge || typeof rawEdge !== 'object' || Array.isArray(rawEdge)) throw new Error('malformed context projection match evidence');
         const edge = rawEdge as Record<string, unknown>;
         const edgeKinds = new Set<AbilityAssetRelationKind>(['refines', 'depends_on', 'replaces', 'conflicts_with', 'related_to', 'same_family']);
-        if (typeof edge.fromAssetId !== 'string' || !safeId(edge.fromAssetId) || typeof edge.toAssetId !== 'string' || !safeId(edge.toAssetId) || typeof edge.fromTitle !== 'string' || typeof edge.toTitle !== 'string' || !edgeKinds.has(edge.kind as AbilityAssetRelationKind)) throw new Error('malformed context projection match evidence');
+        if (!isValidProjectionAssetId(edge.fromAssetId) || !isValidProjectionAssetId(edge.toAssetId) || typeof edge.fromTitle !== 'string' || typeof edge.toTitle !== 'string' || !edgeKinds.has(edge.kind as AbilityAssetRelationKind)) throw new Error('malformed context projection match evidence');
         return { fromAssetId: edge.fromAssetId, fromTitle: edge.fromTitle, kind: edge.kind as AbilityAssetRelationKind, toAssetId: edge.toAssetId, toTitle: edge.toTitle };
       });
     }
@@ -490,7 +504,7 @@ function validateSemanticaTrace(value: unknown): SemanticaSelectionTrace | undef
     throw new Error('malformed Semantica trace');
   }
   const entryAssetIds = trace.entryAssetIds.map((id) => {
-    if (typeof id !== 'string' || !safeId(id)) throw new Error('malformed Semantica trace entry');
+    if (!isValidProjectionAssetId(id)) throw new Error('malformed Semantica trace entry');
     return id;
   });
   const validateGate = (raw: unknown, candidate: boolean) => {
@@ -543,7 +557,7 @@ function validateAssetVersions(value: unknown): Record<string, string> | undefin
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('malformed context projection asset versions');
   const out: Record<string, string> = {};
   for (const [assetId, version] of Object.entries(value as Record<string, unknown>)) {
-    if (!safeId(assetId) || typeof version !== 'string' || !version.trim()) throw new Error('malformed context projection asset versions');
+    if (!isValidProjectionAssetId(assetId) || typeof version !== 'string' || !version.trim()) throw new Error('malformed context projection asset versions');
     out[assetId] = version;
   }
   return out;
@@ -560,7 +574,7 @@ function validateAssetVersionSnapshots(
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
   const out: Record<string, { version: string; snapshot: FrozenAssetVersionSnapshot }> = {};
   for (const [assetId, entry] of Object.entries(value as Record<string, unknown>)) {
-    if (!safeId(assetId) || !entry || typeof entry !== 'object' || Array.isArray(entry)) return undefined;
+    if (!isValidProjectionAssetId(assetId) || !entry || typeof entry !== 'object' || Array.isArray(entry)) return undefined;
     const record = entry as Record<string, unknown>;
     if (typeof record.version !== 'string' || !record.version.trim()
       || !record.snapshot || typeof record.snapshot !== 'object' || Array.isArray(record.snapshot)) return undefined;
@@ -665,7 +679,7 @@ function normalizeProjectionAssetIds(value: unknown, field: string): string[] {
   const ids: string[] = [];
   const seen = new Set<string>();
   for (const raw of value) {
-    if (typeof raw !== 'string' || !safeId(raw)) throw new Error(`invalid projection asset id in ${field}`);
+    if (!isValidProjectionAssetId(raw)) throw new Error(`invalid projection asset id in ${field}`);
     if (seen.has(raw)) continue;
     seen.add(raw);
     ids.push(raw);
@@ -934,7 +948,7 @@ async function applySemanticSelection(
   const limit = Number.isFinite(options.limit)
     ? Math.max(1, Math.min(12, Math.floor(Number(options.limit))))
     : DEFAULT_SELECTION_LIMIT;
-  if (!queryText || !queryText.trim() || !assets.length) return { assets: assets.slice(0, limit), degraded: false };
+  if (!queryText || !queryText.trim() || !assets.length) return { assets: orderByAffiliation(assets, workspaceId).slice(0, limit), degraded: false };
 
   const contract = await buildRecallTaskContract(userId, {
     taskText: queryText,
@@ -1063,6 +1077,11 @@ async function applySemanticSelection(
   const acceptedMatches = mergedAssetMatches.filter((match) => acceptedIds.has(match.assetId));
   const acceptedById = new Map(acceptedAssets.map((asset) => [asset.id, asset]));
   const orderedMatches = acceptedMatches.filter((match) => acceptedById.has(match.assetId));
+  // 空间归属分层先于类型多样性：本空间绑定的资产排最前，通用次之，跨空间
+  // 最后（仍可绕路入选，但只在预算有余时进入）。同层保持原语义序。
+  const tierOf = (match: { assetId: string }) =>
+    affiliationTier(acceptedById.get(match.assetId)!.affiliationSpaceId, workspaceId);
+  orderedMatches.sort((a, b) => tierOf(b) - tierOf(a));
   const selectedMatches: typeof orderedMatches = [];
   const seenTypes = new Set<string>();
   for (const match of orderedMatches) {
@@ -1122,12 +1141,11 @@ export async function buildRecallView(userId: string, input: ProjectionInput, op
       continue;
     }
     const ref = input.workspaceId ? refsByAsset.get(asset.id) : undefined;
-    // 资产池全局共享——空间会话可引用
-    // **整个资产池**（含其它空间产生的资产与全局资产）；只有资产 tab
-    // 显示按空间过滤（listAbilityAssetsForSpace）。workspace-ref 只是可选
-    // 收紧控制（显式停用/scope 词），不是引用前置。
-    // 任务类型词闸门只约束"特定任务类型"的 scope（如 review/report）；
-    // 'space'（空间适用）/ 'general'（通用）不按 purpose 过滤。
+    // 资产池全局共享：归属不是隔离。本空间绑定的资产排在前面（排序在
+    // applySemanticSelection 里按 affiliationTier 完成），跨空间资产可绕路
+    // 使用，注入时带空间标注。workspace-ref 只是可选收紧控制（显式停用/
+    // scope 词），不是引用前置。任务类型词闸门只约束"特定任务类型"的
+    // scope（如 review/report）；'space' / 'general' 不按 purpose 过滤。
     if (ref && !ref.enabled) { omittedRefs.push({ assetId: asset.id, reason: 'workspace_disabled' }); continue; }
     if (ref && !scopeAppliesToPurpose(ref.scope, purposeContext)) { omittedRefs.push({ assetId: asset.id, reason: 'scope_mismatch' }); continue; }
     if (!ref && !scopeAppliesToPurpose(asset.scope, purposeContext)) { omittedRefs.push({ assetId: asset.id, reason: 'scope_mismatch' }); continue; }
@@ -1151,7 +1169,7 @@ export async function buildRecallView(userId: string, input: ProjectionInput, op
     },
   });
   const orderedAssets: RecallAbilityAssetRecord[] = [];
-  for (const asset of selection.assets) {
+  for (const asset of orderByAffiliation(selection.assets, input.workspaceId)) {
     sourceCheckIndeterminate = false;
     const available = await sourcesAvailable(asset);
     if (available || sourceCheckIndeterminate) orderedAssets.push(asset);
@@ -1224,16 +1242,24 @@ function explicitBlockError(
 async function buildExplicitAssetView(
   userId: string,
   assetIds: string[],
-  context: AssetRuntimeContext,
+  context: AssetRuntimeContext & { resolvedWorkspaceId?: string | null },
+  limit = 12,
 ): Promise<BuildRecallViewResult> {
-  const ids = [...new Set(assetIds)].slice(0, 12);
+  const ids = [...new Set(assetIds)].slice(0, limit);
   if (!ids.length) throw new Error('explicit projection requires at least one asset');
   const { readKnowledgeRecord } = await import('../cognition/knowledge-service');
   const assets = [];
   for (const id of ids) {
     let asset: Awaited<ReturnType<typeof readKnowledgeRecord>>;
     try {
-      asset = await readKnowledgeRecord(userId, id);
+      let target = id;
+      if (id.startsWith('md-rule:')) {
+        const { resolveVisibleMdRule } = await import('../cognition/ontology-md/record-ref');
+        const canonical = await resolveVisibleMdRule(userId, id, context);
+        if (!canonical) throw new Error('explicit rule unavailable');
+        target = canonical;
+      }
+      asset = await readKnowledgeRecord(userId, target);
     } catch (err) {
       // 保留原消息（既有断言与日志口径），只补码与规则标识：界面据此说「资产
       // 不存在或已彻底删除」，而不是把英文原文甩给用户。
@@ -1274,6 +1300,12 @@ async function buildExplicitAssetView(
 const PREVIEW_PROJECTION_DEFAULT_EXPIRY_MS = 7 * 24 * 60 * 60 * 1000;
 
 export async function previewContextProjection(userId: string, input: ProjectionInput, options: ProjectionSemanticOptions = {}): Promise<ContextProjectionRecord> {
+  const record = await prepareContextProjection(userId, input, options);
+  await writeRecallJsonRecord(userId, 'projections', record.id, record);
+  return record;
+}
+
+async function prepareContextProjection(userId: string, input: ProjectionInput, options: ProjectionSemanticOptions, explicitLimit?: number): Promise<ContextProjectionRecord> {
   const taskRunId = normalizeTerm(input.taskRunId, 'task run id', 160);
   const conversationId = input.conversationId === undefined ? undefined : normalizeTerm(input.conversationId, 'conversation id', 160);
   const conversationContext = await resolveProjectionConversationContext(userId, conversationId);
@@ -1300,6 +1332,8 @@ export async function previewContextProjection(userId: string, input: Projection
   if (input.expiresAt !== undefined && Number.isNaN(Date.parse(input.expiresAt))) throw new Error('invalid projection expiry');
   const view = input.explicitAssetIds?.length
     ? await buildExplicitAssetView(userId, input.explicitAssetIds, {
+      ...(conversationContext.resolvedWorkspaceId !== undefined
+        ? { resolvedWorkspaceId: conversationContext.resolvedWorkspaceId } : {}),
       purpose: [purpose, taskText].filter(Boolean).join('\n'),
       ...(projectId ? { projectId } : {}),
       ...(workspaceId ? { workspaceId } : {}),
@@ -1308,7 +1342,7 @@ export async function previewContextProjection(userId: string, input: Projection
       ...(conversationKind ? { conversationKind } : {}),
       ...(fileKinds !== undefined ? { fileKinds } : {}),
       ...(taskText ? { taskText } : {}),
-    })
+    }, explicitLimit)
     : await buildRecallView(userId, {
       taskRunId, purpose,
       ...(projectId ? { projectId } : {}),
@@ -1338,8 +1372,59 @@ export async function previewContextProjection(userId: string, input: Projection
     ...(confirmedAt ? { confirmedAt, decidedAt: confirmedAt } : {}),
     createdAt: now,
   };
-  await writeRecallJsonRecord(userId, 'projections', record.id, record);
   return record;
+}
+
+// Only an exact durable user message publishes the batch. If the process
+// stops between the two writes, ordinary reads reconcile the staged record.
+// It cannot be confirmed by any of the preview / card decision APIs.
+export async function prepareComposerProjection(userId: string, input: {
+  cid: string; agentId: string; runId: string; messageId: string; requestId: string; assetIds: string[];
+}) {
+  const { cid, agentId, runId, messageId, requestId, assetIds } = input;
+  if (!assetIds.length || assetIds.length > MAX_COMPOSER_REFERENCES) throw new Error('invalid selection count');
+  const record = await prepareContextProjection(userId, {
+    taskRunId: runId, agentId, conversationId: cid, explicitAssetIds: assetIds,
+    purpose: 'user_pinned', authorization: 'user_confirmed', confirm: true,
+  }, {}, MAX_COMPOSER_REFERENCES);
+  if (new Set(record.assetIds).size !== assetIds.length) throw new Error('ambiguous selection');
+  const id = 'proj-' + createHash('sha256').update(JSON.stringify([userId, cid, requestId, messageId])).digest('hex');
+  const staged = { ...record, id, status: 'staged', messageId, requestId };
+  asProjection({ ...staged, status: 'confirmed' });
+  return {
+    receipt: { projectionId: id, authorization: record.authorization },
+    async stage(isCurrent: () => boolean) {
+      await updateRecallJsonRecord(userId, 'projections', id, async current => {
+        if (current && (current.status !== 'staged' || current.messageId !== messageId
+          || current.requestId !== requestId || current.conversationId !== cid || current.taskRunId !== runId
+          || JSON.stringify(current.assetVersions) !== JSON.stringify(staged.assetVersions))) {
+          throw new Error('composer projection conflict');
+        }
+        await validateProjectionAssetVersions(userId, { ...record, status: 'preview' });
+        return staged;
+      }, { isCurrent });
+    },
+  };
+}
+
+async function publishedProjection(userId: string, raw: RecallJsonRecord): Promise<RecallJsonRecord | undefined> {
+  if (raw.status !== 'staged') return raw;
+  const { conversationId: cid, messageId, requestId } = raw;
+  if (typeof cid !== 'string' || !safeId(cid) || !safeId(messageId) || !safeId(requestId)
+    || raw.purpose !== 'user_pinned' || raw.authorization !== 'user_confirmed') return;
+  const { conversationMessageReadFile } = await import('../../util/project-layout');
+  const messages = await readJsonl<GroupMessage>(conversationMessageReadFile(userId, cid), 0);
+  if (!messages.some(row => row.id === messageId && !row.deleted_at && row.from === 'user'
+    && row.action_request_id === requestId && row.run_id === raw.taskRunId
+    && row.projection_receipt?.projectionId === raw.id && row.projection_receipt.authorization === raw.authorization)) return;
+  return updateRecallJsonRecord(userId, 'projections', raw.id, current => {
+    if (!current) throw new Error('missing composer projection');
+    if (current.status !== 'staged') return current;
+    if (JSON.stringify(current) !== JSON.stringify(raw)) throw new Error('composer projection changed');
+    const committed = { ...current, status: 'confirmed' };
+    asProjection(committed);
+    return committed;
+  });
 }
 
 export async function createAutomaticContextProjection(
@@ -1705,7 +1790,7 @@ export async function listAllConfirmedProjections(userId: string): Promise<Conte
  *  幂等：不引用该资产的投影原样不动、不写回；返回清理过的投影数。
  */
 export async function clearAssetFromAllProjections(userId: string, assetId: string): Promise<number> {
-  if (!safeId(assetId)) throw new Error('invalid ability asset id');
+  if (!isValidProjectionAssetId(assetId)) throw new Error('invalid ability asset id');
   let names: string[];
   try {
     names = await fs.readdir(projectionsDirectory(userId));
@@ -1922,7 +2007,8 @@ export async function reviseContextProjection(
 /** Formation admission must inspect every persisted binding before deduplication.
  * Ordinary reads retain their historical normalization behavior. */
 export async function readContextProjection(userId: string, projectionId: string, options?: { preserveSourceBindings?: boolean }): Promise<ContextProjectionRecord> {
-  const raw = await readRecallJsonRecord(userId, 'projections', projectionId);
+  const stored = await readRecallJsonRecord(userId, 'projections', projectionId);
+  const raw = stored && await publishedProjection(userId, stored);
   if (!raw) throw new Error('context projection not found');
   return asProjection(raw, options?.preserveSourceBindings);
 }
@@ -1943,7 +2029,8 @@ async function readContextProjections(userId: string): Promise<ContextProjection
     .filter((record): record is RecallJsonRecord => Boolean(record))
     .map(async (record) => {
       try {
-        return asProjection(record);
+        const published = await publishedProjection(userId, record);
+        return published ? asProjection(published) : null;
       } catch (error) {
         log.warn('skipping degraded context projection', {
           recordId: record.id,
@@ -2101,10 +2188,14 @@ export async function listUserPinnedAssets(
   conversationId: string,
 ): Promise<Array<{ projectionId: string; assetId: string; title: string; version: string }>> {
   if (!safeId(userId) || !safeId(conversationId)) throw new Error('invalid user pinned asset query');
-  const projections = await listContextProjections(userId, { conversationId, status: 'confirmed' });
+  // A source conversation is evidence, not the destination of the pin.
+  // Apply the list bound only after excluding unrelated projections.
+  const projections = (await readContextProjections(userId))
+    .filter(row => row.conversationId === conversationId && row.status === 'confirmed'
+      && row.authorization === 'user_confirmed' && row.purpose === 'user_pinned')
+    .slice(0, 20);
   const out: Array<{ projectionId: string; assetId: string; title: string; version: string }> = [];
   for (const projection of projections) {
-    if (projection.authorization !== 'user_confirmed' || projection.purpose !== 'user_pinned') continue;
     for (const assetId of projection.assetIds) {
       let title = '';
       try {

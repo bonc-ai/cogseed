@@ -1,0 +1,74 @@
+.contacts-heading,
+.contacts-heading-actions,
+.contacts-search-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.contacts-heading {
+  justify-content: space-between;
+}
+
+.contacts-heading .contacts-title {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.contacts-title .ui-page-header {
+  padding-inline: 0;
+  border-bottom: 0;
+  background: transparent;
+}
+
+.contacts-search-line {
+  margin-bottom: var(--space-3);
+}
+
+.contacts-search-line .react-shared-field {
+  flex: 1 1 13rem;
+  min-width: 0;
+}
+
+.contacts-search-line .ui-input {
+  width: 100%;
+}
+
+.contacts-page .contacts-layout {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.contacts-page.has-detail .contacts-layout {
+  grid-template-columns: minmax(0, .8fr) minmax(0, 1.4fr);
+}
+
+.contacts-page:not(.has-detail) .contacts-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr));
+  gap: var(--space-3);
+}
+
+.contacts-page .contacts-detail-top {
+  flex-wrap: wrap;
+}
+
+.contacts-page .contacts-tabs {
+  flex-wrap: wrap;
+}
+
+.contacts-page .contacts-tabs button {
+  white-space: normal;
+}
+
+@media (max-width: 800px) {
+  .contacts-page.has-detail .contacts-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 540px) {
+  .contacts-heading .contacts-title {
+    flex-basis: 100%;
+  }
+}

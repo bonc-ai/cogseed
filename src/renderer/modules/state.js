@@ -89,6 +89,14 @@ function _openTaskNotificationConversation(payload) {
   }
   _pendingTaskNotificationNavigation = null;
   setView('conversation', target.conversationId, { entryPoint: 'task_notification' });
+  // Notifications only locate the conversation: re-read the same host summary
+  // instead of treating the notification payload as a terminal state.
+  try {
+    if (typeof window.ConversationInfo?.refresh === 'function') {
+      void window.ConversationInfo.refresh(target.conversationId);
+    }
+    if (typeof window.renderTaskConversationList === 'function') window.renderTaskConversationList();
+  } catch (_) { /* the conversation load remains the authority */ }
   return true;
 }
 
@@ -104,11 +112,42 @@ function _setViewFromSidebar(targetView) {
   setView(targetView);
 }
 
-function _openTaskModule() {
+async function _openTaskModule() {
+  const taskSidebar = document.body.classList.contains('assistant-shell-enabled')
+    && document.body.dataset.shellModule === 'task';
+  const selected = window.getPersonalBotShellContext?.().selected;
+  if (taskSidebar && ['conversation', 'new-chat', 'auto'].includes(currentView)
+    && typeof window.setTaskSidebarOpen === 'function') {
+    window.setTaskSidebarOpen(document.body.classList.contains('sidebar-collapsed'));
+    return;
+  }
+  // Returning from another module stays in the selected assistant's history.
+  // Its navigator owns same-space history/draft restoration and stale requests.
+  if (selected) {
+    await window.navigatePersonalBot?.(selected.agent_id);
+    if (window.getPersonalBotShellContext?.().selected?.agent_id === selected.agent_id) {
+      window.setTaskSidebarOpen?.(true);
+    }
+    return;
+  }
+  if (window.getDefaultAssistantContext?.().active && typeof window.navigateDefaultAssistant === 'function') {
+    await window.navigateDefaultAssistant();
+    window.setTaskSidebarOpen?.(true);
+    return;
+  }
+  if (typeof window.browseAllTaskConversations === 'function') {
+    window.browseAllTaskConversations();
+    if (['conversation', 'new-chat'].includes(currentView)) {
+      window.setTaskSidebarOpen?.(true);
+      return;
+    }
+  }
   const cid = typeof lastConversationCid === 'string' ? lastConversationCid : '';
   const known = cid && Array.isArray(conversations) && conversations.some((c) => c.conversation_id === cid);
   if (known) setView('conversation', cid);
-  else setView('new-chat');
+  else setView('new-chat', null, { preserveTaskContext: true });
+  window.browseAllTaskConversations?.();
+  window.setTaskSidebarOpen?.(true);
 }
 
 // Public agent creation has no analytics dependency, but its click handler
@@ -376,7 +415,10 @@ function bindStaticHandlers() {
 
   // Sidebar nav: rail entries + the task sidebar (specs/008-shell-rail-layout).
   // 「新建任务」在任务模块侧栏；rail「任务」回到上次打开的任务，没有则进新建页。
-  document.getElementById('new-chat-btn').addEventListener('click', () => _setViewFromSidebar('new-chat'));
+  document.getElementById('new-chat-btn').addEventListener('click', () => {
+    if (typeof window.startTaskInCurrentContext === 'function') window.startTaskInCurrentContext();
+    else _setViewFromSidebar('new-chat');
+  });
   document.getElementById('task-nav-btn')?.addEventListener('click', _openTaskModule);
   document.getElementById('auto-btn')?.addEventListener('click', () => _setViewFromSidebar('auto'));
   document.getElementById('kb-btn')?.addEventListener('click', () => _setViewFromSidebar('kb'));
@@ -468,14 +510,6 @@ function bindStaticHandlers() {
   document.getElementById('agent-use-btn')?.addEventListener('click', () => {
     if (_selectedAgent && !_agentsCache?.some((a) => a.agent_id === _selectedAgent.id && a.enabled === false)) {
       useAgent(_selectedAgent.id);
-    }
-  });
-  document.getElementById('agent-manage-btn')?.addEventListener('click', () => {
-    if (_selectedAgent && typeof openExpenseWorkbench === 'function') {
-      void openExpenseWorkbench(_selectedAgent.id, 'agent_detail').catch(async (error) => {
-        const reason = error instanceof Error ? error.message : String(error || t('common.unknown_error'));
-        await uiAlert(t('agents.launch_failed', { reason }));
-      });
     }
   });
   document.getElementById('agent-edit-btn')?.addEventListener('click', toggleAgentEditMode);

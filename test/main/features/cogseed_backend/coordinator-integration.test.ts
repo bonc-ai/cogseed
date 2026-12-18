@@ -1,9 +1,10 @@
 import * as fs from 'node:fs';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import * as paths from '../../../../src/main/paths';
 import { createCogSeedRuntimeController } from '../../../../src/main/features/cogseed_backend/runtime-controller';
 
 const UID = 'coordinator-cancel-user';
+beforeEach(async () => { (await import('../../../../src/main/features/users')).activateUser(UID); });
 afterEach(() => fs.rmSync(paths.userRoot(UID), { recursive: true, force: true }));
 
 it('calls the parent cancellation hook after persisting cancellation', async () => {

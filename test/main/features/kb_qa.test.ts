@@ -273,7 +273,7 @@ describe('kb_qa kbAskStream', () => {
     expect(final.evidence.map((e: { path: string }) => e.path)).toEqual(['notes/b.md']);
   });
 
-  it('falls back to full retrieval evidence when the answer cites nothing', async () => {
+  it('labels retrieved material separately when the answer cites nothing', async () => {
     const bHit = { ...HIT, path: 'notes/b.md', chunkIdx: 1, score: 0.03 };
     askMaterialsMock.mockResolvedValue({
       hasEvidence: true, hits: [HIT, bHit], query: 'q', summary: ['evidence ready'],
@@ -281,7 +281,77 @@ describe('kb_qa kbAskStream', () => {
     const stream = fakeStream('回答里一个锚点都没标。');
     const events = await collect(kbAskStream('u1', { question: 'q' }, { stream } as any));
     const final = events[events.length - 1];
+    expect(final).toMatchObject({ evidenceKind: 'retrieved', citations: [] });
     expect(final.evidence.map((e: { path: string }) => e.path)).toEqual(['notes/a.md', 'notes/b.md']);
+  });
+
+  it.each([
+    'notes/a.md#chunk 20', 'notes/a.md#chunk 2.5', 'notes/a.md#chunk 2foo', 'notes/a.md#chunk -2',
+    'notes/a.md#chunk 02', 'other/a.md#chunk 2', 'x/notes/a.md#chunk 2', 'x\\notes/a.md#chunk 2',
+    '`未入库/旧版 notes/a.md#chunk 2`', '`notes/a.md#chunk 2 其他`',
+    'notes/a.md#chunk 2/3', 'notes/a.md#chunk 2e4', 'a.md#chunk 2',
+  ])('does not promote retrieval results when the answer falsely cites %s', async anchor => {
+    askMaterialsMock.mockResolvedValue({
+      hasEvidence: true, hits: [HIT, { ...HIT, path: 'other/a.md', chunkIdx: 3 }], query: 'q', summary: [],
+    } as any);
+    const events = await collect(kbAskStream('u1', {
+      question: 'q', history: [{ role: 'assistant', content: anchor }],
+    }, { stream: fakeStream('根据 ' + anchor + '。') }));
+    expect(events.at(-1)).toMatchObject({ type: 'final', evidence: [], citations: [] });
+  });
+
+  it('never resolves a wrong chunk on a longer filename to an otherwise valid suffix', async () => {
+    const hits = [
+      { ...HIT, path: '报销.md', chunkIdx: 2 },
+      { ...HIT, path: '旧版 报销.md', chunkIdx: 1 },
+      { ...HIT, path: '旧版 报销.md', chunkIdx: 3 },
+    ];
+    askMaterialsMock.mockResolvedValue({ hasEvidence: true, hits, query: 'q', summary: [] } as any);
+    const text = '旧版 报销.md#chunk 2，旧版 报销.md#chunk 3，报销.md#chunk 2';
+    const events = await collect(kbAskStream('u1', { question: 'q' }, { stream: fakeStream(text) }));
+    const final = events.at(-1);
+    expect(final.evidence).toMatchObject([{ path: '旧版 报销.md', chunkIdx: 3 }, { path: '报销.md', chunkIdx: 2 }]);
+    expect(final.citations.map(({ start }: { start: number }) => start))
+      .toEqual([text.indexOf('旧版 报销.md#chunk 3'), text.lastIndexOf('报销.md#chunk 2')]);
+  });
+
+  it('uses unselected in-scope filenames only to reject misleading suffixes', async () => {
+    askMaterialsMock.mockResolvedValue({
+      hasEvidence: true, hits: [{ ...HIT, path: '财务/报销.md' }], query: 'q', summary: [],
+    } as any);
+    listFilesMock.mockReturnValue(['财务/报销.md', '财务/旧版 报销.md', '其他/报销.md'].map(rel_path =>
+      ({ rel_path, status: 'ready', bytes: 36, mtime: 42 })) as any);
+    const text = '旧版 报销.md#chunk 2，财务/旧版 报销.md#chunk 2，报销.md#chunk 2';
+    const events = await collect(kbAskStream('u1', { question: 'q', dir: '财务' }, { stream: fakeStream(text) }));
+    expect(events.at(-1)).toMatchObject({
+      evidence: [{ path: '财务/报销.md', chunkIdx: 2 }],
+      citations: [{ start: text.lastIndexOf('报销.md#chunk 2'), end: text.length, evidenceIndex: 0 }],
+    });
+  });
+
+  it('binds repeated inline positions to scoped, current evidence with an unambiguous filename alias', async () => {
+    const doc = '产品 组/报销说明.md';
+    const other = '产品 组/流程.md';
+    const hits = [
+      { ...HIT, path: doc }, { ...HIT, path: doc, chunkIdx: 0 }, { ...HIT, path: other },
+      { ...HIT, path: '产品 组二/报销说明.md' }, { ...HIT, path: doc, scope: 'space', chunkIdx: 3 },
+      { ...HIT, path: '产品 组/../流程.md' },
+    ];
+    askMaterialsMock.mockResolvedValue({ hasEvidence: true, hits, query: 'q', summary: [] } as any);
+    listFilesMock.mockReturnValue([{ rel_path: doc, status: 'ready', bytes: 350, mtime: 1234 }] as any);
+    const text = '核对（产品 组/报销说明.md#chunk 0），|报销说明.md#chunk 2|；`产品 组/报销说明.md#chunk 0`。' +
+      ' 产品 组/报销说明.md#chunk 3，产品 组二/报销说明.md#chunk 2，产品 组/../流程.md#chunk 2';
+    const stream = fakeStream(text.slice(0, 16), text.slice(16));
+    const events = await collect(kbAskStream('u1', { question: 'q', dir: '产品 组' }, { stream }));
+    const final = events.at(-1);
+    expect(final.evidenceKind).toBe('cited');
+    expect(final.evidence).toMatchObject([
+      { path: doc, chunkIdx: 0, version: { bytes: 350, mtime: 1234 } }, { path: doc, chunkIdx: 2 },
+    ]);
+    expect(final.citations.map(({ start, end, evidenceIndex }: { start: number; end: number; evidenceIndex: number }) =>
+      [text.slice(start, end), evidenceIndex])).toEqual([
+      [doc + '#chunk 0', 0], ['报销说明.md#chunk 2', 1], [doc + '#chunk 0', 0],
+    ]);
   });
 
   it('suppresses citation chips when the answer says nothing was found', async () => {

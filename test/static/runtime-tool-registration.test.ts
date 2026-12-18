@@ -3,9 +3,8 @@ import { TOOL_CATALOG } from '../../src/main/features/cogseed_runtime/kernel/too
 import {
   COGSEED_NATIVE_RUNTIME_TOOL_NAMES,
   getExecutableCogSeedToolNames,
-} from '../../src/main/features/cogseed_runtime/kernel/tools/core-tool-mapping';
-import { isParallelSafeRuntimeTool } from '../../src/main/features/cogseed_runtime/kernel/execution-loop';
-import { ontologyActionCapability } from '../../src/main/features/cognition/ontology/ontology-action-capabilities';
+} from '../helpers/core-tool-mapping';
+import { isParallelSafeRuntimeTool, isReadOnlyRuntimeTool } from '../../src/main/features/cogseed_runtime/kernel/execution-loop';
 
 describe('runtime tool registration', () => {
   it('maps every executable catalog tool to a Core alias or the native list', () => {
@@ -30,7 +29,9 @@ describe('runtime tool registration', () => {
     expect(isParallelSafeRuntimeTool('search_ability_assets')).toBe(false);
   });
 
-  it('treats the legacy graph read as read-only effect coverage', () => {
-    expect(ontologyActionCapability('ontology_graph_read', {}).coverage).toBe('read_only');
+  it('allows graph reads without granting the runtime read-only exemption to writes or unknown tools', () => {
+    expect(isReadOnlyRuntimeTool('ontology_graph_read')).toBe(true);
+    expect(isReadOnlyRuntimeTool('ontology_projection_apply')).toBe(false);
+    expect(isReadOnlyRuntimeTool('unknown_graph_action')).toBe(false);
   });
 });

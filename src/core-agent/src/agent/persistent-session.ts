@@ -1,5 +1,14 @@
 import fs from "node:fs";
 import path from "node:path";
+import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import {
+  planRetainedToolResults,
+  type RetainedToolResult,
+  type RetainedToolResultReconciliationReceipt,
+} from "./retained-tool-results.js";
+export type { RetainedToolResult, RetainedToolResultReconciliationReceipt } from "./retained-tool-results.js";
+
 import type {
   Message,
   MessageContent,
@@ -18,6 +27,34 @@ import {
 } from "./session.js";
 
 const log = createLogger("persistent-session");
+
+const transcriptHash = (raw: string): string => createHash("sha256").update(raw).digest("hex");
+type BoundContext = { transcriptSha256: string; context: SerializedSessionContextState | null };
+type ContextCommit = { version: 1; before: BoundContext; after: BoundContext };
+
+/** The existing sidecar carries both index snapshots while its JSONL rename is
+ * pending. Either complete JSONL generation selects exactly its own context.
+ * No recovery file or journal is needed; ordinary context writes retire this
+ * binding after loading the selected generation. */
+function selectContextSnapshot(parsed: SerializedSessionContextState & {
+  retainedToolResultCommit?: ContextCommit;
+}, transcript: string, strict: boolean): SerializedSessionContextState | null {
+  const commit = parsed?.retainedToolResultCommit;
+  let state: SerializedSessionContextState | null = parsed;
+  if (commit) {
+    const hash = transcriptHash(transcript);
+    if (commit.version !== 1 || !commit.before || !commit.after) throw new Error("Invalid retained result context binding");
+    if (hash === commit.after.transcriptSha256) state = commit.after.context;
+    else if (hash === commit.before.transcriptSha256) state = commit.before.context;
+    else throw new Error("Retained result context does not match durable transcript");
+  }
+  if (strict && state !== null && (!state || state.version !== 1
+    || !Number.isSafeInteger(state.nextTurnId) || state.nextTurnId <= 0)) {
+    throw new Error("Invalid retained result context state");
+  }
+  return state;
+}
+
 
 /** Synthetic content written when a prior run aborted after the model
  * issued a tool_use but before the tool produced a tool_result. Both
@@ -66,18 +103,26 @@ export class PersistentSession extends Session {
   private readonly sessionFile: string;
   private readonly contextFile: string;
   private lastToolProtocolRepairReport = emptyToolProtocolRepairReport();
+  private readonly retainedToolResults?: readonly RetainedToolResult[];
+  private reconciliationReceipt?: RetainedToolResultReconciliationReceipt;
+  private boundContextNeedsRetirement = false;
 
   constructor(opts: {
     /** Absolute path to the jsonl file that backs this session. */
     sessionFile: string;
     /** Per-parent-class option: cap on how many turns stay in memory. */
     maxHistoryTurns?: number;
+    /** Strict initial-load reconciliation, only after host authorization. Omit
+     * entirely for legacy tolerant loading. Requires an existing readable log. */
+    retainedToolResults?: readonly RetainedToolResult[];
   }) {
     super({
       maxHistoryTurns: opts.maxHistoryTurns,
     });
     this.sessionFile = opts.sessionFile;
     this.contextFile = `${opts.sessionFile}.context.json`;
+    this.retainedToolResults = opts.retainedToolResults === undefined
+      ? undefined : structuredClone(opts.retainedToolResults);
     this.loadFromDisk();
   }
 
@@ -98,6 +143,11 @@ export class PersistentSession extends Session {
    * constructor; exposed so callers can force a reload (rare — mostly tests).
    */
   loadFromDisk(): void {
+    this.reconciliationReceipt = undefined;
+    if (this.retainedToolResults !== undefined) {
+      this.loadWithRetainedToolResults(this.retainedToolResults);
+      return;
+    }
     super.clear();
     if (!fs.existsSync(this.sessionFile)) return;
 
@@ -142,7 +192,7 @@ export class PersistentSession extends Session {
     this.replaceMessagesPreservingContext(loaded);
     // Sidecar indices describe the pre-normalization transcript (and may be
     // relative to its retained window). Restore them before changing row counts.
-    this.loadContextFromDisk(skippedMessageRows);
+    this.loadContextFromDisk(skippedMessageRows, raw);
 
     // Heal orphan `tool_use` entries — see `healOrphanToolUses` for why.
     // Runs after all lines parse so it operates on the full, loaded history
@@ -161,6 +211,164 @@ export class PersistentSession extends Session {
     // The durable repair is complete. Apply the original memory policy only
     // after restoring turn metadata; never persist the trimmed memory view.
     this.trimHistory();
+  }
+
+  /** Present only after the strict load and all required writes/readback succeed. */
+  getRetainedToolResultReconciliationReceipt(): RetainedToolResultReconciliationReceipt | undefined {
+    return this.reconciliationReceipt ? { ...this.reconciliationReceipt } : undefined;
+  }
+
+  private loadWithRetainedToolResults(retained: readonly RetainedToolResult[]): void {
+    // Deliberately bypass the tolerant reader/append/flush writers: a failed
+    // read must never become an empty snapshot subsequently written over disk.
+    const raw = fs.readFileSync(this.sessionFile, "utf-8");
+    const loaded: Message[] = [];
+    const sourceRows = new Map<Message, string>();
+    const sourceBlockOwners = new Map<MessageContent, Message>();
+    let whitespace = "";
+    for (const line of raw.match(/[^\n]*\n|[^\n]+$/g) ?? []) {
+      if (!line.trim()) { whitespace += line; continue; }
+      const row = JSON.parse(line);
+      if (!row || !["user", "assistant", "system"].includes(row.role)
+        || !Array.isArray(row.content)
+        || (row.turnId !== undefined && (!Number.isSafeInteger(row.turnId) || row.turnId <= 0))) {
+        throw new Error("Invalid transcript row during retained result reconciliation");
+      }
+      const message: Message = {
+        role: row.role, content: row.content,
+        ...(row.turnId !== undefined ? { turnId: row.turnId } : {}),
+      };
+      loaded.push(message);
+      sourceRows.set(message, whitespace + line);
+      for (const block of message.content) sourceBlockOwners.set(block, message);
+      whitespace = "";
+    }
+    let contextRaw: string | undefined;
+    try { contextRaw = fs.readFileSync(this.contextFile, "utf-8"); }
+    catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+    }
+    const contextSnapshot = contextRaw === undefined ? null : JSON.parse(contextRaw);
+    this.boundContextNeedsRetirement = !!contextSnapshot?.retainedToolResultCommit;
+    const beforeContext = contextRaw === undefined ? null
+      : selectContextSnapshot(contextSnapshot, raw, true);
+    super.clear();
+    this.replaceMessagesPreservingContext(loaded);
+    // Restore against the complete durable log, without the legacy reader's
+    // eager repair writes. Batch conflicts must leave BOTH source files intact.
+    this.restoreContextState(beforeContext);
+    const restoredMessages = super.getMessages();
+    const plan = planRetainedToolResults(restoredMessages, retained);
+    if (plan.applied) {
+      const state = this.getSerializedContextState();
+      if (state) {
+        // This first rewrite is purely additive: every old row keeps its exact
+        // object identity. Translate its indices explicitly before the generic
+        // cluster normalizer remaps merges. An insertion in a completed turn
+        // cannot invalidate a later active turn's already verified checkpoint.
+        const positions = new Map(plan.messages.map((message, index) => [message, index]));
+        const at = (index: number): number => {
+          const mapped = positions.get(restoredMessages[index]);
+          if (mapped === undefined) throw new Error("Unmappable retained result context index");
+          return mapped;
+        };
+        for (const turn of state.completedTurns ?? []) {
+          const end = turn.endIndex;
+          turn.userMessageIndex = at(turn.userMessageIndex);
+          turn.startIndex = at(turn.startIndex);
+          if (turn.finalAssistantMessageIndex !== undefined) turn.finalAssistantMessageIndex = at(turn.finalAssistantMessageIndex);
+          turn.endIndex = end + 1 < restoredMessages.length ? at(end + 1) - 1 : plan.messages.length - 1;
+        }
+        const active = state.activeTurn;
+        if (active) {
+          const oldStart = active.startIndex;
+          const through = active.checkpointThroughMessageIndex;
+          active.userMessageIndex = at(active.userMessageIndex);
+          active.startIndex = at(oldStart);
+          if (through !== undefined) {
+            let boundary = at(through);
+            for (let index = oldStart; index <= through; index++) {
+              const nextOriginal = index + 1 < restoredMessages.length ? at(index + 1) : plan.messages.length;
+              if (nextOriginal > at(index) + 1) boundary = Math.min(boundary, at(index) - 1);
+            }
+            if (boundary >= active.startIndex) active.checkpointThroughMessageIndex = boundary;
+            else {
+              delete active.checkpointThroughMessageIndex;
+              delete active.checkpointSummary;
+            }
+          }
+        }
+      }
+      this.replaceMessagesPreservingContext(plan.messages);
+      if (state) this.restoreContextState(state);
+    }
+    this.healOrphanToolUses();
+    const finalMessages = super.getMessages();
+    let nextRaw = "";
+    for (const message of finalMessages) {
+      if (nextRaw && !nextRaw.endsWith("\n")) nextRaw += "\n";
+      // The protocol normalizer recreates even unchanged result-row objects.
+      // Reuse their raw bytes only when the complete ordered block projection
+      // and row identity fields are unchanged; never match by prose or call id.
+      const owner = sourceBlockOwners.get(message.content[0]);
+      const equivalentSource = owner && owner.role === message.role && owner.turnId === message.turnId
+        && owner.content.length === message.content.length
+        && owner.content.every((block, index) => block === message.content[index]);
+      nextRaw += sourceRows.get(message) ?? (equivalentSource && owner ? sourceRows.get(owner) : undefined)
+        ?? JSON.stringify(message) + "\n";
+    }
+    nextRaw += whitespace;
+    // A completely unchanged projection must retain exact original bytes,
+    // including files lacking a trailing newline or containing empty lines.
+    const unchanged = finalMessages.length === loaded.length
+      && finalMessages.every((message, index) => message === loaded[index]);
+    if (unchanged) nextRaw = raw;
+    const nextContext = this.getSerializedContextState();
+    if (nextRaw !== raw || !isDeepStrictEqual(JSON.parse(JSON.stringify(nextContext)), beforeContext)) {
+      this.persistRetainedSnapshot(raw, nextRaw, beforeContext, nextContext);
+    }
+    // Observe the committed pair, including interrupted-rename recovery, before
+    // publishing a receipt. This is synchronous file durability, not a business ACK.
+    const persistedRaw = fs.readFileSync(this.sessionFile, "utf-8");
+    if (persistedRaw !== nextRaw) throw new Error("Retained result transcript readback mismatch");
+    let persistedContext: SerializedSessionContextState | null = null;
+    try {
+      persistedContext = selectContextSnapshot(JSON.parse(fs.readFileSync(this.contextFile, "utf-8")), persistedRaw, true);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT" || nextContext !== null) throw err;
+    }
+    if (!isDeepStrictEqual(persistedContext, JSON.parse(JSON.stringify(nextContext)))) throw new Error("Retained result context readback mismatch");
+    this.reconciliationReceipt = { applied: plan.applied, alreadyPresent: plan.alreadyPresent, transcriptSha256: transcriptHash(persistedRaw) };
+    // No writer after this point may flush the rolling window over the full log.
+    this.trimHistory();
+  }
+
+  private persistRetainedSnapshot(
+    before: string, after: string,
+    beforeContext: SerializedSessionContextState | null,
+    afterContext: SerializedSessionContextState | null,
+  ): void {
+    const transcriptTmp = `${this.sessionFile}.tmp`;
+    const contextTmp = `${this.contextFile}.tmp`;
+    const commit: ContextCommit = {
+      version: 1,
+      before: { transcriptSha256: transcriptHash(before), context: beforeContext },
+      after: { transcriptSha256: transcriptHash(after), context: afterContext },
+    };
+    try {
+      // Stage BOTH files before changing either destination. The bound sidecar
+      // goes first, so an interrupted JSONL rename selects beforeContext; after
+      // the JSONL rename it selects afterContext, with no stale-index interval.
+      fs.writeFileSync(transcriptTmp, after, "utf-8");
+      fs.writeFileSync(contextTmp, JSON.stringify({ ...afterContext, retainedToolResultCommit: commit }, null, 2) + "\n", "utf-8");
+      this.boundContextNeedsRetirement = true;
+      fs.renameSync(contextTmp, this.contextFile);
+      fs.renameSync(transcriptTmp, this.sessionFile);
+    } finally {
+      for (const tmp of [transcriptTmp, contextTmp]) {
+        try { fs.unlinkSync(tmp); } catch { /* staging cleanup must not mask the original I/O error */ }
+      }
+    }
   }
 
   /**
@@ -425,6 +633,7 @@ export class PersistentSession extends Session {
 
   /** Override: in-memory add + atomic append to disk. */
   override addMessage(role: Message["role"], content: MessageContent[], turnId?: number): Message {
+    this.retireBoundContextBeforeMutation();
     const message = super.addMessage(role, content, turnId);
     this.appendToDisk(message);
     this.writeContextToDisk();
@@ -433,6 +642,7 @@ export class PersistentSession extends Session {
 
   /** Override: start a tracked UI turn + atomic append to disk. */
   override beginUserTurn(content: MessageContent[]): number {
+    this.retireBoundContextBeforeMutation();
     const id = super.beginUserTurn(content);
     this.appendToDisk({ role: "user", content, turnId: id });
     this.writeContextToDisk();
@@ -488,6 +698,7 @@ export class PersistentSession extends Session {
    * Called after `compact()` so the on-disk jsonl matches the compacted view.
    */
   override compact(summary: string): void {
+    this.retireBoundContextBeforeMutation();
     super.compact(summary);
     this.flushToDisk();
     this.writeContextToDisk();
@@ -495,6 +706,7 @@ export class PersistentSession extends Session {
 
   /** Truncate the on-disk history to match an empty in-memory session. */
   override clear(): void {
+    this.retireBoundContextBeforeMutation();
     super.clear();
     try {
       if (fs.existsSync(this.sessionFile)) fs.truncateSync(this.sessionFile, 0);
@@ -513,6 +725,7 @@ export class PersistentSession extends Session {
    * but in practice a single message is well under that limit.
    */
   private appendToDisk(record: Message): void {
+    this.retireBoundContextBeforeMutation();
     this.ensureDir();
     const line = JSON.stringify({ ...record, ts: Date.now() }) + "\n";
     try {
@@ -527,6 +740,7 @@ export class PersistentSession extends Session {
    * so the on-disk view drops old content along with memory.
    */
   private flushToDisk(): void {
+    this.retireBoundContextBeforeMutation();
     this.ensureDir();
     const tmp = `${this.sessionFile}.tmp`;
     try {
@@ -546,13 +760,19 @@ export class PersistentSession extends Session {
     }
   }
 
-  private loadContextFromDisk(discardActiveCheckpoint = false): void {
+  private loadContextFromDisk(discardActiveCheckpoint = false, transcript = ""): void {
     if (!fs.existsSync(this.contextFile)) {
       this.restoreContextState(null);
       return;
     }
     try {
-      const raw = JSON.parse(fs.readFileSync(this.contextFile, "utf-8")) as SerializedSessionContextState;
+      const parsed = JSON.parse(fs.readFileSync(this.contextFile, "utf-8"));
+      this.boundContextNeedsRetirement = !!parsed?.retainedToolResultCommit;
+      const raw = selectContextSnapshot(parsed, transcript, false);
+      if (!raw) {
+        this.restoreContextState(null);
+        return;
+      }
       // Skipped rows break the sidecar's index mapping, even if the original
       // user anchor survives. A same-turn steer cannot prove that mapping.
       // Replay valid history instead; keep the other summary/ledger state.
@@ -589,14 +809,47 @@ export class PersistentSession extends Session {
     try {
       if (!state) {
         if (fs.existsSync(this.contextFile)) fs.unlinkSync(this.contextFile);
+        this.boundContextNeedsRetirement = false;
         return;
       }
       this.ensureDir();
       const tmp = `${this.contextFile}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(state, null, 2) + "\n", "utf-8");
       fs.renameSync(tmp, this.contextFile);
+      this.boundContextNeedsRetirement = false;
     } catch (err) {
       console.warn(`[persistent-session] context write failed ${this.contextFile}: ${(err as Error).message}`);
+    }
+  }
+
+  /** A bound sidecar is valid for only two exact transcript generations. Retire
+   * it to its selected durable context BEFORE ordinary writes can create a
+   * third generation. Use the full on-disk state, never trimmed/mutated memory.
+   * Legacy unbound sessions retain their existing persistence behavior. */
+  private retireBoundContextBeforeMutation(): void {
+    this.reconciliationReceipt = undefined;
+    if (!this.boundContextNeedsRetirement) return;
+    const transcript = fs.readFileSync(this.sessionFile, "utf-8");
+    const parsed = JSON.parse(fs.readFileSync(this.contextFile, "utf-8"));
+    const selected = selectContextSnapshot(parsed, transcript, true);
+    if (!parsed?.retainedToolResultCommit) {
+      this.boundContextNeedsRetirement = false;
+      return;
+    }
+    const tmp = `${this.contextFile}.tmp`;
+    try {
+      // Keep the original transcript unchanged throughout retirement. A stop
+      // before this rename leaves a valid binding; afterwards plain context no
+      // longer depends on the next append being followed by a context write.
+      fs.writeFileSync(tmp, JSON.stringify(selected, null, 2) + "\n", "utf-8");
+      fs.renameSync(tmp, this.contextFile);
+      const persisted = JSON.parse(fs.readFileSync(this.contextFile, "utf-8"));
+      if (persisted?.retainedToolResultCommit || !isDeepStrictEqual(persisted, selected)) {
+        throw new Error("Retained result context retirement readback mismatch");
+      }
+      this.boundContextNeedsRetirement = false;
+    } finally {
+      try { fs.unlinkSync(tmp); } catch { /* do not mask retirement failures */ }
     }
   }
 

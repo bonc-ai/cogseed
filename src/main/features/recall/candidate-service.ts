@@ -1,15 +1,23 @@
+import { prepareCandidateLearningGuard } from './task-learning-boundary';
 import { assertCognitionCommitActive, loadCognitionStoreSync } from '../cognition_kernel/store';
 import { withCognitionTransition, cognitionAbilityAssetsRetired } from '../cognition_bridge';
 import { t } from '../../i18n';
 import { purgedOrganizationRecord } from './organization-content-lifecycle';
 import { formationComparisonSchema, type FormationComparison } from './formation-comparison';
 import { isDeepStrictEqual } from 'node:util';
-import { bindOntologyFormationPlan, normalizeOntologyFormationPlan, withOntologyFormationPromotion, withOntologyOnlyFormation, type OntologyFormationPlan } from './ontology-formation';
+import { bindOntologyFormationPlan, turnRuleBodyConflict, normalizeOntologyFormationPlan, withOntologyFormationPromotion, type OntologyFormationPlan } from './ontology-formation';
+import { isWindowsDeviceName } from '../../paths';
+import { isOntologyMdRefId, safeMdReadRefId } from '../cognition/ontology-md/ref-id';
+import { createOntologyMd, mutateOntologyMd, OntologyMdError, readOntologyMd, type OntologyMdMutation } from '../cognition/ontology-md/store';
 import { isKstarCognitionSource } from '../cognition/integration-boundary';
 import { requireContentCategory, readContentCategory, type CognitionContentCategory, type StoredCognitionContentCategory } from './content-category';
 import type { AutomaticCandidateReview } from './automatic-review-history';
-import { CaptureFormationSourceUnavailableError, normalizeCaptureProvenance, verifyCaptureProvenanceForWrite, type RecallCaptureProvenance } from './capture-provenance';
-import { normalizeKstarFormationProvenance, verifyKstarFormationCandidate, verifyFreshKstarFormationPlan, withKstarFormationSourceLocks, kstarFormationPayloadDigest, type KstarFormationProvenance } from './kstar-formation-provenance';
+import { CaptureFormationSourceUnavailableError, normalizeCaptureProvenance, verifyCaptureProvenanceForWrite, verifyCaptureProvenanceForCommittedCandidate, verifyTurnCandidateSource, type RecallCaptureProvenance } from './capture-provenance';
+import { normalizeKstarFormationProvenance, kstarFormationCaptureKey, verifyKstarFormationCandidate, verifyFreshKstarFormationPlan, withKstarFormationSourceLocks, kstarFormationPayloadDigest, formationCandidatePayloadDigest, type KstarFormationProvenance } from './kstar-formation-provenance';
+import { normalizeAutomaticLearningSourceContract, type AutomaticLearningSourceContractV1 } from './learning-source-origin';
+import { withRecallAutoApprovalLock } from './capture-settings';
+import { withConversationSourceConsistency } from '../chats';
+import { ontologyCandidateRequiresSourceContract, ontologyCandidateSourceBindingSnapshot } from './ontology-formation';
 import { normalizeHumanInstructionProvenance, verifyHumanInstructionCandidate, verifyCandidateFormationForPromotion, type HumanInstructionProvenance } from '../cognition/human-instruction-provenance';
 import * as fs from 'node:fs/promises';
 import { describeRoleTemplateFieldRef } from '../personal_ontology_contract';
@@ -61,7 +69,7 @@ import { makeDisplayTitle } from './statement-fusion';
 import { recallTitleIssue } from './title-policy';
 import { recallStatementIssues } from './statement-policy';
 import { evaluateCandidate, isCandidateBlocked } from '../cognition/gate';
-import { isCognitionSourceEnabled } from './source-control';
+import { isCognitionSourceEnabled, cognitionSourceControlSnapshot } from './source-control';
 import {
   readReviewDecision,
   listReviewDecisions,
@@ -136,6 +144,74 @@ interface CandidateRecordMigrationJournal extends RecallJsonRecord {
 }
 
 
+export interface RecallCaptureReceiptBinding {
+  sourceRevision: string;
+  payloadDigest: string;
+  /** Historical absence grants no authority. New KSTAR writes require
+   * the original owner-derived contract, paired with the separate receipt. */
+  sourceContract?: AutomaticLearningSourceContractV1;
+  /** Complete original owner-verified locating proof, exclusive by source lane.
+   * Optional only for historical reads; never reconstructed from a digest. */
+  kstarProvenance?: KstarFormationProvenance;
+  captureProvenance?: RecallCaptureProvenance;
+}
+
+/** Only original hash inputs plus proposal routing. No proof, runtime hint,
+ * owner/status/approval, or duplicate payload is retained on a binding/alias. */
+function captureReceiptSourcePayload(value: unknown): SaveRecallCandidateInput {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('capture original source payload unavailable');
+  const input = value as SaveRecallCandidateInput;
+  if (typeof input.judgment !== 'string' || typeof input.suggestedType !== 'string'
+    || typeof input.suggestedScope !== 'string' || !Array.isArray(input.sourceRefs)
+    || input.evidenceRefs !== undefined && !Array.isArray(input.evidenceRefs))
+    throw new Error('malformed capture original source payload');
+  const fields = ['proposalTarget', 'judgment', 'value', 'summary', 'suggestedType', 'suggestedScope',
+    'suggestedAction', 'risk', 'uncertainty', 'evidenceSummary', 'applicableWhen', 'forbiddenWhen',
+    'spaceId', 'learningSignal', 'learningProvenance', 'ontologyFormation'] as const;
+  const payload = Object.fromEntries(fields.filter(key => input[key] !== undefined)
+    .map(key => [key, structuredClone(input[key])])) as unknown as SaveRecallCandidateInput;
+  payload.sourceRefs = normalizeCognitionSourceRefsForWrite(input.sourceRefs);
+  if (input.evidenceRefs !== undefined) payload.evidenceRefs = normalizeCognitionSourceRefsForWrite(input.evidenceRefs);
+  const policy = normalizeAbilityAssetScopePolicy(input.scopePolicy);
+  if (policy) payload.scopePolicy = policy;
+  return payload;
+}
+
+function captureReceiptPayloadDigest(payload: SaveRecallCandidateInput, binding: RecallCaptureReceiptBinding): string {
+  if (binding.kstarProvenance) return kstarFormationPayloadDigest({ ...payload, kstarProvenance: binding.kstarProvenance });
+  if (binding.captureProvenance) return formationCandidatePayloadDigest(payload, binding.sourceContract, binding.captureProvenance);
+  throw new Error('capture original source payload proof unavailable');
+}
+
+/** Canonical metadata only, never source authority. Original save owners verify
+ * before retaining these fields; old rows are read without invented proof. */
+export function normalizeRecallCaptureReceiptBinding(value: unknown): RecallCaptureReceiptBinding {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('malformed capture receipt binding');
+  const row = value as Record<string, unknown>;
+  if (typeof row.sourceRevision !== 'string' || !/^[a-f0-9]{64}$/.test(row.sourceRevision)
+    || typeof row.payloadDigest !== 'string' || !/^[a-f0-9]{64}$/.test(row.payloadDigest))
+    throw new Error('malformed capture receipt binding');
+  if (row.kstarProvenance !== undefined && row.captureProvenance !== undefined)
+    throw new Error('ambiguous capture receipt binding proof');
+  const kstarProvenance = normalizeKstarFormationProvenance(row.kstarProvenance);
+  const captureProvenance = normalizeCaptureProvenance(row.captureProvenance);
+  const sourceContract = normalizeAutomaticLearningSourceContract(row.sourceContract);
+  if (kstarProvenance && kstarProvenance.sourceRevision !== row.sourceRevision
+    || sourceContract && (kstarProvenance || captureProvenance)
+      && !isDeepStrictEqual(sourceContract.sourceOrigin, (kstarProvenance || captureProvenance)!.sourceOrigin))
+    throw new Error('capture receipt binding proof contract conflict');
+  return { sourceRevision: row.sourceRevision, payloadDigest: row.payloadDigest,
+    ...(sourceContract ? { sourceContract } : {}),
+    ...(kstarProvenance ? { kstarProvenance: structuredClone(kstarProvenance) } : {}),
+    ...(captureProvenance ? { captureProvenance: structuredClone(captureProvenance) } : {}) };
+}
+
+/** 形成阶段的归属判定：内容只对产生它的空间有意义（space），或通用（general）。 */
+export interface RecallAffiliationSuggestion {
+  suggested: 'general' | 'space';
+  reason: string;
+}
+
 export interface RecallCandidateRecord extends RecallJsonRecord {
   /** The content was removed with an owning asset; identity and outcome remain. */
   contentPurgedAt?: string;
@@ -170,7 +246,7 @@ export interface RecallCandidateRecord extends RecallJsonRecord {
   /** Capture submissions merged into this candidate, committed with the merge. */
   captureReceiptKeys?: string[];
   /** Immutable submission digests, independent of the candidate's later user edits. */
-  captureReceiptBindings?: Record<string, { sourceRevision: string; payloadDigest: string }>;
+  captureReceiptBindings?: Record<string, RecallCaptureReceiptBinding>;
   captureProvenance?: RecallCaptureProvenance;
   kstarProvenance?: KstarFormationProvenance;
   humanInstructionProvenance?: HumanInstructionProvenance;
@@ -191,9 +267,14 @@ export interface RecallCandidateRecord extends RecallJsonRecord {
 
   ontologyFormation?: OntologyFormationPlan;
   decisionNote?: string;
-  /** 空间归属：候选来自哪个空间（空间绘画/任务产出的认知）。资产随 recall 全局存储，
-   *  空间资产 tab 按此字段过滤显示；空间可读全局资产但显示只显示本空间产生的。 */
+  /** 来源归属：候选来自哪个空间（空间会话产出的认知）。仅作溯源记录，
+   *  不代表绑定；绑定见 affiliationSpaceId。 */
   spaceId?: string;
+  /** 归属：缺失=通用；有值=确认后绑定该空间。只能在确认时选择，且必须
+   *  等于来源空间（spaceId）。null=用户显式选择通用（与从未选择区分）。 */
+  affiliationSpaceId?: string | null;
+  /** 形成阶段模型判定：内容只对产生它的空间有意义（space）还是通用（general）。 */
+  affiliationSuggestion?: RecallAffiliationSuggestion;
   /** 执行可见范围。与 spaceId 的来源归属不同，此字段是读取权限限制。 */
   scopePolicy?: RecallAbilityAssetScopePolicy;
   cooldownUntil?: string;
@@ -322,6 +403,8 @@ export interface RecallAbilityAssetRecord extends RecallJsonRecord {
   organizationResultIds?: string[];
   /** 空间归属：资产由某空间的候选确认而来（随 recall 全局存储，不随空间删）。 */
   spaceId?: string;
+  /** 归属：缺失=通用；有值=绑定该空间，在该空间内优先使用、跨空间可绕路使用。 */
+  affiliationSpaceId?: string;
   /** 两家归属：缺省按 type 判；SKILL 合成记录显式标记只读家。 */
   home?: 'ontology' | 'skill';
   /** 家内形态：陈述/规则/技能包。 */
@@ -380,6 +463,10 @@ export interface SaveRecallCandidateInput {
   rawStatement?: boolean;
   /** 空间归属（可选）：来源会话/任务的 space_id。 */
   spaceId?: string;
+  /** 确认归属：`null`=通用（清除绑定），string=绑定该空间且必须等于来源 spaceId。缺省=不修改。 */
+  affiliationSpaceId?: string | null;
+  /** 形成阶段模型给出的归属建议（确认时的下拉默认值）。 */
+  affiliationSuggestion?: RecallAffiliationSuggestion;
   /** 需原样保留到正式资产的读取范围限制。 */
   scopePolicy?: RecallAbilityAssetScopePolicy;
   /** 规则候选的适用/禁止范围须从候选阶段保留到晋升校验。
@@ -477,6 +564,214 @@ export interface RecallOntologyKstarBinding {
   commandId: string;
 }
 
+/** Read-only required-contract preflight for original ontology adoption/reads.
+ * No generation/grant is inferred from absent fields or agent scope. Original
+ * human/legacy owners keep their existing verifier; required rows need their
+ * full source proof, candidate binding, paired receipt and approval snapshot.
+ * Missing original per-key payload/proof stays held; hashes cannot restore it.
+ * The returned current-input/account guard is not an approval capability. */
+export async function assertOntologyCandidateSourceContracts(userId: string,
+  candidate: RecallCandidateRecord, options: { pendingDraftReview?: true } = {}): Promise<false | (() => void)> {
+  const store = loadCognitionStoreSync(userId);
+  const aliases = Object.values(store.compatibility?.assetAliases ?? {}).filter(alias => alias.candidateId === candidate.id);
+  const pendingAutomatic = !['confirmed', 'integrated'].includes(candidate.status)
+    && Boolean(candidate.kstarProvenance || candidate.captureProvenance);
+  const markedRequired = pendingAutomatic || ontologyCandidateRequiresSourceContract(candidate, aliases);
+  const inputs = (await import('../../util/read-input-proof')).createReadInputProof();
+  let account = markedRequired
+    ? (await import('../../model/core-agent/session-store')).captureSessionAccountGuard(userId) : undefined;
+  const approved = aliases.filter(alias => alias.ownerId === userId && alias.reviewDecisionId === candidate.reviewDecisionId
+    && alias.legacyAlias === true);
+  // Old owners still require their original verifier; missing fields are not
+  // a new grant. Probe original receipts only to detect surviving new markers.
+  if (!markedRequired) {
+    const keys = new Set([...(candidate.captureKey ? [candidate.captureKey] : []),
+      ...(candidate.captureReceiptKeys || []), ...Object.keys(candidate.captureReceiptBindings ?? {})]);
+    let retainedRequired = false;
+    for (const key of keys) {
+      if (!safeId(key) || key.length > 160) throw new Error('ontology source contract capture identity invalid');
+      inputs.file(recallJsonRecordPath(userId, 'capture-candidate-receipts', candidateIdForCaptureKey(key)));
+      const receipt = await readRecallJsonRecord(userId, 'capture-candidate-receipts', candidateIdForCaptureKey(key));
+      retainedRequired ||= receipt?.sourceContract !== undefined;
+    }
+    if (!retainedRequired) {
+      if (!['confirmed', 'integrated'].includes(candidate.status) && !candidate.humanInstructionProvenance && keys.size > 1)
+        throw new Error('ontology source contract secondary original proof unavailable');
+      return false;
+    }
+  }
+  if (!account) account = (await import('../../model/core-agent/session-store')).captureSessionAccountGuard(userId);
+  if (candidate.ownerId !== userId || !store.compatibility || candidate.humanInstructionProvenance)
+    throw new Error('ontology original source contract owner unavailable');
+  if (candidate.status === 'integrated' && approved.length !== 1)
+    throw new Error('ontology approved source contract snapshot unavailable');
+  const approvedMap = candidate.status === 'integrated' ? approved[0].captureReceiptBindings : undefined;
+  if (candidate.status === 'integrated' && (!approvedMap || typeof approvedMap !== 'object' || Array.isArray(approvedMap)))
+    throw new Error('ontology approved source contract key set unavailable');
+  const bindings = ontologyCandidateSourceBindingSnapshot(candidate, approvedMap ? Object.keys(approvedMap) : undefined);
+  if (approvedMap && !isDeepStrictEqual(approvedMap, bindings)
+    || aliases.some(alias => alias.ownerId !== userId
+      || !isDeepStrictEqual(normalizeAbilityAssetScopePolicy(alias.scopePolicy), candidate.scopePolicy)
+      || alias.spaceId !== candidate.spaceId || alias.scope !== candidate.suggestedScope))
+    throw new Error('ontology approved source contract snapshot conflict');
+  const sourceControls = new Map<string, { ref: CognitionSourceRef; snapshot: string }>();
+  const watchControls = (refs: readonly CognitionSourceRef[]) => {
+    for (const ref of refs) {
+      const key = cognitionSourceRefKey(ref);
+      const snapshot = cognitionSourceControlSnapshot(userId, ref), prior = sourceControls.get(key);
+      if (prior && prior.snapshot !== snapshot) throw new Error('ontology source changed during per-key admission');
+      sourceControls.set(key, { ref, snapshot });
+    }
+  };
+  const keys = Object.keys(bindings);
+  const sourceGuards: Array<() => boolean> = [];
+  const committedRead = candidate.status === 'integrated';
+  for (const key of keys) {
+    const binding = normalizeRecallCaptureReceiptBinding(bindings[key]);
+    const contract = binding.sourceContract!;
+    inputs.file(recallJsonRecordPath(userId, 'capture-candidate-receipts', candidateIdForCaptureKey(key)));
+    const receipt = await readRecallJsonRecord(userId, 'capture-candidate-receipts', candidateIdForCaptureKey(key));
+    if (!receipt || receipt.ownerId !== userId || receipt.captureKey !== key || receipt.candidateId !== candidate.id
+      || !isDeepStrictEqual(normalizeRecallCaptureReceiptBinding(receipt), binding))
+      throw new Error('ontology original paired source contract conflict');
+    const payload = captureReceiptSourcePayload(receipt.sourcePayload);
+    if (!isDeepStrictEqual(payload, receipt.sourcePayload) || payload.proposalTarget !== 'ontology'
+      || !payload.ontologyFormation
+      || !isDeepStrictEqual(normalizeAbilityAssetScopePolicy(payload.scopePolicy), candidate.scopePolicy)
+      || payload.spaceId !== candidate.spaceId || payload.suggestedScope !== candidate.suggestedScope)
+      throw new Error('ontology original source payload or scope conflict');
+    // Receipt membership binds the original saved proposal to this candidate.
+    // Keep original payload hashes independent of later explicit user edits;
+    // the existing final review/plan owner still validates today's proposal.
+    if (binding.captureProvenance) {
+      const proof = binding.captureProvenance;
+      if (proof.pipeline !== 'conversation_turn' || !proof.sourceOrigin || binding.kstarProvenance
+        || candidate.kstarProvenance || candidate.captureProvenance?.pipeline !== 'conversation_turn'
+        || !isDeepStrictEqual(proof.sourceOrigin, contract.sourceOrigin)
+        || key === candidate.captureKey && !isDeepStrictEqual(proof, normalizeCaptureProvenance(candidate.captureProvenance)))
+        throw new Error('ontology original per-key turn proof unavailable');
+      const sourceInput = { ...payload, id: candidate.id, captureKey: key, captureProvenance: proof };
+      if (formationCandidatePayloadDigest(sourceInput, contract, proof) !== binding.payloadDigest)
+        throw new Error('ontology original per-key turn payload digest conflict');
+      const origin = proof.sourceOrigin;
+      if (!isDeepStrictEqual(candidate.scopePolicy?.agentIds, [origin.assistantId])
+        || !isDeepStrictEqual(candidate.scopePolicy?.workspaceIds, origin.workspaceId === null ? undefined : [origin.workspaceId])
+        || !isDeepStrictEqual(candidate.scopePolicy?.projectIds, origin.projectId === undefined ? undefined : [origin.projectId]))
+        throw new Error('ontology original per-key turn scope conflict');
+      inputs.file(recallJsonRecordPath(userId, 'captures', proof.captureId));
+      if (!committedRead) {
+        // New user adoption still needs the actual ordinary grant and exact
+        // source revision. Keep the original owner's synchronous final fence.
+        const source = await verifyTurnCandidateSource(userId, sourceInput, { purpose: 'publication' });
+        if (source.sourceRevision !== binding.sourceRevision || !isDeepStrictEqual(source.provenance, proof)
+          || !isDeepStrictEqual(source.sourceContract, contract)
+          || !isDeepStrictEqual(source.scopePolicy, candidate.scopePolicy) || source.spaceId !== candidate.spaceId)
+          throw new Error('ontology original turn publication source conflict');
+        sourceGuards.push(source.assertCurrent);
+      } else {
+        // An existing exact approval is historical evidence, never a new
+        // extraction grant. Recall enabled cannot revoke approved reuse.
+        // Reuse the original committed owner rather than weakening publication.
+        const stored = await verifyCaptureProvenanceForCommittedCandidate(userId, { ...candidate,
+          captureProvenance: proof, sourceRefs: normalizeCognitionSourceRefsForWrite(payload.sourceRefs),
+          evidenceRefs: normalizeCognitionSourceRefsForWrite(payload.evidenceRefs || payload.sourceRefs) });
+        if (!isDeepStrictEqual(stored, proof)) throw new Error('ontology original committed turn proof conflict');
+        const source = await (await import('./turn-capture')).assertOrdinaryConversationTurnLearningSource({ userId,
+          conversationId: origin.conversationId, runId: origin.runId, terminalMessageId: origin.terminalMessageId });
+        if (!isDeepStrictEqual(source.sourceOrigin, origin)
+          || !isDeepStrictEqual(source.messages.map(message => message.id), proof.messageIds))
+          throw new Error('ontology original committed turn source conflict');
+        const actual = new Map(source.sourceRefs.map(ref => [cognitionSourceRefKey(ref), ref]));
+        const refs = normalizeCognitionSourceRefsForWrite([...payload.sourceRefs, ...(payload.evidenceRefs || payload.sourceRefs)]);
+        if (refs.some(ref => {
+          const original = actual.get(cognitionSourceRefKey(ref));
+          return !original || ref.degraded || original.sourceVersion !== ref.sourceVersion
+            || !isDeepStrictEqual(original.locator, ref.locator);
+        })) throw new Error('ontology original committed turn source references conflict');
+        const capture = await readRecallJsonRecord(userId, 'captures', proof.captureId);
+        const contextIds = capture?.contextMessageIds;
+        if (contextIds !== undefined && (!Array.isArray(contextIds) || contextIds.some(id => typeof id !== 'string' || !safeId(id))))
+          throw new Error('ontology original committed turn context unavailable');
+        const { cognitionMessageSourceId } = await import('./source-catalog');
+        watchControls([...refs, ...source.sourceRefs,
+          ...[...proof.messageIds, ...((contextIds as string[] | undefined) || [])].map(id => ({
+            kind: 'conversation' as const, subtype: 'message' as const, taxonomyVersion: 2 as const,
+            id: cognitionMessageSourceId(origin.conversationId, id), locator: { conversationId: origin.conversationId, messageId: id },
+          }))]);
+        sourceGuards.push(source.assertCurrent);
+      }
+      continue;
+    }
+    const proof = binding.kstarProvenance;
+    if (!proof?.sourceOrigin || binding.captureProvenance || candidate.captureProvenance || proof.target !== 'ontology'
+      || kstarFormationCaptureKey(proof) !== key || !isDeepStrictEqual(proof.sourceOrigin, contract.sourceOrigin))
+      throw new Error('ontology original per-key KSTAR publication proof unavailable');
+    if (key === candidate.captureKey && (!isDeepStrictEqual(proof, normalizeKstarFormationProvenance(candidate.kstarProvenance))
+      || candidate.captureProvenance)) throw new Error('ontology original primary proof conflict');
+    const origin = proof.sourceOrigin;
+    if (!isDeepStrictEqual(candidate.scopePolicy?.agentIds, [origin.assistantId])
+      || !isDeepStrictEqual(candidate.scopePolicy?.workspaceIds, origin.workspaceId === null ? undefined : [origin.workspaceId])
+      || !isDeepStrictEqual(candidate.scopePolicy?.projectIds, origin.projectId === undefined ? undefined : [origin.projectId]))
+      throw new Error('ontology original per-key origin scope conflict');
+    const sourceInput: SaveRecallCandidateInput = { ...payload, captureKey: key, kstarProvenance: proof };
+    if (kstarFormationPayloadDigest(sourceInput) !== binding.payloadDigest)
+      throw new Error('ontology original per-key payload digest conflict');
+    // Track the existing original group source files BEFORE owner validation.
+    // These are optimistic read inputs, not an alternate authority/registry.
+    const [paths, episodes, projections, layout, runs, backendPaths, backend] = await Promise.all([
+      import('../kstar/paths'), import('../kstar/episode-store'), import('./context-projection'),
+      import('../../util/project-layout'), import('../group_chat/run_store'),
+      import('../cogseed_backend/paths'), import('../cogseed_backend/task-store'),
+    ]);
+    inputs.file(paths.kstarRecordPath(userId, 'evolution-cards', proof.cardId));
+    inputs.file(paths.kstarRecordPath(userId, 'requirements', proof.requirementId));
+    inputs.file(paths.kstarRecordPath(userId, 'tasks', origin.taskId));
+    inputs.file(recallJsonRecordPath(userId, 'capture-settings', 'settings'));
+    for (const reviewId of proof.reviewIds) inputs.file(paths.kstarRecordPath(userId, 'reviews', reviewId));
+    const refs = normalizeCognitionSourceRefsForWrite([...(payload.sourceRefs || []), ...(payload.evidenceRefs || payload.sourceRefs)]);
+    for (const episodeId of proof.episodeIds) {
+      inputs.file(paths.kstarRecordPath(userId, 'episodes', episodeId));
+      const episode = await episodes.readKstarEpisode(userId, episodeId);
+      if (!episode?.projectionId) throw new Error('ontology original per-key episode unavailable');
+      inputs.file(recallJsonRecordPath(userId, 'projections', episode.projectionId));
+      const projection = await projections.readContextProjection(userId, episode.projectionId, { preserveSourceBindings: true });
+      refs.push(...normalizeCognitionSourceRefsForWrite([...episode.evidenceRefs, ...projection.sourceRefs]));
+      if (episode.sessionKind === 'group_chat' && episode.taskRunId) {
+        inputs.file(runs.runFileOf(userId, origin.conversationId, episode.taskRunId));
+        inputs.directory(backendPaths.cogseedTasksDirectory(userId));
+        const tasks = await backend.listCogSeedTasks(userId);
+        for (const task of tasks.filter(row => row.conversationId === origin.conversationId && row.groupChatRunId === episode.taskRunId))
+          inputs.file(backendPaths.cogseedTaskFile(userId, task.taskId));
+      } else if (keys.length > 1) throw new Error('ontology multi-key non-group source fence unavailable');
+    }
+    const parents = new Set([origin.conversationId]);
+    for (const ref of refs) {
+      if (ref.locator) parents.add(ref.locator.conversationId);
+      else if (ref.kind === 'conversation' && ref.subtype === 'session') parents.add(ref.id);
+    }
+    for (const cid of parents) {
+      const files = layout.conversationLayout(userId, cid);
+      inputs.file(files.metaFile); inputs.file(files.indexFile); inputs.file(layout.conversationMessageReadFile(userId, cid));
+    }
+    watchControls(refs);
+    // This original owner rederives real task/Run/formal/actor/scope/review/grant.
+    // Each key uses ITS original payload refs, never the merged ref union.
+    const pendingDraftReview = options.pendingDraftReview === true && proof.draftPendingReviewConfirmation === true;
+    await verifyCandidateFormationForPromotion(userId, { ...candidate, ...sourceInput,
+      sourceRefs: normalizeCognitionSourceRefsForWrite(payload.sourceRefs),
+      evidenceRefs: normalizeCognitionSourceRefsForWrite(payload.evidenceRefs || payload.sourceRefs) }, { pendingDraftReview });
+    await verifyKstarFormationCandidate(userId, sourceInput, { publication: true, pendingDraftReview });
+  }
+  const current = () => {
+    account(); inputs.assertCurrent();
+    for (const guard of sourceGuards) guard();
+    for (const { ref, snapshot } of sourceControls.values())
+      if (cognitionSourceControlSnapshot(userId, ref) !== snapshot) throw new Error('ontology source changed during per-key admission');
+  };
+  current();
+  return current;
+}
+
 /** Individual confirmation uses the existing pool mutex and source checks;
  * candidate completion and all T/R/A changes are one authoritative commit. */
 export async function confirmRecallOntologyCandidate(userId: string, candidateId: string,
@@ -487,11 +782,134 @@ export async function confirmRecallOntologyCandidate(userId: string, candidateId
   return confirmRecallOntologyCandidateWithGrant(userId, candidateId, options);
 }
 
+function resolveTargetOntologyMdId(userId: string, candidate: RecallCandidateRecord): string {
+  const candidates: string[] = [];
+  for (const action of candidate.ontologyFormation?.actions || []) {
+    if (action.intent === 'create' && action.record && typeof action.record === 'object') {
+      const rec = action.record as Record<string, unknown>;
+      if (rec.kind === 'module' && typeof action.recordId === 'string') {
+        candidates.push(action.recordId);
+      } else if (typeof rec.moduleId === 'string') {
+        candidates.push(rec.moduleId);
+      }
+    }
+  }
+  for (const ref of candidate.ontologyFormation?.refs || []) {
+    if (typeof ref.moduleId === 'string') candidates.push(ref.moduleId);
+  }
+  for (const rawModId of candidates) {
+    const cleanModId = rawModId.trim();
+    if (!cleanModId) continue;
+    const mapped = cleanModId === 'mod-personal'
+      ? 'personal'
+      : cleanModId.startsWith('mod-')
+        ? cleanModId.slice(4)
+        : cleanModId;
+    if (mapped === 'personal') return 'personal';
+    if (safeId(mapped) && mapped.length <= 120 && !isWindowsDeviceName(mapped) && readOntologyMd(userId, mapped)) {
+      return mapped;
+    }
+  }
+  return 'personal';
+}
+
+function buildOntologyMdMutationsFromCandidate(candidate: RecallCandidateRecord): OntologyMdMutation[] {
+  const mutations: OntologyMdMutation[] = [];
+  const actions = candidate.ontologyFormation?.actions || [];
+  const condFallback = candidate.applicableWhen?.length
+    ? candidate.applicableWhen.join('；')
+    : candidate.suggestedScope.trim();
+  const excFallback = candidate.forbiddenWhen?.length ? candidate.forbiddenWhen.join('；') : '';
+
+  for (const action of actions) {
+    if (action.intent !== 'create' || !action.record || typeof action.record !== 'object') continue;
+    const rec = action.record as Record<string, unknown>;
+    const kind = String(rec.kind || '');
+    if (kind === 'rule') {
+      const title = String(rec.name || candidate.summary || '').trim().slice(0, 120);
+      const rawReq = typeof rec.requirement === 'string' && rec.requirement.trim()
+        ? rec.requirement.trim()
+        : typeof rec.conversationGuidance === 'string' && rec.conversationGuidance.trim()
+          ? rec.conversationGuidance.trim()
+          : candidate.judgment.trim();
+      if (!title || !rawReq) continue;
+      const recApp = Array.isArray(rec.applicableWhen)
+        ? rec.applicableWhen.filter((v): v is string => typeof v === 'string' && Boolean(v.trim())).join('；')
+        : '';
+      const condition = (recApp || condFallback).trim().slice(0, 300);
+      const rawExc = typeof rec.exception === 'string' && rec.exception.trim()
+        ? rec.exception.trim()
+        : excFallback;
+      mutations.push({
+        kind: 'upsertRule',
+        title,
+        body: rawReq.slice(0, 4_000),
+        ...(condition ? { condition } : {}),
+        ...(rawExc ? { exception: rawExc.slice(0, 400) } : {}),
+      });
+    } else if (kind === 'entity') {
+      const name = String(rec.name || '').trim().slice(0, 120);
+      if (!name) continue;
+      const desc = typeof rec.description === 'string' ? rec.description.trim() : '';
+      const aliases = Array.isArray(rec.aliases)
+        ? rec.aliases.filter((v): v is string => typeof v === 'string' && Boolean(v.trim()))
+        : [];
+      const summary = [desc, aliases.length ? `别名：${aliases.join('、')}` : ''].filter(Boolean).join('；').slice(0, 800);
+      mutations.push({
+        kind: 'upsertEntity',
+        name,
+        ...(summary ? { summary } : {}),
+      });
+    } else if (kind === 'definition') {
+      const name = String(rec.name || '').trim().slice(0, 80);
+      const description = String(rec.description || rec.name || '').trim().slice(0, 500);
+      if (!name || !description) continue;
+      const defKind = typeof rec.definitionKind === 'string' ? rec.definitionKind.trim() : '';
+      const boundary = defKind === 'type' ? '概念类型'
+        : defKind === 'relation' ? '概念关系'
+          : defKind === 'attribute' ? '概念属性' : '';
+      mutations.push({
+        kind: 'upsertConcept',
+        name,
+        description,
+        ...(boundary ? { boundary } : {}),
+      });
+    }
+  }
+
+  if (!mutations.length) {
+    const title = String(candidate.summary || '').trim().slice(0, 120) || `候选规则 ${candidate.id}`;
+    const body = String(candidate.judgment || '').trim().slice(0, 4_000) || title;
+    const condition = condFallback.slice(0, 300);
+    mutations.push({
+      kind: 'upsertRule',
+      title,
+      body,
+      ...(condition ? { condition } : {}),
+      ...(excFallback ? { exception: excFallback.slice(0, 400) } : {}),
+    });
+  }
+  return mutations;
+}
+
 async function confirmRecallOntologyCandidateWithGrant(userId: string, candidateId: string,
   options: { riskAcknowledged?: boolean; actor?: 'user' | 'system'; kstar?: RecallOntologyKstarBinding; allowStructural?: boolean }): Promise<RecallOntologyCandidateConfirmation> {
   return withRecallCandidatePromotionLock(userId, async () => {
     let saved: RecallCandidateRecord | undefined;
     const preliminary = await readRecallCandidate(userId, candidateId);
+    const draftProvenance = preliminary.kstarProvenance?.draftPendingReviewConfirmation === true
+      ? preliminary.kstarProvenance : null;
+    // Before review confirmation, card stamping, decisions or ontology writes.
+    let requiredSourceContract = await assertOntologyCandidateSourceContracts(userId, preliminary,
+      draftProvenance && preliminary.status !== 'integrated' ? { pendingDraftReview: true } : {});
+    let finalSourceContract = requiredSourceContract;
+    const assertSourceCurrent = () => {
+      if (requiredSourceContract) requiredSourceContract();
+      if (finalSourceContract) finalSourceContract();
+      return true;
+    };
+    const learningGuard=await prepareCandidateLearningGuard(userId,preliminary);
+    await learningGuard.assertCurrent();
     if (preliminary.proposalTarget !== 'ontology') throw new Error('candidate is not an ontology-only proposal');
     if (options.actor === 'system' || options.kstar) {
       const provenance = preliminary.kstarProvenance;
@@ -504,8 +922,6 @@ async function confirmRecallOntologyCandidateWithGrant(userId: string, candidate
         throw new Error('KSTAR draft requires user confirmation; automatic approval is limited to task-time evolution');
       }
     }
-    const draftProvenance = preliminary.kstarProvenance?.draftPendingReviewConfirmation === true
-      ? preliminary.kstarProvenance : null;
     const reviewActor = options.actor === 'system' ? 'system' : 'user';
     const stampDraftCard = async (status: 'applied' | 'no_change', failureCode?: string) => {
       if (!draftProvenance) return;
@@ -526,6 +942,7 @@ async function confirmRecallOntologyCandidateWithGrant(userId: string, candidate
         }
       }
       await stampDraftCard('applied');
+      if (preliminary.captureProvenance?.pipeline === 'conversation_turn') assertSourceCurrent();
       return { candidate: preliminary, ontologyHandoff: preliminary.ontologyHandoff };
     }
     if (isTerminalCandidate(preliminary.status)) throw new RecallCandidateStateError(RECALL_CANDIDATE_TERMINAL_ERROR_CODE, 'candidate is terminal', preliminary.status);
@@ -533,46 +950,127 @@ async function confirmRecallOntologyCandidateWithGrant(userId: string, candidate
       throw new Error('ontology proposal explanation, future use and scope are required');
     if (!preliminary.ontologyFormation) throw new Error('ontology plan is missing');
     if (Date.parse(preliminary.expiresAt) <= Date.now()) throw new Error('candidate expired');
-    if (preliminary.uncertainty?.trim()) throw recallCandidateError('ontology_meaning_unresolved', 'ontology proposal has unresolved meaning');
+    if (preliminary.uncertainty?.trim() || turnRuleBodyConflict(preliminary)) throw recallCandidateError('ontology_meaning_unresolved', 'ontology proposal has unresolved meaning');
     if (preliminary.risk === 'high' && !options.riskAcknowledged) throw new Error('high-risk ontology changes require individual acknowledgment');
     if (draftProvenance) {
       // Validate everything that does not depend on the review verdict first;
       // a failed approval must not confirm the review without applying the change.
       await verifyCandidateFormationForPromotion(userId, preliminary, { pendingDraftReview: true });
+      assertSourceCurrent();
       const { confirmKstarReviewForDraftApproval } = await import('../kstar/task-closure');
       for (const episodeId of draftProvenance.episodeIds) {
         await confirmKstarReviewForDraftApproval(userId, episodeId, candidateId, reviewActor);
       }
+      // Refresh the read fence after our own review state transition. Exact
+      // evidence, scope and payload proof are checked again in the strict lane.
+      requiredSourceContract = await assertOntologyCandidateSourceContracts(userId, preliminary);
+      finalSourceContract = requiredSourceContract;
     }
     await verifyCandidateFormationForPromotion(userId, preliminary);
-    await withOntologyOnlyFormation(userId, preliminary.ontologyFormation, () => updateRecallJsonRecord(userId, 'candidates', candidateId, async raw => {
+    const writeActor: 'user' | 'system' = options.actor === 'system' ? 'system' : 'user';
+    const commit = () => updateRecallJsonRecord(userId, 'candidates', candidateId, async raw => {
       if (!raw) throw new Error('candidate is unavailable');
       const candidate = asCandidate(raw);
+      await learningGuard.assertCurrent();
       if (!isDeepStrictEqual(candidate, preliminary)) throw Object.assign(new Error('candidate changed; review the current proposal'),
         { code: 'baseline_changed' });
       await verifyCandidateFormationForPromotion(userId, candidate);
+      finalSourceContract = await assertOntologyCandidateSourceContracts(userId, candidate);
       if (Date.parse(candidate.expiresAt) <= Date.now()) throw new Error('candidate expired');
       if (candidate.uncertainty?.trim()) throw recallCandidateError('ontology_meaning_unresolved', 'ontology proposal has unresolved meaning');
       if (candidate.risk === 'high' && !options.riskAcknowledged) throw new Error('high-risk ontology changes require individual acknowledgment');
       const automaticReview = undefined;
+      assertSourceCurrent();
       assertCognitionCommitActive(userId);
+      const assertWriteCurrent = async () => {
+        await learningGuard.assertCurrent();
+        assertSourceCurrent();
+        assertCognitionCommitActive(userId);
+      };
+      const ontologyId = resolveTargetOntologyMdId(userId, candidate);
+      let targetDoc = readOntologyMd(userId, ontologyId);
+      if (!targetDoc && ontologyId === 'personal') {
+        targetDoc = await createOntologyMd(userId, {
+          id: 'personal',
+          title: '个人本体',
+          scope: 'personal',
+          access: 'task',
+          actor: writeActor,
+          summary: '审批写入自动初始化个人本体',
+          assertCurrent: assertWriteCurrent,
+        });
+      }
+      if (!targetDoc) {
+        throw new OntologyMdError('not_found', `Ontology "${ontologyId}" not found`);
+      }
+      const commandId = candidate.ontologyFormation!.commandId;
+      const sourceRef = `candidate:${candidateId}`;
+      const mutations = buildOntologyMdMutationsFromCandidate(candidate);
+      const recovered = targetDoc.versions.find(row => row.sourceRef === sourceRef || row.commandId === commandId);
+      let appliedDoc = targetDoc;
+      if (!recovered) {
+        for (const mutation of mutations) {
+          appliedDoc = await mutateOntologyMd(userId, ontologyId, mutation, {
+            expectedVersion: appliedDoc.parsed.meta.version,
+            expectedRaw: appliedDoc.raw,
+            preserveAuthority: true,
+            assertCurrent: assertWriteCurrent,
+            actor: writeActor,
+            sourceRef,
+            commandId,
+            summary: candidate.summary || '审批写入本体',
+          });
+        }
+      }
+      const appliedVersion = recovered?.version ?? appliedDoc.parsed.meta.version;
+      const recordIds = [...new Set(mutations.map((mutation) => {
+        switch (mutation.kind) {
+          case 'upsertRule': {
+            const hit = appliedDoc.parsed.rules.find((r) => r.title === mutation.title);
+            return safeMdReadRefId('rule', ontologyId, mutation.title, hit?.anchorId);
+          }
+          case 'upsertEntity': {
+            const hit = appliedDoc.parsed.entities.find((e) => e.name === mutation.name);
+            return safeMdReadRefId('entity', ontologyId, mutation.name, hit?.anchorId);
+          }
+          case 'upsertConcept': {
+            const hit = appliedDoc.parsed.concepts.find((c) => c.name === mutation.name);
+            return safeMdReadRefId('concept', ontologyId, mutation.name, hit?.anchorId);
+          }
+          default:
+            return `md:${ontologyId}`;
+        }
+      }))];
+      if (!recordIds.length) recordIds.push(`md:${ontologyId}`);
       const decision = await writeReviewDecision(userId, { targetRef: `recall_candidate:${candidate.id}`, decisionType: 'modify',
         decision: 'integrate_to_ontology', antecedentRef: candidate.id, scope: candidate.suggestedScope,
         reason: options.kstar ? `KSTAR evolution card ${options.kstar.cardId} attempt ${options.kstar.attempt} with bound evidence.`
           : options.actor === 'system' ? 'Explicit nightly grant and independent source checks permit this ontology change.'
-            : 'User confirmed the complete source-grounded independent ontology proposal.', actor: options.actor === 'system' ? 'system' : 'user',
-        modifiedContent: candidate.judgment, idempotencyKey: `ontology-${candidate.ontologyFormation!.commandId}` });
+            : 'User confirmed the complete source-grounded independent ontology proposal.', actor: writeActor,
+        modifiedContent: candidate.judgment, idempotencyKey: `ontology-${commandId}` });
       const now = new Date().toISOString();
       saved = { ...candidate, status: 'integrated', reviewDecisionId: decision.decision_id,
         ...(automaticReview ? { autoReview: automaticReview } : {}),
-        ontologyHandoff: { status: 'integrated', commandId: candidate.ontologyFormation!.commandId,
-          moduleIds: [], recordIds: [], ontologyRevision: candidate.ontologyFormation!.baselineRevision,
+        ontologyHandoff: { status: 'integrated', commandId,
+          moduleIds: [ontologyId], recordIds, ontologyRevision: appliedVersion,
           committedAt: now }, cooldownUntil: undefined, failureCode: undefined, failureMessage: undefined, failedAt: undefined, updatedAt: now };
       return saved;
-    }), options.actor === 'system' ? 'system' : 'user', { allowStructural: options.allowStructural === true });
+    }, requiredSourceContract ? { isCurrent: assertSourceCurrent } : {});
+    // Reuse original source owners only for the required lane. No model work
+    // or review-state mutation is performed while these source locks are held.
+    if (requiredSourceContract && preliminary.kstarProvenance) {
+      await withKstarFormationSourceLocks(userId, preliminary.kstarProvenance, commit);
+    } else if (requiredSourceContract && preliminary.captureProvenance?.pipeline === 'conversation_turn') {
+      const bindings = ontologyCandidateSourceBindingSnapshot(preliminary);
+      const sources = Object.values(bindings).map(binding => binding.captureProvenance?.sourceOrigin?.conversationId);
+      if (sources.some(cid => !cid || !safeId(cid))) throw new Error('ontology original turn source lock identity unavailable');
+      await withCognitionTransition(userId, () => withRecallAutoApprovalLock(userId, () =>
+        withConversationSourceConsistency(userId, sources, commit)));
+    } else await commit();
     if (!saved?.ontologyHandoff) throw new Error('ontology confirmation did not commit');
     const candidate = await readRecallCandidate(userId, candidateId);
     await stampDraftCard('applied');
+    if (preliminary.captureProvenance?.pipeline === 'conversation_turn') assertSourceCurrent();
     notifyCognitionWrite(userId, 'ontology', 'update', candidate.ontologyHandoff!.commandId);
     return { candidate, ontologyHandoff: candidate.ontologyHandoff! };
   });
@@ -863,7 +1361,7 @@ function normalizeOntologyHandoff(value: unknown): RecallCandidateOntologyHandof
   if ((raw.status !== 'in_progress' && raw.status !== 'integrated') || !safeId(raw.commandId) || !Array.isArray(raw.moduleIds) || raw.moduleIds.length < 1 || raw.moduleIds.length > 20
     || raw.moduleIds.some(id => !safeId(id)) || new Set(raw.moduleIds).size !== raw.moduleIds.length
     || !Array.isArray(raw.recordIds) || raw.recordIds.length < 1 || raw.recordIds.length > 100
-    || raw.recordIds.some(id => !safeId(id)) || new Set(raw.recordIds).size !== raw.recordIds.length
+    || raw.recordIds.some(id => !safeId(id) && !isOntologyMdRefId(id)) || new Set(raw.recordIds).size !== raw.recordIds.length
     || !Number.isSafeInteger(raw.ontologyRevision) || Number(raw.ontologyRevision) < 1) {
     throw new Error('malformed ontology candidate handoff');
   }
@@ -1043,6 +1541,7 @@ function asCandidate(value: RecallJsonRecord): RecallCandidateRecord {
   const ontologyHandoff = normalizeOntologyHandoff(value.ontologyHandoff);
   const captureProvenance = normalizeCaptureProvenance(value.captureProvenance);
   const kstarProvenance = normalizeKstarFormationProvenance(value.kstarProvenance);
+  let captureReceiptBindings: Record<string, RecallCaptureReceiptBinding> | undefined;
   if (value.captureReceiptBindings !== undefined) {
     const bindings = value.captureReceiptBindings;
     if (!bindings || typeof bindings !== 'object' || Array.isArray(bindings)
@@ -1050,6 +1549,8 @@ function asCandidate(value: RecallJsonRecord): RecallCandidateRecord {
         || !/^[a-f0-9]{64}$/.test(String((row as { sourceRevision?: unknown }).sourceRevision || ''))
         || !/^[a-f0-9]{64}$/.test(String((row as { payloadDigest?: unknown }).payloadDigest || ''))))
       throw new Error('malformed KSTAR capture receipt binding');
+    captureReceiptBindings = Object.fromEntries(Object.entries(bindings)
+      .map(([key, raw]) => [key, normalizeRecallCaptureReceiptBinding(raw)]));
   }
 
   const humanInstructionProvenance = normalizeHumanInstructionProvenance(value.humanInstructionProvenance);
@@ -1084,6 +1585,7 @@ function asCandidate(value: RecallJsonRecord): RecallCandidateRecord {
     contentFormatVersion: 1,
     taxonomyVersion: 2,
     ontologyFormation: normalizeOntologyFormationPlan(value.ownerId, value.id, value.ontologyFormation),
+    ...(captureReceiptBindings ? { captureReceiptBindings } : {}),
     status,
     value: candidateValue,
     summary: candidateSummary,
@@ -1281,15 +1783,34 @@ export async function findCaptureCandidateReceipt(userId: string, captureKey: st
     || Array.isArray(candidate.captureReceiptKeys) && candidate.captureReceiptKeys.includes(captureKey));
 }
 
-async function recordCaptureCandidateReceipt(userId: string, captureKey: string | undefined, candidateId: string, binding?: { sourceRevision: string; payloadDigest: string }): Promise<void> {
+async function recordCaptureCandidateReceipt(userId: string, captureKey: string | undefined, candidateId: string, binding?: RecallCaptureReceiptBinding,
+  options: { signal?: AbortSignal; isCurrent?: () => boolean } = {}, sourcePayload?: SaveRecallCandidateInput): Promise<void> {
   if (!captureKey) return;
+  const payload = sourcePayload ? captureReceiptSourcePayload(sourcePayload) : undefined;
   const id = candidateIdForCaptureKey(captureKey);
   await updateRecallJsonRecord(userId, 'capture-candidate-receipts', id, current => {
     if (current && (current.captureKey !== captureKey || current.candidateId !== candidateId
-      || binding && (current.sourceRevision !== binding.sourceRevision || current.payloadDigest !== binding.payloadDigest)))
+      || binding && !isDeepStrictEqual(normalizeRecallCaptureReceiptBinding(current), binding)
+      || payload && (!current.sourcePayload
+        || (current.sourcePayload as SaveRecallCandidateInput).proposalTarget !== payload.proposalTarget
+        || captureReceiptPayloadDigest(captureReceiptSourcePayload(current.sourcePayload), binding!) !== binding!.payloadDigest
+        || captureReceiptPayloadDigest(payload, binding!) !== binding!.payloadDigest)))
       throw new Error('capture candidate receipt conflicts with saved result');
-    return current || { schemaVersion: 1, ownerId: userId, id, captureKey, candidateId, ...(binding || {}) };
-  });
+    return current || { schemaVersion: 1, ownerId: userId, id, captureKey, candidateId, ...(binding || {}),
+      ...(payload ? { sourcePayload: payload } : {}) };
+  }, options);
+}
+
+export async function clearCandidateSpaceAffiliations(userId: string, spaceId: string): Promise<void> {
+  for (const candidate of await listRecallCandidates(userId)) {
+    if (candidate.affiliationSpaceId !== spaceId) continue;
+    await updateRecallJsonRecord(userId, 'candidates', candidate.id, (raw) => {
+      if (!raw || raw.affiliationSpaceId !== spaceId) return raw;
+      const next = { ...raw };
+      delete next.affiliationSpaceId;
+      return next;
+    });
+  }
 }
 
 export async function listRecallCandidates(userId: string): Promise<RecallCandidateRecord[]> {
@@ -1603,8 +2124,9 @@ export async function readRecallCandidate(userId: string, candidateId: string): 
 /** 内层历史/测试写入入口。生产候选必须经 submitCognitionCandidate
  *  或已收口的专用生产者；新调用必须在 legacy-asset-contract 守卫中登记。 */
 export async function saveRecallCandidate(userId: string, input: SaveRecallCandidateInput,
-  options: { signal?: AbortSignal } = {}): Promise<RecallCandidateRecord> {
+  options: { signal?: AbortSignal; isCurrent?: () => boolean } = {}): Promise<RecallCandidateRecord> {
   options.signal?.throwIfAborted();
+  const learningGuard=await prepareCandidateLearningGuard(userId,input,true);
   const kstar = isKstarCognitionSource(input) || input.admittedKstarCrystallization !== undefined;
   if (kstar && (!input.kstarProvenance || input.captureProvenance || input.humanInstructionProvenance
     || input.inspectionProvenance))
@@ -1613,7 +2135,14 @@ export async function saveRecallCandidate(userId: string, input: SaveRecallCandi
   if (input.humanInstructionProvenance) await verifyHumanInstructionCandidate(userId, input, { newWrite: true });
   else if (input.kstarProvenance) await verifyKstarFormationCandidate(userId, input, { newWrite: true });
   else if (input.inspectionProvenance) verifyInspectionProvenance(userId, input.inspectionProvenance, input.captureKey);
-  else await verifyCaptureProvenanceForWrite(userId, input.captureProvenance, normalizeCognitionSourceRefsForWrite(input.sourceRefs));
+  else if (input.captureProvenance?.pipeline === 'conversation_turn') {
+    const turn = await verifyTurnCandidateSource(userId, input, { purpose: 'new_write' });
+    const incoming = options.isCurrent;
+    options = { ...options, isCurrent: () => {
+      if (incoming?.() === false) throw new CaptureFormationSourceUnavailableError();
+      return turn.assertCurrent();
+    } };
+  } else await verifyCaptureProvenanceForWrite(userId, input.captureProvenance, normalizeCognitionSourceRefsForWrite(input.sourceRefs));
   // 更新型候选的类型必须取自目标资产；否则确认闸门会永久拒绝。
   const alignedType = await alignUpdateCandidateType(userId, {
     suggestedType: requireAssetType(input.suggestedType),
@@ -1634,12 +2163,15 @@ export async function saveRecallCandidate(userId: string, input: SaveRecallCandi
     ...(alignedInput.ontologyFormation ? { ontologyFormation: { ...alignedInput.ontologyFormation,
       blockedReasons: [...new Set([...alignedInput.ontologyFormation.blockedReasons, 'candidate_edited_requires_ontology_review'])] } } : {}) };
   const lockPath = recallJsonRecordPath(userId, 'candidate-locks', 'save');
-  const save = () => fileEditLock(lockPath).runExclusive(() => saveRecallCandidateUnlocked(userId,
+  const save = async () => { await learningGuard.assertCurrent(); return fileEditLock(lockPath).runExclusive(async () => { await learningGuard.assertCurrent(); return saveRecallCandidateUnlocked(userId,
     gatedInput.kstarProvenance ? { ...gatedInput, crystallizationGate: { level: 'confirm', domain: gatedInput.crystallizationGate?.domain || (gatedInput.proposalTarget === 'skill' ? 'skill' : 'ontology'),
-      reason: 'KSTAR draft requires user confirmation', decidedAt: new Date().toISOString() } } : gatedInput, options));
+      reason: 'KSTAR draft requires user confirmation', decidedAt: new Date().toISOString() } } : gatedInput, options); }); };
   const saved = await (gatedInput.kstarProvenance
     ? withKstarFormationSourceLocks(userId, gatedInput.kstarProvenance, save)
-    : withCognitionTransition(userId, save));
+    : gatedInput.captureProvenance?.pipeline === 'conversation_turn' && gatedInput.captureProvenance.sourceOrigin
+      ? withCognitionTransition(userId, () => withRecallAutoApprovalLock(userId, () =>
+        withConversationSourceConsistency(userId, [gatedInput.captureProvenance!.sourceOrigin!.conversationId], save)))
+      : withCognitionTransition(userId, save));
   // Outside source/save owners: receipt recovery re-enters those owners in
   // read-only mode. A failed reconciliation cannot change candidate delivery.
   if (gatedInput.kstarProvenance) {
@@ -1649,8 +2181,16 @@ export async function saveRecallCandidate(userId: string, input: SaveRecallCandi
   return saved;
 }
 
+function normalizeAffiliationSuggestion(value: unknown): RecallAffiliationSuggestion | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const row = value as Record<string, unknown>;
+  if (row.suggested !== 'general' && row.suggested !== 'space') return undefined;
+  if (typeof row.reason !== 'string' || !row.reason.trim() || row.reason.length > 300) return undefined;
+  return { suggested: row.suggested, reason: row.reason.trim() };
+}
+
 async function saveRecallCandidateUnlocked(userId: string, input: SaveRecallCandidateInput,
-  options: { signal?: AbortSignal } = {}): Promise<RecallCandidateRecord> {
+  options: { signal?: AbortSignal; isCurrent?: () => boolean } = {}): Promise<RecallCandidateRecord> {
   options.signal?.throwIfAborted();
   if (input.proposalTarget !== undefined && !['cognition', 'ontology', 'joint', 'skill'].includes(input.proposalTarget)) throw new Error('invalid formation target');
   if (input.formationProposalId !== undefined && (!safeId(input.formationProposalId) || input.formationProposalId.length > 160)) throw new Error('invalid formation identity');
@@ -1673,13 +2213,26 @@ async function saveRecallCandidateUnlocked(userId: string, input: SaveRecallCand
     ? await verifyHumanInstructionCandidate(userId, input, { newWrite: true }) : undefined;
   const kstarProvenance = input.kstarProvenance
     ? await verifyKstarFormationCandidate(userId, input, { newWrite: true }) : undefined;
-  const captureProvenance = kstarProvenance || humanInstructionProvenance || input.inspectionProvenance ? undefined : await verifyCaptureProvenanceForWrite(userId, input.captureProvenance, sourceRefs);
+  const turnSource = !kstarProvenance && !humanInstructionProvenance && !input.inspectionProvenance
+    && input.captureProvenance?.pipeline === 'conversation_turn'
+    ? await verifyTurnCandidateSource(userId, input, { purpose: 'new_write' }) : undefined;
+  const captureProvenance = kstarProvenance || humanInstructionProvenance || input.inspectionProvenance ? undefined
+    : turnSource?.provenance || await verifyCaptureProvenanceForWrite(userId, input.captureProvenance, sourceRefs);
+  if (turnSource) {
+    const incoming = options.isCurrent;
+    options = { ...options, isCurrent: () => {
+      if (incoming?.() === false) throw new CaptureFormationSourceUnavailableError();
+      return turnSource.assertCurrent();
+    } };
+  }
+  options.isCurrent?.();
   const hasExplicitValue = Object.prototype.hasOwnProperty.call(input, 'value');
   const hasExplicitAction = Object.prototype.hasOwnProperty.call(input, 'suggestedAction');
   const suggestedAction = requireCandidateAction(input.suggestedAction);
   const risk = requireCandidateRisk(input.risk);
   const learningSignal = normalizeLearningSignal(input.learningSignal);
   const learningProvenance = normalizeLearningProvenance(input.learningProvenance);
+  const affiliationSuggestion = normalizeAffiliationSuggestion(input.affiliationSuggestion);
   assertNotForbiddenToPersist([
     judgment,
     value,
@@ -1703,7 +2256,17 @@ async function saveRecallCandidateUnlocked(userId: string, input: SaveRecallCand
   // One pool snapshot serves the captureKey resume, fingerprint dedupe and the
   // purge-suppression lookup; this path holds the save lock and writes nothing
   // to the pool before those reads.
-  const kstarBinding = kstarProvenance ? { sourceRevision: kstarProvenance.sourceRevision!, payloadDigest: kstarFormationPayloadDigest(input) } : undefined;
+  // kstarProvenance was reverified by its original source owner above. Never
+  // consume a caller-supplied sourceContract or infer legacy rights by absence.
+  const sourceContract = kstarProvenance
+    ? normalizeAutomaticLearningSourceContract({ version: 1, originRequired: true, sourceOrigin: kstarProvenance.sourceOrigin }) : undefined;
+  const kstarBinding: RecallCaptureReceiptBinding | undefined = kstarProvenance ? {
+    sourceRevision: kstarProvenance.sourceRevision!, payloadDigest: kstarFormationPayloadDigest(input),
+    kstarProvenance: structuredClone(kstarProvenance),
+    ...(sourceContract ? { sourceContract } : {}),
+  } : turnSource ? { sourceRevision: turnSource.sourceRevision,
+    payloadDigest: formationCandidatePayloadDigest(input, turnSource.sourceContract, turnSource.provenance),
+    sourceContract: turnSource.sourceContract, captureProvenance: structuredClone(turnSource.provenance) } : undefined;
   const receiptFields = (candidate?: RecallCandidateRecord) => captureKey && kstarBinding ? {
     captureReceiptKeys: [...new Set([...(candidate?.captureReceiptKeys || []), captureKey])],
     captureReceiptBindings: { ...(candidate?.captureReceiptBindings || {}), [captureKey]: kstarBinding },
@@ -1714,9 +2277,11 @@ async function saveRecallCandidateUnlocked(userId: string, input: SaveRecallCand
       saved = asCandidate(await updateRecallJsonRecord(userId, 'candidates', candidate.id, current => {
         if (!current) throw new Error('KSTAR receipt candidate disappeared');
         return { ...current, ...receiptFields(asCandidate(current)) };
-      }));
+      }, options));
     }
-    if (captureProvenance || kstarBinding) await recordCaptureCandidateReceipt(userId, captureKey, saved.id, kstarBinding);
+    options.isCurrent?.();
+    if (captureProvenance || kstarBinding) await recordCaptureCandidateReceipt(userId, captureKey, saved.id, kstarBinding, options, kstarBinding ? input : undefined);
+    options.isCurrent?.();
     return saved;
   };
   const knownCandidates = await listRecallCandidates(userId);
@@ -1726,10 +2291,23 @@ async function saveRecallCandidateUnlocked(userId: string, input: SaveRecallCand
     const recovered = captured || ((captureProvenance || kstarBinding) ? await findCaptureCandidateReceipt(userId, captureKey) : undefined);
     if (recovered) {
       if (kstarBinding) {
-        const binding = recovered.captureReceiptBindings?.[captureKey]
-          || await readRecallJsonRecord(userId, 'capture-candidate-receipts', candidateIdForCaptureKey(captureKey));
-        if (!binding || binding.sourceRevision !== kstarBinding.sourceRevision || binding.payloadDigest !== kstarBinding.payloadDigest)
-          throw new Error('KSTAR proposal source/payload conflict');
+        const candidateBinding = recovered.captureReceiptBindings?.[captureKey];
+        const receipt = await readRecallJsonRecord(userId, 'capture-candidate-receipts', candidateIdForCaptureKey(captureKey));
+        const matches = (value: unknown): boolean => {
+          if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+          return isDeepStrictEqual(normalizeRecallCaptureReceiptBinding(value), kstarBinding);
+        };
+        if (!matches(candidateBinding || receipt)) throw new Error('KSTAR proposal source/payload contract conflict');
+        if (!receipt?.sourcePayload
+          || (receipt.sourcePayload as SaveRecallCandidateInput).proposalTarget !== input.proposalTarget
+          || captureReceiptPayloadDigest(captureReceiptSourcePayload(receipt.sourcePayload), kstarBinding) !== kstarBinding.payloadDigest)
+          throw new Error('proposal original source payload conflict');
+        // A new-contract exact replay cannot repair stripped/missing original
+        // metadata by copying today's candidate. Historical receipt shape stays
+        // readable; field absence never establishes legacy approval authority.
+        if (kstarBinding.sourceContract && (!matches(candidateBinding) || !matches(receipt)
+          || receipt!.ownerId !== userId || receipt!.captureKey !== captureKey || receipt!.candidateId !== recovered.id))
+          throw new Error('KSTAR proposal paired source contract conflict');
       }
       return completeReceipt(recovered);
     }
@@ -1771,6 +2349,8 @@ async function saveRecallCandidateUnlocked(userId: string, input: SaveRecallCand
     ...(input.proposalTarget ? { proposalTarget: input.proposalTarget } : {}),
     ...(input.ontologyFormation ? { ontologyFormation: input.ontologyFormation } : {}),
     ...(input.spaceId && safeId(input.spaceId) ? { spaceId: input.spaceId } : {}),
+    ...(input.affiliationSpaceId && safeId(input.affiliationSpaceId) ? { affiliationSpaceId: input.affiliationSpaceId } : {}),
+    ...(affiliationSuggestion ? { affiliationSuggestion } : {}),
     ...(scopePolicy ? { scopePolicy } : {}),
   };
   const reviewReady = input.forceWeakObservation !== true
@@ -1890,6 +2470,8 @@ async function saveRecallCandidateUnlocked(userId: string, input: SaveRecallCand
     // 教学引用 > capture），两处规则由 deriveCandidateOrigin 单点维护。
     ...(persistedOrigin ? { origin: persistedOrigin } : {}),
     ...(input.spaceId && safeId(input.spaceId) ? { spaceId: input.spaceId } : {}),
+    ...(input.affiliationSpaceId && safeId(input.affiliationSpaceId) ? { affiliationSpaceId: input.affiliationSpaceId } : {}),
+    ...(affiliationSuggestion ? { affiliationSuggestion } : {}),
     ...(scopePolicy ? { scopePolicy } : {}),
     ...(input.admittedKstarCrystallization || kstarProvenance ? { kstarAdmitted: true as const } : {}),
     ...(input.crystallizationGate ? { crystallizationGate: input.crystallizationGate } : {}),
@@ -2014,12 +2596,23 @@ export async function updateRecallCandidate(userId: string, candidateId: string,
     ? currentCandidate.scopePolicy
     : normalizeAbilityAssetScopePolicy(input.scopePolicy);
   await assertResolvableNewSourceRefs(userId, currentCandidate, [...sourceRefs, ...evidenceRefs]);
+  const affiliationProvided = Object.prototype.hasOwnProperty.call(input, 'affiliationSpaceId');
+  const affiliationSpaceId: string | null | undefined = input.affiliationSpaceId === undefined ? undefined
+    : input.affiliationSpaceId === null ? null
+      : (() => {
+          if (typeof input.affiliationSpaceId !== 'string' || !safeId(input.affiliationSpaceId))
+            throw new Error('invalid candidate affiliation space');
+          if (!currentCandidate.spaceId || input.affiliationSpaceId !== currentCandidate.spaceId)
+            throw new Error('candidate affiliation must match its source space');
+          return input.affiliationSpaceId;
+        })();
   const suggestedAction = input.suggestedAction === undefined
     ? currentCandidate.suggestedAction
     : requireCandidateAction(input.suggestedAction);
   const risk = input.risk === undefined ? currentCandidate.risk : requireCandidateRisk(input.risk);
   const learningSignal = normalizeLearningSignal(input.learningSignal);
   const learningProvenance = normalizeLearningProvenance(input.learningProvenance);
+  const affiliationSuggestion = normalizeAffiliationSuggestion(input.affiliationSuggestion);
   const candidateBoundaries = readAbilityAssetSemantics({
     ...(input.applicableWhen !== undefined ? { applicableWhen: input.applicableWhen } : {}),
     ...(input.forbiddenWhen !== undefined ? { forbiddenWhen: input.forbiddenWhen } : {}),
@@ -2135,10 +2728,23 @@ export async function updateRecallCandidate(userId: string, candidateId: string,
       risk,
       ...candidateBoundaries,
       ...(scopePolicy ? { scopePolicy } : { scopePolicy: undefined }),
+      ...(affiliationSpaceId !== undefined ? { affiliationSpaceId } : {}),
       expiresAt,
       ...(taskRunId ? { taskRunId } : {}),
       ...(targetAssetId ? { targetAssetId } : {}),
-      status: reviewReady ? 'pending_review' : 'weak_observation',
+      status: (affiliationProvided && (
+        current.judgment === judgment && current.value === resolvedValue && current.suggestedType === suggestedType
+        && current.suggestedScope === suggestedScope && (current.suggestedAction || 'create') === (suggestedAction || 'create')
+        && (current.targetAssetId || undefined) === (targetAssetId || undefined)
+        && current.risk === risk
+        && (contentCategory === undefined || current.contentCategory === contentCategory)
+        && (!Object.hasOwn(input, 'uncertainty') || (current.uncertainty || undefined) === (uncertainty || undefined))
+        && current.expiresAt === expiresAt
+        && isDeepStrictEqual(current.sourceRefs, sourceRefs) && isDeepStrictEqual(current.evidenceRefs, evidenceRefs)
+        && isDeepStrictEqual(current.scopePolicy, scopePolicy)
+        && (input.applicableWhen === undefined || isDeepStrictEqual(current.applicableWhen, candidateBoundaries.applicableWhen))
+        && (input.forbiddenWhen === undefined || isDeepStrictEqual(current.forbiddenWhen, candidateBoundaries.forbiddenWhen))
+      )) ? current.status : reviewReady ? 'pending_review' : 'weak_observation',
       failureCode: undefined,
       failureMessage: undefined,
       failedAt: undefined,
@@ -2697,7 +3303,9 @@ async function persistHandoffReceipt(
   userId: string,
   candidateId: string,
   receipt: RecallAssetHandoffReceipt,
+  options: { isCurrent?: () => boolean } = {},
 ): Promise<RecallAssetHandoffReceipt> {
+  if (options.isCurrent?.() === false) throw new Error('skill publication source changed');
   const id = handoffReceiptId(candidateId, receipt.reviewDecisionId);
   const now = new Date().toISOString();
   const record = await updateRecallJsonRecord(userId, 'asset-handoff-receipts', id, (current) => current || ({
@@ -2707,7 +3315,8 @@ async function persistHandoffReceipt(
     candidateId,
     ...receipt,
     createdAt: now,
-  } satisfies StoredRecallAssetHandoffReceipt));
+  } satisfies StoredRecallAssetHandoffReceipt), options);
+  if (options.isCurrent?.() === false) throw new Error('skill publication source changed');
   const stored = asStoredHandoffReceipt(record, candidateId, receipt.reviewDecisionId);
   return {
     assetId: stored.assetId,
@@ -2837,6 +3446,7 @@ export async function assertSkillCandidatePublication(
   userId: string, candidate: RecallCandidateRecord, options: PromoteRecallCandidateOptions,
 ): Promise<void> {
   assertCognitionCommitActive(userId);
+  await (await prepareCandidateLearningGuard(userId,candidate)).assertCurrent();
   if (options.signal?.aborted) throw new Error('skill publication aborted');
   if (options.actor !== 'user'
     && !(options.actor === 'system' && candidate.kstarProvenance?.approvalMode === 'auto'))
@@ -2845,7 +3455,14 @@ export async function assertSkillCandidatePublication(
   if (!['pending_review', 'observed', 'weak_observation'].includes(candidate.status)) throw new Error('skill candidate is terminal or paused');
   if (!Number.isFinite(Date.parse(candidate.expiresAt)) || Date.parse(candidate.expiresAt) <= Date.now()) throw new Error('skill candidate expired');
   if (candidate.risk === 'high' && options.riskAcknowledged !== true) throw new Error('high-risk candidate requires an independent risk gate');
-  if (candidate.spaceId || candidate.scopePolicy?.projectIds?.length || candidate.scopePolicy?.workspaceIds?.length
+  // New automatic source scope (including exact default workspace=null)
+  // cannot become a globally reusable Skill until runtime can enforce it.
+  // Reuse original provenance validators; missing sourceOrigin stays legacy,
+  // and cosmetic manual/user labels never widen a source-bound candidate.
+  const sourceOrigin = normalizeKstarFormationProvenance(candidate.kstarProvenance)?.sourceOrigin
+    || normalizeCaptureProvenance(candidate.captureProvenance)?.sourceOrigin;
+  if (sourceOrigin || Object.hasOwn(candidate.scopePolicy || {}, 'agentIds')
+    || candidate.spaceId || candidate.scopePolicy?.projectIds?.length || candidate.scopePolicy?.workspaceIds?.length
     || /^(?:space|workspace|project):/.test(candidate.suggestedScope)) throw new Error('SKILL scope is not enforced by runtime; publication refused');
   if (options.scopePolicy || options.ontologyRefs || options.confirmBaselineVersion || options.forceCreateSimilar || options.causalRule || options.profileTarget
     || options.decisionType || Object.keys(readAbilityAssetSemantics(options as unknown as Record<string, unknown>)).length) {
@@ -2871,21 +3488,27 @@ export async function assertSkillCandidatePublication(
  * to repeat. This never writes a skill body or grants another content commit. */
 export async function recordSkillCandidatePublication(
   userId: string, candidate: RecallCandidateRecord, skillId: string, version: string, decision: ReviewDecision,
+  options: { isCurrent?: () => boolean } = {},
 ): Promise<{ candidate: RecallCandidateRecord; receipt: RecallAssetHandoffReceipt; decision: ReviewDecision }> {
+  if (options.isCurrent?.() === false) throw new Error('skill publication source changed');
   const receipt = await persistHandoffReceipt(userId, candidate.id, {
     assetId: skillId, assetType: candidate.suggestedType, version, lifecycleStatus: 'user_confirmed_unverified',
     scope: candidate.suggestedScope, sourceRefs: candidate.sourceRefs, reviewDecisionId: decision.decision_id,
-  });
+  }, options);
+  if (options.isCurrent?.() === false) throw new Error('skill publication source changed');
   if (receipt.assetId !== skillId || receipt.version !== version) throw new Error('skill handoff receipt conflict');
-  decision = await recordReviewDecisionOutcome(userId, `recall_candidate:${candidate.id}`, decision.decision_id, { assetId: skillId });
+  decision = await recordReviewDecisionOutcome(userId, `recall_candidate:${candidate.id}`, decision.decision_id, { assetId: skillId }, options);
+  if (options.isCurrent?.() === false) throw new Error('skill publication source changed');
   const row = await updateRecallJsonRecord(userId, 'candidates', candidate.id, current => {
+    if (options.isCurrent?.() === false) throw new Error('skill publication source changed');
     if (!current) throw new Error('skill candidate unavailable');
     const saved = asCandidate(current);
     if (['rejected', 'ignored', 'expired', 'integrated'].includes(saved.status)) throw new Error('skill candidate is terminal');
     if (saved.promotedAssetId && saved.promotedAssetId !== skillId) throw new Error('skill candidate target conflict');
     return { ...saved, status: 'confirmed', promotedAssetId: skillId, reviewDecisionId: decision.decision_id,
       failureCode: undefined, failureMessage: undefined, failedAt: undefined, updatedAt: new Date().toISOString() };
-  });
+  }, options);
+  if (options.isCurrent?.() === false) throw new Error('skill publication source changed');
   return { candidate: asCandidate(row), receipt, decision };
 }
 
@@ -2900,6 +3523,9 @@ export async function promoteRecallCandidate(
   {
     const migrated = loadCognitionStoreSync(userId).compatibility?.twoHomes !== undefined;
     const preliminary = await readRecallCandidate(userId, candidateId);
+    // The skill owner resolves an actual interrupted publication before its
+    // new-write learning guard. Duplicating that guard here blocked recovery
+    // after source opt-out; all fresh writes still pass the owner's checks.
     if ((migrated || preliminary.proposalTarget === 'skill')
       && (preliminary.suggestedType === 'template' || preliminary.suggestedType === 'skill_method')
       && preliminary.proposalTarget !== 'ontology') {

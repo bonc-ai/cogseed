@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   getCoreToCogSeedToolMapping,
-} from '../../../../src/main/features/cogseed_runtime/kernel/tools/core-tool-mapping';
+} from '../../../helpers/core-tool-mapping';
 import {
   A2A_RECEPTION_TOOL_POLICY,
   applyA2AReceptionScope,

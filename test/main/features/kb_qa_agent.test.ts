@@ -75,46 +75,6 @@ function collect(generator: AsyncGenerator<any>) {
   })();
 }
 
-const NO_MATERIAL_PACKET = {
-  ...PACKET,
-  kb: { ...PACKET.kb, chunks: [], noMaterial: true, reason: 'no_material' },
-  ontology: { ...PACKET.ontology, records: [] },
-  kstar: { ...PACKET.kstar, applicableAssets: [], applicableRules: [], relatedPastTasks: [], forecasts: [], evidenceRefs: [] },
-  citations: { kb: [], ontology: [], kstar: [], mathGraph: [] },
-} as any;
-
-describe('kbqa agent stream', () => {
-  it('short-circuits no-material questions without calling the model', async () => {
-    contextMock.mockResolvedValue(NO_MATERIAL_PACKET);
-    const events = await collect(kbAgentStream('u1', { query: '完全不相关的问题' }));
-    // 统一模式的严格保证：无任何可用上下文时不调模型，直接确定性回复
-    expect(streamMock).not.toHaveBeenCalled();
-    const final = events.find((row: any) => row.type === 'final');
-    expect(final).toBeTruthy();
-    expect(final.notFound).toBe(true);
-    expect(final.noMaterial).toBe(true);
-    expect(final.text).toContain('资料中未找到与问题相关的内容');
-  });
-
-  it('attaches kb evidence refs to the final answer for inline citations', async () => {
-    const events = await collect(kbAgentStream('u1', { query: '生成复习计划' }));
-    const final = events.find((row: any) => row.type === 'final');
-    expect(Array.isArray(final.evidence)).toBe(true);
-    expect(final.evidence[0]).toMatchObject({ source: 'library', path: 'a.pdf', chunkIdx: 1 });
-  });
-
-  it('answers low-confidence retrievals with the strict protocol copy', async () => {
-    contextMock.mockResolvedValue({
-      ...NO_MATERIAL_PACKET,
-      kb: { ...NO_MATERIAL_PACKET.kb, reason: 'low_confidence' },
-    });
-    const events = await collect(kbAgentStream('u1', { query: '模糊的问题' }));
-    expect(streamMock).not.toHaveBeenCalled();
-    const final = events.find((row: any) => row.type === 'final');
-    expect(final.text).toContain('找到的相关资料很弱');
-  });
-});
-
 describe('kbqa agent stream', () => {
   it('rejects empty questions without starting the runtime', async () => {
     const events = await collect(kbAgentStream('u1', { query: ' ' }));
@@ -146,12 +106,7 @@ describe('kbqa agent stream', () => {
       type: 'event',
       event: { stream: 'answer_citations', data: { traceId: 'trace-1', counts: { kb: 0, ontology: 0, kstar: 0, mathGraph: 0 } } },
     });
-    // 统一模式：final 附带 KB 内联证据（引用 chips / 原文跳转复用同一渲染路径）
-    expect(events[3]).toEqual({
-      type: 'final',
-      text: '复习计划',
-      evidence: [{ source: 'library', scope: 'global', path: 'a.pdf', chunkIdx: 1, snippet: undefined, score: undefined, spaceId: 'space1' }],
-    });
+    expect(events[3]).toEqual({ type: 'final', text: '复习计划' });
     expect(streamMock).toHaveBeenCalledWith(expect.objectContaining({
       userId: 'u1',
       toolAllowlist: ['kb_search', 'kb_context', 'create_artifact'],
@@ -164,27 +119,6 @@ describe('kbqa agent stream', () => {
     expect(options.sessionId).toContain('aside-kbqa-agent-u1-');
     expect(options.systemPrompt).toContain('第三章');
     expect(options.systemPrompt).toContain('导数应用');
-  });
-
-  it('emits bounded conflict learning candidate drafts before citations', async () => {
-    const conflict = {
-      key: 'endpoint-policy', state: 'confirmed', values: ['比较端点', '省略端点'],
-      sources: [{ value: '比较端点', match: 'matched', recordId: 'rule-a', moduleId: 'math', version: 2, sourceKind: 'user' }],
-      omittedSourceCount: 0, recommendation: 'review_sources',
-    };
-    const { buildCognitionCitations } = await import('../../../src/main/features/cognition/context/CognitionKBContextService');
-    vi.mocked(buildCognitionCitations).mockReturnValueOnce({
-      traceId: 'trace-1', sources: [], counts: { kb: 0, ontology: 0, kstar: 0, mathGraph: 0 },
-      conflicts: [conflict],
-      verification: { status: 'pass', candidateCitations: [], issues: [] },
-      degradation: {},
-    } as any);
-    const events = await collect(kbAgentStream('u1', { query: '闭区间最值' }));
-    const learning = events.find(row => row.type === 'event' && row.event?.stream === 'learning_candidates');
-    expect(learning).toMatchObject({ event: { stream: 'learning_candidates' } });
-    expect(learning.event.data.candidates[0]).toMatchObject({
-      kind: 'conflict', status: 'draft', proposedTarget: 'ontology',
-    });
   });
 
   it('keeps different knowledge scopes in different sessions', async () => {

@@ -103,8 +103,14 @@ export function normalProcessExitProof(platform: NodeJS.Platform = process.platf
   return platform === 'win32' ? 'windows_cim' : 'tree';
 }
 
-export const WINDOWS_CIM_TIMEOUT_MS = 2_000;
+export const WINDOWS_CIM_TIMEOUT_MS = 6_000;
 const WINDOWS_CIM_OUTPUT_BYTES = 4_096;
+let lastWindowsNormalExitDiagnostic = '';
+
+/** Data-free latest proof diagnostic for the read-only Windows normal-exit check. */
+export function windowsNormalExitDiagnostic(): string {
+  return lastWindowsNormalExitDiagnostic;
+}
 
 /**
  * Normal-completion proof from a bounded, read-only current CIM snapshot. The
@@ -122,6 +128,7 @@ export function verifyWindowsNormalExit(
   const rootPid = child.pid;
   if ((opts.platform ?? process.platform) !== 'win32' || child.exitCode === null
     || !Number.isInteger(rootPid) || !rootPid || rootPid < 1 || rootPid > 0xffffffff || opts.signal?.aborted) {
+    lastWindowsNormalExitDiagnostic = 'invalid_input';
     return Promise.resolve(false);
   }
   const timeoutMs = Math.min(WINDOWS_CIM_TIMEOUT_MS, Math.max(1,
@@ -155,9 +162,11 @@ export function verifyWindowsNormalExit(
     let stdout = '';
     let stdoutBytes = 0;
     let stderrSeen = false;
+    let failure = 'unknown';
     const finish = (proof: boolean, stopUtility = false) => {
       if (settled) return;
       settled = true;
+      lastWindowsNormalExitDiagnostic = proof ? 'ok' : failure;
       if (timer) clearTimeout(timer);
       opts.signal?.removeEventListener('abort', onAbort);
       query?.stdout?.off('data', onOutput);
@@ -166,11 +175,11 @@ export function verifyWindowsNormalExit(
       if (stopUtility) { try { query?.kill('SIGKILL'); } catch { /* utility only */ } }
       resolve(proof);
     };
-    function onAbort(): void { finish(false, true); }
+    function onAbort(): void { failure = 'aborted'; finish(false, true); }
     function onDiagnostic(): void { stderrSeen = true; }
     function onOutput(chunk: Buffer): void {
       stdoutBytes += chunk.length;
-      if (stdoutBytes > WINDOWS_CIM_OUTPUT_BYTES) { finish(false, true); return; }
+      if (stdoutBytes > WINDOWS_CIM_OUTPUT_BYTES) { failure = 'stdout_limit'; finish(false, true); return; }
       stdout += chunk.toString('utf8'); // protocol is ASCII booleans and numbers
     }
     try {
@@ -178,7 +187,7 @@ export function verifyWindowsNormalExit(
         ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', script],
         { shell: false, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, timeout: timeoutMs });
       query.stdout?.on('data', onOutput); query.stderr?.on('data', onDiagnostic);
-      query.once('error', () => finish(false, true));
+      query.once('error', () => { failure = 'spawn_error'; finish(false, true); });
       query.once('close', (code, signal) => {
         if (settled) return;
         let proof = false;
@@ -187,14 +196,15 @@ export function verifyWindowsNormalExit(
             const receipt = JSON.parse(stdout);
             proof = receipt?.schemaVersion === 1 && receipt.rootPid === rootPid && receipt.rootPresent === false
               && receipt.snapshotComplete === true && receipt.descendantCount === 0;
-          } catch { /* malformed or additional output is not proof */ }
-        }
+            if (!proof) failure = `receipt:${JSON.stringify(receipt).slice(0, 300)}`;
+          } catch { failure = 'invalid_json'; }
+        } else failure = `exit:${code},signal:${signal},stderr:${stderrSeen}`;
         finish(proof);
       });
-      timer = setTimeout(() => finish(false, true), timeoutMs);
+      timer = setTimeout(() => { failure = 'timeout'; finish(false, true); }, timeoutMs);
       timer.unref?.(); query.unref?.();
       if (opts.signal?.aborted) onAbort();
       else opts.signal?.addEventListener('abort', onAbort, { once: true });
-    } catch { finish(false, true); }
+    } catch { failure = 'spawn_throw'; finish(false, true); }
   });
 }

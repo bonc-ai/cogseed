@@ -1,15 +1,6 @@
 import { describe, it, expect } from 'vitest';
 
-// eslint-disable-next-line @typescript-eslint/no-var-requires
-const utils = require('../../src/renderer/modules/utils.js');
-
-const {
-  renderMarkdown,
-  sanitizeMathExpressionForMathJax,
-} = utils as {
-  renderMarkdown: (md: string) => string;
-  sanitizeMathExpressionForMathJax: (expr: string) => string;
-};
+import { formatDocument as renderMarkdown, sanitizeMathExpressionForMathJax } from '../../src/renderer-next/src/components/markdown';
 
 describe('markdown math rendering', () => {
   it('converts blank underscores inside math to valid TeX underlines', () => {

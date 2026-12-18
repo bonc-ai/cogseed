@@ -282,6 +282,47 @@ describe('group_chat router › form encoding', () => {
     expect(decoded?.values).toEqual({ topic: 'hello', count: 5 });
   });
 
+  it('preserves all real financial runtime fields and case-sensitive submission keys', () => {
+    const fields = [
+      { id: 'A104_purpose', label: '用途', type: 'text', required: true },
+      { id: 'A105_amount', label: '金额', type: 'number', default: '', required: true },
+      { id: 'INV1002_nature', label: '票据', type: 'select', default: 'duplicate', options: [{value:'duplicate',label:'重复'}] },
+      { id: 'note', label: '备注', type: 'textarea' },
+    ];
+    const result = extractFormFromFinal('<agent-input-form>\n'+JSON.stringify({fields})+'\n</agent-input-form>', 'writer');
+    expect(result.form?.fields.map(f => f.id)).toEqual(fields.map(f => f.id));
+    expect(result.form?.fields[1].default).toBe('');
+    const form = { ...result.form!, form_id: 'abcdef0123456789' };
+    expect(decodeSubmission(encodeSubmission(form, { A104_purpose:'购买文件夹',A105_amount:60,INV1002_nature:'duplicate',note:'' }))?.values)
+      .toEqual({ A104_purpose:'购买文件夹',A105_amount:60,INV1002_nature:'duplicate',note:'' });
+  });
+
+  it.each([undefined, '', 0, '0', 60])('keeps unknown numbers empty and known numeric defaults exact: %s', value => {
+    const field = {id:'Amount',label:'金额',type:'number',...(value === undefined ? {} : {default:value})};
+    const r = extractFormFromFinal('<agent-input-form>\n'+JSON.stringify({fields:[field]})+'\n</agent-input-form>', 'writer');
+    expect(r.form?.fields[0].default).toBe(value === undefined || value === '' ? '' : Number(value));
+  });
+
+  it.each([
+    [{id:'bad-id',type:'text'}],
+    [{id:'__proto__',type:'text'}],
+    [{id:'constructor',type:'text'}],
+    [{id:'duplicate',type:'text'},{id:'duplicate',type:'text'}],
+    [{id:'amount',type:'number',default:'not-a-number'}],
+    [{id:'choice',type:'select',options:[]}],
+    [{id:'bad',type:'bogus'}],
+  ].map(bad => ({bad})))('rejects invalid runtime fields as a complete form rather than leaving only note: %j', ({bad}) => {
+    const r = extractFormFromFinal('<agent-input-form>\n'+JSON.stringify({fields:[...bad,{id:'note',type:'textarea'}]})+'\n</agent-input-form>', 'writer');
+    expect(r.form).toBeUndefined();
+    expect((r as any).error).toBe('invalid_runtime_input_form');
+  });
+
+  it.each(['', '{broken', 'null', '[]', '{"fields":[],"agent_id":"bad/actor"}'])('distinguishes a recognized invalid form block from absent markup: %s', body => {
+    const r = extractFormFromFinal('<agent-input-form>\n'+body+'\n</agent-input-form>', 'writer');
+    expect(r.form).toBeUndefined();
+    expect((r as any).error).toBe('invalid_runtime_input_form');
+  });
+
   it('extractFormFromFinal pulls fenced block + falls back to defaultAgentId', () => {
     const text = [
       'before',

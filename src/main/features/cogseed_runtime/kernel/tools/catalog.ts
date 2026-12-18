@@ -5,7 +5,7 @@ import { KSTAR_FORECAST_PARAMETERS, KSTAR_FORECAST_TOOL } from '../kstar-forecas
 import type { RuntimeModelToolDefinition } from '../model-adapter';
 import type { RuntimeToolPolicy } from '../types';
 
-export type RuntimeToolName = TranscriptToolName | 'tool_result_search' | 'tool_result_read_chunk' | 'stat_file' | 'read_file' | 'search_files' | 'grep_files' | 'write_file' | 'edit_file' | 'bash' | 'run_skill' | 'list_connector_tools' | 'call_connector_tool' | 'search_mate_kb' | 'read_mate_kb' | 'office_read' | 'office_create' | 'office_edit' | 'office_render' | 'browser_open' | 'browser_snapshot' | 'browser_click' | 'browser_type' | 'browser_screenshot' | 'cogseed_delegate' | 'cogseed_join' | 'cogseed_tasks' | 'publish_outputs' | 'cogseed_cancel' | 'cogseed_retry_step' | 'cogseed_skip_step' | 'cogseed_resume_workflow' | 'cogseed_workflow' | 'messaging_list_targets' | 'messaging_send' | 'p3394_send' | 'ontology_graph_read' | 'ontology_projection_apply' | 'ontology_task_query' | 'search_ability_assets' | typeof KSTAR_FORECAST_TOOL;
+export type RuntimeToolName = TranscriptToolName | 'edu_write' | 'tool_result_search' | 'tool_result_read_chunk' | 'stat_file' | 'read_file' | 'search_files' | 'grep_files' | 'write_file' | 'edit_file' | 'bash' | 'run_skill' | 'list_connector_tools' | 'call_connector_tool' | 'search_mate_kb' | 'read_mate_kb' | 'office_read' | 'office_create' | 'office_edit' | 'office_render' | 'browser_open' | 'browser_snapshot' | 'browser_click' | 'browser_type' | 'browser_screenshot' | 'cogseed_delegate' | 'cogseed_join' | 'cogseed_tasks' | 'publish_outputs' | 'cogseed_cancel' | 'cogseed_retry_step' | 'cogseed_skip_step' | 'cogseed_resume_workflow' | 'cogseed_workflow' | 'messaging_list_targets' | 'messaging_send' | 'p3394_send' | 'ontology_graph_read' | 'ontology_projection_apply' | 'ontology_task_query' | 'search_ability_assets' | typeof KSTAR_FORECAST_TOOL;
 
 export interface RuntimeToolCatalogEntry {
   name: RuntimeToolName;
@@ -188,7 +188,7 @@ export const TOOL_CATALOG = Object.freeze<readonly RuntimeToolCatalogEntry[]>([
     parameters: {
       type: 'object',
       properties: {
-        query: { type: 'string', maxLength: 200, description: 'Primary search query (mention or topic).' },
+        query: { type: 'string', maxLength: 300, description: 'Mention or topic up to 200 characters, or an exact Markdown rule reference from a stored rule pointer.' },
         queries: { type: 'array', items: { type: 'string', maxLength: 200 }, maxItems: 5, description: 'Additional queries merged into the same result.' },
         module_id: { type: 'string', maxLength: 160, description: 'Restrict to a specific module.' },
         entity_id: { type: 'string', maxLength: 160, description: 'Restrict rules to a specific entity.' },
@@ -202,12 +202,12 @@ export const TOOL_CATALOG = Object.freeze<readonly RuntimeToolCatalogEntry[]>([
   },
   {
     name: 'search_ability_assets',
-    summary: 'Search the user-owned ability asset pool: catalog page, semantic query, or bounded body reads by asset ids. Read-only with asset admission and agent-read receipts.',
+    summary: 'Search task-visible knowledge by keyword, browse the catalog, or read bodies by asset id. Search results are leads; use assetIds to read the body and its conditions. Follow nextOffset to continue the page.',
     kind: 'host',
     parameters: {
       type: 'object',
       properties: {
-        query: { type: 'string', maxLength: 400, description: 'Semantic/lexical query; omit with assetIds for the catalog page.' },
+        query: { type: 'string', maxLength: 400, description: 'Keyword query. Omit both query and assetIds to browse the catalog.' },
         assetIds: { type: 'array', items: { type: 'string', maxLength: 160 }, maxItems: 6, description: 'Read bodies of these assets (max 6).' },
         k: { type: 'integer', minimum: 1, maximum: 50 },
         offset: { type: 'integer', minimum: 0, maximum: 10000, description: 'Catalog page offset.' },
@@ -223,6 +223,20 @@ export const TOOL_CATALOG = Object.freeze<readonly RuntimeToolCatalogEntry[]>([
     summary: 'Before acting, record a structured prediction of the next actions and expected result. The host freezes it as a pre-action snapshot for later ΔA/ΔR learning; it never gates execution and is never shown to the user.',
     kind: 'host',
     parameters: KSTAR_FORECAST_PARAMETERS,
+  },
+  {
+    name: 'edu_write',
+    summary: 'Execute one EduSeed write command as the current course identity (submit project/review, publish challenge, claim challenge, notify, class/seat changes...). ONLY available to the EduSeed BOT. The host shows a confirmation card with the exact command and arguments and issues a one-time approval only after the user approves; never pass write commands to bash/run_skill (without an approval the runtime refuses with CONFIRM_REQUIRED). Read commands continue through the EduSeed skills and run_skill.',
+    kind: 'host',
+    parameters: {
+      type: 'object',
+      properties: {
+        command: { type: 'string', minLength: 1, maxLength: 64, description: 'Write command name from the installed EduSeed command policy (e.g. submit-project, publish-challenge, submit-review).' },
+        args: { type: 'object', description: 'Exact command payload, identical to the runtime command args. Shown on the confirmation card and bound into the approval.', additionalProperties: true },
+      },
+      required: ['command', 'args'],
+      additionalProperties: false,
+    },
   },
 ]);
 
@@ -257,6 +271,7 @@ const CAPABILITY_GATED_TOOLS: ReadonlyMap<RuntimeToolName, string> = new Map([
   ['cogseed_join', COGSEED_COORDINATION_CAPABILITY],
   ['cogseed_tasks', COGSEED_COORDINATION_CAPABILITY],
   ['cogseed_cancel', COGSEED_COORDINATION_CAPABILITY],
+  ['edu_write', 'edu.write'],
 ]);
 
 /**

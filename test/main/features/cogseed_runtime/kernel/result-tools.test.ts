@@ -42,6 +42,26 @@ describe('Runtime scoped results', () => {
     r.beginModelStep!({ epoch: 0, evidence: [], restoredReads: [] });
     expect((await r.run('tool_result_read_chunk', { ref, cursor: 500 })).content).toContain('E_RESULT_REF_SCOPE');
   });
+  it('resumes contiguous chunks after a budget pause and restart without skipping gaps', async () => {
+    const r = runner();
+    r.beginModelStep!({ epoch: 0, evidence: [evidence], restoredReads: [] });
+    const read = (cursor: number) => r.run('tool_result_read_chunk', { ref, cursor, maxTokens: 2000 });
+    const first = (await read(0)).retrieval!;
+    const second = (await read(Number(first.nextCursor))).retrieval!;
+    const paused = await read(Number(second.nextCursor));
+    expect(paused.content).toContain('E_RESULT_READ_BUDGET');
+    expect(paused.content).toContain(`next_cursor="${second.nextCursor}"`);
+    expect(paused.retrieval).toBeUndefined();
+    const fresh = runner();
+    fresh.beginModelStep!({ epoch: 0, evidence: [evidence], restoredReads: [second, first] });
+    const again = await fresh.run('tool_result_read_chunk', { ref, cursor: 0 });
+    expect(again.content).toContain(`next_cursor="${second.nextCursor}"`);
+    const third = await fresh.run('tool_result_read_chunk', { ref, cursor: second.nextCursor });
+    expect(third.retrieval?.covered?.start).toBe(second.covered!.end);
+    expect(third.content).toContain(body.slice(second.covered!.end, third.retrieval!.covered!.end));
+    fresh.beginModelStep!({ epoch: 1, evidence: [evidence], restoredReads: [first, second] });
+    expect((await fresh.run('tool_result_read_chunk', { ref, cursor: 0 })).retrieval?.cursor).toBe(0);
+  });
   it('serializes direct concurrent budgets, deduplicates same epoch, resets budget each step and restores receipts', async () => {
     const r = runner(); r.beginModelStep!({ epoch: 0, evidence: [evidence], restoredReads: [] });
     const results = await Promise.all([0, 2000, 4000, 6000].map(cursor => r.run('tool_result_read_chunk', { ref, cursor, maxTokens: 2000 })));

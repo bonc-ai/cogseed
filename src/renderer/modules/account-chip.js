@@ -212,12 +212,18 @@ async function _renderMenu() {
   const degraded = _chipDegraded();
 
   const identity = _chipIdentity(status, _chipState.mode);
-  const items = [{
+  const items = (window.APP_RAIL_ITEMS || []).filter(item => !['task', 'auto'].includes(item.module)).map(item => ({
+    action: 'shell-' + item.module,
+    label: t(item.labelKey),
+    icon: item.icon,
+    active: document.body?.dataset?.shellModule === item.module,
+  }));
+  items.push({
     action: 'settings',
     label: t('hub.chip.menu.settings'),
     icon: 'settings',
     active: _chipState.settingsActive,
-  }];
+  });
 
   if (degraded) {
     menu.innerHTML = window.uiUserMenuPanel({
@@ -370,6 +376,12 @@ async function _refresh() {
 
 async function _onMenuAction(action) {
   _closeMenu();
+  const shellItem = (window.APP_RAIL_ITEMS || []).find(item => action === 'shell-' + item.module
+    && !['task', 'auto'].includes(item.module));
+  if (shellItem) {
+    if (typeof window.setView === 'function') window.setView(shellItem.module);
+    return;
+  }
   if (action === 'sign-out') {
     if (!window.confirm(t('hub.account.sign_out_confirm'))) return;
     try {

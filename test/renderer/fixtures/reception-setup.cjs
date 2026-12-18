@@ -45,7 +45,6 @@ if (scenario !== 'empty') {
   // Shipped management-only Agent, seeded exactly as production does: in-process
   // runtime, no `interaction_mode` field — the canonical id alone forces
   // management_only at normalize time, and confirmation refuses it.
-  json(path.join(userRoot,'local/marketplace/agents/c045605cb916/agent.json'), agent('c045605cb916','Reimbursement Agent',{ runtime:{ kind:'in_process' } }));
   json(path.join(userRoot,'cloud/config/component-enabled.json'), { version:1, agents:{disabled:false} });
 }
 function tree(dir, prefix = '') {

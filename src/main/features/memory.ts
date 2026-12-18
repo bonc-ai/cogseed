@@ -14,13 +14,9 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { createHash } from 'node:crypto';
 import { userMemoryFile, userProfileFile, agentMemoryFile, userAgentMemoryFile, projectMemoryFile, spaceMemoryFile } from '../paths';
-import { readMigratedMemoryAuthority, hasMemoryMigrationEvidence, memoryScopeIds } from './cognition/migrated-memory-authority';
+import { readMigratedMemoryAuthority, hasMemoryMigrationEvidence } from './cognition/migrated-memory-authority';
 import { readOntologySharedFacts } from './cognition/shared-memory-ontology';
-import { commitOntologyCommand, commitOntologyMemoryClear } from './cognition/ontology/service';
-import type { OntologyAction } from './cognition/ontology/commands';
-import { withCognitionTransition } from './cognition_bridge';
 import { writeTextAtomicSync, safeId } from '../storage';
 import { createLogger } from '../logger';
 import { isPromptInjectionQuarantined } from '../util/cognition-sensitivity';
@@ -230,66 +226,12 @@ async function runMemoryOperation(
         return mutateSharedMemoryAndInvalidateCognitionLocked(userId, operation === 'replace' ? 'replaced' : 'removed', mutate, transaction);
       return mutate();
     }
-    return withCognitionTransition(userId, async () => {
-      try {
-        const authority = readMigratedMemoryAuthority(userId, target);
-        if (!authority) throw new Error('memory migration authority missing');
-        const { document, facts } = authority;
-        const fail = (error: string) => buildResult(userId, target, false, error);
-        const text = content?.trim() || '';
-        if (operation === 'add' || operation === 'replace') {
-          if (!text) return fail('empty content');
-          const invalid = validateMemoryText(text);
-          if (invalid) return fail(invalid);
-          const threat = scanForInjection(text);
-          if (threat) return fail(`blocked: suspicious content (${threat})`);
-        }
-        let selected = facts;
-        if (operation === 'replace' || operation === 'remove') {
-          if (!oldText?.trim()) return fail('old_text not found');
-          selected = facts.filter(fact => String(fact.object.kind === 'literal' ? fact.object.value : '').includes(oldText));
-          if (!selected.length) return fail('old_text not found');
-          if (selected.length !== 1) return fail('old_text is ambiguous');
-        }
-        const texts = facts.map(fact => String(fact.object.kind === 'literal' ? fact.object.value : ''));
-        if (operation === 'add' && texts.includes(text)) return buildResult(userId, target, true);
-        if (operation === 'replace' && facts.some(fact => fact.id !== selected[0].id && fact.object.kind === 'literal' && fact.object.value === text))
-          return fail('content already exists');
-        const next = operation === 'clear' ? [] : operation === 'remove'
-          ? facts.filter(fact => fact.id !== selected[0].id).map(fact => String(fact.object.kind === 'literal' ? fact.object.value : ''))
-          : operation === 'replace' ? facts.map(fact => fact.id === selected[0].id ? text : String(fact.object.kind === 'literal' ? fact.object.value : ''))
-          : [...texts, text];
-        const current = next.join(ENTRY_SEPARATOR).length;
-        if (current > limitForTarget(target)) return fail('char_limit_exceeded');
-        const ids = memoryScopeIds(target);
-        const sourceLabel = 'memory entry ' + operation;
-        const commandId = 'memory-entry-' + createHash('sha256').update(JSON.stringify([userId, target, document.revision, operation, selected.map(fact => fact.id), text])).digest('hex').slice(0, 32);
-        let actions: OntologyAction[];
-        if (operation === 'add') {
-          if ([ids.module, ids.definition, ids.entity].some(id => document.records[id]
-            && (document.records[id].status !== 'active' || document.records[id].access !== 'task')))
-            return fail('memory ontology scope unavailable');
-          const entry = { recordId: 'assert-memory-entry-' + commandId.slice(13), text,
-            contentSha256: memoryContentHash(text), independent: true, sources: [] };
-          // Reuse the migration adapters' canonical seed schemas for a store
-          // that was migrated while empty; no second schema or nested lease.
-          const planner = target === 'memory'
-            ? (await import('./cognition/user-shared-memory-migration')).planUserSharedMemoryActions
-            : (await import('./cognition/user-profile-memory-migration')).planUserProfileMemoryActions;
-          actions = planner(document, [entry]);
-        } else if (operation === 'replace') {
-          actions = [{ intent: 'correct', recordId: selected[0].id, expectedVersion: selected[0].version,
-            object: { kind: 'literal', valueType: 'text', value: text }, sourceLabel }];
-        } else actions = selected.map(fact => ({ intent: 'delete' as const, recordId: fact.id, expectedVersion: fact.version, sourceLabel }));
-        if (operation === 'clear' && actions.length > 50) {
-          await commitOntologyMemoryClear(userId, { scope: target, expectedRevision: document.revision,
-            entries: selected.map(fact => ({ id: fact.id, version: fact.version })) });
-        } else if (actions.length) await commitOntologyCommand(userId, { commandId, expectedRevision: document.revision, actions });
-        return buildResult(userId, target, true, undefined, { nearLimit: current > limitForTarget(target) * 0.8 });
-      } catch (error) {
-        return buildResult(userId, target, false, (error as Error).message);
-      }
-    });
+    return buildResult(
+      userId,
+      target,
+      false,
+      'legacy 6-table ontology memory write retired; manage via ONTOLOGY.md or USER.md/MEMORY.md',
+    );
   });
 }
 

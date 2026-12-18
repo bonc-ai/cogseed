@@ -180,14 +180,14 @@ export async function seedBuiltinPackagesForUser(
     }
 
     if (decision === 'upgrade') {
-      const removed = await runPackageCommand(uid, 'remove', entry.name);
+      const removed = await runPackageCommand(uid, 'remove', entry.name, { internal: true });
       if (!removed.ok) {
         result.failed.push({ name: entry.name, error: `remove failed: ${removed.error || 'unknown'}` });
         continue;
       }
     }
 
-    const inst = await runPackageInstall(uid, { source: sourceDir, name: entry.name });
+    const inst = await runPackageInstall(uid, { source: sourceDir, name: entry.name }, { trustedBuiltin: true });
     if (!inst.ok) {
       result.failed.push({ name: entry.name, error: inst.error || 'install failed' });
       continue;

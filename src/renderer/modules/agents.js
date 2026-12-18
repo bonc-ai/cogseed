@@ -16,6 +16,7 @@ function _agentsTrackError(action, data) {
 }
 
 let _agentsCache = null;
+let _shelfIds = new Set();
 // S4（specs/009-agent-skill-pages）：智能体页的子视图（home = 首页三组，mine = 我的智能体）。
 let _agentsSubView = 'home';
 // 「已安装的智能体」状态筛选：'' 全部 / 'update' 有更新 / 'off' 已停用。
@@ -30,6 +31,17 @@ let _agentsSearchQuery = '';
 let _selectedAgent = null; // { id, name, source }
 let _agentEditing = false;
 let _agentFieldSaveTimer = null;
+let _agentEditRequest = 0;
+let _agentDetailRequest = 0;
+let _agentOpenRequest = 0;
+// Persisted replies and local keystrokes have separate ownership: a saved
+// older value may update identity, but must not replace newer unsaved input.
+const _agentFieldInputVersions = new Map();
+const _agentFieldSaveVersions = new Map();
+function _agentFieldVersionKey(agentId, field) {
+  return JSON.stringify([typeof currentUserId === 'undefined' ? null : currentUserId,
+    _agentAccountGeneration, agentId, field]);
+}
 let _agentSkillNameRows = null;
 let _agentSkillNameLoadInFlight = null;
 const _COMMANDER_AGENT_ID = 'commander';
@@ -643,13 +655,16 @@ function _isValidAgentNameCharset(name) {
 }
 
 async function loadAgents(forceRefresh, opts = {}) {
+  const isCurrent = typeof opts.isCurrent === 'function' ? opts.isCurrent : () => true;
   const summary = opts.summary === true;
   if (_agentsLoadInFlight) {
     await _agentsLoadInFlight.catch(() => {});
   }
+  if (!isCurrent()) return;
   if (_agentsCache && !forceRefresh && (summary || !_agentsCacheIsSummary)) {
     if (!summary) {
       await _refreshCommanderAgentState();
+      if (!isCurrent()) return;
       renderAgentsList(_agentsCache);
     }
     return;
@@ -661,6 +676,7 @@ async function loadAgents(forceRefresh, opts = {}) {
       if (summary) query.set('summary', '1');
       const res = await apiFetch(`/api/agents/list${query.size ? `?${query}` : ''}`);
       const data = await res.json();
+      if (!isCurrent()) return;
       if (data.ok) {
         // Sort once on cache fill so picker + grid share the order. Electron
         // provides Chinese pinyin collation through its built-in ICU runtime;
@@ -675,6 +691,7 @@ async function loadAgents(forceRefresh, opts = {}) {
           return String(a.agent_id || '').localeCompare(String(b.agent_id || ''), undefined, { numeric: true, sensitivity: 'base' });
         });
         _agentsCache = sortedAgents;
+        void _refreshShelfIds();
         _agentsCacheIsSummary = summary;
         // Unified execution entry: agent defaults (default_model /
         // default_thinking) feed the composer's exec-config chip — notify
@@ -689,6 +706,7 @@ async function loadAgents(forceRefresh, opts = {}) {
         if (typeof renderConversationList === 'function') renderConversationList();
         if (summary) return;
         await _refreshCommanderAgentState();
+        if (!isCurrent()) return;
         renderAgentsList(_agentsCache);
         // Backfill avatars to disk when older specs lack them — derive
         // from the seed for cross-device consistency (the same agent_id
@@ -1160,12 +1178,12 @@ async function _openAgentCatalogPopup(agentId, catalogRow) {
     updateAvailable: !!updateRow && !installing,
     blockedReason,
   }, {
-    use: () => useAgent(id, 'agent_card'),
+    use: () => useAgent(id),
     sendExample: async (text) => {
-      if (installed) { useAgent(id, 'agent_card', text); return true; }
+      if (installed) { useAgent(id, text); return true; }
       if (!await _installCatalogAgent(catalogRow)) return false;
       if (typeof closeCatalogPopup === 'function') closeCatalogPopup();
-      useAgent(id, 'agent_card', text);
+      useAgent(id, text);
       return true;
     },
     install: () => _installCatalogAgent(catalogRow),
@@ -1190,10 +1208,11 @@ function renderAgentsGrid(agents) {
   _ensureAgentsSearchControl();
   _agentsEnsureCatalog();
 
-  // S4：首页 = 主智能体 / 外接 / 平台（已安装 + 目录未安装）；我的 = 只放自建的。
+  // Home foregrounds the user's assistants. External execution, platform
+  // resources and ordinary-chat compatibility remain separate capabilities.
   const isMine = _agentsSubView === 'mine';
   const customAgents = agents.filter(_isAgentCustomOwned);
-  const homeAgents = agents.filter((a) => !_isAgentCustomOwned(a));
+  const homeAgents = agents;
   const platformInstalled = homeAgents.filter(_isAgentPlatformInstalled);
   // 随包智能体照常出现在平台组，但不进「已安装」管理页（2026-10-21 定）。
   const managedInstalled = platformInstalled.filter((a) => !a.bundled);
@@ -1237,10 +1256,6 @@ function renderAgentsGrid(agents) {
   const allLabel = (() => {
     const raw = t('marketplace.all');
     return (raw && raw !== 'marketplace.all') ? raw : 'All';
-  })();
-  const commanderGroupLabel = (() => {
-    const raw = t('agents.commander_group');
-    return (raw && raw !== 'agents.commander_group') ? raw : 'Main agent';
   })();
 
   // Build the chip strip from the marketplace category cache. Missing categories
@@ -1325,7 +1340,7 @@ function renderAgentsGrid(agents) {
     const enabled = a.enabled !== false;
     const isMock = _isAgentProfileMock(a);
     const isCommander = _isCommanderAgent(a);
-    const desc = _agentSummary(a, lang);
+    const desc = isCommander ? t('agents.ordinary_chat_hint') : _agentSummary(a, lang);
     const metaHtml = _agentCardMetaHtml(a, lang);
     const memoryEntries = _isExternalCliAgent(a) ? [] : _agentMemoryEntries(a);
     const memoryCount = memoryEntries.length;
@@ -1408,12 +1423,12 @@ function renderAgentsGrid(agents) {
             attrs: { 'data-agent-contribute': true, title: t('agents.contribute_hint'), 'aria-label': t('agents.contribute_hint') },
           }) : ''}
           ${typeof uiButton === 'function' ? uiButton({
-            label: useLabel,
+            label: isCommander ? t('agents.ordinary_chat_action') : useLabel,
             role: 'primary',
             size: 'sm',
             className: 'agent-card-use',
             disabled: !(enabled && !isMock && !depsBlocked),
-            attrs: { 'data-agent-use': true, title: depsBlocked ? t('agents.deps_blocked_hint') : useTitle },
+            attrs: { 'data-agent-use': true, title: depsBlocked ? t('agents.deps_blocked_hint') : isCommander ? t('agents.ordinary_chat_hint') : useTitle },
           }) : ''}
         </div>
       </div>
@@ -1425,8 +1440,8 @@ function renderAgentsGrid(agents) {
     const source = _agentSource(a?.source);
     if (_isCommanderAgent(a)) groups.commander.push(a);
     else if (source === 'marketplace') { if (!keptAgents.has(String(a.agent_id))) groups.marketplace.push(a); }
-    // 外接 CLI agent（ClaudeCode / Codex / WorkBuddy…）是「基础 Agent」：
-    // 与指挥官同层（谁来承接空间任务），与自定义团队成员分开。
+    // External tools retain their real runtime and availability; they are not
+    // an implicit owner of every conversation in a space.
     else if (_isExternalCliAgent(a)) groups.base.push(a);
     else groups.custom.push(a);
   }
@@ -1462,9 +1477,10 @@ function renderAgentsGrid(agents) {
     ` : '';
     gridEl.classList.add('is-sectioned');
     gridEl.innerHTML = (typeof catalogHomeBannerHtml === 'function' ? catalogHomeBannerHtml('agent') : '')
-      + sectionHtml(commanderGroupLabel, groups.commander)
+      + sectionHtml(t('catalog.mine_agents_title'), groups.custom)
       + sectionHtml(baseGroupLabel, groups.base)
-      + platformHtml;
+      + platformHtml
+      + sectionHtml(t('personal_bot.default_assistant_group'), groups.commander);
     if (typeof catalogWireBanner === 'function') catalogWireBanner(gridEl, 'agent');
     if (typeof catalogTakeJustInstalledFlash === 'function') {
       for (const card of gridEl.querySelectorAll('.agent-card[data-id]')) {
@@ -1485,7 +1501,7 @@ function renderAgentsGrid(agents) {
       }
       if (e.target.closest('[data-agent-use]')) {
         e.stopPropagation();
-        if (!card.classList.contains('is-disabled')) useAgent(id, 'agent_card');
+        if (!card.classList.contains('is-disabled')) useAgent(id);
         return;
       }
       if (e.target.closest('[data-agent-more]')) {
@@ -1549,7 +1565,7 @@ async function _flipAgentEnabled(agentId, nextEnabled) {
 function _isAgentContributable(a) {
   if (!a || _agentSource(a.source) !== 'custom') return false;
   if (_isCommanderAgent(a) || _isExternalCliAgent(a)) return false;
-  if (a.management_surface || a.reimbursement_entry_role) return false;
+  if (a.interaction_mode === 'management_only' || a.management_surface || a.reimbursement_entry_role) return false;
   return true;
 }
 
@@ -1586,7 +1602,6 @@ window.getCustomContributionAgents = () => (_agentsCache || [])
 
 function _showAgentsGridView() {
   if (typeof window.hideAgentContributionViews === 'function') window.hideAgentContributionViews();
-  if (typeof closeExpenseWorkbench === 'function') closeExpenseWorkbench();
   const grid = document.getElementById('agents-grid-view');
   const detail = document.getElementById('agents-detail-view');
   if (_agentEditing) {
@@ -1629,16 +1644,21 @@ function _clearAgentDetailNotice() {
   if (slot && slot.parentNode) slot.parentNode.removeChild(slot);
 }
 
-async function _showAgentsDetailView(agentId) {
+async function _showAgentsDetailView(agentId, opts = {}) {
   const grid = document.getElementById('agents-grid-view');
   const detail = document.getElementById('agents-detail-view');
   if (grid) grid.style.display = 'none';
   if (detail) detail.style.display = 'flex';
+  // The detail container is visible before the target data lands: keep the
+  // name editor read-only until the original edit entry binds its handlers, so
+  // an early keystroke can never be silently lost.
+  const earlyName = document.getElementById('agents-detail-name-input');
+  if (earlyName) earlyName.readOnly = true;
   // 先给出可见的「正在读取」与返回按钮，再发请求。
   _showAgentDetailNotice(t('agents.detail_loading'));
   // Detail has a target-scoped API below. Do not refresh/enrich the complete
   // Agent catalog merely to open one agent.json.
-  await selectAgent(agentId);
+  return await selectAgent(agentId, opts);
 }
 
 async function refreshSelectedAgentDetail() {
@@ -1672,6 +1692,7 @@ function _positionRowMenu(menuEl, anchorEl) {
 }
 
 function _closeAgentRowMenu() {
+  window.assistantManagement?.cancelMenuOpen?.();
   const menu = document.getElementById('agent-row-menu');
   if (menu) {
     menu.style.display = 'none';
@@ -1706,16 +1727,21 @@ function _toggleAgentRowMenu(anchorBtn, agentId, source = '') {
   // ~3 items max and binding cost is negligible.
   _renderAgentRowMenuItems(menu, agentId, source);
   _positionRowMenu(menu, anchorBtn);
+  _bindAgentRowMenuDismissal(menu);
+}
+
+// Both the directory and assistant rail use the same host and dismissal path.
+// Bind before async rail reads so Escape/outside clicks also cancel pending opens.
+function _bindAgentRowMenuDismissal(menu) {
   if (!menu.dataset.bound) {
     menu.dataset.bound = '1';
     document.addEventListener('click', (e) => {
-      if (menu.style.display === 'none') return;
       if (menu.contains(e.target)) return;
       if (e.target.closest('.agent-card-more')) return;
       _closeAgentRowMenu();
     });
     document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && menu.style.display !== 'none') _closeAgentRowMenu();
+      if (!e.isComposing && e.keyCode !== 229 && e.key === 'Escape') _closeAgentRowMenu();
     });
     window.addEventListener('scroll', _closeAgentRowMenu, true);
     window.addEventListener('resize', _closeAgentRowMenu);
@@ -1744,8 +1770,9 @@ function _resetAgentDetailScroll() {
   }
 }
 
-async function _renderCommanderAgentDetail(editing = false) {
+async function _renderCommanderAgentDetail(editing = false, opts = {}) {
   await _refreshCommanderAgentState();
+  if (typeof opts.isCurrent === 'function' && !opts.isCurrent()) return;
   const agent = _buildCommanderAgent();
   _selectedAgent = { id: agent.agent_id, name: agent.name, source: agent.source };
   _renderAgentDetail(agent, editing);
@@ -1780,6 +1807,48 @@ async function refreshAgentsAfterMarketplaceReconcile() {
 /** Render the per-row "⋯" menu items based on the target agent's source +
  *  enabled state. Called fresh on each open so the toggle label is right
  *  and builtin agents see only the enable/disable item. */
+let _shelfSeq = 0;
+let _shelfAccount = null;
+let _agentAccountGeneration = 0;
+try {
+  const onPush = window.cogseed && typeof window.cogseed.onPushEvent === 'function';
+  if (onPush) {
+    const bump = () => { _agentAccountGeneration += 1; };
+    window.cogseed.onPushEvent('hub-account:state-changed', bump);
+    window.cogseed.onPushEvent('hub-account:login-result', bump);
+  }
+} catch (_) { /* generation still moves on an observed uid change */ }
+
+window.refreshAgentShelfSnapshot = () => _refreshShelfIds();
+
+async function _refreshShelfIds() {
+  if (_shelfAccount !== null && _shelfAccount !== (typeof currentUserId === 'undefined' ? null : currentUserId)) _agentAccountGeneration += 1;
+  _shelfAccount = typeof currentUserId === 'undefined' ? null : currentUserId;
+  const seq = ++_shelfSeq;
+  const owner = typeof currentUserId === 'undefined' ? null : currentUserId;
+  const generation = _agentAccountGeneration;
+  const current = () => seq === _shelfSeq
+    && owner === (typeof currentUserId === 'undefined' ? null : currentUserId)
+    && generation === _agentAccountGeneration;
+  try {
+    const result = await window.cogseed?.invoke?.('personal_bot.list_bots', {});
+    // Only the latest request for the same account may replace the snapshot; a
+    // stale failure keeps the previous valid state instead of clearing it.
+    if (!current()) return;
+    if (result && result.ok !== false && Array.isArray(result.bots)) {
+      _shelfIds = new Set(result.bots.map((bot) => bot && bot.agent_id).filter(Boolean));
+    }
+  } catch (_) { /* keep the previous snapshot; Main still validates */ }
+}
+
+function _shelfMenuEligible(agent) {
+  return !!agent && agent.agent_id !== 'commander'
+    && (agent.source === 'custom' || agent.source === 'marketplace')
+    && (!agent.runtime || agent.runtime.kind === 'in_process')
+    && agent.interaction_mode !== 'management_only'
+    && !_isAgentProfileMock(agent);
+}
+
 function _renderAgentRowMenuItems(menu, agentId, source = '') {
   if (_isCommanderAgent(agentId)) {
     menu.innerHTML = '';
@@ -1807,6 +1876,13 @@ function _renderAgentRowMenuItems(menu, agentId, source = '') {
   }
   // 被 Hub 停用的 Agent，用户手动"启用"也不会生效，不提供这个入口，避免误导
   if (!isMock && !a?.hub_disabled) items.push(`<div class="agent-row-menu-item" data-action="toggle-enabled">${escapeHtml(toggleLabel)}</div>`);
+  // P1-B M1: reversible common-shelf membership on the existing menu host.
+  // No delete entry is added here; deletion stays DS-04.
+  if (_shelfMenuEligible(a)) {
+    const inShelf = _shelfIds.has(agentId);
+    items.push(uiButton({ label: t(inShelf ? 'agents.shelf_hide' : 'agents.shelf_show'), role: 'ghost', size: 'sm',
+      className: 'agent-row-menu-item', attrs: { 'data-action': inShelf ? 'shelf-hide' : 'shelf-show' } }));
+  }
   if (canEditDefinition) {
     items.push(`<div class="agent-row-menu-item is-danger" data-action="delete">${escapeHtml(t('agents.delete'))}</div>`);
   }
@@ -1829,10 +1905,41 @@ function _renderAgentRowMenuItems(menu, agentId, source = '') {
         if (typeof openMarketplaceUpload === 'function') await openMarketplaceUpload('agent', aid, source);
       } else if (action === 'toggle-enabled') {
         await _flipAgentEnabledFromMenu(aid);
+      } else if (action === 'shelf-hide' || action === 'shelf-show') {
+        const ok = action === 'shelf-show'
+          ? await window.assistantManagement?.addToShelf?.(aid)
+          : await window.assistantManagement?.setHidden?.(aid, true);
+        // 'stale' = the account/draft context changed while the write was in
+        // flight: the host preference is kept, but no toast is shown to the
+        // new context and nothing is replayed.
+        if (ok === true) uiToast(t(action === 'shelf-show' ? 'agents.shelf_show_done' : 'agents.shelf_hide_done'), { variant: 'success' });
+        else if (ok === false) uiToast(t('agents.shelf_failed'), { variant: 'warning' });
+        if (ok !== 'stale') await _refreshShelfIds();
       }
     });
   }
 }
+
+window.openAssistantEditor = async (agentId) => {
+  const id = typeof agentId === 'string' ? agentId.trim() : '';
+  if (!id) return false;
+  if (typeof setView === 'function') setView('agents');
+  // Reuse the original directory navigation: it owns the grid/detail switch and
+  // the loading/back affordances; selectAgent alone leaves the detail hidden.
+  const request = ++_agentOpenRequest;
+  const account = typeof currentUserId === 'undefined' ? null : currentUserId;
+  const generation = _agentAccountGeneration;
+  const navigation = _agentUseNavigationEpoch;
+  const isCurrent = () => request === _agentOpenRequest
+    && navigation === _agentUseNavigationEpoch && generation === _agentAccountGeneration
+    && account === (typeof currentUserId === 'undefined' ? null : currentUserId);
+  const loaded = await _showAgentsDetailView(id, { isCurrent });
+  if (!loaded || !isCurrent() || _selectedAgent?.id !== id) return false;
+  // selectAgent renders a fresh readonly detail even when a previous edit
+  // flag survived navigation. Re-enter the original editable renderer.
+  await _enterAgentEditMode();
+  return true;
+};
 
 async function _flipAgentEnabledFromMenu(agentId) {
   if (_isCommanderAgent(agentId)) return;
@@ -1842,20 +1949,30 @@ async function _flipAgentEnabledFromMenu(agentId) {
   await _flipAgentEnabled(agentId, next);
 }
 
-async function selectAgent(agentId) {
+async function selectAgent(agentId, opts = {}) {
+  const request = ++_agentDetailRequest;
+  const account = typeof currentUserId === 'undefined' ? null : currentUserId;
+  const generation = _agentAccountGeneration;
+  const navigation = _agentUseNavigationEpoch;
+  const isCurrent = () => request === _agentDetailRequest
+    && navigation === _agentUseNavigationEpoch && generation === _agentAccountGeneration
+    && account === (typeof currentUserId === 'undefined' ? null : currentUserId)
+    && (typeof opts.isCurrent !== 'function' || opts.isCurrent());
   // Discard any uncommitted edit state when switching agents.
   if (_agentEditing && _selectedAgent && _selectedAgent.id !== agentId) {
     await _exitAgentEditMode();
+    if (!isCurrent()) return false;
   }
   if (_isCommanderAgent(agentId)) {
-    await _renderCommanderAgentDetail(false);
+    await _renderCommanderAgentDetail(false, { isCurrent });
+    if (!isCurrent()) return false;
     _resetAgentDetailScroll();
-    return;
+    return true;
   }
   try {
-    if (typeof closeExpenseWorkbench === 'function') closeExpenseWorkbench();
     const res = await apiFetch(`/api/agents/${encodeURIComponent(agentId)}`);
     const data = await res.json();
+    if (!isCurrent()) return false;
     if (!data.ok || !data.agent) {
       // 失败也要有可见文案与返回入口，不能把用户留在灰底上（失败原因仍进 console）。
       _showAgentDetailNotice(t('agents.detail_load_failed'));
@@ -1863,6 +1980,7 @@ async function selectAgent(agentId) {
     }
     data.agent.source = _agentSource(data.agent.source);
     await _maybeLoadAgentSkillNames(_agentSkillIds(data.agent), data.agent.agent_id, { refresh: false });
+    if (!isCurrent()) return false;
     _selectedAgent = { id: data.agent.agent_id, name: data.agent.name, source: data.agent.source };
     _renderAgentDetail(data.agent, false);
     // Reset every nested scroll container — `.agents-detail-content` and
@@ -1871,7 +1989,9 @@ async function selectAgent(agentId) {
     // (style.css:4190). Without resetting the inner two the previous
     // agent's mid-scroll position bleeds into the next agent's view.
     _resetAgentDetailScroll();
+    return true;
   } catch (e) {
+    if (!isCurrent()) return false;
     _agentsLog.error('load agent failed', e);
     _showAgentDetailNotice(t('agents.detail_load_failed'));
   }
@@ -2612,7 +2732,6 @@ function _renderAgentDetail(agent, editing) {
   // Edit mode hides everything except the "done" button (the relabeled
   // "edit" button).
   const useBtn = document.getElementById('agent-use-btn');
-  const manageBtn = document.getElementById('agent-manage-btn');
   const enableBtn = document.getElementById('agent-enabled-btn');
   const uploadBtn = document.getElementById('agent-upload-marketplace-btn');
   const delBtn = document.getElementById('agent-delete-btn');
@@ -2624,15 +2743,6 @@ function _renderAgentDetail(agent, editing) {
     useBtn.style.display = editing ? 'none' : '';
     useBtn.disabled = isMock || agent.enabled === false;
     useBtn.setAttribute('aria-disabled', (isMock || agent.enabled === false) ? 'true' : 'false');
-  }
-  if (manageBtn) {
-    const canManage = agent.management_surface === 'expense_workbench'
-      && agent.reimbursement_entry_role === 'canonical';
-    manageBtn.hidden = editing || !canManage;
-    manageBtn.disabled = editing || !canManage || agent.enabled === false;
-    manageBtn.setAttribute('aria-hidden', (!canManage || editing) ? 'true' : 'false');
-    if (canManage && agent.agent_id) manageBtn.setAttribute('data-expense-agent-id', agent.agent_id);
-    else manageBtn.removeAttribute('data-expense-agent-id');
   }
   if (enableBtn && isCommander) {
     enableBtn.style.display = 'none';
@@ -2662,6 +2772,10 @@ function _renderAgentDetail(agent, editing) {
     editBtn.textContent = editing ? t('agents.edit_btn_done') : t('agents.edit_btn_edit');
   }
   if (!isMock && !isCommander) _renderAgentEnabledButton({ id: agent.agent_id, enabled: agent.enabled !== false });
+
+  // 个人 Bot 本地工作台入口（P0-A1）：只对自建原生 Agent 显示，由主进程再校验。
+  // 共享 `uiButton` 渲染进既有动作区，不新增原始控件（registry `S4-PV-001`）。
+  if (typeof renderPersonalBotEntry === 'function') renderPersonalBotEntry(isMock ? null : agent);
 
   _renderAgentOutputFormatSection(agent, editing);
 
@@ -3213,8 +3327,12 @@ function _renderAgentDetailAvatar(agent) {
   if (!slot) return;
   const isCommander = _isCommanderAgent(agent);
   const isCustom = agent.source === 'custom' && !_isAgentProfileMock(agent);
-  const clickable = isCustom || isCommander;
-  const avatarHtml = renderAvatarHtml(agent.icon, agent.color, {
+  const clickable = (isCustom || isCommander) && !_isExternalCliAgent(agent);
+  const avatarHtml = clickable ? renderAvatarButtonHtml(agent.icon, agent.color, {
+    seed: agent.agent_id, portraitOnly: true, avatarSize: 32,
+    button: { label: t('avatar.change'), role: 'ghost', size: 'sm',
+      className: 'agents-detail-avatar', attrs: { id: 'agent-detail-avatar-trigger', 'aria-haspopup': 'dialog' } },
+  }) : renderAvatarHtml(agent.icon, agent.color, {
     size: 32,
     seed: agent.agent_id,
     clickable,
@@ -3224,7 +3342,7 @@ function _renderAgentDetailAvatar(agent) {
     ? `<span class="agents-detail-avatar-edit-wrap">${avatarHtml}<span class="agents-detail-avatar-edit-badge" aria-hidden="true">${_agentUiIconHtml('edit-pencil', 'agents-detail-avatar-edit-icon')}</span></span>`
     : avatarHtml;
   if (!clickable) return;
-  const trigger = slot.querySelector('.avatar-circle');
+  const trigger = slot.querySelector('button');
   if (!trigger) return;
   trigger.title = t('avatar.change');
   trigger.addEventListener('click', (e) => {
@@ -3243,7 +3361,7 @@ function _renderAgentDetailAvatar(agent) {
       const nextIcon = isCommander ? commanderIcon : next.icon;
       agent.icon = nextIcon;
       agent.color = next.color;
-      applyAvatarToElement(trigger, nextIcon, next.color, agent.agent_id);
+      applyAvatarToElement(trigger.querySelector('.avatar-circle'), nextIcon, next.color, agent.agent_id);
       try {
         if (isCommander) {
           const res = await window.cogseed.invoke('prefs.setCommanderAvatar', { icon: nextIcon, color: next.color });
@@ -3263,6 +3381,9 @@ function _renderAgentDetailAvatar(agent) {
             const cached = _agentsCache?.find((a) => a.agent_id === agent.agent_id);
             if (cached) { cached.icon = next.icon; cached.color = next.color; }
             if (_agentsCache) renderAgentsList(_agentsCache);
+            window.dispatchEvent(new CustomEvent('cogseed:agent-avatar-changed', {
+              detail: { agentId: agent.agent_id, icon: next.icon, color: next.color },
+            }));
           }
         }
       } catch (err) {
@@ -3327,16 +3448,28 @@ async function toggleAgentEditMode() {
 }
 
 async function _enterAgentEditMode() {
+  const agentId = _selectedAgent?.id;
+  if (!agentId) return;
+  const request = ++_agentEditRequest;
+  const account = typeof currentUserId === 'undefined' ? null : currentUserId;
+  const generation = _agentAccountGeneration;
+  const navigation = _agentUseNavigationEpoch;
+  const isCurrent = () => request === _agentEditRequest && _agentEditing
+    && _selectedAgent?.id === agentId && navigation === _agentUseNavigationEpoch
+    && generation === _agentAccountGeneration
+    && account === (typeof currentUserId === 'undefined' ? null : currentUserId);
   _agentEditing = true;
   if (_isCommanderAgent(_selectedAgent?.id)) {
-    await _renderCommanderAgentDetail(true);
+    await _renderCommanderAgentDetail(true, { isCurrent });
+    if (!isCurrent()) return;
     const chatCol = document.getElementById('agents-chat-col');
     if (chatCol) chatCol.style.display = 'none';
     return;
   }
   // Re-fetch to show raw workflow (not rendered markdown) for editing.
-  const res = await apiFetch(`/api/agents/${encodeURIComponent(_selectedAgent.id)}`);
+  const res = await apiFetch(`/api/agents/${encodeURIComponent(agentId)}`);
   const data = await res.json();
+  if (!isCurrent()) return;
   const agent = data.ok && data.agent ? { ...data.agent, source: _agentSource(data.agent.source) } : null;
   if (!agent) {
     _agentEditing = false;
@@ -3347,6 +3480,10 @@ async function _enterAgentEditMode() {
     return;
   }
   _renderAgentDetail(agent, true);
+  // Bind the field blur-save before any further await: the form becomes
+  // editable in _renderAgentDetail, and an early keystroke must not be lost
+  // while the chat history loads.
+  _bindAgentFieldSave();
   // External agents have no LLM-driven authoring. Marketplace installs in
   // the open-source build are memory-only edits. Both hide the edit chat.
   const isExternal = !!(agent.runtime?.kind === 'cli' || agent.runtime?.kind === 'p3394-gateway');
@@ -3354,16 +3491,18 @@ async function _enterAgentEditMode() {
   const chatCol = document.getElementById('agents-chat-col');
   if (chatCol) chatCol.style.display = (isExternal || isMemoryOnly) ? 'none' : '';
   if (!isExternal && !isMemoryOnly) {
-    await _loadAgentChatHistory(_selectedAgent.id);
-    setTimeout(() => document.getElementById('agents-chat-input')?.focus(), 50);
+    await _loadAgentChatHistory(agentId);
+    if (!isCurrent()) return;
+    setTimeout(() => { if (isCurrent()) document.getElementById('agents-chat-input')?.focus(); }, 50);
   } else if (isExternal) {
-    setTimeout(() => document.getElementById('agents-detail-name-input')?.focus(), 50);
+    setTimeout(() => { if (isCurrent()) document.getElementById('agents-detail-name-input')?.focus(); }, 50);
   }
-  // Wire field blur-save (one-time attach)
-  _bindAgentFieldSave();
+  // Idempotent re-attach only for this editor's current ownership.
+  if (isCurrent()) _bindAgentFieldSave();
 }
 
 async function _exitAgentEditMode() {
+  ++_agentEditRequest;
   _agentEditing = false;
   // Abort any in-flight reply so the "done" button stops the stream immediately. The
   // agent chat controller is a singleton; leaving it pending also leaks the
@@ -3420,7 +3559,11 @@ function _restoreAgentNameField() {
 function _scheduleAgentFieldSave(field, value) {
   if (!_selectedAgent) return;
   if (_isAgentPlatformSource(_selectedAgent.source)) return;
-  _pendingAgentField = { field, value };
+  const agentId = _selectedAgent.id;
+  const versionKey = _agentFieldVersionKey(agentId, field);
+  const inputVersion = (_agentFieldInputVersions.get(versionKey) || 0) + 1;
+  _agentFieldInputVersions.set(versionKey, inputVersion);
+  _pendingAgentField = { field, value, agentId, versionKey, inputVersion };
   clearTimeout(_agentFieldSaveTimer);
   _agentFieldSaveTimer = setTimeout(_flushAgentFieldSave, 800);
 }
@@ -3434,12 +3577,26 @@ async function _flushAgentFieldSave({ validate = false } = {}) {
   clearTimeout(_agentFieldSaveTimer);
   _agentFieldSaveTimer = null;
   if (!_pendingAgentField || !_selectedAgent) return;
-  const { field, value } = _pendingAgentField;
+  const { field, value, agentId, versionKey, inputVersion } = _pendingAgentField;
+  if (agentId !== _selectedAgent.id || versionKey !== _agentFieldVersionKey(agentId, field)) {
+    _pendingAgentField = null;
+    return;
+  }
   if (field === 'name') {
     const blank = !String(value || '').trim();
     const hasWhitespace = /\s/.test(String(value || ''));
     const reserved = !hasWhitespace && _isReservedAgentName(value);
-    const invalid = hasWhitespace || (!reserved && !_isValidAgentNameCharset(value));
+    // Native personal assistants are created under the display-name rule
+    // (spaces and broader scripts); editing them must accept the same rule.
+    // Everything else keeps the historical @-token charset.
+    const selected = _agentsCache?.find((x) => x.agent_id === _selectedAgent?.id) || _selectedAgent;
+    const personalAssistant = !!selected && selected.source !== 'marketplace'
+      && selected.agent_id !== 'commander'
+      && selected.interaction_mode !== 'management_only'
+      && (!selected.runtime || selected.runtime.kind === 'in_process');
+    const invalid = personalAssistant
+      ? (!blank && (reserved || /[\/\\@&"'*\[\]]/.test(String(value || '').normalize('NFKC'))))
+      : (hasWhitespace || (!reserved && !_isValidAgentNameCharset(value)));
     if (blank || reserved || invalid) {
       if (!validate) return;
       _pendingAgentField = null;
@@ -3449,14 +3606,25 @@ async function _flushAgentFieldSave({ validate = false } = {}) {
     }
   }
   _pendingAgentField = null;
+  const savedAgentId = agentId;
+  const saveVersion = (_agentFieldSaveVersions.get(versionKey) || 0) + 1;
+  _agentFieldSaveVersions.set(versionKey, saveVersion);
+  const savedAccount = typeof currentUserId === 'undefined' ? null : currentUserId;
+  const savedAccountGeneration = _agentAccountGeneration;
+  const isCurrent = () => savedAccount === (typeof currentUserId === 'undefined' ? null : currentUserId)
+    && savedAccountGeneration === _agentAccountGeneration
+    && _agentFieldSaveVersions.get(versionKey) === saveVersion;
+  const ownsInput = () => isCurrent() && _selectedAgent?.id === savedAgentId
+    && _agentFieldInputVersions.get(versionKey) === inputVersion;
   try {
     const body = { [field]: value };
-    const res = await apiFetch(`/api/agents/${encodeURIComponent(_selectedAgent.id)}/update`, {
+    const res = await apiFetch(`/api/agents/${encodeURIComponent(savedAgentId)}/update`, {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     });
     const data = await res.json();
+    if (!isCurrent()) return;
     if (!data.ok) {
       // Surface duplicate-name / reserved-name with their localised messages
       // instead of the raw English server text.
@@ -3465,17 +3633,23 @@ async function _flushAgentFieldSave({ validate = false } = {}) {
     }
     if (field === 'name') {
       const nextName = data.agent?.name || String(value || '').trim();
-      _selectedAgent = { ..._selectedAgent, name: nextName };
-      const nameEl = document.getElementById('agents-detail-name');
-      const nameInput = document.getElementById('agents-detail-name-input');
-      if (nameEl) nameEl.textContent = nextName;
-      if (nameInput) nameInput.value = nextName;
+      if (_selectedAgent?.id === savedAgentId) {
+        _selectedAgent = { ..._selectedAgent, name: nextName };
+        const nameEl = document.getElementById('agents-detail-name');
+        const nameInput = document.getElementById('agents-detail-name-input');
+        if (nameEl) nameEl.textContent = nextName;
+        if (nameInput && ownsInput()) nameInput.value = nextName;
+      }
+      // Update known identity projections without reloading/selecting an
+      // assistant, resetting history or retargeting a mounted draft.
+      window.updatePersonalBotIdentityProjection?.(savedAgentId, nextName, { isCurrent });
     }
     // Eagerly refresh — name changes feed the chat-bubble @-mention regex
     // (`_buildMentionRe` reads `_agentsCache`); leaving the cache null until
     // the next picker open means freshly-typed `@<multi-word-name>` only
     // gets the fallback char class, which stops at the first whitespace.
-    await loadAgents(true);
+    await loadAgents(true, { isCurrent });
+    if (!isCurrent()) return;
     // Repaint the input-box recipient chip if it's bound to this agent —
     // its `name` field is a localStorage snapshot taken at picker time, so
     // without an explicit re-render the chip keeps showing the old name
@@ -3484,10 +3658,12 @@ async function _flushAgentFieldSave({ validate = false } = {}) {
       try { _renderRecipientChip(); } catch (_) { /* non-fatal */ }
     }
   } catch (e) {
+    if (!isCurrent()) return;
     _agentsLog.warn('save agent field failed', e);
     if (field === 'name') {
+      if (!ownsInput()) return;
       await uiAlert(e.message || t('agents.create_failed'));
-      _restoreAgentNameField();
+      if (ownsInput()) _restoreAgentNameField();
     }
   }
 }
@@ -4004,6 +4180,7 @@ async function _saveExternalAgent({ msgEl }) {
 function _agentCreateErrorMessage(data) {
   if (!data) return '';
   const code = data.code;
+  if (code === 'E_AGENT_CLI_TAKEN') return t('agents.cli_taken');
   if (code === 'E_AGENT_NAME_TAKEN') return t('agents.name_taken');
   if (code === 'E_AGENT_NAME_RESERVED') return t('agents.name_reserved');
   if (code === 'E_AGENT_NAME_INVALID') return t('agents.name_invalid');
@@ -4199,10 +4376,11 @@ async function clearAgentChat() {
  * Select an agent in the Commander tab and wait for the user's next message.
  */
 /** 进入新任务后把示例作为第一条消息直接发出（详情弹窗里点示例，spec FR-008）。 */
-function _sendNewChatInitialMessage(text) {
+function _sendNewChatInitialMessage(text, isCurrent = () => true) {
   const message = String(text || '').trim();
   if (!message) return;
   setTimeout(() => {
+    if (!isCurrent()) return;
     const input = document.getElementById('new-chat-input');
     if (!input) return;
     input.value = message;
@@ -4211,73 +4389,93 @@ function _sendNewChatInitialMessage(text) {
   }, 80);
 }
 
-async function useAgent(agentId, managementOpenGesture, initialMessage) {
+// Each explicit Use owns its pending navigation; another Use or a changed
+// page/draft context makes its asynchronous completion obsolete.
+let _agentUseRequest = 0;
+// Observe navigation even before Use has registered directory/history reads.
+// A round-trip to the same context must never revive a pending Use or example.
+let _agentUseNavigationEpoch = 0;
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('cogseed:view-changed', () => { ++_agentUseNavigationEpoch; });
+}
+async function useAgent(agentId, initialMessage) {
+  const request = ++_agentUseRequest;
+  const startedEpoch = _agentUseNavigationEpoch;
+  const useOwner = typeof currentUserId === 'undefined' ? null : currentUserId;
+  const navigationKey = () => JSON.stringify([
+    typeof currentView === 'undefined' ? null : currentView,
+    typeof currentCid === 'undefined' ? null : currentCid,
+    window.getNewChatSpaceId?.() || null,
+    typeof getChatRecipient === 'function' ? getChatRecipient('new-chat') : null,
+  ]);
+  const startedAt = navigationKey();
+  let withdrawn = false;
+  const isCurrent = () => {
+    if (request !== _agentUseRequest
+      || startedEpoch !== _agentUseNavigationEpoch
+      || useOwner !== (typeof currentUserId === 'undefined' ? null : currentUserId)
+      || startedAt !== navigationKey()) withdrawn = true;
+    return !withdrawn;
+  };
+  const sendInitialMessage = () => {
+    // Use intentionally changes navigation. The delayed send belongs to the
+    // committed destination, not the context captured before that change.
+    const committedAt = navigationKey();
+    const committedEpoch = _agentUseNavigationEpoch;
+    _sendNewChatInitialMessage(initialMessage, () => request === _agentUseRequest
+      && committedEpoch === _agentUseNavigationEpoch
+      && useOwner === (typeof currentUserId === 'undefined' ? null : currentUserId)
+      && committedAt === navigationKey());
+  };
   if (_isAgentProfileMock(agentId)) return;
   if (_isCommanderAgent(agentId)) {
     _agentsLog.info('use commander');
     _agentsTrackClick('agent_use', {
       agent_id: _COMMANDER_AGENT_ID,
     });
-    setView('new-chat');
-    if (typeof setChatRecipient === 'function') setChatRecipient('new-chat', { kind: 'commander' });
+    if (typeof window.prepareTaskConversation === 'function') {
+      const context = window.getPersonalBotResourceContext?.();
+      if (window.prepareTaskConversation('commander', context?.spaceId || null) !== true) {
+        await uiAlert(t('personal_bot.binding_unavailable'));
+        return;
+      }
+    } else {
+      setView('new-chat');
+      if (typeof setChatRecipient === 'function') setChatRecipient('new-chat', { kind: 'commander' });
+    }
     if (typeof setChatUseSelection === 'function') setChatUseSelection('new-chat', null, { focus: false });
     setTimeout(() => {
       document.getElementById('new-chat-input')?.focus();
     }, 50);
-    _sendNewChatInitialMessage(initialMessage);
+    sendInitialMessage();
     return;
   }
-  const cachedAgent = _agentsCache?.find((a) => a.agent_id === agentId);
-  const cachedCanonicalExpenseAgent = cachedAgent
-    && cachedAgent.interaction_mode === 'management_only'
-    && cachedAgent.management_surface === 'expense_workbench'
-    && cachedAgent.reimbursement_entry_role === 'canonical';
-  const preparedManagementOpen = cachedCanonicalExpenseAgent
-    && managementOpenGesture === 'agent_card'
-    && window.cogseed?.expenseWorkbench?.prepareOpen
-    ? window.cogseed.expenseWorkbench.prepareOpen(agentId, managementOpenGesture).then(
-      () => ({ ok: true }),
-      (error) => ({
-        ok: false,
-        error: error instanceof Error ? error : new Error(String(error || t('agents.expense_open_authorization_failed'))),
-      }),
-    )
-    : null;
-  let preparedManagementOpenConsumed = false;
   try {
     const aRes = await apiFetch(`/api/agents/${encodeURIComponent(agentId)}`);
     const aData = await aRes.json();
+    if (!isCurrent()) return;
     if (!aData.ok || !aData.agent) throw new Error(aData.error || t('agents.agent_not_found'));
     const agent = aData.agent;
-    if (agent.enabled === false) return;
-    if (agent.interaction_mode === 'management_only') {
-      if (agent.management_surface === 'expense_workbench'
-          && agent.reimbursement_entry_role === 'canonical'
-          && typeof openExpenseWorkbench === 'function') {
-        const prepared = preparedManagementOpen ? await preparedManagementOpen : null;
-        if (prepared && !prepared.ok) throw prepared.error;
-        if (managementOpenGesture === 'agent_card') {
-          if (!prepared) throw new Error(t('agents.management_agent_changed'));
-          const grid = document.getElementById('agents-grid-view');
-          const detail = document.getElementById('agents-detail-view');
-          if (grid) grid.style.display = 'none';
-          if (detail) detail.style.display = 'flex';
-          agent.source = _agentSource(agent.source);
-          _selectedAgent = { id: agent.agent_id, name: agent.name, source: agent.source };
-          _renderAgentDetail(agent, false);
-          _resetAgentDetailScroll();
-        }
-        preparedManagementOpenConsumed = !!prepared;
-        await openExpenseWorkbench(agent.agent_id, managementOpenGesture, !!prepared);
-      }
-      return;
-    }
-
+    if (agent.enabled === false || agent.interaction_mode === 'management_only') return;
     _agentsLog.info('use agent', { agent_id: agentId });
     _agentsTrackClick('agent_use', {
       agent_id: agentId,
     });
 
+    if (typeof personalBotEligible === 'function' && personalBotEligible(agent)) {
+      const result = await window.cogseed.invoke('personal_bot.add_to_shelf', { agentId });
+      if (!isCurrent()) return;
+      if (!result?.ok) throw new Error(result?.error || t('personal_bot.create_open_failed'));
+      // Refresh identity data without retargeting a mounted draft mid-request.
+      await window.loadPersonalBotDirectory?.(agentId, { retargetDraft: false, isCurrent });
+      if (!isCurrent()) return;
+      if (window.prepareTaskConversation?.(agentId, window.getNewChatSpaceId?.() || null) !== true) {
+        throw new Error(t('personal_bot.create_open_failed'));
+      }
+      setChatRecipient('new-chat', { kind: 'agent', id: agentId, name: agent.name || agent.agent_id });
+      sendInitialMessage();
+      return;
+    }
     setView('new-chat');
     setChatRecipient('new-chat', {
       kind: 'agent',
@@ -4288,22 +4486,29 @@ async function useAgent(agentId, managementOpenGesture, initialMessage) {
     setTimeout(() => {
       document.getElementById('new-chat-input')?.focus();
     }, 50);
-    _sendNewChatInitialMessage(initialMessage);
+    sendInitialMessage();
   } catch (e) {
+    if (!isCurrent()) return;
     const reason = e instanceof Error ? e.message : String(e || t('common.unknown_error'));
     await uiAlert(t('agents.launch_failed', { reason }));
-  } finally {
-    if (preparedManagementOpen && !preparedManagementOpenConsumed) {
-      await preparedManagementOpen;
-      await window.cogseed.expenseWorkbench.close().catch(() => {});
-    }
   }
 }
 
 async function useSkill(skillId, skillName, initialMessage) {
+  const request = ++_agentUseRequest;
+  const epoch = _agentUseNavigationEpoch;
+  const account = typeof currentUserId === 'undefined' ? null : currentUserId;
+  const selected = window.getPersonalBotShellContext?.().selected;
+  const binding = typeof currentCid === 'string' ? window.getPersonalBotConversationBinding?.(currentCid) : null;
+  const resourceContext = window.getPersonalBotResourceContext?.();
+  const spaceId = selected?.agent_id && binding?.agentId === selected.agent_id ? binding.spaceId || null
+    : selected?.agent_id && resourceContext?.agentId === selected.agent_id ? resourceContext.spaceId || null : null;
   const liveStatus = await window.cogseed.invoke(
     'marketplace.refreshContentStatus', { kind: 'skill', id: skillId },
   ).catch(() => null);
+  if (request !== _agentUseRequest || epoch !== _agentUseNavigationEpoch
+    || account !== (typeof currentUserId === 'undefined' ? null : currentUserId)
+    || (selected?.agent_id || '') !== (window.getPersonalBotShellContext?.().selected?.agent_id || '')) return;
   if (liveStatus && liveStatus.disabled === true) return;
   if (typeof _skillsCache !== 'undefined'
       && _skillsCache?.some((s) => s.id === skillId && (s.enabled === false
@@ -4319,9 +4524,19 @@ async function useSkill(skillId, skillName, initialMessage) {
   _agentsTrackClick('skill_use', {
     skill_id: skillId,
   });
-  setView('new-chat');
-  if (typeof setChatRecipient === 'function') {
-    setChatRecipient('new-chat', { kind: 'commander' });
+  if (selected?.agent_id) {
+    if (selected.enabled === false || window.prepareTaskConversation?.(selected.agent_id, spaceId) !== true) {
+      await uiAlert(t('personal_bot.binding_unavailable'));
+      return;
+    }
+  } else if (resourceContext?.agentId === 'commander') {
+    if (window.prepareTaskConversation?.('commander', resourceContext.spaceId || null) !== true) {
+      await uiAlert(t('personal_bot.binding_unavailable'));
+      return;
+    }
+  } else {
+    setView('new-chat');
+    if (typeof setChatRecipient === 'function') setChatRecipient('new-chat', { kind: 'commander' });
   }
   setChatUseSelection('new-chat', { kind: 'skill', id: skillId, name: skillName || skillId });
   setTimeout(() => document.getElementById('new-chat-input')?.focus(), 50);
@@ -4706,6 +4921,21 @@ async function _openAgentPicker(anchorBtn, opts = {}) {
   // 多 Agent 选择：`members` = 底部入口管理会话成员；`mentions` = 正文 `@`
   // 点名。两种模式下 Agents 页签渲染成可勾选名单（PRD FR-001）。
   picker.dataset.composerMode = opts.mode === 'members' || opts.mode === 'mentions' ? opts.mode : '';
+  // P1-A：打开 @/成员选择器时读一次宿主可用性。结果到达后按同一 picker 会话
+  // 重绘；旧响应由 composer-members 的世代检查丢弃，不污染新会话/新空间。
+  if (picker.dataset.composerMode && window.composerMembers?.refreshAvailability) {
+    void window.composerMembers.refreshAvailability(_targetFromPickerAnchor(anchorBtn.id));
+  }
+  // A prepared native assistant is already selected. Materialize it only
+  // when opening the original member picker, without adding a mention/send.
+  // Do not reseed during row repaint: unchecking the owner must remain possible.
+  if (picker.dataset.composerMode === 'members' && anchorBtn.id === 'new-chat-recipient-chip') {
+    const owner = window.getNewTaskAssistant?.();
+    const members = window.composerMembers;
+    if (owner && members && !members.getMembers('new-chat').length) {
+      members.addMember('new-chat', { kind: 'agent', id: owner.agent_id, name: owner.name }, { silent: true });
+    }
+  }
   const openSeq = ++_agentPickerOpenSeq;
   _agentPickerLoadedTabs = new Set();
   // 产物/资产/任务目录按 picker 会话重置（防上次会话残留旧空间行可点）
@@ -4765,6 +4995,20 @@ function _closeAgentPicker({ returnFocus = false } = {}) {
   // also clear `_atKeyMark` — otherwise the next picker open would consume
   // a stale `@`. Selection callers leave the mark so _triggerPickerItem can
   // use it before clearing.
+}
+
+if (typeof window !== 'undefined') {
+  // 宿主可用性到达后，只重绘仍然打开、仍属同一目标的 @/成员选择器。
+  window.addEventListener('composer-availability-changed', (event) => {
+    const picker = document.getElementById('agent-picker');
+    if (!picker || picker.style.display === 'none') return;
+    if (!picker.dataset.composerMode || _agentPickerTab !== 'agents') return;
+    const target = _targetFromPickerAnchor(picker.dataset.anchorId || '');
+    const key = window.composerMembers?.targetKeyOf?.(target);
+    if (event?.detail?.target && key && event.detail.target !== key) return;
+    const search = document.getElementById('agent-picker-search');
+    _renderAgentPickerList(search ? search.value : '');
+  });
 }
 
 if (typeof window !== 'undefined' && typeof window.registerComposerPopover === 'function') {
@@ -4917,13 +5161,6 @@ function _renderAgentPickerList(filterText) {
   _bindAgentPickerListItems(listEl, anchorId);
 }
 
-function _formatPickerDay(ms) {
-  const d = new Date(Number(ms));
-  if (Number.isNaN(d.getTime())) return '';
-  const pad = (n) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-}
-
 function _matchPickerItem(q, name, desc, extra = '') {
   if (!q) return true;
   return String(name || '').toLowerCase().includes(q)
@@ -4982,36 +5219,10 @@ function _renderSkillPickerList(listEl, filterText, anchorId) {
       list.map((s) => {
         const desc = (descOf(s) || '').trim();
         const name = s.name || s.id;
-        const security = s && s.security;
-        const verdict = security && security.verdict;
-        const key = verdict && verdict.key;
-        // The security verdict is enforced at load time, not here: a refused
-        // skill used to sit in this list looking exactly like a healthy one, and
-        // picking it produced an ordinary chip while the runtime silently
-        // withheld it. Naming the state here — and refusing the pick — is the
-        // difference between "the product held it back" and "the product lied".
-        const refused = key === 'blocked' || key === 'paused';
-        const waivedUntil = key === 'blocked_overridden' && verdict.overrideUntil
-          ? _formatPickerDay(verdict.overrideUntil) : '';
-        const reason = refused
-          ? (verdict && verdict.rule
-            ? t('chat.mention_skill_blocked_rule', { rule: verdict.rule, level: verdict.level || '—' })
-            : t('chat.mention_skill_blocked_generic'))
-          : '';
-        const badge = refused
-          ? `<span class="skill-picker-item-badge is-refused">${escapeHtml(t('settings.security.decision_blocked'))}</span>`
-          : waivedUntil
-            ? `<span class="skill-picker-item-badge is-waived">${escapeHtml(t('chat.mention_skill_waived', { time: waivedUntil }))}</span>`
-            : '';
         return `
-        <div class="skill-picker-item${refused ? ' is-refused' : ''}" data-kind="skill"
-          data-id="${escapeHtml(s.id)}" data-name="${escapeHtml(name)}"
-          ${refused ? 'data-disabled="1" aria-disabled="true"' : ''}
-          ${reason ? `title="${escapeHtml(reason)}"` : ''}>
-          <div class="skill-picker-item-name"><span class="skill-picker-item-title" title="${escapeHtml(name)}">${escapeHtml(name)}</span>${badge}</div>
-          ${refused && reason
-            ? `<div class="skill-picker-item-desc is-refused">${escapeHtml(reason)}</div>`
-            : (desc ? `<div class="skill-picker-item-desc">${escapeHtml(desc)}</div>` : '')}
+        <div class="skill-picker-item" data-kind="skill" data-id="${escapeHtml(s.id)}" data-name="${escapeHtml(name)}">
+          <div class="skill-picker-item-name">${escapeHtml(name)}</div>
+          ${desc ? `<div class="skill-picker-item-desc">${escapeHtml(desc)}</div>` : ''}
         </div>`;
       }).join('');
   };
@@ -5353,15 +5564,6 @@ function _bindComposerMemberRows(listEl, target, mode) {
 function _bindAgentPickerListItems(listEl, anchorId) {
   for (const el of listEl.querySelectorAll('[data-id]')) {
     el.addEventListener('click', async () => {
-      if (el.dataset.disabled === '1') {
-        // A refused skill must not be attachable: the runtime withholds it, so
-        // inserting it would promise the model a skill it is never given.
-        const name = el.dataset.name || el.dataset.id || '';
-        if (typeof uiToast === 'function') {
-          uiToast(t('chat.mention_skill_blocked_toast', { name }), { variant: 'warning' });
-        }
-        return;
-      }
       // "本体" rows are checkboxes, not click-to-trigger-and-close — this is
       // the one behavioral difference from the other four tabs (§3.7). Toggle
       // the checked state and keep the picker open so the user can multi-select.
@@ -6004,7 +6206,7 @@ async function _triggerLibraryFile(dataset, anchorId) {
     has_project: false,
   };
   try {
-    await window.attachKbFileToDraft(
+    const attached = await window.attachKbFileToDraft(
       channel,
       payload,
       cid,
@@ -6012,6 +6214,7 @@ async function _triggerLibraryFile(dataset, anchorId) {
         if (target === 'new-chat' && typeof setView === 'function') setView('new-chat');
       },
     );
+    if (attached === false) return;
     _agentsTrackEvent('chat_library_attach_result', { ...telemetry, result: 'success' });
     _consumeAtKeyChar();
     _focusInput(document.getElementById(inputId));
@@ -6295,6 +6498,28 @@ if (typeof window !== 'undefined') {
   );
   // 纯函数测试缝（唯一的拆分事实来源，picker 列表与 composer 候选共用）。
   window.splitComposerAgentCandidates = splitComposerAgentCandidates;
+  // P1-A：受控导航入口。目标由原管理/空间页再次验证；不接受任意 URL/路径，
+  // 不在选择器内启用、确认授权或发送，且保留当前会话、空间与草稿。
+  window.openAssistantAvailabilityTarget = async (action, agentId) => {
+    const act = String(action || '');
+    const id = String(agentId || '');
+    // Leave the composer picker through its owning popover close path so a
+    // stale overlay never covers the destination page. `closeAll` takes an
+    // exception kind, so call it with no argument to close every chooser.
+    try { if (typeof window.closeComposerPopovers === 'function') window.closeComposerPopovers(); } catch (_) { /* ignore */ }
+    if (act === 'manage_space') {
+      if (typeof setView === 'function') setView('workspace');
+      return true;
+    }
+    if (act === 'manage_agent' || act === 'manage_connection' || act === 'review_permission') {
+      if (typeof setView === 'function') setView('agents');
+      if (id && Array.isArray(_agentsCache) && _agentsCache.some((entry) => entry && entry.agent_id === id)) {
+        try { await selectAgent(id); } catch (_) { /* 原管理页保留自己的失败提示 */ }
+      }
+      return true;
+    }
+    return false;
+  };
   // 项目没有任何绑定 Agent 时，候选列表要给出与 Agents 页签相同的提示。
   window.getComposerMemberScopeHint = () => (
     _pickerBoundAgentIds && _pickerBoundAgentIds.size === 0 ? t('agents.no_project_agents') : ''

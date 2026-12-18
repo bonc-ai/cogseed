@@ -104,7 +104,7 @@ describe('world-model reconciliation detail', () => {
     expect(result.attribution).toBe('unclear');
   });
 
-  it('keeps distinct Chinese verification checks and plan steps', () => {
+  it('keeps distinct Chinese verification checks without inferring missing plan steps from prose', () => {
     const current = episode();
     current.r.verification = { checks: { '检查构建产物': true, '验证构建': false } };
     current.a.agentActions = [{ sequence: 0, actor: 'commander', action: '部署服务', status: 'ok' }];
@@ -117,7 +117,8 @@ describe('world-model reconciliation detail', () => {
       expect.objectContaining({ signal: '检查构建产物', status: 'met' }),
       expect.objectContaining({ signal: '验证构建', status: 'not_met' }),
     ]);
-    expect(result.actionDelta.missingPlanSteps).toEqual(['检查构建产物']);
+    expect(result.actionDelta.missingPlanSteps).toEqual([]);
+    expect(result.deltaA).toBe('unknown');
     expect(result.deltaR).toBe(-0.5);
   });
 

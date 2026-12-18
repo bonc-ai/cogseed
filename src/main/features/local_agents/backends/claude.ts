@@ -66,7 +66,7 @@ const claudeOneShotBackend: LocalBackend = {
     const effortEnv = opts.thinkingLevel && opts.thinkingLevel !== 'off'
       ? { MAX_THINKING_TOKENS: CLAUDE_THINKING_TOKENS[opts.thinkingLevel] }
       : undefined;
-    const child = spawnCli(opts.binPath, args, opts.cwd, undefined, opts.providerEnv, effortEnv);
+    const child = spawnCli(opts.binPath, args, opts.cwd, undefined, opts.providerEnv, effortEnv, opts.beforeDispatch);
     const detachAbort = bindAbort(child, opts.signal);
     const tail = new StderrTail();
     const startedAt = Date.now();

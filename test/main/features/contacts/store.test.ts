@@ -43,15 +43,17 @@ describe('contacts store › phone lookup (H-02)', () => {
     expect(Object.keys(result).sort()).toEqual(['discoverable', 'is_contact', 'registered']);
   });
 
-  it('defaults to "unknown number" when no probe is wired, and rejects empty input', async () => {
+  it('distinguishes a missing session from invalid numbers and sends validated digits only', async () => {
     const s = await store();
-    expect(await s.lookupPhone(USER, '13800001234'))
-      .toEqual({ registered: false, discoverable: false, is_contact: false });
-    expect(await s.lookupPhone(USER, '  '))
-      .toEqual({ registered: false, discoverable: false, is_contact: false });
+    await expect(s.lookupPhone(USER, '13800001234')).rejects.toMatchObject({ code: 'HUB_NOT_CONFIGURED' });
     // The probe receives digits only.
     const probe = vi.fn(async () => ({ registered: true, discoverable: true, is_contact: true }));
     s.setPhoneLookup(probe);
+    for (const phone of [' ', 'abc', 'abc13800000003', '---', '12', '1000000000000000']) {
+      await expect(s.lookupPhone(USER, phone)).rejects.toMatchObject({ code: 'INVALID_PHONE' });
+      await expect(s.requestAdd(USER, { phone })).rejects.toMatchObject({ code: 'INVALID_PHONE' });
+    }
+    expect(probe).not.toHaveBeenCalled();
     await s.lookupPhone(USER, '+86 138-0000-1234');
     expect(probe).toHaveBeenCalledWith(USER, '8613800001234');
   });

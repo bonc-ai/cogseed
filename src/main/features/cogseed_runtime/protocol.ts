@@ -90,11 +90,12 @@ export interface RuntimeRunRequest {
    *  self-declared by the worker or the model; it decides which kernel tools are
    *  even advertised and what `bash`/`write_file`/`edit_file` may do. */
   tool_policy?: RuntimeToolPolicy;
-  /** Host-pinned execution loop for this run (D10). `legacy` (default) keeps the
-   *  existing stream byte-identical; `joint-v1` enables the in-loop knowledge
-   *  query path and the first-round prediction envelope. A run never switches
+  /** Narrows the worker catalog; never establishes host authority. */
+  service_execution?: true;
+  /** Host-pinned execution loop for this run (D10). Post-cutover runs always
+   *  use `joint-v1` (omitted defaults to `joint-v1`). A run never switches
    *  route mid-flight. */
-  execution_route?: 'legacy' | 'joint-v1';
+  execution_route?: 'joint-v1';
   /** Optional cap on actually executed tool calls (distinct from tool rounds). */
   max_tool_calls?: number;
 }
@@ -106,6 +107,21 @@ export interface RuntimeHostToolCancel {
   runtime_session_id: string;
   call_id: string;
   reason: 'user_cancel' | 'tool_timeout' | 'run_end';
+}
+
+export interface RuntimeSteerRequest {
+  protocol_version: number;
+  type: 'steer';
+  request_id: string;
+  runtime_session_id: string;
+  /** Host-generated steering identity; never model input. */
+  message_id: string;
+  content: string;
+}
+
+export interface RuntimeSteerMessage {
+  id: string;
+  content: string;
 }
 
 export interface RuntimeCancelRequest {
@@ -138,6 +154,9 @@ export const RUNTIME_CAPABILITIES = Object.freeze([
   // 委派是父任务的权力，不是被委派者的：子 Agent 若也能继续委派，会形成
   // 无界 fan-out，且它没有结果回传通道。目录过滤 + 宿主重推双重门控。
   'cogseed.coordination',
+  // 仅授予当前账号的 EduSeed 教育 BOT（持久化 task.agentId 与 approved BOT 一致，
+  // 且 BOT 已就绪）。解锁 edu_write 宿主工具：写操作先弹确认卡再签发批准文件。
+  'edu.write',
 ] as const);
 
 export type RuntimeCapability = (typeof RUNTIME_CAPABILITIES)[number];
@@ -159,7 +178,9 @@ export const RUNTIME_HOST_TOOL_NAMES = Object.freeze([
   // They let an isolated Worker wait for the main-process human approval gate
   // and append the eventual execution outcome to its local audit journal.
   'desktop_connector_list_tools', 'desktop_connector_call_tool',
-  'action_approval_request', 'action_approval_execution', 'ontology_operation_preflight', 'runtime_result_source_authorize', 'runtime_history_sources_authorize',
+  'action_approval_request', 'action_approval_execution', 'ontology_operation_preflight', 'runtime_result_source_authorize', 'runtime_history_sources_authorize', 'kstar_check_terminal',
+  // EduSeed BOT 写操作宿主工具（能力门控；仅教育 BOT 的 Runtime 可见/可调）。
+  'edu_write',
 ] as const);
 
 export type RuntimeHostToolName = typeof RUNTIME_HOST_TOOL_NAMES[number];
@@ -189,7 +210,7 @@ export interface RuntimeHostToolResult {
   correction?: TranscriptCorrectionEvidence;
 }
 
-export type RuntimeWorkerRequest = RuntimeHelloRequest | RuntimeRunRequest | RuntimeCancelRequest | { type: 'health'; request_id?: string } | { type: 'shutdown' } | RuntimeHostToolResult;
+export type RuntimeWorkerRequest = RuntimeHelloRequest | RuntimeRunRequest | RuntimeCancelRequest | RuntimeSteerRequest | { type: 'health'; request_id?: string } | { type: 'shutdown' } | RuntimeHostToolResult;
 
 export interface RuntimeEventEnvelope {
   type: 'event' | 'result' | 'error';
@@ -555,7 +576,7 @@ export function normalizeRuntimeRunRequest(uid: string, raw: unknown, opts: Runt
     }
   }
   const executionRoute = (raw as any).execution_route;
-  if (executionRoute !== undefined && executionRoute !== 'legacy' && executionRoute !== 'joint-v1') {
+  if (executionRoute !== undefined && executionRoute !== 'joint-v1') {
     return fail('E_RUNTIME_INVALID_REQUEST', 'invalid execution_route');
   }
   const capabilities = (raw as any).capabilities;
@@ -578,6 +599,12 @@ export function normalizeRuntimeRunRequest(uid: string, raw: unknown, opts: Runt
     attachments: attachments.attachments,
     execution_kind: 'cogseed-native',
   };
+  if ((raw as any).service_execution !== undefined) {
+    if ((raw as any).service_execution !== true) return fail('E_RUNTIME_INVALID_REQUEST', 'invalid service execution ceiling');
+    request.service_execution = true;
+    request.attachments = [];
+    request.capabilities = [];
+  }
   if (traceId) request.trace_id = traceId;
   if (agentId) request.agent_id = agentId;
   if (modelProfile) request.model_profile = modelProfile;
@@ -604,8 +631,17 @@ export function normalizeRuntimeRunRequest(uid: string, raw: unknown, opts: Runt
   if (readOnlyRoots.length) request.read_only_roots = Array.from(new Set(readOnlyRoots));
   if (capabilities?.length) request.capabilities = [...capabilities] as string[];
   if (toolPolicy.value) request.tool_policy = toolPolicy.value;
-  if (executionRoute) request.execution_route = executionRoute;
+  request.execution_route = executionRoute ?? 'joint-v1';
   if (maxToolCalls !== undefined) request.max_tool_calls = maxToolCalls;
+  if (request.service_execution) {
+    request.read_only_roots = workspaceRoot ? [workspaceRoot] : [];
+    request.writable_roots = [];
+    request.allowed_skill_ids = [];
+    request.skill_version_pins = [];
+    request.capabilities = [];
+    request.tool_policy = { fileRead: request.tool_policy?.fileRead === 'none' ? 'none' : 'explicit_roots',
+      fileWrite: 'none', shell: 'none', skillRun: 'none', network: 'none', connectors: 'none' };
+  }
   return { ok: true, request };
 }
 

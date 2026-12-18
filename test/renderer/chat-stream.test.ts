@@ -11,7 +11,23 @@
 // classic script 无 export，通过 stub window/document 全局后动态 import，
 // 模块副作用把 chatStreamHandleEvent/chatStreamReset 挂到 window 上。
 
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import fs from 'node:fs';
+import vm from 'node:vm';
+
+// Exercise the real classic-script formatter without booting the page or app.
+// Only its pure formatting declarations run; labels come from production en.
+function productionProcessFormatter() {
+  const source = fs.readFileSync(new URL('../../src/renderer/modules/conversation.js', import.meta.url), 'utf8');
+  const tables = JSON.parse(fs.readFileSync(new URL('../../src/renderer/locales/en.json', import.meta.url), 'utf8'));
+  const declaration = (name: string, next: string) => source.slice(source.indexOf(`function ${name}(`), source.indexOf(`function ${next}(`));
+  return vm.runInNewContext([
+    declaration('_runtimeDurationMsFromEvent', '_runtimeDurationFromEvent'),
+    declaration('_formatEventLine', '_renderAgentEvent'),
+    '_formatEventLine;',
+  ].join('\n'), { t: (key: string, params: Record<string, unknown> = {}) =>
+    String(tables[key] || key).replace(/\{(\w+)\}/g, (_match, name) => String(params[name] ?? '')) });
+}
 
 interface StubEl {
   tagName: string;
@@ -212,40 +228,82 @@ describe('chat-stream module', () => {
     await import('../../src/renderer/modules/chat-stream.js');
   });
 
-  it('turn.started 在消息内部建活动流（正文区之前），同 turn 幂等；过程行到达才建过程段', () => {
+  it('prioritizes approval and unfinished tools over text or thinking, including approval lifecycle', () => {
+    handle({type:'chat.turn.started',turnId:'PRIORITY'});
+    const flow=anchor.querySelector('.cs-flow')!;const status=()=>flow.querySelector('.cs-current-status-text')!.textContent;
+    handle({type:'chat.item',turnId:'PRIORITY',itemId:'tool',kind:'toolExecution',status:'inProgress',payload:{toolName:'bash'}});
+    handle({type:'chat.item',turnId:'PRIORITY',itemId:'text',kind:'text',status:'inProgress',payload:{delta:'working'}});
+    expect(status()).toContain('运行命令');
+    handle({type:'chat.interaction.requested',turnId:'PRIORITY',interactionId:'permission',kind:'approval',prompt:'private-command'});
+    expect(status()).toContain('等待你确认');
+    handle({type:'chat.item',turnId:'PRIORITY',itemId:'think',kind:'reasoning',status:'inProgress',payload:{delta:'private-thought'}});
+    expect(status()).toContain('等待你确认');expect(status()).not.toContain('private');
+    handle({type:'chat.interaction.closed',turnId:'PRIORITY',interactionId:'permission'});
+    expect(status()).toContain('运行命令');
+  });
+
+  it('does not show a live current-status line for legacy persisted history',()=>{
+    const msg=makeEl('div');anchor.appendChild(msg);
+    expect(g.window.chatStreamRenderPersisted('c-1',msg,[{type:'progress',text:'Existing historical progress'}])).toBe(true);
+    const row=msg.querySelector('.cs-current-status');
+    expect(!row||row.hidden).toBe(true);
+  });
+
+  it('keeps current work visible outside the collapsed timeline and tracks unfinished parallel tools', () => {
+    handle({type:'chat.turn.started',turnId:'STATUS'});
+    const flow=anchor.querySelector('.cs-flow')!;
+    const status=()=>flow.querySelector('.cs-current-status-text')!;
+    expect(status()?.textContent).toContain('正在准备');
+    handle({type:'chat.item',turnId:'STATUS',itemId:'read',kind:'toolExecution',status:'inProgress',payload:{toolName:'read_file',argsSummary:'secret-data'}});
+    expect(status().textContent).toContain('读取文件');expect(status().textContent).not.toContain('secret-data');
+    flow._csBadge.handlers.click();
+    expect(status().parentNode.parentNode).toBe(flow);expect(status().parentNode.hidden).not.toBe(true);
+    handle({type:'chat.item',turnId:'STATUS',itemId:'shell',kind:'toolExecution',status:'inProgress',payload:{toolName:'bash'}});
+    expect(status().textContent).toContain('2');
+    handle({type:'chat.item',turnId:'STATUS',itemId:'shell',kind:'toolExecution',status:'completed',payload:{toolName:'bash'}});
+    expect(status().textContent).toContain('读取文件');
+    handle({type:'chat.item',turnId:'STATUS',itemId:'read',kind:'toolExecution',status:'completed',payload:{toolName:'read_file'}});
+    expect(status().textContent).toContain('等待助手继续');
+    handle({type:'chat.turn.completed',turnId:'STATUS',status:'failed',error:'private-error'});
+    expect(status().textContent).toContain('运行失败');expect(status().textContent).not.toContain('private-error');
+    handle({type:'chat.item',turnId:'STATUS',itemId:'late',kind:'toolExecution',status:'inProgress',payload:{toolName:'bash'}});
+    expect(status().textContent).toContain('运行失败');
+  });
+
+  it('turn.started 在消息内部建活动流（正文区之前），同 turn 幂等，消息头挂计时徽章', () => {
     handle({ type: 'chat.turn.started', turnId: 'T1', cid: 'c-1', actorId: 'commander', startedAt: '' });
     expect(inserts).toHaveLength(1);
+    // 活动流是消息（anchor）的子元素——cogseed 图标下、正文上。
     expect(inserts[0].node.parentNode).toBe(anchor);
-    const flow = inserts[0].node;
-    expect(flow.querySelector('.cs-segment')).toBeNull();
 
     handle({ type: 'chat.item', turnId: 'T1', itemId: 'i1', kind: 'reasoning', status: 'completed', payload: { text: 'x' } });
     expect(inserts).toHaveLength(1);
+    const flow = inserts[0].node;
     expect(flow.className).toContain('cs-flow');
     expect(flow.className).toContain('running');
-    const segment = flow.querySelector('.cs-segment')!;
-    expect(segment).toBeTruthy();
-    expect(segment.querySelector('.cs-seg-label')!.textContent).toBe('正在执行中');
-    expect(segment.querySelector('.cs-seg-live')).toBeTruthy();
-    expect(segment.querySelector('.cs-seg-elapsed')).toBeTruthy();
+    // 计时/收起徽章（消息头不存在时落流内首行兜底）：工作中 + 计时。
+    // 就近停止按钮已移除（无实际作用，2026-09-08）。
+    const badge = flow.querySelector('.cs-badge')!;
+    expect(badge).toBeTruthy();
+    expect(badge.querySelector('.cs-badge-label')!.textContent).toBe('工作中');
+    expect(badge.querySelector('.cs-badge-elapsed')).toBeTruthy();
+    expect(flow.querySelector('.cs-badge-stop')).toBeNull();
   });
 
-  it('过程段摘要行持续显示工具计数，模型重试更新段状态，模型发言触发自动收起', () => {
+  it('运行态徽章持续显示工具计数，模型重试与恢复输出更新可见状态', () => {
     handle({ type: 'chat.turn.started', turnId: 'T1', cid: 'c-1', actorId: 'a', startedAt: '' });
     handle({ type: 'chat.item', turnId: 'T1', itemId: 't1', kind: 'toolExecution', status: 'completed', payload: { toolName: 'bash', argsSummary: 'ls' } });
     const flow = inserts[0].node;
-    const segment = flow.querySelector('.cs-segment')!;
-    const label = segment.querySelector('.cs-seg-label')!;
-    expect(label.textContent).toBe('正在执行中');
-    expect(segment.querySelector('.cs-seg-tools')!.textContent).toBe('1 次工具调用');
+    const badge = flow.querySelector('.cs-badge')!;
+    expect(badge.querySelector('.cs-badge-label')!.textContent).toBe('工作中');
+    expect(badge.querySelector('.cs-badge-tools')!.textContent).toBe('1 次工具调用');
+    expect(badge.querySelector('.cs-badge-elapsed')).toBeTruthy();
 
     g.window.chatStreamSetRuntimeStatus('c-1', anchor, { type: 'retry', attempt: 2 });
-    expect(label.textContent).toBe('模型连接中断，正在重试（第 2 次）');
+    expect(badge.querySelector('.cs-badge-label')!.textContent).toBe('模型连接中断，正在重试（第 2 次）');
 
     handle({ type: 'chat.item', turnId: 'T1', itemId: 'text1', kind: 'text', status: 'inProgress', payload: { delta: '继续' } });
-    expect(segment.dataset.csCollapsed).toBe('1');
-    expect(segment.querySelector('.cs-seg-label')!.textContent).toBe('已处理');
-    expect(flow.querySelector('.cs-text')!.textContent).toBe('继续');
+    expect(badge.querySelector('.cs-badge-label')!.textContent).toBe('继续生成中');
   });
 
   it('同批并行工具合并为一组，不按事件顺序伪装成串行', () => {
@@ -258,7 +316,7 @@ describe('chat-stream module', () => {
     expect(groups).toHaveLength(1);
     expect(groups[0].querySelector('.cs-tool-group-head')!.textContent).toBe('并行 2 个工具');
     expect(groups[0].querySelectorAll('.cs-toolExecution')).toHaveLength(2);
-    expect(flow.querySelector('.cs-seg-tools')!.textContent).toBe('2 次工具调用');
+    expect(flow.querySelector('.cs-badge-tools')!.textContent).toBe('2 次工具调用');
     // 后到的完成事件只更新原行，不另起一组。
     handle({ type: 'chat.item', turnId: 'TP', itemId: 'TP:tool:1', kind: 'toolExecution', status: 'completed', payload: { toolName: 'read_file', output: 'ok' } });
     handle({ type: 'chat.item', turnId: 'TP', itemId: 'TP:tool:2', kind: 'toolExecution', status: 'completed', payload: { toolName: 'list_files', output: 'f a.md' } });
@@ -279,7 +337,7 @@ describe('chat-stream module', () => {
     expect(groups[0].querySelector('.cs-tool-group-head')!.textContent).toBe('');
   });
 
-  it('多段思考按顺序标注；完成后整段过程收进总摘要（真实总时长）', () => {
+  it('多段思考按顺序标注，徽章显示整轮实际耗时', () => {
     const t0 = 1_700_000_000_000;
     handle({ type: 'chat.turn.started', turnId: 'TT', cid: 'c-1', actorId: 'a', startedAt: new Date(t0).toISOString() });
     handle({ type: 'chat.item', turnId: 'TT', itemId: 'TT:reason:1', kind: 'reasoning', status: 'inProgress', payload: { delta: '第一段' } });
@@ -289,34 +347,34 @@ describe('chat-stream module', () => {
     const flow = inserts[0].node;
     const thinks = bodyOf(flow).querySelectorAll('.cs-row-think');
     expect(thinks).toHaveLength(2);
-    expect(thinks[0].querySelector('.cs-verb')!.textContent).toBe('已思考 1');
-    expect(thinks[1].querySelector('.cs-verb')!.textContent).toBe('已思考 2');
-    const summary = flow.querySelector('.cs-flow-summary')!;
-    expect(summary.querySelector('.cs-summary-label')!.textContent).toBe('已完成');
-    expect(summary.querySelector('.cs-summary-dur')!.textContent).toBe('1m5s');
-    expect(flow.dataset.csSummaryCollapsed).toBe('1');
-    expect(bodyOf(flow).style.display).toBe('none');
-    const segment = flow.querySelector('.cs-segment')!;
-    expect(segment.querySelector('.cs-seg-tools')!.textContent).toBe('1 次工具调用');
+    expect(thinks[0].querySelector('.cs-verb')!.textContent).toBe('思考 1');
+    expect(thinks[1].querySelector('.cs-verb')!.textContent).toBe('思考 2');
+    const elapsed = flow.querySelector('.cs-badge-elapsed')!;
+    expect(elapsed.textContent).toContain('整轮');
+    expect(elapsed.textContent).toContain('1 分 5 秒');
   });
 
-  it('过程段摘要行点击：展开 ⇄ 收起', () => {
+  it('徽章点击：展开 ⇄ 收起（运行中默认展示完整过程）', () => {
     handle({ type: 'chat.turn.started', turnId: 'T1', cid: 'c-1', actorId: 'a', startedAt: '' });
     const flow = inserts[0].node;
     handle({ type: 'chat.item', turnId: 'T1', itemId: 't1', kind: 'toolExecution', status: 'completed', payload: { toolName: 'bash', argsSummary: 'ls' } });
-    const segment = flow.querySelector('.cs-segment')!;
-    const head = segment.querySelector('.cs-segment-head')!;
-    const rows = segment.querySelector('.cs-segment-body')!;
-    expect(rows.style.display).not.toBe('none');
-    expect(head.getAttribute('aria-expanded')).toBe('true');
-    (head.handlers.click!)();
-    expect(rows.style.display).toBe('none');
-    expect(segment.dataset.csCollapsed).toBe('1');
-    expect(head.getAttribute('aria-expanded')).toBe('false');
-    expect(segment.dataset.csUserToggled).toBe('1');
-    (head.handlers.click!)();
-    expect(rows.style.display).not.toBe('none');
-    expect(segment.dataset.csCollapsed).toBe('0');
+    const badge = flow.querySelector('.cs-badge')!;
+    const body = bodyOf(flow);
+    // 运行中不再有紧凑态：过程行与正文直接可见。
+    expect(flow.dataset.csCompact).toBeUndefined();
+    expect(flow.className).not.toContain('cs-compact');
+    expect(body.style.display).not.toBe('none');
+    expect(badge.getAttribute('aria-expanded')).toBe('true');
+    // 点一次 → 整块收起。
+    (badge.handlers.click!)();
+    expect(body.style.display).toBe('none');
+    expect(flow.dataset.csCollapsed).toBe('1');
+    expect(badge.getAttribute('aria-expanded')).toBe('false');
+    // 再点 → 展开。
+    (badge.handlers.click!)();
+    expect(body.style.display).not.toBe('none');
+    expect(flow.dataset.csCollapsed).toBe('0');
+    expect(flow.dataset.csCompact).toBeUndefined();
   });
 
   it('运行中按序展示全部思考与工具行：过程行、正文段与审批卡同屏', () => {
@@ -336,7 +394,7 @@ describe('chat-stream module', () => {
     expect(text).toHaveLength(1);
     expect(String(text[0].className)).not.toContain('cs-row');
     // 交互卡同样保留。
-    g.window.chatStreamBridgeBashPermission!({ request_id: 'bp-497', cid: 'c-1', command: 'ls' });
+    handle({ type: 'chat.interaction.requested', turnId: 'T1', interactionId: 'bp-497', kind: 'approval', prompt: 'ls' });
     const card = flow.querySelector('[data-cs-interaction="bp-497"]')!;
     expect(card.className).toContain('cs-card');
     // 流上没有紧凑钩子，过程行不再被 CSS 藏掉。
@@ -345,36 +403,32 @@ describe('chat-stream module', () => {
     expect(body.style.display).not.toBe('none');
   });
 
-  it('失败终态保持过程展开：总摘要默认展开且写明错误', () => {
+  it('失败/取消终态保持过程行可见：能看出是哪一步挂的', () => {
     handle({ type: 'chat.turn.started', turnId: 'T1', cid: 'c-1', actorId: 'a', startedAt: '' });
     const flow = inserts[0].node;
     handle({ type: 'chat.item', turnId: 'T1', itemId: 't1', kind: 'toolExecution', status: 'completed', payload: { toolName: 'bash', argsSummary: 'ls' } });
+    expect(flow.dataset.csCompact).toBeUndefined();
     handle({ type: 'chat.turn.completed', turnId: 'T1', status: 'failed', error: 'boom', endedAt: '' });
-    const segment = flow.querySelector('.cs-segment')!;
-    expect(segment.querySelector('.cs-segment-body')!.style.display).not.toBe('none');
-    expect(segment.querySelector('.cs-seg-label')!.textContent).toContain('失败');
-    const summary = flow.querySelector('.cs-flow-summary')!;
-    expect(summary.querySelector('.cs-summary-label')!.textContent).toBe('失败：boom');
-    expect(flow.dataset.csSummaryCollapsed).toBe('0');
     expect(bodyOf(flow).style.display).not.toBe('none');
+    expect(flow.querySelector('.cs-badge-label')!.textContent).toContain('失败');
   });
 
-  it('正常完成：默认收起为「已完成」总摘要，时间线整体隐藏', () => {
+  it('正常完成保持运行时的过程展开，不自动缩成徽章', () => {
     handle({ type: 'chat.turn.started', turnId: 'T1', cid: 'c-1', actorId: 'a', startedAt: '' });
     const flow = inserts[0].node;
     handle({ type: 'chat.item', turnId: 'T1', itemId: 'r1', kind: 'reasoning', status: 'inProgress', payload: { delta: '先核对一下' } });
     handle({ type: 'chat.item', turnId: 'T1', itemId: 't1', kind: 'toolExecution', status: 'completed', payload: { toolName: 'bash', argsSummary: 'ls' } });
     handle({ type: 'chat.item', turnId: 'T1', itemId: 'x1', kind: 'text', status: 'completed', payload: { delta: '已核对完。' } });
     handle({ type: 'chat.turn.completed', turnId: 'T1', status: 'completed', endedAt: '', durationMs: 42_000 });
-    const summary = flow.querySelector('.cs-flow-summary')!;
-    expect(summary.querySelector('.cs-summary-label')!.textContent).toBe('已完成');
-    expect(flow.dataset.csSummaryCollapsed).toBe('1');
-    expect(bodyOf(flow).style.display).toBe('none');
-    expect(flow.querySelector('.cs-segment')!.dataset.csCollapsed).toBe('1');
-    expect(bodyOf(flow).querySelectorAll('.cs-row-think')).toHaveLength(1);
+    expect(bodyOf(flow).style.display).not.toBe('none');
+    expect(flow.dataset.csCollapsed).toBe('0');
+    expect(flow.querySelector('.cs-badge-label')!.textContent).toBe('本轮已完成');
+    const rows = bodyOf(flow).querySelectorAll('.cs-row-think');
+    expect(rows).toHaveLength(1);
   });
 
-  it('消息带 chat-msg-header 时不挂徽章；过程段摘要行在流内且可开合', () => {
+  it('消息带 chat-msg-header 时徽章挂头部主路径（不在流内）', () => {
+    // 真机流式占位消息结构：msg > .chat-msg-header + .chat-bubble。
     const headerMsg = makeEl('div');
     const header = makeEl('div');
     header.className = 'chat-msg-header';
@@ -385,134 +439,60 @@ describe('chat-stream module', () => {
     root.appendChild(headerMsg);
 
     g.window.chatStreamHandleEvent('c-1', headerMsg, { type: 'chat.turn.started', turnId: 'H1', cid: 'c-1', actorId: 'a', startedAt: '' });
-    g.window.chatStreamHandleEvent('c-1', headerMsg, { type: 'chat.item', turnId: 'H1', itemId: 'H1:t1', kind: 'toolExecution', status: 'completed', payload: { toolName: 'bash', argsSummary: 'ls' } });
     const flow = headerMsg.children.find((c) => String(c.className).includes('cs-flow'))!;
     expect(flow).toBeTruthy();
-    expect(header.querySelector('.cs-badge')).toBeNull();
-    const segment = flow.querySelector('.cs-segment')!;
-    const head = segment.querySelector('.cs-segment-head')!;
-    const rows = segment.querySelector('.cs-segment-body')!;
-    (head.handlers.click!)();
-    expect(rows.style.display).toBe('none');
-    expect(head.getAttribute('aria-expanded')).toBe('false');
-    (head.handlers.click!)();
-    expect(rows.style.display).not.toBe('none');
+    // 徽章在头部（不在流子树里），且不再走流内兜底行；停止按钮已移除。
+    const badge = header.querySelector('.cs-badge')!;
+    expect(badge).toBeTruthy();
+    expect(header.querySelector('.cs-badge-stop')).toBeNull();
+    expect(flow.querySelector('.cs-badge')).toBeNull();
+    expect(flow.querySelector('.cs-badge-row')).toBeNull();
+    // 头部徽章同样两态开合：默认展开，点一次收起，再点展开。
+    expect(flow.querySelector('.cs-flow-body')!.style.display).not.toBe('none');
+    (badge.handlers.click!)();
+    expect(flow.querySelector('.cs-flow-body')!.style.display).toBe('none');
+    expect(flow.dataset.csCollapsed).toBe('1');
+    (badge.handlers.click!)();
+    expect(flow.querySelector('.cs-flow-body')!.style.display).not.toBe('none');
+    // 流移除时头部徽章一并清理。
     g.window.chatStreamReset();
-    expect(flow.connected).toBe(false);
+    expect(badge.connected).toBe(false);
+    expect(header.querySelector('.cs-badge')).toBeNull();
   });
 
-  it('运行中从消息头收合整段过程，新过程行不自动展开', () => {
-    handle({ type: 'chat.turn.started', turnId: 'TL', cid: 'c-1', actorId: 'a', startedAt: '' });
-    handle({ type: 'chat.item', turnId: 'TL', itemId: 't1', kind: 'toolExecution', status: 'completed', payload: { toolName: 'read_file', argsSummary: 'a.md' } });
-    const flow = inserts[0].node;
-    const body = bodyOf(flow);
-    expect(body.style.display).not.toBe('none');
-
-    expect(g.window.chatStreamToggleFlowCollapsed(anchor)).toBe(true);
-    expect(flow.dataset.csLiveCollapsed).toBe('1');
-    expect(body.style.display).toBe('none');
-
-    handle({ type: 'chat.item', turnId: 'TL', itemId: 't2', kind: 'toolExecution', status: 'completed', payload: { toolName: 'read_file', argsSummary: 'b.md' } });
-    expect(body.style.display).toBe('none');
-
-    expect(g.window.chatStreamToggleFlowCollapsed(anchor)).toBe(false);
-    expect(flow.dataset.csLiveCollapsed).toBe('0');
-    expect(body.style.display).toBe('');
-  });
-
-  it('运行中整段过程收合后，审批卡到达强制展开', () => {
-    handle({ type: 'chat.turn.started', turnId: 'TA', cid: 'c-1', actorId: 'a', startedAt: '' });
-    handle({ type: 'chat.item', turnId: 'TA', itemId: 't1', kind: 'toolExecution', status: 'completed', payload: { toolName: 'bash', argsSummary: 'ls' } });
-    const flow = inserts[0].node;
-    const body = bodyOf(flow);
-    g.window.chatStreamToggleFlowCollapsed(anchor);
-    expect(body.style.display).toBe('none');
-
-    handle({ type: 'chat.interaction.requested', turnId: 'TA', interactionId: 'ix-live', kind: 'question', prompt: '用哪个？' });
-    expect(flow.dataset.csLiveCollapsed).toBe('0');
-    expect(body.style.display).toBe('');
-  });
-
-  it('完成态总摘要接管开合，头开关让位', () => {
-    handle({ type: 'chat.turn.started', turnId: 'TC', cid: 'c-1', actorId: 'a', startedAt: '' });
-    handle({ type: 'chat.item', turnId: 'TC', itemId: 't1', kind: 'toolExecution', status: 'completed', payload: { toolName: 'read_file', argsSummary: 'a.md' } });
-    const flow = inserts[0].node;
-    g.window.chatStreamToggleFlowCollapsed(anchor);
-    expect(bodyOf(flow).style.display).toBe('none');
-
-    handle({ type: 'chat.turn.completed', turnId: 'TC', status: 'completed', endedAt: '', durationMs: 5000 });
-    expect(flow.dataset.csLiveCollapsed).toBeUndefined();
-    expect(flow.dataset.csSummaryCollapsed).toBe('1');
-    expect(bodyOf(flow).style.display).toBe('none');
-    expect(g.window.chatStreamToggleFlowCollapsed(anchor)).toBeNull();
-  });
-
-  it('收起的过程段在审批/提问卡到达时自动展开（含 bash 审批镜像）', () => {
+  it('收起状态下审批/提问卡到达时自动展开', () => {
     handle({ type: 'chat.turn.started', turnId: 'T1', cid: 'c-1', actorId: 'a', startedAt: '' });
     const flow = inserts[0].node;
     handle({ type: 'chat.item', turnId: 'T1', itemId: 't1', kind: 'toolExecution', status: 'completed', payload: { toolName: 'bash', argsSummary: 'ls' } });
-    const segment = flow.querySelector('.cs-segment')!;
-    const head = segment.querySelector('.cs-segment-head')!;
-    const rows = segment.querySelector('.cs-segment-body')!;
-    (head.handlers.click!)();
-    expect(rows.style.display).toBe('none');
+    const badge = flow.querySelector('.cs-badge')!;
+    // 运行中默认展开；点一次造出「收起」的真实前置状态。
+    (badge.handlers.click!)();
+    expect(flow.querySelector('.cs-flow-body')!.style.display).toBe('none');
 
+    // chat.interaction 到达 → 自动展开。
     handle({ type: 'chat.interaction.requested', turnId: 'T1', interactionId: 'ix-9', kind: 'question', prompt: '用哪个？', timeoutMs: 30000 });
-    expect(rows.style.display).not.toBe('none');
+    expect(flow.querySelector('.cs-flow-body')!.style.display).not.toBe('none');
+    expect(flow.dataset.csCollapsed).toBe('0');
 
-    (head.handlers.click!)();
-    const bridge = g.window.chatStreamBridgeBashPermission as (i: unknown) => void;
-    bridge({ request_id: 'bp-9', cid: 'c-1', command: 'rm -rf x' });
-    expect(rows.style.display).not.toBe('none');
+    // 再次收起后审批到达 → 同样自动展开。
+    (badge.handlers.click!)();
+    handle({ type: 'chat.interaction.requested', turnId: 'T1', interactionId: 'bp-9', kind: 'approval', prompt: 'review' });
+    expect(flow.querySelector('.cs-flow-body')!.style.display).not.toBe('none');
   });
 
-  it('bash 审批卡摘要单行截断，完整命令留在 detail 块（COGSEED-486）', () => {
+  it('失败徽章 title 携带完整错误（悬停兜底），初始 aria/title 齐全', () => {
     handle({ type: 'chat.turn.started', turnId: 'T1', cid: 'c-1', actorId: 'a', startedAt: '' });
     const flow = inserts[0].node;
-    // 长 URL + 连续长串：正是把卡片 min-content 顶出对话区的形态。
-    const longCmd = `curl -sSL "https://api.github.com/repos/bonc-ai/cogseed/releases?x=${'a'.repeat(180)}"`;
-    const bridge = g.window.chatStreamBridgeBashPermission as (i: unknown) => void;
-    bridge({ request_id: 'bp-486', cid: 'c-1', agent_name: 'Commander', command: longCmd });
-
-    const card = flow.querySelector('[data-cs-interaction="bp-486"]')!;
-    // approval 类名是 CSS 单行截断的作用域，别名变了视觉修复就失效。
-    expect(card.className).toContain('approval');
-    const prompt = card.querySelector('.cs-interaction-prompt')!;
-    expect(prompt.textContent).toContain('Commander 请求：');
-    // 摘要受限且省略号收尾，不把全文塞进摘要行。
-    expect(prompt.textContent.length).toBeLessThan(longCmd.length);
-    expect(prompt.textContent.endsWith('…')).toBe(true);
-    expect(prompt.textContent).not.toContain(longCmd);
-    // 全文仍完整保留在 detail 块（可滚动查看），截断不丢信息。
-    expect(card.querySelector('.cs-interaction-detail')!.textContent).toBe(longCmd);
-  });
-
-  it('bash 审批卡风险码走 i18n 映射，未命中退回原始码（COGSEED-486）', () => {
-    handle({ type: 'chat.turn.started', turnId: 'T1', cid: 'c-1', actorId: 'a', startedAt: '' });
-    const flow = inserts[0].node;
-    g.t = (key: string) => (key === 'bash.permission.reason.network_egress' ? '向网络发送数据' : key);
-    try {
-      const bridge = g.window.chatStreamBridgeBashPermission as (i: unknown) => void;
-      bridge({ request_id: 'bp-risk', cid: 'c-1', command: 'curl https://x', reasons: ['network_egress', 'unmapped_code'] });
-    } finally {
-      delete g.t;
-    }
-    const reasons = flow.querySelector('[data-cs-interaction="bp-risk"]')!
-      .querySelector('.cs-interaction-reasons')!;
-    // 已映射的码显示中文短语；没有翻译的码保留原始值，不能吞掉风险信息。
-    expect(reasons.textContent).toBe('风险：向网络发送数据、unmapped_code');
-  });
-
-  it('失败段摘要行携带完整错误', () => {
-    handle({ type: 'chat.turn.started', turnId: 'T1', cid: 'c-1', actorId: 'a', startedAt: '' });
-    const flow = inserts[0].node;
+    const badge = flow.querySelector('.cs-badge')!;
+    // 运行中默认展开：徽章读作「收起过程」。
+    expect(badge.getAttribute('aria-label')).toBe('收起过程');
+    expect(badge.getAttribute('title')).toBe('收起/展开过程');
     handle({ type: 'chat.item', turnId: 'T1', itemId: 'f1', kind: 'toolExecution', status: 'failed', payload: { toolName: 'bash', argsSummary: 'ls', error: 'boom' } });
     handle({ type: 'chat.turn.completed', turnId: 'T1', status: 'failed', error: 'fetch failed: timeout after 75001ms', endedAt: '' });
-    expect(flow.querySelector('.cs-seg-label')!.textContent).toContain('fetch failed: timeout after 75001ms');
-    expect(flow.querySelector('.cs-summary-label')!.textContent).toContain('fetch failed: timeout after 75001ms');
+    expect(badge.getAttribute('title')).toContain('fetch failed: timeout after 75001ms');
   });
 
-  it('toolExecution 动词映射：bash→运行+命令、read_file→读取+文件名/目录、未知工具归为工具类不露原始 JSON', () => {
+  it('toolExecution 动词映射：bash→运行+命令、read_file→读取+文件名/目录、未知工具显原名', () => {
     handle({ type: 'chat.turn.started', turnId: 'T1', cid: 'c-1', actorId: 'a', startedAt: '' });
     const flow = inserts[0].node;
     handle({ type: 'chat.item', turnId: 'T1', itemId: 't1', kind: 'toolExecution', status: 'inProgress', payload: { toolName: 'bash', argsSummary: '{"command":"ls -la"}' } });
@@ -528,9 +508,7 @@ describe('chat-stream module', () => {
     expect(read.innerHTML).toContain('app.ts');
     expect(read.innerHTML).toContain('/Users/an/opensource/cogseed/src');
     const unknown = body.querySelector('[data-cs-item="t3"]')!;
-    expect(unknown.innerHTML).toContain('工具');
-    expect(unknown.innerHTML).not.toContain('my_tool');
-    expect(unknown.innerHTML).not.toContain('{');
+    expect(unknown.innerHTML).toContain('my_tool');
   });
 
   it('思考行合并连续片段，非思考 item 到达时收行并结算时长', () => {
@@ -539,18 +517,17 @@ describe('chat-stream module', () => {
     handle({ type: 'chat.item', turnId: 'T1', itemId: 'r1', kind: 'reasoning', status: 'completed', payload: { text: '先想' } });
     handle({ type: 'chat.item', turnId: 'T1', itemId: 'r2', kind: 'reasoning', status: 'completed', payload: { text: '一下' } });
     const body = bodyOf(flow);
-    const thinks = body.querySelectorAll('.cs-row-think');
+    const thinks = body.children.filter((c) => String(c.className).includes('cs-row-think'));
     expect(thinks).toHaveLength(1);
     expect(thinks[0].dataset.csFull).toBe('先想一下');
     // DSH 形态：结构一次建好，标题/摘要/全文各就各位。
-    expect(thinks[0].querySelector('.cs-verb')!.textContent).toBe('思考中');
+    expect(thinks[0].querySelector('.cs-verb')!.textContent).toBe('思考');
     expect(thinks[0].querySelector('.cs-think-live-text')!.textContent).toBe('先想一下');
     expect(thinks[0].querySelector('.cs-think-full')!.textContent).toBe('先想一下');
 
     handle({ type: 'chat.item', turnId: 'T1', itemId: 't1', kind: 'toolExecution', status: 'completed', payload: { toolName: 'bash', argsSummary: 'ls' } });
     expect(thinks[0].dataset.csClosed).toBe('1');
-    expect(thinks[0].querySelector('.cs-verb')!.textContent).toBe('已思考');
-    expect(String(thinks[0].querySelector('.cs-think-dur')!.textContent)).toContain('·');
+    expect(String(thinks[0].querySelector('.cs-think-dur')!.textContent)).toContain('持续了');
   });
 
   it('旧回合 reasoning 里混入的历史压缩状态重放时剥除', () => {
@@ -562,7 +539,7 @@ describe('chat-stream module', () => {
       payload: { text: '正在整理历史上下文...历史上下文整理完成compacted 13342→3475 tokensUser asks: ...' },
     });
     const body = bodyOf(flow);
-    const thinks = body.querySelectorAll('.cs-row-think');
+    const thinks = body.children.filter((c) => String(c.className).includes('cs-row-think'));
     expect(thinks).toHaveLength(1);
     expect(thinks[0].dataset.csFull).toBe('User asks: ...');
     expect(thinks[0].querySelector('.cs-think-live-text')!.textContent).toBe('User asks: ...');
@@ -572,7 +549,7 @@ describe('chat-stream module', () => {
       type: 'chat.item', turnId: 'T1', itemId: 'r2', kind: 'reasoning', status: 'completed',
       payload: { text: '正在整理历史上下文...' },
     });
-    expect(body.querySelectorAll('.cs-row-think')).toHaveLength(1);
+    expect(body.children.filter((c) => String(c.className).includes('cs-row-think'))).toHaveLength(1);
   });
 
   it('思考实时流式（2026-09-11 需求变更）：inProgress 增量逐段落入但行默认折叠，completed 前缀去重不重复', () => {
@@ -581,7 +558,7 @@ describe('chat-stream module', () => {
     handle({ type: 'chat.item', turnId: 'T1', itemId: 'r1', kind: 'reasoning', status: 'inProgress', payload: { delta: '正在' } });
     handle({ type: 'chat.item', turnId: 'T1', itemId: 'r1', kind: 'reasoning', status: 'inProgress', payload: { delta: '读取文件…' } });
     const body = bodyOf(flow);
-    let thinks = body.querySelectorAll('.cs-row-think');
+    let thinks = body.children.filter((c) => String(c.className).includes('cs-row-think'));
     expect(thinks).toHaveLength(1);
     // 进行中：增量聚合保留（点开可见全文），但行默认折叠——不自动 cs-open，
     // 进度由行内 cs-think-live 单行实时预览承担。
@@ -589,7 +566,7 @@ describe('chat-stream module', () => {
     expect(String(thinks[0].className)).not.toContain('cs-open');
     // completed 整段（=已画前缀，无尾部差额）：不重复落入。
     handle({ type: 'chat.item', turnId: 'T1', itemId: 'r1', kind: 'reasoning', status: 'completed', payload: { text: '正在读取文件…' } });
-    thinks = body.querySelectorAll('.cs-row-think');
+    thinks = body.children.filter((c) => String(c.className).includes('cs-row-think'));
     expect(thinks).toHaveLength(1);
     expect(thinks[0].dataset.csFull).toBe('正在读取文件…');
     // completed 带尾部差额（实时流只画到一半的补齐场景）：只补差额。
@@ -602,7 +579,7 @@ describe('chat-stream module', () => {
     const flow = inserts[0].node;
     handle({ type: 'chat.item', turnId: 'T2', itemId: 'r1', kind: 'reasoning', status: 'inProgress', payload: { delta: '核对 131072 的来源与回退链路' } });
     const body = bodyOf(flow);
-    let thinks = body.querySelectorAll('.cs-row-think');
+    let thinks = body.children.filter((c) => String(c.className).includes('cs-row-think'));
     expect(thinks).toHaveLength(1);
     // 运行中：单行预览在，且标了 streaming（CSS 据此加右端渐隐与扫光）。
     const live = thinks[0].querySelector('.cs-think-live')!;
@@ -610,7 +587,7 @@ describe('chat-stream module', () => {
     expect(live.dataset.streaming).toBe('1');
     // 收行（后续工具行到来）：预览不再消失，全文块存在但默认收起。
     handle({ type: 'chat.item', turnId: 'T2', itemId: 't1', kind: 'toolExecution', status: 'completed', payload: { toolName: 'bash', argsSummary: 'ls' } });
-    thinks = body.querySelectorAll('.cs-row-think');
+    thinks = body.children.filter((c) => String(c.className).includes('cs-row-think'));
     expect(thinks[0].dataset.csClosed).toBe('1');
     // 回归锚点：收行后内容必须仍可见（071bd064 曾把这里清空为只剩时长）。
     expect(thinks[0].querySelector('.cs-think-live')).toBeTruthy();
@@ -627,7 +604,7 @@ describe('chat-stream module', () => {
     handle({ type: 'chat.turn.started', turnId: 'TD', cid: 'c-1', actorId: 'a', startedAt: '' });
     const flow = inserts[0].node;
     handle({ type: 'chat.item', turnId: 'TD', itemId: 'r1', kind: 'reasoning', status: 'inProgress', payload: { delta: '第一段：先核对需求\n\n第二段：再看实现' } });
-    const think = bodyOf(flow).querySelector('.cs-row-think')!;
+    const think = bodyOf(flow).children.find((c) => String(c.className).includes('cs-row-think'))!;
 
     // 收起态只有一行：标题 + 用时 + 圆点 + 摘要，正文块默认不显示。
     const head = think.querySelector('.cs-think-head')!;
@@ -663,21 +640,26 @@ describe('chat-stream module', () => {
     expect(think.dataset.csLive).toBeUndefined();
   });
 
-  it('prewarm 发送即建流：真 turnId 首事件迁移接管，过程段随事件建出', () => {
+  it('prewarm 发送即起计（2026-09-09）：面板与计时立即存在，真 turnId 首事件迁移接管', () => {
     const prewarm = g.window.chatStreamPrewarm as (c: string, m: unknown, t: number) => void;
     expect(typeof prewarm).toBe('function');
     prewarm('c-1', anchor, Date.now() - 2500);
+    // 发送瞬间：pending 流已建（徽章+计时走秒），不等模型首事件。
     let flow = inserts[inserts.length - 1].node;
     expect(String(flow.className)).toContain('cs-flow');
     expect(flow.dataset.csPending).toBe('1');
+    const badge = flow._csBadge as StubEl;
+    const elapsed = badge && badge.querySelector('.cs-badge-elapsed');
+    expect(elapsed && String(elapsed.textContent)).toContain('2 秒');
+    // 首 turn.started（真 turnId）到达：pending 迁移接管为同一流，计时起点保留。
     handle({ type: 'chat.turn.started', turnId: 'real-1', cid: 'c-1', actorId: 'a', startedAt: '' });
-    expect(g.window.chatStreamHasPanel('c-1')).toBe(true);
+    const flow2 = g.window.chatStreamHasPanel('c-1');
+    expect(flow2).toBe(true);
     const taken = inserts[inserts.length - 1].node;
-    expect(taken).toBe(flow);
+    expect(taken).toBe(flow); // 同一流被复用（未新建）
     expect(flow.dataset.csPending).toBe('');
     expect(flow.dataset.csTurn).toBe('real-1');
-    handle({ type: 'chat.item', turnId: 'real-1', itemId: 'i1', kind: 'reasoning', status: 'completed', payload: { text: 'x' } });
-    expect(flow.querySelector('.cs-segment')).toBeTruthy();
+    expect(Number(flow.dataset.csT0)).toBeLessThanOrEqual(Date.now() - 2500);
   });
 
   it('时间线接管正文：text 段交错、完成交回清空、思考行随之收行', () => {
@@ -708,10 +690,9 @@ describe('chat-stream module', () => {
     expect(flow.className).toContain('done');
     expect(flow.className).not.toContain('running');
     expect(flow.isConnected).toBe(true);
-    const doneSegment = flow.querySelector('.cs-segment')!;
-    expect(doneSegment.querySelector('.cs-seg-label')!.textContent).toBe('已处理');
-    expect(doneSegment.dataset.csCollapsed).toBe('1');
-    expect(flow.dataset.csSummaryCollapsed).toBe('1');
+    // 完成后停止按钮撤除；徽章定格为「已完成」（收起开关保留）。
+    expect(flow.querySelector('.cs-badge-stop')).toBeNull();
+    expect(flow.querySelector('.cs-badge')!.querySelector('.cs-badge-label')!.textContent).toBe('本轮已完成');
 
     // finalize 兜底：running 流（断流场景）被收尾为 cancelled。
     handle({ type: 'chat.turn.started', turnId: 'T2', cid: 'c-1', actorId: 'a', startedAt: '' });
@@ -738,7 +719,9 @@ describe('chat-stream module', () => {
     handle({ type: 'chat.turn.completed', turnId: 'T2', status: 'failed', error: 'boom', endedAt: '' });
     const failed = inserts[inserts.length - 1].node;
     expect(failed.className).toContain('failed');
-    expect(failed.querySelector('.cs-seg-label')!.textContent).toContain('boom');
+    const badge = failed.querySelector('.cs-badge')!;
+    expect(badge.querySelector('.cs-badge-label')!.textContent).toContain('boom');
+    expect(failed.querySelector('.cs-badge-stop')).toBeNull();
   });
 
   it('toolExecution 三相位更新同一行', () => {
@@ -804,10 +787,9 @@ describe('chat-stream module', () => {
     expect(flow.className).toContain('done');
     expect(flow.className).not.toContain('running');
     expect(flow.isConnected).toBe(true);
-    const doneSegment = flow.querySelector('.cs-segment')!;
-    expect(doneSegment.querySelector('.cs-seg-label')!.textContent).toBe('已处理');
-    expect(doneSegment.dataset.csCollapsed).toBe('1');
-    expect(flow.dataset.csSummaryCollapsed).toBe('1');
+    // 完成后停止按钮撤除；徽章定格为「已完成」（收起开关保留）。
+    expect(flow.querySelector('.cs-badge-stop')).toBeNull();
+    expect(flow.querySelector('.cs-badge')!.querySelector('.cs-badge-label')!.textContent).toBe('本轮已完成');
 
     // finalize 兜底：running 流（断流场景）被收尾为 cancelled。
     handle({ type: 'chat.turn.started', turnId: 'T2', cid: 'c-1', actorId: 'a', startedAt: '' });
@@ -875,7 +857,7 @@ describe('chat-stream module', () => {
     handle({ type: 'chat.item', turnId: 'T1', itemId: 'd1', kind: 'fileChange', status: 'completed', payload: { filePath: '/a/b.ts', diff: '+added\n-removed\n ctx' } });
     const flow = inserts[0].node;
     const body = bodyOf(flow);
-    const diff = body.querySelector('[data-cs-item="d1"]');
+    const diff = body.children.find((c) => c.dataset.csItem === 'd1');
     expect(diff!.innerHTML).toContain('编辑');
     expect(diff!.innerHTML).toContain('b.ts');
     expect(diff!.innerHTML).toContain('+1');
@@ -943,84 +925,48 @@ describe('chat-stream module', () => {
 
   // ── 切换对话后计时停摆的回归（根因：ticker 因 isConnected 自杀无重启 +
   //    历史态流被 live 事件复用时形态不升级） ──────────────────────────────
-  it('切换会话后复用运行流：过程段与状态沿用，不新建流', () => {
+  it('切换会话（DOM 断开致 ticker 自杀）后复用运行流：计时自愈重启且起点不变', () => {
+    let intervalCalls = 0;
+    g.setInterval = () => { intervalCalls += 1; return intervalCalls; };
     handle({ type: 'chat.turn.started', turnId: 'T1', cid: 'c-1', actorId: 'commander', startedAt: '' });
     const flow = inserts[0].node;
-    handle({ type: 'chat.item', turnId: 'T1', itemId: 't1', kind: 'toolExecution', status: 'completed', payload: { toolName: 'bash', argsSummary: 'ls' } });
-    const segment = flow.querySelector('.cs-segment')!;
+    expect(intervalCalls).toBe(1);
+    const t0 = flow.dataset.csT0;
+
+    // 模拟会话切换：container 清空 → flow 断开 → 下一次 tick 自杀（ticker 清空）。
     flow.connected = false;
+    flow._csTicker = null;
     flow.connected = true;
+
+    // live 事件继续到达并复用同一流 → 应自愈重启，且沿用原起点（不重置为 now）。
     handle({ type: 'chat.item', turnId: 'T1', itemId: 'i1', kind: 'reasoning', status: 'completed', payload: { text: 'x' } });
-    expect(inserts).toHaveLength(1);
-    expect(flow.querySelector('.cs-segment')).toBe(segment);
-    expect(flow.querySelector('.cs-seg-label')!.textContent).toBe('正在执行中');
+    expect(intervalCalls).toBe(2);
+    expect(flow.dataset.csT0).toBe(t0);
   });
 
-  it('切换回来后历史重放先建历史态流：live 事件到达时升级运行形态并展开该段', () => {
+  it('切换回来后历史重放先建历史态流：live 事件到达时升级运行形态并启动计时', () => {
+    let intervalCalls = 0;
+    g.setInterval = () => { intervalCalls += 1; return intervalCalls; };
     const msgDiv = makeEl('div');
     anchor.appendChild(msgDiv);
     const items = [
       { type: 'turn', turn: { type: 'chat.turn.started', turnId: 'T2', startedAt: '2026-09-12T10:00:00.000Z' } },
       { type: 'chatItem', item: { type: 'chat.item', turnId: 'T2', itemId: 'i1', kind: 'reasoning', status: 'completed', payload: { text: 'x' } } },
     ];
-    expect(g.window.chatStreamRenderPersisted('c-1', msgDiv, items, { actorName: 'commander', turnId: 'T2' })).toBe(true);
+    // 历史重放：回合无 turn.completed（任务仍在跑）——现状按完成态建流。
+    const ok = g.window.chatStreamRenderPersisted('c-1', msgDiv, items, { actorName: 'commander', turnId: 'T2' });
+    expect(ok).toBe(true);
     const flow = msgDiv.querySelector('.cs-flow')!;
-    const segment = flow.querySelector('.cs-segment')!;
-    expect(flow.className).toContain('done');
-    expect(flow.dataset.csSummaryCollapsed).toBe('1');
+    const badge = flow.querySelector('.cs-badge')!;
+    expect(badge.querySelector('.cs-badge-label')!.textContent).toBe('本轮已完成');
+    expect(badge.querySelector('.cs-badge-elapsed')).toBeNull();
+    expect(intervalCalls).toBe(0);
 
-    g.window.chatStreamHandleEvent('c-1', msgDiv, { type: 'chat.item', turnId: 'T2', itemId: 'i2', kind: 'reasoning', status: 'inProgress', payload: { delta: 'y' } });
-    expect(flow.className).toContain('running');
-    expect(flow.querySelector('.cs-flow-summary')).toBeNull();
-    expect(flow.dataset.csSummaryCollapsed).toBeUndefined();
-    expect(segment.dataset.csCollapsed).toBe('0');
-    expect(segment.querySelector('.cs-seg-label')!.textContent).toBe('正在执行中');
-  });
-
-  it('只有一条思考的段收尾后不留分段摘要行，思考行直接露出', () => {
-    handle({ type: 'chat.turn.started', turnId: 'TS1', cid: 'c-1', actorId: 'a', startedAt: '' });
-    handle({ type: 'chat.item', turnId: 'TS1', itemId: 'r1', kind: 'reasoning', status: 'completed', payload: { text: '想一想' } });
-    handle({ type: 'chat.item', turnId: 'TS1', itemId: 'x1', kind: 'text', status: 'inProgress', payload: { delta: '好的' } });
-    const flow = inserts[0].node;
-    const segment = flow.querySelector('.cs-segment')!;
-    expect(segment.querySelector('.cs-segment-head')).toBeNull();
-    expect(segment.dataset.csCollapsed).toBe('0');
-    expect(segment.querySelector('.cs-segment-body')!.style.display).not.toBe('none');
-    expect(segment.querySelector('.cs-row-think')).toBeTruthy();
-  });
-
-  it('段里带工具调用时保留分段摘要行并默认折叠', () => {
-    handle({ type: 'chat.turn.started', turnId: 'TS2', cid: 'c-1', actorId: 'a', startedAt: '' });
-    handle({ type: 'chat.item', turnId: 'TS2', itemId: 'r1', kind: 'reasoning', status: 'completed', payload: { text: '看看' } });
-    handle({ type: 'chat.item', turnId: 'TS2', itemId: 't1', kind: 'toolExecution', status: 'completed', payload: { toolName: 'read_file', argsSummary: 'a.md' } });
-    handle({ type: 'chat.turn.completed', turnId: 'TS2', status: 'completed', endedAt: '', durationMs: 3000 });
-    const flow = inserts[0].node;
-    const segment = flow.querySelector('.cs-segment')!;
-    expect(segment.querySelector('.cs-segment-head')).toBeTruthy();
-    expect(segment.dataset.csCollapsed).toBe('1');
-  });
-
-  it('只有一条工具调用的段保留分段摘要行', () => {
-    handle({ type: 'chat.turn.started', turnId: 'TS3', cid: 'c-1', actorId: 'a', startedAt: '' });
-    handle({ type: 'chat.item', turnId: 'TS3', itemId: 't1', kind: 'toolExecution', status: 'completed', payload: { toolName: 'bash', argsSummary: 'ls' } });
-    handle({ type: 'chat.turn.completed', turnId: 'TS3', status: 'completed', endedAt: '', durationMs: 2000 });
-    const flow = inserts[0].node;
-    const segment = flow.querySelector('.cs-segment')!;
-    expect(segment.querySelector('.cs-segment-head')).toBeTruthy();
-  });
-
-  it('历史重放的单条思考段同样不留分段摘要行', () => {
-    const msgDiv = makeEl('div');
-    anchor.appendChild(msgDiv);
-    const items = [
-      { type: 'turn', turn: { type: 'chat.turn.started', turnId: 'TR', startedAt: '2026-09-12T10:00:00.000Z' } },
-      { type: 'chatItem', item: { type: 'chat.item', turnId: 'TR', itemId: 'r1', kind: 'reasoning', status: 'completed', payload: { text: 'x' } } },
-    ];
-    expect(g.window.chatStreamRenderPersisted('c-1', msgDiv, items, { actorName: 'commander', turnId: 'TR' })).toBe(true);
-    const flow = msgDiv.querySelector('.cs-flow')!;
-    const segment = flow.querySelector('.cs-segment')!;
-    expect(segment.querySelector('.cs-segment-head')).toBeNull();
-    expect(segment.dataset.csCollapsed).toBe('0');
+    // live 事件到达（回合其实仍活跃）→ 升级：补计时位、文案回「工作中」、启动 ticker。
+    handle({ type: 'chat.item', turnId: 'T2', itemId: 'i2', kind: 'reasoning', status: 'inProgress', payload: { delta: 'y' } });
+    expect(badge.querySelector('.cs-badge-elapsed')).toBeTruthy();
+    expect(badge.querySelector('.cs-badge-label')!.textContent).toBe('工作中');
+    expect(intervalCalls).toBe(1);
   });
 
   it('历史重放思考行无计时锚点时不显示 0ms 假时长', () => {
@@ -1038,7 +984,7 @@ describe('chat-stream module', () => {
     expect(row.querySelector('.cs-think-dur')!.textContent).toBe('');
   });
 
-  it.each([false, true])('B05 replay-to-live: reply text is visible without expanding (turn.started=%s)', (withStarted) => {
+  it.each([false, true])('B05 replay-to-live: streamed reply is visible without expanding (turn.started=%s)', (withStarted) => {
     const msgDiv = makeEl('div');
     root.appendChild(msgDiv);
     const started = { type: 'chat.turn.started', turnId: 'resumed', startedAt: '2026-11-06T10:00:00.000Z' };
@@ -1046,9 +992,12 @@ describe('chat-stream module', () => {
       { type: 'turn', turn: started },
       { type: 'chatItem', item: { type: 'chat.item', turnId: 'resumed', itemId: 'tool-1', kind: 'toolExecution', status: 'completed', payload: { toolName: 'read_file', argsSummary: '{"path":"minutes.md"}' } } },
     ];
+    // An in-flight persisted snapshot has no turn.completed. Replay currently
+    // renders it as a collapsed historical flow until the next live event.
     expect(g.window.chatStreamRenderPersisted('c-1', msgDiv, items)).toBe(true);
     const flow = msgDiv.querySelector('.cs-flow')!;
-    expect(flow.dataset.csSummaryCollapsed).toBe('1');
+    const body = bodyOf(flow);
+    expect(body.style.display).toBe('none');
 
     if (withStarted) g.window.chatStreamHandleEvent('c-1', msgDiv, started);
     g.window.chatStreamHandleEvent('c-1', msgDiv, {
@@ -1056,11 +1005,16 @@ describe('chat-stream module', () => {
       payload: { delta: 'The minutes are ready for confirmation.' },
     });
 
+    // Exercise the public replay/live seam with the same message anchor. Text
+    // must be readable immediately; live events expand the replayed flow.
     expect(msgDiv.querySelector('.cs-flow')).toBe(flow);
-    expect(flow.querySelector('.cs-text')!.textContent).toBe('The minutes are ready for confirmation.');
+    expect(body.querySelector('.cs-text')!.textContent).toBe('The minutes are ready for confirmation.');
+    expect(body.style.display).not.toBe('none');
+    expect(flow.dataset.csCompact).toBeUndefined();
+    expect(flow.querySelector('.cs-badge')!.getAttribute('aria-expanded')).toBe('true');
   });
 
-  it('B05 replay-to-live: completion summary toggles, then live events dissolve it and resume the turn', () => {
+  it.each([false, true])('B05 replay-to-live: preserves the user disclosure choice (collapsed=%s)', (collapsed) => {
     const msgDiv = makeEl('div');
     root.appendChild(msgDiv);
     const items = [
@@ -1068,23 +1022,19 @@ describe('chat-stream module', () => {
     ];
     expect(g.window.chatStreamRenderPersisted('c-1', msgDiv, items)).toBe(true);
     const flow = msgDiv.querySelector('.cs-flow')!;
-    const summary = flow.querySelector('.cs-flow-summary')!;
-    expect(flow.dataset.csSummaryCollapsed).toBe('1');
-    (summary.handlers.click!());
-    expect(flow.dataset.csSummaryCollapsed).toBe('0');
-    expect(bodyOf(flow).style.display).not.toBe('none');
-    (summary.handlers.click!());
-    expect(flow.dataset.csSummaryCollapsed).toBe('1');
+    const badge = flow.querySelector('.cs-badge')!;
+    badge.handlers.click!(); // Explicitly expand the historical flow.
+    if (collapsed) badge.handlers.click!(); // Then explicitly collapse it.
 
     g.window.chatStreamHandleEvent('c-1', msgDiv, {
       type: 'chat.item', turnId: 'chosen', itemId: 'reply-1', kind: 'text', status: 'inProgress',
       payload: { delta: 'The minutes are ready for confirmation.' },
     });
-    expect(flow.querySelector('.cs-text')!.textContent).toBe('The minutes are ready for confirmation.');
-    expect(flow.className).toContain('running');
-    expect(flow.querySelector('.cs-flow-summary')).toBeNull();
-    expect(flow.dataset.csSummaryCollapsed).toBeUndefined();
-    expect(flow.querySelector('.cs-segment')!.dataset.csCollapsed).toBe('1');
+    const body = bodyOf(flow);
+    expect(body.querySelector('.cs-text')!.textContent).toBe('The minutes are ready for confirmation.');
+    expect(body.style.display).toBe(collapsed ? 'none' : '');
+    expect(flow.dataset.csCompact).toBeUndefined();
+    expect(badge.getAttribute('aria-expanded')).toBe(String(!collapsed));
   });
 
   it('终态流不被 live 迟到事件复活（csTerminal 保护）', () => {
@@ -1095,13 +1045,14 @@ describe('chat-stream module', () => {
     handle({ type: 'chat.item', turnId: 'T1', itemId: 'i1', kind: 'toolExecution', status: 'completed', payload: { toolName: 'bash', argsSummary: 'ls' } });
     handle({ type: 'chat.turn.completed', turnId: 'T1', status: 'completed', endedAt: '' });
     const before = intervalCalls;
-    const segment = flow.querySelector('.cs-segment')!;
 
+    // 迟到事件（usage 收尾等）复用终态流：不得重启计时。
     handle({ type: 'chat.item', turnId: 'T1', itemId: 'u1', kind: 'usage', status: 'completed', payload: { text: 'tokens' } });
     expect(intervalCalls).toBe(before);
-    expect(segment.querySelector('.cs-seg-label')!.textContent).toBe('已处理');
-    expect(flow.dataset.csSummaryCollapsed).toBe('1');
-    expect(flow.querySelector('.cs-flow-summary')).toBeTruthy();
+    expect(flow.querySelector('.cs-badge-label')!.textContent).toBe('本轮已完成');
+    // live 完成保持过程展开：不再自动缩成徽章。
+    expect(bodyOf(flow).style.display).not.toBe('none');
+    expect(flow.dataset.csCollapsed).toBe('0');
     expect(flow.className).not.toContain('running');
   });
 
@@ -1142,51 +1093,7 @@ describe('chat-stream module', () => {
     expect(card!.innerHTML).not.toContain('cs-interaction-actions');
   });
 
-  it('bash 审批桥接：镜像卡挂同 cid 流，dismiss 撤卡，无流时跳过', () => {
-    const bridge = g.window.chatStreamBridgeBashPermission as (i: unknown) => void;
-    const dismiss = g.window.chatStreamDismissBashPermission as (id: string) => void;
-
-    // 无流：静默跳过不抛错。
-    expect(() => bridge({ request_id: 'bp-1', cid: 'c-9', command: 'rm -rf x' })).not.toThrow();
-
-    handle({ type: 'chat.turn.started', turnId: 'T1', cid: 'c-1', actorId: 'a', startedAt: '' });
-    bridge({
-      request_id: 'bp-1', cid: 'c-1', agent_name: 'coder',
-      command: 'rm -rf dist', reasons: ['dangerous_delete'],
-    });
-    const body = bodyOf(inserts[0].node);
-    const card = body.children.find((c) => (c.dataset as Record<string, string>).csInteraction === 'bp-1');
-    expect(card).toBeTruthy();
-    const detail = card!.children.find((c) => c.className.includes('cs-interaction-detail'));
-    expect(detail!.textContent).toContain('rm -rf dist');
-    const reasons = card!.children.find((c) => c.className.includes('cs-interaction-reasons'));
-    expect(reasons!.textContent).toContain('dangerous_delete');
-    const actions = card!.children.find((c) => c.className.includes('cs-interaction-actions'))!;
-    expect(actions.children).toHaveLength(3);
-
-    dismiss('bp-1');
-    expect(card!.className).toContain('closed');
-  });
-
-  it('bridge 审批镜像：总是允许按钮、回复走 bridge 通道', () => {
-    const replies: Array<[string, unknown]> = [];
-    g.window.cogseed = {
-      invoke: (ch: string, payload: unknown) => { replies.push([ch, payload]); return Promise.resolve({ ok: true }); },
-    };
-    handle({ type: 'chat.turn.started', turnId: 'T1', cid: 'c-1', actorId: 'a', startedAt: '' });
-    const bridge = g.window.chatStreamBridgeBashPermission as (i: unknown, o?: unknown) => void;
-    bridge({ request_id: 'br-1', operation: '外部服务调用 mail.send' }, { source: 'bridge' });
-
-    const body = bodyOf(inserts[0].node);
-    const card = body.children.find((c) => (c.dataset as Record<string, string>).csInteraction === 'br-1');
-    expect(card).toBeTruthy();
-    const actions = card!.children.find((c) => c.className.includes('cs-interaction-actions'))!;
-    const labels = actions.children.map((b) => b.textContent);
-    expect(labels).toContain('总是允许');
-    expect(labels).not.toContain('本任务内允许');
-  });
-
-  it('chatStreamHasPanel 按 cid 判定；历史重建：过程段收起、无运行行、幂等', () => {
+  it('chatStreamHasPanel 按 cid 判定；历史重建：动作行全可见、无运行行、幂等', () => {
     const hasPanel = g.window.chatStreamHasPanel as (c: string) => boolean;
     expect(hasPanel('c-1')).toBe(false);
     handle({ type: 'chat.turn.started', turnId: 'T1', cid: 'c-1', actorId: 'a', startedAt: '' });
@@ -1206,29 +1113,36 @@ describe('chat-stream module', () => {
 
     const flow = msgDiv.children.find((c) => (c.dataset as Record<string, string>).csTurn === 'c-1::hist-1')!;
     expect(flow).toBeTruthy();
+    // 流在消息内部（msgDiv 的子元素）。
     expect(flow.parentNode).toBe(msgDiv);
     expect(flow.className).toContain('done');
-    const segment = flow.querySelector('.cs-segment')!;
-    expect(segment.querySelector('.cs-seg-label')!.textContent).toBe('已处理');
-    expect(segment.dataset.csCollapsed).toBe('1');
-    expect(segment.querySelector('.cs-seg-live')).toBeNull();
-    expect(flow.querySelector('.cs-summary-label')!.textContent).toBe('已完成');
-    expect(flow.dataset.csSummaryCollapsed).toBe('1');
-    expect(bodyOf(flow).style.display).toBe('none');
-    const rows = flow.querySelectorAll('.cs-toolExecution');
+    // 历史流徽章只做收起开关（无计时数据不显示时长）；完成后默认收起
+    // （交互设计 2026-09-08：过程区块折叠成摘要行，点徽章展开回看）。
+    const histBadge = flow.querySelector('.cs-badge')!;
+    expect(histBadge).toBeTruthy();
+    expect(histBadge.querySelector('.cs-badge-elapsed')).toBeNull();
+    expect(histBadge.querySelector('.cs-badge-label')!.textContent).toBe('本轮已完成');
+    const body = bodyOf(flow);
+    expect(body.style.display).toBe('none');
+    expect(flow.dataset.csCollapsed).toBe('1');
+    const rows = body.querySelectorAll('.cs-toolExecution');
     expect(rows).toHaveLength(1);
     expect(rows[0].innerHTML).toContain('ok');
     expect(rows[0].innerHTML).toContain('运行');
     expect(rows[0].innerHTML).toContain('ls');
-    const thinks = flow.querySelectorAll('.cs-row-think');
+    // progress 文本 → 思考行；中间的思考行（后面跟了工具）必须已收行——
+    // 不再挂着 "…" 占位。
+    const thinks = body.children.filter((c) => String(c.className).includes('cs-row-think'));
     expect(thinks).toHaveLength(2);
     expect(thinks[0].dataset.csClosed).toBe('1');
     expect(flow.innerHTML).not.toContain('…');
 
+    // 同 turnId 重建幂等：旧流移除、只留一个。
     render('c-1', msgDiv, items, { actorName: 'agent', turnId: 'hist-1' });
     const flows = msgDiv.children.filter((c) => (c.dataset as Record<string, string>).csTurn === 'c-1::hist-1');
     expect(flows).toHaveLength(1);
 
+    // 空数组/缺父节点返回 false。
     expect(render('c-1', msgDiv, [], {})).toBe(false);
   });
 
@@ -1244,56 +1158,181 @@ describe('chat-stream module', () => {
       { type: 'event', event: { stream: `task.${status}`, data: { code: 'transcript_correction_incomplete' } } },
     ];
     expect(g.window.chatStreamRenderPersisted('c-1', msgDiv, items, { turnId: 'native', finalText: 'Please confirm the existing minutes.' })).toBe(true);
-    const flow = msgDiv.children.find(c => c.dataset.csTurn === 'c-1::native');
-    expect(flow).toBeTruthy();
-    if (status === 'waiting_user') expect(flow!.dataset.csStatus).toBe('waiting_input');
-    else expect(flow!.className).toContain(status === 'completed' ? 'done' : status);
-    expect(flow!.querySelectorAll('.cs-row-think')).toHaveLength(0);
-    if (status === 'completed') expect(flow!.querySelectorAll('.cs-segment')).toHaveLength(0);
-    if (status === 'failed' || status === 'cancelled') {
-      expect(flow!.dataset.csSummaryCollapsed).toBe(status === 'failed' ? '0' : '1');
-      expect(flow!.querySelector('.cs-summary-label')!.textContent)
-        .toContain(status === 'failed' ? '失败' : '已取消');
+    const flow = msgDiv.children.find(c => c.dataset.csTurn === 'c-1::native')!;
+    expect(flow.className).toContain(status === 'completed' ? 'done' : status === 'waiting_user' ? 'waiting_input' : status);
+    if (status === 'completed') expect(flow.querySelector('.cs-badge-label')!.textContent).toBe('本轮已完成');
+    else expect(flow.querySelector('.cs-badge-label')!.textContent).toBe(status === 'failed' ? '运行失败' : status === 'cancelled' ? '本轮已停止' : '等待确认');
+    expect(flow.querySelectorAll('.cs-row-think')).toHaveLength(1);
+  });
+
+  it.each(['failed', 'cancelled', 'waiting_user', 'completed'])('preserves canonical native terminal semantics with and without tools: %s', (status) => {
+    for (const withTools of [false, true]) {
+      const msg = makeEl('div'); root.appendChild(msg);
+      const turnId = `canonical-${status}-${withTools}`;
+      const items = [
+        { type: 'event', event: { stream: 'runtime', data: { kind: 'task.started' } } },
+        ...(withTools ? [{ type: 'event', event: { stream: 'tool', data: { phase: 'end', id: 'read', name: 'read_file', isError: true, error: 'missing file' } } }] : []),
+        { type: 'event', event: { stream: 'runtime', data: { kind: `task.${status}`, error: 'real failure' } } },
+      ];
+      expect(g.window.chatStreamRenderPersisted('c-1', msg, items, { turnId })).toBe(true);
+      const flow = msg.querySelector('.cs-flow');
+      expect(flow?.className).toContain(status === 'waiting_user' ? 'waiting_input' : status === 'completed' ? 'done' : status);
+      if (withTools) expect(flow?.querySelectorAll('.cs-toolExecution')).toHaveLength(1);
     }
   });
 
-  it('消息自身记录为 cancelled（无 turn.completed 条目）：总摘要显示已取消并默认收起，不伪装已完成', () => {
-    const msgDiv = makeEl('div');
-    root.appendChild(msgDiv);
-    const items = [
-      { type: 'chatItem', item: { type: 'chat.item', turnId: 'iv1', itemId: 'iv1:t1', kind: 'toolExecution', status: 'completed', payload: { toolName: 'bash', argsSummary: 'ls' } } },
-    ];
-    expect(g.window.chatStreamRenderPersisted('c-1', msgDiv, items, { turnId: 'iv1', status: 'cancelled' })).toBe(true);
-    const flow = msgDiv.querySelector('.cs-flow')!;
-    expect(flow.querySelector('.cs-summary-label')!.textContent).toBe('已取消');
-    expect(flow.dataset.csSummaryCollapsed).toBe('1');
-    expect(bodyOf(flow).style.display).toBe('none');
+  it('does not merge away an attached native wait event after partial progress', () => {
+    const msg = makeEl('div'); root.appendChild(msg);
+    expect(g.window.chatStreamRenderPersisted('c-1', msg, [
+      { type: 'progress', text: 'partial reply' },
+      { type: 'progress', text: 'Please confirm', event: { stream: 'runtime', data: { kind: 'task.waiting_user' } } },
+    ], { turnId: 'attached-wait' })).toBe(true);
+    expect(msg.querySelector('.cs-flow')?.className).toContain('waiting_input');
   });
 
-  it('消息记录的状态不覆盖条目里已有的权威终态', () => {
-    const msgDiv = makeEl('div');
-    root.appendChild(msgDiv);
-    const items = [
-      { type: 'chatItem', item: { type: 'chat.item', turnId: 'iv2', itemId: 'iv2:t1', kind: 'toolExecution', status: 'completed', payload: { toolName: 'bash', argsSummary: 'ls' } } },
-      { type: 'turn', turn: { type: 'chat.turn.completed', turnId: 'iv2', status: 'completed' } },
-    ];
-    expect(g.window.chatStreamRenderPersisted('c-1', msgDiv, items, { turnId: 'iv2', status: 'cancelled' })).toBe(true);
-    const flow = msgDiv.querySelector('.cs-flow')!;
-    expect(flow.querySelector('.cs-summary-label')!.textContent).toBe('已完成');
+  describe('attached progress with the production formatter', () => {
+    beforeEach(() => { vi.stubGlobal('_formatEventLine', productionProcessFormatter()); });
+    afterEach(() => { vi.unstubAllGlobals(); });
+    const linesOf = (msg: StubEl) => Array.from(msg.querySelectorAll('.stream-process-line')).map(row => row.textContent);
+    const replay = (items: unknown[], finalText = '') => {
+      const msg = makeEl('div'); root.appendChild(msg);
+      msg.dataset.replayConsumed = String(g.window.chatStreamRenderPersisted('c-1', msg, items, { turnId: 'attached-production', finalText }));
+      return msg;
+    };
+
+    it.each(['runtime', 'legacy'])('retains the actual confirmation ask beside a localized %s wait status', shape => {
+      const event = shape === 'runtime' ? { stream: 'runtime', data: { kind: 'task.waiting_user' } }
+        : { stream: 'task.waiting_user', data: { kind: 'task.completed' } };
+      const msg = replay([{ type: 'progress', text: 'Please confirm the selected minutes.', event }]);
+      expect(linesOf(msg)).toContain('Waiting for confirmation');
+      expect(linesOf(msg)).toContain('Please confirm the selected minutes.');
+      expect(msg.querySelector('.cs-flow')?.className).toContain('waiting_input');
+    });
+
+    it('keeps useful partial text, actual failure details, and tool evidence together', () => {
+      const msg = replay([
+        { type: 'event', event: { stream: 'tool', data: { phase: 'end', id: 'bash-1', name: 'bash', isError: true, error: 'missing input' } } },
+        { type: 'progress', text: 'The draft is saved; review section two.', event: { stream: 'runtime', data: { kind: 'task.failed', error: 'connection lost' } } },
+      ]);
+      expect(linesOf(msg)).toContain('The draft is saved; review section two.');
+      expect(linesOf(msg)).toContain('Task failed · connection lost');
+      expect(msg.querySelector('.cs-flow')?.className).toContain('failed');
+      expect(msg.querySelector('.cs-toolExecution')?.innerHTML).toContain('missing input');
+    });
+
+    it('retains meaningful text attached to a tool without losing its error metadata', () => {
+      const msg = replay([{ type: 'progress', text: 'Choose another input file.', event: { stream: 'tool',
+        data: { phase: 'end', id: 'bash-1', name: 'bash', isError: true, error: 'file unavailable' } } }]);
+      expect(linesOf(msg)).toContain('Choose another input file.');
+      expect(msg.querySelector('.cs-toolExecution')?.innerHTML).toContain('file unavailable');
+    });
+
+    it('retains tool-attached text equal to an unpainted formatter label', () => {
+      const ask = 'Please confirm the selected input file.';
+      const text = `bash · progress · ${ask}`;
+      const event = { stream: 'tool', data: { id: 'bash-1', name: 'bash', phase: 'progress',
+        message: ask, arguments: { command: 'inspect input' } } };
+      const before = JSON.stringify(event);
+      expect(g._formatEventLine(event)).toBe(text);
+      const msg = replay([{ type: 'progress', text, event }], text);
+      const tool = msg.querySelector('.cs-toolExecution')!;
+      expect(tool.dataset.csItem).toContain(':tool:bash-1');
+      expect(tool.dataset.csToolStatus).toBe('inProgress');
+      expect(tool.dataset.csArgs).toBe(JSON.stringify(event.data.arguments));
+      expect(tool.innerHTML).toContain('inspect input');
+      expect(tool.innerHTML).not.toContain(ask); // the tool row never paints this label/ask
+      expect(linesOf(msg)).toContain(text);
+      expect(JSON.stringify(event)).toBe(before);
+    });
+
+    it.each(['task.started', 'task.completed'])('keeps meaningful attached text even for %s boundary events', kind => {
+      const msg = replay([{ type: 'progress', text: 'Keep this boundary note.', event: { stream: 'runtime', data: { kind } } }]);
+      expect(linesOf(msg)).toContain('Keep this boundary note.');
+    });
+
+    it('deduplicates only exactly repeated presentation labels, preserving unproven ordinary and CLI progress', () => {
+      const equal = replay([{ type: 'progress', text: 'Waiting for confirmation',
+        event: { stream: 'runtime', data: { kind: 'task.waiting_user' } } }]);
+      expect(linesOf(equal).filter(text => text === 'Waiting for confirmation')).toHaveLength(1);
+      for (const event of [{ stream: 'usage', data: {} }, { stream: 'cli', data: { type: 'raw-line' } }]) {
+        const msg = replay([{ type: 'progress', text: 'ordinary status must remain', event }], 'ordinary status must remain');
+        expect(linesOf(msg)).toContain('ordinary status must remain');
+      }
+    });
+
+    it.each([
+      ['<context-patch>{"facts_add":["INTERNAL"]}</context-patch>Useful partial reply', 'Useful partial reply'],
+      ['<agent-result status="waiting_input" />Please confirm.', 'Please confirm.'],
+      ['<commander-result status="failed">Useful failure note</commander-result>', 'Useful failure note'],
+      ['<CONTEXT-PATCH>{"private":"INTERNAL"}</CONTEXT-PATCH><agent-result status="completed"/>Visible reply', 'Visible reply'],
+      ['A useful note<context-patch>{"private":"INTERNAL"}', 'A useful note'],
+      ['A useful note<commander-result status="failed"', 'A useful note'],
+    ])('filters protocol material from attached text before fallback: %s', (raw, expected) => {
+      const msg = replay([{ type: 'progress', text: raw, event: { stream: 'usage', data: {} } }]);
+      expect(linesOf(msg)).toEqual([expected]);
+      expect(linesOf(msg).join(' ')).not.toMatch(/INTERNAL|<\/?(?:context-patch|agent-result|commander-result)/i);
+    });
+
+    it('filters attached text even when a localized status is available', () => {
+      const msg = replay([{ type: 'progress', text: '<context-patch>{"private":"INTERNAL"}</context-patch><agent-result status="waiting_input"/>Please confirm the draft.',
+        event: { stream: 'runtime', data: { kind: 'task.waiting_user' } } }]);
+      expect(linesOf(msg)).toEqual(['Waiting for confirmation', 'Please confirm the draft.']);
+    });
+
+    it.each([
+      '<context-patch>{"private":"INTERNAL"}</context-patch>',
+      '<context-patch>{"private":"INTERNAL"}',
+      '<agent-result status="completed" />',
+      '<commander-result status="failed"',
+    ])('does not display a control-only attached record: %s', text => {
+      const msg = replay([{ type: 'progress', text, event: { stream: 'usage', data: {} } }]);
+      expect(linesOf(msg)).toEqual([]);
+      expect(msg.dataset.replayConsumed).toBe('true'); // no fallback to the unfiltered legacy rail
+    });
+
+    it.each([
+      'The agent-result status and context-patch terminology need review.',
+      '<context-patches>ordinary example</context-patches>',
+      '<agent-results>ordinary example</agent-results>',
+      '<commander-results>ordinary example</commander-results>',
+    ])('preserves meaningful protocol look-alikes: %s', text => {
+      const msg = replay([{ type: 'progress', text, event: { stream: 'usage', data: {} } }]);
+      expect(linesOf(msg)).toEqual([text]);
+    });
   });
 
-  it('历史重建（新格式）：chatItem/turn 重放，过程段按序列出、正文段不重复渲染', () => {
+  it('consumes a canonical native start-only history without falling back to the old process rail', () => {
+    const msg = makeEl('div'); root.appendChild(msg);
+    expect(g.window.chatStreamRenderPersisted('c-1', msg, [
+      { type: 'event', event: { stream: 'runtime', data: { kind: 'task.started' } } },
+    ], { turnId: 'native-start-only', finalText: '验收1128：42' })).toBe(true);
+    expect(msg.querySelectorAll('.cs-row-think')).toHaveLength(0);
+  });
+
+  it('retains ordinary progress even when it equals the final reply', () => {
+    const msg = makeEl('div'); root.appendChild(msg);
+    expect(g.window.chatStreamRenderPersisted('c-1', msg, [{ type: 'progress', text: 'ordinary progress' }],
+      { turnId: 'ordinary', finalText: 'ordinary progress' })).toBe(true);
+    expect(msg.querySelectorAll('.cs-row-think')).toHaveLength(1);
+  });
+
+  it('历史重建（新格式）：chatItem/turn 重放含权威计时，正文段与老条目不重复渲染', () => {
     const render = g.window.chatStreamRenderPersisted as (c: string, m: unknown, i: unknown, o?: unknown) => boolean;
     const msgDiv = makeEl('div');
     root.appendChild(msgDiv);
     const t0 = 1700000000000;
     const items = [
       { type: 'chatItem', item: { type: 'chat.turn.started', turnId: 'nt1', cid: 'c-2', actorId: 'a', startedAt: new Date(t0).toISOString() } },
+      // 老格式混排条目应被新格式路径忽略（不是回退渲染，是跳过）。
       { type: 'progress', text: '老格式混排不渲染' },
       { type: 'chatItem', item: { type: 'chat.item', turnId: 'nt1', itemId: 'nt1:tool:1', kind: 'toolExecution', status: 'completed', payload: { toolName: 'bash', argsSummary: 'npm test', output: 'done', timing: { startedAtMs: t0, completedAtMs: t0 + 1500 } } } },
+      // 中间正文段（被后续 item 截断的 completed 整段）：消息体只有最终
+      // 段，这些段落必须渲染进历史面板，否则展开永远缺 AI 中间输出。
       { type: 'chatItem', item: { type: 'chat.item', turnId: 'nt1', itemId: 'nt1:text:0', kind: 'text', status: 'completed', payload: { delta: '中间正文应在历史流' } } },
+      // 最终段/增量条目（inProgress）：历史重建跳过（终稿已在消息体，防重复）。
       { type: 'chatItem', item: { type: 'chat.item', turnId: 'nt1', itemId: 'nt1:text:1', kind: 'text', status: 'inProgress', payload: { delta: '正文不应出现在历史流' } } },
       { type: 'turn', turn: { type: 'chat.turn.completed', turnId: 'nt1', status: 'completed', durationMs: 2600, endedAt: new Date(t0 + 2600).toISOString() } },
+      // 幻影第二回合（修复前写入的脏数据）：重放必须收编进同一时间线。
       { type: 'chatItem', item: { type: 'chat.turn.started', turnId: 'ph-x', cid: 'c-2', actorId: 'a', startedAt: new Date(t0 + 3000).toISOString() } },
       { type: 'chatItem', item: { type: 'chat.item', turnId: 'ph-x', itemId: 'ph-x:tool:9', kind: 'toolExecution', status: 'completed', payload: { toolName: 'web_search', output: 'ok' } } },
       { type: 'turn', turn: { type: 'chat.turn.completed', turnId: 'ph-x', status: 'completed', durationMs: 1000, endedAt: new Date(t0 + 4000).toISOString() } },
@@ -1305,33 +1344,42 @@ describe('chat-stream module', () => {
     expect(flow.parentNode).toBe(msgDiv);
     expect(flow.className).toContain('done');
 
-    const rows = flow.querySelectorAll('.cs-toolExecution');
+    const body = bodyOf(flow);
+    const rows = body.querySelectorAll('.cs-toolExecution');
     expect(rows).toHaveLength(2);
     expect(rows[0].innerHTML).toContain('done');
     expect(rows[0].innerHTML).toContain('npm test');
+    // 工具行不再显示耗时（2026-09-11 需求变更：本地 CLI 毫秒级耗时信息
+    // 量低），行内只有目标与展开区；徽章仍显示整段总耗时与工具数 2。
     expect(rows[0].innerHTML).not.toContain('cs-dur');
+    expect(rows[0].innerHTML).not.toContain('1 秒');
     expect(rows[1].innerHTML).toContain('搜索');
     expect(rows[1].innerHTML).toContain('ok');
-    const segments = flow.querySelectorAll('.cs-segment');
-    expect(segments.length).toBeGreaterThanOrEqual(2);
-    for (const seg of Array.from(segments)) {
-      expect(seg.dataset.csCollapsed).toBe('1');
-      expect(seg.querySelector('.cs-seg-elapsed')!.textContent).toBe('');
-    }
-    expect(flow.dataset.csSummaryCollapsed).toBe('1');
-    expect(flow.querySelector('.cs-summary-dur')!.textContent).toBe('4s');
-    const textRows = flow.querySelectorAll('.cs-text');
+    const badge = flow.querySelector('.cs-badge')!;
+    expect(badge).toBeTruthy();
+    const elapsed = badge.querySelector('.cs-badge-elapsed')!;
+    expect(elapsed).toBeTruthy();
+    // 整秒计数（任务耗时 2026-09-09 修订：去小数位）。
+    expect(elapsed.textContent).toContain('4 秒');
+    const tools = badge.querySelector('.cs-badge-tools')!;
+    expect(tools).toBeTruthy();
+    expect(tools.textContent).toContain('2');
+    // 中间正文段进入历史流（stub 的 innerHTML 非递归，按子元素断言）；
+    // 最终段（inProgress）与老格式混排不进入。
+    const textRows = body.children.filter((c) => c.className.includes('cs-text'));
     expect(textRows).toHaveLength(1);
     expect(textRows[0].textContent).toContain('中间正文应在历史流');
     expect(flow.innerHTML).not.toContain('正文不应出现在历史流');
     expect(flow.innerHTML).not.toContain('老格式混排');
+    expect(textRows[0].textContent).not.toContain('正文不应出现在历史流');
 
+    // 同 turnId 重建幂等。
     render('c-2', msgDiv, items, { actorName: 'agent' });
     const flows = msgDiv.children.filter((c) => (c.dataset as Record<string, string>).csTurn === 'nt1');
     expect(flows).toHaveLength(1);
   });
 
-  it('历史重放没有 turn.completed：不编造过程段用时', () => {
+  it('历史重放没有 turn.completed 时用消息 metrics 显示整轮耗时', () => {
     const render = g.window.chatStreamRenderPersisted as (c: string, m: unknown, i: unknown, o?: unknown) => boolean;
     const msgDiv = makeEl('div');
     root.appendChild(msgDiv);
@@ -1342,17 +1390,23 @@ describe('chat-stream module', () => {
     ];
     expect(render('c-4', msgDiv, items, {
       actorName: 'agent',
-      metrics: { startedAt: t0, firstTokenAt: t0 + 53_000, completedAt: t0 + 61_000 },
+      metrics: {
+        startedAt: t0,
+        firstTokenAt: t0 + 53_000,
+        completedAt: t0 + 61_000,
+        usage: { inputTokens: 4_948, outputTokens: 9_341, cacheReadTokens: 98_816 },
+        toolCalls: 1,
+      },
     })).toBe(true);
     const flow = msgDiv.children.find((c) => (c.dataset as Record<string, string>).csTurn === 'mt1')!;
     expect(flow).toBeTruthy();
-    expect(flow.querySelectorAll('.cs-segment')).toHaveLength(1);
-    expect(flow.querySelector('.cs-seg-elapsed')!.textContent).toBe('');
-    expect(flow.querySelector('.cs-summary-dur')!.textContent).toBe('1m1s');
-    expect(flow.dataset.csSummaryCollapsed).toBe('1');
+    const elapsed = flow.querySelector('.cs-badge-elapsed')!;
+    expect(elapsed).toBeTruthy();
+    expect(elapsed.textContent).toContain('整轮');
+    expect(elapsed.textContent).toContain('1 分 1 秒');
   });
 
-  it('多回合各自建过程段，互不移交；消息头不挂徽章', () => {
+  it('同消息头多回合：新徽章收编旧徽章（移入各自流体并折叠），消息头只留一枚', () => {
     const handle = g.window.chatStreamHandleEvent as (c: string, m: unknown, e: unknown) => void;
     const msgDiv = makeEl('div');
     root.appendChild(msgDiv);
@@ -1360,115 +1414,34 @@ describe('chat-stream module', () => {
     header.className = 'chat-msg-header';
     msgDiv.appendChild(header);
 
+    // 回合 1：started → tool 行（流保持运行态，徽章在消息头）。
     handle('c-3', msgDiv, { type: 'chat.turn.started', turnId: 'ph1', cid: 'c-3', actorId: 'a', startedAt: '' });
     handle('c-3', msgDiv, { type: 'chat.item', turnId: 'ph1', itemId: 'ph1:tool:1', kind: 'toolExecution', status: 'inProgress', payload: { toolName: 'bash' } });
     const flow1 = msgDiv.children.find((c) => (c.dataset as Record<string, string>).csTurn === 'ph1')!;
     expect(flow1).toBeTruthy();
-    expect(flow1.querySelector('.cs-segment')).toBeTruthy();
+    expect(header.querySelectorAll('.cs-badge').length).toBe(1);
 
+    // 回合 2（幻影/后续回合）：同头新建流 → 旧徽章被收编进旧流体，消息头只留新徽章。
     handle('c-3', msgDiv, { type: 'chat.turn.started', turnId: 'ph2', cid: 'c-3', actorId: 'a', startedAt: '' });
     const flow2 = msgDiv.children.find((c) => (c.dataset as Record<string, string>).csTurn === 'ph2')!;
     expect(flow2).toBeTruthy();
-    expect(header.querySelector('.cs-badge')).toBeNull();
-    expect(flow1.dataset.csSuperseded).toBeUndefined();
-    expect(flow1.querySelector('.cs-seg-label')!.textContent).toBe('正在执行中');
-    const keptRows = flow1.querySelectorAll('.cs-toolExecution') as unknown as Array<{ innerHTML: string }>;
+    expect(header.querySelectorAll('.cs-badge').length).toBe(1);
+    expect(flow1.dataset.csSuperseded).toBe('1');
+    // 旧徽章移入旧流体的 cs-badge-row，仍可点击开合。
+    const movedRow = flow1.querySelector('.cs-badge-row')!;
+    expect(movedRow).toBeTruthy();
+    expect(movedRow.querySelector('.cs-badge')).toBeTruthy();
+    // 旧流体被折叠（body 隐藏），过程行保留不丢。
+    expect(flow1.querySelector('.cs-flow-body')!.style.display).toBe('none');
+    // 过程行保留（折叠只是隐藏，不删行）：动词「运行」可查。
+    const keptRows = flow1.querySelector('.cs-flow-body')!.querySelectorAll('.cs-toolExecution') as unknown as Array<{ className: string; innerHTML: string }>;
     expect(keptRows).toHaveLength(1);
     expect(keptRows[0].innerHTML).toContain('运行');
   });
 
-  it('完成态总摘要：默认收起；展开先出分段摘要行，再逐段、逐行点开', () => {
-    handle({ type: 'chat.turn.started', turnId: 'TM', cid: 'c-1', actorId: 'a', startedAt: '2026-11-30T10:00:00.000Z' });
-    handle({ type: 'chat.item', turnId: 'TM', itemId: 'TM:r1', kind: 'reasoning', status: 'completed', payload: { text: '先核对' } });
-    handle({ type: 'chat.item', turnId: 'TM', itemId: 'TM:t1', kind: 'toolExecution', status: 'completed', payload: { toolName: 'bash', argsSummary: 'ls', output: 'ok' } });
-    handle({ type: 'chat.item', turnId: 'TM', itemId: 'TM:x1', kind: 'text', status: 'completed', payload: { delta: '中间叙述。' } });
-    expect(inserts[0].node.querySelector('.cs-flow-summary')).toBeNull();
-    handle({ type: 'chat.turn.completed', turnId: 'TM', status: 'completed', endedAt: '2026-11-30T10:03:28.000Z' });
-    const flow = inserts[0].node;
-    const body = bodyOf(flow);
-    const summary = flow.querySelector('.cs-flow-summary')!;
-    expect(summary.querySelector('.cs-summary-label')!.textContent).toBe('已完成');
-    expect(summary.querySelector('.cs-summary-dur')!.textContent).toBe('3m28s');
-    expect(summary.getAttribute('aria-expanded')).toBe('false');
-    expect(flow.dataset.csSummaryMode).toBe('1');
-    expect(body.style.display).toBe('none');
-
-    (summary.handlers.click!)();
-    expect(flow.dataset.csSummaryCollapsed).toBe('0');
-    expect(summary.getAttribute('aria-expanded')).toBe('true');
-    expect(body.style.display).not.toBe('none');
-    const segment = flow.querySelector('.cs-segment')!;
-    const segHead = segment.querySelector('.cs-segment-head')!;
-    const segRows = segment.querySelector('.cs-segment-body')!;
-    const tool = flow.querySelector('[data-cs-item="TM:t1"]')!;
-    expect(segment.dataset.csCollapsed).toBe('1');
-    expect(segRows.style.display).toBe('none');
-    expect(tool).toBeTruthy();
-
-    (segHead.handlers.click!)();
-    expect(segment.dataset.csCollapsed).toBe('0');
-    expect(segRows.style.display).not.toBe('none');
-    expect(tool.classList.contains('cs-open')).toBe(false);
-    (tool.handlers.click!)();
-    expect(tool.classList.contains('cs-open')).toBe(true);
-
-    (summary.handlers.click!)();
-    expect(flow.dataset.csSummaryCollapsed).toBe('1');
-    expect(body.style.display).toBe('none');
-  });
-
-  it('总摘要挂在消息头：紧跟 agent 名字之后，不在过程区里', () => {
-    const headerMsg = makeEl('div');
-    const header = makeEl('div');
-    header.className = 'chat-msg-header';
-    const name = makeEl('span');
-    name.className = 'chat-msg-from';
-    name.textContent = 'cogseed';
-    const time = makeEl('span');
-    time.className = 'chat-msg-time';
-    time.textContent = '2026-11-30 15:57';
-    header.appendChild(name);
-    header.appendChild(time);
-    headerMsg.appendChild(header);
-    const bubble = makeEl('div');
-    bubble.className = 'chat-bubble';
-    headerMsg.appendChild(bubble);
-    root.appendChild(headerMsg);
-
-    g.window.chatStreamHandleEvent('c-1', headerMsg, { type: 'chat.turn.started', turnId: 'TH', cid: 'c-1', actorId: 'a', startedAt: '2026-11-30T10:00:00.000Z' });
-    g.window.chatStreamHandleEvent('c-1', headerMsg, { type: 'chat.item', turnId: 'TH', itemId: 'TH:t1', kind: 'toolExecution', status: 'completed', payload: { toolName: 'bash', argsSummary: 'ls' } });
-    g.window.chatStreamHandleEvent('c-1', headerMsg, { type: 'chat.turn.completed', turnId: 'TH', status: 'completed', endedAt: '2026-11-30T10:00:05.000Z' });
-    const flow = headerMsg.children.find((c) => String(c.className).includes('cs-flow'))!;
-    const summary = header.querySelector('.cs-flow-summary')!;
-    expect(summary).toBeTruthy();
-    expect(flow.querySelector('.cs-flow-summary')).toBeNull();
-    const kids = header.children;
-    expect(kids[kids.indexOf(name) + 1]).toBe(summary);
-    expect(summary.querySelector('.cs-summary-label')!.textContent).toBe('已完成');
-    expect(summary.querySelector('.cs-summary-dur')!.textContent).toBe('5s');
-    expect(summary.dataset.csCollapsed).toBe('1');
-    (summary.handlers.click!)();
-    expect(flow.dataset.csSummaryCollapsed).toBe('0');
-    expect(summary.dataset.csCollapsed).toBe('0');
-    expect(bodyOf(flow).style.display).not.toBe('none');
-  });
-
-  it('完成收起后审批卡到达：总摘要自动展开，卡直接可见', () => {
-    handle({ type: 'chat.turn.started', turnId: 'TQ', cid: 'c-1', actorId: 'a', startedAt: '' });
-    handle({ type: 'chat.item', turnId: 'TQ', itemId: 'TQ:t1', kind: 'toolExecution', status: 'completed', payload: { toolName: 'bash', argsSummary: 'ls' } });
-    handle({ type: 'chat.turn.completed', turnId: 'TQ', status: 'completed', endedAt: '' });
-    const flow = inserts[0].node;
-    expect(flow.dataset.csSummaryCollapsed).toBe('1');
-
-    handle({ type: 'chat.interaction.requested', turnId: 'TQ', interactionId: 'ix-2', kind: 'question', prompt: '继续？', timeoutMs: 30000 });
-    expect(flow.dataset.csSummaryCollapsed).toBe('0');
-    expect(bodyOf(flow).style.display).not.toBe('none');
-    expect(flow.querySelector('[data-cs-interaction="ix-2"]')).toBeTruthy();
-  });
-
   // ── 过程折叠第二刀（2026-10-13）：归属 + 默认折叠 + 移交终态化 ──────────
 
-  it('worker 回合：过程段摘要行写明归属且默认折叠，点击展开可见步骤', () => {
+  it('worker 回合：折叠条写明归属且默认折叠，点击展开可见步骤（需求 B/断言 2、3）', () => {
     const handleW = g.window.chatStreamHandleEvent as (c: string, m: unknown, e: unknown, o?: unknown) => void;
     const workerAnchor = makeEl('div');
     root.appendChild(workerAnchor);
@@ -1483,56 +1456,60 @@ describe('chat-stream module', () => {
     const flow = workerAnchor.children.find((c) => (c.dataset as Record<string, string>).csTurn === 'TW')!;
     expect(flow).toBeTruthy();
     expect(flow.dataset.csActor).toBe('w1');
-    expect(header.querySelector('.cs-badge')).toBeNull();
-    const segment = flow.querySelector('.cs-segment')!;
-    expect(segment.querySelector('.cs-seg-owner')!.textContent).toBe('内容创作Agent 的执行过程');
-    expect(segment.dataset.csCollapsed).toBe('1');
-    expect(segment.querySelector('.cs-segment-body')!.style.display).toBe('none');
-    const head = segment.querySelector('.cs-segment-head')!;
-    expect(head.getAttribute('aria-expanded')).toBe('false');
-    (head.handlers.click!)();
-    expect(segment.querySelector('.cs-segment-body')!.style.display).not.toBe('none');
-    expect(segment.dataset.csCollapsed).toBe('0');
-    const rows = flow.querySelectorAll('.cs-toolExecution') as unknown as Array<{ innerHTML: string }>;
+    const badge = header.querySelector('.cs-badge')!;
+    // 归属标题：折叠条写明是「谁」的执行过程，不再是无人称的「工作中」。
+    expect(badge.querySelector('.cs-badge-owner')!.textContent).toBe('内容创作Agent 的执行过程');
+    // 默认折叠：页面高度不因 worker 过程增长。
+    expect(flow.dataset.csCollapsed).toBe('1');
+    expect(flow.querySelector('.cs-flow-body')!.style.display).toBe('none');
+    expect(badge.getAttribute('aria-expanded')).toBe('false');
+    // 点击展开 → 可见该 actor 的步骤；再点折叠。
+    (badge.handlers.click!)();
+    expect(flow.querySelector('.cs-flow-body')!.style.display).not.toBe('none');
+    expect(flow.dataset.csCollapsed).toBe('0');
+    const rows = flow.querySelector('.cs-flow-body')!.querySelectorAll('.cs-toolExecution') as unknown as Array<{ innerHTML: string }>;
     expect(rows).toHaveLength(1);
-    (head.handlers.click!)();
-    expect(segment.dataset.csCollapsed).toBe('1');
+    (badge.handlers.click!)();
+    expect(flow.dataset.csCollapsed).toBe('1');
   });
 
-  it('主 Agent 运行中默认展示完整过程：过程段展开、无折叠态', () => {
+  it('主 Agent 运行中默认展示完整过程：思考与工具行不收起', () => {
     const handleW = g.window.chatStreamHandleEvent as (c: string, m: unknown, e: unknown, o?: unknown) => void;
     handleW('c-1', anchor, { type: 'chat.turn.started', turnId: 'TC', cid: 'c-1', actorId: 'commander', startedAt: '' },
       { actorId: 'commander', actorName: 'cogseed', collapseByDefault: false });
     handleW('c-1', anchor, { type: 'chat.item', turnId: 'TC', itemId: 'TC:reason:1', kind: 'reasoning', status: 'inProgress', payload: { delta: '先核对候选' } });
     handleW('c-1', anchor, { type: 'chat.item', turnId: 'TC', itemId: 'TC:tool:1', kind: 'toolExecution', status: 'completed', payload: { toolName: 'bash', argsSummary: 'ls' } });
     const flow = inserts[0].node;
-    const segment = flow.querySelector('.cs-segment')!;
-    expect(segment.dataset.csCollapsed).toBe('0');
-    expect(segment.querySelector('.cs-segment-body')!.style.display).not.toBe('none');
-    expect(flow.querySelectorAll('.cs-row-think')).toHaveLength(1);
-    expect(flow.querySelectorAll('.cs-toolExecution')).toHaveLength(1);
+    // 主 Agent 不整块折叠，也不进入紧凑态：思考与工具行全程可见。
+    expect(flow.querySelector('.cs-flow-body')!.style.display).not.toBe('none');
+    expect(flow.dataset.csCompact).toBeUndefined();
+    expect(flow.querySelector('.cs-badge')!.getAttribute('aria-expanded')).toBe('true');
+    expect(flow.querySelector('.cs-flow-body')!.querySelectorAll('.cs-row-think')).toHaveLength(1);
+    expect(flow.querySelector('.cs-flow-body')!.querySelectorAll('.cs-toolExecution')).toHaveLength(1);
   });
 
-  it('话权交给 agent 后交出方立即终态化：去运行态、过程段折叠为「已移交」', () => {
+  it('话权交给 agent 后交出方立即终态化：去运行态/去计时/折叠为「已移交」（需求 A/断言 1）', () => {
     const handleW = g.window.chatStreamHandleEvent as (c: string, m: unknown, e: unknown, o?: unknown) => void;
     handleW('c-1', anchor, { type: 'chat.turn.started', turnId: 'TC', cid: 'c-1', actorId: 'commander', startedAt: '' },
       { actorId: 'commander', actorName: 'cogseed' });
     handleW('c-1', anchor, { type: 'chat.item', turnId: 'TC', itemId: 'TC:tool:1', kind: 'toolExecution', status: 'completed', payload: { toolName: 'bash', argsSummary: 'ls' } });
     const cmdFlow = inserts[0].node;
     expect(cmdFlow.className).toContain('running');
-    const segment = cmdFlow.querySelector('.cs-segment')!;
 
     (g.window.chatStreamYieldFloor as (c: string, f: string) => void)('c-1', 'w1');
 
     expect(cmdFlow.className).not.toContain('running');
     expect(cmdFlow.dataset.csHandedOff).toBe('1');
-    expect(segment.querySelector('.cs-seg-label')!.textContent).toBe('已移交');
-    expect(segment.dataset.csCollapsed).toBe('1');
+    const badge = cmdFlow.querySelector('.cs-badge')!;
+    expect(badge.querySelector('.cs-badge-label')!.textContent).toBe('已移交');
+    // 计时停：ticker 不再存活（stub setInterval 返回 0，用折叠态与文案判定）。
+    expect(cmdFlow.dataset.csCollapsed).toBe('1');
+    // loading 指示随运行态撤除。
     expect(cmdFlow.querySelector('.cs-loading')).toBeNull();
-
+    // 移交后到达的迟到 item 不复活运行态（只有真正在跑的 actor 是活动元素）。
     handleW('c-1', anchor, { type: 'chat.item', turnId: 'TC', itemId: 'TC:tool:2', kind: 'toolExecution', status: 'completed', payload: { toolName: 'bash', argsSummary: 'ls -la' } });
     expect(cmdFlow.className).not.toContain('running');
-    expect(segment.querySelector('.cs-seg-label')!.textContent).toBe('已移交');
+    expect(badge.querySelector('.cs-badge-label')!.textContent).toBe('已移交');
   });
 
   it('移交终态化只作用于非新话权方，且重复调用幂等', () => {
@@ -1553,7 +1530,7 @@ describe('chat-stream module', () => {
     expect(workerFlow.dataset.csHandedOff).toBeUndefined();
   });
 
-  it('折叠态也看得出「在跑」：摘要行常显旋转指示，终态才移除', () => {
+  it('折叠态也看得出「在跑」：徽章常显旋转指示，终态/移交才移除（真机 2026-10-14）', () => {
     const handleW = g.window.chatStreamHandleEvent as (c: string, m: unknown, e: unknown, o?: unknown) => void;
     const workerAnchor = makeEl('div');
     root.appendChild(workerAnchor);
@@ -1563,40 +1540,38 @@ describe('chat-stream module', () => {
 
     handleW('c-1', workerAnchor, { type: 'chat.turn.started', turnId: 'TW', cid: 'c-1', actorId: 'w1', startedAt: '' },
       { actorId: 'w1', actorName: '内容创作Agent', collapseByDefault: true });
-    handleW('c-1', workerAnchor, { type: 'chat.item', turnId: 'TW', itemId: 'TW:t0', kind: 'toolExecution', status: 'inProgress', payload: { toolName: 'bash', argsSummary: 'ls' } });
     const flow = workerAnchor.children.find((c) => (c.dataset as Record<string, string>).csTurn === 'TW')!;
-    const segment = flow.querySelector('.cs-segment')!;
-    expect(segment.dataset.csCollapsed).toBe('1');
-    expect(segment.querySelector('.cs-seg-live')).toBeTruthy();
-    expect(segment.querySelector('.cs-seg-live')!.innerHTML).toContain('cs-loading-spinner');
+    const badge = header.querySelector('.cs-badge')!;
+    // 折叠：过程区不可见；但徽章上的运行指示必须还在，否则用户看不到任何"在跑"的证据。
+    expect(flow.dataset.csCollapsed).toBe('1');
+    expect(flow.querySelector('.cs-flow-body')!.style.display).toBe('none');
+    expect(badge.querySelector('.cs-badge-live')).toBeTruthy();
+    // stub 不解析 innerHTML，按标记断言（同既有「加载中指示」用例）。
+    expect(badge.querySelector('.cs-badge-live')!.innerHTML).toContain('cs-loading-spinner');
 
+    // 终态：指示移除、徽章定格。
+    handleW('c-1', workerAnchor, { type: 'chat.item', turnId: 'TW', itemId: 'TW:t1', kind: 'toolExecution', status: 'completed', payload: { toolName: 'bash', argsSummary: 'ls' } });
     handleW('c-1', workerAnchor, { type: 'chat.turn.completed', turnId: 'TW', status: 'completed', endedAt: '' });
-    expect(segment.querySelector('.cs-seg-live')).toBeNull();
-    expect(segment.querySelector('.cs-seg-label')!.textContent).toBe('已处理');
+    expect(badge.querySelector('.cs-badge-live')).toBeNull();
+    expect(badge.querySelector('.cs-badge-label')!.textContent).toBe('本轮已完成');
   });
 
-  it('移交冻结时移除运行指示，话权回来由新过程段承接', () => {
+  it('移交冻结时移除运行指示，话权回来再恢复', () => {
     const handleW = g.window.chatStreamHandleEvent as (c: string, m: unknown, e: unknown, o?: unknown) => void;
     const yieldFloor = g.window.chatStreamYieldFloor as (c: string, f: string) => void;
     handleW('c-1', anchor, { type: 'chat.turn.started', turnId: 'TC', cid: 'c-1', actorId: 'commander', startedAt: '' }, { actorId: 'commander' });
     const cmdFlow = inserts[0].node;
-    handleW('c-1', anchor, { type: 'chat.item', turnId: 'TC', itemId: 'TC:t1', kind: 'toolExecution', status: 'completed', payload: { toolName: 'bash', argsSummary: 'ls' } }, { actorId: 'commander' });
-    const first = cmdFlow.querySelector('.cs-segment')!;
-    expect(first.querySelector('.cs-seg-live')).toBeTruthy();
+    const badge = cmdFlow.querySelector('.cs-badge')!;
+    expect(badge.querySelector('.cs-badge-live')).toBeTruthy();
 
     yieldFloor('c-1', 'w1');
-    expect(first.querySelector('.cs-seg-live')).toBeNull();
-    expect(first.querySelector('.cs-seg-label')!.textContent).toBe('已移交');
+    expect(badge.querySelector('.cs-badge-live')).toBeNull();
 
     handleW('c-1', anchor, { type: 'chat.item', turnId: 'TC', itemId: 'TC:t2', kind: 'toolExecution', status: 'completed', payload: { toolName: 'bash', argsSummary: 'pwd' } }, { actorId: 'commander', floorActor: 'commander' });
-    const segs = cmdFlow.querySelectorAll('.cs-segment');
-    const last = segs[segs.length - 1];
-    expect(last).not.toBe(first);
-    expect(last.querySelector('.cs-seg-live')).toBeTruthy();
-    expect(last.querySelector('.cs-seg-label')!.textContent).toBe('正在执行中');
+    expect(badge.querySelector('.cs-badge-live')).toBeTruthy();
   });
 
-  it('历史重放的终态过程段没有运行指示（不编造「在跑」）', () => {
+  it('历史重放的终态徽章没有运行指示（不编造「在跑」）', () => {
     const render = g.window.chatStreamRenderPersisted as (c: string, m: unknown, i: unknown, o?: unknown) => boolean;
     const msgDiv = makeEl('div');
     root.appendChild(msgDiv);
@@ -1605,114 +1580,26 @@ describe('chat-stream module', () => {
       { type: 'turn', turn: { type: 'chat.turn.completed', turnId: 'H1', status: 'completed', endedAt: '' } },
       { type: 'chatItem', item: { type: 'chat.item', turnId: 'H1', itemId: 'H1:t1', kind: 'toolExecution', status: 'completed', payload: { toolName: 'bash', argsSummary: 'ls' } } },
     ], {});
-    const segment = msgDiv.querySelector('.cs-segment');
-    expect(segment).toBeTruthy();
-    expect(segment!.querySelector('.cs-seg-live')).toBeNull();
-    expect(segment!.querySelector('.cs-seg-label')!.textContent).toBe('已处理');
+    const badge = msgDiv.querySelector('.cs-badge');
+    expect(badge).toBeTruthy();
+    expect(badge!.querySelector('.cs-badge-live')).toBeNull();
   });
 
-  it('话权回到交出方：撤销「已移交」冻结，新过程段承接运行指示', () => {
-    const handleW = g.window.chatStreamHandleEvent as (c: string, m: unknown, e: unknown, o?: unknown) => void;
+  it('话权回到交出方：撤销「已移交」冻结并恢复运行态（运行指示 = 持有 floor）', () => {    const handleW = g.window.chatStreamHandleEvent as (c: string, m: unknown, e: unknown, o?: unknown) => void;
     handleW('c-1', anchor, { type: 'chat.turn.started', turnId: 'TC', cid: 'c-1', actorId: 'commander', startedAt: '' }, { actorId: 'commander' });
     handleW('c-1', anchor, { type: 'chat.item', turnId: 'TC', itemId: 'TC:tool:1', kind: 'toolExecution', status: 'completed', payload: { toolName: 'bash', argsSummary: 'ls' } }, { floorActor: 'w1' });
     const cmdFlow = inserts[0].node;
     (g.window.chatStreamYieldFloor as (c: string, f: string) => void)('c-1', 'w1');
     expect(cmdFlow.dataset.csHandedOff).toBe('1');
-    expect(cmdFlow.querySelector('.cs-seg-label')!.textContent).toBe('已移交');
+    const badge = cmdFlow.querySelector('.cs-badge')!;
+    expect(badge.querySelector('.cs-badge-label')!.textContent).toBe('已移交');
 
+    // 工人结束、话权回到 commander，它继续产出 → 恢复运行态与计时。
     handleW('c-1', anchor, { type: 'chat.item', turnId: 'TC', itemId: 'TC:tool:2', kind: 'toolExecution', status: 'completed', payload: { toolName: 'bash', argsSummary: 'pwd' } }, { actorId: 'commander', floorActor: 'commander' });
     expect(cmdFlow.dataset.csHandedOff).toBeUndefined();
     expect(cmdFlow.className).toContain('running');
     expect(cmdFlow.querySelector('.cs-loading')).toBeNull();
-    const segs = cmdFlow.querySelectorAll('.cs-segment');
-    const last = segs[segs.length - 1];
-    expect(last.querySelector('.cs-seg-label')!.textContent).toBe('正在执行中');
-  });
-
-  it('模型发言触发上一段自动折叠，文本之后开始新的过程段', () => {
-    handle({ type: 'chat.turn.started', turnId: 'TA', cid: 'c-1', actorId: 'a', startedAt: '' });
-    handle({ type: 'chat.item', turnId: 'TA', itemId: 'r1', kind: 'reasoning', status: 'inProgress', payload: { delta: '先看仓库结构' } });
-    handle({ type: 'chat.item', turnId: 'TA', itemId: 't1', kind: 'toolExecution', status: 'completed', payload: { toolName: 'bash', argsSummary: 'ls' } });
-    handle({ type: 'chat.item', turnId: 'TA', itemId: 'x1', kind: 'text', status: 'inProgress', payload: { delta: '继续核对' } });
-    handle({ type: 'chat.item', turnId: 'TA', itemId: 't2', kind: 'toolExecution', status: 'completed', payload: { toolName: 'bash', argsSummary: 'pwd' } });
-    const flow = inserts[0].node;
-    const body = bodyOf(flow);
-    const segs = flow.querySelectorAll('.cs-segment') as unknown as StubEl[];
-    expect(segs.length).toBe(2);
-    expect(segs[0].dataset.csCollapsed).toBe('1');
-    expect(segs[0].querySelector('.cs-seg-label')!.textContent).toBe('已处理');
-    expect(segs[0].querySelectorAll('.cs-toolExecution')).toHaveLength(1);
-    expect(segs[1].dataset.csCollapsed).toBe('0');
-    expect(segs[1].querySelector('.cs-seg-label')!.textContent).toBe('正在执行中');
-    expect(segs[1].querySelectorAll('.cs-toolExecution')).toHaveLength(1);
-    const classes = body.children.map((c) => String(c.className));
-    const seg1 = classes.findIndex((c) => c.includes('cs-segment'));
-    const textIdx = classes.findIndex((c) => c.includes('cs-text'));
-    const seg2 = classes.findIndex((c, i) => i > textIdx && c.includes('cs-segment'));
-    expect(seg1).toBeGreaterThanOrEqual(0);
-    expect(textIdx).toBeGreaterThan(seg1);
-    expect(seg2).toBeGreaterThan(textIdx);
-  });
-
-  it('活动过程段跟随最新；手动上翻暂停，回到底部恢复', () => {
-    handle({ type: 'chat.turn.started', turnId: 'TF1', cid: 'c-1', actorId: 'a', startedAt: '' });
-    handle({ type: 'chat.item', turnId: 'TF1', itemId: 't1', kind: 'toolExecution', status: 'completed', payload: { toolName: 'bash', argsSummary: 'ls' } });
-    const flow = inserts[0].node;
-    const segment = flow.querySelector('.cs-segment')!;
-    const rows = segment.querySelector('.cs-segment-body')!;
-    expect(rows.dataset.csFollow).toBe('1');
-    rows.scrollHeight = 900; rows.clientHeight = 200; rows.scrollTop = 0;
-    rows._csFollowGraceUntil = 0;
-    (rows.handlers.scroll as () => void)();
-    expect(rows.dataset.csFollow).toBe('0');
-    handle({ type: 'chat.item', turnId: 'TF1', itemId: 't2', kind: 'toolExecution', status: 'completed', payload: { toolName: 'bash', argsSummary: 'pwd' } });
-    expect(rows.scrollTop).toBe(0);
-    rows.scrollTop = 700;
-    (rows.handlers.scroll as () => void)();
-    expect(rows.dataset.csFollow).toBe('1');
-    handle({ type: 'chat.item', turnId: 'TF1', itemId: 't3', kind: 'toolExecution', status: 'completed', payload: { toolName: 'bash', argsSummary: 'whoami' } });
-    expect(rows.scrollTop).toBe(900);
-  });
-
-  it('过程段跟随在行内容渲染后仍保持，不把布局增长当成手动上翻', () => {
-    handle({ type: 'chat.turn.started', turnId: 'TF2', cid: 'c-1', actorId: 'a', startedAt: '' });
-    handle({ type: 'chat.item', turnId: 'TF2', itemId: 't1', kind: 'toolExecution', status: 'inProgress', payload: { toolName: 'read_file', argsSummary: 'a.md' } });
-    const flow = inserts[0].node;
-    const rows = flow.querySelector('.cs-segment-body')!;
-    rows.clientHeight = 200; rows.scrollHeight = 420;
-    handle({ type: 'chat.item', turnId: 'TF2', itemId: 't2', kind: 'toolExecution', status: 'inProgress', payload: { toolName: 'read_file', argsSummary: 'b.md' } });
-    expect(rows.scrollTop).toBe(420);
-    rows.scrollHeight = 700;
-    (rows.handlers.scroll as () => void)();
-    expect(rows.dataset.csFollow).toBe('1');
-    rows.scrollHeight = 800;
-    handle({ type: 'chat.item', turnId: 'TF2', itemId: 't3', kind: 'toolExecution', status: 'inProgress', payload: { toolName: 'read_file', argsSummary: 'c.md' } });
-    expect(rows.scrollTop).toBe(800);
-  });
-
-  it('手动展开过的过程段不被后续模型发言自动折叠', () => {
-    handle({ type: 'chat.turn.started', turnId: 'TU', cid: 'c-1', actorId: 'a', startedAt: '' });
-    handle({ type: 'chat.item', turnId: 'TU', itemId: 't1', kind: 'toolExecution', status: 'completed', payload: { toolName: 'bash', argsSummary: 'ls' } });
-    const flow = inserts[0].node;
-    const segment = flow.querySelector('.cs-segment')!;
-    const head = segment.querySelector('.cs-segment-head')!;
-    (head.handlers.click!)();
-    (head.handlers.click!)();
-    expect(segment.dataset.csCollapsed).toBe('0');
-    handle({ type: 'chat.item', turnId: 'TU', itemId: 'x1', kind: 'text', status: 'inProgress', payload: { delta: '接着说' } });
-    expect(segment.dataset.csCollapsed).toBe('0');
-  });
-
-  it('过程段内不混入模型文本：发言只在段与段之间', () => {
-    handle({ type: 'chat.turn.started', turnId: 'TX', cid: 'c-1', actorId: 'a', startedAt: '' });
-    handle({ type: 'chat.item', turnId: 'TX', itemId: 't1', kind: 'toolExecution', status: 'completed', payload: { toolName: 'bash', argsSummary: 'ls' } });
-    handle({ type: 'chat.item', turnId: 'TX', itemId: 'x1', kind: 'text', status: 'inProgress', payload: { delta: '一句回复' } });
-    handle({ type: 'chat.item', turnId: 'TX', itemId: 't2', kind: 'toolExecution', status: 'completed', payload: { toolName: 'bash', argsSummary: 'pwd' } });
-    const flow = inserts[0].node;
-    const segments = flow.querySelectorAll('.cs-segment');
-    for (const seg of Array.from(segments)) {
-      expect(seg.querySelectorAll('.cs-text')).toHaveLength(0);
-    }
-    expect(flow.querySelectorAll('.cs-text')).toHaveLength(1);
+    // 展开状态保持用户/上一次收尾的选择（这里移交时被收成摘要行）。
+    expect(cmdFlow.dataset.csCollapsed).toBe('1');
   });
 });

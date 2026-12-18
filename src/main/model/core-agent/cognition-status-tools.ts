@@ -12,7 +12,7 @@ import { createLogger } from '../../logger';
 import { nowIso, safeId } from '../../storage';
 import { logErrorRef, maskId } from '../../util/log-redact';
 import { listCognitionInbox } from '../../features/cognition';
-import { readOntologyView } from '../../features/cognition/ontology/service';
+import { listOntologiesMd } from '../../features/cognition/ontology-md/store';
 import { listSkillCapabilityIndexForUser } from '../../features/skills';
 import { listKstarRequirements } from '../../features/kstar/requirement-store';
 import {
@@ -24,6 +24,7 @@ import {
   type KstarEvolutionTarget,
 } from '../../features/kstar/evolution-card';
 import { readKstarJsonRecord } from '../../features/kstar/episode-store';
+import { collectKstarObservabilitySummary } from '../../features/kstar/observability-metrics';
 import type {
   KstarCompletionEvidence,
   KstarRequirementRecord,
@@ -31,7 +32,7 @@ import type {
 
 const log = createLogger('cognition-status-tools');
 
-const SECTIONS = ['assets', 'inbox', 'kstar', 'nightly'] as const;
+const SECTIONS = ['assets', 'inbox', 'kstar', 'nightly', 'metrics'] as const;
 type StatusSection = typeof SECTIONS[number];
 
 export interface CognitionStatusToolsOpts {
@@ -162,24 +163,38 @@ async function readAssetSection(userId: string): Promise<Record<string, unknown>
   const degraded: string[] = [];
   let ontology: Record<string, unknown>;
   try {
-    const document = await readOntologyView(userId);
-    const records = Object.values(document.records);
-    const modules = records
-      .filter((record) => record.kind === 'module')
-      .map((module) => ({
-        id: module.id,
-        name: bounded(module.name, 200),
-        description: bounded(module.description, 160),
-        status: module.status,
-        access: module.access,
-        records: records.filter((record) => record.kind !== 'module' && record.moduleId === module.id).length,
-      }))
-      .sort((a, b) => a.id.localeCompare(b.id));
+    // This status tool receives no resolved workspace. Publish the totals
+    // only for active task-visible personal documents, plus archived and withheld counts.
+    const all = listOntologiesMd(userId, { includeArchived: true });
+    const visible = all.filter(row => row.scope === 'personal' && row.access === 'task');
+    const active = visible.filter(row => row.status === 'active');
+    const archivedModules = visible.length - active.length;
+    const totals = { concept: 0, entity: 0, rule: 0 };
+    for (const row of active) {
+      totals.concept += row.counts.concepts;
+      totals.entity += row.counts.entities;
+      totals.rule += row.counts.rules;
+    }
     ontology = {
-      revision: document.revision,
-      counts: { total: records.length, modules: modules.length },
-      recordsByKind: countBy(records.map((record) => record.kind)),
-      modules,
+      source: 'ontology-md',
+      counts: {
+        total: active.length + totals.concept + totals.entity + totals.rule,
+        modules: active.length,
+        archivedModules,
+        concepts: totals.concept,
+        entities: totals.entity,
+        rules: totals.rule,
+      },
+      recordsByKind: { module: active.length, ...totals },
+      modules: active.slice(0, 50).map(row => ({
+        id: `md:${row.id}`,
+        name: bounded(row.title, 200),
+        description: bounded(row.description, 160),
+        status: row.status,
+        version: row.version,
+        records: row.counts.concepts + row.counts.entities + row.counts.rules,
+      })),
+      scopeExcluded: all.length - visible.length,
     };
   } catch (error) {
     degraded.push('ontology');
@@ -381,7 +396,8 @@ function createStatusTool(opts: CognitionStatusToolsOpts): AgentTool {
       + 'nightly=夜间 KSTAR 演进子线（上次运行计数、状态 status/reason、尝试窗口 attemptedWindowKey、'
       + '逐条结果/原因分布 outcomeCounts/reasonCounts 与演进卡；分布按全量 items 统计、不受 limit 截断；'
       + 'evaluated=0 时先看 status/reason 分清 held/模型失败与正确跳过，再看 reasonCounts；'
-      + 'lastWindowAttempt=最近一次窗口尝试（manual 运行不会覆盖它）；diagnostics.noInputBlocked=缺复盘类系统故障卡数，无需用户处理）。'
+      + 'lastWindowAttempt=最近一次窗口尝试（manual 运行不会覆盖它）；diagnostics.noInputBlocked=缺复盘类系统故障卡数，无需用户处理）；'
+      + 'metrics=只读 KSTAR 与 Harness 运行观测指标（检索采纳率、写稳定性、审批率、回滚安全与耗时 P95；无样本返回 null）。'
       + '用户问「我有哪些认知资产」「待我处理里有什么」「昨晚夜间 KSTAR 跑了什么」「最近任务复盘」时，'
       + '先调用本工具并按返回内容回答，不要凭印象或说读不到；传 requirementId 可取一条需求的完整链路（含演进卡）。',
     inputSchema: {
@@ -404,7 +420,7 @@ function createStatusTool(opts: CognitionStatusToolsOpts): AgentTool {
       const rawSections = input.sections;
       if (rawSections !== undefined && (!Array.isArray(rawSections) || rawSections.length === 0
         || rawSections.some((section) => !SECTIONS.includes(section as StatusSection)))) {
-        return { content: 'read_cognition_status: sections 只支持 assets / inbox / kstar / nightly', isError: true };
+        return { content: 'read_cognition_status: sections 只支持 assets / inbox / kstar / nightly / metrics', isError: true };
       }
       const sections = [...new Set((rawSections ?? SECTIONS) as StatusSection[])];
       const limit = input.limit === undefined ? 20 : Number(input.limit);
@@ -426,6 +442,7 @@ function createStatusTool(opts: CognitionStatusToolsOpts): AgentTool {
           if (section === 'assets') output.assets = await readAssetSection(opts.userId);
           else if (section === 'inbox') output.inbox = await readInboxSection(opts.userId, limit);
           else if (section === 'kstar') output.kstar = await readKstarSection(opts.userId, limit, conversationId, requirementId);
+          else if (section === 'metrics') output.metrics = await collectKstarObservabilitySummary(opts.userId);
           else output.nightly = await readNightlySection(opts.userId, limit);
         } catch (error) {
           output[section] = { error: '读取失败' };

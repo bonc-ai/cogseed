@@ -33,7 +33,7 @@ const execution = { outcome: 'unknown', reasonCode: 'connector_dispatch_unconfir
 const input = { connector_id: 'cogseed-connector-b3a', tool_name: 'submit', arguments: { value: 'offline fixture' } };
 const req: any = { user_id: USER, request_id: 'req-b3a', runtime_session_id: 'mruntime-b3a', tool_policy: { connectors: 'enabled' } };
 let controller: { shutdown(): Promise<void> } | undefined;
-beforeEach(() => { vi.clearAllMocks(); m.connect.mockResolvedValue(undefined); m.dispatch.mockRejectedValue(new Error('Request timed out after commit')); });
+beforeEach(async () => { vi.clearAllMocks(); m.connect.mockResolvedValue(undefined); m.dispatch.mockRejectedValue(new Error('Request timed out after commit')); (await import('../../../../src/main/features/users')).activateUser(USER); });
 afterEach(async () => {
   await controller?.shutdown(); controller = undefined;
   await cogseedConnectorManager.close(USER, 'cogseed-connector-b3a');

@@ -20,6 +20,9 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import type { P3394Envelope } from './envelope';
+import { validateHostExecutionBinding, type P3394HostExecutionBinding } from './outbound-outbox';
 import { createLogger } from '../../logger';
 import { userLocalRoot } from '../../paths';
 import { sanitizeLogTextForUpload } from '../../util/log-sanitize';
@@ -44,6 +47,27 @@ const JOB_STATES: ReadonlySet<string> = new Set([
 
 const JOB_ID_RE = /^bg-[A-Za-z0-9._:-]{1,120}$/;
 
+/** Exact LOCAL copy of the original outbound association. No host proof is
+ * accepted from remote extensions. */
+export interface P3394BackgroundOutboundWire {
+  message_id: string;
+  session_id: string;
+  task_id: string;
+  sender_id: string;
+  recipient_ids: string[];
+}
+export function backgroundOutboundWire(envelope: P3394Envelope): P3394BackgroundOutboundWire {
+  if (!envelope.task_id) throw new Error('p3394_background_wire_invalid');
+  return { message_id: envelope.message_id, session_id: envelope.session_id, task_id: envelope.task_id,
+    sender_id: envelope.sender.agent_id, recipient_ids: envelope.recipients.map(recipient => recipient.agent_id) };
+}
+function validWire(value: unknown): value is P3394BackgroundOutboundWire {
+  if (!isRecord(value) || Object.keys(value).sort().join(',') !== 'message_id,recipient_ids,sender_id,session_id,task_id') return false;
+  const id = (v: unknown) => typeof v === 'string' && v.length > 0 && v === v.trim() && !/[\x00-\x1f]/.test(v);
+  return ['message_id', 'session_id', 'task_id', 'sender_id'].every(key => id(value[key]))
+    && Array.isArray(value.recipient_ids) && value.recipient_ids.length === 1 && value.recipient_ids.every(id);
+}
+
 export interface P3394BackgroundJobRecord {
   /** Deterministic `bg-<peer>-<task>` id; also the delivery idempotency key. */
   job_id: string;
@@ -66,6 +90,15 @@ export interface P3394BackgroundJobRecord {
    *  (the in-memory binding is gone then). */
   conversation_id?: string;
   task_id?: string;
+  /** Exact original wire tuple, copied at bound acceptance. */
+  outboundWire?: P3394BackgroundOutboundWire;
+  /** Terminal transport identity retained with the canonical parsed outcome. */
+  resultWire?: { message_id: string; idempotency_key: string };
+  /** LOCAL original-execution identity. */
+  hostBinding?: P3394HostExecutionBinding;
+  /** Read-only quarantine: B must reject this job-id, never adopt it as missing.
+   * Raw record is retained verbatim as data on subsequent unrelated writes. */
+  hostBindingError?: { code: 'p3394_host_binding_invalid'; rawRecord: Record<string, unknown>; additionalRecords?: Record<string, unknown>[] };
   eta_seconds?: number;
   /** Terminal payload recorded before delivery (write-ahead). */
   result?: P3394BackgroundFinished;
@@ -73,11 +106,6 @@ export interface P3394BackgroundJobRecord {
   /** Delivery failures since the last requeue; isolates after attempts. */
   attempts?: number;
   last_error?: string;
-}
-
-interface BackgroundJobsFile {
-  schema_version: 1;
-  jobs: P3394BackgroundJobRecord[];
 }
 
 function assertUid(uid: string): string {
@@ -132,7 +160,7 @@ function parseResult(value: unknown): P3394BackgroundFinished | undefined {
   };
 }
 
-function parseRecord(value: unknown): P3394BackgroundJobRecord | null {
+function parseLegacyRecord(value: unknown): P3394BackgroundJobRecord | null {
   if (!isRecord(value)) return null;
   const jobId = optionalString(value.job_id, 160);
   if (!jobId || !JOB_ID_RE.test(jobId)) return null;
@@ -170,8 +198,52 @@ function parseRecord(value: unknown): P3394BackgroundJobRecord | null {
   };
 }
 
+function parseRecord(uid: string, value: unknown): P3394BackgroundJobRecord | null {
+  const record = parseLegacyRecord(value);
+  if (!isRecord(value) || !['hostBinding', 'hostBindingError', 'outboundWire', 'resultWire'].some(key => Object.prototype.hasOwnProperty.call(value, key))) return record;
+  // A declared bound row must retain its EXACT id even if other row fields are
+  // broken. No trimming/truncation can turn it into another task's identity.
+  if (typeof value.job_id !== 'string' || !JOB_ID_RE.test(value.job_id)) return null;
+  if (!record || !validateHostExecutionBinding(value.hostBinding)
+    || value.hostBinding.uid !== uid || value.hostBinding.cid !== record.conversation_id) {
+    return {
+      job_id: value.job_id, peer: '', reply_endpoint: '', reply_token: '',
+      deadline: '', accepted_at: '', updated_at: '', session_id: '',
+      ...record, state: 'isolated', last_error: 'p3394_host_binding_invalid',
+      hostBindingError: { code: 'p3394_host_binding_invalid', rawRecord: structuredClone(value) },
+    };
+  }
+  if ((Object.prototype.hasOwnProperty.call(value, 'outboundWire') && !validWire(value.outboundWire))
+    || (Object.prototype.hasOwnProperty.call(value, 'resultWire') && (!isRecord(value.resultWire)
+      || Object.keys(value.resultWire).sort().join(',') !== 'idempotency_key,message_id'
+      || typeof value.resultWire.message_id !== 'string' || !value.resultWire.message_id
+      || typeof value.resultWire.idempotency_key !== 'string' || !value.resultWire.idempotency_key))) {
+    return { ...record, state: 'isolated', hostBindingError: { code: 'p3394_host_binding_invalid', rawRecord: structuredClone(value) } };
+  }
+  return { ...record, hostBinding: structuredClone(value.hostBinding),
+    ...(value.outboundWire ? { outboundWire: structuredClone(value.outboundWire as unknown as P3394BackgroundOutboundWire) } : {}),
+    ...(value.resultWire ? { resultWire: structuredClone(value.resultWire as { message_id: string; idempotency_key: string }) } : {}) };
+}
+
+function assertWritableBinding(uid: string, job: P3394BackgroundJobRecord): void {
+  if (((job.outboundWire !== undefined || job.resultWire !== undefined) && !job.hostBinding)
+    || (job.outboundWire !== undefined && !validWire(job.outboundWire)) || job.hostBindingError || (Object.prototype.hasOwnProperty.call(job, 'hostBinding')
+    && (!validateHostExecutionBinding(job.hostBinding) || job.hostBinding.uid !== uid
+      || job.hostBinding.cid !== job.conversation_id))) throw new Error('p3394_host_binding_invalid');
+}
+
+function assertBindingUnchanged(previous: P3394BackgroundJobRecord, next: P3394BackgroundJobRecord): void {
+  if (previous.hostBindingError) throw new Error('p3394_host_binding_invalid');
+  if (previous.hostBinding && (!isDeepStrictEqual(previous.hostBinding, next.hostBinding)
+    || (previous.outboundWire && !isDeepStrictEqual(previous.outboundWire, next.outboundWire))
+    || (previous.resultWire && (!isDeepStrictEqual(previous.resultWire, next.resultWire) || !isDeepStrictEqual(previous.result, next.result))))) {
+    throw new Error('p3394_host_binding_conflict');
+  }
+}
+
 /** Read the ledger. A corrupt file must never break bridge boot: unreadable
- *  entries are dropped with a warning, not thrown. */
+ *  legacy unreadable entries are dropped. Declared-invalid bindings keep a
+ *  per-job isolation sentinel; loading never writes or repairs the ledger. */
 export function loadBackgroundJobs(uid: string): P3394BackgroundJobRecord[] {
   const file = backgroundJobsFile(uid);
   let text: string;
@@ -182,10 +254,26 @@ export function loadBackgroundJobs(uid: string): P3394BackgroundJobRecord[] {
     return [];
   }
   const rows = Array.isArray(parsed) ? parsed : (isRecord(parsed) && Array.isArray(parsed.jobs) ? parsed.jobs : []);
-  const out: P3394BackgroundJobRecord[] = [];
+  const groups = new Map<string, { record: P3394BackgroundJobRecord; raw: Record<string, unknown> }[]>();
   for (const row of rows) {
-    const record = parseRecord(row);
-    if (record) out.push(record);
+    const record = parseRecord(uid, row);
+    if (!record) continue;
+    const group = groups.get(record.job_id) || [];
+    group.push({ record, raw: row as Record<string, unknown> });
+    groups.set(record.job_id, group);
+  }
+  const out: P3394BackgroundJobRecord[] = [];
+  for (const group of groups.values()) {
+    const invalid = group.find(entry => entry.record.hostBindingError);
+    const ambiguousBoundId = group.length > 1 && group.some(entry => Object.prototype.hasOwnProperty.call(entry.raw, 'hostBinding'));
+    if (invalid || ambiguousBoundId) {
+      // Keep ALL original rows for this quarantined id, including a colliding
+      // legacy row. Unrelated writes must not erase conflicting disk evidence.
+      out.push({ ...(invalid || group[0]).record, state: 'isolated', hostBinding: undefined,
+        hostBindingError: { code: 'p3394_host_binding_invalid', rawRecord: structuredClone(group[0].raw),
+          ...(group.length > 1 ? { additionalRecords: structuredClone(group.slice(1).map(entry => entry.raw)) } : {}) },
+      });
+    } else out.push(...group.map(entry => entry.record));
   }
   return out;
 }
@@ -197,7 +285,14 @@ export function saveBackgroundJobs(uid: string, jobs: P3394BackgroundJobRecord[]
   const file = backgroundJobsFile(uid);
   const dir = path.dirname(file);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const payload: BackgroundJobsFile = { schema_version: 1, jobs };
+  // Preserve the original declared-invalid row as data, not a normalized
+  // unbound job. No deletion, migration, or quarantine-file side channel.
+  const serialized = jobs.flatMap<Record<string, unknown> | P3394BackgroundJobRecord>(job => {
+    if (job.hostBindingError) return [job.hostBindingError.rawRecord, ...(job.hostBindingError.additionalRecords || [])];
+    assertWritableBinding(uid, job);
+    return [job];
+  });
+  const payload = { schema_version: 1, jobs: serialized };
   const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
   try {
     fs.writeFileSync(tmp, JSON.stringify(payload, null, 2) + '\n', { mode: 0o600 });
@@ -219,6 +314,8 @@ export function getBackgroundJob(uid: string, jobId: string): P3394BackgroundJob
 export function putBackgroundJob(uid: string, job: P3394BackgroundJobRecord): P3394BackgroundJobRecord {
   const jobs = loadBackgroundJobs(uid);
   const index = jobs.findIndex((candidate) => candidate.job_id === job.job_id);
+  assertWritableBinding(uid, job);
+  if (index >= 0) assertBindingUnchanged(jobs[index], job);
   const next = { ...job, updated_at: new Date().toISOString() };
   if (index >= 0) jobs[index] = next;
   else jobs.push(next);
@@ -240,6 +337,8 @@ export function patchBackgroundJob(
     job_id: jobs[index].job_id,
     updated_at: new Date().toISOString(),
   };
+  assertWritableBinding(uid, next);
+  assertBindingUnchanged(jobs[index], next);
   jobs[index] = next;
   saveBackgroundJobs(uid, jobs);
   return next;
@@ -255,7 +354,7 @@ export function listUndeliveredBackgroundJobs(uid: string): P3394BackgroundJobRe
 /** Re-queue an isolated job (operator action / retry after the cause is gone). */
 export function requeueBackgroundJob(uid: string, jobId: string): boolean {
   const job = getBackgroundJob(uid, jobId);
-  if (!job || job.state !== 'isolated') return false;
+  if (!job || job.state !== 'isolated' || job.hostBindingError) return false;
   patchBackgroundJob(uid, jobId, { state: job.result ? 'finished' : 'pending', attempts: 0, last_error: undefined });
   return true;
 }

@@ -634,6 +634,11 @@ function _normalizeKnownSkillRefsForDisplay(text, skills) {
   );
 }
 
+// The React timeline also uses the original display filter for live replies.
+if (typeof window !== 'undefined') {
+  window.stripStructuralBlocksForDisplay = _stripSurvivingStructuralBlocks;
+}
+
 // Test bridge — see file header. No-op in the browser (`module` undefined).
 if (typeof module !== 'undefined' && typeof module.exports === 'object') {
   module.exports = {

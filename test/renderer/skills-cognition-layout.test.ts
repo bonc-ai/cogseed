@@ -170,8 +170,8 @@ describe('Recall cognition workspace layout', () => {
     // 个人本体是独立模块挂载。
     const core = fs.readFileSync(path.join(__dirname, '../../src/renderer/modules/cognition-assets/core.js'), 'utf-8');
     const tabIds = [...core.matchAll(/\{ id: '([a-z]+)', titleKey: 'cognition\.tab_/g)].map((m) => m[1]);
-    // 两家呈现：本体与 SKILL 各一个页签；认知树回到第一位，总控台与审批换位。
-    expect(tabIds).toEqual(['tree', 'settings', 'activity', 'ontology', 'skill']);
+    // 两家呈现：本体与 SKILL 各一个页签，加上认知树、我的认知、认知生长与设置。
+    expect(tabIds).toEqual(['tree', 'activity', 'settings', 'ontology', 'skill']);
     expect(core).toContain('sourceIssueOpen');
     // 来源健康入口只出现在待我处理（review）页。
     // 2026-09-29 views.js 机械拆分：sourceIssueOpen 的消费方迁入 review-candidate.js /
@@ -256,7 +256,9 @@ describe('Recall cognition workspace layout', () => {
 
   it('keeps the main Recall content scrollable without a competing page-level scroller', () => {
     expect(recallLocalCss).toMatch(/\.skills-cognition-main\s*\{[^}]*overflow-x:\s*hidden;[^}]*overflow-y:\s*scroll;[^}]*overscroll-behavior:\s*auto;/s);
-    expect(recallLocalCss).toMatch(/\.skills-cognition-page\s*\{[^}]*min-height:\s*100%;[^}]*height:\s*auto;[^}]*overflow:\s*visible;/s);
+    const assets = fs.readFileSync(path.join(__dirname, '../../src/renderer/cognition-assets.css'), 'utf8');
+    expect(assets).toMatch(/#ca-root\s*\{[^}]*flex-direction:\s*column;[^}]*min-height:\s*0;/);
+    expect(assets).toMatch(/\.ca-scroll\s*\{[^}]*min-height:\s*0;[^}]*overflow:\s*auto;/);
     expect(recallLocalCss).toContain('#skills-cognition-assets { overflow: visible; }');
     // 2026-09-14 认知资产前端重建：主滚动容器改为 #ca-root 内的 .ca-scroll
     //（views.js render 产出，路由切换时 core.js 将其 scrollTop 归零）；
@@ -355,11 +357,11 @@ describe('Recall cognition workspace layout', () => {
    * 这条用例因此从"只跳一次"翻转为"一次都不跳"。原断言编码的是被取消的行为，
    * 不是回归。
    */
-  it('lands on the control center and keeps the tree as its own tab', () => {
+  it('lands on the control center and sends legacy tree links to ontology', () => {
     const core = fs.readFileSync(path.join(__dirname, '../../src/renderer/modules/cognition-assets/core.js'), 'utf-8');
     expect(core).toContain("route: { name: 'settings'");
-    expect(core).toContain("{ id: 'tree', titleKey: 'cognition.tab_tree'");
-    expect(core).not.toContain("legacyName === 'tree'");
+    expect(core).toContain("if (legacyName === 'tree')");
+    expect(core).toContain("if (legacyName === 'tree') target = Object.assign({}, target, { name: 'ontology' })");
     // 没有 switchSkillsCognitionPage 这类强制跳转残留。
     const skills = fs.readFileSync(path.join(__dirname, '../../src/renderer/modules/skills.js'), 'utf-8');
     expect(skills).not.toContain('switchSkillsCognitionPage');
@@ -373,10 +375,9 @@ describe('Recall cognition workspace layout', () => {
     // recall-information-architecture.js 已随旧页面下线删除：路由归一现在只在
     // cognition-assets/core.js 的 router 里做，旧名字在入栈前换成新名字。
     const core = fs.readFileSync(path.join(__dirname, '../../src/renderer/modules/cognition-assets/core.js'), 'utf-8');
-    for (const legacy of ['organize', 'organize-settings', 'review']) {
+    for (const legacy of ['tree', 'organize', 'organize-settings', 'review']) {
       expect(core).toContain(`legacyName === '${legacy}'`);
     }
-    expect(core).not.toContain("legacyName === 'tree'");
   });
 
   it('本体绑定控件只在有分组时渲染，且不替用户猜绑定', () => {

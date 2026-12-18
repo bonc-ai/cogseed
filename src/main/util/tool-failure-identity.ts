@@ -8,7 +8,6 @@ export type ToolFailureKind =
   | 'invalid_args'
   | 'policy_denied'
   | 'transient'
-  | 'stalled'
   | 'unclassified';
 
 export interface ToolFailureClassification {
@@ -24,11 +23,6 @@ export interface ToolFailureClassification {
  * "Request timed out" is never counted as a deterministic dead end.
  */
 const FAILURE_PATTERNS: Array<{ kind: ToolFailureKind; code: string; test: RegExp }> = [
-  {
-    kind: 'stalled',
-    code: 'E_BASH_STALLED',
-    test: /E_BASH_STALLED|produced no output for the stall window/i,
-  },
   {
     kind: 'transient',
     code: 'transient_network',

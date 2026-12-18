@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import * as botActions from '../../src/shared/personal-bot-actions-contract';
 
 /**
  * IPC 通道可达性不变量（P2-M8-01）。
@@ -62,6 +63,12 @@ function registeredChannels(): Set<string> {
     for (const match of source.matchAll(/^\s*'([a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z0-9_]+)+)':\s*async/gm)) {
       out.add(match[1]);
     }
+  }
+  // Computed handler keys must actually be registered, not merely declared.
+  const index = read('main/ipc/index.ts');
+  const registered = new Set([...index.matchAll(/^\s*\[(\w+)\.channel\]:\s*async\b/gm)].map(match => match[1]));
+  for (const [binding, contract] of Object.entries(botActions)) {
+    if (registered.has(binding)) out.add(contract.channel);
   }
   return out;
 }

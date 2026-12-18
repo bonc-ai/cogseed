@@ -12,16 +12,6 @@ vi.mock('../../../../src/main/logger', () => ({
   createLogger: () => ({ debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() }),
 }));
 
-const semanticProbe = vi.hoisted(() => ({
-  next: null as null | ((rules: any[]) => { candidates: Array<{ rule: any; score: number }>; degraded: boolean }),
-}));
-
-vi.mock('../../../../src/main/features/cognition/ontology/semantic-candidates', () => ({
-  rankOntologyRuleCandidates: async (_userId: string, _query: string, rules: any[]) => (
-    semanticProbe.next ? semanticProbe.next(rules) : { candidates: [], degraded: false }
-  ),
-}));
-
 const streamGate = vi.hoisted(() => ({
   releaseActiveTurn: null as null | (() => void),
 }));
@@ -30,6 +20,7 @@ const streamProbe = vi.hoisted(() => ({
   systemPrompts: [] as string[],
   modelOverrides: [] as Array<{ provider: string; model: string } | undefined>,
   skillLists: [] as Array<string[] | undefined>,
+  extraToolNames: [] as string[][],
   readOnlyRoots: [] as string[][],
   dispatchResults: [] as string[],
   maxToolLoops: [] as Array<number | undefined>,
@@ -64,6 +55,7 @@ vi.mock('../../../../src/main/model/client', () => ({
     streamProbe.systemPrompts.push(String(_opts?.systemPrompt || ''));
     streamProbe.modelOverrides.push(_opts?.modelOverride);
     streamProbe.skillLists.push(Array.isArray(_opts?.skillList) ? [..._opts.skillList] : undefined);
+    streamProbe.extraToolNames.push(Array.isArray(_opts?.extraTools) ? _opts.extraTools.map((tool: any) => String(tool?.name || '')) : []);
     streamProbe.readOnlyRoots.push(Array.isArray(_opts?.readOnlyExtraRoots) ? [..._opts.readOnlyExtraRoots] : []);
     streamProbe.maxToolLoops.push(typeof _opts?.maxToolLoops === 'number' ? _opts.maxToolLoops : undefined);
     streamProbe.toolAccesses.push(typeof _opts?.toolAccess === 'string' ? _opts.toolAccess : undefined);
@@ -199,7 +191,7 @@ vi.mock('../../../../src/main/model/client', () => ({
       const encoded = String(_opts.message).slice(publishedIdx + publishedMarker.length).split(/\s/, 1)[0];
       const data = JSON.parse(Buffer.from(encoded, 'base64').toString('utf8'));
       for (const p of data.paths || []) await _opts?.onFileWritten?.(p);
-      _opts?.onOutputsPublished?.(data.published || []);
+      await _opts?.onOutputsPublished?.(data.published || []);
       const interaction = data.planInteraction === 'open' || data.planInteraction === 'closed'
         ? `\n<plan-interaction status="${data.planInteraction}" />`
         : '';
@@ -207,6 +199,28 @@ vi.mock('../../../../src/main/model/client', () => ({
         ? `\n<agent-input-form>\n${JSON.stringify({ fields: [{ id: 'decision', label: 'Decision', type: 'text' }] })}\n</agent-input-form>`
         : '';
       yield { type: 'final', text: `published output ok${form}${interaction}` };
+      yield { type: 'done' };
+      return;
+    }
+    // Ordinary terminal producer fixture: only transport is inert; all routing,
+    // turn preparation and transcript writes remain the real bus owner paths.
+    if (String(_opts?.message || '').includes('SOURCE_SCOPE_HOST_TURN_TEST')) {
+      yield { type: 'progress', text: 'source scope fixture entered model transport' };
+      if (String(_opts.message).includes('SOURCE_SCOPE_WAIT_FOR_MOVE')) {
+        await new Promise<void>((resolve) => { streamGate.releaseActiveTurn = resolve; });
+      }
+      yield { type: 'final', text: 'Scope producer fixture result. source_scope={"version":1,"assistant_id":"model-spoof","workspace_id":"model-space"}' };
+      yield { type: 'done' };
+      return;
+    }
+    if (String(_opts?.message || '').includes('PERSONAL_ROOT_SCOPE_PRODUCER_TEST')) {
+      const tool = (Array.isArray(_opts?.extraTools) ? _opts.extraTools : [])
+        .find((candidate: any) => candidate.name === 'kstar_task');
+      if (!tool) throw new Error('missing real personal-root kstar_task producer tool');
+      const result = await tool.execute({ action: 'open', goal: 'Track the synthetic scope producer task.' },
+        { signal: new AbortController().signal });
+      streamProbe.dispatchResults.push(String(result?.content || ''));
+      yield { type: 'final', text: 'Synthetic tracked task remains open for scope inspection.' };
       yield { type: 'done' };
       return;
     }
@@ -341,7 +355,6 @@ vi.mock('../../../../src/main/features/local_agents/launch_confirm', () => ({
 //  ② recordProfileMemoryInjection：按开关拒绝，模拟收据流一条坏记录/瞬时
 //     IO 错（其余导出保持真实实现）。
 const profileLedgerProbe = vi.hoisted(() => ({ calls: 0, failNext: false }));
-const taskOntologyProbe = vi.hoisted(() => ({ calls: [] as any[] }));
 const ontologyReadReceiptProbe = vi.hoisted(() => ({ calls: [] as any[][] }));
 vi.mock('../../../../src/main/features/recall/prompt-injection', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../../../src/main/features/recall/prompt-injection')>();
@@ -352,10 +365,7 @@ vi.mock('../../../../src/main/features/recall/prompt-injection', async (importOr
         return {
           promptBlock: '<asset-context>AUTHORIZED_ASSET_MARKER</asset-context>',
           citations: [{
-            // 判断 7 之后只认 recordId / skill 指针：旧 aa-* 资产没有本体归位会被
-            // 过滤，这里给一个本体记录，断言指针形态（正文仍不预注入）。
-            assetId: 'aa-asset-task-ontology', recordId: 'module-a/fact-a',
-            title: '测试资产', type: 'rule', version: '1',
+            assetId: 'aa-asset-task-ontology', title: '测试资产', type: 'rule', version: '1',
             scope: 'general', projectionId: 'projection-task-ontology', matchMethod: 'manual',
           }],
           profileMemoryEntries: [{ id: 'aa-profile-ontology-probe', source: 'USER.md', version: '1' }],
@@ -382,32 +392,8 @@ vi.mock('../../../../src/main/features/recall/prompt-injection', async (importOr
     },
   };
 });
-vi.mock('../../../../src/main/features/cognition/ontology/task-context', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../../../src/main/features/cognition/ontology/task-context')>();
-  const empty = {
-    promptBlock: '', readRefs: [], mentions: [], ambiguousMentions: [], omitted: [],
-    truncated: { facts: 0, uncertainFacts: 0, rules: 0, modules: 0, records: 0 }, complete: true,
-  };
-  return {
-    ...actual,
-    buildTaskOntologyContext: async (input: any) => {
-      taskOntologyProbe.calls.push(input);
-      if (!String(input?.taskText || '').includes('TASK_ONTOLOGY_TEST')) return empty;
-      return {
-        ...empty,
-        promptBlock: '<task-ontology revision="3">TASK_ONTOLOGY_BLOCK [[ontology:module-a/fact-a@1]]</task-ontology>',
-        readRefs: [{
-          moduleId: 'module-a', recordId: 'fact-a', recordVersion: 1,
-          kind: 'assertion' as const, sourceKind: 'user' as const,
-        }],
-        mentions: ['CogSeed'],
-        complete: true,
-      };
-    },
-  };
-});
-vi.mock('../../../../src/main/features/cognition/ontology/query-receipt', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../../../src/main/features/cognition/ontology/query-receipt')>();
+vi.mock('../../../../src/main/features/cognition/ontology-shared/query-receipt', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../../src/main/features/cognition/ontology-shared/query-receipt')>();
   return {
     ...actual,
     recordOntologyQueryReadReceipt: async (...args: any[]) => {
@@ -432,8 +418,8 @@ vi.mock('../../../../src/main/features/recall/injection-receipt', async (importO
 // 调用 finalizeOntologyUsageCitations。探针只捕获入参并支持注入失败；真实
 // 实现照常透传（隔离工作区里没有查询回执时它只会安静返回空数组）。
 const ontologyUsageProbe = vi.hoisted(() => ({ calls: [] as Array<{ uid: string; taskRunId: string; messageId: string; finalText: string }>, failNext: false }));
-vi.mock('../../../../src/main/features/cognition/ontology/usage-receipt', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../../../src/main/features/cognition/ontology/usage-receipt')>();
+vi.mock('../../../../src/main/features/cognition/ontology-shared/usage-receipt', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../../src/main/features/cognition/ontology-shared/usage-receipt')>();
   return {
     ...actual,
     finalizeOntologyUsageCitations: async (uid: string, input: { taskRunId: string; messageId: string; finalText: string }) => {
@@ -465,7 +451,6 @@ beforeEach(async () => {
   cliRunMock.nextResults.length = 0;
   profileLedgerProbe.calls = 0;
   profileLedgerProbe.failNext = false;
-  taskOntologyProbe.calls.length = 0;
   ontologyReadReceiptProbe.calls.length = 0;
   ontologyUsageProbe.calls.length = 0;
   ontologyUsageProbe.failNext = false;
@@ -473,6 +458,7 @@ beforeEach(async () => {
   streamProbe.systemPrompts.length = 0;
   streamProbe.modelOverrides.length = 0;
   streamProbe.skillLists.length = 0;
+  streamProbe.extraToolNames.length = 0;
   streamProbe.readOnlyRoots.length = 0;
   streamProbe.dispatchResults.length = 0;
   streamProbe.maxToolLoops.length = 0;
@@ -483,7 +469,6 @@ beforeEach(async () => {
   streamProbe.lifecycleSeen.length = 0;
   streamProbe.realRunnerTools.length = 0;
   streamProbe.receptionApprovals.length = 0;
-  semanticProbe.next = null;
   streamGate.releaseActiveTurn = null;
   cidsToDrop.clear();
   const users = await import('../../../../src/main/features/users');
@@ -870,23 +855,30 @@ describe('group_chat bus › enqueue routing + persistence', () => {
       skill_list: ['user-two-skill'],
     }));
     const state = await import('../../../../src/main/features/group_chat/state');
+    const users = await import('../../../../src/main/features/users');
     const cid = 'cid-user-two-agent';
     cidsToDrop.add(cid);
-    await state.ensureAgentMember(secondUid, cid, AGENT_ID, 'user two agent');
-    await bus.enqueue({
-      uid: secondUid,
-      cid,
-      fromActorId: 'user',
-      forceTo: [AGENT_ID],
-      text: 'USER_TWO_QUEUED_TURN',
-    });
-    await waitForQuiescent(secondUid, cid);
+    users.activateUser(secondUid);
+    try {
+      await state.ensureAgentMember(secondUid, cid, AGENT_ID, 'user two agent');
+      await bus.enqueue({
+        uid: secondUid,
+        cid,
+        fromActorId: 'user',
+        forceTo: [AGENT_ID],
+        text: 'USER_TWO_QUEUED_TURN',
+      });
+      await waitForQuiescent(secondUid, cid);
+      await bus.dropConv(secondUid, cid);
 
-    const index = streamProbe.messages.findIndex((message) => message.includes('USER_TWO_QUEUED_TURN'));
-    expect(index).toBeGreaterThanOrEqual(0);
-    expect(streamProbe.systemPrompts[index]).toContain('USER_TWO_WORKFLOW_ONLY');
-    expect(streamProbe.systemPrompts[index]).not.toContain('USER_ONE_WORKFLOW_ONLY');
-    expect(streamProbe.skillLists[index]).toEqual(['user-two-skill']);
+      const index = streamProbe.messages.findIndex((message) => message.includes('USER_TWO_QUEUED_TURN'));
+      expect(index).toBeGreaterThanOrEqual(0);
+      expect(streamProbe.systemPrompts[index]).toContain('USER_TWO_WORKFLOW_ONLY');
+      expect(streamProbe.systemPrompts[index]).not.toContain('USER_ONE_WORKFLOW_ONLY');
+      expect(streamProbe.skillLists[index]).toEqual(['user-two-skill']);
+    } finally {
+      users.activateUser(TEST_UID);
+    }
   });
 
   it('projects a normal Commander run into the Dashboard task bridge without a second execution', async () => {
@@ -1250,37 +1242,28 @@ describe('group_chat bus › enqueue routing + persistence', () => {
     expect(prompt).toBeTruthy();
     expect(prompt!.match(/<asset-context>/g)).toHaveLength(1);
     // 确认投影只留指针（标题/id/版本），旧库全文不再预注入。
-    expect(prompt!).toContain('测试资产 (recordId: module-a/fact-a; v1)');
+    expect(prompt!).toContain('测试资产 (aa-asset-task-ontology v1)');
     expect(prompt!).not.toContain('AUTHORIZED_ASSET_MARKER');
     // 本体切片与目录同属知识检索：预注入退役，宿主不再构建、不再落注入时读回执。
     expect(prompt!).not.toContain('<task-ontology');
     expect(prompt!).not.toContain('TASK_ONTOLOGY_BLOCK');
-    expect(taskOntologyProbe.calls).toHaveLength(0);
     expect(ontologyReadReceiptProbe.calls).toHaveLength(0);
   });
 
   it('injects applicable rule pointers for an ordinary Commander turn without pre-injecting rule text', async () => {
-    const { commitOntologyCommand } = await import('../../../../src/main/features/cognition/ontology/service');
-    await commitOntologyCommand(TEST_UID, {
-      commandId: 'rule-pointer-seed',
-      expectedRevision: 0,
-      actions: [
-        {
-          intent: 'create', recordId: 'workload-metrics-module', sourceLabel: '用户确认',
-          record: { kind: 'module', name: '工作量统计', description: '', scope: { kind: 'personal' } },
-        },
-        {
-          intent: 'create', recordId: 'workload-rule', sourceLabel: '用户确认',
-          record: {
-            kind: 'rule', moduleId: 'workload-metrics-module', name: '工作量统计口径',
-            requirement: 'RULE_BODY_MARKER_RULE_POINTERS', strength: 'default', condition: null,
-            effect: { kind: 'note' }, exception: '', applicableWhen: ['一切工作量与工时统计'],
-          },
-        },
-      ],
+    const { createOntologyMd, mutateOntologyMd } = await import('../../../../src/main/features/cognition/ontology-md/store');
+    await createOntologyMd(TEST_UID, { id: 'workload-metrics-module', title: '工作量统计', scope: 'personal', access: 'task' });
+    await mutateOntologyMd(TEST_UID, 'workload-metrics-module', {
+      kind: 'upsertRule',
+      title: '工作量统计口径',
+      condition: '一切工作量与工时统计',
+      body: 'RULE_BODY_MARKER_RULE_POINTERS',
     });
+    const chats = await import('../../../../src/main/features/chats');
     const bus = await import('../../../../src/main/features/group_chat/bus');
     const cid = 'cidbus-rule-pointers';
+    cidsToDrop.add(cid);
+    await chats.createConversation(TEST_UID, { conversationId: cid, title: 'rule pointers' });
     await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: '做工作量统计时工时怎么算' });
     await waitForQuiescent(TEST_UID, cid);
 
@@ -1288,52 +1271,17 @@ describe('group_chat bus › enqueue routing + persistence', () => {
     expect(prompt).toBeTruthy();
     expect(prompt!.match(/<asset-context>/g)).toHaveLength(1);
     expect(prompt!).toContain('工作量统计口径');
-    expect(prompt!).toContain('recordId: workload-rule');
+    expect(prompt!).toContain('recordId: md-rule:workload-metrics-module:');
     // 指针通道只给标题、ID 与适用条件，正文仍由环内工具读取。
     expect(prompt!).not.toContain('RULE_BODY_MARKER_RULE_POINTERS');
 
     streamProbe.systemPrompts.length = 0;
     const greetingCid = 'cidbus-rule-pointers-greeting';
+    cidsToDrop.add(greetingCid);
+    await chats.createConversation(TEST_UID, { conversationId: greetingCid, title: 'greeting' });
     await bus.enqueue({ uid: TEST_UID, cid: greetingCid, fromActorId: 'user', text: '你好' });
     await waitForQuiescent(TEST_UID, greetingCid);
     expect(streamProbe.systemPrompts.some(value => value.includes('### Applicable stored rules'))).toBe(false);
-  });
-
-  it('injects semantic rule candidates as unconfirmed when lexical matching misses', async () => {
-    semanticProbe.next = (rules) => ({
-      candidates: rules.filter((rule) => rule.id === 'semantic-rule').map((rule) => ({ rule, score: 0.6 })),
-      degraded: false,
-    });
-    const { commitOntologyCommand } = await import('../../../../src/main/features/cognition/ontology/service');
-    await commitOntologyCommand(TEST_UID, {
-      commandId: 'semantic-rule-pointer-seed',
-      expectedRevision: 0,
-      actions: [
-        {
-          intent: 'create', recordId: 'semantic-module', sourceLabel: '用户确认',
-          record: { kind: 'module', name: '收口模块', description: '', scope: { kind: 'personal' } },
-        },
-        {
-          intent: 'create', recordId: 'semantic-rule', sourceLabel: '用户确认',
-          record: {
-            kind: 'rule', moduleId: 'semantic-module', name: '收口规则',
-            requirement: '任何任务的收口都应给出可定位的证据', strength: 'required', condition: null,
-            effect: { kind: 'note' }, exception: '',
-          },
-        },
-      ],
-    });
-    const bus = await import('../../../../src/main/features/group_chat/bus');
-    const cid = 'cidbus-semantic-rule-pointers';
-    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: '完全无关的问法' });
-    await waitForQuiescent(TEST_UID, cid);
-
-    const prompt = streamProbe.systemPrompts.find(value => value.includes('### Possibly relevant stored rules (semantic candidates, not confirmed)'));
-    expect(prompt).toBeTruthy();
-    expect(prompt!).toContain('收口规则');
-    expect(prompt!).toContain('recordId: semantic-rule');
-    expect(prompt!).not.toContain('### Applicable stored rules');
-    expect(prompt!).not.toContain('任何任务的收口都应给出可定位的证据');
   });
 
   it('finalizes ontology citations only for persisted replies carrying the marker and survives receipt failure', async () => {
@@ -1621,9 +1569,11 @@ describe('group_chat bus › enqueue routing + persistence', () => {
   it('P3394 approval admits the original intent through CogSeed Backend without using the Agent id as a model profile', async () => {
     process.env.COGSEED_P3394_WAKE_GATE = '1';
     const bus = await import('../../../../src/main/features/group_chat/bus');
+    const chats = await import('../../../../src/main/features/chats');
     const wake = await import('../../../../src/main/features/p3394/wake-service');
     const controller = await import('../../../../src/main/features/p3394/wake-controller');
     const cogseedTasks = await import('../../../../src/main/features/cogseed_backend/task-store');
+    await chats.createConversation(TEST_UID, { conversationId: TEST_CID, title: 'wake approval source' });
 
     const deferred = await bus.enqueue({
       uid: TEST_UID, cid: TEST_CID, fromActorId: 'user',
@@ -3275,5 +3225,287 @@ describe('group_chat bus › processItemsAreRoutingOnly (abort promotion guard)'
     expect(bus.processItemsAreRoutingOnly([toolEvent('read_file')])).toBe(false);
     expect(bus.processItemsAreRoutingOnly([{ type: 'progress', text: 'x' }])).toBe(false);
     expect(bus.processItemsAreRoutingOnly([])).toBe(false);
+  });
+});
+
+describe('group_chat bus › assistant lifecycle final queue admission', () => {
+  it('refuses the final agent queue insertion while the agent lifecycle gate is pending', async () => {
+    const bus = await import('../../../../src/main/features/group_chat/bus');
+    const state = await import('../../../../src/main/features/group_chat/state');
+    const store = await import('../../../../src/main/features/assistant_lifecycle/store');
+    const cid = 'cid-lifecycle-queue-gate';
+    cidsToDrop.add(cid);
+    try {
+      await state.ensureAgentMember(TEST_UID, cid, AGENT_ID, AGENT_NAME);
+      await store.writeAssistantLifecycleGate(TEST_UID, {
+        schemaVersion: 1, ownerId: TEST_UID, agentId: AGENT_ID, state: 'deletion_pending',
+        revision: 'd'.repeat(64), operationId: 'op-queue-gate', updatedAt: new Date().toISOString(),
+      });
+      await expect(bus.enqueue({
+        uid: TEST_UID, cid, fromActorId: 'user', forceTo: [AGENT_ID],
+        text: 'must not enter the agent queue while lifecycle pending',
+      })).rejects.toMatchObject({ code: 'E_ASSISTANT_LIFECYCLE_BLOCKED' });
+    } finally {
+      await store.clearAssistantLifecycleGate(TEST_UID, AGENT_ID);
+      await bus.dropConv(TEST_UID, cid);
+    }
+  });
+});
+
+
+describe('DS04 execution lifecycle final start', () => {
+  async function pending(agentId: string) {
+    const store = await import('../../../../src/main/features/assistant_lifecycle/store');
+    const admission = await import('../../../../src/main/features/assistant_lifecycle/admission');
+    await admission.withAssistantLifecycleGateLock(TEST_UID, agentId, () => store.writeAssistantLifecycleGate(TEST_UID, {
+      schemaVersion: 1, ownerId: TEST_UID, agentId, state: 'deletion_pending',
+      revision: 'e'.repeat(64), operationId: 'op-execution-start', updatedAt: new Date().toISOString(),
+    }));
+  }
+
+  it('rejects an accepted agent queue item when pending wins before dequeue and settles its placeholder', async () => {
+    const bus = await import('../../../../src/main/features/group_chat/bus');
+    const state = await import('../../../../src/main/features/group_chat/state');
+    const store = await import('../../../../src/main/features/assistant_lifecycle/store');
+    const cid = 'cid-execution-queue-pending';
+    cidsToDrop.add(cid);
+    const events: any[] = [];
+    bus.subscribe(TEST_UID, cid, event => events.push(event));
+    await state.ensureAgentMember(TEST_UID, cid, AGENT_ID, AGENT_NAME);
+    try {
+      await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: 'ACTIVE_TURN_TEST' });
+      await vi.waitFor(() => expect(streamGate.releaseActiveTurn).toBeTypeOf('function'));
+      // The produced marker returns before ACTIVE_TURN_TEST echoed by the host digest.
+      // Otherwise an incorrectly started agent blocks on a SECOND fixture gate.
+      const forbiddenTask = `PRODUCED_FILTER_TEST:${Buffer.from(JSON.stringify({ paths: [] })).toString('base64')}`;
+      const queued = await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', forceTo: [AGENT_ID],
+        dispatchTurnId: 'turn-execution-queue-pending', text: forbiddenTask });
+      expect([...bus._cidStateForTest(TEST_UID, cid)!.workers.values()]
+        .some(worker => worker.queue.some(item => item.turnId === 'turn-execution-queue-pending'))).toBe(true);
+      await pending(AGENT_ID);
+      streamGate.releaseActiveTurn?.();
+      await waitForQuiescent(TEST_UID, cid);
+      expect(streamProbe.messages.some(message => message.includes(forbiddenTask))).toBe(false);
+      expect(events).toContainEqual(expect.objectContaining({ type: 'turn_silent', actor: AGENT_ID,
+        turn_id: 'turn-execution-queue-pending', source_msg_id: queued.id }));
+      expect(bus.runtimeSnapshot(TEST_UID, cid).activeTurns).toEqual([]);
+    } finally {
+      streamGate.releaseActiveTurn?.();
+      await bus.abort(TEST_UID, cid);
+      await store.clearAssistantLifecycleGate(TEST_UID, AGENT_ID);
+    }
+  });
+
+  it.each(['pending', 'account-switch-back'] as const)('rejects a nested named agent after dispatch slot wait when %s wins and releases the slot', async reason => {
+    const bus = await import('../../../../src/main/features/group_chat/bus');
+    const state = await import('../../../../src/main/features/group_chat/state');
+    const store = await import('../../../../src/main/features/assistant_lifecycle/store');
+    const { dispatchSlots } = await import('../../../../src/main/util/locks');
+    const cid = 'cid-execution-nested-pending';
+    cidsToDrop.add(cid);
+    await state.ensureAgentMember(TEST_UID, cid, AGENT_ID, AGENT_NAME);
+    const capacity = dispatchSlots.getValue();
+    const [, releaseAll] = await dispatchSlots.acquire(capacity);
+    const acquire = dispatchSlots.acquire.bind(dispatchSlots);
+    const attempted = vi.spyOn(dispatchSlots, 'acquire').mockImplementation((...args) => acquire(...args));
+    let released = false;
+    try {
+      await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user',
+        text: `NESTED_OUTPUT_VISIBILITY_TEST:${Buffer.from(JSON.stringify({ tool: 'dispatch_to',
+          path: path.join(tmpDir, 'workspace', 'execution-never-produced.txt') })).toString('base64')}` });
+      await vi.waitFor(() => expect(attempted).toHaveBeenCalledOnce());
+      expect(streamProbe.messages).toHaveLength(1);
+      if (reason === 'pending') await pending(AGENT_ID);
+      else {
+        const users = await import('../../../../src/main/features/users');
+        users.activateUser('execution-other-user');
+        users.activateUser(TEST_UID);
+      }
+      releaseAll(); released = true;
+      await waitForQuiescent(TEST_UID, cid);
+      expect(streamProbe.messages).toHaveLength(1);
+      expect(streamProbe.dispatchResults).toHaveLength(1);
+      expect(dispatchSlots.getValue()).toBe(capacity);
+      expect(bus.runtimeSnapshot(TEST_UID, cid).activeTurns).toEqual([]);
+    } finally {
+      if (!released) releaseAll();
+      attempted.mockRestore();
+      await bus.abort(TEST_UID, cid);
+      await store.clearAssistantLifecycleGate(TEST_UID, AGENT_ID);
+    }
+  });
+});
+
+
+describe('DS04 execution live bus activity', () => {
+  it('reports an in-flight enqueue gap as unknown until its real admission drains', async () => {
+    const bus = await import('../../../../src/main/features/group_chat/bus');
+    const cid = 'cid-execution-enqueue-gap';
+    cidsToDrop.add(cid);
+    let release!: () => void;
+    const wait = new Promise<void>(resolve => { release = resolve; });
+    bus._setEnqueueAdmissionGateForTest(() => wait);
+    let sending: ReturnType<typeof bus.enqueue> | undefined;
+    try {
+      sending = bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: 'gap source' });
+      await vi.waitFor(() => expect(bus._cidStateForTest(TEST_UID, cid)?.pendingEnqueues).toBe(1));
+      expect((bus as any).readAssistantBusActivity).toBeTypeOf('function');
+      expect((bus as any).readAssistantBusActivity(TEST_UID, AGENT_ID).unknownTaskIds).toContain(`bus:${cid}:enqueue`);
+      expect((bus as any).readAssistantBusActivity('unrelated-user', AGENT_ID).unknownTaskIds).toEqual([]);
+      release();
+      await sending;
+      await waitForQuiescent(TEST_UID, cid);
+      expect((bus as any).readAssistantBusActivity(TEST_UID, AGENT_ID)).toEqual({ activeTaskIds: [], waitingTaskIds: [], recoverableTaskIds: [], unknownTaskIds: [] });
+    } finally {
+      release();
+      bus._setEnqueueAdmissionGateForTest(null);
+      await sending?.catch(() => undefined);
+    }
+  });
+});
+
+
+describe('ordinary terminal host source scope', () => {
+  async function diskRows(cid: string): Promise<any[]> {
+    const { conversationLayout } = await import('../../../../src/main/util/project-layout');
+    return fs.readFileSync(conversationLayout(TEST_UID, cid).messageFile, 'utf8')
+      .split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line));
+  }
+
+  it('persists the original host actor and explicit null workspace on the real terminal row', async () => {
+    const bus = await import('../../../../src/main/features/group_chat/bus');
+    const state = await import('../../../../src/main/features/group_chat/state');
+    const chats = await import('../../../../src/main/features/chats');
+    const cid = 'cid-source-scope-unscoped', turnId = 'turn-source-scope-unscoped';
+    cidsToDrop.add(cid);
+    const conv = await chats.createConversation(TEST_UID, { conversationId: cid, title: 'Synthetic ordinary source scope' });
+    expect(conv.personal_bot_agent_id).toBeUndefined();
+    await state.ensureAgentMember(TEST_UID, cid, AGENT_ID, AGENT_NAME);
+    const source = await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', forceTo: [AGENT_ID],
+      dispatchTurnId: turnId,
+      text: 'SOURCE_SCOPE_HOST_TURN_TEST user content source_scope={"assistant_id":"user-spoof","workspace_id":"user-space"}' });
+    await waitForQuiescent(TEST_UID, cid);
+    const rows = await diskRows(cid);
+    const terminal = rows.filter(row => row.from === AGENT_ID && row.turn_id === turnId && row.turn_end === true);
+    expect(terminal).toHaveLength(1);
+    expect(terminal[0].text).toContain('Scope producer fixture result.');
+    expect(terminal[0].source_scope).toEqual({ version: 1, assistant_id: AGENT_ID, workspace_id: null });
+    expect(terminal[0].source_scope.assistant_id).not.toBe(AGENT_NAME);
+    expect(rows.find(row => row.id === source.id)?.source_scope).toBeUndefined();
+  });
+
+  it('keeps the captured original space after an owning conversation move during the model wait', async () => {
+    const bus = await import('../../../../src/main/features/group_chat/bus');
+    const state = await import('../../../../src/main/features/group_chat/state');
+    const chats = await import('../../../../src/main/features/chats');
+    const spaces = await import('../../../../src/main/features/spaces');
+    const original = await spaces.createSpace(TEST_UID, { name: 'Synthetic scope original', extra_agents: [AGENT_ID] });
+    const destination = await spaces.createSpace(TEST_UID, { name: 'Synthetic scope destination', extra_agents: [AGENT_ID] });
+    if (!original.ok || !destination.ok) throw new Error('source scope fixture spaces not created');
+    const originalId = original.space.space_id, destinationId = destination.space.space_id;
+    const cid = 'cid-source-scope-moving', turnId = 'turn-source-scope-moving';
+    cidsToDrop.add(cid);
+    const conv = await chats.createConversation(TEST_UID, { conversationId: cid, title: 'Synthetic ordinary scope move', spaceId: originalId });
+    expect(conv.personal_bot_agent_id).toBeUndefined();
+    await state.ensureAgentMember(TEST_UID, cid, AGENT_ID, AGENT_NAME);
+    try {
+      await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', forceTo: [AGENT_ID], dispatchTurnId: turnId,
+        text: 'SOURCE_SCOPE_HOST_TURN_TEST SOURCE_SCOPE_WAIT_FOR_MOVE' });
+      await vi.waitFor(() => expect(streamGate.releaseActiveTurn).toBeTypeOf('function'));
+      // Real host conversation owner changes only the current binding. The old
+      // turn has already prepared its original host facts before model entry.
+      expect(await chats.updateConversation(TEST_UID, cid, { space_id: destinationId })).toMatchObject({ space_id: destinationId });
+      expect((await chats.getConversation(TEST_UID, cid))?.space_id).toBe(destinationId);
+      streamGate.releaseActiveTurn?.();
+      await waitForQuiescent(TEST_UID, cid);
+      const terminal = (await diskRows(cid)).filter(row => row.from === AGENT_ID && row.turn_id === turnId && row.turn_end === true);
+      expect(terminal).toHaveLength(1);
+      expect(terminal[0].text).toContain('Scope producer fixture result.');
+      expect(terminal[0].source_scope).toEqual({ version: 1, assistant_id: AGENT_ID, workspace_id: originalId });
+      expect((await chats.getConversation(TEST_UID, cid))?.space_id).toBe(destinationId);
+    } finally {
+      streamGate.releaseActiveTurn?.();
+      streamGate.releaseActiveTurn = null;
+    }
+  });
+});
+
+
+describe('personal-root host scope producer', () => {
+  it('carries the actual scoped Run source into durable KSTAR task and requirement', async () => {
+    const spaces = await import('../../../../src/main/features/spaces');
+    const personal = await import('../../../../src/main/features/personal_bot');
+    const chats = await import('../../../../src/main/features/chats');
+    const facade = await import('../../../../src/main/features/group_chat');
+    const created = await spaces.createSpace(TEST_UID, { name: 'Synthetic personal root scope producer', extra_agents: [AGENT_ID] });
+    if (!created.ok) throw new Error('scope producer fixture space unavailable');
+    const workspaceId = created.space.space_id;
+    const opened = await personal.openPersonalBotConversation(TEST_UID, { mode: 'new', agentId: AGENT_ID, spaceId: workspaceId });
+    const cid = opened.conversation_id;
+    cidsToDrop.add(cid);
+    expect(await chats.getConversation(TEST_UID, cid)).toMatchObject({ personal_bot_agent_id: AGENT_ID, space_id: workspaceId });
+    // Real facade owns the Run, frozen root, source message and bus enqueue.
+    // The model stub only calls the mounted real kstar_task; it supplies no scope.
+    const sent = await facade.send({ userId: TEST_UID, cid, text: 'PERSONAL_ROOT_SCOPE_PRODUCER_TEST',
+      submit_request_id: 'req-personal-root-scope-producer' });
+    expect(sent.ok).toBe(true);
+    expect(sent.msg?.to).toEqual([AGENT_ID]);
+    expect(sent.msg?.member_snapshot).toMatchObject({ personal_bot_owner_id: AGENT_ID, personal_bot_root: true });
+    await waitForQuiescent(TEST_UID, cid);
+    expect(streamProbe.dispatchResults).toHaveLength(1);
+    const openedReceipt = JSON.parse(streamProbe.dispatchResults[0]);
+    expect(openedReceipt).toMatchObject({ ok: true, action: 'open' });
+    const { readRun } = await import('../../../../src/main/features/group_chat/run_store');
+    const run = await readRun(TEST_UID, cid, sent.msg!.run_id!);
+    expect(run).toMatchObject({ cid, input_snapshot: { personal_bot_owner_id: AGENT_ID, personal_bot_root: true } });
+    const lifecycle = await (await import('../../../../src/main/features/kstar/lifecycle-adapter')).readKstarTaskLifecycle(TEST_UID, cid);
+    expect(lifecycle.task).toMatchObject({ id: openedReceipt.task_id, conversationId: cid, workspaceId });
+    expect(lifecycle.requirement).toMatchObject({ id: openedReceipt.requirement_id, taskId: lifecycle.task!.id,
+      conversationId: cid, workspaceId, userMessageIds: [sent.msg!.id] });
+    expect(lifecycle.task?.requirementIds).toContain(lifecycle.requirement!.id);
+    const messages = await chats.getMessages(TEST_UID, cid);
+    expect(messages.find(row => row.id === sent.msg!.id)).toMatchObject({ from: 'user', to: [AGENT_ID], run_id: run!.run_id });
+    expect(messages.some(row => row.from === 'commander')).toBe(false);
+  });
+});
+
+
+describe('EduSeed BOT turn injection', () => {
+  it('injects the package skills and edu_write tool for the education BOT agent turn', async () => {
+    const paths = await import('../../../../src/main/paths');
+    const bus = await import('../../../../src/main/features/group_chat/bus');
+    const state = await import('../../../../src/main/features/group_chat/state');
+    const packagesRoot = path.join(tmpDir, TEST_UID, 'local', 'packages');
+    const skillIds = ['eduseed-student-submit', 'eduseed-teacher-publish'];
+    for (const skill of skillIds) {
+      const dir = path.join(packagesRoot, 'eduseed-course-client', 'skills', skill);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'SKILL.md'), `---\nname: ${skill}\ndescription: fixture\n---\n`);
+    }
+    fs.writeFileSync(path.join(packagesRoot, '_registry.json'), JSON.stringify({
+      version: 1,
+      packages: [{ name: 'eduseed-course-client', kind: 'skill', skill_roots: ['skills'], enabled: true }],
+    }));
+    const configDir = paths.userLocalConfigDir(TEST_UID);
+    fs.mkdirSync(configDir, { recursive: true });
+    fs.writeFileSync(path.join(configDir, 'eduseed-bot.json'), JSON.stringify({
+      version: 1,
+      entries: [{
+        id: AGENT_ID, name: '教育 BOT', identity: 'fixture-identity',
+        revision: '00000000-0000-4000-8000-000000000000', phase: 'active',
+      }],
+    }));
+
+    const cid = 'cid-edu-bot-turn';
+    cidsToDrop.add(cid);
+    await state.ensureAgentMember(TEST_UID, cid, AGENT_ID, AGENT_NAME);
+    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', forceTo: [AGENT_ID], text: 'EDU_BOT_TURN' });
+    await waitForQuiescent(TEST_UID, cid);
+
+    const index = streamProbe.messages.findIndex((message) => message.includes('EDU_BOT_TURN'));
+    expect(index).toBeGreaterThanOrEqual(0);
+    expect(streamProbe.skillLists[index]).toEqual(expect.arrayContaining(skillIds));
+    expect(streamProbe.extraToolNames[index]).toContain('edu_write');
+    expect(streamProbe.extraToolNames[index]).toContain('edu_read');
   });
 });

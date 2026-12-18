@@ -1,200 +1,65 @@
-/** Approved math graph → ontology sync. This is the only graph bridge into the
- * formal ontology: rows stay candidates in the graph store until a human
- * approves them, and the generated ontology records keep graph provenance. */
-
 import { createHash } from 'node:crypto';
-import { safeId } from '../../../storage';
-import { commitOntologyCommand, readOntologyDocument } from '../../cognition/ontology/service';
-import type { OntologyDocument } from '../../cognition/ontology/model';
-import type { SqliteMathGraphStore } from './math-graph-store';
-import type { MathCandidateNode } from './math-graph-types';
+import { listOntologiesMd, readOntologyMd, saveOntologyMd } from '../../cognition/ontology-md/store';
+import { upsertEntityInMarkdown, upsertRuleInMarkdown } from '../../cognition/ontology-md/model';
+import { localMathGraphStore } from './math-graph-review-service';
 
-export type MathGraphOntologyDomainKind = NonNullable<MathCandidateNode['domainKind']>;
+const domain = 'math-calculus';
+const ruleKinds = new Set(['theorem', 'formula', 'method', 'mistake-rule']);
 
-export interface SyncMathGraphOntologyInput {
-  userId: string;
-  domain: string;
-  moduleId: string;
-  entityTypeId?: string;
-  reviewer?: string;
+export function listMathGraphSyncTargets(userId: string) {
+  return listOntologiesMd(userId).filter(item => item.scope === 'personal')
+    .map(({ id, title }) => ({ id, title }));
 }
 
-export interface MathGraphOntologySyncDeps {
-  store: Pick<SqliteMathGraphStore, 'listNodes' | 'listEdges'>;
-  readDocument?: (userId: string) => OntologyDocument;
-  commit?: typeof commitOntologyCommand;
-  now?: () => Date;
+function plain(value: string, limit: number) {
+  return value.replace(/[\r\n<>\[\]]/g, ' ').trim().slice(0, limit);
 }
 
-export interface MathGraphOntologySyncResult {
-  graphDomain: string;
-  ontologyModuleId: string;
-  approvedNodes: number;
-  approvedEdges: number;
-  syncedRecords: string[];
-  skippedApprovedNodes: string[];
-  skippedApprovedEdges: string[];
-  commandIds: string[];
-  duplicates: string[];
-}
+export async function syncApprovedMathGraph(userId: string, ontologyId: string, assertCurrent: () => void) {
+  const destination = readOntologyMd(userId, ontologyId);
+  if (!destination || destination.parsed.meta.scope !== 'personal' || destination.parsed.meta.status !== 'active') {
+    throw new Error('math_graph_sync_target_unavailable');
+  }
 
-export interface MathGraphOntologyActionDraft {
-  recordId: string;
-  sourceNodeId: string;
-  record: Record<string, unknown>;
-}
-
-const RULE_KINDS = new Set<MathGraphOntologyDomainKind>(['theorem', 'formula', 'method', 'mistake-rule']);
-
-function stableRecordId(prefix: string, value: string): string {
-  if (safeId(value) && !value.startsWith('__')) return value;
-  return `${prefix}-${createHash('sha256').update(value).digest('hex').slice(0, 24)}`;
-}
-
-function graphRecordId(domain: string, nodeId: string): string {
-  return stableRecordId('mgn', `${domain}:${nodeId}`);
-}
-
-function bounded(value: unknown, max: number): string {
-  return String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, max);
-}
-
-function sourceLabel(node: MathCandidateNode, domain: string): string {
-  return bounded(`Math graph approved ${domain}/${node.nodeType}/${node.domainKind ?? 'fact'} ${node.nodeId}`, 200);
-}
-
-function ruleAction(node: MathCandidateNode, domain: string): MathGraphOntologyActionDraft {
-  const statement = bounded(node.statement || node.name, 10_000);
-  const domainKind = node.domainKind as 'theorem' | 'formula' | 'method' | 'mistake-rule';
-  return {
-    recordId: graphRecordId(domain, node.nodeId),
-    sourceNodeId: node.nodeId,
-    record: {
-      id: graphRecordId(domain, node.nodeId),
-      kind: 'rule',
-      moduleId: '',
-      name: bounded(node.name, 200),
-      requirement: statement,
-      strength: domainKind === 'method' ? 'default'
-        : domainKind === 'mistake-rule' ? 'suggestion' : 'required',
-      condition: null,
-      effect: { kind: 'note' },
-      exception: '',
-      domainKind,
-      ...(node.nodeType === 'mistake' ? { forbiddenWhen: [bounded(node.name, 1_000)] } : {}),
-      ...(node.nodeType === 'method' ? { applicableWhen: [bounded(node.name, 1_000)] } : {}),
-      conversationGuidance: statement,
-      access: 'task',
-      certainty: 'confirmed',
-      source: {
-        kind: 'candidate',
-        label: sourceLabel(node, domain),
-        recordId: stableRecordId('mgn-src', `${domain}:${node.nodeId}`),
-        refs: [{ kind: 'candidate', id: stableRecordId('mgn-src', `${domain}:${node.nodeId}`) }],
-      },
-    },
-  };
-}
-
-function entityAction(node: MathCandidateNode, domain: string, typeId: string): MathGraphOntologyActionDraft {
-  const recordId = graphRecordId(domain, node.nodeId);
-  const sourceId = stableRecordId('mgn-src', `${domain}:${node.nodeId}`);
-  return {
-    recordId,
-    sourceNodeId: node.nodeId,
-    record: {
-      id: recordId,
-      kind: 'entity',
-      moduleId: '',
-      typeId,
-      name: bounded(node.name, 200),
-      description: bounded(node.statement || node.name, 4_000),
-      aliases: node.aliases.slice(0, 30).map(alias => bounded(alias, 200)).filter(Boolean),
-      identityStatus: 'confirmed',
-      domainKind: node.domainKind ?? 'concept',
-      access: 'task',
-      certainty: 'confirmed',
-      source: { kind: 'candidate', label: sourceLabel(node, domain), recordId: sourceId, refs: [{ kind: 'candidate', id: sourceId }] },
-    },
-  };
-}
-
-/** Pure projection builder used by tests and by the service before committing. */
-export function buildApprovedGraphOntologyActions(
-  document: OntologyDocument,
-  nodes: readonly MathCandidateNode[],
-  input: { domain: string; moduleId: string; entityTypeId: string },
-): { actions: Array<Record<string, unknown>>; records: string[]; skipped: string[] } {
-  const actions: Array<Record<string, unknown>> = [];
-  const records: string[] = [];
-  const skipped: string[] = [];
-  const alreadySynced = (sourceNodeId: string): boolean => Object.values(document.records).some(record => (
-    record.source.recordId === stableRecordId('mgn-src', `${input.domain}:${sourceNodeId}`)
-    || record.source.refs?.some(ref => ref.id === stableRecordId('mgn-src', `${input.domain}:${sourceNodeId}`))
-  ));
-  for (const node of nodes) {
-    if (node.status !== 'approved' || !node.domainKind) {
-      skipped.push(node.nodeId);
-      continue;
+  const store = localMathGraphStore(userId);
+  let markdown = destination.raw;
+  let synced = 0;
+  try {
+    const approved = store.listNodes({ userId, domain, status: 'approved', limit: 5_000 });
+    const ruleTitles = new Set(destination.parsed.rules.map(row => row.title));
+    const entityNames = new Set(destination.parsed.entities.map(row => row.name));
+    for (const node of approved) {
+      if (!node.domainKind) continue;
+      const anchorId = 'math-' + createHash('sha256').update(domain + ':' + node.nodeId).digest('hex').slice(0, 24);
+      if (markdown.includes('<!-- id: ' + anchorId + ' -->')) continue;
+      const name = plain(node.name, 200);
+      const statement = plain(node.statement || node.name, 2_000);
+      if (!name || !statement) continue;
+      const source = 'math-graph:' + domain + '/' + node.nodeId;
+      if (ruleKinds.has(node.domainKind)) {
+        if (ruleTitles.has(name)) continue;
+        markdown = upsertRuleInMarkdown(markdown, {
+          anchorId, title: name, body: statement, sources: [source],
+        }, ontologyId);
+        ruleTitles.add(name);
+      } else {
+        if (entityNames.has(name)) continue;
+        markdown = upsertEntityInMarkdown(markdown, {
+          anchorId, name, entityType: node.domainKind,
+          facts: [{ key: '说明', value: statement, sources: [source] }],
+        }, ontologyId);
+        entityNames.add(name);
+      }
+      synced += 1;
     }
-    if (alreadySynced(node.nodeId)) continue;
-    const action = RULE_KINDS.has(node.domainKind)
-      ? ruleAction(node, input.domain)
-      : entityAction(node, input.domain, input.entityTypeId);
-    action.record.moduleId = input.moduleId;
-    actions.push({
-      intent: 'create',
-      recordId: action.recordId,
-      record: action.record,
-      sourceLabel: sourceLabel(node, input.domain),
-      sourceRefs: [{ kind: 'candidate', id: stableRecordId('mgn-src', `${input.domain}:${node.nodeId}`) }],
-    });
-    records.push(action.recordId);
+  } finally {
+    store.close();
   }
-  return { actions, records, skipped };
-}
 
-export async function syncApprovedMathGraphToOntology(
-  input: SyncMathGraphOntologyInput,
-  deps: MathGraphOntologySyncDeps,
-): Promise<MathGraphOntologySyncResult> {
-  if (!safeId(input.userId) || !safeId(input.domain) || !safeId(input.moduleId)) {
-    throw new Error('invalid math graph ontology sync scope');
-  }
-  const entityTypeId = safeId(input.entityTypeId ?? '') ? input.entityTypeId! : 'math-concept';
-  const document = (deps.readDocument || readOntologyDocument)(input.userId);
-  const approvedNodes = deps.store.listNodes({ userId: input.userId, domain: input.domain, status: 'approved', limit: 5_000 });
-  const approvedEdges = deps.store.listEdges({ userId: input.userId, domain: input.domain, status: 'approved', limit: 10_000 });
-  const projected = buildApprovedGraphOntologyActions(document, approvedNodes, {
-    domain: input.domain,
-    moduleId: input.moduleId,
-    entityTypeId,
+  assertCurrent();
+  if (synced) await saveOntologyMd(userId, ontologyId, markdown, {
+    expectedRaw: destination.raw, preserveAuthority: true, preserveStatus: true,
+    actor: 'user', summary: '同步已审核的数学图谱', sourceRef: 'math-graph:' + domain, assertCurrent,
   });
-  const commandIds: string[] = [];
-  const duplicates: string[] = [];
-  const commit = deps.commit || commitOntologyCommand;
-  for (let offset = 0; offset < projected.actions.length; offset += 50) {
-    const actions = projected.actions.slice(offset, offset + 50);
-    const digest = createHash('sha256').update(JSON.stringify([
-      input.userId, input.domain, input.moduleId, entityTypeId, actions,
-    ])).digest('hex').slice(0, 32);
-    const outcome = await commit(input.userId, {
-      commandId: `math-graph-sync-${digest}`,
-      expectedRevision: document.revision,
-      actions,
-    });
-    commandIds.push(outcome.receipt.commandId);
-    if (outcome.duplicate) duplicates.push(outcome.receipt.commandId);
-  }
-  return {
-    graphDomain: input.domain,
-    ontologyModuleId: input.moduleId,
-    approvedNodes: approvedNodes.length,
-    approvedEdges: approvedEdges.length,
-    syncedRecords: projected.records,
-    skippedApprovedNodes: projected.skipped,
-    skippedApprovedEdges: approvedEdges.map(edge => edge.edgeId),
-    commandIds,
-    duplicates,
-  };
+  return { synced };
 }

@@ -114,7 +114,7 @@ describe('SDK reception shell approval', () => {
     const paths = await import('../../../../src/main/paths');
     const controller = new AbortController();
     approvals._setActionApprovalBroadcastForTest((_channel, payload: any) => {
-      void approvals.respondActionApproval(payload.request_id, 'approve');
+      void approvals.respondActionApproval(uid, payload.request_id, 'approve');
     });
     fs.mkdirSync(path.join(workspace, 'already-exists'));
     const { createLocalTools } = await import('../../../../src/main/model/core-agent/local-tools');

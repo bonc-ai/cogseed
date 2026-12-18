@@ -127,3 +127,14 @@ describe('状态集合约定', () => {
     expect(api.retryableAgentIds({ missing: [], contributed: [{ agent_id: 'a' }] })).toEqual([]);
   });
 });
+
+
+describe('原表单等待不是重跑入口', () => {
+  it('blocked waiting_user 不重复派发，真正失败仍沿原重跑', () => {
+    expect(api.retryableAgentIds({ missing: [
+      null, { agent_id: 'form', terminal: 'blocked', reason: 'waiting_user' },
+      { agent_id: 'failed', terminal: 'failed', reason: 'runtime' },
+      { agent_id: 'blocked', terminal: 'blocked', reason: 'dependency_unavailable' },
+    ] })).toEqual(['failed', 'blocked']);
+  });
+});

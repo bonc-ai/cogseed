@@ -33,11 +33,17 @@
  */
 
 import * as crypto from 'node:crypto';
+import { captureSessionAccountGuard } from '../model/core-agent/session-store';
+import type { RoutineRunV2 } from './personal_bot_routine_runs';
+import type { RoutineDecisionAdmission } from './personal_bot_routine_dispatch';
+import { subscribeCogSeedDashboardChanges } from './cogseed_backend/event-store';
 import * as fs from 'node:fs';
+import * as fsp from 'node:fs/promises';
+import { withAssistantLifecycleAdmissions } from './assistant_lifecycle/admission';
 import * as path from 'node:path';
 
 import {
-  userLocalRoot,
+  userLocalRoot, userProjectsDir, userAutoTasksDir, projectAutoTasksDir,
   projectMetaFile,
   projectBindingsFile,
 } from '../paths';
@@ -135,6 +141,29 @@ export interface AutoTask {
   enabled_at?: string;
   /** 最近一次「到点未执行」；下一次成功执行后清除（FR-051）。 */
   last_skip?: TaskSkipRecord;
+  /** 个人 Bot 例程的可选配置段（P1-B2）。缺失 = 既有自动任务，原路径与
+   *  既有语义完全不变。有这一段时才按 Bot 归属、IANA 时区、漏跑策略与
+   *  预授权派发，并写入机器本地的派发记录做触发点去重。 */
+  personal_bot?: PersonalBotRoutineConfig;
+}
+
+export type PersonalBotRoutineMissedRunPolicy = 'skip' | 'run_once' | 'ask';
+
+/** 个人 Bot 例程配置。新建默认暂停（前端不带 enabled 由调度侧决定）。 */
+export interface PersonalBotRoutineConfig {
+  /** Internal adoption/control. A3 owns mutations; renderer drafts cannot set it. */
+  control?: { generation: number; configFingerprint: string; enabledBoundaryUtc?: string; handledThroughUtc?: string; olderSkippedRange?: { afterUtc: string; beforeUtc: string } };
+  space_id?: string;
+  /** 归属 Bot（稳定 Agent ID）。 */
+  agentId: string;
+  /** 绑定时设备的 IANA 时区；系统时区变化后暂停该例程待用户确认。 */
+  timezone: string;
+  /** 漏跑策略：默认跳过；只补最近一个触发点。 */
+  missed_run_policy?: PersonalBotRoutineMissedRunPolicy;
+  /** 用户显式确认过「关窗口也允许在后台触发」。 */
+  background_confirmed?: boolean;
+  /** 预授权范围引用（工作区/工具），派发前再校验一次。 */
+  grant_refs?: string[];
 }
 
 /** 到点复查不通过时记下的原因；任务行据此显示「到点未执行：原因」。 */
@@ -311,7 +340,27 @@ async function _readOne(uid: string, taskId: string): Promise<AutoTask | null> {
   }
 }
 
-async function _writeOne(uid: string, task: AutoTask): Promise<void> {
+/** Host fence reader; never normalizes or repairs config. */
+export function readPersonalBotRoutineTaskCurrent(uid: string, taskId: string): { task: AutoTask; file: string } | null {
+  if (!_isValidTaskId(taskId)) return null;
+  const loc = findAutoTaskLocation(uid, taskId);
+  const file = loc?.configFile || globalAutoTaskLocation(uid, taskId).configFile;
+  try {
+    const task: unknown = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (!_isValidTaskShape(task) || task.id !== taskId) return null;
+    if (loc?.projectId && task.project_id && task.project_id !== loc.projectId) return null;
+    return { task: { ...task, ...(loc?.projectId ? { project_id: loc.projectId } : {}) }, file: fs.realpathSync(file) };
+  } catch { return null; }
+}
+
+/** Capture existing scheduler lifetime; no timer or new scheduler is created. */
+export function capturePersonalBotRoutineSchedulerFence(): () => boolean {
+  const epoch = _schedulerEpoch;
+  return () => _started && _schedulerEpoch === epoch;
+}
+
+async function _writeOne(uid: string, task: AutoTask, isCurrent?: () => boolean): Promise<void> {
+  if(isCurrent&&!isCurrent())throw new Error('routine_configuration_commit_cancelled');
   const loc = autoTaskLocationForTask(uid, task.id, task.project_id);
   const existing = findAutoTaskLocation(uid, task.id);
   const globalDraft = globalAutoTaskLocation(uid, task.id);
@@ -352,7 +401,7 @@ async function _writeOne(uid: string, task: AutoTask): Promise<void> {
     for (const relPath of prevRelPaths) _notifyDeleted(relPath);
   }
   fs.mkdirSync(loc.dir, { recursive: true });
-  await writeJson(loc.configFile, task);
+  await writeJson(loc.configFile, task, isCurrent);
   _notifyDirty(loc.configRelPath);
 }
 
@@ -428,6 +477,8 @@ export type TaskDraft = {
   template_origin?: TaskTemplateOrigin;
   /** 模板任务依赖声明；手建任务不传。 */
   requirements?: TaskRequirements;
+  /** 个人 Bot 例程配置（P1-B2）；手建自动任务不传，语义不变。 */
+  personal_bot?: Omit<PersonalBotRoutineConfig, 'control'> | null;
   // Caller-supplied id (renderer pre-allocates so attachments can upload
   // before submit). The pre-allocated id IS also the on-disk dir name.
   id?: string;
@@ -449,9 +500,13 @@ export type TaskError =
   | 'invalid_project'
   | 'invalid_id'
   | 'not_found'
+  | 'task_changed'
   | 'too_many_tasks'
   | 'invalid_template_origin'
   | 'invalid_requirements'
+  | 'invalid_personal_bot'
+  | 'routine_grants_unsupported'
+  | 'routine_scope_unavailable'
   /** 模板单次任务的时间已经过去：启用被拒（FR-024）。 */
   | 'one_time_expired'
   /** 模板任务的依赖在启用 / 立即运行时不就绪；明细随结果返回（FR-050）。 */
@@ -518,6 +573,19 @@ function _normaliseRequirements(v: any): TaskRequirements | null {
   };
 }
 
+/** IANA 时区名（`Area/Location`，也接受 `UTC`）。非法名会让例程在错误
+ *  的时间触发，所以保存时就拒绝，而不是到点再猜。 */
+function _isValidIanaTimezone(value: string): boolean {
+  if (value === 'UTC') return true;
+  if (!/^[A-Za-z][A-Za-z0-9_+-]*(\/[A-Za-z][A-Za-z0-9_+-]*)+$/.test(value)) return false;
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: value });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function _normaliseDraft(d: TaskDraft): { ok: true; fields: NormalisedFields } | { ok: false; error: TaskError } {
   if (!_isValidSchedule(d.schedule)) return { ok: false, error: 'invalid_schedule' };
   let messageParts: TaskMessagePart[] | undefined;
@@ -571,6 +639,32 @@ function _normaliseDraft(d: TaskDraft): { ok: true; fields: NormalisedFields } |
     if (!normalised) return { ok: false, error: 'invalid_requirements' };
     requirements = normalised;
   }
+  // 个人 Bot 例程（P1-B2）：可选段，缺失时既有自动任务语义完全不变。
+  let personalBot: PersonalBotRoutineConfig | undefined;
+  if ((d as TaskDraft).personal_bot !== undefined && (d as TaskDraft).personal_bot !== null) {
+    const raw = (d as TaskDraft).personal_bot as PersonalBotRoutineConfig;
+    const agentId = typeof raw?.agentId === 'string' ? raw.agentId.trim() : '';
+    if (!safeId(agentId)) return { ok: false, error: 'invalid_personal_bot' };
+    if (raw.space_id !== undefined && (typeof raw.space_id !== 'string' || !safeId(raw.space_id))) {
+      return { ok: false, error: 'invalid_personal_bot' };
+    }
+    const timezone = typeof raw?.timezone === 'string' ? raw.timezone.trim() : '';
+    if (!timezone || !_isValidIanaTimezone(timezone)) return { ok: false, error: 'invalid_personal_bot' };
+    const policy: PersonalBotRoutineMissedRunPolicy = raw.missed_run_policy === 'run_once' || raw.missed_run_policy === 'ask'
+      ? raw.missed_run_policy
+      : 'skip';
+    const grants = Array.isArray(raw.grant_refs)
+      ? raw.grant_refs.filter((item): item is string => typeof item === 'string' && !!item).slice(0, 32)
+      : [];
+    personalBot = {
+      agentId,
+      timezone,
+      ...(typeof raw.space_id === 'string' && safeId(raw.space_id) ? { space_id: raw.space_id } : {}),
+      missed_run_policy: policy,
+      ...(raw.background_confirmed === true ? { background_confirmed: true } : {}),
+      ...(grants.length ? { grant_refs: grants } : {}),
+    };
+  }
   return {
     ok: true,
     fields: {
@@ -587,6 +681,7 @@ function _normaliseDraft(d: TaskDraft): { ok: true; fields: NormalisedFields } |
       ...(attachments && attachments.length ? { attachments } : {}),
       ...(templateOrigin ? { template_origin: templateOrigin } : {}),
       ...(requirements ? { requirements } : {}),
+      ...(personalBot ? { personal_bot: personalBot } : {}),
     },
   };
 }
@@ -620,21 +715,172 @@ export async function listTasks(uid: string, opts?: { projectId?: string | null 
   });
 }
 
+/** Display-only enrichment. Raw listTasks remains the scheduler/config reader.
+ * Release the config owner before any ledger, Run or root proof work. */
+export type AutoTaskDisplay = AutoTask & {routineStatus?: import('./personal_bot').PersonalBotRoutineRunProjection};
+export async function listTasksForDisplay(uid:string,opts?:{projectId?:string|null;agentId?:string}):Promise<AutoTaskDisplay[]> {
+  const inScope=(tasks:AutoTask[])=>opts?.agentId?tasks.filter(task=>task.personal_bot?.agentId===opts.agentId):tasks;
+  const account=captureSessionAccountGuard(uid),selected=inScope(await listTasks(uid,opts));account();
+  if(!selected.some(task=>task.personal_bot))return selected;
+  for(const task of selected){
+    if(!task.personal_bot)continue;
+    try{await reconcilePersonalBotRoutineRuns(uid,task.id);}catch{account();/* Keep unreadable history visible below. */}
+    account();
+  }
+  const tasks=inScope(await listTasks(uid,opts));account();
+  const {runs,issues}=await (await import('./personal_bot_routine_runs')).readRoutineLedger(uid);account();
+  const projection=await import('./personal_bot');
+  const result:AutoTaskDisplay[]=[];
+  for(const task of tasks){
+    account();const latest=task.personal_bot?projection.latestPersonalBotRoutineRun(runs,task.id):undefined;
+    if(!latest){result.push(task);continue;}
+    const status=await projection.projectRoutineReceipt(uid,latest);account();
+    result.push({...task,routineStatus:issues.length?{...status,phase:'awaiting_reconciliation',executionStatus:undefined,executionStartedAt:undefined,rootTaskId:undefined,conversationId:undefined}:status});
+  }
+  return result;
+}
+
 export async function getTask(uid: string, taskId: string): Promise<AutoTask | null> {
   if (!_isValidTaskId(taskId)) return null;
   return _runExclusive(uid, () => _readOne(uid, taskId));
 }
 
+/** Own-field absence is legacy; every present persisted value is decoded,
+ * never coerced or repaired by enable/metadata writes. */
+function _validRoutineControl(value:unknown):value is NonNullable<PersonalBotRoutineConfig['control']>{
+  const plain=(v:unknown):v is Record<string,unknown>=>!!v&&typeof v==='object'&&!Array.isArray(v)
+    &&(Object.getPrototypeOf(v)===Object.prototype||Object.getPrototypeOf(v)===null);
+  const own=(v:object,k:string)=>Object.prototype.hasOwnProperty.call(v,k);
+  const utc=(v:unknown):v is string=>typeof v==='string'&&Number.isFinite(Date.parse(v))&&new Date(v).toISOString()===v;
+  if(!plain(value)||Object.keys(value).some(k=>!['generation','configFingerprint','enabledBoundaryUtc','handledThroughUtc','olderSkippedRange'].includes(k))
+    ||!own(value,'generation')||typeof value.generation!=='number'||!Number.isSafeInteger(value.generation)||value.generation<1
+    ||!own(value,'configFingerprint')||typeof value.configFingerprint!=='string'||!/^[a-f0-9]{64}$/.test(value.configFingerprint))return false;
+  for(const key of ['enabledBoundaryUtc','handledThroughUtc'])if(own(value,key)&&!utc(value[key]))return false;
+  if(own(value,'olderSkippedRange')){
+    const range=value.olderSkippedRange;
+    if(!plain(range)||Object.keys(range).sort().join(',')!=='afterUtc,beforeUtc'||!utc(range.afterUtc)||!utc(range.beforeUtc)||range.afterUtc>=range.beforeUtc)return false;
+  }
+  return true;
+}
+/** Internal control is derived after normalization/device binding, never from drafts.
+ * Config queue only; no ledger/dispatch work is performed here. */
+async function _prepareRoutineControl(uid:string,next:AutoTask,previous?:AutoTask,enableRequested=false):Promise<TaskError|null>{
+  if(!next.personal_bot)return null;
+  const dispatcher=await import('./personal_bot_routine_dispatch');
+  const hasOldControl=!!previous?.personal_bot&&Object.prototype.hasOwnProperty.call(previous.personal_bot,'control');
+  const old=previous?.personal_bot?.control;
+  if(hasOldControl&&!_validRoutineControl(old))return 'routine_scope_unavailable';
+  const fp=dispatcher.personalBotRoutineConfigFingerprint(next);
+  const executableChanged=!previous?.personal_bot || fp!==dispatcher.personalBotRoutineConfigFingerprint(previous);
+  const enabling=next.enabled&&(!previous?.enabled||!hasOldControl&&enableRequested);
+  if(next.personal_bot.grant_refs?.length&&(executableChanged||enabling||enableRequested))return 'routine_grants_unsupported';
+  if(executableChanged||enabling||!previous){
+    try{const current=await dispatcher.validatePersonalBotRoutineTask(uid,next);current();}catch{return 'routine_scope_unavailable';}
+  }
+  if(!previous){next.enabled=false;next.personal_bot.control={generation:1,configFingerprint:fp};}
+  else if(!hasOldControl){
+    // Legacy is adopted only by explicit enable, never by metadata save.
+    if(next.enabled&&enabling)next.personal_bot.control={generation:1,configFingerprint:fp,enabledBoundaryUtc:new Date().toISOString()};
+    else delete next.personal_bot.control;
+  }else if(executableChanged||enabling){
+    next.personal_bot.control={generation:old!.generation+1,configFingerprint:fp,...(next.enabled?{enabledBoundaryUtc:new Date().toISOString()}:{})};
+  }else next.personal_bot.control={...old!};
+  return null;
+}
+
+function taskAssistantIds(task: Pick<AutoTask, 'recipient' | 'personal_bot'>): string[] {
+  return [...new Set([
+    ...(task.recipient?.kind === 'agent' ? [task.recipient.id] : []),
+    ...(task.personal_bot?.agentId ? [task.personal_bot.agentId] : []),
+  ])].sort();
+}
+
+function taskMutationAdmissionIds(current: AutoTask, patch: TaskUpdatePatch): string[] {
+  const next = {
+    recipient: patch.recipient !== undefined ? patch.recipient : current.recipient,
+    personal_bot: patch.personal_bot === null ? undefined : patch.personal_bot ?? current.personal_bot,
+  };
+  const oldIds = taskAssistantIds(current);
+  return taskAssistantIds(next).filter(id => patch.enabled === true || !oldIds.includes(id));
+}
+
+/** Lifecycle -> original uid queue, never its inverse. Recompute the new
+ * dependencies after waiting for the queue; restart lock selection if needed.
+ * Pause/history mutations have no new execution dependency to admit. */
+async function withTaskLifecycleMutation<T>(
+  uid: string, taskId: string, patch: TaskUpdatePatch, operation: (current: AutoTask | null) => Promise<T>,
+): Promise<T> {
+  const retry = Symbol('routine binding changed');
+  for (;;) {
+    const before = await _readOne(uid, taskId);
+    const ids = before ? taskMutationAdmissionIds(before, patch) : [];
+    const result = await withAssistantLifecycleAdmissions(uid, ids, () =>
+      _runExclusive(uid, async () => {
+        const current = await _readOne(uid, taskId);
+        if (current && taskMutationAdmissionIds(current, patch).some(id => !ids.includes(id))) return retry;
+        return operation(current);
+      }));
+    if (result !== retry) return result as T;
+  }
+}
+
+async function routineEntriesStrict(dir: string): Promise<fs.Dirent[]> {
+  try { return await fsp.readdir(dir, { withFileTypes: true }); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []; throw error; }
+}
+
+/** Compact owner query: no scheduler/recovery, display normalizer, caches or
+ * skip-on-error location helper. Read every config, including duplicate IDs. */
+export async function listAssistantRoutineReferencesStrict(uid: string, agentId: string): Promise<Array<{ id: string; enabled: boolean }>> {
+  const roots = [userAutoTasksDir(uid)];
+  for (const project of await routineEntriesStrict(userProjectsDir(uid))) {
+    if (project.isDirectory() && safeId(project.name)) roots.push(projectAutoTasksDir(uid, project.name));
+  }
+  const seen = new Map<string, string>();
+  const references = new Map<string, { id: string; enabled: boolean }>();
+  for (const root of roots) {
+    for (const entry of await routineEntriesStrict(root)) {
+      if (!entry.name.startsWith('at_')) continue;
+      if (!_isValidTaskId(entry.name) || !entry.isDirectory()) throw new Error('invalid routine reference directory');
+      const file = path.join(root, entry.name, 'config.json');
+      let text: string;
+      try { text = await fsp.readFile(file, 'utf8'); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue; throw error; }
+      const raw = JSON.parse(text);
+      if (!_isValidTaskShape(raw) || raw.id !== entry.name
+          || (raw.recipient !== undefined && (!_isValidRecipient(raw.recipient)
+            || (raw.recipient.kind === 'agent' && !safeId(raw.recipient.id))))
+          || (raw.personal_bot !== undefined && (!raw.personal_bot || typeof raw.personal_bot !== 'object'
+            || Array.isArray(raw.personal_bot) || !safeId(raw.personal_bot.agentId)
+            || typeof raw.personal_bot.timezone !== 'string' || !_isValidIanaTimezone(raw.personal_bot.timezone)
+            || (raw.personal_bot.space_id !== undefined && !safeId(raw.personal_bot.space_id))
+            || (raw.personal_bot.control !== undefined && !_validRoutineControl(raw.personal_bot.control))
+            || (raw.personal_bot.missed_run_policy !== undefined && !['skip', 'run_once', 'ask'].includes(raw.personal_bot.missed_run_policy))
+            || (raw.personal_bot.background_confirmed !== undefined && typeof raw.personal_bot.background_confirmed !== 'boolean')
+            || (raw.personal_bot.grant_refs !== undefined && (!Array.isArray(raw.personal_bot.grant_refs)
+              || raw.personal_bot.grant_refs.some((id: unknown) => typeof id !== 'string' || !id)))))) {
+        throw new Error('invalid assistant routine reference');
+      }
+      const identity = JSON.stringify({ enabled: raw.enabled, recipient: raw.recipient, personal_bot: raw.personal_bot });
+      if (seen.has(raw.id) && seen.get(raw.id) !== identity) throw new Error('ambiguous assistant routine reference');
+      seen.set(raw.id, identity);
+      if (taskAssistantIds(raw).includes(agentId)) references.set(raw.id, { id: raw.id, enabled: raw.enabled });
+    }
+  }
+  return [...references.values()].sort((a, b) => a.id.localeCompare(b.id));
+}
+
 export async function createTask(
   uid: string, draft: TaskDraft,
 ): Promise<{ ok: true; task: AutoTask } | { ok: false; error: TaskError }> {
+  draft = structuredClone(draft);
   const norm = _normaliseDraft(draft);
   if (!norm.ok) return { ok: false, error: (norm as { error: TaskError }).error };
   const desiredId = draft.id !== undefined
     ? (_isValidTaskId(draft.id) ? draft.id : null)
     : genTaskId();
   if (desiredId === null) return { ok: false, error: 'invalid_id' };
-  return _runExclusive(uid, async () => {
+  return withAssistantLifecycleAdmissions(uid, taskAssistantIds(norm.fields), () => _runExclusive(uid, async () => {
     const all = await _readAll(uid);
     // FR-022：同一次创建操作的重试按 request_id 返回已有任务，不再建第二个。
     const requestId = norm.fields.template_origin?.request_id;
@@ -663,6 +909,7 @@ export async function createTask(
       created_at: now,
       updated_at: now,
     };
+    if(task.personal_bot){const error=await _prepareRoutineControl(uid,task);if(error)return {ok:false as const,error};}
     // 模板任务的单次时间已经过去：建也不给建（用户必须重选日期，FR-024 / P7）。
     if (task.template_origin && _templateEnableBlocked(task)) {
       return { ok: false as const, error: 'one_time_expired' as const };
@@ -673,15 +920,15 @@ export async function createTask(
     log.info(`task created uid=${uid} id=${task.id} type=${task.schedule.type} project=${task.project_id || '-'} attachments=${(task.attachments || []).length} device=${device.name}`);
     _scheduleTask(uid, task);
     return { ok: true as const, task };
-  });
+  }));
 }
 
 export async function updateTask(
   uid: string, taskId: string, patch: TaskUpdatePatch,
 ): Promise<{ ok: true; task: AutoTask } | { ok: false; error: TaskError }> {
   if (!_isValidTaskId(taskId)) return { ok: false, error: 'invalid_id' };
-  return _runExclusive(uid, async () => {
-    const cur = await _readOne(uid, taskId);
+  patch = structuredClone(patch);
+  return withTaskLifecycleMutation(uid, taskId, patch, async (cur) => {
     if (!cur) return { ok: false as const, error: 'not_found' as const };
     const legacyMessageChanged = patch.content !== undefined
       || patch.skill !== undefined
@@ -710,6 +957,11 @@ export async function updateTask(
       // 来源一经写入不可改（FR-041）：patch 只能给还没有来源的任务补写。
       template_origin: cur.template_origin ?? patch.template_origin ?? undefined,
       requirements: patch.requirements !== undefined ? patch.requirements : cur.requirements,
+      // 个人 Bot 例程配置只有在 patch 明确给出时才写：`null` 表示摘掉绑定，
+      // `undefined` 保持原值（与其它可选字段同语义）。
+      personal_bot: patch.personal_bot === null
+        ? undefined
+        : (patch.personal_bot !== undefined ? patch.personal_bot : cur.personal_bot),
     };
     const norm = _normaliseDraft(merged);
     if (!norm.ok) return { ok: false as const, error: (norm as { error: TaskError }).error };
@@ -730,6 +982,8 @@ export async function updateTask(
         log.warn(`task device rebind skipped uid=${uid} id=${taskId} reason=missing_device_id`);
       }
     }
+    if(patch.personal_bot===null){delete next.personal_bot;next.enabled=false;}
+    else if(next.personal_bot){const error=await _prepareRoutineControl(uid,next,cur,patch.enabled===true);if(error)return {ok:false as const,error};}
     // R7：只对模板任务，停用 → 启用时把「启用时刻」记下来作为调度基线。
     if (cur.template_origin && !cur.enabled && next.enabled) {
       const blocked = _templateEnableBlocked(next);
@@ -772,12 +1026,34 @@ export async function deleteTask(uid: string, taskId: string): Promise<{ ok: boo
 
 export async function setTaskEnabled(
   uid: string, taskId: string, enabled: boolean,
+  options?: {
+    assertCurrent?: () => void;
+    expected?: { enabled: boolean; updatedAt?: string; deviceId?: string };
+    consent?: { agentId: string; generation?: number; background: true; missed: PersonalBotRoutineMissedRunPolicy };
+  },
 ): Promise<{ ok: true; task: AutoTask } | { ok: false; error: TaskError }> {
   if (!_isValidTaskId(taskId)) return { ok: false, error: 'invalid_id' };
-  return _runExclusive(uid, async () => {
-    const cur = await _readOne(uid, taskId);
+  return withTaskLifecycleMutation(uid, taskId, { enabled: !!enabled }, async (cur) => {
+    options?.assertCurrent?.();
     if (!cur) return { ok: false as const, error: 'not_found' as const };
+    const expected = options?.expected;
+    if (expected && (expected.enabled !== cur.enabled || expected.updatedAt !== cur.updated_at || expected.deviceId !== cur.device_id)) {
+      return { ok: false as const, error: 'task_changed' as const };
+    }
     const next: AutoTask = { ...cur, enabled: !!enabled, updated_at: nowIso() };
+    const consent = options?.consent;
+    if (consent !== undefined) {
+      if (!enabled || cur.enabled || !next.personal_bot || !expected?.updatedAt || !expected.deviceId
+        || !options?.assertCurrent || consent?.background !== true || !['skip', 'ask', 'run_once'].includes(consent.missed)) {
+        return { ok: false as const, error: 'invalid_personal_bot' as const };
+      }
+      if (cur.device_id !== getCurrentDevice().id || consent.agentId !== next.personal_bot.agentId
+        || consent.generation !== next.personal_bot.control?.generation) {
+        return { ok: false as const, error: 'task_changed' as const };
+      }
+      next.personal_bot = { ...next.personal_bot, background_confirmed: true, missed_run_policy: consent.missed };
+    }
+    if(next.personal_bot){const error=await _prepareRoutineControl(uid,next,cur,enabled);if(error)return {ok:false as const,error};}
     if (cur.template_origin && !cur.enabled && enabled) {
       const blocked = _templateEnableBlocked(next);
       if (blocked) return { ok: false as const, error: blocked };
@@ -787,7 +1063,8 @@ export async function setTaskEnabled(
       if (issues.length) return { ok: false as const, error: 'requirements_not_ready' as const, items: issues };
       next.enabled_at = nowIso();
     }
-    await _writeOne(uid, next);
+    const assertCurrent = options?.assertCurrent;
+    await _writeOne(uid, next, assertCurrent && (() => { assertCurrent(); return true; }));
     _scheduleTask(uid, next);
     return { ok: true as const, task: next };
   });
@@ -1224,7 +1501,7 @@ function _messagePartsSeedText(parts: TaskMessagePart[]): string {
 
 /** Compose the seed message dispatched on fire. Mirrors the commander
  *  composer's chip → text chain (transformWithChatUse + applyRecipientPrefix). */
-function _buildSeedText(task: AutoTask): string {
+export function buildAutoTaskSeedText(task: AutoTask): string {
   const messageParts = task.message_parts
     ? _normaliseMessageParts(task.message_parts)
     : null;
@@ -1277,7 +1554,7 @@ function _fireFramingLine(task: AutoTask): string {
 }
 
 export function _buildSeedTextForTest(task: AutoTask): string {
-  return _buildSeedText(task);
+  return buildAutoTaskSeedText(task);
 }
 
 function _buildFireTitle(task: AutoTask): string {
@@ -1304,13 +1581,16 @@ function _startTaskRun<T>(key: string, run: () => Promise<T>): Promise<T> {
 }
 
 /** Execute the saved task once without consuming or changing its schedule. */
-export async function runTaskNow(uid: string, taskId: string): Promise<TaskRunResult> {
+export async function runTaskNow(uid: string, taskId: string, opts?:{requestId?:string}): Promise<TaskRunResult> {
   if (!_isValidTaskId(taskId)) return { ok: false, error: 'invalid_id' };
+  const saved=await _readOne(uid,taskId);
+  if(saved?.personal_bot)return _runPersonalTrial(uid,saved,opts?.requestId);
   const key = `${uid}/${taskId}`;
   if (_taskRuns.has(key)) return { ok: false, error: 'already_running' };
   return _startTaskRun(key, async () => {
     const task = await _readOne(uid, taskId);
     if (!task) return { ok: false, error: 'not_found' };
+    if(task.personal_bot)return _runPersonalTrial(uid,task,opts?.requestId);
     if (task.device_id && task.device_id !== getCurrentDevice().id) {
       return { ok: false, error: 'device_mismatch' };
     }
@@ -1322,8 +1602,11 @@ export async function runTaskNow(uid: string, taskId: string): Promise<TaskRunRe
       return { ok: false, error: 'requirements_not_ready', items: issues };
     }
     const at = new Date().toISOString();
+    const gate = await _personalBotGate(uid, task, new Date(at), 'manual_trial');
+    if (!gate.allow) return { ok: false, error: 'already_running' };
     try {
-      const result = await _fireTask(uid, task, crypto.randomUUID());
+      const result = await _fireTask(uid, task, crypto.randomUUID(), gate.runKey);
+      await _personalBotRecordOutcome(uid, task.id, gate.plannedAtUtc, result);
       if (result.ok) {
         // Persist only after dispatch succeeds. Receipt failures must not turn
         // an accepted run into an apparent failure that invites duplicate retries.
@@ -1344,7 +1627,12 @@ export async function runTaskNow(uid: string, taskId: string): Promise<TaskRunRe
   });
 }
 
-async function _fireTask(uid: string, task: AutoTask, manualRunId?: string): Promise<TaskRunResult> {
+async function _fireTask(uid: string, task: AutoTask, manualRunId?: string, routineRunKey?: string): Promise<TaskRunResult> {
+  if (task.personal_bot) {
+    if (!routineRunKey) return { ok: false, error: 'routine_adoption_required' };
+    const result = await (await import('./personal_bot_routine_dispatch')).dispatchPersonalBotRoutineRun(uid, task.id, routineRunKey);
+    return result.ok ? { ok: true, cid: result.cid } : { ok: false, error: result.error || 'awaiting_reconciliation' };
+  }
   const startedAt = Date.now();
   const title = _buildFireTitle(task);
   let cid = '';
@@ -1352,6 +1640,7 @@ async function _fireTask(uid: string, task: AutoTask, manualRunId?: string): Pro
     _emitFire({
       type: 'fire_failed',
       task_id: task.id,
+      user_id: uid,
       ...(cid ? { cid } : {}),
       error_code: errorCode,
       duration_ms: Math.max(0, Date.now() - startedAt),
@@ -1395,8 +1684,8 @@ async function _fireTask(uid: string, task: AutoTask, manualRunId?: string): Pro
     catch (e) { log.warn(`fire rollback failed uid=${uid} id=${task.id} cid=${cid} reason=${reason}: ${(e as Error).message}`); }
   };
   try {
-    const attachmentNames = await _copyAttachmentsForFire(uid, task, cid);
-    const text = _buildSeedText(task);
+    const attachmentNames = await copyAutoTaskAttachmentsForFire(uid, task, cid);
+    const text = buildAutoTaskSeedText(task);
     const res = await groupChat.send({
       userId: uid, cid, text,
       // The saved recipient is an explicit user selection. The canonical
@@ -1417,6 +1706,7 @@ async function _fireTask(uid: string, task: AutoTask, manualRunId?: string): Pro
       type: 'conv_created',
       cid,
       task_id: task.id,
+      user_id: uid,
       duration_ms: Math.max(0, Date.now() - startedAt),
     });
     return { ok: true, cid };
@@ -1448,7 +1738,7 @@ async function _fireMessagingTask(
   const startedAt = Date.now();
   let text: string;
   try {
-    text = task.briefing ? await assembleBriefingText(uid) : _buildSeedText(task);
+    text = task.briefing ? await assembleBriefingText(uid) : buildAutoTaskSeedText(task);
   } catch (err) {
     log.error(`fire messaging compose failed uid=${uid} id=${task.id}: ${(err as Error).message}`);
     return emitFailure('compose_failed');
@@ -1482,18 +1772,21 @@ async function _fireMessagingTask(
   _emitFire({
     type: 'delivered',
     task_id: task.id,
+    user_id: uid,
     duration_ms: Math.max(0, Date.now() - startedAt),
   });
   return { ok: true };
 }
 
-async function _copyAttachmentsForFire(uid: string, task: AutoTask, cid: string): Promise<string[]> {
+export async function copyAutoTaskAttachmentsForFire(uid: string, task: AutoTask, cid: string, isCurrent?: () => boolean): Promise<string[]> {
   const want = Array.isArray(task.attachments) ? task.attachments.filter((n) => typeof n === 'string' && n) : [];
   if (!want.length) return [];
   if (!_isValidTaskId(task.id)) return [];
   const srcDir = autoTaskLocationForTask(uid, task.id, task.project_id).attachmentsDir;
   if (!fs.existsSync(srcDir)) return [];
+  if (isCurrent && !isCurrent()) throw new Error('routine authority changed');
   await warmConversationSpace(uid, cid);
+  if (isCurrent && !isCurrent()) throw new Error('routine authority changed');
   const destDir = chatAttachmentDirForConversation(uid, cid, task.project_id, cachedConversationSpace(uid, cid) || null);
   try { fs.mkdirSync(destDir, { recursive: true }); } catch (_) { /* ignore */ }
   const copied: string[] = [];
@@ -1503,6 +1796,7 @@ async function _copyAttachmentsForFire(uid: string, task: AutoTask, cid: string)
     const src = path.join(srcDir, safe);
     if (!fs.existsSync(src)) continue;
     try {
+      if (isCurrent && !isCurrent()) throw new Error('routine authority changed');
       fs.copyFileSync(src, path.join(destDir, safe));
       copied.push(safe);
     } catch (err) {
@@ -1514,7 +1808,7 @@ async function _copyAttachmentsForFire(uid: string, task: AutoTask, cid: string)
 
 // ── Fire pub/sub (renderer-side refresh hook) ───────────────────────────
 
-export type AutoFireEvent =
+export type AutoFireEvent = { user_id: string } & (
   | {
       type: 'conv_created';
       cid: string;
@@ -1532,8 +1826,11 @@ export type AutoFireEvent =
       type: 'fire_skipped';
       task_id: string;
       title?: string;
-      reason: 'requirements_not_ready';
-      items: RefResolution[];
+      /** `already_dispatched` / `timezone_changed` / `reservation_failed` are
+       *  the personal Bot routine gate; the rest is the existing pre-flight. */
+      reason: 'requirements_not_ready' | 'already_dispatched' | 'timezone_changed' | 'reservation_failed'
+        | 'routine_background_unconfirmed' | 'routine_waiting_decision' | 'routine_skipped';
+      items?: RefResolution[];
     }
   | {
       type: 'fire_failed';
@@ -1541,7 +1838,7 @@ export type AutoFireEvent =
       cid?: string;
       error_code: string;
       duration_ms?: number;
-    };
+    });
 
 type FireListener = (ev: AutoFireEvent) => void;
 const _fireListeners = new Set<FireListener>();
@@ -1549,6 +1846,12 @@ const _fireListeners = new Set<FireListener>();
 export function subscribeFires(fn: FireListener): () => void {
   _fireListeners.add(fn);
   return () => { _fireListeners.delete(fn); };
+}
+
+export function subscribeUserFires(userId: string, listener: FireListener): () => void {
+  return subscribeFires(event => {
+    if (event.user_id === userId) listener(event);
+  });
 }
 
 function _emitFire(ev: AutoFireEvent): void {
@@ -1584,6 +1887,13 @@ const MAX_TIMEOUT_MS = 60 * 60 * 1000;
 const _timers = new Map<string, NodeJS.Timeout>();
 let _resumeListenerAttached = false;
 let _started = false;
+let _schedulerEpoch = 0;
+let _schedulerStart:object|null=null;
+let _resumeListener:(()=>void)|null=null;
+let _removeResumeListener:(()=>void)|null=null;
+let _wake:{uid:string;epoch:number;pending:boolean;current:()=>boolean;promise:Promise<void>}|null=null;
+interface RoutineTimer {at:string;generation:number;epoch:number;current:()=>boolean}
+const _routineTimers=new Map<string,RoutineTimer>();
 
 /** 任务声明的 Agent / Skill 依赖在本机是否就绪。连接器由执行 Agent 在实际调用时处理。 */
 async function _taskRequirementsState(
@@ -1742,6 +2052,7 @@ function _monthsForwardAt(from: Date, monthsForward: number, day: number, h: num
 
 /** Cancel any existing timer for `taskId`. */
 function _cancelTimer(taskId: string): void {
+  _routineTimers.delete(taskId);
   const prev = _timers.get(taskId);
   if (prev) {
     clearTimeout(prev);
@@ -1753,6 +2064,7 @@ function _cancelTimer(taskId: string): void {
  *  timer is cancelled first. Sync — safe to call inside `_runExclusive`. */
 function _scheduleTask(uid: string, task: AutoTask, baselineOverride?: Date | null): void {
   _cancelTimer(task.id);
+  if(task.personal_bot){_armRoutine(uid,task);return;}
   if (!task.enabled) return;
   if (task.device_id && task.device_id !== getCurrentDevice().id) return;
   const now = new Date();
@@ -1768,18 +2080,259 @@ function _scheduleTask(uid: string, task: AutoTask, baselineOverride?: Date | nu
   _timers.set(task.id, handle);
 }
 
-/** Fire handler: re-read the task (may have been edited since scheduled),
- *  real-clock due-check, fire if due, then reschedule for the next due. */
-async function _onTimerFire(uid: string, taskId: string): Promise<void> {
-  const key = `${uid}/${taskId}`;
-  while (_taskRuns.has(key)) await _taskRuns.get(key)!.catch(() => undefined);
-  return _startTaskRun(key, () => _onTimerFireUnlocked(uid, taskId));
+/** A3: discovery/cursor is separate from execution receipts. No config/ledger
+ * lock spans dispatch; the original A2 admission fence owns all effects. */
+function _sameRoutine(uid:string,task:AutoTask):boolean{
+  const now=readPersonalBotRoutineTaskCurrent(uid,task.id)?.task,c=task.personal_bot?.control,n=now?.personal_bot?.control;
+  return !!now&&!!c&&!!n&&hasActiveUser()&&getActiveUserId()===uid&&now.enabled===task.enabled
+    &&n.generation===c.generation&&n.configFingerprint===c.configFingerprint
+    &&(require('./personal_bot_routine_dispatch') as typeof import('./personal_bot_routine_dispatch')).personalBotRoutineConfigFingerprint(now)===c.configFingerprint;
+}
+async function _routineReady(uid:string,task:AutoTask,trial:boolean):Promise<string|null>{
+  if(!task.personal_bot)return 'not_personal_bot_routine';
+  if(!trial&&!task.enabled)return 'disabled';
+  const c=task.personal_bot.control,d=await import('./personal_bot_routine_dispatch');
+  if(!c||!_validRoutineControl(c)||c.configFingerprint!==d.personalBotRoutineConfigFingerprint(task))return 'routine_adoption_required';
+  if(task.personal_bot.grant_refs?.length)return 'routine_grants_unsupported';
+  try{const current=await d.validatePersonalBotRoutineTask(uid,task);current();if(!_sameRoutine(uid,task))return 'routine_config_changed';}catch{return 'routine_scope_unavailable';}
+  const req=await _taskRequirementsState(uid,task);if(req&&_requirementsIssue(req).length)return 'requirements_not_ready';
+  return _sameRoutine(uid,task)?null:'routine_config_changed';
+}
+async function _reserveTime(uid:string,task:AutoTask,at:string,source:'normal_schedule'|'resume_catchup'|'manual_replay',phase:'reserved'|'waiting_decision'|'skipped'|'blocked',reason?:string):Promise<RoutineRunV2|null>{
+  const ledger=await import('./personal_bot_routine_runs'),trigger={kind:'time' as const,plannedAtUtc:at},control=task.personal_bot!.control!;
+  const account=source==='manual_replay'?captureSessionAccountGuard(uid):undefined;
+  const isCurrent=source==='manual_replay'?()=>{
+    try{
+      account!();const fresh=readPersonalBotRoutineTaskCurrent(uid,task.id)?.task,c=fresh?.personal_bot?.control;
+      return !!fresh&&!!c&&_validRoutineControl(c)&&_sameRoutine(uid,task)&&!!c.enabledBoundaryUtc
+        &&at>c.enabledBoundaryUtc&&(!c.handledThroughUtc||at>c.handledThroughUtc)
+        &&ledger.latestMissedBoundary(fresh.schedule,new Date())===at;
+    }catch{return false;}
+  }:undefined;
+  const result=await ledger.reserveRoutineRunV2(uid,{schemaVersion:2,routineId:task.id,trigger,runKey:ledger.routineTriggerKey(trigger),generation:control.generation,configFingerprint:control.configFingerprint,source,phase,recordedAt:nowIso(),...(reason?{reason}:{})},isCurrent);
+  if(result.ok===true)return result.run;
+  if(result.reason!=='already_reserved')throw new Error(result.reason);
+  return null;
+}
+async function _consumeRoutineAdmission(uid:string,task:AutoTask,key:string,lifecycleCurrent?:()=>boolean):Promise<void>{
+  const dispatch=await import('./personal_bot_routine_dispatch'),proof=await dispatch.readPersonalBotRoutineAdmission(uid,task.id,key);if(!proof||lifecycleCurrent&&!lifecycleCurrent())return;
+  // Historical proof is outside the config owner. It never authorizes a new
+  // generation, and ledger phase / ok / CID alone cannot consume a boundary.
+  await _runExclusive(uid,async()=>{
+    const current=await _readOne(uid,task.id),c=current?.personal_bot?.control;
+    if(lifecycleCurrent&&!lifecycleCurrent())return;
+    if(!current||!c||!_validRoutineControl(c)||c.generation!==task.personal_bot?.control?.generation
+      ||c.generation!==proof.row.generation||c.configFingerprint!==proof.row.configFingerprint
+      ||dispatch.personalBotRoutineConfigFingerprint(current)!==c.configFingerprint)return;
+    proof.isCurrent();
+    if(proof.row.trigger.kind==='time'){
+      const at=proof.row.trigger.plannedAtUtc;
+      if(current.last_run_at&&(!Number.isFinite(Date.parse(current.last_run_at))||Date.parse(current.last_run_at)>Date.parse(at)))return;
+      const disable=current.schedule.type==='one_time'&&current.enabled;
+      if(current.last_run_at===at&&!disable)return;
+      current.last_run_at=at;
+      if(current.schedule.type==='one_time')current.enabled=false;
+    }else if(proof.row.trigger.kind==='trial')current.last_manual_run_at=nowIso();
+    else return;
+    const commitCurrent=()=>{proof.isCurrent();return !lifecycleCurrent||lifecycleCurrent();};
+    current.updated_at=nowIso();if(!commitCurrent())return;await _writeOne(uid,current,commitCurrent);
+  });
+}
+async function _runPersonalTrial(uid:string,task:AutoTask,requestId?:string):Promise<TaskRunResult>{
+  if(typeof requestId!=='string'||!REQUEST_ID_RE.test(requestId))return {ok:false,error:'trial_request_id_required'};
+  const error=await _routineReady(uid,task,true);if(error)return {ok:false,error};
+  const ledger=await import('./personal_bot_routine_runs'),dispatch=await import('./personal_bot_routine_dispatch');
+  const trigger={kind:'trial' as const,requestId},key=ledger.routineTriggerKey(trigger),doc=await ledger.readRoutineLedger(uid);
+  if(doc.issues.length)return {ok:false,error:'routine_ledger_unreadable'};
+  if(doc.runs.some(r=>r.routineId===task.id&&r.schemaVersion===2&&r.runKey===key)){
+    // Retry of the same intent reads only; even reserved cannot be re-executed.
+    try{const row=await dispatch.reconcilePersonalBotRoutineRun(uid,task.id,key);return row.rootTaskId?{ok:true,cid:row.intendedConversationId}:{ok:false,error:'awaiting_reconciliation'};}catch{return {ok:false,error:'awaiting_reconciliation'};}
+  }
+  const c=task.personal_bot!.control!,reserved=await ledger.reserveRoutineRunV2(uid,{schemaVersion:2,routineId:task.id,trigger,runKey:key,generation:c.generation,configFingerprint:c.configFingerprint,source:'manual_trial',phase:'reserved',recordedAt:nowIso()});
+  if(!reserved.ok)return {ok:false,error:'awaiting_reconciliation'};
+  const result=await dispatch.dispatchPersonalBotRoutineRun(uid,task.id,key);await _consumeRoutineAdmission(uid,task,key);
+  // An intended CID survives even failures before creation. Only a durable
+  // conversation binding plus its readable original metadata is a creation fact.
+  const receipt=await ledger.readRoutineRunV2(uid,task.id,key);
+  const created=receipt?.conversationId?await chats.getConversation(uid,receipt.conversationId):null;
+  if(created&&!created.deleted_at&&created.origin_auto_task_id===task.id
+    &&created.personal_bot_agent_id===task.personal_bot?.agentId&&hasActiveUser()&&getActiveUserId()===uid)
+    _emitFire({type:'conv_created',task_id:task.id,cid:created.conversation_id,user_id:uid});
+  return result.ok?{ok:true,cid:result.cid}:{ok:false,error:result.error||'awaiting_reconciliation'};
+}
+function _armRoutine(uid:string,task:AutoTask):void{
+  const c=task.personal_bot?.control;
+  if(!_started||!c||!task.enabled||!c.enabledBoundaryUtc||!task.device_id||task.device_id!==getCurrentDevice().id
+    ||task.personal_bot!.timezone!==Intl.DateTimeFormat().resolvedOptions().timeZone||!hasActiveUser()||getActiveUserId()!==uid)return;
+  const now=new Date(),baseline=new Date(Math.max(Date.parse(c.enabledBoundaryUtc),c.handledThroughUtc?Date.parse(c.handledThroughUtc):0));
+  let next=task.schedule.type==='one_time'?new Date(task.schedule.at):_nextDueAt({...task,last_run_at:undefined},now,baseline);
+  if(!next)return;
+  if(task.schedule.type==='one_time'&&next.getTime()<=baseline.getTime())return;
+  if(task.schedule.type==='one_time'&&c.handledThroughUtc&&next.getTime()<=Date.parse(c.handledThroughUtc))return;
+  // Recurring future only; an overdue boundary is classified at wake, never invented as now.
+  if(next.getTime()<=now.getTime()&&task.schedule.type!=='one_time')next=_nextDueAt({...task,last_run_at:undefined},new Date(now.getTime()+1),now);
+  if(!next)return;
+  let account:()=>void;try{account=captureSessionAccountGuard(uid);}catch{return;}
+  const epoch=_schedulerEpoch,at=next.toISOString();
+  const current=()=>{try{account();return _started&&_schedulerEpoch===epoch&&_sameRoutine(uid,task);}catch{return false;}};
+  const context={at,generation:c.generation,epoch,current};_routineTimers.set(task.id,context);
+  const handle=setTimeout(()=>_onTimerFire(uid,task.id,context).catch(e=>log.warn(`routine timer failed: ${e.message}`)),Math.max(0,Math.min(next.getTime()-now.getTime(),MAX_TIMEOUT_MS)));
+  handle.unref?.();_timers.set(task.id,handle);
+}
+async function _routineTimerFire(uid:string,task:AutoTask):Promise<void>{
+  const captured=_routineTimers.get(task.id);if(!captured||!captured.current()||captured.generation!==task.personal_bot?.control?.generation)return;
+  if(Date.now()<Date.parse(captured.at)){_scheduleTask(uid,task);return;}
+  const ledger=await import('./personal_bot_routine_runs');
+  if(ledger.latestRoutineBoundary(task.schedule,new Date())!==captured.at){await _requestWake(uid);return;}
+  await _processRoutineBoundary(uid,task,captured.at,'normal_schedule',captured.current);
+  const fresh=await _readOne(uid,task.id);if(fresh&&captured.current())_scheduleTask(uid,fresh);
+}
+async function _processRoutineBoundary(uid:string,task:AutoTask,at:string,source:'normal_schedule'|'resume_catchup',current:()=>boolean):Promise<void>{
+  if(!current()||await _routineReady(uid,task,false)||!current())return;
+  const ledger=await import('./personal_bot_routine_runs'),c=task.personal_bot!.control!,after=c.handledThroughUtc||c.enabledBoundaryUtc;
+  if(!after||at<=after)return;
+  const policy=task.personal_bot!.missed_run_policy||'skip';
+  const eligible=ledger.latestMissedBoundary(task.schedule,new Date(Date.now()+1))===at;
+  const phase=source==='resume_catchup'||!eligible?(policy==='ask'&&eligible?'waiting_decision':policy==='run_once'&&eligible?'reserved':'skipped'):'reserved';
+  const blocked=phase==='reserved'&&!task.personal_bot!.background_confirmed;
+  const reserved=await _reserveTime(uid,task,at,source,blocked?'blocked':phase,blocked?'routine_background_unconfirmed':undefined);
+  // A successful or preexisting row is durable before cursor CAS. A failed
+  // atomic ledger write throws and must never advance discovery.
+  if(!current())return;
+  await _runExclusive(uid,async()=>{
+    const fresh=await _readOne(uid,task.id),fc=fresh?.personal_bot?.control;
+    if(!fresh||!fc||fc.generation!==c.generation||fc.configFingerprint!==c.configFingerprint||!current())return;
+    if(fc.handledThroughUtc&&fc.handledThroughUtc>=at)return;
+    const prev=ledger.latestRoutineBoundary(task.schedule,new Date(Date.parse(at)-1));
+    fresh.personal_bot!.control={...fc,handledThroughUtc:at,...(source==='resume_catchup'&&prev&&prev>after?{olderSkippedRange:{afterUtc:after,beforeUtc:at}}:{})};
+    fresh.updated_at=nowIso();await _writeOne(uid,fresh);
+  });
+  if(reserved&&reserved.phase==='reserved'&&current()&&_sameRoutine(uid,task)){
+    await (await import('./personal_bot_routine_dispatch')).dispatchPersonalBotRoutineRun(uid,task.id,reserved.runKey);
+    await _consumeRoutineAdmission(uid,task,reserved.runKey,current);
+    const row=await ledger.readRoutineRunV2(uid,task.id,reserved.runKey);
+    if(current()&&row?.conversationId)_emitFire({type:'conv_created',task_id:task.id,cid:row.conversationId,user_id:uid});
+  }else if(reserved&&current()){
+    _emitFire({type:'fire_skipped',task_id:task.id,user_id:uid,reason:blocked?'routine_background_unconfirmed':phase==='waiting_decision'?'routine_waiting_decision':'routine_skipped'});
+  }
+}
+function _requestWake(uid:string):Promise<void>{
+  if(!_started)return Promise.resolve();
+  _bindRoutineReceiptWatch(uid);
+  if(_wake?.uid===uid&&_wake.epoch===_schedulerEpoch&&_wake.current()){
+    _wake.pending=true;return _wake.promise;
+  }
+  const epoch=++_schedulerEpoch;for(const id of Array.from(_timers.keys()))_cancelTimer(id);
+  let account:()=>void;try{account=captureSessionAccountGuard(uid);}catch{return Promise.resolve();}
+  const current=()=>{try{account();return _started&&epoch===_schedulerEpoch&&hasActiveUser()&&getActiveUserId()===uid;}catch{return false;}};
+  // Publish the actual, still-pending owner promise before any async work can
+  // re-enter. Every coalesced caller waits for requests made during trailing IO.
+  let resolveWake!:()=>void,rejectWake!:(error:unknown)=>void;
+  const promise=new Promise<void>((resolve,reject)=>{resolveWake=resolve;rejectWake=reject;});
+  const state={uid,epoch,pending:true,current,promise};_wake=state;
+  void (async()=>{
+    try{
+      while(current()&&state.pending){
+        state.pending=false;
+        const tasks=await listTasks(uid);if(!current())return;
+        // Ordinary/IM timers retain their existing route and rearm first on
+        // every pass, even while personal receipt reads are slow.
+        for(const task of tasks){if(!current())return;if(!task.personal_bot)_scheduleTask(uid,task);}
+        await reconcilePersonalBotRoutineRuns(uid,undefined,{isCurrent:current});if(!current())return;
+        const ledger=await import('./personal_bot_routine_runs');if(!current())return;
+        for(const task of tasks){
+          if(!current())return;
+          if(task.personal_bot){
+            const error=await _routineReady(uid,task,false);if(!current())return;
+            if(!error){
+              const at=ledger.latestRoutineBoundary(task.schedule,new Date());
+              if(at){await _processRoutineBoundary(uid,task,at,'resume_catchup',current);if(!current())return;}
+            }
+            const fresh=await _readOne(uid,task.id);if(!current())return;
+            if(fresh)_scheduleTask(uid,fresh);
+          }
+        }
+      }
+    }finally{
+      // No await between the final pending check and release; an old account
+      // owner must never clear a replacement installed while its IO was held.
+      if(_wake===state)_wake=null;
+    }
+  })().then(resolveWake,rejectWake);
+  return promise;
 }
 
-async function _onTimerFireUnlocked(uid: string, taskId: string): Promise<void> {
-  _timers.delete(taskId);
+
+/**
+ * 个人 Bot 例程的派发闸门（P1-B2）。
+ *
+ * 顺序：绑定时区是否仍一致 → 占位是否拿得到。时区变了就记 blocked 并暂停
+ * 这一次（调度基线已经推进，不会在原地打转）；占位拿不到就说明这个触发点
+ * 已经派过或写不进去，同样不派发。非个人 Bot 的自动任务直接放行，语义不变。
+ */
+async function _personalBotGate(
+  uid: string,
+  task: AutoTask,
+  plannedAt: Date,
+  source: 'normal_schedule' | 'manual_trial' | 'manual_replay',
+): Promise<{ allow: boolean; plannedAtUtc: string; reason?: string; runKey?: string }> {
+  if (!task.personal_bot) return { allow: true, plannedAtUtc: '' };
+  const plannedAtUtc = plannedAt.toISOString();
+  try {
+    const dispatch = await import('./personal_bot_routine_dispatch');
+    const control = task.personal_bot.control;
+    if (!control || control.configFingerprint !== dispatch.personalBotRoutineConfigFingerprint(task))
+      return { allow: false, plannedAtUtc, reason: 'routine_adoption_required' };
+    const ledger = await import('./personal_bot_routine_runs');
+    const trigger = source !== 'manual_trial' ? { kind: 'time' as const, plannedAtUtc }
+      : { kind: 'trial' as const, requestId: 'trial-' + crypto.randomUUID() };
+    const runKey = ledger.routineTriggerKey(trigger);
+    const reserved = await ledger.reserveRoutineRunV2(uid, {
+      schemaVersion: 2, routineId: task.id, trigger, runKey, source,
+      generation: control.generation, configFingerprint: control.configFingerprint,
+      phase: 'reserved', recordedAt: nowIso(),
+    });
+    if (reserved.ok === false) {
+      return { allow: false, plannedAtUtc, reason: reserved.reason === 'already_reserved' ? 'already_dispatched' : 'reservation_failed' };
+    }
+    return { allow: true, plannedAtUtc, runKey };
+  } catch {
+    return { allow: false, plannedAtUtc, reason: 'reservation_failed' };
+  }
+}
+
+async function _personalBotRecordOutcome(
+  uid: string,
+  taskId: string,
+  plannedAtUtc: string,
+  result: TaskRunResult,
+): Promise<void> {
+  if (!plannedAtUtc) return;
+  try {
+    const ledger = await import('./personal_bot_routine_runs');
+    await ledger.updateRoutineRun(uid, taskId, plannedAtUtc, result.ok
+      ? { status: 'dispatched', ...(result.cid ? { conversationId: result.cid } : {}) }
+      : { status: 'failed', reason: (result as { error?: string }).error || 'run_failed' });
+  } catch (error) {
+    log.warn(`personal bot routine receipt failed id=${taskId}: ${(error as Error).message}`);
+  }
+}
+
+/** Fire handler: re-read the task (may have been edited since scheduled),
+ *  real-clock due-check, fire if due, then reschedule for the next due. */
+async function _onTimerFire(uid: string, taskId: string, expectedRoutine?:RoutineTimer): Promise<void> {
+  const key = `${uid}/${taskId}`;
+  while (_taskRuns.has(key)) await _taskRuns.get(key)!.catch(() => undefined);
+  if(expectedRoutine&&(_routineTimers.get(taskId)!==expectedRoutine||!expectedRoutine.current()))return;
+  return _startTaskRun(key, () => _onTimerFireUnlocked(uid, taskId,expectedRoutine));
+}
+
+async function _onTimerFireUnlocked(uid: string, taskId: string,expectedRoutine?:RoutineTimer): Promise<void> {
+  if(expectedRoutine&&(_routineTimers.get(taskId)!==expectedRoutine||!expectedRoutine.current()))return;
+  const handle=_timers.get(taskId);if(handle)clearTimeout(handle);_timers.delete(taskId);
   const task = await _readOne(uid, taskId);
   if (!task) return;
+  if(task.personal_bot){if(!expectedRoutine||_routineTimers.get(taskId)===expectedRoutine)await _routineTimerFire(uid,task);return;}
   const now = new Date();
   const lastRun = _scheduleBaseline(task);
   const dueBoundary = _dueBoundary(task, now, lastRun);
@@ -1793,7 +2346,7 @@ async function _onTimerFireUnlocked(uid: string, taskId: string): Promise<void> 
     if (issues.length) {
       // 到点复查不通过：不派发、不计成功、保持启用，等下一个时间点（FR-051）。
       await _recordSkip(uid, taskId, issues, now);
-      _emitFire({ type: 'fire_skipped', task_id: taskId, title: _buildFireTitle(task), reason: 'requirements_not_ready', items: issues });
+      _emitFire({ type: 'fire_skipped', task_id: taskId, user_id: uid, title: _buildFireTitle(task), reason: 'requirements_not_ready', items: issues });
     } else if (!_tryClaimFireBoundary(uid, task, dueBoundary, now)) {
       claimedElsewhereBoundary = dueBoundary;
       log.info(`fire skipped duplicate uid=${uid} id=${taskId} boundary=${dueBoundary.toISOString()}`);
@@ -1801,7 +2354,7 @@ async function _onTimerFireUnlocked(uid: string, taskId: string): Promise<void> 
       try {
         // Stamp last_run_at FIRST (and disable on one_time) so a slow fire
         // can't get re-picked by a future re-schedule.
-        await _markRan(uid, taskId, now.toISOString(), task.schedule.type === 'one_time');
+        if (!task.personal_bot) await _markRan(uid, taskId, now.toISOString(), task.schedule.type === 'one_time');
       } catch (err) {
         _releaseFireBoundaryClaim(uid, task, dueBoundary);
         log.warn(`fire mark failed id=${taskId}: ${(err as Error).message}`);
@@ -1809,10 +2362,26 @@ async function _onTimerFireUnlocked(uid: string, taskId: string): Promise<void> 
         if (fresh) _scheduleTask(uid, fresh);
         return;
       }
-      try {
-        await _fireTask(uid, task);
-      } catch (err) {
-        log.warn(`fire failed id=${taskId}: ${(err as Error).message}`);
+      const gate = await _personalBotGate(uid, task, dueBoundary, 'normal_schedule');
+      if (!gate.allow) {
+        _emitFire({
+          type: 'fire_skipped',
+          task_id: taskId,
+          user_id: uid,
+          title: _buildFireTitle(task),
+          reason: (gate.reason === 'already_dispatched' || gate.reason === 'timezone_changed'
+            ? gate.reason
+            : 'reservation_failed'),
+        });
+      } else {
+        try {
+          const result = await _fireTask(uid, task, undefined, gate.runKey);
+          if (task.personal_bot && result.ok) await _markRan(uid, taskId, now.toISOString(), task.schedule.type === 'one_time');
+          await _personalBotRecordOutcome(uid, task.id, gate.plannedAtUtc, result);
+        } catch (err) {
+          log.warn(`fire failed id=${taskId}: ${(err as Error).message}`);
+          await _personalBotRecordOutcome(uid, task.id, gate.plannedAtUtc, { ok: false, error: 'run_failed' });
+        }
       }
     }
   }
@@ -1853,38 +2422,199 @@ function _onTaskMutated(uid: string, task: AutoTask | null, taskId?: string): vo
  *  enabled / own-device one. Called once on startup; deferred via
  *  the deferred boot phase (util/boot_init.ts) so first-paint doesn't pay
  *  the disk scan cost. */
-export function startScheduler(): void {
-  if (_started) return;
-  _started = true;
-  // System sleep/wake → rebuild timers on resume so any task that was due
-  // during sleep fires immediately on wake (Node's setTimeout uses
-  // awake-time, not wall-clock).
-  (async () => {
-    try {
-      const { powerMonitor } = await import('electron');
-      if (powerMonitor && !_resumeListenerAttached) {
-        _resumeListenerAttached = true;
-        powerMonitor.on('resume', () => {
-          if (!hasActiveUser()) return;
-          _rescheduleAll(getActiveUserId()).catch((err) => log.warn(`resume reschedule failed: ${(err as Error).message}`));
-        });
+/** Task events are invalidations only. This worker reconciles existing receipts;
+ * it never calls wake/discovery, creates a conversation, or submits execution. */
+type RoutineReceiptWatch={uid:string;current:()=>boolean;unsubscribe:()=>void;pending:Set<string>;draining:boolean};
+let _routineReceiptWatch:RoutineReceiptWatch|null=null;
+function _disposeRoutineReceiptWatch():void {
+  const previous=_routineReceiptWatch;_routineReceiptWatch=null;
+  previous?.pending.clear();previous?.unsubscribe();
+}
+function _bindRoutineReceiptWatch(uid:string):void {
+  if(_routineReceiptWatch?.uid===uid&&_routineReceiptWatch.current())return;
+  _disposeRoutineReceiptWatch();
+  const account=captureSessionAccountGuard(uid);
+  const state:RoutineReceiptWatch={uid,unsubscribe:()=>{},pending:new Set(),draining:false,current:()=>{
+    try{account();return _started&&_routineReceiptWatch===state;}catch{return false;}
+  }};
+  _routineReceiptWatch=state;
+  const drain=()=>{
+    if(state.draining||!state.current()||!state.pending.size)return;
+    state.draining=true;
+    void Promise.resolve().then(async()=>{
+      while(state.current()&&state.pending.size){
+        const taskId=state.pending.values().next().value!;state.pending.delete(taskId);
+        try{
+          const task=await (await import('./cogseed_backend/task-store')).readCogSeedTask(uid,taskId);
+          if(!state.current())return;
+          if(!task||task.parentTaskId||!task.conversationId)continue;
+          const conversation=await chats.getConversation(uid,task.conversationId);
+          if(!state.current())return;
+          const routineId=conversation?.origin_auto_task_id;if(!routineId)continue;
+          const {runs}=await (await import('./personal_bot_routine_runs')).readRoutineLedger(uid);
+          if(!state.current())return;
+          for(const row of runs){
+            if(!state.current())return;
+            if(row.schemaVersion!==2||row.routineId!==routineId||row.intendedConversationId!==task.conversationId)continue;
+            if(row.rootTaskId){if(row.rootTaskId!==taskId)continue;}
+            else{
+              const claim=await groupChat._readSubmitClaimStrict(uid,row.intendedConversationId,row.submitRequestId);
+              if(!state.current())return;
+              if(!claim||task.groupChatSourceMessageId!==claim.message_id
+                ||task.requestId!==(task.executionKind==='group-chat'?'req-groupchat-run-'+claim.run_id:'req-followup-'+claim.message_id))continue;
+            }
+            await reconcilePersonalBotRoutineRuns(uid,routineId,{runKey:row.runKey,isCurrent:state.current});
+          }
+        }catch{if(state.current())log.warn('routine receipt reconciliation unavailable',{taskId});}
       }
-    } catch (_) { /* non-electron host (tests) — no power-monitor hook */ }
-  })();
-  if (!hasActiveUser()) return;
-  const uid = getActiveUserId();
-  _rescheduleAll(uid).catch((err) => log.warn(`bootstrap failed uid=${uid}: ${(err as Error).message}`));
+    }).catch(()=>{/* Per-task errors are handled above; stop/account revocation discards work. */}).finally(()=>{
+      state.draining=false;
+      // Include a notification arriving between the final empty check and this microtask.
+      if(state.current()&&state.pending.size)drain();
+    });
+  };
+  state.unsubscribe=subscribeCogSeedDashboardChanges(uid,change=>{
+    if(!state.current()||change.eventType&&!change.eventType.startsWith('task.'))return;
+    state.pending.add(change.taskId);drain();
+  });
+}
+
+export function startScheduler(): void {
+  if(_started)return;_started=true;
+  const start={};_schedulerStart=start;
+  if(hasActiveUser())void _requestWake(getActiveUserId()).catch(e=>log.warn(`bootstrap failed: ${e.message}`));
+  // Import lifetime follows start/stop, not account/wake work generations.
+  import('electron').then(({powerMonitor})=>{
+    if(!_started||_schedulerStart!==start||_resumeListenerAttached||!powerMonitor)return;
+    _resumeListener=()=>{if(hasActiveUser())void _requestWake(getActiveUserId()).catch(e=>log.warn(`resume failed: ${e.message}`));};
+    powerMonitor.on('resume',_resumeListener);_resumeListenerAttached=true;
+    _removeResumeListener=()=>powerMonitor.removeListener('resume',_resumeListener!);
+  }).catch(()=>{});
 }
 
 /** Re-read task configs after sync writes directly into cloud/auto_tasks.
  *  CRUD paths schedule their own task, but the sync engine bypasses those
  *  hooks while materializing files from another device. */
+/**
+ * 补跑一次漏掉的触发点（FR-13）。
+ *
+ * 只允许个人 Bot 例程、只允许策略不是「跳过」、只在绑定的这台设备上、且只
+ * 补一个**从未派发过**的计划时间点。占位仍走同一本账，所以补跑和到点派发
+ * 共享"同一触发点最多一次"的约束；重复点返回 `already_dispatched`。
+ */
+export interface RoutineReplayIdentity { runKey: string; generation: number }
+export async function replayMissedRoutineRun(uid:string,routineId:string,plannedAtUtc:string,identity?:RoutineReplayIdentity):Promise<TaskRunResult>{
+  const task=await _readOne(uid,routineId);if(!task)return {ok:false,error:'not_found'};
+  const error=await _routineReady(uid,task,false);if(error)return {ok:false,error};
+  const ledger=await import('./personal_bot_routine_runs'),dispatch=await import('./personal_bot_routine_dispatch');
+  const control=task.personal_bot!.control!,at=ledger.latestMissedBoundary(task.schedule,new Date());
+  if(!at||at!==plannedAtUtc||!control.enabledBoundaryUtc||at<=control.enabledBoundaryUtc)return {ok:false,error:'invalid_replay_point'};
+  const policy=task.personal_bot!.missed_run_policy||'skip';if(policy==='skip')return {ok:false,error:'missed_policy_skip'};
+  const key=ledger.routineTriggerKey({kind:'time',plannedAtUtc:at});
+  if(identity && (identity.generation!==control.generation || identity.runKey!==key))return {ok:false,error:'stale_replay_candidate'};
+  let row=await ledger.readRoutineRunV2(uid,routineId,key),decision:RoutineDecisionAdmission|undefined;
+  if(policy==='ask'){
+    if(!row||row.phase!=='waiting_decision'||row.generation!==control.generation||row.configFingerprint!==control.configFingerprint)return {ok:false,error:'already_dispatched'};
+    try{
+      const current=await dispatch.validatePersonalBotRoutineTask(uid,task);current();
+      if(!_sameRoutine(uid,task))return {ok:false,error:'routine_config_changed'};
+      row=await ledger.confirmRoutineDecisionV2(uid,routineId,key,row.revision);
+      decision={routineId,runKey:key,generation:row.generation,confirmation:row.decisionConfirmation!};
+    }catch{return {ok:false,error:'already_dispatched'};}
+  }else{
+    if(row)return {ok:false,error:'already_dispatched'};
+    if(control.handledThroughUtc&&at<=control.handledThroughUtc)return {ok:false,error:'invalid_replay_point'};
+    try{
+      const reserved=await _reserveTime(uid,task,at,'manual_replay','reserved');if(!reserved)return {ok:false,error:'already_dispatched'};row=reserved;
+    }catch(error){return {ok:false,error:error instanceof Error&&error.message==='routine_reservation_changed'?'invalid_replay_point':'reservation_failed'};}
+  }
+  const result=await dispatch.dispatchPersonalBotRoutineRun(uid,routineId,key,decision);
+  await _consumeRoutineAdmission(uid,task,key);
+  return result.ok?{ok:true,cid:result.cid}:{ok:false,error:result.error||'awaiting_reconciliation'};
+}
+export async function personalBotReplayCandidate(uid:string,routineId:string,now=new Date()):Promise<string|null>{
+  const task=await _readOne(uid,routineId);if(!task||await _routineReady(uid,task,false))return null;
+  if((task.personal_bot!.missed_run_policy||'skip')==='skip')return null;
+  const l=await import('./personal_bot_routine_runs'),at=l.latestMissedBoundary(task.schedule,now),c=task.personal_bot!.control!;
+  if(!at||!c.enabledBoundaryUtc||at<=c.enabledBoundaryUtc)return null;
+  const doc=await l.readRoutineLedger(uid);if(doc.issues.length)return null;
+  const row=doc.runs.find(r=>r.routineId===routineId&&(r.schemaVersion===1?r.plannedAtUtc===at:r.runKey===l.routineTriggerKey({kind:'time',plannedAtUtc:at})));
+  if(!row)return !c.handledThroughUtc||at>c.handledThroughUtc?at:null;
+  return row.schemaVersion===2&&row.generation===c.generation&&row.configFingerprint===c.configFingerprint&&row.phase==='waiting_decision'?at:null;
+}
+
+export async function personalBotReplayDecision(uid:string,routineId:string):Promise<(RoutineReplayIdentity & {plannedAtUtc:string})|null>{
+  const before=await _readOne(uid,routineId),control=before?.personal_bot?.control;
+  if(!control)return null;
+  const at=await personalBotReplayCandidate(uid,routineId);
+  const current=await _readOne(uid,routineId),next=current?.personal_bot?.control;
+  if(!at||!next||next.generation!==control.generation||next.configFingerprint!==control.configFingerprint)return null;
+  const ledger=await import('./personal_bot_routine_runs');
+  return {plannedAtUtc:at,generation:next.generation,runKey:ledger.routineTriggerKey({kind:'time',plannedAtUtc:at})};
+}
+
+/**
+ * 唤醒/重启后核对个人 Bot 例程的派发记录（P1-B2）。
+ *
+ * 只核对有 personal_bot 配置的例程；记录里带会话引用的才查得到原任务，
+ * 没带的（派发前进程就没了）一律停在待核对——没有证据说它没发出去，就
+ * 不能重发。
+ */
+export async function reconcilePersonalBotRoutineRuns(
+  uid: string, routineId?: string, scope?: {runKey?:string;isCurrent:()=>boolean},
+): Promise<{ checked: number; awaiting: number; resolved: number; completed: number; completedMeaning: 'reconciliation_resolved' }> {
+  // Deprecated compatibility field: completed is reconciliation-resolved,
+  // never an execution outcome. New consumers use resolved.
+  const totals = { checked: 0, awaiting: 0, resolved: 0, completed: 0, completedMeaning: 'reconciliation_resolved' as const };
+  if (routineId !== undefined && !_isValidTaskId(routineId)) throw new Error('invalid routine id');
+  const routines = new Map<string, AutoTask>();
+  // An explicit ledger read remains valid after config deletion. Startup still
+  // scans only current personal routines, so this does not broaden scheduling.
+  if (routineId) {
+    const task = await _readOne(uid, routineId);
+    if (task?.personal_bot) routines.set(task.id, task);
+  } else {
+    for (const task of await listTasks(uid)) if (task.personal_bot) routines.set(task.id, task);
+  }
+  const ledger = await import('./personal_bot_routine_runs');
+  const dispatch = await import('./personal_bot_routine_dispatch');
+  const document = await ledger.readRoutineLedger(uid);
+  if (document.issues.length) throw new Error('routine_ledger_unreadable');
+  for (const row of document.runs) {
+    if(scope&&!scope.isCurrent())break;
+    if (routineId ? row.routineId !== routineId : !routines.has(row.routineId)) continue;
+    if(scope?.runKey&&row.schemaVersion===2&&row.runKey!==scope.runKey)continue;
+    totals.checked++;
+    if (document.issues.length || row.schemaVersion !== 2) { totals.awaiting++; continue; }
+    try {
+      await dispatch.reconcilePersonalBotRoutineRun(uid, row.routineId, row.runKey,scope?.isCurrent);
+      // Keep A3's native-only/current-generation/fingerprint consumption,
+      // including terminal recovery; group proof is projection-only.
+      const task = routines.get(row.routineId);
+      if(scope&&!scope.isCurrent())break;
+      if (task && row.trigger.kind === 'time') await _consumeRoutineAdmission(uid, task, row.runKey,scope?.isCurrent);
+      const proof = await dispatch.readPersonalBotRoutineAdmission(uid, row.routineId, row.runKey, 'projection');
+      if (proof) { proof.isCurrent(); totals.resolved++; }
+      else totals.awaiting++;
+    } catch { totals.awaiting++; }
+  }
+  // resolved counts readable exact receipts, never execution-completed tasks.
+  totals.completed = totals.resolved;
+  return totals;
+}
+
 export async function rescheduleAllForActiveUser(): Promise<void> {
   if (!hasActiveUser()) return;
-  await _rescheduleAll(getActiveUserId());
+  if(_started)await _requestWake(getActiveUserId());
 }
 
 export function stopScheduler(): void {
+  _disposeRoutineReceiptWatch();
+  _schedulerStart=null;
+  _schedulerEpoch++;
+  _removeResumeListener?.();_removeResumeListener=null;_resumeListener=null;_resumeListenerAttached=false;
+  _wake=null;
+  _routineTimers.clear();
   for (const id of Array.from(_timers.keys())) _cancelTimer(id);
   _started = false;
   log.info('scheduler stopped');

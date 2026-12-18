@@ -180,10 +180,7 @@ describe('builtin-resource-gate', () => {
     const root = copyBuiltin();
     const manifestFile = path.join(root, '_manifest.json');
     const manifest = JSON.parse(fs.readFileSync(manifestFile, 'utf8'));
-    const canonical = manifest.files.find((row: { path?: string }) => (
-      row.path === 'marketplace/agents/c045605cb916/agent.json'
-    ));
-    canonical.bytes += 1;
+    manifest.files[0].bytes += 1;
     manifest.content_tree_sha256 = contentManifest.contentTreeSha256(manifest.files);
     fs.writeFileSync(manifestFile, `${JSON.stringify(manifest, null, 2)}\n`);
 

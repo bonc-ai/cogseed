@@ -74,7 +74,7 @@ export function makeAcpBackend(def: AcpBackendDef): LocalBackend {
     async run(opts: BackendRunOptions): Promise<void> {
       const env = def.extraEnv ? { ...process.env, ...def.extraEnv } : process.env;
       const argv = typeof def.argv === 'function' ? def.argv() : def.argv;
-      const child = spawnCli(opts.binPath, argv, opts.cwd, env);
+      const child = spawnCli(opts.binPath, argv, opts.cwd, env, undefined, undefined, opts.beforeDispatch);
       const detachAbort = bindAbort(child, opts.signal);
       const tail = new StderrTail();
       const startedAt = Date.now();
@@ -171,6 +171,12 @@ export function makeAcpBackend(def: AcpBackendDef): LocalBackend {
               // so the user gets something rather than a hard fail.
               if (opts.model) {
                 send({ jsonrpc: '2.0', id: 3, method: 'session/set_model', params: { sessionId: id, modelId: opts.model } });
+              }
+              try { opts.beforeDispatch?.(); }
+              catch (error) {
+                resultStatus = 'failed'; resultError = (error as Error).message;
+                child.kill('SIGTERM');
+                return;
               }
               promptContent = [{ type: 'text', text: [opts.bridge?.appendSystemPrompt, opts.prompt].filter(Boolean).join('\n\n') }];
               send({

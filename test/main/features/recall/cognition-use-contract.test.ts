@@ -83,18 +83,39 @@ describe('共同使用契约跨入口反例', () => {
   });
 
   it('画像只读本体 personal 断言，并按本体状态排除未验证内容', async () => {
-    const service = await import('../../../../src/main/features/cognition/ontology/service');
-    const action = (recordId: string, record: Record<string, unknown>) => ({ intent: 'create', recordId, record, sourceLabel: '用户确认' });
-    await service.commitOntologyCommand(uid, { commandId: 'profile-seed', expectedRevision: 0, actions: [
-      action('mod-personal', { kind: 'module', name: '个人', description: '', scope: { kind: 'personal' } }),
-      action('person-type', { kind: 'definition', moduleId: 'mod-personal', name: '人物', description: '', definitionKind: 'type', subjectTypes: [], objectTypes: [], valueType: 'entity', cardinality: 'many', cardinalityAnchor: 'subject' }),
-      action('preference-attr', { kind: 'definition', moduleId: 'mod-personal', name: '表达偏好', description: '', definitionKind: 'attribute', subjectTypes: ['person-type'], objectTypes: [], valueType: 'text', cardinality: 'one', cardinalityAnchor: 'subject' }),
-      action('ent-user', { kind: 'entity', moduleId: 'mod-personal', typeId: 'person-type', name: '本人', description: '', aliases: [], identityStatus: 'confirmed' }),
-      action('pref-active', { kind: 'assertion', moduleId: 'mod-personal', subjectId: 'ent-user', definitionId: 'preference-attr', object: { kind: 'literal', valueType: 'text', value: '先说明结论。' }, validity: { from: '2026-01-01', until: null, precision: 'day', timezone: 'Asia/Shanghai' } }),
-    ] });
+    const { editCognitionDocument } = await import('../../../../src/main/features/cognition_kernel/store');
+    const now = '2026-01-01T00:00:00.000Z';
+    await editCognitionDocument(uid, (doc) => {
+      doc.ontology = {
+        schemaVersion: 1,
+        ownerId: uid,
+        revision: 1,
+        records: {
+          'mod-personal': { id: 'mod-personal', kind: 'module', version: 1, status: 'active', access: 'task', createdAt: now, updatedAt: now, source: { kind: 'user', label: '用户确认' }, name: '个人', description: '', scope: { kind: 'personal' } },
+          'person-type': { id: 'person-type', kind: 'definition', moduleId: 'mod-personal', version: 1, status: 'active', access: 'task', createdAt: now, updatedAt: now, source: { kind: 'user', label: '用户确认' }, name: '人物', description: '', definitionKind: 'type' },
+          'preference-attr': { id: 'preference-attr', kind: 'definition', moduleId: 'mod-personal', version: 1, status: 'active', access: 'task', createdAt: now, updatedAt: now, source: { kind: 'user', label: '用户确认' }, name: '表达偏好', description: '', definitionKind: 'attribute' },
+          'ent-user': { id: 'ent-user', kind: 'entity', moduleId: 'mod-personal', typeId: 'person-type', version: 1, status: 'active', access: 'task', createdAt: now, updatedAt: now, source: { kind: 'user', label: '用户确认' }, name: '本人', description: '' },
+          'pref-active': { id: 'pref-active', kind: 'assertion', moduleId: 'mod-personal', subjectId: 'ent-user', definitionId: 'preference-attr', version: 1, status: 'active', access: 'task', createdAt: now, updatedAt: now, source: { kind: 'user', label: '用户确认' }, object: { kind: 'literal', valueType: 'text', value: '先说明结论。' } },
+        },
+        history: [],
+        receipts: {},
+      };
+    });
     const profile = await import('../../../../src/main/features/recall/profile-block');
     expect(await profile.loadAssetProfileEntriesWithAvailability(uid)).toEqual({
       entries: ['表达偏好：先说明结论。'], hasPersonalAssets: true,
+    });
+
+    const { createOntologyMd, mutateOntologyMd } = await import('../../../../src/main/features/cognition/ontology-md/store');
+    await createOntologyMd(uid, { id: 'personal', title: '个人本体', scope: 'personal', access: 'task' });
+    await mutateOntologyMd(uid, 'personal', {
+      kind: 'upsertEntity',
+      name: '本人',
+      entityType: '人物',
+      facts: [{ key: '表达偏好', value: '先给结论再给依据', status: '当前', sources: [] }],
+    });
+    expect(await profile.loadAssetProfileEntriesWithAvailability(uid)).toEqual({
+      entries: ['表达偏好：先给结论再给依据'], hasPersonalAssets: true,
     });
   });
 });

@@ -1,5 +1,5 @@
 import * as fs from 'node:fs';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, beforeEach, expect, it } from 'vitest';
 import * as paths from '../../../../src/main/paths';
 
 // 真机复现背景（会话 9cd205d30bb0 / run_de70d690d421d9b6699cb2f5）：
@@ -8,6 +8,7 @@ import * as paths from '../../../../src/main/paths';
 // （收口门要求本 run 没有 pending/approved 的 Wake）。这里钉住：对账时必须由
 // 系统自己把它判死（expired + 写明原因），且不能误杀仍可派发的唤醒。
 const UID = 'wake-expiry-user';
+beforeEach(async () => { (await import('../../../../src/main/features/users')).activateUser(UID); });
 afterEach(() => fs.rmSync(paths.userRoot(UID), { recursive: true, force: true }));
 
 async function seedRunWithWake(input: {

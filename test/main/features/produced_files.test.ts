@@ -4,7 +4,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
-import { selectVisibleProducedFiles, validateProducedFiles } from '../../../src/main/features/produced_files';
+import { checkWrittenOutputs, selectVisibleProducedFiles, validateProducedFiles } from '../../../src/main/features/produced_files';
 
 describe('produced file presentation', () => {
   it('keeps an ordinary ambiguous deliverable when there is no export signal', () => {
@@ -136,5 +136,67 @@ describe('produced file validation', () => {
     expect(results[1].fallbacks).toEqual(['open', 'reveal']);
     expect(results[2].fallbacks).toEqual([]);
     expect(results[3].fallbacks).toEqual(['open', 'reveal']);
+  });
+});
+
+describe('written output content checks', () => {
+  it('detects missing values in the middle of long material', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'report-check-'));
+    try {
+      const file = path.join(dir, 'data.csv');
+      const rows = '已核实,120.00\n'.repeat(32000);
+      fs.writeFileSync(file, rows + '发票,未获取\n' + rows);
+      expect((await checkWrittenOutputs([file]))[0].failure_code).toBe('incomplete_content');
+    } finally { fs.rmSync(dir, { recursive: true }); }
+  });
+  it.each(['金额：未获取', '| 价格 | **未获取到** |', 'name,not retrieved', '{"金额":"待补充"}', '  ', '未获取。'])('withholds incomplete output %s', async text => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'report-check-'));
+    try {
+      const file = path.join(dir, 'report.md');
+      fs.writeFileSync(file, text);
+      expect((await checkWrittenOutputs([file]))[0]).toMatchObject({ status: 'invalid', failure_code: 'incomplete_content' });
+      fs.writeFileSync(file, '说明：未获取授权时请先登录。\n金额：120.00\n```\n金额：未获取\n```');
+      expect((await checkWrittenOutputs([file]))[0].status).toBe('ready');
+    } finally { fs.rmSync(dir, { recursive: true }); }
+  });
+});
+
+describe('structured output validation', () => {
+  it.each([
+    ['simple.json', '{"金额":"未获取"}', 'incomplete_content'],
+    ['nested.json', '{"invoice":{"amount":"未获取"}}', 'incomplete_content'],
+    ['escaped.json', String.raw`{"amount":"\u672a\u83b7\u53d6"}`, 'incomplete_content'],
+    ['value.csv', '甲,未获取', 'incomplete_content'],
+    ['quoted.csv', '"说明,未获取",120.00', undefined],
+    ['normal.md', '说明：未获取授权时请先登录。', undefined],
+    ['fenced.md', '```\n金额：未获取\n```', undefined],
+    ['long.json', JSON.stringify({ data: 'a'.repeat(1100000) }), 'validation_incomplete'],
+    ['invoice.jsonl', '{"amount":0}\n{"rows":[{"amount":null}]}', 'incomplete_content'],
+    ['blank.json', '[{"金额":" "}]', 'incomplete_content'],
+    ['valid.json', '{\n"amount":0,\n"备注":"未获取"\n}', undefined],
+    ['broken.json', '{"amount":', 'validation_incomplete'],
+    ['multiline.csv', '\uFEFF备注,金额\r\n"含""引号""的说明,\r\n未获取",120.00\r\n未获取,0', undefined],
+    ['blank.csv', '备注,金额\n"说明,未获取",', 'incomplete_content'],
+    ['truncated.csv', '备注,金额\n有效', 'incomplete_content'],
+    ['split.csv', '备注,金额\n"' + 'x'.repeat(65530) + '\n说明","未获取"', 'incomplete_content'],
+    ['punctuation.json', '{"invoice":{"amount":"未获取。"}}', 'incomplete_content'],
+    ['punctuation.csv', '备注,金额\r\n"未获取。","未获取！"', 'incomplete_content'],
+    ['note.csv', '备注,金额\r\n"未获取。",120', undefined],
+    ['boundary.csv', '"' + 'a'.repeat(1048571) + '\r\nb"\r\n', undefined],
+    ['oversized.csv', '"' + 'a'.repeat(1048572) + '\r\nb"', 'validation_incomplete'],
+    ['broken.csv', '备注,金额\n"多行\n说明,120', 'validation_incomplete'],
+    ['blank.tsv', '备注\t金额\n\t\n', 'incomplete_content'],
+    ['skip-empty.tsv', '备注\t金额\n\n\r\n说明\t120', undefined],
+    ['tab.tsv', 'notes\tamount\n"memo\t未获取"\t0', undefined],
+    ['guide.md', '说明：未获取授权时请先登录。\n\n~~~~md\n金额：未获取\n~~~~', undefined],
+  ])('checks %s without confusing prose and values', async (name, text, failure) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'report-check-'));
+    try {
+      const file = path.join(dir, name);
+      fs.writeFileSync(file, text);
+      const [row] = await checkWrittenOutputs([file]);
+      expect(row.status).toBe(failure ? 'invalid' : 'ready');
+      expect(row.failure_code).toBe(failure);
+    } finally { fs.rmSync(dir, { recursive: true }); }
   });
 });

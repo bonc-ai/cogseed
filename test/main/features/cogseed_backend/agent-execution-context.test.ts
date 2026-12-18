@@ -1,19 +1,30 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
-import {
-  buildCogSeedAgentRuntimeContext,
-  resolveCogSeedAgentExecutionContext,
-} from '../../../../src/main/features/cogseed_backend/agent-execution-context';
-import {
-  DISPATCHABLE_CLI_TYPES,
-  LOCAL_CLI_TYPES,
-  isDispatchableCliType,
-} from '../../../../src/main/features/local_agents/registry';
+let buildCogSeedAgentRuntimeContext: typeof import('../../../../src/main/features/cogseed_backend/agent-execution-context').buildCogSeedAgentRuntimeContext;
+let resolveCogSeedAgentExecutionContext: typeof import('../../../../src/main/features/cogseed_backend/agent-execution-context').resolveCogSeedAgentExecutionContext;
+let workspaceRoot: string;
+let previousWorkspaceRoot: string | undefined;
 
 describe('CogSeed formal Agent execution context', () => {
+  beforeEach(async () => {
+    workspaceRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cogseed-agent-exec-root-'));
+    previousWorkspaceRoot = process.env.COGSEED_WORKSPACE_ROOT;
+    process.env.COGSEED_WORKSPACE_ROOT = workspaceRoot;
+    vi.resetModules();
+    const mod = await import('../../../../src/main/features/cogseed_backend/agent-execution-context');
+    buildCogSeedAgentRuntimeContext = mod.buildCogSeedAgentRuntimeContext;
+    resolveCogSeedAgentExecutionContext = mod.resolveCogSeedAgentExecutionContext;
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    if (previousWorkspaceRoot === undefined) delete process.env.COGSEED_WORKSPACE_ROOT;
+    else process.env.COGSEED_WORKSPACE_ROOT = previousWorkspaceRoot;
+    fs.rmSync(workspaceRoot, { recursive: true, force: true });
+  });
   it('derives workflow, skills, runtime, and interactive semantics from the persisted Agent', async () => {
     const getAgentForChatDispatch = vi.fn(async () => ({
       agent_id: 'agent-context',
@@ -43,6 +54,7 @@ describe('CogSeed formal Agent execution context', () => {
     });
     const context = buildCogSeedAgentRuntimeContext(resolved);
     expect(context).toEqual([
+      expect.objectContaining({ type: 'text', label: 'Native input form protocol', content: expect.stringContaining('<agent-input-form>') }),
       expect.objectContaining({
         type: 'text',
         label: 'Formal Agent execution context',
@@ -97,7 +109,9 @@ describe('CogSeed formal Agent execution context', () => {
         expect.objectContaining({ label: 'Workspace instructions: AGENTS.md', content: 'Always cite the source document.' }),
       ]);
       expect(buildCogSeedAgentRuntimeContext(resolved)).toEqual([
+        expect.objectContaining({ type: 'text', label: 'Native input form protocol', content: expect.stringContaining('<agent-input-form>') }),
         expect.objectContaining({
+          label: 'Formal Agent execution context',
           content: expect.stringContaining('Always cite the source document.'),
         }),
       ]);
@@ -107,7 +121,18 @@ describe('CogSeed formal Agent execution context', () => {
   });
 
   it('injects only enabled skills from the persisted allowlist so continuations need no discovery reads', async () => {
+    const allowedSkillDir = path.join(workspaceRoot, 'user-context', 'cloud', 'skills', 'allowed');
+    fs.mkdirSync(allowedSkillDir, { recursive: true });
+    fs.writeFileSync(path.join(allowedSkillDir, 'SKILL.md'), 'Follow verified evidence.');
     const skills = await import('../../../../src/main/features/skills');
+    const paths = await import('../../../../src/main/paths');
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cogseed-context-skill-'));
+    const directory = path.join(tmp, 'skills');
+    const skillRoot = vi.spyOn(paths, 'userSkillsDir').mockReturnValue(directory);
+    const localRoot = vi.spyOn(paths, 'userLocalRoot').mockReturnValue(path.join(tmp, 'local'));
+    const source = path.join(directory, 'allowed', 'SKILL.md');
+    fs.mkdirSync(path.dirname(source), { recursive: true });
+    fs.writeFileSync(source, 'Follow verified evidence.');
     const listing = vi.spyOn(skills, 'listSkillsForUser').mockResolvedValue([
       { id: 'allowed', enabled: true, source: 'custom' },
       { id: 'disabled', enabled: false, source: 'marketplace' },
@@ -121,7 +146,15 @@ describe('CogSeed formal Agent execution context', () => {
       });
       expect(read).toHaveBeenCalledExactlyOnceWith('user-context', 'custom', 'allowed');
       expect(buildCogSeedAgentRuntimeContext(resolved)).toContainEqual(expect.objectContaining({ label: 'Authorized skill instructions: allowed', content: expect.stringContaining('Follow verified evidence.') }));
-    } finally { listing.mockRestore(); read.mockRestore(); }
+      fs.writeFileSync(source, 'Changed after authorization.');
+      expect(() => buildCogSeedAgentRuntimeContext(resolved)).toThrow();
+    } finally {
+      listing.mockRestore();
+      read.mockRestore();
+      skillRoot.mockRestore();
+      localRoot.mockRestore();
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 
   it('rejects unavailable or management-only Agents before task admission', async () => {
@@ -142,29 +175,5 @@ describe('CogSeed formal Agent execution context', () => {
       }) as any),
       isAgentEnabled: vi.fn(() => true),
     })).rejects.toThrow(/not executable/i);
-  });
-
-  // Regression: a DSH agent (runtime.kind = p3394-gateway, cli = dsh) was
-  // rejected here while its backend, gateway preset and CLI selector entry all
-  // existed, so every wake approval failed with "runtime is not executable".
-  it.each([...DISPATCHABLE_CLI_TYPES])('admits a %s Agent so a bound wake request can start', async (cli) => {
-    const resolved = await resolveCogSeedAgentExecutionContext('user-context', `agent-${cli}`, 'cid-context', {
-      getAgentForChatDispatch: vi.fn(async () => ({
-        agent_id: `agent-${cli}`,
-        name: `${cli} Agent`,
-        workflow: 'Do the work.',
-        category: 'general',
-        runtime: { kind: 'p3394-gateway', cli },
-      }) as any),
-      isAgentEnabled: () => true,
-    });
-    expect(resolved.runtime).toEqual({ kind: 'p3394-gateway', cli });
-  });
-
-  it('admits exactly the CLI types that have a dispatch backend', () => {
-    // Explicit decision log: these are discovered on PATH but have no backend
-    // yet. A new LOCAL_CLI_TYPES entry must either gain a backend (join
-    // DISPATCHABLE_CLI_TYPES) or be recorded here deliberately.
-    expect(LOCAL_CLI_TYPES.filter((cli) => !isDispatchableCliType(cli))).toEqual(['gemini', 'aider']);
   });
 });

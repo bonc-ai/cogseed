@@ -4,7 +4,19 @@ import { createHash } from 'node:crypto';
 
 import { loadCognitionStoreSync } from '../cognition_kernel/store';
 import type { CognitionStoreDocument } from '../cognition_kernel/object-model';
-import type { OntologyAssertion } from './ontology/model';
+
+interface OpaqueOntologyAssertion {
+  id: string;
+  kind: string;
+  moduleId?: string;
+  subjectId?: string;
+  definitionId?: string;
+  status?: string;
+  access?: string;
+  certainty?: string;
+  updatedAt?: string | null;
+  object?: { kind?: string; value?: unknown };
+}
 
 export const SHARED_MEMORY_MODULE_ID = 'mod-shared-memory';
 export const SHARED_MEMORY_TYPE_ID = 'type-shared-memory';
@@ -24,8 +36,10 @@ export function readOntologySharedFactsFromDocument(doc: CognitionStoreDocument)
   const definition = records[SHARED_MEMORY_DEFINITION_ID];
   if (!definition || definition.kind !== 'definition' || definition.status !== 'active') return [];
   const facts = Object.values(records)
-    .filter((record): record is OntologyAssertion => (
-      record.kind === 'assertion'
+    .filter((record): record is OpaqueOntologyAssertion => (
+      Boolean(record)
+      && typeof record === 'object'
+      && record.kind === 'assertion'
       && record.moduleId === SHARED_MEMORY_MODULE_ID
       && record.subjectId === SHARED_MEMORY_ENTITY_ID
       && record.definitionId === SHARED_MEMORY_DEFINITION_ID
@@ -34,11 +48,11 @@ export function readOntologySharedFactsFromDocument(doc: CognitionStoreDocument)
       && record.certainty !== 'unknown'
     ))
     .sort((left, right) => (Date.parse(right.updatedAt || '') || 0) - (Date.parse(left.updatedAt || '') || 0)
-      || left.id.localeCompare(right.id));
+      || String(left.id).localeCompare(String(right.id)));
   const out: string[] = [];
   let total = 0;
   for (const fact of facts) {
-    const text = fact.object.kind === 'literal' ? String(fact.object.value).trim() : '';
+    const text = fact.object?.kind === 'literal' ? String(fact.object.value ?? '').trim() : '';
     if (!text || out.includes(text)) continue;
     if (total + text.length > SHARED_MEMORY_MAX_CHARS) continue;
     out.push(text);

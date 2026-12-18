@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import * as fs from 'node:fs';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { drainMainRuntimeForTest } from '../../../helpers/drain-main-runtime';
@@ -241,6 +242,140 @@ describe('search › searchChats', () => {
     await s.searchChats(TEST_UID, 'snapshot token');
     expect(s.__searchTestHooks.hasPendingChatRepair(TEST_UID)).toBe(true);
     s.__searchTestHooks.cancelChatRepair(TEST_UID);
+  });
+
+  it('scopes personal thread hits and their count to the exact assistant and selected original space', async () => {
+    const { createPersonalAssistantForUser } = await import('../../../../src/main/features/agents');
+    const { createConversation } = await import('../../../../src/main/features/chats');
+    const { createSpace, removeSpaceResource } = await import('../../../../src/main/features/spaces');
+    const assistant = await createPersonalAssistantForUser(TEST_UID, {
+      name: 'Scoped search owner', description: 'Synthetic original assistant',
+    });
+    const other = await createPersonalAssistantForUser(TEST_UID, {
+      name: 'Scoped search contrast', description: 'Synthetic neighboring assistant',
+    });
+    if (!assistant || !other) throw new Error('Original search assistants unavailable');
+    const one = await createSpace(TEST_UID, { name: 'Scoped search one',
+      extra_agents: [assistant.agent_id, other.agent_id] });
+    const two = await createSpace(TEST_UID, { name: 'Scoped search two',
+      extra_agents: [assistant.agent_id] });
+    if (!one.ok || !two.ok) throw new Error('Original search spaces unavailable');
+
+    const chat = async (text: string, assistantId?: string, spaceId?: string) => {
+      const { conversation_id: cid } = await createConversation(TEST_UID, {
+        title: text, ...(assistantId ? { personalBotAgentId: assistantId } : {}), ...(spaceId ? { spaceId } : {}),
+      });
+      writeChat(TEST_UID, cid, [{ id: text, from: 'user', text: 'scopekeyword ' + text }]);
+      return cid;
+    };
+    const first = await chat('first', assistant.agent_id, one.space.space_id);
+    const second = await chat('second', assistant.agent_id, two.space.space_id);
+    const unscoped = await chat('unscoped', assistant.agent_id);
+    await chat('neighbor', other.agent_id, one.space.space_id);
+    await chat('ordinary', undefined, one.space.space_id);
+    const ix = await import('../../../../src/main/features/search/indexer');
+    await ix.reconcileChatsIndex(TEST_UID);
+    const search = await loadSearch();
+
+    const assertHits = async (wanted: string[], spaceId?: string | null) => {
+      const response = await search.searchPersonalBotThreadMessages(TEST_UID, assistant.agent_id, 'scopekeyword', spaceId);
+      expect(response.total).toBe(wanted.length);
+      expect(response.results.map(hit => hit.cid).sort()).toEqual(wanted.sort());
+    };
+    await assertHits([first, second, unscoped]);
+    await assertHits([first], one.space.space_id);
+    await assertHits([unscoped], null);
+    expect((await removeSpaceResource(TEST_UID, one.space.space_id, 'agent', assistant.agent_id)).ok).toBe(true);
+    await assertHits([], one.space.space_id);
+    await assertHits([second, unscoped]);
+  });
+
+  it('omits indexed personal history and its count after the original owner loses space access', async () => {
+    const { agentDefinitionFile, spaceMetaFile } = await import('../../../../src/main/paths');
+    const { createConversation } = await import('../../../../src/main/features/chats');
+    const { removeSpaceResource } = await import('../../../../src/main/features/spaces');
+    const ix = await import('../../../../src/main/features/search/indexer');
+    const assistantId = 'search-personal-owner';
+    const spaceId = 'sp_search_personal';
+    const timestamp = '2026-12-03T00:00:00.000Z';
+    const agentFile = agentDefinitionFile(TEST_UID, assistantId);
+    fs.mkdirSync(path.dirname(agentFile), { recursive: true });
+    fs.writeFileSync(agentFile, JSON.stringify({
+      agent_id: assistantId, name: 'Personal search fixture', workflow: '',
+      created_at: timestamp, updated_at: timestamp,
+    }));
+    const spaceFile = spaceMetaFile(TEST_UID, spaceId);
+    fs.mkdirSync(path.dirname(spaceFile), { recursive: true });
+    fs.writeFileSync(spaceFile, JSON.stringify({
+      space_id: spaceId, name: 'Personal search space',
+      extra_agents: [assistantId], extra_skills: [], base_agents: [], secondary_template_ids: [],
+      created_at: timestamp, updated_at: timestamp,
+    }));
+    const personal = await createConversation(TEST_UID, {
+      title: 'Restricted original title', spaceId, personalBotAgentId: assistantId,
+    });
+    const ordinary = await createConversation(TEST_UID, { title: 'Ordinary history', spaceId });
+    writeChat(TEST_UID, personal.conversation_id, [
+      { id: 'private-message', from: 'user', ts: timestamp, text: 'quartzmarker secret message' },
+    ]);
+    writeChat(TEST_UID, ordinary.conversation_id, [
+      { id: 'ordinary-message', from: 'user', ts: timestamp, text: 'quartzmarker ordinary message' },
+    ]);
+
+    const search = await loadSearch();
+    await ix.reconcileChatsIndex(TEST_UID);
+    const before = await search.searchAll(TEST_UID, 'quartzmarker', { scope: 'chat' });
+    expect(before.total).toBe(2);
+    expect(before.results).toContainEqual(expect.objectContaining({
+      cid: personal.conversation_id, space_id: spaceId, msg_id: 'private-message',
+      conv_title: 'Restricted original title', snippet: 'quartzmarker secret message',
+    }));
+
+    expect(await removeSpaceResource(TEST_UID, spaceId, 'agent', assistantId)).toMatchObject({ ok: true });
+    const after = await search.searchAll(TEST_UID, 'quartzmarker', { scope: 'chat' });
+    expect(after.total).toBe(1);
+    expect(after.results.map(hit => hit.cid)).toEqual([ordinary.conversation_id]);
+    expect(await search.searchChats(TEST_UID, 'quartzmarker', {
+      scope: 'space', spaceId, excludeCid: ordinary.conversation_id,
+    })).toEqual([]);
+  });
+
+  it('omits a personal snippet replaced while searchAll waits for another bucket', async () => {
+    const { agentDefinitionFile } = await import('../../../../src/main/paths');
+    const { createConversation } = await import('../../../../src/main/features/chats');
+    const agents = await import('../../../../src/main/features/agents');
+    const ix = await import('../../../../src/main/features/search/indexer');
+    const assistantId = 'search-source-owner';
+    const agentFile = agentDefinitionFile(TEST_UID, assistantId);
+    fs.mkdirSync(path.dirname(agentFile), { recursive: true });
+    fs.writeFileSync(agentFile, JSON.stringify({ agent_id: assistantId, name: 'Personal source fixture' }));
+    const { conversation_id: cid } = await createConversation(TEST_UID, { personalBotAgentId: assistantId });
+    writeChat(TEST_UID, cid, [{ id: 'old', from: 'user', text: 'replacementmarker original message' }]);
+
+    const search = await loadSearch();
+    await ix.reconcileChatsIndex(TEST_UID);
+    expect((await search.searchChats(TEST_UID, 'replacementmarker')).map(hit => hit.msg_id)).toEqual(['old']);
+
+    const source = path.join(tmpDir, TEST_UID, 'cloud', 'chats', `${cid}.jsonl`);
+    const replacement = path.join(tmpDir, 'replacement.jsonl');
+    fs.writeFileSync(replacement, JSON.stringify({ id: 'new', from: 'user', text: 'new contents' }) + '\n');
+    const stat = vi.spyOn(fs, 'lstatSync');
+    syncBuiltinESMExports();
+    const otherBucket = vi.spyOn(agents, 'listAgentSearchListings').mockImplementation(async () => {
+      await vi.waitFor(() => {
+        // Both the pre-read and post-read revisions used the real source.
+        expect(stat.mock.calls.filter(([file]) => file === source)).toHaveLength(2);
+      });
+      fs.renameSync(replacement, source);
+      return [];
+    });
+    try {
+      expect(await search.searchAll(TEST_UID, 'replacementmarker')).toEqual({ results: [], total: 0 });
+    } finally {
+      stat.mockRestore();
+      syncBuiltinESMExports();
+      otherBucket.mockRestore();
+    }
   });
 
   it('caches display metadata and invalidates it on conversation/space rename', async () => {

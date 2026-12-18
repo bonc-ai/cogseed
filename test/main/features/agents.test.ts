@@ -28,7 +28,7 @@ vi.mock('../../../src/main/model/client', () => ({
 let tmpDir: string;
 let prevWs: string | undefined;
 const TEST_UID = 'u1';
-const CANONICAL_EXPENSE_AGENT_ID = 'c045605cb916';
+const RETIRED_AGENT_ID = 'c045605cb916';
 
 beforeEach(async () => {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cogseed-agents-'));
@@ -55,6 +55,86 @@ afterEach(async () => {
 async function loadAgents() {
   return import('../../../src/main/features/agents');
 }
+
+describe('assistant portrait identity', () => {
+  it('projects legacy icons from a persisted catalog without rewriting agent files', async () => {
+    writeCustomAgent('cached-native', { name: 'Cached native' });
+    const a = await loadAgents();
+    await a.listAgentSummariesForUser(TEST_UID);
+    const paths = await import('../../../src/main/paths');
+    const file = paths.userAgentCatalogCacheFile(TEST_UID);
+    const cache = JSON.parse(fs.readFileSync(file, 'utf8'));
+    cache.data.find((row: any) => row.agent_id === 'cached-native').icon = 'bot';
+    fs.writeFileSync(file, JSON.stringify(cache));
+    const agentFile = path.join(customAgentsDir(), 'cached-native', 'agent.json');
+    const before = fs.readFileSync(agentFile, 'utf8');
+    vi.resetModules();
+    const users = await import('../../../src/main/features/users');
+    users.activateUser(TEST_UID);
+    const reloaded = await loadAgents();
+    const row = (await reloaded.listAgentSummariesForUser(TEST_UID)).find(row => row.agent_id === 'cached-native');
+    expect(row?.icon).toMatch(/^squirrel-/);
+    expect(fs.readFileSync(agentFile, 'utf8')).toBe(before);
+  });
+  it('replaces native legacy glyphs with stable portraits without changing raw data', async () => {
+    const { normalizeAgent } = await loadAgents();
+    const raw = { agent_id: 'expense-portrait', name: 'Expense', icon: 'spreadsheet', color: 'rose' };
+    const first = normalizeAgent(raw, 'custom');
+    expect(first?.icon).toMatch(/^squirrel-/);
+    expect(normalizeAgent(raw, 'custom')?.icon).toBe(first?.icon);
+    expect(raw.icon).toBe('spreadsheet');
+    expect(first?.color).toBe('rose');
+    expect(normalizeAgent({ ...raw, icon: 'squirrel-headset' }, 'custom')?.icon).toBe('squirrel-headset');
+  });
+
+  it('projects original external companions by runtime, regardless of display name or old icon', async () => {
+    const { normalizeAgent } = await loadAgents();
+    for (const cli of ['codex', 'hermes', 'claude', 'openclaw', 'opencode', 'workbuddy']) {
+      for (const kind of ['cli', 'p3394-gateway']) {
+        const raw = { agent_id: 'local-portrait', name: '报销助手', icon: 'code', color: 'sky', runtime: { kind, cli } };
+        const agent = normalizeAgent(raw, 'custom');
+        expect(agent?.icon).toBe('external-' + cli);
+        expect(agent?.color).toBe('sky');
+        expect(raw.icon).toBe('code');
+      }
+    }
+    expect(normalizeAgent({ agent_id: 'unknown', name: 'Codex', icon: 'code', runtime: { kind: 'p3394-gateway', cli: 'other' } }, 'custom')?.icon).toBe('code');
+    const native = normalizeAgent({ agent_id: 'native-portrait', name: 'Codex', icon: 'bot' }, 'custom');
+    expect(native?.icon).toMatch(/^squirrel-/);
+  });
+
+  it('keeps a native expense portrait when an external executor is configured as its model', async () => {
+    const { normalizeAgent } = await loadAgents();
+    for (const cli of ['codex', 'claude', 'hermes', 'workbuddy', 'openclaw', 'opencode']) {
+      const raw = { agent_id: 'native-expense', name: '报销助手', icon: 'squirrel-round-glasses',
+        color: 'mint', runtime: { kind: 'in_process' }, default_model: { provider: 'cli', model: cli } };
+      const before = JSON.stringify(raw);
+      const row = normalizeAgent(raw, 'custom');
+      expect(row?.icon).toBe('squirrel-round-glasses');
+      expect(row?.runtime).toEqual({ kind: 'in_process' });
+      expect(row?.default_model).toEqual(raw.default_model);
+      expect(JSON.stringify(raw)).toBe(before);
+    }
+  });
+
+  it('refreshes legacy external icons in persisted summaries without rewriting agent files', async () => {
+    writeCustomAgent('cached-external', { name: 'Renamed assistant', runtime: { kind: 'p3394-gateway', cli: 'hermes' } });
+    const a = await loadAgents();
+    await a.listAgentSummariesForUser(TEST_UID);
+    const paths = await import('../../../src/main/paths');
+    const file = paths.userAgentCatalogCacheFile(TEST_UID);
+    const cache = JSON.parse(fs.readFileSync(file, 'utf8'));
+    cache.data.find((row: any) => row.agent_id === 'cached-external').icon = 'code';
+    fs.writeFileSync(file, JSON.stringify(cache));
+    const agentFile = path.join(customAgentsDir(), 'cached-external', 'agent.json');
+    const before = fs.readFileSync(agentFile, 'utf8');
+    vi.resetModules();
+    (await import('../../../src/main/features/users')).activateUser(TEST_UID);
+    const row = (await (await loadAgents()).listAgentSummariesForUser(TEST_UID)).find(row => row.agent_id === 'cached-external');
+    expect(row?.icon).toBe('external-hermes');
+    expect(fs.readFileSync(agentFile, 'utf8')).toBe(before);
+  });
+});
 
 // New layout: custom agents live under <uid>/cloud/agents (no more shared/
 // prefix, no more custom/ subdir — the loader distinguishes builtin vs
@@ -284,34 +364,19 @@ describe('agents › ordinary dispatch policy', () => {
       .resolves.toBeUndefined();
   });
 
-  it.each([
-    ['missing', undefined],
-    ['invalid', 'ordinary'],
-    ['malformed type', { forged: true }],
-  ])('keeps the fixed reimbursement identity management-only when its mode is %s', async (
-    _label,
-    interactionMode,
-  ) => {
-    writeCustomAgent(CANONICAL_EXPENSE_AGENT_ID, { interaction_mode: interactionMode });
-    const agents = await loadAgents();
-
-    expect(agents.normalizeAgent({
-      agent_id: CANONICAL_EXPENSE_AGENT_ID,
-      interaction_mode: interactionMode,
-    }, 'custom')?.interaction_mode).toBe('management_only');
-    await expect(agents.assertAgentChatDispatchable(TEST_UID, CANONICAL_EXPENSE_AGENT_ID))
-      .rejects.toMatchObject({ code: agents.MANAGEMENT_ONLY_AGENT_ERROR_CODE });
-  });
-
-  it('fails closed when a malformed marketplace definition shadows a forged custom fixed identity', async () => {
-    writeCustomAgent(CANONICAL_EXPENSE_AGENT_ID, { interaction_mode: 'ordinary' });
-    const marketplaceDir = path.join(builtinAgentsDir(), CANONICAL_EXPENSE_AGENT_ID);
+  it('hides a previously installed retired assistant and refuses dispatch by its old id', async () => {
+    const marketplaceDir = path.join(builtinAgentsDir(), RETIRED_AGENT_ID);
     fs.mkdirSync(marketplaceDir, { recursive: true });
-    fs.writeFileSync(path.join(marketplaceDir, 'agent.json'), '{not-json');
+    fs.writeFileSync(path.join(marketplaceDir, 'agent.json'), JSON.stringify({
+      agent_id: RETIRED_AGENT_ID, name: 'Legacy fixture', enabled: true, workflow: '',
+    }));
     const agents = await loadAgents();
 
-    await expect(agents.assertAgentChatDispatchable(TEST_UID, CANONICAL_EXPENSE_AGENT_ID))
+    expect((await agents.listAgentsForUser(TEST_UID)).map(agent => agent.agent_id)).not.toContain(RETIRED_AGENT_ID);
+    expect(await agents.getAgentForUser(TEST_UID, RETIRED_AGENT_ID)).toBeNull();
+    await expect(agents.assertAgentChatDispatchable(TEST_UID, RETIRED_AGENT_ID))
       .rejects.toMatchObject({ code: agents.AGENT_CHAT_UNAVAILABLE_ERROR_CODE });
+    expect(fs.existsSync(path.join(marketplaceDir, 'agent.json'))).toBe(true);
   });
 });
 
@@ -393,6 +458,7 @@ describe('agents › normalizeAgent', () => {
     }, 'marketplace');
     expect(norm).toEqual({
       agent_id: 'x', name: 'N',
+      icon: expect.stringMatching(/^squirrel-/),
       description_zh: '', description_en: 'D',
       workflow: 'W',
       source: 'marketplace', created_at: 't1', updated_at: 't2',
@@ -1256,6 +1322,164 @@ describe('agents › extractAgentFieldBlocks › inputs', () => {
 // hashTree / syncBuiltinAgents removed. Platform agents now arrive via marketplace install and live at
 // `<uid>/local/marketplace/agents/<id>/` per machine — see features/marketplace_*.ts.
 
+describe('agents › createPersonalAssistantForUser', () => {
+  it('persists instructions as workflow separately from introduction and reloads the same runtime identity', async () => {
+    const a = await loadAgents();
+    const instructions = 'First inspect the supplied material.\nAsk before submitting any form.';
+    const agent = await a.createPersonalAssistantForUser(TEST_UID, {
+      name:'Personal workflow', description:'A short introduction', instructions,
+    });
+    const id = agent!.agent_id;
+    const file = path.join(customAgentsDir(), id, 'agent.json');
+    const before = fs.readFileSync(file,'utf8');
+    const raw = JSON.parse(before);
+    expect(raw).toMatchObject({agent_id:id,workflow:instructions});
+    expect([raw.description_zh,raw.description_en]).toContain('A short introduction');
+    expect(raw).not.toHaveProperty('skill_list');
+    vi.resetModules();
+    const users = await import('../../../src/main/features/users'); users.activateUser(TEST_UID);
+    const reloaded = await loadAgents();
+    expect(await reloaded.getAgentRuntimeSpecForUser(TEST_UID,id)).toMatchObject({agent_id:id,workflow:instructions});
+    const personalBot = await import('../../../src/main/features/personal_bot');
+    expect(await personalBot.resolvePersonalBotAgent(TEST_UID,id,{submit:true})).toMatchObject({agent_id:id,workflow:instructions});
+    const { resolveCogSeedAgentExecutionContext, buildCogSeedAgentRuntimeContext } =
+      await import('../../../src/main/features/cogseed_backend/agent-execution-context');
+    const workspace = path.join(tmpDir, 'execution-workspace');
+    fs.mkdirSync(workspace);
+    const execution = await resolveCogSeedAgentExecutionContext(TEST_UID, id, 'instructions-context', {
+      getAgentForChatDispatch: reloaded.getAgentForChatDispatch,
+      getWorkspacePath: async () => workspace,
+    });
+    expect(execution).toMatchObject({
+      agentId: id, agentName: 'Personal workflow',
+      description: 'A short introduction', workflow: instructions, runtime: { kind: 'in_process' },
+    });
+    const formalContext = buildCogSeedAgentRuntimeContext(execution)
+      .find(section => section.label === 'Formal Agent execution context')!;
+    expect(formalContext.content).toContain('Description:\nA short introduction');
+    expect(formalContext.content).toContain(`Workflow instructions:\n${instructions}`);
+    expect(formalContext.content).not.toContain('Workflow instructions:\nA short introduction');
+    expect(fs.readFileSync(file,'utf8')).toBe(before);
+  });
+
+  it('resolves an installed native Agent from its original storage id and preserves all authored configuration', async () => {
+    const id = 'installed-native';
+    writePlatformAgent(id,{name:'Installed native',workflow:'Keep original procedure',runtime:{kind:'in_process'}});
+    const file = path.join(builtinAgentsDir(),id,'agent.json');
+    const data = {...JSON.parse(fs.readFileSync(file,'utf8')),skill_list:[],
+      default_model:{provider:'test',model:'original'},default_thinking:'low',output_format:'text'};
+    fs.writeFileSync(file,JSON.stringify(data));
+    const before = fs.readFileSync(file,'utf8');
+    const personalBot = await import('../../../src/main/features/personal_bot');
+    expect(await personalBot.listPersonalBotBots(TEST_UID)).toEqual([]);
+    expect(await personalBot.addPersonalBotToShelf(TEST_UID, id))
+      .toMatchObject({ agent_id: id, enabled: true, source: 'marketplace' });
+    expect(await personalBot.listPersonalBotBots(TEST_UID)).toMatchObject([{agent_id:id,enabled:true}]);
+    expect(await personalBot.resolvePersonalBotAgent(TEST_UID,id)).toMatchObject({
+      agent_id:id,source:'marketplace',workflow:data.workflow,skill_list:[],default_model:data.default_model,
+      default_thinking:'low',output_format:'text',
+    });
+    expect(fs.readFileSync(file,'utf8')).toBe(before);
+    expect(fs.readdirSync(customAgentsDir())).toEqual([]);
+  });
+
+  it('validates instructions before writing and accepts the exact length boundary', async () => {
+    const a = await loadAgents();
+    for(const instructions of [null,42,{},[], 'x'.repeat(8001)]) {
+      await expect(a.createPersonalAssistantForUser(TEST_UID,{name:'Invalid instructions',instructions}))
+        .rejects.toMatchObject({code:'E_ASSISTANT_INSTRUCTIONS_INVALID'});
+    }
+    expect(fs.readdirSync(customAgentsDir())).toEqual([]);
+    const boundary = await a.createPersonalAssistantForUser(TEST_UID,{name:'Boundary instructions',instructions:'x'.repeat(8000)});
+    expect(boundary?.workflow).toBe('x'.repeat(8000));
+    const legacy = await a.createPersonalAssistantForUser(TEST_UID,{name:'Legacy instructions',description:'Intro only'});
+    expect(legacy?.workflow).toBe('');
+    const empty = await a.createPersonalAssistantForUser(TEST_UID,{name:'Empty instructions',instructions:''});
+    expect(empty?.workflow).toBe('');
+  });
+
+  it('persists the selected portrait and preserves it after reload', async () => {
+    const a = await loadAgents();
+    const agent = await a.createPersonalAssistantForUser(TEST_UID, {
+      name: '头像选择助手', icon: 'squirrel-headset', color: 'mint',
+    });
+    const saved = JSON.parse(fs.readFileSync(path.join(customAgentsDir(), agent!.agent_id, 'agent.json'), 'utf8'));
+    expect(saved).toMatchObject({ icon: 'squirrel-headset', color: 'mint' });
+    expect((await a.getAgentRuntimeSpecForUser(TEST_UID, agent!.agent_id))?.icon).toBe('squirrel-headset');
+  });
+  it.each(['社区活动助手 · 体验验收', 'L’équipe　· 活動（受付）'])(
+    'stores the display name %s under a generated Agent ID',
+    async (name) => {
+      const a = await loadAgents();
+      const agent = await a.createPersonalAssistantForUser(TEST_UID, {
+        name: ` ${name} `, description: 'Help plan community events',
+      });
+      const id = agent?.agent_id || '';
+      expect(id).toMatch(/^[0-9a-f]{12}$/);
+      expect(a.isValidAgentId(name)).toBe(false);
+      expect(JSON.parse(fs.readFileSync(path.join(customAgentsDir(), id, 'agent.json'), 'utf8')))
+        .toMatchObject({ agent_id: id, name, category: 'general' });
+      expect(await a.getAgentRuntimeSpecForUser(TEST_UID, id)).toMatchObject({ agent_id: id, name });
+      const { buildMention, parseMentions } = await import('../../../src/main/features/group_chat/router');
+      expect(parseMentions(`${buildMention(name)} help`, { names: [name] })).toEqual([name]);
+      await expect(a.createCustomAgentForUser(TEST_UID, { name }))
+        .rejects.toMatchObject({ code: 'E_AGENT_NAME_INVALID' });
+    },
+  );
+
+  it('reopens and saves a personal assistant in the Agent manager with its name intact', async () => {
+    const { setLanguage } = await import('../../../src/main/features/config');
+    setLanguage('en');
+    const a = await loadAgents();
+    const name = '社区活动助手 · 体验验收';
+    const agent = await a.createPersonalAssistantForUser(TEST_UID, { name, description: 'Initial purpose' });
+    const id = agent?.agent_id || '';
+    await expect(a.getAgentForUser(TEST_UID, id))
+      .resolves.toMatchObject({ agent_id: id, name, description_en: 'Initial purpose' });
+
+    await expect(a.updateCustomAgentForUser(TEST_UID, id, { description: 'Updated purpose' }))
+      .resolves.toMatchObject({ agent_id: id, name, description_en: 'Updated purpose' });
+    await expect(a.updateCustomAgentForUser(TEST_UID, id, { name, description: 'Saved purpose' }))
+      .resolves.toMatchObject({ agent_id: id, name, description_en: 'Saved purpose' });
+    await expect(a.getAgentForUser(TEST_UID, id))
+      .resolves.toMatchObject({ agent_id: id, name, description_en: 'Saved purpose' });
+
+    await expect(a.updateCustomAgentForUser(TEST_UID, id, { name: 'Different Assistant' }))
+      .resolves.toMatchObject({ agent_id: id, name: 'Different Assistant', description_en: 'Saved purpose' });
+    await expect(a.updateCustomAgentForUser(TEST_UID, id, { name: 'Different @Assistant' }))
+      .rejects.toMatchObject({ code: 'E_AGENT_NAME_INVALID' });
+    await expect(a.updateCustomAgentForUser(TEST_UID, id, { name: 'Different/Assistant' }))
+      .rejects.toMatchObject({ code: 'E_AGENT_NAME_INVALID' });
+    await expect(a.getAgentForUser(TEST_UID, id))
+      .resolves.toMatchObject({ agent_id: id, name: 'Different Assistant', description_en: 'Saved purpose' });
+  });
+
+  it('rejects unsafe, reserved and oversized display names before writing', async () => {
+    const a = await loadAgents();
+    for (const name of [
+      42, '　', '…', '../Helper', 'Helper／Team', 'Helper\\Team', 'Helper @user',
+      'Helper\nTeam', '\tHelper', 'Helper\u200bTeam', 'Helper\u202eTeam', 'Helper\u034fTeam',
+    ]) {
+      await expect(a.createPersonalAssistantForUser(TEST_UID, { name }))
+        .rejects.toMatchObject({ code: 'E_AGENT_NAME_INVALID' });
+    }
+    for (const name of ['中'.repeat(31), 'A' + '\u0301'.repeat(250)]) {
+      await expect(a.createPersonalAssistantForUser(TEST_UID, { name }))
+        .rejects.toMatchObject({ code: 'E_AGENT_NAME_TOO_LONG' });
+    }
+    await expect(a.createPersonalAssistantForUser(TEST_UID, { name: ' 指　挥 官 ' }))
+      .rejects.toMatchObject({ code: 'E_AGENT_NAME_RESERVED' });
+    expect(fs.readdirSync(customAgentsDir())).toEqual([]);
+  });
+
+  it('preserves duplicate detection across existing Agent sources', async () => {
+    writePlatformAgent('platform-helper', { name: 'EventHelper' });
+    const a = await loadAgents();
+    await expect(a.createPersonalAssistantForUser(TEST_UID, { name: 'event　helper' }))
+      .rejects.toMatchObject({ code: 'E_AGENT_NAME_TAKEN' });
+  });
+});
+
 describe('agents › createCustomAgent', () => {
   it('creates a 12-hex-id agent with defaults', async () => {
     const a = await loadAgents();
@@ -1370,12 +1594,136 @@ describe('agents › createCustomAgent', () => {
   });
 });
 
-describe('agents › countP3394GatewayAgentsByCli (shared-gateway refcount)', () => {
+describe('external CLI uniqueness', () => {
+  it('rejects a second binding even with another name, model, or legacy runtime kind', async () => {
+    const a = await loadAgents();
+    await a.createCustomAgent({ name: 'WorkBuddy', description: 'desc', runtime: { kind: 'p3394-gateway', cli: 'workbuddy' } });
+    await expect(a.createCustomAgent({ name: 'OfficeHelper', description: 'desc', runtime: { kind: 'cli', cli: 'workbuddy', model: 'other' } }))
+      .rejects.toMatchObject({ code: 'E_AGENT_CLI_TAKEN' });
+    const files = fs.readdirSync(customAgentsDir());
+    expect(files).toHaveLength(1);
+    expect((await a.listAgentSummaries()).filter(row => row.runtime?.kind === 'p3394-gateway')).toHaveLength(1);
+  });
+
+  it('serializes simultaneous creates for the same CLI and isolates users', async () => {
+    const a = await loadAgents();
+    const results = await Promise.allSettled(['A', 'B'].map(name => a.createCustomAgentForUser(TEST_UID, {
+      name, description: 'desc', runtime: { kind: 'p3394-gateway', cli: 'codex' },
+    })));
+    expect(results.filter(row => row.status === 'fulfilled')).toHaveLength(1);
+    expect(results.find(row => row.status === 'rejected')).toMatchObject({ reason: { code: 'E_AGENT_CLI_TAKEN' } });
+    const other = await a.createCustomAgentForUser('u2', { name: 'Other', description: 'desc', runtime: { kind: 'p3394-gateway', cli: 'codex' } });
+    expect(other).toBeTruthy();
+  });
+
+  it('rejects rebinding to an occupied CLI and preserves the stored configuration', async () => {
+    const a = await loadAgents();
+    await a.createCustomAgent({ name: 'Codex', description: 'desc', runtime: { kind: 'p3394-gateway', cli: 'codex' } });
+    const other = await a.createCustomAgent({ name: 'Hermes', description: 'desc', runtime: { kind: 'p3394-gateway', cli: 'hermes' } });
+    const file = path.join(customAgentsDir(), other!.agent_id, 'agent.json');
+    const before = fs.readFileSync(file, 'utf8');
+    await expect(a.updateCustomAgent(other!.agent_id, { runtime: { kind: 'p3394-gateway', cli: 'codex' } }))
+      .rejects.toMatchObject({ code: 'E_AGENT_CLI_TAKEN' });
+    expect(fs.readFileSync(file, 'utf8')).toBe(before);
+    await expect(a.updateCustomAgent(other!.agent_id, { runtime: { kind: 'p3394-gateway', cli: 'hermes', model: 'custom' } })).resolves.toBeTruthy();
+  });
+
+  it('serializes concurrent runtime rebindings to the same unoccupied CLI', async () => {
+    const a = await loadAgents();
+    const first = await a.createCustomAgent({ name: 'First', description: 'desc', runtime: { kind: 'p3394-gateway', cli: 'hermes' } });
+    const second = await a.createCustomAgent({ name: 'Second', description: 'desc', runtime: { kind: 'p3394-gateway', cli: 'workbuddy' } });
+    const results = await Promise.allSettled([first!, second!].map(agent => a.updateCustomAgent(agent.agent_id, { runtime: { kind: 'p3394-gateway', cli: 'codex' } })));
+    expect(results.filter(row => row.status === 'fulfilled')).toHaveLength(1);
+    expect(results.find(row => row.status === 'rejected')).toMatchObject({ reason: { code: 'E_AGENT_CLI_TAKEN' } });
+    const rows = await a.listAgentSummaries();
+    expect(rows).toHaveLength(2);
+    expect(rows.filter(row => row.runtime?.kind === 'p3394-gateway' && row.runtime.cli === 'codex')).toHaveLength(1);
+  });
+
+  it('does not restore a stale CLI binding when skill append overlaps a rebind and new connection', async () => {
+    writeCustomAgent('existing', { name: 'Existing', skill_list: [], runtime: { kind: 'p3394-gateway', cli: 'codex' } });
+    const a = await loadAgents();
+    const storage = await import('../../../src/main/storage');
+    const write = storage.writeJson;
+    let releaseAppend!: () => void;
+    const appendGate = new Promise<void>(resolve => { releaseAppend = resolve; });
+    let startedAppend!: () => void;
+    const appendStarted = new Promise<void>(resolve => { startedAppend = resolve; });
+    const spy = vi.spyOn(storage, 'writeJson').mockImplementation(async (file, value) => {
+      const raw = value as any;
+      if (raw.agent_id === 'existing' && raw.runtime?.cli === 'codex' && raw.skill_list?.includes('learned')) {
+        startedAppend();
+        await appendGate;
+      }
+      return write(file, value);
+    });
+    let fallback: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const append = a.appendAgentSkill(TEST_UID, 'existing', 'learned');
+      await appendStarted;
+      const reconnect = a.updateCustomAgent('existing', { runtime: { kind: 'p3394-gateway', cli: 'hermes' } }).then(() =>
+        a.createCustomAgent({ name: 'NewCodex', description: 'desc', runtime: { kind: 'p3394-gateway', cli: 'codex' } }));
+      // A correct lock queues the rebind; a stale unlocked writer would wait
+      // until reconnect commits and then overwrite it. Bounded gate, no real IO.
+      fallback = setTimeout(releaseAppend, 100);
+      reconnect.finally(releaseAppend).catch(() => {});
+      await Promise.all([append, reconnect]);
+      expect((await a.getAgent('existing'))?.runtime).toMatchObject({ cli: 'hermes' });
+      expect((await a.listAgentSummaries()).filter(row => row.runtime?.kind === 'p3394-gateway' && row.runtime.cli === 'codex')).toHaveLength(1);
+    } finally {
+      releaseAppend();
+      if (fallback) clearTimeout(fallback);
+      spy.mockRestore();
+    }
+  });
+
+  it('legacy migration rereads the current binding after a concurrent edit', async () => {
+    writeCustomAgent('legacy', { name: 'Legacy', runtime: { kind: 'cli', cli: 'codex' } });
+    const a = await loadAgents();
+    const storage = await import('../../../src/main/storage');
+    const read = storage.readJson;
+    const file = path.join(customAgentsDir(), 'legacy', 'agent.json');
+    let pending = true;
+    const spy = vi.spyOn(storage, 'readJson').mockImplementation(async (candidate, options) => {
+      const snapshot = await read(candidate, options);
+      if (candidate === file && pending) {
+        pending = false;
+        await a.updateCustomAgent('legacy', { runtime: { kind: 'p3394-gateway', cli: 'hermes' } });
+      }
+      return snapshot;
+    });
+    try {
+      const row = (await a.listAgentSummaries()).find(row => row.agent_id === 'legacy');
+      expect(row?.runtime).toMatchObject({ cli: 'hermes' });
+      expect(JSON.parse(fs.readFileSync(file, 'utf8')).runtime.cli).toBe('hermes');
+    } finally { spy.mockRestore(); }
+  });
+
+  it('offers one stable legacy identity in every catalog while retaining old references and refcounts', async () => {
+    writeCustomAgent('first', { name: 'WorkBuddy', runtime: { kind: 'p3394-gateway', cli: 'workbuddy' } });
+    writeCustomAgent('second', { name: 'WorkBuddy2', runtime: { kind: 'p3394-gateway', cli: 'workbuddy' } });
+    writeCustomAgent('native', { name: 'Native' });
+    const before = ['first', 'second'].map(id => fs.readFileSync(path.join(customAgentsDir(), id, 'agent.json'), 'utf8'));
+    const a = await loadAgents();
+    for (const rows of [await a.listAgentSummaries(), await a.listAgentSearchListings(), await a.listAgentDispatchSpecs(), await a.listAgents()]) {
+      expect(rows.map(row => row.agent_id).sort()).toEqual(['first', 'native']);
+    }
+    expect((await a.getAgent('second'))?.agent_id).toBe('second');
+    expect(await a.countP3394GatewayAgentsByCli('workbuddy', { excludeAgentId: 'first' })).toBe(1);
+    expect(['first', 'second'].map(id => fs.readFileSync(path.join(customAgentsDir(), id, 'agent.json'), 'utf8'))).toEqual(before);
+    // Cached listings and same-runtime edits must not resurrect a duplicate entry.
+    await a.updateCustomAgent('first', { runtime: { kind: 'p3394-gateway', cli: 'workbuddy', model: 'custom' } });
+    expect((await a.listAgentSummaries()).filter(row => row.runtime?.kind === 'p3394-gateway')).toHaveLength(1);
+    await expect(a.createCustomAgent({ name: 'Another', description: 'desc', runtime: { kind: 'p3394-gateway', cli: 'workbuddy' } })).rejects.toMatchObject({ code: 'E_AGENT_CLI_TAKEN' });
+  });
+});
+
+describe('agents › countP3394GatewayAgentsByCli (legacy shared-gateway refcount)', () => {
   it('counts p3394-gateway agents bound to a CLI', async () => {
     const a = await loadAgents();
 
-    await a.createCustomAgent({ name: 'Hermes', description: 'desc', category: 'general', runtime: { kind: 'p3394-gateway', cli: 'hermes' } });
-    await a.createCustomAgent({ name: 'Hermes1', description: 'desc', category: 'general', runtime: { kind: 'p3394-gateway', cli: 'hermes' } });
+    writeCustomAgent('hermes-a', { name: 'Hermes', runtime: { kind: 'p3394-gateway', cli: 'hermes' } });
+    writeCustomAgent('hermes-b', { name: 'Hermes1', runtime: { kind: 'p3394-gateway', cli: 'hermes' } });
     await a.createCustomAgent({ name: 'ClaudeCode', description: 'desc', category: 'general', runtime: { kind: 'p3394-gateway', cli: 'claude' } });
 
     expect(await a.countP3394GatewayAgentsByCli('hermes')).toBe(2);
@@ -1399,11 +1747,11 @@ describe('agents › countP3394GatewayAgentsByCli (shared-gateway refcount)', ()
   it('supports excludeAgentId (deleting one of two shared-CLI agents)', async () => {
     const a = await loadAgents();
 
-    const hermesA = await a.createCustomAgent({ name: 'Hermes', description: 'desc', category: 'general', runtime: { kind: 'p3394-gateway', cli: 'hermes' } });
-    await a.createCustomAgent({ name: 'Hermes1', description: 'desc', category: 'general', runtime: { kind: 'p3394-gateway', cli: 'hermes' } });
+    writeCustomAgent('hermes-a', { name: 'Hermes', runtime: { kind: 'p3394-gateway', cli: 'hermes' } });
+    writeCustomAgent('hermes-b', { name: 'Hermes1', runtime: { kind: 'p3394-gateway', cli: 'hermes' } });
 
     // 删除 hermes 前：排除被删者后还有 1 个剩余 → 共享网关不能停。
-    expect(await a.countP3394GatewayAgentsByCli('hermes', { excludeAgentId: hermesA?.agent_id })).toBe(1);
+    expect(await a.countP3394GatewayAgentsByCli('hermes', { excludeAgentId: 'hermes-a' })).toBe(1);
     // 排除她者不存在（删除最后一个）→ 0 剩余才允许停进程。
     expect(await a.countP3394GatewayAgentsByCli('hermes', { excludeAgentId: 'no-such-agent' })).toBe(2);
   });
@@ -1460,7 +1808,7 @@ describe('agents › createAgentFromBlocks', () => {
     });
 
     expect(created?.category).toBe('creation');
-    expect(created?.icon).toBe('spreadsheet');
+    expect(created?.icon).toMatch(/^squirrel-/);
     expect(created?.interactive).toBe(true);
     expect(created?.skill_list).toEqual(['known-skill']);
     expect(created?.inputs).toEqual([
@@ -1722,8 +2070,21 @@ describe('agents › updateCustomAgent', () => {
     expect(JSON.parse(fs.readFileSync(file, 'utf8')).workflow).toBe('`skill-creator` skill');
   });
 
-  it('backfills empty name to the localized no-space fallback', async () => {
+  it('rejects an empty native assistant display name without replacing the saved name', async () => {
     writeCustomAgent('abc', { name: 'Old' });
+    const a = await loadAgents();
+    await expect(a.updateCustomAgent('abc', { name: '' })).rejects.toMatchObject({ code: 'E_AGENT_NAME_INVALID' });
+    expect((await a.getAgent('abc'))?.name).toBe('Old');
+  });
+
+  it('keeps the empty display name fallback for CLI assistants', async () => {
+    writeCustomAgent('cli_abc', { name: 'OldCli', runtime: { kind: 'cli', cli: 'claude' } } as any);
+    const a = await loadAgents();
+    expect((await a.updateCustomAgent('cli_abc', { name: '' }))?.name).toBe('UntitledAgent');
+  });
+
+  it('backfills an empty management-only name to the localized no-space fallback', async () => {
+    writeCustomAgent('abc', { name: 'Old', interaction_mode: 'management_only' });
     const a = await loadAgents();
     const updated = await a.updateCustomAgent('abc', { name: '' });
     expect(updated?.name).toBe('UntitledAgent');
@@ -2050,9 +2411,11 @@ describe('agents › appendAgentSkill', () => {
     expect(await a.appendAgentSkill(TEST_UID, 'abc', '')).toBe(false);
   });
 
-  it('returns false for missing agent', async () => {
+  it('rejects missing agent metadata so learned-skill callers report partial success', async () => {
     const a = await loadAgents();
-    expect(await a.appendAgentSkill(TEST_UID, 'ghost', 'x')).toBe(false);
+    await expect(a.appendAgentSkill(TEST_UID, 'ghost', 'x')).rejects.toMatchObject({
+      code: 'E_AGENT_SKILL_METADATA_UPDATE_FAILED', message: expect.stringContaining('agent missing'),
+    });
   });
 
   it('uses the explicit user scope even when the active user changes', async () => {

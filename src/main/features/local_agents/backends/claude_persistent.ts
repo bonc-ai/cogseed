@@ -164,6 +164,7 @@ class ClaudeWindow implements PersistentWindow {
 
   async send(opts: PersistentSendOpts): Promise<PersistentTurnResult> {
     if (!this.alive()) throw new WindowDiedError('claude process is gone');
+    opts.beforeDispatch?.();
     this.lastActiveAt = Date.now();
     this.cancelReason = null;
     const turn: TurnState = {

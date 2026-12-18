@@ -10,7 +10,7 @@ import { isKstarEpisodeRef, type CognitionSourceRef } from './source-service';
 // 全部失效，只剩画像旁路在起作用（实机 09-12：proj-a3ae7e6a3646
 // assetIds=[]、两条身份资产 omittedRefs=scope_mismatch）。
 //
-// 词表与任务分类词表（task-scope.scopeForTask）的五个任务类型词对齐，
+// 词表保留已保存的任务类型与个人范围，
 // 另有 'space:<id>'（空间限定）与 '*'（显式通配）两个结构形态。词表是
 // **目标不是闸门**：产生线经 normalizeAssetScopeValue 尽力归一，归不了的
 // 保留原值（软着陆——匹配层的 token 软匹配本就兜底，硬拒会拦存量与

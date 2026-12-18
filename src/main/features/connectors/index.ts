@@ -3,6 +3,7 @@ export {
   listInstances,
   getInstance,
   beginOAuthConnect,
+  cancelOAuthConnect,
   connectViaOAuth,
   connectInteractiveToken,
   addCustomInstance,

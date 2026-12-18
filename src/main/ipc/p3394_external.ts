@@ -16,22 +16,56 @@
 
 import { detectAll } from '../features/local_agents/registry.js';
 import {
-  listExternalGateways, startExternalGateway, stopExternalGateway, inspectExternalGatewayModels,
+  listExternalGateways, stopExternalGateway, inspectExternalGatewayModels,
 } from '../features/p3394_bridge/external-gateways';
 import { canonicalClaudeCurrentModel, canonicalClaudeModelId, listModels } from '../features/local_agents/models.js';
-import { listP3394Peers, revokeP3394Peer, setP3394PeerEnabled } from '../features/p3394_bridge/app-wiring';
+import { listP3394Peers, revokeP3394Peer, setP3394PeerEnabled, startRequestedGateway, reconcileAfterP3394Change } from '../features/p3394_bridge/app-wiring';
 import {
   listRemoteNodes, addRemoteNode, removeRemoteNode, updateRemoteNode, testRemoteNode, testRemoteNodeById,
 } from '../features/p3394_bridge/remote-nodes';
 import { listAgents } from '../features/agents';
+import { captureSessionAccountGuard } from '../model/core-agent/session-store';
+import type { ServiceExecutionGrantReceipt } from '../features/p3394_bridge/service-execution-grants';
+
+type OwnerContext = { userId: string };
+function ownerText(input: Record<string, unknown>, field: string, max = 4096): string {
+  const value = input[field];
+  if (typeof value !== 'string' || !value.trim() || value.length > max || /[\x00-\x1f]/.test(value) && field !== 'publicKey')
+    throw new Error('service_owner_input_invalid');
+  return value.trim();
+}
+function grantSelection(input: Record<string, unknown>) {
+  return { pinId: ownerText(input, 'pinId', 256), targetBotId: ownerText(input, 'targetBotId', 256),
+    capability: ownerText(input, 'capability', 120) as 'workspace.summary.read.v1',
+    workspace: ownerText(input, 'workspace'), expiresAt: ownerText(input, 'expiresAt', 128) };
+}
+function pairingSelection(input: Record<string, unknown>) {
+  return { remoteNodeId: ownerText(input, 'remoteNodeId', 256), peerAccountId: ownerText(input, 'peerAccountId', 256),
+    peerBotId: ownerText(input, 'peerBotId', 256), applicationId: ownerText(input, 'applicationId', 256),
+    publicKey: ownerText(input, 'publicKey', 16384) };
+}
+function ownerConfirmation(input: Record<string, unknown>) {
+  if (input.confirmation !== 'owner-confirmed') throw new Error('service_owner_confirmation_required');
+  return { expectedPreviewSnapshot: ownerText(input, 'expectedPreviewSnapshot', 16384), confirmation: 'owner-confirmed' as const };
+}
+async function ownerOperation(context: OwnerContext, action: (guard: () => void) => Promise<unknown>) {
+  try {
+    const guard = captureSessionAccountGuard(context.userId);
+    guard(); return await action(guard);
+  } catch (error) {
+    // Main owns authority. Never surface private paths, transport or credentials
+    // from an unexpected exception; expected feature refusal codes remain usable.
+    const message = error instanceof Error ? error.message : '';
+    return { ok: false, error: /^service_[a-z_]+$/.test(message) ? message : 'service_owner_operation_failed' };
+  }
+}
 
 export const p3394ExternalHandlers = {
   'p3394.external.list': async (args: { force?: boolean }) => {
     const entries = await detectAll({ force: args?.force === true });
     const gateways = listExternalGateways();
-    // 同 CLI 允许多个外接 agent：统计已绑定的 agent（名字列表），渲染端
-    // 用它给「外接」tab 打「已连接」标记（不禁用，只提示当前实例已有该
-    // 本地 CLI 的成员，避免无意识重复创建造成困惑）。
+    // The canonical catalog exposes one identity per CLI. The selector shows
+    // existing bindings read-only; the owning Agent feature enforces uniqueness.
     let bound: Record<string, string[]> = {};
     try {
       const all = await listAgents();
@@ -45,14 +79,14 @@ export const p3394ExternalHandlers = {
     } catch { /* best effort — 标记缺失不阻塞外接 */ }
     // P3：一次往返带回注册表快照（在线状态/能力/端点），「外接」tab 据此
     // 渲染"已接入节点"管理区，不再单独拉 p3394.peers.list。
-    return { ok: true, entries, gateways, bound, peers: listP3394Peers() };
+    return { ok: true, entries, gateways, bound, peers: listP3394Peers(true) };
   },
   'p3394.external.start': async (args: { cli?: unknown; alias?: unknown; binPath?: unknown }) => {
     const cli = typeof args?.cli === 'string' ? args.cli.trim() : '';
     if (!cli) return { ok: false, error: 'p3394_cli_required' };
     const alias = typeof args?.alias === 'string' ? args.alias.trim() : '';
     const binPath = typeof args?.binPath === 'string' ? args.binPath.trim() : undefined;
-    const result = await startExternalGateway({ cli, ...(alias ? { alias } : {}), ...(binPath ? { binPath } : {}) });
+    const result = await startRequestedGateway({ cli, ...(alias ? { alias } : {}), ...(binPath ? { binPath } : {}) });
     if (result.ok === false) return { ok: false, error: result.error };
     // 用户显式重新外接该 CLI → 解除投影抑制（允许再次自动投影）。
     try {
@@ -64,7 +98,7 @@ export const p3394ExternalHandlers = {
   'p3394.external.stop': async (args: { cli?: unknown }) => {
     const cli = typeof args?.cli === 'string' ? args.cli.trim() : '';
     if (!cli) return { ok: false, error: 'p3394_cli_required' };
-    const result = await stopExternalGateway(cli);
+    const result = await reconcileAfterP3394Change(await stopExternalGateway(cli));
     if (result.ok === false) return { ok: false, error: result.error };
     return { ok: true };
   },
@@ -121,7 +155,7 @@ export const p3394ExternalHandlers = {
   'p3394.peers.revoke': async (args: { agentId?: unknown }) => {
     const agentId = typeof args?.agentId === 'string' ? args.agentId.trim() : '';
     if (!agentId) return { ok: false, error: 'p3394_peer_id_required' };
-    return revokeP3394Peer(agentId);
+    return reconcileAfterP3394Change(await revokeP3394Peer(agentId));
   },
   'p3394.peers.toggle': async (args: { agentId?: unknown; disabled?: unknown }) => {
     const agentId = typeof args?.agentId === 'string' ? args.agentId.trim() : '';
@@ -132,22 +166,60 @@ export const p3394ExternalHandlers = {
   // 第二期 Dashboard：远端节点配置管理（token 只落机器私有文件，视图打码）
   'p3394.remote.list': async () => listRemoteNodes(),
   'p3394.remote.add': async (args: { label?: unknown; endpoint?: unknown; token?: unknown; expected_identity?: unknown }) =>
-    addRemoteNode(args ?? {}),
+    reconcileAfterP3394Change(addRemoteNode(args ?? {})),
   // 编辑远端节点：label/身份/endpoint/token 任意子集；未传 token 保留原值；
   // endpoint 变更做去重校验。
-  'p3394.remote.update': async (args: { id?: unknown; label?: unknown; endpoint?: unknown; token?: unknown; expected_identity?: unknown }) =>
-    updateRemoteNode(args?.id, args ?? {}),
+  'p3394.remote.update': async (args: { id?: unknown; label?: unknown; endpoint?: unknown; token?: unknown; expected_identity?: unknown; enabled?: unknown }) =>
+    reconcileAfterP3394Change(updateRemoteNode(args?.id, args ?? {})),
   // 移除远端节点 = 删配置 + 撤销花名册注册（同一 agent_id），否则节点
   // 下次 hello 又会重新出现，用户视角"删不掉"。
   'p3394.remote.remove': async (args: { id?: unknown }) => {
     const removed = removeRemoteNode(args?.id);
     if (removed.ok && removed.expected_identity) {
-      try { revokeP3394Peer(removed.expected_identity); } catch { /* best effort */ }
+      try { await revokeP3394Peer(removed.expected_identity); } catch { /* best effort */ }
     }
-    return removed.ok ? { ok: true } : removed;
+    return reconcileAfterP3394Change(removed.ok ? { ok: true } : removed);
   },
   'p3394.remote.test': async (args: { id?: unknown; endpoint?: unknown; token?: unknown; expected_identity?: unknown }) =>
     (typeof args?.id === 'string' && args.id
       ? testRemoteNodeById(args.id)
       : testRemoteNode(args ?? {})),
+
+  // Existing invoke table is the allow-list; no extra preload API or model tool.
+  // User identity and lifecycle guard come only from the trusted IPC context.
+  'p3394.remote.service.options': async (_args: unknown, ctx: OwnerContext) => ownerOperation(ctx, async guard => {
+    const feature = await import('../features/a2a/service-approval'); guard();
+    return { ok: true, options: await feature.getServiceOwnerOptions(ctx.userId, guard) };
+  }),
+  'p3394.remote.service.preview': async (args: Record<string, unknown>, ctx: OwnerContext) => ownerOperation(ctx, async guard => {
+    const selection = grantSelection(args || {});
+    const feature = await import('../features/p3394_bridge/service-execution-grants'); guard();
+    return { ok: true, preview: await feature.previewServiceExecutionGrant(ctx.userId, selection, guard) };
+  }),
+  'p3394.remote.service.confirm': async (args: Record<string, unknown>, ctx: OwnerContext) => ownerOperation(ctx, async guard => {
+    const selection = { ...grantSelection(args || {}), ...ownerConfirmation(args || {}) };
+    const feature = await import('../features/p3394_bridge/service-execution-grants'); guard();
+    const view = await feature.confirmServiceExecutionGrant(ctx.userId, selection, guard); guard();
+    return { ok: true, receipt: view.receipt, grant: { id: view.receipt.grant.id, scopeDigest: view.receipt.grant.scopeDigest,
+      targetBotId: view.receipt.grant.targetBotId, expiresAt: view.receipt.grant.expiresAt } };
+  }),
+  'p3394.remote.service.pairPreview': async (args: Record<string, unknown>, ctx: OwnerContext) => ownerOperation(ctx, async guard => {
+    const selection = pairingSelection(args || {});
+    const feature = await import('../features/a2a/service-approval'); guard();
+    return { ok: true, preview: await feature.previewServicePeerPairing(ctx.userId, selection, guard) };
+  }),
+  'p3394.remote.service.pairConfirm': async (args: Record<string, unknown>, ctx: OwnerContext) => ownerOperation(ctx, async guard => {
+    const selection = { ...pairingSelection(args || {}), ...ownerConfirmation(args || {}) };
+    const feature = await import('../features/a2a/service-approval'); guard();
+    const paired = await feature.confirmServicePeerPairing(ctx.userId, selection, guard); guard();
+    return { ok: true, nodeId: paired.nodeId, publicAgentId: paired.publicAgentId, pinId: paired.pin.id };
+  }),
+  'p3394.remote.service.importReceipt': async (args: Record<string, unknown>, ctx: OwnerContext) => ownerOperation(ctx, async guard => {
+    const pinId = ownerText(args || {}, 'pinId', 256);
+    if (!args?.receipt || typeof args.receipt !== 'object' || Array.isArray(args.receipt)
+      || JSON.stringify(args.receipt).length > 32768) throw new Error('service_owner_input_invalid');
+    const feature = await import('../features/a2a/service-approval'); guard();
+    const result = await feature.importServiceOwnerReceipt(ctx.userId, { pinId, receipt: args.receipt as ServiceExecutionGrantReceipt }, guard); guard();
+    return { ok: true, ...result };
+  }),
 };

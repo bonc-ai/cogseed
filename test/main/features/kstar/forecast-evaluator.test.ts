@@ -1,12 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import type {
   Assertion,
-  ExecutionForecast,
   ExpectedValue,
 } from '../../../../src/main/features/kstar/execution-contract';
 import {
   evaluateAssertion,
-  evaluateForecast,
   evaluateTaskAcceptance,
   type EvidenceMap,
   type EvidenceRecord,
@@ -35,10 +33,6 @@ function evidenceRecord(overrides: Partial<EvidenceRecord> = {}): EvidenceRecord
 
 function evidenceMap(entries: Array<[string, EvidenceRecord]>): EvidenceMap {
   return new Map(entries);
-}
-
-function forecast(id: string, assertions: Assertion[]): Pick<ExecutionForecast, 'id' | 'assertions'> {
-  return { id, assertions };
 }
 
 describe('per-assertion grading', () => {
@@ -168,94 +162,6 @@ describe('unknown is never coerced', () => {
   });
 });
 
-describe('forecast quality', () => {
-  it('separates accurate, partial, inaccurate and unknown', () => {
-    const metAssertion = assertion({ id: 'a-met' });
-    const missedAssertion = assertion({ id: 'a-missed', selector: 'action.absent' });
-    const unknownAssertion = assertion({ id: 'a-unknown', selector: 'action.unregistered' });
-    const evidence = evidenceMap([
-      ['action.output', evidenceRecord({ present: true })],
-      ['action.absent', evidenceRecord({ present: false })],
-    ]);
-
-    const accurate = evaluateForecast({ forecast: forecast('f-accurate', [metAssertion]), evidence });
-    expect(accurate).toMatchObject({ forecastId: 'f-accurate', quality: 'accurate', met: 1, missed: 0, unknown: 0 });
-
-    const mixed = evaluateForecast({
-      forecast: forecast('f-mixed', [metAssertion, missedAssertion]),
-      evidence,
-    });
-    expect(mixed).toMatchObject({ quality: 'partial', met: 1, missed: 1, unknown: 0 });
-
-    const partlyUnknown = evaluateForecast({
-      forecast: forecast('f-partly-unknown', [metAssertion, unknownAssertion]),
-      evidence,
-    });
-    expect(partlyUnknown).toMatchObject({ quality: 'partial', met: 1, missed: 0, unknown: 1 });
-
-    const inaccurate = evaluateForecast({
-      forecast: forecast('f-inaccurate', [missedAssertion, unknownAssertion]),
-      evidence,
-    });
-    expect(inaccurate).toMatchObject({ quality: 'inaccurate', met: 0, missed: 1, unknown: 1 });
-
-    const allUnknown = evaluateForecast({
-      forecast: forecast('f-unknown', [unknownAssertion]),
-      evidence,
-    });
-    expect(allUnknown).toMatchObject({ quality: 'unknown', met: 0, missed: 0, unknown: 1 });
-    expect(allUnknown.perAssertion.map(item => item.id)).toEqual(['a-unknown']);
-
-    const empty = evaluateForecast({ forecast: forecast('f-empty', []), evidence });
-    expect(empty).toMatchObject({ quality: 'unknown', met: 0, missed: 0, unknown: 0 });
-  });
-
-  it('never grades a forecast as accurate when one assertion stayed unknown', () => {
-    const evidence = evidenceMap([['action.output', evidenceRecord({ present: true })]]);
-    const verdict = evaluateForecast({
-      forecast: forecast('f', [
-        assertion({ id: 'a-met' }),
-        assertion({ id: 'a-unknown', selector: 'action.unregistered' }),
-      ]),
-      evidence,
-    });
-    expect(verdict.quality).not.toBe('accurate');
-    expect(verdict.unknown).toBe(1);
-  });
-});
-
-describe('ΔR', () => {
-  const target = forecast('f-delta', []);
-
-  it('reports ΔR only for two numbers of the same unit', () => {
-    const sameUnit = evaluateForecast({
-      forecast: target,
-      evidence: evidenceMap([]),
-      numeric: { expected: 10, actual: 12, expectedUnit: 'count', actualUnit: 'count' },
-    });
-    expect(sameUnit.delta).toEqual({ kind: 'delta', value: 2 });
-
-    const otherUnit = evaluateForecast({
-      forecast: target,
-      evidence: evidenceMap([]),
-      numeric: { expected: 10, actual: 12, expectedUnit: 'count', actualUnit: 'kg' },
-    });
-    expect(otherUnit.delta).toEqual({ kind: 'unknown', reason: 'unit_mismatch' });
-
-    const noUnit = evaluateForecast({
-      forecast: target,
-      evidence: evidenceMap([]),
-      numeric: { expected: 10, actual: 12 },
-    });
-    expect(noUnit.delta).toEqual({ kind: 'unknown', reason: 'unit_missing' });
-  });
-
-  it('stays unknown when the host never supplied ΔR inputs', () => {
-    const verdict = evaluateForecast({ forecast: target, evidence: evidenceMap([]) });
-    expect(verdict.delta).toEqual({ kind: 'unknown', reason: 'delta_not_provided' });
-  });
-});
-
 describe('task acceptance', () => {
   it('accepts only when every host acceptance assertion is met', () => {
     const verdict = evaluateTaskAcceptance({
@@ -343,39 +249,5 @@ describe('task acceptance', () => {
       acceptanceSignals: [{ kind: 'task_failed' }],
     });
     expect(passedAcceptance.accepted).toBe(true);
-  });
-});
-
-describe('forecast quality and task acceptance stay independent', () => {
-  it('keeps an accurate forecast with a failed task a failed task', () => {
-    const evidence = evidenceMap([['action.output', evidenceRecord({ present: true })]]);
-    const verdict = evaluateForecast({ forecast: forecast('f', [assertion()]), evidence });
-    const acceptance = evaluateTaskAcceptance({
-      criteriaSource: 'host',
-      acceptance: [assertion({ id: 'ac-1', selector: 'action.absent' })],
-      evidence,
-    });
-
-    expect(verdict.quality).toBe('accurate');
-    expect(acceptance.accepted).toBe(false);
-    expect(verdict).not.toHaveProperty('accepted');
-    expect(acceptance).not.toHaveProperty('quality');
-  });
-
-  it('keeps an inaccurate forecast with a passing task a passing task', () => {
-    const evidence = evidenceMap([
-      ['action.output', evidenceRecord({ present: false })],
-      ['action.accept', evidenceRecord({ present: true })],
-    ]);
-    const verdict = evaluateForecast({ forecast: forecast('f', [assertion()]), evidence });
-    const acceptance = evaluateTaskAcceptance({
-      criteriaSource: 'host',
-      acceptance: [assertion({ id: 'ac-1', selector: 'action.accept' })],
-      evidence,
-    });
-
-    expect(verdict.quality).toBe('inaccurate');
-    expect(acceptance.accepted).toBe(true);
-    expect(acceptance.reasonCodes).toEqual(['acceptance_met']);
   });
 });

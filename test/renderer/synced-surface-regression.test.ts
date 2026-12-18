@@ -102,17 +102,6 @@ describe('synced PC surface regressions', () => {
     expect(css).toContain('.agents-grid-subtitle');
   });
 
-  it('keeps the external-agent entry copy aligned with CogSeed AI coding tools wording', () => {
-    const html = read('src/renderer/index.html');
-    const en = read('src/renderer/locales/en.json');
-    const zh = read('src/renderer/locales/zh.json');
-
-    expect(html).toContain('other AI coding tools');
-    expect(en).toContain('other AI coding tools');
-    expect(zh).toContain('等 AI 编程工具');
-    expect(zh).not.toContain('外部智能体');
-  });
-
   it('exposes the local Commander profile to the renderer', () => {
     const ipc = read('src/main/ipc/index.ts');
     const profile = read('src/main/data/commander.json');
@@ -167,35 +156,36 @@ describe('synced PC surface regressions', () => {
     }
   });
 
-  it('restores user-owned speech key configuration without exposing managed CogSeed voice', () => {
-    const html = read('src/renderer/index.html');
-    const settings = read('src/renderer/modules/settings.js');
-    const auth = read('src/main/features/auth.ts');
-    const ipc = read('src/main/ipc/index.ts');
-    const ttsAuth = read('src/main/features/tts_auth.ts');
-    const fromToken = ['fr', 'om'].join('');
-    const ttsAuthImport = ['im', 'port * as ttsAuth ', fromToken, " '", '..', "/features/tts_auth'"].join('');
-
-    for (const marker of [
-      'id="settings-tts-provider"',
-      'id="settings-tts-key-input"',
-      'id="settings-tts-add-btn"',
-      'id="settings-tts-entries"',
-    ]) {
-      expect(html).toContain(marker);
+  it('keeps retired TTS configuration and credentials outside the desktop surface', () => {
+    // The classic page and the profile reader are retained for compatibility.
+    // Only the React settings, preload and packaged Main define desktop access.
+    const surfaces = [
+      'src/renderer-next/src/components/BotSettingsConfiguration.tsx',
+      'src/renderer-next/src/components/BotSettingsPanels.tsx',
+      'src/renderer-next/src/api/desktopSettings.ts',
+      'src/main/preload.js',
+      'src/main/ipc/index.ts',
+    ];
+    for (const file of surfaces) {
+      expect(read(file), file).not.toMatch(/settings[.-]tts|ttsAuth\.|tts_auth|COGSEED_VOICE|CogSeed · Voice/);
     }
-    expect(settings).toContain("_settingsSafeCall('settings tts refresh', _settingsRefreshTtsProfiles)");
-    expect(settings).toContain("window.cogseed.invoke('ttsAuth.list')");
-    expect(settings).toContain("window.cogseed.invoke('ttsAuth.add'");
-    expect(settings).toContain('_settingsRenderTtsEntries');
-    expect(auth).toContain('export interface TtsProfile');
-    expect(auth).toContain('export function loadTtsProfiles');
-    expect(ipc).toContain(ttsAuthImport);
-    expect(ipc).toContain("'ttsAuth.list'");
-    expect(ttsAuth).toContain("id: 'doubao'");
-    expect(ttsAuth).toContain("id: 'openai'");
-    expect(ttsAuth).not.toContain('COGSEED_VOICE');
-    expect(ttsAuth).not.toContain('CogSeed · Voice');
+    expect(readJson('package.json').build.files).toEqual(expect.arrayContaining([
+      '!src/main/features/tts.ts',
+      '!src/main/features/tts_auth.ts',
+      '!src/main/features/tts_capabilities.ts',
+    ]));
+  });
+
+  it('retains speech input and streaming transcription across the desktop composer and Main', () => {
+    const composer = read('src/renderer-next/src/components/Composer.tsx');
+    expect(composer).toContain('chat.stt.title');
+    expect(composer).toContain('chat.stt.listening');
+    const tools = read('src/renderer-next/src/api/composerTools.ts');
+    const ipc = read('src/main/ipc/index.ts');
+    for (const channel of ['stt.start', 'stt.pushAudio', 'stt.stop', 'stt.cancel', 'stt.results']) {
+      expect(tools).toContain(`'${channel}'`);
+      expect(ipc).toContain(`'${channel}':`);
+    }
   });
 
   it('keeps Settings local execution modes and edits the commander avatar from AI Team', () => {

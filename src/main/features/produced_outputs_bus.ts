@@ -29,6 +29,10 @@ export interface ProducedOutputsEvent {
   conversationId: string;
   /** **已通过校验**的产物绝对路径（本轮写过 + 文件真实存在）。 */
   acceptedAbsPaths: readonly string[];
+  /** Original path → exact published bytes. Absent only on legacy events. */
+  readonly sourceVersions?: ReadonlyMap<string, string>;
+  /** Host scope at turn start. null means personal, undefined is unknown. */
+  readonly publicationSpaceId?: string | null;
 }
 
 export type ProducedOutputsObserver = (event: ProducedOutputsEvent) => void;
@@ -64,10 +68,23 @@ export function emitProducedOutputs(event: ProducedOutputsEvent): void {
   if (!event || !event.uid || !Array.isArray(event.acceptedAbsPaths) || event.acceptedAbsPaths.length === 0) {
     return;
   }
+  const acceptedAbsPaths = Object.freeze([...event.acceptedAbsPaths]);
+  // Freezing a Map does not freeze its entries. Retain a private copy and
+  // give readers detached views, including across the async observer tick.
+  const versions = event.sourceVersions;
+  const captured = new Map<string, string>();
+  if (versions !== undefined) {
+    if (typeof versions?.get !== 'function') return;
+    for (const file of acceptedAbsPaths) {
+      const snapshot = versions.get(file);
+      if (typeof snapshot !== 'string' || !snapshot) return; // Partial maps never downgrade to mutable paths.
+      captured.set(file, snapshot);
+    }
+  }
   const frozen: ProducedOutputsEvent = Object.freeze({
-    uid: event.uid,
-    conversationId: event.conversationId,
-    acceptedAbsPaths: Object.freeze([...event.acceptedAbsPaths]),
+    uid: event.uid, conversationId: event.conversationId, acceptedAbsPaths,
+    ...(event.publicationSpaceId !== undefined ? { publicationSpaceId: event.publicationSpaceId } : {}),
+    get sourceVersions() { return versions === undefined ? undefined : new Map(captured); },
   });
   for (const observer of [...observers()]) {
     try {

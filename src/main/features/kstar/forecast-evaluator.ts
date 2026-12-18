@@ -28,11 +28,9 @@
  */
 
 import {
-  evaluateNumericDelta,
   type Assertion,
   type AssertionOperator,
   type AssertionSource,
-  type ExecutionForecast,
   type ExpectedValue,
 } from './execution-contract';
 
@@ -255,78 +253,6 @@ export function evaluateAssertion(assertion: Assertion, evidence: EvidenceMap): 
   }
 
   return grade(assertion, 'unknown', 'operator_unsupported', false);
-}
-
-export type ForecastQuality = 'accurate' | 'inaccurate' | 'partial' | 'unknown';
-
-/** Same shape `evaluateNumericDelta` returns: a real number of the same unit,
- * or an explicit unknown reason. Never a fabricated 0. */
-export type NumericDelta = { kind: 'delta'; value: number } | { kind: 'unknown'; reason: string };
-
-export interface ForecastVerdict {
-  forecastId: string;
-  quality: ForecastQuality;
-  met: number;
-  missed: number;
-  unknown: number;
-  perAssertion: AssertionEvaluation[];
-  delta: NumericDelta;
-}
-
-export interface ForecastEvaluationInput {
-  /** The frozen forecast the instance bound before the action. Extra fields
-   * (`horizon`, `frozenAtSequence`) are irrelevant to grading. */
-  forecast: Pick<ExecutionForecast, 'id' | 'assertions'>;
-  evidence: EvidenceMap;
-  /**
-   * Host-measured ΔR inputs. Handed straight to `evaluateNumericDelta`, so a
-   * missing unit or a different unit stays unknown instead of being subtracted
-   * anyway.
-   */
-  numeric?: { expected?: number; actual?: number; expectedUnit?: string; actualUnit?: string };
-}
-
-/**
- * Quality is a coarse label over the *forecast*, never a task verdict:
- * - `accurate`: every assertion met (and there is at least one).
- * - `inaccurate`: at least one confirmed miss and nothing met — an outright
- *   falsified prediction is not softened by assertions that stayed unknown.
- * - `partial`: something met and something else missed or unknown.
- * - `unknown`: nothing could be decided (no assertions, or all unknown).
- */
-function classifyForecast(met: number, missed: number, unknown: number): ForecastQuality {
-  const total = met + missed + unknown;
-  if (total === 0) return 'unknown';
-  if (met === total) return 'accurate';
-  if (met === 0 && missed > 0) return 'inaccurate';
-  if (met === 0) return 'unknown';
-  return 'partial';
-}
-
-/**
- * Evaluate what the forecast predicted, separately from whether the task is
- * done. There is no acceptance input on purpose: a caller that wants both
- * verdicts calls `evaluateTaskAcceptance` as well, and neither result can
- * change the other.
- */
-export function evaluateForecast(input: ForecastEvaluationInput): ForecastVerdict {
-  const assertions = Array.isArray(input.forecast.assertions) ? input.forecast.assertions : [];
-  const perAssertion = assertions.map(assertion => evaluateAssertion(assertion, input.evidence));
-  const met = perAssertion.filter(item => item.outcome === 'met').length;
-  const missed = perAssertion.filter(item => item.outcome === 'missed').length;
-  const unknown = perAssertion.filter(item => item.outcome === 'unknown').length;
-  const delta: NumericDelta = input.numeric
-    ? evaluateNumericDelta(input.numeric)
-    : { kind: 'unknown', reason: 'delta_not_provided' };
-  return {
-    forecastId: input.forecast.id,
-    quality: classifyForecast(met, missed, unknown),
-    met,
-    missed,
-    unknown,
-    perAssertion,
-    delta,
-  };
 }
 
 export type AcceptanceReasonCode =

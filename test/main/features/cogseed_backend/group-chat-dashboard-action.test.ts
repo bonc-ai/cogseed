@@ -76,8 +76,18 @@ describe('Group Chat Dashboard actions', () => {
 
     await service.action('user-a', { action: 'abort', taskId: 'cogseed-task-group-chat' });
 
-    expect(abortGroupChat).toHaveBeenCalledWith('user-a', 'conv-a');
+    expect(abortGroupChat).toHaveBeenCalledWith('user-a', 'conv-a', 'run-a');
     expect(runtimeController.cancelCogSeedTask).not.toHaveBeenCalled();
+  });
+
+  it('reads the existing result when the selected Group Chat task is already terminal', async () => {
+    const abortGroupChat = vi.fn(async () => undefined);
+    const { service } = serviceFor(task('completed'), { abortGroupChat });
+
+    const receipt = await service.action('user-a', { action: 'abort', taskId: 'cogseed-task-group-chat' });
+
+    expect(receipt.task.status).toBe('completed');
+    expect(abortGroupChat).not.toHaveBeenCalled();
   });
 
   it('routes retry to the failed Group Chat message without launching CogSeed Runtime', async () => {

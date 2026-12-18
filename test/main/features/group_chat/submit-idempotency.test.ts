@@ -25,6 +25,7 @@ afterEach(async () => {
     f._setSubmitPersistenceHooksForTest?.(null);
     await f.dropConv(TEST_UID, CID);
   } catch { /* best effort test cleanup */ }
+  vi.restoreAllMocks();
   process.env.COGSEED_WORKSPACE_ROOT = prevWs;
   fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
 });
@@ -49,8 +50,8 @@ describe('group_chat › durable submit claim（EC-07 幂等）', () => {
   it('同一 ID 并发提交只建立一个 run 和一条用户消息，两次都返回同一接受结果', async () => {
     const requestId = 'req_concurrent1';
     const [a, b] = await Promise.all([send(requestId), send(requestId)]);
-    expect(a.ok).toBe(true);
-    expect(b.ok).toBe(true);
+    expect(a.ok, JSON.stringify(a)).toBe(true);
+    expect(b.ok, JSON.stringify(b)).toBe(true);
     expect(a).toMatchObject({ accepted: true, cid: CID, submit_request_id: requestId });
     expect(b).toMatchObject({ accepted: true, cid: CID, submit_request_id: requestId });
     expect(a.msg?.id).toBeTruthy();
@@ -59,8 +60,14 @@ describe('group_chat › durable submit claim（EC-07 幂等）', () => {
     const store = await import('../../../../src/main/features/group_chat/run_store');
     expect(await store.listRunIds(TEST_UID, CID)).toHaveLength(1);
     expect(await persistedUserMessages(requestId)).toHaveLength(1);
-    expect((await (await facade())._readSubmitClaim(TEST_UID, CID, requestId))?.state)
-      .toBe('accepted');
+    const f = await facade();
+    expect((await f._readSubmitClaim(TEST_UID, CID, requestId))?.state).toBe('accepted');
+    // General durable submit historically supports a cid without chat metadata.
+    // That receipt must not become source/evidence authority for the same cid.
+    const chats = await import('../../../../src/main/features/chats');
+    expect(await chats.getConversation(TEST_UID, CID)).toBeNull();
+    await expect(f._readSubmitClaimStrict(TEST_UID, CID, requestId))
+      .rejects.toThrow('submit claim conversation unavailable');
   });
 
   it('claim 首次持久化失败时 fail closed，不建立 run、不写消息、不派发', async () => {
@@ -75,7 +82,8 @@ describe('group_chat › durable submit claim（EC-07 幂等）', () => {
       },
     });
     const result = await send('req_claimfail1');
-    expect(result).toMatchObject({ ok: false });
+    expect(result).toMatchObject({ ok: false, error: 'forced claim write failure' });
+    expect(failed, 'must reach the actual claim-write hook, not reject earlier').toBe(true);
     const store = await import('../../../../src/main/features/group_chat/run_store');
     expect(await store.listRunIds(TEST_UID, CID)).toEqual([]);
     expect(await persistedUserMessages('req_claimfail1')).toEqual([]);
@@ -87,12 +95,45 @@ describe('group_chat › durable submit claim（EC-07 幂等）', () => {
       beforeRunWrite() { throw new Error('forced run write failure'); },
     });
     const result = await send('req_runfail1');
-    expect(result).toMatchObject({ ok: false });
+    expect(result).toMatchObject({ ok: false, error: 'forced run write failure' });
     expect((await f._readSubmitClaim(TEST_UID, CID, 'req_runfail1'))?.state)
       .toBe('preparing');
     const store = await import('../../../../src/main/features/group_chat/run_store');
     expect(await store.listRunIds(TEST_UID, CID)).toEqual([]);
     expect(await persistedUserMessages('req_runfail1')).toEqual([]);
+  });
+
+  it('starts title generation after durable acceptance and preserves a rename during the model call', async () => {
+    const chats = await import('../../../../src/main/features/chats');
+    const titles = await import('../../../../src/main/features/conversation-title');
+    const f = await facade();
+    const requestId = 'req_title_acceptance';
+    const original = await chats.createConversation(TEST_UID, { conversationId: CID });
+    const writer = vi.spyOn(chats, 'updateConversationAtomic');
+    let finishTitle!: (value: string) => void;
+    const modelResult = new Promise<string>(resolve => { finishTitle = resolve; });
+    const model = vi.spyOn(titles, 'generateConversationTitle').mockImplementation(async () => {
+      expect((await f._readSubmitClaimStrict(TEST_UID, CID, requestId))?.state).toBe('accepted');
+      return modelResult;
+    });
+    f._setSubmitPersistenceHooksForTest({
+      beforeRunWrite() { throw new Error('fixture stopped before acceptance'); },
+    });
+    expect(await send(requestId)).toMatchObject({ ok: false });
+    expect(model).not.toHaveBeenCalled();
+    expect((await chats.getConversation(TEST_UID, CID))?.title).toBe(original.title);
+    f._setSubmitPersistenceHooksForTest(null);
+    try {
+      expect(await send(requestId)).toMatchObject({ accepted: true });
+      await vi.waitFor(() => expect(model).toHaveBeenCalledTimes(1));
+      await chats.renameConversation(TEST_UID, CID, '手动标题');
+    } finally {
+      finishTitle('模型标题');
+    }
+    await vi.waitFor(() => expect(writer.mock.calls.some(call => call[3] === null && call[4])).toBe(true));
+    const completion = writer.mock.calls.findIndex(call => call[3] === null && call[4]);
+    await writer.mock.results[completion].value;
+    expect((await chats.getConversation(TEST_UID, CID))?.title).toBe('手动标题');
   });
 
   it('消息 append 后崩溃可用同一耐久身份恢复，不重复消息、run 或队列身份', async () => {
@@ -109,12 +150,13 @@ describe('group_chat › durable submit claim（EC-07 幂等）', () => {
       },
     });
     const first = await send('req_crashappend1');
-    expect(first.ok).toBe(false);
+    expect(first).toMatchObject({ ok: false, error: 'simulated crash after append' });
+    expect(crashed, 'must reach the actual post-append hook').toBe(true);
     expect(await persistedUserMessages('req_crashappend1')).toHaveLength(1);
 
     f._setSubmitPersistenceHooksForTest(null);
     const replay = await send('req_crashappend1');
-    expect(replay.ok).toBe(true);
+    expect(replay.ok, JSON.stringify(replay)).toBe(true);
     expect(await persistedUserMessages('req_crashappend1')).toHaveLength(1);
     const store = await import('../../../../src/main/features/group_chat/run_store');
     expect(await store.listRunIds(TEST_UID, CID)).toHaveLength(1);
@@ -127,7 +169,7 @@ describe('group_chat › durable submit claim（EC-07 幂等）', () => {
   it('accepted claim 永不过期；十分钟后重放仍返回原消息且不新建 run', async () => {
     const requestId = 'req_oldaccepted1';
     const first = await send(requestId);
-    expect(first.ok).toBe(true);
+    expect(first.ok, JSON.stringify(first)).toBe(true);
     const f = await facade();
     const claim = await f._readSubmitClaim(TEST_UID, CID, requestId);
     expect(claim).toBeTruthy();
@@ -147,7 +189,8 @@ describe('group_chat › durable submit claim（EC-07 幂等）', () => {
 
   it('同一 request id 携带不同 payload 会被拒绝，不能复用旧接受结果', async () => {
     const requestId = 'req_payloadconflict1';
-    expect((await send(requestId, 'first payload')).ok).toBe(true);
+    const first = await send(requestId, 'first payload');
+    expect(first.ok, JSON.stringify(first)).toBe(true);
     const conflict = await send(requestId, 'different payload');
     expect(conflict).toMatchObject({ ok: false, error: 'submit request ID payload conflict' });
     expect(await persistedUserMessages(requestId)).toHaveLength(1);

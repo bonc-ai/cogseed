@@ -21,6 +21,7 @@ vi.mock('../../../../src/main/logger', () => ({
 
 const store = await import('../../../../src/main/features/marketplace/version-store');
 const paths = await import('../../../../src/main/paths');
+const { resolveSkillExecutionSource, SkillVersionUnavailable } = await import('../../../../src/main/features/skills/execution-source');
 
 const CONTENT_ID = 'a1b2c3d4e5f6';
 
@@ -242,20 +243,34 @@ describe('marketplace：TaskRun pin 按来源分派（FR-029～FR-033）', () =>
 
       expect(hits.sort()).toEqual([
         'features/cogseed_backend/task-store.ts',
-        'features/cogseed_runtime/kernel/tools/skill-tools.ts',
         'features/marketplace/version-store.ts',
+        'features/skills/execution-source.ts',
       ]);
     });
 
-    it('解析失败返回 E_RUNTIME_SKILL_VERSION_UNAVAILABLE，且不回退到 current install', () => {
-      const src = fs.readFileSync(
-        path.join(__dirname, '../../../../src/main/features/cogseed_runtime/kernel/tools/skill-tools.ts'), 'utf8',
-      );
-      const branch = src.slice(src.indexOf('if (isHubManagedContent'), src.indexOf('} else if (pin.revisionId)'));
-      expect(branch).toContain('E_RUNTIME_SKILL_VERSION_UNAVAILABLE');
-      // 该分支内不得出现 current install 目录的取值。
-      expect(branch).not.toContain('userMarketplaceSkillDir');
-      expect(branch).not.toContain('userSkillsDir');
+    it('keeps the approved Hub copy across an update and refuses to fall back after its removal', async () => {
+      const digest = await landVersionCopy('1.0.0');
+      setCurrentInstall('1.0.0');
+      const pin = { skillId: CONTENT_ID, version: '1.0.0', manifestHash: digest };
+      const frozen = resolveSkillExecutionSource(UID, CONTENT_ID, pin);
+      const unpinned = resolveSkillExecutionSource(UID, CONTENT_ID);
+      expect(frozen.source).toEqual({ kind: 'hub', directory: paths.userMarketplaceVersionTreeDir(UID, CONTENT_ID, '1.0.0') });
+      expect(() => resolveSkillExecutionSource(UID, CONTENT_ID, { ...pin, revisionId: 'authored' })).toThrow(SkillVersionUnavailable);
+      expect(() => resolveSkillExecutionSource(UID, CONTENT_ID, { ...pin, manifestHash: 'wrong' })).toThrow(SkillVersionUnavailable);
+      await landVersionCopy('2.0.0');
+      setCurrentInstall('2.0.0');
+      expect(frozen.assertCurrent).not.toThrow();
+      expect(unpinned.assertCurrent).toThrow(SkillVersionUnavailable);
+      fs.rmSync(paths.userMarketplaceVersionDir(UID, CONTENT_ID, '1.0.0'), { recursive: true });
+      expect(frozen.assertCurrent).toThrow(SkillVersionUnavailable);
+      expect(() => resolveSkillExecutionSource(UID, CONTENT_ID, pin)).toThrow(SkillVersionUnavailable);
+    });
+
+    it('does not grant a new unpinned use from a retained copy or a half-installed directory', async () => {
+      await landVersionCopy('1.0.0');
+      expect(() => resolveSkillExecutionSource(UID, CONTENT_ID)).toThrow(SkillVersionUnavailable);
+      fs.mkdirSync(paths.userMarketplaceSkillDir(UID, CONTENT_ID), { recursive: true });
+      expect(() => resolveSkillExecutionSource(UID, CONTENT_ID)).toThrow(SkillVersionUnavailable);
     });
   });
 

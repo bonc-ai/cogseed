@@ -1,8 +1,10 @@
+import { createHash } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 
 import { createLogger } from '../../logger';
 import { safeId } from '../../storage';
+import { MD_RECORD_REF_RE } from '../cognition/ontology-md/ref-id';
 import { recallJsonRecordPath } from './paths';
 import { appendRecallJsonlRecord, listRecallJsonlRecords, readRecallJsonRecord, updateRecallJsonRecord, writeRecallJsonRecord } from './store';
 import { readKnowledgeRecord } from '../cognition/knowledge-service';
@@ -27,7 +29,18 @@ export interface WorkspaceAssetReferenceHistory extends RecallJsonRecord {
 }
 
 function referencesDirectory(userId: string): string { return path.dirname(recallJsonRecordPath(userId, 'workspace-refs', 'placeholder')); }
-function referenceId(assetId: string, workspaceId: string): string { return `war-${assetId}-${workspaceId}`; }
+function isValidWorkspaceAssetId(value: unknown): value is string {
+  if (typeof value !== 'string') return false;
+  if (safeId(value)) return true;
+  if (value.startsWith('skill:') && safeId(value.slice(6))) return true;
+  return MD_RECORD_REF_RE.test(value);
+}
+
+function referenceId(assetId: string, workspaceId: string): string {
+  if (safeId(assetId)) return `war-${assetId}-${workspaceId}`;
+  const digest = createHash('sha256').update(`${assetId}\0${workspaceId}`).digest('hex').slice(0, 24);
+  return `war-h-${digest}`;
+}
 function normalizeScope(value: unknown): string {
   if (typeof value !== 'string') throw new Error('invalid workspace reference scope');
   const terms = [...new Set(value.split(',').map((term) => term.trim()).filter(Boolean))].sort();
@@ -51,7 +64,7 @@ async function appendHistory(userId: string, reference: WorkspaceAssetReference,
 }
 
 export async function addWorkspaceAssetReference(userId: string, input: { assetId: string; workspaceId: string; scope: string; enabled?: boolean }): Promise<WorkspaceAssetReference> {
-  if (!safeId(input.assetId) || !safeId(input.workspaceId)) throw new Error('invalid workspace reference identity');
+  if (!isValidWorkspaceAssetId(input.assetId) || !safeId(input.workspaceId)) throw new Error('invalid workspace reference identity');
   const asset = await readKnowledgeRecord(userId, input.assetId);
   if (asset.status !== 'active') throw new Error('ability asset is not active');
   const id = referenceId(input.assetId, input.workspaceId);

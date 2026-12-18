@@ -11,6 +11,16 @@ const ontology = { id: 'owner-change', target: 'ontology', explanation: { ...con
 const parse = (proposals: unknown[]) => parseFormationProposalEnvelope({ proposalVersion: 2, proposals }, labels);
 
 describe('explicit formation proposal ownership', () => {
+  it('rejects both observed shape defects and keeps a valid sibling', () => {
+    const missing = { ...ontology, target: undefined };
+    const blank = { ...ontology, explanation: { ...ontology.explanation, uncertainty: '' } };
+    expect(parse([missing]).firstDroppedReason).toContain('target');
+    expect(parse([blank]).firstDroppedReason).toContain('uncertainty');
+    const unknown = { ...ontology, explanation: { ...ontology.explanation, evidence: ['outside'] } };
+    expect(parse([missing, blank, unknown, ontology])).toMatchObject({
+      proposals: [ontology], emittedCount: 4, malformedCount: 2, sourceRejectedCount: 1,
+    });
+  });
   it('represents an ontology-only change without inventing cognition content', () => {
     const result = parse([ontology]);
     expect(result.proposals[0].target).toBe('ontology');
@@ -21,6 +31,19 @@ describe('explicit formation proposal ownership', () => {
     const result = parse([{ id: 'report-check', target: 'cognition', cognition }, ontology,
       { id: 'joint-rule', target: 'joint', cognition, ontologyChanges }]);
     expect(result.proposals.map(item => item.target)).toEqual(['cognition', 'ontology', 'joint']);
+  });
+  it('accepts an affiliation judgment inside cognition and ontology explanations', () => {
+    const affiliationSuggestion = { suggested: 'space', reason: 'Only this space records use it.' };
+    const result = parse([
+      { id: 'report-check', target: 'cognition', cognition: { ...cognition, affiliationSuggestion } },
+      { ...ontology, explanation: { ...ontology.explanation, affiliationSuggestion } },
+    ]);
+    expect(result.proposals).toHaveLength(2);
+    expect((result.proposals[0] as { cognition: { affiliationSuggestion: unknown } }).cognition.affiliationSuggestion).toEqual(affiliationSuggestion);
+    expect((result.proposals[1] as { explanation: { affiliationSuggestion: unknown } }).explanation.affiliationSuggestion).toEqual(affiliationSuggestion);
+    const invalid = parse([{ id: 'bad-affiliation', target: 'cognition',
+      cognition: { ...cognition, affiliationSuggestion: { suggested: 'everything', reason: 'x' } } }]);
+    expect(invalid.proposals).toHaveLength(0);
   });
   it.each([
     { ...ontology, cognition },

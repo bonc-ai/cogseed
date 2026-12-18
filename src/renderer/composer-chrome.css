@@ -1,0 +1,12 @@
+/* Composer-attached choosers share one surface across the desktop renderers. */
+.composer-popover {
+  border: 1px solid var(--line-field);
+  border-radius: var(--radius-popover);
+  background: var(--surface-raised);
+  box-shadow: var(--shadow-card);
+}
+
+.composer-popover:where(.skill-picker, .composer-recipient-menu) {
+  width: 250px;
+  max-height: 250px;
+}

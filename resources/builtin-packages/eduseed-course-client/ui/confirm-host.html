@@ -29,28 +29,49 @@
     try { parent.postMessage({ __cogseedArtifact: true, type: 'submit', payload: payload }, '*'); } catch (e) {}
   }
 
-  function boot() {
-    var qs = '';
+  var config = { op: '', payload: null };
+  var initSent = false;
+
+  function sendInit() {
+    if (!config || !frame.contentWindow) return;
     try {
-      var config = { op: '', payload: null };
+      frame.contentWindow.postMessage({
+        __cogseedPluginHost: true,
+        type: 'init',
+        op: String(config.op || ''),
+        payload: config.payload || {}
+      }, '*');
+      initSent = true;
+    } catch (e) {}
+  }
+
+  function boot() {
+    try {
       fetch('./confirm-config.json')
         .then(function (r) { if (!r.ok) throw new Error('no config'); return r.json(); })
         .then(function (c) {
           config = c || {};
-          var q = new URLSearchParams();
-          q.set('op', String(config.op || ''));
-          q.set('payload', JSON.stringify(config.payload || {}));
-          qs = '?' + q.toString();
-          frame.src = 'cogseed-plugin://eduseed-course-client/ui/confirm.html' + qs;
+          // 2026-11-25：不再把 payload 塞进 iframe URL。长 AAR/摘要会触 URL
+          // 长度与编码边界；改为只传 op，payload 由 ready/load 后 postMessage 下发。
+          frame.src = 'cogseed-plugin://eduseed-course-client/ui/confirm.html?op=' + encodeURIComponent(String(config.op || ''));
         })
         .catch(function () { frame.remove(); });
     } catch (e) { frame.remove(); }
   }
 
+  frame.addEventListener('load', function () {
+    // ready 消息可能先到；这里兜底，确保 iframe 拿到完整 payload。
+    if (!initSent) sendInit();
+  });
+
   window.addEventListener('message', function (ev) {
     var d = ev.data;
     if (!d || typeof d !== 'object' || d.__cogseedPlugin !== true) return;
     try { if (ev.source !== frame.contentWindow) return; } catch (e) { return; }
+    if (d.type === 'ready') {
+      sendInit();
+      return;
+    }
     if (d.type === 'resize') {
       var h = Number(d.height);
       if (isFinite(h) && h > 0) frame.style.height = Math.min(Math.max(h, 120), 900) + 'px';

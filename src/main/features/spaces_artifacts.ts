@@ -25,19 +25,9 @@ import { safeId } from '../storage';
 import { ALLOWED_EXTENSIONS } from './chat_attachments';
 import { getMessages, listSpaceConversations, listSpaceConversationsLight } from './chats';
 
-/** AI 产出文件宽扩展名：附件上传白名单之外，工作区产物额外放行的常见格式
- *  （旧 Office / 矢量图 / 压缩包 / 电子书 / 网页等），保证「产出的都能落位」。 */
-const PRODUCED_EXTRA_EXTS: ReadonlySet<string> = new Set([
-  '.doc', '.xls', '.ppt',
-  '.svg',
-  '.zip', '.rar', '.7z', '.tar', '.gz',
-  '.epub', '.pages', '.key', '.numbers',
-  '.html', '.htm',
-]);
-
-function isProducedExt(ext: string): boolean {
-  return ALLOWED_EXTENSIONS.has(ext) || PRODUCED_EXTRA_EXTS.has(ext);
-}
+import { isPublishedOutputStoragePath } from './cogseed_backend/published-output-snapshots';
+import { isProducedExt } from './produced-file-extensions';
+export { isProducedExt } from './produced-file-extensions';
 
 const ARTIFACT_META_FILENAME = '__cogseed-meta.json';
 
@@ -464,7 +454,38 @@ async function scanImportedFiles(uid: string, spaceId: string, out: SpaceArtifac
 /** 空间产物聚合：附件 + artifact + AI 产出文件统一列表，按时间倒序。空空间返回空数组（不 mock）。
  *  空间级「变更才扫」缓存：指纹一致直接返回（见 _spaceArtifactsStamp），
  *  指纹变化或超过兜底窗口才重扫；新建会话时由 invalidateSpaceArtifacts 失效。 */
-export async function listSpaceArtifacts(uid: string, spaceId: string): Promise<SpaceArtifactEntry[]> {
+export async function listSpaceArtifacts(uid: string, spaceId: string,
+  retain?: (guard: () => void) => void): Promise<SpaceArtifactEntry[]> {
+  const candidates = await discoverSpaceArtifacts(uid, spaceId);
+  // The cache holds locators only. The publication ledger and bytes can
+  // change without touching any file in the workspace's directory stamp.
+  const snapshots = new Map<string, Set<string>>();
+  for (const item of candidates) {
+    if (item.source !== 'produced' || !item.path || !isPublishedOutputStoragePath(item.path)) continue;
+    const files = snapshots.get(item.sourceSessionId) ?? new Set<string>();
+    files.add(item.path);
+    snapshots.set(item.sourceSessionId, files);
+  }
+  if (!snapshots.size) return candidates;
+  const { captureSpacePublications } = await import('./personal_bot_artifacts');
+  const guards: Array<() => void> = [];
+  const allowed = new Set<SpaceArtifactEntry>();
+  for (const [cid, files] of snapshots) {
+    try {
+      const proof = await captureSpacePublications(uid, spaceId, cid, files);
+      if (!proof) continue;
+      guards.push(proof.assertCurrent);
+      for (const item of candidates) {
+        if (item.sourceSessionId === cid && item.path && files.has(item.path)
+          && proof.allows(item.path, item.agentId)) allowed.add(item);
+      }
+    } catch { /* A missing source or revoked membership grants no publication. */ }
+  }
+  for (const guard of guards) { guard(); retain?.(guard); }
+  return candidates.filter(item => !item.path || !snapshots.get(item.sourceSessionId)?.has(item.path) || allowed.has(item));
+}
+
+async function discoverSpaceArtifacts(uid: string, spaceId: string): Promise<SpaceArtifactEntry[]> {
   if (!spaceId) return [];
   const startedAt = Date.now();
   const stamp = await _spaceArtifactsStamp(uid, spaceId);

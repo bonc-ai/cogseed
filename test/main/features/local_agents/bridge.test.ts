@@ -366,7 +366,7 @@ describe('local_agents/bridge_permissions', () => {
         connectorId: 'slack', connectorName: 'Slack', toolName: 'send_message',
       });
       expect(pushed).toHaveLength(1);
-      expect(perms.respond(pushed[0].request_id, true, true)).toBe(true);
+      expect(perms.respond(TEST_UID, pushed[0].request_id, true, true)).toBe(true);
       await expect(p1).resolves.toBe(true);
       expect(perms.hasAlwaysAllow(TEST_UID, 'a1', 'slack')).toBe(true);
 
@@ -384,7 +384,7 @@ describe('local_agents/bridge_permissions', () => {
         connectorId: 'slack', connectorName: 'Slack', toolName: 'send_message',
       });
       expect(pushed).toHaveLength(2);
-      perms.respond(pushed[1].request_id, false, false);
+      perms.respond(TEST_UID, pushed[1].request_id, false, false);
       await expect(p3).resolves.toBe(false);
       expect(perms.hasAlwaysAllow(TEST_UID, 'a2', 'slack')).toBe(false);
     } finally {
@@ -392,9 +392,36 @@ describe('local_agents/bridge_permissions', () => {
     }
   });
 
+  it('binds connector decisions to the requesting account and activation even across A → B → A', async () => {
+    const perms = await import('../../../../src/main/features/local_agents/bridge_permissions');
+    const users = await import('../../../../src/main/features/users');
+    const opts = { uid: TEST_UID, cid: 'shared-id', agentId: 'reader', agentName: 'Reader',
+      connectorId: 'docs', connectorName: 'Docs', toolName: 'list' };
+    const pushed: string[] = [];
+    perms._setBroadcastForTest((_, data) => pushed.push((data as { request_id: string }).request_id));
+    try {
+      await expect(perms.requestPermission({ ...opts, uid: 'other-user' })).resolves.toBe(false);
+      expect(pushed).toEqual([]);
+      const once = perms.requestPermission(opts);
+      perms.cancelForCid('other-user', opts.cid);
+      expect(perms.respond('other-user', pushed[0], true, true)).toBe(false);
+      expect(perms.respond(TEST_UID, pushed[0], true, false)).toBe(true);
+      await expect(once).resolves.toBe(true);
+      expect(perms.respond(TEST_UID, pushed[0], true, true)).toBe(false);
+      const stale = perms.requestPermission(opts);
+      users.activateUser('other-user');
+      users.activateUser(TEST_UID);
+      expect(perms.respond(TEST_UID, pushed[1], true, true)).toBe(false);
+      await expect(stale).resolves.toBe(false);
+      expect(perms.hasAlwaysAllow(TEST_UID, 'reader', 'docs')).toBe(false);
+    } finally {
+      perms._setBroadcastForTest(null);
+    }
+  });
+
   it('denies are never persisted and stale responds are ignored', async () => {
     const perms = await import('../../../../src/main/features/local_agents/bridge_permissions');
-    expect(perms.respond('does-not-exist', true, true)).toBe(false);
+    expect(perms.respond(TEST_UID, 'does-not-exist', true, true)).toBe(false);
   });
 
   it('cancelForCid denies every pending request of that conversation', async () => {
@@ -406,7 +433,7 @@ describe('local_agents/bridge_permissions', () => {
         uid: TEST_UID, cid: 'c9', agentId: 'a1', agentName: 'A',
         connectorId: 'notion', connectorName: 'Notion', toolName: 'create_page',
       });
-      perms.cancelForCid('c9');
+      perms.cancelForCid(TEST_UID, 'c9');
       await expect(p).resolves.toBe(false);
     } finally {
       perms._setBroadcastForTest(null);

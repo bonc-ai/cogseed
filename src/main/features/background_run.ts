@@ -89,6 +89,41 @@ export interface BackgroundRun {
   setForeground(foreground: boolean): void;
 }
 
+/** 本会话的托盘是否真的起来了（`startBackgroundRun` 失败时会退回 noop）。 */
+export function backgroundRunAvailable(): boolean {
+  return !!active && active.isAvailable();
+}
+
+export interface BackgroundCapabilityInput {
+  platform: string;
+  trayAvailable: boolean;
+  /** 用户偏好「关闭窗口时最小化到托盘」。 */
+  closeToTrayEnabled: boolean;
+}
+
+export type BackgroundCapabilityCode =
+  | 'scheduling_enabled'
+  | 'tray_off'
+  | 'tray_unavailable'
+  | 'unsupported_platform';
+
+/**
+ * 关窗口之后还会不会继续调度。
+ *
+ * 只有"平台支持 + 托盘真的可用 + 用户开着最小化到托盘"同时成立才回答
+ * true。任何一项不成立就如实说不能，否则界面会承诺一个不存在的后台。
+ */
+export function describeBackgroundCapability(
+  input: BackgroundCapabilityInput,
+): { scheduling: boolean; code: BackgroundCapabilityCode } {
+  if (input.platform !== 'darwin' && input.platform !== 'win32') {
+    return { scheduling: false, code: 'unsupported_platform' };
+  }
+  if (!input.trayAvailable) return { scheduling: false, code: 'tray_unavailable' };
+  if (!input.closeToTrayEnabled) return { scheduling: false, code: 'tray_off' };
+  return { scheduling: true, code: 'scheduling_enabled' };
+}
+
 /** 状态行文案；null 表示"未知"，调用方不得显示任何一行（绝不显示会误导的 0）。 */
 export function statusLabelFor(count: number | null): string | null {
   if (count === null || !Number.isFinite(count)) return null;

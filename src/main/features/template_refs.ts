@@ -175,3 +175,27 @@ export function resolveTemplateRequirements(
     connectors: types.map((t) => connectorReadyForType(uid, t)),
   };
 }
+
+/** Only packaged dependencies can be repaired without downloading Hub content. */
+export function canInstallPackagedTemplateRef(item: RefResolution): boolean {
+  return item.state === 'missing' && item.ref.source === 'builtin'
+    && (item.ref.kind === 'agent' ? isBundledAgentId(item.ref.id)
+      : item.ref.kind === 'skill' && isBundledSkillId(item.ref.id));
+}
+
+export async function installPackagedTemplateRefs(
+  uid: string, refs: readonly TemplateRef[], appVersion: string, assertCurrent: () => void,
+): Promise<void> {
+  const missing = resolveTemplateRefs(uid, refs, appVersion).filter(canInstallPackagedTemplateRef);
+  if (!missing.length) return;
+  const selected = {
+    agents: new Set(missing.filter(item => item.ref.kind === 'agent').map(item => item.ref.id)),
+    skills: new Set(missing.filter(item => item.ref.kind === 'skill').map(item => item.ref.id)),
+  };
+  const { seedBuiltinMarketplaceForUser } = await import('./builtin_marketplace');
+  await seedBuiltinMarketplaceForUser(uid, { selected, shouldContinue: () => { assertCurrent(); return true; } });
+  assertCurrent();
+  if (resolveTemplateRefs(uid, refs, appVersion).some(canInstallPackagedTemplateRef)) {
+    throw new Error('install_not_found');
+  }
+}

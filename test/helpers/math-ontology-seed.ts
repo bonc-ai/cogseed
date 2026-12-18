@@ -1,4 +1,4 @@
-import type { OntologyDocument } from '../../src/main/features/cognition/ontology/model';
+import type { OpaqueOntologyDocument } from '../../src/main/features/cognition_kernel/object-model';
 
 const action = (recordId: string, record: Record<string, unknown>) => ({
   intent: 'create' as const,
@@ -124,12 +124,38 @@ export const MATH_ONTOLOGY_SEED_ACTIONS = [
 }>;
 
 export async function seedMathOntology(userId: string): Promise<void> {
-  const { commitOntologyCommand } = await import('../../src/main/features/cognition/ontology/service');
-  await commitOntologyCommand(userId, {
-    commandId: `math-ontology-seed-${userId}`,
-    expectedRevision: 0,
-    actions: MATH_ONTOLOGY_SEED_ACTIONS,
+  const { createOntologyMd, mutateOntologyMd } = await import('../../src/main/features/cognition/ontology-md/store');
+  await createOntologyMd(userId, {
+    id: 'math',
+    title: '高等数学',
+    description: '函数、导数、极值与闭区间最值。',
+    scope: 'personal',
+    access: 'task',
   });
+  await mutateOntologyMd(userId, 'math', {
+    kind: 'upsertConcept',
+    name: '驻点定义',
+    description: '若函数在一点可导且一阶导数为零，则该点为驻点。',
+    boundary: '高数概念定义',
+  });
+  for (const act of MATH_ONTOLOGY_SEED_ACTIONS) {
+    if (act.record.kind === 'entity') {
+      await mutateOntologyMd(userId, 'math', {
+        kind: 'upsertEntity',
+        name: String(act.record.name),
+        entityType: '数学概念',
+        summary: String(act.record.description || ''),
+      });
+    } else if (act.record.kind === 'rule') {
+      const when = Array.isArray(act.record.applicableWhen) ? (act.record.applicableWhen as string[]).join('、') : undefined;
+      await mutateOntologyMd(userId, 'math', {
+        kind: 'upsertRule',
+        title: String(act.record.name),
+        ...(when ? { condition: when } : {}),
+        body: String(act.record.requirement || ''),
+      });
+    }
+  }
 }
 
-export type MathOntologySeedDocument = OntologyDocument;
+export type MathOntologySeedDocument = OpaqueOntologyDocument;

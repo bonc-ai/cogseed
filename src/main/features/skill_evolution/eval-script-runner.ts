@@ -15,8 +15,6 @@ export async function runSkillScriptEval(input: {
   script: string;
   args?: string[];
   cwd?: string;
-  /** Candidate skill tree to execute from (proposal confirmed dir); never the live tree. */
-  skillDir?: string;
   timeoutMs?: number;
 }): Promise<{ code: number; stdout: string; stderr: string }> {
   const root = process.env.COGSEED_PC_DIR || path.resolve(__dirname, '../../../..');
@@ -32,7 +30,6 @@ export async function runSkillScriptEval(input: {
         ELECTRON_RUN_AS_NODE: '1',
         COGSEED_UID: input.userId,
         COGSEED_PC_DIR: root,
-        ...(input.skillDir ? { COGSEED_RUN_SKILL_DIR: path.resolve(input.skillDir) } : {}),
         ...(process.env.COGSEED_WORKSPACE_ROOT ? { COGSEED_WORKSPACE_ROOT: process.env.COGSEED_WORKSPACE_ROOT } : {}),
       },
       stdio: ['ignore', 'pipe', 'pipe'],

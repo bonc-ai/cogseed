@@ -37,7 +37,16 @@ export interface AvatarIcon {
   /** Stable semantic metadata kept beside the visual asset. */
   description: string;
   svg: string;
+  imageUrl?: string;
+  assistant_portrait?: boolean;
   auto_seed?: boolean;
+  /** Original external companion identity, keyed by runtime.cli, never display name. */
+  external_cli?: string;
+  source_type?: 'original-ai-generated';
+  /** Repository-relative provenance manifest for original bundled portraits. */
+  source_file?: string;
+  /** Legacy third-party distribution URL; omitted for original portraits. */
+  source_url?: string;
 }
 export interface AvatarColor {
   id: string;
@@ -47,6 +56,8 @@ export interface AvatarColor {
 }
 export interface AvatarCatalog {
   commander_default: { icon: string; color: string };
+  /** Frozen seed pool: adding selectable portraits must not reshuffle old identities. */
+  assistant_defaults?: string[];
   icons: AvatarIcon[];
   colors: AvatarColor[];
 }
@@ -79,4 +90,24 @@ export function isKnownColor(v: unknown): v is string {
   if (typeof v !== 'string') return false;
   _load();
   return _knownColors.has(v);
+}
+
+/** Native assistants have portrait identities; known external runtimes use
+ * original mechanical companions. Read projection never rewrites old user files.
+ * A native assistant's execution override is not its runtime identity. */
+export function assistantAvatarIcon(icon: unknown, seed: string, runtime?: { kind: string; cli?: string }): string | undefined {
+  const catalog = _load();
+  const current = catalog.icons.find(row => row.id === icon);
+  if (runtime && runtime.kind !== 'in_process') {
+    const brand = (runtime.kind === 'cli' || runtime.kind === 'p3394-gateway') && runtime.cli
+      ? catalog.icons.find(row => row.external_cli === runtime.cli) : undefined;
+    return brand?.id || current?.id;
+  }
+  if (current?.imageUrl) return current.id;
+  const pool = (catalog.assistant_defaults || [])
+    .filter(id => catalog.icons.some(row => row.id === id && row.assistant_portrait));
+  if (!pool.length) return current?.id;
+  let hash = 5381;
+  for (const char of String(seed)) hash = ((hash << 5) + hash + char.charCodeAt(0)) >>> 0;
+  return pool[hash % pool.length];
 }

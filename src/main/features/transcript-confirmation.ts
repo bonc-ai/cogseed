@@ -34,7 +34,7 @@ import * as crypto from 'node:crypto';
 import * as path from 'node:path';
 import { userTranscriptInteractionDir } from '../paths';
 import { readJsonSync, writeJsonSync, safeId } from '../storage';
-import { broadcastToRenderer } from '../ipc';
+import { broadcastToRenderer } from '../ipc/broadcast';
 import { createLogger } from '../logger';
 import { maskId } from '../util/log-redact';
 import type { CorrectionCandidate } from './transcript_auto_correct';
@@ -199,12 +199,14 @@ export async function createGlossaryConfirmation(
 }
 
 /** 渲染层回执：内联卡片**确实已挂载**到可见容器后才允许调用。 */
-export function markGlossaryConfirmationVisible(token: string): boolean {
+export function markGlossaryConfirmationVisible(token: string, userId?: string): boolean {
+  if (userId) loadEntries(userId);
   const entry = _entries.get(token);
-  if (!entry) {
+  if (!entry || (userId !== undefined && entry.userId !== userId) || Date.now() - entry.created_at_ms > CONFIRM_TTL_MS) {
     log.warn('markVisible unknown token', { confirmation_id: maskId(token), pending: _entries.size });
     return false;
   }
+  if (entry.visible) return true;
   entry.visible = true;
   persistEntries(entry.userId);
   resolveVisibleWaiters(token, true);

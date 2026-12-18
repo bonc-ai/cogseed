@@ -131,12 +131,13 @@
     });
     return true;
   }
-  function openRunCenterForTask(conversationId) {
+  function openRunCenterForTask(conversationId, options = {}) {
     const cid = String(conversationId || '').trim();
     if (!cid) return false;
     root.setView?.('run-center', null, {
       runCenterView: 'tasks',
-      runCenterOptions: { query: { conversationId: cid } },
+      runCenterOptions: { query: { conversationId: cid },
+        ...(options.taskId && options.gateId ? { focusGate: { taskId: String(options.taskId), gateId: String(options.gateId), conversationId: cid } } : {}) },
     });
     return true;
   }

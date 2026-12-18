@@ -59,6 +59,12 @@ export async function resolveRuntimeToolPolicyForRun(
   workingDir?: string | null,
 ): Promise<RuntimeToolPolicy> {
   if (!conversationId) return COGSEED_RUNTIME_TOOL_POLICY;
+  const service = await (await import('../a2a/service-execution-context')).resolveServiceExecutionContext(userId, conversationId);
+  if (service) {
+    if (workingDir && workingDir !== service.grant.execution.workspaceRoot) throw new Error('service_execution_workspace_mismatch');
+    service.assertCurrent();
+    return { ...service.grant.execution.toolPolicy };
+  }
   const conversation = await getConversation(userId, conversationId).catch(() => null);
   // A2A 接待只在授权工作区内读写；写与命令逐次审批，网络/连接器/技能关闭。
   const raw = conversation?.permission_mode;

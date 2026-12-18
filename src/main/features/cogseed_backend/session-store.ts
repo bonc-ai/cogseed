@@ -19,6 +19,7 @@ import {
   buildCogSeedMemberSessionId,
   hydrateCogSeedSessionRecord,
   resolveCogSeedSessionIdentity,
+  type CogSeedMemberSessionHint,
 } from './actor-session-facade';
 import {
   COGSEED_AGENT_BACKEND_SCHEMA_VERSION,
@@ -42,7 +43,7 @@ interface CogSeedAgentSessionMapping {
   createdAt: string;
 }
 
-function validateAgentSessionMapping(
+export function validateAgentSessionMapping(
   userId: string,
   conversationId: string,
   agentId: string,
@@ -81,7 +82,10 @@ function validateSession(userId: string, value: unknown, expectedSessionId?: str
   if (row.schemaVersion !== COGSEED_AGENT_BACKEND_SCHEMA_VERSION) throw new Error('unsupported CogSeed session schema');
   if (row.ownerId !== userId) throw new Error('CogSeed session owner mismatch');
   if (typeof row.sessionId !== 'string') throw new Error('malformed CogSeed session');
-  const identity = resolveCogSeedSessionIdentity(row.compatibilitySessionId ? String(row.compatibilitySessionId) : row.sessionId);
+  const storedActorId = row.actorId ?? row.agentId;
+  const storedMember = typeof row.conversationId === 'string' && typeof storedActorId === 'string'
+    ? { conversationId: row.conversationId, actorId: storedActorId } : undefined;
+  const identity = resolveCogSeedSessionIdentity(row.compatibilitySessionId ? String(row.compatibilitySessionId) : row.sessionId, storedMember);
   assertCogSeedSessionId(row.sessionId);
   if (row.sessionId !== identity.canonicalSessionId) throw new Error('CogSeed session canonical id mismatch');
   if (expectedSessionId && identity.canonicalSessionId !== resolveCogSeedSessionIdentity(expectedSessionId).canonicalSessionId) {
@@ -158,10 +162,10 @@ export async function readCogSeedSession(userId: string, sessionId: string): Pro
   }
 }
 
-export async function getOrCreateCogSeedSession(userId: string, sessionId?: string): Promise<CogSeedSessionRecord> {
+export async function getOrCreateCogSeedSession(userId: string, sessionId?: string, expectedMember?: CogSeedMemberSessionHint): Promise<CogSeedSessionRecord> {
   assertCogSeedUserId(userId);
   const identity = sessionId
-    ? resolveCogSeedSessionIdentity(sessionId)
+    ? resolveCogSeedSessionIdentity(sessionId, expectedMember)
     : {
         externalSessionId: '',
         canonicalSessionId: `cogseed-session-${genId12()}`,
@@ -172,7 +176,15 @@ export async function getOrCreateCogSeedSession(userId: string, sessionId?: stri
   const file = cogseedSessionFile(userId, targetSessionId);
   return fileEditLock(file).runExclusive(async () => {
     const existing = await readCogSeedSession(userId, targetSessionId);
-    if (existing) return existing;
+    if (existing) {
+      if (expectedMember && (existing.sessionKind !== 'member'
+        || existing.conversationId !== expectedMember.conversationId || existing.actorId !== expectedMember.actorId
+        || existing.agentId !== expectedMember.actorId)) throw new Error('CogSeed member session identity conflict');
+      return existing;
+    }
+    if (identity.sessionKind === 'member') {
+      await readMemberAliasSessions(userId, identity.conversationId!, identity.actorId!);
+    }
     if (sessionId) {
       if (sessionId === identity.externalSessionId && identity.externalSessionId === identity.canonicalSessionId) {
         throw new Error('CogSeed session not found');
@@ -234,24 +246,33 @@ export async function getOrCreateCogSeedMemberSession(
   actorRole: Exclude<CogSeedActorRole, 'commander'> = 'member',
 ): Promise<CogSeedMemberSession> {
   const externalSessionId = buildCogSeedMemberCompatibilityId(conversationId, actorId);
-  const session = await getOrCreateCogSeedSession(userId, externalSessionId);
+  const session = await getOrCreateCogSeedSession(userId, externalSessionId, { conversationId, actorId });
   const commanderSessionId = buildCogSeedCommanderSessionId(conversationId);
-  const updated = await updateCogSeedSession(userId, session.sessionId, (current) => ({
-    ...current,
-    actorId,
-    agentId: actorId,
-    conversationId,
-    actorRole,
-    displayName: displayName.trim() || actorId,
-    commanderSessionId,
-    lifecycleState: 'active',
-    joinedAt: current.joinedAt || nowIso(),
-    leftAt: undefined,
-  }));
+  const updated = await updateCogSeedSession(userId, session.sessionId, (current) => {
+    if (current.sessionKind !== 'member' || current.conversationId !== conversationId
+      || current.actorId !== actorId || current.agentId !== actorId) throw new Error('CogSeed member session identity conflict');
+    return { ...current, actorRole, displayName: displayName.trim() || actorId,
+      commanderSessionId, lifecycleState: 'active', joinedAt: current.joinedAt || nowIso(), leftAt: undefined };
+  });
   if (updated.sessionKind !== 'member' || !updated.actorId || !updated.conversationId || !updated.commanderSessionId || !updated.displayName) {
     throw new Error('CogSeed member session invariant failed');
   }
   return updated as CogSeedMemberSession;
+}
+
+/** Existing member records are the alias ownership evidence, not a new
+ * registry. Call under the shared canonical-alias file lock before writing. */
+async function readMemberAliasSessions(userId: string, conversationId: string, actorId: string): Promise<CogSeedSessionRecord[]> {
+  const alias = buildCogSeedMemberCompatibilityId(conversationId, actorId);
+  const sessions = await listCogSeedSessions(userId);
+  for (const session of sessions) {
+    if (session.sessionKind !== 'member' || !session.conversationId || !session.actorId) continue;
+    if (buildCogSeedMemberCompatibilityId(session.conversationId, session.actorId) === alias
+      && (session.conversationId !== conversationId || session.actorId !== actorId)) {
+      throw new Error('CogSeed member session identity conflict');
+    }
+  }
+  return sessions;
 }
 
 /** Durable formal-Agent lookup keyed only by the user-scoped conversation and
@@ -267,7 +288,11 @@ export async function getOrCreateCogSeedAgentSession(
   const safeConversationId = assertCogSeedConversationId(conversationId);
   const safeAgentId = assertCogSeedAgentId(agentId);
   const mappingFile = cogseedAgentSessionMappingFile(userId, safeConversationId, safeAgentId);
-  return fileEditLock(mappingFile).runExclusive(async () => {
+  // Colliding tuples share these unchanged alias bytes, so they must also
+  // share the original alias-file lock before publishing either mapping.
+  const aliasFile = cogseedSessionFile(userId, buildCogSeedMemberSessionId(safeConversationId, safeAgentId));
+  return fileEditLock(aliasFile).runExclusive(() => fileEditLock(mappingFile).runExclusive(async () => {
+    const sessions = await readMemberAliasSessions(userId, safeConversationId, safeAgentId);
     try {
       const mapping = validateAgentSessionMapping(
         userId,
@@ -290,7 +315,7 @@ export async function getOrCreateCogSeedAgentSession(
       }
     }
 
-    const reusable = (await listCogSeedSessions(userId)).find((session) => (
+    const reusable = sessions.find((session) => (
       session.sessionKind === 'member'
       && session.conversationId === safeConversationId
       && session.agentId === safeAgentId
@@ -329,7 +354,7 @@ export async function getOrCreateCogSeedAgentSession(
     };
     await writeJson(mappingFile, mapping);
     return session;
-  });
+  }));
 }
 
 export async function readCogSeedCommanderSession(userId: string, conversationOrSessionId: string): Promise<CogSeedCommanderSession | null> {

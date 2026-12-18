@@ -48,6 +48,26 @@ describe('CogSeed IPC service', () => {
     expect(listAgentRegistry).toHaveBeenCalledWith('ipc-user');
   });
 
+  it('refuses the alternate retry entry for a started native failure and for a Group Chat task', async () => {
+    const started = {
+      schemaVersion: 1, taskId: 'cogseed-task-started-failed', sessionId: 'cogseed-session-retry',
+      runtimeSessionId: 'mruntime-retry', requestId: 'req-started-failed', ownerId: 'ipc-user',
+      status: 'failed', errorCode: 'provider_error', executionStartedAt: '2026-12-01T00:00:01.000Z',
+      executionKind: 'cogseed-native', task: 'Started then failed', createdAt: '2026-12-01T00:00:00.000Z',
+      updatedAt: '2026-12-01T00:00:02.000Z',
+    } as any;
+    const controller = { retryCogSeedTask: vi.fn(async () => started) } as any;
+    const service = createCogSeedIpcService({ controller, readTask: vi.fn(async () => started) });
+    await expect(service.retry('ipc-user', { taskId: started.taskId, requestId: 'req-retry-started' }))
+      .rejects.toThrow('explicit proof the failed task never started');
+    expect(controller.retryCogSeedTask).not.toHaveBeenCalled();
+    const group = { ...started, executionKind: 'group-chat', conversationId: 'group-conv', groupChatMessageId: 'message-1' };
+    const service2 = createCogSeedIpcService({ controller, readTask: vi.fn(async () => group) });
+    await expect(service2.retry('ipc-user', { taskId: group.taskId, requestId: 'req-retry-group' }))
+      .rejects.toThrow('Group Chat task cannot be retried');
+    expect(controller.retryCogSeedTask).not.toHaveBeenCalled();
+  });
+
   it('lists only sessions backed by CogSeed tasks and ignores unrelated external-session lookalikes', async () => {
     const baseSession = {
       schemaVersion: 1, ownerId: 'ipc-user', runtimeSessionId: 'mruntime-owned',
@@ -153,12 +173,12 @@ describe('CogSeed IPC service', () => {
     expect(dto).toMatchObject({
       taskId: planned.taskId,
       conversationId: planned.conversationId,
+      spaceId: planned.spaceId,
       status: 'planned',
       actions: expect.objectContaining({ start: true, archive: true }),
     });
     expect(dto).not.toHaveProperty('task');
     expect(dto).not.toHaveProperty('plannedAt');
-    expect(dto).not.toHaveProperty('spaceId');
     expect(dto).not.toHaveProperty('worktreeName');
   });
 
@@ -621,7 +641,13 @@ describe('CogSeed IPC service', () => {
       executionKind: 'local-cli',
       allowedSkillIds: ['review-skill'],
       localCli: expect.objectContaining({ cli: 'codex', model: 'review-model', viaP3394Gateway: true }),
-      context: [expect.objectContaining({ label: 'Formal Agent execution context' })],
+      // The host now injects the native input-form protocol alongside the
+      // formal Agent execution context; both must be present and the old
+      // assertion shape must not drop either protocol.
+      context: expect.arrayContaining([
+        expect.objectContaining({ label: 'Native input form protocol' }),
+        expect.objectContaining({ label: 'Formal Agent execution context' }),
+      ]),
     }));
     expect(controller.startCogSeedTask.mock.calls[0]?.[1]).not.toHaveProperty('localCli.cli', 'attacker-controlled');
     expect(ensureRunCenterConversation).toHaveBeenNthCalledWith(1, expect.objectContaining({

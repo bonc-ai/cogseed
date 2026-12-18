@@ -9,8 +9,6 @@ const css = fs.readFileSync(path.join(root, 'src/renderer/style.css'), 'utf8');
 const workspaceCss = fs.readFileSync(path.join(root, 'src/renderer/workspace.css'), 'utf8');
 const modelChip = fs.readFileSync(path.join(root, 'src/renderer/modules/model-chip.js'), 'utf8');
 const boot = fs.readFileSync(path.join(root, 'src/renderer/modules/boot.js'), 'utf8');
-const sidebarResize = fs.readFileSync(path.join(root, 'src/renderer/modules/sidebar-resize.js'), 'utf8');
-const shellNavigation = fs.readFileSync(path.join(root, 'src/renderer/shell-navigation.css'), 'utf8');
 const mainIndex = fs.readFileSync(path.join(root, 'src/main/index.ts'), 'utf8');
 
 describe('macOS top drag regions', () => {
@@ -24,26 +22,8 @@ describe('macOS top drag regions', () => {
     expect(css).toMatch(/\.is-macos \.ui-page-header,[\s\S]*?-webkit-app-region:\s*drag;/);
   });
 
-  it('drags the window from the rail and sidebar title bands while rail entries stay clickable', () => {
-    // specs/008-shell-rail-layout: native traffic lights sit in the rail's top band.
-    expect(shellNavigation).toMatch(/\.is-macos \.app-rail-titlebar\s*\{[^}]*-webkit-app-region:\s*drag;/);
-    expect(shellNavigation).toMatch(/\.is-macos \.sidebar-titlebar\s*\{[^}]*-webkit-app-region:\s*drag;/);
-    expect(shellNavigation).toMatch(/\.app-rail-btn\.ui-icon-button\s*\{[^}]*-webkit-app-region:\s*no-drag;/);
-    expect(html.indexOf('class="app-rail-titlebar"')).toBeLessThan(html.indexOf('id="app-rail-items"'));
-  });
-
-  it('keeps shell controls as real children of header rows, never floating overlays', () => {
+  it('keeps macOS window controls in the native title band', () => {
     expect(mainIndex).toContain('trafficLightPosition: { x: 12, y: 19 }');
-    // Electron applies app-region rectangles in DOM order; a control nested in
-    // its drag band always comes after it.
-    expect(html).toMatch(/<div class="sidebar-titlebar">\s*<div class="app-shell-tools sidebar-tools" id="app-shell-tools"><\/div>/);
-    expect(shellNavigation).not.toMatch(/\.app-shell-tools\s*\{[^}]*position:\s*fixed/);
-    expect(shellNavigation).not.toContain('--shell-header-inset');
-    expect(shellNavigation).toMatch(/\.is-macos :is\(\.sidebar-titlebar, \.ui-page-header__shell\) button\s*\{[^}]*-webkit-app-region:\s*no-drag;/);
-    for (const panel of ['panel-new-chat', 'panel-conversation', 'panel-marketplace']) {
-      const start = html.indexOf(`id="${panel}"`);
-      expect(html.indexOf('data-shell-header-slot', start)).toBeGreaterThan(start);
-    }
   });
 
   it('keeps unified page headers above the drag strip', () => {
@@ -142,12 +122,5 @@ describe('macOS top drag regions', () => {
 
     expect(listeners).not.toContain('mousedown');
     expect(menu._onDocDownTimer).toBeNull();
-  });
-
-  it('ends a sidebar resize when the pointer leaves the window', () => {
-    expect(sidebarResize).toContain("window.addEventListener('blur', onUp)");
-    expect(sidebarResize).toContain("document.documentElement.addEventListener('mouseleave', onUp)");
-    expect(sidebarResize).toContain("window.removeEventListener('blur', onUp)");
-    expect(sidebarResize).toContain("document.documentElement.removeEventListener('mouseleave', onUp)");
   });
 });

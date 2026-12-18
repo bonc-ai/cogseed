@@ -35,6 +35,55 @@ afterEach(() => {
 });
 
 describe('features/connectors/oauth', () => {
+  it('ignores a late exchange from a cancelled flow while accepting a server-correlated callback for the retry', async () => {
+    const oauth = await import('../../../../src/main/features/connectors/oauth');
+    const { findCatalogEntry } = await import('../../../../src/main/features/connectors/catalog');
+    const github = findCatalogEntry('github')!;
+    let release!: (response: Response) => void;
+    const fetchMock = vi.fn().mockReturnValueOnce(new Promise<Response>(resolve => { release = resolve; }))
+      .mockResolvedValueOnce(Response.json({ code: 0, provider: 'github', attempt_id: 'new', access_token: 'fresh' }));
+    vi.stubGlobal('fetch', fetchMock);
+    const old = oauth.startOAuth('u1', github, { attemptId: 'old' }).catch(() => undefined);
+    const exchange = oauth.handleCallbackUrl('cogseed://connectors/oauth/callback?exchange_code=old');
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+    oauth.cancelInFlightOAuth();
+    await old;
+    const next = oauth.startOAuth('u1', github, { attemptId: 'new' });
+    release(Response.json({ code: 0, provider: 'github', access_token: 'stale' }));
+    await exchange;
+    await oauth.handleCallbackUrl('cogseed://connectors/oauth/callback?attempt_id=old&status=cancelled');
+    await oauth.handleCallbackUrl('cogseed://connectors/oauth/callback?exchange_code=new');
+    await expect(next).resolves.toMatchObject({ access_token: 'fresh' });
+  });
+
+  it('ignores ambiguous success, error and cancellation across accounts and allows a fresh legacy start after expiry', async () => {
+    const oauth = await import('../../../../src/main/features/connectors/oauth');
+    const { findCatalogEntry } = await import('../../../../src/main/features/connectors/catalog');
+    const entry = findCatalogEntry('github')!;
+    const callback = (query: string) => oauth.handleCallbackUrl('cogseed://connectors/oauth/callback?' + query);
+    const fetchMock = vi.fn()
+      .mockResolvedValueOnce(Response.json({ code: 0, provider: 'github', access_token: 'old' }))
+      .mockResolvedValueOnce(Response.json({ code: 0, provider: 'github', access_token: 'new' }))
+      .mockResolvedValueOnce(Response.json({ code: 0, provider: 'github', access_token: 'legacy' }));
+    vi.stubGlobal('fetch', fetchMock);
+    const abandoned = oauth.startOAuth('u1', entry, { attemptId: 'first' });
+    oauth.cancelInFlightOAuth();
+    await expect(abandoned).rejects.toMatchObject({ code: 'user_cancelled' });
+    const retry = oauth.startOAuth('u2', entry, { attemptId: 'second' });
+    await callback('status=cancelled');
+    await callback('status=error&reason=missing_required_scopes');
+    await callback('exchange_code=late');
+    await callback('attempt_id=second&exchange_code=current');
+    await expect(retry).resolves.toMatchObject({ access_token: 'new' });
+    const now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now + 601000);
+    try {
+      const next = oauth.startOAuth('u2', entry);
+      await callback('exchange_code=legacy');
+      await expect(next).resolves.toMatchObject({ access_token: 'legacy' });
+    } finally { clock.mockRestore(); }
+  });
+
   it.each(['fresh', 'unknown'] as const)('refreshes a rejected non-GitHub token with %s expiry when forced', async expiry => {
     const fetchMock = vi.fn<typeof fetch>(async () => new Response(JSON.stringify({
       code: 0, access_token: 'replacement', refresh_token: 'rotated', expires_in: 3600,
@@ -286,10 +335,10 @@ describe('features/connectors/oauth', () => {
     expect(entry).toBeTruthy();
 
     const first = oauth.startOAuth('u1', entry!);
-    const second = oauth.startOAuth('u1', entry!);
+    const second = oauth.startOAuth('u1', entry!, { attemptId: 'second' });
 
     await expect(first).rejects.toMatchObject({ code: 'superseded' });
-    await oauth.handleCallbackUrl('cogseed://connectors/oauth/callback?status=cancelled');
+    await oauth.handleCallbackUrl('cogseed://connectors/oauth/callback?attempt_id=second&status=cancelled');
     await expect(second).rejects.toMatchObject({ code: 'user_cancelled' });
   });
 

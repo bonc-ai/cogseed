@@ -30,16 +30,24 @@ it('keeps standalone legacy callbacks readable without claiming final-delivery p
   const first = '---\nname: alpha\n---\nfirst body 中文';
   const second = '---\nname: beta\n---\nsecond body';
   fs.writeFileSync(file, first);
-  const callback = vi.fn(() => { fs.writeFileSync(file, second); });
+  const callback = vi.fn();
   const tools = createFileTools({ userId: uid, readOnlyExtraRoots: [skillRoot], onSkillInvoked: callback });
   const read = tools.find(t => t.name === 'read_file')!;
   const ctx = { workingDir: root } as any;
   const result = await read.execute({ path: file, charStart: 2, charEnd: 10 }, ctx);
   expect(result.isError).not.toBe(true);
   expect(callback).toHaveBeenNthCalledWith(1, 'skill-a', 'A.custom', 'read_file', undefined);
-  await read.execute({ path: file }, ctx);
+  callback.mockImplementationOnce(() => { fs.writeFileSync(file, second); });
+  // The callback may observe a read, but a source change before delivery
+  // invalidates the result. Only a fresh read can expose the new body.
+  const stale = await read.execute({ path: file }, ctx);
+  expect(stale).toMatchObject({ isError: true, content: expect.stringContaining('read proof input changed') });
   expect(callback).toHaveBeenNthCalledWith(2, 'skill-a', 'A.custom', 'read_file', undefined);
+  const fresh = await read.execute({ path: file }, ctx);
+  expect(fresh.isError).not.toBe(true);
+  expect(fresh.content).toContain('second body');
+  expect(callback).toHaveBeenNthCalledWith(3, 'skill-a', 'A.custom', 'read_file', undefined);
   fs.rmSync(file);
-  await read.execute({ path: file }, ctx);
-  expect(callback).toHaveBeenCalledTimes(2);
+  expect((await read.execute({ path: file }, ctx)).isError).toBe(true);
+  expect(callback).toHaveBeenCalledTimes(3);
 });

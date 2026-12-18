@@ -66,7 +66,6 @@ const _rendererFeatureManifest = Object.freeze({
   'personal-ontology': [
     { src: './modules/cognition/pages.js' },
     { src: './modules/cognition/cognition.js' },
-    { src: './modules/personal-context-review.js' },
     { src: './modules/personal-ontology.js' },
   ],
   'cognition-ontology': [

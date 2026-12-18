@@ -128,7 +128,8 @@ describe('recall candidate error codes', () => {
       judgment: 'Keep the staging database seeded before a demo run.',
     });
     expect(second.id).not.toBe(first.id);
-    expect(await codeOf(() => candidates.updateRecallCandidate('user-a', second.id, BASE)))
+    expect(await codeOf(() => candidates.updateRecallCandidate('user-a', second.id,
+      { ...BASE, sourceRefs: second.sourceRefs, evidenceRefs: second.evidenceRefs })))
       .toBe('recall_candidate_duplicate');
   });
 });

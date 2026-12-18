@@ -9,7 +9,7 @@ import * as path from 'node:path';
 
 import { userCloudRoot, userLocalRoot, userMetacognitionMigrationMarkerFile } from '../../paths';
 import { nowIso, safeId, writeTextAtomicSync } from '../../storage';
-import { readOntologyDocument } from './ontology/service';
+import { loadCognitionStoreSync } from '../cognition_kernel/store';
 
 export const METACOGNITION_MIGRATION_VERSION = 1;
 
@@ -68,7 +68,7 @@ function agentMetaFiles(uid: string): Array<{ agentId: string; file: string }> {
 }
 
 function requiredOntologyReady(uid: string): string[] {
-  const records = readOntologyDocument(uid).records;
+  const records = loadCognitionStoreSync(uid).ontology?.records ?? {};
   return REMOVALS.flatMap((rule) => {
     const record = records[rule.ontologyRecordId];
     return record?.kind === 'rule' && record.status === 'active'

@@ -16,19 +16,13 @@
 
 /* Each page keeps its own scroll owner and data flow. The shared wrapper only
  * owns the usable width, page inset, and outer whitespace. */
-.ui-resource-page :is(.ws-center, .auto-scroll, .connections-container),
-.ui-resource-page .skills-cognition-surface .skills-cognition-page {
+.ui-resource-page :is(.ws-center, .auto-scroll, .connections-container) {
   box-sizing: border-box;
   width: 100%;
   max-width: none;
   margin-inline: 0;
   padding: var(--space-6) var(--resource-page-inset) var(--space-7);
   background: var(--surface-card);
-}
-
-.ui-resource-page .skills-cognition-page > * {
-  width: 100%;
-  max-width: none;
 }
 
 /* Workspace already keeps a stable refresh/status slot. Use that slot as the
@@ -48,16 +42,7 @@
  * row. Their existing click, roving-focus, and IME behavior stays page-owned. */
 .ui-resource-page .connections-container { padding-top: var(--space-3); }
 
-.ui-resource-page .skills-cognition-surface .skills-cognition-tabs {
-  display: block;
-  min-height: 0;
-  padding: var(--space-3) var(--resource-page-inset) 0;
-  border: 0;
-  overflow: hidden;
-  background: var(--surface-card);
-}
-
-.ui-resource-page :is(.connections-tabs, .skills-cognition-tabs-row) {
+.ui-resource-page .connections-tabs {
   display: flex;
   align-items: center;
   width: 100%;
@@ -68,17 +53,6 @@
   border-bottom: 1px solid var(--line-subtle);
 }
 
-.ui-resource-page .skills-cognition-tab-group {
-  flex: 1 1 auto;
-  width: auto;
-  min-width: 0;
-  gap: var(--space-5);
-  overflow-x: auto;
-  overscroll-behavior-x: contain;
-  flex-wrap: nowrap;
-}
-
-.ui-resource-page .skills-cognition-surface .skills-cognition-tab,
 .ui-resource-page .connections-tab {
   flex: none;
   width: auto;
@@ -94,12 +68,12 @@
   white-space: nowrap;
 }
 
-.ui-resource-page :is(.skills-cognition-tab, .connections-tab):hover {
+.ui-resource-page .connections-tab:hover {
   background: transparent;
   color: var(--text-heading);
 }
 
-.ui-resource-page :is(.skills-cognition-tab, .connections-tab).is-active {
+.ui-resource-page .connections-tab.is-active {
   border-bottom-color: var(--color-accent);
   background: transparent;
   box-shadow: none;
@@ -107,16 +81,15 @@
   font-weight: var(--font-weight-medium);
 }
 
-.ui-resource-page :is(.skills-cognition-tab, .connections-tab).is-active::after { bottom: 0; }
+.ui-resource-page .connections-tab.is-active::after { bottom: 0; }
 
-.ui-resource-page :is(.skills-cognition-tab, .connections-tab):focus-visible {
+.ui-resource-page .connections-tab:focus-visible {
   outline: var(--focus-width) solid var(--color-accent);
   outline-offset: var(--focus-offset);
   box-shadow: 0 0 0 3px var(--color-focus-halo);
 }
 
 .ui-resource-page .connections-body { margin-top: var(--space-3); }
-.ui-resource-page .skills-cognition-surface .skills-cognition-page { padding-top: var(--space-3); }
 
 /* Capability subpages use the Skill library as their composition baseline:
  * one compact toolbar, 16px before content, and no repeated page title. */
@@ -169,24 +142,8 @@
   color: var(--text-secondary);
 }
 
-.ui-resource-page .connections-tools-shell { position: relative; }
-
-/* At desktop widths the MCP view switcher and the active view actions share
- * the same toolbar row, matching Agent/Skill rather than creating a loose
- * second header line. Narrow layouts keep the existing stacked flow. */
-@media (min-width: 761px) {
-  .ui-resource-page .connections-tools-view:not([hidden]) :is(
-    .connectors-page-header,
-    .plugins-page-header
-  ) {
-    position: absolute;
-    top: 0;
-    right: 0;
-    z-index: var(--z-raised);
-    margin: 0;
-  }
-}
-
+/* MCP and Plugins are peer panes. Keep their existing actions in normal
+ * toolbar flow; there is no nested switcher row to overlay anymore. */
 .ui-resource-page .touchpoint-connections-view { gap: 0; }
 .ui-resource-page .touchpoint-settings-shell.is-connections-view .touchpoint-connections-view { padding: 0; }
 

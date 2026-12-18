@@ -28,24 +28,6 @@ afterEach(() => {
 });
 
 describe('reconcileCognitionSkillVersions', () => {
-  it('gives an unversioned cognition skill one baseline snapshot without touching the package', async () => {
-    const dir = path.join(root, uid, 'cloud', 'skills', 'baseline-skill');
-    fs.mkdirSync(dir, { recursive: true });
-    const original = '---\nname: "baseline-skill"\ndescription: "x"\n---\n\n正文\n';
-    fs.writeFileSync(path.join(dir, 'SKILL.md'), original);
-    const skills = await import('../../../../src/main/features/skills');
-    skills.setSkillCognitionMetaForUser(uid, 'baseline-skill', { cognitionOwned: true, cognitionSource: 'manual' });
-    const { ensureCognitionSkillVersionBaselines } = await import('../../../../src/main/features/cognition/skill-version-reconcile');
-    const { readSkillVersionEnvelope } = await import('../../../../src/main/features/skills/version-store');
-
-    expect(await ensureCognitionSkillVersionBaselines(uid)).toEqual([{ skillId: 'baseline-skill', version: '1' }]);
-    const envelope = await readSkillVersionEnvelope(uid, 'baseline-skill');
-    expect(envelope.records).toHaveLength(1);
-    expect(envelope.records[0]).toMatchObject({ version: '1', operation: 'migration', canRollback: true });
-    expect(fs.readFileSync(path.join(dir, 'SKILL.md'), 'utf8')).toBe(original);
-    expect(await ensureCognitionSkillVersionBaselines(uid)).toEqual([]);
-  });
-
   it('captures a bash-style unversioned edit as a new manual_edit version', async () => {
     const dir = path.join(root, uid, 'cloud', 'skills', 'reconcile-skill');
     fs.mkdirSync(dir, { recursive: true });

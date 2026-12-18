@@ -72,20 +72,16 @@ describe('governance inbox anti-drift guards (specs/010 T038)', () => {
     expect(adapterSource).not.toContain('acknowledgedEscalations');
   });
 
-  it('④ 模型工具名集合保持已登记的79件，治理动作不是模型工具', async () => {
-    // 从 catalog 常量派生（不抄名单——012 的 tag-ranking-guard 另有全量冻结）。
+  it('④ 认知工具按名称登记，用户治理动作不得注册成模型工具', async () => {
     const { TOOL_CATALOG } = await import('../../../../src/main/model/core-agent/tool-catalog');
     const names = TOOL_CATALOG.map((tool) => tool.name);
-    // 2026-10-13：保留已有对象管理和只读工具，移除四个对话即时形成工具。
-    // 2026-10-27：后台运行查看（background_list/output/stop）已登记，保持集合冻结。
-    // 2026-10-27 develop 合并：会议转写纠错词表 4 件（transcript_glossary_*）、
-    // 本体图只读/投影/列表 3 件（ontology_graph_read / ontology_projection_apply /
-    // list_ontology_graph）随 develop 登记，集合 81 → 88；全量名字冻结见
-    // tag-ranking-guard ⑥。旧资产检索与采用报告工具退役后为 79 件。
-    // 2026-11 新增 4 件已随各自 PR 登记：edit_cognition_skill（d10a6cf5）、
-    // read_cognition_status（ced40ad3）、propose_skill_tree_update（c276ca5d）、
-    // kb_context（a0a91d1e）；旧资产工具退役后净额 → 80 件。
-    expect(names.length).toBe(80);
+    // 其他领域增删由 tool-catalog 的注册一致性测试覆盖。
+    expect(TOOL_CATALOG.filter(tool => tool.group === 'recall').map(tool => tool.name).sort()).toEqual([
+      'cognition_ontology_query', 'create_cognition', 'edit_cognition', 'edit_cognition_skill',
+      'list_ontology_graph', 'ontology_graph_read', 'ontology_projection_apply', 'ontology_query',
+      'personal_fields_check', 'personal_ontology_fields', 'propose_skill_tree_update',
+      'read_cognition_status', 'transcript_corrections_query',
+    ]);
     // 本 feature 的新动作名是**用户的界面动作**，不得注册成模型工具。
     for (const notTool of ['classify_ability_assets', 'set_rule_boundary', 'claim_conflict', 'propose_ability_asset']) {
       expect(names).not.toContain(notTool);

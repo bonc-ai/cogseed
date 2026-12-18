@@ -10,6 +10,7 @@ import {
 } from '../../paths';
 import { safeId, writeJson } from '../../storage';
 import { fileEditLock } from '../../util/locks';
+import { withAssistantLifecycleAdmission } from '../assistant_lifecycle/admission';
 import type { CreatorPresetManifestV1 } from './types';
 
 const IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9._+-]{0,127}$/;
@@ -378,7 +379,8 @@ export async function saveCreatorAgentBinding(
   assertUserId(userId);
   const binding = validateBinding(input, 'creator_agent_binding_invalid');
   const directory = userCreatorAgentBindingsDir(userId);
-  return fileEditLock(directory).runExclusive(async () => {
+  return withAssistantLifecycleAdmission(userId, binding.agentId, () =>
+    fileEditLock(directory).runExclusive(async () => {
     await assertCreatorAgentBindingPathSafe(userId, userCreatorAgentBindingFile(userId, binding.presetId), 'creator_agent_binding_invalid');
     const files = await listBindingFiles(userId);
     const current = files.find((entry) => entry.presetId === binding.presetId)
@@ -398,7 +400,7 @@ export async function saveCreatorAgentBinding(
     };
     await writeJson(userCreatorAgentBindingFile(userId, binding.presetId), next);
     return immutableBinding(binding);
-  });
+    }));
 }
 
 export async function readCreatorAgentBinding(

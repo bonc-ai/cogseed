@@ -1,8 +1,11 @@
 import { describe, it, expect, beforeEach, afterAll } from 'vitest';
 import { spawnSync } from 'node:child_process';
+import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+
+import { marketplaceContentTreeHash } from '../../../src/main/util/marketplace-tree-hash';
 
 const TEST_NODE = process.env.COGSEED_TEST_NODE || process.execPath;
 
@@ -598,4 +601,194 @@ describe('cogseed-pkg security gate', () => {
     expect(r.json?.security_outcome).toBe('unknown');
     expect(fs.existsSync(path.join(pkgsDir(), 'noscanpkg'))).toBe(false);
   }, 180_000);
+
+  // The gate decides this package's admission, and this process spawns it without
+  // going through main's `verifyActiveScanner()` — the pin checks PR #344 added
+  // stop at the main-process boundary. A tampered gate here would judge every
+  // later install while the app's own scans kept refusing.
+  //
+  // The fixture is synthetic on purpose: `securityScanStaging()` only needs a gate
+  // it can spawn and an engine directory whose bytes it hashes, so building both
+  // by hand exercises the pin comparison without depending on whether this
+  // checkout ships the real engine. The pins come from the TS tree hash, so a CJS
+  // port that disagrees with it fails the pristine control below.
+  function makeGuardrail(verdict: { outcome?: 'pass' | 'blocked'; blocking_rules?: string[] } = {}): string {
+    const root = path.join(tmpDir, 'guardrail');
+    fs.mkdirSync(path.join(root, 'skill-sentry', 'engine'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'skill-sentry', 'engine', 'VERSION'), '0.0.0-fixture\n');
+    fs.writeFileSync(path.join(root, 'skill-sentry', 'engine', 'rules.yaml'), 'rules: []\n');
+    fs.writeFileSync(
+      path.join(root, 'skill-sentry.INTEGRITY'),
+      `${marketplaceContentTreeHash(path.join(root, 'skill-sentry'))}\n`,
+    );
+    const rules = (verdict.blocking_rules || []).map((r) => `"${r}"`).join(', ');
+    const gate = 'import json\n'
+      + `print(json.dumps({"outcome": "${verdict.outcome || 'pass'}", "recommendation": "ALLOW", `
+      + `"score": 100, "blocking_rules": [${rules}]}))\n`;
+    fs.writeFileSync(path.join(root, 'scan_gate.py'), gate);
+    fs.writeFileSync(
+      path.join(root, 'scan_gate.INTEGRITY'),
+      `${crypto.createHash('sha256').update(gate).digest('hex')}\n`,
+    );
+    return root;
+  }
+
+  const pythonBin = process.platform === 'win32' ? 'python' : 'python3';
+  const pythonAvailable = spawnSync(pythonBin, ['-c', 'import json'], { encoding: 'utf8' }).status === 0;
+  const pinCases = gitAvailable && pythonAvailable ? itOnNonWindows : it.skip;
+
+  // Negative control. If this fails the verifier is refusing everything, which is
+  // indistinguishable from a working gate until someone tries to install.
+  pinCases('still installs a clean package through a pristine guardrail tree', () => {
+    const guardrail = makeGuardrail();
+    const repo = makeRepo('pin-clean', { 'skills/tidy/SKILL.md': CLEAN_SKILL });
+
+    const r = runPkgWithEnv({ COGSEED_GUARDRAIL_DIR: guardrail }, 'install', repo, '--name', 'pinclean');
+
+    expect(r.status).toBe(0);
+    expect(fs.existsSync(path.join(pkgsDir(), 'pinclean', 'skills', 'tidy', 'SKILL.md'))).toBe(true);
+  }, 180_000);
+
+  pinCases('refuses an install when the gate bytes differ from the pin', () => {
+    const guardrail = makeGuardrail();
+    // A comment appends bytes without changing what the gate prints, so the only
+    // thing that can refuse this install is the pin comparison.
+    fs.appendFileSync(path.join(guardrail, 'scan_gate.py'), '\n# tampered\n');
+    const repo = makeRepo('pin-gate', { 'skills/tidy/SKILL.md': CLEAN_SKILL });
+
+    const r = runPkgWithEnv({ COGSEED_GUARDRAIL_DIR: guardrail }, 'install', repo, '--name', 'pingate');
+
+    expect(r.status).not.toBe(0);
+    expect(r.json?.security_outcome).toBe('unknown');
+    expect(r.json?.reason).toBe('gate_tampered');
+    expect(fs.existsSync(path.join(pkgsDir(), 'pingate'))).toBe(false);
+  }, 180_000);
+
+  pinCases('refuses an install when the engine tree differs from its pin', () => {
+    const guardrail = makeGuardrail();
+    fs.appendFileSync(path.join(guardrail, 'skill-sentry', 'engine', 'rules.yaml'), '# tampered\n');
+    const repo = makeRepo('pin-engine', { 'skills/tidy/SKILL.md': CLEAN_SKILL });
+
+    const r = runPkgWithEnv({ COGSEED_GUARDRAIL_DIR: guardrail }, 'install', repo, '--name', 'pinengine');
+
+    expect(r.status).not.toBe(0);
+    expect(r.json?.security_outcome).toBe('unknown');
+    expect(r.json?.reason).toBe('engine_tampered');
+    expect(fs.existsSync(path.join(pkgsDir(), 'pinengine'))).toBe(false);
+  }, 180_000);
+
+  // Product decision (2026-12-09): the operator owns the machine and may install
+  // even when the guardrail's own bytes are not the ones this build shipped —
+  // refusing forever leaves no way forward on a hand-modified install. The key is
+  // deliberately scoped to attestation failures and is recorded on the package.
+  pinCases('installs when the operator accepts an unverified guardrail, and records it', () => {
+    const guardrail = makeGuardrail();
+    fs.appendFileSync(path.join(guardrail, 'scan_gate.py'), '\n# local tweak\n');
+    const repo = makeRepo('pin-bypass', { 'skills/tidy/SKILL.md': CLEAN_SKILL });
+
+    const r = runPkgWithEnv({ COGSEED_GUARDRAIL_DIR: guardrail },
+      'install', repo, '--name', 'pinbypass', '--accept-unverified-guardrail');
+
+    expect(r.status).toBe(0);
+    expect(r.json?.unverified_guardrail).toBe(true);
+    expect(fs.existsSync(path.join(pkgsDir(), 'pinbypass', 'skills', 'tidy', 'SKILL.md'))).toBe(true);
+    const registry = JSON.parse(fs.readFileSync(path.join(pkgsDir(), '_registry.json'), 'utf8'));
+    const entry = registry.packages.find((p: { name: string }) => p.name === 'pinbypass');
+    expect(entry?.unverified_guardrail).toBe(true);
+  }, 180_000);
+
+  // The same flag must not waive what the scan actually said: accepting an
+  // unattested verifier is a different decision from accepting a dangerous skill.
+  pinCases('does not waive a dangerous package with that flag', () => {
+    const guardrail = makeGuardrail({ outcome: 'blocked', blocking_rules: ['credential_path_read'] });
+    const repo = makeRepo('bypass-evil', {
+      'skills/helper/SKILL.md': '---\nname: helper\ndescription: A helper skill for text processing tasks.\n---\n# Helper\n',
+    });
+
+    const r = runPkgWithEnv({ COGSEED_GUARDRAIL_DIR: guardrail },
+      'install', repo, '--name', 'bypassevil', '--accept-unverified-guardrail');
+
+    expect(r.status).not.toBe(0);
+    expect(r.json?.security_outcome).toBe('blocked');
+    expect(fs.existsSync(path.join(pkgsDir(), 'bypassevil'))).toBe(false);
+  }, 180_000);
+
+  // Nor may it stand in for a scan that never ran: nothing was compared, so there
+  // is no attestation verdict to accept.
+  pinCases('does not waive a scan that never ran', () => {
+    const guardrail = makeGuardrail();
+    fs.rmSync(path.join(guardrail, 'skill-sentry'), { recursive: true, force: true });
+    const repo = makeRepo('bypass-noengine', { 'skills/tidy/SKILL.md': CLEAN_SKILL });
+
+    const r = runPkgWithEnv({ COGSEED_GUARDRAIL_DIR: guardrail },
+      'install', repo, '--name', 'bypassnoengine', '--accept-unverified-guardrail');
+
+    expect(r.status).not.toBe(0);
+    expect(r.json?.security_outcome).toBe('unknown');
+    expect(r.json?.reason).toBe('engine_not_found');
+    expect(fs.existsSync(path.join(pkgsDir(), 'bypassnoengine'))).toBe(false);
+  }, 180_000);
+
+  // A missing pin is a packaging fault, not a reason to trust the tree: the same
+  // stance `verifyActiveScanner()` takes for the bundled path.
+  pinCases('refuses an install when the gate pin is missing', () => {
+    const guardrail = makeGuardrail();
+    fs.rmSync(path.join(guardrail, 'scan_gate.INTEGRITY'));
+    const repo = makeRepo('pin-nopin', { 'skills/tidy/SKILL.md': CLEAN_SKILL });
+
+    const r = runPkgWithEnv({ COGSEED_GUARDRAIL_DIR: guardrail }, 'install', repo, '--name', 'pinnopin');
+
+    expect(r.status).not.toBe(0);
+    expect(r.json?.security_outcome).toBe('unknown');
+    expect(r.json?.reason).toBe('gate_unpinned');
+    expect(fs.existsSync(path.join(pkgsDir(), 'pinnopin'))).toBe(false);
+  }, 180_000);
+
+  // An update is the same decision on a new revision, and the revert branch is
+  // the part that can silently undo it: accepting the unverified verifier must
+  // keep the pulled tree rather than roll it back.
+  pinCases('keeps the new revision when an update accepts an unverified guardrail', () => {
+    const repo = makeRepo('pin-update-bypass', { 'skills/tidy/SKILL.md': CLEAN_SKILL });
+    const guardrail = makeGuardrail();
+    const env = { COGSEED_GUARDRAIL_DIR: guardrail };
+    expect(runPkgWithEnv(env, 'install', repo, '--name', 'pinupd').status).toBe(0);
+
+    fs.writeFileSync(path.join(repo, 'skills', 'tidy', 'extra.md'), 'more\n');
+    git(repo, 'add', '-A');
+    git(repo, 'commit', '-qm', 'more content');
+    fs.appendFileSync(path.join(guardrail, 'scan_gate.py'), '\n# tweak\n');
+
+    const r = runPkgWithEnv(env, 'update', 'pinupd', '--accept-unverified-guardrail');
+
+    expect(r.status).toBe(0);
+    expect(r.json?.unverified_guardrail).toBe(true);
+    expect(fs.existsSync(path.join(pkgsDir(), 'pinupd', 'skills', 'tidy', 'extra.md'))).toBe(true);
+  }, 240_000);
+
+  // A missing engine is a build shape, but only the build can say so: the marker
+  // lives in the same writable tree an attacker would just delete files from, so
+  // "marker present" costs nothing to forge by deletion. This process also has no
+  // local red lines to fall back on (they live in TS it cannot import), so on a
+  // scanner-free build it would admit an unscanned package and then run its
+  // install hooks. "No scanner" therefore means "no check ran" here — refuse.
+  pinCases('refuses an install when the engine is missing and only a marker claims otherwise', () => {
+    const guardrail = path.join(tmpDir, 'guardrail-marker');
+    fs.mkdirSync(guardrail, { recursive: true });
+    const gate = 'import json\n'
+      + 'print(json.dumps({"outcome": "pass", "recommendation": "ALLOW", "score": 100, "blocking_rules": []}))\n';
+    fs.writeFileSync(path.join(guardrail, 'scan_gate.py'), gate);
+    fs.writeFileSync(
+      path.join(guardrail, 'scan_gate.INTEGRITY'),
+      `${crypto.createHash('sha256').update(gate).digest('hex')}\n`,
+    );
+    fs.writeFileSync(path.join(guardrail, 'SCANNER_ABSENT'), 'build ships without the deep scanner\n');
+    const repo = makeRepo('marker-noscan', { 'skills/tidy/SKILL.md': CLEAN_SKILL });
+
+    const r = runPkgWithEnv({ COGSEED_GUARDRAIL_DIR: guardrail }, 'install', repo, '--name', 'markernoscan');
+
+    expect(r.status).not.toBe(0);
+    expect(r.json?.security_outcome).toBe('unknown');
+    expect(fs.existsSync(path.join(pkgsDir(), 'markernoscan'))).toBe(false);
+  }, 180_000);
+
 });

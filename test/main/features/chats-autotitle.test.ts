@@ -105,3 +105,17 @@ describe('autoTitle — set B (must NOT over-strip / must NOT crash)', () => {
     expect(autoTitle('检查 httpsx://cogseed.ai 的内容')).toBe('检查 httpsx://cogseed');
   });
 });
+
+// Former optimistic sidebar fixtures which are not already covered above.
+// Main owns both generation and persistence; pin observable titles.
+it.each([
+  ['Please review this PR', 'review this PR'],
+  ['I want to refactor the auth flow', 'refactor the auth flow'],
+  ['帮我写一段 TypeScript 来解析 csv，谢谢', '写一段 TypeScript 来解析 csv'],
+  ['这是一个很长的对话标题，应该会被三十字符的上限截断到刚好显示', '这是一个很长的对话标题'],
+  ['AI，怎么样', 'AI，怎么样'],
+  ['请帮我看下' + '甲'.repeat(30), '甲'.repeat(30)],
+  ['请帮我看下' + '甲'.repeat(30) + '乙', '甲'.repeat(30) + '…'],
+])('derives the title for %s', (input, expected) => {
+  expect(autoTitle(input)).toBe(expected);
+});

@@ -307,6 +307,31 @@ describe('spaces › CRUD', () => {
     expect(updated.space.system_name_key).toBeUndefined();
   });
 
+  it('updates project and resource selections atomically while preserving unrelated additions', async () => {
+    const spaces = await loadSpaces();
+    const created = await spaces.createSpace(TEST_UID, { name: 'Project settings', extra_skills: ['old-skill'] });
+    if (!created.ok) throw new Error('workspace fixture could not be created');
+    const sid = created.space.space_id;
+    const project = fs.mkdtempSync(path.join(os.tmpdir(), 'cogseed-space-project-edit-'));
+    try {
+      await spaces.addSpaceResource(TEST_UID, sid, 'skill', 'concurrent-skill');
+      const edits = { name: 'Edited project', skillChanges: { add: ['new-skill'], remove: ['old-skill'] } };
+      await expect(spaces.updateSpace(TEST_UID, sid, { ...edits, projectDir: path.join(project, 'missing') }))
+        .resolves.toEqual({ ok: false, error: 'project_dir_not_found' });
+      expect(await spaces.getSpace(TEST_UID, sid)).toMatchObject({
+        name: 'Project settings', extra_skills: ['old-skill', 'concurrent-skill'],
+      });
+      await expect(spaces.updateSpace(TEST_UID, sid, { ...edits, projectDir: project })).resolves.toMatchObject({ ok: true });
+      expect(await spaces.getSpace(TEST_UID, sid)).toMatchObject({
+        name: 'Edited project', extra_skills: ['concurrent-skill', 'new-skill'], project_dir: fs.realpathSync(project),
+      });
+      await expect(spaces.updateSpace(TEST_UID, sid, { projectDir: null })).resolves.toMatchObject({ ok: true });
+      expect((await spaces.getSpace(TEST_UID, sid))?.project_dir).toBeUndefined();
+    } finally {
+      fs.rmSync(project, { recursive: true, force: true });
+    }
+  });
+
   it('rejects arbitrary system name keys instead of persisting them', async () => {
     const spaces = await loadSpaces();
     const created = await spaces.createSpace(TEST_UID, {

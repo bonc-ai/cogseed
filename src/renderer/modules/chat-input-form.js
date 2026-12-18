@@ -16,6 +16,9 @@
   // Cleared on successful submit, on reset, and whenever the form re-renders
   // as already-submitted (server-side values are authoritative then).
   const _formDrafts = new Map();
+  // A form's own repaint keeps the original mount's UI owner. Weak keys also
+  // let detached history bubbles disappear without retaining their DOM.
+  const _formComposerOwners = new WeakMap();
   function _draftKey(cid, formId) {
     return `${cid || ''}::${formId || ''}`;
   }
@@ -74,8 +77,12 @@
       ctrlWrap.appendChild(input);
       read = () => {
         if (field.type === 'number') {
-          const n = Number(input.value);
-          return Number.isFinite(n) ? n : (typeof field.default === 'number' ? field.default : 0);
+          // A cleared control is an unanswered field, never an implicit zero
+          // or a request to restore its original default.
+          const raw = input.value.trim();
+          if (!raw) return '';
+          const n = Number(raw);
+          return Number.isFinite(n) ? n : '';
         }
         return input.value;
       };
@@ -488,6 +495,8 @@
         if (empty) return { key: 'chat.form.required_file' };
       } else if (field.type === 'directory') {
         if (!String(value || '').trim()) return { key: 'chat.form.required_directory' };
+      } else if (field.type === 'number') {
+        if (typeof value !== 'number' || !Number.isFinite(value)) return { key: 'chat.form.required_text' };
       }
     }
     if (field.type === 'number' && typeof value === 'number') {
@@ -545,6 +554,7 @@
   // opts:
   //   readonly?: boolean
   //   cid?: string                                 — required for file fields (upload target)
+  //   submitRetry?: { encoded, values, attachments } — transient confirmed ordinary send retry
   //   onSubmit(encodedText, values, attachments)   — attachments = uploaded filenames
   //
   // Submitted/readonly forms render *the same* widget — same fields, same
@@ -555,7 +565,21 @@
   function renderChatInputForm(container, message, opts = {}) {
     if (!message || !message.form || !Array.isArray(message.form.fields)) return;
     const form = message.form;
+    const composer = window.composerDraftState;
+    const canBind = typeof currentCid !== 'undefined' && opts.cid === currentCid && (!form.submitted || form.continuation_pending);
+    if (!_formComposerOwners.has(container)) {
+      _formComposerOwners.set(container, null);
+      if (canBind) {
+        // Canonical history already chose its newest pending form. Loading an
+        // older page may create new DOM, but cannot choose a new composer owner.
+        if (opts.acquireComposerBinding !== false) composer?.bindMessage('conversation', message);
+        _formComposerOwners.set(container, composer?.captureMessage('conversation', message) || null);
+      }
+    } else if (canBind) {
+      composer?.bindMessage('conversation', message, _formComposerOwners.get(container));
+    }
     const submitted = !!(opts.readonly || form.submitted);
+    container.dataset.formContinuationPending = form.submitted && form.continuation_pending === true ? '1' : '0';
 
     // Draft hydration: an unsubmitted form re-rendered after a tab switch
     // pulls the user's in-progress values out of `_formDrafts` so they
@@ -579,8 +603,8 @@
     const fieldCtx = {
       cid: opts.cid,
       onChange: () => {
-        _refreshSubmitState();
         if (submitted) return;
+        _refreshSubmitState();
         const snap = {};
         for (const f of fields) {
           try { snap[f.field.id] = f.read(); } catch (_) { /* skip */ }
@@ -618,6 +642,53 @@
         ? t('chat.form.submitted_at', { time: at })
         : t('chat.form.submitted_no_time');
       container.appendChild(stamp);
+      const retry = opts.submitRetry;
+      if (form.submitted && (form.continuation_pending === true || retry) && typeof opts.onSubmit === 'function') {
+        const actions = document.createElement('div');
+        actions.className = 'form-actions';
+        const actionKey = retry ? 'chat.form.submit' : 'common.continue';
+        actions.innerHTML = uiButton({ label: t(actionKey), role: 'primary', size: 'sm', attrs: { 'data-i18n': actionKey } });
+        const button = actions.firstElementChild;
+        const error = document.createElement('div');
+        error.className = 'form-error';
+        if (opts.submitError) {
+          error.__formI18nMessage = { key: 'chat.form.submit_failed' };
+          error.textContent = t('chat.form.submit_failed');
+        }
+        container.appendChild(error);
+        container.appendChild(actions);
+        button.addEventListener('click', async () => {
+          if (button.disabled) return;
+          button.disabled = true;
+          button.setAttribute('aria-busy', 'true');
+          error.textContent = '';
+          error.__formI18nMessage = null;
+          const attachments = [];
+          for (const field of form.fields) {
+            if (field.type !== 'file') continue;
+            const value = form.values && form.values[field.id];
+            if (Array.isArray(value)) attachments.push(...value.filter(x => typeof x === 'string' && x));
+            else if (typeof value === 'string' && value) attachments.push(value);
+          }
+          try {
+            await opts.onSubmit(retry ? retry.encoded : '', retry ? retry.values : form.values,
+              retry ? retry.attachments : Array.from(new Set(attachments)));
+            if (message.form.submitted && message.form.continuation_pending !== true) {
+              container.innerHTML = '';
+              renderChatInputForm(container, message, { ...opts, submitRetry: null });
+            }
+          } catch (_) {
+            if (!retry && message.form.submitted && message.form.continuation_pending !== true) {
+              container.innerHTML = '';
+              renderChatInputForm(container, message, opts);
+              return;
+            }
+            button.disabled = false;
+            error.__formI18nMessage = { key: 'chat.form.submit_failed' };
+            error.textContent = t('chat.form.submit_failed');
+          } finally { button.removeAttribute('aria-busy'); }
+        });
+      }
       return;
     }
 
@@ -700,7 +771,8 @@
     // one onSubmit call, identical rollback on failure. `skip` bypasses the
     // required-field gate and tags the payload so the receiving agent can tell
     // "user declined" apart from "user answered blank".
-    function _dispatch(skip) {
+    async function _dispatch(skip) {
+      if (submitBtn.dataset.locked) return;
       errEl.textContent = '';
       errEl.__formI18nMessage = null;
       errEl.__formValidationErrors = null;
@@ -731,14 +803,23 @@
       // De-dupe attachment names (a file dropped into both the form and the
       // composer would otherwise appear twice on the user message).
       const dedupAttachments = Array.from(new Set(attachmentNames));
+      // Once the host confirms, retries must use this payload rather than
+      // collecting controls again. Keep it local: history/reopen never dispatches.
+      const submitRetry = { encoded, values: JSON.parse(JSON.stringify(values)), attachments: dedupAttachments };
       try {
-        opts.onSubmit && opts.onSubmit(encoded, values, dedupAttachments);
+        if (opts.onSubmit) await opts.onSubmit(encoded, values, dedupAttachments);
         // Submission left our hands; once the bubble re-renders as
         // submitted the draft is moot anyway, but drop it now so a fast
         // tab switch before the re-render arrives doesn't re-hydrate the
         // already-sent values into a stale form.
         _formDrafts.delete(draftKey);
       } catch (err) {
+        if (message.form.submitted) {
+          container.innerHTML = '';
+          renderChatInputForm(container, message, { ...opts, submitError: true,
+            submitRetry: message.form.continuation_pending ? null : submitRetry });
+          return;
+        }
         _setLocked(false);
         if (err && err.message) {
           errEl.__formI18nMessage = null;

@@ -51,7 +51,7 @@ describe('详情里的「使用」与示例', () => {
     expect(view.installed).toBe(true);
     handlers.use();
     handlers.sendExample('帮我写周报');
-    expect(calls.slice(1).map((c) => c.use)).toEqual([['p1', 'agent_card'], ['p1', 'agent_card', '帮我写周报']]);
+    expect(calls.slice(1).map((c) => c.use)).toEqual([['p1'], ['p1', '帮我写周报']]);
   });
 
   it('未安装：示例先安装，装好后才带着示例进入新任务', async () => {
@@ -68,7 +68,7 @@ describe('详情里的「使用」与示例', () => {
     ctx.closeCatalogPopup = () => { closed += 1; };
     expect(await calls[0].handlers.sendExample('试一下')).toBe(true);
     expect(closed).toBe(1);
-    expect(calls[1].use).toEqual(['p2', 'agent_card', '试一下']);
+    expect(calls[1].use).toEqual(['p2', '试一下']);
   });
 
   it('未安装且安装失败：不进入任务', async () => {

@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { activateUser } from '../../../../src/main/features/users';
 import * as bp from '../../../../src/main/model/core-agent/bash-permissions';
 
 // Capture the `bash:permission` push so we can answer it the way the renderer
@@ -6,6 +7,7 @@ import * as bp from '../../../../src/main/model/core-agent/bash-permissions';
 let pushed: Array<{ channel: string; payload: any }> = [];
 
 beforeEach(() => {
+  activateUser('u1');
   pushed = [];
   bp._resetForTest();
   bp._setBroadcastForTest((channel, payload) => { pushed.push({ channel, payload }); });
@@ -26,6 +28,32 @@ function ask(over: Partial<Parameters<typeof bp.requestBashDecision>[0]> = {}) {
 }
 
 describe('bash-permissions', () => {
+  it('refuses another account and invalidates grants and pending changes across A → B → A', async () => {
+    for (const permissionMode of ['ask', 'full', 'auto_approve'] as const) {
+      expect(await ask({ uid: 'u2', permissionMode })).toBe('deny');
+    }
+    expect(pushed).toHaveLength(0);
+    const once = ask();
+    expect(bp.respond(pushed[0].payload.request_id, 'allow_run')).toBe(true);
+    expect(await once).toBe('allow_run');
+    const stale = ask({ cid: 'other' });
+    const write = vi.fn(() => ({ mode: 'all_files_auto', mode_changed: true } as const));
+    activateUser('u2');
+    expect(await stale).toBe('deny');
+    expect(pushed[2]).toEqual({ channel: 'bash:permission-closed', payload: { request_id: pushed[1].payload.request_id, cid: 'other' } });
+    activateUser('u1');
+    expect(bp.respond(pushed[1].payload.request_id, 'allow_once', write)).toBe(false);
+    expect(await stale).toBe('deny');
+    expect(write).not.toHaveBeenCalled();
+    const renewed = ask();
+    expect(pushed).toHaveLength(4);
+    const id = pushed[3].payload.request_id;
+    expect(bp.respond(id, 'allow_run', () => { throw new Error('read only'); })).toBe(false);
+    expect(bp.respond(id, 'allow_run', write)).toBe(false);
+    expect(write).not.toHaveBeenCalled();
+    expect(await renewed).toBe('deny');
+  });
+
   it('pushes a request and resolves with the user verdict (allow_once)', async () => {
     const p = ask();
     expect(pushed).toHaveLength(1);

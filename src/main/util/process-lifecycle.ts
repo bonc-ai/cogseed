@@ -50,6 +50,8 @@ export interface ProcessLifecycleOptions {
   graceMs?: number;
   /** How long to wait for close after the forced signal. */
   forceWaitMs?: number;
+  /** Maximum wait for the read-only Windows normal-exit proof (defaults to forceWaitMs). */
+  normalProofTimeoutMs?: number;
 }
 
 export interface ProcessSettlement {
@@ -193,13 +195,24 @@ export function observeProcess(options: ProcessLifecycleOptions): Promise<Proces
         normalVerificationStarted = true;
         // Never signal an exited / possibly reused root PID to compensate for a
         // failed normal proof. Quarantine and report the unavailable evidence.
-        normalProofTimer = later(() => finish('exit', 'failed', 'normal_exit_tree_unverified'), forceWaitMs);
-        Promise.resolve().then(() => options.verifyNormalExit?.() ?? false).then((proved) => {
-          if (settled || stopReason !== null) return;
-          finish('exit', proved ? 'not_needed' : 'failed', proved ? 'normal_exit_cim_snapshot' : 'normal_exit_tree_unverified');
-        }, () => {
-          if (!settled && stopReason === null) finish('exit', 'failed', 'normal_exit_tree_unverified');
-        });
+        normalProofTimer = later(() => finish('exit', 'failed', 'normal_exit_tree_unverified'), options.normalProofTimeoutMs ?? forceWaitMs);
+        const verifyNormalCompletion = (): void => {
+          Promise.resolve().then(() => options.verifyNormalExit?.() ?? false).then((proved) => {
+            if (settled || stopReason !== null) return;
+            if (proved) {
+              finish('exit', 'not_needed', 'normal_exit_cim_snapshot');
+              return;
+            }
+            // A just-exited root or a short-lived console helper can still
+            // appear in an early CIM snapshot on Windows. Re-read until the
+            // normal-proof deadline; this read-only proof never signals the
+            // exited (possibly reused) PID. The deadline timer settles failure.
+            later(verifyNormalCompletion, Math.min(50, Math.max(1, forceWaitMs / 4)));
+          }, () => {
+            if (!settled && stopReason === null) finish('exit', 'failed', 'normal_exit_tree_unverified');
+          });
+        };
+        verifyNormalCompletion();
         return;
       }
       // close only proves pipe closure, not that detached descendants stopped.

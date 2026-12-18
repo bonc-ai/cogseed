@@ -1,0 +1,378 @@
+/* ── 我的认知树：水彩植物美学分层交互舞台（根部→审批 / 树干枝干→本体 / 树叶→认知技能） ── */
+
+.cognition-tree-page.cognition-workspace-view {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.cognition-tree-stage {
+  position: relative;
+  flex: 1 1 auto;
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  min-height: calc(100vh - 140px);
+  gap: var(--space-3);
+  padding: var(--space-5);
+  border: 1px solid var(--bot-line);
+  border-radius: var(--radius-card, 12px);
+  background: radial-gradient(
+    ellipse 76% 52% at 50% 44%,
+    color-mix(in srgb, var(--bot-brand-soft) 28%, var(--bot-surface)) 0%,
+    var(--bot-surface) 64%,
+    color-mix(in srgb, var(--ca-mound-top) 24%, var(--bot-surface)) 100%
+  );
+  box-shadow: var(--shadow-sm);
+  overflow: hidden;
+}
+
+.cognition-tree-stage.is-error {
+  grid-template-rows: auto;
+  place-items: center;
+}
+
+.cognition-tree-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3);
+  z-index: var(--z-raised);
+}
+
+.cognition-tree-heading {
+  display: grid;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.cognition-tree-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.cognition-tree-heading h2 {
+  margin: 0;
+  font-size: var(--font-size-6, 20px);
+  letter-spacing: var(--tracking-title, -0.01em);
+  color: var(--bot-ink);
+}
+
+.cognition-tree-stage-pill {
+  border-color: color-mix(in srgb, var(--color-accent) 32%, var(--bot-line));
+  background: var(--bot-brand-soft);
+  color: var(--color-accent);
+  font-weight: var(--font-weight-semibold, 600);
+}
+
+.cognition-tree-subtitle {
+  margin: 0;
+  color: var(--bot-muted);
+  font-size: var(--font-size-3, 13px);
+  line-height: 1.5;
+}
+
+/* ── 中央分层矢量树舞台 ── */
+
+.cognition-tree-canvas {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  min-height: 0;
+  padding: var(--space-2) var(--space-3);
+}
+
+.cognition-tree-tooltip {
+  min-height: 46px;
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  text-align: center;
+  padding: 6px 16px;
+  border-radius: var(--radius-card, 12px);
+  border: 1px solid transparent;
+  transition: background-color .18s ease, border-color .18s ease, box-shadow .18s ease;
+}
+
+.cognition-tree-tooltip.is-visible {
+  border-color: var(--bot-line);
+  background: color-mix(in srgb, var(--bot-surface) 92%, transparent);
+  box-shadow: var(--shadow-sm);
+}
+
+.cognition-tree-tooltip.is-visible.is-roots {
+  border-color: color-mix(in srgb, var(--color-warning) 42%, var(--bot-line));
+}
+
+.cognition-tree-tooltip.is-visible.is-trunk {
+  border-color: color-mix(in srgb, var(--ca-trunk-mid) 46%, var(--bot-line));
+}
+
+.cognition-tree-tooltip.is-visible.is-canopy {
+  border-color: color-mix(in srgb, var(--color-accent) 45%, var(--bot-line));
+}
+
+.cognition-tree-tooltip-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--font-size-3, 13px);
+  color: var(--bot-ink);
+}
+
+.cognition-tree-tooltip-head span {
+  padding: 1px 8px;
+  border-radius: var(--radius-pill, 999px);
+  background: var(--bot-subtle);
+  color: var(--bot-ink-2);
+  font-size: var(--font-size-1, 11px);
+  font-weight: var(--font-weight-semibold, 600);
+}
+
+.cognition-tree-tooltip p {
+  margin: 2px 0 0;
+  color: var(--bot-muted);
+  font-size: var(--font-size-2, 12px);
+}
+
+.cognition-tree-tooltip-idle {
+  opacity: 0.72;
+}
+
+.cognition-tree-svg-wrap {
+  width: min(560px, 100%);
+  display: grid;
+  place-items: center;
+}
+
+.ca-tree-svg {
+  width: 100%;
+  max-height: min(440px, 56vh);
+  height: auto;
+  overflow: visible;
+  user-select: none;
+  transition: opacity .2s ease;
+}
+
+.cognition-tree-stage.is-loading .ca-tree-svg {
+  opacity: 0.55;
+}
+
+.ca-tree-zone {
+  cursor: pointer;
+  outline: none;
+  transition: opacity .22s ease, transform .22s ease, filter .22s ease;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+.ca-tree-svg.has-hover .ca-tree-zone:not(.is-active) {
+  opacity: 0.42;
+}
+
+.ca-tree-zone.is-canopy.is-active,
+.ca-tree-zone.is-canopy:focus-visible {
+  opacity: 1;
+  filter: url(#caZoneGlow);
+  transform: translateY(-2px) scale(1.028);
+}
+
+.ca-tree-zone.is-trunk.is-active,
+.ca-tree-zone.is-trunk:focus-visible {
+  opacity: 1;
+  filter: url(#caTrunkGlow);
+  transform: scale(1.016);
+}
+
+.ca-tree-zone.is-roots.is-active,
+.ca-tree-zone.is-roots:focus-visible {
+  opacity: 1;
+  filter: url(#caRootsGlow);
+  transform: translateY(-1.5px) scale(1.012);
+}
+
+/* 根系养分呼吸微光：使用 fill-box + center 原地呼吸，绝不漂移出根区 */
+.ca-svg-nutrients circle {
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+.ca-svg-nutrients .ca-nutrient-halo {
+  fill: var(--color-warning);
+  opacity: 0.2;
+  animation: caNutrientHalo 2.8s ease-in-out infinite;
+}
+
+.ca-svg-nutrients .ca-nutrient-core {
+  fill: var(--color-warning);
+  opacity: 0.85;
+  animation: caNutrientCore 2.8s ease-in-out infinite;
+}
+
+.ca-svg-nutrients circle:nth-of-type(3),
+.ca-svg-nutrients circle:nth-of-type(4) {
+  animation-delay: .55s;
+}
+
+.ca-svg-nutrients circle:nth-of-type(5),
+.ca-svg-nutrients circle:nth-of-type(6) {
+  animation-delay: 1.1s;
+}
+
+.ca-svg-nutrients circle:nth-of-type(7),
+.ca-svg-nutrients circle:nth-of-type(8) {
+  animation-delay: 1.65s;
+}
+
+.ca-svg-nutrients circle:nth-of-type(9),
+.ca-svg-nutrients circle:nth-of-type(10) {
+  animation-delay: 2.15s;
+}
+
+@keyframes caNutrientHalo {
+  0%, 100% {
+    opacity: 0.12;
+    transform: scale(0.85);
+  }
+  50% {
+    opacity: 0.34;
+    transform: scale(1.22);
+  }
+}
+
+@keyframes caNutrientCore {
+  0%, 100% {
+    opacity: 0.55;
+    transform: scale(0.92);
+  }
+  50% {
+    opacity: 0.96;
+    transform: scale(1.14);
+  }
+}
+
+/* ── 底部极轻联动导引与运行总控入口 ── */
+
+.cognition-tree-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--bot-line);
+}
+
+.cognition-tree-guide {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.cognition-tree-guide-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-pill, 999px);
+  background: transparent;
+  color: var(--bot-muted);
+  font: inherit;
+  font-size: var(--font-size-2, 12px);
+  cursor: pointer;
+  transition: background-color .15s ease, color .15s ease, border-color .15s ease;
+}
+
+.cognition-tree-guide-item strong {
+  font-weight: var(--font-weight-semibold, 600);
+  font-variant-numeric: tabular-nums;
+  color: var(--bot-ink-2);
+}
+
+.cognition-tree-guide-item.has-pending strong {
+  padding: 0 6px;
+  border-radius: var(--radius-pill, 999px);
+  background: var(--color-warning-soft);
+  color: var(--color-warning-text);
+}
+
+.cognition-tree-guide-item:hover,
+.cognition-tree-guide-item.is-active {
+  border-color: var(--bot-line);
+  background: var(--bot-subtle);
+  color: var(--bot-ink);
+}
+
+.cognition-tree-guide-sep {
+  color: var(--bot-line);
+  user-select: none;
+}
+
+.cognition-tree-legend-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: var(--radius-pill, 999px);
+  flex: 0 0 auto;
+}
+
+.cognition-tree-legend-dot.is-roots {
+  background: var(--color-warning);
+}
+
+.cognition-tree-legend-dot.is-trunk {
+  background: var(--ca-trunk-mid);
+}
+
+.cognition-tree-legend-dot.is-crown {
+  background: var(--ca-leaf-mid-b);
+}
+
+.cognition-tree-control-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 12px;
+  border: 1px solid var(--bot-line);
+  border-radius: var(--radius-control, 8px);
+  background: var(--bot-subtle);
+  color: var(--bot-ink-2);
+  font: inherit;
+  font-size: var(--font-size-2, 12px);
+  font-weight: var(--font-weight-medium, 500);
+  cursor: pointer;
+  transition: border-color .15s ease, color .15s ease, background-color .15s ease;
+}
+
+.cognition-tree-control-link:hover {
+  border-color: color-mix(in srgb, var(--color-accent) 45%, var(--bot-line));
+  background: var(--bot-surface);
+  color: var(--bot-ink);
+}
+
+.cognition-tree-control-link.is-alert {
+  border-color: var(--color-danger-line);
+  background: var(--bot-danger-soft);
+  color: var(--bot-danger);
+}
+
+@container (max-width: 720px) {
+  .cognition-tree-stage {
+    min-height: 0;
+    padding: var(--space-4);
+  }
+
+  .cognition-tree-canvas {
+    padding: var(--space-1) 0;
+  }
+
+  .cognition-tree-foot {
+    justify-content: center;
+  }
+}

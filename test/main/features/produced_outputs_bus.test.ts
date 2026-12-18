@@ -125,3 +125,26 @@ describe('produced_outputs_bus', () => {
     }
   });
 });
+
+it('isolates the accepted version pairs from publisher changes and other observers', async () => {
+  const bus = await loadMod();
+  const file = EV.acceptedAbsPaths[0];
+  const sourceVersions = new Map([[file, '/snapshot/original'], ['/other', '/snapshot/unaccepted']]);
+  const change = bus.subscribeProducedOutputs(event => {
+    (event.sourceVersions as Map<string, string>).set(file, '/other');
+    sourceVersions.clear();
+  });
+  const read = vi.fn();
+  const stop = bus.subscribeProducedOutputs(read);
+  try {
+    bus.emitProducedOutputs({ ...EV, sourceVersions });
+    expect(read).toHaveBeenCalledTimes(1);
+    expect([...read.mock.calls[0][0].sourceVersions]).toEqual([[file, '/snapshot/original']]);
+    // A supplied but incomplete mapping must not become a legacy event.
+    bus.emitProducedOutputs({ ...EV, sourceVersions });
+    expect(read).toHaveBeenCalledTimes(1);
+  } finally {
+    change();
+    stop();
+  }
+});

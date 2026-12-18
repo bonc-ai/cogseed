@@ -60,6 +60,12 @@ module.exports = async function ensureRuntimeBeforePack(context) {
   const arch = normalizeArch(context && context.arch);
   const arches = arch === 'universal' ? ['x64', 'arm64'] : [arch];
 
+  const renderer = spawnSync(process.execPath, [path.join(pcRoot, 'scripts', 'build-bot-renderer.cjs')], {
+    cwd: pcRoot, stdio: 'inherit',
+  });
+  if (renderer.error) throw renderer.error;
+  if (renderer.status !== 0) throw new Error(`BOT renderer build failed with status ${renderer.status}`);
+
   for (const targetArch of arches) {
     const addon = spawnSync(process.execPath, [
       path.join(pcRoot, 'scripts', 'build-notification-permission-addon.cjs'),

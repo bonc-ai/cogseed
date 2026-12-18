@@ -23,6 +23,8 @@ import {
   executionMatchesHostRequest,
   observationIdFor,
   parseHostAcceptance,
+  validateAssertion,
+  type Assertion,
   type ExecutionForecast,
   type ExecutionInstance,
   type KnowledgeRef,
@@ -30,7 +32,6 @@ import {
   type SkillPin,
   type KstarExecutionOrigin,
 } from './execution-contract';
-import { validateForecastEnvelope } from './prediction-envelope';
 import { activateExecutionInstance, readExecutionInstance } from './execution-instance-store';
 import {
   appendObservation,
@@ -185,11 +186,66 @@ export interface SupersedeWithForecastInput {
  * redefine the goal. CAS on the current instance makes a concurrent supersede a
  * conflict instead of a silent switch.
  */
+const FORBIDDEN_FORECAST_FIELDS = new Set([
+  'taskId', 'runId', 'instanceId', 'traceId', 'forecastId', 'taskRevision', 'policyVersion',
+]);
+
+function validateSupersedeForecast(raw: unknown): {
+  status: 'accepted' | 'invalid';
+  code?: string;
+  forecast?: { assertions: Assertion[]; horizon: ExecutionForecast['horizon'] };
+} {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { status: 'invalid', code: 'not_an_object' };
+  }
+  const record = raw as Record<string, unknown>;
+  if (record.schemaVersion !== 1) return { status: 'invalid', code: 'unsupported_schema_version' };
+  for (const key of Object.keys(record)) {
+    if (FORBIDDEN_FORECAST_FIELDS.has(key)) return { status: 'invalid', code: 'identity_self_report' };
+    if (!['schemaVersion', 'expectedActions', 'assertions', 'horizon'].includes(key)) {
+      return { status: 'invalid', code: 'unknown_field' };
+    }
+  }
+  if (record.expectedActions !== undefined && !Array.isArray(record.expectedActions)) {
+    return { status: 'invalid', code: 'expected_actions_invalid' };
+  }
+  const assertions: Assertion[] = [];
+  if (record.assertions !== undefined) {
+    if (!Array.isArray(record.assertions) || record.assertions.length > 16) {
+      return { status: 'invalid', code: 'assertions_invalid' };
+    }
+    const seen = new Set<string>();
+    for (const item of record.assertions) {
+      const parsed = validateAssertion(item);
+      if (!parsed.ok || seen.has(parsed.value.id)) {
+        return { status: 'invalid', code: 'assertions_invalid' };
+      }
+      seen.add(parsed.value.id);
+      assertions.push(parsed.value);
+    }
+  }
+  const horizon = record.horizon as Record<string, unknown> | undefined;
+  if (
+    !horizon || typeof horizon !== 'object' || Array.isArray(horizon)
+    || !['action', 'milestone', 'task'].includes(String(horizon.kind))
+    || typeof horizon.ref !== 'string' || !horizon.ref.trim()
+  ) {
+    return { status: 'invalid', code: 'horizon_invalid' };
+  }
+  return {
+    status: 'accepted',
+    forecast: {
+      assertions,
+      horizon: { kind: horizon.kind as ExecutionForecast['horizon']['kind'], ref: horizon.ref },
+    },
+  };
+}
+
 export async function supersedeWithForecast(
   userId: string,
   input: SupersedeWithForecastInput,
 ): Promise<ExecutionInstance> {
-  const parsed = validateForecastEnvelope(input.forecast);
+  const parsed = validateSupersedeForecast(input.forecast);
   if (parsed.status !== 'accepted' || !parsed.forecast) {
     throw new Error(`forecast is not accepted: ${parsed.code ?? parsed.status}`);
   }
@@ -233,7 +289,6 @@ export interface InstanceObserver {
   readonly instance: ExecutionInstance;
   observeToolCall(call: { id: string; name?: string; at?: string }): Promise<void>;
   observeToolResult(result: { id: string; name?: string; isError?: boolean; execution?: ToolExecutionUnconfirmed; at?: string }): Promise<void>;
-  observeForecast(forecast: unknown): Promise<void>;
 }
 
 /**
@@ -327,32 +382,6 @@ export function createInstanceObserver(
           : { outcome: result.isError ? 'error' as const : 'ok' as const, receiptRef: `tool:${result.id}` }),
         toolName: result.name,
       }));
-    },
-    async observeForecast(forecast) {
-      try {
-        current = await supersedeWithForecast(userId, { current, forecast });
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        // A model-authored block that cannot form a valid instance (bad shape,
-        // or an id colliding with host acceptance) is an INVALID PREDICTION,
-        // not a broken binding: the run continues on the ordinary instance and
-        // simply has no frozen forecast. A model must not be able to stop a task
-        // by choosing a colliding id.
-        if (/not accepted|invalid execution instance|supersede conflict/i.test(message)) {
-          log.warn('forecast not bound to a new instance; continuing without it', {
-            instanceId: current.instanceId,
-            error: message,
-          });
-          return;
-        }
-        // A durable write/activation failure would leave actions running against
-        // an instance the host never activated: stop new side effects.
-        log.warn('forecast supersede failed', { instanceId: current.instanceId, error: message });
-        throw Object.assign(
-          new Error(`execution instance binding failed: ${message}`),
-          { code: INSTANCE_BINDING_FAILED, stopNewSideEffects: true },
-        );
-      }
     },
   };
 }

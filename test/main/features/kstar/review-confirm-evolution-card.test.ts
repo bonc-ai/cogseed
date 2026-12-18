@@ -85,6 +85,20 @@ describe('review confirmation creates an evolution card', () => {
     expect(await cards.readEvolutionCard(UID, cards.evolutionCardId(requirement.id))).toBeNull();
   });
 
+  it('upstream user skip preserves the inferred conclusion and reusable lesson', async () => {
+    const { episode, review } = await seed('cid-skip-preserve');
+    const closure = await import('../../../../src/main/features/kstar/task-closure');
+    const reviews = await import('../../../../src/main/features/kstar/review-service');
+    await closure.confirmKstarReview(UID, episode.id, { verdict: 'skip' });
+    const outcomes = await import('../../../../src/main/features/kstar/improvement-outcome');
+    await vi.waitFor(async () => expect(await outcomes.readKstarImprovementOutcome(UID, episode.id)).not.toBeNull());
+    expect(await reviews.readKstarReview(UID, episode.id)).toMatchObject({
+      reviewStatus: 'skipped', reviewState: 'unknown', needsConfirmation: false, inferenceMethod: 'user',
+      outcome: review.outcome, attribution: review.attribution, deltaR: review.deltaR, deltaA: review.deltaA,
+      confidence: review.confidence, lesson: review.lesson,
+    });
+  });
+
   it('keeps closure successful when card settling fails', async () => {
     const { requirement } = await seed('cid-failure');
     vi.doMock('../../../../src/main/features/kstar/evolution-card', () => ({

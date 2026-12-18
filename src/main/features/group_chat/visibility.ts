@@ -1,3 +1,4 @@
+import type { TaskLearningMetadata } from '../cogseed_backend/types';
 /**
  * Group-chat visibility — per-actor message slices.
  *
@@ -44,7 +45,7 @@ export interface RecallMessageCitation {
   projection_id: string;
   forecast_id?: string;
   match_score?: number;
-  match_method: 'semantic' | 'ontology' | 'semantic_ontology' | 'recency_fallback' | 'manual' | 'standing_preference';
+  match_method: 'semantic' | 'ontology' | 'semantic_ontology' | 'recency_fallback' | 'manual' | 'standing_preference' | 'skill_invoked';
   /** 两家归属：实时写入与历史补全同一口径。 */
   home?: 'ontology' | 'skill';
   home_label?: string;
@@ -146,7 +147,20 @@ export interface GroupMessageMetrics {
   model?: string;
 }
 
-export interface GroupMessage {
+export interface GroupMessage extends TaskLearningMetadata {
+  /** Local one-way P3394 origin. Not inferred from the peer's reply text. */
+  delegation_task_id?: string;
+  /** Host-only source facts captured during the original ordinary turn's
+   * preparation. Missing legacy/unknown scope is never reconstructed from the
+   * current conversation or model text. Native task sources use task ownership. */
+  source_scope?: {
+    version: 1;
+    assistant_id: string;
+    workspace_id: string | null;
+    project_id?: string;
+  };
+  /** Host projection identity for direct Runtime forms; never model authority. */
+  native_form_owner?: import('../cogseed_backend/native-form-record').DirectNativeFormOwner;
   terminal_status?: 'completed' | 'failed' | 'cancelled' | 'waiting_input';
   /** Stable per-message id (not jsonl line index). Used by visibility +
    * dedupe. */
@@ -190,6 +204,9 @@ export interface GroupMessage {
    *  模型配置。冻结在用户消息上，后续修改成员/配置不改变已提交运行的记录。 */
   member_snapshot?: {
     member_agent_ids: string[];
+    /** Host-derived primary owner for this personal-assistant collaboration. */
+    personal_bot_owner_id?: string;
+    personal_bot_root?: true;
     mention_agent_ids?: string[];
     /** 点名在正文出现的顺序：顺序依赖的方向依据（设计 §4.4）。 */
     mention_order?: string[];
@@ -271,10 +288,7 @@ export interface GroupMessage {
    *  session summary for the model (model_text) but is hidden from the user
    *  UI — the resume welcome panel replaces its display. */
   imported_seed?: boolean;
-  /** True on the commander welcome reply when the session's background
-   *  extraction is still running (B+ fast import). The renderer shows a
-   *  "正在提炼" placeholder panel and swaps in the real carry details when
-   *  the `sessionImport.events` stream reports `extraction_done`. */
+  /** Extraction was pending when this imported conversation was resumed. */
   welcome_pending?: boolean;
   /** Attachment filenames (only meaningful for user messages). */
   attachments?: string[];
@@ -293,12 +307,6 @@ export interface GroupMessage {
   /** Form widget payload — only on agent messages whose final text contained
    * a fenced agent-input-form block. */
   form?: import("./router").ChatFormPayload;
-  /** Host-owned reimbursement setup card. Its values are never persisted in
-   * the message: credentials travel directly from renderer to main IPC. */
-  expense_setup?: import("./router").ExpenseSetupCardPayload;
-  /** Host-owned reimbursement submission card for a current-conversation
-   * case. Main independently checks case readiness and shows confirmation. */
-  expense_submit?: import("./router").ExpenseSubmitCardPayload;
   /** Quick-created / quick-edited agent meta — populated when the commander's
    * final text contained one or more `<agent>` containers. One entry per
    * successfully applied container; failed applications are not recorded. */
@@ -330,6 +338,7 @@ export interface GroupMessage {
      * 持久化在消息体上——历史重渲染按此回放只读态，不得回退到可点。 */
     confirm_state?: 'pending' | 'confirmed' | 'cancelled' | 'failed';
     confirm_op?: string;
+  confirm_payload_hash?: string;
     confirmed_at?: string;
   }>;
   /** Durable receipt for an explicit user teaching interaction whose memory
@@ -353,6 +362,7 @@ export interface GroupMessage {
     id: string;
     summary: string;
     outcome: 'created' | 'already-confirmed' | 'pending-review' | 'merged' | 'fused-update-pending' | 'taught-pending-review' | 'ontology-saved' | 'ontology-pending';
+    mdRollback?: { ontologyId: string; targetVersion: number; appliedVersion: number };
   }>;
   /** Commander-requested marketplace installs. The model can search the
    * official marketplace and request a user decision, but the install only

@@ -124,7 +124,7 @@ describe('Task2C2 SPEC r1 S2 duplicate declarations', () => {
   });
   it.each([false, true])('persists every legacy colliding declaration and only binds distinguishable context (identical=%s)', async (identical) => {
     const actors = ['actor-a', 'actor-b']; await startActors(actors);
-    const receipts = await import('../../../../src/main/features/cognition/ontology/query-receipt');
+    const receipts = await import('../../../../src/main/features/cognition/ontology-shared/query-receipt');
     for (const [index, actor] of actors.entries()) await receipts.recordOntologyQueryReadReceipt(uid, `turn-${actor}`, [{ moduleId: 'mod-a', recordId: 'rule-a', recordVersion: index + 1, kind: 'rule', sourceKind: 'user' }]);
     const snapshots = await import('../../../../src/main/features/kstar/action-snapshot');
     const frozenAt = at(Date.now() + 1000);

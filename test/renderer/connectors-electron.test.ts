@@ -17,5 +17,4 @@ it.skipIf(process.platform === 'win32')('renders migrated connectors through rea
   expect(parsed.error, parsed.stack).toBeUndefined();
   expect(parsed.failed).toEqual([]);
   expect(parsed.passed).toBeGreaterThanOrEqual(10);
-  process.stdout.write(`Connector page assertions: ${parsed.passed} passed\n`);
 }, 70_000);

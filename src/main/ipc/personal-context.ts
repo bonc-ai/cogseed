@@ -6,8 +6,8 @@
  * provider, registry, storage, OAuth, candidates, or delivery services.
  */
 import { safeId } from '../storage';
-import * as application from '../features/personal_context/application';
-import * as manager from '../features/personal_context/manager';
+import * as application from '../features/personal_context/application/management';
+import * as manager from '../features/personal_context/management';
 import { parseResourceKey, RESOURCE_TYPES, type ExternalResource } from '../features/personal_context/contract';
 
 interface PersonalContextContext { userId: string }

@@ -36,7 +36,7 @@ export async function resolveRuntimeCapabilities(
     && session.actorRole === 'commander'
     && session.actorId === 'commander') {
     for (const capability of RUNTIME_CAPABILITIES) {
-      if (capability !== 'cogseed.workflow') capabilities.push(capability);
+      if (capability !== 'cogseed.workflow' && capability !== 'edu.write') capabilities.push(capability);
     }
   }
   // cogseed.workflow 与「是不是 Commander」无关：只有**协调者本身**才拿得到它。
@@ -47,5 +47,15 @@ export async function resolveRuntimeCapabilities(
   const coordinationId = `cogseed-coord-${task.taskId.slice('cogseed-task-'.length)}`;
   const coordination = await readCogSeedCoordination(userId, coordinationId).catch(() => null);
   if (coordination?.workflowRunId) capabilities.push('cogseed.workflow');
+  // EduSeed BOT 写工具：只授予当前账号已就绪的教育 BOT（持久化 task.agentId 必须
+  // 等于 approved BOT 的 agent id）。worker 自述/模型参数不参与推导。
+  if (task.agentId) {
+    try {
+      const { eduSeedReadyBotId } = await import('../eduseed_bot_lifecycle');
+      if (eduSeedReadyBotId(userId) === task.agentId) capabilities.push('edu.write');
+    } catch {
+      // 能力缺失只意味着工具不可见；不影响其他会话。
+    }
+  }
   return capabilities;
 }

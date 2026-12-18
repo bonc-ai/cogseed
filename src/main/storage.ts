@@ -11,6 +11,7 @@ import * as fs from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import * as path from 'node:path';
 import * as crypto from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { Mutex, type MutexInterface } from 'async-mutex';
 
 // ── Timestamps / IDs ─────────────────────────────────────────────────────
@@ -59,10 +60,11 @@ export async function readJson<T = Record<string, any>>(filePath: string, option
 }
 
 /** Synchronous variant — used in startup paths before the event loop is hot. */
-export function readJsonSync<T = Record<string, any>>(filePath: string): T {
+export function readJsonSync<T = Record<string, any>>(filePath: string, options: { strict?: boolean } = {}): T {
   try {
     return JSON.parse(fs.readFileSync(filePath, 'utf8')) as T;
-  } catch {
+  } catch (error) {
+    if (options.strict && (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     return {} as T;
   }
 }
@@ -228,9 +230,25 @@ export interface AtomicAppendResult<T = unknown> {
   msgIndex: number;
 }
 
+/** The record append was attempted; an I/O rejection cannot prove no bytes
+ * reached disk. Opt-in owning callers retain their recoverable prior stage. */
+export class AtomicAppendUncertainError extends Error {
+  constructor(readonly originalError: unknown) {
+    super('JSONL record append outcome uncertain');
+    this.name = 'AtomicAppendUncertainError';
+  }
+}
+
 /** Options for {@link appendJsonlAtomic}. */
 export interface AtomicAppendOptions {
   isCurrent?: () => boolean;
+  /** Optional owning proof after the canonical line-lock wait, before append. */
+  authorize?: () => Promise<void>;
+  /** Optional strict replay selector under this SAME line lock. Return an
+   * existing row index only after full identity/content validation; throw on
+   * conflicts/ambiguity. Undefined permits the first append. Both selection
+   * and append get exact locked readback, plus current owning authorization. */
+  findExisting?: (rows: readonly unknown[]) => number | undefined;
   /**
    * 防拼接（recall 版本流等只追加 JSONL 启用）：文件存在、非空且
    * 末字节不是换行（云同步冲突/崩溃截断出的撕裂半行）时，先补一个换行把
@@ -258,6 +276,33 @@ export async function appendJsonlAtomic<T>(
   const lock = _getLineLock(filePath);
   return lock.runExclusive(async () => {
     assertWriteCurrent(options.isCurrent);
+    // Opt-in replay reads never use the tolerant history decoder: a missing,
+    // malformed or conflicting readback cannot become successful authority.
+    const readReplayRows = async (): Promise<unknown[]> => {
+      let text: string;
+      try { text = await fsp.readFile(filePath, 'utf8'); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []; throw error; }
+      return text.split('\n').filter(line => line.trim()).map(line => JSON.parse(line));
+    };
+    const selectExisting = (rows: readonly unknown[]) => {
+      const index = options.findExisting!(rows);
+      if (index !== undefined && (!Number.isInteger(index) || index < 0 || index >= rows.length)) throw new Error('JSONL replay selector index invalid');
+      return index;
+    };
+    const verifyReplay = async (expected: unknown[], expectedIndex: number): Promise<AtomicAppendResult<T>> => {
+      const rows = await readReplayRows();
+      const index = selectExisting(rows);
+      await options.authorize?.(); assertWriteCurrent(options.isCurrent);
+      if (index !== expectedIndex || !isDeepStrictEqual(rows, expected)) throw new Error('JSONL replay readback conflict');
+      return { record: rows[expectedIndex] as T, msgIndex: expectedIndex };
+    };
+    let replayRows: unknown[] | undefined;
+    if (options.findExisting) {
+      await options.authorize?.();
+      replayRows = await readReplayRows();
+      const index = selectExisting(replayRows);
+      if (index !== undefined) return verifyReplay(replayRows, index);
+    }
     if (options.repairTornTail) {
       let size = 0;
       let lastByte = 0x0a;
@@ -283,14 +328,22 @@ export async function appendJsonlAtomic<T>(
         // 补的是换行不是内容行，行数缓存语义（非空行计数）不变。
       }
     }
-    let count = _lineCounts.get(filePath);
+    let count = replayRows ? replayRows.length : _lineCounts.get(filePath);
     if (count === undefined) {
       count = await _loadLineCount(filePath);
       _lineCounts.set(filePath, count);
     }
+    await options.authorize?.();
     assertWriteCurrent(options.isCurrent);
-    await fsp.appendFile(filePath, JSON.stringify(record) + '\n', 'utf8');
+    const encoded = JSON.stringify(record) + '\n';
+    try {
+      await fsp.appendFile(filePath, encoded, 'utf8');
+    } catch (error) {
+      if (options.authorize) throw new AtomicAppendUncertainError(error);
+      throw error;
+    }
     _lineCounts.set(filePath, count + 1);
+    if (options.findExisting) return verifyReplay([...replayRows!, record], count);
     return { record, msgIndex: count };
   });
 }
@@ -301,6 +354,7 @@ export async function appendJsonlByIdIdempotent<T extends { id: string }>(
   record: T,
   matches?: (current: T, incoming: T) => boolean,
   isCurrent?: () => boolean,
+  authorize?: () => Promise<void | (()=>void)>,
 ): Promise<{ inserted: boolean; record: T; msgIndex: number }> {
   await fsp.mkdir(path.dirname(filePath), { recursive: true });
   return _getLineLock(filePath).runExclusive(async () => {
@@ -315,11 +369,12 @@ export async function appendJsonlByIdIdempotent<T extends { id: string }>(
       catch { /* malformed historical line does not hide a valid append */ }
       if (current?.id === record.id) {
         if (matches && !matches(current, record)) throw new Error('stable message id conflict');
+        const fence=await authorize?.();if(typeof fence==='function')fence(); assertWriteCurrent(isCurrent);
         return { inserted: false, record: current, msgIndex: count };
       }
       count += 1;
     }
-    assertWriteCurrent(isCurrent);
+    const fence=await authorize?.();if(typeof fence==='function')fence(); assertWriteCurrent(isCurrent);
     await fsp.appendFile(filePath, JSON.stringify(record) + '\n', 'utf8');
     _lineCounts.set(filePath, count + 1);
     return { inserted: true, record, msgIndex: count };
@@ -394,9 +449,11 @@ export type RewriteJsonlResult<T> =
 export async function rewriteJsonlLine<T extends object>(
   filePath: string, msgIndex: number,
   mutate: (current: T) => T | null,
+  isCurrent?:()=>boolean,
 ): Promise<RewriteJsonlResult<T>> {
   const lock = _getLineLock(filePath);
   return lock.runExclusive<RewriteJsonlResult<T>>(async () => {
+    assertWriteCurrent(isCurrent);
     let text: string;
     try { text = await fsp.readFile(filePath, 'utf8'); }
     catch (err) { return { ok: false, error: `read failed: ${(err as Error).message}` }; }
@@ -425,7 +482,7 @@ export async function rewriteJsonlLine<T extends object>(
     const tmp = atomicTmpPath(filePath);
     await fsp.writeFile(tmp, out, 'utf8');
     try {
-      await renameWithRetry(tmp, filePath);
+      await renameWithRetry(tmp, filePath, isCurrent);
     } catch (err) {
       await fsp.rm(tmp, { force: true }).catch(() => {});
       throw err;
@@ -450,6 +507,7 @@ export type RewriteJsonlRecordsResult<T> =
 export async function rewriteJsonlRecords<T extends object>(
   filePath: string,
   mutate: (records: readonly T[]) => T[] | null,
+  authorize?: () => Promise<void>,
 ): Promise<RewriteJsonlRecordsResult<T>> {
   const lock = _getLineLock(filePath);
   return lock.runExclusive<RewriteJsonlRecordsResult<T>>(async () => {
@@ -477,6 +535,7 @@ export async function rewriteJsonlRecords<T extends object>(
     const tmp = atomicTmpPath(filePath);
     await fsp.writeFile(tmp, out, 'utf8');
     try {
+      await authorize?.();
       await renameWithRetry(tmp, filePath);
     } catch (err) {
       await fsp.rm(tmp, { force: true }).catch(() => {});
@@ -578,6 +637,8 @@ function _appendJsonlRecord<T>(out: T[], line: string): void {
 
 export interface JsonlPage<T> {
   records: T[];
+  /** Opt-in original line starts, aligned with records (never visible indexes). */
+  byteOffsets?: number[];
   /** Byte offset at which an older page ends; null means the file start. */
   nextCursor: number | null;
 }
@@ -599,7 +660,7 @@ export async function readJsonlPage<T = Record<string, any>>(
   filePath: string,
   limit = 200,
   before?: number | null,
-  options?: { strict?: boolean },
+  options?: { strict?: boolean; includeByteOffsets?: boolean },
 ): Promise<JsonlPage<T>> {
   const wanted = Math.max(1, Math.floor(Number(limit) || 1));
   let handle: fs.promises.FileHandle;
@@ -618,6 +679,7 @@ export async function readJsonlPage<T = Record<string, any>>(
       : size;
     let carry = Buffer.alloc(0);
     const newestFirst: T[] = [];
+    const offsets: number[] = [];
     let oldestRecordStart = -1;
 
     while (position > 0 && newestFirst.length < wanted) {
@@ -638,6 +700,7 @@ export async function readJsonlPage<T = Record<string, any>>(
         if (record !== undefined) {
           newestFirst.push(record);
           oldestRecordStart = position + i + 1;
+          if (options?.includeByteOffsets) offsets.push(oldestRecordStart);
         }
         end = i;
       }
@@ -651,16 +714,41 @@ export async function readJsonlPage<T = Record<string, any>>(
       if (record !== undefined) {
         newestFirst.push(record);
         oldestRecordStart = 0;
+        if (options?.includeByteOffsets) offsets.push(0);
       }
     }
 
     return {
       records: newestFirst.reverse(),
+      ...(options?.includeByteOffsets ? { byteOffsets: offsets.reverse() } : {}),
       nextCursor: oldestRecordStart > 0 ? oldestRecordStart : null,
     };
   } finally {
     await handle.close();
   }
+}
+
+export interface JsonlReadFrontier { bytes: number; sha256: string }
+
+/** Hash a fixed original prefix with bounded memory. Appends beyond bytes are
+ * intentionally ignored; truncation and prefix rewrites invalidate the reader.
+ * This never parses, repairs, copies or writes the JSONL source. */
+export async function readJsonlFrontier(file: string, bytes?: number): Promise<JsonlReadFrontier> {
+  const handle = await fsp.open(file, 'r');
+  try {
+    const size = (await handle.stat()).size;
+    const end = bytes === undefined ? size : bytes;
+    if (!Number.isSafeInteger(end) || end < 0 || end > size) throw new Error('JSONL source frontier changed');
+    const hash = crypto.createHash('sha256');
+    const buffer = Buffer.allocUnsafe(64 * 1024);
+    for (let offset = 0; offset < end;) {
+      const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, end - offset), offset);
+      if (!bytesRead) throw new Error('JSONL source frontier changed');
+      hash.update(buffer.subarray(0, bytesRead));
+      offset += bytesRead;
+    }
+    return { bytes: end, sha256: hash.digest('hex') };
+  } finally { await handle.close(); }
 }
 
 /**

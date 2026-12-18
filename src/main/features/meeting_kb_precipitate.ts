@@ -22,7 +22,7 @@
  *
  * uid 作用域说明：既有知识库原语（`createContextDir` / `copyContextEntryFromPath`）
  * 内部用 `getActiveUserId()` 解析个人库根 —— 这与既有 `kb_task_auto_archive` 的做法一致。
- * 空间库原语 `uploadSpaceFile(userId, spaceId, ...)` 显式收 uid。单用户桌面应用的既有约定，
+ * 空间库原语 `archiveSpaceFile(userId, spaceId, ...)` 显式收 uid。单用户桌面应用的既有约定，
  * 本模块不改变它（改变它属于独立重构，不在本规格范围）。
  */
 
@@ -32,6 +32,9 @@ import * as path from 'node:path';
 
 import { createLogger } from '../logger';
 import { maskId } from '../util/log-redact';
+import { spaceMetaFile } from '../paths';
+import { createReadInputProof } from '../util/read-input-proof';
+import { readConversationSourceSync } from './chats';
 import * as contexts from './contexts';
 import * as spaceFiles from './project_files';
 import { resolveArchiveTarget, type ArchiveTarget } from './meeting_archive_target';
@@ -43,6 +46,8 @@ import {
 import { subscribeMeetingStages } from './meeting_stage_events';
 import { subscribeProducedOutputs } from './produced_outputs_bus';
 import { readNativeRuntimeSession } from './cogseed_runtime/kernel/session-store';
+import { captureSessionAccountGuard } from './session-account';
+import { isPublishedOutputSnapshot, isPublishedOutputStoragePath } from './cogseed_backend/published-output-snapshots';
 import { collectRuntimeWrittenPaths } from './cogseed_backend/runtime-written-paths';
 import type { MeetingArtifactKind, MeetingStageEvent } from './meeting_stage_events';
 
@@ -183,6 +188,28 @@ function emptyOutcome(
   };
 }
 
+/** Use the owning store, never the legacy target resolver's personal fallback. */
+function publicationSpace(uid: string, cid: string): string | null {
+  const row = readConversationSourceSync(uid, cid);
+  if (!row || row.conversation_id !== cid || (row.space_id != null && !row.space_id)) {
+    throw new Error('publication_scope_unavailable');
+  }
+  return row.space_id ?? null;
+}
+
+function publicationGuard(uid: string, event: MeetingStageEvent): () => void {
+  const { conversationId, publicationSpaceId } = event;
+  if (!conversationId || publicationSpaceId === undefined) throw new Error('publication_scope_unavailable');
+  const account = captureSessionAccountGuard(uid);
+  const proof = createReadInputProof();
+  if (publicationSpaceId) proof.file(spaceMetaFile(uid, publicationSpaceId));
+  return () => {
+    account();
+    if (publicationSpace(uid, conversationId) !== publicationSpaceId) throw new Error('publication_scope_changed');
+    proof.assertCurrent();
+  };
+}
+
 /**
  * 沉淀一份会议产物。**永不抛异常**。
  *
@@ -224,8 +251,12 @@ export async function precipitateMeetingArtifact(
       return outcome;
     }
 
+    const snapshot = event.sourceAbsPath && isPublishedOutputStoragePath(event.sourceAbsPath)
+      ? event.sourceAbsPath : undefined;
+    const assertCurrent = snapshot ? publicationGuard(uid, event) : undefined;
     const resolved = await resolveArchiveTarget(uid, {
       docKey: event.docKey,
+      ...(snapshot ? { publicationSpaceId: event.publicationSpaceId } : {}),
       ...(event.conversationId ? { conversationId: event.conversationId } : {}),
       ...(options.explicitLibrary !== undefined ? { explicitLibrary: options.explicitLibrary } : {}),
     });
@@ -237,6 +268,10 @@ export async function precipitateMeetingArtifact(
       return outcome;
     }
     const target = resolved.target;
+    assertCurrent?.();
+    if (snapshot && ((target.spaceId ?? null) !== event.publicationSpaceId || target.resolvedBy === 'explicit')) {
+      throw new Error('publication_scope_changed');
+    }
 
     // 取数：路径优先，其次内容
     let body: Buffer | null = null;
@@ -248,9 +283,13 @@ export async function precipitateMeetingArtifact(
         outcome.skipped.push({ rel: event.sourceAbsPath, reason: 'not_indexable' });
         return outcome;
       }
+      if (snapshot && (!event.conversationId || !isPublishedOutputSnapshot(uid, event.conversationId, snapshot))) {
+        throw new Error('publication_snapshot_unavailable');
+      }
       try {
         const st = fs.statSync(event.sourceAbsPath);
         if (!st.isFile() || st.size === 0) {
+          if (snapshot) throw new Error('publication_snapshot_unavailable');
           const outcome = emptyOutcome(event, target, trigger, startedAt);
           outcome.skipped.push({ rel: fileName, reason: st.isFile() ? 'empty' : 'source_missing' });
           await recordLedger(uid, event, target, `${target.meetingDirRelPath}/${fileName}`, 'skipped', trigger, st.isFile() ? 'empty' : 'source_missing');
@@ -258,10 +297,16 @@ export async function precipitateMeetingArtifact(
         }
         body = fs.readFileSync(event.sourceAbsPath);
       } catch {
+        if (snapshot) throw new Error('publication_snapshot_unavailable');
         const outcome = emptyOutcome(event, target, trigger, startedAt);
         outcome.skipped.push({ rel: fileName, reason: 'source_missing' });
         await recordLedger(uid, event, target, `${target.meetingDirRelPath}/${fileName}`, 'skipped', trigger, 'source_missing');
         return outcome;
+      }
+      // The version directory is the digest named by snapshotPublishedOutput.
+      // Verify again on retry in case the machine-local copy changed.
+      if (snapshot && crypto.createHash('sha256').update(body).digest('hex') !== path.basename(path.dirname(snapshot))) {
+        throw new Error('publication_snapshot_changed');
       }
     } else if (typeof event.sourceText === 'string') {
       fileName = artifactFileName(event);
@@ -286,6 +331,29 @@ export async function precipitateMeetingArtifact(
 
     const targetRel = `${target.meetingDirRelPath}/${fileName}`;
 
+    // The space library serializes byte comparison and publication. A
+    // same-kind in-flight event may carry a different, legitimate revision.
+    if (target.scope === 'space' && target.spaceId) {
+      const outcome = emptyOutcome(event, target, trigger, startedAt);
+      try {
+        const receipt = await spaceFiles.archiveSpaceFile(uid, target.spaceId, body, targetRel,
+          assertCurrent ?? (() => {}), { numberedRevision: true });
+        if (!receipt?.path || typeof receipt.skipped !== 'boolean') throw new Error('missing archive receipt');
+        if (receipt.skipped) {
+          outcome.skipped.push({ rel: receipt.path, reason: 'exists' });
+          await recordLedger(uid, event, target, receipt.path, 'skipped', trigger, 'exists');
+        } else {
+          outcome.added.push(receipt.path);
+          await recordLedger(uid, event, target, receipt.path, 'added', trigger);
+        }
+      } catch (error) {
+        outcome.failed.push({ rel: targetRel, error: (error as Error)?.message || 'archive_write_unconfirmed' });
+        await recordLedger(uid, event, target, targetRel, 'failed', trigger, 'target_unwritable');
+      }
+      outcome.durationMs = Date.now() - startedAt;
+      return outcome;
+    }
+
     // 并发收敛：同一产物同一目标正在处理中 → 直接算跳过（正确性仍由磁盘兜底）。
     const key = inflightKey(uid, event.docKey, event.artifactKind, target);
     const inflight = inflightSet();
@@ -298,31 +366,6 @@ export async function precipitateMeetingArtifact(
     inflight.add(key);
     try {
       const outcome = emptyOutcome(event, target, trigger, startedAt);
-
-      // 空间库分支：显式 uid；先查存在性以保住幂等（uploadSpaceFile 重名会加时间戳后缀产副本）。
-      if (target.scope === 'space' && target.spaceId) {
-        let exists = false;
-        try {
-          const list = await spaceFiles.listSpaceFiles(uid, target.spaceId);
-          exists = Array.isArray(list) && list.some((f) => f?.relPath === targetRel);
-        } catch { /* 查不到就当不存在，由上传结果决定 */ }
-        if (exists) {
-          outcome.skipped.push({ rel: targetRel, reason: 'exists' });
-          await recordLedger(uid, event, target, targetRel, 'skipped', trigger, 'exists');
-          return outcome;
-        }
-        const up = await spaceFiles.uploadSpaceFile(uid, target.spaceId, targetRel, body);
-        if (up.ok) {
-          outcome.added.push(targetRel);
-          await recordLedger(uid, event, target, targetRel, 'added', trigger);
-        } else {
-          const errText = (up as { error?: string }).error || 'unknown';
-          outcome.failed.push({ rel: targetRel, error: errText });
-          await recordLedger(uid, event, target, targetRel, 'failed', trigger, 'target_unwritable');
-        }
-        outcome.durationMs = Date.now() - startedAt;
-        return outcome;
-      }
 
       // 个人库分支：先建归集目录，再拷文件（copy 写前查存在性 → 天然幂等）。
       const mk = contexts.createContextDir(target.meetingDirRelPath);
@@ -674,10 +717,6 @@ export function startMeetingPrecipitationOrchestrator(
    *  会两次都通过检查（我第一版就是这么错的，被单测钉出来）。 */
   const seen = new Set<string>();
 
-  function eventKey(event: MeetingStageEvent): string {
-    return [event.uid, event.docKey, event.artifactKind, event.stage, event.version || '', event.at].join('|');
-  }
-
   const handle = async (event: MeetingStageEvent, key: string, attempt: number): Promise<void> => {
     try {
       const outcome = await run(event.uid, event, 'stage_event');
@@ -720,7 +759,7 @@ export function startMeetingPrecipitationOrchestrator(
   };
 
   const listener = (event: MeetingStageEvent): void => {
-    const key = eventKey(event);
+    const key = precipitationEventKey(event);
     if (seen.has(key)) return;
     seen.add(key); // 同步占位：同一 tick 内的重放立刻被挡住
     // 关键：**不同步执行**。emitMeetingStage 是同步派发，若在此 await 会把沉淀耗时
@@ -757,7 +796,8 @@ function failedRegistry(): Map<string, { uid: string; event: MeetingStageEvent }
 
 /** 事件键：两处必须同源，抽出来避免写法漂移。 */
 export function precipitationEventKey(event: MeetingStageEvent): string {
-  return [event.uid, event.docKey, event.artifactKind, event.stage, event.version || '', event.at].join('|');
+  return JSON.stringify([event.uid, event.conversationId, event.docKey, event.artifactKind,
+    event.stage, event.version, event.at, event.sourceAbsPath, event.publicationSpaceId]);
 }
 
 /** 登记一个待兜底的失败项（有界：超出上限时丢最旧的，避免无限增长）。 */
@@ -811,9 +851,15 @@ export function startMeetingTerminalSweep(runtime: TerminalSweepRuntime = {}): (
     const reg = failedRegistry();
     if (!reg.size) return;
 
-    // 快照后立刻清空：并发终态不得重复处理同一批（正确性仍由磁盘幂等兜底）。
-    const batch = [...reg.values()];
-    reg.clear();
+    // Claim only this account's matching items before any await. Older
+    // non-conversation stage events still retry on that user's next terminal.
+    const batch: Array<{ uid: string; event: MeetingStageEvent }> = [];
+    for (const [key, entry] of reg) {
+      if (entry.uid !== ev.user_id || (entry.event.conversationId && entry.event.conversationId !== ev.conversation_id)) continue;
+      batch.push(entry);
+      reg.delete(key);
+    }
+    if (!batch.length) return;
 
     void (async () => {
       let retried = 0;
@@ -823,6 +869,7 @@ export function startMeetingTerminalSweep(runtime: TerminalSweepRuntime = {}): (
           const outcome = await run(uid, event, 'terminal_sweep');
           retried += 1;
           recovered += outcome.added.length;
+          if (outcome.failed.length) rememberPrecipitationFailure(uid, event);
         } catch (err) {
           // 仍失败 → 放回登记表，等下一次终态再试。
           rememberPrecipitationFailure(uid, event);
@@ -1022,7 +1069,13 @@ export async function precipitatePublishedOutputs(
   uid: string,
   conversationId: string | undefined,
   absPaths: readonly string[],
+  sourceVersions?: ReadonlyMap<string, string>,
+  publicationSpaceId?: string | null,
 ): Promise<PublishedPrecipitationResult[]> {
+  // Resolve at most once for older callers without a host-supplied binding.
+  // A missing first read must not be retried against a later destination.
+  let boundSpace = publicationSpaceId;
+  let unavailable = false;
   const results: PublishedPrecipitationResult[] = [];
   for (const absPath of absPaths) {
     const basename = path.basename(absPath);
@@ -1031,6 +1084,28 @@ export async function precipitatePublishedOutputs(
     if (!event) {
       results.push({ absPath, basename, artifactKind: kind, meetingKey, notIndexable: true, added: [], skipped: [], failed: [] });
       continue;
+    }
+    // Keep identity and result paths tied to the declared working name.
+    // The retry registry retains this exact stage event, including its snapshot.
+    if (sourceVersions !== undefined) {
+      const source = sourceVersions.get(absPath);
+      if (!conversationId || !source || path.basename(source) !== basename
+        || !isPublishedOutputSnapshot(uid, conversationId, source)) {
+        results.push({ absPath, basename, artifactKind: kind, meetingKey, added: [], skipped: [],
+          failed: [{ rel: basename, error: 'publication_snapshot_unavailable' }] });
+        continue;
+      }
+      if (boundSpace === undefined && !unavailable) {
+        try { boundSpace = publicationSpace(uid, conversationId); }
+        catch { unavailable = true; }
+      }
+      if (unavailable) {
+        results.push({ absPath, basename, artifactKind: kind, meetingKey, added: [], skipped: [],
+          failed: [{ rel: basename, error: 'publication_scope_unavailable' }] });
+        continue;
+      }
+      event.publicationSpaceId = boundSpace;
+      event.sourceAbsPath = source;
     }
     try {
       const outcome = await precipitateMeetingArtifact(uid, event, 'ipc_action');
@@ -1145,7 +1220,7 @@ export function startProducedOutputsPrecipitation(): () => void {
     if (!paths.length) return;
     // 丢到下一个 tick：登记调用方在会话主链路上，不能在这里等磁盘。
     void Promise.resolve().then(async () => {
-      const results = await precipitatePublishedOutputs(event.uid, event.conversationId, paths);
+      const results = await precipitatePublishedOutputs(event.uid, event.conversationId, paths, event.sourceVersions, event.publicationSpaceId);
       for (const result of results) {
         if (result.notIndexable) {
           log.info('produced output skipped (not indexable)', {

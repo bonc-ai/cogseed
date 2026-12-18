@@ -12,9 +12,10 @@
 
 import { createLogger } from '../../logger';
 import { t } from '../../i18n';
+import * as users from '../users';
 import * as manager from './manager';
 import * as registry from './registry';
-import type { MessagingInstanceClient } from './types';
+import type { MessagingInstanceClient, MessagingInstanceInternal, JsonCompatibleValue } from './types';
 import type { TouchpointRouteScene } from '../touchpoints/types';
 import { resolveTouchpointInstanceId } from '../touchpoints/config';
 import {
@@ -126,7 +127,7 @@ export async function listTargets(uid: string): Promise<ProactiveListResult> {
       ...(instance.feishuTenantBrand ? { tenant_brand: instance.feishuTenantBrand } : {}),
       status,
       target: 'self',
-      ...(instance.ownerLabel ? { owner_label: instance.ownerLabel } : {}),
+      ...(instance.ownerLabel || instance.ownerMaskedId ? { owner_label: instance.ownerLabel || instance.ownerMaskedId } : {}),
     });
   }
   return {
@@ -147,7 +148,7 @@ async function resolveSelfTarget(
   instanceId: string | undefined,
   scene: TouchpointRouteScene,
 ): Promise<
-  | { ok: true; chosen: ProactiveTargetView; ownerExternalUserId: string }
+  | { ok: true; chosen: ProactiveTargetView; instance: MessagingInstanceInternal; ownerExternalUserId: string }
   | { ok: false; result: ProactiveSendResult }
 > {
   const { targets, available_instance_ids: availableIds } = await listTargets(uid);
@@ -186,7 +187,53 @@ async function resolveSelfTarget(
   if (!instance?.ownerExternalUserId) {
     return { ok: false, result: error('E_MESSAGING_OWNER_MISSING', 'this bot has no owner identity configured') };
   }
-  return { ok: true, chosen, ownerExternalUserId: instance.ownerExternalUserId };
+  return { ok: true, chosen, instance, ownerExternalUserId: instance.ownerExternalUserId };
+}
+
+interface SendContext {
+  cid: string;
+  signal?: AbortSignal | null;
+  beforeDispatch?: () => Promise<void>;
+  /** Read-only check for a caller that pins one destination across multiple sends. */
+  isTargetCurrent?: (instance: MessagingInstanceInternal) => boolean;
+}
+
+/** Keep the same account activation and target through consent, ledger admission
+ * and each adapter attempt. A retry after restart has no in-memory consent. */
+async function authorize(
+  uid: string,
+  resolved: Extract<Awaited<ReturnType<typeof resolveSelfTarget>>, { ok: true }>,
+  input: { instance_id?: string; scene?: TouchpointRouteScene },
+  opts: SendContext,
+  text: string,
+  activation: AbortSignal,
+) {
+  const { chosen, ownerExternalUserId } = resolved;
+  const signal = opts.signal ? AbortSignal.any([activation, opts.signal]) : activation;
+  if (signal.aborted || users.getActiveUserId() !== uid || opts.isTargetCurrent?.(resolved.instance) === false) return { verdict: 'aborted' } as const;
+  const verdict = await requestSendConfirm({
+    userId: uid, instanceId: chosen.instance_id, cid: opts.cid,
+    instanceName: chosen.display_name,
+    ownerLabel: chosen.owner_label || t('messaging.owner_label_self'),
+    text, signal,
+  });
+  if (verdict !== 'approved') return { verdict } as const;
+  const current = async () => {
+    const now = await resolveSelfTarget(uid, input.instance_id, input.scene || 'external_send');
+    return !signal.aborted && users.getActiveUserId() === uid && now.ok
+      && now.chosen.instance_id === chosen.instance_id && now.chosen.platform === chosen.platform
+      && now.chosen.display_name === chosen.display_name && now.chosen.tenant_brand === chosen.tenant_brand
+      && now.chosen.owner_label === chosen.owner_label && now.ownerExternalUserId === ownerExternalUserId
+      && opts.isTargetCurrent?.(now.instance) !== false;
+  };
+  if (!await current()) return { verdict: 'aborted' } as const;
+  const verifyConsent = async () => {
+    if (!await current()) throw Object.assign(new Error('messaging consent expired'), { code: 'E_MESSAGING_CONSENT_EXPIRED' });
+  };
+  return { verdict, signal, verifyConsent, beforeDispatch: async () => {
+    await opts.beforeDispatch?.();
+    await verifyConsent();
+  } } as const;
 }
 
 /** Confirm and send `text` to the configured owner of one Feishu or WeChat
@@ -194,7 +241,7 @@ async function resolveSelfTarget(
 export async function sendToSelf(
   uid: string,
   input: { instance_id?: string; target: string; text: string; scene?: TouchpointRouteScene },
-  opts: { cid: string; sourceKey: string; signal?: AbortSignal | null; beforeDispatch?: () => Promise<void> },
+  opts: SendContext & { sourceKey: string; card?: Record<string, JsonCompatibleValue> },
 ): Promise<ProactiveSendResult> {
   if (input.target !== 'self') {
     return error('E_MESSAGING_TARGET_UNAVAILABLE', 'target must be "self"');
@@ -204,25 +251,13 @@ export async function sendToSelf(
     return error('E_MESSAGING_INVALID_INPUT', `text is required and at most ${MAX_PROACTIVE_TEXT_LENGTH} characters`);
   }
 
+  const activation = users.activeUserSignal();
   const resolved = await resolveSelfTarget(uid, input.instance_id, input.scene || 'external_send');
   if (resolved.ok === false) return resolved.result;
   const { chosen, ownerExternalUserId } = resolved;
 
-  const verdict = await requestSendConfirm({
-    cid: opts.cid,
-    instanceName: chosen.display_name,
-    ownerLabel: chosen.owner_label || t('messaging.owner_label_self'),
-    text,
-    signal: opts.signal ?? null,
-  });
-  if (verdict !== 'approved') {
-    const reason = verdict === 'aborted' ? 'aborted'
-      : verdict === 'denied' ? 'denied'
-        : verdict === 'timed_out' ? 'timed_out'
-          : 'no_renderer';
-    log.info('proactive send declined before delivery', { reason, instanceId: chosen.instance_id });
-    return { status: 'not_sent', reason };
-  }
+  const consent = await authorize(uid, resolved, input, opts, text, activation);
+  if (consent.verdict !== 'approved') return { status: 'not_sent', reason: consent.verdict };
 
   try {
     // 渠道原生投递：触达是 CogSeed 自身功能，直连 messaging 层的幂等投递
@@ -232,9 +267,10 @@ export async function sendToSelf(
       instanceId: chosen.instance_id,
       recipientId: ownerExternalUserId,
       text,
+      ...(opts.card ? { card: opts.card } : {}),
       sourceKey: opts.sourceKey,
-      ...(opts.beforeDispatch ? { beforeDispatch: opts.beforeDispatch } : {}),
-      signal: opts.signal ?? null,
+      beforeDispatch: consent.beforeDispatch,
+      signal: consent.signal,
     });
     return {
       status: 'sent',
@@ -263,7 +299,7 @@ export async function sendToSelf(
 export async function sendFileToSelf(
   uid: string,
   input: { instance_id?: string; file_path: string; file_name?: string; scene?: TouchpointRouteScene },
-  opts: { cid: string; sourceKey: string; signal?: AbortSignal | null; beforeDispatch?: () => Promise<void> },
+  opts: SendContext & { sourceKey: string },
 ): Promise<ProactiveSendResult> {
   const filePath = typeof input.file_path === 'string' && input.file_path.trim() ? input.file_path.trim() : '';
   if (!filePath) {
@@ -273,26 +309,14 @@ export async function sendFileToSelf(
     ? input.file_name.trim().slice(0, 240)
     : filePath.split('/').pop() || 'file';
 
+  const activation = users.activeUserSignal();
   const resolved = await resolveSelfTarget(uid, input.instance_id, input.scene || 'external_send');
   if (resolved.ok === false) return resolved.result;
   const { chosen, ownerExternalUserId } = resolved;
 
   const text = `[文件] ${fileName}`;
-  const verdict = await requestSendConfirm({
-    cid: opts.cid,
-    instanceName: chosen.display_name,
-    ownerLabel: chosen.owner_label || t('messaging.owner_label_self'),
-    text,
-    signal: opts.signal ?? null,
-  });
-  if (verdict !== 'approved') {
-    const reason = verdict === 'aborted' ? 'aborted'
-      : verdict === 'denied' ? 'denied'
-        : verdict === 'timed_out' ? 'timed_out'
-          : 'no_renderer';
-    log.info('proactive file send declined before delivery', { reason, instanceId: chosen.instance_id });
-    return { status: 'not_sent', reason };
-  }
+  const consent = await authorize(uid, resolved, input, opts, text, activation);
+  if (consent.verdict !== 'approved') return { status: 'not_sent', reason: consent.verdict };
 
   try {
     const { entry } = await manager.sendProactiveFile(uid, {
@@ -301,8 +325,9 @@ export async function sendFileToSelf(
       filePath,
       fileName,
       sourceKey: opts.sourceKey,
-      ...(opts.beforeDispatch ? { beforeDispatch: opts.beforeDispatch } : {}),
-      signal: opts.signal ?? null,
+      beforeDispatch: consent.beforeDispatch,
+      verifyConsent: consent.verifyConsent,
+      signal: consent.signal,
     });
     return {
       status: 'sent',

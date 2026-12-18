@@ -19,9 +19,14 @@ import { outboxRequeueIsolated } from '../features/p3394_bridge/outbound-outbox'
 
 
 import { app, ipcMain, dialog, BrowserWindow, screen, type WebContents } from 'electron';
+import { broadcastToRenderer } from './broadcast';
+export { broadcastToRenderer } from './broadcast';
 
 import * as users from '../features/users';
+import { captureSessionAccountGuard } from '../model/core-agent/session-store';
 import * as chats from '../features/chats';
+import { captureConversationHistoryAccess, listAuthorizedConversationHistoryTitles } from '../features/personal_bot_collaboration';
+import { capturePersonalBotFileScope, type ConversationFileScope } from '../features/personal_bot_file_scope';
 import * as conversationAside from '../features/conversation_aside';
 import * as kbQa from '../features/kb_qa';
 import * as kbQaAgent from '../features/kb_qa_agent';
@@ -81,13 +86,9 @@ import * as recallProjectionCard from '../features/recall/projection-card';
 import * as recallProjectionMessage from '../features/recall/projection-message';
 import * as kstarProjectionDecision from '../features/kstar/projection-decision-service';
 import { readKstarTaskLifecycle } from '../features/kstar/lifecycle-adapter';
-import * as kstarTaskClosure from '../features/kstar/task-closure';
-import * as kstarReviewService from '../features/kstar/review-service';
-import * as kstarTrace from '../features/kstar/trace';
-import { listKstarEpisodes, readKstarEpisode } from '../features/kstar/episode-store';
+import { listKstarEpisodes } from '../features/kstar/episode-store';
 import * as kstarFailures from '../features/kstar/failure-service';
 import { listKstarImprovementOutcomes, KSTAR_IMPROVEMENT_CONCLUSIONS, type KstarImprovementConclusion } from '../features/kstar/improvement-outcome';
-import * as kstarRunEvidence from '../features/kstar/run-evidence';
 import * as recallProofs from '../features/recall/proof-service';
 import * as rankingWeights from '../features/recall/catalog-ranking-weights';
 import { listInjectionReceipts } from '../features/recall/injection-receipt';
@@ -107,6 +108,8 @@ import type { GroupEvent } from '../features/group_chat/bus';
 import { setGroupChatMessageBroadcaster } from '../features/group_chat/bus';
 import { setCognitionChangeBroadcaster } from '../features/recall/store-events';
 import * as agents from '../features/agents';
+import { assertAssistantLifecycleAvailable } from '../features/assistant_lifecycle/admission';
+import { setAutoTaskEnabled } from './auto-task-toggle';
 import * as autoTasks from '../features/auto_tasks';
 import { isAgentEnabled } from '../features/component_enabled';
 import * as skills from '../features/skills';
@@ -142,7 +145,6 @@ import * as modelAuthorizationDiscovery from '../features/model_authorization_di
 import { probeCcSwitch } from '../features/ccswitch_import';
 import * as imageAuth from '../features/image_auth';
 import * as searchAuth from '../features/search_auth';
-import * as ttsAuth from '../features/tts_auth';
 import * as permissions from '../features/permissions';
 import * as actionApproval from '../features/action_approval';
 import * as appConfig from '../features/config';
@@ -164,20 +166,22 @@ import * as userWorkspace from '../features/user_workspace';
 import { candidatePathsForHint } from '../features/workspace_path_hint';
 import { invokeHandlers as localAgentsHandlers } from './local_agents';
 import { p3394ExternalHandlers } from './p3394_external';
-import {
-  invokeHandlers as expenseWorkbenchHandlers,
-
-} from './expense_workbench';
 import { invokeHandlers as qualityHandlers } from './quality';
 import { invokeHandlers as connectorsHandlers } from './connectors';
 import { invokeHandlers as messagingHandlers } from './messaging';
 import * as messagingBindings from '../features/messaging/bindings';
 import * as messagingRegistry from '../features/messaging/registry';
 import { annotateChannelConversations } from '../features/messaging/channel-annotation';
-import { invokeHandlers as personalContextHandlers } from './personal-context';
 import { invokeHandlers as touchpointHandlers } from './touchpoints';
-import { invokeHandlers as desktopWorkbenchHandlers } from './desktop-workbench';
+import { invokeHandlers as personalBotHandlers, readPersonalDraftHandle } from './personal-bot';
+import { eduSeedBotHandlers } from './eduseed-bot';
+import { personalBotDraftImportContract, personalBotDraftPickContract } from '../../shared/personal-bot-thread-contract';
+import {
+  actionApprovalRespondContract, conversationsSendStreamContract, groupChatAbortContract, groupChatSendContract,
+} from '../../shared/personal-bot-actions-contract';
 import { invokeHandlers as hubAccountHandlers } from './hub-account';
+import { captureBotDesktopScope } from '../features/hub_account/bot-desktop-access';
+import { fitThreadWindow } from '../features/window_state';
 import { invokeHandlers as a2aReceptionHandlers } from './a2a-reception';
 import { invokeHandlers as contributionHandlers } from './contribution';
 import { invokeHandlers as memoryHandlers } from './memory';
@@ -188,12 +192,13 @@ import { invokeHandlers as transcriptHandlers } from './transcript';
 import { invokeHandlers as meetingHandlers } from './meeting';
 import { invokeHandlers as updatesHandlers } from './updates';
 import { invokeHandlers as creatorHandlers } from './creator';
+import { submitDeletion } from '../features/delete-confirmation';
 import { genId12, readJsonl, safeId } from '../storage';
+import { isMdEntityReadRefId, isOntologyMdRefId } from '../features/cognition/ontology-md/ref-id';
 import { createLogger, logFromRenderer } from '../logger';
-import { maskId } from '../util/log-redact';
 import {
   markConfirmationVisible as markDeleteConfirmationVisible,
-  resolveConfirmation as resolveDeleteConfirmation,
+  pendingDeletions,
 } from '../model/core-agent/delete-file-confirm';
 // 转写纠错的高危候选确认卡片。**必须静态导入**：动态 `await import()` 与别处的
 // 静态 import 在 tsx/ESM 下会解析成两个模块实例，于是 IPC 翻的是 Map A、而工具
@@ -595,7 +600,8 @@ function _pruneOfficePreviewPdfDir(dir: string): void {
   } catch { /* best effort */ }
 }
 
-/** Build the allowed-roots list for the file-class IPC sandbox: workspace ∪
+/** Build the allowed-roots list for the file-class IPC sandbox. Personal
+ *  sources use the feature-owned read ceiling; ordinary scopes retain workspace ∪
  *  current cid's attachment dir ∪ payload's project-file dir. The actual
  *  containment check happens via `util/path-sandbox.isPathAllowed`, which
  *  realpath-resolves both candidate and roots so a symlink planted inside
@@ -611,6 +617,13 @@ function _pruneOfficePreviewPdfDir(dir: string): void {
  *  apparent path through `produced.writeText` and the bytes land at
  *  attacker-chosen target). */
 async function _ipcFileSandboxAllowedRoots(userId: string, payload: any): Promise<string[]> {
+  try {
+    const source = await capturePersonalBotFileScope(userId, payload?.cid);
+    if (source.roots !== null) {
+      source.assertCurrent();
+      return [...source.roots];
+    }
+  } catch { return []; /* A broken source cannot borrow default/project roots. */ }
   const projectId = await _resolveWorkspaceScope(userId, payload);
   const roots: string[] = [userWorkspace.getWorkspacePath(userId, projectId)];
   const att = _attachmentScopeForPayload(userId, payload);
@@ -651,7 +664,21 @@ async function _isConversationRecordedFile(userId: string, cid: string, absPath:
 
 const MAX_PATH_HINTS_PER_CALL = 50;
 
-async function _isAllowedFileActionPath(userId: string, payload: any, absPath: string): Promise<boolean> {
+async function _isAllowedFileActionPath(userId: string, payload: any, absPath: string, access: 'read' | 'write' = 'write', captured?: ConversationFileScope): Promise<boolean> {
+  let source: ConversationFileScope;
+  let sourceAllowance: boolean | undefined;
+  try {
+    source = captured ?? await capturePersonalBotFileScope(userId, payload?.cid);
+    sourceAllowance = source.allowsPath(absPath);
+    if (sourceAllowance === false) return false;
+  } catch { return false; }
+  const { isPublishedOutputSnapshot, isPublishedOutputStoragePath } = await import('../features/cogseed_backend/published-output-snapshots');
+  if (isPublishedOutputStoragePath(absPath)) {
+    const cid = payload?.cid;
+    return access === 'read' && typeof cid === 'string'
+      && isPublishedOutputSnapshot(userId, cid, absPath) && !!await chats.getConversation(userId, cid);
+  }
+  if (sourceAllowance === true) return true;
   if (isPathAllowed(absPath, await _ipcFileSandboxAllowedRoots(userId, payload))) return true;
   // 本地文件夹导入：空间内容目录内的文件放行（文件夹导入产物在 `<空间>/imports/` 下，
   // 条目无 cid）。仅当调用方显式声明 spaceId 且该空间属于当前用户——防越权。
@@ -660,23 +687,22 @@ async function _isAllowedFileActionPath(userId: string, payload: any, absPath: s
     try {
       const { spaceContentDir } = await import('../paths');
       const contentDir = path.resolve(spaceContentDir(userId, spaceId));
-      const target = path.resolve(absPath);
-      if (target === contentDir || target.startsWith(contentDir + path.sep)) return true;
+      if (isPathAllowed(absPath, [contentDir])) return true;
     } catch { /* fall through */ }
   }
   const cid = payload?.cid;
   if (typeof cid !== 'string' || !cid) return false;
-  // 1) 会话记录过的产物文件（消息 produced[]）
-  if (await _isConversationRecordedFile(userId, cid, absPath)) return true;
-  // 2) 空间会话工作区目录内的文件（工作区兜底扫到的产物——部分工具直接写文件、
-  //    未登记 produced，打开/定位产物时也应放行）
   try {
     const conv = await chats.getConversation(userId, cid);
+    // Keep the legacy produced[] allow-list for live ordinary conversations only.
+    // Personal assistant messages cannot grant file access with a path string;
+    // they use authorized roots or the verified published-snapshot branch above.
+    if (conv && !conv.deleted_at && !conv.personal_bot_agent_id && await _isConversationRecordedFile(userId, cid, absPath)) return true;
+    // 空间会话工作区目录内的文件（部分工具直接写文件、未登记 produced）
     if (conv?.space_id) {
       const { getConversationWorkspacePath } = await import('../features/group_chat/conv_workspace');
       const wsDir = path.resolve(await getConversationWorkspacePath(userId, cid));
-      const target = path.resolve(absPath);
-      if (target === wsDir || target.startsWith(wsDir + path.sep)) return true;
+      if (isPathAllowed(absPath, [wsDir])) return true;
     }
   } catch { /* fall through to false */ }
   return false;
@@ -973,14 +999,14 @@ const invokeHandlers: Record<string, InvokeHandler> = {
   ...creatorHandlers,
   // 双向交互（审批/提问）的渲染层回复入口。晚到/未知 id
   // 由 hub 幂等吞掉（返回 handled:false，不抛错）。
-  'chat.interaction.reply': async (payload, _ctx) => {
+  'chat.interaction.reply': async (payload, ctx) => {
     const raw = (payload && typeof payload === 'object' ? payload : {}) as Record<string, unknown>;
     const interactionId = typeof raw.interaction_id === 'string' ? raw.interaction_id : '';
     if (!interactionId) return { ok: false, handled: false };
     const handled = respondInteraction(interactionId, {
       decision: raw.decision,
       answer: raw.answer,
-    });
+    }, ctx.userId);
     return { ok: true, handled };
   },
   'stt.start': async (_payload, ctx) => stt.startSession(ctx.userId),
@@ -1014,10 +1040,18 @@ const invokeHandlers: Record<string, InvokeHandler> = {
   'cogseed.task.retry': async (payload, ctx) => cogseedBackend.cogseedIpcService.retry(ctx.userId, payload),
   'cogseed.task.resume': async (payload, ctx) => cogseedBackend.cogseedIpcService.resume(ctx.userId, payload),
   'cogseed.task.action': async (payload, ctx) => cogseedBackend.cogseedIpcService.action(ctx.userId, payload),
+  // Runtime steering: one host-validated instruction into the live run. No
+  // second task/turn is enqueued; the controller keeps the original lease.
+  'cogseed.task.steer': async (payload, ctx) => cogseedBackend.cogseedIpcService.steer(ctx.userId, payload),
+  'cogseed.task.steer.status': async (payload, ctx) => cogseedBackend.cogseedIpcService.steerStatus(ctx.userId, payload),
   'cogseed.task.archived.purge': async (_payload, ctx) => cogseedBackend.cogseedIpcService.purgeArchived(ctx.userId),
   'cogseed.collaboration.action': async (payload, ctx) => cogseedBackend.cogseedIpcService.collaborationAction(ctx.userId, payload),
   'cogseed.task.events': async (payload, ctx) => cogseedBackend.cogseedIpcService.events(ctx.userId, payload),
   'cogseed.task.list': async (_payload, ctx) => cogseedBackend.cogseedIpcService.board(ctx.userId),
+  // 个人 Bot 工作台：一条会话下的任务、执行设备与已交付产物（P0-A3）。
+  'cogseed.task.conversation': async (payload, ctx) => cogseedBackend.cogseedIpcService.conversation(ctx.userId, payload),
+  // 任务执行证据：公开页面、截图与逐文件发布回执（P0-A4）。按任务懒读。
+  'cogseed.task.evidence': async (payload, ctx) => cogseedBackend.cogseedIpcService.evidence(ctx.userId, payload),
   'cogseed.agent.list': async (_payload, ctx) => cogseedBackend.cogseedIpcService.agents(ctx.userId),
   // 消费；dashboard/decideCognitionCandidate 的服务文件已随通道退役删除。
   'cogseed.dashboard.diagnostics': async (_payload, ctx) => cogseedBackend.cogseedIpcService.diagnostics(ctx.userId),
@@ -1131,7 +1165,7 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     if (!Array.isArray(cids) || cids.length > 50 || cids.some((cid) => typeof cid !== 'string' || !safeId(cid))) {
       throw new Error('invalid conversation title batch');
     }
-    return { ok: true, titles: await chats.listConversationTitles(ctx.userId, cids) };
+    return { ok: true, titles: await listAuthorizedConversationHistoryTitles(ctx.userId, cids) };
   },
   'conversations.waitingApproval': async (_args, ctx) => {
     // 只回会话 id 列表（一次索引读，文件戳失效）：渲染层据此对**全部已知行**做
@@ -1145,8 +1179,8 @@ const invokeHandlers: Record<string, InvokeHandler> = {
   'conversations.get': async (args, ctx) => {
     const { cid } = args;
     if (!safeId(cid)) throw new Error('invalid cid');
-    const conv = await chats.getConversation(ctx.userId, cid, conversationProjectHint(args));
-    if (!conv) throw new Error('conversation not found');
+    const source = await captureConversationHistoryAccess(ctx.userId, cid, conversationProjectHint(args));
+    const conv = await source.readDisplayConversation();
     // Same channel annotation as the list endpoints — a freshly hydrated
     // sidebar row (e.g. external inbound to a brand-new conversation) must
     // land in its channel group immediately. 单条也要带 waiting_approval：
@@ -1163,13 +1197,17 @@ const invokeHandlers: Record<string, InvokeHandler> = {
         messagingRegistry.listInstances(ctx.userId).catch(() => []),
       ]);
       const [annotated] = annotateChannelConversations([conv], bindings, instances);
-      return { conversation: await withApproval(annotated || conv) };
+      const conversation = await withApproval(annotated || conv);
+      source.assertCurrent();
+      return { conversation };
     }
     const [instances] = await Promise.all([
       messagingRegistry.listInstances(ctx.userId).catch(() => []),
     ]);
     const [annotated] = annotateChannelConversations([conv], [], instances);
-    return { conversation: await withApproval(annotated || conv) };
+    const conversation = await withApproval(annotated || conv);
+    source.assertCurrent();
+    return { conversation };
   },
 
   'conversations.setPermissionMode': async (args, ctx) => {
@@ -1186,9 +1224,8 @@ const invokeHandlers: Record<string, InvokeHandler> = {
   'conversations.history': async (args, ctx) => {
     const { cid, limit = 10, before, around_index } = args;
     if (!safeId(cid)) throw new Error('invalid cid');
-    const projectIdHint = conversationProjectHint(args);
-    const conv = await chats.getConversation(ctx.userId, cid, projectIdHint);
-    if (!conv) throw new Error('conversation not found');
+    const source = await captureConversationHistoryAccess(ctx.userId, cid, conversationProjectHint(args));
+    const conv = await source.readDisplayConversation();
     const resolvedProjectId = conv.project_id ?? null;
     // Stamp the conv-bound agent's current enabled state so the renderer can
     // grey out the input + show a banner without making a second IPC round trip.
@@ -1199,6 +1236,7 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     const requestedBefore = Number(before);
     const requestedAroundIndex = Number(around_index);
     const hasAroundIndex = Number.isSafeInteger(requestedAroundIndex) && requestedAroundIndex >= 0;
+    source.assertCurrent();
     const page = hasAroundIndex
       ? await chats.getMessagesPageAtIndex(
         ctx.userId, cid, requestedAroundIndex, requestedLimit, resolvedProjectId)
@@ -1212,7 +1250,10 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     // 引用卡归属两家：历史引用行（aa-*）按本体对象/SKILL 指针对应到新家，
     // 旧消息同样生效；解析不到的保留原文案。
     const { enrichHistoryCitationHomes } = await import('../features/cognition/citation-homes');
-    const history = enrichHistoryCitationHomes(ctx.userId, page.history as Array<{ recall_citations?: unknown }>);
+    const { enrichProjectedHistory } = await import('../features/cogseed_backend/projected-history');
+    const uiHistory = await enrichProjectedHistory(ctx.userId, cid, page.history);
+    const history = enrichHistoryCitationHomes(ctx.userId, uiHistory as Array<{ recall_citations?: unknown }>);
+    source.assertCurrent();
     return {
       conversation: { ...conv, ...runtime, agent_enabled },
       history,
@@ -1545,19 +1586,22 @@ const invokeHandlers: Record<string, InvokeHandler> = {
 
   // S5：Hub 空间模板一次建好空间（严格引用、按 request_id 去重）；结果码原样回给渲染层，不抛错。
   'spaces.createFromTemplate': async (args = {}, ctx) => {
-    const { request_id, template, name, goal, instructions, project_dir, role_templates, extra_agents, extra_skills, base_agents } = args;
+    const { request_id, template, name, goal, instructions, project_dir, role_templates, extra_agents, extra_skills, base_agents, space_type, connector_types } = args;
     const refList = (v: unknown) => (Array.isArray(v) && v.length <= 50 ? v : null);
     if (!template || typeof template !== 'object' || typeof name !== 'string'
       || !refList(role_templates) || !refList(extra_agents) || !refList(extra_skills)
       || (goal !== undefined && typeof goal !== 'string') || (instructions !== undefined && typeof instructions !== 'string')
       || (project_dir !== undefined && typeof project_dir !== 'string')
+      || (space_type !== undefined && !spaces.isSpaceType(space_type))
+      || (connector_types !== undefined && (!Array.isArray(connector_types) || connector_types.length > 50
+        || connector_types.some(type => typeof type !== 'string' || !type || type.length > 64)))
       || (base_agents !== undefined && (!Array.isArray(base_agents) || base_agents.length > 8))) {
       throw new Error('invalid template space request');
     }
     return spaces.createSpaceFromTemplate(ctx.userId, {
       request_id, template, name, goal, instructions, project_dir,
-      role_templates, extra_agents, extra_skills, base_agents, app_version: marketplace.currentAppVersion(),
-    });
+      role_templates, extra_agents, extra_skills, base_agents, space_type, connector_types, app_version: marketplace.currentAppVersion(),
+    }, captureSessionAccountGuard(ctx.userId));
   },
 
   'spaces.update': async (args, ctx) => {
@@ -1572,7 +1616,19 @@ const invokeHandlers: Record<string, InvokeHandler> = {
       main_skill_ref, gate_status, shared, join_mode, member_permission,
     } = args || {};
     if (!safeId(spaceId)) throw new Error('invalid spaceId');
+    const { workspaceResourceUpdateSchema } = await import('../../shared/workspace-creation-contract');
+    const resourceUpdate = workspaceResourceUpdateSchema.parse(args ?? {});
+    const { assertWorkspaceRoleResources, assertWorkspaceResourceChanges } = await import('../features/personal_bot_workspace');
+    const account = captureSessionAccountGuard(ctx.userId);
+    const roles = [primary_template_id, ...(Array.isArray(secondary_template_ids) ? secondary_template_ids.slice(0, 2) : [])]
+      .filter((id): id is string => typeof id === 'string' && Boolean(id));
+    await Promise.all([
+      ...roles.map(id => assertWorkspaceRoleResources(ctx.userId, id)),
+      assertWorkspaceResourceChanges(ctx.userId, resourceUpdate),
+    ]);
+    account();
     const result = await spaces.updateSpace(ctx.userId, spaceId, {
+      ...resourceUpdate,
       name, icon, template_id,
       ...(Object.prototype.hasOwnProperty.call(args || {}, 'primary_template_id') ? { primary_template_id } : {}),
       ...(Object.prototype.hasOwnProperty.call(args || {}, 'secondary_template_ids') ? { secondary_template_ids } : {}),
@@ -1587,29 +1643,16 @@ const invokeHandlers: Record<string, InvokeHandler> = {
       ...(Object.prototype.hasOwnProperty.call(args || {}, 'shared') ? { shared: args.shared } : {}),
       ...(Object.prototype.hasOwnProperty.call(args || {}, 'join_mode') ? { join_mode: args.join_mode } : {}),
       ...(Object.prototype.hasOwnProperty.call(args || {}, 'member_permission') ? { member_permission: args.member_permission } : {}),
-    });
+    }, account);
     if (!result.ok) throw new Error((result as { error: string }).error);
     return { space: result.space };
   },
 
   'spaces.delete': async ({ spaceId }, ctx) => {
     if (!safeId(spaceId)) throw new Error('invalid spaceId');
-    // 删除前整库归档到回收站（工作空间删除与个人库删除对齐：可恢复）。
-    // 归档抛错（IO 异常等）→ 中止删除，宁可不删也不丢数据；
-    // 归档为空（无元数据无内容的空壳）→ 照常硬删。
-    const recycleBatch = await recycleBin.createAppRecycleBatchForSpace(ctx.userId, spaceId).catch((err: Error) => {
-      throw new Error(`space recycle archive failed: ${err.message}`);
-    });
     const result = await spaces.deleteSpace(ctx.userId, spaceId);
     if (!result.ok) throw new Error((result as { error: string }).error);
-    if (recycleBatch) {
-      log.info('workspace space deleted to recycle bin', {
-        user_id: maskId(ctx.userId),
-        space_id: spaceId,
-        recycle_batch_id: recycleBatch.id,
-      });
-    }
-    return { ok: true, recycle_batch_id: recycleBatch?.id || null };
+    return { ok: true };
   },
 
   // 在系统文件管理器中打开空间文件夹（macOS 访达 / Windows 资源管理器）。
@@ -1715,9 +1758,59 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     return { conversations: await chats.listSpaceConversations(ctx.userId, spaceId) };
   },
 
+  'spaces.assistants.list': async ({ spaceId } = {}, ctx) => {
+    if (!safeId(spaceId)) throw new Error('invalid spaceId');
+    const { listWorkspaceAssistants } = await import('../features/personal_bot_workspace');
+    return { assistants: await listWorkspaceAssistants(ctx.userId, spaceId) };
+  },
+
   'spaces.artifacts.list': async ({ spaceId } = {}, ctx) => {
     if (!safeId(spaceId)) throw new Error('invalid spaceId');
     return { artifacts: await spacesArtifacts.listSpaceArtifacts(ctx.userId, spaceId) };
+  },
+
+  'personal_bot.artifacts_list': async (payload, ctx) => {
+    const { listPersonalBotArtifacts } = await import('../features/personal_bot_artifacts');
+    return { artifacts: await listPersonalBotArtifacts(ctx.userId, payload) };
+  },
+
+  'personal_bot.artifact_action': async (payload, ctx) => {
+    const action = payload?.action;
+    if (action !== 'preview' && action !== 'open' && action !== 'download') throw new Error('invalid output action');
+    const service = await import('../features/personal_bot_artifacts');
+    const { output, assertCurrent } = await service.resolvePersonalBotArtifact(ctx.userId, payload);
+    const file = { cid: output.cid, path: output.path };
+    assertCurrent();
+    if (action === 'open') {
+      if (output.kind === 'web') await invokeHandlers['conversations.artifacts.openExternal']({ cid: output.cid, artifactId: output.artifactId }, ctx);
+      else await invokeHandlers['workspace.openFile'](file, ctx);
+      assertCurrent();
+      return { opened: true };
+    }
+    if (action === 'preview') {
+      if (output.previewKind === 'text' || output.previewKind === 'office') {
+        const result = await invokeHandlers[output.previewKind === 'text' ? 'produced.readText' : 'produced.officePreviewHtml'](file, ctx);
+        assertCurrent();
+        if (!result.ok) return result;
+        return { preview: output.previewKind === 'text' ? { kind: 'text', text: result.text } : { kind: 'html', html: result.html } };
+      }
+      if (output.previewKind === 'image' || output.previewKind === 'frame') {
+        if (output.kind === 'file') {
+          const available = output.previewKind === 'image' ? chatAttachments.resolveLocalMediaPath(output.path) : chatAttachments.resolveLocalPreviewPath(output.path);
+          if (!available.ok) throw new Error('output preview is unavailable');
+        }
+        return { preview: { kind: output.previewKind, url: service.personalBotArtifactPreviewUrl(output) } };
+      }
+      throw new Error('output format has no preview');
+    }
+    const name = output.kind === 'web' ? `${path.basename(output.name.replace(/\\/g, '/')).replace(/[<>:"|?*]/g, '_') || 'artifact'}.zip` : output.name;
+    const options = { defaultPath: path.join(app.getPath('downloads'), name) };
+    const parent = BrowserWindow.getFocusedWindow();
+    const result = parent ? await dialog.showSaveDialog(parent, options) : await dialog.showSaveDialog(options);
+    if (result.canceled || !result.filePath) return { canceled: true };
+    assertCurrent();
+    await service.exportPersonalBotArtifact(ctx.userId, output, result.filePath);
+    return { canceled: false };
   },
 
   // 删除空间产物（产物页「更多」→ 删除产物）。破坏性操作由渲染层二次确认；
@@ -1833,14 +1926,17 @@ const invokeHandlers: Record<string, InvokeHandler> = {
 
   'spaces.files.pickAndUpload': async ({ spaceId, targetDir } = {}, ctx) => {
     if (!safeId(spaceId)) throw new Error('invalid spaceId');
+    const assertCurrent = captureSessionAccountGuard(ctx.userId);
     if (!await spaces.spaceExists(ctx.userId, spaceId)) throw new Error('not_found');
     const picked = await _pickLocalFiles('Choose files', PROJECT_PICK_EXTENSIONS, true);
+    assertCurrent();
     const results = [];
     for (const filePath of picked) {
+      assertCurrent();
       const name = path.basename(filePath);
       try {
         const targetName = _targetInDir(targetDir, name);
-        const res = await spaceFiles.importSpaceFileFromPath(ctx.userId, spaceId, targetName, filePath);
+        const res = await spaceFiles.importSpaceFileFromPath(ctx.userId, spaceId, targetName, filePath, { assertCurrent });
         results.push({ name, targetName, ...res });
       } catch (err) {
         results.push({ ok: false, name, error: (err as Error)?.message || String(err) });
@@ -1852,20 +1948,23 @@ const invokeHandlers: Record<string, InvokeHandler> = {
   // 共享知识库（空间）文件夹导入：目录选择器 → 递归收集白名单文件 → 镜像目录结构导入。
   'spaces.files.pickAndUploadDir': async ({ spaceId, targetDir } = {}, ctx) => {
     if (!safeId(spaceId)) throw new Error('invalid spaceId');
+    const assertCurrent = captureSessionAccountGuard(ctx.userId);
     if (!await spaces.spaceExists(ctx.userId, spaceId)) throw new Error('not_found');
     const parent = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0];
     const res = parent
       ? await dialog.showOpenDialog(parent, { title: '导入文件夹', properties: ['openDirectory'] })
       : await dialog.showOpenDialog({ title: '导入文件夹', properties: ['openDirectory'] });
+    assertCurrent();
     if (res.canceled || !res.filePaths?.length) return { canceled: true };
     const dirAbs = res.filePaths[0];
     const folderName = path.basename(dirAbs);
     const files = await contexts.collectImportableFilesFromDir(dirAbs);
     const results: Array<Record<string, unknown>> = [];
     for (const f of files) {
+      assertCurrent();
       const targetName = _targetInDir(targetDir, `${folderName}/${f.rel}`);
       try {
-        const r = await spaceFiles.importSpaceFileFromPath(ctx.userId, spaceId, targetName, f.abs);
+        const r = await spaceFiles.importSpaceFileFromPath(ctx.userId, spaceId, targetName, f.abs, { assertCurrent });
         results.push({ name: f.rel, target: targetName, ...r });
       } catch (err) {
         results.push({ ok: false, name: f.rel, target: targetName, error: (err as Error)?.message || String(err) });
@@ -1939,12 +2038,8 @@ const invokeHandlers: Record<string, InvokeHandler> = {
   'spaces.files.delete': async ({ spaceId, name }, ctx) => {
     if (!safeId(spaceId)) throw new Error('invalid spaceId');
     if (typeof name !== 'string' || !name) throw new Error('invalid name');
-    await recycleBin.createAppRecycleBatchForCloudEntry(
-      ctx.userId,
-      `cloud/spaces/${spaceId}/contexts/${name}`,
-      'space_file',
-    );
-    return spaceFiles.deleteSpaceEntry(ctx.userId, spaceId, name);
+    const assertCurrent = captureSessionAccountGuard(ctx.userId);
+    return spaceFiles.deleteSpaceEntry(ctx.userId, spaceId, name, { recycle: true, assertCurrent });
   },
 
   'library.transfer': async (payload, ctx) => {
@@ -1957,17 +2052,6 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     const r = await spaceFiles.resolveSpaceFileAbsPath(ctx.userId, spaceId, name);
     if (!r.ok) return { ok: false, error: (r as { error?: string }).error || 'failed' };
     return { ok: true, path: r.absPath, kind: r.kind };
-  },
-
-  // 共享库文件「在文件夹中显示」（与个人知识库一致的单项能力）：解析本地绝对路径后
-  // 由主进程 reveal，绝对路径不过渲染层桥接。
-  'spaces.files.reveal': async ({ spaceId, name }, ctx) => {
-    if (!safeId(spaceId)) throw new Error('invalid spaceId');
-    if (typeof name !== 'string' || !name) throw new Error('invalid name');
-    const r = await spaceFiles.resolveSpaceFileAbsPath(ctx.userId, spaceId, name);
-    if (!r.ok) return { ok: false, error: (r as { error?: string }).error || 'failed' };
-    shell.showItemInFolder(r.absPath);
-    return { ok: true };
   },
 
   'spaces.files.image': async ({ spaceId, name }, ctx) => {
@@ -2029,11 +2113,11 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     const opts: { projectId?: string | null } = {};
     if (projectId === null) opts.projectId = null;
     else if (typeof projectId === 'string' && projectId) opts.projectId = projectId;
-    const tasks = await autoTasks.listTasks(ctx.userId, opts);
+    const tasks = await autoTasks.listTasksForDisplay(ctx.userId, opts);
     return { tasks };
   },
 
-  'autoTasks.create': async ({ id, content, message_parts, schedule, title, enabled, recipient, skill, connector, project_id, attachments, template_origin, requirements }, ctx) => {
+  'autoTasks.create': async ({ id, content, message_parts, schedule, title, enabled, recipient, skill, connector, project_id, attachments, template_origin, requirements, personal_bot }, ctx) => {
     const result = await autoTasks.createTask(ctx.userId, {
       // S5：模板任务来源与依赖声明；形状由 features 侧校验，这里只透传。
       ...(template_origin && typeof template_origin === 'object' ? { template_origin } : {}),
@@ -2048,6 +2132,8 @@ const invokeHandlers: Record<string, InvokeHandler> = {
       skill: skill && typeof skill === 'object' ? skill : undefined,
       connector: connector && typeof connector === 'object' ? connector : undefined,
       project_id: typeof project_id === 'string' ? project_id : undefined,
+      // 个人 Bot 例程的可选配置段；形状与取值由 features 侧校验。
+      ...(personal_bot && typeof personal_bot === 'object' ? { personal_bot } : {}),
       attachments: Array.isArray(attachments) ? attachments.filter((n: any) => typeof n === 'string' && n) : undefined,
     });
     if (!result.ok) throw new Error((result as { error: string }).error);
@@ -2194,23 +2280,12 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     return { deleted: res.ok };
   },
 
-  'autoTasks.setEnabled': async ({ taskId, enabled }, ctx) => {
-    if (typeof taskId !== 'string' || !taskId) throw new Error('invalid taskId');
-    const result = await autoTasks.setTaskEnabled(ctx.userId, taskId, !!enabled);
-    if (!result.ok) {
-      const failure = result as { error: string; items?: unknown };
-      // 依赖不就绪：把明细原样回给渲染层去提示，不抛成一句无法区分的错误。
-      if (failure.error === 'requirements_not_ready') {
-        return { ok: false, error: failure.error, items: Array.isArray(failure.items) ? failure.items : [] };
-      }
-      throw new Error(failure.error);
-    }
-    return { task: result.task };
-  },
+  'autoTasks.setEnabled': setAutoTaskEnabled,
 
-  'autoTasks.runNow': async ({ taskId } = {}, ctx) => {
+  'autoTasks.runNow': async ({ taskId, requestId } = {}, ctx) => {
     if (typeof taskId !== 'string' || !taskId) throw new Error('invalid taskId');
-    return autoTasks.runTaskNow(ctx.userId, taskId);
+    if (requestId !== undefined && (typeof requestId !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(requestId))) throw new Error('invalid requestId');
+    return autoTasks.runTaskNow(ctx.userId, taskId, requestId === undefined ? undefined : { requestId });
   },
 
   // S5 Hub 模板：列表 / 详情走模板目录（映射层在 features 内），依赖检查走 template_refs。
@@ -2235,14 +2310,30 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     if (!Array.isArray(types) || types.length > 50 || types.some((t: unknown) => typeof t !== 'string' || !t || t.length > 64)) {
       throw new Error('invalid connector_types');
     }
-    return templateRefs.resolveTemplateRequirements(ctx.userId, refs, types, marketplace.currentAppVersion());
+    const result = templateRefs.resolveTemplateRequirements(ctx.userId, refs, types, marketplace.currentAppVersion());
+    return { ...result, items: result.items.map(item => templateRefs.canInstallPackagedTemplateRef(item)
+      ? { ...item, packaged_install: true } : item) };
+  },
+
+  'templates.refs.installPackaged': async ({ refs } = {}, ctx) => {
+    if (!Array.isArray(refs) || refs.length > 100 || refs.some(ref => !ref || ref.source !== 'builtin'
+      || !['role_template', 'agent', 'skill', 'builtin_capability'].includes(ref.kind) || !safeId(ref.id))) {
+      throw new Error('invalid packaged template refs');
+    }
+    const account = captureSessionAccountGuard(ctx.userId);
+    await templateRefs.installPackagedTemplateRefs(ctx.userId, refs, marketplace.currentAppVersion(), account);
+    return { installed: true };
   },
 
   // ── Group chat (replaces legacy conversations.send / .stream / .markFormSubmitted) ──
   // 任务级引用合并（@ 产物/资产 → task_references）已下沉到 groupChat.send() 核心——
   // conversations.sendStream（标准 composer 实际走的流式路径）与 groupChat.send 都汇聚
   // 到那里，引用才能随消息发出。这里只做参数透传。
-  'groupChat.send': async ({ cid, content, attachments, use_selections, references, recipient_agent_id, recipient_origin }, ctx) => {
+  [groupChatSendContract.channel]: async (payload, ctx) => {
+    const request = groupChatSendContract.request.safeParse(payload);
+    const { cid, content, attachments, use_selections, references, recipient_agent_id, recipient_origin, submit_request_id, exclude_from_learning } = (request.success ? request.data : payload) as any;
+    if (exclude_from_learning !== undefined && typeof exclude_from_learning !== 'boolean') throw new Error('invalid task learning choice');
+    if (submit_request_id !== undefined && (typeof submit_request_id !== 'string' || !safeId(submit_request_id))) throw new Error('invalid submit request id');
     if (!safeId(cid)) throw new Error('invalid cid');
     const text = (content || '').trim();
     if (!text) throw new Error('empty message');
@@ -2256,15 +2347,17 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     }
     const sent = await groupChat.send({
       userId: ctx.userId, cid, text,
+      ...(exclude_from_learning === true ? {exclude_from_learning:true} : {}),
+      ...(submit_request_id ? {submit_request_id} : {}),
       ...(atts.length ? { attachments: atts } : {}),
       ...(useSelections.length ? { use_selections: useSelections } : {}),
       ...(refs.length ? { references: refs } : {}),
-      ...(recipient_agent_id ? { recipient_agent_id, recipient_origin } : {}),
+      ...(recipient_agent_id ? {recipient_agent_id, recipient_origin} : {}),
     });
     if (sent.ok && recipient_agent_id) {
       void recordAgentSessionStarts({ agentIds: [recipient_agent_id], cid, userId: ctx.userId });
     }
-    return sent;
+    return groupChatSendContract.result.parse(sent);
   },
 
   'companionRepro.getState': async ({ cid }, ctx) => {
@@ -2490,9 +2583,11 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     return { requeued: outboxRequeueIsolated(messageId) };
   },
 
-  'p3394.listProtocolEvents': async ({ cid }, ctx) => {
+  'p3394.listProtocolEvents': async ({ cid, spaceId, view }, ctx) => {
     if (!safeId(cid)) throw new Error('invalid cid');
-    return { ok: true, protocol_events: await p3394.listP3394ProtocolEvents(ctx.userId, cid) };
+    if (spaceId !== undefined && !safeId(spaceId)) throw new Error('invalid spaceId');
+    if (view !== undefined && view !== 'summary') throw new Error('invalid protocol event view');
+    return { ok: true, protocol_events: await p3394.listP3394ProtocolEvents(ctx.userId, cid, { spaceId, view }) };
   },
 
 
@@ -2761,12 +2856,12 @@ const invokeHandlers: Record<string, InvokeHandler> = {
 
 
 
-  'recall.candidates.recheckOntologyFormation': async ({ candidateId } = {}, ctx) => {
+  'recall.candidates.recheckOntologyFormation': async ({ candidateId } = {}) => {
     if (!safeId(candidateId)) throw new Error('invalid recall candidate id');
-    const { recheckOntologyFormation } = await import('../features/recall/ontology-formation-recheck');
-    const candidate = await recheckOntologyFormation(ctx.userId, candidateId);
-    const conflicts = recallCandidates.recallCandidateConflictingTypes(await recallCandidates.listRecallCandidates(ctx.userId));
-    return { ok: true, candidate: withRecallCandidateCapabilities(candidate, conflicts.get(candidate.id)) };
+    throw Object.assign(
+      new Error('旧版 6 表结构化本体形成提案已退役，请改用 ONTOLOGY.md 收件箱提案进行核对。'),
+      { code: 'ontology_formation_retired' },
+    );
   },
 
   'recall.candidates.reject': async ({ candidateId, note } = {}, ctx) => {
@@ -2854,40 +2949,6 @@ const invokeHandlers: Record<string, InvokeHandler> = {
       })),
     };
   },
-  'recall.kstar.episode.read': async ({ episodeId } = {}, ctx) => {
-    if (typeof episodeId !== 'string' || !safeId(episodeId)) throw new Error('invalid kstar episode id');
-    const episode = await readKstarEpisode(ctx.userId, episodeId);
-    if (!episode) throw new Error('kstar episode not found');
-    let review: { expectedResult?: string; actualResult?: string; outcome?: string; attribution?: string; confidence?: number } | null = null;
-    try {
-      const record = await kstarReviewService.readKstarReview(ctx.userId, episodeId);
-      if (record) {
-        review = {
-          ...(record.lesson !== undefined && String(record.lesson || '').trim() ? { lesson: String(record.lesson).slice(0, 600) } : {}),
-          ...(record.expectedResult !== undefined ? { expectedResult: String(record.expectedResult).slice(0, 400) } : {}),
-          ...(record.actualResult !== undefined ? { actualResult: String(record.actualResult).slice(0, 400) } : {}),
-          ...(record.outcome !== undefined ? { outcome: String(record.outcome) } : {}),
-          ...(record.attribution !== undefined ? { attribution: String(record.attribution) } : {}),
-          ...(record.confidence !== undefined ? { confidence: Number(record.confidence) } : {}),
-        };
-      }
-    } catch {
-      // 复盘记录缺席只少一截展示，不阻断 episode 详情。
-    }
-    return {
-      ok: true,
-      episode: {
-        id: episode.id,
-        goal: String(episode.t?.userGoal || '').slice(0, 400),
-        status: String(episode.r?.status || ''),
-        finalText: String(episode.r?.finalText || '').slice(0, 600),
-        sessionId: String(episode.sessionId || ''),
-        at: String(episode.createdAt || ''),
-      },
-      review,
-    };
-  },
-
   'recall.skills.prepare': async ({ assetId } = {}, ctx) => {
     if (!safeId(assetId)) throw new Error('invalid recall asset id');
     return { ok: true, draft: await recallSkillDrafts.prepareRecallSkillDraft(ctx.userId, assetId) };
@@ -2966,42 +3027,6 @@ const invokeHandlers: Record<string, InvokeHandler> = {
   'recall.projections.confirmAndApproveWake': async ({ cid, projectionId, wakeRequestId } = {}, ctx) => { if (!safeId(cid) || !safeId(projectionId) || !safeId(wakeRequestId)) throw new Error('invalid projection wake confirmation'); return recallProjection.confirmAndApproveWake(ctx.userId, { cid, projectionId, wakeRequestId }); },
   'recall.projections.defer': async ({ projectionId, note } = {}, ctx) => { if (!safeId(projectionId) || (note !== undefined && (typeof note !== 'string' || note.length > 1_000))) throw new Error('invalid projection id'); return { ok: true, projection: await recallProjection.deferContextProjection(ctx.userId, projectionId, note) }; },
   'recall.projections.reject': async ({ projectionId, cid, note } = {}, ctx) => { if (!safeId(projectionId) || !safeId(cid) || (note !== undefined && (typeof note !== 'string' || note.length > 1_000))) throw new Error('invalid projection id'); return { ok: true, ...(await kstarProjectionDecision.rejectProjectionAndResumeCommander(ctx.userId, { projectionId, cid, note })) }; },
-  'kstar.review.confirm': async ({ episodeId, verdict, reason } = {}, ctx) => {
-    if (!safeId(episodeId) || !['met', 'partial', 'not_met', 'skip'].includes(String(verdict))) {
-      return { ok: false, error: 'invalid kstar review input' };
-    }
-    if (reason !== undefined && (typeof reason !== 'string' || reason.length > 1_000)) {
-      return { ok: false, error: 'invalid kstar review input' };
-    }
-    try {
-      await kstarTaskClosure.confirmKstarReview(ctx.userId, episodeId, {
-        verdict: verdict as 'met' | 'partial' | 'not_met' | 'skip',
-        ...(typeof reason === 'string' && reason.trim() ? { reason: reason.trim() } : {}),
-      });
-      return { ok: true };
-    } catch (error) {
-      return { ok: false, error: (error as Error).message };
-    }
-  },
-  'kstar.review.read': async ({ episodeId } = {}, ctx) => {
-    if (!safeId(episodeId)) return { ok: false, error: 'invalid kstar review episode id' };
-    try {
-      const review = await kstarReviewService.readKstarReview(ctx.userId, episodeId);
-      return { ok: true, review: review ? { reviewState: review.reviewState } : null };
-    } catch (error) {
-      return { ok: false, error: (error as Error).message };
-    }
-  },
-  'kstar.trace.read': async ({ conversationId, taskId } = {}, ctx) => {
-    if ((conversationId === undefined && taskId === undefined)
-      || (conversationId !== undefined && !safeId(conversationId))
-      || (taskId !== undefined && !safeId(taskId))) return { ok: false, error: 'invalid kstar trace input' };
-    try {
-      return { ok: true, trace: await kstarTrace.readKstarTrace(ctx.userId, { ...(conversationId !== undefined ? { conversationId } : {}), ...(taskId !== undefined ? { taskId } : {}) }) };
-    } catch (error) {
-      return { ok: false, error: (error as Error).message };
-    }
-  },
   'kstar.failures.list': async ({ conversationId } = {}, ctx) => {
     if (conversationId !== undefined && !safeId(conversationId)) return { ok: false, error: 'invalid kstar failure conversation id' };
     try {
@@ -3034,17 +3059,33 @@ const invokeHandlers: Record<string, InvokeHandler> = {
       const episodes = await listKstarEpisodes(ctx.userId);
       const n = Number(limit);
       const capped = Number.isFinite(n) && n > 0 ? Math.min(n, 200) : 100;
+      const sliced = episodes.slice(0, capped);
+      const { readKstarReview } = await import('../features/kstar/review-service');
+      const { canConfirmKstarReview } = await import('../features/kstar/task-closure');
+      const reviews = await Promise.all(
+        sliced.map((episode) => readKstarReview(ctx.userId, episode.id).catch(() => null)),
+      );
       return {
         ok: true,
         total: episodes.length,
-        episodes: episodes.slice(0, capped).map((episode) => ({
-          id: episode.id,
-          createdAt: episode.createdAt,
-          status: (episode.r && episode.r.status) || 'unknown',
-          goal: String((episode.t && episode.t.userGoal) || '').slice(0, 200),
-          summary: String((episode.s && episode.s.conversationSummary) || '').slice(0, 200),
-          durationMs: episode.r && typeof episode.r.durationMs === 'number' ? episode.r.durationMs : null,
-        })),
+        episodes: sliced.map((episode, index) => {
+          const review = reviews[index];
+          return {
+            id: episode.id,
+            createdAt: episode.createdAt,
+            status: (episode.r && episode.r.status) || 'unknown',
+            goal: String((episode.t && episode.t.userGoal) || '').slice(0, 200),
+            summary: String((episode.s && episode.s.conversationSummary) || '').slice(0, 200),
+            durationMs: episode.r && typeof episode.r.durationMs === 'number' ? episode.r.durationMs : null,
+            ...(review ? {
+              reviewState: review.reviewState,
+              canConfirm: canConfirmKstarReview(review),
+              ...(review.outcome ? { reviewOutcome: review.outcome } : {}),
+              ...(review.expectedResult ? { expectedResult: String(review.expectedResult).slice(0, 300) } : {}),
+              ...(review.actualResult ? { actualResult: String(review.actualResult).slice(0, 300) } : {}),
+            } : {}),
+          };
+        }),
       };
     } catch (error) {
       return { ok: false, error: (error as Error).message };
@@ -3058,10 +3099,12 @@ const invokeHandlers: Record<string, InvokeHandler> = {
   // 会话输入框的 @资产 共用此挂载接口；认知资产页已移除挂载入口。
   // 保留已确认版本快照与会话卡，供下一轮注入及用户撤销。
   'recall.projections.attachToConversation': async ({ assetId, conversationId, agentId } = {}, ctx) => {
-    if (!safeId(assetId) || !safeId(conversationId)) throw new Error('invalid recall projection attach');
+    if ((!safeId(assetId) && !isOntologyMdRefId(assetId)) || !safeId(conversationId)) throw new Error('invalid recall projection attach');
     if (agentId !== undefined && !safeId(agentId)) throw new Error('invalid recall projection attach agent');
     const projection = await recallProjection.previewContextProjection(ctx.userId, {
-      taskRunId: `user-attach-${assetId}-${conversationId}`.slice(0, 160),
+      taskRunId: safeId(assetId) && assetId.length + conversationId.length + 13 <= 160
+        ? `user-attach-${assetId}-${conversationId}`
+        : 'user-attach-' + createHash('sha256').update(JSON.stringify([assetId, conversationId])).digest('hex'),
       purpose: 'user_pinned',
       authorization: 'user_confirmed',
       conversationId,
@@ -3089,7 +3132,7 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     const { traceCognitionChainByAsset } = await import('../features/recall/cognition-chain');
     return { ok: true, chain: await traceCognitionChainByAsset(ctx.userId, assetId) };
   },
-  'recall.usage.list': async ({ assetId } = {}, ctx) => { if (assetId !== undefined && !safeId(assetId)) throw new Error('invalid recall asset id'); return { ok: true, usage: await recallUsage.listRecallUsage(ctx.userId, assetId) }; },
+  'recall.usage.list': async ({ assetId } = {}, ctx) => { if (assetId !== undefined && !safeId(assetId) && !isMdEntityReadRefId(assetId)) throw new Error('invalid recall asset id'); return { ok: true, usage: await recallUsage.listRecallUsage(ctx.userId, assetId) }; },
 
   // 接续快照把任务状态带到新会话，但不作为资产或认知树叶片。
   //
@@ -3126,24 +3169,26 @@ const invokeHandlers: Record<string, InvokeHandler> = {
   },
 
   // Cognition asset APIs below expose the canonical formal-asset types.
-  'cognition.assets.list': async ({ type, limit } = {}, ctx) => {
+  'cognition.assets.list': async ({ type, limit, spaceId } = {}, ctx) => {
     const allowed = new Set(['cognition', 'personal', 'rule', 'template', 'skill_method', 'fact']);
     if (type !== undefined && !allowed.has(String(type))) throw new Error('invalid cognition asset type');
+    if (spaceId !== undefined && !safeId(spaceId)) throw new Error('invalid spaceId');
     const { listKnowledgeRecords } = await import('../features/cognition/knowledge-service');
-    const all = (await listKnowledgeRecords(ctx.userId, { includeOwnerOnly: true })).filter(row => type === undefined || row.type === type);
+    const all = (await listKnowledgeRecords(ctx.userId, { includeOwnerOnly: true, workspaceId: spaceId }))
+      .filter(row => type === undefined || row.type === type);
     const n = limit === undefined ? undefined : Number(limit);
     const bounded = Number.isFinite(n) && (n as number) > 0 ? Math.min(n as number, 500) : undefined;
     return { ok: true, assets: bounded ? all.slice(0, bounded) : all, total: all.length };
   },
 
   'cognition.assets.read': async ({ assetId } = {}, ctx) => {
-    if (!safeId(assetId)) throw new Error('invalid cognition asset id');
+    if (!safeId(assetId) && !isOntologyMdRefId(assetId)) throw new Error('invalid cognition asset id');
     const { readKnowledgeRecord } = await import('../features/cognition/knowledge-service');
     return { ok: true, asset: await readKnowledgeRecord(ctx.userId, assetId) };
   },
 
   'cognition.assets.versions.list': async ({ assetId } = {}, ctx) => {
-    if (!safeId(assetId)) throw new Error('invalid cognition asset id');
+    if (!safeId(assetId) && !isOntologyMdRefId(assetId)) throw new Error('invalid cognition asset id');
     const [{ listKnowledgeVersions }, { listAssetUsageReceipts }] = await Promise.all([
       import('../features/cognition/knowledge-service'),
       import('../features/recall/asset-usage-receipt'),
@@ -3173,7 +3218,7 @@ const invokeHandlers: Record<string, InvokeHandler> = {
   },
 
   'cognition.assets.usage.list': async ({ assetId, limit } = {}, ctx) => {
-    if (!safeId(assetId)) throw new Error('invalid cognition asset id');
+    if (!safeId(assetId) && !isOntologyMdRefId(assetId)) throw new Error('invalid cognition asset id');
     const { listAssetUsageReceiptViews } = await import('../features/recall/asset-usage-receipt');
     const bounded = Number(limit);
     return { ok: true, items: await listAssetUsageReceiptViews(ctx.userId, assetId,
@@ -3223,6 +3268,7 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     // 记住哪个口有 total、哪个没有。
     const items = await cognition.listCognitionInbox(ctx.userId);
     const { listOpenCognitionScanProposals } = await import('../features/cognition/scan/proposals');
+    const { projectCognitionScanProposal } = await import('../features/cognition/scan/proposal-view');
     const { describeScanProposal } = await import('../features/cognition/scan/inbox-view');
     const short = (value: unknown, limit: number): string => String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, limit);
     const scanDetail = (proposal: Awaited<ReturnType<typeof listOpenCognitionScanProposals>>[number]): string => {
@@ -3234,7 +3280,7 @@ const invokeHandlers: Record<string, InvokeHandler> = {
         return `合并：${target} → ${proposal.mergeInto?.title || proposal.mergeInto?.id || '未指定目标'}${patchNote}`;
       }
       if (proposal.action === 'archive_delete') {
-        return proposal.target?.kind === 'skill' ? `移出认知：${target}（删除技能副本和关联会话）` : `归档：${target}`;
+        return proposal.target?.kind === 'skill' ? `移出认知：${target}（技能包保留）` : `归档：${target}`;
       }
       if (proposal.action === 'modify') {
         if (proposal.skillPatch) {
@@ -3248,22 +3294,53 @@ const invokeHandlers: Record<string, InvokeHandler> = {
         : record.kind === 'skill' ? '技能' : '规则';
       return `新增${label}：${short(record.name || record.requirement || record.description || record.value, 80)}`;
     };
-    const proposals = await listOpenCognitionScanProposals(ctx.userId);
-    const scanItems = proposals.map((proposal) => ({
-      id: `scan:${proposal.id}`,
-      kind: 'scan_adjustment' as const,
-      urgency: 'confirm' as const,
-      title: proposal.summary,
-      ...(proposal.target ? { assetId: proposal.target.id } : {}),
-      assetIds: [...new Set([
-        ...(proposal.target ? [proposal.target.id] : []),
-        ...(proposal.mergeInto ? [proposal.mergeInto.id] : []),
-      ])],
-      detail: scanDetail(proposal),
-      scan: describeScanProposal(ctx.userId, proposal),
-      actions: ['approve', 'reject'] as const,
-      at: proposal.createdAt,
-    }));
+    const scanTitle = (
+      proposal: Awaited<ReturnType<typeof listOpenCognitionScanProposals>>[number],
+      mdView?: ReturnType<typeof describeScanProposal>,
+    ): string => {
+      const actionMap: Record<string, string> = {
+        create: '新增',
+        modify: '更新',
+        merge: '合并',
+        archive_delete: '归档',
+      };
+      const kindMap: Record<string, string> = {
+        rule: '规则',
+        entity: '实体',
+        definition: '概念',
+        skill: '技能',
+      };
+      const actionLabel = actionMap[proposal.action] || '调整';
+      const rawKind = mdView?.targetRecordKind || (proposal.target?.kind === 'skill' ? 'skill' : String(proposal.createRecord?.kind || ''));
+      const kindLabel = kindMap[rawKind] || '';
+      const rawName = mdView?.targetTitle
+        || proposal.target?.title
+        || (typeof proposal.createRecord?.name === 'string' ? proposal.createRecord.name : '')
+        || short(proposal.summary, 28);
+      const cleanName = short(rawName, 48);
+      return cleanName ? `${actionLabel}${kindLabel}：${cleanName}` : short(proposal.summary, 60);
+    };
+    const scanItems = (await listOpenCognitionScanProposals(ctx.userId)).map((proposal) => {
+      const mdView = proposal.ontologyMdPatch ? describeScanProposal(ctx.userId, proposal) : undefined;
+      const title = scanTitle(proposal, mdView);
+      const rawDetail = proposal.ontologyMdPatch ? proposal.summary : scanDetail(proposal);
+      const detail = rawDetail === title ? '' : rawDetail;
+      return {
+        id: `scan:${proposal.id}`,
+        kind: 'scan_adjustment' as const,
+        urgency: 'confirm' as const,
+        title,
+        ...(proposal.target ? { assetId: proposal.target.id } : {}),
+        assetIds: [...new Set([
+          ...(proposal.target ? [proposal.target.id] : []),
+          ...(proposal.mergeInto ? [proposal.mergeInto.id] : []),
+        ])],
+        ...(detail ? { detail } : {}),
+        actions: ['approve', 'reject'] as const,
+        scan: projectCognitionScanProposal(proposal, mdView),
+        at: proposal.createdAt,
+      };
+    });
     const all = [...items, ...scanItems];
     // 治理分组：加法返回。旧渲染层/读失败侧拿不到 groups
     // 时按 items 平铺——降级路径在渲染层有测试钉着。
@@ -3326,22 +3403,28 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     }) };
   },
 
-  'groupChat.abort': async ({ cid, run_id, agent_ids, reason }, ctx) => {
-    if (!safeId(cid)) throw new Error('invalid cid');
-    if (run_id === undefined) return groupChat.abort(ctx.userId, cid);
-    if (!safeId(run_id)) throw new Error('invalid run id');
-    const ids = Array.isArray(agent_ids) ? agent_ids : [];
-    if (ids.some((id: unknown) => typeof id !== 'string' || !safeId(id))) {
-      throw new Error('invalid run abort actors');
+  [groupChatAbortContract.channel]: async (payload, ctx) => {
+    const request = groupChatAbortContract.request.safeParse(payload);
+    const { cid, run_id, agent_ids, reason } = (request.success ? request.data : payload) as Record<string, unknown>;
+    if (typeof cid !== 'string' || !safeId(cid)) throw new Error('invalid cid');
+    let result: { ok: boolean };
+    if (run_id === undefined) result = await groupChat.abort(ctx.userId, cid);
+    else {
+      if (typeof run_id !== 'string' || !safeId(run_id)) throw new Error('invalid run id');
+      const ids = Array.isArray(agent_ids) ? agent_ids : [];
+      if (ids.some((id: unknown) => typeof id !== 'string' || !safeId(id))) {
+        throw new Error('invalid run abort actors');
+      }
+      if (reason !== undefined && reason !== 'member_removed' && reason !== 'user_stopped') {
+        throw new Error('invalid run abort reason');
+      }
+      result = await groupChat.abort(ctx.userId, cid, {
+        runId: run_id,
+        ...(ids.length ? { agentIds: ids } : {}),
+        ...(reason ? { reason: reason as 'member_removed' | 'user_stopped' } : {}),
+      });
     }
-    if (reason !== undefined && reason !== 'member_removed' && reason !== 'user_stopped') {
-      throw new Error('invalid run abort reason');
-    }
-    return groupChat.abort(ctx.userId, cid, {
-      runId: run_id,
-      ...(ids.length ? { agentIds: ids } : {}),
-      ...(reason ? { reason } : {}),
-    });
+    return groupChatAbortContract.result.parse(result);
   },
 
   'groupChat.retryRun': async ({ cid, run_id, agent_ids, request_id }, ctx) => {
@@ -3641,6 +3724,57 @@ const invokeHandlers: Record<string, InvokeHandler> = {
   },
 
   // ── Chat attachments (per-cid file pool for main chat) ──
+  [personalBotDraftPickContract.channel]: async (payload, ctx) => {
+    const account = captureSessionAccountGuard(ctx.userId);
+    const request = personalBotDraftPickContract.request.safeParse(payload);
+    const input = (request.success ? request.data : payload) as Record<string, unknown>;
+    const draft = readPersonalDraftHandle(input);
+    const admission = await chatAttachments.verifyPersonalDraftSelection(ctx.userId, { ...draft, selected: [] });
+    let picked: string[];
+    if (input.kind === 'file') {
+      picked = await _pickLocalFiles('Choose files', CHAT_PICK_EXTENSIONS, true);
+    } else if (input.kind === 'directory') {
+      const parent = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0];
+      const options: Electron.OpenDialogOptions = { title: 'Choose folder', properties: ['openDirectory'] };
+      const result = parent ? await dialog.showOpenDialog(parent, options) : await dialog.showOpenDialog(options);
+      picked = result.canceled ? [] : result.filePaths;
+    } else throw new Error('invalid personal draft picker');
+    account();
+    admission.assertCurrent();
+    const items = [];
+    const errors = [];
+    for (const file of picked) {
+      // A prior selected item legitimately changes the draft's binding index.
+      // Account and exact intended scope are re-admitted for each item.
+      account();
+      const result = await chatAttachments.importPersonalDraftPath(ctx.userId, draft, file);
+      if (result.ok) items.push(result.info);
+      else errors.push({ name: path.basename(file), error: (result as { error: string }).error });
+    }
+    account();
+    return personalBotDraftPickContract.result.parse({ items, errors });
+  },
+
+  [personalBotDraftImportContract.channel]: async (payload, ctx) => {
+    const account = captureSessionAccountGuard(ctx.userId);
+    const request = personalBotDraftImportContract.request.safeParse(payload);
+    const input = (request.success ? request.data : payload) as Record<string, unknown>;
+    const draft = readPersonalDraftHandle(input);
+    const entries = Array.isArray(input.entries) ? input.entries.slice(0, 50) : [];
+    const items = [];
+    const errors = [];
+    for (const entry of entries) {
+      account();
+      if (typeof entry?.sourcePath !== 'string') throw new Error('invalid attachment path');
+      const name = typeof entry.name === 'string' ? entry.name : undefined;
+      const result = await chatAttachments.importPersonalDraftPath(ctx.userId, draft, entry.sourcePath, name);
+      if (result.ok) items.push(result.info);
+      else errors.push({ name: name || path.basename(entry.sourcePath), error: (result as { error: string }).error });
+    }
+    account();
+    return personalBotDraftImportContract.result.parse({ items, errors });
+  },
+
   'conversations.attachments.list': async ({ cid }, ctx) => {
     if (!safeId(cid)) throw new Error('invalid cid');
     await chatAttachments.warmConversationSpace(ctx.userId, cid);
@@ -3772,26 +3906,30 @@ const invokeHandlers: Record<string, InvokeHandler> = {
   // the "@ Library" picker path. `cid` is the draft pool (main_chat /
   // projchat-<id>), not a real conversation yet; `relPath` is validated by
   // `resolveContextFileAbsPath` (traversal / hidden-segment / must-exist).
-  'contexts.attachToDraft': async ({ relPath, cid } = {}, ctx) => {
-    if (!safeId(cid)) throw new Error('invalid cid');
+  'contexts.attachToDraft': async ({ relPath, cid, personalDraft } = {}, ctx) => {
+    const draft = personalDraft === undefined ? null : readPersonalDraftHandle(personalDraft);
+    if (draft ? cid !== draft.draftCid : !safeId(cid)) throw new Error('invalid cid');
     if (typeof relPath !== 'string' || !relPath.trim()) throw new Error('missing relPath');
     const absPath = contexts.resolveContextFileAbsPath(relPath);
     const st = fs.statSync(absPath);
     if (!st.isFile()) throw new Error('not_a_file');
-    const res = await chatAttachments.importAttachmentFromPath(ctx.userId, cid, absPath);
+    const res = draft ? await chatAttachments.importPersonalDraftPath(ctx.userId, draft, absPath, undefined, true)
+      : await chatAttachments.importAttachmentFromPath(ctx.userId, cid, absPath);
     if (!res.ok) throw new Error((res as { error: string }).error);
     return { info: res.info };
   },
 
   // Same as above but for a space-scoped Library file — resolves through
   // `resolveSpaceFileAbsPath`, which validates space ownership + name.
-  'spaces.files.attachToDraft': async ({ spaceId, name, cid } = {}, ctx) => {
-    if (!safeId(cid)) throw new Error('invalid cid');
+  'spaces.files.attachToDraft': async ({ spaceId, name, cid, personalDraft } = {}, ctx) => {
+    const draft = personalDraft === undefined ? null : readPersonalDraftHandle(personalDraft);
+    if (draft ? cid !== draft.draftCid || draft.spaceId !== spaceId : !safeId(cid)) throw new Error('invalid cid');
     if (!safeId(spaceId)) throw new Error('invalid spaceId');
     if (typeof name !== 'string' || !name.trim()) throw new Error('missing name');
     const resolved = await spaceFiles.resolveSpaceFileAbsPath(ctx.userId, spaceId, name);
     if (!resolved.ok) throw new Error((resolved as { error?: string }).error || 'not_found');
-    const res = await chatAttachments.importAttachmentFromPath(ctx.userId, cid, resolved.absPath);
+    const res = draft ? await chatAttachments.importPersonalDraftPath(ctx.userId, draft, resolved.absPath, undefined, true)
+      : await chatAttachments.importAttachmentFromPath(ctx.userId, cid, resolved.absPath);
     if (!res.ok) throw new Error((res as { error: string }).error);
     return { info: res.info };
   },
@@ -3873,6 +4011,15 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     return { agent: await agents.createCustomAgentForUser(ctx.userId, { name, description, description_zh, description_en, workflow, icon, color, runtime, category, output_format }) };
   },
 
+  'agents.draft_personal_assistant': async (args, ctx) => {
+    const { draftPersonalAssistant } = await import('../features/personal_assistant_draft');
+    return draftPersonalAssistant(ctx.userId, args);
+  },
+
+  'agents.create_personal_assistant': async ({ name, description, icon, color, instructions }, ctx) => ({
+    agent: await agents.createPersonalAssistantForUser(ctx.userId, { name, description, icon, color, instructions }),
+  }),
+
 
   'agents.update': async ({ agent_id, updates }, ctx) => {
     if (!agents.isValidAgentId(agent_id)) throw new Error('invalid agent_id');
@@ -3881,8 +4028,14 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     return { agent: data };
   },
 
-  'agents.delete': async ({ agent_id }, ctx) => {
+  'agents.delete': async ({ agent_id, recycle_native }, ctx) => {
     if (!agents.isValidAgentId(agent_id)) throw new Error('invalid agent_id');
+    if (recycle_native === true) {
+      const assertCurrent = captureBotDesktopScope(ctx.userId);
+      const { recycleNativeAssistant } = await import('../features/assistant_lifecycle/recycle-native');
+      return { deleted: await recycleNativeAssistant(ctx.userId, agent_id, assertCurrent) };
+    }
+    await (await import('../features/eduseed_bot_lifecycle')).deleteManagedEduSeedBot(ctx.userId, agent_id);
     // P3394 外接智能体删除联动：先停掉其受管网关（否则节点会因心跳复活），
     // 再清掉团队投影映射（按 agent_id 清，覆盖 nodeId ≠ cli 的自报节点，
     // 避免残留映射让下次 hello 复用已删除的记录 / 重建同名 agent），最后
@@ -3922,6 +4075,10 @@ const invokeHandlers: Record<string, InvokeHandler> = {
   'agents.setEnabled': async ({ agent_id, enabled }, ctx) => {
     if (!agents.isValidAgentId(agent_id)) throw new Error('invalid agent_id');
     if (typeof enabled !== 'boolean') throw new Error('enabled must be boolean');
+    // A tombstoned/deletion-pending assistant must not be toggled back to
+    // enabled; final write stays under the lifecycle lock, after any gateway
+    // side effect has been rejected by this first check.
+    await assertAssistantLifecycleAvailable(ctx.userId, agent_id);
     // P3394 外接智能体停用联动：禁用即停托管网关（否则网关心跳继续、
     // peer 保持 online，与"已停用"的 UI 状态矛盾）；重新启用按需自愈
     // （下一次 turn 的 runP3394GatewayTurn 会自动拉起）。
@@ -3943,7 +4100,8 @@ const invokeHandlers: Record<string, InvokeHandler> = {
         log.warn('P3394 gateway stop on agent disable failed', { agent_id, error: error instanceof Error ? error.message : String(error) });
       }
     }
-    agents.setAgentEnabledForUser(ctx.userId, agent_id, enabled);
+    // The owning method takes final lifecycle admission around its write.
+    await agents.setAgentEnabledForUser(ctx.userId, agent_id, enabled);
     return { ok: true, enabled };
   },
 
@@ -4272,9 +4430,6 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     // Scannable, not merely valid: external (`claude:`/`codex:`) skills are
     // scanned read-only and their receipt lives in OUR local store.
     if (!skills.isScannableSkillId(skillId)) throw new Error('invalid skill id');
-    // `force` is user-initiated: the panel's 「重新检查」 promises a scan, not a
-    // receipt re-read. Non-forced callers (load gates, boot checks) keep the
-    // cached-receipt fast path.
     return { result: await skillReverify.reverifySkillDeep(ctx.userId, skillId, { force: force === true }) };
   },
 
@@ -4302,15 +4457,11 @@ const invokeHandlers: Record<string, InvokeHandler> = {
    *  补丁永远只落 staged 灰度，不覆盖生产正文；确认必须带用户实际点击的
    *  时间戳，没有它就当没确认。 */
   'skills.evolution.list': async ({ skillId, limit } = {}, ctx) => {
-    const { listSkillEvolutionProposals, readSkillEvolutionActionability } = await import('../features/skill_evolution/service');
-    const proposals = listSkillEvolutionProposals(ctx.userId, {
+    const { listSkillEvolutionProposals } = await import('../features/skill_evolution/service');
+    return { proposals: listSkillEvolutionProposals(ctx.userId, {
       ...(typeof skillId === 'string' && skillId ? { skillId } : {}),
       ...(Number.isFinite(Number(limit)) ? { limit: Math.min(Math.max(Number(limit), 1), 200) } : {}),
-    });
-    return { proposals: await Promise.all(proposals.map(async (proposal) => ({
-      ...proposal,
-      actionability: await readSkillEvolutionActionability(ctx.userId, proposal),
-    }))) };
+    }) };
   },
 
   'skills.evolution.propose': async ({ skillId, rationale, evidenceRefs, baseVersion, patch } = {}, ctx) => {
@@ -4345,6 +4496,21 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     if (typeof acknowledgedAt !== 'string' || !acknowledgedAt.trim()) throw new Error('explicit user acknowledgement is required');
     const { promoteConfirmedSkillEvolution } = await import('../features/skill_evolution/service');
     return { result: await promoteConfirmedSkillEvolution(ctx.userId, skillId, proposalId, { acknowledgedAt }) };
+  },
+
+  'skills.evolution.reject': async ({ skillId, proposalId, reason } = {}, ctx) => {
+    if (typeof skillId !== 'string' || !safeId(skillId)) throw new Error('invalid skill id');
+    if (typeof proposalId !== 'string' || !safeId(proposalId)) throw new Error('invalid proposal id');
+    if (reason !== undefined && (typeof reason !== 'string' || reason.length > 500)) throw new Error('invalid rejection reason');
+    const account = captureSessionAccountGuard(ctx.userId);
+    const { rejectSkillEvolution } = await import('../features/skill_evolution/service');
+    const result = await rejectSkillEvolution(ctx.userId, skillId, proposalId, {
+      ...(typeof reason === 'string' && reason.trim() ? { reason: reason.trim() } : {}),
+      assertCurrent: account,
+    });
+    account();
+    if (!result.rejected) throw new Error(result.reason || 'skill evolution rejection failed');
+    return { result, proposal: result.proposal };
   },
 
   'skills.evolution.rollback': async ({ skillId, proposalId } = {}, ctx) => {
@@ -4824,6 +4990,7 @@ const invokeHandlers: Record<string, InvokeHandler> = {
       ...res.reactivated_paths,
     ]));
     await _afterRecycleRestore(ctx, changed);
+    if (res.batch.kind === 'agent' && changed.length) broadcastToRenderer('packages:eduseed-bot-changed', {});
     return {
       ok: true,
       restored: changed.length,
@@ -4850,7 +5017,7 @@ const invokeHandlers: Record<string, InvokeHandler> = {
   'cache.clearAll': async () => ({ bytes_freed: await cacheClearable.clearAllClearable() }),
 
   // ── Contexts (user-owned directory tree; vectorized via kb_indexer) ──
-  'contexts.tree': async () => ({ tree: await contexts.listContextsTree() }),
+  'contexts.tree': async (_payload, ctx) => ({ tree: await contexts.listContextsTreeForUser(ctx.userId) }),
 
   'contexts.read': async ({ path }) => {
     return contexts.readContextFile(path || '');
@@ -4862,8 +5029,8 @@ const invokeHandlers: Record<string, InvokeHandler> = {
   }),
 
   // Create / overwrite a text file (md/txt/json/...).
-  'contexts.write': async ({ path, content }) => {
-    return contexts.writeContextFile(path || '', content || '');
+  'contexts.write': async ({ path, content, createOnly }, ctx) => {
+    return contexts.writeContextFileForUser(ctx.userId, path || '', content || '', { createOnly: createOnly === true });
   },
 
   // Edit an existing text file (refuses to create).
@@ -4888,7 +5055,8 @@ const invokeHandlers: Record<string, InvokeHandler> = {
 
   // 「文件已存在」弹窗上的「仍要导入一份」：凭被去重拦下时发的 token，把那份本地
   // 文件再复制成本库里的一个新名字（显式覆盖，见 contexts.importContextFileAsDuplicate）。
-  'contexts.importDuplicateAnyway': async ({ token } = {}) => {
+  'contexts.importDuplicateAnyway': async ({ token } = {}, ctx) => {
+    if (ctx.userId !== users.getActiveUserId()) return { ok: false, error: 'duplicate import token expired', code: 'E_IMPORT_TOKEN' };
     return contexts.importContextFileAsDuplicate(String(token || ''));
   },
 
@@ -4904,10 +5072,13 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     return { files };
   },
 
-  'contexts.pickAndUpload': async ({ targetDir } = {}) => {
+  'contexts.pickAndUpload': async ({ targetDir } = {}, ctx) => {
+    const assertCurrent = captureSessionAccountGuard(ctx.userId);
     const picked = await _pickLocalFiles('Choose files', CONTEXT_PICK_EXTENSIONS, true, /* seedWorkspaceOnFirstOpen */ true);
+    assertCurrent();
     const results = [];
     for (const filePath of picked) {
+      assertCurrent();
       const name = path.basename(filePath);
       const ext = path.extname(name).toLowerCase();
       let bytes = 0;
@@ -4922,7 +5093,7 @@ const invokeHandlers: Record<string, InvokeHandler> = {
           results.push({ ok: false, name, target, bytes, ext, reason: 'ext' });
           continue;
         }
-        const res = await contexts.importContextFileFromPath(target, filePath);
+        const res = await contexts.importContextFileFromPath(target, filePath, { assertCurrent });
         results.push({ name, target, bytes, ext, ...res });
       } catch (err) {
         results.push({ ok: false, name, bytes, ext, error: (err as Error)?.message || String(err) });
@@ -4932,24 +5103,27 @@ const invokeHandlers: Record<string, InvokeHandler> = {
   },
 
   // 导入整个文件夹：目录选择器 → 递归收集白名单文件 → 按目录结构镜像导入到库。
-  'contexts.pickAndUploadDir': async ({ targetDir } = {}) => {
+  'contexts.pickAndUploadDir': async ({ targetDir } = {}, ctx) => {
+    const assertCurrent = captureSessionAccountGuard(ctx.userId);
     const parent = BrowserWindow.getFocusedWindow() ?? BrowserWindow.getAllWindows()[0];
     const res = parent
       ? await dialog.showOpenDialog(parent, { title: '导入文件夹', properties: ['openDirectory'] })
       : await dialog.showOpenDialog({ title: '导入文件夹', properties: ['openDirectory'] });
+    assertCurrent();
     if (res.canceled || !res.filePaths?.length) return { canceled: true };
     const dirAbs = res.filePaths[0];
     const folderName = path.basename(dirAbs);
     const files = await contexts.collectImportableFilesFromDir(dirAbs);
     const results: Array<Record<string, unknown>> = [];
     for (const f of files) {
+      assertCurrent();
       const target = _targetInDir(targetDir, `${folderName}/${f.rel}`);
       if (contexts.hasHiddenContextPathSegment(target)) {
         results.push({ ok: false, name: f.rel, target, reason: 'hidden' });
         continue;
       }
       try {
-        const r = await contexts.importContextFileFromPath(target, f.abs);
+        const r = await contexts.importContextFileFromPath(target, f.abs, { assertCurrent });
         results.push({ name: f.rel, target, ...r });
       } catch (err) {
         results.push({ ok: false, name: f.rel, target, error: (err as Error)?.message || String(err) });
@@ -4967,34 +5141,32 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     return contexts.createContextDir(path || '');
   },
 
-  // 个人知识库封面/描述（创建弹窗与共享库对齐后的存储通道）
-  'contexts.setLibMeta': async ({ name, description, cover }) => {
-    if (typeof name !== 'string' || !name) throw new Error('invalid name');
-    return contexts.setContextLibMeta(name, {
-      description: typeof description === 'string' ? description : undefined,
-      cover: typeof cover === 'string' ? cover : undefined,
+  'contexts.getLibMeta': async ({ name }, ctx) => {
+    if (typeof name !== 'string' || !name.trim()) throw new Error('invalid name');
+    return { ok: true, ...contexts.getContextLibMeta(ctx.userId, name) };
+  },
+  'contexts.setLibMeta': async ({ name, description, cover }, ctx) => {
+    if (typeof name !== 'string' || !name.trim()) throw new Error('invalid name');
+    return contexts.setContextLibMeta(ctx.userId, name, {
+      ...(typeof description === 'string' ? { description } : {}),
+      ...(typeof cover === 'string' ? { cover } : {}),
     });
   },
-
-  'contexts.getLibMeta': async ({ name }) => {
-    if (typeof name !== 'string' || !name) throw new Error('invalid name');
-    const meta = contexts.getContextLibMeta(name);
-    return { ok: true, ...(meta || {}) };
-  },
-
   'contexts.rename': async ({ src, dst }) => {
     return contexts.renameContextEntry(src || '', dst || '');
   },
 
   'contexts.delete': async ({ path }, ctx) => {
     const target = path || '';
-    if (!target.trim()) return contexts.deleteContextTarget(target);
+    if (!target.trim()) return contexts.deleteContextTargetForUser(ctx.userId, target);
+    const assertCurrent = captureSessionAccountGuard(ctx.userId);
     await recycleBin.createAppRecycleBatchForCloudEntry(
       ctx.userId,
       `cloud/contexts/${target}`,
       'context',
     );
-    const result = contexts.deleteContextTarget(target);
+    assertCurrent();
+    const result = contexts.deleteContextTargetForUser(ctx.userId, target);
     if (result.ok && result.deletedPaths.length) {
       const { recordRemovedContextFiles } = await import('../features/recall/source-removal');
       const sourceRemoval = await recordRemovedContextFiles(ctx.userId, result.deletedPaths);
@@ -5042,6 +5214,7 @@ const invokeHandlers: Record<string, InvokeHandler> = {
   // 懒生成 + 库指纹缓存（features/kb_summary）；失败降级为文件清单。
   // dir=个人库；spaceId=空间库（共享知识库）。
   'kb.summary': async ({ dir, spaceId }, ctx) => {
+    if (spaceId != null && (!safeId(spaceId) || !await spaces.spaceExists(ctx.userId, spaceId))) throw new Error('not_found');
     const res = await kbSummary.kbSummarize(ctx.userId, {
       dir: typeof dir === 'string' && dir ? dir : null,
       spaceId: typeof spaceId === 'string' && spaceId ? spaceId : null,
@@ -5072,11 +5245,14 @@ const invokeHandlers: Record<string, InvokeHandler> = {
   //   doc  —— 文档级脑图（根主题 = 这一份文档，一级分支 = 它的章节）；
   //   缺省 —— 基于整个知识库（目录 / 空间）的 ready 文档要点。
   'kb.mindmap': async ({ dir, spaceId, doc, docs, force, text }, ctx) => {
+    if (spaceId != null && (!safeId(spaceId) || !await spaces.spaceExists(ctx.userId, spaceId))) throw new Error('not_found');
+    if (docs != null && (!Array.isArray(docs) || !docs.length || docs.length > 10 ||
+      docs.some((item: unknown) => typeof item !== 'string' || !item.trim()))) throw new Error('invalid docs');
     const res = await kbMindmap.kbMindmap(ctx.userId, {
       dir: typeof dir === 'string' && dir ? dir : null,
       spaceId: typeof spaceId === 'string' && spaceId ? spaceId : null,
       doc: typeof doc === 'string' && doc ? doc : null,
-      docs: Array.isArray(docs) ? docs.filter((item: unknown) => typeof item === 'string' && !!item) : null,
+      docs,
       force: force === true,
       text: typeof text === 'string' && text ? text : null,
     }, {
@@ -5102,6 +5278,7 @@ const invokeHandlers: Record<string, InvokeHandler> = {
   // **不依赖 kb.summary** —— AI 解析卡上的「生成测验」不再要求"先解析"。
   // 支持 text 参数：基于对话回答文本出题；count 控制题量（1–20，默认 5）。
   'kb.quiz': async ({ dir, spaceId, force, text, count }, ctx) => {
+    if (spaceId != null && (!safeId(spaceId) || !await spaces.spaceExists(ctx.userId, spaceId))) throw new Error('not_found');
     const res = await kbQuiz.kbQuiz(ctx.userId, {
       dir: typeof dir === 'string' && dir ? dir : null,
       spaceId: typeof spaceId === 'string' && spaceId ? spaceId : null,
@@ -5225,6 +5402,36 @@ const invokeHandlers: Record<string, InvokeHandler> = {
   },
 
   // KB mind map 保存 / 列表 / 读取（用户数据目录 kb-mindmaps.json）。
+  'kb.mathGraph.review.list': async (_payload, ctx) => {
+    const { listMathGraphReview } = await import('../features/kb_agent/graph/math-graph-review-service');
+    return { graph: await listMathGraphReview(ctx.userId, 'math-calculus') };
+  },
+  'kb.mathGraph.review.row': async ({ ownerType, ownerId, action }, ctx) => {
+    if ((ownerType !== 'node' && ownerType !== 'edge') || !safeId(ownerId)
+      || (action !== 'approved' && action !== 'rejected')) throw new Error('invalid graph review');
+    const { reviewMathGraphRow } = await import('../features/kb_agent/graph/math-graph-review-service');
+    return { review: await reviewMathGraphRow({
+      userId: ctx.userId, domain: 'math-calculus', ownerType, ownerId, action, reviewer: `user:${ctx.userId}`,
+    }) };
+  },
+  'kb.mathGraph.review.mergeNodes': async ({ sourceNodeId, targetNodeId }, ctx) => {
+    if (!safeId(sourceNodeId) || !safeId(targetNodeId)) throw new Error('invalid graph node');
+    const { mergeMathGraphNodes } = await import('../features/kb_agent/graph/math-graph-review-service');
+    return { merged: await mergeMathGraphNodes({
+      userId: ctx.userId, domain: 'math-calculus', sourceNodeId, targetNodeId, reviewer: `user:${ctx.userId}`,
+    }) };
+  },
+  'kb.mathGraph.ontology.targets': async (_payload, ctx) => {
+    const { listMathGraphSyncTargets } = await import('../features/kb_agent/graph/math-graph-ontology-sync');
+    return { targets: listMathGraphSyncTargets(ctx.userId) };
+  },
+  'kb.mathGraph.ontology.sync': async ({ ontologyId }, ctx) => {
+    if (!safeId(ontologyId)) throw new Error('invalid ontology id');
+    const assertCurrent = captureSessionAccountGuard(ctx.userId);
+    const { syncApprovedMathGraph } = await import('../features/kb_agent/graph/math-graph-ontology-sync');
+    return syncApprovedMathGraph(ctx.userId, ontologyId, assertCurrent);
+  },
+
   'kb.mindmap.save': async ({ key, root }, ctx) => {
     const k = typeof key === 'string' && key ? key : '';
     if (!k || !root || typeof root.label !== 'string') return { ok: false };
@@ -5754,19 +5961,6 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     const avatar = appConfig.setCommanderAvatar({ icon, color });
     markPreferencesDirty();
     return { avatar };
-  },
-
-  // Metacognition-level agent self-evolution toggle. Stored at
-  // preferences.json::metacognition_enabled; the actual gate's single
-  // source of truth is features/metacognition.isFeatureEnabled (with the
-  // env kill switch on top). The env var `COGSEED_METACOGNITION='0'` always
-  // overrides the UI setting.
-  'prefs.getMetacognition': async () => ({
-    enabled: appConfig.getMetacognitionEnabled(),
-    envForcedOff: process.env.COGSEED_METACOGNITION === '0',
-  }),
-  'prefs.setMetacognition': async ({ enabled }) => {
-    return { enabled: appConfig.setMetacognitionEnabled(!!enabled) };
   },
 
   // 关闭窗口时最小化到托盘（后台运行）。行为判定在
@@ -6398,22 +6592,6 @@ const invokeHandlers: Record<string, InvokeHandler> = {
   'imageAuth.reorder':  async ({ orderedIds }) => imageAuth.reorderImageProfiles(orderedIds || []),
   'imageAuth.test':     async ({ id }) => imageAuth.testImageProfile(id),
 
-  // ── Text-to-speech API key (user-owned speech providers) ──
-  'ttsAuth.list':       async () => ({
-    ok: true,
-    presets: ttsAuth.listTtsProviderPresets(),
-    profiles: ttsAuth.listTtsProfiles().map((p) => ({
-      id: p.id, provider: p.provider, baseUrl: p.baseUrl, model: p.model,
-      resourceId: p.resourceId,
-      voice: p.voice, format: p.format, label: p.label, createdAt: p.createdAt,
-      apiKeyMasked: auth.maskKey(p.apiKey),
-    })),
-  }),
-  'ttsAuth.add':        async ({ provider, baseUrl, model, apiKey, resourceId, voice, format, label }) =>
-    ttsAuth.addTtsProfile({ provider, baseUrl, model, apiKey, resourceId, voice, format, label }),
-  'ttsAuth.remove':     async ({ id }) => ttsAuth.removeTtsProfile(id),
-  'ttsAuth.reorder':    async ({ orderedIds }) => ttsAuth.reorderTtsProfiles(orderedIds || []),
-
   // ── Search-tool API key (overrides built-in keyless web_search) ──
   'searchAuth.list':    async () => ({
     ok: true,
@@ -6455,10 +6633,13 @@ const invokeHandlers: Record<string, InvokeHandler> = {
   // Renderer answers an opaque, main-owned action approval request. It never
   // receives or returns the execution payload itself, preventing UI-side
   // widening or substitution of the approved action.
-  'actionApproval.respond': async ({ request_id, decision }: { request_id?: unknown; decision?: unknown }) => {
+  [actionApprovalRespondContract.channel]: async (payload, ctx) => {
+    const request = actionApprovalRespondContract.request.safeParse(payload);
+    const { request_id, decision } = (request.success ? request.data : payload) as Record<string, unknown>;
     if (typeof request_id !== 'string' || !request_id) throw new Error('invalid approval request id');
     if (decision !== 'approve' && decision !== 'deny') throw new Error('invalid approval decision');
-    return actionApproval.respondActionApproval(request_id, decision);
+    const result = await actionApproval.respondActionApproval(ctx.userId, request_id, decision);
+    return actionApprovalRespondContract.result.parse(result);
   },
 
   // ── User-granted folder access ─────────────────────────────────────────
@@ -6521,6 +6702,11 @@ const invokeHandlers: Record<string, InvokeHandler> = {
   // renderer forwards through these handlers. Only allowlisted methods exist
   // (see features/plugin_ui.ts); api keys are injected main-side and never
   // returned to the renderer.
+  // Read-only EduSeed account / identity / capability catalog for the plugin page.
+  'edu.capabilities': async (_payload: unknown, ctx: { userId: string }) => {
+    const { fetchEduCapabilities } = await import('../features/edu_account/capabilities');
+    return fetchEduCapabilities(ctx.userId);
+  },
   'packages.ui.info': async (payload: { name?: unknown }, ctx: { userId: string }) => {
     if (typeof payload?.name !== 'string') throw new Error('invalid name');
     const ui = await import('../features/plugin_ui');
@@ -6541,6 +6727,11 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     const ui = await import('../features/plugin_ui');
     return ui.dispatchPluginUiInvoke(ctx.userId, payload.name, payload.method, payload.params);
   },
+  'packages.ui.clear-legacy-config': async (payload: { name?: unknown }, ctx: { userId: string }) => {
+    if (typeof payload?.name !== 'string') throw new Error('invalid name');
+    const ui = await import('../features/plugin_ui');
+    return ui.clearPluginLegacyConfig(ctx.userId, payload.name);
+  },
   'packages.ui.save-config': async (payload: { name?: unknown; config?: unknown }, ctx: { userId: string }) => {
     if (typeof payload?.name !== 'string') throw new Error('invalid name');
     const ui = await import('../features/plugin_ui');
@@ -6560,7 +6751,7 @@ const invokeHandlers: Record<string, InvokeHandler> = {
       serverUrl: config.server_url,
     });
   },
-  'packages.auth.start': async (payload: { name?: unknown; serverUrl?: unknown }, ctx: { userId: string }) => {
+  'packages.auth.start': async (payload: { name?: unknown }, ctx: { userId: string }) => {
     if (typeof payload?.name !== 'string') throw new Error('invalid name');
     const flow = await import('../features/plugin_oauth_flow');
     const ui = await import('../features/plugin_ui');
@@ -6570,20 +6761,12 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     const installed = packages.readPackagesRegistry(ctx.userId).packages.some((p) => p.name === payload.name);
     if (!installed) return { ok: false, error: 'PACKAGE_NOT_INSTALLED', message: '插件未安装，无法发起授权' };
     const config = ui.readPluginRuntimeConfig(ctx.userId, payload.name);
-    // 🔴 平台地址**只取已存的配置**，不再接受渲染层传参（安全审计 2026-09-21）。
-    //
-    //    原实现是 `payload.serverUrl ?? config.server_url`，而 `serverUrl` 会一路拼进
-    //    `…/api/oauth/authorize?…&hub_token=<Hub 访问令牌>` 并由 `shell.openExternal` 打开 ——
-    //    也就是说**渲染层内任意一段 JS** 只要调一次 IPC，就能把用户的 Hub 令牌送到任意主机
-    //    （`platformApiBase` 只校验协议与"无账号密码"，任何主机都过）。
-    //    renderer 是作者自己定义的"最不可信面"，而它本来只看得到掩码令牌 ——
-    //    这条链路等于把"渲染层 XSS"升级成"Hub 账号级失陷"。
-    //
-    //    现在只信 `config.server_url`（用户通过界面显式设置、已落盘的值）；
-    //    没有配置时由 `startPluginAuthorization` 走构建通道默认值。
-    //    我们自己的渲染层本来就只传 `{ name }`（plugins.js），所以功能零影响。
+    // OAuth validates this candidate against the Main-owned platform configuration.
     const serverUrl = config.server_url;
-    const started = await flow.startPluginAuthorization(ctx.userId, payload.name, { serverUrl });
+    const start = () => flow.startPluginAuthorization(ctx.userId, payload.name as string, { serverUrl });
+    const started = payload.name === 'eduseed-course-client'
+      ? await (await import('../features/eduseed_bot_lifecycle')).withEduSeedAuthorizationStart(ctx.userId, start)
+      : await start();
     if (started.ok === false || !started.authorizeUrl) return started;
     // Opening the browser is the shell's job, not the flow module's — that
     // keeps the flow fully testable offline. `shell.openExternal` runs here.
@@ -6591,11 +6774,8 @@ const invokeHandlers: Record<string, InvokeHandler> = {
       // eslint-disable-next-line @typescript-eslint/no-require-imports, global-require
       const { shell } = require('electron') as typeof import('electron');
       await shell.openExternal(started.authorizeUrl);
-    } catch (err) {
-      // 🔴 只回 message，**不回 authorizeUrl**（安全审计 2026-09-21）。
-      //    那个 URL 带 `hub_token`，而紧跟其后的注释自己就写着"Never return the URL to the
-      //    renderer" —— 原实现在这一行自相矛盾地把令牌交给了最不可信的面。
-      return { ok: false, error: 'OPEN_BROWSER_FAILED', message: `无法打开浏览器：${(err as Error).message}` };
+    } catch {
+      return { ok: false, error: 'OPEN_BROWSER_FAILED', message: '无法打开浏览器，请重试。' };
     }
     // Never return the URL to the renderer: it carries `hub_token`, and the
     // renderer is the least trusted surface in the app.
@@ -6603,6 +6783,9 @@ const invokeHandlers: Record<string, InvokeHandler> = {
   },
   'packages.auth.disconnect': async (payload: { name?: unknown; revokeAll?: unknown }, ctx: { userId: string }) => {
     if (typeof payload?.name !== 'string') throw new Error('invalid name');
+    if (payload.name === 'eduseed-course-client') {
+      return (await import('../features/eduseed_bot_lifecycle')).disconnectEduSeedBot(ctx.userId);
+    }
     const flow = await import('../features/plugin_oauth_flow');
     return flow.disconnectPluginAuthorization(ctx.userId, payload.name, { revokeAll: payload.revokeAll === true });
   },
@@ -6647,26 +6830,20 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     return { ok: true as const, skills: rows };
   },
 
-  // Renderer reply for the inline `delete_file` confirmation card. The
-  // main-side tool is NOT blocking on this — it returned a token-bearing
-  // `requires_user_confirmation` already (see core-agent/delete-file-confirm.ts).
-  // This handler just flips the token state to granted / denied so the
-  // LLM's NEXT delete_file call (Step 2, with the same token) can resolve
-  // it. Idempotent: a second call with the same id is a no-op.
-  'delete_file.respond': async ({ confirm_id, granted }: { confirm_id: string; granted: boolean }) => {
-    // Static import (not dynamic) — dynamic `await import()` of a path that
-    // is also reached via static `import` elsewhere can resolve to a
-    // distinct module instance under tsx/ESM, yielding two independent
-    // `_entries` Maps. The IPC handler then flips state on one Map while
-    // the tool reads from the other → LLM Step 2 sees `pending` forever.
-    const ok = resolveDeleteConfirmation(String(confirm_id || ''), !!granted);
-    return { ok };
+  'delete_file.pending': async ({ cids }: { cids: string[] }, ctx) => ({
+    cards: pendingDeletions(ctx.userId, Array.isArray(cids) ? cids : []),
+  }),
+  'delete_file.respond': async ({ confirm_id, confirm_ids, granted }: {
+    confirm_id?: string; confirm_ids?: string[]; granted: boolean;
+  }, ctx) => {
+    const tokens = confirm_ids ?? [confirm_id];
+    if (!Array.isArray(tokens) || !tokens.every((id): id is string => typeof id === 'string' && !!id)
+      || typeof granted !== 'boolean') return { ok: false };
+    return submitDeletion(ctx.userId, tokens, granted);
   },
-
-  'delete_file.visible': async ({ confirm_id }: { confirm_id: string }) => {
-    const ok = markDeleteConfirmationVisible(String(confirm_id || ''));
-    return { ok };
-  },
+  'delete_file.visible': async ({ confirm_id }: { confirm_id: string }, ctx) => ({
+    ok: markDeleteConfirmationVisible(ctx.userId, confirm_id),
+  }),
 
   // ── 转写纠错：高危候选确认卡片 ────────────────────────────────────────
   // 卡片由 `transcript_glossary_apply` 工具发出（广播
@@ -6687,8 +6864,8 @@ const invokeHandlers: Record<string, InvokeHandler> = {
 
   // 渲染层回执：卡片**确实挂载到可见容器**后才允许调用。工具会短暂等待这个回执，
   // 以便如实告诉模型"卡片已经给用户看了"还是"没显示出来，改用文字问"。
-  'transcript_glossary.visible': async ({ confirm_id }: { confirm_id: string }) => {
-    const ok = markGlossaryConfirmationVisible(String(confirm_id || ''));
+  'transcript_glossary.visible': async ({ confirm_id }: { confirm_id: string }, ctx) => {
+    const ok = markGlossaryConfirmationVisible(String(confirm_id || ''), ctx.userId);
     return { ok };
   },
 
@@ -6755,16 +6932,20 @@ const invokeHandlers: Record<string, InvokeHandler> = {
       throw new Error('missing path');
     }
     const norm = path.resolve(target);
-    if (!await _isAllowedFileActionPath(ctx.userId, payload, norm)) {
+    const source = await capturePersonalBotFileScope(ctx.userId, payload?.cid);
+    if (!await _isAllowedFileActionPath(ctx.userId, payload, norm, 'read', source)) {
       throw new Error('path is outside the user workspace');
     }
+    source.assertCurrent();
     let st: fs.Stats;
     try { st = fs.statSync(norm); }
     catch { throw new Error('file not found'); }
     if (st.isDirectory()) {
       throw new Error('path is a directory');
     }
+    source.assertCurrent();
     const openErr = await shell.openPath(norm);
+    source.assertCurrent();
     if (openErr) throw new Error(openErr);
     return { path: norm };
   },
@@ -6775,18 +6956,22 @@ const invokeHandlers: Record<string, InvokeHandler> = {
       throw new Error('missing path');
     }
     const norm = path.resolve(target);
-    if (!await _isAllowedFileActionPath(ctx.userId, payload, norm)) {
+    const source = await capturePersonalBotFileScope(ctx.userId, payload?.cid);
+    if (!await _isAllowedFileActionPath(ctx.userId, payload, norm, 'read', source)) {
       throw new Error('path is outside the user workspace');
     }
+    source.assertCurrent();
     let st: fs.Stats;
     try { st = fs.statSync(norm); }
     catch { throw new Error('file not found'); }
+    source.assertCurrent();
     if (st.isDirectory()) {
       const openErr = await shell.openPath(norm);
       if (openErr) throw new Error(openErr);
     } else {
       shell.showItemInFolder(norm);
     }
+    source.assertCurrent();
     return { path: norm };
   },
 
@@ -6798,14 +6983,18 @@ const invokeHandlers: Record<string, InvokeHandler> = {
       throw new Error('missing path');
     }
     const norm = path.resolve(target);
-    if (!await _isAllowedFileActionPath(ctx.userId, payload, norm)) {
+    const source = await capturePersonalBotFileScope(ctx.userId, payload?.cid);
+    if (!await _isAllowedFileActionPath(ctx.userId, payload, norm, 'read', source)) {
       throw new Error('path is outside the user workspace');
     }
+    source.assertCurrent();
     let st: fs.Stats;
     try { st = fs.statSync(norm); }
     catch { throw new Error('file not found'); }
     if (!st.isFile()) throw new Error('path is not a file');
+    source.assertCurrent();
     const openErr = await shell.openPath(norm);
+    source.assertCurrent();
     if (openErr) throw new Error(openErr);
     return { ok: true, path: norm };
   },
@@ -6865,7 +7054,7 @@ const invokeHandlers: Record<string, InvokeHandler> = {
       throw new Error('missing path');
     }
     const norm = path.resolve(target);
-    if (!await _isAllowedFileActionPath(ctx.userId, payload, norm)) {
+    if (!await _isAllowedFileActionPath(ctx.userId, payload, norm, 'read')) {
       throw new Error('path is outside the user workspace');
     }
     let st: fs.Stats;
@@ -6988,12 +7177,15 @@ const invokeHandlers: Record<string, InvokeHandler> = {
       throw new Error('missing path');
     }
     const norm = path.resolve(target);
-    if (!await _isAllowedFileActionPath(ctx.userId, payload, norm)) {
+    const source = await capturePersonalBotFileScope(ctx.userId, payload?.cid);
+    if (!await _isAllowedFileActionPath(ctx.userId, payload, norm, 'read', source)) {
       throw new Error('path is outside the user workspace');
     }
+    source.assertCurrent();
     let st: fs.Stats;
-    try { st = fs.statSync(norm); }
+    try { st = await fs.promises.stat(norm); }
     catch { return { ok: false, error: 'not_found' }; }
+    source.assertCurrent();
     if (!st.isFile()) return { ok: false, error: 'not_found' };
     const MAX_TEXT_BYTES = 2 * 1024 * 1024;
     if (st.size > MAX_TEXT_BYTES) {
@@ -7001,11 +7193,12 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     }
     let text: string;
     try {
-      text = fs.readFileSync(norm, 'utf8');
+      text = await fs.promises.readFile(norm, 'utf8');
     }
     catch (err) { return { ok: false, error: String((err as Error).message || 'read failed') }; }
     // Strip UTF-8 BOM so markdown / json don't render a leading invisible char.
     if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1);
+    source.assertCurrent();
     return { ok: true, text, size: st.size };
   },
 
@@ -7018,9 +7211,11 @@ const invokeHandlers: Record<string, InvokeHandler> = {
       throw new Error('missing path');
     }
     const norm = path.resolve(target);
-    if (!await _isAllowedFileActionPath(ctx.userId, payload, norm)) {
+    const source = await capturePersonalBotFileScope(ctx.userId, payload?.cid);
+    if (!await _isAllowedFileActionPath(ctx.userId, payload, norm, 'read', source)) {
       throw new Error('path is outside the user workspace');
     }
+    source.assertCurrent();
     const kind = officePreviewKindForExt(path.extname(norm).toLowerCase());
     if (!kind) return { ok: false, error: 'unsupported' };
     let st: fs.Stats;
@@ -7032,8 +7227,10 @@ const invokeHandlers: Record<string, InvokeHandler> = {
       return { ok: false, error: 'too_large', size: st.size, cap: MAX_OFFICE_PREVIEW_BYTES };
     }
     const cacheKey = `${norm}:${st.size}:${st.mtimeMs}:${payload?.mode === 'card' ? 'card' : 'full'}:${_officePreviewEngineStamp()}`;
+    source.assertCurrent();
     const cached = _officePreviewCacheGet(cacheKey);
     if (cached) {
+      source.assertCurrent();
       return {
         ok: true,
         html: cached.html,
@@ -7055,7 +7252,11 @@ const invokeHandlers: Record<string, InvokeHandler> = {
         title: path.basename(norm),
         compact,
       });
+      // Keep the entry proof across conversion: a revoked result must never
+      // enter the path cache and later be delivered through another source.
+      source.assertCurrent();
       _officePreviewCachePut(cacheKey, preview);
+      source.assertCurrent();
       return {
         ok: true,
         html: preview.html,
@@ -7082,9 +7283,11 @@ const invokeHandlers: Record<string, InvokeHandler> = {
       throw new Error('missing path');
     }
     const norm = path.resolve(target);
-    if (!await _isAllowedFileActionPath(ctx.userId, payload, norm)) {
+    const source = await capturePersonalBotFileScope(ctx.userId, payload?.cid);
+    if (!await _isAllowedFileActionPath(ctx.userId, payload, norm, 'read', source)) {
       throw new Error('path is outside the user workspace');
     }
+    source.assertCurrent();
     const kind = officePreviewKindForExt(path.extname(norm).toLowerCase());
     if (!kind) return { ok: false, error: 'unsupported' };
     let st: fs.Stats;
@@ -7097,13 +7300,18 @@ const invokeHandlers: Record<string, InvokeHandler> = {
     try {
       if (!fs.existsSync(outPath)) {
         const rendered = await renderOfficeToPdf({ absPath: norm, outPath });
+        source.assertCurrent();
         if ('error' in rendered) return { ok: false, error: rendered.error };
         _pruneOfficePreviewPdfDir(path.dirname(outPath));
       }
     } catch (err) {
       return { ok: false, error: String((err as Error).message || 'pdf failed') };
     }
+    // This also fences the existing-PDF cache path. Never recapture source
+    // authority after rendering or immediately before the OS dispatch.
+    source.assertCurrent();
     const openErr = await shell.openPath(outPath);
+    source.assertCurrent();
     if (openErr) return { ok: false, error: openErr };
     return { ok: true, path: outPath };
   },
@@ -7144,6 +7352,12 @@ const invokeHandlers: Record<string, InvokeHandler> = {
   // for the settings page "Data root" row. WS_ROOT is process-stable so
   // no async work is needed.
   'app.dataRootPath': async () => ({ ok: true, path: WS_ROOT }),
+  'app.threadLayout': async ({ compact, details }, { sender }) => {
+    if (typeof compact !== 'boolean' || typeof details !== 'boolean') throw new Error('invalid thread layout');
+    const win = BrowserWindow.fromWebContents(sender);
+    if (win) fitThreadWindow(win, { compact, details });
+    return { ok: true };
+  },
 
   // Open the install data root in the OS file manager. WS_ROOT is the
   // only path this opens — no caller-supplied path, so no sandbox check.
@@ -7181,10 +7395,6 @@ const invokeHandlers: Record<string, InvokeHandler> = {
   // dispatch, so ANY agent speaks the same protocol.
   ...p3394ExternalHandlers,
 
-  // Canonical reimbursement management surface. Its feature layer validates
-  // the active user, trusted Agent identity and bounded stdio protocol.
-  ...expenseWorkbenchHandlers,
-
   // Quality validator — renderer reads persisted ValidationReports to display
   // why a spec write / marketplace install was rejected.
   ...qualityHandlers,
@@ -7198,9 +7408,12 @@ const invokeHandlers: Record<string, InvokeHandler> = {
 
   // Personal context connector (Feishu user OAuth + resource sync). Credential
   // material never crosses this table; status DTOs only.
-  ...personalContextHandlers,
   ...touchpointHandlers,
-  ...desktopWorkbenchHandlers,
+
+  // 个人 Bot 本地工作台（P0-A1）：会话归属、Bot 列举与会话历史。任务、事件
+  // 和产物仍走 cogseed_backend 的同一套记录；所有权与工作区由主进程校验。
+  ...personalBotHandlers,
+  ...eduSeedBotHandlers,
 
   // In-app update reminders. Machine-local state; the server contract is
   // GET {COGSEED_API_BASE_URL}/updates/latest with withCommonHeaders().
@@ -7235,65 +7448,21 @@ const invokeHandlers: Record<string, InvokeHandler> = {
   ...meetingHandlers,
 
   // P3394 TaskContinuationSnapshot and ContextReuseReceipt handlers for
-  'kb.mathGraph.review.list': async ({ domain } = {}, ctx) => {
-    const { listMathGraphReview } = await import('../features/kb_agent/graph/math-graph-review-service');
-    return { graph: await listMathGraphReview(ctx.userId, String(domain || 'math-calculus')) };
-  },
-
-  'kb.mathGraph.review.row': async ({ domain, ownerType, ownerId, action, reason } = {}, ctx) => {
-    const { reviewMathGraphRow } = await import('../features/kb_agent/graph/math-graph-review-service');
-    const safeAction = action === 'approved' || action === 'rejected' ? action : 'approved';
-    const safeOwnerType = ownerType === 'edge' ? 'edge' : 'node';
-    return { review: await reviewMathGraphRow({
-      userId: ctx.userId,
-      domain: String(domain || 'math-calculus'),
-      ownerType: safeOwnerType,
-      ownerId: String(ownerId || ''),
-      action: safeAction,
-      reviewer: `user:${ctx.userId}`,
-      ...(reason ? { reason: String(reason) } : {}),
-    }) };
-  },
-
-  'kb.mathGraph.review.mergeNodes': async ({ domain, sourceNodeId, targetNodeId, reason } = {}, ctx) => {
-    const { mergeMathGraphNodes } = await import('../features/kb_agent/graph/math-graph-review-service');
-    return { merged: await mergeMathGraphNodes({
-      userId: ctx.userId,
-      domain: String(domain || 'math-calculus'),
-      sourceNodeId: String(sourceNodeId || ''),
-      targetNodeId: String(targetNodeId || ''),
-      reviewer: `user:${ctx.userId}`,
-      ...(reason ? { reason: String(reason) } : {}),
-    }) };
-  },
-
-  'kb.mathGraph.syncOntology': async ({ domain, moduleId, entityTypeId } = {}, ctx) => {
-    const { localMathGraphStore } = await import('../features/kb_agent/graph/math-graph-review-service');
-    const { syncApprovedMathGraphToOntology } = await import('../features/kb_agent/graph/math-graph-ontology-sync');
-    const graphDomain = String(domain || 'math-calculus');
-    const store = localMathGraphStore(ctx.userId);
-    try {
-      const result = await syncApprovedMathGraphToOntology({
-        userId: ctx.userId,
-        domain: graphDomain,
-        moduleId: String(moduleId || 'math'),
-        ...(entityTypeId ? { entityTypeId: String(entityTypeId) } : {}),
-      }, { store });
-      return { sync: result };
-    } finally {
-      store.close();
-    }
-  },
-
-  'kb.cognitionContext.trace.list': async ({ taskRunId } = {}, ctx) => {
-    const { listCognitionContextTraces } = await import('../features/cognition/context/receipts');
-    return { traces: await listCognitionContextTraces(ctx.userId, taskRunId ? String(taskRunId) : undefined) };
-  },
-
   'kb.conflict.draftCandidate': async ({ conflict } = {}, _ctx) => {
     const { buildMathConflictCandidateDraft } = await import('../features/kb_agent/math/conflict-candidate');
     return { ok: true, draft: buildMathConflictCandidateDraft(conflict) };
   },
+};
+
+export const _libraryDraftHandlersForTest = {
+  'contexts.attachToDraft': invokeHandlers['contexts.attachToDraft'],
+  'spaces.files.attachToDraft': invokeHandlers['spaces.files.attachToDraft'],
+};
+
+/** The isolated Electron page fixture also forwards these two approved routes. */
+export const _personalBotArtifactHandlersForTest = {
+  'personal_bot.artifacts_list': invokeHandlers['personal_bot.artifacts_list'],
+  'personal_bot.artifact_action': invokeHandlers['personal_bot.artifact_action'],
 };
 
 // ── Stream handlers ──────────────────────────────────────────────────────
@@ -7306,8 +7475,16 @@ const invokeHandlers: Record<string, InvokeHandler> = {
 // 者为准——会话串行，正常只有一条活跃流）。
 const _activeChatInteractionStreams = new Map<string, (event: unknown) => void>();
 setInteractionBroadcast((uid, event) => {
-  const push = _activeChatInteractionStreams.get(`${uid}:${(event as { cid?: string }).cid}`);
+  const typed = event as { type?: string; cid?: string };
+  const push = _activeChatInteractionStreams.get(`${uid}:${typed.cid}`);
   if (push) push(event);
+  if (users.getActiveUserId() === uid) {
+    if (typed.type === 'chat.interaction.requested') {
+      broadcastToRenderer('chat-interaction:requested', event);
+    } else if (typed.type === 'chat.interaction.closed') {
+      broadcastToRenderer('chat-interaction:closed', event);
+    }
+  }
 });
 
 /**
@@ -7424,6 +7601,10 @@ const streamHandlers: Record<string, StreamHandler> = {
   // KB grounded Q&A：ask_materials 证据边界内流式回答。
   // 只读管线：不进主对话/群聊 bus，不写 chats；无资料时明说（no_material）。
   'kbqa.askStream': async function* ({ space_id, dir, question, k, attach_paths, history, model }, ctx, signal) {
+    if (space_id != null && (!safeId(space_id) || !await spaces.spaceExists(ctx.userId, space_id))) {
+      yield { type: 'error', text: 'not_found' };
+      return;
+    }
     const q = String(question ?? '').trim();
     if (!q) {
       yield { type: 'error', text: 'empty question' };
@@ -7523,7 +7704,10 @@ const streamHandlers: Record<string, StreamHandler> = {
     yield* cogseedBackend.cogseedIpcService.streamDashboardChanges(ctx.userId, signal);
   },
 
-  'conversations.sendStream': async function* ({ cid, content, attachments, use_selections, references, recipient_agent_id, recipient_origin, execution_config, member_agent_ids, mention_agent_ids, execution_configs, submit_request_id, retry_message_id, retry_request_id, edit_message_id }, ctx, signal) {
+  [conversationsSendStreamContract.channel]: async function* (payload, ctx, signal) {
+    const request = conversationsSendStreamContract.request.safeParse(payload);
+    const { cid, content, attachments, use_selections, references, composer_references, recipient_agent_id, recipient_origin, execution_config, member_agent_ids, mention_agent_ids, execution_configs, submit_request_id, retry_message_id, retry_request_id, edit_message_id, exclude_from_learning, personal_bot_thread_request_id } = (request.success ? request.data : payload) as any;
+    if (exclude_from_learning !== undefined && typeof exclude_from_learning !== 'boolean') { yield {type:'error',text:'invalid task learning choice'}; return; }
     if (!safeId(cid)) {
       yield { type: 'error', text: 'invalid cid' };
       return;
@@ -7575,6 +7759,44 @@ const streamHandlers: Record<string, StreamHandler> = {
         || submit_request_id.length > 64)) {
       yield { type: 'error', text: 'invalid submit request id' };
       return;
+    }
+    if (composer_references !== undefined && (!submit_request_id || personal_bot_thread_request_id !== submit_request_id)) {
+      yield { type: 'error', text: 'E_COMPOSER_REFERENCE_INVALID' };
+      return;
+    }
+    const sendInput = {
+      userId: ctx.userId, cid, text,
+      ...(composer_references !== undefined ? { composer_references } : {}),
+      ...(exclude_from_learning === true ? { exclude_from_learning: true } : {}),
+      ...(atts.length ? { attachments: atts } : {}),
+      ...(useSelections.length ? { use_selections: useSelections } : {}),
+      ...(refs.length ? { references: refs } : {}),
+      ...(recipient_agent_id ? { recipient_agent_id, recipient_origin } : {}),
+      ...(execution_config ? { execution_config } : {}),
+      ...(memberIds?.length ? { member_agent_ids: memberIds } : {}),
+      ...(mentionIds?.length ? { mention_agent_ids: mentionIds } : {}),
+      ...(execution_configs ? { execution_configs } : {}),
+      ...(submit_request_id ? { submit_request_id } : {}),
+    };
+    let threadCurrent: (() => boolean) | undefined;
+    if (personal_bot_thread_request_id !== undefined) {
+      if (retry_message_id || retry_request_id || edit_message_id
+        || !submit_request_id || personal_bot_thread_request_id !== submit_request_id) {
+        yield { type: 'error', text: 'invalid personal bot thread request' };
+        return;
+      }
+      try {
+        const account = captureSessionAccountGuard(ctx.userId);
+        const { capturePersonalBotThreadDispatch } = await import('../features/personal_bot_thread_submission');
+        account();
+        const current = await capturePersonalBotThreadDispatch(ctx.userId, personal_bot_thread_request_id, sendInput);
+        threadCurrent = () => { account(); return current(); };
+        threadCurrent();
+        if (signal.aborted) return;
+      } catch (error) {
+        yield { type: 'error', text: (error as Error).message };
+        return;
+      }
     }
     // Legacy `conversations.stream` is now a thin wrapper around the
     // group_chat bus. Subscribe to the bus directly BEFORE calling
@@ -7650,16 +7872,8 @@ const streamHandlers: Record<string, StreamHandler> = {
                 : `req-chat-retry-${genId12()}`,
             })
             : await groupChat.send({
-                userId: ctx.userId, cid, text,
-                ...(atts.length ? { attachments: atts } : {}),
-                ...(useSelections.length ? { use_selections: useSelections } : {}),
-                ...(refs.length ? { references: refs } : {}),
-                ...(recipient_agent_id ? { recipient_agent_id, recipient_origin } : {}),
-                ...(execution_config ? { execution_config } : {}),
-                ...(memberIds && memberIds.length ? { member_agent_ids: memberIds } : {}),
-                ...(mentionIds && mentionIds.length ? { mention_agent_ids: mentionIds } : {}),
-                ...(execution_configs ? { execution_configs } : {}),
-                ...(submit_request_id ? { submit_request_id } : {}),
+                ...sendInput,
+                ...(threadCurrent ? { isCurrent: threadCurrent } : {}),
               });
         // 新会话里第一次把 Hub Agent 纳入成员/点名/接收者时计一次会话启动。
         // 重试/编辑不重复计；标记文件保证同一会话同一 Agent 只发一次。
@@ -7737,6 +7951,9 @@ const streamHandlers: Record<string, StreamHandler> = {
               accepted: true,
               cid,
               submit_request_id: receipt.submit_request_id,
+              ...(personal_bot_thread_request_id && 'msg' in sendRes && sendRes.msg?.run_id
+                ? { message_id: sendRes.msg.id, run_id: sendRes.msg.run_id }
+                : {}),
             };
           }
           if (groupChat.busIsQuiescent(ctx.userId, cid)) break drainLoop;
@@ -7885,48 +8102,13 @@ const streamHandlers: Record<string, StreamHandler> = {
   // auto-task fire produces a `conv_created` event so the sidebar can
   // reload its conv list (manual runs mutate the list locally, but auto
   // fires create the conv from main with no other notification path).
-  'autoTasks.events': async function* (_payload, _ctx, signal) {
+  'autoTasks.events': async function* (_payload, ctx, signal) {
     const buf: autoTasks.AutoFireEvent[] = [];
     let wake: (() => void) | null = null;
     let cancelled = signal.aborted;
     const onAbort = () => { cancelled = true; const w = wake; wake = null; w?.(); };
     if (!cancelled) signal.addEventListener('abort', onAbort, { once: true });
-    const unsub = autoTasks.subscribeFires((ev) => {
-      buf.push(ev);
-      const w = wake; wake = null; w?.();
-    });
-    try {
-      while (!cancelled) {
-        while (buf.length) {
-          const ev = buf.shift()!;
-          yield { type: 'event', event: ev };
-        }
-        if (cancelled) break;
-        // 无事件时每 2s 唤醒，让循环重新检查取消状态。
-        await new Promise<void>((resolve) => {
-          let done = false;
-          wake = () => { if (done) return; done = true; resolve(); };
-          const t = setTimeout(() => { if (done) return; done = true; resolve(); }, 2000);
-          if (typeof (t as unknown as { unref?: () => void }).unref === 'function') (t as unknown as { unref: () => void }).unref();
-        });
-      }
-    } finally {
-      try { unsub(); } catch { /* ignore */ }
-      try { signal.removeEventListener?.('abort', onAbort); } catch { /* ignore */ }
-    }
-  },
-
-  // B+ fast import: background extraction completion. The renderer subscribes
-  // once on boot and uses these events to swap a conversation's "正在提炼"
-  // placeholder for the real carry details (and toast the user).
-  'sessionImport.events': async function* (_payload, _ctx, signal) {
-    const buf: Array<{ type: 'extraction_done' | 'extraction_failed'; cid: string; welcome?: unknown; reason?: string }> = [];
-    let wake: (() => void) | null = null;
-    let cancelled = signal.aborted;
-    const onAbort = () => { cancelled = true; const w = wake; wake = null; w?.(); };
-    if (!cancelled) signal.addEventListener('abort', onAbort, { once: true });
-    const { subscribeExtractionEvents } = await import('../features/session_import/extraction-background');
-    const unsub = subscribeExtractionEvents((ev) => {
+    const unsub = autoTasks.subscribeUserFires(ctx.userId, (ev) => {
       buf.push(ev);
       const w = wake; wake = null; w?.();
     });
@@ -8124,8 +8306,18 @@ const streamHandlers: Record<string, StreamHandler> = {
 
 // ── Runtime ──────────────────────────────────────────────────────────────
 
-interface StreamState { cancelled: boolean; controller: AbortController; sender: WebContents }
+interface StreamState { cancelled: boolean; controller: AbortController; sender: WebContents; accountGuard?: () => void }
 const activeStreams = new Map<string, StreamState>();
+
+function cancelRendererStream(state: StreamState): void {
+  if (state.cancelled) return;
+  state.cancelled = true;
+  state.controller.abort();
+}
+
+export function stopRendererStreams(): void {
+  for (const state of activeStreams.values()) cancelRendererStream(state);
+}
 /** process 事件批量窗口：16ms 内相邻 delta 打包成一条 IPC 消息。 */
 const STREAM_BATCH_WINDOW_MS = 16;
 /** 单条批量消息最多携带的 process 事件数（防止长时间突发时包过大）。 */
@@ -8139,15 +8331,6 @@ const STREAM_BATCH_MAX = 64;
 async function resolveContext(sender: WebContents): Promise<IpcContext> {
   const user = await users.getOrCreateSelfUser();
   return { userId: user.user_id, user, sender };
-}
-
-/** Send a push-event to every open renderer. Channel name must match preload's
- *  `PUSH_EVENT_PREFIXES` allow-list. Used by main-initiated status broadcasts
- *  (boot-time reconcile / sync / updater state). */
-export function broadcastToRenderer(channel: string, payload: unknown): void {
-  for (const win of BrowserWindow.getAllWindows()) {
-    if (!win.isDestroyed()) win.webContents.send(channel, payload);
-  }
 }
 
 /** P3394 Bridge IPC port: renderer-initiated inbound port with
@@ -8203,7 +8386,7 @@ export function register(): void {
   });
 
   const handleInvoke = async (event, request: unknown) => {
-    if (!isTrustedIpcSender(event.sender)) {
+    if (!isTrustedIpcSender(event.sender, event.senderFrame)) {
       log.warn('rejected invoke from untrusted renderer');
       return { ok: false, error: 'untrusted ipc sender', code: 'E_IPC_SENDER' };
     }
@@ -8214,7 +8397,10 @@ export function register(): void {
     if (!handler) return { ok: false, error: `unknown channel: ${channel}` };
     try {
       const ctx = await resolveContext(event.sender);
+      const assertCurrent = captureBotDesktopScope(ctx.userId);
       const result = await handler(payload || {}, ctx);
+      // These actions intentionally terminate the session that admitted them.
+      if (channel !== 'hub-account.logout' && channel !== 'hub-account.delete_account') assertCurrent();
       return { ok: true, ...(result || {}) };
     } catch (err) {
       const normalized = normalizeAppError(err);
@@ -8314,7 +8500,7 @@ export function register(): void {
   // objects through Electron `webUtils.getPathForFile` and sends their paths
   // on this private channel; the renderer never receives a raw local path.
   const handleImportLocalFiles = async (event, request: unknown) => {
-    if (!isTrustedIpcSender(event.sender)) {
+    if (!isTrustedIpcSender(event.sender, event.senderFrame)) {
       log.warn('rejected local file import from untrusted renderer');
       return { ok: false, error: 'untrusted ipc sender', code: 'E_IPC_SENDER' };
     }
@@ -8323,7 +8509,9 @@ export function register(): void {
     }
     try {
       const ctx = await resolveContext(event.sender);
+      const assertCurrent = captureBotDesktopScope(ctx.userId);
       const result = await _importLocalFileEntries(request, ctx);
+      assertCurrent();
       return { ok: true, ...result };
     } catch (err) {
       const normalized = normalizeAppError(err);
@@ -8337,7 +8525,7 @@ export function register(): void {
   ipcMain.handle('cogseed.invoke', handleInvoke);
 
   const handleStreamStart = async (event, request: unknown) => {
-    if (!isTrustedIpcSender(event.sender)) return;
+    if (!isTrustedIpcSender(event.sender, event.senderFrame)) return;
     const envelope = parseStreamEnvelope(request);
     if (!envelope) return;
     const { requestId, channel, payload } = envelope;
@@ -8349,18 +8537,33 @@ export function register(): void {
     // 立即发送，不引入可感知延迟。
     const pending: unknown[] = [];
     let flushTimer: NodeJS.Timeout | null = null;
+    let accountGuard: (() => void) | null = null;
+    let abortStream: (() => void) | null = null;
+    let accountInvalid = false;
+    let deliveryClosed = false;
+    const canSendToRenderer = () => {
+      if (deliveryClosed || event.sender.isDestroyed() || accountInvalid) return false;
+      try { accountGuard?.(); }
+      catch {
+        accountInvalid = true;
+        pending.length = 0;
+        abortStream?.();
+        return false;
+      }
+      return true;
+    };
     const flushBatch = () => {
       if (flushTimer) {
         clearTimeout(flushTimer);
         flushTimer = null;
       }
       if (!pending.length) return;
-      if (event.sender.isDestroyed()) return;
+      if (!canSendToRenderer()) { pending.length = 0; return; }
       const batch = pending.splice(0, pending.length);
       event.sender.send(`stream:${requestId}`, batch);
     };
     const out = (ev: unknown) => {
-      if (event.sender.isDestroyed()) return;
+      if (!canSendToRenderer()) return;
       if (ev && typeof ev === 'object' && (ev as { type?: string }).type === 'process') {
         pending.push(ev);
         if (pending.length >= STREAM_BATCH_MAX) {
@@ -8388,10 +8591,25 @@ export function register(): void {
     }
     const controller = new AbortController();
     const state: StreamState = { cancelled: false, controller, sender: event.sender };
+    const detachStream = () => {
+      deliveryClosed = true;
+      cancelRendererStream(state);
+    };
+    abortStream = () => cancelRendererStream(state);
     activeStreams.set(requestId, state);
+    event.sender.once?.('destroyed', detachStream);
+    event.sender.once?.('render-process-gone', detachStream);
     log.info(`streamStart channel=${channel} requestId=${requestId} cid=${payload?.cid || payload?.id || payload?.agent_id || ''}`);
     try {
       const ctx = await resolveContext(event.sender);
+      if (state.cancelled || event.sender.isDestroyed()) return;
+      const assertLocalAccount = captureSessionAccountGuard(ctx.userId);
+      const assertBotAccount = captureBotDesktopScope(ctx.userId);
+      accountGuard = () => {
+        assertLocalAccount();
+        assertBotAccount();
+      };
+      state.accountGuard = accountGuard;
       for await (const ev of handler(payload || {}, ctx, controller.signal)) {
         if (state.cancelled) break;
         if (ev && ev.type === 'done') continue; // normalize below
@@ -8402,14 +8620,27 @@ export function register(): void {
       out({ type: 'error', text: (err as Error).message || String(err) });
     } finally {
       activeStreams.delete(requestId);
+      event.sender.removeListener?.('destroyed', detachStream);
+      event.sender.removeListener?.('render-process-gone', detachStream);
       log.info(`streamDone channel=${channel} requestId=${requestId} cancelled=${state.cancelled}`);
-      out({ type: 'done' });
+      if (!accountInvalid) out({ type: 'done' });
+      if (accountInvalid) {
+        // `out(done)` itself may have just discovered the generation change.
+        // The old account stream must not emit further data; only the terminal
+        // error/done envelope is sent so the renderer can release its cursor.
+        pending.length = 0;
+        if (!deliveryClosed && !event.sender.isDestroyed()) {
+          event.sender.send(`stream:${requestId}`, { type: 'error', text: 'session account generation changed' });
+          event.sender.send(`stream:${requestId}`, { type: 'done' });
+        }
+      }
+      if (flushTimer) clearTimeout(flushTimer);
     }
   };
   ipcMain.on('cogseed.streamStart', handleStreamStart);
 
   const handleStreamCancel = (event, rawRequestId: unknown) => {
-    if (!isTrustedIpcSender(event.sender)) return;
+    if (!isTrustedIpcSender(event.sender, event.senderFrame)) return;
     const requestId = parseStreamRequestId(rawRequestId);
     if (!requestId) return;
     const state = activeStreams.get(requestId);
@@ -8421,14 +8652,20 @@ export function register(): void {
       log.warn(`streamCancel: sender mismatch requestId=${requestId}`);
       return;
     }
+    if (state.accountGuard) {
+      try { state.accountGuard(); }
+      catch {
+        log.warn(`streamCancel: account generation changed requestId=${requestId}`);
+        return;
+      }
+    }
     log.info(`streamCancel requestId=${requestId}`);
-    state.cancelled = true;
     // Propagate the cancel into the generator's async work — in particular
     // the in-flight LLM HTTP call inside `streamChatWithModel`. Without this
     // the `for await` loop above only breaks on the *next* yield, which can
     // be minutes away while the provider is blocked on network I/O, and the
     // `processing` flag stays pinned until the generator's finally runs.
-    try { state.controller.abort(); } catch (_) { /* already aborted */ }
+    cancelRendererStream(state);
   };
   ipcMain.on('cogseed.streamCancel', handleStreamCancel);
 }

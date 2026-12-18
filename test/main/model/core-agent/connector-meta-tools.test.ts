@@ -330,7 +330,7 @@ describe('getConnectorPromptBlock', () => {
       makeInstance({ id: 'notion',  tools: NOTION_TOOLS,  status: { kind: 'disconnected' } }),
       makeInstance({ id: 'github',  tools: GITHUB_TOOLS,  status: { kind: 'error', message: 'boom', at: 0 } }),
       makeInstance({ id: 'gmail',   tools: [],            status: { kind: 'connecting' } }),
-      makeInstance({ id: 'slack',   tools: GITHUB_TOOLS,  status: { kind: 'connected', since: 0 } }),
+      makeInstance({ id: 'slack',   tools: [],            status: { kind: 'connected', since: 0 } }),
     ];
     const { getConnectorPromptBlock } = await loadModule();
     const block = await getConnectorPromptBlock(UID, undefined);
@@ -342,7 +342,7 @@ describe('getConnectorPromptBlock', () => {
 
   it('falls back to display_name only when the catalog has no description (defensive)', async () => {
     // 'unknown_id' isn't in our findCatalogEntry mock → returns undefined
-    fixtures.instances = [makeInstance({ id: 'unknown_id', display_name: 'Mystery Service', tools: GITHUB_TOOLS })];
+    fixtures.instances = [makeInstance({ id: 'unknown_id', display_name: 'Mystery Service', tools: [] })];
     const { getConnectorPromptBlock } = await loadModule();
     const block = await getConnectorPromptBlock(UID, undefined);
     expect(block).toContain('**unknown_id** — Mystery Service');
@@ -718,31 +718,13 @@ describe('stringifyMcpResult (via call_connector_tool)', () => {
     expect(r.content).toBe('just a string');
   });
 
-  it('drops non-text MCP parts instead of serialising their payload into the context', async () => {
-    // Was: `JSON.stringify(raw)` for any non-text shape, which put an entire base64 image
-    // (200 KB in the original report) into the model's context — unreadable, billable, and
-    // impossible for the model to interpret. Now the payload is dropped and one placeholder
-    // line says so, which is information the model can actually act on.
+  it('JSON-serialises non-text MCP shapes (image / structured data)', async () => {
     fixtures.instances = [makeInstance({ id: 'notion', tools: NOTION_TOOLS })];
     fixtures.callTool = async () => ({ content: [{ type: 'image', data: 'b64...' }] });
     const { createConnectorMetaTools } = await loadModule();
     const [, call] = await createConnectorMetaTools({ userId: UID });
     const r = await runTool(call, { connector_id: 'notion', tool_name: 'search', args: { query: 'x' } });
-    expect(r.content).not.toContain('b64...');
-    expect(r.content).toContain('[image part omitted');
-  });
-
-  it('keeps text parts alongside a dropped image part', async () => {
-    fixtures.instances = [makeInstance({ id: 'notion', tools: NOTION_TOOLS })];
-    fixtures.callTool = async () => ({
-      content: [{ type: 'text', text: 'chart: revenue' }, { type: 'image', data: 'b64...' }],
-    });
-    const { createConnectorMetaTools } = await loadModule();
-    const [, call] = await createConnectorMetaTools({ userId: UID });
-    const r = await runTool(call, { connector_id: 'notion', tool_name: 'search', args: { query: 'x' } });
-    expect(r.content).toContain('chart: revenue');
-    expect(r.content).not.toContain('b64...');
-    expect(r.content).toContain('[image part omitted');
+    expect(r.content).toContain('"type":"image"');
   });
 });
 

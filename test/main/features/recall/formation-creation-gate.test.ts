@@ -19,41 +19,31 @@ async function fixture(contentCategory?: RecallCandidateRecord['contentCategory'
   const service = await import('../../../../src/main/features/recall/capture-provenance');
   const gate = await import('../../../../src/main/features/recall/formation-creation-gate');
   const journal = await import('../../../../src/main/features/cognition/review-decision');
-  const { cognitionMessageSourceId } = await import('../../../../src/main/features/recall/source-catalog');
   const { cognitionSourceRefKey } = await import('../../../../src/main/features/recall/source-service');
+  const { prepareNightlyCandidateInput } = await import('../../../helpers/nightly-formation-fixture');
   const quote = '以后先说明结论，再说明理由。';
-  const { captureContextSourceDigest } = await import('../../../../src/main/features/recall/capture-context-summary');
-  const { conversationMessageFile } = await import('../../../../src/main/util/project-layout');
-  const { appendJsonlAtomic } = await import('../../../../src/main/storage');
-  await appendJsonlAtomic(conversationMessageFile('alice', 'conv-gate'), { id: 'msg-gate', from: 'user', to: ['commander'], text: quote, ts: '2026-10-10T00:00:00.000Z' });
-  const sourceId = cognitionMessageSourceId('conv-gate', 'msg-gate');
-  const summary: CaptureContextSummary = {
-    sourceDigest: captureContextSourceDigest([{ id: 'msg-gate', role: 'user', text: quote, discovery: true }]), completedAt: '2026-10-11T01:00:00.000Z',
-    coverage: { messageCount: 1, sourceChars: quote.length, segmentCount: 1, processedSegmentIds: ['segment-a'], maxInputChars: 4000 },
-    topics: [{ title: '表达偏好', content: quote, conditions: [], unresolved: [], attribution: 'user_requirement',
-      evidence: [{ messageId: 'msg-gate', quote, role: 'user', start: 0, end: quote.length }] }],
-  };
-  const proof = { pipeline: 'nightly_conversation' as const, captureId: 'capture-gate', messageIds: ['msg-gate'],
-    valueJudgment: { eligible: true as const, reason: '可复用的表达偏好', judgedAt: '2026-10-11T01:01:00.000Z',
-      summaryDigest: service.captureSummaryDecisionDigest(summary), evidence: [{ messageId: 'msg-gate', sourceId, quote }] },
-    extractionCompletedAt: '2026-10-11T01:02:00.000Z' };
-  const refs = [{ taxonomyVersion: 2 as const, kind: 'conversation' as const, subtype: 'session' as const, id: 'conv-gate' },
-    { taxonomyVersion: 2 as const, kind: 'conversation' as const, subtype: 'message' as const, id: sourceId }];
-  const capture = { schemaVersion: 2, ownerId: 'alice', id: 'capture-gate', conversationId: 'conv-gate',
-    executionPolicy: 'nightly', reviewDay: '2026-10-10', status: 'review_ready', candidateIds: ['candidate-gate'],
-    messageIds: proof.messageIds, valueJudgment: proof.valueJudgment, extractionCompletedAt: proof.extractionCompletedAt, contextSummary: summary };
+  const prepared = await prepareNightlyCandidateInput('alice', {
+    judgment: quote, value: '改善长期沟通效率', suggestedType: 'personal', suggestedScope: 'general', suggestedAction: 'create',
+    ...(contentCategory !== undefined ? { contentCategory } : {}),
+  }, { quote });
+  const proof = prepared.captureProvenance!;
+  const refs = prepared.sourceRefs;
+  const rawCapture = (await store.readRecallJsonRecord('alice', 'captures', proof.captureId))!;
+  const now = String(rawCapture.extractionCompletedAt);
   const candidate = { schemaVersion: 2, ownerId: 'alice', id: 'candidate-gate', status: 'pending_review', origin: 'capture',
-    captureProvenance: proof, sourceRefs: refs, evidenceRefs: refs, judgment: quote, value: '改善长期沟通效率',
+    captureKey: prepared.captureKey, captureProvenance: proof, sourceRefs: refs, evidenceRefs: refs,
+    judgment: quote, value: '改善长期沟通效率',
     ...(contentCategory !== undefined ? { contentCategory } : {}),
     suggestedType: 'personal', suggestedScope: 'general', suggestedAction: 'create',
     contentFormatVersion: 1, taxonomyVersion: 2, risk: 'low', summary: '表达偏好',
-    createdAt: '2026-10-11T01:02:00.000Z', updatedAt: '2026-10-11T01:02:00.000Z',
-    expiresAt: '2099-10-11T01:02:00.000Z' } as RecallCandidateRecord;
+    scopePolicy: { agentIds: [proof.sourceOrigin!.assistantId] },
+    createdAt: now, updatedAt: now, expiresAt: '2099-10-11T01:02:00.000Z' } as RecallCandidateRecord;
+  const capture = { ...rawCapture, status: 'review_ready', candidateIds: ['candidate-gate'] };
   const key = `confirm-${createHash('sha256').update(JSON.stringify({ candidateId: candidate.id, judgment: candidate.judgment,
     value: candidate.value, ...(candidate.contentCategory !== undefined ? { contentCategory: candidate.contentCategory } : {}), type: candidate.suggestedType, scope: candidate.suggestedScope, action: candidate.suggestedAction,
     targetAssetId: candidate.targetAssetId, evidence: refs.map(cognitionSourceRefKey).sort() })).digest('hex').slice(0, 32)}`;
-  await store.writeRecallJsonRecord('alice', 'captures', capture.id, capture);
   await store.writeRecallJsonRecord('alice', 'candidates', candidate.id, candidate);
+  await store.writeRecallJsonRecord('alice', 'captures', capture.id, capture);
   const decision = await journal.writeReviewDecision('alice', { targetRef: `recall_candidate:${candidate.id}`,
     antecedentRef: candidate.id, decisionType: 'accept', decision: 'accept', actor: 'user', scope: candidate.suggestedScope, idempotencyKey: key });
   const asset = { ownerId: 'alice', id: `aa-${createHash('sha256').update(`${candidate.id}\n${decision.decision_id}`).digest('hex').slice(0, 24)}`,
@@ -69,7 +59,7 @@ describe('single nightly formation write boundary', () => {
     await f.store.writeRecallJsonRecord('alice', 'captures', f.capture.id, { ...f.capture, status: 'extracting' });
     await expect(f.service.verifyCaptureProvenanceForWrite('alice', f.proof, f.refs)).resolves.toEqual(f.proof);
     await f.store.writeRecallJsonRecord('alice', 'captures', f.capture.id, { ...f.capture, status: 'extracting', contextSummary: undefined });
-    await expect(f.service.verifyCaptureProvenanceForWrite('alice', f.proof, f.refs)).rejects.toThrow('summary');
+    await expect(f.service.verifyCaptureProvenanceForWrite('alice', f.proof, f.refs)).rejects.toThrow(/summary|unavailable/);
   });
   it('requires capture membership and the same in-flight confirmation candidate', async () => {
     const f = await fixture();
@@ -103,8 +93,9 @@ describe('single nightly formation write boundary', () => {
     for (const [offset, accepted] of [[500, true], [1000, false]] as const) {
       const at = new Date(second + offset).toISOString();
       const proof = { ...f.proof, extractionCompletedAt: at, valueJudgment: { ...f.proof.valueJudgment, judgedAt: at } };
+      const contextSummary = { ...f.capture.contextSummary, completedAt: at };
       await f.store.writeRecallJsonRecord('alice', 'captures', f.capture.id,
-        { ...f.capture, extractionCompletedAt: at, valueJudgment: proof.valueJudgment });
+        { ...f.capture, extractionCompletedAt: at, valueJudgment: proof.valueJudgment, contextSummary });
       await f.store.writeRecallJsonRecord('alice', 'candidates', f.candidate.id, { ...f.candidate, captureProvenance: proof });
       if (accepted) await expect(f.gate.verifyNightlyAssetCreation('alice', f.asset, 'user')).resolves.toBeUndefined();
       else await expect(f.gate.verifyNightlyAssetCreation('alice', f.asset, 'user')).rejects.toThrow('journal_time');
@@ -117,12 +108,13 @@ describe('single nightly formation write boundary', () => {
     await f.store.writeRecallJsonRecord('alice', 'captures', f.capture.id, { ...f.capture, status: 'extracting' });
     const input = { judgment: f.candidate.judgment, value: f.candidate.value, suggestedType: f.candidate.suggestedType,
       suggestedScope: f.candidate.suggestedScope, suggestedAction: f.candidate.suggestedAction,
-      sourceRefs: f.refs, evidenceRefs: f.refs, captureProvenance: f.proof, rawStatement: true };
+      sourceRefs: f.refs, evidenceRefs: f.refs, captureProvenance: f.proof, captureKey: 'fixture-turn-gate-idempotent',
+      scopePolicy: { agentIds: [f.proof.sourceOrigin!.assistantId] }, rawStatement: true };
     expect((await saveRecallCandidate('alice', input)).id).toBe(f.candidate.id);
-    const nextProof = { ...f.proof, captureId: 'capture-second' };
+    const nextProof = { ...f.proof, captureId: 'capture-turn-second-000000000000000000000000' };
     await f.store.writeRecallJsonRecord('alice', 'captures', nextProof.captureId,
       { ...f.capture, id: nextProof.captureId, status: 'extracting', candidateIds: [] });
-    const second = await saveRecallCandidate('alice', { ...input, captureProvenance: nextProof });
+    const second = await saveRecallCandidate('alice', { ...input, captureProvenance: nextProof, captureKey: 'fixture-turn-second-capture' });
     expect(second.id).not.toBe(f.candidate.id);
     expect(second.captureProvenance).toEqual(nextProof);
     expect((await f.store.readRecallJsonRecord('alice', 'candidates', f.candidate.id))?.captureProvenance).toEqual(f.proof);
@@ -134,16 +126,17 @@ describe('single nightly formation write boundary', () => {
     const existingAsset = { schemaVersion: 2, ownerId: 'alice', id: 'asset-existing', marker: 'unchanged historical commit' };
     await f.store.writeRecallJsonRecord('alice', 'candidates', f.candidate.id, confirmed);
     await f.store.writeRecallJsonRecord('alice', 'ability-assets', existingAsset.id, existingAsset);
-    const nextProof = { ...f.proof, captureId: 'capture-second' };
+    const nextProof = { ...f.proof, captureId: 'capture-turn-second-000000000000000000000001' };
     await f.store.writeRecallJsonRecord('alice', 'captures', nextProof.captureId,
       { ...f.capture, id: nextProof.captureId, status: 'extracting', candidateIds: [] });
     const saved = await saveRecallCandidate('alice', { judgment: f.candidate.judgment, value: f.candidate.value,
       suggestedType: f.candidate.suggestedType, suggestedScope: f.candidate.suggestedScope,
       suggestedAction: f.candidate.suggestedAction, sourceRefs: f.refs, evidenceRefs: f.refs,
-      captureProvenance: nextProof, rawStatement: true });
+      captureProvenance: nextProof, captureKey: 'fixture-turn-second-duplicate',
+      scopePolicy: { agentIds: [f.proof.sourceOrigin!.assistantId] }, rawStatement: true });
     expect(saved.id).toBe(f.candidate.id);
     expect(saved.captureProvenance).toEqual(f.proof);
-    expect(await f.store.readRecallJsonRecord('alice', 'candidates', f.candidate.id)).toEqual(confirmed);
+    expect(await f.store.readRecallJsonRecord('alice', 'candidates', f.candidate.id)).toMatchObject(confirmed);
     expect(await f.store.readRecallJsonRecord('alice', 'ability-assets', existingAsset.id)).toEqual(existingAsset);
   });
 

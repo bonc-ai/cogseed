@@ -349,7 +349,7 @@ describe('session_import › full pipeline (importClaudeSession)', () => {
    *  extraction state until it settles (done/failed). */
   async function waitForExtraction(userId: string, cid: string, timeoutMs = 15000) {
     const { getExtractionState } = await import(
-      '../../../src/main/features/session_import/extraction-background'
+      '../../../src/main/features/session_import/extraction-state'
     );
     const deadline = Date.now() + timeoutMs;
     for (;;) {
@@ -503,7 +503,7 @@ describe('session_import › prefetch (read+extract cache)', () => {
 
     // 后台提炼完成（消费同一 transcript，调用一次模型）。
     const { getExtractionState } = await import(
-      '../../../src/main/features/session_import/extraction-background'
+      '../../../src/main/features/session_import/extraction-state'
     );
     const deadline = Date.now() + 4000;
     let state = await getExtractionState(TEST_UID, res.conversationId!);

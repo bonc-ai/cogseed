@@ -1,4 +1,7 @@
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { normalizeRecallCaptureReceiptBinding, type RecallCaptureReceiptBinding } from '../recall/candidate-service';
+import { normalizeAbilityAssetScopePolicy, type RecallAbilityAssetScopePolicy } from '../recall/scope-policy';
 import * as fsSync from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
@@ -20,7 +23,58 @@ export interface SkillVersionSecurity {
   scannedAt?: string;
 }
 
-export interface SkillVersionSource {
+/** Stored in the original preparation/confirmation/version source only. Shape
+ * validation is not approval: publication re-reads the independent originals. */
+export interface SkillCandidateSourceSnapshot {
+  candidateId: string;
+  candidateSnapshotHash: string;
+  captureReceiptBindings: Record<string, RecallCaptureReceiptBinding>;
+  scopePolicy: RecallAbilityAssetScopePolicy;
+  spaceId?: string;
+}
+
+export function normalizeSkillCandidateSourceSnapshot(value: unknown): SkillCandidateSourceSnapshot | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('invalid skill source snapshot');
+  const row = value as Record<string, unknown>;
+  const fields = ['candidateId', 'candidateSnapshotHash', 'captureReceiptBindings', 'scopePolicy', 'spaceId'];
+  if (!fields.some(key => row[key] !== undefined)) return undefined;
+  if (typeof row.candidateId !== 'string' || !safeId(row.candidateId)
+    || typeof row.candidateSnapshotHash !== 'string' || !/^[a-f0-9]{64}$/.test(row.candidateSnapshotHash)
+    || !row.captureReceiptBindings || typeof row.captureReceiptBindings !== 'object' || Array.isArray(row.captureReceiptBindings))
+    throw new Error('skill candidate source snapshot unavailable');
+  const entries = Object.entries(row.captureReceiptBindings);
+  // Full secondary original provenance is not stored by the current owners.
+  // Preserve the same hold as candidate adoption; never select a primary key.
+  if (entries.length !== 1) throw new Error('skill secondary source proof unavailable');
+  const [key, raw] = entries[0];
+  if (!safeId(key) || key.length > 160 || !raw || typeof raw !== 'object' || Array.isArray(raw))
+    throw new Error('invalid skill original source binding');
+  const storedBinding = raw as Record<string, unknown>;
+  if (Object.keys(storedBinding).some(name => !['sourceRevision', 'payloadDigest', 'sourceContract',
+    'kstarProvenance', 'captureProvenance'].includes(name)))
+    throw new Error('invalid skill original source binding');
+  // Reuse the original binding owner: full proofs are mutually exclusive and
+  // must agree with the binding revision/contract. Preserve its canonical proof
+  // instead of rebuilding a digest-only binding at each snapshot boundary.
+  const binding = normalizeRecallCaptureReceiptBinding(storedBinding);
+  for (const field of ['kstarProvenance', 'captureProvenance'] as const) {
+    if (storedBinding[field] !== undefined && !isDeepStrictEqual(storedBinding[field], binding[field]))
+      throw new Error('noncanonical skill original source proof');
+  }
+  const sourceContract = binding.sourceContract;
+  const policy = normalizeAbilityAssetScopePolicy(row.scopePolicy);
+  const origin = sourceContract?.sourceOrigin;
+  if (!origin || !policy || !isDeepStrictEqual(policy.agentIds, [origin.assistantId])
+    || !isDeepStrictEqual(policy.workspaceIds, origin.workspaceId === null ? undefined : [origin.workspaceId])
+    || !isDeepStrictEqual(policy.projectIds, origin.projectId === undefined ? undefined : [origin.projectId])
+    || row.spaceId !== (origin.workspaceId === null ? undefined : origin.workspaceId))
+    throw new Error('skill original source scope contract conflict');
+  return { candidateId: row.candidateId, candidateSnapshotHash: row.candidateSnapshotHash,
+    captureReceiptBindings: { [key]: binding },
+    scopePolicy: policy, ...(typeof row.spaceId === 'string' ? { spaceId: row.spaceId } : {}) };
+}
+
+export interface SkillVersionSource extends Partial<SkillCandidateSourceSnapshot> {
   kind: 'recall_asset' | 'manual_edit' | 'rollback' | 'migration' | 'skill_evolution';
   assetId?: string;
   assetVersion?: string;
@@ -77,6 +131,8 @@ export interface AppendFullSkillVersionInput {
   security: SkillVersionSecurity;
   expectedCurrentRevisionId?: string | null;
   treeOwnershipHash?: string;
+  /** Original caller proof rechecked by writeJson immediately before rename. */
+  isCurrent?: () => boolean;
 }
 
 function versionsDir(uid: string): string {
@@ -135,6 +191,9 @@ function asV2Record(row: unknown): SkillVersionRecord | null {
   const source = item.source && typeof item.source === 'object' && !Array.isArray(item.source)
     ? item.source as SkillVersionSource
     : { kind: 'migration' as const };
+  // Malformed new snapshots must not disappear through record filtering and
+  // silently select another/legacy version. Historical absence remains readable.
+  const candidateSource = normalizeSkillCandidateSourceSnapshot(source);
   const security = item.security && typeof item.security === 'object' && !Array.isArray(item.security)
     ? item.security as SkillVersionSecurity
     : { outcome: 'unknown' as const, findingCount: 0 };
@@ -150,7 +209,7 @@ function asV2Record(row: unknown): SkillVersionRecord | null {
     ...(files ? { files, manifestHash: snapshotSkillFiles(files).manifestHash } : {}),
     ...(typeof item.treeOwnershipHash === 'string' ? { treeOwnershipHash: item.treeOwnershipHash } : {}),
     ...(content !== undefined ? { content } : {}),
-    source,
+    source: { ...source, ...(candidateSource || {}) },
     security,
     rollbackScope: files ? 'full_tree' : 'skill_md_only',
     canRollback: files !== undefined || content !== undefined,
@@ -294,6 +353,9 @@ export async function appendFullSkillVersion(
       && (envelope.currentRevisionId ?? null) !== entry.expectedCurrentRevisionId) {
       throw new Error('skill version changed');
     }
+    const candidateSource = normalizeSkillCandidateSourceSnapshot(entry.source);
+    if (entry.operation === 'install' && entry.source.evolutionMode === 'kstar' && entry.source.evolutionPhase === 'promotion' && !candidateSource)
+      throw new Error('new KSTAR skill version requires original candidate source contract');
     const snapshot = snapshotSkillFiles(entry.files);
     const version = entry.version || nextVersion(envelope.records);
     if (envelope.records.some((record) => record.version === version)) {
@@ -310,7 +372,7 @@ export async function appendFullSkillVersion(
       files: snapshot.files,
       manifestHash: snapshot.manifestHash,
       ...(entry.treeOwnershipHash ? { treeOwnershipHash: entry.treeOwnershipHash } : {}),
-      source: entry.source,
+      source: structuredClone({ ...entry.source, ...(candidateSource || {}) }),
       security: entry.security,
       rollbackScope: 'full_tree',
       canRollback: true,
@@ -321,7 +383,7 @@ export async function appendFullSkillVersion(
       currentRevisionId: record.revisionId,
       records: [record, ...envelope.records],
     };
-    await writeJson(file, next);
+    await writeJson(file, next, entry.isCurrent);
     return record;
   });
 }

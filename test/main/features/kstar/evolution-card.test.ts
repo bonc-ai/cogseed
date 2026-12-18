@@ -173,58 +173,80 @@ describe('KSTAR evolution card', () => {
       failureDetails: [{ code: 'invalid_ontology_proposal', message: 'evidence: too_small' }],
     });
   });
+});
 
-  it('does not create a card for a settled requirement that has no episode', async () => {
-    const requirements = await import('../../../../src/main/features/kstar/requirement-store');
-    const cards = await import('../../../../src/main/features/kstar/evolution-card');
-    const task = requirements.createKstarTaskRecord(UID, { conversationId: 'gconv-no-input', title: 'No input task' });
-    const requirement = requirements.createKstarRequirementRecord(UID, {
-      taskId: task.id,
-      conversationId: 'gconv-no-input',
-      userMessageIds: ['msg-no-input'],
-      title: 'No input requirement',
-      goalText: 'Nothing ran yet.',
-    });
-    await requirements.replaceKstarTask(UID, { ...task, requirementIds: [requirement.id], currentRequirementId: requirement.id });
-    await requirements.replaceKstarRequirement(UID, { ...requirement, status: 'closed', closedAt: '2026-12-01T00:00:00.000Z' });
 
-    const card = await cards.notifyRequirementSettled(UID, requirement.id, 'nightly_catchup');
-    expect(card).toBeNull();
-    await expect(cards.readEvolutionCard(UID, cards.evolutionCardId(requirement.id))).resolves.toBeNull();
+async function pr314NoInputFixture(legacy = false) {
+  (await import('../../../../src/main/features/users')).activateUser(UID);
+  const requirements = await import('../../../../src/main/features/kstar/requirement-store');
+  const cards = await import('../../../../src/main/features/kstar/evolution-card');
+  const task = requirements.createKstarTaskRecord(UID, { conversationId: 'cid-pr314-noinput', title: 'Empty task' });
+  const requirement = requirements.createKstarRequirementRecord(UID, { taskId: task.id, conversationId: task.conversationId,
+    userMessageIds: ['msg-pr314-noinput'], title: 'Empty task', goalText: 'No delivered episode' });
+  await requirements.replaceKstarTask(UID, { ...task, requirementIds: [requirement.id] });
+  await requirements.replaceKstarRequirement(UID, { ...requirement, status: 'closed', closedAt: '2026-12-01T00:00:00.000Z',
+    projectionIds: ['proj-pr314-noinput'] });
+  const card: import('../../../../src/main/features/kstar/evolution-card').KstarEvolutionCardRecord = {
+    schemaVersion: 1, ownerId: UID, id: cards.evolutionCardId(requirement.id), requirementId: requirement.id,
+    status: 'blocked', riskClass: 'none', reviewIds: [], evidence: { episodeIds: [] }, targets: [], fingerprint: 'legacy-noinput',
+    attempts: [{ attempt: 1, trigger: 'nightly_catchup', at: '2026-12-01T00:01:00.000Z', fingerprint: 'legacy-noinput',
+      reviewIds: [], episodeIds: [], outcome: 'blocked', reasons: ['no_episode'], targets: [] }],
+    createdAt: '2026-12-01T00:00:00.000Z', updatedAt: '2026-12-01T00:01:00.000Z' };
+  if (legacy) await cards.replaceEvolutionCard(UID, card);
+  return { cards, requirements, task, requirement, card };
+}
+
+describe('PR314 noinput', () => {
+  it('does not create a card for a requirement with no delivered episode', async () => {
+    const f = await pr314NoInputFixture();
+    expect(await f.cards.notifyRequirementSettled(UID, f.requirement.id, 'nightly_catchup')).toBeNull();
+    expect(await f.cards.readEvolutionCard(UID, f.card.id)).toBeNull();
   });
 
-  it('retires legacy no-input blocked cards without touching real blocked faults', async () => {
-    const requirements = await import('../../../../src/main/features/kstar/requirement-store');
-    const cards = await import('../../../../src/main/features/kstar/evolution-card');
-    const task = requirements.createKstarTaskRecord(UID, { conversationId: 'gconv-retire', title: 'Retire task' });
-    const seedRequirement = async (cid: string, episodeIds: string[]) => {
-      const requirement = requirements.createKstarRequirementRecord(UID, {
-        taskId: task.id, conversationId: cid, userMessageIds: [`msg-${cid}`], title: cid, goalText: cid,
-      });
-      await requirements.replaceKstarRequirement(UID, {
-        ...requirement, status: 'closed', closedAt: '2026-12-01T00:00:00.000Z', episodeIds,
-      });
-      return requirement;
-    };
-    const seedBlocked = async (requirementId: string) => {
-      await cards.replaceEvolutionCard(UID, {
-        schemaVersion: 1, ownerId: UID, id: cards.evolutionCardId(requirementId), requirementId,
-        status: 'blocked', riskClass: 'none', reviewIds: [], evidence: { episodeIds: [] }, targets: [],
-        attempts: [{
-          attempt: 1, trigger: 'nightly_catchup', at: '2026-12-01T00:00:00.000Z', fingerprint: `fp-${requirementId}`,
-          reviewIds: [], episodeIds: [], outcome: 'blocked', reasons: ['no_review'], targets: [],
-        }],
-        fingerprint: `fp-${requirementId}`,
-        createdAt: '2026-12-01T00:00:00.000Z', updatedAt: '2026-12-01T00:00:00.000Z',
-      } as never);
-    };
-    const emptyRequirement = await seedRequirement('gconv-retire-empty', []);
-    await seedBlocked(emptyRequirement.id);
-    const faultedRequirement = await seedRequirement('gconv-retire-faulted', ['kse-real']);
-    await seedBlocked(faultedRequirement.id);
+  it('retires only an empty legacy blocked card and preserves real fault records', async () => {
+    const f = await pr314NoInputFixture(true);
+    expect(f.cards.retireNoInputEvolutionCards).toBeTypeOf('function');
+    expect(await f.cards.retireNoInputEvolutionCards(UID)).toBe(1);
+    expect((await f.cards.readEvolutionCard(UID, f.card.id))?.status).toBe('no_change');
+    const fault = await f.cards.replaceEvolutionCard(UID, { ...f.card,
+      targets: [{ kind: 'skill', skillId: 'faulted-skill', proposalId: 'faulted-proposal', status: 'failed', failureCode: 'real_fault' }] });
+    expect(await f.cards.retireNoInputEvolutionCards(UID)).toBe(0);
+    expect(await f.cards.readEvolutionCard(UID, f.card.id)).toEqual(fault);
+  });
 
-    expect(await cards.retireNoInputEvolutionCards(UID)).toBe(1);
-    expect((await cards.readEvolutionCard(UID, cards.evolutionCardId(emptyRequirement.id)))?.status).toBe('no_change');
-    expect((await cards.readEvolutionCard(UID, cards.evolutionCardId(faultedRequirement.id)))?.status).toBe('blocked');
+  it('re-reads a card under its existing lifecycle lock before retiring so a new real decision survives', async () => {
+    const f = await pr314NoInputFixture(true);
+    expect(f.cards.retireNoInputEvolutionCards).toBeTypeOf('function');
+    const { fileEditLock } = await import('../../../../src/main/util/locks');
+    const { kstarRecordPath } = await import('../../../../src/main/features/kstar/paths');
+    const lock = fileEditLock(kstarRecordPath(UID, 'evolution-cards', f.card.id) + '.evolution');
+    const release = await lock.acquire();
+    const actual = lock.runExclusive.bind(lock); let entered = false;
+    const spy = vi.spyOn(lock, 'runExclusive').mockImplementation((...args) => { entered = true; return actual(...args); });
+    const pending = f.cards.retireNoInputEvolutionCards(UID);
+    let expected: typeof f.card | undefined;
+    try {
+      await vi.waitFor(() => expect(entered).toBe(true));
+      expected = await f.cards.replaceEvolutionCard(UID, { ...f.card, status: 'awaiting_confirmation', fingerprint: 'new-real-input',
+        targets: [{ kind: 'skill', skillId: 'new-skill', proposalId: 'new-candidate', status: 'awaiting_confirmation' }] });
+    } finally { release(); spy.mockRestore(); }
+    expect(await pending).toBe(0);
+    expect(await f.cards.readEvolutionCard(UID, f.card.id)).toEqual(expected);
+  });
+
+  it('repairs historical exact membership before deciding that a blocked card has no input', async () => {
+    const f = await pr314NoInputFixture(true);
+    const episodes = await import('../../../../src/main/features/kstar/episode-store');
+    await episodes.writeKstarEpisode(UID, { schemaVersion: 1, ownerId: UID, id: 'kse-pr314-recover-input',
+      sessionId: 'gconv-cid-pr314-noinput', taskId: f.task.id, requirementId: f.requirement.id,
+      projectionId: 'proj-pr314-noinput', taskRunId: 'run-pr314-recover-input', runtimeSessionId: 'grun-pr314-recover-input',
+      k: { memoryRefs: [], contextRefs: [], abilityAssetRefs: [] }, s: {}, t: { userGoal: f.requirement.goalText, constraints: [] },
+      a: { toolCalls: [], agentActions: [] }, r: { status: 'completed', producedFiles: [], finalText: 'Real delivered episode' },
+      evidenceRefs: [], createdAt: '2026-12-01T00:00:00.000Z', updatedAt: '2026-12-01T00:01:00.000Z' });
+    const closure = await import('../../../../src/main/features/kstar/task-closure');
+    expect(closure.reconcileNoInputEvolutionCards).toBeTypeOf('function');
+    expect(await closure.reconcileNoInputEvolutionCards(UID)).toBe(0);
+    expect((await f.requirements.readKstarRequirement(UID, f.requirement.id))?.episodeIds).toEqual(['kse-pr314-recover-input']);
+    expect((await f.cards.readEvolutionCard(UID, f.card.id))?.status).toBe('blocked');
   });
 });

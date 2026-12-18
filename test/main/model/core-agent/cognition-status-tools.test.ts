@@ -32,26 +32,32 @@ async function buildTool() {
   return createCognitionStatusTools({ userId: uid })[0];
 }
 
-const create = (recordId: string, record: Record<string, unknown>) => ({
-  intent: 'create', recordId, record, sourceLabel: 'synthetic status setup',
-});
-
 async function seedOntology() {
-  const { commitOntologyCommand } = await import('../../../../src/main/features/cognition/ontology/service');
-  await commitOntologyCommand(uid, {
-    commandId: 'status-ontology', expectedRevision: 0, actions: [
-      create('status-module', {
-        kind: 'module', name: '交付规范', description: '交付相关规则', scope: { kind: 'personal' }, access: 'task',
-      }),
-      create('status-rule', {
-        kind: 'rule', moduleId: 'status-module', name: '周报时间', requirement: '周报需在周一上午发送',
-        strength: 'required', condition: null, effect: { kind: 'note' }, exception: '',
-      }),
-      create('status-owner-rule', {
-        kind: 'rule', moduleId: 'status-module', name: '私人备注', requirement: '仅自己可见的备注',
-        strength: 'suggestion', condition: null, effect: { kind: 'note' }, exception: '', access: 'owner_only',
-      }),
-    ],
+  const { createOntologyMd, mutateOntologyMd } = await import('../../../../src/main/features/cognition/ontology-md/store');
+  await createOntologyMd(uid, {
+    id: 'status-module',
+    title: '交付规范',
+    description: '交付相关规则',
+    scope: 'personal',
+    access: 'task',
+    markdown: '# 交付规范\n\n## 规则\n',
+  });
+  await mutateOntologyMd(uid, 'status-module', {
+    kind: 'upsertRule',
+    title: '周报时间',
+    body: '周报需在周一上午发送',
+  });
+  await mutateOntologyMd(uid, 'status-module', {
+    kind: 'upsertRule',
+    title: '发布检查',
+    body: '发布前先做边界验证',
+  });
+  await createOntologyMd(uid, {
+    id: 'status-owner-module',
+    title: '私人备注',
+    description: '仅自己可见',
+    scope: 'personal',
+    access: 'owner_only',
   });
 }
 
@@ -61,10 +67,12 @@ describe('read_cognition_status', () => {
     const tool = await buildTool();
     const result = JSON.parse((await tool.execute({ sections: ['assets'] })).content);
     const assets = result.sections.assets;
-    expect(assets.ontology.counts).toMatchObject({ total: 3, modules: 1 });
-    expect(assets.ontology.recordsByKind).toMatchObject({ module: 1, rule: 2 });
+    expect(assets.ontology.source).toBe('ontology-md');
+    expect(assets.ontology.counts).toMatchObject({ total: 3, modules: 1, rules: 2 });
+    expect(assets.ontology.recordsByKind).toMatchObject({ module: 1, rule: 2, entity: 0, concept: 0 });
+    expect(assets.ontology.scopeExcluded).toBe(1);
     expect(assets.ontology.modules).toEqual([
-      expect.objectContaining({ id: 'status-module', name: '交付规范', records: 2 }),
+      expect.objectContaining({ id: 'md:status-module', name: '交付规范', records: 2 }),
     ]);
     expect(assets.skills).toMatchObject({ total: 0, items: [] });
     expect(result.sections.inbox).toBeUndefined();
@@ -171,68 +179,6 @@ describe('read_cognition_status', () => {
         targets: [expect.objectContaining({ kind: 'ontology', status: 'applied', recordIds: ['status-rule'] })],
       }),
     ]);
-  });
-
-  it('exposes the latest window attempt and the no-input diagnostic without putting it in the inbox', async () => {
-    const { replaceKstarJsonRecord } = await import('../../../../src/main/features/kstar/episode-store');
-    const { evolutionCardId, replaceEvolutionCard } = await import('../../../../src/main/features/kstar/evolution-card');
-    await replaceKstarJsonRecord(uid, 'evolution-nightly', {
-      schemaVersion: 1, ownerId: uid, id: 'last-window-attempt', runId: 'run-window-1',
-      attemptedWindowKey: '2026-12-01', status: 'held', reason: 'no_review', trigger: 'nightly',
-      startedAt: at, finishedAt: at, completeWindow: false,
-      scanned: 3, evaluated: 0, skipped: 2, blocked: 1, failed: 0,
-    });
-    const cardId = evolutionCardId('req-no-review');
-    await replaceEvolutionCard(uid, {
-      schemaVersion: 1, ownerId: uid, id: cardId, requirementId: 'req-no-review',
-      status: 'blocked', riskClass: 'none', reviewIds: [], evidence: { episodeIds: [] }, targets: [],
-      attempts: [{
-        attempt: 1, trigger: 'nightly_catchup', at, fingerprint: 'fingerprint-no-review',
-        reviewIds: [], episodeIds: [], outcome: 'blocked', reasons: ['no_review'], targets: [],
-      }],
-      createdAt: at, updatedAt: at,
-    } as never);
-
-    const tool = await buildTool();
-    const result = JSON.parse((await tool.execute({ sections: ['inbox', 'nightly'], limit: 10 })).content);
-    expect(result.sections.nightly.lastWindowAttempt).toMatchObject({
-      attemptedWindowKey: '2026-12-01', status: 'held', reason: 'no_review', completeWindow: false,
-    });
-    expect(result.sections.nightly.diagnostics).toMatchObject({ noInputBlocked: 1 });
-    expect(JSON.stringify(result.sections.inbox)).not.toContain(cardId);
-  });
-
-  it('nightly reason/outcome distributions cover all items even when the item list is truncated', async () => {
-    const { replaceKstarJsonRecord } = await import('../../../../src/main/features/kstar/episode-store');
-    const item = (id: string, outcome: string, reasons: string[]) => ({
-      requirementId: id, title: id, outcome, reasons, targets: [], at,
-    });
-    await replaceKstarJsonRecord(uid, 'evolution-nightly', {
-      schemaVersion: 1, ownerId: uid, id: 'run-dist', runId: 'run-dist', trigger: 'nightly',
-      startedAt: at, finishedAt: at, status: 'held', reason: 'no_review', attemptedWindowKey: '2026-11-25',
-      items: [
-        item('r1', 'skipped', ['already_evaluated']),
-        item('r2', 'skipped', ['already_evaluated']),
-        item('r3', 'skipped', ['already_evaluated']),
-        item('r4', 'skipped', ['low_reuse_value']),
-        item('r5', 'blocked', ['no_review']),
-      ],
-      counts: { scanned: 5, evaluated: 0, awaiting: 0, skipped: 4, blocked: 1, failed: 0, declined: 0 },
-    });
-    await replaceKstarJsonRecord(uid, 'evolution-nightly', {
-      schemaVersion: 1, ownerId: uid, id: 'last-run', lastRunAt: at, trigger: 'nightly',
-      scanned: 5, evaluated: 0, skipped: 4, blocked: 1, failed: 0, runId: 'run-dist', startedAt: at,
-    });
-    const tool = await buildTool();
-    const result = JSON.parse((await tool.execute({ sections: ['nightly'], limit: 1 })).content);
-    const lastRun = result.sections.nightly.lastRun;
-    expect(lastRun.items).toHaveLength(1);
-    expect(lastRun.itemsTruncated).toBe(true);
-    expect(lastRun.status).toBe('held');
-    expect(lastRun.reason).toBe('no_review');
-    expect(lastRun.attemptedWindowKey).toBe('2026-11-25');
-    expect(lastRun.outcomeCounts).toEqual({ skipped: 4, blocked: 1 });
-    expect(lastRun.reasonCounts).toEqual({ already_evaluated: 3, low_reuse_value: 1, no_review: 1 });
   });
 
   it('returns one requirement end to end, including its evolution card', async () => {

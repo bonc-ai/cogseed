@@ -12,6 +12,8 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { outputScanner, type OutputIssue } from './produced-file-content';
+export { hasMissingOutputValue } from './produced-file-content';
 
 const PROCESS_DIR_NAMES = new Set([
   '.cache', '.tmp', '.temp',
@@ -73,7 +75,7 @@ export type ProducedFileValidation = {
   non_empty: boolean;
   kind: ProducedFileKind;
   preview: 'available' | 'fallback_only' | 'failed';
-  failure_code?: 'missing' | 'not_file' | 'empty' | 'unreadable' | 'stat_failed';
+  failure_code?: 'missing' | 'not_file' | 'empty' | 'unreadable' | 'stat_failed' | OutputIssue;
   evidence: {
     validator: 'filesystem_stat';
     basis: 'exists_and_non_empty';
@@ -137,6 +139,50 @@ function producerToolForPath(input: string, processItems: readonly unknown[]): s
     if (tool) return tool;
   }
   return undefined;
+}
+
+// Inspect only host-owned text deliverables, never arbitrary imported paths.
+async function textIssue(file: string, size: number): Promise<OutputIssue | undefined> {
+  if (!/\.(?:md|markdown|txt|csv|tsv|json|jsonl)$/i.test(file)) return;
+  const original = await fs.promises.lstat(file);
+  if (!original.isFile() || original.size !== size) return 'validation_incomplete';
+  const handle = await fs.promises.open(file, 'r');
+  try {
+    const start = await handle.stat();
+    if (start.dev !== original.dev || start.ino !== original.ino) return 'validation_incomplete';
+    const scanner = outputScanner(extensionOf(file));
+    const chunks = handle.createReadStream({ encoding: 'utf8', autoClose: false, end: size - 1 });
+    for await (const chunk of chunks) {
+      const issue = scanner.push(chunk);
+      if (issue) return issue;
+    }
+    const end = await handle.stat();
+    if (end.size !== size || start.mtimeMs !== end.mtimeMs) return 'validation_incomplete';
+    return scanner.finish();
+  } finally { await handle.close(); }
+}
+
+export async function checkWrittenOutputs(paths: Iterable<string>): Promise<ProducedFileValidation[]> {
+  const rows = validateProducedFiles(paths);
+  for (const row of rows) {
+    if (row.status !== 'ready') continue;
+    try {
+      const issue = await textIssue(row.path, row.bytes);
+      if (!issue) continue;
+      row.failure_code = issue;
+    } catch { row.failure_code = 'unreadable'; }
+    row.status = 'invalid';
+    row.preview = 'failed';
+  }
+  return rows;
+}
+
+export async function inspectWrittenOutputs(paths: Iterable<string>) {
+  const rows = await checkWrittenOutputs(paths);
+  const ready = rows.filter(row => row.status === 'ready').map(row => row.path);
+  const error = rows.some(row => row.failure_code === 'validation_incomplete')
+    ? 'E_OUTPUT_UNVERIFIED' : ready.length !== rows.length ? 'E_OUTPUT_INCOMPLETE' : undefined;
+  return { ready, error };
 }
 
 export function validateProducedFiles(

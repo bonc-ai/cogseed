@@ -60,9 +60,15 @@ async function loadService() {
   return import('../../../../src/main/features/cognition/skill-edit-service');
 }
 
-function host(taskText: string) {
+let nextMessage = 0;
+async function host(taskText: string) {
+  const { conversationLayout } = await import('../../../../src/main/util/project-layout');
+  const { appendJsonlAtomic } = await import('../../../../src/main/storage');
+  const sourceMessageId = 'msg-' + nextMessage++;
+  await appendJsonlAtomic(conversationLayout(uid, 'cid').messageFile,
+    { id: sourceMessageId, from: 'user', to: ['commander'], text: taskText, ts: new Date().toISOString() });
   return {
-    userId: uid, cid: 'cid', turnId: 'turn', sourceMessageId: 'msg',
+    userId: uid, cid: 'cid', turnId: 'turn', sourceMessageId,
     sourceMessageFromUser: true, taskText,
   };
 }
@@ -72,7 +78,7 @@ describe('editCognitionSkill', () => {
     writeSkill('cog-skill', '旧片段');
     await markCognitionOwned('cog-skill', true);
     const { editCognitionSkill } = await loadService();
-    const result = await editCognitionSkill(uid, host('把 cog-skill 的正文里的旧片段改成新片段'), {
+    const result = await editCognitionSkill(uid, await host('把 cog-skill 的正文里的旧片段改成新片段'), {
       skillId: 'cog-skill', find: '旧片段', replace: '新片段', reason: '用户要求修改',
     });
     expect(result.status).toBe('applied');
@@ -83,7 +89,7 @@ describe('editCognitionSkill', () => {
     writeSkill('plain-skill', '旧片段');
     await markCognitionOwned('plain-skill', false);
     const { editCognitionSkill } = await loadService();
-    const result = await editCognitionSkill(uid, host('把 plain-skill 的旧片段改成新片段'), {
+    const result = await editCognitionSkill(uid, await host('把 plain-skill 的旧片段改成新片段'), {
       skillId: 'plain-skill', find: '旧片段', replace: '新片段', reason: '用户要求修改',
     });
     expect(result.status).toBe('blocked');
@@ -92,7 +98,7 @@ describe('editCognitionSkill', () => {
 
   it('rejects a skill that is not a custom skill, such as a system skill id', async () => {
     const { editCognitionSkill } = await loadService();
-    const result = await editCognitionSkill(uid, host('把 system-skill 的旧片段改成新片段'), {
+    const result = await editCognitionSkill(uid, await host('把 system-skill 的旧片段改成新片段'), {
       skillId: 'system-skill', find: '旧片段', replace: '新片段', reason: '用户要求修改',
     });
     expect(result.status).toBe('blocked');
@@ -103,7 +109,7 @@ describe('editCognitionSkill', () => {
     writeSkill('cog-skill', '旧片段');
     await markCognitionOwned('cog-skill', true);
     const { editCognitionSkill } = await loadService();
-    const result = await editCognitionSkill(uid, host('帮我把这个技能的正文改一下'), {
+    const result = await editCognitionSkill(uid, await host('帮我把这个技能的正文改一下'), {
       skillId: 'cog-skill', find: '旧片段', replace: '新片段', reason: '用户要求修改',
     });
     expect(result.status).toBe('blocked');
@@ -114,7 +120,7 @@ describe('editCognitionSkill', () => {
     writeSkill('cog-skill', '旧片段');
     await markCognitionOwned('cog-skill', true);
     const { editCognitionSkill } = await loadService();
-    const result = await editCognitionSkill(uid, host('不要改 cog-skill 的正文'), {
+    const result = await editCognitionSkill(uid, await host('不要改 cog-skill 的正文'), {
       skillId: 'cog-skill', find: '旧片段', replace: '新片段', reason: '用户要求修改',
     });
     expect(result.status).toBe('blocked');
@@ -124,7 +130,7 @@ describe('editCognitionSkill', () => {
     writeSkill('cog-skill', '旧片段');
     await markCognitionOwned('cog-skill', true);
     const { editCognitionSkill } = await loadService();
-    const result = await editCognitionSkill(uid, host('cog-skill 的旧片段改成新片段，先预览'), {
+    const result = await editCognitionSkill(uid, await host('cog-skill 的旧片段改成新片段，先预览'), {
       skillId: 'cog-skill', find: '旧片段', replace: '新片段', mode: 'propose', reason: '用户要求预览',
     });
     expect(result.status).toBe('preview');
@@ -136,7 +142,7 @@ describe('editCognitionSkill', () => {
     writeSkill('cog-skill', '旧片段\n\n再来一个旧片段');
     await markCognitionOwned('cog-skill', true);
     const { editCognitionSkill } = await loadService();
-    const result = await editCognitionSkill(uid, host('cog-skill 的旧片段改成新片段'), {
+    const result = await editCognitionSkill(uid, await host('cog-skill 的旧片段改成新片段'), {
       skillId: 'cog-skill', find: '旧片段', replace: '新片段', reason: '用户要求修改',
     });
     expect(result.status).toBe('blocked');
@@ -147,11 +153,11 @@ describe('editCognitionSkill', () => {
     writeSkill('cog-skill', '旧片段');
     await markCognitionOwned('cog-skill', true);
     const { editCognitionSkill } = await loadService();
-    const escaped = await editCognitionSkill(uid, host('cog-skill 的旧片段改成新片段'), {
+    const escaped = await editCognitionSkill(uid, await host('cog-skill 的旧片段改成新片段'), {
       skillId: 'cog-skill', file: '../escape.md', find: '旧片段', replace: '新片段', reason: '用户要求修改',
     });
     expect(escaped.status).toBe('blocked');
-    const mixed = await editCognitionSkill(uid, host('cog-skill 的旧片段改成新片段'), {
+    const mixed = await editCognitionSkill(uid, await host('cog-skill 的旧片段改成新片段'), {
       skillId: 'cog-skill', find: '旧片段', replace: '新片段', content: '整篇', reason: '用户要求修改',
     });
     expect(mixed.status).toBe('blocked');
@@ -162,7 +168,7 @@ describe('editCognitionSkill', () => {
     writeSkill('cog-skill', '旧片段');
     await markCognitionOwned('cog-skill', true);
     const { editCognitionSkill } = await loadService();
-    const result = await editCognitionSkill(uid, host('cog-skill 的旧片段改成新片段'), {
+    const result = await editCognitionSkill(uid, await host('cog-skill 的旧片段改成新片段'), {
       skillId: 'cog-skill', expectedVersion: '99', find: '旧片段', replace: '新片段', reason: '用户要求修改',
     });
     expect(result.status).toBe('blocked');
@@ -180,7 +186,7 @@ describe('editCognitionSkill', () => {
       security: { outcome: 'pass', findingCount: 0 },
     });
     const { editCognitionSkill } = await loadService();
-    const result = await editCognitionSkill(uid, host('把这个SKILL链路的旧片段改成新片段'), {
+    const result = await editCognitionSkill(uid, await host('把这个SKILL链路的旧片段改成新片段'), {
       skillId: 'versioned-skill', find: '旧片段', replace: '新片段', reason: '用户要求修改',
     });
     expect(result.status).toBe('applied');
@@ -201,7 +207,7 @@ describe('editCognitionSkill', () => {
       });
     }
     const { editCognitionSkill } = await loadService();
-    const result = await editCognitionSkill(uid, host('把这个SKILL链路的旧片段改成新片段'), {
+    const result = await editCognitionSkill(uid, await host('把这个SKILL链路的旧片段改成新片段'), {
       skillId: 'versioned-a', find: '旧片段', replace: '新片段', reason: '用户要求修改',
     });
     expect(result.status).toBe('blocked');

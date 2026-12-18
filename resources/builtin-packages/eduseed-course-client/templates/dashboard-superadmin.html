@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>EduSeed 数据看板 · 超管</title>
+<style>
+:root{
+  --bg:#f4f7f4; --card:#ffffff; --ink:#111827; --ink2:#374151; --muted:#6b7280; --faint:#9ca3af;
+  --line:#e8efe9; --g9:#14532d; --g8:#166534; --g7:#15803d; --g6:#16a34a; --g5:#22c55e;
+  --g4:#4ade80; --g3:#86efac; --g2:#bbf7d0; --g1:#dcfce7;
+  --hm0:#eff3f0; --hm1:#d9efe1; --hm2:#a9e0c2; --hm3:#6cc79a; --hm4:#15803d;
+  --shadow:0 1px 2px rgba(17,24,39,.04),0 6px 16px rgba(17,24,39,.05);
+  --warn:#b45309;
+}
+:root[data-theme="dark"]{
+  --bg:#0b1410; --card:#101c16; --ink:#e8f5ec; --ink2:#c8dcd0; --muted:#8fa89a; --faint:#6b8478;
+  --line:#1e2f26; --g9:#dcfce7; --g8:#bbf7d0;
+  --hm0:#182620; --hm1:#1e3d2a; --hm2:#2f6b48; --hm3:#48a571; --hm4:#86efac;
+  --shadow:0 1px 2px rgba(0,0,0,.3),0 10px 26px rgba(0,0,0,.35);
+  --warn:#fbbf24;
+}
+:root[data-theme="dark"] .donut,
+:root[data-theme="dark"] .radar-box svg{filter:brightness(1.35) saturate(1.15)}
+:root[data-theme="dark"] .pbar{filter:brightness(1.15)}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--ink);padding:26px 20px 72px;
+  font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+  -webkit-font-smoothing:antialiased;transition:background .25s ease,color .25s ease}
+.wrap{max-width:1200px;margin:0 auto}
+
+/* 工具条 */
+.bar{position:sticky;top:0;z-index:30;display:flex;align-items:center;gap:10px;padding:10px 0 14px;
+  background:linear-gradient(var(--bg) 70%,transparent);margin-bottom:6px;flex-wrap:wrap}
+.bar .nav{display:flex;gap:8px}
+.bar a{font-size:12.5px;font-weight:600;color:var(--ink2);text-decoration:none;padding:6px 14px;border-radius:999px;
+  background:var(--card);border:1px solid var(--line)}
+.bar a:hover{border-color:var(--g7);color:var(--g7)}
+.bar .sp{flex:1}
+.tbtn{font:inherit;font-size:12.5px;font-weight:600;padding:7px 14px;border-radius:10px;cursor:pointer;
+  border:1px solid var(--line);background:var(--card);color:var(--ink2)}
+.tbtn:hover{border-color:var(--g6);color:var(--g7)}
+
+.sec{margin-bottom:48px}
+.head{display:flex;justify-content:space-between;align-items:flex-end;gap:16px;margin-bottom:14px;flex-wrap:wrap}
+.head h1{margin:0 0 5px;font-size:23px;font-weight:700;letter-spacing:-.02em}
+.head .sub{color:var(--muted);font-size:13px}
+.head .meta{text-align:right;font-size:12px;color:var(--faint);line-height:1.8}
+.badge{display:inline-flex;align-items:center;justify-content:center;width:26px;height:26px;border-radius:8px;
+  background:var(--g7);color:#fff;font-size:13px;font-weight:700;margin-right:9px;vertical-align:2px}
+
+/* 结论条 */
+.insight{display:flex;align-items:center;gap:12px;background:var(--card);border:1px solid var(--line);
+  border-left:3px solid var(--g6);border-radius:12px;padding:13px 16px;margin-bottom:16px;box-shadow:var(--shadow)}
+.insight .ic{flex:none;width:26px;height:26px;border-radius:8px;background:var(--g1);color:var(--g8);
+  display:flex;align-items:center;justify-content:center;font-size:14px}
+.insight b{font-weight:650}
+.insight .txt{font-size:13px;color:var(--ink2)}
+.insight .txt b{color:var(--g8)}
+
+/* KPI */
+.kpis{display:grid;grid-template-columns:repeat(6,1fr);gap:12px;margin-bottom:16px}
+.kpi{background:var(--card);border-radius:14px;padding:15px 16px;box-shadow:var(--shadow)}
+.kl{font-size:12px;color:var(--muted);margin-bottom:7px}
+.kv{font-size:26px;font-weight:700;letter-spacing:-.03em;line-height:1.1;
+  font-variant-numeric:tabular-nums;color:var(--g8)}
+.kv small{font-size:12.5px;font-weight:500;color:var(--muted);margin-left:3px}
+.kf{margin-top:6px;font-size:11px;color:var(--faint)}
+.kpi.warn .kv{color:var(--warn)}
+
+.card{background:var(--card);border-radius:14px;padding:20px 22px;box-shadow:var(--shadow)}
+.card h2{margin:0 0 3px;font-size:14px;font-weight:650}
+.card .hint{margin:0 0 16px;font-size:12px;color:var(--faint)}
+.grid2{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-bottom:16px}
+
+/* 热力日历 */
+.hm-wrap{display:flex;gap:10px;align-items:flex-start;justify-content:center;overflow-x:auto;padding-bottom:4px}
+.hm-y{display:grid;grid-template-rows:repeat(7,18px);gap:5px;font-size:10px;color:var(--faint);padding-top:2px}
+.hm-wd{height:18px;line-height:18px;width:10px;font-size:9.5px}
+.hm-grid{display:grid;gap:6px}
+.hm{width:18px;height:18px;border-radius:4px;background:var(--hm0);animation:hmfade .5s ease both;
+  animation-delay:var(--d);display:block}
+@keyframes hmfade{from{opacity:0}to{opacity:1}}
+.hm.lv1{background:var(--hm1)}.hm.lv2{background:var(--hm2)}.hm.lv3{background:var(--hm3)}.hm.lv4{background:var(--hm4)}
+.hm-x{display:grid;gap:5px;margin-top:7px;font-size:9px;color:var(--faint)}
+.hm-wk{text-align:center}
+.hm-foot{display:flex;justify-content:space-between;align-items:center;margin-top:14px;font-size:11.5px;color:var(--faint);flex-wrap:wrap;gap:10px}
+.hm-key{display:flex;align-items:center;gap:4px}
+.hm-key i{width:11px;height:11px;border-radius:3px;display:block}
+
+/* 周柱状（日历替代） */
+.wbars{display:flex;align-items:flex-end;gap:8px;padding-top:18px;border-bottom:1px solid var(--line)}
+.wcol{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;height:100%}
+.wv{font-size:9.5px;color:var(--faint);margin-bottom:4px;height:12px}
+.wbar{width:100%;max-width:22px;border-radius:5px 5px 0 0;height:0;
+  background:linear-gradient(180deg,var(--hm4),var(--hm3));animation:rise .8s cubic-bezier(.4,0,.2,1) both}
+.wl{font-size:9px;color:var(--faint);margin-top:6px;padding-bottom:5px;height:16px}
+
+/* 雷达 */
+.radar-box{display:flex;flex-direction:column;align-items:center;gap:6px}
+.rgrid{fill:none;stroke:var(--line);stroke-width:1}
+.rpoly{opacity:0;animation:rfade .8s ease both}
+@keyframes rfade{from{opacity:0;transform:scale(.9);transform-origin:150px 150px}to{opacity:1;transform:none}}
+.raxis{font-size:10.5px;fill:var(--muted)}
+.rlegend{list-style:none;margin:0;padding:0;display:flex;gap:16px;font-size:11.5px;color:var(--muted)}
+.rlegend li{display:flex;align-items:center;gap:6px}
+.rlegend i{width:10px;height:10px;border-radius:3px}
+
+/* 环形 */
+.donut-wrap{display:flex;align-items:center;gap:22px;flex-wrap:wrap}
+.donut{display:block;flex:none}
+.seg{animation:draw 1s cubic-bezier(.4,0,.2,1) both}
+@keyframes draw{from{stroke-dasharray:0 9999}to{stroke-dasharray:var(--len) var(--gap)}}
+.donut-big{font-size:27px;font-weight:700;fill:var(--ink)}
+.donut-small{font-size:11px;fill:var(--muted)}
+.legend{list-style:none;margin:0;padding:0;font-size:12.5px;color:var(--ink2);min-width:170px}
+.legend li{display:flex;align-items:center;gap:9px;padding:5px 0}
+.legend i{width:10px;height:10px;border-radius:3px;flex:none}
+.legend .lg{flex:1}
+.legend b{font-weight:600}
+.legend em{font-style:normal;color:var(--faint);width:36px;text-align:right}
+.stack{display:flex;height:11px;border-radius:99px;overflow:hidden;background:var(--hm0);margin-top:14px}
+.stk{display:block;height:100%;width:0;animation:sg .9s cubic-bezier(.4,0,.2,1) both}
+@keyframes sg{to{width:var(--w)}}
+
+/* 横向排行 */
+.rk{display:grid;grid-auto-flow:column;gap:11px 26px;padding-top:4px}
+.rk-row{display:grid;grid-template-columns:22px 1fr 96px;gap:10px;align-items:center;font-size:12.5px}
+.rk-no{color:var(--faint);font-size:13px;font-weight:700;text-align:center}
+.rk-main{display:flex;flex-direction:column;gap:5px;min-width:0}
+.rk-name{color:var(--ink2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.rk-track{height:14px;border-radius:5px;background:var(--hm0);overflow:hidden}
+/* 宽度直接由 --w 决定：即使动画不被支持，条也一定有正确长度 */
+.rk-fill{display:block;height:100%;width:var(--w,0%);border-radius:5px;transform-origin:left center;
+  background:linear-gradient(90deg,#22c55e,#15803d);
+  animation:rkgrow .8s cubic-bezier(.4,0,.2,1) both;
+  box-shadow:inset 0 -1px 0 rgba(0,0,0,.06)}
+@keyframes rkgrow{from{transform:scaleX(0)}to{transform:scaleX(1)}}
+.rk-val{text-align:right;font-weight:600;font-variant-numeric:tabular-nums;color:var(--ink2);font-size:12px}
+
+/* 领奖台 */
+.podium{display:flex;align-items:flex-end;justify-content:center;gap:14px;height:230px;padding-top:10px}
+.pod{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;height:100%;position:relative}
+.pv{font-size:13px;font-weight:700;color:var(--g8);margin-bottom:6px;font-variant-numeric:tabular-nums}
+.pbar{width:100%;max-width:110px;border-radius:10px 10px 0 0;height:0;animation:rise .9s cubic-bezier(.4,0,.2,1) both}
+@keyframes rise{to{height:var(--h)}}
+.pn{font-size:12px;color:var(--ink2);margin-top:8px;text-align:center}
+.pr{position:absolute;top:-2px;right:8px;font-size:15px;font-weight:400;color:var(--faint);opacity:.85}
+
+table{width:100%;border-collapse:collapse;font-size:12.5px}
+th,td{padding:9px 10px;text-align:right;border-bottom:1px solid var(--line)}
+th{font-size:11px;color:var(--muted);font-weight:600;background:color-mix(in srgb,var(--card) 88%,var(--line))}
+th:first-child,td:first-child{text-align:left}
+td.n{font-variant-numeric:tabular-nums}
+
+.foot{margin-top:16px;font-size:11px;color:var(--faint);display:flex;justify-content:space-between;flex-wrap:wrap;gap:10px}
+
+@media (max-width:1080px){.kpis{grid-template-columns:repeat(3,1fr)}.grid2{grid-template-columns:1fr}}
+@media (max-width:640px){.kpis{grid-template-columns:repeat(2,1fr)}}
+@media print{
+  body{padding:0;background:#fff;color:#111}
+  .bar{display:none}
+  .sec{break-inside:avoid;margin-bottom:24px}
+  .card,.kpi,.insight{box-shadow:none;border:1px solid #ddd}
+  @page{margin:14mm}
+}
+
+/* ── 无动画场景必须显示最终态 ────────────────────────────────
+   动画只是入场增强：打印、导出 PDF、系统开启"减少动态效果"时一律禁用，
+   否则数字会停在 0、条形只画出一小段，截图与打印结果都是错的。 */
+@media print, (prefers-reduced-motion: reduce) {
+  * { animation: none !important; transition: none !important; }
+  .count, .rpoly, .seg, .hm, .rk-fill, .pbar, .cbar, .stk, .wbar, .seg {
+    opacity: 1 !important;
+    transform: none !important;
+  }
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="bar"><span class="sp"></span>
+    <button class="tbtn" id="theme" type="button">☾ 深色</button>
+    <button class="tbtn" id="pdf" type="button">⤓ 导出 PDF</button>
+  </div>
+  <section class="sec" id="C">
+  <div class="head"><div><h1>平台运营看板</h1>
+    <div class="sub">全平台 3 个机构 · 9 个班 · 216 名学生 · 第 15 周 / 共 16 周</div></div><div class="meta">学期口径（开班至今）<br>数据截至 2026-12-12 14:20</div></div>
+  <div class="insight"><span class="ic">!</span><span class="txt"><b>第三方机构</b>完成率 42%、均分 76.9，两项均为全平台最低；<b>SIAS</b> 各项指标领先，可作标杆。</span></div>
+  <div class="kpis"><div class="kpi"><div class="kl">接入机构</div><div class="kv"><span class="count" data-to="3">0</span><small>个</small></div><div class="kf">全部正常</div></div><div class="kpi"><div class="kl">班级总数</div><div class="kv"><span class="count" data-to="9">0</span><small>个</small></div><div class="kf">跨 3 机构</div></div><div class="kpi"><div class="kl">在册学生</div><div class="kv"><span class="count" data-to="216">0</span><small>人</small></div><div class="kf">+23 本学期</div></div><div class="kpi"><div class="kl">学期提交</div><div class="kv"><span class="count" data-to="587">0</span><small>条</small></div><div class="kf">+26% 同比</div></div><div class="kpi"><div class="kl">席位使用</div><div class="kv"><span class="count" data-to="68">0</span><small>%</small></div><div class="kf">147 / 216</div></div><div class="kpi warn"><div class="kl">风险机构</div><div class="kv"><span class="count" data-to="1">0</span><small>个</small></div><div class="kf">第三方偏低</div></div></div>
+  <div class="card" style="margin-bottom:16px">
+    <h2>学期提交热力图</h2><p class="hint">每一格是一天，颜色越深提交越多；右侧为周末</p>
+    <div class="hm-wrap">
+  <div class="hm-y"><span class="hm-wd">一</span><span class="hm-wd"></span><span class="hm-wd">三</span><span class="hm-wd"></span><span class="hm-wd">五</span><span class="hm-wd"></span><span class="hm-wd">日</span></div>
+  <div class="hm-body">
+    <div class="hm-grid" style="grid-template-columns:repeat(16,18px)"><span class="hm lv0" style="--d:0.000s" title="第 1 周 · 周一：0 次提交"></span><span class="hm lv0" style="--d:0.001s" title="第 1 周 · 周二：0 次提交"></span><span class="hm lv0" style="--d:0.002s" title="第 1 周 · 周三：0 次提交"></span><span class="hm lv3" style="--d:0.004s" title="第 1 周 · 周四：9 次提交"></span><span class="hm lv1" style="--d:0.005s" title="第 1 周 · 周五：3 次提交"></span><span class="hm lv1" style="--d:0.006s" title="第 1 周 · 周六：3 次提交"></span><span class="hm lv1" style="--d:0.007s" title="第 1 周 · 周日：3 次提交"></span><span class="hm lv1" style="--d:0.008s" title="第 2 周 · 周一：3 次提交"></span><span class="hm lv2" style="--d:0.010s" title="第 2 周 · 周二：6 次提交"></span><span class="hm lv2" style="--d:0.011s" title="第 2 周 · 周三：6 次提交"></span><span class="hm lv3" style="--d:0.012s" title="第 2 周 · 周四：9 次提交"></span><span class="hm lv1" style="--d:0.013s" title="第 2 周 · 周五：3 次提交"></span><span class="hm lv0" style="--d:0.014s" title="第 2 周 · 周六：0 次提交"></span><span class="hm lv0" style="--d:0.016s" title="第 2 周 · 周日：0 次提交"></span><span class="hm lv2" style="--d:0.017s" title="第 3 周 · 周一：6 次提交"></span><span class="hm lv1" style="--d:0.018s" title="第 3 周 · 周二：3 次提交"></span><span class="hm lv0" style="--d:0.019s" title="第 3 周 · 周三：0 次提交"></span><span class="hm lv2" style="--d:0.020s" title="第 3 周 · 周四：6 次提交"></span><span class="hm lv0" style="--d:0.022s" title="第 3 周 · 周五：0 次提交"></span><span class="hm lv3" style="--d:0.023s" title="第 3 周 · 周六：9 次提交"></span><span class="hm lv1" style="--d:0.024s" title="第 3 周 · 周日：3 次提交"></span><span class="hm lv2" style="--d:0.025s" title="第 4 周 · 周一：6 次提交"></span><span class="hm lv0" style="--d:0.026s" title="第 4 周 · 周二：0 次提交"></span><span class="hm lv2" style="--d:0.028s" title="第 4 周 · 周三：6 次提交"></span><span class="hm lv0" style="--d:0.029s" title="第 4 周 · 周四：0 次提交"></span><span class="hm lv3" style="--d:0.030s" title="第 4 周 · 周五：9 次提交"></span><span class="hm lv4" style="--d:0.031s" title="第 4 周 · 周六：12 次提交"></span><span class="hm lv0" style="--d:0.032s" title="第 4 周 · 周日：0 次提交"></span><span class="hm lv2" style="--d:0.034s" title="第 5 周 · 周一：6 次提交"></span><span class="hm lv2" style="--d:0.035s" title="第 5 周 · 周二：6 次提交"></span><span class="hm lv0" style="--d:0.036s" title="第 5 周 · 周三：0 次提交"></span><span class="hm lv3" style="--d:0.037s" title="第 5 周 · 周四：9 次提交"></span><span class="hm lv3" style="--d:0.038s" title="第 5 周 · 周五：9 次提交"></span><span class="hm lv0" style="--d:0.040s" title="第 5 周 · 周六：0 次提交"></span><span class="hm lv1" style="--d:0.041s" title="第 5 周 · 周日：3 次提交"></span><span class="hm lv2" style="--d:0.042s" title="第 6 周 · 周一：6 次提交"></span><span class="hm lv1" style="--d:0.043s" title="第 6 周 · 周二：3 次提交"></span><span class="hm lv1" style="--d:0.044s" title="第 6 周 · 周三：3 次提交"></span><span class="hm lv0" style="--d:0.046s" title="第 6 周 · 周四：0 次提交"></span><span class="hm lv0" style="--d:0.047s" title="第 6 周 · 周五：0 次提交"></span><span class="hm lv2" style="--d:0.048s" title="第 6 周 · 周六：6 次提交"></span><span class="hm lv1" style="--d:0.049s" title="第 6 周 · 周日：3 次提交"></span><span class="hm lv1" style="--d:0.050s" title="第 7 周 · 周一：3 次提交"></span><span class="hm lv3" style="--d:0.052s" title="第 7 周 · 周二：9 次提交"></span><span class="hm lv2" style="--d:0.053s" title="第 7 周 · 周三：6 次提交"></span><span class="hm lv1" style="--d:0.054s" title="第 7 周 · 周四：3 次提交"></span><span class="hm lv0" style="--d:0.055s" title="第 7 周 · 周五：0 次提交"></span><span class="hm lv0" style="--d:0.056s" title="第 7 周 · 周六：0 次提交"></span><span class="hm lv3" style="--d:0.058s" title="第 7 周 · 周日：9 次提交"></span><span class="hm lv2" style="--d:0.059s" title="第 8 周 · 周一：6 次提交"></span><span class="hm lv0" style="--d:0.060s" title="第 8 周 · 周二：0 次提交"></span><span class="hm lv2" style="--d:0.061s" title="第 8 周 · 周三：6 次提交"></span><span class="hm lv0" style="--d:0.062s" title="第 8 周 · 周四：0 次提交"></span><span class="hm lv3" style="--d:0.064s" title="第 8 周 · 周五：9 次提交"></span><span class="hm lv2" style="--d:0.065s" title="第 8 周 · 周六：6 次提交"></span><span class="hm lv1" style="--d:0.066s" title="第 8 周 · 周日：3 次提交"></span><span class="hm lv3" style="--d:0.067s" title="第 9 周 · 周一：9 次提交"></span><span class="hm lv4" style="--d:0.068s" title="第 9 周 · 周二：12 次提交"></span><span class="hm lv1" style="--d:0.070s" title="第 9 周 · 周三：3 次提交"></span><span class="hm lv1" style="--d:0.071s" title="第 9 周 · 周四：3 次提交"></span><span class="hm lv2" style="--d:0.072s" title="第 9 周 · 周五：6 次提交"></span><span class="hm lv1" style="--d:0.073s" title="第 9 周 · 周六：3 次提交"></span><span class="hm lv4" style="--d:0.074s" title="第 9 周 · 周日：12 次提交"></span><span class="hm lv1" style="--d:0.076s" title="第 10 周 · 周一：3 次提交"></span><span class="hm lv1" style="--d:0.077s" title="第 10 周 · 周二：3 次提交"></span><span class="hm lv2" style="--d:0.078s" title="第 10 周 · 周三：6 次提交"></span><span class="hm lv1" style="--d:0.079s" title="第 10 周 · 周四：3 次提交"></span><span class="hm lv3" style="--d:0.080s" title="第 10 周 · 周五：9 次提交"></span><span class="hm lv2" style="--d:0.082s" title="第 10 周 · 周六：6 次提交"></span><span class="hm lv1" style="--d:0.083s" title="第 10 周 · 周日：3 次提交"></span><span class="hm lv2" style="--d:0.084s" title="第 11 周 · 周一：6 次提交"></span><span class="hm lv2" style="--d:0.085s" title="第 11 周 · 周二：6 次提交"></span><span class="hm lv1" style="--d:0.086s" title="第 11 周 · 周三：3 次提交"></span><span class="hm lv1" style="--d:0.088s" title="第 11 周 · 周四：3 次提交"></span><span class="hm lv0" style="--d:0.089s" title="第 11 周 · 周五：0 次提交"></span><span class="hm lv1" style="--d:0.090s" title="第 11 周 · 周六：3 次提交"></span><span class="hm lv0" style="--d:0.091s" title="第 11 周 · 周日：0 次提交"></span><span class="hm lv2" style="--d:0.092s" title="第 12 周 · 周一：6 次提交"></span><span class="hm lv1" style="--d:0.094s" title="第 12 周 · 周二：3 次提交"></span><span class="hm lv1" style="--d:0.095s" title="第 12 周 · 周三：3 次提交"></span><span class="hm lv1" style="--d:0.096s" title="第 12 周 · 周四：3 次提交"></span><span class="hm lv2" style="--d:0.097s" title="第 12 周 · 周五：6 次提交"></span><span class="hm lv2" style="--d:0.098s" title="第 12 周 · 周六：6 次提交"></span><span class="hm lv2" style="--d:0.100s" title="第 12 周 · 周日：6 次提交"></span><span class="hm lv2" style="--d:0.101s" title="第 13 周 · 周一：6 次提交"></span><span class="hm lv2" style="--d:0.102s" title="第 13 周 · 周二：6 次提交"></span><span class="hm lv4" style="--d:0.103s" title="第 13 周 · 周三：12 次提交"></span><span class="hm lv3" style="--d:0.104s" title="第 13 周 · 周四：9 次提交"></span><span class="hm lv3" style="--d:0.106s" title="第 13 周 · 周五：9 次提交"></span><span class="hm lv0" style="--d:0.107s" title="第 13 周 · 周六：0 次提交"></span><span class="hm lv2" style="--d:0.108s" title="第 13 周 · 周日：6 次提交"></span><span class="hm lv2" style="--d:0.109s" title="第 14 周 · 周一：6 次提交"></span><span class="hm lv2" style="--d:0.110s" title="第 14 周 · 周二：6 次提交"></span><span class="hm lv1" style="--d:0.112s" title="第 14 周 · 周三：3 次提交"></span><span class="hm lv2" style="--d:0.113s" title="第 14 周 · 周四：6 次提交"></span><span class="hm lv3" style="--d:0.114s" title="第 14 周 · 周五：9 次提交"></span><span class="hm lv0" style="--d:0.115s" title="第 14 周 · 周六：0 次提交"></span><span class="hm lv1" style="--d:0.116s" title="第 14 周 · 周日：3 次提交"></span><span class="hm lv2" style="--d:0.118s" title="第 15 周 · 周一：6 次提交"></span><span class="hm lv4" style="--d:0.119s" title="第 15 周 · 周二：12 次提交"></span><span class="hm lv3" style="--d:0.120s" title="第 15 周 · 周三：9 次提交"></span><span class="hm lv1" style="--d:0.121s" title="第 15 周 · 周四：3 次提交"></span><span class="hm lv1" style="--d:0.122s" title="第 15 周 · 周五：3 次提交"></span><span class="hm lv2" style="--d:0.124s" title="第 15 周 · 周六：6 次提交"></span><span class="hm lv3" style="--d:0.125s" title="第 15 周 · 周日：9 次提交"></span><span class="hm lv1" style="--d:0.126s" title="第 16 周 · 周一：3 次提交"></span><span class="hm lv2" style="--d:0.127s" title="第 16 周 · 周二：6 次提交"></span><span class="hm lv1" style="--d:0.128s" title="第 16 周 · 周三：3 次提交"></span><span class="hm lv3" style="--d:0.130s" title="第 16 周 · 周四：9 次提交"></span><span class="hm lv2" style="--d:0.131s" title="第 16 周 · 周五：6 次提交"></span><span class="hm lv0" style="--d:0.132s" title="第 16 周 · 周六：0 次提交"></span><span class="hm lv1" style="--d:0.133s" title="第 16 周 · 周日：3 次提交"></span></div>
+    <div class="hm-x" style="grid-template-columns:repeat(16,18px)"><span class="hm-wk">W1</span><span class="hm-wk"></span><span class="hm-wk"></span><span class="hm-wk"></span><span class="hm-wk">W5</span><span class="hm-wk"></span><span class="hm-wk"></span><span class="hm-wk"></span><span class="hm-wk">W9</span><span class="hm-wk"></span><span class="hm-wk"></span><span class="hm-wk"></span><span class="hm-wk">W13</span><span class="hm-wk"></span><span class="hm-wk"></span><span class="hm-wk"></span></div>
+  </div>
+</div>
+    <div class="hm-foot">
+      <span>共 16 周 · 最活跃在第 15 周</span>
+      <span class="hm-key">少<i style="background:var(--hm1)"></i><i style="background:var(--hm2)"></i>
+        <i style="background:var(--hm3)"></i><i style="background:var(--hm4)"></i>多</span>
+    </div>
+  </div>
+  <div class="grid2">
+    <div class="card"><h2>能力画像</h2><p class="hint">五维对比：本班 vs 全年级基准</p><div class="radar-box"><svg viewBox="0 0 300 300" width="300" height="300"><polygon points="150.0,124.0 174.7,142.0 165.3,171.0 134.7,171.0 125.3,142.0" class="rgrid"/><polygon points="150.0,98.0 199.5,133.9 180.6,192.1 119.4,192.1 100.5,133.9" class="rgrid"/><polygon points="150.0,72.0 224.2,125.9 195.8,213.1 104.2,213.1 75.8,125.9" class="rgrid"/><polygon points="150.0,46.0 248.9,117.9 211.1,234.1 88.9,234.1 51.1,117.9" class="rgrid"/><line x1="150.0" y1="150.0" x2="150.0" y2="46.0" class="rgrid"/><line x1="150.0" y1="150.0" x2="248.9" y2="117.9" class="rgrid"/><line x1="150.0" y1="150.0" x2="211.1" y2="234.1" class="rgrid"/><line x1="150.0" y1="150.0" x2="88.9" y2="234.1" class="rgrid"/><line x1="150.0" y1="150.0" x2="51.1" y2="117.9" class="rgrid"/><polygon points="150.0,66.8 233.1,123.0 198.3,216.5 99.9,219.0 76.8,126.2" fill="#15803d" fill-opacity="0.22" stroke="#15803d" stroke-width="2" class="rpoly" style="animation-delay:0.00s"/><polygon points="150.0,106.3 226.2,125.3 187.3,201.3 114.5,198.8 98.6,133.3" fill="#9ca3af" fill-opacity="0.1" stroke="#9ca3af" stroke-width="2" class="rpoly" style="animation-delay:0.18s"/><text x="150.0" y="25.2" class="raxis" text-anchor="middle">完成度</text><text x="268.7" y="111.4" class="raxis" text-anchor="middle">平均分</text><text x="223.4" y="251.0" class="raxis" text-anchor="middle">及时性</text><text x="76.6" y="251.0" class="raxis" text-anchor="middle">参与度</text><text x="31.3" y="111.4" class="raxis" text-anchor="middle">评审</text></svg><ul class="rlegend"><li><i style="background:#15803d"></i>全平台</li><li><i style="background:#9ca3af"></i>第三方机构</li></ul></div></div>
+    <div class="card"><h2>学生来自哪些机构</h2><p class="hint">全平台 216 名学生，按所属机构划分</p>
+      <div class="donut-wrap"><svg class="donut" viewBox="0 0 180 180" width="180" height="180"><g transform="rotate(-90 90.0 90.0)"><circle class="seg" cx="90.0" cy="90.0" r="77.0" fill="none" stroke="#15803d" stroke-width="26" stroke-dasharray="283.70 200.11" stroke-dashoffset="-0.00" style="--len:283.70;--gap:200.11;animation-delay:0.00s"/><circle class="seg" cx="90.0" cy="90.0" r="77.0" fill="none" stroke="#22c55e" stroke-width="26" stroke-dasharray="140.35 343.46" stroke-dashoffset="-286.70" style="--len:140.35;--gap:343.46;animation-delay:0.13s"/><circle class="seg" cx="90.0" cy="90.0" r="77.0" fill="none" stroke="#bbf7d0" stroke-width="26" stroke-dasharray="50.76 433.05" stroke-dashoffset="-430.05" style="--len:50.76;--gap:433.05;animation-delay:0.26s"/></g><text x="90.0" y="88.0" class="donut-big" text-anchor="middle">216</text><text x="90.0" y="110.0" class="donut-small" text-anchor="middle">在册学生</text></svg><ul class="legend"><li><i style="background:#15803d"></i><span class="lg">东方国信</span><b>128 人</b><em>59%</em></li><li><i style="background:#22c55e"></i><span class="lg">SIAS</span><b>64 人</b><em>30%</em></li><li><i style="background:#bbf7d0"></i><span class="lg">第三方机构</span><b>24 人</b><em>11%</em></li></ul></div>
+    </div>
+  </div>
+  <div class="grid2"><div class="card"><h2>各机构完成率排行</h2><p class="hint">按完成率从高到低</p><div class="rk" style="grid-template-rows:repeat(3,auto);grid-template-columns:repeat(1,1fr)"><div class="rk-row"><span class="rk-no" style="color:#15803d">①</span><span class="rk-main"><span class="rk-name" title="SIAS">SIAS</span><span class="rk-track"><i class="rk-fill" style="--w:86.0%;animation-delay:0.00s"></i></span></span><span class="rk-val">55/64 人 · 86%</span></div><div class="rk-row"><span class="rk-no" style="color:#0f766e">②</span><span class="rk-main"><span class="rk-name" title="东方国信">东方国信</span><span class="rk-track"><i class="rk-fill" style="--w:78.0%;animation-delay:0.03s"></i></span></span><span class="rk-val">100/128 人 · 78%</span></div><div class="rk-row"><span class="rk-no" style="color:#b45309">③</span><span class="rk-main"><span class="rk-name" title="第三方机构">第三方机构</span><span class="rk-track"><i class="rk-fill" style="--w:42.0%;animation-delay:0.06s"></i></span></span><span class="rk-val">10/24 人 · 42%</span></div></div></div><div class="card"><h2>明细</h2><p class="hint">按完成率排序</p><table><thead><tr><th>机构</th><th>班级</th><th>学生</th><th>完成率</th><th>均分</th></tr></thead><tbody>
+<tr><td><b>SIAS</b></td><td class="n">3</td><td class="n">64</td><td class="n">86%</td><td class="n">88.1</td></tr>
+<tr><td><b>东方国信</b></td><td class="n">5</td><td class="n">128</td><td class="n">78%</td><td class="n">84.2</td></tr>
+<tr><td><b>第三方机构</b></td><td class="n">1</td><td class="n">24</td><td class="n">42%</td><td class="n">76.9</td></tr>
+</tbody></table></div></div>
+  <div class="foot"><span>EduSeed 平台运营看板 · 范围：全部机构 · 学期口径</span><span>生成于 2026-12-12 14:20</span></div>
+</section>
+</div>
+<script>
+(function(){
+  var reduceMotion = !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+  // 深浅切换（记住选择）
+  var root = document.documentElement;
+  var saved = null;
+  try { saved = localStorage.getItem('eduseed-theme'); } catch(e){}
+  if (saved) root.setAttribute('data-theme', saved);
+  var btn = document.getElementById('theme');
+  function label(){ btn.textContent = root.getAttribute('data-theme') === 'dark' ? '☀ 亮色' : '☾ 深色'; }
+  label();
+  btn.addEventListener('click', function(){
+    var next = root.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
+    root.setAttribute('data-theme', next);
+    try { localStorage.setItem('eduseed-theme', next); } catch(e){}
+    label();
+  });
+
+  // 数字滚动：进入视口才跑，只跑一次
+  var seen = new WeakSet();
+  function run(el){
+    if (seen.has(el)) return; seen.add(el);
+    var to = parseFloat(el.getAttribute('data-to')) || 0;
+    var fmt = function(v){ return to >= 100 || Number.isInteger(to) ? String(Math.round(v)) : v.toFixed(1); };
+    // 系统开启"减少动态效果"时直接给最终值：动画是增强，不是信息来源。
+    if (reduceMotion) { el.textContent = fmt(to); return; }
+    var dur = 900, t0 = performance.now();
+    function tick(t){
+      var p = Math.min(1, (t - t0) / dur);
+      var e = 1 - Math.pow(1 - p, 3);
+      el.textContent = fmt(to * e);
+      if (p < 1) requestAnimationFrame(tick);
+    }
+    requestAnimationFrame(tick);
+  }
+  var io = 'IntersectionObserver' in window ? new IntersectionObserver(function(es){
+    es.forEach(function(en){ if (en.isIntersecting) run(en.target); });
+  }, {threshold:.4}) : null;
+  document.querySelectorAll('.count').forEach(function(el){ io ? io.observe(el) : run(el); });
+
+  // 导出 PDF
+  document.getElementById('pdf').addEventListener('click', function(){ window.print(); });
+})();
+</script>
+</body>
+</html>

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -9,7 +9,8 @@ import {
   parseStreamRequestId,
 } from '../../../src/main/ipc/security';
 
-const rendererUrl = pathToFileURL(path.join(process.cwd(), 'src', 'renderer', 'index.html')).toString();
+const rendererEntry = path.join(process.cwd(), 'src', 'renderer-next', 'dist', 'index.html');
+const rendererUrl = pathToFileURL(rendererEntry).toString();
 
 describe('IPC security envelope', () => {
   it('trusts only the exact local renderer entry', () => {
@@ -50,5 +51,20 @@ describe('IPC security envelope', () => {
     expect(parseStreamEnvelope({ requestId: 'r1', channel: 'bad channel' })).toBeNull();
     expect(parseStreamRequestId('rabc-1')).toBe('rabc-1');
     expect(parseStreamRequestId({})).toBe('');
+  });
+
+  it('authorizes the chosen main frame only after the app binds its renderer window', async () => {
+    vi.resetModules();
+    const security = await import('../../../src/main/ipc/security');
+    const url = rendererUrl;
+    const frame = { url, parent: null };
+    const sender = { getURL: () => url, mainFrame: frame };
+    security.bindMainRendererIpc(sender, rendererEntry);
+    expect(security.isTrustedIpcSender(sender, frame)).toBe(true);
+    expect(security.isTrustedIpcSender({ ...sender }, frame)).toBe(false);
+    expect(security.isTrustedIpcSender(sender, { url, parent: frame })).toBe(false);
+    expect(security.isTrustedIpcSender(sender, null)).toBe(false);
+    const classicUrl = pathToFileURL(path.join(process.cwd(), 'src', 'renderer', 'index.html')).toString();
+    expect(security.isTrustedIpcSender(sender, { url: classicUrl, parent: null })).toBe(false);
   });
 });

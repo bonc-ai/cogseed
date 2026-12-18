@@ -97,6 +97,7 @@ function loadSendHarness(
   const sandbox: Record<string, any> = {
     console,
     DRAFT_CID: '__draft__',
+    currentUserId: 'test-user',
     currentCid: options.currentCid ?? null,
     currentView: options.currentView || 'new-chat',
     _convLog: { info() {}, warn(...args: any[]) { warnings.push(args); } },
@@ -170,6 +171,14 @@ function loadSendHarness(
         if (options.send) return options.send(payload, sendSequence);
         return sendResults.shift();
       }
+      if (channel === 'personal_bot.collaboration_availability') {
+        return {
+          ok: true,
+          candidates: (options.agents || []).map((agent: any) => ({
+            agentId: String(agent.agent_id), selectable: true, reasons: [],
+          })),
+        };
+      }
       throw new Error(`unexpected channel: ${channel}`);
     },
   };
@@ -215,6 +224,12 @@ function loadSendHarness(
     .filter((name) => conversationSource.includes(`function ${name}`))
     .map(extractFunction);
   vm.runInContext([
+    'let _newTaskDraftRestoring = false;',
+    'let _newTaskDraftUserId = null;',
+    'let _newTaskDraftEpoch = 0;',
+    'function _retireSlowSwitchIntent() {}',
+    'function _newTaskDraftAttachmentContext() { return null; }',
+    'function _newTaskDraftAttachmentValid() { return true; }',
     ...lazyStateDeclarations,
     cacheDeclaration,
     freshnessDeclaration,
@@ -233,6 +248,7 @@ function loadSendHarness(
     'let _a2aRecipientConfirmation = null;',
     ...['_confirmA2ARecipient'].filter((name) => conversationSource.includes(`function ${name}`)).map(extractFunction),
     extractFunction('_tryA2AContactSend'),
+    options.realSubmitIntent ? extractFunction('_createNewTaskConversation') : '',
     options.realSubmitIntent ? extractFunction('_submitNewChatIntent') : '',
     'let _newChatSubmitInFlight = false;',
     extractFunction('_hasTaskIntent'),
@@ -1277,6 +1293,7 @@ describe('a2a routing entry › D2 recipient confirmation', () => {
       agents: [{ agent_id: 'local-bob', name: 'Bob' }],
       contacts: [{ user_id: 'cs_bob', name: 'Bob' }, { user_id: 'cs_bob_2', name: 'Bob' }],
     });
+    await h.members.refreshAvailability('conversation');
     const pending = h.submitConversation();
     await flushMicrotasks();
     expect(h.recipientDialogs).toHaveLength(1);
@@ -1467,6 +1484,7 @@ describe('a2a routing entry › D2 recipient confirmation', () => {
       { agent_id: 'local-long', name: 'Bob Smith' },
       { agent_id: 'local-joined', name: 'BobSmith' },
     ] });
+    await h.members.refreshAvailability('conversation');
     await h.submitConversation();
     expect(h.recipientDialogs).toEqual([]);
     expect(h.modelChecks).toHaveLength(1);

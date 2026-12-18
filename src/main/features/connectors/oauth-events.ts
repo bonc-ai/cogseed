@@ -9,12 +9,21 @@ export interface OAuthConnectOutcome {
 }
 
 export function broadcastOAuthConnectOutcome(outcome: OAuthConnectOutcome): void {
+  broadcast('connectors:oauth-result', outcome);
+}
+
+/** Nonterminal: leave the current flow open for a correlated response. */
+export function broadcastUnmatchedCallback(catalog_id: string, attempt_id: string): void {
+  broadcast('connectors:oauth-unmatched', { catalog_id, attempt_id });
+}
+
+function broadcast(channel: string, payload: unknown): void {
   try {
     // Lazy import avoids a feature → IPC initialization cycle. This runs only after the IPC
     // handler has accepted the start request and the current protocol callback finishes.
     // eslint-disable-next-line @typescript-eslint/no-require-imports, global-require
     const ipc = require('../../ipc') as { broadcastToRenderer?: (channel: string, payload: unknown) => void };
-    ipc.broadcastToRenderer?.('connectors:oauth-result', outcome);
+    ipc.broadcastToRenderer?.(channel, payload);
   } catch {
     // Tests and open-source builds may not have the hosted IPC bridge loaded. Registry writes still
     // broadcast `connectors:changed`, so connector state remains correct even without this UX event.

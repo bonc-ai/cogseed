@@ -1,6 +1,14 @@
 import { createHash } from 'node:crypto';
 
-import type { CognitionAssetSnapshotEntry } from './snapshot';
+import { ONTOLOGY_MD_SOFT_MAX_CHARS, ONTOLOGY_MD_SOFT_MAX_RULES } from '../ontology-md/model';
+import { parseMdRecordRef } from '../ontology-md/ref-id';
+import { isP3FeatureEnabled, type P3FeatureFlags } from '../p3-feature-flags';
+import {
+  clusterScanAssetsSync,
+  screenClusterContradictionsSync,
+  type SyncNliScorer,
+} from './clustering';
+import type { CognitionAssetSnapshotEntry, OntologyMdDocVolumeStat } from './snapshot';
 import type {
   CognitionAssetRef,
   CognitionProposal,
@@ -21,6 +29,10 @@ export interface BuildCognitionWorkOrdersInput {
   assets: CognitionAssetSnapshotEntry[];
   conversations: CognitionConversationInput[];
   previousProposals: CognitionProposal[];
+  ontologyDocs?: OntologyMdDocVolumeStat[];
+  p3Flags?: Partial<P3FeatureFlags> | null;
+  vectors?: ReadonlyMap<string, number[]>;
+  nliScorer?: SyncNliScorer;
 }
 
 export interface CognitionWorkOrderPlan {
@@ -75,6 +87,35 @@ export function buildCognitionWorkOrders(input: BuildCognitionWorkOrdersInput): 
     });
   }
 
+  // P2a volume discipline advisory: attach `volume_exceeded:<ontologyId>` as read-only advice
+  // (never auto-deletes rules or emits archive_delete proposals).
+  const exceededOntologyIds = new Set<string>();
+  for (const docStat of input.ontologyDocs || []) {
+    const overRules = docStat.overRules ?? docStat.ruleCount > ONTOLOGY_MD_SOFT_MAX_RULES;
+    const overChars = docStat.overChars ?? docStat.charCount > ONTOLOGY_MD_SOFT_MAX_CHARS;
+    if (overRules || overChars) exceededOntologyIds.add(docStat.id);
+  }
+  if (exceededOntologyIds.size > 0) {
+    for (const order of orders.values()) {
+      if (!order.asset || order.asset.kind !== 'ontology') continue;
+      const parsedMd = parseMdRecordRef(order.asset.id);
+      const ontId = parsedMd?.docId || order.asset.moduleId
+        || (order.asset.id.startsWith('md:') ? order.asset.id.slice(3) : '');
+      if (!ontId || !exceededOntologyIds.has(ontId)) continue;
+      const key = `volume_exceeded:${ontId}`;
+      if (!order.evidence.structuralIssueKeys.includes(key)) {
+        order.evidence.structuralIssueKeys.push(key);
+      }
+    }
+  }
+  for (const order of orders.values()) {
+    if (order.conclusion === 'no_change'
+      && order.reason === 'no_adjustment_signal'
+      && order.evidence.structuralIssueKeys.some((k) => k.startsWith('volume_exceeded:'))) {
+      order.reason = 'volume_exceeded_advisory';
+    }
+  }
+
   const firstByDuplicate = new Map<string, CognitionAssetSnapshotEntry>();
   for (const entry of input.assets) {
     if (!entry.duplicateKey) continue;
@@ -105,12 +146,24 @@ export function buildCognitionWorkOrders(input: BuildCognitionWorkOrdersInput): 
     order.reason = action === 'merge' ? 'duplicate_entity' : 'duplicate_rule';
     order.proposalId = id;
     order.evidence.structuralIssueKeys.push(`${action === 'merge' ? 'duplicate_entity' : 'duplicate_rule'}:${first.ref.id}`);
+    const parsedMd = entry.ref.kind === 'ontology' ? parseMdRecordRef(entry.ref.id) : null;
+    const ontologyId = parsedMd?.docId || entry.ref.moduleId
+      || (entry.ref.id.startsWith('md:') ? entry.ref.id.slice(3) : '');
+    const ruleTarget = entry.anchorId || parsedMd?.label || entry.ref.title;
+    const ontologyMdPatch = entry.ref.kind === 'ontology' && action === 'archive_delete' && ontologyId && ruleTarget
+      ? {
+        ontologyId,
+        ...(entry.ref.version !== undefined ? { expectedVersion: entry.ref.version } : {}),
+        mutation: { kind: 'deleteRule' as const, ruleTitle: ruleTarget },
+      }
+      : undefined;
     proposals.push({
       id,
       workOrderId: order.id,
       action,
       target: entry.ref,
       ...(entry.ref.version !== undefined ? { targetVersion: entry.ref.version } : {}),
+      ...(ontologyMdPatch ? { ontologyMdPatch } : {}),
       ...(action === 'merge' ? {
         mergeInto: first.ref,
         ...(first.ref.version !== undefined ? { mergeIntoVersion: first.ref.version } : {}),
@@ -130,6 +183,58 @@ export function buildCognitionWorkOrders(input: BuildCognitionWorkOrdersInput): 
     if (entry.ref.kind !== 'skill' || !entry.upstreamUpdate) continue;
     const order = orders.get(assetKey(entry.ref));
     if (order && order.conclusion === 'no_change') order.reason = 'upstream_update_pending_integration';
+  }
+
+  if (isP3FeatureEnabled('scanVectorClustering', input.p3Flags, { userId: input.userId })) {
+    const clusterable = input.assets.map((entry) => ({
+      id: assetKey(entry.ref),
+      kind: entry.ref.kind,
+      title: entry.ref.title,
+      matchText: entry.matchText,
+      ...(entry.duplicateKey ? { duplicateKey: entry.duplicateKey } : {}),
+      ...(entry.ontologyKind ? { ontologyKind: entry.ontologyKind } : {}),
+    }));
+    const clustering = clusterScanAssetsSync(clusterable, { vectors: input.vectors });
+    const contradictions = screenClusterContradictionsSync(clusterable, clustering.clusters, {
+      nliScorer: input.nliScorer,
+    });
+
+    const addIssueKey = (key: string, issueKey: string) => {
+      const order = orders.get(key);
+      if (!order) return;
+      if (!order.evidence.structuralIssueKeys.includes(issueKey)) {
+        order.evidence.structuralIssueKeys.push(issueKey);
+      }
+    };
+
+    for (const conflict of contradictions) {
+      addIssueKey(conflict.leftId, `cluster_contradiction:${conflict.rightId}`);
+      addIssueKey(conflict.rightId, `cluster_contradiction:${conflict.leftId}`);
+      for (const sideKey of [conflict.leftId, conflict.rightId]) {
+        const order = orders.get(sideKey);
+        if (order && order.conclusion === 'no_change'
+          && (order.reason === 'no_adjustment_signal' || order.reason === 'volume_exceeded_advisory')) {
+          order.reason = 'cluster_contradiction_detected';
+        }
+      }
+    }
+
+    for (const pair of clustering.duplicatePairs) {
+      const leftOrder = orders.get(pair.leftId);
+      const rightOrder = orders.get(pair.rightId);
+      if (!leftOrder || !rightOrder) continue;
+      // Skip pairs already handled deterministically by exact duplicateKey
+      if (leftOrder.conclusion !== 'no_change' || rightOrder.conclusion !== 'no_change') continue;
+      addIssueKey(pair.rightId, `semantic_duplicate:${pair.leftId}`);
+      if (rightOrder.reason === 'no_adjustment_signal') {
+        rightOrder.reason = 'semantic_duplicate_detected';
+      }
+    }
+
+    for (const pair of clustering.relatedPairs) {
+      addIssueKey(pair.leftId, `cluster_related:${pair.rightId}`);
+      addIssueKey(pair.rightId, `cluster_related:${pair.leftId}`);
+    }
   }
 
   const matchedConversations = new Set<string>();

@@ -164,6 +164,44 @@ export const userCreatorAgentBindingFile = (uid: string, presetId: string) =>
   path.join(userCreatorAgentBindingsDir(uid), `${assertCreatorPathSegment(presetId, 'preset id')}.json`);
 
 // ── Cloud-synced per-user ────────────────────────────────────────────────
+/** 个人 Bot 的用户私有状态：确认过的规则引用（资产 ID + 确认版本 + 用途）。 */
+export const userPersonalBotCloudDir  = (uid: string) => path.join(userCloudRoot(uid), 'personal_bot');
+export const userPersonalBotShelfFile = (uid: string) => path.join(userPersonalBotCloudDir(uid), 'assistant-shelf.json');
+export const userPersonalBotShelfVisibilityFile = (uid: string) => path.join(userPersonalBotCloudDir(uid), 'assistant-shelf-visibility.json');
+export const userPersonalBotRulesFile = (uid: string, agentId: string) =>
+  path.join(userPersonalBotCloudDir(uid), 'rules', `${agentId}.json`);
+
+/** P3394 单次委派：父任务、对端、协议任务号与幂等键的绑定（可同步）。 */
+export const userPersonalBotDelegationsDir = (uid: string) =>
+  path.join(userPersonalBotCloudDir(uid), 'delegations');
+export const userPersonalBotDelegationFile = (uid: string, parentTaskId: string) =>
+  path.join(userPersonalBotDelegationsDir(uid), `${parentTaskId}.json`);
+
+/** DS-T03 route pin: account-scoped request -> original cid + canonical intent.
+ *  This is routing metadata, never execution authority or a second task ledger. */
+export const userPersonalBotThreadSubmissionsDir = (uid: string) =>
+  path.join(userPersonalBotCloudDir(uid), 'thread-submissions');
+export const userPersonalBotThreadSubmissionFile = (uid: string, requestId: string) =>
+  path.join(userPersonalBotThreadSubmissionsDir(uid), `${requestId}.json`);
+
+/** Assistant lifecycle gate/tombstone. Cloud-scoped so a deletion follows the
+ *  user across devices; the gate is keyed by the stable Agent id. */
+export const userAssistantLifecycleDir = (uid: string) =>
+  path.join(userPersonalBotCloudDir(uid), 'assistant_lifecycle');
+export const userAssistantLifecycleGateFile = (uid: string, agentId: string) =>
+  path.join(userAssistantLifecycleDir(uid), `${agentId}.json`);
+
+/** EduSeed 写操作批准文件：宿主在用户确认后签发、runtime 单次消费。
+ *  机器本地、短生命周期；目录 0700、文件 0600。 */
+export const userEduWriteApprovalsDir = (uid: string) =>
+  path.join(userLocalRoot(uid), 'eduseed-write-approvals');
+
+/** 个人 Bot 例程的派发记录：机器本地（换机不继承"这个触发点已经派过"）。 */
+export const userPersonalBotLocalDir = (uid: string) => path.join(userLocalRoot(uid), 'personal_bot');
+export const userPersonalBotPositionsFile = (uid: string) => path.join(userPersonalBotLocalDir(uid), 'workspace-positions.json');
+export const userPersonalBotRoutineRunsFile = (uid: string) =>
+  path.join(userPersonalBotLocalDir(uid), 'routine-runs.jsonl');
+
 export const cogseedAgentCloudRoot    = (uid: string) => path.join(userCloudRoot(uid), 'cogseed');
 export const cogseedAgentTasksDir     = (uid: string) => path.join(cogseedAgentCloudRoot(uid), 'tasks');
 export const cogseedAgentTaskEventsDir = (uid: string) => path.join(cogseedAgentCloudRoot(uid), 'task-events');
@@ -284,8 +322,8 @@ export const cogseedRuntimeSessionFile      = (uid: string, sessionId: string) =
 export const cogseedRuntimeSessionToolResultsDir = (uid: string, sessionId: string) =>
   path.join(cogseedRuntimeSessionsDir(uid), `${sessionId}.tool-results`);
 export const cogseedRuntimeConversationsDir = (uid: string) => path.join(cogseedRuntimeRoot(uid), 'conversations');
+export const cogseedPublishedOutputsDir     = (uid: string) => path.join(cogseedRuntimeRoot(uid), 'published-outputs');
 export const cogseedRuntimeMemoryDir        = (uid: string) => path.join(cogseedRuntimeRoot(uid), 'memory');
-export const cogseedRuntimeContextsDir      = (uid: string) => path.join(cogseedRuntimeRoot(uid), 'contexts');
 export const cogseedRuntimeRunsDir          = (uid: string) => path.join(cogseedRuntimeRoot(uid), 'runs');
 export const cogseedRuntimeRunDir           = (uid: string, runId: string) => path.join(cogseedRuntimeRunsDir(uid), runId);
 export const cogseedRuntimeRunMetaFile      = (uid: string, runId: string) => path.join(cogseedRuntimeRunDir(uid, runId), 'meta.json');
@@ -354,12 +392,16 @@ export const userSharedMemoryMigrationMarkerFile = (uid: string) =>
 /** 元认知文件中已由本体承载的重复用户知识清理标记。 */
 export const userMetacognitionMigrationMarkerFile = (uid: string) =>
   path.join(userLocalRoot(uid), 'migrations', 'metacognition-user-knowledge-v1.json');
+/** 旧版 JSON 本体（cognition-store.json）迁移到 Markdown-first ONTOLOGY.md 后的标记。 */
+export const userOntologyMdMigrationMarkerFile = (uid: string) =>
+  path.join(userLocalRoot(uid), 'migrations', 'ontology-md-v1.json');
 
 // Evidence-backed reusable working patterns. This is separate from the terse
 // USER.md/MEMORY.md stores and from personal-ontology groups: cognition owns
 // review state, evidence, reuse history, and its derived growth stage.
 export const userCognitionDir  = (uid: string) => path.join(userCloudRoot(uid), 'cognition');
 export const userCognitionFile = (uid: string) => path.join(userCognitionDir(uid), 'assets.json');
+export const userSkillReferencesFile = (uid: string) => path.join(userCognitionDir(uid), 'skill-references.json');
 /** User-authored ontology graph. Stored separately from formal cognition assets so
  *  entity and relationship edits never copy or mutate the asset source of truth. */
 export const userOntologyGraphFile = (uid: string) => path.join(userCognitionDir(uid), 'ontology-graph.json');
@@ -379,13 +421,14 @@ export const agentMemoryFile = (uid: string, agentId: string) => path.join(agent
 // User-custom agents / skills (business kind = 'custom'; the loader scans
 // cloud first). Agents use the directory shape
 // `agents/<aid>/{agent.json, meta/, skills/, private_skills/}` — see CLAUDE.md §4 +
-// docs/plans/agent-as-directory.md. The spec comes from the user; meta and
-// skills are runtime-dynamic products (metacognition + the agent's
-// self-evolved skills). `private_skills/` is an author-controlled publish
+// docs/plans/agent-as-directory.md. The spec comes from the user. The old
+// meta/ notes and learned skills remain in their original locations. `private_skills/` is an author-controlled publish
 // source for agent-bundled skills; it is deliberately separate from the
 // self-evolution store.
 export const userAgentsDir = (uid: string) => path.join(userCloudRoot(uid), 'agents');
 export const userSkillsDir = (uid: string) => path.join(userCloudRoot(uid), 'skills');
+/** Markdown-first ontologies: `<uid>/cloud/ontology/<id>/ONTOLOGY.md` + `history/`. */
+export const userOntologyDir = (uid: string) => path.join(userCloudRoot(uid), 'ontology');
 export const commanderDir = (uid: string) => path.join(userCloudRoot(uid), 'commander');
 export const commanderRuntimeStatsFile = (uid: string) => path.join(commanderDir(uid), 'runtime_stats.json');
 
@@ -430,6 +473,10 @@ function assertSpaceSegment(sid: string): string {
 // 无需搬移即可读写，迁移（util/migrate-space-dir.ts）把旧目录改名为空间名。
 export const SPACE_DIR_MARKER = '.space-id';
 
+export function isWindowsDeviceName(name: string): boolean {
+  return /^(?:con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9¹²³]) *(?:\.|$)/i.test(name);
+}
+
 /** 目录名净化：非法字符（\/:*?"<>| 与控制字符）→ _、去首尾空白/结尾点号、
  *  Windows 保留名（CON/PRN/AUX/NUL/COM1-9/LPT1-9）前缀 _、按 60 字符截断
  *  （留足 ` (N)` 去重后缀空间）。结果为空回退 space_id。 */
@@ -439,7 +486,7 @@ export function sanitizeSpaceDirName(name: string, fallbackSid: string): string 
     .replace(/[. ]+$/g, '')
     .trim();
   if (!n) n = String(fallbackSid || '');
-  if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(n)) n = `_${n}`;
+  if (isWindowsDeviceName(n)) n = `_${n}`;
   if (n.length > 60) n = n.slice(0, 60).replace(/[. ]+$/g, '');
   if (!n) n = String(fallbackSid || '');
   return n;
@@ -581,10 +628,7 @@ export const userAgentMemoryDir  = (uid: string, agentId: string) => path.join(a
 export const userAgentMemoryFile = (uid: string, agentId: string) => path.join(userAgentMemoryDir(uid, agentId), 'MEMORY.md');
 export const agentRuntimeStatsFile = (uid: string, agentId: string) => path.join(agentDir(uid, agentId), 'runtime_stats.json');
 
-// Agent metacognition (per-agent self-assessment + learning strategies).
-// Writes go through features/metacognition.ts; reflection-orchestrator fires
-// automatically and the `metacognition` tool lets the agent maintain it
-// itself.
+// Legacy self-assessment files stay in place for account and layout migration.
 export const agentMetaDir        = (uid: string, agentId: string) => path.join(agentDir(uid, agentId), 'meta');
 export const agentCompetenceFile = (uid: string, agentId: string) => path.join(agentMetaDir(uid, agentId), 'COMPETENCE.md');
 export const agentStrategiesFile = (uid: string, agentId: string) => path.join(agentMetaDir(uid, agentId), 'LEARNING_STRATEGIES.md');
@@ -693,13 +737,13 @@ export const userConnectorsConfigFile = (uid: string) => path.join(userCloudConf
 // activateUser(); both core-agent's auth store and the web-search provider
 // cache land in this same directory.
 export const userLocalConfigDir   = (uid: string) => path.join(userLocalRoot(uid), 'config');
+export const userLastPersonalBotFile = (uid: string) => path.join(userLocalConfigDir(uid), 'last-personal-bot.json');
 /** 工作空间持久化元数据表目录（列表查询的本地缓存；纯派生数据，可整表丢弃）。 */
 export const workspaceMetaDir     = (uid: string) => path.join(userLocalRoot(uid), 'workspace');
 /** 元数据表分区文件（spaces/conversations/artifacts/fileTrees 各一个，互不拖累）。 */
 export const workspaceMetaSectionFile = (uid: string, section: string) => path.join(workspaceMetaDir(uid), `meta-${section}.json`);
 export const userAuthProfilesFile = (uid: string) => path.join(userLocalConfigDir(uid), 'auth-profiles.json');
 export const userWebSearchCache   = (uid: string) => path.join(userLocalConfigDir(uid), 'web-search-cache.json');
-export const userReflectionStateFile = (uid: string) => path.join(userLocalConfigDir(uid), 'reflection-state.json');
 export const userDevtoolsFile     = (uid: string) => path.join(userLocalConfigDir(uid), 'devtools.json');
 // Update-check state is machine-private: reminder throttle, skipped versions,
 // and the downloaded installer path must never sync across devices.
@@ -720,20 +764,6 @@ export const userAgentRuntimeConfigFile = (uid: string) => path.join(userLocalCo
 // Semantica/Jev credentials are machine-private. Non-secret feature settings
 // live in preferences.json; this file contains only an encrypted secret blob.
 export const userSemanticaSecretsFile = (uid: string) => path.join(userLocalConfigDir(uid), 'semantica-secrets.json');
-// Feishu credentials are machine-private and never enter cloud-synced chat data.
-export const userExpenseAgentConfigFile = (uid: string) =>
-  path.join(userLocalConfigDir(uid), 'expense-agent.json');
-// Read-only migration marker for the retired local-project workbench. The
-// application never reads or reuses its contents; the marker only lets the
-// setup UI explain why a previous local configuration no longer applies.
-export const userLegacyExpenseWorkbenchConfigFile = (uid: string) =>
-  path.join(userLocalConfigDir(uid), 'expense-workbench.json');
-// Reimbursement credentials are machine-private. Cases contain user-authored
-// reimbursement data and material references, so they stay in cloud state.
-export const userExpenseAgentCasesDir = (uid: string) => path.join(userCloudRoot(uid), 'expense_cases');
-export const userExpenseAgentCaseFile = (uid: string, caseId: string) =>
-  path.join(userExpenseAgentCasesDir(uid), `${assertProjectSegment(caseId)}.json`);
-
 // Messaging gateway state is deliberately machine-private. Platform account ids,
 // conversation bindings, delivery receipts, and encrypted bot credentials must not
 // enter cloud sync or the user-visible conversation/session identifiers.
@@ -1160,6 +1190,7 @@ export function ensureUserLayout(uid: string): void {
     userCreatorLocalDir(uid),
     userAgentsDir(uid),
     userSkillsDir(uid),
+    userOntologyDir(uid),
     userProjectsDir(uid),
     userMarketplaceAgentsDir(uid),
     userMarketplaceSkillsDir(uid),

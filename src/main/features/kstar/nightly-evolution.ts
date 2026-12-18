@@ -6,7 +6,8 @@
  *   runtime   正在跑的指针（进程重启后据此收尾 interrupted）
  *   run-<id>  本轮逐条结果，运行中增量写入
  *   last-run  摘要 + 最近 10 轮索引，给控制台和模型状态工具读
- * 控制台只读这三份记录；提取阶段内部复用 recall 夜间 sweep，capture 记录
+ *   last-window-attempt  自动窗口回执，供原调度 tick 去重；手动运行不覆盖
+ * 控制台仍只读前三类记录；提取阶段内部复用 recall 夜间 sweep，capture 记录
  * 只作过程收据，候选仍走统一候选入口。
  */
 import { randomBytes } from 'node:crypto';
@@ -144,7 +145,6 @@ export interface NightlyRunRecord extends KstarJsonRecord, EvolutionRunProgress 
   runId: string;
   trigger: NightlyTrigger;
   windowKey?: string;
-  attemptedWindowKey?: string;
   startedAt: string;
   finishedAt?: string;
   aborted?: boolean;
@@ -216,6 +216,13 @@ export interface NightlyLastRunRecord extends KstarJsonRecord, EvolutionRunProgr
   pendingBefore?: number;
   superseded?: number;
   recent: NightlyRunSummary[];
+}
+
+interface NightlyWindowAttemptRecord extends NightlyLastRunRecord {
+  trigger: 'nightly' | 'catchup';
+  attemptedWindowKey: string;
+  completeWindow: boolean;
+  pendingRemaining: number;
 }
 
 export interface NightlyLastRunView extends NightlyRunSummary {
@@ -469,6 +476,28 @@ async function readLastRun(userId: string): Promise<NightlyLastRunRecord | null>
   return record ? record as NightlyLastRunRecord : null;
 }
 
+/** Automatic admission facts are separate from the latest UI/manual summary. */
+async function readLastWindowAttempt(userId: string): Promise<NightlyLastRunRecord | null> {
+  // Propagate damaged/unreadable receipts: treating them as absent would dispatch
+  // another automatic pass. The existing tick catch holds until a later tick.
+  const record = await readKstarJsonRecord(userId, COLLECTION, LAST_WINDOW_ATTEMPT_ID);
+  if (record) {
+    const pendingRemaining = record.pendingRemaining === undefined ? 0 : record.pendingRemaining;
+    if (!['nightly', 'catchup'].includes(String(record.trigger))
+      || typeof record.attemptedWindowKey !== 'string' || !record.attemptedWindowKey
+      || typeof record.completeWindow !== 'boolean'
+      || !Number.isSafeInteger(pendingRemaining) || Number(pendingRemaining) < 0
+      || !['completed', 'held', 'failed', 'cancelled'].includes(String(record.status))) {
+      throw new Error('malformed kstar nightly window attempt');
+    }
+    return { ...record, pendingRemaining } as NightlyWindowAttemptRecord;
+  }
+  // Prior versions kept automatic facts only in last-run. Use only an explicit
+  // automatic owner; a manual summary provides no evidence of a window attempt.
+  const legacy = await readKstarJsonRecord(userId, COLLECTION, LAST_RUN_ID) as NightlyLastRunRecord | null;
+  return legacy && (legacy.trigger === 'nightly' || legacy.trigger === 'catchup') ? legacy : null;
+}
+
 export async function readNightlyRun(userId: string, runId: string): Promise<NightlyRunRecord | null> {
   if (!safeId(userId)) throw new Error('invalid kstar nightly user');
   if (!safeId(runId) || !runId.startsWith(RUN_PREFIX)) throw new Error('invalid kstar nightly run id');
@@ -618,7 +647,6 @@ async function finalizeNightlyRun(
     ...record, status, processed: context.processed,
     ...(reason ? { reason } : {}),
     windowKey: completeWindow ? context.windowKey : undefined,
-    ...(attemptWindow ? { attemptedWindowKey: context.windowKey } : {}),
     ...(completeWindow ? { lastRunAt: finishedAt } : {}),
     items,
     finishedAt,
@@ -668,27 +696,18 @@ async function finalizeNightlyRun(
     ...(finalRecord.interrupted ? { interrupted: true } : {}),
     recent,
   };
-  await replaceKstarJsonRecord(userId, COLLECTION, lastRun);
-  if (attemptWindow) {
-    await replaceKstarJsonRecord(userId, COLLECTION, {
-      schemaVersion: 1,
-      ownerId: userId,
+  if (attemptWindow && context.trigger !== 'manual') {
+    const windowAttempt: NightlyWindowAttemptRecord = {
+      ...lastRun,
       id: LAST_WINDOW_ATTEMPT_ID,
-      runId: context.runId,
-      attemptedWindowKey: context.windowKey,
-      status,
-      ...(reason ? { reason } : {}),
       trigger: context.trigger,
-      startedAt: context.startedAt,
-      finishedAt,
+      attemptedWindowKey: context.windowKey,
       completeWindow,
-      scanned: counts.scanned,
-      evaluated: counts.evaluated,
-      skipped: legacySkippedCount(items, counts),
-      failed: counts.failed,
-      blocked: counts.blocked,
-    });
+      pendingRemaining: options.pendingRemaining ?? 0,
+    };
+    await replaceKstarJsonRecord(userId, COLLECTION, windowAttempt);
   }
+  await replaceKstarJsonRecord(userId, COLLECTION, lastRun);
   notifyNightly(userId, context.runId);
   log.info('kstar nightly evolution completed', {
     userId, runId: context.runId, trigger: context.trigger, ...counts,
@@ -1280,13 +1299,15 @@ export function startKstarNightlyEvolutionLoop(
       if (stopped) return;
       await recovered;
       try {
-        const settings = await readRecallCaptureSettings(userId), record = await readKstarEvolutionRun(userId), now = new Date();
+        const settings = await readRecallCaptureSettings(userId), record = await readLastWindowAttempt(userId), now = new Date();
         if (!settings.enabled) return;
         const inWindow = isWithinNightlyWindow(now, settings.nightlyStart, settings.nightlyEnd);
         const windowKey = windowKeyOf(now, settings);
-        // One automatic pass per window; keep going only while that pass left backlog.
+        // One automatic attempt per window. Only normal completed batching may
+        // continue; backlog never turns a held/failed/cancelled pass into a retry.
         const due = inWindow ? record?.windowKey !== windowKey
-          && (record?.attemptedWindowKey !== windowKey || Number(record?.pendingRemaining) > 0)
+          && (record?.attemptedWindowKey !== windowKey
+            || record?.status === 'completed' && Number(record.pendingRemaining) > 0)
           : settings.catchUpMissed && (!record?.lastRunAt || now.getTime() - Date.parse(record.lastRunAt) >= 86_400_000);
         // Queue work after this read-only tick releases its existing admission slot.
         if (due) {

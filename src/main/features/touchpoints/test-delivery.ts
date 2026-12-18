@@ -69,7 +69,7 @@ export async function testApprovalCardDelivery(
   });
   await reserveTouchpointIntent(userId, intent);
 
-  const adapter = createFeishuTouchpointAdapter({ instanceId: target });
+  const adapter = createFeishuTouchpointAdapter({ instanceId: target, confirmTestDelivery: true });
   try {
     const sent = await dispatchTouchpointIntent(userId, intent.intentId, adapter);
     if (sent.status === 'sent') {

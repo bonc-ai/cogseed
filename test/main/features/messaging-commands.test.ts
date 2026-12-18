@@ -5,7 +5,7 @@
  *   - /权限：无参数识别
  *   - /遗忘：preview（带 scope）/ confirm / cancel 三态
  *   - 未知命令不劫持（返回 null，走正常对话流）
- *   - 分发注册表：未注册 → 不消费；已注册 → 消费并回带回复文本
+ *   - 分发注册表：个人数据命令未注册也不回落到对话；已注册 → 消费并回带回复文本
  *   - handler 抛错 → 消费 + 错误提示（不把异常泄漏给入站链路）
  */
 
@@ -63,9 +63,15 @@ describe('messaging/commands — 分发注册表', () => {
     for (const name of registeredCommandNames()) unregisterInboundCommand(name);
   });
 
-  it('未注册命令 → 不消费（消息走正常对话流）', async () => {
-    const outcome = await dispatchInboundCommand(fakeCtx({ name: 'permission', args: '' }));
-    expect(outcome).toEqual({ consumed: false });
+  it('keeps unregistered personal-data commands out of normal assistant turns', async () => {
+    const { t } = await import('../../../src/main/i18n');
+    const replyText = t('messaging.personal_data_unavailable');
+    expect(replyText).not.toBe('messaging.personal_data_unavailable');
+    for (const text of ['/权限', '/遗忘 feishu:calendar', '/遗忘 确认', '/遗忘 取消']) {
+      const outcome = await dispatchInboundCommand(fakeCtx(matchInboundCommand(text)!));
+      expect(outcome).toEqual({ consumed: true, replyText });
+    }
+    expect(await dispatchInboundCommand(fakeCtx(matchInboundCommand('/status')!))).toEqual({ consumed: false });
   });
 
   it('已注册命令 → 消费并回带回复文本', async () => {

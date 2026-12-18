@@ -17,6 +17,7 @@
 
 import { currentHubIdentity, isHubIdentityCurrent, hasHubSession, withHubSession, throwIfHubUnauthorized, type HubSessionScope } from '../hub_account/transport';
 import { HubApiError } from '../hub_account/client';
+import { parseContactPhone } from '../../../shared/contact-phone';
 
 export interface HubLookupResult {
   registered: boolean;
@@ -93,8 +94,6 @@ export async function requestDetailed<T>(
   return result.value;
 }
 
-const HUB_LOOKUP_FALLBACK_CODES = new Set(['HUB_NOT_CONFIGURED', 'HUB_AUTH_REQUIRED', 'HUB_UNREACHABLE']);
-
 function lookupErrorMessage(code: string): string {
   if (code === 'LOOKUP_QUOTA_EXCEEDED') return '今日查找次数已用完';
   if (code === 'CLIENT_UPGRADE_REQUIRED') return '客户端版本过低';
@@ -102,25 +101,25 @@ function lookupErrorMessage(code: string): string {
 }
 
 /**
- * 手机号 → 三个布尔（Hub 侧已做配额与版本闸门）。
- * 返回 null 表示"Hub 不可用"（网络/未登录等），调用方可以回落本地；
- * 配额、版本闸门这类**业务拒绝**抛 HubApiError，不能被当成"未注册"静默吞掉。
+ * Registration is an authoritative Hub answer. Transport and protocol
+ * failures preserve their code and never create a negative lookup result.
  */
-export async function hubLookupPhone(userId: string, phone: string): Promise<HubLookupResult | null> {
-  const digits = String(phone || '').replace(/\D/g, '');
-  if (!digits) return null;
+export async function hubLookupPhone(userId: string, phone: string): Promise<HubLookupResult> {
+  const digits = parseContactPhone(phone);
+  if (!digits) throw new HubApiError('INVALID_PHONE', 'Invalid phone number', 0);
   const detailed = await requestDetailed<HubLookupResult>(userId, '/api/v1/a2a/lookup', { body: { phone: digits } });
   if ('code' in detailed) {
     const code = detailed.code;
-    if (HUB_LOOKUP_FALLBACK_CODES.has(code)) return null;
     throw new HubApiError(code, lookupErrorMessage(code), 0);
   }
   const data = detailed.data;
-  if (!data) return null;
+  if (typeof data?.registered !== 'boolean' || typeof data.discoverable !== 'boolean' || typeof data.is_contact !== 'boolean') {
+    throw new HubApiError('HUB_BAD_RESPONSE', 'Invalid phone lookup response', 0);
+  }
   return {
-    registered: data.registered === true,
-    discoverable: data.discoverable === true,
-    is_contact: data.is_contact === true,
+    registered: data.registered,
+    discoverable: data.discoverable,
+    is_contact: data.is_contact,
   };
 }
 

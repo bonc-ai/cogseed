@@ -125,7 +125,7 @@ describe('智能体首页归属', () => {
     expect(origin({ agent_id: 'mine', source: 'custom' })).toBe('own');
   });
 
-  it('只有自建的普通智能体进「我的智能体」，首页不出现', () => {
+  it('自建助手的管理归属不包含外接、平台或兼容普通聊天身份', () => {
     expect(ownedByUser({ agent_id: 'mine', source: 'custom' })).toBe(true);
     expect(ownedByUser({ agent_id: 'commander' })).toBe(false);
     expect(ownedByUser({ agent_id: 'p', source: 'marketplace' })).toBe(false);

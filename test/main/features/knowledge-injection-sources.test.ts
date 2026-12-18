@@ -4,7 +4,7 @@ import * as path from 'node:path';
 import {
   KNOWLEDGE_INJECTION_HOME_WHITELIST,
   KNOWLEDGE_INJECTION_SOURCES,
-} from '../../../src/main/features/knowledge/injection-sources';
+} from '../../helpers/injection-sources';
 
 const ROOT = path.resolve(__dirname, '../../..');
 const read = (rel: string) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
@@ -23,20 +23,16 @@ const PROMPT_ASSEMBLY_FILES = [
   'src/main/features/recall/prompt-injection.ts',
   'src/main/features/recall/profile-block.ts',
   'src/main/features/memory.ts',
-  'src/main/features/kstar/forecast-commit.ts',
   'src/main/features/personal_ontology_contract.ts',
   'src/main/features/spaces.ts',
-  'src/main/features/reflection-orchestrator.ts',
-  'src/main/features/metacognition.ts',
   'src/main/model/core-agent/skill-registry.ts',
 ];
 
 function walk(dir: string, out: string[] = []): string[] {
   for (const entry of fs.readdirSync(path.join(ROOT, dir), { withFileTypes: true })) {
-    const rel = path.join(dir, entry.name);
+    const rel = path.posix.join(dir, entry.name);
     if (entry.isDirectory()) walk(rel, out);
-    // 登记表里的模块路径统一用 `/`；Windows 的 path.join 会产出 `\`，比较前归一。
-    else if (entry.name.endsWith('.ts')) out.push(rel.replace(/\\/g, '/'));
+    else if (entry.name.endsWith('.ts')) out.push(rel);
   }
   return out;
 }
@@ -83,13 +79,12 @@ describe('knowledge injection source registry', () => {
   it('metacognition has no automatic main-chat prompt caller', () => {
     const roots = ['src/main', 'src/core-agent/src'];
     const callers = roots.flatMap((root) => walk(root))
-      .filter((file) => !file.endsWith('metacognition.ts'))
-      .filter((file) => read(file).includes('metacognition.formatForSystemPrompt'));
+      .filter((file) => /metacognition\.(?:formatForSystemPrompt|readContent|writeContent)/.test(read(file)));
     expect(callers).toEqual([]);
   });
 
   it('narrow legacy entrypoints only live in registered modules', () => {
-    const files = walk('src/main').filter((file) => file !== 'src/main/features/knowledge/injection-sources.ts');
+    const files = walk('src/main');
     const registered = new Set(KNOWLEDGE_INJECTION_SOURCES.flatMap((source) => source.modules));
     for (const marker of [
       'loadAssetProfileEntriesWithAvailability',

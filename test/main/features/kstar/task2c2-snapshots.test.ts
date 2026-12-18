@@ -55,7 +55,7 @@ describe('Task2C2 lossless pipeline', () => {
   });
   it('audits each version/query independently and persists/reloads every declaration in deterministic and model branches', async () => {
     const ep = await ownedGroup();
-    const receipts = await import('../../../../src/main/features/cognition/ontology/query-receipt');
+    const receipts = await import('../../../../src/main/features/cognition/ontology-shared/query-receipt');
     await receipts.recordOntologyQueryReadReceipt(uid, 'turn-a', [{ moduleId: 'mod-a', recordId: 'rule-a', recordVersion: 1, kind: 'rule', sourceKind: 'user' }]);
     await receipts.recordOntologyQueryEmptyResult(uid, 'turn-a', { query: empty.query });
     const rows = [snapshot(0), snapshot(1, read('2')), snapshot(2, empty), snapshot(3, { ...empty, query: 'other' }), snapshot(4, none)];
@@ -82,7 +82,7 @@ describe('Task2C2 lossless pipeline', () => {
   });
   it.each(['missing-turn', 'wrong-turn', 'wrong-task', 'missing-version', 'future-receipt', 'unknown-actor'])('keeps incompatible or unknown context unverified: %s', async (variant) => {
     const ep = await ownedGroup();
-    const receipts = await import('../../../../src/main/features/cognition/ontology/query-receipt');
+    const receipts = await import('../../../../src/main/features/cognition/ontology-shared/query-receipt');
     await receipts.recordOntologyQueryReadReceipt(uid, 'turn-a', [{ moduleId: 'mod-a', recordId: 'rule-a', recordVersion: 1, kind: 'rule', sourceKind: 'user' }]);
     const row = snapshot(0);
     if (variant === 'missing-turn') delete (row.knowledgePin as any).turnId;
@@ -124,7 +124,7 @@ describe('Task2C2 exact closure membership', () => {
     const snaps = await import('../../../../src/main/features/kstar/action-snapshot'); const storage = await import('../../../../src/main/storage');
     for (const [seq, req] of [`${cid}:${runId}`, `${cid}:${runId}:actor-a`, `${cid}:${runId}:neighbor-actor`, `${cid}:neighbor-run:actor-a`].entries()) await storage.appendJsonlAtomic(snaps.actionSnapshotPath(uid, `grun-${runId}`), snapshot(seq, none, req));
     const closure = await import('../../../../src/main/features/kstar/task-closure'); let seen: any;
-    await closure.captureDesktopConversationKstarClosure({ userId: uid, runId, conversationId: cid, status: 'completed', startedAtMs: Date.now() - 10000, finishedAtMs: Date.now(), messages: [], inferReview: async (_uid, ep, options) => { seen = options?.forecast; const { inferKstarReview } = await import('../../../../src/main/features/kstar/review-inference'); return inferKstarReview(uid, ep, { ...options, runModel: rejectModel }); } });
+    await closure.captureGroupKstarClosure({ userId: uid, runId, conversationId: cid, status: 'completed', startedAtMs: Date.now() - 10000, finishedAtMs: Date.now(), messages: [], inferReview: async (_uid, ep, options) => { seen = options?.forecast; const { inferKstarReview } = await import('../../../../src/main/features/kstar/review-inference'); return inferKstarReview(uid, ep, { ...options, runModel: rejectModel }); } });
     expect(seen.aHat.plan).toEqual(['action-0', 'action-1']);
   });
 });
@@ -145,7 +145,7 @@ describe('Task2C2 boundary controls', () => {
     process.stderr.write('C2 override: persisted forecast ready\n');
     const closure = await import('../../../../src/main/features/kstar/task-closure'); let seen: any;
     process.stderr.write('C2 override: closure module ready\n');
-    await closure.captureDesktopConversationKstarClosure({ userId: uid, runId, conversationId: cid, status: 'completed', forecastId: 'wm-c2', startedAtMs: Date.now() - 10000, finishedAtMs: Date.now(), messages: [], inferReview: async (_uid, ep, options) => {
+    await closure.captureGroupKstarClosure({ userId: uid, runId, conversationId: cid, status: 'completed', forecastId: 'wm-c2', startedAtMs: Date.now() - 10000, finishedAtMs: Date.now(), messages: [], inferReview: async (_uid, ep, options) => {
       seen = options?.forecast;
       process.stderr.write('C2 override: infer seam reached\n');
       const inference = await import('../../../../src/main/features/kstar/review-inference');

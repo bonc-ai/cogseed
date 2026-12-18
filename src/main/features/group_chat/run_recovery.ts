@@ -10,11 +10,9 @@
  * recovery only reconciled *tasks* (`recoveredCount` / `workflowStepsReconciled`
  * / `retainedResults*`) — it had no notion of a run actor at all.
  *
- * Invariant this module relies on: during a fresh boot **no run actor can still
- * be legitimately pending**, because pending means "dispatched and never
- * terminated" and the dispatch belongs to a previous process. Anything pending
- * at boot is therefore closed as `blocked` with the same `worker_restart` reason
- * the task path already uses, so task and card tell the same story.
+ * A caller may retain ONLY an independently proved durable original external
+ * actor/parent obligation. Ordinary stale actors still close individually;
+ * waiting forms keep their existing separate continuation semantics.
  *
  * Turn/lifecycle semantics only: no timers, no wall-clock thresholds.
  */
@@ -54,7 +52,7 @@ export function pendingRunActorIds(run: {
  * Close every actor left pending by a previous process. Never throws: a single
  * unreadable conversation or run must not abort startup.
  */
-export async function closeStaleRunActorsAtBoot(uid: string): Promise<StaleRunActorClosureReport> {
+export async function closeStaleRunActorsAtBoot(uid: string,isActorActive?:(cid:string,runId:string,actorId:string)=>Promise<boolean>): Promise<StaleRunActorClosureReport> {
   const report: StaleRunActorClosureReport = {
     scannedConversations: 0,
     scannedRuns: 0,
@@ -65,9 +63,7 @@ export async function closeStaleRunActorsAtBoot(uid: string): Promise<StaleRunAc
   try {
     const conversations = await listConversations(uid);
     conversationIds = conversations
-      .map((conversation) => String((conversation as { cid?: string; id?: string })?.cid
-        || (conversation as { id?: string })?.id
-        || ''))
+      .map((conversation) => conversation.conversation_id)
       .filter(Boolean);
   } catch (err) {
     log.warn('run actor recovery: conversation listing failed', { uid, error: logErrorRef(err as Error) });
@@ -97,10 +93,13 @@ export async function closeStaleRunActorsAtBoot(uid: string): Promise<StaleRunAc
         continue;
       }
 
+      if (!run || ['completed', 'failed', 'stopped'].includes(run.status)) continue;
+      if (await (await import('./form-continuation')).hasPendingFormContinuation(uid, cid, runId)) continue;
       const pending = pendingRunActorIds(run as never);
       for (const agentId of pending) {
         if (report.closedActors >= MAX_CLOSURES_PER_BOOT) break;
         try {
+          if(await isActorActive?.(cid,runId,agentId))continue;
           await recordRunActorTerminal(uid, cid, runId, agentId, {
             terminal: 'blocked',
             reason: RUN_ACTOR_RESTART_REASON,

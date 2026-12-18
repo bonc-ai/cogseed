@@ -1,17 +1,24 @@
 import { createLogger } from '../../../logger';
-import { safeId } from '../../../storage';
+import { readJsonl, safeId } from '../../../storage';
 import { fileEditLock } from '../../../util/locks';
+import { conversationMessageReadFile } from '../../../util/project-layout';
+import { captureSessionAccountGuard } from '../../../model/core-agent/session-store';
 import { markSkillCognitionForUser, unmarkSkillCognitionForUser } from '../skill-home';
 import { advanceSkillForkedFromVersionForUser, deleteCustomSkillForUser } from '../../skills';
-import { commitOntologyCommand } from '../ontology/service';
 import {
   confirmSkillEvolution,
   promoteConfirmedSkillEvolution,
   proposeSkillEvolution,
 } from '../../skill_evolution/service';
 import type { SkillEvalRunModel } from '../../skill_evolution/eval-runner';
-import { readOntologyDocument } from '../ontology/service';
-import { normalizeOntologyPatch, validateOntologyPatch } from './patch-guard';
+import { parseMdRecordRef } from '../ontology-md/ref-id';
+import { mutateOntologyMd, OntologyMdError, readOntologyMd } from '../ontology-md/store';
+import { captureConversationSourceScopeGuard, getConversationSourceSnapshot } from '../../chats';
+import { cognitionSourceControlSnapshot, isCognitionSourceEnabled } from '../../recall/source-control';
+import { prepareTaskLearningWriteGuard } from '../../recall/task-learning-boundary';
+import type { CognitionSourceRef } from '../../recall/source-service';
+import { cognitionMessageSourceId } from '../../recall/source-identity';
+import { cognitionScanMessageHash } from './snapshot';
 import { cognitionScanProposalPath } from './paths';
 import { listCognitionScanProposals, readCognitionScanProposal, writeCognitionScanProposal } from './store';
 import type { CognitionProposal } from './types';
@@ -30,6 +37,54 @@ function proposalError(code: string, message: string): Error & { code: string } 
   return Object.assign(new Error(message), { code });
 }
 
+async function captureMarkdownScanSources(userId: string, proposal: CognitionProposal) {
+  const account = captureSessionAccountGuard(userId);
+  const refs: CognitionSourceRef[] = [...new Set(proposal.evidence.conversationIds)].map(id => ({
+    kind: 'conversation', subtype: 'session', taxonomyVersion: 2, id,
+  }));
+  const witnesses = proposal.ontologyMdSourceMessages;
+  if (!refs.length || !witnesses?.length) throw proposalError('source_changed', 'scan evidence is unavailable');
+  const conversationIds = new Set(refs.map(ref => ref.id));
+  if (!witnesses.every(witness => safeId(witness.messageId) && conversationIds.has(witness.conversationId))) {
+    throw proposalError('source_changed', 'scan evidence is unavailable');
+  }
+  const assertMessages = async () => {
+    for (const cid of conversationIds) {
+      const expected = witnesses.filter(witness => witness.conversationId === cid);
+      if (!expected.length) throw proposalError('source_changed', 'scan evidence is unavailable');
+      const rows = await readJsonl<Record<string, unknown>>(conversationMessageReadFile(userId, cid), 0);
+      const byId = new Map(rows.map(row => [row.id, row]));
+      if (expected.some(witness => {
+        const row = byId.get(witness.messageId);
+        return !row || cognitionScanMessageHash(row) !== witness.contentHash;
+      })) throw proposalError('source_changed', 'scan evidence changed');
+    }
+  };
+  const guards: Array<() => void> = [];
+  for (const ref of refs) {
+    const source = await getConversationSourceSnapshot(userId, ref.id);
+    if (!source || !(await isCognitionSourceEnabled(userId, ref))) throw proposalError('source_changed', 'scan evidence is unavailable');
+    const assertScope = captureConversationSourceScopeGuard(userId, source.conversation);
+    const revision = cognitionSourceControlSnapshot(userId, ref);
+    guards.push(() => {
+      assertScope();
+      if (cognitionSourceControlSnapshot(userId, ref) !== revision) throw proposalError('source_changed', 'scan evidence changed');
+    });
+  }
+  await assertMessages();
+  const messageRefs: CognitionSourceRef[] = witnesses.map(({ conversationId, messageId }) => ({
+    kind: 'conversation', subtype: 'message', taxonomyVersion: 2,
+    id: cognitionMessageSourceId(conversationId, messageId), locator: { conversationId, messageId },
+  }));
+  const learning = await prepareTaskLearningWriteGuard(userId, { sourceRefs: [...refs, ...messageRefs] });
+  return async () => {
+    await assertMessages();
+    await learning.assertCurrent();
+    account();
+    for (const guard of guards) guard();
+  };
+}
+
 /** Only currently reviewable proposals belong on the approval surface. */
 export async function listOpenCognitionScanProposals(userId: string): Promise<CognitionProposal[]> {
   if (!safeId(userId)) throw new Error('invalid cognition scan user');
@@ -38,10 +93,10 @@ export async function listOpenCognitionScanProposals(userId: string): Promise<Co
 
 /**
  * A human decision is the only write path for scan proposals. Approve applies
- * the action through the owning command layer: ontology archive/merge/modify/
- * create via commitOntologyCommand, skill removal by deleting the package,
- * skill patches via the existing evolution gates. Baseline versions
- * are re-checked at apply time; a changed asset fails with baseline_changed.
+ * the action through the owning layer: ontology mutations via mutateOntologyMd
+ * (`ontologyMdPatch` or `md-rule:` delete fallback), skill removal by deleting
+ * the package, and skill patches via the existing evolution gates. Baseline
+ * versions are re-checked at apply time; a changed asset fails with baseline_changed.
  */
 export async function resolveCognitionScanProposal(
   userId: string,
@@ -54,6 +109,12 @@ export async function resolveCognitionScanProposal(
   return fileEditLock(`${cognitionScanProposalPath(userId, proposalId)}.resolve`).runExclusive(async () => {
     const proposal = await readCognitionScanProposal(userId, proposalId);
     if (!proposal) throw proposalError('proposal_missing', 'proposal is unavailable');
+    const { isKstarOntologyMdProposalId, resolveKstarOntologyMdProposal } = await import('../../kstar/evolution-ontology-md');
+    // Use the reserved KSTAR proposal identity so a changed work-order or
+    // patch field cannot route the proposal to generic scan approval.
+    if (isKstarOntologyMdProposalId(proposalId) || proposal.workOrderId.startsWith('kstar-')) {
+      return resolveKstarOntologyMdProposal(userId, proposal, decision, options.actor ?? 'user');
+    }
     if (proposal.status !== 'pending_review') throw proposalError('proposal_not_pending', 'proposal is already resolved');
     const at = new Date().toISOString();
     if (decision === 'reject') {
@@ -65,6 +126,61 @@ export async function resolveCognitionScanProposal(
       };
       await writeCognitionScanProposal(userId, rejected);
       return rejected;
+    }
+    if (proposal.ontologyMdPatch) {
+      const { ontologyId, expectedVersion, mutation } = proposal.ontologyMdPatch;
+      if (options.actor === 'system') throw proposalError('approval_required', 'Markdown scan proposals require user approval');
+      const account = captureSessionAccountGuard(userId);
+      try {
+        const target = readOntologyMd(userId, ontologyId);
+        if (!target) throw new OntologyMdError('not_found', 'ontology unavailable');
+        if (!Number.isSafeInteger(expectedVersion) || !expectedVersion) throw proposalError('baseline_changed', 'missing ontology version');
+        const isStructuralDuplicateRule = proposal.action === 'archive_delete'
+          && mutation.kind === 'deleteRule'
+          && !proposal.ontologyMdSourceMessages?.length
+          && proposal.evidence.structuralIssueKeys.some(key => key.startsWith('duplicate_rule:'));
+        const isNonConversationEvidence = proposal.evidence.conversationIds.length === 0
+          && !proposal.ontologyMdSourceMessages?.length
+          && (proposal.evidence.reviewIds.length > 0
+            || proposal.evidence.usageReceiptIds.length > 0
+            || proposal.evidence.structuralIssueKeys.length > 0);
+        const assertCurrent = (isStructuralDuplicateRule || isNonConversationEvidence)
+          ? () => { account(); }
+          : await captureMarkdownScanSources(userId, proposal);
+        const sourceRef = `scan:${proposal.id}`;
+        const recovered = target.versions.find(row => row.sourceRef === sourceRef);
+        const appliedVersion = recovered?.version ?? (await mutateOntologyMd(userId, ontologyId, mutation, {
+          expectedVersion, expectedRaw: target.raw, assertCurrent, preserveAuthority: true,
+          actor: 'user', sourceRef, summary: proposal.summary || `审批应用扫描提案 ${proposal.id}`,
+        })).parsed.meta.version;
+        account();
+        const applied: CognitionProposal = {
+          ...proposal,
+          status: 'applied',
+          resolvedAt: at,
+          resolution: {
+            decision,
+            actor: options.actor || 'user',
+            at,
+            ontologyRevision: appliedVersion,
+            reason: `ontology_md_mutated:${ontologyId}@v${appliedVersion}`,
+          },
+        };
+        await writeCognitionScanProposal(userId, applied, () => { account(); return true; });
+        log.info('cognition scan ontology-md patch applied', {
+          userId, proposalId, ontologyId, version: appliedVersion,
+        });
+        return applied;
+      } catch (err) {
+        if (err instanceof OntologyMdError && err.code === 'version_conflict') {
+          throw proposalError('baseline_changed', 'target ontology changed since the scan; run the scan again');
+        }
+        if (err instanceof OntologyMdError && err.code === 'not_found') {
+          throw proposalError('target_missing', 'target ontology is no longer available');
+        }
+        if (!(err instanceof OntologyMdError) && typeof (err as { code?: unknown })?.code === 'string') throw err;
+        throw proposalError('invalid_patch', err instanceof Error ? err.message : 'ontology-md patch failed');
+      }
     }
     if (proposal.action === 'archive_delete' && proposal.target?.kind === 'skill') {
       const removed = await unmarkSkillCognitionForUser(userId, proposal.target.id);
@@ -144,43 +260,7 @@ export async function resolveCognitionScanProposal(
       return applied;
     }
     if (proposal.action === 'merge') {
-      if (!proposal.target || proposal.target.kind !== 'ontology' || !proposal.mergeInto || proposal.mergeInto.kind !== 'ontology') {
-        throw proposalError('unsupported_target', 'merge approval requires two ontology targets');
-      }
-      const document = readOntologyDocument(userId);
-      const source = document.records[proposal.target.id];
-      const target = document.records[proposal.mergeInto.id];
-      if (!source || !target) throw proposalError('target_missing', 'one merge target is no longer available');
-      if (source.status !== 'active' || target.status !== 'active') throw proposalError('target_not_active', 'merge targets must both be active');
-      if ((proposal.targetVersion !== undefined && source.version !== proposal.targetVersion)
-        || (proposal.mergeIntoVersion !== undefined && target.version !== proposal.mergeIntoVersion)) {
-        throw proposalError('baseline_changed', 'merge targets changed since the scan; run the scan again');
-      }
-      const commandId = `scan-${proposal.id}`;
-      const receipt = await commitOntologyCommand(userId, {
-        commandId,
-        expectedRevision: document.revision,
-        actions: [{
-          intent: 'merge',
-          recordId: proposal.target.id,
-          expectedVersion: source.version,
-          targetId: proposal.mergeInto.id,
-          expectedTargetVersion: target.version,
-          sourceLabel: `Cognition scan approval ${proposal.id}`,
-        }],
-      });
-      const ontologyRevision = receipt.receipt?.revision ?? readOntologyDocument(userId).revision;
-      const applied: CognitionProposal = {
-        ...proposal,
-        status: 'applied',
-        resolvedAt: at,
-        resolution: { decision, actor: options.actor || 'user', at, commandId, ontologyRevision },
-      };
-      await writeCognitionScanProposal(userId, applied);
-      log.info('cognition scan proposal merged', {
-        userId, proposalId, source: proposal.target.id, target: proposal.mergeInto.id, revision: ontologyRevision,
-      });
-      return applied;
+      throw proposalError('unsupported_target', 'merge approval requires skill targets');
     }
     if (proposal.action === 'modify' && proposal.target?.kind === 'skill' && proposal.skillPatch) {
       const skillId = proposal.target.id;
@@ -235,12 +315,7 @@ export async function resolveCognitionScanProposal(
     }
     if (proposal.action === 'create') {
       const record = proposal.createRecord;
-      if (!record || !['rule', 'entity', 'assertion', 'skill'].includes(String(record.kind))
-        || (record.kind !== 'assertion' && record.kind !== 'skill' && typeof record.name !== 'string')
-        || (record.kind !== 'skill' && (typeof record.moduleId !== 'string' || !record.moduleId))) {
-        throw proposalError('unsupported_create', 'create approval requires a bounded rule, entity, assertion or skill record');
-      }
-      if (record.kind === 'skill') {
+      if (record?.kind === 'skill') {
         // 新技能走技能库的用户创建通道（等同手动建技能），再按常规纳入认知；
         // 不伪造 KSTAR 形成出处，批准动作本身就是来源。
         const skillId = typeof record.skillId === 'string' ? record.skillId : '';
@@ -274,111 +349,10 @@ export async function resolveCognitionScanProposal(
         log.info('cognition scan skill created', { userId, proposalId, skillId });
         return applied;
       }
-      const moduleId = typeof record.moduleId === 'string' ? record.moduleId : '';
-      if (!moduleId) throw proposalError('unsupported_create', 'create requires a module id');
-      const document = readOntologyDocument(userId);
-      const module = document.records[moduleId];
-      if (!module || module.kind !== 'module' || module.status !== 'active') {
-        throw proposalError('target_missing', 'create module is no longer active');
-      }
-      if (record.kind === 'rule' && typeof record.requirement !== 'string') {
-        throw proposalError('unsupported_create', 'rule create requires a requirement');
-      }
-      if (record.kind === 'entity') {
-        if (typeof record.typeId !== 'string' || typeof record.description !== 'string') {
-          throw proposalError('unsupported_create', 'entity create requires typeId and description');
-        }
-        const type = document.records[record.typeId];
-        if (!type || type.kind !== 'definition' || type.status !== 'active' || type.definitionKind !== 'type') {
-          throw proposalError('target_missing', 'entity type is no longer active');
-        }
-      }
-      if (record.kind === 'assertion') {
-        if (typeof record.subjectId !== 'string' || typeof record.definitionId !== 'string') {
-          throw proposalError('unsupported_create', 'assertion create requires subjectId and definitionId');
-        }
-        const subject = document.records[record.subjectId];
-        const definition = document.records[record.definitionId];
-        if (!subject || subject.kind !== 'entity' || subject.status !== 'active'
-          || !definition || definition.kind !== 'definition' || definition.status !== 'active'
-          || definition.definitionKind !== 'attribute' || definition.valueType !== 'text') {
-          throw proposalError('target_missing', 'assertion subject or text attribute is no longer active');
-        }
-      }
-      const commandId = `scan-${proposal.id}`;
-      const recordId = `scan-${proposal.id.slice(4)}`;
-      const receipt = await commitOntologyCommand(userId, {
-        commandId,
-        expectedRevision: document.revision,
-        actions: [{
-          intent: 'create',
-          recordId,
-          record,
-          sourceLabel: `Cognition scan approval ${proposal.id}`,
-        }],
-      });
-      const ontologyRevision = receipt.receipt?.revision ?? readOntologyDocument(userId).revision;
-      const applied: CognitionProposal = {
-        ...proposal,
-        status: 'applied',
-        resolvedAt: at,
-        resolution: { decision, actor: options.actor || 'user', at, commandId, ontologyRevision },
-      };
-      await writeCognitionScanProposal(userId, applied);
-      log.info('cognition scan proposal created', {
-        userId, proposalId, recordId, revision: ontologyRevision,
-      });
-      return applied;
+      throw proposalError('unsupported_create', 'create approval requires ontologyMdPatch or a skill createRecord');
     }
     if (proposal.action === 'modify') {
-      if (!proposal.target || proposal.target.kind !== 'ontology' || !proposal.patch) {
-        throw proposalError('unsupported_target', 'modify approval requires an ontology target and patch');
-      }
-      const document = readOntologyDocument(userId);
-      const record = document.records[proposal.target.id];
-      if (!record) throw proposalError('target_missing', 'target is no longer available');
-      if (record.status !== 'active') throw proposalError('target_not_active', 'target is no longer active');
-      if (proposal.targetVersion !== undefined && record.version !== proposal.targetVersion) {
-        throw proposalError('baseline_changed', 'target changed since the scan; run the scan again');
-      }
-      const allowed = record.kind === 'rule'
-        ? new Set(['name', 'requirement', 'conversationGuidance', 'applicableWhen', 'forbiddenWhen', 'exception'])
-        : record.kind === 'entity' ? new Set(['description', 'aliases']) : new Set<string>();
-      const keys = Object.keys(proposal.patch);
-      if (!keys.length || keys.some((key) => !allowed.has(key))) {
-        throw proposalError('unsupported_patch', 'patch fields are not allowed for this asset');
-      }
-      const patch = normalizeOntologyPatch(proposal.patch);
-      const merged = validateOntologyPatch(record, patch);
-      if (merged.ok === false) {
-        const detail = merged.issues.map((issue) => (issue.path ? `${issue.path}: ${issue.message}` : issue.message)).join('; ');
-        throw proposalError('invalid_patch', `proposal patch does not fit the target record${detail ? ` (${detail})` : ''}`);
-      }
-      const commandId = `scan-${proposal.id}`;
-      const receipt = await commitOntologyCommand(userId, {
-        commandId,
-        expectedRevision: document.revision,
-        actions: [{
-          intent: 'update',
-          recordId: proposal.target.id,
-          expectedVersion: record.version,
-          patch,
-          sourceLabel: `Cognition scan approval ${proposal.id}`,
-        }],
-      });
-      const ontologyRevision = receipt.receipt?.revision ?? readOntologyDocument(userId).revision;
-      const applied: CognitionProposal = {
-        ...proposal,
-        patch,
-        status: 'applied',
-        resolvedAt: at,
-        resolution: { decision, actor: options.actor || 'user', at, commandId, ontologyRevision },
-      };
-      await writeCognitionScanProposal(userId, applied);
-      log.info('cognition scan proposal modified', {
-        userId, proposalId, target: proposal.target.id, revision: ontologyRevision,
-      });
-      return applied;
+      throw proposalError('unsupported_target', 'modify approval requires an ontologyMdPatch or skillPatch');
     }
     if (proposal.action !== 'archive_delete') {
       throw proposalError('unsupported_action', 'this proposal action has no approval translator yet');
@@ -386,41 +360,89 @@ export async function resolveCognitionScanProposal(
     if (!proposal.target || proposal.target.kind !== 'ontology') {
       throw proposalError('unsupported_target', 'archive approval requires an ontology target');
     }
-    const document = readOntologyDocument(userId);
-    const record = document.records[proposal.target.id];
-    if (!record) throw proposalError('target_missing', 'target is no longer available');
-    if (record.status !== 'active') throw proposalError('target_not_active', 'target is no longer active');
-    if (proposal.targetVersion !== undefined && record.version !== proposal.targetVersion) {
-      throw proposalError('baseline_changed', 'target changed since the scan; run the scan again');
+    const parsed = parseMdRecordRef(proposal.target.id);
+    if (!parsed || parsed.kind !== 'rule') {
+      throw proposalError('invalid_patch', 'archive approval requires an md-rule target or ontologyMdPatch');
     }
-    const commandId = `scan-${proposal.id}`;
-    const receipt = await commitOntologyCommand(userId, {
-      commandId,
-      expectedRevision: document.revision,
-      actions: [{
-        intent: 'archive',
-        recordId: proposal.target.id,
-        expectedVersion: record.version,
-        sourceLabel: `Cognition scan approval ${proposal.id}`,
-      }],
-    });
-    const ontologyRevision = receipt.receipt?.revision ?? readOntologyDocument(userId).revision;
-    const applied: CognitionProposal = {
-      ...proposal,
-      status: 'applied',
-      resolvedAt: at,
-      resolution: {
-        decision,
-        actor: options.actor || 'user',
-        at,
-        commandId,
-        ontologyRevision,
-      },
-    };
-    await writeCognitionScanProposal(userId, applied);
-    log.info('cognition scan proposal applied', {
-      userId, proposalId, action: proposal.action, target: proposal.target.id, revision: ontologyRevision,
-    });
-    return applied;
+    if (options.actor === 'system') throw proposalError('approval_required', 'Markdown scan proposals require user approval');
+    const account = captureSessionAccountGuard(userId);
+    let currentDoc: ReturnType<typeof readOntologyMd>;
+    try {
+      currentDoc = readOntologyMd(userId, parsed.docId);
+    } catch (err) {
+      throw proposalError('invalid_patch', err instanceof Error ? err.message : 'invalid ontology target');
+    }
+    if (!currentDoc) throw proposalError('target_missing', 'target ontology is no longer available');
+    if (proposal.targetVersion !== undefined && currentDoc.parsed.meta.version !== proposal.targetVersion) {
+      throw proposalError('baseline_changed', 'target ontology changed since the scan; run the scan again');
+    }
+    const targetRule = currentDoc.parsed.rules.find(
+      (r) => (r.anchorId && r.anchorId === parsed.label) || r.title.trim() === parsed.label,
+    );
+    if (!targetRule) {
+      throw proposalError('target_missing', 'target rule is no longer available');
+    }
+    try {
+      const hasReferencedEvidence = Boolean(
+        proposal.ontologyMdSourceMessages?.length
+        || proposal.evidence.conversationIds.length
+        || proposal.evidence.reviewIds.length
+        || proposal.evidence.usageReceiptIds.length,
+      );
+      const isStructuralDuplicateRule = !hasReferencedEvidence
+        && (proposal.evidence.structuralIssueKeys.some(key => key.startsWith('duplicate_rule:'))
+          || proposal.evidence.structuralIssueKeys.length === 0);
+      const isNonConversationEvidence = proposal.evidence.conversationIds.length === 0
+        && !proposal.ontologyMdSourceMessages?.length
+        && (proposal.evidence.reviewIds.length > 0
+          || proposal.evidence.usageReceiptIds.length > 0
+          || proposal.evidence.structuralIssueKeys.length > 0);
+      const assertCurrent = (isStructuralDuplicateRule || isNonConversationEvidence)
+        ? () => { account(); }
+        : await captureMarkdownScanSources(userId, proposal);
+      const sourceRef = `scan:${proposal.id}`;
+      const recovered = currentDoc.versions.find(row => row.sourceRef === sourceRef);
+      const appliedVersion = recovered?.version ?? (await mutateOntologyMd(
+        userId,
+        parsed.docId,
+        { kind: 'deleteRule', ruleTitle: targetRule.anchorId || targetRule.title },
+        {
+          expectedVersion: proposal.targetVersion ?? currentDoc.parsed.meta.version,
+          expectedRaw: currentDoc.raw,
+          assertCurrent,
+          preserveAuthority: true,
+          actor: 'user',
+          sourceRef,
+          summary: proposal.summary || `审批应用扫描提案 ${proposal.id}`,
+        },
+      )).parsed.meta.version;
+      account();
+      const applied: CognitionProposal = {
+        ...proposal,
+        status: 'applied',
+        resolvedAt: at,
+        resolution: {
+          decision,
+          actor: options.actor || 'user',
+          at,
+          ontologyRevision: appliedVersion,
+          reason: `ontology_md_mutated:${parsed.docId}@v${appliedVersion}`,
+        },
+      };
+      await writeCognitionScanProposal(userId, applied, () => { account(); return true; });
+      log.info('cognition scan md-rule deleted', {
+        userId, proposalId, ontologyId: parsed.docId, target: proposal.target.id, version: appliedVersion,
+      });
+      return applied;
+    } catch (err) {
+      if (err instanceof OntologyMdError && err.code === 'version_conflict') {
+        throw proposalError('baseline_changed', 'target ontology changed since the scan; run the scan again');
+      }
+      if (err instanceof OntologyMdError && err.code === 'not_found') {
+        throw proposalError('target_missing', 'target ontology is no longer available');
+      }
+      if (!(err instanceof OntologyMdError) && typeof (err as { code?: unknown })?.code === 'string') throw err;
+      throw proposalError('invalid_patch', err instanceof Error ? err.message : 'ontology-md delete failed');
+    }
   });
 }

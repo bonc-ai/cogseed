@@ -19,7 +19,7 @@ import { prepareSkillEvolution, proposeSkillEvolution, readSkillEvolutionProposa
 import { captureKstarFormationSource } from '../recall/kstar-formation-provenance';
 import { evolutionCardId, readEvolutionCard, type KstarEvolutionCardRecord } from './evolution-card';
 import { readKstarEpisode, readKstarJsonRecord, replaceKstarJsonRecord } from './episode-store';
-import { readKstarReview } from './review-service';
+import { isKstarReviewDraftEligible, isKstarReviewEvolutionReady, readKstarReview } from './review-service';
 import type { KstarRequirementRecord } from './requirement-types';
 
 const log = createLogger('kstar.skill-evolution-signal');
@@ -46,6 +46,8 @@ export interface SkillEvolutionSignalOptions {
   receiptsOnly?: boolean;
   /** Task-time evolution commits immediately; nightly drafts stay manual. */
   approvalMode?: 'auto' | 'manual';
+  /** Pending review staged for human confirmation before review acceptance. */
+  draftPendingReviewConfirmation?: boolean;
   /** 只读效果证据（资产版本使用与结果计数），只作模型输入。 */
   effectEvidence?: string;
 }
@@ -190,9 +192,14 @@ export async function proposeSkillEvolutionFromRetrospective(
         await save({ state: 'started', attempts: attempts + 1 });
         if (!receipt?.draft) {
           const review = selected;
+          const draftPending = options.draftPendingReviewConfirmation === true
+            || (!isKstarReviewEvolutionReady(review) && isKstarReviewDraftEligible(review));
           const captured = await captureKstarFormationSource(userId, { cardId: card.id, episodeId: review.episodeId,
             reviewId: review.id, target: 'skill', expectedAttempt: card.attempts.length + 1, expectedFingerprint: card.fingerprint },
-          { ...(options.approvalMode === 'auto' ? { approvalMode: 'auto' as const } : {}) });
+          {
+            ...(options.approvalMode === 'auto' ? { approvalMode: 'auto' as const } : {}),
+            ...(draftPending ? { draftPendingReviewConfirmation: true as const } : {}),
+          });
           const prepared = await prepareSkillEvolution(userId, skillId, { kind: 'kstar', provenance: captured.provenance });
           await save({ preparedId: prepared.id, sourceRevision: captured.provenance.sourceRevision });
           const body = prepared.baseline.files.find(file => file.path === 'SKILL.md')!.content;

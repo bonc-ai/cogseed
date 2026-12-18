@@ -26,11 +26,12 @@ function trackController<T extends { shutdown(): Promise<void> }>(controller: T)
   return controller;
 }
 
-beforeEach(() => {
+beforeEach(async () => {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cogseed-runtime-controller-'));
   previousWorkspaceRoot = process.env.COGSEED_WORKSPACE_ROOT;
   process.env.COGSEED_WORKSPACE_ROOT = tmpDir;
   vi.resetModules();
+  (await import('../../../../src/main/features/users')).activateUser(USER);
   controllers = [];
 });
 
@@ -72,20 +73,27 @@ async function settleWithin<T>(promise: Promise<T>, timeoutMs = 1_000): Promise<
   }
 }
 
-async function createCanonicalRuleRefs(recordId: string, title: string, body: string) {
-  const { commitOntologyCommand, readOntologyDocument } = await import('../../../../src/main/features/cognition/ontology/service');
-  const moduleId = `${recordId}-module`;
-  await commitOntologyCommand(USER, {
-    commandId: `${recordId}-seed`, expectedRevision: readOntologyDocument(USER).revision,
-    actions: [
-      { intent: 'create', recordId: moduleId, sourceLabel: 'Synthetic controller fixture confirmed by user',
-        record: { kind: 'module', name: title, description: '', scope: { kind: 'personal' } } },
-      { intent: 'create', recordId, sourceLabel: 'Synthetic controller fixture confirmed by user',
-        record: { kind: 'rule', moduleId, name: title, requirement: body,
-          strength: 'required', condition: null, effect: { kind: 'note' }, exception: '' } },
-    ],
-  });
-  return [{ groupId: moduleId, moduleId, recordId, versionPolicy: 'current' as const }];
+async function createCanonicalSkillRef(slug: string, title: string, body: string): Promise<string> {
+  const { userSkillsDir } = await import('../../../../src/main/paths');
+  const { writeJson } = await import('../../../../src/main/storage');
+  const { appendSkillVersion } = await import('../../../../src/main/features/skills/version-store');
+  const skillDir = path.join(userSkillsDir(USER), slug);
+  const content = `---\nname: ${title}\ndescription: ${title}\n---\n\n${body}\n`;
+  fs.mkdirSync(skillDir, { recursive: true });
+  fs.writeFileSync(path.join(skillDir, 'SKILL.md'), content, 'utf8');
+  await writeJson(path.join(skillDir, '_meta.json'), { cognition_owned: true, cognition_source: 'manual' });
+  await appendSkillVersion(USER, slug, { version: '1', note: title, content });
+  return `skill-${slug}`;
+}
+
+async function createCanonicalRuleRefs(title: string, body: string): Promise<string> {
+  const { createOntologyMd, mutateOntologyMd, readOntologyMd } = await import('../../../../src/main/features/cognition/ontology-md/store');
+  if (!readOntologyMd(USER, 'personal')) {
+    await createOntologyMd(USER, { id: 'personal', title: 'Personal', scope: 'personal', access: 'task' });
+  }
+  const updated = await mutateOntologyMd(USER, 'personal', { kind: 'upsertRule', title, body });
+  const rule = updated.parsed.rules.find((r) => r.title === title)!;
+  return `md-rule:personal:${rule.anchorId}`;
 }
 
 async function createConversation(conversationId: string): Promise<void> {
@@ -139,6 +147,33 @@ function runtimeFrom(events: RuntimeEventEnvelope[]): CogSeedAgentRuntimeFacade 
 }
 
 describe('CogSeed Runtime controller', () => {
+  it.each(['failed', 'recoverable'] as const)('revalidates personal space before %s task execution without creating a replacement', async (status) => {
+    const tasks = await import('../../../../src/main/features/cogseed_backend/task-store');
+    const personalBot = await import('../../../../src/main/features/personal_bot');
+    const binding = vi.spyOn(personalBot, 'getPersonalBotBinding').mockResolvedValue({
+      agentId: 'assistant-a', bot: null, spaceId: 'sp_locked', spaceName: null,
+      availability: { canSend: false, reason: 'space_unavailable' },
+    });
+    try {
+      const run = vi.fn(async function* () {});
+      const { createCogSeedRuntimeController } = await import('../../../../src/main/features/cogseed_backend/runtime-controller');
+      const controller = trackController(createCogSeedRuntimeController({ runtime: { run, shutdown: vi.fn() } as never }));
+      const created = (await tasks.createCogSeedTask(USER, {
+        requestId: 'req-space-guard', task: 'Keep the original authority.', conversationId: 'conv-permission', agentId: 'assistant-a',
+      })).task;
+      await tasks.updateCogSeedTask(USER, created.taskId, current => ({ ...current, status }));
+      const operation = status === 'failed'
+        ? controller.retryCogSeedTask(USER, created.taskId, 'req-space-retry')
+        : controller.resumeCogSeedTask(USER, created.taskId, { requestId: 'req-space-resume', continuation: 'Continue.' });
+      await expect(operation).rejects.toThrow('space_unavailable');
+      expect(run).not.toHaveBeenCalled();
+      expect(await tasks.listCogSeedTasks(USER)).toHaveLength(1);
+      expect(await tasks.readCogSeedTask(USER, created.taskId)).toMatchObject({ status });
+    } finally {
+      binding.mockRestore();
+    }
+  });
+
   it('defers idle background admission while a standalone task is preparing to launch', async () => {
     const { createCogSeedRuntimeController } = await import('../../../../src/main/features/cogseed_backend/runtime-controller');
     const { configureBootAdmission, scheduleBootBackground } = await import('../../../../src/main/util/boot_init');
@@ -323,6 +358,36 @@ describe('CogSeed Runtime controller', () => {
         resultDeliveryState: 'delivered',
       });
     });
+  });
+
+  it('relays shell previews only on the active Runtime conversation and keeps them out of durable task events', async () => {
+    const cid = 'cid-live-shell';
+    await createConversation(cid);
+    const bus = await import('../../../../src/main/features/group_chat/bus');
+    const events = await import('../../../../src/main/features/cogseed_backend/event-store');
+    const tasks = await import('../../../../src/main/features/cogseed_backend/task-store');
+    const { createCogSeedRuntimeController } = await import('../../../../src/main/features/cogseed_backend/runtime-controller');
+    const received: unknown[] = [];
+    const unrelated: unknown[] = [];
+    const stop = bus.subscribe(USER, cid, event => { if (event.type === 'tool.output') received.push(event); });
+    const stopUnrelated = bus.subscribe(USER, 'cid-other-shell', event => { if (event.type === 'tool.output') unrelated.push(event); });
+    const frame = { type: 'event' as const, request_id: 'req-live-shell', runtime_session_id: 'mruntime-live-shell', status: 'running' as const,
+      event: { stream: 'tool-output', data: { id: 'call-bash', stream: 'stdout', text: 'isolated shell output' } } };
+    const controller = trackController(createCogSeedRuntimeController({ runtime: runtimeFrom([
+      { ...frame, request_id: 'other-run' }, frame,
+      { type: 'result', request_id: frame.request_id, runtime_session_id: frame.runtime_session_id, status: 'completed', text: 'done' },
+    ]) }));
+    try {
+      const task = await controller.startCogSeedTask(USER, {
+        requestId: frame.request_id, task: 'Show command progress.', conversationId: cid, agentId: 'agent-live-shell',
+      });
+      await eventually(async () => {
+        await expect(tasks.readCogSeedTask(USER, task.taskId)).resolves.toMatchObject({ status: 'completed' });
+      });
+      expect(received).toMatchObject([{ cid, actor: 'agent-live-shell', id: 'call-bash', stream: 'stdout', text: 'isolated shell output' }]);
+      expect(unrelated).toEqual([]);
+      expect(JSON.stringify(await events.readCogSeedTaskEvents(USER, task.taskId))).not.toContain('isolated shell output');
+    } finally { stop(); stopUnrelated(); }
   });
 
   it('accepts only the first of two completion envelopes for one execution', async () => {
@@ -718,22 +783,21 @@ describe('CogSeed Runtime controller', () => {
 
   it('replays project-to-delivered interruption without duplicating the visible result', async () => {
     await createConversation('cid-project-delivered-window');
-    const taskStorePath = '../../../../src/main/features/cogseed_backend/task-store';
-    const actualTaskStore = await vi.importActual<typeof import('../../../../src/main/features/cogseed_backend/task-store')>(taskStorePath);
+    const actualTaskStore = await import('../../../../src/main/features/cogseed_backend/task-store');
+    const originalUpdate = actualTaskStore.updateCogSeedTask;
     let failDeliveredWrite = true;
-    vi.doMock(taskStorePath, () => ({
-      ...actualTaskStore,
-      updateCogSeedTask: vi.fn(async (userId: string, taskId: string, mutate: any) => {
-        const current = await actualTaskStore.readCogSeedTask(userId, taskId);
-        if (!current) throw new Error('CogSeed task not found');
-        const next = await mutate(current);
-        if (failDeliveredWrite && next.resultDeliveryState === 'delivered') {
-          failDeliveredWrite = false;
-          throw new Error('delivered task write interrupted');
-        }
-        return actualTaskStore.updateCogSeedTask(userId, taskId, () => next);
-      }),
-    }));
+    let injected = false;
+    const updateSpy = vi.spyOn(actualTaskStore, 'updateCogSeedTask').mockImplementation(async (userId: string, taskId: string, mutate: any) => {
+      const current = await actualTaskStore.readCogSeedTask(userId, taskId);
+      if (!current) throw new Error('CogSeed task not found');
+      const next = await mutate(current);
+      if (failDeliveredWrite && next.resultDeliveryState === 'delivered') {
+        failDeliveredWrite = false;
+        injected = true;
+        throw new Error('delivered task write interrupted');
+      }
+      return originalUpdate(userId, taskId, () => next);
+    });
 
     try {
       const visibleEventIds = new Set<string>();
@@ -763,13 +827,14 @@ describe('CogSeed Runtime controller', () => {
         });
       });
 
+      expect(injected).toBe(true);
       await expect(controller.retryCogSeedResultDelivery(USER, task.taskId)).resolves.toMatchObject({
         resultDeliveryState: 'delivered',
       });
       expect(projectTaskEvent.mock.calls.filter(([input]) => input.event.type === 'task.completed')).toHaveLength(2);
       expect(visibleResults).toEqual(['one idempotent result']);
     } finally {
-      vi.doUnmock(taskStorePath);
+      updateSpy.mockRestore();
     }
   });
 
@@ -938,30 +1003,21 @@ describe('CogSeed Runtime controller', () => {
   });
 
   it('records ontology usage for a completed local CLI task', async () => {
-    const { commitOntologyCommand } = await import('../../../../src/main/features/cognition/ontology/service');
-    const action = (recordId: string, record: Record<string, unknown>) => ({
-      intent: 'create', recordId, record, sourceLabel: '用户确认',
+    const { createOntologyMd, mutateOntologyMd } = await import('../../../../src/main/features/cognition/ontology-md/store');
+    const { mdCitationMarker, safeMdReadRefId } = await import('../../../../src/main/features/cognition/ontology-md/ref-id');
+    await createOntologyMd(USER, { id: 'personal', title: '甲项目', scope: 'personal', access: 'task' });
+    const doc = await mutateOntologyMd(USER, 'personal', {
+      kind: 'upsertRule',
+      title: '评审负责人',
+      body: '评审负责人是王工',
     });
-    await commitOntologyCommand(USER, {
-      commandId: 'cli-usage-seed',
-      expectedRevision: 0,
-      actions: [
-        action('cli-module', { kind: 'module', name: '甲项目', description: '', scope: { kind: 'personal' } }),
-        action('cli-person-type', { kind: 'definition', moduleId: 'cli-module', name: '人员', description: '',
-          definitionKind: 'type', subjectTypes: [], objectTypes: [], valueType: 'entity', cardinality: 'many', cardinalityAnchor: 'subject' }),
-        action('cli-owner-def', { kind: 'definition', moduleId: 'cli-module', name: '负责人', description: '',
-          definitionKind: 'attribute', subjectTypes: ['cli-person-type'], objectTypes: [], valueType: 'text', cardinality: 'one', cardinalityAnchor: 'subject' }),
-        action('cli-person', { kind: 'entity', moduleId: 'cli-module', typeId: 'cli-person-type', name: '王工',
-          description: '', aliases: [], identityStatus: 'confirmed' }),
-        action('cli-fact', { kind: 'assertion', moduleId: 'cli-module', subjectId: 'cli-person', definitionId: 'cli-owner-def',
-          object: { kind: 'literal', valueType: 'text', value: '评审负责人是王工' },
-          validity: { from: '2026-01-01', until: null, precision: 'day', timezone: 'Asia/Shanghai' } }),
-      ],
-    });
+    const rule = doc.parsed.rules.find((r) => r.title === '评审负责人')!;
+    const recordId = safeMdReadRefId('rule', 'personal', rule.title, rule.anchorId);
+    const version = doc.parsed.meta.version;
     const localCliAdapter = {
       async *run(input: any) {
         yield { type: 'result', request_id: input.requestId, runtime_session_id: input.runtimeSessionId,
-          status: 'completed', text: '完成 [[ontology:cli-module/cli-fact@1]]' };
+          status: 'completed', text: `完成 ${mdCitationMarker('personal', recordId, version)}` };
       },
     };
     const { createCogSeedRuntimeController } = await import('../../../../src/main/features/cogseed_backend/runtime-controller');
@@ -979,10 +1035,10 @@ describe('CogSeed Runtime controller', () => {
     await eventually(async () => {
       await expect(tasks.readCogSeedTask(USER, task.taskId)).resolves.toMatchObject({ status: 'completed' });
     });
-    const { listOntologyUsageReceipts } = await import('../../../../src/main/features/cognition/ontology/usage-receipt');
+    const { listOntologyUsageReceipts } = await import('../../../../src/main/features/cognition/ontology-shared/usage-receipt');
     await eventually(async () => {
       expect(await listOntologyUsageReceipts(USER, task.taskId)).toEqual([
-        expect.objectContaining({ recordId: 'cli-fact', recordVersion: 1 }),
+        expect.objectContaining({ recordId, recordVersion: version }),
       ]);
     });
   });
@@ -1242,11 +1298,15 @@ describe('CogSeed Runtime controller', () => {
 
     expect(first.status).toBe('running');
     expect(duplicate.taskId).toBe(first.taskId);
+    // The consumer is deferred with setImmediate; observe the real first start
+    // before asserting its exact input, then verify the single terminal state.
+    await eventually(() => expect(runtime.inputs).toHaveLength(1));
     expect(runtime.inputs).toEqual([expect.objectContaining({
       task: 'Read the file.',
       agent_id: 'agent-controller',
       model_profile: 'openai-compatible:cogseed',
     })]);
+    await eventually(async () => expect(await tasks.readCogSeedTask(USER, first.taskId)).toMatchObject({ status: 'completed' }));
     await expect(controller.startCogSeedTask(USER, {
       requestId: 'req-controller',
       task: 'This must not execute again.',
@@ -1783,6 +1843,7 @@ describe('CogSeed Runtime controller', () => {
     })).rejects.toThrow(/payload conflict/i);
     expect(runtime.inputs).toHaveLength(2);
     const persisted = await tasks.readCogSeedTask(USER, original.taskId);
+    expect(persisted?.resumeRequestIds).toEqual(['req-resume']);
     expect(persisted?.lastResumeRequestFingerprint).toMatch(/^[a-f0-9]{64}$/);
     expect(JSON.stringify(persisted)).not.toContain('Continue from the persisted runtime state.');
   });
@@ -1827,7 +1888,43 @@ describe('CogSeed Runtime controller', () => {
     await eventually(async () => expect(await tasks.readCogSeedTask(USER, task.taskId)).toMatchObject({ status: 'completed' }));
   });
 
-  it('aborts a resumed executor that registers while cancellation is waiting for the task lock', async () => {
+  it('converges to cancellation when cancel persists before a reserved launch', async () => {
+    let runs = 0;
+    const runtime: CogSeedAgentRuntimeFacade = {
+      async *run() {
+        runs += 1;
+        if (runs === 1) throw new Error('first executor disappeared');
+        yield { type: 'error', request_id: 'unexpected', runtime_session_id: 'unexpected', status: 'cancelled', error: 'cancelled' };
+      },
+      async shutdown() {},
+    };
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const { createCogSeedRuntimeController } = await import('../../../../src/main/features/cogseed_backend/runtime-controller');
+    const tasks = await import('../../../../src/main/features/cogseed_backend/task-store');
+    const controller = trackController(createCogSeedRuntimeController({
+      runtime,
+      beforeResumeLaunch: async () => { entered.resolve(); await release.promise; },
+    }));
+    const task = await controller.startCogSeedTask(USER, {
+      requestId: 'req-cancel-before-reserved-launch',
+      task: 'Cancel before the reserved launch.',
+    });
+    await eventually(async () => expect(await tasks.readCogSeedTask(USER, task.taskId)).toMatchObject({ status: 'recoverable' }));
+    const resuming = controller.resumeCogSeedTask(USER, task.taskId, {
+      requestId: 'req-cancel-before-reserved-launch-resume',
+      continuation: 'This launch must observe the persisted cancellation.',
+    });
+    await entered.promise;
+    const cancelling = controller.cancelCogSeedTask(USER, task.taskId);
+    await expect(cancelling).resolves.toMatchObject({ status: 'cancelled' });
+    release.resolve();
+    await expect(resuming).resolves.toMatchObject({ status: 'cancelled' });
+    expect(runs).toBe(1);
+    await expect(controller.runtimeStatus()).resolves.toMatchObject({ activeTaskCount: 0, activeTaskIds: [] });
+  });
+
+  it('aborts a resumed executor registered before cancellation', async () => {
     let runs = 0;
     let resumedSignal: AbortSignal | null = null;
     const runtime: CogSeedAgentRuntimeFacade = {
@@ -1837,40 +1934,61 @@ describe('CogSeed Runtime controller', () => {
         resumedSignal = options?.signal ?? null;
         await new Promise<void>((resolve) => resumedSignal?.addEventListener('abort', () => resolve(), { once: true }));
         yield {
-          type: 'error',
-          request_id: input.request_id,
-          runtime_session_id: input.runtime_session_id,
-          status: 'cancelled',
-          error: 'cancelled',
+          type: 'error', request_id: input.request_id, runtime_session_id: input.runtime_session_id,
+          status: 'cancelled', error: 'cancelled',
         };
       },
       async shutdown() {},
     };
-    const locks = await import('../../../../src/main/util/locks');
     const { createCogSeedRuntimeController } = await import('../../../../src/main/features/cogseed_backend/runtime-controller');
     const tasks = await import('../../../../src/main/features/cogseed_backend/task-store');
-    const controller = createCogSeedRuntimeController({ runtime });
+    const controller = trackController(createCogSeedRuntimeController({ runtime }));
     const task = await controller.startCogSeedTask(USER, {
-      requestId: 'req-resume-cancel-registration-source',
-      task: 'Resume into a waiting cancellation.',
+      requestId: 'req-resume-then-cancel-source',
+      task: 'Resume then cancel after registration.',
     });
     await eventually(async () => expect(await tasks.readCogSeedTask(USER, task.taskId)).toMatchObject({ status: 'recoverable' }));
-    const release = await locks.fileEditLock(`cogseed-runtime-operation:${USER}:${task.taskId}`).acquire();
-    const resuming = controller.resumeCogSeedTask(USER, task.taskId, {
-      requestId: 'req-resume-cancel-registration',
-      continuation: 'Register one resumed executor.',
-    });
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    const cancelling = controller.cancelCogSeedTask(USER, task.taskId);
-    release();
-
-    await expect(resuming).resolves.toMatchObject({ status: 'running' });
-    await expect(cancelling).resolves.toMatchObject({ status: 'cancelled' });
+    await expect(controller.resumeCogSeedTask(USER, task.taskId, {
+      requestId: 'req-resume-then-cancel',
+      continuation: 'Register the resumed executor.',
+    })).resolves.toMatchObject({ status: 'running' });
+    await eventually(() => expect(resumedSignal).not.toBeNull());
+    await expect(controller.cancelCogSeedTask(USER, task.taskId)).resolves.toMatchObject({ status: 'cancelled' });
     await eventually(async () => {
       expect(resumedSignal?.aborted).toBe(true);
       await expect(controller.runtimeStatus()).resolves.toMatchObject({ activeTaskCount: 0, activeTaskIds: [] });
     });
     expect(runs).toBe(2);
+  });
+
+  it.each(['retry', 'resume'])('reserves %s before its first asynchronous source read', async first => {
+    const tasks = await import('../../../../src/main/features/cogseed_backend/task-store');
+    const { createCogSeedRuntimeController } = await import('../../../../src/main/features/cogseed_backend/runtime-controller');
+    const controller = trackController(createCogSeedRuntimeController({ runtime: runtimeFrom([]) }));
+    const taskId = 'cogseed-task-delayed-source';
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const original = tasks.readCogSeedTask;
+    const read = vi.spyOn(tasks, 'readCogSeedTask').mockImplementationOnce(async (...args) => {
+      entered.resolve();
+      await release.promise;
+      return original(...args);
+    });
+    const retry = () => controller.retryCogSeedTask(USER, taskId, 'req-first-retry');
+    const resume = () => controller.resumeCogSeedTask(USER, taskId, {
+      requestId: 'req-first-resume', continuation: 'Continue the original task',
+    });
+    const winning = (first === 'retry' ? retry : resume)().catch(error => error);
+    try {
+      await settleWithin(entered.promise);
+      await expect((first === 'retry' ? resume : retry)()).rejects.toThrow(/operation.*progress/i);
+      expect(read).toHaveBeenCalledTimes(1);
+    } finally {
+      release.resolve();
+      await winning;
+      read.mockRestore();
+    }
+    await expect(retry()).rejects.toThrow(/task not found/i);
   });
 
   it('does not resume a source task after retry has claimed a replacement execution', async () => {
@@ -2153,7 +2271,12 @@ describe('CogSeed Runtime controller', () => {
       .map(([input]) => input.event)
       .filter((event) => event.type === 'task.completed');
     expect(completions).toEqual([
-      expect.objectContaining({ payload: { text: 'fresh recovered result' } }),
+      expect.objectContaining({ payload: {
+        text: 'fresh recovered result',
+        // The durable continuation binding is part of the terminal event and
+        // must remain visible; do not narrow the assertion to prose only.
+        continuationRequestId: 'req-stale-terminal-resume',
+      } }),
     ]);
     expect(JSON.stringify(projectTaskEvent.mock.calls)).not.toContain('stale result must be fenced');
     // The retained-result record is removed by the reconciliation that follows
@@ -2684,9 +2807,10 @@ describe('CogSeed Runtime controller', () => {
       import('../../../../src/main/storage'),
       import('../../../../src/main/util/project-layout'),
     ]);
-    const knowledgeId = 'm1-rule';
+    const knowledgeId = hasAuthority
+      ? await createCanonicalRuleRefs('Runtime boundary decision log', 'Canonical rule: keep runtime boundaries explicit before changing them.')
+      : 'md-rule:personal:missing-rule';
     if (hasAuthority) {
-      await createCanonicalRuleRefs(knowledgeId, 'Runtime boundary decision log', 'Canonical rule: keep runtime boundaries explicit before changing them.');
       await refs.addWorkspaceAssetReference(USER, { assetId: knowledgeId, workspaceId: 'workspace-m1', scope: 'review' });
     }
     const preview = await projection.previewContextProjection(USER, {
@@ -2720,7 +2844,7 @@ describe('CogSeed Runtime controller', () => {
         expect(assetItem).toBeDefined();
         expect(assetItem!.content).toContain('Runtime boundary decision log');
         expect(assetItem!.content).toContain('Canonical rule: keep runtime boundaries explicit');
-        expect(assetItem!.content).toContain('m1-rule');
+        expect(assetItem!.content).toContain(knowledgeId);
       } else {
         expect(assetItem).toBeUndefined();
         expect(context.some(item => item.content.includes('Keep runtime boundaries explicit before changing them.'))).toBe(false);
@@ -2747,30 +2871,50 @@ describe('CogSeed Runtime controller', () => {
     });
   });
 
-  it('injects the live Commander-granted asset body into the runtime prompt', async () => {
-    const candidates = await import('../../../../src/main/features/recall/candidate-service');
-    const { createNightlyCandidateFixture } = await import('../../../helpers/nightly-formation-fixture');
-    await createCanonicalRuleRefs('dispatched-rule', 'Implementation report acceptance criteria',
-      'Always include the acceptance criteria in the implementation report.');
-    const runtime = runtimeFrom([
-      { type: 'result', request_id: 'req-dispatched-asset', runtime_session_id: 'mruntime-dispatched-asset', status: 'completed', text: 'done' },
-    ]);
+  it('persists the next task asset version and excludes it after archive and controller restart', async () => {
+    const ruleBody = 'Always include the acceptance criteria in the implementation report.';
+    const assetId = await createCanonicalSkillRef('dispatched-rule', 'Implementation report acceptance criteria', ruleBody);
     const { createCogSeedRuntimeController } = await import('../../../../src/main/features/cogseed_backend/runtime-controller');
-    const controller = trackController(createCogSeedRuntimeController({ runtime }));
+    const { listInjectionReceipts } = await import('../../../../src/main/features/recall/injection-receipt');
+    const { runtimeResultAnchor } = await import('../../../../src/main/features/recall/runtime-result-content');
+    const { readCogSeedTask } = await import('../../../../src/main/features/cogseed_backend/task-store');
+    const { listKnowledgeVersions } = await import('../../../../src/main/features/cognition/knowledge-service');
+    const { setSkillEnabledForUser } = await import('../../../../src/main/features/skills');
 
-    await controller.startCogSeedTask(USER, {
-      requestId: 'req-dispatched-asset',
-      task: 'Prepare the implementation report.',
-      agentId: 'agent-dispatched-asset',
-      abilityAssetIds: ['dispatched-rule'],
-    });
-
-    await eventually(() => {
+    async function launch(requestId: string) {
+      const runtime = runtimeFrom([
+        { type: 'result', request_id: requestId, runtime_session_id: 'fixture', status: 'completed', text: 'Synthetic terminal' },
+      ]);
+      const controller = trackController(createCogSeedRuntimeController({ runtime }));
+      const task = await controller.startCogSeedTask(USER, {
+        requestId, task: 'Prepare the implementation report.', agentId: 'agent-dispatched-asset',
+        abilityAssetIds: [assetId],
+      });
+      await eventually(async () => {
+        expect(await readCogSeedTask(USER, task.taskId)).toMatchObject({ status: 'completed' });
+        expect(runtime.inputs).toHaveLength(1);
+      });
       const context = (runtime.inputs[0] as { context?: Array<{ type: string; content: string }> }).context ?? [];
-      const dispatched = context.find((item) => item.content.includes('<commander-dispatched-assets>'));
-      expect(dispatched).toBeDefined();
-      expect(dispatched!.content).toContain('Always include the acceptance criteria');
-    });
+      return { task, controller, context };
+    }
+    const first = await launch('req-dispatched-asset-active');
+    expect(first.context.find(item => item.content.includes('<commander-dispatched-assets>'))?.content).toContain(ruleBody);
+    const original = await listInjectionReceipts(USER, first.task.taskId);
+    expect(original).toEqual([expect.objectContaining({
+      assetId, assetVersion: '1', taskRunId: first.task.taskId, channel: 'runtime', status: 'injected',
+      messageId: runtimeResultAnchor(first.task.executionId!),
+    })]);
+    await first.controller.shutdown();
+    setSkillEnabledForUser(USER, 'dispatched-rule', false);
+
+    const next = await launch('req-dispatched-asset-archived');
+    expect(next.task.taskId).not.toBe(first.task.taskId);
+    expect(next.context.every(item => !item.content.includes(ruleBody))).toBe(true);
+    expect(await listInjectionReceipts(USER, next.task.taskId)).toEqual([]);
+    expect(await listInjectionReceipts(USER, first.task.taskId)).toEqual(original);
+    expect(await listKnowledgeVersions(USER, assetId)).toContainEqual(expect.objectContaining({
+      version: '1', snapshot: expect.objectContaining({ statement: expect.stringContaining(ruleBody) }),
+    }));
   });
 
   it('passes the selected task workspace as an additional runtime root', async () => {
@@ -3082,6 +3226,131 @@ describe('milestone replay and failure recovery', () => {
       await expect(tasks.readCogSeedTask(USER, task.taskId)).resolves.toMatchObject({ status: 'waiting_user' });
       expect(save).not.toHaveBeenCalled();
       expect(projectTaskEvent.mock.calls.some(args => (args as any)[0].event.type === 'task.failed')).toBe(false);
+    },
+  );
+});
+
+
+describe('DS04 execution lifecycle deferred runtime start', () => {
+  it.each(['pending', 'account-switch-back'] as const)('rechecks %s after queued acceptance before the deferred runtime consumer starts', async reason => {
+    const { createCogSeedRuntimeController } = await import('../../../../src/main/features/cogseed_backend/runtime-controller');
+    const store = await import('../../../../src/main/features/assistant_lifecycle/store');
+    const admission = await import('../../../../src/main/features/assistant_lifecycle/admission');
+    const tasks = await import('../../../../src/main/features/cogseed_backend/task-store');
+    const users = await import('../../../../src/main/features/users');
+    users.activateUser(USER);
+    const requestId = 'req-execution-deferred-pending';
+    const agentId = 'execution-deferred-agent';
+    const runtime = runtimeFrom([{ type: 'result', request_id: requestId, runtime_session_id: 'mruntime-deferred',
+      status: 'completed', text: 'must never execute' }]);
+    const controller = trackController(createCogSeedRuntimeController({ runtime, runtimeHealthWatchdog: false,
+      projectTaskEvent: async () => undefined }));
+    let deferred!: () => void;
+    const immediate = vi.spyOn(globalThis, 'setImmediate').mockImplementation(((callback: () => void) => {
+      deferred = callback;
+      return {} as NodeJS.Immediate;
+    }) as typeof setImmediate);
+    try {
+      const task = await controller.startCogSeedTask(USER, { requestId, agentId,
+        task: 'synthetic deferred execution', workingDir: tmpDir });
+      immediate.mockRestore();
+      expect(task.status).toBe('running');
+      expect(deferred).toBeTypeOf('function');
+      if (reason === 'pending') await admission.withAssistantLifecycleGateLock(USER, agentId, () => store.writeAssistantLifecycleGate(USER, {
+        schemaVersion: 1, ownerId: USER, agentId, state: 'deletion_pending', revision: 'e'.repeat(64),
+        operationId: 'op-execution-deferred', updatedAt: new Date().toISOString(),
+      }));
+      if (reason === 'account-switch-back') { users.activateUser('execution-other-user'); users.activateUser(USER); }
+      deferred();
+      await controller.waitForTaskTurn(USER, task.taskId);
+      expect(runtime.inputs).toEqual([]);
+      expect((await tasks.readCogSeedTask(USER, task.taskId))?.status).not.toBe('running');
+      expect(controller.hasActiveWork()).toBe(false);
+    } finally {
+      immediate.mockRestore();
+      await store.clearAssistantLifecycleGate(USER, agentId);
+    }
+  });
+});
+
+
+describe('DS04 controller final task-read race', () => {
+  it.each(['account-switch-back', 'source-revoked'] as const)(
+    'rejects %s during the last task read before transport factory and iterator kickoff', async reason => {
+      const { createCogSeedRuntimeController } = await import('../../../../src/main/features/cogseed_backend/runtime-controller');
+      const tasks = await import('../../../../src/main/features/cogseed_backend/task-store');
+      const users = await import('../../../../src/main/features/users');
+      const { fileEditLock } = await import('../../../../src/main/util/locks');
+      const factoryInputs: unknown[] = [], iteratorInputs: unknown[] = [];
+      const runtime: CogSeedAgentRuntimeFacade = {
+        run(_uid, input) {
+          factoryInputs.push(input);
+          return (async function* (): AsyncGenerator<RuntimeEventEnvelope, void, unknown> {
+            iteratorInputs.push(input);
+            yield { type: 'result' as const, request_id: input.request_id,
+              runtime_session_id: input.runtime_session_id, status: 'completed', text: 'forbidden stale execution' };
+          })();
+        },
+        async shutdown() {},
+      };
+      const controller = trackController(createCogSeedRuntimeController({ runtime, runtimeHealthWatchdog: false,
+        projectTaskEvent: async () => undefined }));
+      let sourceCurrent = true, deferred!: () => void;
+      let releaseRead!: () => void, enteredRead!: () => void;
+      const readGate = new Promise<void>(resolve => { releaseRead = resolve; });
+      const readEntered = new Promise<void>(resolve => { enteredRead = resolve; });
+      const immediate = vi.spyOn(globalThis, 'setImmediate').mockImplementation(((callback: () => void) => {
+        deferred = callback; return {} as NodeJS.Immediate;
+      }) as typeof setImmediate);
+      let restoreRead = () => {}, restoreOperation = () => {};
+      try {
+        const task = await controller.startCogSeedTask(USER, {
+          requestId: 'req-final-task-read-race', task: 'synthetic final task-read race',
+          agentId: 'final-task-read-agent', workingDir: tmpDir, isCurrent: () => sourceCurrent,
+        });
+        immediate.mockRestore();
+        expect(task.status).toBe('running');
+        expect(deferred).toBeTypeOf('function');
+        expect(factoryInputs).toEqual([]);
+        // Intercept the existing owning task-operation seam after acceptance.
+        // Initial consumer preparation has no such operation; the first read
+        // here is the final persisted-task proof immediately before kickoff.
+        // Read through the real task store first, then suspend its return.
+        const operation = fileEditLock(`cogseed-runtime-operation:${USER}:${task.taskId}`);
+        const exclusive = operation.runExclusive.bind(operation);
+        let insideOperation = false, armed = true, heldReads = 0;
+        const operationSpy = vi.spyOn(operation, 'runExclusive').mockImplementation((worker, priority?: number) =>
+          exclusive(async () => {
+            insideOperation = true;
+            try { return await worker(); } finally { insideOperation = false; }
+          }, priority),
+        );
+        restoreOperation = () => operationSpy.mockRestore();
+        const actualRead = tasks.readCogSeedTask;
+        const readSpy = vi.spyOn(tasks, 'readCogSeedTask').mockImplementation(async (uid, id) => {
+          const stored = await actualRead(uid, id);
+          if (armed && insideOperation && uid === USER && id === task.taskId) {
+            armed = false; heldReads += 1; enteredRead(); await readGate;
+          }
+          return stored;
+        });
+        restoreRead = () => readSpy.mockRestore();
+        deferred();
+        await vi.waitFor(() => expect(heldReads).toBe(1));
+        await readEntered;
+        expect(factoryInputs).toEqual([]); expect(iteratorInputs).toEqual([]);
+        if (reason === 'account-switch-back') {
+          users.activateUser('final-task-read-other-user'); users.activateUser(USER);
+        } else sourceCurrent = false;
+        releaseRead();
+        await controller.waitForTaskTurn(USER, task.taskId);
+        expect(factoryInputs).toEqual([]);
+        expect(iteratorInputs).toEqual([]);
+        expect((await actualRead(USER, task.taskId))?.status).toBe('recoverable');
+        expect(controller.hasActiveWork()).toBe(false);
+      } finally {
+        releaseRead(); immediate.mockRestore(); restoreRead(); restoreOperation();
+      }
     },
   );
 });

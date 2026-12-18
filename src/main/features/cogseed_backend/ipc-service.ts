@@ -3,9 +3,12 @@ import {
   subscribeCogSeedDashboardChanges,
   type CogSeedDashboardChange,
 } from './event-store';
+import { archiveSummary, type ArchiveStatus } from '../kb_task_archive_receipts';
+import { captureSessionAccountGuard } from '../session-account';
+import { acknowledgeTaskReview, reviewSummary, type ReviewOutcome } from './task-review';
 import { archiveCogSeedTask, markCogSeedTaskRecoverable, retryCogSeedTask, transitionCogSeedTask } from './lifecycle';
 import type { CogSeedRuntimeController, ResumeCogSeedTaskInput, StartCogSeedTaskInput } from './runtime-controller';
-import { assertCogSeedAgentId, assertCogSeedConnectorId, assertCogSeedKbSourceId, assertCogSeedRequestId, assertCogSeedSessionId, assertCogSeedTaskId, assertCogSeedUserId } from './paths';
+import { assertCogSeedAgentId, assertCogSeedConnectorId, assertCogSeedConversationId, assertCogSeedKbSourceId, assertCogSeedRequestId, assertCogSeedSessionId, assertCogSeedTaskId, assertCogSeedUserId } from './paths';
 import { listCogSeedConnectors } from './connector-store';
 import { cogseedConnectorManager } from './connector-manager';
 import { cogseedKbManager } from './cogseed-kb-store';
@@ -13,14 +16,17 @@ import { rewriteQuery } from '../transcript_query_rewrite';
 import { isQueryRewriteEnabled } from '../transcript_glossary';
 import { createLogger } from '../../logger';
 import { getWorkspacePath } from '../user_workspace';
-import { createCogSeedTask, listCogSeedSessions, listCogSeedTasks, purgeCogSeedArchivedTasks, readCogSeedSession, readCogSeedTask, readCogSeedTaskByRequestId } from './task-store';
+import { cogSeedTaskRequestIds, createCogSeedTask, listCogSeedSessions, listCogSeedTasks, purgeCogSeedArchivedTasks, readCogSeedSession, readCogSeedTask, readCogSeedTaskByRequestId } from './task-store';
+import { deriveDeliveryState, deriveExecutionState, deriveRecoveryAdvice, deriveSnapshotPresentation, deriveWaitingFor, isRetrySafe, selectCurrentBusinessTask } from '../task-presentation';
 import { readCogSeedCoordination } from './coordinator';
 import { cogseedCollaborationStore } from './collaboration-store-adapter';
 import { resolveCogSeedSessionIdentity } from './actor-session-facade';
-import { computeCogSeedBoardGroupProgress } from './board-group-status';
+import { computeCogSeedBoardGroupProgress, groupTaskUncertain, readTaskProjectionContext, type RendererTaskStatus, type TaskProjectionContext } from './board-group-status';
 import type { CollaborationEvent, SharedTaskContext, WorkflowRun } from '../collaboration_control/types';
 import type { CollaborationScope } from '../collaboration_control/ports';
 import type { CogSeedSessionRecord, CogSeedTaskEvent, CogSeedTaskRecord, CogSeedTaskStatus } from './types';
+import type { NativeRuntimeSessionRecord, NativeRuntimeTurnRecord } from '../cogseed_runtime/kernel/session-store';
+import { isToolExecutionUnconfirmed } from '../tool-execution-contract';
 import { t } from '../../i18n';
 import {
   buildCogSeedAgentRuntimeContext,
@@ -41,7 +47,10 @@ import {
 } from './agent-registry-projection';
 import { cogSeedRequestFingerprint } from './request-fingerprint';
 import { safeId } from '../../storage';
-import { spaceWorkspaceDir } from '../../paths';
+import { getOrCreateDeviceId } from '../../util/device_identity';
+import { cogseedRuntimeSessionToolResultsDir, spaceWorkspaceDir } from '../../paths';
+import { resolveToolResultRef } from '../../util/tool-result-ref';
+import { publishedOutputSnapshotPath } from './published-output-snapshots';
 
 // 检索/任务等后端 IPC 的统一日志（与既有模块同一套 createLogger）
 const log = createLogger('cogseed-backend');
@@ -51,7 +60,7 @@ const MAX_PROFILE_ID_CHARS = 300;
 const MAX_CONTEXT_ITEMS = 100;
 const MAX_ATTACHMENT_ITEMS = 100;
 
-interface CogSeedIpcController extends Pick<CogSeedRuntimeController, 'startCogSeedTask' | 'startPlannedCogSeedTask' | 'cancelCogSeedTask' | 'retryCogSeedTask' | 'resumeCogSeedTask' | 'retryCogSeedResultDelivery' | 'runtimeStatus' | 'restartRuntime' | 'recoverOrphanedTasks'> {}
+interface CogSeedIpcController extends Pick<CogSeedRuntimeController, 'startCogSeedTask' | 'startPlannedCogSeedTask' | 'cancelCogSeedTask' | 'steerCogSeedTask' | 'steerStatus' | 'retryCogSeedTask' | 'resumeCogSeedTask' | 'retryCogSeedResultDelivery' | 'runtimeStatus' | 'restartRuntime' | 'recoverOrphanedTasks'> {}
 
 async function resolveCogSeedRuntimeController(deps: CogSeedIpcServiceDeps): Promise<CogSeedIpcController> {
   return deps.controller ?? (await import('./runtime-controller')).cogseedRuntimeController;
@@ -100,7 +109,7 @@ export interface CogSeedIpcServiceDeps {
     spaceId: string;
   }>;
   resolveConversationWorkspace?: (userId: string, conversationId: string) => Promise<string>;
-  abortGroupChat?: (userId: string, conversationId: string) => Promise<unknown>;
+  abortGroupChat?: (userId: string, conversationId: string, runId: string) => Promise<unknown>;
   retryGroupChat?: (input: { userId: string; cid: string; failedMessageId: string; visibleText: string; requestId: string }) => Promise<{ ok: boolean; error?: string }>;
   worktreeManager?: Pick<typeof cogseedWorktreeManager, 'resolve' | 'list' | 'create' | 'remove'>;
   listAgentRegistry?: (userId: string) => Promise<CogSeedRendererAgentRegistryProjection>;
@@ -119,7 +128,7 @@ export interface CogSeedTaskRetryInput {
 }
 
 
-export type CogSeedRendererTaskAction = 'start' | 'retry' | 'skip' | 'resume' | 'recover-result' | 'abort' | 'archive';
+export type CogSeedRendererTaskAction = 'start' | 'retry' | 'skip' | 'resume' | 'recover-result' | 'abort' | 'archive' | 'acknowledge-review' | 'retry-archive';
 export type CogSeedRendererCollaborationAction = 'retry-step' | 'skip-step' | 'approve-gate' | 'reject-gate' | 'dismiss-conflict';
 
 export type CogSeedRendererTitleKey =
@@ -156,7 +165,7 @@ export interface CogSeedRendererSessionSummary {
   activeTaskCount: number;
   /** Tasks waiting for the human: not executing, so never counted as active. */
   waitingTaskCount: number;
-  latestStatus: CogSeedTaskStatus | 'idle';
+  latestStatus: RendererTaskStatus | 'idle';
   hasRecovery: boolean;
   executionId?: string;
   runtimeKind?: string;
@@ -185,7 +194,7 @@ export interface CogSeedRendererBoardGroup {
   parentTaskId: string;
   title: string;
   titleKey: CogSeedRendererTitleKey;
-  status: CogSeedTaskStatus;
+  status: RendererTaskStatus;
   updatedAt: string;
   progress: {
     total: number;
@@ -212,19 +221,25 @@ export interface CogSeedRendererDiagnostics {
   activeTaskCount: number;
   attentionTaskCount: number;
   sourceCounts: Record<CogSeedRendererTaskSummary['sourceKind'], number>;
-  statusCounts: Partial<Record<CogSeedTaskStatus, number>>;
+  statusCounts: Partial<Record<RendererTaskStatus, number>>;
   errorCodes: Array<{ code: string; count: number }>;
   runtime: { activeTaskCount: number; stateMatchesProjection: boolean };
   coverage: { liveInvalidation: true; payloadRedaction: true; manualRefresh: true };
 }
 
 export interface CogSeedRendererTaskSummary {
+  libraryArchive?: ArchiveStatus;
+  reviewStatus?: CogSeedTaskRecord['reviewStatus'];
+  reviewReason?: import('../../../shared/task-review').TaskReviewReason;
+  reviewReasons?: CogSeedTaskRecord['reviewReasons'];
+  reviewVersion?: number;
+  canAcknowledgeReview?: boolean;
   taskId: string;
   sessionId: string;
   requestId: string;
   parentTaskId?: string;
   coordinationId?: string;
-  status: CogSeedTaskStatus;
+  status: RendererTaskStatus;
   title: string;
   titleKey: CogSeedRendererTitleKey;
   createdAt: string;
@@ -233,16 +248,114 @@ export interface CogSeedRendererTaskSummary {
   executionKind?: CogSeedTaskRecord['executionKind'];
   agentId?: string;
   conversationId?: string;
+  spaceId?: string;
   executionId?: string;
   runtimeKind?: string;
   conversationMode: CogSeedRendererConversationMode;
   participantCount: number;
   resumable: boolean;
   resultDeliveryState: CogSeedRendererResultDeliveryState;
+  executionState: import('../task-presentation').TaskExecutionState | 'awaiting_reconciliation';
+  waitingFor?: import('../task-presentation').TaskWaitingFor;
+  recovery?: import('../task-presentation').TaskRecoveryAdvice;
   worktreeName?: string;
   sourceKind: 'cogseed' | 'agent' | 'local-cli' | 'p3394-gateway' | 'agent-conversation' | 'group-chat';
   skillVersionPinStatus?: 'pinned' | 'unpinned';
   actions: CogSeedRendererActionSet;
+}
+
+/** 任务执行证据（P0-A4）。
+ *
+ * 浏览器动作与 `publish_outputs` 的逐文件回执都不在任务记录上：它们只存在于
+ * 该任务 runtime session 的工具调用记录里。任务记录上只有 host 校验过的
+ * milestone 回执，所以证据必须按任务懒读，不能从任务行推断。 */
+export interface CogSeedTaskEvidence {
+  taskId: string;
+  /** 真正打开过的公开页面（仅接受 publicUrl 语义下的 http/https）。 */
+  pages: Array<{ url: string; at: string }>;
+  /** 观察/截图证据；只有落了文件的才有 path。 */
+  snapshots: Array<{ at: string; kind: 'screenshot' | 'snapshot'; path?: string; exists?: boolean }>;
+  /** publish_outputs 的逐文件结果（added/skipped/failed/not_written/...）。 */
+  publishes: Array<{ path: string; status: string; reason?: string; snapshotVersion?: string }>;
+  /** 这条任务上的 P3394 委派（如果有）：对端、状态与协议任务号。 */
+  delegation?: {
+    peerId: string;
+    state: string;
+    protocolTaskId: string;
+    transportStatus?: import('../p3394_bridge/outbound-outbox').P3394OutboxStatus;
+  };
+  /** 这次任务真的带入过的认知资产（来自注入回执，含实际版本）。
+   *  工作台据此提供「用于此 Bot 的同类任务」——用户确认的版本就是这次跑的版本。 */
+  assets: Array<{ assetId: string; assetVersion: string; channel?: string }>;
+  /** runtime session 不可读时的原因；此时上面三项为空而不是"没有证据"。 */
+  unavailable?: string;
+}
+
+/** 会话级任务投影（个人 Bot 工作台，P0-A3）。
+ *
+ * 与 Run Center 读同一份任务记录，只按 `conversationId` 收窄，并补上执行设备
+ * 与已交付产物：设备取任务受理时写入的机器标识，缺失就报未知——绝不把"今天
+ * 这台机器"当成历史任务的执行设备。产物只认 host 校验过的文件回执。 */
+export interface CogSeedConversationTaskOutput {
+  name: string;
+  /** Milestone version, when the host recorded one. */
+  version?: string;
+  receiptRef: string;
+  realPath?: string;
+  snapshotPath?: string;
+  workspaceVersion?: true;
+  /** Read-only collection receipt; independent of snapshot readability. */
+  collection?: { status: string; reason?: string };
+}
+
+export interface CogSeedConversationTaskView {
+  taskId: string;
+  /** Derived only from visible same-owner, same-conversation parent links. */
+  rootTaskId: string;
+  /** Optional validated join to an existing execution receipt; never synthesized. */
+  executionId?: string;
+  parentTaskId?: string;
+  /** Missing, archived and unauthorized parents all have the same semantics. */
+  parentUnavailable?: true;
+  status: RendererTaskStatus;
+  title: string;
+  titleKey: CogSeedRendererTitleKey;
+  createdAt: string;
+  updatedAt: string;
+  agentId?: string;
+  conversationId: string;
+  sessionId: string;
+  executionKind?: CogSeedTaskRecord['executionKind'];
+  sourceKind: CogSeedRendererTaskSummary['sourceKind'];
+  resumable: boolean;
+  resultDeliveryState: CogSeedRendererResultDeliveryState;
+  executionState: import('../task-presentation').TaskExecutionState | 'awaiting_reconciliation';
+  waitingFor?: import('../task-presentation').TaskWaitingFor;
+  recovery?: import('../task-presentation').TaskRecoveryAdvice;
+  errorCode?: string;
+  /** 受理任务的机器标识；缺失表示旧记录未记录执行设备。 */
+  deviceId?: string;
+  /** true 仅当 `deviceId` 等于当前机器的标识；缺失时为 undefined。 */
+  deviceIsCurrent?: boolean;
+  outputs: CogSeedConversationTaskOutput[];
+  publication?: {
+    status: 'published' | 'partial' | 'failed' | 'unavailable';
+    requested?: number;
+    delivered: number;
+  };
+  actions: CogSeedRendererActionSet;
+}
+
+export interface CogSeedRendererConversationTasksProjection {
+  conversationId: string;
+  /** Compatibility flat rows for the selected root page, newest first. */
+  tasks: CogSeedConversationTaskView[];
+  roots: Array<CogSeedConversationTaskView & {
+    /** Bounded descendants in parent-before-child order, not a second store. */
+    children: CogSeedConversationTaskView[];
+    childrenTruncated: boolean;
+  }>;
+  nextRootOffset?: number;
 }
 
 export interface CogSeedRendererActorSummary {
@@ -251,7 +364,7 @@ export interface CogSeedRendererActorSummary {
   displayName?: string;
   sessionId: string;
   taskId?: string;
-  status: CogSeedTaskStatus | 'idle';
+  status: RendererTaskStatus | 'idle';
 }
 
 export interface CogSeedRendererTimelineEvent {
@@ -334,6 +447,7 @@ export interface CogSeedRendererCollaborationActivity {
 }
 
 export interface CogSeedRendererCollaborationSnapshot {
+  reviewOutcome?: ReviewOutcome;
   schemaVersion: 1;
   sessionId: string;
   updatedAt: string;
@@ -355,6 +469,17 @@ export interface CogSeedRendererCollaborationSnapshot {
   lastProgress?: CogSeedRendererProgressSnapshot;
   /** R-04 / R-10：与失败原因相互独立的"恢复类别"（安全 key，不含原始错误文本）。 */
   recoveryAdvice?: CogSeedRendererRecoveryAdvice;
+  /** DS-03: execution/delivery/wait/recovery presentation of the selected task. */
+  presentation: {
+    executionState: import('../task-presentation').TaskExecutionState | 'awaiting_reconciliation';
+    presentedState: import('../task-presentation').TaskPresentedExecutionState | 'awaiting_reconciliation';
+    deliveryState: import('../task-presentation').TaskDeliveryState;
+    blockedBy?: 'gate' | 'step' | 'conflict';
+    waitingFor?: import('../task-presentation').TaskWaitingFor;
+    recovery: import('../task-presentation').TaskRecoveryAdvice;
+    rootDeliveryConfirmed: boolean;
+    substepsCompletedWithoutRootDelivery: boolean;
+  };
   actions: CogSeedRendererActionSet;
 }
 
@@ -609,7 +734,7 @@ import {
 
 const TERMINAL_TASK_STATUSES = new Set<CogSeedTaskStatus>(COGSEED_TERMINAL_TASK_STATUSES);
 const ACTIVE_TASK_STATUSES = new Set<CogSeedTaskStatus>(COGSEED_ACTIVE_TASK_STATUSES);
-const ATTENTION_TASK_STATUSES = new Set<CogSeedTaskStatus>(COGSEED_ATTENTION_TASK_STATUSES);
+const ATTENTION_TASK_STATUSES = new Set<RendererTaskStatus>([...COGSEED_ATTENTION_TASK_STATUSES, 'awaiting_reconciliation']);
 
 function rendererSafeIdentifier(value: unknown, max = 120): string {
   const text = typeof value === 'string' ? value.trim() : '';
@@ -617,11 +742,9 @@ function rendererSafeIdentifier(value: unknown, max = 120): string {
   return text && /^[A-Za-z0-9_.:-]+$/.test(text) ? text : '';
 }
 
-type ConversationAgentCountById = ReadonlyMap<string, number>;
-
 function rendererTaskTitle(
   task: Partial<Pick<CogSeedTaskRecord, 'executionKind' | 'conversationId' | 'groupChatTurnId' | 'groupChatActorKind'>>,
-  conversationAgentCounts?: ConversationAgentCountById,
+  context?: TaskProjectionContext,
 ): {
   title: string;
   titleKey: CogSeedRendererTitleKey;
@@ -631,7 +754,7 @@ function rendererTaskTitle(
   }
   if (task.executionKind === 'group-chat') {
     if (!task.groupChatTurnId) {
-      if (task.conversationId && (conversationAgentCounts?.get(task.conversationId) ?? 0) <= 1) {
+      if (task.conversationId && (context?.counts.get(task.conversationId) ?? 0) <= 1) {
         return { title: 'Agent conversation', titleKey: 'run_center.task_kind_agent_conversation' };
       }
       return { title: 'Group Chat run', titleKey: 'run_center.task_kind_group_chat' };
@@ -649,14 +772,104 @@ function rendererTaskTitle(
 
 function rendererSessionTitle(
   tasks: CogSeedTaskRecord[],
-  conversationAgentCounts?: ConversationAgentCountById,
+  context?: TaskProjectionContext,
 ): ReturnType<typeof rendererTaskTitle> {
   const groupChatRun = tasks.find((task) => task.executionKind === 'group-chat' && !task.groupChatTurnId);
   const latest = [...tasks].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
-  return rendererTaskTitle(groupChatRun ?? latest ?? {}, conversationAgentCounts);
+  return rendererTaskTitle(groupChatRun ?? latest ?? {}, context);
 }
 
-function taskActions(task: Pick<CogSeedTaskRecord, 'status' | 'executionKind' | 'conversationId' | 'groupChatMessageId' | 'resultDeliveryState' | 'archivedAt'>, hasWorkflowStep = false): CogSeedRendererActionSet {
+function parseRuntimePublishReceipt(content: unknown): {
+  requested: unknown;
+  entries: CogSeedTaskEvidence['publishes'];
+} | undefined {
+  if (typeof content !== 'string') return undefined;
+  try {
+    const parsed = JSON.parse(content);
+    if (!Array.isArray(parsed?.results)) return undefined;
+    const entries: CogSeedTaskEvidence['publishes'] = [];
+    for (const entry of parsed.results) {
+      if (typeof entry?.path !== 'string' || !entry.path || typeof entry.status !== 'string' || !entry.status) continue;
+      entries.push({
+        path: entry.path,
+        status: entry.status,
+        ...(typeof entry.reason === 'string' && entry.reason ? { reason: entry.reason } : {}),
+        ...(typeof entry.snapshotVersion === 'string' && /^[a-f0-9]{64}$/.test(entry.snapshotVersion)
+          ? { snapshotVersion: entry.snapshotVersion } : {}),
+      });
+    }
+    return { requested: parsed.requested, entries };
+  } catch {
+    return undefined;
+  }
+}
+
+/** An inline receipt may have been spilled by the Runtime result cap. Use the
+ * session-scoped ref from the host-owned tool record and verify its bytes. */
+async function taskPublishReceipt(userId: string, runtimeSessionId: string, result: NonNullable<NativeRuntimeTurnRecord['tool']>['result']) {
+  const inline = parseRuntimePublishReceipt(result.content);
+  if (inline) return inline;
+  const saved = result.persistedOutput;
+  if (!saved?.ref?.startsWith('publish_outputs.') || !saved.sourceVersion) return undefined;
+  const resolved = resolveToolResultRef(cogseedRuntimeSessionToolResultsDir(userId, runtimeSessionId), saved.ref);
+  if (!resolved.ok) return undefined;
+  const maxBytes = 1024 * 1024;
+  try {
+    const file = await fs.promises.open(resolved.path, 'r');
+    try {
+      const size = (await file.stat()).size;
+      if (size > maxBytes) return undefined;
+      const { buffer, bytesRead } = await file.read(Buffer.alloc(size + 1), 0, size + 1, 0);
+      const bytes = buffer.subarray(0, bytesRead);
+      if (bytesRead !== size || createHash('sha256').update(bytes).digest('hex') !== saved.sourceVersion) return undefined;
+      return parseRuntimePublishReceipt(bytes.toString('utf8'));
+    } finally {
+      await file.close();
+    }
+  } catch {
+    return undefined;
+  }
+}
+
+interface TaskPublication {
+  order: number;
+  files: Map<string, CogSeedTaskEvidence['publishes'][number]>;
+  summary: NonNullable<CogSeedConversationTaskView['publication']>;
+}
+
+/** Index once per session. Only requests with durable ownership by the
+ * projected task can contribute, even when many tasks share that session. */
+async function taskPublications(userId: string, runtimeSessionId: string, requestIds: ReadonlySet<string>) {
+  const publications = new Map<string, TaskPublication>();
+  const { readNativeRuntimeSession } = await import('../cogseed_runtime/kernel/session-store');
+  const session = await readNativeRuntimeSession(userId, runtimeSessionId).catch(() => null);
+  if (!session) return null;
+  for (let order = session.records.length - 1; order >= 0; order--) {
+    const record = session.records[order];
+    if (record.type !== 'turn' || record.role !== 'tool' || record.tool?.name !== 'publish_outputs'
+      || !requestIds.has(record.request_id) || publications.has(record.request_id)) continue;
+    const receipt = await taskPublishReceipt(userId, runtimeSessionId, record.tool.result);
+    const files: TaskPublication['files'] = new Map();
+    if (!receipt || record.tool.result.isError || isToolExecutionUnconfirmed(record.tool.result.execution)) {
+      publications.set(record.request_id, { order, files, summary: { status: 'unavailable', delivered: 0 } });
+      continue;
+    }
+    for (const entry of receipt.entries) {
+      if (!path.isAbsolute(entry.path)) continue;
+      if (entry.snapshotVersion || entry.status === 'added'
+        || (entry.status === 'skipped' && (!entry.reason || entry.reason === 'exists' || entry.reason === 'not_indexable'))) {
+        files.set(path.normalize(entry.path), entry);
+      }
+    }
+    const requested = Number.isSafeInteger(receipt.requested) && Number(receipt.requested) >= 0
+      ? Number(receipt.requested) : receipt.entries.length;
+    const status = files.size === requested ? 'published' : files.size ? 'partial' : 'failed';
+    publications.set(record.request_id, { order, files, summary: { status, requested, delivered: files.size } });
+  }
+  return publications;
+}
+
+function taskActions(task: Pick<CogSeedTaskRecord, 'status' | 'executionKind' | 'conversationId' | 'groupChatMessageId' | 'resultDeliveryState' | 'archivedAt' | 'executionStartedAt'>, hasWorkflowStep = false): CogSeedRendererActionSet {
   const { status } = task;
   const archive = (status === 'planned' || status === 'failed' || status === 'completed') && !task.archivedAt
     && task.resultDeliveryState !== 'pending'
@@ -683,13 +896,15 @@ function taskActions(task: Pick<CogSeedTaskRecord, 'status' | 'executionKind' | 
       // A restart leaves Group Chat runs there, and Group Chat cannot resume
       // them, so abort is the user's only way to dismiss the card — see the
       // matching branch in `action()`, which settles the task itself.
-      abort: status === 'created' || status === 'queued' || status === 'running' || status === 'recoverable',
+      abort: status === 'created' || status === 'queued' || status === 'running' || status === 'waiting_user' || status === 'recoverable',
       archive,
     };
   }
   return {
     start: false,
-    retry: status === 'failed',
+    // Only a task whose record proves it never started is retry-safe; a started
+    // unknown outcome must verify the original receipt instead of a blind retry.
+    retry: isRetrySafe(task as Pick<CogSeedTaskRecord, 'status' | 'errorCode'>),
     skip: hasWorkflowStep && !TERMINAL_TASK_STATUSES.has(status),
     resume: status === 'recoverable',
     recoverResult: (task.resultDeliveryState === 'pending-recovery' || task.resultDeliveryState === 'pending')
@@ -711,11 +926,11 @@ export function cogSeedRendererBoardColumn(status: CogSeedTaskStatus, archivedAt
 function taskSummary(
   task: CogSeedTaskRecord,
   hasWorkflowStep = false,
-  conversationAgentCounts?: ConversationAgentCountById,
+  context?: TaskProjectionContext,
 ): CogSeedRendererTaskSummary {
-  const title = rendererTaskTitle(task, conversationAgentCounts);
+  const title = rendererTaskTitle(task, context);
   const participantCount = task.conversationId
-    ? Math.max(0, conversationAgentCounts?.get(task.conversationId) ?? (task.agentId ? 1 : 0))
+    ? Math.max(0, context?.counts.get(task.conversationId) ?? (task.agentId ? 1 : 0))
     : task.agentId ? 1 : 0;
   const conversationMode: CogSeedRendererConversationMode = task.executionKind === 'group-chat'
     ? participantCount > 1 ? 'group' : 'agent'
@@ -725,14 +940,14 @@ function taskSummary(
         ? 'standard'
         : 'legacy';
   const actions = taskActions(task, hasWorkflowStep);
-  const resultDeliveryState: CogSeedRendererResultDeliveryState = task.status === 'planned'
-    ? 'not-applicable'
-    : task.resultDeliveryState
-    ?? (!task.conversationId || !task.agentId
-      ? 'not-applicable'
-      : TERMINAL_TASK_STATUSES.has(task.status)
-        ? 'unknown'
-        : 'pending');
+  const uncertain = context?.awaiting.has(task.taskId);
+  if (uncertain) actions.retry = false;
+  // Missing delivery evidence stays unknown for anything that actually ran; only
+  // a saved plan is contractually not-applicable (never an inferred pending).
+  const resultDeliveryState: CogSeedRendererResultDeliveryState = deriveDeliveryState(task);
+  const executionState = deriveExecutionState(task);
+  const waitingFor = deriveWaitingFor(task);
+  const recovery = deriveRecoveryAdvice(task);
   const sourceKind: CogSeedRendererTaskSummary['sourceKind'] = task.executionKind === 'group-chat'
     ? participantCount <= 1
       ? 'agent-conversation'
@@ -750,7 +965,8 @@ function taskSummary(
     requestId: task.requestId,
     ...(task.parentTaskId ? { parentTaskId: task.parentTaskId } : {}),
     ...(task.coordinationId ? { coordinationId: task.coordinationId } : {}),
-    status: task.status,
+    status: uncertain ? 'awaiting_reconciliation' : task.status,
+    ...reviewSummary(task),
     ...title,
     createdAt: task.createdAt,
     updatedAt: task.updatedAt,
@@ -758,8 +974,11 @@ function taskSummary(
     conversationMode,
     participantCount,
     resumable: actions.resume,
-    resultDeliveryState,
-    ...(rendererSafeIdentifier(task.errorCode) ? { errorCode: rendererSafeIdentifier(task.errorCode) } : {}),
+    resultDeliveryState: uncertain ? 'unknown' : resultDeliveryState,
+    executionState: uncertain ? 'awaiting_reconciliation' : executionState,
+    ...(waitingFor ? { waitingFor } : {}),
+    recovery: uncertain ? { ...recovery, reasonKey: 'run_center.recovery_awaiting_reconciliation' } : recovery,
+    ...(!uncertain && rendererSafeIdentifier(task.errorCode) ? { errorCode: rendererSafeIdentifier(task.errorCode) } : {}),
     ...(task.executionKind ? { executionKind: task.executionKind } : {}),
     ...(rendererSafeIdentifier(task.executionId) ? { executionId: rendererSafeIdentifier(task.executionId) } : {}),
     runtimeKind: task.localCli?.viaP3394Gateway
@@ -769,6 +988,7 @@ function taskSummary(
         : task.executionKind || 'cogseed-native',
     ...(rendererSafeIdentifier(task.agentId) ? { agentId: rendererSafeIdentifier(task.agentId) } : {}),
     ...(rendererSafeIdentifier(task.conversationId, 160) ? { conversationId: rendererSafeIdentifier(task.conversationId, 160) } : {}),
+    ...(rendererSafeIdentifier(task.spaceId, 160) ? { spaceId: rendererSafeIdentifier(task.spaceId, 160) } : {}),
     ...(task.workingDir && /^cogseed-worktree-[A-Za-z0-9._-]+$/.test(path.basename(task.workingDir))
       ? { worktreeName: path.basename(task.workingDir) }
       : {}),
@@ -780,11 +1000,13 @@ function taskSummary(
 function sessionSummary(
   session: CogSeedSessionRecord,
   tasks: CogSeedTaskRecord[],
-  conversationAgentCounts?: ConversationAgentCountById,
+  context?: TaskProjectionContext,
 ): CogSeedRendererSessionSummary {
-  const latest = [...tasks].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
-  const title = rendererSessionTitle(tasks, conversationAgentCounts);
-  const latestSummary = latest ? taskSummary(latest, false, conversationAgentCounts) : null;
+  // A historical `planned` wait must not displace the session's real business root.
+  const latestIndex = selectCurrentBusinessTask(tasks, { currentTaskId: session.activeTaskId });
+  const latest = latestIndex >= 0 ? tasks[latestIndex] : undefined;
+  const title = rendererSessionTitle(tasks, context);
+  const latestSummary = latest ? taskSummary(latest, false, context) : null;
   return {
     sessionId: session.sessionId,
     ...title,
@@ -795,7 +1017,7 @@ function sessionSummary(
     taskCount: tasks.length,
     activeTaskCount: tasks.filter((task) => ACTIVE_TASK_STATUSES.has(task.status)).length,
       waitingTaskCount: tasks.filter((task) => task.status === 'waiting_user').length,
-    latestStatus: latest?.status ?? 'idle',
+    latestStatus: latestSummary?.status ?? 'idle',
     hasRecovery: tasks.some((task) => task.status === 'recoverable'),
     ...(latestSummary?.executionId ? { executionId: latestSummary.executionId } : {}),
     ...(latestSummary?.runtimeKind ? { runtimeKind: latestSummary.runtimeKind } : {}),
@@ -897,15 +1119,17 @@ function recoveryAdviceFor(
   related: CogSeedTaskRecord[],
 ): CogSeedRendererRecoveryAdvice | undefined {
   const recoverable = related.find((task) => task.status === 'recoverable');
-  if (recoverable) return { kind: 'resume', reasonKey: 'run_center.recovery_resume_available', taskId: recoverable.taskId };
+  // Group Chat explicitly rejects Dashboard resume; only the native route owns it.
+  if (recoverable && recoverable.executionKind !== 'group-chat') {
+    return { kind: 'resume', reasonKey: 'run_center.recovery_resume_available', taskId: recoverable.taskId };
+  }
   const degradedChild = related.find((task) => task.taskId !== selected.taskId && ['failed', 'recoverable'].includes(task.status));
   if (degradedChild && selected.status !== 'failed') {
     return { kind: 'inspect', reasonKey: 'run_center.recovery_child_degraded', taskId: degradedChild.taskId };
   }
   const failed = [selected, ...related].find((task) => task.status === 'failed' && task.errorCode);
-  if (failed?.errorCode && TIMEOUT_ERROR_CODES.has(failed.errorCode)) {
-    return { kind: 'retry', reasonKey: 'run_center.recovery_timeout_retry', taskId: failed.taskId };
-  }
+  // A timeout or error text is not proof that a blind retry is safe; only the
+  // explicit pre-execution failure gets a different original entry.
   if (failed?.errorCode === 'model_preflight') {
     return { kind: 'configure-model', reasonKey: 'run_center.recovery_configure_model', taskId: failed.taskId };
   }
@@ -923,12 +1147,21 @@ function normalizeProjectionInput(payload: unknown): { sessionId?: string; taskI
   return { ...(sessionId ? { sessionId } : {}), ...(taskId ? { taskId } : {}) };
 }
 
-function normalizeActionInput(payload: unknown): { action: CogSeedRendererTaskAction; taskId?: string; requestId?: string; reason?: string } {
+function normalizeActionInput(payload: unknown): { archiveRevision?: number; reviewVersion?: number; action: CogSeedRendererTaskAction; taskId?: string; requestId?: string; reason?: string } {
   const raw = asObject(payload);
   const action = boundedString(raw.action, 'action', 20) as CogSeedRendererTaskAction;
-  if (!['start', 'retry', 'skip', 'resume', 'recover-result', 'abort', 'archive'].includes(action)) throw new Error('invalid CogSeed task action');
+  if (!['start', 'retry', 'skip', 'resume', 'recover-result', 'abort', 'archive', 'acknowledge-review', 'retry-archive'].includes(action)) throw new Error('invalid CogSeed task action');
   const taskId = raw.taskId === undefined ? undefined : assertCogSeedTaskId(boundedString(raw.taskId, 'taskId', 120) ?? '');
   const requestId = raw.requestId === undefined ? undefined : assertCogSeedRequestId(boundedString(raw.requestId, 'requestId', 120) ?? '');
+  if (action === 'retry-archive') {
+    if (!Number.isSafeInteger(raw.archiveRevision) || Number(raw.archiveRevision) < 1) throw new Error('archive revision required');
+    return { action, taskId, archiveRevision: Number(raw.archiveRevision) };
+  }
+  if (action === 'acknowledge-review') {
+    if (!requestId || !Number.isSafeInteger(raw.reviewVersion) || Number(raw.reviewVersion) < 1)
+      throw new Error('requestId and reviewVersion required');
+    return { action, taskId, requestId, reviewVersion: Number(raw.reviewVersion) };
+  }
   const reason = boundedString(raw.reason, 'reason', 500, false);
   return { action, ...(taskId ? { taskId } : {}), ...(requestId ? { requestId } : {}), ...(reason ? { reason } : {}) };
 }
@@ -963,12 +1196,15 @@ export function createCogSeedIpcService(deps: CogSeedIpcServiceDeps = {}) {
     ?? (async (userId, spaceId) => (await import('../spaces')).spaceExists(userId, spaceId));
   const readConversationSpaceBinding = deps.readConversationSpaceBinding ?? defaultReadConversationSpaceBinding;
   const resolveConversationWorkspace = deps.resolveConversationWorkspace ?? defaultResolveConversationWorkspace;
-  const abortGroupChat = deps.abortGroupChat ?? (async (userId, conversationId) => (await import('../group_chat')).abort(userId, conversationId));
+  const abortGroupChat = deps.abortGroupChat ?? (async (userId, conversationId, runId) => (
+    (await import('../group_chat')).abort(userId, conversationId, { runId })
+  ));
   const retryGroupChat = deps.retryGroupChat ?? (async (input) => (await import('../group_chat')).retryFailedTurn(input));
   const worktreeManager = deps.worktreeManager ?? cogseedWorktreeManager;
   const listAgentRegistry = deps.listAgentRegistry ?? buildCogSeedAgentRegistryProjection;
   const reconcileAgentDirectory = deps.reconcileAgentDirectory ?? reconcileCogSeedHostAgentDirectory;
   const requestOperations = new Map<string, { fingerprint: string; promise: Promise<CogSeedRendererTaskSummary> }>();
+  const actionStartOperations = new Map<string, { fingerprint: string; promise: Promise<CogSeedRendererCollaborationSnapshot> }>();
 
   const singleFlightRequest = (
     userId: string,
@@ -991,17 +1227,8 @@ export function createCogSeedIpcService(deps: CogSeedIpcServiceDeps = {}) {
     return promise;
   };
 
-  const conversationAgentCountsForTasks = async (userId: string, tasks: CogSeedTaskRecord[]): Promise<ConversationAgentCountById> => {
-    const conversationIds = Array.from(new Set(tasks
-      .filter((task) => task.conversationId)
-      .map((task) => task.conversationId!)));
-    const counts = new Map<string, number>();
-    await Promise.all(conversationIds.map(async (conversationId) => {
-      const count = await countConversationAgents(userId, conversationId).catch(() => null);
-      if (count !== null) counts.set(conversationId, Math.max(0, count));
-    }));
-    return counts;
-  };
+  const projectionContext = (userId: string, tasks: CogSeedTaskRecord[]) =>
+    readTaskProjectionContext(userId, tasks, countConversationAgents);
 
   const visibleDashboardTasks = async (userId: string, tasks: CogSeedTaskRecord[]): Promise<CogSeedTaskRecord[]> => {
     const conversationIds = Array.from(new Set(tasks
@@ -1024,6 +1251,42 @@ export function createCogSeedIpcService(deps: CogSeedIpcServiceDeps = {}) {
     ));
   };
 
+  /** Older native children omitted conversationId. Resolve only a verified
+   * same-owner parent edge AND the host's persisted coordination membership;
+   * an explicit foreign conversation is never overwritten. Projection only:
+   * do not migrate records, widen visibility by trace, or trust a child alone. */
+  const withLegacyChildConversations = async (userId: string, tasks: CogSeedTaskRecord[]): Promise<CogSeedTaskRecord[]> => {
+    const owned = tasks.filter(task => task.ownerId === userId);
+    const byId = new Map(owned.map(task => [task.taskId, task]));
+    const resolved = new Map<string, string | undefined>();
+    const coordinations = new Map<string, ReturnType<typeof readCoordination>>();
+    const resolve = async (task: CogSeedTaskRecord, ancestors = new Set<string>()): Promise<string | undefined> => {
+      if (task.conversationId) return task.conversationId;
+      if (resolved.has(task.taskId)) return resolved.get(task.taskId);
+      if (ancestors.has(task.taskId) || task.executionKind === 'group-chat' || !task.parentTaskId || !task.coordinationId) return undefined;
+      const parent = byId.get(task.parentTaskId);
+      if (!parent || parent.archivedAt) return undefined;
+      let loading = coordinations.get(task.coordinationId);
+      if (!loading) { loading = readCoordination(userId, task.coordinationId); coordinations.set(task.coordinationId, loading); }
+      const record = await loading;
+      if (!record || record.ownerId !== userId || record.coordinationId !== task.coordinationId
+        || record.parentTaskId !== parent.taskId || record.parentRuntimeSessionId !== parent.runtimeSessionId
+        || !Array.isArray(record.childTaskIds) || !record.childTaskIds.includes(task.taskId)) return undefined;
+      const conversationId = await resolve(parent, new Set([...ancestors, task.taskId]));
+      resolved.set(task.taskId, conversationId);
+      return conversationId;
+    };
+    return Promise.all(owned.map(async task => {
+      const conversationId = await resolve(task);
+      return !task.conversationId && conversationId ? { ...task, conversationId } : task;
+    }));
+  };
+
+  // The store validates the complete log once and returns only its newest
+  // bounded window. Repeated cursor probes would reparse it under lock.
+  const latestTaskEvents = (userId: string, taskId: string): Promise<CogSeedTaskEvent[]> =>
+    readEvents(userId, taskId, 0, 500, { latest: true });
+
   const prepareAgentStart = async (
     userId: string,
     input: StartCogSeedTaskInput,
@@ -1039,6 +1302,11 @@ export function createCogSeedIpcService(deps: CogSeedIpcServiceDeps = {}) {
     return {
       ...input,
       agentId: executionContext.agentId,
+      isCurrent: () => {
+        if (input.isCurrent && !input.isCurrent()) return false;
+        executionContext.assertSkillInstructionsCurrent?.();
+        return true;
+      },
       executionKind: localCli ? 'local-cli' : 'cogseed-native',
       ...(localCli ? { localCli } : {}),
       ...(executionContext.skillList !== undefined ? { allowedSkillIds: executionContext.skillList } : {}),
@@ -1057,7 +1325,6 @@ export function createCogSeedIpcService(deps: CogSeedIpcServiceDeps = {}) {
   const launchPlannedTask = async (
     userId: string,
     task: CogSeedTaskRecord,
-    requestId: string,
   ): Promise<CogSeedTaskRecord> => {
     if (task.status !== 'planned') return task;
     if (task.archivedAt) throw new Error('CogSeed planned task is archived');
@@ -1068,7 +1335,9 @@ export function createCogSeedIpcService(deps: CogSeedIpcServiceDeps = {}) {
       ? await worktreeManager.resolve(userId, task.worktreeName)
       : undefined;
     const preparedInput = await prepareAgentStart(userId, {
-      requestId,
+      // The task-creation request is the durable worker identity; the
+      // UI action request is tracked by the outer action idempotency map.
+      requestId: task.requestId,
       task: task.task,
       ...(task.agentId ? { agentId: task.agentId } : {}),
       ...(task.conversationId ? { conversationId: task.conversationId } : {}),
@@ -1265,6 +1534,7 @@ export function createCogSeedIpcService(deps: CogSeedIpcServiceDeps = {}) {
       return singleFlightRequest(userId, requestId, operationFingerprint, async () => {
         const previous = await readTask(userId, taskId);
         if (!previous) throw new Error('CogSeed task not found');
+        if (await groupTaskUncertain(userId, previous)) throw new Error(t('cli_agent.awaiting_parent_reconciliation'));
         const existing = await readTaskByRequestId(userId, requestId);
         const needsConversation = !previous.conversationId;
         const input = await prepareAgentStart(userId, {
@@ -1302,7 +1572,29 @@ export function createCogSeedIpcService(deps: CogSeedIpcServiceDeps = {}) {
       const taskId = normalizeTaskId(payload);
       const task = await readTask(userId, taskId);
       if (!task) throw new Error('CogSeed task not found');
-      return taskSummary(task, false, await conversationAgentCountsForTasks(userId, [task]));
+      return { ...taskSummary(task, false, await projectionContext(userId, [task])), ...await archiveSummary(userId, task) };
+    },
+
+    async steer(userId: string, payload: unknown): Promise<unknown> {
+      assertCogSeedUserId(userId);
+      const raw = asObject(payload);
+      rejectHiddenBackendFields(raw);
+      const taskId = assertCogSeedTaskId(boundedString(raw.taskId, 'taskId', 120) ?? '');
+      const requestId = assertCogSeedRequestId(boundedString(raw.requestId, 'requestId', 120) ?? '');
+      const content = boundedString(raw.content, 'content', 4_000) ?? '';
+      const controller = await resolveCogSeedRuntimeController(deps);
+      return controller.steerCogSeedTask(userId, taskId, { content, requestId });
+    },
+
+    async steerStatus(userId: string, payload: unknown): Promise<unknown> {
+      assertCogSeedUserId(userId);
+      const raw = asObject(payload);
+      rejectHiddenBackendFields(raw);
+      const taskId = assertCogSeedTaskId(boundedString(raw.taskId, 'taskId', 120) ?? '');
+      const requestIds = raw.requestIds === undefined ? undefined : boundedArray(raw.requestIds, 'requestIds', 50);
+      const normalized = requestIds?.map(value => assertCogSeedRequestId(boundedString(value, 'requestId', 120) ?? ''));
+      const controller = await resolveCogSeedRuntimeController(deps);
+      return controller.steerStatus(userId, taskId, normalized);
     },
 
     async cancel(userId: string, payload: unknown): Promise<CogSeedRendererTaskSummary> {
@@ -1318,6 +1610,15 @@ export function createCogSeedIpcService(deps: CogSeedIpcServiceDeps = {}) {
     async retry(userId: string, payload: unknown): Promise<CogSeedRendererTaskSummary> {
       assertCogSeedUserId(userId);
       const input = normalizeRetryInput(payload);
+      const existing = await readTask(userId, input.taskId);
+      // The alternate public retry entry must obey the exact same original-owner
+      // qualification as action(): no hidden bypass for an unproven outcome.
+      if (existing && existing.executionKind === 'group-chat') {
+        throw new Error('Group Chat task cannot be retried from this entry');
+      }
+      if (!existing || !isRetrySafe(existing)) {
+        throw new Error('CogSeed retry requires explicit proof the failed task never started; verify the original receipt');
+      }
       const controller = await resolveCogSeedRuntimeController(deps);
       const task = deps.retryTask ? await retryTask(userId, input.taskId, input.requestId) : await controller.retryCogSeedTask(userId, input.taskId, input.requestId);
       return taskSummary(task);
@@ -1421,6 +1722,16 @@ export function createCogSeedIpcService(deps: CogSeedIpcServiceDeps = {}) {
       return this.boardProjection(userId);
     },
 
+    /** 个人 Bot 工作台：一条会话下的任务与已交付产物（P0-A3）。 */
+    async conversation(userId: string, payload: unknown): Promise<CogSeedRendererConversationTasksProjection> {
+      return this.conversationTaskProjection(userId, payload);
+    },
+
+    /** 一个任务的执行证据：公开页面、观察/截图、逐文件发布回执（P0-A4）。 */
+    async evidence(userId: string, payload: unknown): Promise<CogSeedTaskEvidence> {
+      return this.taskEvidenceProjection(userId, payload);
+    },
+
     async purgeArchived(userId: string) {
       assertCogSeedUserId(userId);
       return purgeArchivedTasks(userId);
@@ -1436,11 +1747,278 @@ export function createCogSeedIpcService(deps: CogSeedIpcServiceDeps = {}) {
       return listAgentRegistry(userId);
     },
 
+    async taskEvidenceProjection(userId: string, payload: unknown): Promise<CogSeedTaskEvidence> {
+      assertCogSeedUserId(userId);
+      const raw = payload && typeof payload === 'object' ? payload as Record<string, unknown> : {};
+      const taskId = assertCogSeedTaskId(typeof raw.taskId === 'string' ? raw.taskId.trim() : '');
+      const task = await readTask(userId, taskId);
+      if (!task) throw new Error('CogSeed task not found');
+      const empty: CogSeedTaskEvidence = { taskId, pages: [], snapshots: [], publishes: [], assets: [] };
+      const evidence: CogSeedTaskEvidence = { ...empty };
+      try {
+        const { readDelegationByParent } = await import('../personal_bot_delegation');
+        const delegation = await readDelegationByParent(userId, taskId);
+        if (delegation) {
+          evidence.delegation = {
+            peerId: delegation.peerId,
+            state: delegation.state,
+            protocolTaskId: delegation.protocolTaskId,
+          };
+          if (delegation.protocolMessageId) {
+            const { outboxListRecords } = await import('../p3394_bridge/outbound-outbox');
+            const outbox = outboxListRecords().find(record =>
+              record.message_id === delegation.protocolMessageId && record.peer === delegation.peerId
+              && record.session_id === delegation.protocolSessionId && record.envelope.task_id === delegation.protocolTaskId
+              && record.envelope.sender.agent_id === delegation.protocolSenderId
+              && record.delegationBinding?.uid === userId && record.delegationBinding.parentTaskId === taskId
+              && record.delegationBinding.cid === delegation.conversationId
+              && record.delegationBinding.actorId === delegation.ownerAgentId);
+            if (outbox) evidence.delegation.transportStatus = outbox.status;
+          }
+        }
+      } catch (error) {
+        log.warn('task evidence could not read delegation', {
+          task: taskId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+      let records: NativeRuntimeSessionRecord[] = [];
+      try {
+        const { readNativeRuntimeSession } = await import('../cogseed_runtime/kernel/session-store');
+        records = (await readNativeRuntimeSession(userId, task.runtimeSessionId)).records;
+      } catch (error) {
+        return { ...evidence, unavailable: error instanceof Error ? error.message : String(error) };
+      }
+      const { publicUrl } = await import('./browser-manager');
+      try {
+        const { listInjectionReceipts } = await import('../recall/injection-receipt');
+        const receipts = await listInjectionReceipts(userId, taskId);
+        const seen = new Set<string>();
+        for (const receipt of receipts) {
+          if (receipt.status !== 'injected' || !receipt.assetId) continue;
+          const key = `${receipt.assetId}@${receipt.assetVersion}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          evidence.assets.push({
+            assetId: receipt.assetId,
+            assetVersion: receipt.assetVersion,
+            ...(receipt.channel ? { channel: receipt.channel } : {}),
+          });
+        }
+      } catch (error) {
+        log.warn('task evidence could not read injection receipts', {
+          task: taskId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+      const statPath = async (target: string): Promise<boolean> => {
+        try {
+          const { stat } = await import('node:fs/promises');
+          return (await stat(target)).isFile();
+        } catch {
+          return false;
+        }
+      };
+      const requestIds = cogSeedTaskRequestIds(task);
+      for (const record of records) {
+        if (!record || record.type !== 'turn' || !record.tool || !requestIds.has(record.request_id)) continue;
+        const { name, input, result } = record.tool;
+        if ((name === 'browser_open' || name === 'browser_snapshot' || name === 'browser_screenshot')
+          && (result.isError || isToolExecutionUnconfirmed(result.execution))) continue;
+        if (name === 'browser_open') {
+          const url = typeof input.url === 'string' ? input.url : '';
+          const parsed = url ? publicUrl(url) : null;
+          // Only a URL that passes the same public-URL gate the tool uses is
+          // evidence of a public page; anything else is not shown as one.
+          if (parsed) evidence.pages.push({ url: parsed.toString(), at: record.created_at });
+          continue;
+        }
+        if (name === 'browser_snapshot') {
+          evidence.snapshots.push({ at: record.created_at, kind: 'snapshot' });
+          continue;
+        }
+        if (name === 'browser_screenshot') {
+          let output = '';
+          if (typeof input.path === 'string' && input.path.trim()) {
+            try {
+              const saved = JSON.parse(result.content)?.path;
+              if (typeof saved === 'string' && path.isAbsolute(saved)) output = saved;
+            } catch { /* no verified file path */ }
+          }
+          evidence.snapshots.push({
+            at: record.created_at,
+            kind: 'screenshot',
+            ...(output ? { path: output, exists: await statPath(output) } : {}),
+          });
+          continue;
+        }
+        if (name === 'publish_outputs') {
+          const receipt = await taskPublishReceipt(userId, task.runtimeSessionId, record.tool.result);
+          if (receipt) evidence.publishes.push(...receipt.entries);
+        }
+      }
+      return evidence;
+    },
+
+    async conversationTaskProjection(
+      userId: string,
+      payload: unknown,
+    ): Promise<CogSeedRendererConversationTasksProjection> {
+      assertCogSeedUserId(userId);
+      const raw = payload && typeof payload === 'object' ? payload as Record<string, unknown> : {};
+      const conversationId = typeof raw.conversationId === 'string' ? raw.conversationId.trim() : '';
+      assertCogSeedConversationId(conversationId);
+      const limit = Number.isFinite(Number(raw.limit)) ? Math.max(1, Math.min(100, Math.trunc(Number(raw.limit)))) : 20;
+      const rootOffset = Number.isFinite(Number(raw.rootOffset)) ? Math.max(0, Math.trunc(Number(raw.rootOffset))) : 0;
+      const authorized = (await visibleDashboardTasks(userId, (await withLegacyChildConversations(userId, await listTasks(userId)))
+        .filter((task) => task.ownerId === userId && task.conversationId === conversationId && !task.archivedAt)))
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.taskId.localeCompare(b.taskId));
+      const byId = new Map(authorized.map(task => [task.taskId, task]));
+      const rootById = new Map<string, string>();
+      // Resolve only within this authorized set. In corrupt cycles choose one
+      // deterministic anchor; neither a trace id nor a missing parent grants access.
+      for (const task of authorized) {
+        const chain: string[] = [];
+        let current = task;
+        while (!rootById.has(current.taskId) && !chain.includes(current.taskId)) {
+          chain.push(current.taskId);
+          const parent = current.parentTaskId && byId.get(current.parentTaskId);
+          if (!parent) break;
+          current = parent;
+        }
+        const cycleStart = chain.indexOf(current.taskId);
+        const rootId = rootById.get(current.taskId)
+          ?? (current.parentTaskId && byId.has(current.parentTaskId)
+            ? chain.slice(cycleStart).sort()[0] : current.taskId);
+        for (const id of chain) rootById.set(id, rootId);
+      }
+      const roots = authorized.filter(task => rootById.get(task.taskId) === task.taskId);
+      const pageRoots = roots.slice(rootOffset, rootOffset + limit);
+      const childrenById = new Map<string, CogSeedTaskRecord[]>();
+      for (const task of authorized) {
+        if (!task.parentTaskId || !byId.has(task.parentTaskId)) continue;
+        const children = childrenById.get(task.parentTaskId) ?? [];
+        children.push(task);
+        childrenById.set(task.parentTaskId, children);
+      }
+      const descendantsByRoot = new Map<string, CogSeedTaskRecord[]>();
+      const truncatedRoots = new Set<string>();
+      let remaining = 200;
+      for (const root of pageRoots) {
+        const descendants: CogSeedTaskRecord[] = [];
+        const seen = new Set([root.taskId]);
+        const pending = [...(childrenById.get(root.taskId) ?? [])];
+        for (let index = 0; index < pending.length; index += 1) {
+          const child = pending[index];
+          if (seen.has(child.taskId)) continue;
+          seen.add(child.taskId);
+          if (descendants.length >= 100 || remaining === 0) { truncatedRoots.add(root.taskId); break; }
+          descendants.push(child);
+          remaining -= 1;
+          pending.push(...(childrenById.get(child.taskId) ?? []));
+        }
+        descendantsByRoot.set(root.taskId, descendants);
+      }
+      const selectedIds = new Set(pageRoots.flatMap(root => [root.taskId, ...(descendantsByRoot.get(root.taskId) ?? []).map(child => child.taskId)]));
+      const tasks = authorized.filter(task => selectedIds.has(task.taskId));
+      const context = await projectionContext(userId, tasks);
+      const currentDeviceId = getOrCreateDeviceId(userId);
+      const projectionRequestIds = new Map<string, Set<string>>();
+      for (const task of tasks) {
+        if (task.executionKind !== 'cogseed-native'
+          || (task.deviceId && task.deviceId !== currentDeviceId)) continue;
+        const requests = projectionRequestIds.get(task.runtimeSessionId) ?? new Set<string>();
+        for (const id of cogSeedTaskRequestIds(task)) requests.add(id);
+        projectionRequestIds.set(task.runtimeSessionId, requests);
+      }
+      const publicationsBySession = new Map<string, Map<string, TaskPublication> | null>();
+      for (const [sessionId, requests] of projectionRequestIds) {
+        publicationsBySession.set(sessionId, await taskPublications(userId, sessionId, requests));
+      }
+      const views: CogSeedConversationTaskView[] = tasks.map((task) => {
+          const summary = taskSummary(task, false, context);
+          const milestones: CogSeedConversationTaskOutput[] = [];
+          for (const milestone of task.milestones ?? []) {
+            for (const receipt of milestone.receipts ?? []) {
+              if (receipt.kind !== 'file' || !receipt.realPath) continue;
+              const name = path.basename(receipt.realPath);
+              if (!name) continue;
+              milestones.push({ name, version: receipt.version, receiptRef: receipt.evidenceId, realPath: receipt.realPath });
+            }
+          }
+          // Runtime ids alone do not establish native/local provenance.
+          const localNative = task.executionKind === 'cogseed-native'
+            && (!task.deviceId || task.deviceId === currentDeviceId);
+          const publications = localNative ? publicationsBySession.get(task.runtimeSessionId) : undefined;
+          let final: TaskPublication | undefined = publications === null
+            ? { order: -1, files: new Map(), summary: { status: 'unavailable', delivered: 0 } } : undefined;
+          for (const id of cogSeedTaskRequestIds(task)) {
+            const publication = publications?.get(id);
+            if (publication && (!final || publication.order > final.order)) final = publication;
+          }
+          const outputs: CogSeedConversationTaskOutput[] = final ? [...final.files].map(([realPath, entry]) => {
+            const snapshotVersion = entry.snapshotVersion;
+            const name = path.basename(realPath);
+            const snapshotPath = snapshotVersion && publishedOutputSnapshotPath(userId, conversationId, snapshotVersion, name);
+            const matching = milestones.find(output => output.realPath && path.normalize(output.realPath) === realPath);
+            const digest = createHash('sha256').update(realPath).digest('hex');
+            return {
+              ...(matching ?? { name, realPath, receiptRef: `publish-${digest}` }),
+              ...(snapshotPath ? { snapshotPath, version: snapshotVersion } : { workspaceVersion: true }),
+              collection: { status: entry.status, ...(entry.reason ? { reason: entry.reason } : {}) },
+            };
+          }) : milestones.map(file => ({ ...file, workspaceVersion: true }));
+          const deviceId = typeof task.deviceId === 'string' && safeId(task.deviceId) ? task.deviceId : undefined;
+          const brief = typeof task.task === 'string' ? task.task.trim().replace(/\s+/g, ' ') : '';
+          const briefChars = [...brief];
+          const title = briefChars.length > 72 ? briefChars.slice(0, 72).join('') + '…' : brief;
+          return {
+            taskId: summary.taskId,
+            ...(summary.executionId ? { executionId: summary.executionId } : {}),
+            rootTaskId: rootById.get(task.taskId)!,
+            ...(task.parentTaskId && byId.has(task.parentTaskId) && rootById.get(task.taskId) !== task.taskId
+              ? { parentTaskId: task.parentTaskId } : {}),
+            ...(task.parentTaskId && !byId.has(task.parentTaskId) ? { parentUnavailable: true as const } : {}),
+            status: summary.status,
+            title: title || summary.title,
+            titleKey: summary.titleKey,
+            createdAt: summary.createdAt,
+            updatedAt: summary.updatedAt,
+            ...(summary.agentId ? { agentId: summary.agentId } : {}),
+            conversationId,
+            sessionId: summary.sessionId,
+            ...(summary.executionKind ? { executionKind: summary.executionKind } : {}),
+            sourceKind: summary.sourceKind,
+            resumable: summary.resumable,
+            resultDeliveryState: summary.resultDeliveryState,
+            executionState: summary.executionState,
+            ...(summary.waitingFor ? { waitingFor: summary.waitingFor } : {}),
+            recovery: summary.recovery,
+            ...(summary.errorCode ? { errorCode: summary.errorCode } : {}),
+            ...(deviceId ? { deviceId, deviceIsCurrent: deviceId === currentDeviceId } : {}),
+            outputs,
+            ...(final ? { publication: final.summary } : {}),
+            actions: summary.actions,
+          };
+        });
+      const viewById = new Map(views.map(view => [view.taskId, view]));
+      return {
+        conversationId,
+        tasks: views,
+        roots: pageRoots.map(root => ({
+          ...viewById.get(root.taskId)!,
+          children: (descendantsByRoot.get(root.taskId) ?? []).map(child => viewById.get(child.taskId)!),
+          childrenTruncated: truncatedRoots.has(root.taskId),
+        })),
+        ...(rootOffset + limit < roots.length ? { nextRootOffset: rootOffset + limit } : {}),
+      };
+    },
+
     async boardProjection(userId: string): Promise<CogSeedRendererBoardProjection> {
       assertCogSeedUserId(userId);
       const [sessions, allTasks] = await Promise.all([listSessions(userId), listTasks(userId)]);
       const tasks = await visibleDashboardTasks(userId, allTasks);
-      const groupChatModes = await conversationAgentCountsForTasks(userId, tasks);
+      const groupChatModes = await projectionContext(userId, tasks);
       const sessionById = new Map(sessions.map((session) => [session.sessionId, session]));
       const taskById = new Map(tasks.map((task) => [task.taskId, task]));
       const tasksBySession = new Map<string, CogSeedTaskRecord[]>();
@@ -1463,13 +2041,16 @@ export function createCogSeedIpcService(deps: CogSeedIpcServiceDeps = {}) {
       };
       const groupIdForTask = (task: CogSeedTaskRecord): string | undefined => task.coordinationId
         || (task.parentTaskId || parents.has(task.taskId) ? rootTaskId(task) : undefined);
-      const boardTasks: CogSeedRendererBoardTask[] = tasks.map((task) => {
+      const archives = await Promise.all(tasks.map(task => archiveSummary(userId, task)));
+      const boardTasks: CogSeedRendererBoardTask[] = tasks.map((task, index) => {
         const session = sessionById.get(task.sessionId);
         const groupId = groupIdForTask(task);
         const sessionTitle = rendererSessionTitle(tasksBySession.get(task.sessionId) ?? [task], groupChatModes);
         return {
           ...taskSummary(task, false, groupChatModes),
-          column: cogSeedRendererBoardColumn(task.status, task.archivedAt),
+          ...archives[index],
+          column: task.reviewStatus === 'waiting_confirmation' && task.status === 'completed' && !task.archivedAt
+            ? 'attention' : cogSeedRendererBoardColumn(task.status, task.archivedAt),
           sessionTitle: sessionTitle.title,
           sessionTitleKey: sessionTitle.titleKey,
           ...(groupId ? { groupId } : {}),
@@ -1497,9 +2078,9 @@ export function createCogSeedIpcService(deps: CogSeedIpcServiceDeps = {}) {
           ...(parent.coordinationId ? { coordinationId: parent.coordinationId } : {}),
           parentTaskId: parent.taskId,
           ...title,
-          status: parent.status,
+          status: groupChatModes.awaiting.has(parent.taskId) ? 'awaiting_reconciliation' as const : parent.status,
           updatedAt: members.map((task) => task.updatedAt).sort().at(-1) ?? parent.updatedAt,
-          progress: computeCogSeedBoardGroupProgress(members),
+          progress: computeCogSeedBoardGroupProgress(boardTasks.filter(task => task.groupId === groupId)),
         };
       }).sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
 
@@ -1519,7 +2100,7 @@ export function createCogSeedIpcService(deps: CogSeedIpcServiceDeps = {}) {
         (await resolveCogSeedRuntimeController(deps)).runtimeStatus(),
       ]);
       const tasks = await visibleDashboardTasks(userId, allTasks);
-      const groupChatModes = await conversationAgentCountsForTasks(userId, tasks);
+      const groupChatModes = await projectionContext(userId, tasks);
       const summaries = tasks.map((task) => taskSummary(task, false, groupChatModes));
       const sourceCounts: CogSeedRendererDiagnostics['sourceCounts'] = {
         cogseed: 0,
@@ -1536,7 +2117,7 @@ export function createCogSeedIpcService(deps: CogSeedIpcServiceDeps = {}) {
         statusCounts[summary.status] = (statusCounts[summary.status] ?? 0) + 1;
         if (summary.errorCode) errors.set(summary.errorCode, (errors.get(summary.errorCode) ?? 0) + 1);
       }
-      const activeTaskCount = summaries.filter((task) => ACTIVE_TASK_STATUSES.has(task.status)).length;
+      const activeTaskCount = tasks.filter((task) => ACTIVE_TASK_STATUSES.has(task.status)).length;
       return {
         schemaVersion: 1,
         generatedAt: new Date().toISOString(),
@@ -1560,7 +2141,7 @@ export function createCogSeedIpcService(deps: CogSeedIpcServiceDeps = {}) {
       assertCogSeedUserId(userId);
       const [sessions, allTasks] = await Promise.all([listSessions(userId), listTasks(userId)]);
       const tasks = await visibleDashboardTasks(userId, allTasks);
-      const groupChatModes = await conversationAgentCountsForTasks(userId, tasks);
+      const groupChatModes = await projectionContext(userId, tasks);
       return sessions
         .map((session) => ({ session, tasks: tasks.filter((task) => task.sessionId === session.sessionId) }))
         .filter((entry) => entry.tasks.length > 0)
@@ -1571,7 +2152,7 @@ export function createCogSeedIpcService(deps: CogSeedIpcServiceDeps = {}) {
     async sessionProjection(userId: string, payload: unknown): Promise<{ session: CogSeedRendererSessionSummary | null; collaboration: CogSeedRendererCollaborationSnapshot | null }> {
       assertCogSeedUserId(userId);
       const { sessionId, taskId } = normalizeProjectionInput(payload);
-      const tasks = await visibleDashboardTasks(userId, await listTasks(userId));
+      const tasks = await visibleDashboardTasks(userId, await withLegacyChildConversations(userId, await listTasks(userId)));
       const visibleTaskById = new Map(tasks.map((task) => [task.taskId, task]));
       const requestedTask = taskId ? visibleTaskById.get(taskId) ?? null : null;
       if (taskId && !requestedTask) return { session: null, collaboration: null };
@@ -1580,17 +2161,29 @@ export function createCogSeedIpcService(deps: CogSeedIpcServiceDeps = {}) {
       }
       const resolvedSessionId = sessionId || requestedTask?.sessionId;
       const session = resolvedSessionId ? await readSession(userId, assertCogSeedSessionId(resolvedSessionId)) : null;
-      if (!session) return { session: null, collaboration: null };
+      if (!session || session.ownerId !== userId) return { session: null, collaboration: null };
+      if (requestedTask && session.conversationId && session.conversationId !== requestedTask.conversationId) {
+        return { session: null, collaboration: null };
+      }
       if (session.conversationId && !await isConversationAvailable(userId, session.conversationId)) {
         return { session: null, collaboration: null };
       }
-      const groupChatModes = await conversationAgentCountsForTasks(userId, tasks);
-      const directTasks = tasks.filter((task) => task.sessionId === session.sessionId);
+      let conversationId = requestedTask?.conversationId ?? session.conversationId;
+      if (!requestedTask && !session.conversationId) {
+        // Generic native sessions predate conversation ownership. Infer only
+        // one unambiguous scope from their already-authorized direct tasks.
+        const scopes = new Set(tasks.filter(task => task.sessionId === session.sessionId).map(task => task.conversationId));
+        if (scopes.size > 1) return { session: null, collaboration: null };
+        conversationId = scopes.values().next().value;
+      }
+      const scopedTasks = tasks.filter(task => task.conversationId === conversationId);
+      const groupChatModes = await projectionContext(userId, scopedTasks);
+      const directTasks = scopedTasks.filter((task) => task.sessionId === session.sessionId);
       const collaboration = directTasks.length
         // Hand down the scan we already paid for. Both sides derive the same
         // `visibleDashboardTasks(listTasks(...))` set, and a session read is a
         // hot path — the watch stream replays it on every task change.
-        ? await this.collaborationSnapshot(userId, taskId ? { taskId } : { sessionId: session.sessionId }, tasks)
+        ? await this.collaborationSnapshot(userId, taskId ? { taskId } : { sessionId: session.sessionId }, scopedTasks)
         : null;
       return { session: sessionSummary(session, directTasks, groupChatModes), collaboration };
     },
@@ -1605,7 +2198,8 @@ export function createCogSeedIpcService(deps: CogSeedIpcServiceDeps = {}) {
     ): Promise<CogSeedRendererCollaborationSnapshot> {
       assertCogSeedUserId(userId);
       const input = normalizeProjectionInput(payload);
-      const allTasks = visibleTasks ?? await visibleDashboardTasks(userId, await listTasks(userId));
+      let allTasks = await withLegacyChildConversations(userId,
+        visibleTasks ?? await visibleDashboardTasks(userId, await listTasks(userId)));
       const visibleTaskById = new Map(allTasks.map((task) => [task.taskId, task]));
       if (input.taskId && !visibleTaskById.has(input.taskId)) {
         throw new Error('CogSeed collaboration task not found');
@@ -1618,16 +2212,28 @@ export function createCogSeedIpcService(deps: CogSeedIpcServiceDeps = {}) {
         && !await isConversationAvailable(userId, selected.conversationId)) {
         throw new Error('Group Chat conversation is unavailable');
       }
+      const sessionRecord = input.sessionId ? await readSession(userId, input.sessionId) : null;
+      if (sessionRecord && sessionRecord.ownerId !== userId) throw new Error('CogSeed session not found');
       if (!selected && input.sessionId) {
-        selected = [...allTasks].filter((task) => task.sessionId === input.sessionId).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0] ?? null;
+        // Same production root selection as the session summary: host activeTaskId
+        // wins, then real roots, then newest; a child never steals the root.
+        const sessionTasks = allTasks.filter((task) => task.sessionId === input.sessionId);
+        const index = selectCurrentBusinessTask(sessionTasks, { currentTaskId: sessionRecord?.activeTaskId });
+        selected = index >= 0 ? sessionTasks[index] : null;
       }
       if (!selected) throw new Error('CogSeed collaboration task not found');
       if (input.sessionId && selected.sessionId !== input.sessionId) {
         throw new Error('CogSeed session/task mismatch');
       }
-      const session = await readSession(userId, selected.sessionId);
-      if (!session) throw new Error('CogSeed session not found');
-      const groupChatModes = await conversationAgentCountsForTasks(userId, allTasks);
+      const session = sessionRecord && selected.sessionId === sessionRecord.sessionId
+        ? sessionRecord : await readSession(userId, selected.sessionId);
+      if (!session || session.ownerId !== userId) throw new Error('CogSeed session not found');
+      if (session.conversationId && session.conversationId !== selected.conversationId) throw new Error('CogSeed session/conversation mismatch');
+      // Parent links are navigation inside an authorized conversation, never
+      // permission to import a different conversation's tasks or roster.
+      allTasks = allTasks.filter(task => task.conversationId === selected!.conversationId
+        && (!task.archivedAt || task.taskId === selected!.taskId));
+      const groupChatModes = await projectionContext(userId, allTasks);
 
       const related: CogSeedTaskRecord[] = [];
       const visit = (task: CogSeedTaskRecord) => {
@@ -1685,7 +2291,7 @@ export function createCogSeedIpcService(deps: CogSeedIpcServiceDeps = {}) {
       const tasks = related.map((task) => taskSummary(task, workflowStepIds.has(task.taskId), groupChatModes));
       const directSessionTasks = allTasks.filter((task) => task.sessionId === session.sessionId);
       const sessionView = sessionSummary(session, directSessionTasks, groupChatModes);
-      const eventLists = await Promise.all(related.map((task) => readEvents(userId, task.taskId, 0, 200)));
+      const eventLists = await Promise.all(related.map((task) => latestTaskEvents(userId, task.taskId)));
       const timeline = eventLists.flat().map(timelineSummary).sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.sequence - b.sequence).slice(-500);
       const actorRole = (role: string): CogSeedRendererActorSummary['role'] => {
         if (role === 'commander') return 'commander';
@@ -1694,7 +2300,8 @@ export function createCogSeedIpcService(deps: CogSeedIpcServiceDeps = {}) {
         return 'member_agent';
       };
       const relatedSessionIds = new Set(related.map((task) => task.sessionId));
-      const relevantSessions = sessionRecords.filter((record) => (
+      const relevantSessions = sessionRecords.filter((record) => record.ownerId === userId
+        && record.conversationId === selected!.conversationId && (
         relatedSessionIds.has(record.sessionId)
         || record.sessionId === session.commanderSessionId
         || (session.commanderSessionId && record.commanderSessionId === session.commanderSessionId)
@@ -1710,7 +2317,7 @@ export function createCogSeedIpcService(deps: CogSeedIpcServiceDeps = {}) {
           ...(actor.actorRole === 'commander' ? { displayName: 'Commander' } : {}),
           sessionId: actor.sessionId,
           ...(task?.taskId ? { taskId: task.taskId } : {}),
-          status: task?.status ?? 'idle',
+          status: task && groupChatModes.awaiting.has(task.taskId) ? 'awaiting_reconciliation' : task?.status ?? 'idle',
         });
       }
       const groupChatActorTasks = related
@@ -1734,7 +2341,7 @@ export function createCogSeedIpcService(deps: CogSeedIpcServiceDeps = {}) {
               : {}),
           sessionId: existing?.sessionId ?? task.sessionId,
           taskId: task.taskId,
-          status: task.status,
+          status: groupChatModes.awaiting.has(task.taskId) ? 'awaiting_reconciliation' : task.status,
         });
       }
       for (const task of related.filter((item) => item.executionKind !== 'group-chat')) {
@@ -1779,7 +2386,7 @@ export function createCogSeedIpcService(deps: CogSeedIpcServiceDeps = {}) {
         ...(coordination?.workflowRunId ? { workflowRunId: coordination.workflowRunId } : {}),
         ...(workflowRun?.status ? { status: workflowRun.status } : {}),
         ...(rendererSafeIdentifier(workflowRun?.phase, 80) ? { phase: rendererSafeIdentifier(workflowRun?.phase, 80) } : {}),
-        childTaskIds: coordination?.childTaskIds
+        childTaskIds: coordination?.childTaskIds?.filter(id => related.some(task => task.taskId === id))
           ?? related.filter((task) => task.parentTaskId).map((task) => task.taskId),
         steps: (workflowRun?.steps ?? []).map((step) => {
           // C-09：空/不安全 id 不能原样投影——前端会把它当可点目标，点下去没有任何东西。
@@ -1831,15 +2438,46 @@ export function createCogSeedIpcService(deps: CogSeedIpcServiceDeps = {}) {
         createdAt: event.created_at,
       }));
       const hasSelectedWorkflowStep = workflow.steps.some((step) => step.stepId === selected.taskId);
-      const primaryActions = taskActions(selected, hasSelectedWorkflowStep);
+      const primary = taskSummary(selected, hasSelectedWorkflowStep, groupChatModes);
       const lastProgress = progressSnapshot(timeline);
-      const advice = recoveryAdviceFor(selected, related);
+      const advice: CogSeedRendererRecoveryAdvice | undefined = primary.status === 'awaiting_reconciliation'
+        ? { kind: 'inspect', reasonKey: 'run_center.recovery_awaiting_reconciliation', taskId: primary.taskId } : recoveryAdviceFor(selected, related);
+      // The real workflow gate enum is needs_review (failed gates are attention
+      // too); a literal 'pending' never matched and disabled the whole entry.
+      const pendingGate = workflowContext?.gates.find((gate) => gate.blocks_workflow !== false
+        && (gate.status === 'needs_review' || gate.status === 'failed'));
+      const otherActorRunning = workflow.steps.some((step) => step.status === 'running' && step.actorId && step.actorId !== selected.agentId);
+      const blockedBy = pendingGate ? 'gate' as const
+        : conflicts.some((conflict) => conflict.status === 'open') ? 'conflict' as const
+          : workflow.steps.some((step) => step.status === 'failed') ? 'step' as const : undefined;
+      let backgroundInFlight = false;
+      if (selected.status === 'background' && selected.backgroundJobId) {
+        try {
+          const { getBackgroundJob } = await import('../p3394_bridge/background-job-store');
+          const job = getBackgroundJob(userId, selected.backgroundJobId);
+          backgroundInFlight = !!job && job.state === 'pending' && Date.parse(job.deadline) > Date.now()
+            && job.conversation_id === selected.conversationId
+            && !!selected.executionId && job.hostBinding?.uid === userId
+            && job.hostBinding.cid === selected.conversationId
+            && job.hostBinding.observedTaskId === selected.taskId
+            && job.hostBinding.executionId === selected.executionId
+            && !!job.outboundWire && job.task_id === job.outboundWire.task_id
+            && job.session_id === job.outboundWire.session_id
+            && job.outboundWire.recipient_ids.length === 1 && job.outboundWire.recipient_ids[0] === job.peer;
+        } catch { backgroundInFlight = false; }
+      }
+      const presentation = deriveSnapshotPresentation(selected, related, {
+        backgroundInFlight,
+        waitingCollaborator: otherActorRunning,
+        ...(blockedBy ? { blockedBy } : {}),
+        ...(pendingGate ? { pendingGate: { gateId: pendingGate.id } } : {}),
+      });
       return {
         schemaVersion: 1,
         sessionId: session.sessionId,
         updatedAt: [selected.updatedAt, ...related.map((task) => task.updatedAt), session.updatedAt].sort().at(-1) ?? session.updatedAt,
         session: sessionView,
-        task: taskSummary(selected, hasSelectedWorkflowStep, groupChatModes),
+        task: primary,
         actors,
         tasks,
         workflow,
@@ -1854,7 +2492,10 @@ export function createCogSeedIpcService(deps: CogSeedIpcServiceDeps = {}) {
         timeline,
         ...(lastProgress ? { lastProgress } : {}),
         ...(advice ? { recoveryAdvice: advice } : {}),
-        actions: primaryActions,
+        presentation: primary.status === 'awaiting_reconciliation' ? { ...presentation,
+          executionState: primary.status, presentedState: primary.status, deliveryState: 'unknown', recovery: primary.recovery!,
+        } : presentation,
+        actions: primary.actions,
       };
     },
 
@@ -1863,32 +2504,67 @@ export function createCogSeedIpcService(deps: CogSeedIpcServiceDeps = {}) {
       const input = normalizeActionInput(payload);
       if (!input.taskId) throw new Error('taskId required');
       if (input.action === 'skip') throw new Error('CogSeed workflow skip requires a workflow step scope');
+      if (input.action === 'retry-archive') {
+        const account = captureSessionAccountGuard(userId);
+        const { retryTaskArchive } = await import('../kb_task_auto_archive');
+        account();
+        await retryTaskArchive(userId, input.taskId, input.archiveRevision!);
+        account();
+        const snapshot = await this.collaborationSnapshot(userId, { taskId: input.taskId });
+        return { ...snapshot, task: await this.read(userId, { taskId: input.taskId }) };
+      }
       const task = await readTask(userId, input.taskId);
       if (!task) throw new Error('CogSeed task not found');
+      if (input.action === 'acknowledge-review') {
+        if (task.ownerId !== userId || !task.conversationId || !await isConversationAvailable(userId, task.conversationId))
+          throw new Error('Group Chat conversation is unavailable');
+        const reviewOutcome = await acknowledgeTaskReview(userId, input.taskId, input.reviewVersion!, input.requestId!);
+        return { ...await this.collaborationSnapshot(userId, { taskId: input.taskId }), reviewOutcome };
+      }
       if (input.action === 'archive') {
         await archiveTask(userId, input.taskId);
         return this.collaborationSnapshot(userId, { taskId: input.taskId });
       }
       if (input.action === 'start') {
         if (!input.requestId) throw new Error('requestId required');
-        await launchPlannedTask(userId, task, input.requestId);
-        return this.collaborationSnapshot(userId, { taskId: input.taskId });
+        const key = `${userId}:${input.requestId}`;
+        const fingerprint = cogSeedRequestFingerprint('create', { ipcOperation: 'action-start', taskId: input.taskId, requestId: input.requestId });
+        const inFlight = actionStartOperations.get(key);
+        if (inFlight) {
+          if (inFlight.fingerprint !== fingerprint) throw new Error('CogSeed request ID payload conflict');
+          return inFlight.promise;
+        }
+        const promise = Promise.resolve().then(async () => {
+          await launchPlannedTask(userId, task);
+          return this.collaborationSnapshot(userId, { taskId: input.taskId });
+        });
+        actionStartOperations.set(key, { fingerprint, promise });
+        const clear = () => {
+          if (actionStartOperations.get(key)?.promise === promise) actionStartOperations.delete(key);
+        };
+        void promise.then(clear, clear);
+        return promise;
       }
       if (task.executionKind === 'group-chat') {
         if (!task.conversationId) throw new Error('Group Chat task has no conversation');
         if (input.action === 'abort') {
-          await abortGroupChat(userId, task.conversationId);
+          if (TERMINAL_TASK_STATUSES.has(task.status)) {
+            return this.collaborationSnapshot(userId, { taskId: input.taskId });
+          }
+          if (!task.groupChatRunId) throw new Error('Group Chat task has no run binding');
+          await abortGroupChat(userId, task.conversationId, task.groupChatRunId);
           // A run parked in `recoverable` by a restart has no live turn for
           // the delegated abort to stop, so nothing would ever move the card
           // out of the attention column. Settle it here — the state machine
           // already allows `recoverable -> cancelled`. Runs that are still
           // created/queued/running are left alone: Group Chat owns their
           // terminal transition and forcing one would race it.
-          if (task.status === 'recoverable') {
+          if (task.status === 'recoverable' && (await readTask(userId, input.taskId))?.status === 'recoverable') {
             await transitionTask(userId, input.taskId, 'cancelled');
           }
         } else if (input.action === 'retry') {
           if (!input.requestId) throw new Error('requestId required');
+          if (await groupTaskUncertain(userId, task)) throw new Error(t('cli_agent.awaiting_parent_reconciliation'));
           if (!task.groupChatMessageId) throw new Error('Group Chat retry target is unavailable');
           const retried = await retryGroupChat({
             userId,
@@ -1904,6 +2580,11 @@ export function createCogSeedIpcService(deps: CogSeedIpcServiceDeps = {}) {
         return this.collaborationSnapshot(userId, { taskId: input.taskId });
       }
       const controller = await resolveCogSeedRuntimeController(deps);
+      if (input.action === 'retry' && !isRetrySafe(task)) {
+        // Unknown/started failures never reach the retry controller: the Main
+        // boundary itself refuses, not just the hidden Renderer button.
+        throw new Error('CogSeed retry requires explicit proof the failed task never started; verify the original receipt');
+      }
       if (input.action === 'abort') await controller.cancelCogSeedTask(userId, input.taskId);
       else if (input.action === 'recover-result') await controller.retryCogSeedResultDelivery(userId, input.taskId);
       else if (!input.requestId) throw new Error('requestId required');

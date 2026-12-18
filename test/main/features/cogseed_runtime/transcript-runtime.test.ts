@@ -17,7 +17,7 @@ import type { RuntimeKernelRequest } from '../../../../src/main/features/cogseed
 const { loadTask, broadcast, review } = vi.hoisted(() => ({ loadTask: vi.fn(), broadcast: vi.fn(), review: vi.fn() }));
 vi.mock('../../../../src/main/features/transcript_llm_candidates', async (original) => ({ ...await original<any>(), generateReviewCandidates: review }));
 vi.mock('../../../../src/main/features/cogseed_backend/task-store', async (original) => ({ ...await original<any>(), readCogSeedTaskByRequestId: loadTask }));
-vi.mock('../../../../src/main/ipc', () => ({ broadcastToRenderer: broadcast }));
+vi.mock('../../../../src/main/ipc/broadcast', () => ({ broadcastToRenderer: broadcast }));
 let uid: string;
 const runtimeSessionId = 'mruntime-transcript-test';
 const requestId = 'req-transcript-test';
@@ -392,13 +392,7 @@ describe('Runtime transcript host bridge and completion gate', () => {
       } },
     });
     const events = [];
-    // 'missing' 场景的前提是转写源已进入本轮（正文内联）但纠错证据缺失：
-    // 94a0913b 允许未读入转写源的第一步澄清回复收尾，因此这里把转写正文贴进
-    // task（>=400 字符即视为源已进入），而不是空手收尾。
-    const req = scenario === 'missing'
-      ? { ...request(), task: `Summarize this meeting\n\n${'今天讨论扣格种子的使用方式与后续安排。'.repeat(20)}` }
-      : request();
-    for await (const event of session.run(req)) events.push(event);
+    for await (const event of session.run(request())) events.push(event);
     expect(calls).not.toContain('write_file'); expect(calls).not.toContain('bash');
     expect(calls).not.toContain('run_skill'); expect(calls).not.toContain('cogseed_delegate');
     expect(events.some(e => e.type === 'result' || e.type === 'model_delta')).toBe(false);

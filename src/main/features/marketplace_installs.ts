@@ -199,6 +199,10 @@ export async function writeInstalls(uid: string, manifest: InstallsManifest): Pr
   _markInstallsDirty();
 }
 
+export function withMarketplaceManifestWriteLock<T>(uid: string, operation: () => Promise<T>): Promise<T> {
+  return _getWriteLock(uid).runExclusive(operation);
+}
+
 export async function addAgentInstall(uid: string, row: Omit<AgentInstall, 'installed_at'> & { installed_at?: number }): Promise<void> {
   await _getWriteLock(uid).runExclusive(async () => {
     const manifest = await readInstalls(uid);
@@ -290,6 +294,14 @@ function _isSkillRow(x: unknown): x is SkillInstall {
   return typeof r.id === 'string' && typeof r.version === 'string'
     && typeof r.published_at === 'number' && typeof r.bundle_url === 'string'
     && typeof r.installed_at === 'number';
+}
+
+export function isInstallManifest(value: unknown): value is InstallsManifest {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const manifest = value as Partial<InstallsManifest>;
+  return manifest.version === CURRENT_VERSION
+    && Array.isArray(manifest.agents) && manifest.agents.every(_isAgentRow)
+    && Array.isArray(manifest.skills) && manifest.skills.every(_isSkillRow);
 }
 
 function _normalizeAgentRow(row: AgentInstall & MinAppVersionSource): AgentInstall {

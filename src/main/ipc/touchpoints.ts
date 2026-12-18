@@ -21,11 +21,6 @@ interface TouchpointContext {
 
 type Handler = (payload: Record<string, unknown>, ctx: TouchpointContext) => Promise<unknown> | unknown;
 
-function optionalInstanceId(value: unknown): string | undefined {
-  if (typeof value === 'string' && value.trim() && safeId(value.trim())) return value.trim();
-  return undefined;
-}
-
 function configuredInstanceId(value: unknown): string | undefined {
   if (value === undefined || value === null || value === '') return undefined;
   if (typeof value !== 'string' || !safeId(value.trim())) throw new Error('invalid messaging instance id');
@@ -51,11 +46,11 @@ function isTouchpointRoutingInstance(
 export const invokeHandlers: Record<string, Handler> = {
   'touchpoints.test_card_delivery': async (payload, ctx) => testDelivery.testApprovalCardDelivery(
     ctx.userId,
-    optionalInstanceId(payload?.instanceId),
+    configuredInstanceId(payload?.instanceId),
   ),
   'touchpoints.config.get': async (_payload, ctx) => ({
     config: await config.getTouchpointConfig(ctx.userId),
-    instances: (await messaging.listInstances(ctx.userId)).filter((instance) => instance.platform === 'feishu_lark'),
+    instances: (await messaging.listInstances(ctx.userId)).filter(isTouchpointRoutingInstance),
   }),
   'touchpoints.config.save': async (payload, ctx) => {
     const input = configPayload(payload.config);

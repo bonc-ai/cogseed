@@ -1,7 +1,7 @@
 /**
  * Space-scoped files.
  *
- * Storage: `<uid>/cloud/spaces/<sid>/contexts/<relative/path>`.
+ * Storage: `<uid>/cloud/spaces/<space directory>/contexts/<relative/path>`.
  * These files belong to the space, not a single conversation, so every
  * conversation inside the space receives a lightweight file-list prompt and
  * file tools get read-only access to this directory.
@@ -12,7 +12,7 @@ import * as fsp from 'node:fs/promises';
 import * as path from 'node:path';
 import { Semaphore } from 'async-mutex';
 
-import { spaceFilesDir } from '../paths';
+import { spaceFilesDir, userCloudRoot } from '../paths';
 import { createLogger } from '../logger';
 import { t } from '../i18n';
 import { invalidateFileCache } from './file_indexer';
@@ -23,6 +23,7 @@ import { buildOfficePreview } from './office/office_preview';
 import {
   assertLocalImportTarget,
   copyLocalFileAtomic,
+  copyVersionedLocalFile,
   inspectLocalImportSource,
   withLocalImportLock,
 } from '../util/file-import';
@@ -421,6 +422,39 @@ export async function listSpaceFiles(userId: string, spaceId: string): Promise<S
   return flattenFiles(await listSpaceFileTree(userId, spaceId));
 }
 
+function indexSpaceUpload(userId: string, sid: string, relPath: string): void {
+  spaceLibraryIndexer.enqueue(userId, sid, relPath, 'upsert');
+  _notifyDirty(userId, sid);
+}
+
+/** Same limits and index as uploads, but a task replay must reuse its version. */
+export async function archiveSpaceFile(
+  userId: string, spaceId: string, sourceAbs: string | Buffer, rel: string, assertCurrent: () => void,
+  options?: { numberedRevision?: boolean; expectedSha256?: string },
+) {
+  const sid = safeSpaceId(spaceId);
+  const name = safeFileName(rel);
+  if (!await spaceExists(userId, sid)) throw new Error('space unavailable');
+  assertCurrent();
+  const root = spaceFilesDir(userId, sid);
+  return copyVersionedLocalFile(sourceAbs, name, {
+    lock: `space:${userId}:${sid}`,
+    numberedRevision: options?.numberedRevision,
+    expectedSha256: options?.expectedSha256,
+    root: userCloudRoot(userId),
+    maxBytes: maxBytesFor(name),
+    resolve: (candidate) => resolveUnder(root, safeFileName(candidate)),
+    validate: async (staged) => {
+      if (TEXT_EXTS.has(path.extname(name).toLowerCase())) {
+        const bytes = await fsp.readFile(staged);
+        if (!Buffer.from(bytes.toString('utf8')).equals(bytes)) throw new Error(t('errors.not_utf8'));
+      }
+    },
+    assertCurrent,
+    onPublished: (published) => indexSpaceUpload(userId, sid, published),
+  });
+}
+
 export async function uploadSpaceFile(
   userId: string,
   spaceId: string,
@@ -458,8 +492,7 @@ export async function uploadSpaceFile(
 
   const info = infoFor(target, dir);
   if (!info) return { ok: false, error: 'write failed' };
-  spaceLibraryIndexer.enqueue(userId, sid, info.relPath, 'upsert');
-  _notifyDirty(userId, sid);
+  indexSpaceUpload(userId, sid, info.relPath);
   log.info(`upload user=${userId} sid=${sid} name=${info.relPath} kind=${info.kind} bytes=${info.bytes}`);
   return { ok: true, info };
 }
@@ -470,7 +503,7 @@ export async function importSpaceFileFromPath(
   spaceId: string,
   name: string,
   sourceAbs: string,
-  opts?: { skipHash?: boolean },
+  opts?: { skipHash?: boolean; assertCurrent?: () => void },
 ): Promise<Result<{ info: SpaceFileInfo }>> {
   const startedAt = Date.now();
   let safeName: string;
@@ -479,7 +512,9 @@ export async function importSpaceFileFromPath(
   try {
     safeName = safeFileName(name);
     sid = safeSpaceId(spaceId);
-    dir = await ensureSpaceFilesDir(userId, sid);
+    if (!await spaceExists(userId, sid)) return { ok: false, error: 'not_found' };
+    opts?.assertCurrent?.();
+    dir = spaceFilesDir(userId, sid);
   } catch (err) { return { ok: false, error: (err as Error).message }; }
 
   try {
@@ -493,12 +528,16 @@ export async function importSpaceFileFromPath(
       }
     }
     const info = await withLocalImportLock(`space:${userId}:${sid}`, async () => {
+      if (!await spaceExists(userId, sid)) throw new Error('not_found');
+      opts?.assertCurrent?.();
       const parent = path.dirname(safeName);
       const targetDir = parent === '.' ? dir : resolveUnder(dir, parent);
       const target = uniqueTarget(targetDir, path.basename(safeName));
       await assertLocalImportTarget(dir, target);
       await fsp.mkdir(targetDir, { recursive: true });
-      await copyLocalFileAtomic(source.absPath, target, source);
+      await copyLocalFileAtomic(source.absPath, target, source, {
+        beforePublish: opts?.assertCurrent, exclusive: true,
+      });
       const imported = infoFor(target, dir);
       if (!imported) throw Object.assign(new Error('write failed'), { code: 'E_IMPORT_PUBLISH' });
       spaceLibraryIndexer.enqueue(userId, sid, imported.relPath, 'upsert');
@@ -585,7 +624,12 @@ export async function deleteSpaceFile(userId: string, spaceId: string, name: str
   return { ok: true };
 }
 
-export async function deleteSpaceEntry(userId: string, spaceId: string, name: string): Promise<Result> {
+export async function deleteSpaceEntry(
+  userId: string,
+  spaceId: string,
+  name: string,
+  options?: { recycle: true; assertCurrent: () => void },
+): Promise<Result<{ recycled?: boolean }>> {
   let safeName: string;
   let sid: string;
   try {
@@ -604,7 +648,32 @@ export async function deleteSpaceEntry(userId: string, spaceId: string, name: st
   if (!st.isFile() && !st.isDirectory()) return { ok: false, error: 'not_found' };
 
   const files = await filesUnderEntry(abs, root);
+  let recycled = false;
   try {
+    if (options) {
+      await assertLocalImportTarget(root, abs);
+      options.assertCurrent();
+      const emptyDirectory = st.isDirectory() && fs.readdirSync(abs).length === 0;
+      if (!emptyDirectory) {
+        const rel = path.relative(userCloudRoot(userId), abs).split(path.sep).join('/');
+        const { createAppRecycleBatch, isSafeCloudRelPath } = await import('./recycle_bin');
+        const archivePath = `cloud/${rel}`;
+        if (!isSafeCloudRelPath(archivePath)) return { ok: false, error: 'invalid path' };
+        options.assertCurrent();
+        const batch = await createAppRecycleBatch(userId, [archivePath], { kind: 'space_file', strict: true })
+          .catch(error => {
+            log.warn('space file recycle archive failed', { error: logErrorSummary(error) });
+            return null;
+          });
+        if (!batch) return { ok: false, error: 'space_file_recycle_failed' };
+        recycled = true;
+      }
+      const current = fs.lstatSync(abs);
+      if (current.dev !== st.dev || current.ino !== st.ino || current.mtimeMs !== st.mtimeMs || current.size !== st.size) {
+        return { ok: false, error: 'entry_changed' };
+      }
+      options.assertCurrent();
+    }
     if (st.isDirectory()) fs.rmSync(abs, { recursive: true, force: false });
     else fs.unlinkSync(abs);
   } catch (err) { return { ok: false, error: (err as Error).message }; }
@@ -616,7 +685,7 @@ export async function deleteSpaceEntry(userId: string, spaceId: string, name: st
     catch (err) { log.warn(`invalidate cache ${file.path}: ${(err as Error).message}`); }
   }
   _notifyDirty(userId, sid);
-  return { ok: true };
+  return options ? { ok: true, recycled } : { ok: true };
 }
 
 export async function createSpaceTextFile(

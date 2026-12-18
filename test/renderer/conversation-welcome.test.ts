@@ -297,6 +297,8 @@ describe('imported-session welcome panel', () => {
         String,
         Number,
         _convLog: { warn() {} },
+        _captureSlowSwitchEventScope: () => ({ userId: 'test', lifecycle: 0 }),
+        _slowSwitchEventScopeCurrent: () => true,
       },
       '_submitWelcomeContinue',
     );
@@ -330,6 +332,8 @@ describe('imported-session welcome panel', () => {
         } } },
         JSON, Array, String, Number,
         _convLog: { warn() {} },
+        _captureSlowSwitchEventScope: () => ({ userId: 'test', lifecycle: 0 }),
+        _slowSwitchEventScopeCurrent: () => true,
       },
       '_submitWelcomeContinue',
     );
@@ -363,6 +367,8 @@ describe('imported-session welcome panel', () => {
         }) } },
         JSON, Array, String, Number,
         _convLog: { warn() {} },
+        _captureSlowSwitchEventScope: () => ({ userId: 'test', lifecycle: 0 }),
+        _slowSwitchEventScopeCurrent: () => true,
       },
       '_submitWelcomeContinue',
     );
@@ -390,6 +396,8 @@ describe('imported-session welcome panel', () => {
         document: { getElementById: () => null },
         JSON, Array, String, Number,
         _convLog: { warn() {} },
+        _captureSlowSwitchEventScope: () => ({ userId: 'test', lifecycle: 0 }),
+        _slowSwitchEventScopeCurrent: () => true,
       },
       '_submitWelcomeContinue',
     );
@@ -416,6 +424,8 @@ describe('imported-session welcome panel', () => {
         uiToast: toast,
         window: { cogseed: { invoke } },
         _convLog: { warn() {} },
+        _captureSlowSwitchEventScope: () => ({ userId: 'test', lifecycle: 0 }),
+        _slowSwitchEventScopeCurrent: () => true,
       }, '_submitWelcomeContinue');
       const btn = { disabled: true };
       await submit('c1', null, btn);
@@ -434,6 +444,8 @@ describe('imported-session welcome panel', () => {
       sendInConversation: send,
       window: { cogseed: { invoke: async () => ({ ok: true, status: 'retry', failedMessageId: 'msg-failed' }) } },
       _convLog: { warn() {} },
+      _captureSlowSwitchEventScope: () => ({ userId: 'test', lifecycle: 0 }),
+      _slowSwitchEventScopeCurrent: () => true,
     }, '_submitWelcomeContinue');
     await submit('c1', null, { disabled: true });
 
@@ -461,6 +473,8 @@ describe('imported-session welcome panel', () => {
         },
         loadConversationHistory: async () => {},
         _convLog: { info() {}, warn() {} },
+        _captureSlowSwitchEventScope: () => ({ userId: 'test', lifecycle: 0 }),
+        _slowSwitchEventScopeCurrent: () => true,
         String,
       },
       '_tryTemplateHandoffReply',

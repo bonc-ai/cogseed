@@ -8,11 +8,12 @@
  *
  * Commands:
  *   install <git-url-or-local-path> [--name <name>] [--consent-deps]
+ *           [--accept-unverified-guardrail]
  *   consent-deps <name>     — record consent + install deps for an
  *                             already-installed package (D3 second step)
  *   enable  <name>
  *   disable <name>
- *   update  <name>
+ *   update  <name> [--accept-unverified-guardrail]
  *   remove  <name>
  *   skill-write <name>      — write an auto-authored companion usage SKILL.md
  *                             (content on stdin) for a CLI-only package, under
@@ -67,6 +68,7 @@ const path = require('node:path');
 const https = require('node:https');
 const crypto = require('node:crypto');
 const { spawnSync } = require('node:child_process');
+const { verifyGuardrailPins } = require('./guardrail-pin.cjs');
 
 const REGISTRY_VERSION = 1;
 const LOCK_STALE_MS = 10 * 60 * 1000;
@@ -473,22 +475,33 @@ function guardrailRoot() {
 }
 
 /**
- * Whether a build deliberately ships without the deep scanner.
+ * 内置包（随 CogSeed 安装包发布）信任根：打包态内容由 extraResources 落在
+ * `<resourcesPath>/builtin-packages`，而安装器进程的 `COGSEED_PC_DIR` 是
+ * `app.asar.unpacked`。只按 PC_DIR 推导会指向不存在的目录 → die(66) → 播种
+ * fail-soft 静默失败（插件页空白、日志一条 warn）。
  *
- * Mirrors `scannerAvailability()` in sentry-adapter.ts. This process cannot
- * import that module, and the alternative — treating every missing scanner as a
- * failure — would make package installs impossible on an open-source build. The
- * marker lookup walks the same candidate roots as `guardrailRoot()`, which
- * returns null when `scan_gate.py` itself is gone.
+ * 按优先级尝试：① 宿主显式传入 `$COGSEED_BUILTIN_PACKAGES_ROOT`；
+ * ② `$resourcesPath/builtin-packages`；③ `$COGSEED_PC_DIR/resources/builtin-packages`。
  */
-function scannerAbsentByBuild() {
-  const override = (process.env.COGSEED_GUARDRAIL_DIR || '').trim();
-  const candidates = override ? [override] : [
-    path.resolve(__dirname, '..', 'resources', 'guardrail'),
-    path.resolve(__dirname, '..', '..', 'guardrail'),
-    path.resolve(__dirname, '..', '..', '..', 'guardrail'),
-  ];
-  return candidates.some((dir) => isFile(path.join(dir, 'SCANNER_ABSENT')));
+function packagedBuiltinRoots() {
+  const roots = [];
+  const see = (p) => { if (p) roots.push(path.resolve(p)); };
+  const explicit = (process.env.COGSEED_BUILTIN_PACKAGES_ROOT || '').trim();
+  if (explicit) see(explicit);
+  const res = String(process.resourcesPath || '').trim();
+  if (res && !res.includes(`${path.sep}node_modules${path.sep}electron${path.sep}`)) {
+    see(path.join(res, 'builtin-packages'));
+  }
+  const pc = (process.env.COGSEED_PC_DIR || '').trim();
+  if (pc) see(path.join(pc, 'resources', 'builtin-packages'));
+  return roots;
+}
+
+function isTrustedBuiltinSource(source) {
+  if (typeof source !== 'string' || !source.trim()) return false;
+  let resolved;
+  try { resolved = path.resolve(source); } catch { return false; }
+  return packagedBuiltinRoots().some((root) => resolved !== root && resolved.startsWith(root + path.sep));
 }
 
 /**
@@ -536,6 +549,34 @@ function guardrailPythonCommand() {
  * belongs to the caller.
  */
 /**
+ * Pin failures, i.e. "the guardrail's own bytes are not the ones this build
+ * shipped", as opposed to "the content is dangerous" or "the scan did not run".
+ *
+ * Only these may be waived by `--accept-unverified-guardrail`. Keeping the list
+ * explicit is what stops the flag from becoming a general "ignore the scanner"
+ * switch: an absent engine or a crashing gate never compared anything, so there
+ * is no attestation verdict for the operator to accept — those stay fail-closed.
+ */
+const GUARDRAIL_PIN_REASONS = new Set([
+  'gate_unpinned', 'gate_tampered', 'engine_unpinned', 'engine_unreadable', 'engine_tampered',
+]);
+
+const ACCEPT_UNVERIFIED_GUARDRAIL = '--accept-unverified-guardrail';
+
+/** Whether this scan may proceed under the operator's explicit consent. */
+function waivesUnverifiedGuardrail(scan, accept) {
+  return accept === true
+    && scan.outcome === 'unknown'
+    && GUARDRAIL_PIN_REASONS.has(String(scan.reason || ''));
+}
+
+function warnStderr(message, extra) {
+  try {
+    process.stderr.write(`cogseed-pkg: ${message}${extra ? ` ${JSON.stringify(extra)}` : ''}\n`);
+  } catch { /* stderr closed */ }
+}
+
+/**
  * Whether a scan verdict must stop an install. Mirrors
  * `scanVerdictBlocksInstall` in sentry-adapter.ts.
  *
@@ -549,19 +590,42 @@ function scanVerdictBlocksInstall(outcome) {
 
 function securityScanStaging(stagingDir) {
   const root = guardrailRoot();
-  // Mirrors scannerAvailability() in sentry-adapter.ts: an engine that is gone
-  // while the marker declares the omission is `scanner_absent` (installs still
-  // allowed); without the marker it stays `unknown`, which still refuses. The
-  // engine-only check matters for stripped builds that keep scan_gate.py.
+  // A missing engine is a failure here, never a build shape.
+  //
+  // Two reasons, and they point the same way. First, this process cannot
+  // establish the shape: the declaration lives in packaged build metadata it
+  // cannot read, and a marker inside the guardrail tree is something a deletion
+  // can forge for free. Second — and worse — it has no local red lines to fall
+  // back on (they live in TypeScript it cannot import), so admitting an
+  // "absent-scanner" install would run zero checks on remote content and then
+  // execute the package's own install hooks. Main can afford `scanner_absent`
+  // because red lines already ran there; this path cannot.
   const engineMissing = !root || !fs.existsSync(path.join(root, 'skill-sentry'));
   if (engineMissing) {
-    return scannerAbsentByBuild()
-      ? { outcome: 'scanner_absent', reason: 'scanner_absent_by_build', blocking_rules: [] }
-      : { outcome: 'unknown', reason: root ? 'engine_not_found' : 'guardrail_not_found', blocking_rules: [] };
+    return { outcome: 'unknown', reason: root ? 'engine_not_found' : 'guardrail_not_found', blocking_rules: [] };
   }
 
   const engine = path.join(root, 'skill-sentry');
   const gate = path.join(root, 'scan_gate.py');
+
+  // Verify the bytes that decide this package's admission before spawning them.
+  //
+  // The main process already refuses to scan when `scan_gate.py` or the engine
+  // tree differs from its release pin (PR #344, `verifyActiveScanner()`). This
+  // process is the other door to the same files, and it is the least supervised
+  // one: a model issues this command against remote content nobody has read, so
+  // a tampered gate here would decide every later install while the app's own
+  // scans kept refusing. Stopping at the process boundary would have made the
+  // unpinned path the way around the pin.
+  //
+  // `unknown` rather than a new status: an unverifiable gate has not produced a
+  // weaker verdict, it has produced no verdict, and `scanVerdictBlocksInstall()`
+  // already refuses that. The rejection path stays in one place.
+  const pins = verifyGuardrailPins(root);
+  if (pins.outcome !== 'verified') {
+    return { outcome: 'unknown', reason: pins.reason, blocking_rules: [] };
+  }
+
   const py = guardrailPythonCommand();
 
   // Deliberately spawnSync directly rather than run(): run() escalates a missing
@@ -940,8 +1004,13 @@ function cmdInstall(args) {
     if (pi !== -1) positional.splice(pi, 1);
   }
   const source = positional[0];
-  if (!source) die(64, 'usage: cogseed-pkg.cjs install <git-url-or-local-path> [--name <name>] [--consent-deps]');
+  if (!source) die(64, 'usage: cogseed-pkg.cjs install <git-url-or-local-path> [--name <name>] [--consent-deps] [--accept-unverified-guardrail] [--trusted-builtin]');
   const consentDeps = flags.has('--consent-deps');
+  const acceptUnverifiedGuardrail = flags.has(ACCEPT_UNVERIFIED_GUARDRAIL);
+  const trustedBuiltin = flags.has('--trusted-builtin');
+  if (trustedBuiltin && !isTrustedBuiltinSource(source)) {
+    die(66, '--trusted-builtin is only valid for a directory under the packaged builtin-packages root ($COGSEED_BUILTIN_PACKAGES_ROOT or $COGSEED_PC_DIR/resources/builtin-packages)');
+  }
 
   const name = explicitName || deriveName(source);
   if (!PKG_NAME_RE.test(name)) {
@@ -1040,8 +1109,19 @@ function cmdInstall(args) {
       // hooks: scanning after that would be scanning a machine that has already
       // run the code. And promote is what makes the tree callable, so a verdict
       // arriving afterwards is a verdict on something already live.
-      const security = securityScanStaging(staging);
-      if (scanVerdictBlocksInstall(security.outcome)) {
+      // 内置包由产品发布链路签名/随包分发，跳过“外部不可信内容”的深扫；
+      // 路径校验保证只有 packaged builtin 源能走到这里。
+      const security = trustedBuiltin
+        ? { outcome: 'pass', reason: 'trusted_builtin', blocking_rules: [], trusted_builtin: true }
+        : securityScanStaging(staging);
+      let unverifiedGuardrail = false;
+      if (scanVerdictBlocksInstall(security.outcome)
+        && waivesUnverifiedGuardrail(security, acceptUnverifiedGuardrail)) {
+        unverifiedGuardrail = true;
+        warnStderr('installing with an unverified guardrail at the operator\'s request', {
+          reason: security.reason,
+        });
+      } else if (scanVerdictBlocksInstall(security.outcome)) {
         // The staging dir is reclaimed by the exit hook, so nothing is left on
         // disk and the registry is untouched — a refused install is a no-op.
         //
@@ -1089,6 +1169,7 @@ function cmdInstall(args) {
         enabled: true,
         installed_at: now,
         updated_at: now,
+        ...(unverifiedGuardrail ? { unverified_guardrail: true } : {}),
       });
       writeRegistry(uid, registry);
       const shims = regenerateShims(uid, registry);
@@ -1103,6 +1184,7 @@ function cmdInstall(args) {
         bin_entries: scan.binEntries.map((b) => b.name),
         shims,
         deps_installed: depsInstalled,
+        ...(unverifiedGuardrail ? { unverified_guardrail: true } : {}),
         // D3 consent loop: when deps exist but consent wasn't given, report
         // the exact commands so the commander can show them to the user and
         // re-run with --consent-deps after approval.
@@ -1146,13 +1228,15 @@ function cmdConsentDeps(args) {
 
 function cmdUpdate(args) {
   const name = args[0];
-  if (!name || !PKG_NAME_RE.test(name)) die(64, 'usage: cogseed-pkg.cjs update <name>');
+  if (!name || !PKG_NAME_RE.test(name)) die(64, 'usage: cogseed-pkg.cjs update <name> [--accept-unverified-guardrail]');
+  const acceptUnverifiedGuardrail = args.includes(ACCEPT_UNVERIFIED_GUARDRAIL);
   const uid = resolveUid();
   return withRegistryLock(uid, async () => {
     const registry = readRegistry(uid);
     const entry = registry.packages.find((p) => p && p.name === name);
     const pkgDir = path.join(packagesDir(uid), name);
     if (!entry || !isDir(pkgDir)) die(66, `package "${name}" is not installed`);
+    let unverifiedGuardrail = false;
 
     // Route by how it was installed: a `.git` dir means git clone (pull it);
     // otherwise it was a GitHub tarball — re-fetch and atomically swap in place.
@@ -1179,7 +1263,15 @@ function cmdUpdate(args) {
       // package-authored hooks, so scanning after it would be scanning a machine
       // that already ran the new code.
       const pulledScan = securityScanStaging(pkgDir);
-      if (scanVerdictBlocksInstall(pulledScan.outcome)) {
+      if (scanVerdictBlocksInstall(pulledScan.outcome)
+        && waivesUnverifiedGuardrail(pulledScan, acceptUnverifiedGuardrail)) {
+        // Keep the pulled revision: the operator accepted the unverified
+        // verifier, so reverting would silently undo the update they asked for.
+        unverifiedGuardrail = true;
+        warnStderr('updating with an unverified guardrail at the operator\'s request', {
+          reason: pulledScan.reason,
+        });
+      } else if (scanVerdictBlocksInstall(pulledScan.outcome)) {
         if (before) run('git', ['-c', 'core.autocrlf=false', 'reset', '--hard', before], { cwd: pkgDir });
         die(77,
           pulledScan.outcome === 'blocked'
@@ -1214,7 +1306,13 @@ function cmdUpdate(args) {
         // git-pull branch above: nothing has been swapped in yet, so refusing is
         // just "keep the current install" with no revert needed.
         const fetchedScan = securityScanStaging(staging);
-        if (scanVerdictBlocksInstall(fetchedScan.outcome)) {
+        if (scanVerdictBlocksInstall(fetchedScan.outcome)
+          && waivesUnverifiedGuardrail(fetchedScan, acceptUnverifiedGuardrail)) {
+          unverifiedGuardrail = true;
+          warnStderr('updating with an unverified guardrail at the operator\'s request', {
+            reason: fetchedScan.reason,
+          });
+        } else if (scanVerdictBlocksInstall(fetchedScan.outcome)) {
           die(77,
             fetchedScan.outcome === 'blocked'
               ? `security scan rejected the new revision of "${name}" — keeping the current install`
@@ -1248,6 +1346,7 @@ function cmdUpdate(args) {
     entry.kind = scan.kind;
     entry.skill_roots = scan.skillRoots;
     entry.bin_entries = scan.binEntries;
+    if (unverifiedGuardrail) entry.unverified_guardrail = true;
     entry.updated_at = new Date().toISOString();
     writeRegistry(uid, registry);
     const shims = regenerateShims(uid, registry);
@@ -1261,6 +1360,7 @@ function cmdUpdate(args) {
       skill_roots: scan.skillRoots,
       shims,
       deps_installed: depsInstalled,
+      ...(unverifiedGuardrail ? { unverified_guardrail: true } : {}),
       deps_pending_consent: depCommands.length && entry.deps_consent !== true ? depCommands : [],
     });
   });

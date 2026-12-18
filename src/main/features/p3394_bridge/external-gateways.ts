@@ -17,9 +17,10 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { app } from 'electron';
 import { createLogger } from '../../logger';
 import { p3394StateFile, variantRoot } from './runtime-paths';
-import { DEFAULT_USER_WORKSPACE } from '../../paths';
+import { DEFAULT_USER_WORKSPACE, userLocalRoot } from '../../paths';
+import { activeUserSignal, getActiveUserId, hasActiveUser } from '../users';
 import { P3394PeerRegistry } from './registry';
-import { getP3394BridgeInfo } from './app-wiring';
+import { getP3394BridgeInfo, getP3394BridgeHandle, capturePublishedManagedBackgroundBootstrap } from './app-wiring';
 import { detectOne } from '../local_agents/registry';
 import { resolveZcodeProviderEnv } from '../local_agents/zcode_provider';
 import { ensureDshHeadlessOverlay } from '../local_agents/dsh_route_overlay';
@@ -36,7 +37,7 @@ const log = createLogger('p3394-bridge:external-gateways');
 // 主动停止（stopExternalGateway / stopAllExternalGateways / 应用退出）会
 // 解除守护：exit 时若已 detach 则不再自动恢复。
 const watched = new Map<string, ChildProcess>();
-const watchedStartInput = new Map<string, { binPath?: string; alias?: string; bridgeInfo?: { endpoint: string; token: string } | null; workspaceRoot?: string }>();
+const watchedStartInput = new Map<string, { binPath?: string; alias?: string; bridgeInfo?: { endpoint: string; token: string } | null; workspaceRoot?: string;captureBackgroundBootstrap?:(peer:string)=>Promise<import('./app-wiring').ManagedBackgroundBootstrap> }>();
 const restartCounts = new Map<string, number>();
 const WATCHDOG_RESTART_DELAY_MS = Number(process.env.COGSEED_P3394_WATCHDOG_DELAY_MS || 5_000);
 const WATCHDOG_MAX_CONSECUTIVE_FAILURES = 3;
@@ -62,7 +63,8 @@ export function detachWatch(cli: string): void {
   }
 }
 
-function scheduleRestart(cli: string, input: { binPath?: string; alias?: string; bridgeInfo?: { endpoint: string; token: string } | null; workspaceRoot?: string }): void {
+function scheduleRestart(cli: string, input: { binPath?: string; alias?: string; bridgeInfo?: { endpoint: string; token: string } | null; workspaceRoot?: string;captureBackgroundBootstrap?:(peer:string)=>Promise<import('./app-wiring').ManagedBackgroundBootstrap> }): void {
+  const activation = activeUserSignal();
   const failures = restartCounts.get(cli) ?? 0;
   if (failures >= WATCHDOG_MAX_CONSECUTIVE_FAILURES) {
     log.warn('P3394 external gateway auto-restart giving up', { cli, attempts: failures });
@@ -77,7 +79,7 @@ function scheduleRestart(cli: string, input: { binPath?: string; alias?: string;
     restartTimers.delete(cli);
     // 触发前再确认该 cli 仍受托管（未被删除/停止）：detachWatch 取消不了
     // 已在事件循环中等待的 timer 回调本身，这里双保险。
-    if (!expectedRestart.has(cli)) return;
+    if (activation.aborted || !expectedRestart.has(cli)) return;
     expectedRestart.delete(cli);
     void startExternalGateway({
       cli,
@@ -85,7 +87,9 @@ function scheduleRestart(cli: string, input: { binPath?: string; alias?: string;
       ...(input.alias ? { alias: input.alias } : {}),
       ...(input.bridgeInfo !== undefined ? { bridgeInfo: input.bridgeInfo } : {}),
       ...(input.workspaceRoot ? { workspaceRoot: input.workspaceRoot } : {}),
+      ...(input.captureBackgroundBootstrap?{captureBackgroundBootstrap:input.captureBackgroundBootstrap}:{}),
     }).then((result) => {
+      if (activation.aborted) return;
       if (result.ok) {
         restartCounts.delete(cli);
       } else {
@@ -98,9 +102,25 @@ function scheduleRestart(cli: string, input: { binPath?: string; alias?: string;
   if (typeof timer.unref === 'function') timer.unref();
 }
 
-function watchGateway(cli: string, child: ChildProcess, input: { binPath?: string; alias?: string; bridgeInfo?: { endpoint: string; token: string } | null; workspaceRoot?: string }): void {
+async function gatewayDisconnected(cli: string, activation: AbortSignal): Promise<void> {
+  const peer = p3394ExternalGatewayIdFor(cli);
+  if (!peer || activation.aborted || !hasActiveUser()) return;
+  const uid = getActiveUserId();
+  try {
+    const wiring = await import('./app-wiring');
+    if (activation.aborted) return;
+    wiring.getP3394OutboundHub()?.disconnectManagedPeer(peer);
+    const { reconcileDisconnectedDelegations } = await import('../personal_bot_delegation');
+    if (!activation.aborted) await reconcileDisconnectedDelegations(uid, peer);
+  } catch {
+    log.warn('P3394 peer reconciliation deferred', { cli });
+  }
+}
+
+function watchGateway(cli: string, child: ChildProcess, input: { binPath?: string; alias?: string; bridgeInfo?: { endpoint: string; token: string } | null; workspaceRoot?: string;captureBackgroundBootstrap?:(peer:string)=>Promise<import('./app-wiring').ManagedBackgroundBootstrap> }): void {
+  const activation = activeUserSignal();
   watched.set(cli, child);
-  watchedStartInput.set(cli, { binPath: input.binPath, alias: input.alias, bridgeInfo: input.bridgeInfo, workspaceRoot: input.workspaceRoot });
+  watchedStartInput.set(cli, { binPath: input.binPath, alias: input.alias, bridgeInfo: input.bridgeInfo, workspaceRoot: input.workspaceRoot,captureBackgroundBootstrap:input.captureBackgroundBootstrap });
   child.once('exit', (code) => {
     // 已被主动停止 / 被新实例替换 → 不自动恢复。
     if (watched.get(cli) !== child) return;
@@ -108,7 +128,8 @@ function watchGateway(cli: string, child: ChildProcess, input: { binPath?: strin
     watchedStartInput.delete(cli);
     // 网关进程没了，模型扫描缓存随之失效（新进程=新账号状态可能不同清单）。
     gatewayModelsCache.delete(cli);
-    scheduleRestart(cli, input);
+    void gatewayDisconnected(cli, activation);
+    if (!activation.aborted) scheduleRestart(cli, input);
   });
 }
 
@@ -167,24 +188,15 @@ const CLI_TO_PRESET: Record<string, { preset: string; id: string }> = {
   opencode: { preset: 'opencode', id: 'opencode' },
   hermes: { preset: 'hermes', id: 'hermes' },
   workbuddy: { preset: 'workbuddy', id: 'workbuddy' },
-  // DeepSeek Harness: one-shot `dsh headless` per turn, plus an argv overlay
-  // (P3394_AGENT_CLI_ARGS) that restores its credential store — see
-  // dshHeadlessArgs below.
   dsh: { preset: 'dsh', id: 'dsh' },
-  // ZCode: one-shot `zcode -p` per turn, plain-text stdout (default output
-  // format). Text mode streams the reply naturally through the sscli-shim's
-  // delta channel; session continuity rides the shim's transcript replay
-  // (the sessionId is only visible in json/stream-json output, which the
-  // generic shim does not parse — no resume registration, same posture as
-  // gemini/aider).
   zcode: { preset: 'zcode', id: 'zcode' },
   gemini: { preset: 'gemini', id: 'gemini' },
   aider: { preset: 'aider', id: 'aider' },
 };
 
 export function p3394ExternalGatewayIdFor(cliType: string): string | null {
-  const mapping = CLI_TO_PRESET[String(cliType || '').trim()];
-  return mapping ? mapping.id : null;
+  const key = String(cliType || '').trim();
+  return Object.hasOwn(CLI_TO_PRESET, key) ? CLI_TO_PRESET[key].id : null;
 }
 
 /** 托管网关的运行时模式（sscli 主导，"任意智能体"已落地 G-35）：
@@ -209,46 +221,39 @@ export function runtimeModeForCli(cli: string): string | undefined {
   if (!streamJsonEnabled) return undefined;
   const key = String(cli || '').trim().toLowerCase();
   // codex 的专有 app-server 后端优于 sscli（runtimeFor 分支顺序）。
-  if (key === 'codex') return undefined;
+  if (key === 'codex' || key === 'dsh') return undefined;
   // claude 的 stream-json 包装器不依赖 shim，shim 关闭也保留 sscli。
   if (key === 'claude') return 'sscli';
-  // DeepSeek Harness 走 oneshot：它的 argv 模板带一个绝对路径
-  // （--patch 覆盖层），sscli-shim 按单个空格裸切参数，带空格的安装路径
-  // （C:\Program Files\…）会被切碎；网关自身的 splitArgs 是引号感知的。
-  if (key === 'dsh') return undefined;
   if (!sscliShimEnabled || sscliExcludeHas(key)) return undefined;
   return 'sscli';
 }
 
-/** DeepSeek Harness 的 oneshot argv 模板。
- *
- *  `dsh headless` 的官方预设显式关闭了托管凭据存储（凭据/授权/账号三行
- *  disabled: true），而且它跑的是 base 组合的模型路由——与 GUI 桌面 profile
- *  的 `agent-default-model` 常常不是同一条（真机：GUI 走内网 VIP 代理，headless
- *  仍指向公网 API key 路由，于是同一个用户在 GUI 能用、headless 报 AUTH 401）。
- *  覆盖层由 `ensureDshHeadlessOverlay()` 现算：恢复凭据存储 + 继承 GUI 的模型
- *  路由行（只复制 apiKeyEnv 引用，绝不下沉字面量密钥）。路径带引号：网关侧
- *  splitArgs 是引号感知的，Windows 的 `C:\Program Files\…` 才能整体作为一个
- *  参数。覆盖层拿不到时退回裸模板，行为等同"该版本不支持"。 */
 function dshHeadlessArgs(): string {
   try {
     const overlay = ensureDshHeadlessOverlay().path;
-    if (overlay) return `headless --patch "${overlay}" {message}`;
+    if (overlay) return `--profile headless --patch "${overlay}" {message}`;
   } catch { /* fall through to the bare template */ }
-  return 'headless {message}';
+  return '--profile headless {message}';
 }
 
 interface GatewayStateFile { schema_version: number; gateways: Array<Omit<P3394ExternalGatewayState, 'running'>> }
 
 const SCHEMA_VERSION = 1;
 
-function stateFilePath(): string {
-  return p3394StateFile('p3394-external-gateways.json');
+// The old variant-wide file and session homes have no reliable owner. Keep
+// them untouched. Explicit standalone transports use a separate namespace.
+function gatewayRoot(): string {
+  if (!hasActiveUser()) return variantRoot();
+  return path.join(userLocalRoot(getActiveUserId()), 'p3394', path.basename(variantRoot()));
+}
+
+export function managedGatewayStateFile(): string {
+  return path.join(gatewayRoot(), hasActiveUser() ? 'p3394-external-gateways.json' : 'p3394-standalone-gateways.json');
 }
 
 function readStateFile(): GatewayStateFile {
   try {
-    const parsed = JSON.parse(fs.readFileSync(stateFilePath(), 'utf8')) as Partial<GatewayStateFile>;
+    const parsed = JSON.parse(fs.readFileSync(managedGatewayStateFile(), 'utf8')) as Partial<GatewayStateFile>;
     if (parsed.schema_version === SCHEMA_VERSION && Array.isArray(parsed.gateways)) {
       return { schema_version: SCHEMA_VERSION, gateways: parsed.gateways };
     }
@@ -257,7 +262,7 @@ function readStateFile(): GatewayStateFile {
 }
 
 function writeStateFile(state: GatewayStateFile): void {
-  const file = stateFilePath();
+  const file = managedGatewayStateFile();
   fs.mkdirSync(path.dirname(file), { recursive: true });
   // 唯一 tmp 名：多个 CLI 并发 respawn/start 时各自写同一 state 文件，
   // 固定 .tmp 会让并发 rename 互相覆盖/撞 ENOENT（✗7）。
@@ -277,17 +282,18 @@ function pidAlive(pid: number): boolean {
   }
 }
 
-/** Prunes dead gateway records from the state file (app boot + list). */
-function pruneDead(): void {
-  const state = readStateFile();
-  const alive = state.gateways.filter((g) => pidAlive(g.pid));
-  if (alive.length !== state.gateways.length) writeStateFile({ schema_version: SCHEMA_VERSION, gateways: alive });
+/** The owning account may recover stopped gateways. Peer history alone
+ * never opts in and reading the live view must not consume recovery intent. */
+export function recordedGatewayClis(): string[] {
+  return readStateFile().gateways.flatMap(record =>
+    record?.cli && p3394ExternalGatewayIdFor(record.cli) ? [record.cli] : []);
 }
 
-/** Live view of managed gateways (prunes dead records as a side effect). */
 export function listExternalGateways(): P3394ExternalGatewayState[] {
-  pruneDead();
-  return readStateFile().gateways.map((g) => ({ ...g, running: pidAlive(g.pid) }));
+  // A saved PID may belong to an unrelated process after a restart. Desktop
+  // gateways are reusable only while we hold the actual child handle.
+  return readStateFile().gateways.filter(g => g && (!hasActiveUser() || watched.get(g.cli)?.pid === g.pid)
+    && pidAlive(g.pid)).map(g => ({ ...g, running: true }));
 }
 
 /** Finds a free loopback port (bind-0 style allocation). */
@@ -345,28 +351,32 @@ export function startExternalGateway(input: {
   workspaceRoot?: string;
   /** Test seam: bridge endpoint/token override (defaults to the live bridge). */
   bridgeInfo?: { endpoint: string; token: string } | null;
+  captureBackgroundBootstrap?: (peer:string)=>Promise<import('./app-wiring').ManagedBackgroundBootstrap>;
 }): Promise<P3394ExternalGatewayResult<P3394ExternalGatewayState>> {
   const cli = String(input.cli || '').trim();
   const inflight = startingGateways.get(cli);
   if (inflight) return inflight;
-  const attempt = doStartExternalGateway(input).finally(() => { startingGateways.delete(cli); });
+  const attempt = doStartExternalGateway(activeUserSignal(), input).finally(() => { startingGateways.delete(cli); });
   startingGateways.set(cli, attempt);
   return attempt;
 }
 
-async function doStartExternalGateway(input: {
+async function doStartExternalGateway(activation: AbortSignal, input: {
   cli: string;
   binPath?: string;
   alias?: string;
   workspaceRoot?: string;
   /** Test seam: bridge endpoint/token override (defaults to the live bridge). */
   bridgeInfo?: { endpoint: string; token: string } | null;
+  captureBackgroundBootstrap?: (peer:string)=>Promise<import('./app-wiring').ManagedBackgroundBootstrap>;
 }): Promise<P3394ExternalGatewayResult<P3394ExternalGatewayState>> {
   const cli = String(input.cli || '').trim();
+  if (!Object.hasOwn(CLI_TO_PRESET, cli)) return { ok: false, error: 'p3394_unsupported_cli: ' + cli };
   const mapping = CLI_TO_PRESET[cli];
-  if (!mapping) return { ok: false, error: 'p3394_unsupported_cli: ' + cli };
   const bridgeInfo = input.bridgeInfo === undefined ? getP3394BridgeInfo() : input.bridgeInfo;
   if (!bridgeInfo) return { ok: false, error: 'p3394_bridge_unavailable' };
+  const publishedOwner=getP3394BridgeHandle()?.ownerUserId;
+  const captureBackgroundBootstrap=input.captureBackgroundBootstrap??(publishedOwner?capturePublishedManagedBackgroundBootstrap(publishedOwner,bridgeInfo):undefined);
 
   // Reuse a live gateway of the same CLI type only when its workspace root
   // matches. A long-lived gateway carries its allowlist from spawn time, so a
@@ -411,13 +421,6 @@ async function doStartExternalGateway(input: {
     } catch { /* discovery failure → reported as not found below */ }
   }
   if (!cliPath) return { ok: false, error: 'p3394_cli_not_found: ' + cli };
-
-  // ZCode: the bundled CLI cannot find its own provider config, and the
-  // gateway env is the only channel a per-turn CLI child inherits. Resolve the
-  // pair now (it is per-install, not per-turn) so a missing login fails the
-  // start with one actionable sentence instead of every turn dying in 0.3s on
-  // `无法定位 CLI ZCode Built-in Provider Config`. An explicit env pair wins in
-  // the resolver, so a wrapper-provided setup still works.
   const zcodeProvider = mapping.preset === 'zcode' ? resolveZcodeProviderEnv({ binPath: cliPath }) : null;
   if (zcodeProvider?.error) {
     return { ok: false, error: 'zcode_provider_config_missing: ' + zcodeProvider.error };
@@ -449,7 +452,8 @@ async function doStartExternalGateway(input: {
     return { ok: false, error: 'p3394_port_alloc_failed: ' + (error instanceof Error ? error.message : String(error)) };
   }
   const alias = String(input.alias || '').trim().slice(0, 60) || mapping.id;
-  const gatewayHome = path.join(variantRoot(), 'external-gateways', cli);
+  if (activation.aborted) return { ok: false, error: 'p3394_gateway_account_changed' };
+  const gatewayHome = path.join(gatewayRoot(), hasActiveUser() ? 'external-gateways' : 'standalone-gateways', cli);
   const workbuddyLite = (() => {
     try {
       const candidate = path.resolve(path.dirname(cliPath), '..', 'dist', 'codebuddy-lite-wb.mjs');
@@ -491,15 +495,15 @@ async function doStartExternalGateway(input: {
     } : {}),
     COGSEED_ENDPOINT: bridgeInfo.endpoint,
     COGSEED_TOKEN: bridgeInfo.token,
+    // Managed recovery is opt-in per exact LOCAL original tuple. Never inherit
+    // an ambient allowlist or replay another account's variant-wide rows.
+    P3394_GATEWAY_MANAGED_BACKGROUND: '[]',
+    ...(zcodeProvider && !zcodeProvider.error ? zcodeProvider.env : {}),
     P3394_AGENT: mapping.preset,
     P3394_AGENT_ID: mapping.id,
     P3394_AGENT_ALIAS: alias,
     // 检测到的 CLI 绝对路径优先于 PATH（GUI 启动的 app 看不到 shell PATH）。
     P3394_AGENT_CLI: cliPath,
-    // ZCode：bundle 内 CLI 的 provider 配置查找路径对桌面安装不成立，桌面端
-    // 会替 CLI 子进程注入这一对；网关进程是 per-CLI 长驻的，必须原样继承给
-    // shim → 每轮 CLI，否则每个回合约 0.3 秒即退（见 zcode_provider.ts）。
-    ...(zcodeProvider && !zcodeProvider.error ? zcodeProvider.env : {}),
     // WorkBuddy 5.8.x 发布的是"lite"包：`bin/codebuddy` 的完整模式会 require
     // `../dist/codebuddy`，而 lite 包不含该文件（已对照官方 DMG 核实），于是网关
     // 回合直接 MODULE_NOT_FOUND。若同目录的 lite 入口存在，就直接用 node 驱动它，
@@ -507,19 +511,8 @@ async function doStartExternalGateway(input: {
     ...(mapping.preset === 'workbuddy' && workbuddyLite
       ? { P3394_AGENT_CLI: 'node', P3394_AGENT_CLI_ARGS: workbuddyLite + ' -p {message}' }
       : {}),
-    // DeepSeek Harness：`dsh headless` 每轮一次 spawn，模板带凭据存储覆盖层
-    // （headless 预设默认禁用托管凭据，见 dshHeadlessArgs）。
     ...(mapping.preset === 'dsh' ? { P3394_AGENT_CLI_ARGS: dshHeadlessArgs() } : {}),
     P3394_HEARTBEAT_MS: '30000',
-    // 决策 2（B 线）两段式：`P3394_AGENT_TIMEOUT_MS` 是「本轮还在聊」的上限，
-    // 不是任务上限。打开后网关在 8 分钟到点时不 SIGTERM 一次性 CLI，而是把它
-    // 提升为后台作业（阶段一回 accepted，阶段二把真实结果推回 reply_endpoint，
-    // 宿主 `deliverBackgroundResult` 落回同一会话）。此前没人打开这个开关，
-    // 于是任何超过 8 分钟的外接回合都被杀掉，前端只能报「运行失败」。
-    // 回滚开关：COGSEED_P3394_PROMOTE_ON_DEADLINE=0 恢复硬截止。
-    ...(String(process.env.COGSEED_P3394_PROMOTE_ON_DEADLINE ?? '1') !== '0'
-      ? { P3394_PROMOTE_ON_DEADLINE: '1' }
-      : {}),
     // sscli 主导：声明过的 CLI 走 sscli 路径（claude → stream-json 包装器）。
     // sscli 主导（G-35）：任意 CLI（含未知名自接）默认经 shim 走 sscli。
     ...(runtimeModeForCli(cli) ? { P3394_AGENT_MODE: runtimeModeForCli(cli) } : {}),
@@ -540,6 +533,11 @@ async function doStartExternalGateway(input: {
     // ELECTRON_RUN_AS_NODE，传 scriptPath 会按「用户 CLI」剥离——子进程以 GUI
     // 形态启动，每个托管网关在 Dock 多一个默认 Electron 图标。
     const childEnv = buildCliSpawnEnv(process.execPath, env);
+    const bootstrap = captureBackgroundBootstrap ? await captureBackgroundBootstrap(mapping.id) : null;
+    if (bootstrap) {
+      childEnv.P3394_GATEWAY_MANAGED_BACKGROUND = JSON.stringify(bootstrap.associations);
+      bootstrap.isCurrent(); // synchronous account/owner fence immediately before spawn
+    }
     child = spawn(process.execPath, [scriptPath], { env: childEnv, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
     let errLog = '';
     let outLog = '';
@@ -555,6 +553,7 @@ async function doStartExternalGateway(input: {
     const deadline = Date.now() + 15_000;
     let registered = false;
     while (Date.now() < deadline) {
+      activation.throwIfAborted();
       const registry = new P3394PeerRegistry({ filePath: p3394StateFile('p3394-peers.json') });
       const peer = registry.resolve(mapping.id);
       // A stale registry entry is not enough: recovery must observe the
@@ -588,7 +587,7 @@ async function doStartExternalGateway(input: {
     writeStateFile(state);
     log.info('P3394 external gateway started', { cli, agent_id: mapping.id, port, pid: child.pid });
     // Auto-restart must inherit the resolved absolute path, not re-derive it.
-    watchGateway(cli, child, { binPath: cliPath, alias, bridgeInfo: input.bridgeInfo, ...(desiredWorkspaceRoot ? { workspaceRoot: desiredWorkspaceRoot } : {}) });
+    watchGateway(cli, child, { binPath: cliPath, alias, bridgeInfo: input.bridgeInfo,captureBackgroundBootstrap, ...(desiredWorkspaceRoot ? { workspaceRoot: desiredWorkspaceRoot } : {}) });
     return { ok: true, value: { ...record, running: true } };
   } catch (error) {
     if (child && child.exitCode === null) await killProcessTree(child, 'SIGTERM');
@@ -607,11 +606,13 @@ export function prewarmExternalGateway(input: {
 }): void {
   const cli = String(input.cli || '').trim();
   if (!cli) return;
+  const activation = activeUserSignal();
   // 已 running → 无需预热。
   if (listExternalGateways().some((g) => g.cli === cli && g.running)) return;
   void (async () => {
     try {
       const detected = await detectOne(cli as never);
+      if (activation.aborted) return;
       await startExternalGateway({
         cli,
         ...(detected && detected.path ? { binPath: detected.path } : {}),
@@ -650,6 +651,7 @@ export interface ExternalGatewayModels {
 
 const gatewayModelsCache = new Map<string, ExternalGatewayModels>();
 const gatewayModelsInFlight = new Map<string, Promise<ExternalGatewayModels>>();
+let modelsOwner: AbortSignal | undefined;
 const GATEWAY_MODELS_FETCH_TIMEOUT_MS = Number(process.env.COGSEED_P3394_INSPECT_FETCH_MS || 40_000);
 
 async function fetchGatewayModels(port: number): Promise<ExternalGatewayModels> {
@@ -714,6 +716,14 @@ export async function inspectExternalGatewayModels(
 ): Promise<ExternalGatewayModels> {
   const key = String(cli || '').trim();
   if (!key) return { status: 'unavailable', models: [], reason: 'cli_required' };
+  const activation = activeUserSignal();
+  if (modelsOwner !== activation) {
+    modelsOwner = activation;
+    activation.addEventListener('abort', () => {
+      gatewayModelsCache.clear();
+      gatewayModelsInFlight.clear();
+    }, { once: true });
+  }
   if (!opts.refresh) {
     const cached = gatewayModelsCache.get(key);
     if (cached) return cached;
@@ -723,23 +733,31 @@ export async function inspectExternalGatewayModels(
   const attempt = (async () => {
     const gateway = listExternalGateways().find((g) => g.cli === key && g.running);
     if (!gateway) return { status: 'unavailable' as const, models: [], reason: 'gateway_not_running' };
-    return fetchGatewayModels(gateway.port);
-  })().finally(() => { gatewayModelsInFlight.delete(key); });
+    const result = await fetchGatewayModels(gateway.port);
+    if (activation.aborted) return { status: 'unavailable' as const, models: [], reason: 'account_changed' };
+    if (result.status === 'ready') gatewayModelsCache.set(key, result);
+    return result;
+  })().finally(() => { if (!activation.aborted) gatewayModelsInFlight.delete(key); });
   gatewayModelsInFlight.set(key, attempt);
-  const result = await attempt;
-  // 只缓存 ready（失败不缓存——下次调用自动重试，CodexHost 同款语义）。
-  if (result.status === 'ready') gatewayModelsCache.set(key, result);
-  return result;
+  return attempt;
 }
 
 /** Stops a managed gateway (SIGTERM, graceful). Keeps the registry entry
  *  so the agent shows as offline rather than vanishing. */
 export async function stopExternalGateway(cli: string): Promise<P3394ExternalGatewayResult<null>> {
   const key = String(cli || '').trim();
+  const activation = activeUserSignal();
   const record = listExternalGateways().find((g) => g.cli === key);
-  if (!record) return { ok: true, value: null };
   const child = watched.get(key);
   detachWatch(key);
+  if (!record) {
+    const state = readStateFile();
+    if (state.gateways.some(g => g.cli === key)) {
+      state.gateways = state.gateways.filter(g => g.cli !== key);
+      writeStateFile(state);
+    }
+    return { ok: true, value: null };
+  }
   const gracefullyClosed = child?.connected ? await requestGatewayShutdown(child) : false;
   if (!gracefullyClosed) {
     await killProcessTree({ pid: record.pid, kill: (signal) => process.kill(record.pid, signal) }, 'SIGTERM');
@@ -757,11 +775,28 @@ export async function stopExternalGateway(cli: string): Promise<P3394ExternalGat
       log.warn('P3394 external gateway SIGKILL fallback', { cli: key, pid: record.pid });
     }
   }
+  if (activation.aborted) return { ok: false, error: 'p3394_gateway_account_changed' };
   const state = readStateFile();
   state.gateways = state.gateways.filter((g) => g.cli !== key);
   writeStateFile(state);
+  await gatewayDisconnected(key, activation);
   log.info('P3394 external gateway stopped', { cli: key });
   return { ok: true, value: null };
+}
+
+/** Called during account handoff, when the global active user is already
+ * the incoming owner. Never consult that user's records to find old PIDs. */
+export async function retireManagedGateways(): Promise<string[]> {
+  const children = [...watched];
+  const retiring = new Set([...watched.keys(), ...restartTimers.keys(), ...startingGateways.keys()]);
+  for (const cli of retiring) detachWatch(cli);
+  await Promise.allSettled([
+    ...startingGateways.values(),
+    ...children.map(async ([, child]) => {
+      if (!await requestGatewayShutdown(child)) await killProcessTree(child, 'SIGTERM');
+    }),
+  ]);
+  return [...retiring];
 }
 
 /**
@@ -800,14 +835,15 @@ export async function stopAllExternalGateways(): Promise<void> {
  * gateway), so a concurrent boot is safe.
  */
 export async function respawnManagedGateways(
-  opts: { bridgeInfo?: { endpoint: string; token: string } | null } = {},
+  opts: { blockedClis?: ReadonlySet<string>; bridgeInfo?: { endpoint: string; token: string } | null; captureBackgroundBootstrap?: (peer:string)=>Promise<import('./app-wiring').ManagedBackgroundBootstrap> } = {},
 ): Promise<{ restarted: string[]; failed: Array<{ cli: string; error: string }> }> {
+  const activation = activeUserSignal();
   const state = readStateFile();
   const out: { restarted: string[]; failed: Array<{ cli: string; error: string }> } = { restarted: [], failed: [] };
   // M-02: 并行恢复，避免 15s×N 串行阻塞桥启动；startExternalGateway 内部
   // 已有 per-cli in-flight 去重（S-04），同 cli 不会双 spawn。
   await Promise.all(state.gateways.map(async (record) => {
-    if (!record.cli) return;
+    if (!record?.cli || opts.blockedClis?.has(record.cli)) return;
     // `bin` holds the absolute CLI path when discovery found one. 旧记录可能只存了
     // 裸标识（bin === cli，例如 workbuddy）：GUI 启动的 app 看不到 shell PATH，而
     // WorkBuddy 的 CLI 是应用内置的 codebuddy —— 直接裸 spawn 只会得到
@@ -824,6 +860,7 @@ export async function respawnManagedGateways(
         return;
       }
     }
+    if (activation.aborted) return;
     const started = await startExternalGateway({
       cli: record.cli,
       alias: record.alias,
@@ -831,6 +868,7 @@ export async function respawnManagedGateways(
       ...(record.workspace_root ? { workspaceRoot: record.workspace_root } : {}),
       // Test seam: defaults to the live bridge.
       ...(opts.bridgeInfo !== undefined ? { bridgeInfo: opts.bridgeInfo } : {}),
+      ...(opts.captureBackgroundBootstrap ? { captureBackgroundBootstrap:opts.captureBackgroundBootstrap } : {}),
     });
     if (started.ok) out.restarted.push(record.cli);
     else out.failed.push({ cli: record.cli, error: started.error });

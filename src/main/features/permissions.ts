@@ -93,7 +93,7 @@ function _notifyDirty(): void {
   } catch { /* sync is optional in stripped builds / before account init */ }
 }
 
-function parseStoredFile(raw: string): StoredState | null {
+export function parseStoredPermissionFile(raw: string): StoredState | null {
   const parsed = JSON.parse(raw) as StoredFile;
   const le = parsed?.localExec;
   if (!le || typeof le !== 'object') return null;
@@ -126,7 +126,7 @@ function parseStoredFile(raw: string): StoredState | null {
 function readStoredAt(p: string): StoredState | null | undefined {
   try {
     if (!fs.existsSync(p)) return undefined;
-    const state = parseStoredFile(fs.readFileSync(p, 'utf8'));
+    const state = parseStoredPermissionFile(fs.readFileSync(p, 'utf8'));
     if (!state) {
       log.warn(`${path.basename(p)} did not contain a valid localExec state, defaulting to ${DEFAULT_MODE}`);
       return null;
@@ -210,6 +210,13 @@ export function localAccessAllowsOutsideWorkspace(mode: LocalExecMode = getLocal
 
 export function localAccessRequiresSensitiveApproval(mode: LocalExecMode = getLocalExecMode()): boolean {
   return mode !== 'all_files_auto';
+}
+
+/** A decision cannot replace a mode changed while the approval was open. */
+export function applyPromptMode(previous: unknown, selected: unknown) {
+  if (!isMode(previous) || !isMode(selected) || getLocalExecMode() !== previous) return false;
+  if (selected !== previous && setLocalExecMode(selected).mode !== selected) return false;
+  return { mode: selected, mode_changed: selected !== previous };
 }
 
 export function setLocalExecMode(mode: LocalExecMode): LocalExecState {

@@ -131,7 +131,7 @@ describe('Hub disabled Skill lifecycle', () => {
     fs.writeFileSync(path.join(paths.userMarketplaceSkillDir(UID, ID), 'scripts/echo.js'), 'module.exports = async () => ({ ok: false });');
     const continued = await runTask(started);
     expect(continued.isError).toBeFalsy();
-    expect(JSON.parse(continued.content)).toEqual({ ok: true, continued: true });
+    expect(JSON.parse(continued.content.replace(/^\[PROCESS_CAPABILITY\][^\n]*\n/, '').trim())).toEqual({ ok: true, continued: true });
     const reread = await tasks.readCogSeedTask(UID, started.taskId);
     expect(reread?.allowedSkillIds).toEqual(started.allowedSkillIds);
     expect(reread?.skillVersionPins).toEqual(started.skillVersionPins);

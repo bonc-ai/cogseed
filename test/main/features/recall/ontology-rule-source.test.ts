@@ -28,16 +28,15 @@ it('derives the actual required revision from independent source meaning and rep
   run.mockResolvedValue(answer());
   const result = await assessFormationBatch('quality-benchmark-user', input());
   expect(result.assessments[0].ruleRevisions).toEqual([{ recordId: 'rule-incident-review', ...contract() }]);
-  const { emptyOntologyDocument } = await import('../../../../src/main/features/cognition/ontology/model');
-  const { applyOntologyCommand } = await import('../../../../src/main/features/cognition/ontology/commands');
   const { parseOntologyFormationProposal, validateOntologyFormationScope } = await import('../../../../src/main/features/recall/ontology-formation');
-  // A source-qualified read context is not a persisted document: reconstruct
-  // its real command/history/receipt baseline through the canonical domain.
-  const doc = applyOntologyCommand(emptyOntologyDocument('quality-benchmark-user'), { commandId: 'source-f04-seed', expectedRevision: 0,
-    actions: [...retained.ontology.records].sort((a, b) => ['module', 'definition', 'entity'].indexOf(a.kind) - ['module', 'definition', 'entity'].indexOf(b.kind)).map(value => {
-      const { id, version, status, source, createdAt, updatedAt, ...record } = value;
-      return { intent: 'create' as const, recordId: id, record, sourceLabel: 'Retained synthetic canonical T fixture' };
-    }) }, '2026-10-14T19:00:00.000Z').document;
+  const doc = {
+    schemaVersion: 1 as const,
+    ownerId: 'quality-benchmark-user',
+    revision: 1,
+    records: Object.fromEntries(retained.ontology.records.map((value: Record<string, unknown>) => [value.id, value])),
+    history: [],
+    receipts: {},
+  };
   const candidate = retained.item.candidate;
   const repaired = reviseFormationRuleSemantics(candidate.ontologyChanges, result.assessments[0].ruleRevisions!, formationRuleContext(retained.ontology));
   const plan = validateOntologyFormationScope('quality-benchmark-user', doc,

@@ -737,7 +737,7 @@ describe('group_chat › durable run finalization (FR-018)', () => {
     });
   });
 
-  it('已发布 completed summary 后停止 run，原地替换为权威 stopped 状态', async () => {
+  it('已发布 completed summary 后收到迟到停止请求，保留已完成状态和贡献', async () => {
     const chats = await import('../../../../src/main/features/chats');
     const conversation = await chats.createConversation(UID, { title: 'Stop after summary publication' });
     const cid = conversation.conversation_id;
@@ -762,12 +762,12 @@ describe('group_chat › durable run finalization (FR-018)', () => {
       .filter((message) => message.id === `run-summary-${run!.run_id}`);
     expect(summaries).toHaveLength(1);
     expect(summaries[0].run_summary).toMatchObject({
-      status: 'stopped',
+      status: 'completed',
       contributed: [{ agent_id: 'agent-stop', messages: 1, artifacts: [] }],
       missing: [],
     });
     expect(await store.readRun(UID, cid, run!.run_id)).toMatchObject({
-      status: 'stopped',
+      status: 'completed',
       summary_publication: { status: 'published' },
     });
   });

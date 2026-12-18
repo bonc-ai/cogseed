@@ -62,6 +62,9 @@ export async function listMathGraphReview(
   deps: MathGraphReviewStoreDeps = {},
 ): Promise<MathGraphReviewView> {
   requireScope(userId, domain);
+  if (!deps.openStore && !fs.existsSync(userMathGraphDbPath(userId))) {
+    return { userId, domain, nodes: [], edges: [], evidence: [], reviews: [] };
+  }
   const store = (deps.openStore || localMathGraphStore)(userId);
   try {
     return {

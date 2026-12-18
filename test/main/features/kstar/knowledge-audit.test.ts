@@ -22,14 +22,14 @@ afterEach(() => {
 });
 
 async function seedReceipt(recordId: string, version: number, taskRunId = 'run-a'): Promise<void> {
-  const { recordOntologyQueryReadReceipt } = await import('../../../../src/main/features/cognition/ontology/query-receipt');
+  const { recordOntologyQueryReadReceipt } = await import('../../../../src/main/features/cognition/ontology-shared/query-receipt');
   await recordOntologyQueryReadReceipt(uid, taskRunId, [{
     moduleId: 'mod-a', recordId, recordVersion: version, kind: 'rule', sourceKind: 'user',
   }]);
 }
 
 async function seedEmptyAttempt(query: string, taskRunId = 'run-a'): Promise<void> {
-  const { recordOntologyQueryEmptyResult } = await import('../../../../src/main/features/cognition/ontology/query-receipt');
+  const { recordOntologyQueryEmptyResult } = await import('../../../../src/main/features/cognition/ontology-shared/query-receipt');
   await recordOntologyQueryEmptyResult(uid, taskRunId, { query });
 }
 

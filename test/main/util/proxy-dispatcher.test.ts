@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import path from 'node:path';
 const electronNetwork = vi.hoisted(() => ({ fetch: vi.fn(), resolveProxy: vi.fn() }));
 vi.mock('electron', () => ({
@@ -170,11 +170,33 @@ describe('util/proxy-dispatcher child routes', () => {
     expect(bridge).not.toHaveBeenCalled();
   });
 
+  it('lets an app-owned child opt into system routing for every fetch without a startup target', async () => {
+    const bridge = vi.fn(async () => ({
+      url: 'http://127.0.0.1:45678/v1/fetch',
+      token: 'test-token',
+    }));
+    const resolve = vi.fn(async () => 'DIRECT');
+    await expect(buildChildProxyEnvironment({ systemProxy: 'per-request' }, bridge, resolve))
+      .resolves.toEqual({
+        COGSEED_PROXY_MODE: 'system-fetch',
+        COGSEED_PROXY_BRIDGE_URL: 'http://127.0.0.1:45678/v1/fetch',
+        COGSEED_PROXY_BRIDGE_TOKEN: 'test-token',
+      });
+    expect(bridge).toHaveBeenCalledOnce();
+    expect(resolve).not.toHaveBeenCalled();
+    await expect(buildChildProxyEnvironment(undefined, bridge, resolve)).resolves.toEqual({});
+    process.env.COGSEED_NO_AUTO_PROXY = '1';
+    await expect(buildChildProxyEnvironment({ systemProxy: 'per-request' }, bridge, resolve))
+      .resolves.toEqual({ COGSEED_PROXY_MODE: 'direct' });
+    expect(bridge).toHaveBeenCalledOnce();
+  });
+
   it('propagates separate explicit environment routes without consulting PAC', async () => {
     process.env.HTTP_PROXY = 'http://http-proxy:8080';
     process.env.HTTPS_PROXY = 'http://https-proxy:8443';
     const bridge = vi.fn(async () => ({ url: 'http://unused', token: 'unused' }));
-    const childEnv = await buildChildProxyEnvironment('https://api.example.com', bridge);
+    process.env.COGSEED_NO_AUTO_PROXY = '1';
+    const childEnv = await buildChildProxyEnvironment({ systemProxy: 'per-request' }, bridge);
     expect(childEnv).toMatchObject({
       COGSEED_PROXY_MODE: 'env',
       HTTP_PROXY: 'http://http-proxy:8080',
@@ -186,6 +208,41 @@ describe('util/proxy-dispatcher child routes', () => {
 });
 
 describe('util/proxy-dispatcher child fetch bridge', () => {
+  it('installs the bridge when the Native Runtime launcher loads', async () => {
+    const bridge = await startChildFetchBridge(async (url, init) =>
+      new Response(`${String(url)}|${await new Response(init?.body).text()}`));
+    const target = new URL('/fixture', bridge.url).href;
+    const script = `
+      const assert = require('node:assert/strict');
+      require(${JSON.stringify(path.resolve('bin/cogseed-runtime-worker.cjs'))});
+      (async () => {
+        assert.equal(process.env.COGSEED_PROXY_BRIDGE_TOKEN, undefined);
+        const response = await fetch(${JSON.stringify(target)}, { method: 'POST', body: 'runtime' });
+        assert.equal(await response.text(), ${JSON.stringify(`${target}|runtime`)});
+      })().catch(error => { process.stderr.write(error.stack); process.exitCode = 1; });
+    `;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const child = execFile(process.env.COGSEED_TEST_NODE || process.execPath, ['-e', script], {
+          timeout: 10_000,
+          env: {
+            ...process.env,
+            ELECTRON_RUN_AS_NODE: '1',
+            COGSEED_PC_DIR: process.cwd(),
+            COGSEED_COGSEED_RUNTIME_TEST_ECHO: '1',
+            COGSEED_COGSEED_RUNTIME_TEST_HOST_ECHO: '0',
+            COGSEED_PROXY_MODE: 'system-fetch',
+            COGSEED_PROXY_BRIDGE_URL: bridge.url,
+            COGSEED_PROXY_BRIDGE_TOKEN: bridge.token,
+          },
+        }, (error) => error ? reject(error) : resolve());
+        child.stdin?.end();
+      });
+    } finally {
+      await bridge.close();
+    }
+  });
+
   it('keeps an unread bridged response usable across garbage collection', () => {
     const script = `
       const assert = require('node:assert/strict');

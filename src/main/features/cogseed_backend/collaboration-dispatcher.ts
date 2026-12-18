@@ -1,7 +1,7 @@
 import type { CollaborationDispatcher, CollaborationScope, DispatchReceipt, ExecutionSnapshot } from '../collaboration_control/ports';
 import type { WorkflowRun, WorkflowStep } from '../collaboration_control/types';
 import { readCogSeedTask } from './task-store';
-import { readCogSeedCoordination } from './coordinator';
+import { readCogSeedCoordination } from './coordination-store';
 import type { CogSeedTaskRecord } from './types';
 import type { StartCogSeedTaskInput } from './runtime-controller';
 
@@ -17,16 +17,19 @@ export function createCogSeedCollaborationDispatcher(deps: CogSeedCollaborationD
   return {
     async dispatchStep(scope, _run: WorkflowRun, step: WorkflowStep): Promise<DispatchReceipt> {
       cogseed(scope); const coordination = await readCogSeedCoordination(scope.ownerId, scope.scopeId); if (!coordination) throw new Error('CogSeed coordination not found');
-      const parent = await readTask(scope.ownerId, coordination.parentTaskId); if (!parent) throw new Error('CogSeed coordination parent task not found');
+      const parent = await readTask(scope.ownerId, coordination.parentTaskId); if (!parent || parent.ownerId !== scope.ownerId) throw new Error('CogSeed coordination parent task not found');
       const requestId = step.resume_token?.startsWith('req-') ? step.resume_token : `req-${step.id}`;
+      const normalizedRoute = parent.executionRoute === 'legacy' ? 'joint-v1' : parent.executionRoute;
       const child = await deps.startTask(scope.ownerId, {
         requestId,
         task: step.objective || step.title,
+        ...(normalizedRoute ? { executionRoute: normalizedRoute } : {}),
         ...(parent.profileId ? { profileId: parent.profileId } : {}),
         ...(parent.abilityAssetIds ? { abilityAssetIds: parent.abilityAssetIds } : {}),
         ...(parent.workingDir ? { workingDir: parent.workingDir } : {}),
         coordinationId: coordination.coordinationId,
         parentTaskId: parent.taskId,
+        ...(parent.conversationId ? { conversationId: parent.conversationId } : {}),
         coordinationDepth: (parent.coordinationDepth ?? 0) + 1,
       });
       return { executionId: child.taskId, status: child.status === 'completed' ? 'completed' : child.status === 'failed' ? 'failed' : child.status === 'cancelled' ? 'cancelled' : 'running' };

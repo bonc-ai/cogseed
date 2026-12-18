@@ -1547,6 +1547,7 @@ describe('chats › deleteConversation', () => {
 describe('chats › autoTitle on first send', () => {
   it('groupChat.send updates the placeholder title to message text on first user msg', async () => {
     vi.resetModules();
+    (await import('../../../src/main/features/users')).activateUser(TEST_UID);
     const groupChat = await import('../../../src/main/features/group_chat');
     const chats = await loadChats();
     // Pass the zh placeholder explicitly so the test exercises the
@@ -1571,13 +1572,15 @@ describe('chats › autoTitle on first send', () => {
 
   it('does NOT overwrite an existing user-set title', async () => {
     vi.resetModules();
+    (await import('../../../src/main/features/users')).activateUser(TEST_UID);
     const groupChat = await import('../../../src/main/features/group_chat');
     const chats = await loadChats();
     const conv = await chats.createConversation(TEST_UID, { title: '我的项目' });
 
-    await groupChat.send({
+    const res = await groupChat.send({
       userId: TEST_UID, cid: conv.conversation_id, text: '随便写点啥',
     });
+    expect(res.ok).toBe(true);
     const after = await chats.getConversation(TEST_UID, conv.conversation_id);
     expect(after?.title).toBe('我的项目'); // unchanged
 
@@ -1587,14 +1590,16 @@ describe('chats › autoTitle on first send', () => {
 
   it('does NOT overwrite a manually renamed placeholder title', async () => {
     vi.resetModules();
+    (await import('../../../src/main/features/users')).activateUser(TEST_UID);
     const groupChat = await import('../../../src/main/features/group_chat');
     const chats = await loadChats();
     const conv = await chats.createConversation(TEST_UID, { title: '临时' });
     await chats.renameConversation(TEST_UID, conv.conversation_id, '新对话');
 
-    await groupChat.send({
+    const res = await groupChat.send({
       userId: TEST_UID, cid: conv.conversation_id, text: '这条消息不应该改标题',
     });
+    expect(res.ok).toBe(true);
 
     const after = await chats.getConversation(TEST_UID, conv.conversation_id);
     expect(after?.title).toBe('新对话');

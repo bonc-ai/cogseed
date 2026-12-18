@@ -133,7 +133,7 @@ describe('builtin_packages › seedBuiltinPackagesForUser', () => {
     expect(runPackageInstall).toHaveBeenCalledWith(TEST_UID, {
       source: path.join(tmpDir, 'bundled', 'eduseed-course-client'),
       name: 'eduseed-course-client',
-    });
+    }, { trustedBuiltin: true });
     expect(runPackageCommand).not.toHaveBeenCalled();
     const state = builtin.readBuiltinSeedState(TEST_UID);
     expect(state['eduseed-course-client']).toBe('0.4.0');
@@ -162,7 +162,7 @@ describe('builtin_packages › seedBuiltinPackagesForUser', () => {
     fs.writeFileSync(stateFile, JSON.stringify({ version: 1, seeded: { 'eduseed-course-client': '0.4.0' } }));
     const result = await builtin.seedBuiltinPackagesForUser(TEST_UID);
     expect(result.upgraded).toEqual(['eduseed-course-client']);
-    expect(runPackageCommand).toHaveBeenCalledWith(TEST_UID, 'remove', 'eduseed-course-client');
+    expect(runPackageCommand).toHaveBeenCalledWith(TEST_UID, 'remove', 'eduseed-course-client', { internal: true });
     expect(runPackageInstall).toHaveBeenCalledTimes(1);
     expect(builtin.readBuiltinSeedState(TEST_UID)['eduseed-course-client']).toBe('0.5.0');
   });
@@ -219,7 +219,9 @@ describe('builtin_packages › seedBuiltinPackagesForUser', () => {
 // bundles directly so a Windows regression is caught by the Windows CI job.
 describe('builtin_packages › bundled EduSeed package', () => {
   const pkgDir = path.join(__dirname, '../../../resources/builtin-packages/eduseed-course-client');
-  const skills = ['eduseed-student-aar', 'eduseed-student-review', 'eduseed-student-submit', 'eduseed-teacher-publish'];
+  const skills = fs.readdirSync(path.join(pkgDir, 'skills'))
+    .filter((d) => fs.existsSync(path.join(pkgDir, 'skills', d, 'SKILL.md')))
+    .sort();
   const runtimeSources = () => skills.map((skill) => fs.readFileSync(
     path.join(pkgDir, 'skills', skill, 'scripts', 'runtime.js'), 'utf8',
   ));
@@ -245,10 +247,18 @@ describe('builtin_packages › bundled EduSeed package', () => {
     return JSON.parse(line as string) as Record<string, unknown>;
   };
 
-  it('ships one byte-identical runtime across the four skills', () => {
-    // All four skills run the same esbuild bundle; a partial rebuild would ship
-    // divergent runtimes for the same plugin version.
-    expect(new Set(runtimeSources()).size).toBe(1);
+  it('ships one real runtime plus byte-identical forwarding shims', () => {
+    // 架构（0.7.x）：只有 eduseed-student-submit 里是真实 esbuild bundle，
+    // 其余技能是 729B 转发壳。不变量：① 真实实现唯一；② 所有壳逐字节相同
+    // 且 require 主实现。部分重建会让壳分叉，同一版本号下行为不一致。
+    const primary = 'eduseed-student-submit';
+    const others = skills.filter((s) => s !== primary);
+    expect(others.length).toBeGreaterThan(0);
+    const shims = others.map((skill) => fs.readFileSync(
+      path.join(pkgDir, 'skills', skill, 'scripts', 'runtime.js'), 'utf8',
+    ));
+    expect(new Set(shims).size).toBe(1);
+    expect(shims[0]).toContain(primary);
   });
 
   it('keeps the KSTAR record directory on the platform home', () => {
@@ -262,17 +272,32 @@ describe('builtin_packages › bundled EduSeed package', () => {
       ? { HOME: undefined, USERPROFILE: fakeHome }
       : { HOME: fakeHome };
     try {
-      const result = runRuntime('submit-and-track', {
+      // 0.7.11 写门：提交类命令需要宿主签发的批准文件（本用例测试 KSTAR 记录
+      // 目录，不测试确认流程，所以直接签发一份针对该命令/参数的批准）。
+      const payload = {
         challengeId: 'ch-mock-c03',
         projectTitle: 'T',
         githubRepoUrl: 'https://github.com/x/y',
         aarText: 'a',
         selfEvaluationText: 'self',
-      }, env);
-      expect(result.ok).toBe(true);
-      const episodes = path.join(fakeHome, '.eduseed', 'kstar', 'S-PKG');
-      const written = fs.existsSync(episodes) ? fs.readdirSync(episodes) : [];
-      expect(written.length).toBeGreaterThan(0);
+      };
+      const approvalDir = fs.mkdtempSync(path.join(os.tmpdir(), 'eduseed-approval-'));
+      const approvalFile = path.join(approvalDir, 'approval.json');
+      fs.writeFileSync(approvalFile, JSON.stringify({
+        version: 1, command: 'submit-and-track', args: payload,
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      }));
+      try {
+        const result = runRuntime('submit-and-track', payload, {
+          ...env, EDUSEED_WRITE_APPROVAL_FILE: approvalFile,
+        });
+        expect(result.ok).toBe(true);
+        const episodes = path.join(fakeHome, '.eduseed', 'kstar', 'S-PKG');
+        const written = fs.existsSync(episodes) ? fs.readdirSync(episodes) : [];
+        expect(written.length).toBeGreaterThan(0);
+      } finally {
+        fs.rmSync(approvalDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      }
     } finally {
       fs.rmSync(fakeHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }

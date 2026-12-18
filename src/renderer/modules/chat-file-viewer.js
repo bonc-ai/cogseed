@@ -135,7 +135,7 @@ function _kindOf(name) {
 // Windows replace `\` with `/`. encodeURI (not encodeURIComponent) preserves
 // the `/` separators while escaping spaces / non-ASCII so URL parsing on
 // the main side stays well-formed.
-function _chatMediaLocalUrl(absPath) {
+function _chatMediaLocalUrl(absPath, snapshotCid) {
   let p = String(absPath || '');
   // Normalize Windows drive paths: `C:\a\b` → `C:/a/b`.
   if (p.includes('\\')) p = p.replace(/\\/g, '/');
@@ -148,7 +148,7 @@ function _chatMediaLocalUrl(absPath) {
       ? segment
       : encodeURIComponent(segment)
   )).join('/');
-  return `chat-media://local/${encoded}`;
+  return `chat-media://local/${encoded}${snapshotCid ? `?snapshotCid=${encodeURIComponent(snapshotCid)}` : ''}`;
 }
 
 function _viewerAbsPathFromChatMediaLocalUrl(src) {
@@ -561,14 +561,14 @@ function renderFilePreviewInto(container, absPath, displayName, opts = {}) {
   return true;
 }
 
-async function _renderPdfBody(absPath, displayName, cid, projectId) {
+async function _renderPdfBody(absPath, displayName, cid, projectId, snapshotCid) {
   if (!(await _openViewerShell(displayName, { kind: 'pdf', absPath, cid, projectId }))) return;
-  _viewerBody.innerHTML = buildFilePreviewHtml('pdf', _chatMediaLocalUrl(absPath), displayName);
+  _viewerBody.innerHTML = buildFilePreviewHtml('pdf', _chatMediaLocalUrl(absPath, snapshotCid), displayName);
 }
 
-async function _renderHtmlBody(absPath, displayName, cid, projectId) {
+async function _renderHtmlBody(absPath, displayName, cid, projectId, snapshotCid) {
   if (!(await _openViewerShell(displayName, { kind: 'html', absPath, cid, projectId }))) return;
-  _viewerBody.innerHTML = buildFilePreviewHtml('html', _chatMediaLocalUrl(absPath), displayName);
+  _viewerBody.innerHTML = buildFilePreviewHtml('html', _chatMediaLocalUrl(absPath, snapshotCid), displayName);
 }
 
 async function _renderOfficeBody(absPath, displayName, cid, projectId) {
@@ -685,7 +685,7 @@ function _applyViewerVideoPlayback(video, opts) {
 
 async function _renderVideoBody(absPath, displayName, cid, projectId, playbackOpts) {
   if (!(await _openViewerShell(displayName, { kind: 'video', absPath, cid, projectId }))) return;
-  const url = _chatMediaLocalUrl(absPath);
+  const url = _chatMediaLocalUrl(absPath, playbackOpts?.readOnly ? cid : null);
   _viewerBody.innerHTML = `<div class="chat-file-viewer-video-wrap" data-chat-video-playback-surface="floating_player"><video class="chat-file-viewer-video" controls controlslist="nodownload nofullscreen noremoteplayback" disablepictureinpicture disableremoteplayback playsinline preload="metadata" src="${url}"></video></div>`;
   _applyViewerVideoPlayback(_viewerBody.querySelector('.chat-file-viewer-video'), playbackOpts);
 }
@@ -701,9 +701,9 @@ async function openChatVideoUrlViewer(src, displayName, opts) {
   _applyViewerVideoPlayback(_viewerBody.querySelector('.chat-file-viewer-video'), opts);
 }
 
-async function _renderAudioBody(absPath, displayName, cid, projectId) {
+async function _renderAudioBody(absPath, displayName, cid, projectId, snapshotCid) {
   if (!(await _openViewerShell(displayName, { kind: 'audio', absPath, cid, projectId }))) return;
-  const url = _chatMediaLocalUrl(absPath);
+  const url = _chatMediaLocalUrl(absPath, snapshotCid);
   const icon = (typeof window !== 'undefined' && typeof window.fileKindIconHtml === 'function')
     ? window.fileKindIconHtml(displayName || absPath, 'audio')
     : '';
@@ -716,7 +716,7 @@ async function _renderAudioBody(absPath, displayName, cid, projectId) {
   </div>`;
 }
 
-async function _renderMarkdownBody(absPath, displayName, cid, projectId) {
+async function _renderMarkdownBody(absPath, displayName, cid, projectId, readOnly = false) {
   const seq = await _openViewerShell(displayName, { kind: 'markdown', absPath, cid, projectId });
   if (!seq) return;
   _viewerBody.innerHTML = `<div class="chat-file-viewer-loading">…</div>`;
@@ -733,7 +733,7 @@ async function _renderMarkdownBody(absPath, displayName, cid, projectId) {
     bodyEl: _viewerBody,
     actionsEl: _viewerMdActions,
     source: { kind: 'workspace', absPath, cid: cid || undefined, projectId: projectId || undefined },
-    capabilities: projectId
+    capabilities: projectId || readOnly
       ? { edit: false, save: false, delete: false, reveal: false, taskCheckbox: false }
       : { reveal: false, delete: false },
     initialMode: 'view',
@@ -747,7 +747,7 @@ async function _renderMarkdownBody(absPath, displayName, cid, projectId) {
   _typesetViewerMarkdown();
 }
 
-async function _renderTextBody(absPath, displayName, cid, projectId) {
+async function _renderTextBody(absPath, displayName, cid, projectId, readOnly = false) {
   const seq = await _openViewerShell(displayName, { kind: 'text', absPath, cid, projectId });
   if (!seq) return;
   _viewerBody.innerHTML = `<div class="chat-file-viewer-loading">…</div>`;
@@ -768,7 +768,7 @@ async function _renderTextBody(absPath, displayName, cid, projectId) {
     source: { absPath, cid: cid || undefined, projectId: projectId || undefined },
     // Project Library files are read-only by design (the LLM owns project workspace
     // mutations); workspace / per-conv attachments allow edit + save.
-    capabilities: projectId ? { edit: false, save: false } : { edit: true, save: true },
+    capabilities: projectId || readOnly ? { edit: false, save: false } : { edit: true, save: true },
     initialMode: 'view',
     initialContent: text,
     actionIconOnly: true,
@@ -899,23 +899,24 @@ async function openChatFileViewer(absPath, displayName, opts) {
   const exists = await _ensureViewerFileExists(absPath, cid, projectId);
   if (!exists) return;
   const kind = _kindOf(name);
+  const snapshotCid = opts?.readOnly ? cid : null;
 
   if (kind === 'image') {
     // Delegate — the image lightbox already has zoom / pan / keyboard. We
     // need the chat-media:// URL since openChatImageLightbox expects an
     // <img>-loadable src, not an abs path.
     if (typeof openChatImageLightbox === 'function') {
-      openChatImageLightbox(_chatMediaLocalUrl(absPath), name, { absPath, cid, projectId });
+      openChatImageLightbox(_chatMediaLocalUrl(absPath, snapshotCid), name, { absPath, cid, projectId });
     }
     return;
   }
-  if (kind === 'pdf')      return _renderPdfBody(absPath, name, cid, projectId);
+  if (kind === 'pdf')      return _renderPdfBody(absPath, name, cid, projectId, snapshotCid);
   if (kind === 'office')   return _renderOfficeBody(absPath, name, cid, projectId);
   if (kind === 'video')    return _renderVideoBody(absPath, name, cid, projectId, opts);
-  if (kind === 'audio')    return _renderAudioBody(absPath, name, cid, projectId);
-  if (kind === 'html')     return _renderHtmlBody(absPath, name, cid, projectId);
-  if (kind === 'markdown') return _renderMarkdownBody(absPath, name, cid, projectId);
-  if (kind === 'text')     return _renderTextBody(absPath, name, cid, projectId);
+  if (kind === 'audio')    return _renderAudioBody(absPath, name, cid, projectId, snapshotCid);
+  if (kind === 'html')     return _renderHtmlBody(absPath, name, cid, projectId, snapshotCid);
+  if (kind === 'markdown') return _renderMarkdownBody(absPath, name, cid, projectId, !!opts?.readOnly);
+  if (kind === 'text')     return _renderTextBody(absPath, name, cid, projectId, !!opts?.readOnly);
   // unsupported — go straight to the dialog, never open the shell.
   return _showUnsupportedDialog(absPath, cid, projectId, {});
 }

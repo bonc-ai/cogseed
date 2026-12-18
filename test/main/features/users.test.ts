@@ -432,3 +432,28 @@ describe('features/users › account uid', () => {
     expect(json).toContain('sk-legacy-local-owner-xxxxxxxx');
   });
 });
+
+describe('session ownership across native and model work', () => {
+  it('invalidates delayed work across switches, reactivation and explicit cache eviction', async () => {
+    const users = await import('../../../src/main/features/users');
+    const native = await import('../../../src/main/features/session-account');
+    const sessions = await import('../../../src/main/model/core-agent/session-store');
+    users.activateUser('owner-a');
+    const delayed = native.captureSessionAccountGuard('owner-a');
+    const model = sessions.captureSessionAccountGuard('owner-a');
+    expect(() => native.captureSessionAccountGuard('owner-b')).toThrow(/account changed/);
+    await Promise.all([Promise.resolve().then(delayed), Promise.resolve().then(model)]);
+    users.activateUser('owner-b');
+    expect(delayed).toThrow(/account changed/);
+    users.activateUser('owner-a');
+    expect(delayed).toThrow(/generation changed/);
+    expect(model).toThrow(/generation changed/);
+    const reactivated = native.captureSessionAccountGuard('owner-a');
+    users.activateUser('owner-a');
+    expect(reactivated).toThrow(/generation changed/);
+    const beforeFlush = native.captureSessionAccountGuard('owner-a');
+    sessions._evictAll();
+    expect(beforeFlush).toThrow(/generation changed/);
+    expect(native.captureSessionAccountGuard('owner-a')).not.toThrow();
+  });
+});

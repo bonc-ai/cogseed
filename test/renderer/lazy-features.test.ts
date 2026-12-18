@@ -266,16 +266,6 @@ describe('renderer lazy feature loader', () => {
     expect(settings).toContain('await loadAgents(false)');
   });
 
-  it('opens one Agent detail without refreshing the complete Agent list first', () => {
-    const source = fs.readFileSync(path.join(__dirname, '../../src/renderer/modules/agents.js'), 'utf8');
-    const start = source.indexOf('async function _showAgentsDetailView');
-    const end = source.indexOf('async function refreshSelectedAgentDetail', start);
-    const detailOpen = source.slice(start, end);
-
-    expect(detailOpen).toContain('await selectAgent(agentId)');
-    expect(detailOpen).not.toContain('loadAgents(true)');
-  });
-
   it('does not probe local CLI runtimes until their selector is opened', () => {
     const source = fs.readFileSync(
       path.join(__dirname, '../../src/renderer/modules/local-agents.js'), 'utf8');
@@ -311,19 +301,6 @@ describe('renderer lazy feature loader', () => {
     expect(runtimeSelector).toContain('const currentEntry = entries.find');
     expect(runtimeSelector).toContain('window.getLocalCliUnavailableHint(currentEntry)');
     expect(runtimeSelector).not.toContain("hint: t('agent.cli_missing')");
-  });
-
-  it('recovers the original task text from conversation history on slow-switch resend', () => {
-    const source = fs.readFileSync(
-      path.join(__dirname, '../../src/renderer/modules/conversation.js'), 'utf8');
-
-    // 快速失败切换：turn 已结束 / composer 已清空时，从历史回捞最近一条
-    // 用户消息（含 @ 前缀），再重建为 `@新名 任务` 重新发送。
-    expect(source).toContain('async function _fetchLatestUserTaskText(cid)');
-    expect(source).toContain("gm.from === 'user'");
-    expect(source).toContain('gm.dispatch !== true');
-    expect(source).toContain('_historyRequestUrl(cid, null, 100)');
-    expect(source).toContain('task = await _fetchLatestUserTaskText(cid)');
   });
 
 });

@@ -205,3 +205,116 @@ describe('sscli-shim cancel 精确命中（PR209 评审 M6 返工回归）', () 
 
 });
 
+
+const { runW3a } = require('./fixtures/shim-cancel-driver.cjs');
+describe('W3a WorkBuddy fatal auth', () => {
+  it.each(['auth', 'split', 'no-lf', 'noise', 'noise-lines', 'fresh-auth'])('%s produces the same request/task sanitized failed terminal, with no success writes', (mode) => {
+    const r = runW3a(mode);
+    const terminal = r.frames.filter((f: any) => ['failed', 'completed'].includes(f.event));
+    expect(terminal).toHaveLength(1);
+    expect(terminal[0]).toMatchObject({ event: 'failed', request_id: 'w3a-request', task_id: 'w3a-task', error: 'p3394_workbuddy_auth_required', code: 'p3394_workbuddy_auth_required' });
+    expect(r.after).toEqual(r.before);
+    expect(r.attempts).toHaveLength(1);
+  });
+  it.each(['quoted', 'progress', 'embedded', 'prompt', 'stdout', 'other-preset', 'empty'])('%s preserves valid exit-zero behavior', (mode) => {
+    const r = runW3a(mode);
+    expect(r.frames.filter((f: any) => ['failed', 'completed'].includes(f.event))).toEqual([
+      expect.objectContaining({ event: 'completed', request_id: 'w3a-request', text: mode === 'stdout' ? 'Authentication required. Please use /login command to sign in to your account' : '' }),
+    ]);
+    expect(r.attempts).toHaveLength(1);
+  });
+  it.each(['resume', 'resume-nonzero'])('%s never clears existing binding, retries replay, or persists a success/session update', (mode) => {
+    const r = runW3a(mode);
+    expect(r.frames.filter((f: any) => ['failed', 'completed'].includes(f.event))).toEqual([
+      expect.objectContaining({ event: 'failed', error: 'p3394_workbuddy_auth_required' }),
+    ]);
+    expect(r.attempts).toEqual([['--resume', 'old-session']]);
+    expect(r.after).toEqual(r.before);
+  });
+  it('ordinary nonzero preserves the existing error path', () => {
+    const r = runW3a('nonzero');
+    expect(r.frames.filter((f: any) => ['failed', 'completed'].includes(f.event))).toEqual([
+      expect.objectContaining({ event: 'failed', error: expect.stringContaining('agent exited 7: ordinary failure') }),
+    ]);
+    expect(r.after).toEqual({});
+  });
+  it.each(['cancel', 'timeout'])('%s wins after the authentic diagnostic was already received', (mode) => {
+    const r = runW3a(mode);
+    expect(r.frames.some((f: any) => f.event === 'progress' && f.text === 'w3a-ready')).toBe(true);
+    const terminal = r.frames.filter((f: any) => ['failed', 'completed'].includes(f.event));
+    expect(terminal).toHaveLength(1);
+    expect(terminal[0].event).toBe('failed');
+    expect(terminal[0].error).not.toBe('p3394_workbuddy_auth_required');
+    expect(terminal[0].error).toContain(mode === 'timeout' ? 'p3394_agent_timeout' : 'agent exited');
+    expect(r.after).toEqual({});
+    expect(r.attempts).toHaveLength(1);
+  });
+});
+
+
+describe('W3a WorkBuddy cancel precedence', () => {
+  it.runIf(process.platform !== 'win32')('matched cancel wins when actual fake CLI catches SIGTERM and exits zero, then next turn succeeds', () => {
+    const r = runW3a('cancel-exit0');
+    const first = r.frames.filter((f: any) => f.request_id === 'w3a-request' && ['failed', 'completed'].includes(f.event));
+    expect(first).toEqual([expect.objectContaining({ event: 'failed', error: expect.stringContaining('agent exited 0 (cancelled)') })]);
+    expect(r.frames.find((f: any) => f.request_id === 'w3a-cancel')).toMatchObject({ ok: true, killed: true });
+    expect(r.firstAfter).toEqual({});
+    expect(r.frames.filter((f: any) => f.request_id === 'w3a-next' && ['failed', 'completed'].includes(f.event)))
+      .toEqual([expect.objectContaining({ event: 'completed', text: '' })]);
+    expect(r.attempts).toHaveLength(2); // exactly one explicit next turn, never replay
+  });
+
+  it('unmatched cancel does not alter running auth failure or the next actual shim turn', () => {
+    const r = runW3a('unmatched');
+    expect(r.frames.find((f: any) => f.request_id === 'w3a-miss')).toMatchObject({ ok: true, killed: false });
+    expect(r.frames.filter((f: any) => f.request_id === 'w3a-request' && ['failed', 'completed'].includes(f.event)))
+      .toEqual([expect.objectContaining({ event: 'failed', error: 'p3394_workbuddy_auth_required' })]);
+    expect(r.firstAfter).toEqual({});
+    expect(r.frames.filter((f: any) => f.request_id === 'w3a-next' && ['failed', 'completed'].includes(f.event)))
+      .toEqual([expect.objectContaining({ event: 'completed', text: '' })]);
+    expect(r.attempts).toHaveLength(2);
+  });
+
+  it.each([[0, 'terminated'], [7, 'termination-unverified']] as const)(
+    'matched cancel beats controlled close(%s, null), preserves %s ack and cannot contaminate a new turn during the pending kill await',
+    async (exitCode, terminationStatus) => {
+      const source = fs.readFileSync(path.join(process.cwd(), 'p3394-gateway/sscli-shim.cjs'), 'utf8');
+      const children = [0, 1].map(() => Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter() }));
+      let spawnIndex = 0;
+      let releaseKill!: () => void;
+      const acks: any[] = [];
+      const kill = vi.fn((child: EventEmitter) => new Promise(resolve => {
+        // Close synchronously inside kill: intent must exist before kill/await.
+        child.emit('close', exitCode, null);
+        releaseKill = () => resolve({ status: terminationStatus });
+      }));
+      const context = vm.createContext({
+        CLI_ARGS: '{message}', CLI: 'fake-cli', CFG: { preset: 'workbuddy' }, AGENT_DEADLINE_MS: 60000,
+        SLOW_START_HINT_MS: 8000, MAX_REPLY_BYTES: 1024, STREAM_CAP_CHARS: 1024, PROGRESS_MAX_LINES: 10,
+        ENVELOPE_CLIS: new Set(), activeTurn: null, spawnCli: () => children[spawnIndex++],
+        emitEvent: () => {}, emit: (ack: any) => acks.push(ack), cliLabel: () => 'fake-cli',
+        killProcessTree: kill, sanitizeStreamText: String, progressLine: String,
+        setTimeout, clearTimeout, process: { platform: 'linux' },
+      });
+      const run = vm.runInContext(`(${/function runCliOnce\([\s\S]*?^}/m.exec(source)![0]})`, context);
+      const cancel = vm.runInContext(`(${/async function handleCancel\([\s\S]*?^}/m.exec(source)![0]})`, context);
+      const running = run('old-request', 'old-task', 'hello', [], null);
+      const result = running.then((text: string) => ({ text }), (error: Error) => ({ error: error.message }));
+      children[0].stderr.emit('data', Buffer.from('Authentication required. Please use /login command to sign in to your account\n'));
+      const cancelling = cancel({ request_id: 'cancel-old', task_id: 'old-task' });
+      const first = await result;
+      const next = run('new-request', 'new-task', 'next', [], null);
+      releaseKill();
+      await cancelling; // old cancel ack must not mark/reset the new turn
+      children[1].emit('close', 0, null);
+      await expect(next).resolves.toBe('');
+      expect(first).toEqual({ error: `agent exited ${exitCode} (cancelled)` });
+      expect(kill).toHaveBeenCalledTimes(1);
+      expect(kill.mock.calls[0][0]).toBe(children[0]);
+      expect(acks).toEqual([{
+        ok: true, request_id: 'cancel-old', killed: terminationStatus === 'terminated',
+        ...(terminationStatus === 'termination-unverified' ? { termination_status: terminationStatus } : {}),
+      }]);
+    },
+  );
+});

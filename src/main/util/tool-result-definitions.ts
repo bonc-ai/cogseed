@@ -8,7 +8,7 @@ export const RESULT_TOOL_DEFINITIONS = [
       },
       required: ['ref', 'query'],
     } },
-  { name: 'tool_result_read_chunk' as const, description: 'Read one exact bounded chunk from a persisted tool result. Requires a cursor; max 2K tokens. The per-step read budget is 4K tokens: issue at most two chunk reads per step, never batch several in one message, and continue with next_cursor from the previous result.', inputSchema: {
+  { name: 'tool_result_read_chunk' as const, description: 'Read one exact bounded chunk from a persisted tool result. Requires a cursor; max 2K tokens. The per-step read budget is 4K tokens: issue at most two chunk reads per step, never batch several in one message, and use next_cursor as cursor in the next step, including on a budget pause or duplicate. Stop at done (end of stored bytes only).', inputSchema: {
       type: 'object',
       properties: {
         ref: { type: 'string', description: 'Opaque ref from <persisted-output ref="...">.' },

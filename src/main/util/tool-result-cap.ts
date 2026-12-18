@@ -50,10 +50,6 @@ export const TOOL_RESULT_INLINE_LEDGER_STATE_KEY = 'toolResultInlineLedger';
 export type ToolResultInlineLedger = {
   initialTokens: number;
   remainingTokens: number;
-  /** Optional reserve held for governed cognition reads in the same parallel
-   *  tool round so bulky ordinary reads spill instead of starving them into
-   *  E_SOURCE_READ_OUTPUT_BUDGET. Always bounded by remainingTokens. */
-  governedReserveTokens?: number;
 };
 
 /** Backward-compatible ASCII-sized threshold used by CLI tests/callers. The
@@ -74,6 +70,8 @@ export const DEFAULT_LOCAL_TOOL_RESULTS_MAX_BYTES = 1024 * 1024 * 1024;
 export interface WrapOpts {
   /** Estimated-token budget allowed inline for this tool. */
   maxInlineTokens: number;
+  /** Opt-in completion proof: never report success after lost spill bytes. */
+  persistence?: 'required' | 'verify-existing';
   /** Spill directory (local for CLI/local-agent; cloud-adjacent for resumable core-agent sessions).
    *  The decorator does not care about uid / sessionId; the caller assembles
    *  the path and passes it in. The directory is mkdir'd on demand, not
@@ -197,6 +195,7 @@ export function capToolResult(
         },
       });
     } catch (err) {
+      if (opts.persistence) throw err;
       log.warn('streamed tool result adoption failed; returning bounded preview', {
         tool: toolName,
         session_id: maskId(sid),
@@ -217,15 +216,14 @@ export function capToolResult(
   const content = result.content || '';
   const len = content.length;
   const estimatedTokens = esticogseedToolResultTokens(content);
-  const governed = isGovernedCognitionResult(toolName);
   const exceedsPerResultBudget = estimatedTokens > opts.maxInlineTokens;
-  const exceedsRoundBudget = !exceedsPerResultBudget && !claimRoundInlineBudget(ctx, estimatedTokens, governed);
+  const exceedsRoundBudget = !exceedsPerResultBudget && !claimRoundInlineBudget(ctx, estimatedTokens);
   if (!exceedsPerResultBudget && !exceedsRoundBudget) return result;
-  if (governed) return sourceReadDeferred(toolName);
+  if (isGovernedCognitionResult(toolName)) return sourceReadDeferred(toolName);
 
   const sid = path.basename(opts.toolResultsDir);
   try {
-    const absPath = persistToolResult(opts.toolResultsDir, toolName, content);
+    const absPath = persistToolResult(opts.toolResultsDir, toolName, content, opts.persistence);
     log.info('tool result persisted', {
       tool: toolName,
       session_id: maskId(sid),
@@ -249,6 +247,7 @@ export function capToolResult(
       },
     });
   } catch (err) {
+    if (opts.persistence) throw err;
     log.warn('tool result persist failed; falling back to bounded preview', {
       tool: toolName,
       session_id: maskId(sid),
@@ -288,21 +287,14 @@ export function wrapToolWithCap(tool: AgentTool, opts: WrapOpts): AgentTool {
   };
 }
 
-function claimRoundInlineBudget(ctx: ToolContext, estimatedTokens: number, isGoverned = false): boolean {
+function claimRoundInlineBudget(ctx: ToolContext, estimatedTokens: number): boolean {
   const value = ctx.state[TOOL_RESULT_INLINE_LEDGER_STATE_KEY];
   if (!value || typeof value !== 'object') return true;
   const ledger = value as Partial<ToolResultInlineLedger>;
   if (!Number.isFinite(ledger.remainingTokens)) return true;
   const remaining = Math.max(0, Math.floor(ledger.remainingTokens!));
-  const reserve = !isGoverned && Number.isFinite(ledger.governedReserveTokens)
-    ? Math.max(0, Math.min(remaining, Math.floor(ledger.governedReserveTokens!)))
-    : 0;
-  const available = remaining - reserve;
-  if (estimatedTokens > available) return false;
+  if (estimatedTokens > remaining) return false;
   ledger.remainingTokens = remaining - estimatedTokens;
-  if (isGoverned && Number.isFinite(ledger.governedReserveTokens) && ledger.governedReserveTokens! > 0) {
-    ledger.governedReserveTokens = Math.max(0, Math.floor(ledger.governedReserveTokens!) - estimatedTokens);
-  }
   return true;
 }
 
@@ -335,8 +327,9 @@ export function persistToolResult(
   toolResultsDir: string,
   toolName: string,
   content: string,
+  persistence?: WrapOpts['persistence'],
 ): string {
-  fs.mkdirSync(toolResultsDir, { recursive: true });
+  if (persistence !== 'verify-existing') fs.mkdirSync(toolResultsDir, { recursive: true });
   const safeTool = toolName.replace(/[^a-zA-Z0-9_-]+/g, '_').slice(0, 48) || 'tool';
   const id = createHash('sha256')
     .update(toolName)
@@ -345,13 +338,19 @@ export function persistToolResult(
     .digest('hex')
     .slice(0, TOOL_RESULT_REF_HASH_HEX);
   const abs = path.join(toolResultsDir, `${safeTool}.${id}.txt`);
+  if (persistence && (fs.existsSync(abs) || persistence === 'verify-existing')) {
+    if (!fs.lstatSync(abs).isFile() || fs.lstatSync(abs).isSymbolicLink()
+      || fs.realpathSync(path.dirname(abs)) !== fs.realpathSync(toolResultsDir)
+      || !fs.readFileSync(abs).equals(Buffer.from(content, 'utf8'))) throw new Error('tool result spill bytes conflict');
+    return abs;
+  }
   if (fs.existsSync(abs)) return abs;
   const tmp = `${abs}.${process.pid}.tmp`;
   try {
     fs.writeFileSync(tmp, content, { encoding: 'utf8', mode: 0o600 });
     fs.renameSync(tmp, abs);
   } catch (err) {
-    if (fs.existsSync(abs)) {
+    if (fs.existsSync(abs) && (!persistence || fs.readFileSync(abs).equals(Buffer.from(content, 'utf8')))) {
       try { fs.unlinkSync(tmp); } catch { /* another writer won */ }
       return abs;
     }

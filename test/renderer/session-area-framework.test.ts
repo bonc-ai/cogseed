@@ -6,10 +6,6 @@ const conversationSource = readFileSync(
   resolve(__dirname, '../../src/renderer/modules/conversation.js'),
   'utf8',
 );
-const indexSource = readFileSync(
-  resolve(__dirname, '../../src/renderer/index.html'),
-  'utf8',
-);
 const styleSource = readFileSync(
   resolve(__dirname, '../../src/renderer/style.css'),
   'utf8',
@@ -49,9 +45,8 @@ describe('9.1 unified framework · compact result blocks (middle)', () => {
     expect(fnSource).toContain('open: true');
   });
 
-  it('mounts kstar review, expense setup and marketplace requests (recall simplified)', () => {
+  it('mounts kstar review and marketplace requests (recall simplified)', () => {
     expect(conversationSource).toContain('chat-kstar-review chat-kstar-result-review');
-    expect(conversationSource).toContain('window.mountExpenseSetupCard(bubble');
     expect(conversationSource).toContain('function _mountMarketplaceInstallRequests');
     // recall 投影呈现契约（2026-09-18 d514c252 起）：仅 model_selected 授权挂
     // 卡（mountRecallProjectionCard），其余授权维持普通文本、不渲染结果块卡片。
@@ -69,33 +64,6 @@ describe('9.1 unified framework · bottom zone', () => {
   it('uses the wake-pending host for the composer pending area', () => {
     expect(conversationSource).toContain('chat-wake-pending-host');
     expect(styleSource).toContain('.chat-wake-pending-host');
-  });
-});
-
-describe('9.1 unified framework · left zone (tasks & sessions)', () => {
-  it('keeps the sidebar row free of inline status badges (design decision)', () => {
-    // 用户设计确认：侧栏行内无装饰状态（不显示进行中/排队徽标），
-    // 仅保留全局运行计数与任务状态行（运行中/排队/计划进度）。
-    expect(conversationSource).toContain('侧栏行不显示「进行中/排队」徽标');
-    expect(conversationSource).not.toContain("badge.classList.add('is-running')");
-  });
-
-  it('shows only a compact inline running indicator in sidebar task rows', () => {
-    expect(conversationSource).toContain('function _convTaskStatusLine');
-    expect(conversationSource).toContain('_refreshConvTaskLine(cid)');
-    expect(conversationSource).toContain('class="conv-task-indicator"');
-    expect(conversationSource).not.toContain('class="conv-task-chip');
-    expect(styleSource).toContain('.conv-task-indicator');
-    expect(styleSource).toContain('@keyframes conv-task-spin');
-  });
-
-  it('exposes plan progress per conversation from the plan rail', () => {
-    const planRailSource = readFileSync(
-      resolve(__dirname, '../../src/renderer/modules/plan-rail.js'),
-      'utf8',
-    );
-    expect(planRailSource).toContain('planFor(cid)');
-    expect(planRailSource).toContain('done: counts.done');
   });
 });
 

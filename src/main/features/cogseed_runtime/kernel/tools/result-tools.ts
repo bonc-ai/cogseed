@@ -2,7 +2,7 @@
  * Neither opaque refs nor model text grant source access. The shared reader
  * serializes reservations/settlement by this same ledger object across steps.
  */
-import { createToolResultReader, type ResultReadAuthority, type ResultReadLedger, type ResultReadResponse } from '../../../../util/tool-result-reader';
+import { createToolResultReader, rememberResultCursor, TOOL_RESULT_ROUND_MAX_TOKENS, type ResultReadAuthority, type ResultReadLedger, type ResultReadResponse } from '../../../../util/tool-result-reader';
 import { resultReadKey } from '../../../../util/tool-result-read-key';
 import type { RuntimeResultEvidence, RuntimeResultStep } from './runner';
 
@@ -15,7 +15,7 @@ export function combineResultAuthorities(values: readonly ResultReadAuthority[])
     sourceIsError: values.some(v => v.sourceIsError), sourceUnconfirmed: values.some(v => v.sourceUnconfirmed) };
 }
 export function createRuntimeResultTools(options: { toolResultsDir: string; authorize?: (ref: string, signal?: AbortSignal | null) => Promise<ResultReadAuthority | null> }) {
-  const ledger: ResultReadLedger = { epoch: 0, remainingTokens: 4000, readKeys: new Set() };
+  const ledger: ResultReadLedger = { epoch: 0, remainingTokens: TOOL_RESULT_ROUND_MAX_TOKENS, readKeys: new Set() };
   let admitted = new Map<string, ResultReadAuthority>();
   let initialized = false;
   let generation = 0;
@@ -25,8 +25,8 @@ export function createRuntimeResultTools(options: { toolResultsDir: string; auth
     beginModelStep(input: RuntimeResultStep): void {
       if (!Number.isSafeInteger(input.epoch) || input.epoch < 0) throw new Error('invalid result epoch');
       generation++;
-      if (ledger.epoch !== input.epoch) ledger.readKeys.clear();
-      ledger.epoch = input.epoch; ledger.remainingTokens = 4000;
+      if (ledger.epoch !== input.epoch) ledger.readKeys = new Set();
+      ledger.epoch = input.epoch; ledger.remainingTokens = TOOL_RESULT_ROUND_MAX_TOKENS;
       const groups = new Map<string, RuntimeResultEvidence[]>();
       for (const e of input.evidence) groups.set(e.ref, [...(groups.get(e.ref) ?? []), e]);
       admitted = new Map([...groups].flatMap(([ref, values]) => { const a = combineResultAuthorities(values); return a ? [[ref, a] as const] : []; }));
@@ -38,7 +38,10 @@ export function createRuntimeResultTools(options: { toolResultsDir: string; auth
           && /^[a-f0-9]{64}$/.test(read.sourceVersion)
           && ((read.kind === 'chunk' && Number.isSafeInteger(read.cursor) && read.cursor! >= 0)
             || (read.kind === 'search' && /^[a-f0-9]{64}$/.test(read.queryDigest ?? '')))
-          && read.readKey === resultReadKey(read)) ledger.readKeys.add(read.readKey);
+          && read.readKey === resultReadKey(read)) {
+          ledger.readKeys.add(read.readKey);
+          rememberResultCursor(ledger, read);
+        }
       }
       initialized = true;
     },

@@ -75,7 +75,7 @@ export const codexBackend: LocalBackend = {
   async run(opts: BackendRunOptions): Promise<void> {
     const args = buildCodexArgs(opts);
     const childEnv = opts.bridge?.server.env ? { ...process.env, ...opts.bridge.server.env } : process.env;
-    const child = spawnCli(opts.binPath, args, opts.cwd, childEnv, { ...opts.providerEnv, ...executionContextEnv(opts.executionContext) });
+    const child = spawnCli(opts.binPath, args, opts.cwd, childEnv, { ...opts.providerEnv, ...executionContextEnv(opts.executionContext) }, undefined, opts.beforeDispatch);
     const detachAbort = bindAbort(child, opts.signal);
     const tail = new StderrTail();
     const startedAt = Date.now();
@@ -466,6 +466,7 @@ export const codexBackend: LocalBackend = {
           return;
         }
 
+        opts.beforeDispatch?.();
         await rpc('turn/start', {
           threadId,
           input: [{ type: 'text', text: opts.prompt }],

@@ -29,12 +29,13 @@ import {
   P3394ApprovalQueue, buildApprovedReplay, requiresHumanApproval,
 } from './approval-gate';
 import type { P3394Envelope, P3394EnvelopeParticipant, P3394PayloadPart } from './envelope';
+import { parseBackgroundAccepted } from './background-jobs';
 import { normalizeDigest } from './artifact-parts';
 import { P3394ByteBudget, P3394_CHANNEL_LIMITS } from './channel-limits';
 import type { P3394RuntimeAdapter, P3394RuntimeEvent } from './runtime-adapter';
 
 export type P3394BridgeExecutorResult =
-  | { ok: true; receipt: Extract<P3394BridgeSendResult, { ok: true }>['receipt']; executed: boolean; task_id?: string; session_id?: string }
+  | { ok: true; receipt: Extract<P3394BridgeSendResult, { ok: true }>['receipt']; executed: boolean; completion?: Promise<void>; task_id?: string; session_id?: string }
   | { ok: false; error: Extract<P3394BridgeSendResult, { ok: false }>['error'] };
 
 export interface P3394BridgeExecutorDeps {
@@ -49,6 +50,9 @@ export interface P3394BridgeExecutorDeps {
   outboundHub?: {
     tryResolveReply(envelope: P3394Envelope): boolean;
     deliverBackgroundResult?(envelope: P3394Envelope): boolean;
+    /** Owned terminal ACK boundary; failures are awaited by the HTTP subscriber. */
+    deliverBackgroundResultAwaited?(envelope: P3394Envelope): Promise<void>;
+    reconsultBackgroundAcceptance?(envelope: P3394Envelope): void;
   };
   /** Sink for streamed runtime events (channel reply / caller hook). */
   onEvent?: (sessionId: string, event: P3394RuntimeEvent) => void | Promise<void>;
@@ -94,6 +98,10 @@ export class P3394BridgeExecutor {
   private readonly selfIdentity: P3394EnvelopeParticipant;
   private readonly now: () => string;
   private readonly forwards = new Map<string, Promise<void>>();
+  private readonly admissions = new Map<string, Promise<void>>();
+  private readonly forwardedSequences = new Map<string, number>();
+  /** Retain only the actually admitted envelope for same-process late replies. */
+  private readonly replyContexts = new Map<string, { envelope: P3394Envelope; text: string }>();
   /** §15 Human Approval：requires_approval 信封的挂起队列（accept/cancel
    *  控制帧驱动恢复/终止，见 approval-gate.ts）。 */
   private readonly approvals = new P3394ApprovalQueue();
@@ -127,8 +135,24 @@ export class P3394BridgeExecutor {
   execute(envelopeInput: unknown): P3394BridgeExecutorResult {
     const sent = this.bridge.send(envelopeInput, p3394EnvelopeEpochOption(envelopeInput));
     if (sent.ok === false) return { ok: false, error: sent.error };
-    // Replayed duplicates are acknowledged but never executed again.
+    const background = sent.envelope.extensions?.background;
+    if (background !== undefined && !parseBackgroundAccepted(background)) {
+      // Terminal traffic, including malformed/unknown frames, never creates a
+      // runtime task. Replay must reconsult durable delivery rather than ACK
+      // kernel admission as if it were business settlement.
+      const completion = this.outboundHub?.deliverBackgroundResultAwaited
+        ? this.outboundHub.deliverBackgroundResultAwaited(sent.envelope)
+        : Promise.resolve().then(() => {
+          if (!this.outboundHub?.deliverBackgroundResult?.(sent.envelope)) throw new Error('p3394_background_delivery_unavailable');
+        });
+      // Generic synchronous users may ignore completion. Keep its rejection
+      // observable to an awaiting subscriber without an unhandled rejection.
+      void completion.catch(() => {});
+      return { ok: true, receipt: sent.receipt, executed: false, completion };
+    }
+    // Generic replay remains no-execution.
     if (sent.receipt.replay) {
+      if (background !== undefined) this.outboundHub?.reconsultBackgroundAcceptance?.(sent.envelope);
       return { ok: true, receipt: sent.receipt, executed: false };
     }
     const envelope = sent.envelope;
@@ -214,6 +238,34 @@ export class P3394BridgeExecutor {
       return { ok: true, receipt: sent.receipt, executed: false };
     }
 
+    const taskId = envelope.task_id || `tsk-${envelope.message_id}`;
+    const existing = this.tasks.get(taskId);
+    if ((existing && (existing.session_id !== envelope.session_id || existing.message_id !== envelope.message_id))
+      || this.admissions.has(taskId) || this.forwards.has(taskId)) {
+      return { ok: false, error: { reason: 'task_identity_conflict', field: 'task_id', message: 'p3394_request_identity_conflict' } };
+    }
+    if (!this.runtime.assertInboundTaskIdentity) return this.executeInbound(sent);
+    // Do not create/reactivate a session, submit/reuse a task, replace a reply
+    // context or publish a failed task event before durable admission succeeds.
+    // The separate admission slot also protects this gap from concurrent calls.
+    const admission = (async () => {
+      await this.runtime.assertInboundTaskIdentity!(envelope);
+      const current = this.tasks.get(taskId);
+      if (current && (current.session_id !== envelope.session_id || current.message_id !== envelope.message_id)) {
+        throw new Error('p3394_request_identity_conflict');
+      }
+      this.executeInbound(sent);
+      await this.forwards.get(taskId);
+    })();
+    this.admissions.set(taskId, admission);
+    void admission.then(() => { if (this.admissions.get(taskId) === admission) this.admissions.delete(taskId); },
+      () => { if (this.admissions.get(taskId) === admission) this.admissions.delete(taskId); });
+    return { ok: true, receipt: sent.receipt, executed: !requiresHumanApproval(envelope),
+      task_id: taskId, session_id: envelope.session_id, completion: admission };
+  }
+
+  private executeInbound(sent: Extract<P3394BridgeSendResult, { ok: true }>): P3394BridgeExecutorResult {
+    const envelope = sent.envelope;
     // §15 Human Approval：入站信封显式请求人工确认时挂起不执行——任务
     // 置 input-required 等待 accept（恢复执行）或 cancel（终止），全程
     // 审计（approval.requested/granted/rejected）。
@@ -247,6 +299,7 @@ export class P3394BridgeExecutor {
 
     const p3394TaskId = envelope.task_id || `tsk-${envelope.message_id}`;
     this.tasks.submit({ task_id: p3394TaskId, session_id: envelope.session_id, message_id: envelope.message_id });
+    this.replyContexts.set(p3394TaskId, { envelope, text: '' });
     session.task_ids.push(p3394TaskId);
 
     // Fire-and-forward: the runtime stream is drained in the background and
@@ -265,11 +318,14 @@ export class P3394BridgeExecutor {
             this.bridge.audit.append({ event: 'stream.pause', actor_id: envelope.sender.agent_id, status: 'accepted', metadata: { task_id: p3394TaskId, error: error instanceof Error ? error.message : String(error) } });
             return;
           }
+          this.noteForwardedSequence(p3394TaskId, event.sequence);
           if (event.kind === 'artifact') {
             await this.postAutoArtifact(envelope, event.data ?? {});
           }
           if (event.kind === 'delta' && event.data && typeof event.data.text === 'string') {
             lastDelta = event.data.text;
+            const context = this.replyContexts.get(p3394TaskId);
+            if (context) context.text = lastDelta;
           }
           // Task/session state advancement (SDK design §7.1): started → working,
           // input_required → waiting, further events → back to working/active.
@@ -308,6 +364,7 @@ export class P3394BridgeExecutor {
         }
       } finally {
         this.forwards.delete(p3394TaskId);
+        if (['completed', 'failed', 'cancelled'].includes(this.tasks.get(p3394TaskId)?.state)) this.replyContexts.delete(p3394TaskId);
       }
     })();
     this.forwards.set(p3394TaskId, forward);
@@ -457,11 +514,23 @@ export class P3394BridgeExecutor {
     return false;
   }
 
+  /** Last event consumed by this executor after successful sink acknowledgement. */
+  forwardedSequenceFor(taskId: string): number { return this.forwardedSequences.get(taskId) ?? 0; }
+  private noteForwardedSequence(taskId: string, sequence: number): void {
+    if (Number.isSafeInteger(sequence) && sequence > this.forwardedSequenceFor(taskId)) this.forwardedSequences.set(taskId, sequence);
+  }
+
   /** Resumes forwarding persisted runtime events without re-admitting the task. */
   async resumeForward(taskId: string, sessionId: string, afterSequence = 0): Promise<void> {
+    const inFlight = this.forwards.get(taskId);
+    if (inFlight) return inFlight;
     const resume = (async () => {
-      this.sessions.activate(sessionId);
+      // Rehydrate exact native associations before consuming persisted events.
+      // A failed recovery leaves the original task parked; never re-admit it.
+      await this.runtime.resume(sessionId);
       for await (const event of this.runtime.stream(taskId, afterSequence)) {
+        // An empty replay after an acknowledged wait is still waiting.
+        this.sessions.activate(sessionId);
         try {
           await this.onEvent?.(sessionId, event);
         } catch (error) {
@@ -469,11 +538,29 @@ export class P3394BridgeExecutor {
           this.sessions.toWaiting(sessionId);
           throw error;
         }
+        this.noteForwardedSequence(taskId, event.sequence);
+        const context = this.replyContexts.get(taskId);
+        if (context && event.kind === 'delta' && typeof event.data?.text === 'string') context.text = event.data.text;
         if (event.kind === 'started') {
           this.tasks.start(taskId);
+        } else if (event.kind === 'input_required') {
+          if (['recoverable', 'submitted'].includes(this.tasks.get(taskId)?.state)) this.tasks.start(taskId);
+          this.tasks.awaitInput(taskId);
+          this.sessions.toWaiting(sessionId);
+        } else if (this.tasks.get(taskId)?.state === 'input-required') {
+          this.tasks.start(taskId);
+          this.sessions.activate(sessionId);
         }
         if (event.kind === 'completed' || event.kind === 'failed' || event.kind === 'cancelled') {
           this.tasks.settle(taskId, event.kind);
+          // Reuse the original admitted auto-reply contract. No reconstructed
+          // request/endpoints or fresh deliver operation is introduced.
+          if (context && event.kind === 'completed' && context.text.trim()) {
+            await this.postAutoReply(context.envelope, context.text.slice(0, 24_000), 'inform');
+          } else if (context && event.kind === 'failed') {
+            await this.postAutoReply(context.envelope, String(event.data?.error || 'task failed').slice(0, 4_000), 'error');
+          }
+          this.replyContexts.delete(taskId);
         }
       }
     })();
@@ -487,7 +574,7 @@ export class P3394BridgeExecutor {
 
   /** Waits for in-flight forwarding of one task (test/diagnostic helper). */
   async awaitForward(taskId: string, timeoutMs = 30_000): Promise<void> {
-    const forward = this.forwards.get(taskId);
+    const forward = this.admissions.get(taskId) ?? this.forwards.get(taskId);
     if (!forward) return;
     const timeout = new Promise<void>((_, reject) => {
       setTimeout(() => reject(new Error('p3394_forward_timeout')), timeoutMs);

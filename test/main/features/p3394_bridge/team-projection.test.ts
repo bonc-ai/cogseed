@@ -1,7 +1,7 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { p3394StateFile } from '../../../../src/main/features/p3394_bridge/runtime-paths';
 
@@ -89,6 +89,66 @@ describe('P3394 node -> AI team projection', () => {
       return rt && rt.kind === 'p3394-gateway' && rt.cli === 'hermes';
     });
     expect(p3394Agents).toHaveLength(1);
+  });
+
+  it('concurrent node aliases reuse one CLI identity', async () => {
+    (await import('../../../../src/main/features/users')).activateUser(testUid);
+    const mod = await import('../../../../src/main/features/p3394_bridge/team-projection');
+    const results = await Promise.all(['workbuddy', 'workbuddy-final'].map(nodeId => mod.projectP3394NodeToTeam({
+      nodeId, alias: nodeId === 'workbuddy' ? 'WorkBuddy' : 'WorkBuddyOther', endpoints: ['http://127.0.0.1:9000'],
+    })));
+    expect(results.every(row => !!row.agent_id)).toBe(true);
+    expect(new Set(results.map(row => row.agent_id)).size).toBe(1);
+    const a = await import('../../../../src/main/features/agents');
+    expect((await a.listAgents()).filter(row => row.runtime?.kind === 'p3394-gateway' && row.runtime.cli === 'workbuddy')).toHaveLength(1);
+  });
+
+  it('repoints historical duplicate node mappings to the canonical CLI entry', async () => {
+    (await import('../../../../src/main/features/users')).activateUser(testUid);
+    const { userAgentsDir } = await import('../../../../src/main/paths');
+    for (const id of ['first', 'second']) {
+      const dir = path.join(userAgentsDir(testUid), id);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'agent.json'), JSON.stringify({ agent_id: id, name: 'WorkBuddy' + id, description_en: 'desc', created_at: '2026-01-01', runtime: { kind: 'p3394-gateway', cli: 'workbuddy' } }));
+    }
+    seedProjections({ workbuddy: 'second' });
+    const mod = await import('../../../../src/main/features/p3394_bridge/team-projection');
+    const result = await mod.projectP3394NodeToTeam({ nodeId: 'workbuddy', endpoints: ['http://127.0.0.1:9000'] });
+    expect(result.agent_id).toBe('first');
+    expect(mod.projectedTeamAgentId('workbuddy')).toBe('first');
+    expect((await (await import('../../../../src/main/features/agents')).getAgent('second'))?.agent_id).toBe('second');
+  });
+
+  it('discards a pending hello if the original account is reactivated before projection', async () => {
+    const users = await import('../../../../src/main/features/users');
+    users.activateUser(testUid);
+    const mod = await import('../../../../src/main/features/p3394_bridge/team-projection');
+    const pending = mod.projectP3394NodeToTeam({ nodeId: 'hermes', endpoints: ['http://127.0.0.1:9000'] });
+    users.activateUser('other-user');
+    users.activateUser(testUid);
+    expect(await pending).toEqual({ projected: false, reason: 'user_changed' });
+    expect(mod.projectedTeamAgentId('hermes')).toBeUndefined();
+  });
+
+  it('does not publish a delayed previous-user result into the current account mapping', async () => {
+    const users = await import('../../../../src/main/features/users');
+    users.activateUser(testUid);
+    const agents = await import('../../../../src/main/features/agents');
+    const agent = await agents.createCustomAgentForUser(testUid, { name: 'Hermes', description: 'desc', runtime: { kind: 'p3394-gateway', cli: 'hermes' } });
+    expect(agent).toBeTruthy();
+    seedProjections({ hermes: 'current-user-agent' });
+    const list = agents.listAgentsForUser;
+    const delayedList = vi.spyOn(agents, 'listAgentsForUser').mockImplementationOnce(async uid => {
+      const rows = await list(uid);
+      users.activateUser('other-user');
+      return rows;
+    });
+    try {
+      const mod = await import('../../../../src/main/features/p3394_bridge/team-projection');
+      const result = await mod.projectP3394NodeToTeam({ nodeId: 'hermes', endpoints: ['http://127.0.0.1:9000'] });
+      expect(result.reason).toBe('user_changed');
+      expect(mod.projectedTeamAgentId('hermes')).toBe('current-user-agent');
+    } finally { delayedList.mockRestore(); }
   });
 
   it('repairs a stale projection after its Agent record is deleted', async () => {

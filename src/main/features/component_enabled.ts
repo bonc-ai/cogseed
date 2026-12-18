@@ -45,6 +45,8 @@ import * as path from 'node:path';
 
 import { userComponentEnabledFile } from '../paths';
 import { createLogger } from '../logger';
+import { fileEditLock } from '../util/locks';
+import { withAssistantLifecycleAdmission } from './assistant_lifecycle/admission';
 
 const log = createLogger('component-enabled');
 
@@ -189,7 +191,19 @@ function resolve(overrides: Record<string, boolean>, id: string, specDefault?: b
   return true;
 }
 
-export function setAgentEnabled(uid: string, agentId: string, enabled: boolean): void {
+/** Lifecycle precedes the shared-config mutex. Pause/Stop remains available
+ * under a pending gate. The RMW itself is synchronous, including other kinds;
+ * disabling still commits synchronously for legacy boot-migration callers. */
+export async function setAgentEnabled(uid: string, agentId: string, enabled: boolean): Promise<void> {
+  if (!agentId) throw new Error('agentId required');
+  const write = () => fileEditLock(userComponentEnabledFile(uid)).runExclusive(async () => {
+    setAgentEnabledAdmitted(uid, agentId, enabled);
+  });
+  if (enabled) await withAssistantLifecycleAdmission(uid, agentId, write);
+  else setAgentEnabledAdmitted(uid, agentId, enabled);
+}
+
+function setAgentEnabledAdmitted(uid: string, agentId: string, enabled: boolean): void {
   if (!agentId) throw new Error('agentId required');
   const cur = readEnabledMap(uid);
   const next: ComponentEnabledFile = {

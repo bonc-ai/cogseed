@@ -22,7 +22,7 @@ vi.mock('../../../../src/main/features/local_agents/registry', () => ({
   detectOne: (cli: string) => detectOneMock.impl(cli),
 }));
 
-import { listExternalGateways, startExternalGateway, stopExternalGateway } from '../../../../src/main/features/p3394_bridge/external-gateways';
+import { managedGatewayStateFile, listExternalGateways, startExternalGateway, stopExternalGateway } from '../../../../src/main/features/p3394_bridge/external-gateways';
 import { P3394HttpChannel } from '../../../../src/main/features/p3394_bridge/http-channel';
 import { P3394PeerRegistry } from '../../../../src/main/features/p3394_bridge/registry';
 import { p3394StateFile } from '../../../../src/main/features/p3394_bridge/runtime-paths';
@@ -52,7 +52,7 @@ afterEach(() => {
 async function startFakeBridge() {
   const token = 'start-cli-token';
   const registryFile = p3394StateFile('p3394-peers.json');
-  const gatewayStateFile = p3394StateFile('p3394-external-gateways.json');
+  const gatewayStateFile = managedGatewayStateFile();
   try { fs.rmSync(registryFile, { force: true }); fs.rmSync(gatewayStateFile, { force: true }); } catch { /* isolation */ }
   const registry = new P3394PeerRegistry({ filePath: registryFile });
   const channel = new P3394HttpChannel('start-cli-bridge', { listen: { host: '127.0.0.1', port: 0 }, authToken: token });

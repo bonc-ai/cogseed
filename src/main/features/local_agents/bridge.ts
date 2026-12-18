@@ -124,13 +124,12 @@ function _buildMethods(opts: StartBridgeOpts): Record<string, BridgeMethod> {
     return { text };
   };
 
-  let skillRowsCache: BridgeSkillRow[] | null = null;
   const listSkills = async (): Promise<BridgeSkillRow[]> => {
-    if (skillRowsCache) return skillRowsCache;
+    // List/read/run_info share fresh source admission. A cached row must not
+    // survive source pause/account/scope changes. This CLI channel has no native
+    // final-action lease, so its context-free listing withholds scoped skills.
     const disabled = readDisabledSets(opts.uid).skills;
-    const rows = (await listSkillsForBridge(opts.uid)).filter((r) => !disabled.has(r.id));
-    skillRowsCache = rows;
-    return rows;
+    return (await listSkillsForBridge(opts.uid)).filter((r) => !disabled.has(r.id));
   };
 
   return {
@@ -355,7 +354,7 @@ export async function startBridge(opts: StartBridgeOpts): Promise<BridgeHandle> 
     mcpConfigPath,
     serverEnv,
     close: async () => {
-      bridgePermissions.cancelForCid(opts.cid);
+      bridgePermissions.cancelForCid(opts.uid, opts.cid);
       for (const s of sockets) { try { s.destroy(); } catch { /* gone */ } }
       await new Promise<void>((resolve) => server.close(() => resolve()));
       if (process.platform !== 'win32') {

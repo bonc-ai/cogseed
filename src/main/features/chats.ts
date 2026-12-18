@@ -22,7 +22,7 @@ import * as readline from 'node:readline';
 import { randomUUID } from 'node:crypto';
 
 import {
-  userChatsDir, userLocalConfigDir, projectChatsDir, projectChatIndexFile, userSpacesDir, spaceChatIndexFile, WS_ROOT,
+  userChatsDir, userProjectsDir, userLocalConfigDir, projectChatsDir, projectChatIndexFile, projectMetaFile, userSpacesDir, spaceChatIndexFile, spaceChatJsonlFile, spaceContentDir, WS_ROOT,
 } from '../paths';
 import {
   conversationLayout,
@@ -31,13 +31,15 @@ import {
   listProjectIds,
   projectSessionRoots,
 } from '../util/project-layout';
-import { evictSession, deleteSessionFileForUser } from '../model/core-agent/session-store';
+import { evictSession, deleteSessionFileForUser, captureSessionAccountGuard } from '../model/core-agent/session-store';
 import {
   nowIso, genConversationId, genId12, safeId,
   readJson, writeJson, invalidateLineCount, readJsonl, readJsonlPage, readJsonlWindow, appendJsonlAtomic,
   appendJsonlByIdIdempotent, withJsonlLineLock,
+  readJsonlFrontier, type JsonlReadFrontier,
 } from '../storage';
 import { createLogger } from '../logger';
+import { withAssistantLifecycleAdmission, withAssistantLifecycleAdmissions } from './assistant_lifecycle/admission';
 import {
   parseA2AConversationMarker,
   type A2AConversationMarker,
@@ -57,6 +59,8 @@ import {
 } from '../util/record_sync_fields';
 import { limitNameDisplayText } from '../util/name-limit';
 import { deviceIdFile, getOrCreateDeviceId } from '../util/device_identity';
+import { createReadInputProof, type ReadInputProof } from '../util/read-input-proof';
+import { fileEditLock } from '../util/locks';
 
 const log = createLogger('chats');
 // A boot-time stale-state sweep may run twice: once before the first window
@@ -140,6 +144,18 @@ export interface Conversation {
    *  such conversations under a collapsible per-channel sidebar section.
    *  Absent → ordinary in-app conversation. */
   channel_platform?: string;
+  /** Personal Bot ownership. Set once when the conversation is opened from the
+   *  personal Bot workbench (`features/personal_bot.ts`). Only conversations
+   *  carrying this field belong to that Bot's workbench: an ordinary
+   *  conversation that merely starts with the same agent never acquires the
+   *  attribution, and the participant snapshot is not a substitute for it.
+   *  Stores the stable Agent ID, so renaming the Bot keeps the binding. The
+   *  value is never cleared once bound — "this conversation belongs to that
+   *  Bot" is what lets the workbench find its history again. */
+  personal_bot_agent_id?: string;
+  /** Explicit default segment, stamped only on new personal conversations.
+   * Absence on historical null-space records never implies default admission. */
+  personal_bot_default_scope?: true;
   /** Optional sidebar pin timestamp. Pinned conversations sort to the top of
    *  whichever sidebar list currently contains them (project or unprojected). */
   pinned_at?: string;
@@ -262,13 +278,45 @@ function conversationIndexFile(userId: string, projectId?: string | null): strin
   return path.join(ensureUserDir(userId), conversationIndexName());
 }
 
-function conversationRoots(userId: string): Array<{ projectId: string | null; dir: string; indexFile: string }> {
-  const roots: Array<{ projectId: string | null; dir: string; indexFile: string }> = [{
+interface ConversationPhysicalRoot {
+  projectId: string | null;
+  dir: string;
+  indexFile: string;
+}
+
+function conversationSourceProjectIds(userId: string, proof?: ReadInputProof): string[] {
+  const dir = userProjectsDir(userId);
+  proof?.directory(dir);
+  let entries: fs.Dirent[];
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
+  }
+  const ids: string[] = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !safeId(entry.name)) continue;
+    const file = projectMetaFile(userId, entry.name);
+    // A previously empty directory can become authoritative during an await.
+    proof?.file(file);
+    try { fs.statSync(file); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+      throw error;
+    }
+    ids.push(entry.name);
+  }
+  return ids.sort();
+}
+
+function conversationRoots(userId: string, source?: { proof?: ReadInputProof }): ConversationPhysicalRoot[] {
+  const roots: ConversationPhysicalRoot[] = [{
     projectId: null,
-    dir: ensureUserDir(userId),
-    indexFile: conversationIndexFile(userId),
+    dir: source ? userChatsDir(userId) : ensureUserDir(userId),
+    indexFile: source ? path.join(userChatsDir(userId), conversationIndexName()) : conversationIndexFile(userId),
   }];
-  for (const pid of listProjectIds(userId)) {
+  const projectIds = source ? conversationSourceProjectIds(userId, source.proof) : listProjectIds(userId);
+  for (const pid of projectIds) {
     roots.push({
       projectId: pid,
       dir: projectChatsDir(userId, pid),
@@ -361,6 +409,10 @@ function _normaliseConversation(raw: any, fallbackCid = ''): Conversation | null
   if (typeof raw.space_id === 'string' && raw.space_id) out.space_id = raw.space_id;
   if (typeof raw.origin_auto_task_id === 'string' && raw.origin_auto_task_id) out.origin_auto_task_id = raw.origin_auto_task_id;
   if (typeof raw.channel_platform === 'string' && raw.channel_platform) out.channel_platform = raw.channel_platform;
+  if (typeof raw.personal_bot_agent_id === 'string' && safeId(raw.personal_bot_agent_id)) {
+    out.personal_bot_agent_id = raw.personal_bot_agent_id;
+  }
+  if (raw.personal_bot_default_scope === true) out.personal_bot_default_scope = true;
   if (typeof raw.pinned_at === 'string' && raw.pinned_at) out.pinned_at = raw.pinned_at;
   if (typeof raw.pin_state_updated_at === 'string' && raw.pin_state_updated_at) out.pin_state_updated_at = raw.pin_state_updated_at;
   if (raw.title_manually_set === true) out.title_manually_set = true;
@@ -576,14 +628,30 @@ function _mergeConversationRecord(indexRow: Conversation | undefined, metaRow: C
 async function _readConversationIndexRoot(
   userId: string,
   projectId?: string | null,
+  sourceProof?: ReadInputProof,
 ): Promise<Conversation[]> {
-  const indexFile = conversationIndexFile(userId, projectId);
-  const data: any = await readJson(indexFile);
-  const rawItems = Array.isArray(data)
-    ? data : (data && Array.isArray(data.items) ? data.items : []);
+  // Source reads must not reach ensureUserDir(), even for a missing root.
+  const indexFile = sourceProof
+    ? (projectId ? projectChatIndexFile(userId, projectId) : path.join(userChatsDir(userId), conversationIndexName()))
+    : conversationIndexFile(userId, projectId);
+  sourceProof?.file(indexFile);
+  const data = sourceProof ? await conversationJsonStrictOptional(indexFile) : await readJson(indexFile);
+  return _conversationIndexRows(data, projectId, !!sourceProof);
+}
+
+function _conversationIndexRows(
+  data: unknown, projectId: string | null | undefined, strict: boolean, cid?: string,
+): Conversation[] {
+  const items = Array.isArray(data) ? data
+    : data && typeof data === 'object' && 'items' in data && Array.isArray(data.items) ? data.items : null;
+  if (strict && data !== undefined && items === null) {
+    throw new Error('invalid conversation source index');
+  }
   const rows: Conversation[] = [];
-  for (const raw of rawItems) {
-    const row = _normaliseConversation(raw);
+  for (const raw of items ?? []) {
+    if (cid && raw?.conversation_id !== cid && typeof raw?.conversation_id === 'string'
+      && safeId(raw.conversation_id)) continue;
+    const row = strict ? conversationReferenceRowStrict(raw) : _normaliseConversation(raw);
     if (!row) continue;
     if (projectId && !row.project_id) row.project_id = projectId;
     rows.push(row);
@@ -591,25 +659,29 @@ async function _readConversationIndexRoot(
   return rows;
 }
 
-async function _readIndexConversations(userId: string): Promise<Conversation[]> {
+async function _readIndexConversations(userId: string, sourceProof?: ReadInputProof): Promise<Conversation[]> {
+  const readRoots = async () => {
+    const roots = conversationRoots(userId, sourceProof && { proof: sourceProof });
+    const rowsByRoot: Conversation[][] = roots.map(() => []);
+    await _runBounded(
+      roots.map((root, index) => ({ root, index })),
+      8,
+      async ({ root, index }) => {
+        rowsByRoot[index] = await _readConversationIndexRoot(userId, root.projectId, sourceProof);
+      },
+    );
+    return rowsByRoot.flat();
+  };
+  // Operation-local proof means a fresh compact read. Do not consume/populate
+  // the UI cache or join an unrelated in-flight enrichment/backfill read.
+  if (sourceProof) return readRoots();
   const cached = _conversationIndexCache.get(userId);
   if (cached && cached.expiresAt > Date.now()) return _cloneConversationList(cached.items);
   const existing = _conversationIndexInFlight.get(userId);
   if (existing) return _cloneConversationList(await existing);
 
   const generation = _conversationIndexGeneration.get(userId) || 0;
-  const run = (async () => {
-    const roots = conversationRoots(userId);
-    const rowsByRoot: Conversation[][] = roots.map(() => []);
-    await _runBounded(
-      roots.map((root, index) => ({ root, index })),
-      8,
-      async ({ root, index }) => {
-        rowsByRoot[index] = await _readConversationIndexRoot(userId, root.projectId);
-      },
-    );
-    return rowsByRoot.flat();
-  })();
+  const run = readRoots();
   _conversationIndexInFlight.set(userId, run);
   try {
     const items = await run;
@@ -683,6 +755,19 @@ export async function listConversationDisplayRows(userId: string): Promise<Conve
     }));
 }
 
+/** Read-only usage evidence for the assistant shelf. Installation and group
+ * membership are not use. Never read messages or backfill/rebind conversations. */
+export async function listUsedAssistantIds(userId: string): Promise<string[]> {
+  const { items } = _mergeNormalizedConversationRows(await _readIndexConversations(userId));
+  const ids = new Set<string>();
+  for (const row of items) {
+    if (isDeletedConversation(row)) continue;
+    if (safeId(row.personal_bot_agent_id)) ids.add(row.personal_bot_agent_id!);
+    else if (safeId(row.agent_id)) ids.add(row.agent_id);
+  }
+  return [...ids];
+}
+
 export interface A2AConversationDirectoryRow {
   conversation_id: string;
   title: string;
@@ -726,13 +811,18 @@ async function _readConversationMetas(
   userId: string,
   authoritativeIndexCids: ReadonlySet<string>,
   signal?: AbortSignal,
+  sourceProof?: ReadInputProof,
 ): Promise<Conversation[]> {
   const out: Conversation[] = [];
-  await Promise.all(conversationRoots(userId).map(async (root) => {
+  await Promise.all(conversationRoots(userId, sourceProof && { proof: sourceProof }).map(async (root) => {
     if (signal?.aborted) return;
+    sourceProof?.directory(root.dir);
     let entries: fs.Dirent[] = [];
     try { entries = await fsp.readdir(root.dir, { withFileTypes: true }); }
-    catch { return; }
+    catch (error) {
+      if (sourceProof && (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      return;
+    }
     await _runBounded(entries, 32, async (entry) => {
       if (!entry.isDirectory() || entry.name.startsWith('.') || !isConversationMetaDirName(entry.name)) return;
       // Current writers persist the complete record to the aggregate index
@@ -743,19 +833,23 @@ async function _readConversationMetas(
       if (authoritativeIndexCids.has(entry.name)) return;
       const file = path.join(root.dir, entry.name, conversationMetaName());
       try {
-        const raw = JSON.parse(await fsp.readFile(file, 'utf8'));
+        sourceProof?.file(file);
+        const raw = sourceProof ? await conversationJsonStrictOptional(file) : JSON.parse(await fsp.readFile(file, 'utf8'));
         if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
         const hasMetaShape = typeof raw.conversation_id === 'string'
           || typeof raw.title === 'string'
           || typeof raw.created_at === 'string'
           || typeof raw.updated_at === 'string';
         if (!hasMetaShape) return;
-        const row = _normaliseConversation(raw, entry.name);
+        const row = sourceProof ? conversationReferenceRowStrict(raw, entry.name) : _normaliseConversation(raw, entry.name);
         if (row) {
           if (root.projectId && !row.project_id) row.project_id = root.projectId;
           out.push(row);
         }
-      } catch { /* ignore malformed metadata */ }
+      } catch (error) {
+        if (sourceProof) throw error;
+        // UI compatibility continues to ignore malformed recovery metadata.
+      }
     }, signal);
   }));
   return out;
@@ -1857,10 +1951,52 @@ interface ConversationIndexTarget {
   conversation: Conversation;
 }
 
+interface ConversationSourceIndex {
+  root: ConversationPhysicalRoot;
+  rows: Conversation[];
+}
+
+function _mergeSourceRows(rows: readonly Conversation[]): Conversation | null {
+  return _mergeNormalizedConversationRows(rows).items[0] ?? null;
+}
+
+/** Share physical inputs and merge order between the retained snapshot and
+ * the synchronous execution check. Preserve each row's own revision until
+ * legacy recovery has been admitted at that row's physical metadata path. */
+function _prepareConversationSource(cid: string, indexes: ConversationSourceIndex[]) {
+  const inputs = indexes.map(({ root, rows }) => ({
+    projectId: root.projectId,
+    file: path.join(root.dir, cid, conversationMetaName()),
+    rows: rows.filter(row => row.conversation_id === cid),
+  }));
+  const merge = (metadata: ReadonlyMap<string, Conversation>) => {
+    const indexed = inputs.flatMap(({ file, rows }) => {
+      const meta = metadata.get(file);
+      const winner = _mergeSourceRows(meta ? rows.map(row =>
+        recordSyncRev(row) <= 0 && !isDeletedConversation(row) ? _mergeConversationRecord(row, meta) : row,
+      ) : rows);
+      return winner ? [winner] : [];
+    });
+    return _mergeSourceRows(indexed.length ? indexed : [...metadata.values()]);
+  };
+  const indexed = merge(new Map());
+  // An existing index tombstone cannot be weakened by a recovery copy.
+  const metaInputs = indexed && isDeletedConversation(indexed)
+    ? [] : inputs.filter(({ rows }) => !indexed
+      || rows.some(row => recordSyncRev(row) <= 0 && !isDeletedConversation(row)));
+  return { metaInputs, merge };
+}
+
+function _conversationSourceMeta(raw: unknown, cid: string, projectId: string | null): Conversation | undefined {
+  if (raw === undefined) return undefined;
+  const meta = conversationReferenceRowStrict(raw, cid);
+  if (projectId && !meta.project_id) meta.project_id = projectId;
+  return meta;
+}
+
 /** Internal source-of-truth adapter for normal one-conversation mutations.
  * It owns physical-root reads, target legacy-meta merge, root selection and
- * atomic root commits. Full collection persistence below remains reserved for
- * repair/migration. Instances live only inside the per-user write queue. */
+ * atomic root commits. Mutation instances live inside the per-user write queue. */
 class ConversationIndexStore {
   private readonly roots = new Map<string, Conversation[]>();
 
@@ -2142,6 +2278,239 @@ export async function bumpConversationActivity(
     _stampConversationSync(userId, c);
     await store.persistTarget(target, c, isCurrent);
   });
+}
+
+async function _readConversationSource(
+  cid: string, indexes: ConversationSourceIndex[], proof: ReadInputProof,
+): Promise<Conversation | null> {
+  const source = _prepareConversationSource(cid, indexes);
+  const metadata = source.metaInputs.map(input => ({ ...input, row: undefined as Conversation | undefined }));
+  await _runBounded(metadata, 8, async input => {
+    proof.file(input.file);
+    input.row = _conversationSourceMeta(await conversationJsonStrictOptional(input.file), cid, input.projectId);
+  });
+  return source.merge(new Map(metadata.flatMap(({ file, row }) => row ? [[file, row]] : [])));
+}
+
+interface SearchConversationIndex {
+  root: ConversationPhysicalRoot;
+  rowsByCid: Map<string, Conversation[]>;
+}
+
+const _searchConversationIndexes = new Map<string, {
+  stamp: string;
+  indexes: Promise<SearchConversationIndex[]>;
+}>();
+
+function _searchConversationIndexStamp(roots: ConversationPhysicalRoot[]): string {
+  return JSON.stringify(roots.map(({ indexFile }) => {
+    try {
+      const stat = fs.statSync(indexFile, { bigint: true });
+      return [indexFile, ...[stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].map(String)];
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [indexFile];
+      throw error;
+    }
+  }));
+}
+
+/** Query-local reader of compact roots and only the candidates' recovery metadata.
+ * Parsed roots can be shared across searches while their disk revisions agree.
+ * A tombstone remains distinguishable from a legacy JSONL with no metadata. */
+export async function openConversationSearchSources(userId: string): Promise<{
+  read(cid: string): Promise<{ conversation: Conversation | null; assertCurrent(): void }>;
+  assertCurrent(): void;
+}> {
+  const account = captureSessionAccountGuard(userId);
+  const roots = conversationRoots(userId, {});
+  const stamp = _searchConversationIndexStamp(roots);
+  const assertCurrent = () => {
+    account();
+    if (_searchConversationIndexStamp(conversationRoots(userId, {})) !== stamp) {
+      throw new Error('conversation search sources changed');
+    }
+  };
+  let indexes = _searchConversationIndexes.get(userId);
+  if (!indexes || indexes.stamp !== stamp) {
+    const entries = roots.map(root => ({ root, rowsByCid: new Map<string, Conversation[]>() }));
+    const readIndexes = _runBounded(entries, 8, async ({ root, rowsByCid }) => {
+      const raw = await conversationJsonStrictOptional(root.indexFile);
+      for (const row of _conversationIndexRows(raw, root.projectId, true)) {
+        const rows = rowsByCid.get(row.conversation_id);
+        if (rows) rows.push(row);
+        else rowsByCid.set(row.conversation_id, [row]);
+      }
+    }).then(() => {
+      assertCurrent();
+      return entries;
+    });
+    indexes = { stamp, indexes: readIndexes };
+    _searchConversationIndexes.set(userId, indexes);
+    const pending = indexes;
+    void readIndexes.catch(() => {
+      if (_searchConversationIndexes.get(userId) === pending) _searchConversationIndexes.delete(userId);
+    });
+  }
+  const entries = await indexes.indexes;
+  assertCurrent();
+  return {
+    assertCurrent,
+    async read(cid) {
+      account();
+      if (!safeId(cid)) throw new Error('invalid search conversation id');
+      const proof = createReadInputProof();
+      const conversation = await _readConversationSource(cid,
+        entries.map(({ root, rowsByCid }) => ({ root, rows: rowsByCid.get(cid) ?? [] })), proof);
+      proof.assertCurrent();
+      return {
+        conversation: conversation && _cloneConversationList([conversation])[0],
+        assertCurrent: () => proof.assertCurrent(),
+      };
+    },
+  };
+}
+
+/** Source admission must observe the authoritative index before reading it.
+ * Unlike the UI reader this never consumes a cached DTO or repairs/backfills
+ * metadata. It is safe inside the existing source-consistency write lease.
+ * The returned proof must survive to the caller's final side-effect boundary. */
+export async function getConversationSourceSnapshot(
+  userId: string, cid: string, projectIdHint?: string | null,
+): Promise<{ conversation: Conversation; assertCurrent(): void } | null> {
+  if (!safeId(cid) || projectIdHint !== undefined && projectIdHint !== null && !safeId(projectIdHint)) return null;
+  const account = (await import('../model/core-agent/session-store')).captureSessionAccountGuard(userId);
+  const proof = createReadInputProof();
+  const roots = conversationRoots(userId, { proof });
+  const indexes: ConversationSourceIndex[] = roots.map(root => ({ root, rows: [] }));
+  await _runBounded(indexes, 8, async index => {
+    index.rows = await _readConversationIndexRoot(userId, index.root.projectId, proof);
+  });
+  const conversation = await _readConversationSource(cid, indexes, proof);
+  const assertCurrent = () => { account(); proof.assertCurrent(); };
+  assertCurrent();
+  if (!conversation || isDeletedConversation(conversation)) return null;
+  return { conversation: _cloneConversationList([conversation])[0], assertCurrent };
+}
+
+/** Original-store read for source-scoped admission. Callers retain their
+ * account guard and prove the selected authority across later awaits. */
+export function readConversationSourceSync(userId: string, cid: string): Conversation | null {
+  if (!safeId(cid)) return null;
+  const indexes = conversationRoots(userId, {}).map(root => ({
+    root, rows: _conversationIndexRows(conversationJsonStrictOptionalSync(root.indexFile), root.projectId, true, cid),
+  }));
+  const source = _prepareConversationSource(cid, indexes);
+  const metadata = new Map<string, Conversation>();
+  for (const { file, projectId } of source.metaInputs) {
+    const row = _conversationSourceMeta(conversationJsonStrictOptionalSync(file), cid, projectId);
+    if (row) metadata.set(file, row);
+  }
+  const conversation = source.merge(metadata);
+  return conversation && !isDeletedConversation(conversation) ? conversation : null;
+}
+
+function conversationAuthorityFields(row: Partial<Conversation>) {
+  return [row.personal_bot_agent_id ?? null, row.space_id ?? null, row.project_id ?? null, row.deleted_at ?? null];
+}
+
+/** Re-evaluate only the selected conversation's authority at the owning
+ * boundary. Title, activity and unrelated index rows are not authority. */
+export function captureConversationSourceScopeGuard(userId: string, source: Conversation): () => void {
+  const cid = source.conversation_id;
+  const scope = (row: Conversation) => JSON.stringify([
+    ...conversationAuthorityFields(row), row.kind, row._cogseed_result_generation, row.personal_bot_default_scope,
+  ]);
+  const expected = scope(source);
+  return () => {
+    const conversation = readConversationSourceSync(userId, cid);
+    if (!conversation || scope(conversation) !== expected) throw new Error('conversation source authority changed');
+  };
+}
+
+/** A legacy direct result can refresh the participant summary during its
+ * own delivery. Keep the selected source and physical metadata stable except
+ * for the derived display flags. Pin the complete roster and actual actor. */
+export function captureDirectResultConversationGuard(userId: string, cid: string, actorId: string): () => void {
+  const source = readConversationSourceSync(userId, cid);
+  if (!source) throw new Error('direct result conversation unavailable');
+  const assertSource = captureConversationSourceScopeGuard(userId, source);
+  const { metaFile: file, membersFile } = conversationLayout(userId, cid);
+  const readRoster = () => {
+    const raw = conversationJsonStrictOptionalSync(membersFile);
+    if (!raw || typeof raw !== 'object') throw new Error('direct result members unavailable');
+    const { commander_spoken, ...roster } = raw as import('./group_chat/state').MembersFile;
+    if ((commander_spoken !== undefined && typeof commander_spoken !== 'boolean')
+      || !Array.isArray(roster.actors) || !roster.actors.some(a => a.kind === 'agent' && a.id === actorId)) {
+      throw new Error('direct result membership unavailable');
+    }
+    return JSON.stringify([fs.realpathSync(membersFile), roster]);
+  };
+  const readMetadata = () => {
+    const raw = conversationJsonStrictOptionalSync(file);
+    if (raw === undefined) return null;
+    conversationReferenceRowStrict(raw, cid);
+    const { commander_in_chat, ...metadata } = raw as Conversation;
+    if (commander_in_chat !== undefined && typeof commander_in_chat !== 'boolean') {
+      throw new Error('invalid conversation participant summary');
+    }
+    return JSON.stringify([fs.realpathSync(file), metadata]);
+  };
+  const expected = readMetadata(), roster = readRoster();
+  return () => {
+    assertSource();
+    if (readRoster() !== roster) throw new Error('direct result membership changed');
+    if (readMetadata() !== expected) throw new Error('direct result conversation changed');
+  };
+}
+
+/** Personal BOT mutations retain both the authoritative resolved scope and
+ * agreement of the selected physical records. Other inputs registered by the
+ * owning operation retain their ordinary file/directory proofs. */
+export function capturePersonalBotConversationScopeProof(
+  userId: string, cid: string, ownerId: string, source = readConversationSourceSync(userId, cid),
+): ReadInputProof {
+  if (!source || source.conversation_id !== cid || source.personal_bot_agent_id !== ownerId) {
+    throw new Error('personal bot collaboration binding unavailable');
+  }
+  const files = createReadInputProof();
+  const layout = conversationLayout(userId, cid, source.project_id ?? null);
+  const assertSource = captureConversationSourceScopeGuard(userId, source);
+
+  const physicalAuthority = (file: string, raw: unknown) => {
+    if (raw === undefined) return null;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('collaboration scope invalid');
+    const row = raw as Partial<Conversation>;
+    if (row.conversation_id && row.conversation_id !== cid) throw new Error('collaboration scope invalid');
+    return { path: fs.realpathSync(file), scope: conversationAuthorityFields(row) };
+  };
+  const readScope = () => {
+    const meta = physicalAuthority(layout.metaFile, conversationJsonStrictOptionalSync(layout.metaFile));
+    const index = conversationJsonStrictOptionalSync(layout.indexFile) as { items?: unknown } | unknown[] | undefined;
+    const rows = index === undefined ? [] : Array.isArray(index) ? index : index?.items;
+    if (!Array.isArray(rows)) throw new Error('collaboration index invalid');
+    const selected = rows.filter((row: Partial<Conversation> | null) => row?.conversation_id === cid);
+    if (selected.length > 1) throw new Error('collaboration index ambiguous');
+    const indexed = physicalAuthority(layout.indexFile, selected[0]);
+    if (meta && indexed && JSON.stringify(meta.scope) !== JSON.stringify(indexed.scope)) {
+      throw new Error('collaboration scope ambiguous');
+    }
+    const current = meta ?? indexed;
+    if (!current || current.scope[0] !== ownerId || current.scope[3]) throw new Error('collaboration ownership unavailable');
+    return JSON.stringify([meta, indexed]);
+  };
+
+  const expected = readScope();
+  assertSource();
+  const assertCurrent = () => {
+    files.assertCurrent();
+    if (readScope() !== expected) throw new Error('collaboration authority changed');
+    assertSource();
+  };
+  return {
+    file(file) { if (file === layout.metaFile || file === layout.indexFile) assertCurrent(); else files.file(file); },
+    directory: files.directory,
+    assertCurrent,
+  };
 }
 
 export async function getConversation(
@@ -2532,6 +2901,8 @@ export async function ensureCogSeedConversationDeliveryGeneration(
 }
 
 export interface CreateConversationOptions {
+  /** Host-only optimistic fence, never accepted from renderer input. */
+  isCurrent?: () => boolean;
   kind?: ConversationKind;
   agentId?: string;
   skillId?: string;
@@ -2561,6 +2932,13 @@ export interface CreateConversationOptions {
    *  `features/messaging/bindings.ts` when a channel conversation is
    *  created. Renderer groups channel conversations per platform. */
   channelPlatform?: string;
+  /** Personal Bot ownership (`features/personal_bot.ts`). Persists
+   *  `personal_bot_agent_id`; the caller validates that the agent is the
+   *  current user's own enabled native Agent before passing it. */
+  personalBotAgentId?: string;
+  /** Host-only admission for a newly created personal default segment.
+   * Never stamps an existing orphan or changes its original scope. */
+  personalBotDefaultScope?: boolean;
   /** True if this conversation was imported from another agent (Claude Code,
    *  Codex, etc.) during onboarding. Used to identify imported sessions for
    *  special handling. */
@@ -2578,21 +2956,44 @@ function normaliseConversationTitle(raw: unknown): string {
   return title || t('chat.default_title');
 }
 
-export async function createConversation(userId: string, {
+export async function createConversation(
+  userId: string,
+  options: CreateConversationOptions = {},
+): Promise<Conversation> {
+  options = { ...options };
+  const ids = [options.personalBotAgentId, options.agentId].filter((id): id is string => !!id);
+  return withAssistantLifecycleAdmissions(userId, ids, () => createConversationAdmitted(userId, options));
+}
+
+async function createConversationAdmitted(userId: string, {
   kind = 'normal', agentId = '', skillId = '', title = '', projectId = '', spaceId = '', conversationId = '', originAutoTaskId = '',
-  channelPlatform = '', imported = false, needs_welcome = false, reviveDeleted = false,
-  reviveDeletedA2AForPeer = '',
+  channelPlatform = '', personalBotAgentId = '', personalBotDefaultScope = false, imported = false, needs_welcome = false, reviveDeleted = false,
+  reviveDeletedA2AForPeer = '', isCurrent,
 }: CreateConversationOptions = {}): Promise<Conversation> {
+  const current = () => { if (isCurrent && !isCurrent()) throw new Error('routine authority changed'); };
+  current();
+  if (personalBotDefaultScope && (!safeId(personalBotAgentId) || projectId || spaceId)) {
+    throw new Error('personal default conversation requires personal ownership and no project or space');
+  }
   const explicitCid = conversationId && safeId(conversationId) ? conversationId : '';
   const conversationGuard = explicitCid
     ? await import('./cogseed_backend/conversation-operation-guard')
     : null;
   const create = async (): Promise<Conversation> => {
     const outcome = await _withConversationIndexStore(userId, async (store) => {
+    current();
     if (explicitCid) {
       // Externally supplied ids must retain global collision semantics. This
       // rare path may inspect all compact roots; generated ids below do not.
       const existing = await store.findTarget(explicitCid);
+      current();
+      // The creation flag cannot promote/revive an old source into a default.
+      if (existing && personalBotDefaultScope && (isDeletedConversation(existing.conversation)
+          || existing.conversation.personal_bot_default_scope !== true
+          || existing.conversation.personal_bot_agent_id !== personalBotAgentId
+          || existing.conversation.project_id || existing.conversation.space_id)) {
+        throw new Error('cannot mark an existing conversation as personal default');
+      }
       if (existing && !isDeletedConversation(existing.conversation)) {
         return { conversation: existing.conversation, action: 'existing' as const };
       }
@@ -2619,12 +3020,13 @@ export async function createConversation(userId: string, {
           ...(spaceId ? { space_id: spaceId } : {}),
           ...(originAutoTaskId ? { origin_auto_task_id: originAutoTaskId } : {}),
           ...(channelPlatform ? { channel_platform: channelPlatform } : {}),
+          ...(personalBotAgentId ? { personal_bot_agent_id: personalBotAgentId } : {}),
           ...(imported ? { imported: true } : {}),
           ...(needs_welcome ? { needs_welcome: true } : {}),
           updated_at: now,
         });
         delete revived.deleted_at;
-        await store.persistTarget(existing, revived);
+        await store.persistTarget(existing, revived, isCurrent);
         return {
           conversation: revived,
           action: 'revived' as const,
@@ -2654,6 +3056,8 @@ export async function createConversation(userId: string, {
       ...(spaceId ? { space_id: spaceId } : {}),
       ...(originAutoTaskId ? { origin_auto_task_id: originAutoTaskId } : {}),
       ...(channelPlatform ? { channel_platform: channelPlatform } : {}),
+      ...(personalBotAgentId ? { personal_bot_agent_id: personalBotAgentId } : {}),
+      ...(personalBotDefaultScope ? { personal_bot_default_scope: true as const } : {}),
       ...(imported ? { imported: true } : {}),
       ...(needs_welcome ? { needs_welcome: true } : {}),
       created_at: now,
@@ -2662,10 +3066,13 @@ export async function createConversation(userId: string, {
       commander_in_chat: false,
       participant_summary_updated_at: now,
     });
-    await store.insert(_conversationRootKey(created.project_id), created);
+    current();
+    await store.insert(_conversationRootKey(created.project_id), created, isCurrent);
+    current();
     return { conversation: created, action: 'created' as const };
     });
 
+    current();
     const conv = outcome.conversation;
     if (outcome.action === 'existing') return conv;
 
@@ -2680,7 +3087,9 @@ export async function createConversation(userId: string, {
   // Touch jsonl so subsequent reads don't 404.
     const msgFile = conversationMessageFile(userId, conv.conversation_id, conv.project_id ?? null);
     await fsp.mkdir(path.dirname(msgFile), { recursive: true });
+    current();
     await fsp.writeFile(msgFile, '', { flag: 'a' });
+    current();
     if (outcome.action === 'revived') {
       log.info(`revived user=${userId} cid=${conv.conversation_id} kind=${kind} agent=${agentId || '-'} skill=${skillId || '-'} project=${projectId || outcome.previousProjectId || '-'}`);
     } else {
@@ -2695,6 +3104,296 @@ export async function createConversation(userId: string, {
     { reviveDeleted: reviveDeleted || !!reviveDeletedA2AForPeer },
     create,
   );
+}
+
+// ── Personal Bot binding (see features/personal_bot.ts) ──────────────────
+
+/** Compact source candidates only. Never open participants, history, runtime
+ * state or the enriched UI list. Read original recovery metadata only for cids
+ * absent from compact indexes; indexed rows/tombstones always take precedence.
+ * Per-source authoritative
+ * snapshots still decide actual admission; this retained proof fences the
+ * original directory/index enumeration at the caller's final return boundary. */
+export async function listPersonalBotConversationSources(
+  userId: string, agentId: string,
+): Promise<{ conversations: Conversation[]; assertCurrent(): void }> {
+  const account = (await import('../model/core-agent/session-store')).captureSessionAccountGuard(userId);
+  const proof = createReadInputProof();
+  const { items: indexed } = _mergeNormalizedConversationRows(await _readIndexConversations(userId, proof));
+  const metadata = await _readConversationMetas(userId,
+    new Set(indexed.map(row => row.conversation_id)), undefined, proof);
+  const { items } = _mergeNormalizedConversationRows([...indexed, ...metadata]);
+  const conversations = items.filter(row => !isDeletedConversation(row) && row.kind !== 'checkpoint-branch-preparing' && safeId(agentId)
+    && row.personal_bot_agent_id === agentId);
+  const assertCurrent = () => { account(); proof.assertCurrent(); };
+  assertCurrent();
+  return { conversations, assertCurrent };
+}
+
+/** Serialize find-or-create per (user, Bot) so two concurrent "open the latest
+ *  conversation" actions cannot mint two default conversations. The
+ *  conversation write queue is deliberately not held here: `createConversation`
+ *  enters it itself and that queue is not reentrant. */
+const _personalBotOpenTails = new Map<string, Promise<void>>();
+
+async function _withPersonalBotOpen<T>(
+  userId: string,
+  agentId: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const key = `${userId}:${agentId}`;
+  const run = (_personalBotOpenTails.get(key) || Promise.resolve()).then(fn);
+  const tail = run.then(() => undefined, () => undefined);
+  _personalBotOpenTails.set(key, tail);
+  try {
+    return await run;
+  } finally {
+    if (_personalBotOpenTails.get(key) === tail) _personalBotOpenTails.delete(key);
+  }
+}
+
+/** Every conversation bound to one personal Bot, newest activity first.
+ *  `updated_at` ties fall back to the conversation id so the "latest" pick is
+ *  stable across reads and restarts. Ordinary conversations that merely share
+ *  the Agent are excluded: attribution is the binding field, never the
+ *  participant snapshot. */
+export async function listPersonalBotConversations(
+  userId: string,
+  agentId: string,
+  limit = 50,
+  spaceId?: string | null,
+): Promise<Conversation[]> {
+  if (!safeId(agentId)) return [];
+  const rows = (await listConversations(userId, { persistBackfill: false }))
+    .filter((c) => !isDeletedConversation(c) && c.kind !== 'checkpoint-branch-preparing' && c.personal_bot_agent_id === agentId
+      && (spaceId === undefined || (c.space_id || null) === spaceId));
+  rows.sort((a, b) => {
+    const delta = _lastActionMs(b) - _lastActionMs(a);
+    if (delta) return delta;
+    return a.conversation_id < b.conversation_id ? -1 : (a.conversation_id > b.conversation_id ? 1 : 0);
+  });
+  return limit > 0 ? rows.slice(0, limit) : rows;
+}
+
+async function conversationEntriesStrict(dir: string): Promise<fs.Dirent[]> {
+  try { return await fsp.readdir(dir, { withFileTypes: true }); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []; throw error; }
+}
+
+async function conversationJsonStrictOptional(file: string): Promise<unknown | undefined> {
+  let text: string;
+  try { text = await fsp.readFile(file, 'utf8'); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw error; }
+  return JSON.parse(text);
+}
+
+function conversationJsonStrictOptionalSync(file: string): unknown | undefined {
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw error; }
+}
+
+function conversationReferenceRowStrict(raw: unknown, fallbackCid = ''): Conversation {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('invalid assistant conversation reference');
+  const row = raw as Record<string, unknown>;
+  const cid = row.conversation_id ?? fallbackCid;
+  if (typeof cid !== 'string' || !safeId(cid) || (fallbackCid && cid !== fallbackCid)) throw new Error('invalid assistant conversation identity');
+  // Preserve missing/legacy empty-string scope; malformed present scope must
+  // never be erased by normalization and reclassified as unscoped history.
+  for (const key of ['personal_bot_agent_id', 'agent_id', 'project_id', 'space_id', 'deleted_at', 'created_at', 'updated_at']) {
+    if (row[key] !== undefined && typeof row[key] !== 'string') throw new Error('invalid assistant conversation reference field');
+  }
+  for (const key of ['personal_bot_agent_id', 'agent_id', 'project_id', 'space_id']) {
+    if (row[key] && !safeId(row[key])) throw new Error('invalid assistant conversation reference identity');
+  }
+  if (row.personal_bot_agent_id !== undefined && !row.personal_bot_agent_id) throw new Error('invalid personal assistant binding');
+  for (const key of ['deleted_at', 'created_at', 'updated_at']) {
+    if (row[key] !== undefined && !Number.isFinite(Date.parse(row[key] as string))) throw new Error('invalid assistant conversation reference timestamp');
+  }
+  if (row.agent_ids !== undefined && (!Array.isArray(row.agent_ids) || row.agent_ids.some(id => typeof id !== 'string' || !safeId(id)))) {
+    throw new Error('invalid assistant conversation participant summary');
+  }
+  return _normaliseConversation(raw, fallbackCid)!;
+}
+
+/** Strict compact owning lookup. Enumerate physical roots directly, merge
+ * index/recovery metadata with existing pure rules, and read present rosters.
+ * No ensureUserDir, list cache, participant body enrichment or repairs. */
+export async function listAssistantConversationReferencesStrict(userId: string, agentId: string): Promise<string[]> {
+  const roots = [{ dir: userChatsDir(userId), projectId: '' }];
+  for (const entry of await conversationEntriesStrict(userProjectsDir(userId))) {
+    if (entry.isDirectory() && safeId(entry.name)) roots.push({ dir: projectChatsDir(userId, entry.name), projectId: entry.name });
+  }
+  // Existing space layouts include both legacy <sid>/chats and folders named
+  // for display (with .space-id). Read their physical roots without resolving
+  // through the provisioning/cache path or requiring space catalog enrichment.
+  for (const entry of await conversationEntriesStrict(userSpacesDir(userId))) {
+    if (entry.isDirectory()) roots.push({ dir: path.join(userSpacesDir(userId), entry.name, 'chats'), projectId: '' });
+  }
+  const rows: Conversation[] = [];
+  const rosters = new Map<string, Array<{ file: string }>>();
+  for (const root of roots) {
+    const index = await conversationJsonStrictOptional(path.join(root.dir, conversationIndexName()));
+    const rootRows: Conversation[] = [];
+    if (index !== undefined) {
+      const items = Array.isArray(index) ? index
+        : index && typeof index === 'object' && Array.isArray((index as { items?: unknown }).items)
+          ? (index as { items: unknown[] }).items : null;
+      if (!items) throw new Error('invalid assistant conversation index');
+      for (const item of items) {
+        const row = conversationReferenceRowStrict(item);
+        if (root.projectId && !row.project_id) row.project_id = root.projectId;
+        rootRows.push(row);
+      }
+    }
+    const cids = new Set(rootRows.map(row => row.conversation_id));
+    for (const entry of await conversationEntriesStrict(root.dir)) {
+      if (!entry.isDirectory() || !isConversationMetaDirName(entry.name)) continue;
+      const meta = await conversationJsonStrictOptional(path.join(root.dir, entry.name, conversationMetaName()));
+      if (meta !== undefined) {
+        const row = conversationReferenceRowStrict(meta, entry.name);
+        if (root.projectId && !row.project_id) row.project_id = root.projectId;
+        const position = rootRows.findIndex(item => item.conversation_id === row.conversation_id);
+        if (position < 0) rootRows.push(row);
+        else rootRows[position] = _mergeConversationRecord(rootRows[position], row);
+      }
+      cids.add(entry.name);
+    }
+    rows.push(...rootRows);
+    for (const cid of cids) {
+      const list = rosters.get(cid) || [];
+      list.push({ file: path.join(root.dir, cid, 'members.json') });
+      rosters.set(cid, list);
+    }
+  }
+  const merged = _mergeNormalizedConversationRows(rows).items;
+  const byId = new Map(merged.map(row => [row.conversation_id, row]));
+  const refs = new Set(merged.filter(row => !isDeletedConversation(row)
+    && (row.personal_bot_agent_id === agentId || row.agent_id === agentId)).map(row => row.conversation_id));
+  for (const [cid, locations] of rosters) {
+    if (byId.get(cid) && isDeletedConversation(byId.get(cid)!)) continue;
+    for (const { file } of locations) {
+      const raw = await conversationJsonStrictOptional(file);
+      if (raw === undefined) continue;
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw)
+          || (raw as { version?: unknown }).version !== 1 || !Array.isArray((raw as { actors?: unknown }).actors)) {
+        throw new Error('invalid assistant conversation roster');
+      }
+      for (const actor of (raw as { actors: unknown[] }).actors) {
+        if (!actor || typeof actor !== 'object' || Array.isArray(actor)) throw new Error('invalid assistant conversation member');
+        const member = actor as { id?: unknown; kind?: unknown };
+        if (typeof member.id !== 'string' || !safeId(member.id) || !['commander', 'user', 'agent', 'worker'].includes(String(member.kind))) {
+          throw new Error('invalid assistant conversation member identity');
+        }
+        if ((member.kind === 'agent' || member.kind === 'worker') && member.id === agentId) refs.add(cid);
+      }
+    }
+  }
+  return [...refs].sort();
+}
+
+/** Open a personal Bot's most recent conversation, creating the first one when
+ *  none exists yet. Serialized per Bot so a double click yields one default
+ *  conversation. Opening never enqueues a model request. */
+export function ensurePersonalBotConversation(
+  userId: string,
+  agentId: string,
+  spaceId: string | null = null,
+  options?: PersonalBotConversationResolutionOptions,
+): Promise<PersonalBotConversationResolution> {
+  return withPersonalBotConversationResolution(userId, agentId, spaceId, options, resolveOnce => resolveOnce());
+}
+
+interface PersonalBotConversationResolutionOptions {
+  requireExplicitDefault?: boolean;
+  isCurrent?: () => boolean;
+}
+
+interface PersonalBotConversationResolution {
+  conversation: Conversation;
+  created: boolean;
+}
+
+/** Host-only scope for short routing operations that must take their request
+ * lock after lifecycle admission. The resolver owns the existing Bot-open
+ * and metadata queues. A caller may replay an existing route without resolving. */
+export async function withPersonalBotConversationResolution<T>(
+  userId: string,
+  agentId: string,
+  spaceId: string | null,
+  options: Readonly<PersonalBotConversationResolutionOptions> | undefined,
+  operation: (resolveOnce: () => Promise<PersonalBotConversationResolution>) => Promise<T>,
+): Promise<T> {
+  // Capture the original account generation synchronously, before admission
+  // can wait. Recapturing after a lock wait would accept an account ABA.
+  const account = options ? captureSessionAccountGuard(userId) : undefined;
+  const callerIsCurrent = options?.isCurrent;
+  const requireExplicitDefault = options?.requireExplicitDefault === true && spaceId === null;
+  const assertAuthority = () => {
+    account?.();
+    if (callerIsCurrent && !callerIsCurrent()) throw new Error('personal conversation authority changed');
+  };
+  assertAuthority();
+  return withAssistantLifecycleAdmission(userId, agentId, async () => {
+    assertAuthority();
+    let open = true;
+    let resolution: Promise<PersonalBotConversationResolution> | undefined;
+    const current = () => {
+      if (!open) throw new Error('personal conversation resolution scope closed');
+      assertAuthority();
+      return true;
+    };
+    const resolve = async (): Promise<PersonalBotConversationResolution> => {
+      current();
+      let latest: Conversation | undefined;
+      if (options) {
+        // Fresh original compact indexes only: no UI participant enrichment,
+        // repair, scope migration or default-marker backfill on legacy rows.
+        const source = await listPersonalBotConversationSources(userId, agentId);
+        const candidates = source.conversations.filter(c => c.kind !== 'checkpoint-branch' && (c.space_id || null) === spaceId
+          && (!requireExplicitDefault || (c.personal_bot_default_scope === true && !c.project_id && !c.space_id)));
+        candidates.sort((a, b) => _lastActionMs(b) - _lastActionMs(a)
+          || (a.conversation_id < b.conversation_id ? -1 : a.conversation_id > b.conversation_id ? 1 : 0));
+        [latest] = candidates;
+        source.assertCurrent();
+        current();
+      } else {
+        // Existing three-argument callers retain their original selection.
+        latest = (await listPersonalBotConversations(userId, agentId, 0, spaceId)).find(row => row.kind !== 'checkpoint-branch');
+      }
+      current();
+      if (latest) return { conversation: latest, created: false };
+      const conversation = await createConversationAdmitted(userId, {
+        agentId,
+        personalBotAgentId: agentId,
+        ...(spaceId ? { spaceId } : {}),
+        ...(requireExplicitDefault ? { personalBotDefaultScope: true } : {}),
+        isCurrent: current,
+      });
+      current();
+      return { conversation, created: true };
+    };
+    const resolveOnce = () => {
+      if (!open) return Promise.reject(new Error('personal conversation resolution scope closed'));
+      if (resolution) return Promise.reject(new Error('personal conversation resolution already used'));
+      resolution = _withPersonalBotOpen(userId, agentId, resolve);
+      void resolution.catch(() => undefined);
+      return resolution;
+    };
+
+    let result: T;
+    try {
+      result = await operation(resolveOnce);
+    } catch (error) {
+      open = false;
+      // Keep lifecycle admission until pending resolution observes closure.
+      await resolution?.catch(() => undefined);
+      throw error;
+    }
+    open = false;
+    await resolution;
+    assertAuthority();
+    return result;
+  });
 }
 
 export async function updateConversation(
@@ -2714,25 +3413,45 @@ export async function updateConversationAtomic(
   projectIdHint?: string | null,
   isCurrent?: () => boolean,
 ): Promise<Conversation | null> {
-  return _withConversationIndexStore(userId, async (store) => {
-    const target = await store.findTarget(cid, projectIdHint);
-    if (!target || isDeletedConversation(target.conversation)) return null;
+  const apply = async (store: ConversationIndexStore, target: ConversationIndexTarget, updates: Partial<Conversation>): Promise<Conversation> => {
     const previous = target.conversation;
-    const updates = await mutate(previous);
-    if (isCurrent && !isCurrent()) return null;
-    if (!updates) return null;
     const updatedAt = nowIso();
-    const summaryWasFresh = _hasFreshParticipantSummary(previous);
     const next = _stampConversationSync(userId, {
-      ...previous,
-      ...updates,
-      updated_at: updatedAt,
-      ...(summaryWasFresh ? { participant_summary_updated_at: updatedAt } : {}),
+      ...previous, ...updates, updated_at: updatedAt,
+      ...(_hasFreshParticipantSummary(previous) ? { participant_summary_updated_at: updatedAt } : {}),
     });
     delete next.deleted_at;
     await store.persistTarget(target, next, isCurrent);
     return next;
+  };
+  const additions = (previous: Conversation, updates: Partial<Conversation>): string[] => [
+    updates.personal_bot_agent_id && updates.personal_bot_agent_id !== previous.personal_bot_agent_id
+      ? updates.personal_bot_agent_id : '',
+    updates.agent_id && updates.agent_id !== previous.agent_id ? updates.agent_id : '',
+  ].filter(Boolean);
+  const staged = await _withConversationIndexStore(userId, async (store) => {
+    const target = await store.findTarget(cid, projectIdHint);
+    if (!target || isDeletedConversation(target.conversation)) return null;
+    const previous = target.conversation;
+    const proposed = await mutate(Object.freeze({ ...previous }));
+    if (!proposed || (isCurrent && !isCurrent())) return null;
+    const updates = structuredClone(proposed);
+    const ids = additions(previous, updates);
+    if (!ids.length) return { committed: true as const, conversation: await apply(store, target, updates) };
+    return { committed: false as const, previous, updates, ids };
   });
+  if (!staged) return null;
+  if (staged.committed) return staged.conversation;
+  // Lifecycle -> canonical queue. Do not replay an async mutator on conflict,
+  // and do not let another canonical edit be overwritten by this staged one.
+  const pending = staged as Extract<NonNullable<typeof staged>, { committed: false }>;
+  return withAssistantLifecycleAdmissions(userId, pending.ids, () =>
+    _withConversationIndexStore(userId, async (store) => {
+      const target = await store.findTarget(cid, projectIdHint);
+      if (!target || isDeletedConversation(target.conversation) || (isCurrent && !isCurrent())) return null;
+      if (JSON.stringify(target.conversation) !== JSON.stringify(pending.previous)) return null;
+      return apply(store, target, pending.updates);
+    }));
 }
 
 export async function renameConversation(
@@ -2787,7 +3506,8 @@ export async function batchUpdateConversationProject(
  *    空间「任务」tab；解绑则从空间任务列表消失。
  *  * **工作区随归属迁移（方案 Y）**：space_id 变更时，把会话工作区从旧位置
  *    （旧空间目录 / userWorkSpace）搬到新位置，解绑/换空间/删空间都不丢产出文件。
- *  * 返回 null = 会话不存在/已删除（与 updateConversation 语义对齐）。 */
+ *  * 个人助手会话保留原始归属，重复设置原空间仍成功。
+ *  * 返回 null = 会话不存在、已删除或不允许变更空间。 */
 export async function setConversationSpace(
   userId: string,
   cid: string,
@@ -2802,8 +3522,11 @@ export async function setConversationSpace(
     if (!target || isDeletedConversation(target.conversation)) return null;
     const next = { ...target.conversation };
     const normalized = spaceId || null;
+    const current = target.conversation.space_id || null;
+    if (target.conversation.personal_bot_agent_id) {
+      return current === normalized && !guard?.signal?.aborted ? next : null;
+    }
     if (guard) {
-      const current = target.conversation.space_id || null;
       if (current !== normalized && current !== guard.expectedSpaceId) return null;
       if (normalized && !(await (await import('./spaces')).spaceExists(userId, normalized))) return null;
       if (guard.signal?.aborted) return null;
@@ -2943,6 +3666,13 @@ async function _purgeDeletedConversationFiles(userId: string, cid: string, remov
     }
   } catch (err) { log.warn(`purge cogseed tasks user=${userId} cid=${cid}: ${(err as Error).message}`); }
 
+  // Published snapshots are owned by this conversation and device.
+  try {
+    const { cogseedPublishedOutputsDir } = await import('../paths');
+    const { rm } = await import('node:fs/promises');
+    await rm(path.join(cogseedPublishedOutputsDir(userId), cid), { recursive: true, force: true });
+  } catch (err) { log.warn(`purge published files user=${userId} cid=${cid}: ${(err as Error).message}`); }
+
   // Pending terminal results remain execution-owned after the destination is
   // deleted. Recovery may report the missing destination, but must not destroy
   // the only durable copy or recreate the conversation implicitly.
@@ -3024,6 +3754,86 @@ export async function getMessages(userId: string, cid: string, limit = 200): Pro
   return (await getMessagesPage(userId, cid, limit)).history;
 }
 
+/** Read a space-owned conversation only through an explicit userId+spaceId
+ *  identity. The global `getMessages(cid)` seam cannot disambiguate the same
+ *  cid across spaces and must keep its existing behavior. */
+export async function getSpaceMessagesPage(
+  userId: string,
+  spaceId: string,
+  cid: string,
+  limit = 10,
+  before?: number | null,
+): Promise<{ history: MessageRecord[]; nextCursor: number | null }> {
+  if (!safeId(userId) || !safeId(spaceId) || !safeId(cid)) return { history: [], nextCursor: null };
+  if (!(await (await import('./spaces')).spaceExists(userId, spaceId))) return { history: [], nextCursor: null };
+
+  const spacesRoot = path.resolve(userSpacesDir(userId));
+  const contentDir = path.resolve(spaceContentDir(userId, spaceId));
+  const within = (root: string, candidate: string): boolean => {
+    const rel = path.relative(root, candidate);
+    return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+  };
+  const assertRealDirectoryChain = (root: string, target: string): boolean => {
+    if (!within(root, target) || target === root) return false;
+    let current = root;
+    try {
+      const rootStat = fs.lstatSync(root);
+      if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return false;
+      for (const segment of path.relative(root, target).split(path.sep)) {
+        if (!segment) continue;
+        current = path.join(current, segment);
+        const stat = fs.lstatSync(current);
+        if (stat.isSymbolicLink() || !stat.isDirectory()) return false;
+      }
+    } catch { return false; }
+    return true;
+  };
+  if (!assertRealDirectoryChain(spacesRoot, contentDir)) return { history: [], nextCursor: null };
+
+  const marker = path.join(contentDir, '.space-id');
+  const indexFile = path.resolve(spaceChatIndexFile(userId, spaceId));
+  const messageFile = path.resolve(spaceChatJsonlFile(userId, spaceId, cid));
+  if (!within(contentDir, indexFile) || !within(contentDir, messageFile)) return { history: [], nextCursor: null };
+  const proof = createReadInputProof();
+  try {
+    proof.directory(spacesRoot);
+    proof.directory(contentDir);
+    proof.file(marker);
+    proof.file(indexFile);
+    proof.file(messageFile);
+    if (fs.readFileSync(marker, 'utf8').trim() !== spaceId) return { history: [], nextCursor: null };
+    const indexStat = fs.lstatSync(indexFile);
+    const messageStat = fs.lstatSync(messageFile);
+    if (indexStat.isSymbolicLink() || !indexStat.isFile()) return { history: [], nextCursor: null };
+    if (messageStat.isSymbolicLink() || !messageStat.isFile()) return { history: [], nextCursor: null };
+  } catch { return { history: [], nextCursor: null }; }
+
+  return fileEditLock(indexFile).runExclusive(async () => {
+    let rows: any[];
+    try {
+      const raw: any = await readJson(indexFile);
+      rows = Array.isArray(raw) ? raw : (raw && Array.isArray(raw.items) ? raw.items : []);
+    } catch { return { history: [], nextCursor: null }; }
+    const matching = rows.map((value) => _normaliseConversation(value))
+      .filter((conversation) => conversation?.conversation_id === cid);
+    // A duplicate cid row in one space is ambiguous (possibly a conflicting
+    // scope/tombstone); reject rather than pick one.
+    if (matching.length !== 1) return { history: [], nextCursor: null };
+    const row = matching[0];
+    if (row.space_id && row.space_id !== spaceId) return { history: [], nextCursor: null };
+    if (isDeletedConversation(row)) return { history: [], nextCursor: null };
+    const wanted = Math.max(1, Math.min(500, Math.floor(Number(limit) || 1)));
+    try {
+      const page = await readJsonlPage<MessageRecord>(messageFile, wanted, before ?? undefined);
+      proof.assertCurrent();
+      return {
+        history: page.records.filter(message => !message.deleted_at),
+        nextCursor: page.nextCursor,
+      };
+    } catch { return { history: [], nextCursor: null }; }
+  });
+}
+
 /** Bounded, cursor-paged message reads for the conversation detail view.
  *  The cursor is an opaque JSONL byte offset returned by the previous page. */
 export async function getMessagesPage(
@@ -3032,22 +3842,79 @@ export async function getMessagesPage(
   limit = 10,
   before?: number | null,
   projectIdHint?: string | null,
-  options?: { strict?: boolean },
-): Promise<{ history: MessageRecord[]; nextCursor: number | null }> {
+  options?: { strict?: boolean; includeByteOffsets?: boolean; includeDeleted?: boolean },
+): Promise<{ history: MessageRecord[]; nextCursor: number | null; byteOffsets?: number[] }> {
   const file = conversationMessageReadFile(userId, cid, projectIdHint);
   const wanted = Math.max(1, Math.floor(Number(limit) || 1));
   let cursor = before;
   let nextCursor: number | null = before ?? null;
   let history: MessageRecord[] = [];
+  let byteOffsets: number[] = [];
   while (history.length < wanted) {
     const page = await readJsonlPage<MessageRecord>(file, wanted - history.length, cursor, options);
-    const visible = page.records.filter((message) => !message.deleted_at);
+    // Source projections need newest-id resolution BEFORE hiding tombstones.
+    // All existing UI readers retain the default visible-only behavior.
+    const visible = page.records.filter((message) => options?.includeDeleted || !message.deleted_at);
+    if (options?.includeByteOffsets) {
+      byteOffsets = page.records.flatMap((message, index) => !options?.includeDeleted && message.deleted_at ? [] : [page.byteOffsets![index]])
+        .concat(byteOffsets);
+    }
     history = visible.concat(history);
     nextCursor = page.nextCursor;
     if (page.nextCursor === null) break;
     cursor = page.nextCursor;
   }
-  return { history, nextCursor };
+  return { history, nextCursor, ...(options?.includeByteOffsets ? { byteOffsets } : {}) };
+}
+
+/** Read-only original-store adapter for an aggregate display. The fixed prefix
+ * survives append-only activity between pages; existing bytes must not change.
+ * Locations come from readJsonlPage's parser, including legacy/id-less rows.
+ * Account, conversation ownership and space admission remain the caller's job. */
+export async function getConversationMessageSourceSnapshot(
+  userId: string, cid: string, projectIdHint: string | null, expected?: JsonlReadFrontier,
+): Promise<{
+  frontier: JsonlReadFrontier;
+  page(limit: number, before?: number | null): ReturnType<typeof getMessagesPage>;
+  assertCurrent(): Promise<void>;
+  assertUnchanged(): void;
+}> {
+  if (!safeId(cid) || projectIdHint !== null && !safeId(projectIdHint)) throw new Error('invalid message source identity');
+  const file = conversationMessageReadFile(userId, cid, projectIdHint);
+  // Request-local only: a later page captures a new proof, so appends between
+  // pages are valid. Within a request retain both bytes and stat generation;
+  // content hashes alone cannot detect an A -> B -> A rewrite during awaits.
+  const proof = createReadInputProof();
+  proof.file(file);
+  const revision = () => {
+    const stat = fs.statSync(file, { bigint: true });
+    return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':');
+  };
+  const originalRevision = revision();
+  const realFile = await fsp.realpath(file);
+  const frontier = await readJsonlFrontier(file, expected?.bytes);
+  if (expected && frontier.sha256 !== expected.sha256) throw new Error('message source prefix changed');
+  return {
+    frontier,
+    assertUnchanged() {
+      proof.assertCurrent();
+      if (revision() !== originalRevision || fs.realpathSync.native(file) !== realFile
+        || conversationMessageReadFile(userId, cid, projectIdHint) !== file) {
+        throw new Error('message source changed during read');
+      }
+    },
+    page: (limit, before) => getMessagesPage(userId, cid, limit,
+      Math.min(before ?? frontier.bytes, frontier.bytes), projectIdHint,
+      { strict: true, includeByteOffsets: true, includeDeleted: true }),
+    async assertCurrent() {
+      if (conversationMessageReadFile(userId, cid, projectIdHint) !== file || await fsp.realpath(file) !== realFile) {
+        throw new Error('message source location changed');
+      }
+      if ((await readJsonlFrontier(file, frontier.bytes)).sha256 !== frontier.sha256) {
+        throw new Error('message source prefix changed');
+      }
+    },
+  };
 }
 
 /** Load from the fixed-size page containing a search hit through the newest
@@ -3642,13 +4509,9 @@ export async function handoffWelcomeReply(
       await appendVisible(userId, conversationId, userMsg, ['user', 'commander']);
     }
 
-    // B+ fast import: when the session's extraction is still running in the
-    // background, mark the reply so the renderer shows a "正在提炼"
-    // placeholder panel; the sessionImport.events stream later delivers the
-    // real carry details to swap in.
     let pendingExtraction = false;
     try {
-      const { getExtractionState, isExtractionPending } = await import('./session_import/extraction-background');
+      const { getExtractionState, isExtractionPending } = await import('./session_import/extraction-state');
       pendingExtraction = isExtractionPending(await getExtractionState(userId, conversationId));
     } catch {
       pendingExtraction = false;

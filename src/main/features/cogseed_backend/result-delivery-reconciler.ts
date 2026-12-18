@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 CogSeed contributors
 // SPDX-License-Identifier: MIT
 
+import {taskLearningMetadata} from './types';
 import { createLogger } from '../../logger';
 import { logErrorRef } from '../../util/log-redact';
 import { finalizeCogSeedTaskFromRetainedResult } from './lifecycle';
@@ -241,6 +242,7 @@ export async function reconcileCogSeedPendingResult(
     );
     await lease.assertOwned();
     const projected = await projectBounded({
+      ...taskLearningMetadata(task),
       userId,
       conversationId: retained.conversationId,
       agentId: retained.agentId,

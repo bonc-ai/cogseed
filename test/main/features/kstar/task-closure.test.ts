@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import type { RuntimeEventEnvelope, RuntimeRunRequest } from '../../../../src/main/features/cogseed_runtime/protocol';
+import { drainMainRuntimeForTest } from '../../../helpers/drain-main-runtime';
 
 // 标题闸门（设计 3.2）后晋升链对不合规 summary 走 LLM 起标题；本文件的候选
 // 由 KStar 抽取/即时直投内生生成（summary＝模板拼接或正文首句），单测无模型，
@@ -15,6 +16,7 @@ vi.mock('../../../../src/main/features/recall/asset-title-suggestion', () => ({
 // 语义查重不依赖真实 embedding 模型（测试环境无关性）：按文本哈希生成
 // 确定性 512 维向量——不同文本向量不同 → 查重走 no_match 正常晋升。
 vi.mock('../../../../src/main/features/kb_embed', () => ({
+  closeEmbedder() {},
   embedQuery: async (text: string) => {
     let h = 2166136261;
     for (let i = 0; i < text.length; i += 1) { h ^= text.charCodeAt(i); h = Math.imul(h, 16777619); }
@@ -30,12 +32,18 @@ beforeEach(async () => {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cogseed-kstar-closure-'));
   previousWorkspaceRoot = process.env.COGSEED_WORKSPACE_ROOT;
   process.env.COGSEED_WORKSPACE_ROOT = tmpDir;
+  (await import('../../../../src/main/features/users')).initActiveUser({ defaultLocalId: 'closure-user' });
 });
 
-afterEach(() => {
-  if (previousWorkspaceRoot === undefined) delete process.env.COGSEED_WORKSPACE_ROOT;
-  else process.env.COGSEED_WORKSPACE_ROOT = previousWorkspaceRoot;
-  fs.rmSync(tmpDir, { recursive: true, force: true });
+afterEach(async () => {
+  try {
+    await drainMainRuntimeForTest('closure-user', 'group-user');
+    (await import('../../../../src/main/util/boot_init'))._resetForTests();
+  } finally {
+    if (previousWorkspaceRoot === undefined) delete process.env.COGSEED_WORKSPACE_ROOT;
+    else process.env.COGSEED_WORKSPACE_ROOT = previousWorkspaceRoot;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 const request: RuntimeRunRequest = {
@@ -115,7 +123,7 @@ describe('KSTAR completion evidence merge', () => {
     });
 
     const closure = await import('../../../../src/main/features/kstar/task-closure');
-    await closure.captureDesktopConversationKstarClosure({
+    await closure.captureGroupKstarClosure({
       userId: 'closure-user', runId: 'run-evidence', conversationId: 'cid-evidence', status: 'completed',
       startedAtMs: Date.parse('2026-08-05T00:00:00.000Z'), finishedAtMs: Date.parse('2026-08-05T00:01:00.000Z'),
       messages: [
@@ -135,141 +143,6 @@ describe('KSTAR completion evidence merge', () => {
     const reviews = await import('../../../../src/main/features/kstar/review-service');
     const review = await reviews.readKstarReview('closure-user', records[0].id as string);
     expect(review?.actualResult).toContain('Report written to disk.');
-  });
-
-  it('merges waiting_confirmation evidence without a closing calibration as unknown verification', async () => {
-    const store = await import('../../../../src/main/features/kstar/requirement-store');
-    const task = store.createKstarTaskRecord('closure-user', { conversationId: 'cid-evidence-unverified', title: 'Unverified task' });
-    const requirement = store.createKstarRequirementRecord('closure-user', {
-      taskId: task.id,
-      conversationId: 'cid-evidence-unverified',
-      userMessageIds: ['msg-evidence-unverified'],
-      title: 'Unverified task',
-      goalText: 'Audit the records',
-      rHat: { summary: 'A list of findings is produced', acceptanceSignals: ['清单已产出'], source: 'user_message', confidence: 1 },
-    });
-    requirement.completionEvidence = {
-      finalStatus: 'waiting_confirmation',
-      finalText: 'Audited, awaiting confirmation.',
-      producedFiles: [],
-      acceptanceEvidence: ['清单已产出'],
-    };
-    await store.replaceKstarTask('closure-user', { ...task, requirementIds: [requirement.id], currentRequirementId: requirement.id });
-    await store.replaceKstarRequirement('closure-user', requirement);
-    await store.writeConversationTaskState('closure-user', {
-      ...store.createInitialConversationTaskState('closure-user', 'cid-evidence-unverified'),
-      currentTaskId: task.id,
-      currentRequirementId: requirement.id,
-      taskComplete: false,
-    });
-
-    const closure = await import('../../../../src/main/features/kstar/task-closure');
-    await closure.captureDesktopConversationKstarClosure({
-      userId: 'closure-user', runId: 'run-evidence-unverified', conversationId: 'cid-evidence-unverified', status: 'completed',
-      startedAtMs: Date.parse('2026-08-05T00:00:00.000Z'), finishedAtMs: Date.parse('2026-08-05T00:01:00.000Z'),
-      messages: [
-        { id: 'msg-evidence-unverified', from: 'user', text: 'Audit the records', ts: '2026-08-05T00:00:01.000Z' },
-        { id: 'msg-agent-unverified', from: 'commander', text: 'finished', ts: '2026-08-05T00:00:30.000Z' },
-      ],
-      createdAt: '2026-08-05T00:02:00.000Z',
-    });
-
-    const episodes = await import('../../../../src/main/features/kstar/episode-store');
-    const records = await episodes.listKstarJsonRecords('closure-user', 'episodes');
-    expect(records).toHaveLength(1);
-    expect(records[0].r.verification).toMatchObject({
-      source: 'host_close',
-      status: 'unknown',
-      evidence: ['清单已产出'],
-    });
-    expect((records[0].r.verification as Record<string, unknown>).forecastCheck).toBeUndefined();
-  });
-
-  it('appends the delivered episode back to the owning requirement before the card snapshot', async () => {
-    const store = await import('../../../../src/main/features/kstar/requirement-store');
-    const task = store.createKstarTaskRecord('closure-user', { conversationId: 'cid-membership', title: 'Membership task' });
-    const requirement = store.createKstarRequirementRecord('closure-user', {
-      taskId: task.id,
-      conversationId: 'cid-membership',
-      userMessageIds: ['msg-membership'],
-      title: 'Membership task',
-      goalText: 'Produce the membership result',
-    });
-    requirement.projectionIds = ['proj-membership-1'];
-    requirement.completionEvidence = {
-      finalStatus: 'completed',
-      finalText: 'Membership result.',
-      producedFiles: [],
-      acceptanceEvidence: ['check: done'],
-    };
-    await store.replaceKstarTask('closure-user', { ...task, requirementIds: [requirement.id], currentRequirementId: requirement.id });
-    await store.replaceKstarRequirement('closure-user', requirement);
-    await store.writeConversationTaskState('closure-user', {
-      ...store.createInitialConversationTaskState('closure-user', 'cid-membership'),
-      currentTaskId: task.id,
-      currentRequirementId: requirement.id,
-      taskComplete: false,
-    });
-
-    const closure = await import('../../../../src/main/features/kstar/task-closure');
-    const result = await closure.captureDesktopConversationKstarClosure({
-      userId: 'closure-user', runId: 'run-membership', conversationId: 'cid-membership', status: 'completed',
-      taskId: task.id, requirementId: requirement.id, projectionId: 'proj-membership-1',
-      startedAtMs: Date.parse('2026-08-05T00:00:00.000Z'), finishedAtMs: Date.parse('2026-08-05T00:01:00.000Z'),
-      messages: [
-        { id: 'msg-membership', from: 'user', text: 'Produce the membership result', ts: '2026-08-05T00:00:01.000Z' },
-        { id: 'msg-membership-agent', from: 'commander', text: 'finished', ts: '2026-08-05T00:00:30.000Z' },
-      ],
-      createdAt: '2026-08-05T00:02:00.000Z',
-    });
-
-    const saved = await store.readKstarRequirement('closure-user', requirement.id);
-    expect(saved?.episodeIds).toContain(result.episode.id);
-  });
-
-  it('backfills missing episode membership idempotently', async () => {
-    const store = await import('../../../../src/main/features/kstar/requirement-store');
-    const episodes = await import('../../../../src/main/features/kstar/episode-store');
-    const task = store.createKstarTaskRecord('closure-user', { conversationId: 'cid-backfill', title: 'Backfill task' });
-    const requirement = store.createKstarRequirementRecord('closure-user', {
-      taskId: task.id,
-      conversationId: 'cid-backfill',
-      userMessageIds: ['msg-backfill'],
-      title: 'Backfill task',
-      goalText: 'Ship the backfill result',
-    });
-    requirement.projectionIds = ['proj-backfill'];
-    await store.replaceKstarTask('closure-user', { ...task, requirementIds: [requirement.id], currentRequirementId: requirement.id });
-    await store.replaceKstarRequirement('closure-user', requirement);
-    const episode = {
-      schemaVersion: 1,
-      ownerId: 'closure-user',
-      id: 'kse-backfill-1',
-      sessionId: 'gconv-cid-backfill',
-      taskId: task.id,
-      requirementId: requirement.id,
-      projectionId: 'proj-backfill',
-      taskRunId: 'backfill-1',
-      runtimeSessionId: 'grun-backfill-1',
-      k: { memoryRefs: [], contextRefs: [], abilityAssetRefs: [] },
-      s: {},
-      t: { userGoal: 'Ship the backfill result', constraints: [] },
-      a: { toolCalls: [], agentActions: [] },
-      r: { status: 'completed', finalText: 'done', producedFiles: [] },
-      evidenceRefs: [],
-      createdAt: '2026-12-01T00:00:00.000Z',
-      updatedAt: '2026-12-01T00:00:00.000Z',
-    } as never;
-    await episodes.writeKstarEpisode('closure-user', episode);
-
-    const closure = await import('../../../../src/main/features/kstar/task-closure');
-    const first = await closure.reconcileKstarEpisodeMembership('closure-user');
-    expect(first).toMatchObject({ appended: 1 });
-    const saved = await store.readKstarRequirement('closure-user', requirement.id);
-    expect(saved?.episodeIds).toEqual([episode.id]);
-
-    const second = await closure.reconcileKstarEpisodeMembership('closure-user');
-    expect(second.appended).toBe(0);
   });
 
   it('uses the snapshotted requirement after the current lifecycle switches', async () => {
@@ -314,7 +187,7 @@ describe('KSTAR completion evidence merge', () => {
     });
 
     const closure = await import('../../../../src/main/features/kstar/task-closure');
-    const result = await closure.captureDesktopConversationKstarClosure({
+    const result = await closure.captureGroupKstarClosure({
       userId: 'closure-user', runId: 'run-first-snapshot', conversationId: 'cid-switched-evidence', status: 'completed',
       taskId: firstTask.id,
       requirementId: firstRequirement.id,
@@ -367,7 +240,7 @@ describe('KSTAR degraded new-format closure fallback gating', () => {
     });
 
     const closure = await import('../../../../src/main/features/kstar/task-closure');
-    const result = await closure.captureDesktopConversationKstarClosure({
+    const result = await closure.captureGroupKstarClosure({
       userId: 'closure-user', runId: 'run-degraded-snapshot', conversationId: 'cid-degraded-snapshot', status: 'completed',
       reuseTurnIds: [],
       startedAtMs: Date.parse('2026-08-05T00:00:00.000Z'), finishedAtMs: Date.parse('2026-08-05T00:01:00.000Z'),
@@ -426,7 +299,7 @@ describe('KSTAR degraded new-format closure fallback gating', () => {
     });
 
     const closure = await import('../../../../src/main/features/kstar/task-closure');
-    const result = await closure.captureDesktopConversationKstarClosure({
+    const result = await closure.captureGroupKstarClosure({
       userId: 'closure-user', runId: 'run-degraded-same-task', conversationId: 'cid-degraded-same-task', status: 'completed',
       taskId: task.id,
       reuseTurnIds: [],
@@ -482,7 +355,7 @@ describe('KSTAR degraded new-format closure fallback gating', () => {
     });
 
     const closure = await import('../../../../src/main/features/kstar/task-closure');
-    await closure.captureDesktopConversationKstarClosure({
+    await closure.captureGroupKstarClosure({
       userId: 'closure-user', runId: 'run-degraded-proj-snap', conversationId: 'cid-degraded-proj-snap', status: 'completed',
       taskId: task.id,
       projectionId: 'proj-snap-match',
@@ -538,7 +411,7 @@ describe('KSTAR degraded new-format closure fallback gating', () => {
     });
 
     const closure = await import('../../../../src/main/features/kstar/task-closure');
-    const result = await closure.captureDesktopConversationKstarClosure({
+    const result = await closure.captureGroupKstarClosure({
       userId: 'closure-user', runId: 'run-proj-only-snap', conversationId: 'cid-proj-only-snap', status: 'completed',
       projectionId: 'proj-only-snap',
       reuseTurnIds: [],
@@ -572,7 +445,7 @@ describe('KSTAR task closure', () => {
     });
 
     const closure = await import('../../../../src/main/features/kstar/task-closure');
-    const result = await closure.captureDesktopConversationKstarClosure({
+    const result = await closure.captureGroupKstarClosure({
       userId: 'closure-user', runId: 'run-usage-applied', conversationId: 'cid-usage-applied',
       projectionId: 'proj-usage-applied', status: 'completed',
       startedAtMs: Date.parse('2026-09-04T00:00:00.000Z'),
@@ -612,7 +485,7 @@ describe('KSTAR task closure', () => {
     });
 
     const closure = await import('../../../../src/main/features/kstar/task-closure');
-    await closure.captureDesktopConversationKstarClosure({
+    await closure.captureGroupKstarClosure({
       userId: 'closure-user', runId: 'run-usage-unknown', conversationId: 'cid-usage-unknown',
       projectionId: 'proj-usage-unknown', status: 'completed',
       startedAtMs: Date.parse('2026-09-04T00:00:00.000Z'),
@@ -647,7 +520,7 @@ describe('KSTAR task closure', () => {
     });
 
     const closure = await import('../../../../src/main/features/kstar/task-closure');
-    await closure.captureDesktopConversationKstarClosure({
+    await closure.captureGroupKstarClosure({
       userId: 'closure-user', runId: 'run-usage-specific', conversationId: 'cid-usage-specific',
       projectionId: 'proj-usage-specific', status: 'completed',
       startedAtMs: Date.parse('2026-09-04T00:00:00.000Z'),
@@ -688,7 +561,7 @@ describe('KSTAR task closure', () => {
         boundary: 'real', status: 'injected',
       });
       const closure = await import('../../../../src/main/features/kstar/task-closure');
-      await closure.captureDesktopConversationKstarClosure({
+      await closure.captureGroupKstarClosure({
         userId: 'closure-user', runId: `run-usage-${suffix}`, conversationId: `cid-usage-${suffix}`,
         projectionId: `proj-usage-${suffix}`, status,
         startedAtMs: Date.parse('2026-09-04T00:00:00.000Z'),
@@ -726,7 +599,7 @@ describe('KSTAR task closure', () => {
     fs.writeFileSync(usagePath, '{malformed}\n', 'utf8');
 
     const closure = await import('../../../../src/main/features/kstar/task-closure');
-    const result = await closure.captureDesktopConversationKstarClosure({
+    const result = await closure.captureGroupKstarClosure({
       userId: 'closure-user', runId: 'run-usage-degraded', conversationId: 'cid-usage-degraded',
       projectionId: 'proj-usage-degraded', status: 'completed',
       startedAtMs: Date.parse('2026-09-04T00:00:00.000Z'),
@@ -771,7 +644,7 @@ describe('KSTAR task closure', () => {
     expect(before?.currentRequirementId).toBeTruthy();
 
     const closure = await import('../../../../src/main/features/kstar/task-closure');
-    await closure.captureDesktopConversationKstarClosure({
+    await closure.captureGroupKstarClosure({
       userId: 'closure-user', runId: 'run-group-attach', conversationId: 'cid-phase2', status: 'completed',
       startedAtMs: Date.parse('2026-08-05T00:00:00.000Z'), finishedAtMs: Date.parse('2026-08-05T00:01:00.000Z'),
       messages: [
@@ -820,7 +693,7 @@ describe('KSTAR task closure', () => {
     });
 
     const closure = await import('../../../../src/main/features/kstar/task-closure');
-    await closure.captureDesktopConversationKstarClosure({
+    await closure.captureGroupKstarClosure({
       userId: 'closure-user',
       runId: 'run-provenance-attach',
       conversationId: 'cid-provenance',
@@ -970,7 +843,7 @@ describe('KSTAR task closure', () => {
       needsConfirmation: false,
     });
 
-    const result = await closure.captureDesktopConversationKstarClosure({
+    const result = await closure.captureGroupKstarClosure({
       userId: 'closure-user',
       runId: 'run-five',
       conversationId: 'cid-evidence',
@@ -1016,7 +889,7 @@ describe('KSTAR task closure', () => {
       needsConfirmation: false,
     });
 
-    const result = await closure.captureDesktopConversationKstarClosure({
+    const result = await closure.captureGroupKstarClosure({
       userId: 'closure-user',
       runId: 'run-five-evi',
       conversationId: 'cid-five-evidence',
@@ -1064,7 +937,7 @@ describe('KSTAR task closure', () => {
       needsConfirmation: false,
     });
 
-    await closure.captureDesktopConversationKstarClosure({
+    await closure.captureGroupKstarClosure({
       userId: 'closure-user',
       runId: 'run-honest-status',
       conversationId: 'cid-honest',
@@ -1101,7 +974,7 @@ describe('KSTAR task closure', () => {
       inferenceMethod: 'deterministic' as const,
       needsConfirmation: false,
     });
-    const result = await closure.captureDesktopConversationKstarClosure({
+    const result = await closure.captureGroupKstarClosure({
       userId: 'closure-user',
       runId: 'run-commander-review',
       conversationId: 'cid-cmd-review',
@@ -1160,6 +1033,36 @@ describe('KSTAR task closure', () => {
     expect(second.candidates).toEqual([]);
   });
 
+  it.each(['changed evidence', 'concurrent confirmation'])('rejects a stale candidate decision after %s', async (scenario) => {
+    const uid = 'closure-user';
+    const closure = await import('../../../../src/main/features/kstar/task-closure');
+    const reviews = await import('../../../../src/main/features/kstar/review-service');
+    const { episode } = await closure.captureRuntimeKstarClosure({
+      userId: uid, runId: 'run-stale-candidate', request, events,
+      createdAt: '2026-08-05T00:00:00.000Z',
+    });
+    const pending = await reviews.saveKstarReviewRecord(uid, {
+      ...reviews.createInitialKstarReview(episode),
+      reviewState: 'needs_confirmation', reviewStatus: 'pending', needsConfirmation: true, actualResult: 'Original evidence',
+    });
+    const expectedRevision = closure.kstarReviewRevision(episode, pending);
+    if (scenario === 'changed evidence') {
+      await reviews.saveKstarReviewRecord(uid, { ...pending, actualResult: 'Updated evidence' });
+      await expect(closure.confirmKstarReview(uid, episode.id, { verdict: 'skip', expectedRevision })).rejects.toThrow(/changed/);
+      expect(await reviews.readKstarReview(uid, episode.id)).toMatchObject({
+        reviewState: 'needs_confirmation', actualResult: 'Updated evidence',
+      });
+    } else {
+      const first = closure.confirmKstarReview(uid, episode.id, { verdict: 'met', expectedRevision });
+      const stale = closure.confirmKstarReview(uid, episode.id, { verdict: 'skip', expectedRevision });
+      await expect(stale).rejects.toThrow(/changed/);
+      await first;
+      expect(await reviews.readKstarReview(uid, episode.id)).toMatchObject({
+        reviewState: 'confirmed', outcome: 'met_expected',
+      });
+    }
+  });
+
   it('propagates a confirmed user verdict to the linked requirement closure', async () => {
     const closure = await import('../../../../src/main/features/kstar/task-closure');
     const store = await import('../../../../src/main/features/kstar/requirement-store');
@@ -1206,6 +1109,45 @@ describe('KSTAR task closure', () => {
     });
   });
 
+  it('allows manual confirmation on system-skipped unknown reviews while locking user-skipped ones', async () => {
+    const closure = await import('../../../../src/main/features/kstar/task-closure');
+    const reviews = await import('../../../../src/main/features/kstar/review-service');
+    const uid = 'closure-user';
+
+    const epAuto = await closure.captureRuntimeKstarClosure({
+      userId: uid, runId: 'run-auto-skipped', request, events, createdAt: '2026-08-05T00:00:00.000Z',
+    });
+    const autoSkipped = await reviews.saveKstarReviewRecord(uid, {
+      ...reviews.createInitialKstarReview(epAuto.episode),
+      reviewState: 'unknown', reviewStatus: 'skipped', inferenceMethod: 'auto', needsConfirmation: false,
+    });
+    expect(closure.canConfirmKstarReview(autoSkipped)).toBe(true);
+    const rev1 = closure.kstarReviewRevision(epAuto.episode, autoSkipped);
+    const confirmed = await closure.confirmKstarReview(uid, epAuto.episode.id, {
+      verdict: 'met', expectedRevision: rev1,
+    });
+    expect(confirmed.review).toMatchObject({
+      reviewState: 'confirmed', reviewStatus: 'confirmed', inferenceMethod: 'user',
+    });
+    expect(closure.canConfirmKstarReview(confirmed.review)).toBe(false);
+
+    const epUserSkip = await closure.captureRuntimeKstarClosure({
+      userId: uid, runId: 'run-user-skipped', request, events, createdAt: '2026-08-05T00:00:00.000Z',
+    });
+    const autoSkipped2 = await reviews.saveKstarReviewRecord(uid, {
+      ...reviews.createInitialKstarReview(epUserSkip.episode),
+      reviewState: 'unknown', reviewStatus: 'skipped', inferenceMethod: 'auto', needsConfirmation: false,
+    });
+    const rev2 = closure.kstarReviewRevision(epUserSkip.episode, autoSkipped2);
+    const userSkipped = await closure.confirmKstarReview(uid, epUserSkip.episode.id, {
+      verdict: 'skip', expectedRevision: rev2,
+    });
+    expect(closure.canConfirmKstarReview(userSkipped.review)).toBe(false);
+    await expect(closure.confirmKstarReview(uid, epUserSkip.episode.id, {
+      verdict: 'met', expectedRevision: closure.kstarReviewRevision(epUserSkip.episode, userSkipped.review),
+    })).rejects.toThrow(/changed/);
+  });
+
   it('keeps episode and review when direct precipitation fails (run marked failed, line never blocks)', async () => {
     const closure = await import('../../../../src/main/features/kstar/task-closure');
     const builder = await import('../../../../src/main/features/kstar/episode-builder');
@@ -1239,7 +1181,7 @@ describe('KSTAR group terminal subscriber', () => {
     const closure = await import('../../../../src/main/features/kstar/task-closure');
     let listener: ((event: any) => void) | undefined;
     const captured: any[] = [];
-    const stop = closure.startDesktopConversationKstarClosure({
+    const stop = closure.startGroupKstarClosure({
       subscribe: (next: (event: any) => void) => { listener = next; return () => { listener = undefined; }; },
       readMessages: async () => [{ id: 'msg-a', ts: '2026-08-05T00:00:01.000Z', from: 'user', text: 'Make a plan.' }],
       capture: async (input: any) => { captured.push(input); return {} as any; },
@@ -1290,7 +1232,7 @@ describe('KSTAR group terminal subscriber', () => {
         needsConfirmation: false,
       };
     };
-    const stop = closure.startDesktopConversationKstarClosure({
+    const stop = closure.startGroupKstarClosure({
       subscribe: (next: (event: any) => void) => { listener = next; return () => { listener = undefined; }; },
       readMessages: async () => [
         { id: 'message-terminal-user', ts: '2026-09-10T00:00:01.000Z', from: 'user', text: 'Use the projected asset.' },
@@ -1301,7 +1243,7 @@ describe('KSTAR group terminal subscriber', () => {
       ],
       capture: async (input) => {
         try {
-          return await closure.captureDesktopConversationKstarClosure({ ...input, inferReview });
+          return await closure.captureGroupKstarClosure({ ...input, inferReview });
         } finally {
           captureDone = true;
         }
@@ -1347,7 +1289,7 @@ describe('KSTAR group terminal subscriber', () => {
     const closure = await import('../../../../src/main/features/kstar/task-closure');
     let listener: ((event: any) => void) | undefined;
     const published: any[] = [];
-    const stop = closure.startDesktopConversationKstarClosure({
+    const stop = closure.startGroupKstarClosure({
       subscribe: (next: (event: any) => void) => { listener = next; return () => { listener = undefined; }; },
       readMessages: async () => [{ id: 'msg-review', ts: '2026-08-05T00:00:01.000Z', from: 'user', text: 'Make it better.' }],
       capture: async () => ({
@@ -1378,7 +1320,7 @@ describe('KSTAR group terminal subscriber', () => {
     const closure = await import('../../../../src/main/features/kstar/task-closure');
     let listener: ((event: any) => void) | undefined;
     const published: any[] = [];
-    const stop = closure.startDesktopConversationKstarClosure({
+    const stop = closure.startGroupKstarClosure({
       subscribe: (next: (event: any) => void) => { listener = next; return () => { listener = undefined; }; },
       readMessages: async () => [{ id: 'msg-wait', ts: '2026-08-05T00:00:01.000Z', from: 'user', text: 'Hello.' }],
       capture: async () => ({
@@ -1402,7 +1344,7 @@ describe('KSTAR group terminal subscriber', () => {
   it('swallows message-loader and capture errors so bus terminal delivery is unaffected', async () => {
     const closure = await import('../../../../src/main/features/kstar/task-closure');
     let listener: ((event: any) => void) | undefined;
-    const stop = closure.startDesktopConversationKstarClosure({
+    const stop = closure.startGroupKstarClosure({
       subscribe: (next: (event: any) => void) => { listener = next; return () => { listener = undefined; }; },
       readMessages: async () => { throw new Error('messages unavailable'); },
     });
@@ -1436,7 +1378,7 @@ describe('KSTAR closure recovery and referential integrity', () => {
     const closure = await import('../../../../src/main/features/kstar/task-closure');
     let listener: ((event: any) => void) | undefined;
     let captureCalls = 0;
-    const stop = closure.startDesktopConversationKstarClosure({
+    const stop = closure.startGroupKstarClosure({
       subscribe: (next: (event: any) => void) => { listener = next; return () => { listener = undefined; }; },
       readMessages: async () => [{ id: 'msg-retry', ts: '2026-08-05T00:00:01.000Z', from: 'user', text: 'Retry this.' }],
       capture: async () => {
@@ -1518,7 +1460,7 @@ describe('KSTAR extraction reconciliation', () => {
         needsConfirmation: false,
       };
     };
-    await closure.captureDesktopConversationKstarClosure({
+    await closure.captureGroupKstarClosure({
       userId: 'closure-user',
       runId: 'run-ctx',
       conversationId: 'cid-ctx',
@@ -1579,7 +1521,7 @@ describe('KSTAR extraction reconciliation', () => {
       },
       createdAt: '2026-08-15T00:00:00.000Z', updatedAt: '2026-08-15T00:00:00.000Z',
     });
-    await closure.captureDesktopConversationKstarClosure({
+    await closure.captureGroupKstarClosure({
       userId: 'closure-user',
       runId: 'run-fc',
       conversationId: 'cid-fc',
@@ -1599,80 +1541,6 @@ describe('KSTAR extraction reconciliation', () => {
   });
 });
 
-describe('普通聊天回合捕获接入', () => {
-  const messages = [
-    { id: 'user-1', ts: '2026-12-02T01:00:00.000Z', from: 'user', text: 'DFT 和 DTFT 的区别？' },
-    { id: 'commander-1', ts: '2026-12-02T01:00:01.000Z', from: 'commander', text: 'DFT 是离散傅里叶变换，DTFT 是离散时间傅里叶变换。' },
-  ];
-
-  it('admits a turn capture for an ordinary completed chat', async () => {
-    const closure = await import('../../../../src/main/features/kstar/task-closure');
-    const admitTurnCapture = vi.fn(async () => ({ status: 'queued' as const, captureId: 'capture-turn-test' }));
-    await closure.captureDesktopConversationKstarClosure({
-      userId: 'closure-user',
-      runId: 'run-ordinary',
-      conversationId: 'cid-ordinary',
-      status: 'completed',
-      startedAtMs: Date.now() - 1000,
-      finishedAtMs: Date.now(),
-      messages,
-      inferReview: conservativeInference,
-      admitTurnCapture,
-    });
-    expect(admitTurnCapture).toHaveBeenCalledWith({
-      userId: 'closure-user',
-      conversationId: 'cid-ordinary',
-      runId: 'run-ordinary',
-      terminalMessageId: 'commander-1',
-    });
-  });
-
-  it('does not admit turn capture for task-bound or cancelled closures', async () => {
-    const closure = await import('../../../../src/main/features/kstar/task-closure');
-    const admitTurnCapture = vi.fn(async () => ({ status: 'queued' as const, captureId: 'capture-turn-test' }));
-    await closure.captureDesktopConversationKstarClosure({
-      userId: 'closure-user',
-      runId: 'run-task',
-      conversationId: 'cid-task',
-      status: 'completed',
-      taskId: 'task-1',
-      startedAtMs: Date.now() - 1000,
-      finishedAtMs: Date.now(),
-      messages,
-      inferReview: conservativeInference,
-      admitTurnCapture,
-    });
-    await closure.captureDesktopConversationKstarClosure({
-      userId: 'closure-user',
-      runId: 'run-cancelled',
-      conversationId: 'cid-cancelled',
-      status: 'cancelled',
-      startedAtMs: Date.now() - 1000,
-      finishedAtMs: Date.now(),
-      messages,
-      inferReview: conservativeInference,
-      admitTurnCapture,
-    });
-    expect(admitTurnCapture).not.toHaveBeenCalled();
-  });
-
-  it('keeps closure successful when turn capture admission fails', async () => {
-    const closure = await import('../../../../src/main/features/kstar/task-closure');
-    const admitTurnCapture = vi.fn(async () => { throw new Error('capture unavailable'); });
-    await expect(closure.captureDesktopConversationKstarClosure({
-      userId: 'closure-user',
-      runId: 'run-admission-failed',
-      conversationId: 'cid-admission-failed',
-      status: 'completed',
-      startedAtMs: Date.now() - 1000,
-      finishedAtMs: Date.now(),
-      messages,
-      inferReview: conservativeInference,
-      admitTurnCapture,
-    })).resolves.toMatchObject({ candidates: [] });
-  });
-});
-
 /** Persist historical input fixtures without retaining a product writer. */
 async function seedHistoricalTeaching(conversationId: string, messageId: string, summary: string) {
   const store = await import('../../../../src/main/features/recall/store');
@@ -1683,3 +1551,104 @@ async function seedHistoricalTeaching(conversationId: string, messageId: string,
     status: 'active', candidateIds: [], createdAt: '2026-09-04T00:00:00.000Z',
   }));
 }
+
+
+it('PR314 calibration: waiting confirmation retains unverified close evidence when the check is missing', async () => {
+  const store = await import('../../../../src/main/features/kstar/requirement-store');
+  const task = store.createKstarTaskRecord('closure-user', { conversationId: 'cid-missing-calibration', title: 'Weekly report' });
+  const requirement = store.createKstarRequirementRecord('closure-user', {
+    taskId: task.id, conversationId: task.conversationId, userMessageIds: ['msg-close-calibration'],
+    title: 'Weekly report', goalText: 'Produce the weekly report',
+  });
+  requirement.completionEvidence = { finalStatus: 'waiting_confirmation', finalText: 'Report written; receipt still unverified.',
+    producedFiles: ['weekly.md'], acceptanceEvidence: ['artifact: weekly.md'],
+    evidenceItems: [{ kind: 'artifact', text: 'weekly.md' }] };
+  await store.replaceKstarTask('closure-user', { ...task, requirementIds: [requirement.id], currentRequirementId: requirement.id });
+  await store.replaceKstarRequirement('closure-user', requirement);
+  const closure = await import('../../../../src/main/features/kstar/task-closure');
+  const result = await closure.captureGroupKstarClosure({ userId: 'closure-user', runId: 'run-missing-calibration',
+    conversationId: task.conversationId, taskId: task.id, requirementId: requirement.id, status: 'completed',
+    startedAtMs: Date.parse('2026-08-05T00:00:00.000Z'), finishedAtMs: Date.parse('2026-08-05T00:01:00.000Z'),
+    messages: [
+      { id: 'msg-close-calibration', from: 'user', text: requirement.goalText, ts: '2026-08-05T00:00:01.000Z' },
+      { id: 'msg-close-result', from: 'commander', text: 'Report written.', ts: '2026-08-05T00:00:30.000Z' },
+    ], createdAt: '2026-08-05T00:02:00.000Z', inferReview: conservativeInference });
+  expect(result.episode.r.verification).toMatchObject({ source: 'host_close', status: 'unknown',
+    evidence: ['artifact: weekly.md'], producedFiles: ['weekly.md'], evidenceItems: [{ kind: 'artifact', text: 'weekly.md' }] });
+  expect(result.episode.r.verification).not.toHaveProperty('forecastCheck');
+  expect(result.review.outcome).toBe('unclear');
+  expect((await store.readKstarRequirement('closure-user', requirement.id))?.completionEvidence?.finalStatus)
+    .toBe('waiting_confirmation');
+});
+
+
+it('PR314 membership: indexes the exact closed requirement before review without requiring a reusable lesson', async () => {
+  const store = await import('../../../../src/main/features/kstar/requirement-store');
+  const task = store.createKstarTaskRecord('closure-user', { conversationId: 'cid-pr314-early-closed', title: 'Closed task' });
+  const requirement = store.createKstarRequirementRecord('closure-user', { taskId: task.id,
+    conversationId: task.conversationId, userMessageIds: ['msg-pr314-membership'], title: 'Closed task', goalText: 'Deliver' });
+  await store.replaceKstarTask('closure-user', { ...task, requirementIds: [requirement.id] });
+  await store.replaceKstarRequirement('closure-user', { ...requirement, status: 'closed', projectionIds: ['proj-pr314-membership'],
+    closedAt: '2026-12-01T00:00:00.000Z' });
+  let membershipBeforeReview: string[] = [];
+  const closure = await import('../../../../src/main/features/kstar/task-closure');
+  const result = await closure.captureGroupKstarClosure({ userId: 'closure-user', conversationId: task.conversationId,
+    runId: 'run-pr314-early-closed', taskId: task.id, requirementId: requirement.id, projectionId: 'proj-pr314-membership',
+    reuseTurnIds: [], status: 'completed', startedAtMs: 1, finishedAtMs: 2,
+    messages: [{ id: 'msg-pr314-membership', from: 'user', text: 'Deliver' }],
+    inferReview: async (uid, episode) => {
+      membershipBeforeReview = (await store.readKstarRequirement(uid, requirement.id))?.episodeIds || [];
+      return conservativeInference(uid, episode);
+    } });
+  expect(membershipBeforeReview).toContain(result.episode.id);
+  expect(result.candidates).toEqual([]);
+  expect((await store.readKstarRequirement('closure-user', requirement.id))?.status).toBe('closed');
+});
+
+
+describe('PR314 review mustfix strict history scan', () => {
+  it.each(['invalid_json', 'invalid_episode', 'unreadable_episode'] as const)('never reports a complete empty scan for %s', async kind => {
+    const uid = 'closure-user';
+    (await import('../../../../src/main/features/users')).activateUser(uid);
+    const { kstarEpisodePath } = await import('../../../../src/main/features/kstar/paths');
+    const file = kstarEpisodePath(uid, 'kse-pr314-bad-history');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    if (kind === 'unreadable_episode') fs.mkdirSync(file); // Real readFile(EISDIR), not a mocked owner success.
+    else fs.writeFileSync(file, kind === 'invalid_json' ? '{ malformed' : JSON.stringify({
+      schemaVersion: 1, ownerId: uid, id: 'kse-pr314-bad-history', sessionId: 'gconv-history', k: {}, s: {}, t: {}, a: {}, r: {} }));
+    const before = kind === 'unreadable_episode' ? null : fs.readFileSync(file);
+    const closure = await import('../../../../src/main/features/kstar/task-closure');
+    const outcome = await closure.reconcileKstarEpisodeMembership(uid).then(value => ({ complete: true, value }),
+      error => ({ complete: false, error }));
+    // This API promises a completed reconciliation, not a tolerant gallery
+    // listing. Rejecting corrupt/unreadable input is the minimum safe contract.
+    expect(outcome.complete).toBe(false);
+    if (before) expect(fs.readFileSync(file)).toEqual(before);
+    else expect(fs.statSync(file).isDirectory()).toBe(true);
+  });
+
+  it('holds request-less native history without appending through the desktop reconciliation entry', async () => {
+    const uid = 'closure-user';
+    (await import('../../../../src/main/features/users')).activateUser(uid);
+    const store = await import('../../../../src/main/features/kstar/requirement-store');
+    const episodes = await import('../../../../src/main/features/kstar/episode-store');
+    const { kstarRequirementPath } = await import('../../../../src/main/features/kstar/paths');
+    const task = store.createKstarTaskRecord(uid, { conversationId: 'cid-native-history', title: 'Native history' });
+    const requirement = store.createKstarRequirementRecord(uid, { taskId: task.id, conversationId: task.conversationId,
+      userMessageIds: ['msg-native-history'], title: 'Native history', goalText: 'Summarize' });
+    await store.replaceKstarTask(uid, { ...task, requirementIds: [requirement.id] });
+    await store.replaceKstarRequirement(uid, { ...requirement, status: 'closed', projectionIds: ['proj-native-history'],
+      closedAt: '2026-12-01T00:00:00.000Z' });
+    await episodes.writeKstarEpisode(uid, { schemaVersion: 1, ownerId: uid, id: 'kse-native-history', sessionId: 'mruntime-history',
+      sessionKind: 'cogseed_runtime', taskId: task.id, requirementId: requirement.id, projectionId: 'proj-native-history',
+      taskRunId: 'run-native-history', runtimeSessionId: 'mruntime-history',
+      k: { memoryRefs: [], contextRefs: [], abilityAssetRefs: [] }, s: {}, t: { userGoal: 'Summarize', constraints: [] },
+      a: { toolCalls: [], agentActions: [] }, r: { status: 'completed', finalText: 'Summary', producedFiles: [] }, evidenceRefs: [],
+      createdAt: '2026-12-01T00:00:00.000Z', updatedAt: '2026-12-01T00:01:00.000Z' });
+    const file = kstarRequirementPath(uid, requirement.id), bytes = fs.readFileSync(file);
+    const closure = await import('../../../../src/main/features/kstar/task-closure');
+    const result = await closure.reconcileKstarEpisodeMembership(uid).then(() => null, error => error);
+    expect(result).toBeInstanceOf(Error);
+    expect(fs.readFileSync(file)).toEqual(bytes);
+  });
+});

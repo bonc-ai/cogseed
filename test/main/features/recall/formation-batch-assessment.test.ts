@@ -123,8 +123,6 @@ it('uses the host-owned extraction comparison and ignores a corrupted model copy
 });
 
 it('repairs only source-supported rule semantics before the first complete preview without changing body or source ownership', async () => {
-  const { emptyOntologyDocument } = await import('../../../../src/main/features/cognition/ontology/model');
-  const { applyOntologyCommand } = await import('../../../../src/main/features/cognition/ontology/commands');
   const { parseOntologyFormationProposal, validateOntologyFormationScope } = await import('../../../../src/main/features/recall/ontology-formation');
   const body = '部署评审必须写风险和回退条件；普通例会不加这两栏。';
   const raw = { reason: 'User scoped obligation', evidence: ['m1'], actions: [{ intent: 'create', recordId: 'review-rule', sourceLabel: 'Explicit deployment-review requirement',
@@ -132,8 +130,29 @@ it('repairs only source-supported rule semantics before the first complete previ
       strength: 'default', condition: null, effect: { kind: 'note' }, exception: '普通例会不适用' } }],
     refs: [{ moduleId: 'project-module', recordId: 'review-rule', versionPolicy: 'current', sharedBody: true }] };
   const semantic = { recordId: 'review-rule', strength: 'required', condition: null, effect: { kind: 'note' }, exception: '普通例会不适用' };
-  const doc = applyOntologyCommand(emptyOntologyDocument('user-a'), { commandId: 'seed-module', expectedRevision: 0,
-    actions: [{ intent: 'create', recordId: 'project-module', sourceLabel: 'Fixture project scope', record: { kind: 'module', name: 'Scoped module', description: '', scope: { kind: 'project', id: 'project-a' } } }] }, new Date().toISOString()).document;
+  const now = new Date().toISOString();
+  const doc = {
+    schemaVersion: 1 as const,
+    ownerId: 'user-a',
+    revision: 1,
+    records: {
+      'project-module': {
+        id: 'project-module',
+        kind: 'module' as const,
+        version: 1,
+        status: 'active' as const,
+        access: 'task' as const,
+        createdAt: now,
+        updatedAt: now,
+        source: { kind: 'user' as const, label: 'Fixture project scope' },
+        name: 'Scoped module',
+        description: '',
+        scope: { kind: 'project' as const, id: 'project-a' },
+      },
+    },
+    history: [],
+    receipts: {},
+  };
   run.mockResolvedValue({ result: { text: JSON.stringify({ assessments: [{ index: 0, checks: { ...checks, evidence: [{ label: 'm1', quote: body }] },
     uncertaintyDisposition: 'none', sourceRuleConclusions: [{ recordId: semantic.recordId, status: 'resolved',
       expectedContract: { strength: semantic.strength, condition: semantic.condition, effect: semantic.effect, exception: semantic.exception },

@@ -8,7 +8,6 @@ import {
   type ContextProjectionRecord,
 } from '../recall/context-projection';
 import { loadCommittedProjectionKnowledge } from '../recall/projection-knowledge';
-import { clearPendingProjectionDispatch, readState } from '../group_chat/state';
 import {
   createInitialConversationTaskState,
   readConversationTaskState,
@@ -48,8 +47,6 @@ export interface ProjectionResumeResult {
   projection: ContextProjectionRecord;
   resumed: boolean;
 }
-
-export type LegacyRecoveryResult = 'none' | 'waiting_confirmation' | 'resumed';
 
 const log = createLogger('kstar.projection-decision');
 const MAX_PROJECTION_DECISIONS = 100;
@@ -193,59 +190,4 @@ export async function rejectProjectionAndResumeCommander(
     dependencies.enqueueControl || defaultEnqueueControl,
   );
   return { projection, resumed };
-}
-
-/**
- * Idempotent best-effort recovery of legacy `pending_projection_dispatch`
- * markers (schemaVersion 1 runtime state written by the removed pre-router).
- *
- * - `waiting_confirmation`: left unchanged for the user card;
- * - `forecasting` / `world_model_failed`: resumed into the same Commander
- *   session with the original text and confirmed Projection context;
- * - `ready_to_dispatch`: resumed with the legacy Forecast id and marker
- *   cleared; the Commander continues/synthesizes instead of a hidden replay;
- * - malformed/unknown markers are never executed.
- */
-export async function recoverLegacyPendingProjectionDispatch(
-  userId: string,
-  cid: string,
-  dependencies: ProjectionDecisionDependencies = {},
-): Promise<LegacyRecoveryResult> {
-  if (!safeId(userId) || !safeId(cid)) throw new Error('invalid legacy pending recovery reference');
-  const state = await readState(userId, cid);
-  const pending = state.pending_projection_dispatch;
-  if (!pending) return 'none';
-  if (pending.status === 'waiting_confirmation') return 'waiting_confirmation';
-  if (
-    pending.status !== 'forecasting'
-    && pending.status !== 'world_model_failed'
-    && pending.status !== 'ready_to_dispatch'
-  ) {
-    log.warn('kstar.projection-decision', {
-      code: 'kstar_legacy_pending_status_unhandled',
-      status: pending.status,
-      cid: maskId(cid),
-    });
-    return 'none';
-  }
-  const resumed = await resumeOnce(
-    userId,
-    cid,
-    pending.userMessageText,
-    {
-      type: 'kstar_projection_decision',
-      projectionId: pending.projectionId,
-      decision: 'approved',
-      legacy: {
-        requirementId: pending.requirementId,
-        taskRunId: pending.taskRunId,
-        ...(pending.forecastId ? { forecastId: pending.forecastId } : {}),
-        originalText: pending.userMessageText,
-      },
-    },
-    dependencies.enqueueControl || defaultEnqueueControl,
-  );
-  if (!resumed) return 'none';
-  await clearPendingProjectionDispatch(userId, cid);
-  return 'resumed';
 }

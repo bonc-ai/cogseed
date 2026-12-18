@@ -152,6 +152,7 @@ describe('P3394 adapter mapping persistence', () => {
     const { createCogSeedRuntimeController } = await import('../../../../src/main/features/cogseed_backend/runtime-controller');
     const { P3394CogseedRuntimeAdapter } = await import('../../../../src/main/features/p3394_bridge/cogseed-runtime-adapter');
     const UID = 'p3394-persist-adapter-user';
+    (await import('../../../../src/main/features/users')).activateUser(UID);
     const stateFile = tmpFile('adapter-state');
     const runtime = { shutdown: async () => {}, run: async function* () {
       yield { type: 'result', status: 'completed', text: 'done', metadata: {} };

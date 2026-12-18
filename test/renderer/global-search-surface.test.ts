@@ -7,16 +7,15 @@ const read = (relativePath: string) => fs.readFileSync(path.join(root, relativeP
 
 const tokens = read('src/renderer/tokens.css');
 const components = read('src/renderer/ui-components.css');
-const gallery = read('src/renderer/component-gallery.css');
+
 const index = read('src/renderer/index.html');
 
 describe('global search surface integration', () => {
   it('uses the shared dialog scrim and elevation without blurring the workspace', () => {
     expect(tokens).toContain('--color-command-scrim: var(--color-scrim);');
-    expect(components).toMatch(/\.search-overlay,\s*\.gallery-command-overlay\s*\{[\s\S]*?background: var\(--color-scrim\);[\s\S]*?backdrop-filter: none;/);
-    expect(components).toMatch(/\.search-overlay \.search-modal,\s*\.gallery-command\s*\{[\s\S]*?border-radius: var\(--radius-dialog\);[\s\S]*?box-shadow: var\(--shadow-dialog\);/);
-    expect(gallery).not.toContain('background: var(--color-command-scrim)');
-    expect(gallery).not.toContain('backdrop-filter: blur(2px)');
+    expect(components).toMatch(/\.search-overlay\s*\{[\s\S]*?background: var\(--color-scrim\);[\s\S]*?backdrop-filter: none;/);
+    expect(components).toMatch(/\.search-overlay \.search-modal\s*\{[\s\S]*?border-radius: var\(--radius-dialog\);[\s\S]*?box-shadow: var\(--shadow-dialog\);/);
+
   });
 
   it('keeps the real page on the command layer with a responsive top offset', () => {

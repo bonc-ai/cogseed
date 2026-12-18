@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { inferOntologyTaskKind } from '../../../../src/main/features/cognition/ontology/task-kind';
+import { inferOntologyTaskKind } from '../../../../src/main/features/cognition/ontology-shared/task-kind';
 
 describe('inferOntologyTaskKind', () => {
   it.each([

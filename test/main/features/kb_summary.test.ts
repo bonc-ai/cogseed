@@ -83,6 +83,31 @@ describe('kb_summary', () => {
     expect(msg.systemPrompt).toContain('mindmap');
   });
 
+  it('keeps the same file names in separate workspace folders and accounts distinct', async () => {
+    spaceListMock.mockReturnValue([readyFile('lib/a.md'), readyFile('library/a.md')]);
+    spaceChunksMock.mockImplementation((uid, sid, file) => [
+      { chunk_idx: 0, title: null, content: `${uid} ${sid} content for ${file}` },
+    ]);
+    const complete = vi.fn(async ({ message }: { message: string }) => ({
+      ok: true, text: JSON.stringify({ oneLiner: message, docs: [] }), error: '',
+    }));
+    for (const [userId, spaceId] of [['u1', 's1'], ['u2', 's1'], ['u1', 's2']]) {
+      const result = await kbSummarize(userId, { dir: 'lib', spaceId }, { complete });
+      expect(result.oneLiner).toContain(`${userId} ${spaceId} content for lib/a.md`);
+      expect(result.oneLiner).not.toContain('library/a.md');
+      expect(collectReadyDocs(userId, { dir: 'lib', spaceId }).map(doc => doc.path)).toEqual(['lib/a.md']);
+    }
+    expect(complete).toHaveBeenCalledTimes(3);
+  });
+
+  it('keeps a malformed response retryable and returns real file paths as a fallback', async () => {
+    listFilesMock.mockReturnValue([readyFile('lib/a.md')]);
+    readChunksMock.mockReturnValue([{ chunk_idx: 0, title: null, content: 'Trusted material' }]);
+    const result = await kbSummarize('u1', { dir: 'lib' }, { complete: completeOk('not JSON') });
+    expect(result).toMatchObject({ source: 'degraded', docs: [{ file: 'lib/a.md' }] });
+    expect((await kbSummarize('u1', { dir: 'lib' }, { complete: completeOk(SAMPLE_JSON) })).source).toBe('generated');
+  });
+
   it('serves cached result on the same fingerprint without a second LLM call', async () => {
     listFilesMock.mockReturnValue([readyFile('lib/a.md', 1, 1)]);
     readChunksMock.mockReturnValue([{ chunk_idx: 1, title: null, content: 'x'.repeat(50) }]);

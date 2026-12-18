@@ -8,32 +8,12 @@
  */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import * as crypto from 'node:crypto';
 import { isPathAllowed } from '../../util/path-sandbox';
 import type { P3394PayloadPart } from './envelope';
 import { P3394_OBJECT_LIMITS, p3394ObjectStoreGet, p3394ObjectStorePut, p3394ObjectUri } from './object-store';
 
-export const P3394_ARTIFACT_LIMITS = {
-  /** Max files attached per envelope. */
-  maxFiles: 3,
-  /** Max bytes per file (inline base64 in the envelope). */
-  maxFileBytes: 2 * 1024 * 1024,
-  /** Max bytes for inbound decoding (defense in depth). */
-  maxDecodeBytes: 4 * 1024 * 1024,
-} as const;
-
-const DIGEST_PREFIX = 'sha256:';
-
-export function sha256Hex(content: Buffer | string): string {
-  return crypto.createHash('sha256').update(content).digest('hex');
-}
-
-/** Normalize a digest: accepts both bare hex and the guide's sha256: form. */
-export function normalizeDigest(digest: string): string | null {
-  const raw = String(digest || '').trim().toLowerCase();
-  const hex = raw.startsWith(DIGEST_PREFIX) ? raw.slice(DIGEST_PREFIX.length) : raw;
-  return /^[a-f0-9]{64}$/.test(hex) ? hex : null;
-}
+import { P3394_ARTIFACT_LIMITS, normalizeDigest, sha256Hex } from './peer-output-parts';
+export { P3394_ARTIFACT_LIMITS, normalizeDigest, sha256Hex } from './peer-output-parts';
 
 function mimeFor(filePath: string): string {
   const ext = path.extname(filePath).toLowerCase();

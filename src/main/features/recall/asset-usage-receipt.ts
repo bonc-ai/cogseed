@@ -501,17 +501,19 @@ export interface AssetUsageReceiptView {
   createdAt: string;
 }
 
+const MD_ASSET_ID_RE = /^md(?:-(?:rule|entity|concept))?:[A-Za-z0-9_-]{1,120}(?::[^\u0000-\u001f\u007f/\\]{1,160})?$/;
+
 export async function listAssetUsageReceiptViews(
   userId: string,
   assetId: string,
   limit = 50,
 ): Promise<AssetUsageReceiptView[]> {
-  if (!safeId(userId) || !safeId(assetId)) throw new Error('invalid asset usage receipt query');
+  if (!safeId(userId) || (!safeId(assetId) && !MD_ASSET_ID_RE.test(assetId))) {
+    throw new Error('invalid asset usage receipt query');
+  }
   const bounded = Number.isFinite(limit) ? Math.max(1, Math.min(200, Math.floor(limit))) : 50;
-  return (await listAssetUsageReceipts(userId))
+  const recallViews: AssetUsageReceiptView[] = (await listAssetUsageReceipts(userId))
     .filter((receipt) => String(receipt.assetId || '') === assetId)
-    .sort((left, right) => String(right.createdAt || '').localeCompare(String(left.createdAt || '')))
-    .slice(0, bounded)
     .map((receipt) => ({
       id: receipt.id,
       assetVersion: String(receipt.assetVersion || ''),
@@ -528,4 +530,28 @@ export async function listAssetUsageReceiptViews(
       boundary: receipt.boundary,
       createdAt: String(receipt.createdAt || ''),
     }));
+  if (MD_ASSET_ID_RE.test(assetId)) {
+    const { listOntologyUsageReceipts } = await import('../cognition/ontology-shared/usage-receipt');
+    const ontologyReceipts = await listOntologyUsageReceipts(userId);
+    const seen = new Set(recallViews.map((row) => `${row.taskRunId}\0${row.assetVersion}`));
+    for (const row of ontologyReceipts) {
+      if (row.recordId !== assetId && assetId !== `md:${row.moduleId}`) continue;
+      const dedupeKey = `${row.taskRunId}\0${row.recordVersion}`;
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+      recallViews.push({
+        id: row.id,
+        assetVersion: String(row.recordVersion || '1'),
+        taskRunId: row.taskRunId,
+        status: 'applied',
+        evidenceKind: 'final_output',
+        evidence: [{ kind: 'turn', id: row.taskRunId }],
+        boundary: 'real',
+        createdAt: row.createdAt,
+      });
+    }
+  }
+  return recallViews
+    .sort((left, right) => String(right.createdAt || '').localeCompare(String(left.createdAt || '')))
+    .slice(0, bounded);
 }

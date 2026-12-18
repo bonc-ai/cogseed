@@ -49,6 +49,7 @@ export interface RuntimeToolResultOptions {
   runtimeSessionId: string;
   maxInlineTokens?: number;
   signal?: AbortSignal | null;
+  onOutput?: import('../types').RuntimeOutputSink;
 }
 
 function formatError(code: string, message: string): RuntimeToolResult {

@@ -13,6 +13,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import Module, { createRequire } from 'node:module';
 
 const mocks = vi.hoisted(() => ({
   hubSession: null as null | { access_token: string },
@@ -28,13 +29,19 @@ vi.mock('../../../src/main/features/hub_account/auth-flow', () => ({
     if (!mocks.hubSession) throw new Error('test setup: hubSession/hubError not set');
     return mocks.hubSession;
   },
+  hubSessionRefreshIsTerminal: () => false,
 }));
 
 // 状态查询会读本地 Hub 会话（判断"是否还说已登录"）——测试里用同一个开关控制
 vi.mock('../../../src/main/features/hub_account/tokens', () => ({
   loadHubSession: () => mocks.hubSession,
+  hubSessionGeneration: () => 0,
   saveHubSession: () => undefined,
   clearHubSession: () => undefined,
+}));
+
+vi.mock('../../../src/main/features/hub_account/state', () => ({
+  readHubAccountState: () => ({ account_id: 'hub-account-1', account_status: 'active' }),
 }));
 
 vi.mock('../../../src/main/features/packages', () => ({
@@ -49,6 +56,7 @@ import {
   handlePluginAuthorizeCallbackUrl,
   parsePluginCallback,
   pluginAuthorizeCallbackUrl,
+  pluginAuthorizeEndpoint,
   resolvePluginCredential,
   startPluginAuthorization,
   getPluginAuthStatus,
@@ -66,6 +74,7 @@ import { HubApiError } from '../../../src/main/features/hub_account/client';
 
 const UID = 'test-uid-oauth-flow';
 const NAME = 'demo-pkg';
+const EDU = 'eduseed-course-client';
 const BASE = 'https://platform.example.test/edu';
 const NOW = Date.parse('2026-09-20T12:00:00.000Z');
 const now = () => NOW;
@@ -80,12 +89,14 @@ function json(status: number, body: unknown): Response {
 }
 
 beforeEach(() => {
+  vi.stubEnv('EDUSEED_PLATFORM_BASE_URL', BASE);
   fetchCalls = [];
-  mocks.hubSession = { access_token: 'hub-token-1' };
+  mocks.hubSession = { access_token: 'hub-token-1', refresh_expires_at: new Date(Date.now() + 86400_000).toISOString() };
   mocks.hubError = null;
   _resetRefreshGatesForTest();
   clearPluginOAuth(UID, NAME);
   clearPluginOAuth(UID, 'other-pkg');
+  clearPluginOAuth(UID, EDU);
   (globalThis as unknown as { fetch: FetchStub }).fetch = async (url, init) => {
     const headers = (init?.headers || {}) as Record<string, string>;
     let body: Record<string, unknown> = {};
@@ -96,8 +107,10 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   clearPluginOAuth(UID, NAME);
   clearPluginOAuth(UID, 'other-pkg');
+  clearPluginOAuth(UID, EDU);
 });
 
 // ---------------------------------------------------------------------------
@@ -192,6 +205,34 @@ describe('parsePluginCallback', () => {
 // ---------------------------------------------------------------------------
 
 describe('startPluginAuthorization', () => {
+  it('routes EduSeed through the unified consent/account-switch page, other plugins through legacy authorize', () => {
+    expect(pluginAuthorizeEndpoint('eduseed-course-client')).toBe('/api/edu/connect');
+    expect(pluginAuthorizeEndpoint(NAME)).toBe('/api/oauth/authorize');
+  });
+
+  it('EduSeed starts the unified consent/account-switch URL with the same PKCE and callback flow', async () => {
+    const r = await startPluginAuthorization(UID, EDU, { serverUrl: BASE, now });
+    expect(r.ok).toBe(true);
+    const url = new URL(r.authorizeUrl!);
+    expect(url.pathname).toBe('/edu/api/edu/connect');
+    expect(url.searchParams.has('response_type')).toBe(false);
+    expect(url.searchParams.get('client_id')).toBe(PLUGIN_CLIENT_ID);
+    expect(url.searchParams.get('redirect_uri')).toBe(PLUGIN_REDIRECT_URI);
+    expect(url.searchParams.get('hub_token')).toBe('hub-token-1');
+    expect(url.searchParams.get('state')).toBe(r.state);
+    expect(url.searchParams.get('code_challenge')).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    const record = readPluginOAuth(UID, EDU).record;
+    expect(record.hub_account_id).toBe('hub-account-1');
+    expect(record.pending?.state).toBe(r.state);
+  });
+
+  it('rejects a platform outside the Main-owned configuration before creating a grant', async () => {
+    const result = await startPluginAuthorization(UID, NAME, { serverUrl: 'https://unconfigured.example.test/edu', now });
+    expect(result).toMatchObject({ ok: false, error: 'UNTRUSTED_PLATFORM' });
+    expect(result.authorizeUrl).toBeUndefined();
+    expect(readPluginOAuth(UID, NAME).record.pending).toBeUndefined();
+  });
+
   it('🔴 授权 URL 带齐契约要求的参数（少一个平台就 400）', async () => {
     const r = await startPluginAuthorization(UID, NAME, { serverUrl: BASE, now });
     expect(r.ok).toBe(true);
@@ -264,6 +305,30 @@ describe('startPluginAuthorization', () => {
   });
 });
 
+it('does not restore a grant when a refresh completes after disconnect', async () => {
+  writePluginOAuth(UID, NAME, {
+    server_url: BASE,
+    tokens: {
+      access_token: 'fixture-old-access', refresh_token: 'fixture-old-refresh',
+      access_expires_at: new Date(NOW).toISOString(),
+      refresh_expires_at: new Date(NOW + 60_000).toISOString(),
+    },
+  });
+  let started!: () => void;
+  let finish!: (value: { ok: true; access_token: string; refresh_token: string; expires_in: number; refresh_expires_in: number }) => void;
+  const refreshing = new Promise<void>(resolve => { started = resolve; });
+  const pending = resolvePluginCredential(UID, NAME, {}, {
+    now,
+    refresh: () => new Promise(resolve => { finish = resolve; started(); }),
+  });
+  await refreshing;
+  fetchStub = async () => json(200, { ok: true, data: { revoked_sessions: 1 } });
+  await expect(disconnectPluginAuthorization(UID, NAME)).resolves.toMatchObject({ ok: true });
+  finish({ ok: true, access_token: 'fixture-new-access', refresh_token: 'fixture-new-refresh', expires_in: 60, refresh_expires_in: 120 });
+  await expect(pending).resolves.toMatchObject({ ok: false, reason: 'NOT_AUTHORIZED' });
+  expect(readPluginOAuth(UID, NAME).record.tokens).toBeUndefined();
+});
+
 // ---------------------------------------------------------------------------
 // 回调 → 换令牌
 // ---------------------------------------------------------------------------
@@ -309,6 +374,106 @@ describe('handlePluginAuthorizeCallbackUrl', () => {
     expect(Date.parse(record.tokens!.access_expires_at) - NOW).toBe(3312 * 1000);
     // pending 用完即弃：同一个 state 不能再用第二次。
     expect(record.pending).toBeUndefined();
+  });
+
+  it('同一包重复发起：旧 state 回调失效，新 pending 保留', async () => {
+    const first = await startPluginAuthorization(UID, NAME, { serverUrl: BASE, now });
+    expect(first.ok).toBe(true);
+    const firstState = first.ok ? first.state : '';
+    const second = await startPluginAuthorization(UID, NAME, { serverUrl: BASE, now });
+    expect(second.ok).toBe(true);
+    const secondState = second.ok ? second.state : '';
+    expect(secondState).not.toBe(firstState);
+    fetchCalls.length = 0;
+    const late = await handlePluginAuthorizeCallbackUrl(
+      `cogseed://plugin/authorize/callback?code=old&state=${firstState}`, { uid: UID, now },
+    );
+    expect(late).toMatchObject({ ok: false, error: 'state_mismatch' });
+    expect(fetchCalls).toHaveLength(0);
+    expect(readPluginOAuth(UID, NAME).record.pending?.state).toBe(secondState);
+  });
+
+  it('断开后的迟到回调：state 不再匹配且不消费 code', async () => {
+    const { state } = await seedPending();
+    await expect(disconnectPluginAuthorization(UID, NAME)).resolves.toMatchObject({ ok: true });
+    fetchCalls.length = 0;
+    const late = await handlePluginAuthorizeCallbackUrl(
+      `cogseed://plugin/authorize/callback?code=late&state=${state}`, { uid: UID, now },
+    );
+    expect(late).toMatchObject({ ok: false, error: 'state_mismatch' });
+    expect(fetchCalls).toHaveLength(0);
+    expect(readPluginOAuth(UID, NAME).record.pending).toBeUndefined();
+  });
+
+  it('换码途中断开时，迟到的令牌不会重新连接插件', async () => {
+    const { state } = await seedPending();
+    fetchStub = async url => {
+      if (url.endsWith('/api/oauth/token')) {
+        await disconnectPluginAuthorization(UID, NAME);
+        return json(200, { ok: true, data: { access_token: 'pat_late', refresh_token: 'prt_late' } });
+      }
+      return json(200, { ok: true, data: { bound: false } });
+    };
+    const outcome = await handlePluginAuthorizeCallbackUrl(`cogseed://plugin/authorize/callback?code=abc&state=${state}`, { uid: UID, now });
+    expect(outcome).toMatchObject({ ok: false, error: 'state_mismatch' });
+    expect(readPluginOAuth(UID, NAME).record.tokens).toBeUndefined();
+    expect(fetchCalls.filter(call => call.url.endsWith('/api/oauth/binding'))).toHaveLength(0);
+  });
+
+  it('查询绑定途中重新授权时，保留新一轮 pending', async () => {
+    const { state } = await seedPending();
+    let replacementState: string | undefined;
+    fetchStub = async url => {
+      if (url.endsWith('/api/oauth/token')) {
+        return json(200, { ok: true, data: { access_token: 'pat_old_flow', refresh_token: 'prt_old_flow' } });
+      }
+      if (url.endsWith('/api/oauth/binding')) {
+        const replacement = await startPluginAuthorization(UID, NAME, { serverUrl: BASE, now });
+        replacementState = replacement.ok ? replacement.state : undefined;
+      }
+      return json(200, { ok: true, data: { bound: false } });
+    };
+    const outcome = await handlePluginAuthorizeCallbackUrl(`cogseed://plugin/authorize/callback?code=abc&state=${state}`, { uid: UID, now });
+    expect(outcome).toMatchObject({ ok: false, error: 'state_mismatch' });
+    expect(replacementState).toBeTruthy();
+    const { record } = readPluginOAuth(UID, NAME);
+    expect(record.pending?.state).toBe(replacementState);
+    expect(record.tokens).toBeUndefined();
+  });
+
+  it('切账号后的旧回调：只在原 uid 的待处理流程中匹配，不跨账号换码', async () => {
+    const { state } = await seedPending();
+    fetchCalls.length = 0;
+    const wrongAccount = await handlePluginAuthorizeCallbackUrl(
+      `cogseed://plugin/authorize/callback?code=abc&state=${state}`, { uid: 'other-account', now },
+    );
+    expect(wrongAccount).toMatchObject({ ok: false, error: 'state_mismatch' });
+    expect(fetchCalls).toHaveLength(0);
+    expect(readPluginOAuth(UID, NAME).record.pending?.state).toBe(state);
+  });
+
+  it('同一 state 并发重复回调只换一次码，两个调用共享结果', async () => {
+    const { state } = await seedPending();
+    let releaseToken!: () => void;
+    fetchStub = async (url) => {
+      if (url.endsWith('/api/oauth/token')) {
+        await new Promise<void>((resolve) => { releaseToken = resolve; });
+        return json(200, { ok: true, data: { access_token: 'pat_once', refresh_token: 'prt_once', expires_in: 3600, refresh_expires_in: 100 } });
+      }
+      return json(200, { ok: true, data: { bound: false } });
+    };
+    const url = `cogseed://plugin/authorize/callback?code=abc&state=${state}`;
+    const first = handlePluginAuthorizeCallbackUrl(url, { uid: UID, now });
+    const second = handlePluginAuthorizeCallbackUrl(url, { uid: UID, now });
+    await vi.waitFor(() => expect(fetchCalls.filter(c => c.url.endsWith('/api/oauth/token'))).toHaveLength(1));
+    releaseToken();
+    const [a, b] = await Promise.all([first, second]);
+    expect(a).toMatchObject({ ok: true, name: NAME });
+    expect(b).toEqual(a);
+    expect(fetchCalls.filter(c => c.url.endsWith('/api/oauth/token'))).toHaveLength(1);
+    expect(readPluginOAuth(UID, NAME).record.tokens?.access_token).toBe('pat_once');
+    const sequential = await handlePluginAuthorizeCallbackUrl(url, { uid: UID, now });
+    expect(sequential).toMatchObject({ ok: false, error: 'state_mismatch' });
   });
 
   it('🔴 并发回调：失败那次不得抹掉已经落盘的令牌（写回前必须重读最新）', async () => {
@@ -1007,5 +1172,94 @@ describe('后台续期', () => {
   it('后台续期不抛错（单包失败不影响其它包与调用方）', async () => {
     const { refreshAllPluginCredentials } = await import('../../../src/main/features/plugin_oauth_flow');
     await expect(refreshAllPluginCredentials('nonexistent-uid-for-bg')).resolves.toEqual([]);
+  });
+});
+
+
+// This is the actual lazy CJS IPC boundary; vi.mock alone does not intercept
+// require(). Resolving/caching the owning module never initializes IPC/app.
+describe('plugin OAuth terminal notification contract', () => {
+  const ipcRequire = createRequire(import.meta.url);
+  const ipcFile = ipcRequire.resolve('../../../src/main/ipc');
+  let previousIpc: NodeJS.Module | undefined;
+  const broadcasts = vi.fn<(channel: string, payload: unknown) => void>();
+  let publishedStates: Array<{ tokens: boolean; pending: boolean; error?: string; runtime: boolean }>;
+
+  beforeEach(async () => {
+    previousIpc = ipcRequire.cache[ipcFile];
+    const stub = new Module(ipcFile);
+    stub.filename = ipcFile;
+    stub.loaded = true;
+    stub.exports = { broadcastToRenderer: broadcasts };
+    ipcRequire.cache[ipcFile] = stub;
+    publishedStates = [];
+    const { clearRuntimeCredential, pluginRuntimeCredentialFile } = await import('../../../src/main/features/plugin_oauth_store');
+    clearRuntimeCredential(UID, NAME);
+    broadcasts.mockReset();
+    broadcasts.mockImplementation(() => {
+      const record = readPluginOAuth(UID, NAME).record;
+      publishedStates.push({ tokens: !!record.tokens, pending: !!record.pending,
+        error: record.last_error?.code, runtime: fs.existsSync(pluginRuntimeCredentialFile(UID, NAME)) });
+    });
+  });
+
+  afterEach(async () => {
+    if (previousIpc) ipcRequire.cache[ipcFile] = previousIpc;
+    else delete ipcRequire.cache[ipcFile];
+    (await import('../../../src/main/features/plugin_oauth_store')).clearRuntimeCredential(UID, NAME);
+  });
+
+  async function authorizeSuccessfully() {
+    const { state } = await seedPending();
+    fetchStub = async (url) => {
+      if (url.endsWith('/api/oauth/token')) return json(200, { ok: true, data: {
+        access_token: 'synthetic_notification_access', refresh_token: 'synthetic_notification_refresh',
+        expires_in: 3600, refresh_expires_in: 86400,
+      } });
+      if (url.endsWith('/api/oauth/binding')) return json(200, { ok: true, data: { bound: true, person_id: 'synthetic-person', role: 'student' } });
+      throw new Error('unexpected synthetic notification request');
+    };
+    expect(broadcasts).not.toHaveBeenCalled();
+    const result = await handlePluginAuthorizeCallbackUrl(`cogseed://plugin/authorize/callback?code=synthetic-code&state=${state}`, { uid: UID, now });
+    expect(result).toMatchObject({ ok: true, name: NAME });
+    expect(fetchCalls.map(call => new URL(call.url).pathname)).toEqual(['/edu/api/oauth/token', '/edu/api/oauth/binding']);
+  }
+
+  it('publishes callback success only after OAuth and runtime credentials are durable', async () => {
+    await authorizeSuccessfully();
+    expect(readPluginOAuth(UID, NAME).record.tokens).toBeDefined();
+    expect(broadcasts).toHaveBeenCalledExactlyOnceWith('packages:auth-changed', { result: 'success', name: NAME });
+    expect(publishedStates).toEqual([{ tokens: true, pending: false, error: undefined, runtime: true }]);
+  });
+
+  it('publishes the actual failed exchange after persisting its terminal disposition', async () => {
+    const { state } = await seedPending();
+    fetchStub = async () => json(401, { ok: false, error: 'synthetic code rejected', code: 'INVALID_GRANT' });
+    const result = await handlePluginAuthorizeCallbackUrl(`cogseed://plugin/authorize/callback?code=synthetic-rejected-code&state=${state}`, { uid: UID, now });
+    expect(result).toMatchObject({ ok: false, error: 'INVALID_GRANT' });
+    const record = readPluginOAuth(UID, NAME).record;
+    expect(record.pending).toBeUndefined();
+    expect(record.last_error?.code).toBe('INVALID_GRANT');
+    expect(fetchCalls).toHaveLength(1);
+    expect(broadcasts).toHaveBeenCalledExactlyOnceWith('packages:auth-changed', { result: 'failure', code: 'INVALID_GRANT' });
+    expect(publishedStates).toEqual([{ tokens: false, pending: false, error: 'INVALID_GRANT', runtime: false }]);
+  });
+
+  it('publishes disconnect after local cleanup even when platform revocation fails', async () => {
+    await authorizeSuccessfully();
+    broadcasts.mockClear();
+    publishedStates = [];
+    const { pluginRuntimeCredentialFile } = await import('../../../src/main/features/plugin_oauth_store');
+    fetchStub = async (url) => {
+      expect(url).toBe(BASE + '/api/oauth/revoke');
+      expect(readPluginOAuth(UID, NAME).record.tokens).toBeUndefined();
+      expect(fs.existsSync(pluginRuntimeCredentialFile(UID, NAME))).toBe(false);
+      return json(500, { ok: false, error: 'synthetic revoke failure', code: 'INTERNAL' });
+    };
+    const result = await disconnectPluginAuthorization(UID, NAME);
+    expect(result).toMatchObject({ ok: true, serverRevoked: false });
+    expect(fetchCalls).toHaveLength(3);
+    expect(broadcasts).toHaveBeenCalledExactlyOnceWith('packages:auth-changed', { result: 'disconnected', name: NAME });
+    expect(publishedStates).toEqual([{ tokens: false, pending: false, error: undefined, runtime: false }]);
   });
 });

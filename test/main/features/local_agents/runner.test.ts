@@ -95,6 +95,39 @@ describe('local_agents/runner', () => {
     expect(fs.existsSync(path.join(tmpDir, TEST_UID, 'local', 'file_cache', 'local-agent-runs'))).toBe(false);
   });
 
+  it('blocks a real personal space conversation before the unscoped local backend sees its task', async () => {
+    const { createConversation } = await import('../../../../src/main/features/chats');
+    const { createSpace } = await import('../../../../src/main/features/spaces');
+    const created = await createSpace(TEST_UID, {
+      name: 'Synthetic local capability space', extra_agents: ['agent-x', 'a'],
+    });
+    if (!created.ok) throw new Error('Original space fixture not created: ' + JSON.stringify(created));
+    const { conversation_id: cid } = await createConversation(TEST_UID, {
+      personalBotAgentId: 'agent-x', spaceId: created.space.space_id,
+    });
+    const { getConversationWorkspacePath } = await import('../../../../src/main/features/group_chat/conv_workspace');
+    const scopedRoot = await getConversationWorkspacePath(TEST_UID, cid);
+    fs.mkdirSync(scopedRoot, { recursive: true });
+    mockDetect.mockResolvedValue({
+      type: 'claude', available: true, path: '/fake/claude', version: '2.0.0',
+    });
+    const backend = vi.fn(async ({ onEvent }) => onEvent({ type: 'done', status: 'completed' }));
+    mockBackendImpl = backend;
+    const events: unknown[] = [];
+    const runner = await loadRunner();
+    const result = await runner.run({
+      uid: TEST_UID, cid, agentId: 'a', cli: 'claude',
+      prompt: 'Synthetic scoped original task', cwd: scopedRoot,
+      signal: new AbortController().signal, onEvent: event => events.push(event),
+    });
+    expect.soft(result).toMatchObject({
+      status: 'failed', error: expect.stringContaining('E_LOCAL_AGENT_PERSONAL_SCOPE_UNSUPPORTED'),
+    });
+    expect.soft(mockDetect).not.toHaveBeenCalled();
+    expect.soft(backend).not.toHaveBeenCalled();
+    expect.soft(events.at(-1)).toMatchObject({ type: 'done', status: 'failed', blocked: true });
+  });
+
   it('refuses a zero-tool run on a CLI without a zero-tool surface before detection or persistence', async () => {
     const events: any[] = [];
     const runner = await loadRunner();

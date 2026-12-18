@@ -16,14 +16,20 @@ import { getP3394BridgeHandle, getP3394BridgeInfo, getP3394OutboundHub, listP339
 import { p3394GatewayScriptPath } from '../../features/p3394_bridge/external-gateways';
 import { filesToResourceParts } from '../../features/p3394_bridge/artifact-parts';
 import type { P3394PayloadPart } from '../../features/p3394_bridge/envelope';
+import { captureConversationSourceScopeGuard, readConversationSourceSync } from '../../features/chats';
 import { attachmentDirForCid } from '../../features/chat_attachments';
 import { listSessions } from '../../features/p3394_bridge/session-store';
+import { captureP3394WorkspaceScope } from '../../features/p3394_bridge/workspace-scope';
 import { buildP3394OutboundEnvelope } from '../../features/cogseed_backend/p3394-host-adapter';
 
 export interface P3394ToolsOpts {
   userId: string;
   cid: string;
   turnId?: string;
+}
+
+function conversationScope(opts: P3394ToolsOpts): string {
+  return JSON.stringify(['sdk', opts.userId, opts.cid]);
 }
 
 function errResult(code: string, msg: string): ToolResult {
@@ -93,8 +99,8 @@ function createSendTool(opts: P3394ToolsOpts): AgentTool {
       'contract.clause-risk-review to pick the best local-first peer declaring it). ' +
       'message: the task or question text for that Agent. ' +
       'files: optional absolute paths of workspace/attachment files to send along (documents, images…). ' +
-      'goal: optional collaboration goal (a short phrase). The SAME conversation + peer + goal reuses ' +
-      'one P3394 session (multi-turn continuity); a different goal opens a separate session (goal isolation). ' +
+      'A messaging channel requires user approval for the text and each file. Report partial delivery and never retry a declined send. ' +
+      'Calls from the same assistant and workspace to the same peer reuse their P3394 context. Put the goal in the message if needed. ' +
       "The reply is the peer's answer text; report it back to the user verbatim. " +
       'If the call fails (peer not registered or unreachable), do NOT retry blindly — tell the ' +
       'user in plain language that the other Agent needs the P3394 gateway, which is BUNDLED ' +
@@ -121,20 +127,14 @@ function createSendTool(opts: P3394ToolsOpts): AgentTool {
           items: { type: 'string' },
           description: 'Optional absolute paths of workspace or attachment files to send with the message (each <= 2MB).',
         },
-        goal: {
-          type: 'string',
-          maxLength: 200,
-          description: 'Optional collaboration goal phrase; same goal reuses the session, different goal isolates it.',
-        },
       },
       required: ['peer', 'message'],
       additionalProperties: false,
     },
     async execute(input: Record<string, unknown>, ctx: ToolContext): Promise<ToolResult> {
-      const raw = input as { peer?: unknown; message?: unknown; files?: unknown; goal?: unknown };
+      const raw = input as { peer?: unknown; message?: unknown; files?: unknown };
       const peer = typeof raw.peer === 'string' ? raw.peer.trim() : '';
       const message = typeof raw.message === 'string' ? raw.message.trim() : '';
-      const goal = typeof raw.goal === 'string' ? raw.goal.trim().slice(0, 200) : '';
       if (!peer || !message) {
         return errResult('E_P3394_INVALID_INPUT', 'peer and message are required');
       }
@@ -158,62 +158,55 @@ function createSendTool(opts: P3394ToolsOpts): AgentTool {
         if (built.ok === false) return errResult('E_P3394_ATTACHMENT', built.error);
         parts = built.parts;
       }
-      const envelope = buildP3394OutboundEnvelope(resolved.agent_id, message, sourceKeyFor(opts.cid, opts.turnId, resolved.agent_id, message), {
-        // 同一会话与同一对端的多轮协作保持同一个 P3394 session；
-        // 提供 goal 时按 goal 隔离（同 goal 复用、异 goal 新会话）。
-        scopeKey: opts.cid,
-        ...(parts.length ? { parts } : {}),
-        ...(goal ? { goal } : {}),
-        ...(ctx.workingDir ? { workingDir: ctx.workingDir } : {}),
-      });
-      // 出站会话绑定到当前对话：对端回复路由回本对话（不新建独立对话）。
+      let workspace: Awaited<ReturnType<typeof captureP3394WorkspaceScope>>;
+      let envelope: ReturnType<typeof buildP3394OutboundEnvelope>;
+      const bridge = getP3394BridgeHandle();
+      const isChannel = () => bridge?.registry.list().some(candidate =>
+        candidate.identity.agent_id === resolved.agent_id && candidate.node_kind === 'channel_bridge');
+      const channel = isChannel();
+      let assertSource: (() => void) | undefined;
+      const assertBridge = () => {
+        if (!bridge || getP3394OutboundHub() !== hub || bridge.ownerUserId && bridge.ownerUserId !== opts.userId) {
+          throw new Error('p3394_host_bridge_changed');
+        }
+        bridge.assertCurrentAccount?.();
+        workspace?.assertCurrent();
+      };
       try {
-        getP3394BridgeHandle()?.bindSessionCid?.(envelope.session_id, opts.cid);
-      } catch { /* binding is best-effort */ }
-      // 第三期「渠道即节点」：channel_bridge 节点是进程内虚拟节点（无网络
-      // 端点），不走 HTTP dial，直接经 messaging 主动投递并回执。
-      const peerRecord = getP3394BridgeHandle()?.registry.list()
-        .find((candidate) => candidate.identity.agent_id === resolved.agent_id);
-      if (peerRecord?.node_kind === 'channel_bridge') {
+        if (channel) {
+          if (filePaths.length !== parts.length || Array.isArray(raw.files) && raw.files.length !== parts.length) {
+            return errResult('E_P3394_ATTACHMENT', 'Invalid or excess channel attachments.');
+          }
+          const source = readConversationSourceSync(opts.userId, opts.cid);
+          if (!source) throw new Error('p3394_original_conversation_unproven');
+          assertSource = captureConversationSourceScopeGuard(opts.userId, source);
+        }
+        workspace = await captureP3394WorkspaceScope(opts.userId, opts.cid);
+        assertBridge();
+        envelope = buildP3394OutboundEnvelope(resolved.agent_id, message, sourceKeyFor(opts.cid, opts.turnId, resolved.agent_id, message), {
+          scopeKey: workspace?.key ?? conversationScope(opts),
+          ...(parts.length ? { parts } : {}),
+          ...(ctx.workingDir ? { workingDir: ctx.workingDir } : {}),
+        });
+        if (!workspace) {
+          if (!bridge?.bindSessionCid) throw new Error('p3394_original_conversation_unproven');
+          await bridge.bindSessionCid(envelope.session_id, opts.cid);
+        }
+        assertBridge();
+        if (ctx.signal?.aborted) return errResult('E_P3394_ABORTED', 'Request stopped before sending.');
+      } catch { return errResult('E_P3394_BINDING_UNAVAILABLE', 'Original collaboration scope is unavailable.'); }
+      if (isChannel() !== channel) return errResult('E_P3394_BINDING_UNAVAILABLE', 'Peer changed before sending.');
+      if (channel) {
         try {
-          const { deliverToChannelBridge, instanceIdFromChannelBridgeAgentId } = await import('../../features/messaging/channel-bridge');
-          const { sendProactive } = await import('../../features/messaging/manager');
-          const { getInstanceWithSecret } = await import('../../features/messaging/registry');
-          const bridgeInstanceId = instanceIdFromChannelBridgeAgentId(resolved.agent_id) || '';
-          // 白名单来自实例策略（policy.channelBridgeSenderAllowlist；
-          // undefined = 全放行保持现状，数组 = 仅名单内 sender 可发）。
-          const policyLoaded = bridgeInstanceId
-            ? await getInstanceWithSecret(opts.userId, bridgeInstanceId).catch(() => null)
-            : null;
-          const allowlist = (policyLoaded?.instance as { policy?: { channelBridgeSenderAllowlist?: string[] } } | undefined)
-            ?.policy?.channelBridgeSenderAllowlist;
-          // T2a 应用中心跨渠道回传：信封里的本地文件（产物/图片）经
-          // sendProactiveFile 发给 owner（飞书 file 消息等）。
-          const { sendProactiveFile } = await import('../../features/messaging/manager');
-          const delivered = await deliverToChannelBridge(
-            opts.userId,
-            resolved.agent_id,
-            envelope,
-            sendProactive,
-            async (uid2, instanceId) => {
-              const loaded = await getInstanceWithSecret(uid2, instanceId);
-              const ownerExternalUserId = (loaded?.instance as { ownerExternalUserId?: string } | undefined)?.ownerExternalUserId;
-              return ownerExternalUserId ? { recipientId: ownerExternalUserId } : null;
+          const { deliverConfirmedChannelBridge } = await import('../../features/messaging/channel-bridge');
+          const delivered = await deliverConfirmedChannelBridge(opts.userId, resolved.agent_id, envelope, {
+            cid: opts.cid, turnId: opts.turnId, signal: ctx.signal,
+            assertCurrent: () => {
+              assertBridge();
+              assertSource?.();
+              if (!isChannel()) throw new Error('p3394_channel_bridge_changed');
             },
-            {
-              ...(Array.isArray(allowlist) ? { allowedSenders: allowlist } : {}),
-              sendFile: async (uid2, fileInput) => {
-                const name = fileInput.name || fileInput.path.split('/').pop() || 'file';
-                await sendProactiveFile(uid2, {
-                  instanceId: fileInput.instanceId,
-                  recipientId: fileInput.recipientId,
-                  filePath: fileInput.path,
-                  fileName: name,
-                  sourceKey: fileInput.sourceKey,
-                });
-              },
-            },
-          );
+          });
           if (delivered.ok) {
             // 透传真实回执文本（含 "delivered (N file(s))" 文件数），不再
             // 硬编码——真机排查时硬编码掩盖了文件投递结果。
@@ -226,12 +219,15 @@ function createSendTool(opts: P3394ToolsOpts): AgentTool {
           }
           const deliverFailure = delivered as Extract<typeof delivered, { ok: false }>;
           return errResult('E_P3394_SEND_FAILED', deliverFailure.error);
-        } catch (err) {
-          return errResult('E_P3394_SEND_FAILED', (err as Error).message);
+        } catch {
+          return errResult('E_P3394_SEND_FAILED', 'Channel delivery unavailable.');
         }
       }
       try {
-        const reply = await hub.sendAndWait(resolved.agent_id, envelope);
+        const reply = await hub.sendAndWait(resolved.agent_id, envelope, undefined, {
+          signal: ctx.signal,
+          ...(workspace ? { replyConversation: { uid: opts.userId, cid: opts.cid }, authorizeBeforeSend: async () => assertBridge } : {}),
+        });
         return { content: JSON.stringify({ status: 'ok', peer: resolved.agent_id, reply: reply.text.slice(0, 24_000) }) };
       } catch (err) {
         return errResult('E_P3394_SEND_FAILED', p3394ErrorGuidance(err));
@@ -260,13 +256,15 @@ function createSessionsTool(opts: P3394ToolsOpts): AgentTool {
   return {
     name: 'p3394_sessions',
     description:
-      'List the P3394 sessions opened from THIS conversation: session id, peer, collaboration goal ' +
-      'and last-used time. Use it to keep multi-turn work on the right session — the same goal with ' +
-      'the same peer reuses one session, different goals stay isolated.',
+      'List P3394 sessions for this assistant and workspace: session id, peer and last-used time.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     async execute(): Promise<ToolResult> {
-      const sessions = listSessions(opts.cid);
-      return { content: JSON.stringify({ status: 'ok', sessions }) };
+      try {
+        const workspace = await captureP3394WorkspaceScope(opts.userId, opts.cid);
+        workspace?.assertCurrent();
+        const sessions = listSessions(workspace?.key ?? conversationScope(opts)).map(({ session_id, peer, updated_at }) => ({ session_id, peer, updated_at }));
+        return { content: JSON.stringify({ status: 'ok', sessions }) };
+      } catch { return errResult('E_P3394_BINDING_UNAVAILABLE', 'Original collaboration scope is unavailable.'); }
     },
   };
 }

@@ -1,0 +1,15 @@
+:root[data-color-theme="dark"] .bot-account-panel {
+  background: var(--surface-raised);
+}
+
+:root[data-color-theme="dark"] .bot-login-art {
+  background: var(--color-surface-subtle);
+}
+
+:root[data-color-theme="dark"] :is(.message-role, .workspace-space-icon) {
+  color: var(--bot-ink-2);
+}
+
+:root[data-color-theme="dark"] .text-button {
+  color: var(--bot-ink-2);
+}

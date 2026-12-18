@@ -22,13 +22,20 @@ import { executionStorageIdentity, executionInstanceRevisionIdentity, executionI
 
 export const KSTAR_EXECUTION_SCHEMA_VERSION = 1;
 
-/** A run is pinned to exactly one loop. New and old routes never both advance. */
+/** A run is pinned to exactly one loop. New native runs use `joint-v1`;
+ *  `legacy` is retained only as a historical/policy-mismatch marker. */
 export type ExecutionRoute = 'legacy' | 'joint-v1';
+
+export const DEFAULT_EXECUTION_ROUTE: ExecutionRoute = 'joint-v1';
 
 export const EXECUTION_ROUTES: readonly ExecutionRoute[] = Object.freeze(['legacy', 'joint-v1']);
 
 export function isExecutionRoute(value: unknown): value is ExecutionRoute {
   return value === 'legacy' || value === 'joint-v1';
+}
+
+export function isActiveExecutionRoute(value: unknown): value is 'joint-v1' {
+  return value === 'joint-v1';
 }
 
 export interface SkillPin {

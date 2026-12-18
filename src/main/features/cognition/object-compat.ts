@@ -12,11 +12,145 @@ import * as path from 'node:path';
 
 import { userSkillsDir } from '../../paths';
 import { parseSkillFrontmatter } from '../skills';
-import { resolveOntologyRecordGuidance } from './ontology/record-guidance';
 import type { CognitionObject, CognitionStoreDocument } from '../cognition_kernel/object-model';
 import { loadCognitionStoreSync } from '../cognition_kernel/store';
 import type { RecallAbilityAssetRecord } from '../recall/candidate-service';
-import type { OntologyRecord, OntologyStatus } from './ontology/model';
+import { readRegisteredSkillReferences } from './skill-home';
+import { listOntologiesMd, readOntologyMd } from './ontology-md/store';
+import { safeMdReadRefId } from './ontology-md/query';
+
+export type OpaqueOntologyStatus = 'active' | 'paused' | 'archived' | 'corrected';
+
+export interface OntologyRecordGuidance {
+  recordId: string;
+  status: OpaqueOntologyStatus;
+  body: string;
+  applicableWhen?: string[];
+  forbiddenWhen?: string[];
+}
+
+export interface OntologyRecordFallback {
+  applicableWhen?: unknown;
+  forbiddenWhen?: unknown;
+}
+
+export interface OntologyRecordRef {
+  recordId?: string;
+  sharedBody?: boolean;
+}
+
+function cleanConditionList(values: unknown): string[] | undefined {
+  if (!Array.isArray(values)) return undefined;
+  const rows = values.filter((value): value is string => typeof value === 'string' && Boolean(value.trim()))
+    .map((value) => value.trim());
+  return rows.length ? rows : undefined;
+}
+
+/** citation 只需要稳定的本体记录 ID，不依赖正文是否已归位。 */
+export function ontologyRecordIdFromRefs(refs: ReadonlyArray<OntologyRecordRef> | undefined): string | undefined {
+  const rows = Array.isArray(refs) ? refs : [];
+  return (rows.find((ref) => ref.sharedBody === true && ref.recordId) ?? rows.find((ref) => ref.recordId))?.recordId;
+}
+
+type OpaqueRecordMap = Record<string, Record<string, unknown>>;
+
+function normalizeOpaqueStatus(status: unknown): OpaqueOntologyStatus {
+  if (status === 'paused' || status === 'archived' || status === 'corrected') return status;
+  return 'active';
+}
+
+function opaqueAssertionStatus(records: OpaqueRecordMap, assertion: Record<string, unknown>): OpaqueOntologyStatus {
+  const mod = typeof assertion.moduleId === 'string' ? records[assertion.moduleId] : undefined;
+  if (!mod || mod.kind !== 'module') return 'archived';
+  if (mod.status !== 'active') return normalizeOpaqueStatus(mod.status);
+  const def = typeof assertion.definitionId === 'string' ? records[assertion.definitionId] : undefined;
+  if (!def || def.kind !== 'definition') return 'archived';
+  if (def.status !== 'active') return normalizeOpaqueStatus(def.status);
+  return normalizeOpaqueStatus(assertion.status);
+}
+
+function renderOpaqueAssertion(records: OpaqueRecordMap, assertion: Record<string, unknown>): string {
+  const def = typeof assertion.definitionId === 'string' ? records[assertion.definitionId] : undefined;
+  if (!def || def.kind !== 'definition') return '';
+  const obj = assertion.object && typeof assertion.object === 'object' ? assertion.object as Record<string, unknown> : undefined;
+  if (!obj) return '';
+  const value = obj.kind === 'literal'
+    ? String(obj.value ?? '').trim()
+    : (() => {
+        const entity = typeof obj.id === 'string' ? records[obj.id] : undefined;
+        return entity?.kind === 'entity' && typeof entity.name === 'string' ? entity.name.trim() : '';
+      })();
+  if (!value) return '';
+  const label = typeof def.name === 'string' ? def.name.trim() : '';
+  return label ? `${label}：${value}` : value;
+}
+
+function opaqueRuleGuidance(
+  rule: Record<string, unknown>,
+  fallback: OntologyRecordFallback | undefined,
+): OntologyRecordGuidance {
+  const applicable = cleanConditionList(rule.applicableWhen) ?? cleanConditionList(fallback?.applicableWhen);
+  const forbidden = cleanConditionList(rule.forbiddenWhen) ?? cleanConditionList(fallback?.forbiddenWhen);
+  const guidance = typeof rule.conversationGuidance === 'string' ? rule.conversationGuidance.trim() : '';
+  const requirement = typeof rule.requirement === 'string' ? rule.requirement : '';
+  return {
+    recordId: String(rule.id || ''),
+    status: normalizeOpaqueStatus(rule.status),
+    body: guidance || requirement,
+    ...(applicable ? { applicableWhen: applicable } : {}),
+    ...(forbidden ? { forbiddenWhen: forbidden } : {}),
+  };
+}
+
+export function resolveOntologyRecordGuidance(
+  records: Record<string, unknown> | undefined,
+  refs: ReadonlyArray<OntologyRecordRef> | undefined,
+  fallback?: OntologyRecordFallback,
+): OntologyRecordGuidance | undefined {
+  if (!records || typeof records !== 'object') return undefined;
+  const opaqueRecords = records as OpaqueRecordMap;
+  const rows = Array.isArray(refs) ? refs : [];
+  const rules: Array<{ rule: Record<string, unknown>; sharedBody: boolean }> = [];
+  const assertions: Array<Record<string, unknown>> = [];
+  for (const ref of rows) {
+    const record = ref.recordId ? opaqueRecords[ref.recordId] : undefined;
+    if (!record || typeof record !== 'object') continue;
+    if (record.kind === 'rule') rules.push({ rule: record, sharedBody: ref.sharedBody === true });
+    else if (record.kind === 'assertion') assertions.push(record);
+  }
+  const activeRule = rules.find(({ rule, sharedBody }) => sharedBody && rule.status === 'active')
+    ?? rules.find(({ rule }) => rule.status === 'active');
+  if (activeRule) return opaqueRuleGuidance(activeRule.rule, fallback);
+  const activeAssertion = assertions.find((assertion) => opaqueAssertionStatus(opaqueRecords, assertion) === 'active');
+  if (activeAssertion) {
+    const body = renderOpaqueAssertion(opaqueRecords, activeAssertion);
+    if (body) {
+      return {
+        recordId: String(activeAssertion.id || ''),
+        status: 'active',
+        body,
+        applicableWhen: [],
+        forbiddenWhen: [],
+      };
+    }
+  }
+  const anyRule = rules.find(({ sharedBody }) => sharedBody) ?? rules[0];
+  if (anyRule) return opaqueRuleGuidance(anyRule.rule, fallback);
+  const anyAssertion = assertions[0];
+  if (anyAssertion) {
+    const body = renderOpaqueAssertion(opaqueRecords, anyAssertion);
+    if (body) {
+      return {
+        recordId: String(anyAssertion.id || ''),
+        status: opaqueAssertionStatus(opaqueRecords, anyAssertion),
+        body,
+        applicableWhen: [],
+        forbiddenWhen: [],
+      };
+    }
+  }
+  return undefined;
+}
 
 const EXPLICIT_META_KEYS = new Set([
   'schemaVersion', 'ownerId', 'id', 'type', 'title', 'statement', 'scope', 'status',
@@ -188,7 +322,7 @@ export function legacyAssetAliasFromRecord(
 
 function aliasStatus(
   aliasStatus: RecallAbilityAssetRecord['status'],
-  ontologyStatus: OntologyStatus,
+  ontologyStatus: OpaqueOntologyStatus,
 ): RecallAbilityAssetRecord['status'] {
   if (aliasStatus !== 'active') return aliasStatus;
   if (ontologyStatus === 'active') return 'active';
@@ -253,25 +387,32 @@ export interface SkillAliasInfo {
   updatedAt: string | null;
 }
 
+function readSkillTitleAndDescription(userId: string, skillId: string, fallbackDescription: string): { title: string; description: string } {
+  let title = skillId;
+  let description = fallbackDescription;
+  try {
+    const text = fs.readFileSync(path.join(userSkillsDir(userId), skillId, 'SKILL.md'), 'utf8');
+    const parsed = parseSkillFrontmatter(text);
+    const body = text.startsWith('---') ? text.slice(text.indexOf('---', 3) + 3) : text;
+    title = /^#\s+(.+)$/m.exec(body)?.[1]?.trim() || parsed.name || skillId;
+    description = String(parsed.description_zh || parsed.description || description).trim() || description;
+  } catch { /* 技能包缺失时保留指针信息 */ }
+  return { title, description };
+}
+
 /** 按旧资产 id 或技能 id 找本体指针；返回 SKILL 身份，不产生第二份正文。 */
 export function findSkillAlias(userId: string, id: string): SkillAliasInfo | undefined {
-  const doc = loadCognitionStoreSync(userId);
-  for (const record of Object.values(doc.ontology?.records ?? {})) {
-    if (record.kind !== 'reference' || !record.targetRecordId) continue;
+  const normalizedSkillId = id.startsWith('skill-')
+    ? id.slice(6)
+    : id.startsWith('skill:')
+      ? id.slice(6)
+      : id;
+  for (const { skillId, record } of readRegisteredSkillReferences(userId)) {
     const refs = record.source.refs ?? [];
     const byAsset = refs.some((ref) => ref.kind === 'asset' && ref.id === id);
-    const bySkill = record.targetRecordId === id;
+    const bySkill = skillId === id || skillId === normalizedSkillId || record.id === id;
     if (!byAsset && !bySkill) continue;
-    const skillId = record.targetRecordId;
-    let title = skillId;
-    let description = record.description ?? '';
-    try {
-      const text = fs.readFileSync(path.join(userSkillsDir(userId), skillId, 'SKILL.md'), 'utf8');
-      const parsed = parseSkillFrontmatter(text);
-      const body = text.startsWith('---') ? text.slice(text.indexOf('---', 3) + 3) : text;
-      title = /^#\s+(.+)$/m.exec(body)?.[1]?.trim() || parsed.name || skillId;
-      description = String(parsed.description_zh || parsed.description || description).trim() || description;
-    } catch { /* 技能包缺失时保留指针信息 */ }
+    const { title, description } = readSkillTitleAndDescription(userId, skillId, record.description ?? '');
     return {
       skillId,
       assetId: refs.find((ref) => ref.kind === 'asset')?.id ?? id,
@@ -280,7 +421,34 @@ export function findSkillAlias(userId: string, id: string): SkillAliasInfo | und
       access: record.access === 'owner_only' ? 'owner_only' : 'task',
       createdAt: record.createdAt,
       updatedAt: record.updatedAt,
-      ...(record.kind === 'reference' && record.targetVersion ? { targetVersion: record.targetVersion } : {}),
+      ...(record.targetVersion ? { targetVersion: record.targetVersion } : {}),
+    };
+  }
+  const doc = loadCognitionStoreSync(userId);
+  for (const rawRecord of Object.values((doc.ontology?.records ?? {}) as Record<string, unknown>)) {
+    if (!rawRecord || typeof rawRecord !== 'object') continue;
+    const record = rawRecord as Record<string, unknown>;
+    if (record.kind !== 'reference' || typeof record.targetRecordId !== 'string' || !record.targetRecordId) continue;
+    const source = (record.source && typeof record.source === 'object' ? record.source : {}) as { refs?: Array<{ kind?: string; id?: string }> };
+    const refs = Array.isArray(source.refs) ? source.refs : [];
+    const byAsset = refs.some((ref) => ref.kind === 'asset' && ref.id === id);
+    const bySkill = record.targetRecordId === id || record.targetRecordId === normalizedSkillId;
+    if (!byAsset && !bySkill) continue;
+    const skillId = record.targetRecordId;
+    const { title, description } = readSkillTitleAndDescription(
+      userId,
+      skillId,
+      typeof record.description === 'string' ? record.description : '',
+    );
+    return {
+      skillId,
+      assetId: refs.find((ref) => ref.kind === 'asset')?.id ?? id,
+      title,
+      description,
+      access: record.access === 'owner_only' ? 'owner_only' : 'task',
+      createdAt: typeof record.createdAt === 'string' ? record.createdAt : null,
+      updatedAt: typeof record.updatedAt === 'string' ? record.updatedAt : null,
+      ...(typeof record.targetVersion === 'number' ? { targetVersion: record.targetVersion } : {}),
     };
   }
   return undefined;
@@ -294,7 +462,8 @@ export interface KnowledgeTarget {
   recordId?: string;
 }
 
-type NonModuleOntologyRecord = Exclude<OntologyRecord, { kind: 'module' }>;
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type NonModuleOntologyRecord = Record<string, any> & { id: string; kind: string; moduleId?: string };
 
 /** 对象可能同时关联断言与共享规则；优先给正文最完整的共享规则。 */
 export function primaryOntologyRecord(
@@ -304,7 +473,8 @@ export function primaryOntologyRecord(
   const refs = Array.isArray(object.ontologyRefs) ? object.ontologyRefs : [];
   const candidates: Array<{ ref: Record<string, unknown>; record: NonModuleOntologyRecord }> = refs.flatMap((ref) => {
     const recordId = ref && typeof ref === 'object' ? ref.recordId : undefined;
-    const record = typeof recordId === 'string' ? doc.ontology?.records[recordId] : undefined;
+    const raw = typeof recordId === 'string' ? doc.ontology?.records[recordId] : undefined;
+    const record = raw && typeof raw === 'object' ? raw as NonModuleOntologyRecord : undefined;
     return record && record.kind !== 'module' ? [{ ref, record }] : [];
   });
   const preferred = candidates.find(({ ref, record }) => record.kind === 'rule' && ref.sharedBody === true)
@@ -313,8 +483,71 @@ export function primaryOntologyRecord(
   return preferred?.record;
 }
 
+function resolveOntologyMdTarget(userId: string, id: string): KnowledgeTarget | undefined {
+  const trimmed = String(id || '').trim();
+  if (!trimmed) return undefined;
+  const mdDocMatch = /^md:([A-Za-z0-9_-]{1,120})$/.exec(trimmed);
+  if (mdDocMatch) {
+    const mdDoc = readOntologyMd(userId, mdDocMatch[1]);
+    if (mdDoc) return { home: 'ontology', id: `md:${mdDoc.id}`, title: mdDoc.parsed.meta.title, moduleId: mdDoc.id, recordId: `md:${mdDoc.id}` };
+  }
+  const mdTypedMatch = /^md-(rule|entity|concept):([A-Za-z0-9_-]{1,120}):([^\u0000-\u001f\u007f/\\]{1,160})$/.exec(trimmed);
+  if (mdTypedMatch) {
+    const [, kind, ontId, target] = mdTypedMatch;
+    const mdDoc = readOntologyMd(userId, ontId);
+    if (mdDoc) {
+      if (kind === 'rule') {
+        const hit = mdDoc.parsed.rules.find((r) => (r.anchorId && r.anchorId === target) || r.title.trim() === target.trim());
+        if (hit) {
+          const rid = safeMdReadRefId('rule', mdDoc.id, hit.title, hit.anchorId);
+          return { home: 'ontology', id: rid, title: hit.title, moduleId: mdDoc.id, recordId: rid };
+        }
+      } else if (kind === 'entity') {
+        const hit = mdDoc.parsed.entities.find((e) => (e.anchorId && e.anchorId === target) || e.name.trim() === target.trim());
+        if (hit) {
+          const rid = safeMdReadRefId('entity', mdDoc.id, hit.name, hit.anchorId);
+          return { home: 'ontology', id: rid, title: hit.name, moduleId: mdDoc.id, recordId: rid };
+        }
+      } else {
+        const hit = mdDoc.parsed.concepts.find((c) => (c.anchorId && c.anchorId === target) || c.name.trim() === target.trim());
+        if (hit) {
+          const rid = safeMdReadRefId('concept', mdDoc.id, hit.name, hit.anchorId);
+          return { home: 'ontology', id: rid, title: hit.name, moduleId: mdDoc.id, recordId: rid };
+        }
+      }
+    }
+  }
+  for (const summary of listOntologiesMd(userId, { includeArchived: true })) {
+    if (summary.id === trimmed) {
+      return { home: 'ontology', id: `md:${summary.id}`, title: summary.title, moduleId: summary.id, recordId: `md:${summary.id}` };
+    }
+    const mdDoc = readOntologyMd(userId, summary.id);
+    if (!mdDoc) continue;
+    const rule = mdDoc.parsed.rules.find((r) => r.anchorId === trimmed || r.title.trim() === trimmed);
+    if (rule) {
+      const rid = safeMdReadRefId('rule', mdDoc.id, rule.title, rule.anchorId);
+      return { home: 'ontology', id: rid, title: rule.title, moduleId: mdDoc.id, recordId: rid };
+    }
+    const entity = mdDoc.parsed.entities.find((e) => e.anchorId === trimmed || e.name.trim() === trimmed);
+    if (entity) {
+      const rid = safeMdReadRefId('entity', mdDoc.id, entity.name, entity.anchorId);
+      return { home: 'ontology', id: rid, title: entity.name, moduleId: mdDoc.id, recordId: rid };
+    }
+    const concept = mdDoc.parsed.concepts.find((c) => c.anchorId === trimmed || c.name.trim() === trimmed);
+    if (concept) {
+      const rid = safeMdReadRefId('concept', mdDoc.id, concept.name, concept.anchorId);
+      return { home: 'ontology', id: rid, title: concept.name, moduleId: mdDoc.id, recordId: rid };
+    }
+  }
+  return undefined;
+}
+
 /** 旧引用 id / 技能 id → 两家落点，供引用卡点击与深链归一。 */
 export function resolveKnowledgeTarget(userId: string, id: string): KnowledgeTarget | undefined {
+  const mdTarget = resolveOntologyMdTarget(userId, id);
+  if (mdTarget) return mdTarget;
+  const skill = findSkillAlias(userId, id);
+  if (skill) return { home: 'skill', id: skill.skillId, title: skill.title };
   const doc = loadCognitionStoreSync(userId);
   const object = doc.objects?.[id];
   if (object) {
@@ -332,8 +565,21 @@ export function resolveKnowledgeTarget(userId: string, id: string): KnowledgeTar
       ...(record && record.kind !== 'module' ? { moduleId: String(record.moduleId), recordId: record.id } : { recordId: alias.recordId }),
     };
   }
-  const skill = findSkillAlias(userId, id);
-  if (skill) return { home: 'skill', id: skill.skillId, title: skill.title };
+  const directRecord = doc.ontology?.records?.[id];
+  if (directRecord) {
+    if (directRecord.kind === 'reference' && directRecord.targetRecordId) {
+      const refSkill = findSkillAlias(userId, directRecord.targetRecordId);
+      if (refSkill) return { home: 'skill', id: refSkill.skillId, title: refSkill.title };
+    }
+    const title = 'name' in directRecord && directRecord.name ? String(directRecord.name) : undefined;
+    return {
+      home: 'ontology',
+      id: directRecord.id,
+      ...(title ? { title } : {}),
+      moduleId: directRecord.kind === 'module' ? directRecord.id : String(directRecord.moduleId),
+      recordId: directRecord.id,
+    };
+  }
   return undefined;
 }
 

@@ -39,6 +39,20 @@ async function fixture(quote = '以后先说明结论，再说明理由。') {
   await store.writeRecallJsonRecord('alice', 'captures', 'rcap-a', capture);
   return { store, service, proof, refs, capture };
 }
+async function turnFixture(quote = '以后先说明结论，再说明理由。') {
+  const { prepareNightlyCandidateInput } = await import('../../../helpers/nightly-formation-fixture');
+  const prepared = await prepareNightlyCandidateInput('alice', {
+    judgment: quote, value: '可在后续项目复用的明确表达偏好', suggestedType: 'rule',
+    suggestedScope: 'general', suggestedAction: 'create',
+  }, { quote });
+  const store = await import('../../../../src/main/features/recall/store');
+  const service = await import('../../../../src/main/features/recall/capture-provenance');
+  const proof = prepared.captureProvenance! as typeof import('../../../../src/main/features/recall/capture-provenance').RecallCaptureProvenance;
+  const refs = prepared.sourceRefs;
+  const capture = (await store.readRecallJsonRecord('alice', 'captures', proof.captureId))!;
+  return { store, service, proof, refs, capture };
+}
+
 function workerFeedbackContext() {
   const observation = { id: 'nf-worker', messageId: 'msg-a', assetId: 'aa-worker', assetVersion: '1', taskRunId: 'synthetic-turn',
     feedback: 'negative' as const, updatedAt: '2026-10-11T02:00:00.000Z',
@@ -50,12 +64,12 @@ function workerFeedbackContext() {
 }
 describe('夜间两阶段形成证明', () => {
   it('要求真实夜间范围及同一次完整摘要、价值判断和提取完成记录', async () => {
-    const f = await fixture();
+    const f = await turnFixture();
     await expect(f.service.verifyCaptureProvenanceForWrite('alice', f.proof, f.refs)).resolves.toEqual(f.proof);
   });
   it('不能凭伪造capture、错范围、错source或错提取时间进入候选', async () => {
-    const f = await fixture();
-    for (const change of [{ captureId: 'rcap-missing' }, { messageIds: ['msg-a'] },
+    const f = await turnFixture();
+    for (const change of [{ captureId: `${f.proof.captureId}-missing` }, { messageIds: [f.proof.messageIds[0]!] },
       { extractionCompletedAt: '2026-10-11T02:02:00.000Z' },
       { valueJudgment: { ...f.proof.valueJudgment, evidence: [{ ...f.proof.valueJudgment.evidence[0], sourceId: 'source-forged' }] } }]) {
       await expect(f.service.verifyCaptureProvenanceForWrite('alice', { ...f.proof, ...change }, f.refs)).rejects.toThrow();
@@ -63,64 +77,65 @@ describe('夜间两阶段形成证明', () => {
     await expect(f.service.verifyCaptureProvenanceForWrite('bob', f.proof, f.refs)).rejects.toThrow();
   });
   it('来源预览截断或空白压缩不能否定完整摘要已核对的长原文证据', async () => {
-    const f = await fixture('明确规则。\n' + '长期使用的完整表达内容。'.repeat(40));
-    expect(f.refs[1].excerpt).not.toContain('\n');
-    expect(f.refs[1].excerpt!.length).toBeLessThan(f.proof.valueJudgment.evidence[0].quote.length);
+    const quote = '明确规则。\n' + '长期使用的完整表达内容。'.repeat(40);
+    const f = await turnFixture(quote);
+    expect(f.proof.valueJudgment.evidence[0]!.quote).toBe(quote);
     await expect(f.service.verifyCaptureProvenanceForWrite('alice', f.proof, f.refs)).resolves.toEqual(f.proof);
   });
-  it('accepts a host-admitted conversation turn capture', async () => {
-    const f = await fixture();
-    const capture = {
-      ...f.capture,
-      id: 'capture-turn-a',
-      executionPolicy: 'turn',
-    };
-    await f.store.writeRecallJsonRecord('alice', 'captures', capture.id, capture);
-    const proof = {
-      ...f.proof,
-      pipeline: 'conversation_turn' as const,
-      captureId: capture.id,
-    };
-    await expect(f.service.verifyCaptureProvenanceForWrite('alice', proof, f.refs)).resolves.toEqual(proof);
-  });
   it('历史读取允许无证明，新写必须提供证明', async () => {
-    const f = await fixture();
+    const f = await turnFixture();
     expect(f.service.normalizeCaptureProvenance(undefined)).toBeUndefined();
     await expect(f.service.verifyCaptureProvenanceForWrite('alice', undefined, f.refs)).rejects.toThrow('required');
-    await f.store.writeRecallJsonRecord('alice', 'captures', 'rcap-a', { ...f.capture, executionPolicy: 'manual' });
+    await f.store.writeRecallJsonRecord('alice', 'captures', f.capture.id, { ...f.capture, executionPolicy: 'manual' });
     await expect(f.service.verifyCaptureProvenanceForWrite('alice', f.proof, f.refs)).rejects.toThrow();
   });
   it('未完成摘要或摘要判断绑定已改变不能通过', async () => {
-    const f = await fixture();
+    const f = await turnFixture();
     for (const patch of [{ contextSummary: undefined },
       { contextSummary: { ...f.capture.contextSummary, coverage: { ...f.capture.contextSummary.coverage, processedSegmentIds: ['m0:0'] } } },
       { contextSummary: { ...f.capture.contextSummary, topics: [] } }]) {
-      await f.store.writeRecallJsonRecord('alice', 'captures', 'rcap-a', { ...f.capture, ...patch });
-      await expect(f.service.verifyCaptureProvenanceForWrite('alice', f.proof, f.refs)).rejects.toThrow('summary');
+      await f.store.writeRecallJsonRecord('alice', 'captures', f.capture.id, { ...f.capture, ...patch });
+      await expect(f.service.verifyCaptureProvenanceForWrite('alice', f.proof, f.refs)).rejects.toThrow(/summary|unavailable/);
     }
   });
   it('价值未通过、引用越界或提取早于判断都不能通过', async () => {
-    const f = await fixture();
-    for (const change of [{ valueJudgment: { ...f.proof.valueJudgment, eligible: false } }, { messageIds: ['msg-b'] },
+    const f = await turnFixture();
+    for (const change of [{ valueJudgment: { ...f.proof.valueJudgment, eligible: false } }, { messageIds: [f.proof.messageIds[1]!] },
       { extractionCompletedAt: '2026-10-11T01:00:00.000Z' }]) {
       expect(() => f.service.normalizeCaptureProvenance({ ...f.proof, ...change })).toThrow();
     }
   });
   it.each(['write', 'promotion'] as const)('revalidates frozen worker feedback at the %s boundary', async boundary => {
-    const f = await fixture();
-    const { observation, context } = workerFeedbackContext();
+    const f = await turnFixture();
+    const { observation: rawObservation, context: rawContext } = workerFeedbackContext();
+    const messageId = f.proof.messageIds[0]!;
+    const observation = { ...rawObservation, messageId,
+      resultSource: { ...rawObservation.resultSource, conversationId: String(f.capture.conversationId) } };
+    const context = { ...rawContext, messageId,
+      resultSource: { ...rawContext.resultSource, conversationId: String(f.capture.conversationId) } };
     const candidate = { id: 'cand-worker', ownerId: 'alice', status: 'pending_review' as const,
       captureProvenance: f.proof, sourceRefs: f.refs, evidenceRefs: [f.refs[1]!] };
-    await f.store.writeRecallJsonRecord('alice', 'captures', f.capture.id, { ...f.capture,
+    const summaryService = await import('../../../../src/main/features/recall/capture-context-summary');
+    const { conversationMessageFile } = await import('../../../../src/main/util/project-layout');
+    const { readJsonl } = await import('../../../../src/main/storage');
+    const rows = await readJsonl<any>(conversationMessageFile('alice', String(f.capture.conversationId)));
+    const messages = rows.filter(row => f.proof.messageIds.includes(row.id)).map(row => ({
+      id: row.id as string, role: row.from === 'user' ? 'user' as const : 'assistant' as const, text: row.text as string,
+      discovery: true, ...(row.id === messageId ? { observations: [context] } : {}),
+    }));
+    const contextSummary = { ...f.capture.contextSummary, sourceDigest: summaryService.captureContextSourceDigest(messages) };
+    const valueJudgment = { ...f.proof.valueJudgment, summaryDigest: f.service.captureSummaryDecisionDigest(contextSummary) };
+    const proof = { ...f.proof, valueJudgment };
+    await f.store.writeRecallJsonRecord('alice', 'captures', f.capture.id, { ...f.capture, contextSummary, valueJudgment,
       status: boundary === 'write' ? 'extracting' : 'review_ready',
       candidateIds: boundary === 'write' ? [] : [candidate.id], feedbackObservations: [observation], feedbackVersionContexts: [context] });
     const feedback = await import('../../../../src/main/features/recall/feedback-version-context');
     const verify = vi.spyOn(feedback, 'assertFeedbackResultContextsCurrent').mockRejectedValue(new Error('worker result changed'));
     try {
-      const result = boundary === 'write' ? f.service.verifyCaptureProvenanceForWrite('alice', f.proof, f.refs)
-        : f.service.verifyCaptureProvenanceForPromotion('alice', candidate);
+      const result = boundary === 'write' ? f.service.verifyCaptureProvenanceForWrite('alice', proof, f.refs)
+        : f.service.verifyCaptureProvenanceForPromotion('alice', { ...candidate, captureProvenance: proof });
       await expect(result).rejects.toBeInstanceOf(f.service.CaptureFormationSourceUnavailableError);
-      expect(verify).toHaveBeenCalledWith('alice', 'conv-a', [context]);
+      expect(verify).toHaveBeenCalledWith('alice', String(f.capture.conversationId), [context]);
     } finally { verify.mockRestore(); }
   });
 });
@@ -186,5 +201,55 @@ describe('已保存认知的来源只读复核', () => {
     const { pauseCognitionSource } = await import('../../../../src/main/features/recall/source-control');
     await pauseCognitionSource('alice', f.refs[1]!);
     await expect(f.service.verifyCaptureProvenanceForCommittedCandidate('alice', f.candidate)).rejects.toThrow('unavailable');
+  });
+});
+
+
+describe('PR327 turn origin metadata contract (not an admission journey)', () => {
+  it.each(['source-space', null])('PR327 origin: preserves exact assistant and explicit source workspace %s', async workspaceId => {
+    const f = await fixture();
+    const sourceOrigin = { version: 1, kind: 'conversation_turn', conversationId: 'conv-a', runId: 'source-run',
+      assistantId: 'source-assistant', workspaceId, turnId: 'source-turn', terminalMessageId: 'msg-b' };
+    const proof = { ...f.proof, pipeline: 'conversation_turn', captureId: 'capture-turn-origin', sourceOrigin };
+    expect(f.service.normalizeCaptureProvenance(proof, { requireSourceOrigin: true })).toMatchObject({ pipeline: 'conversation_turn', sourceOrigin });
+  });
+
+  it('PR327 origin: refuses a turn proof without an exact source assistant or explicit workspace state', async () => {
+    const f = await fixture();
+    const sourceOrigin = { version: 1, kind: 'conversation_turn', conversationId: 'conv-a', runId: 'source-run',
+      assistantId: 'source-assistant', workspaceId: null, turnId: 'source-turn', terminalMessageId: 'msg-b' };
+    for (const invalid of [undefined, { ...sourceOrigin, assistantId: '' }, { ...sourceOrigin, workspaceId: undefined },
+      { ...sourceOrigin, conversationId: 'different-conversation', terminalMessageId: 'outside-frozen-messages' }]) {
+      expect(() => f.service.normalizeCaptureProvenance({ ...f.proof, pipeline: 'conversation_turn',
+        captureId: 'capture-turn-origin', sourceOrigin: invalid }, { requireSourceOrigin: true })).toThrow();
+    }
+    // Existing approved/nightly evidence retains its original absent scope.
+    expect(f.service.normalizeCaptureProvenance(f.proof)).toEqual(f.proof);
+  });
+});
+
+
+describe('PR327 owner scope next metadata (shape only, not a task authority fixture)', () => {
+  const base = { schemaVersion: 1, cardId: 'kev-source-requirement', requirementId: 'source-requirement',
+    episodeIds: ['kse-source-episode'], reviewIds: ['ksr-source-review'], attempt: 1,
+    target: 'skill', createdAt: '2026-12-03T00:00:00.000Z', taskOwnedDraft: true };
+  const origin = { version: 1, kind: 'task', conversationId: 'source-conversation', assistantId: 'stable-source-assistant',
+    workspaceId: 'source-workspace', projectId: 'source-project', taskId: 'owning-kstar-task',
+    requirementId: base.requirementId, episodeIds: base.episodeIds };
+
+  it('owner scope next: KSTAR normalizer preserves the task-domain origin and both workspace/project restrictions', async () => {
+    const api = await import('../../../../src/main/features/recall/kstar-formation-provenance');
+    expect(api.normalizeKstarFormationProvenance({ ...base, sourceOrigin: origin })).toMatchObject({ sourceOrigin: origin });
+    const shared = await import('../../../../src/main/features/recall/learning-source-origin');
+    expect(shared.normalizeLearningSourceOrigin(origin)).toEqual(origin);
+    expect(api.normalizeKstarFormationProvenance(base)).toEqual(base); // legacy read has no backfilled origin
+  });
+
+  it('owner scope next: KSTAR normalizer refuses cross-domain coordinates or a different requirement/episode origin', async () => {
+    const api = await import('../../../../src/main/features/recall/kstar-formation-provenance');
+    for (const bad of [{ ...origin, runId: 'backend-root-is-not-a-kstar-id' },
+      { ...origin, requirementId: 'foreign-requirement' }, { ...origin, episodeIds: ['kse-foreign'] }]) {
+      expect(() => api.normalizeKstarFormationProvenance({ ...base, sourceOrigin: bad })).toThrow();
+    }
   });
 });

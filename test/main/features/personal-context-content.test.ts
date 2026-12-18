@@ -3,7 +3,6 @@ import { normalizeCalendarContent } from '../../../src/main/features/personal_co
 import { normalizeDriveFileContent } from '../../../src/main/features/personal_context/feishu/content/drive-handler';
 import { normalizeSheetContent } from '../../../src/main/features/personal_context/feishu/content/sheet-handler';
 import { normalizeBitableContent } from '../../../src/main/features/personal_context/feishu/content/bitable-handler';
-import { resolveContentHandler } from '../../../src/main/features/personal_context/feishu/content/handler';
 
 describe('personal context content handlers', () => {
   it('normalizes calendar events with bounded evidence', () => {
@@ -75,10 +74,24 @@ describe('personal context content handlers', () => {
     expect(bitable.resource.capability.canGenerateCandidates).toBe(true);
   });
 
-  it('resolves a handler for every supported content family', () => {
-    expect(resolveContentHandler('calendar_event')).toBeTypeOf('function');
-    expect(resolveContentHandler('file')).toBeTypeOf('function');
-    expect(resolveContentHandler('document')).toBeTypeOf('function');
-    expect(resolveContentHandler('folder')).toBeTypeOf('function');
+  it('keeps documents readable but never turns a folder into content based on its name or a stray body', () => {
+    const account = { tenant: 'tenant-1', unionId: 'ou_user-1' };
+    const file = { name: '计划.md', updatedAt: '2026-08-10T10:00:00Z' };
+    const doc = normalizeDriveFileContent({
+      ...account, file: { ...file, id: 'doc-1', type: 'docx' }, body: '方案正文',
+    });
+    expect(doc.resource).toMatchObject({ resourceType: 'document', contentStatus: 'loaded' });
+    expect(doc.evidence).toMatchObject([{ sourceResourceId: doc.resource.resourceId, excerpt: '方案正文' }]);
+
+    const folder = normalizeDriveFileContent({
+      ...account, file: { ...file, id: 'folder-1', type: 'folder' }, body: '不属于文件夹的正文',
+    });
+    expect(folder.resource).toMatchObject({
+      resourceType: 'folder', bodyLoaded: false, contentStatus: 'unsupported',
+      capability: { canList: true, canReadContent: false, canGenerateCandidates: false },
+    });
+    expect(folder.text).toBeUndefined();
+    expect(folder.resource.contentHash).toBeUndefined();
+    expect(folder.evidence).toEqual([]);
   });
 });

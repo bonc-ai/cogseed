@@ -15,6 +15,7 @@
  */
 
 import { appendJsonl, readJson, safeId, writeJson } from '../../storage';
+import { parseContactPhone } from '../../../shared/contact-phone';
 import { createLogger } from '../../logger';
 import { fileEditLock } from '../../util/locks';
 import { currentHubIdentity, isHubIdentityCurrent } from '../hub_account/transport';
@@ -138,10 +139,13 @@ function normalizePhone(raw: string): string {
   return String(raw || '').replace(/[^\d]/g, '');
 }
 
-/** The MVP stand-in: nobody is registered until the Hub exists. */
-const unavailableLookup: PhoneLookup = async () => ({ registered: false, discoverable: false, is_contact: false });
+let phoneLookup: PhoneLookup | null = null;
 
-let phoneLookup: PhoneLookup = unavailableLookup;
+function requireContactPhone(raw: string): string {
+  const digits = parseContactPhone(raw);
+  if (!digits) throw Object.assign(new Error('Invalid phone number'), { code: 'INVALID_PHONE' });
+  return digits;
+}
 
 /** 新申请到达时的观察者（主进程据此弹系统通知，AC-01/FR-11）。 */
 export type ContactRequestArrived = (userId: string, request: ContactRequestRecord) => void;
@@ -170,7 +174,7 @@ export function resetContactRequestObservers(): void {
 
 /** Swap the phone probe (tests, and the Hub client once it lands). */
 export function setPhoneLookup(lookup: PhoneLookup | null): void {
-  phoneLookup = lookup || unavailableLookup;
+  phoneLookup = lookup;
 }
 
 async function readContactsFile(userId: string): Promise<ContactsFile> {
@@ -335,20 +339,17 @@ export async function getCachedContact(userId: string, contactUserId: string): P
 }
 
 export async function lookupPhone(userId: string, phone: string): Promise<PhoneLookupResult> {
-  const normalized = normalizePhone(phone);
-  if (!normalized) return { registered: false, discoverable: false, is_contact: false };
-  // 配了 Hub 就先问服务端（权威数据）；Hub 未配置或不可用时回落到本地实现。
-  const fromHub = await hubLookupPhone(userId, normalized);
-  if (fromHub) return fromHub;
-  return phoneLookup(assertUserId(userId), normalized);
+  const owner = assertUserId(userId);
+  const normalized = requireContactPhone(phone);
+  if (phoneLookup && !hubConfigured(owner)) return phoneLookup(owner, normalized);
+  return hubLookupPhone(owner, normalized);
 }
 
 export async function requestAdd(
   userId: string,
   input: { phone: string; note?: string; peerUserId?: string; peerName?: string },
 ): Promise<ContactRequestRecord> {
-  const phone = normalizePhone(input.phone);
-  if (!phone) throw new Error('phone is required');
+  const phone = requireContactPhone(input.phone);
   return fileEditLock(userContactRequestsFile(assertUserId(userId))).runExclusive(async () => {
     const file = await readRequestsFile(userId);
     const duplicate = file.requests.find((row) => (

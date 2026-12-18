@@ -170,6 +170,28 @@ describe('readKstarAssets', () => {
       degradationReason: 'query_error',
     });
   });
+
+  it('recalls paraphrased ability assets with zero lexical overlap when semantic score meets threshold', async () => {
+    const result = await readKstarAssets({
+      userId: 'u1',
+      query: '如何找连续函数在有界区间上的最高和最低取值',
+      semantic: true,
+    }, {
+      listAssets: async () => [
+        abilityAsset({ id: 'asset-sem-hit', title: '闭区间最值步骤', statement: '求导后比较驻点与边界点' }),
+        abilityAsset({ id: 'asset-sem-noise', title: '无关资产', statement: '记录会议纪要模板' }),
+      ],
+      semanticRank: async () => ({
+        status: 'ok',
+        method: 'embedding',
+        scores: new Map([
+          ['asset-sem-hit', 0.82],
+          ['asset-sem-noise', 0.15],
+        ]),
+      }),
+    });
+    expect(result.applicableAssets.map(a => a.assetId)).toEqual(['asset-sem-hit']);
+  });
 });
 
 describe('readKstarExperience', () => {
@@ -299,5 +321,77 @@ describe('readKstarExperience', () => {
       },
     });
     expect(result).toEqual({ relatedPastTasks: [], forecasts: [], degradationReason: 'query_error' });
+  });
+
+  it('recalls paraphrased past tasks and forecasts with zero lexical overlap when semantic recall is enabled', async () => {
+    const result = await readKstarExperience({
+      userId: 'u1',
+      query: '如何在有界连续区间找函数的最高点和最低点',
+      semantic: true,
+    }, {
+      ...deps,
+      listRequirements: async () => [
+        requirement({ id: 'req-1', taskId: 'task-1' }),
+        requirement({ id: 'req-unrelated', taskId: 'task-2', title: 'Prepare quarterly travel budget', goalText: 'Collect hotel receipts', forecastId: undefined }),
+      ],
+      semanticRank: async (_uid, _query, candidates) => {
+        // Must receive zero-lexical-overlap candidates before filtering.
+        expect(candidates.map(c => c.id)).toContain('req-1');
+        return {
+          status: 'ok',
+          method: 'embedding',
+          scores: new Map([
+            ['req-1', 0.84],
+            ['req-unrelated', 0.18],
+          ]),
+        };
+      },
+    });
+    expect(result.degradationReason).toBeUndefined();
+    expect(result.relatedPastTasks.map(t => t.requirementId)).toEqual(['req-1']);
+    expect(result.relatedPastTasks[0].similarity).toBeGreaterThan(0.5);
+    expect(result.forecasts).toHaveLength(1);
+    expect(result.forecasts[0].forecastId).toBe('forecast-1');
+  });
+
+  it('ranks high semantic+lexical matches above weak lexical-only matches on one normalized scale', async () => {
+    const result = await readKstarExperience({
+      userId: 'u1',
+      query: 'endpoint optimization check',
+      semantic: true,
+    }, {
+      ...deps,
+      listRequirements: async () => [
+        requirement({ id: 'req-weak-lex', taskId: 'task-1', title: 'Random endpoint note', goalText: 'endpoint only', forecastId: undefined }),
+        requirement({ id: 'req-strong-sem', taskId: 'task-1', title: 'Boundary verification workflow', goalText: 'Always compare boundary values', forecastId: undefined }),
+      ],
+      semanticRank: async () => ({
+        status: 'ok',
+        method: 'embedding',
+        scores: new Map([
+          ['req-weak-lex', 0],
+          ['req-strong-sem', 0.88],
+        ]),
+      }),
+    });
+    expect(result.relatedPastTasks.map(t => t.requirementId)).toEqual(['req-strong-sem', 'req-weak-lex']);
+  });
+
+  it('degrades cleanly to lexical matching when embedding runtime is unavailable', async () => {
+    const result = await readKstarExperience({
+      userId: 'u1',
+      query: '如何在有界连续区间找函数的最高点和最低点',
+      semantic: true,
+    }, {
+      ...deps,
+      semanticRank: async () => ({
+        status: 'degraded',
+        reason: 'embedding_unavailable',
+        method: 'embedding',
+        scores: new Map(),
+      }),
+    });
+    expect(result.relatedPastTasks).toEqual([]);
+    expect(result.degradationReason).toBe('kstar_empty');
   });
 });

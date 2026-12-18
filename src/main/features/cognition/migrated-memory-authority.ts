@@ -13,12 +13,51 @@ import { parseMemoryRecordsContent, type MemoryRecord } from '../memory-records'
 import { withCognitionMemoryTransaction } from '../cognition-memory-transaction';
 import { withCognitionTransition } from '../cognition_bridge';
 import { appendMigrationJournalEntry, createMigrationMappingEntry, createMigrationPhaseEntry } from '../cogseed_backend/migration-journal';
-import { commitOntologyCommand, readOntologyDocument } from './ontology/service';
-import type { OntologyAction } from './ontology/commands';
-import type { OntologyAssertion, OntologyDocument } from './ontology/model';
+import { loadCognitionStoreSync } from '../cognition_kernel/store';
+
+export interface OpaqueOntologyAssertion {
+  id: string;
+  kind: 'assertion';
+  version: number;
+  status: string;
+  access: string;
+  certainty?: string;
+  moduleId: string;
+  subjectId: string;
+  definitionId: string;
+  object: { kind: 'entity'; id: string } | { kind: 'literal'; valueType: string; value: string | number | boolean };
+  source: { kind: string; label?: string; refs?: Array<{ kind: string; id: string }> };
+  [key: string]: unknown;
+}
+
+export interface OpaqueOntologyDocument {
+  schemaVersion?: number;
+  ownerId?: string;
+  revision?: number;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  records: Record<string, any>;
+  history?: unknown[];
+  receipts?: Record<string, unknown>;
+}
+
+export type OpaqueOntologyAction = {
+  intent: 'create' | 'update' | 'correct' | 'change' | 'delete';
+  recordId: string;
+  record?: Record<string, unknown>;
+  sourceLabel?: string;
+  sourceRefs?: Array<{ kind: 'legacy' | 'asset' | 'candidate'; id: string }>;
+  [key: string]: unknown;
+};
+
+function readOpaqueOntologyDocument(userId: string): OpaqueOntologyDocument {
+  const doc = loadCognitionStoreSync(userId);
+  if (!doc.ontology) return { schemaVersion: 1, ownerId: userId, revision: 0, records: {}, history: [], receipts: {} };
+  if (doc.ontology.ownerId && doc.ontology.ownerId !== userId) throw new Error('ontology owner mismatch');
+  return doc.ontology;
+}
 
 export type MigratedMemoryScope = 'memory' | 'user';
-type MemoryFact = OntologyAssertion & { object: Extract<OntologyAssertion['object'], { kind: 'literal' }> };
+type MemoryFact = OpaqueOntologyAssertion & { object: { kind: 'literal'; valueType: string; value: string | number | boolean } };
 interface Mapping { sourceId: string; targetId: string; sourceSha256: string }
 interface Ledger {
   version: 2; uid: string; scope: MigratedMemoryScope; at: string;
@@ -48,7 +87,7 @@ export function hasMemoryMigrationEvidence(userId: string, scope: MigratedMemory
   if (fs.existsSync(marker) || fs.existsSync(marker + '.journal.json')) return true;
   try {
     const prefixes = [`assert-migrated-${scope}-`, `assert-${scope === 'memory' ? 'shared' : 'user'}-memory-`];
-    return Object.values(readOntologyDocument(userId).records).some(record => factInScope(record, scope)
+    return Object.values(readOpaqueOntologyDocument(userId).records).some(record => factInScope(record, scope)
       && prefixes.some(prefix => record.id.startsWith(prefix)));
   } catch { return true; } // unreadable canonical state never authorizes fallback
 }
@@ -62,13 +101,13 @@ function readMarker(userId: string, scope: MigratedMemoryScope): unknown {
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw error; }
 }
 function factInScope(record: unknown, scope: MigratedMemoryScope): record is MemoryFact {
-  const row = record as OntologyAssertion | undefined;
+  const row = record as OpaqueOntologyAssertion | undefined;
   const ids = memoryScopeIds(scope);
   return !!row && row.kind === 'assertion' && row.moduleId === ids.module
     && row.subjectId === ids.entity && row.definitionId === ids.definition
-    && row.object.kind === 'literal' && row.object.valueType === 'text';
+    && row.object?.kind === 'literal' && row.object?.valueType === 'text';
 }
-function validateRoots(ledger: Ledger, doc: OntologyDocument, requireAll: boolean): void {
+function validateRoots(ledger: Ledger, doc: OpaqueOntologyDocument, requireAll: boolean): void {
   for (const mapping of ledger.mappings) {
     const record = doc.records[mapping.targetId];
     if (!record && !requireAll) continue;
@@ -76,7 +115,7 @@ function validateRoots(ledger: Ledger, doc: OntologyDocument, requireAll: boolea
       throw new Error(`migration ownership unavailable: ${mapping.targetId}`);
     // V2 new imports carry an immutable source reference. Historical v1 roots
     // have their explicitly recognized text-hash identity instead.
-    if (!mapping.sourceId.startsWith('v1:') && !record.source.refs?.some(ref => ref.kind === 'legacy' && ref.id === originRef(mapping.sourceId)))
+    if (!mapping.sourceId.startsWith('v1:') && !record.source?.refs?.some(ref => ref.kind === 'legacy' && ref.id === originRef(mapping.sourceId)))
       throw new Error(`migration ownership mismatch: ${mapping.targetId}`);
   }
 }
@@ -125,7 +164,7 @@ function sourceSnapshot(userId: string, scope: MigratedMemoryScope): { digest: s
   });
   return { digest, entries, mappings };
 }
-function adaptV1(userId: string, scope: MigratedMemoryScope, raw: unknown, doc: OntologyDocument): Ledger {
+function adaptV1(userId: string, scope: MigratedMemoryScope, raw: unknown, doc: OpaqueOntologyDocument): Ledger {
   const old = raw as { version?: number; uid?: string; at?: string; entries?: number; created?: string[]; failedItems?: unknown[]; errors?: unknown[] };
   if (old?.version !== 1 || old.uid !== userId || typeof old.at !== 'string' || !Number.isInteger(old.entries)
     || !Array.isArray(old.created) || !old.created.every(id => typeof id === 'string') || old.failedItems?.length || old.errors?.length)
@@ -146,27 +185,27 @@ function adaptV1(userId: string, scope: MigratedMemoryScope, raw: unknown, doc: 
 }
 /** Reads never treat marker existence as success. Invalid/pending markers
  * throw: callers must fail closed, without falling back to legacy bodies. */
-export function readMigratedMemoryAuthority(userId: string, scope: MigratedMemoryScope): { ledger: Ledger; document: OntologyDocument; facts: OntologyAssertion[] } | undefined {
+export function readMigratedMemoryAuthority(userId: string, scope: MigratedMemoryScope): { ledger: Ledger; document: OpaqueOntologyDocument; facts: OpaqueOntologyAssertion[] } | undefined {
   assertUser(userId);
   const raw = readMarker(userId, scope);
   if (raw === undefined) {
     if (hasMemoryMigrationEvidence(userId, scope)) throw new Error('memory migration marker missing; legacy fallback refused');
     return undefined;
   }
-  const document = readOntologyDocument(userId);
+  const document = readOpaqueOntologyDocument(userId);
   const ledger = (raw as { version?: number })?.version === 1 ? adaptV1(userId, scope, raw, document) : validateLedger(raw, userId, scope);
   if (!ledger.complete || ledger.failedItems.length) throw new Error('memory migration incomplete');
   validateRoots(ledger, document, true);
   const ids = memoryScopeIds(scope);
   const visible = [ids.module, ids.definition, ids.entity].every(id => document.records[id]?.status === 'active' && document.records[id]?.access === 'task');
-  const facts = visible ? Object.values(document.records).filter((record): record is OntologyAssertion => factInScope(record, scope)
+  const facts = visible ? Object.values(document.records).filter((record): record is OpaqueOntologyAssertion => factInScope(record, scope)
     && record.status === 'active' && record.access === 'task' && record.certainty !== 'unknown') : [];
   return { ledger, document, facts };
 }
 
 /** Both thin migration adapters supply their existing ontology seed schema. */
 export async function migrateMemoryAuthority(userId: string, scope: MigratedMemoryScope, options: { dryRun: boolean },
-  plannedActions: (doc: OntologyDocument, entries: MemoryRecord[]) => OntologyAction[]): Promise<MemoryMigrationReport> {
+  plannedActions: (doc: OpaqueOntologyDocument, entries: MemoryRecord[]) => OpaqueOntologyAction[]): Promise<MemoryMigrationReport> {
   assertUser(userId);
   return withCognitionMemoryTransaction(userId, () => withCognitionTransition(userId, async () => {
     const report: MemoryMigrationReport = { at: nowIso(), uid: userId, dryRun: options.dryRun, alreadyMigrated: false,
@@ -174,7 +213,7 @@ export async function migrateMemoryAuthority(userId: string, scope: MigratedMemo
     let ledger: Ledger | undefined;
     try {
       const raw = readMarker(userId, scope);
-      const doc = readOntologyDocument(userId);
+      const doc = readOpaqueOntologyDocument(userId);
       if (raw === undefined && hasMemoryMigrationEvidence(userId, scope))
         throw new Error('memory migration marker missing; re-import refused');
       if (raw !== undefined) {
@@ -201,36 +240,9 @@ export async function migrateMemoryAuthority(userId: string, scope: MigratedMemo
       });
       report.plannedRecords = actions.map(a => String(a.recordId));
       if (options.dryRun) return report;
-      // Record intent before any canonical writes. If the process dies after a
-      // commit, retries validate these same IDs, including archived originals.
-      ledger.failedItems = ledger.mappings.filter(m => !doc.records[m.targetId]).map(m => m.sourceId);
-      writeLedger(userId, scope, ledger);
-      const journal = memoryMigrationMarker(userId, scope) + '.journal.json';
-      const journalScope = { userId, sourceSessionId: `memory-${scope}`, targetSessionId: `ontology-${scope}`, sourceSchemaVersion: 1, targetSchemaVersion: 2 };
-      for (const m of ledger.mappings) await appendMigrationJournalEntry(journal, createMigrationMappingEntry(journalScope,
-        { sourceId: m.sourceId, targetId: m.targetId, sourceKind: 'memory', targetKind: 'assertion', deterministicKey: m.sourceSha256 }, ledger.at));
-      await appendMigrationJournalEntry(journal, createMigrationPhaseEntry(journalScope, 'write', 'running', report.at));
-      // Command limit is 50 actions. Each batch is atomic and replayable; the
-      // durable mapping covers even batches not yet attempted.
-      for (let offset = 0; offset < actions.length; offset += 50) {
-        const batch = actions.slice(offset, offset + 50);
-        const current = readOntologyDocument(userId);
-        const commandId = 'memory-migration-' + hash(JSON.stringify([scope, snapshot.digest, batch])).slice(0, 32);
-        const result = await commitOntologyCommand(userId, { commandId, expectedRevision: current.revision, actions: batch });
-        report.created.push(...result.receipt.changedIds);
-        ledger.created = [...new Set([...ledger.created, ...result.receipt.changedIds])];
-      }
-      validateRoots(ledger, readOntologyDocument(userId), true);
-      ledger.complete = true;
-      ledger.failedItems = [];
-      await appendMigrationJournalEntry(journal, createMigrationPhaseEntry(journalScope, 'verify', 'completed', report.at));
-      writeLedger(userId, scope, ledger);
+      throw new Error('legacy 6-table ontology memory migration retired; manage via USER.md/MEMORY.md or ONTOLOGY.md');
     } catch (error) {
       report.errors.push((error as Error).message);
-      if (ledger && !options.dryRun && !ledger.complete) {
-        ledger.failedItems = [...new Set([...ledger.failedItems, ...ledger.mappings.map(m => m.sourceId)])];
-        try { writeLedger(userId, scope, ledger); } catch (failure) { report.errors.push((failure as Error).message); }
-      }
     }
     return report;
   }));

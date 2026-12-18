@@ -10,7 +10,7 @@ const viewer = require('../../src/renderer/modules/chat-file-viewer.js');
 const { _kindOf, _extOf, _chatMediaLocalUrl, _viewerAbsPathFromChatMediaLocalUrl, _viewerCanAddToLibrary, _viewerVideoPlaybackOptions, _viewerVideoSeekTarget } = viewer as {
   _kindOf: (name: string) => string;
   _extOf: (name: string) => string;
-  _chatMediaLocalUrl: (abs: string) => string;
+  _chatMediaLocalUrl: (abs: string, snapshotCid?: string) => string;
   _viewerAbsPathFromChatMediaLocalUrl: (src: string) => string;
   _viewerCanAddToLibrary: (name: string, options?: { projectScoped?: boolean }) => boolean;
   _viewerVideoPlaybackOptions: (opts?: { autoplay?: boolean; startTime?: number; duration?: number; ended?: boolean }) => { autoplay: boolean; startTime: number };
@@ -105,6 +105,12 @@ describe('chat-file-viewer › _chatMediaLocalUrl', () => {
   it('builds chat-media://local/ + path for a unix abs path', () => {
     expect(_chatMediaLocalUrl('/Users/test/file.pdf')).toBe('chat-media://local/Users/test/file.pdf');
   });
+  it('carries the owning conversation when opening a published snapshot', () => {
+    const url = _chatMediaLocalUrl('/Users/test/a file.pdf', 'conv-owner');
+    expect(new URL(url).searchParams.get('snapshotCid')).toBe('conv-owner');
+    expect(_viewerAbsPathFromChatMediaLocalUrl(url)).toBe('/Users/test/a file.pdf');
+  });
+
   it('URL-encodes spaces in the path', () => {
     expect(_chatMediaLocalUrl('/Users/test/has space.pdf')).toBe('chat-media://local/Users/test/has%20space.pdf');
   });

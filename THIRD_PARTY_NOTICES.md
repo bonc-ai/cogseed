@@ -117,13 +117,6 @@ d3-force 3.0.0 (d3-force.min.js, with d3-quadtree 3.0.1, d3-dispatch 3.0.1, d3-t
     they are loaded on demand by the ontology relation graph and only compute
     node positions (rendering stays in CogSeed's own SVG layer).
 
-Chart.js 4.5.1 (chart.umd.min.js)
-    Copyright (c) 2014-2024 Chart.js Contributors
-    Source: https://www.npmjs.com/package/chart.js/v/4.5.1
-    License: MIT
-    License text: src/renderer/vendor/chartjs/LICENSE
-    CogSeed vendors the unmodified UMD distribution for offline Renderer use.
-
 --------------------------------------------------------------------
 5. Office document engine
 --------------------------------------------------------------------

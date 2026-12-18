@@ -6,13 +6,10 @@ import type { RecallCandidateRecord } from '../recall/candidate-service';
 import type { KstarCandidateProposal } from './types';
 import { closeKstarRequirement } from './requirement-closure';
 import {
-  createKstarRequirementRecord,
-  createKstarTaskRecord,
   listKstarRequirementsForTask,
   readConversationTaskState,
   readKstarTask,
   replaceConversationTaskState,
-  replaceKstarRequirement,
   replaceKstarTask,
 } from './requirement-store';
 import type { KstarConversationTaskStateRecord, KstarRequirementRecord, KstarTaskRecord } from './requirement-types';

@@ -1,3 +1,6 @@
+import { t } from '../../i18n';
+import { normalizeLearningSourceOrigin, type ConversationTurnLearningSourceOriginV1 } from './learning-source-origin';
+import { learningExcludedMessageIds, assertSecondaryLearningAllowed } from './task-learning-boundary';
 import { cognitionMessageSourceRef } from './source-locator';
 import { captureBudgetWindowKey, isCaptureModelFailureHeld, resetCaptureModelFailureGuard } from './capture-model-budget';
 import { resolveRecallCaptureModelCandidates } from './capture-model-selection';
@@ -17,9 +20,9 @@ import { hasFormationRuleChanges, reviseFormationRuleSemantics, formationRuleCon
   type SourceRuleConclusion, type FormationRuleRevision } from './ontology-rule-semantics';
 import { captureExistingAssetReadContext, loadCaptureExistingAssetPool, selectCaptureExistingAssetsFromPool,
   type CaptureExistingAssetsResult, type CaptureExistingAssetPool } from './capture-existing-assets';
-import { readOntologyDocument } from '../cognition/ontology/service';
 import {
-  buildOntologyFormationContext, buildSourceQualifiedOntologyFormationContext, ontologyFormationPromptContract, parseOntologyFormationProposal, validateOntologyFormationScope,
+  resolveTurnRuleBody, turnRuleBodyConflict,
+  buildOntologyFormationContext, buildSourceQualifiedOntologyFormationContext, ontologyFormationPromptContract, parseOntologyFormationProposal, readOntologyFormationDocument, validateOntologyFormationScope,
 } from './ontology-formation';
 import {
   summarizeCaptureContext, captureContextSourceDigest, validateCaptureContextSummary,
@@ -27,6 +30,11 @@ import {
 } from './capture-context-summary';
 import { nonRetainableActivityContent } from './activity-projection';
 import { createHash } from 'node:crypto';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { isDeepStrictEqual } from 'node:util';
+import { captureSessionAccountGuard } from '../../model/core-agent/session-store';
+import { createReadInputProof } from '../../util/read-input-proof';
+import { admitConversationTurnCapture, assertOrdinaryConversationTurnLearningSource } from './turn-capture';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 
@@ -152,6 +160,7 @@ export interface RecallCaptureRecord extends RecallJsonRecord {
   taxonomyVersion: 2;
   conversationId: string;
   conversationTitle?: string;
+  sourceOrigin?: ConversationTurnLearningSourceOriginV1;
   terminalRunId: string;
   anchorMessageId: string;
   messageIds: string[];
@@ -224,7 +233,7 @@ export interface RecallCaptureRecord extends RecallJsonRecord {
  * Sources and versions are rechecked during replay; model groups never regenerate. */
 export interface RecallCaptureFormationCheckpoint {
   version: 1; sourceDigest: string; summaryDigest: string; judgedAt: string; completedAt: string;
-  sourceScope: { projectId?: string; workspaceId?: string; conversationKind?: string };
+  sourceScope: { agentId?: string; projectId?: string; workspaceId?: string; resolvedWorkspaceId?: string | null; conversationKind?: string };
   groups: Array<{ index: number; input: SaveRecallCandidateInput; savedCandidateId?: string; omitted?: boolean; submissionStarted?: true;
     /** Parsed source proposal kept beside the saved write so a reformation can rejudge it without a fresh extraction. */
     draft?: ParsedCandidate;
@@ -446,6 +455,9 @@ interface ParsedCandidate {
   evidence: string[];
   ontologyChanges?: unknown;
   comparison?: FormationComparison;
+  /** 形成模型对归属的判定：只对来源空间有意义（space）或通用（general）。
+   *  只作确认时的默认建议，不构成绑定。 */
+  affiliationSuggestion?: { suggested: 'general' | 'space'; reason: string };
 }
 
 class CaptureFailure extends Error {
@@ -486,8 +498,7 @@ function isCaptureStage(value: unknown): value is RecallCaptureStage {
 }
 
 function isExecutionPolicy(value: unknown): value is RecallCaptureRecord['executionPolicy'] {
-  return value === 'smart' || value === 'immediate' || value === 'nightly'
-    || value === 'manual' || value === 'turn';
+  return value === 'smart' || value === 'immediate' || value === 'nightly' || value === 'manual' || value === 'turn';
 }
 
 function isCaptureVisibility(value: unknown): value is RecallCaptureRecord['visibility'] {
@@ -543,6 +554,14 @@ function normalizeModelUsage(value: unknown): RecallCaptureModelUsage | undefine
 }
 
 function asCapture(value: RecallJsonRecord): RecallCaptureRecord {
+  // Legacy reads retain absent origins. A present origin must never silently
+  // turn into owner-wide scope; new writes are verified by the turn owner.
+  if (value.sourceOrigin !== undefined) {
+    const origin = normalizeLearningSourceOrigin(value.sourceOrigin);
+    if (!origin || origin.kind !== 'conversation_turn' || origin.conversationId !== value.conversationId
+      || origin.runId !== value.terminalRunId || !Array.isArray(value.messageIds)
+      || !value.messageIds.includes(origin.terminalMessageId)) throw new Error('malformed recall capture source origin');
+  }
   if (
     !isCaptureStatus(value.status)
     || typeof value.conversationId !== 'string'
@@ -740,6 +759,8 @@ export interface RecallCaptureParseResult {
   candidates: ParsedCandidate[];
   /** 模型在 `candidates` 数组里给出的原始条目数（含随后被丢弃的）。 */
   emittedCount: number;
+  allMalformed?: boolean;
+  firstDroppedReason?: string;
   /** 模型显式判空时给出的理由（提示词要求随空数组一并返回）。 */
   noCandidateReason?: string;
 }
@@ -758,7 +779,8 @@ function rejectionReasonSummary(error: unknown): string | undefined {
   return typeof message === 'string' && message ? message.slice(0, 200) : undefined;
 }
 
-export function parseRecallCaptureResult(raw: string, validLabels: Set<string>): RecallCaptureParseResult {
+export function parseRecallCaptureResult(raw: string, validLabels: Set<string>, requireVersioned = false,
+  turnDocument?: ReturnType<typeof readOntologyFormationDocument>): RecallCaptureParseResult {
   let parsed: unknown;
   try {
     parsed = parseCaptureJson(raw);
@@ -769,7 +791,7 @@ export function parseRecallCaptureResult(raw: string, validLabels: Set<string>):
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new CaptureFailure('invalid_model_output', 'model output must be an object');
   }
-  if (Object.hasOwn(parsed, 'proposalVersion') || Object.hasOwn(parsed, 'proposals')) {
+  if (requireVersioned || Object.hasOwn(parsed, 'proposalVersion') || Object.hasOwn(parsed, 'proposals')) {
     try {
       const envelope = parseFormationProposalEnvelope(parsed, validLabels);
       if (envelope.firstDroppedReason) {
@@ -777,6 +799,7 @@ export function parseRecallCaptureResult(raw: string, validLabels: Set<string>):
       }
       // 逐提案容错：单个提案在信封层或候选层违约只丢弃该提案，其余合法提案
       // 继续交付——与 legacy 分支同口径；身份/依赖校验仍在批次层整批拒绝。
+      let malformedCount = envelope.malformedCount;
       const versionedCandidates: ParsedCandidate[] = [];
       for (const proposal of envelope.proposals) {
         if (!isProductionCandidateTarget(proposal.target)) {
@@ -790,13 +813,19 @@ export function parseRecallCaptureResult(raw: string, validLabels: Set<string>):
           const ontologyChanges = 'ontologyChanges' in proposal ? proposal.ontologyChanges : undefined;
           const candidate = parseOneCandidate({ ...body,
             ...(ontologyChanges ? { ontologyChanges } : {}) }, validLabels);
+          if (turnDocument && proposal.target === 'ontology'
+            && !resolveTurnRuleBody(turnDocument, proposal.ontologyChanges, candidate.judgment))
+            throw new CaptureFailure('invalid_model_output', 'invalid turn rule body reference');
           versionedCandidates.push({ ...candidate, proposalTarget: proposal.target, formationProposalId: proposal.id });
         } catch (error) {
           if (!(error instanceof CaptureFailure)) throw error;
+          malformedCount++;
           log.warn('recall capture candidate skipped (malformed)', { reason: error.message });
         }
       }
       return { emittedCount: envelope.emittedCount, candidates: versionedCandidates,
+        allMalformed: envelope.emittedCount > 0 && malformedCount === envelope.emittedCount,
+        ...(envelope.firstDroppedReason ? { firstDroppedReason: envelope.firstDroppedReason } : {}),
         ...(envelope.reason ? { noCandidateReason: envelope.reason } : {}) };
     } catch (error) {
       throw new CaptureFailure('invalid_model_output', 'invalid versioned formation proposal', rejectionReasonSummary(error));
@@ -847,6 +876,15 @@ export function parseRecallCaptureOutput(raw: string, validLabels: Set<string>):
   return parseRecallCaptureResult(raw, validLabels).candidates;
 }
 
+/** 读模型给出的归属判定。形状不合法时忽略该建议（不影响候选本身）。 */
+function parseAffiliationSuggestion(raw: unknown): ParsedCandidate['affiliationSuggestion'] {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const row = raw as Record<string, unknown>;
+  if (row.suggested !== 'general' && row.suggested !== 'space') return undefined;
+  if (typeof row.reason !== 'string' || !row.reason.trim() || row.reason.length > 300) return undefined;
+  return { suggested: row.suggested, reason: row.reason.trim() };
+}
+
 function parseOneCandidate(rawCandidate: unknown, validLabels: Set<string>): ParsedCandidate {
   if (!rawCandidate || typeof rawCandidate !== 'object' || Array.isArray(rawCandidate)) {
     throw new CaptureFailure('invalid_model_output', 'candidate must be an object');
@@ -864,6 +902,7 @@ function parseOneCandidate(rawCandidate: unknown, validLabels: Set<string>): Par
   const uncertainty = optionalText(candidate.uncertainty, 1_000);
   const targetAssetId = optionalText(candidate.targetAssetId, 160);
   if (targetAssetId && !safeId(targetAssetId)) throw new CaptureFailure('invalid_model_output', 'invalid targetAssetId');
+  const affiliationSuggestion = parseAffiliationSuggestion(candidate.affiliationSuggestion);
   const valueProvided = Object.prototype.hasOwnProperty.call(candidate, 'value');
   const actionProvided = Object.prototype.hasOwnProperty.call(candidate, 'suggestedAction');
   return {
@@ -887,6 +926,7 @@ function parseOneCandidate(rawCandidate: unknown, validLabels: Set<string>): Par
     ...(candidate.risk === undefined ? {} : { risk: parseCandidateRisk(candidate.risk) }),
     ...(targetAssetId ? { targetAssetId } : {}),
     ...(candidate.comparison ? { comparison: candidate.comparison as FormationComparison } : {}),
+    ...(affiliationSuggestion ? { affiliationSuggestion } : {}),
     evidence,
     ...(candidate.ontologyChanges === undefined ? {} : { ontologyChanges: candidate.ontologyChanges }),
   };
@@ -913,40 +953,35 @@ function parseCandidateBoundaries(candidate: Record<string, unknown>): {
   };
 }
 
-function turnExtractionSystemPrompt(): string {
-  return [
-    'Extract at most two reviewable ontology candidates from this completed ordinary chat turn.',
-    'Return exactly one JSON object: {"candidates":[...],"reason":"optional short reason"} and no markdown or commentary.',
-    'Each candidate is a JSON object with judgment, value, summary, suggestedScope, risk, evidence, and ontologyChanges.',
-    'judgment: one to three complete sentences stating the reusable understanding. value: its concrete future use. summary: a short title. suggestedScope: "general". risk: "low". evidence: ["m1"] using only supplied source labels.',
-    'ontologyChanges MUST be a JSON object, never a string: {"reason":"...","evidence":["m1"],"actions":[{"intent":"create","recordId":"safe-id","sourceLabel":"m1","record":{...}}]}.',
-    'Prefer one create action inside an existing module from existingOntology. If no existing module fits, put two actions in the same ontologyChanges: first create a module {"kind":"module","name":"...","description":"","scope":{"kind":"personal"}}, then create the rule whose moduleId equals that new module recordId. Rule record shape: {"kind":"rule","moduleId":"module id","name":"...","requirement":"...","strength":"required","condition":null,"effect":{"kind":"note"},"exception":""}.',
-    'If no supported reusable understanding exists, return {"candidates":[],"reason":"short reason"}. Do not invent module ids, record ids, facts, dates or evidence labels. Do not claim anything was saved.',
-    'Example shape: {"candidates":[{"judgment":"...","value":"...","summary":"...","suggestedScope":"general","risk":"low","evidence":["m1"],"ontologyChanges":{"reason":"...","evidence":["m1"],"actions":[{"intent":"create","recordId":"mod-example","sourceLabel":"m1","record":{"kind":"module","name":"Example module","description":"","scope":{"kind":"personal"}}},{"intent":"create","recordId":"rule-example","sourceLabel":"m1","record":{"kind":"rule","moduleId":"mod-example","name":"Example rule","requirement":"...","strength":"default","condition":null,"effect":{"kind":"note"},"exception":""}}]}}]}',
-  ].join('\n\n');
+// Only schema vocabulary may enter a repair instruction. Do not echo a model
+// key, malformed value, validator message or source excerpt into the prompt.
+function schemaRepairInstruction(reason?: string): string {
+  const issue = /^(?:proposal )?schema ((?:root|proposalVersion|proposals|id|target|explanation|ontologyChanges)(?:\.(?:description|value|summary|suggestedScope|risk|evidence|applicableWhen|forbiddenWhen|uncertainty|affiliationSuggestion|actions|refs|identityEvidence|reason|suggested|\d+))*) (invalid_union_discriminator|invalid_type|invalid_literal|invalid_string|invalid_enum_value|too_small|too_big|unrecognized_keys|custom)$/.exec(reason ?? '');
+  const hint = issue ? `${issue[1]} ${issue[2]}` : 'invalid proposal envelope';
+  return `Repair the previous response (${hint}). Return the complete JSON envelope using the same approved sources and schema above. Never invent missing evidence or identity.`;
 }
 
-function extractionSystemPrompt(): string {
+function extractionSystemPrompt(verifiedTurn = false): string {
   return [
-    'Cognition is an understanding formed through exchange, thinking or practice that influences later understanding, judgment or action. Before proposing an asset, identify its specific understanding, concrete future use, original support and limits; resembling a template, rule or experience never grants admission. Facts can still qualify when they guide future understanding or action. A method remains cognition: never convert, link or generate an executable skill. Do not use tools.',
-    'You prepare complete, source-grounded understandings and practices for the user to review and retain for future use. Keep storage type cognition; after extracting each complete item propose its contentCategory for browsing.',
-    'Return exactly one JSON object and no markdown or commentary.',
-    'Read the entire bounded run before deciding candidates; the first user message provides context only and must not dominate what you extract.',
-    'The context summary preserves the whole daily conversation, including later corrections, conditions and unresolved questions. Use it together with the original messages or labeled source excerpts. Never restore a superseded claim. Only form conclusions supported by approvedEvidence; the other material provides context, not approval to extract unrelated topics.',
-    'A useful understanding can concern the user, other people, a project, a concept, a relationship, a goal, or a judgment. A useful practice can include a method, ordered steps, a reusable structure, or evaluation criteria. Meaningful experience keeps the relevant situation, observed result, lesson and limits; it is not merely a usage count or a success claim. These are possible contents, not required sections for every item. Propose contentCategory only after reading the complete content; it is browsing metadata independent of storage type and does not decide value or eligibility.',
-    `Return {"proposalVersion":2,"proposals":[...]}, up to ${MAX_MODEL_CANDIDATES} independently decidable groups. Each group has a unique safe ASCII id and target "ontology". Do not stop after the first three. When nothing durable is supported, return an empty proposals array and a short reason.`,
-    'A group contains explanation:{description,value,summary,suggestedScope,risk,evidence,applicableWhen?,forbiddenWhen?,uncertainty?} plus nonempty ontologyChanges.actions. explanation describes the actual supported change, its future use and limits; it is not a cognition asset. Each dependent change must be inside the same group; do not use cross-group dependencies.',
-    'Every candidate must cite at least one approved user message label from newly discovered content. Greetings, status checks, repeated queries and the mere completion or failure of one operation are not candidates. A failed operation may still yield a supported, bounded lesson; preserve that lesson without inventing causes or successful verification.',
-    'When newly discovered content qualifies or adopts an earlier statement, include the relevant contextual user labels in the candidate evidence alongside the approved new label. Context with discovery false explains the approved topic and its rule fields but never establishes new value by itself. ontologyChanges.evidence must retain approved new user labels; contextual field citations belong in the source assessment, not in that approval list.',
+    'Prepare independent, durable understandings for user review. No tools. Return only compact JSON in the source language. Read the whole conversation including later corrections, conditions, negations and unresolved questions. Use context to interpret approvedEvidence, never to approve another topic. Cover every supported topic once, preserving ordered steps, observed outcomes and exceptions.',
+    `Return {"proposalVersion":2,"proposals":[...]} with at most ${MAX_MODEL_CANDIDATES} groups. For no durable item return an empty proposals array with a short reason. Every group needs a unique ASCII id (letters, digits, underscore or hyphen, max 64), target "ontology", explanation and ontologyChanges. No other group fields. Do not depend on another group.`,
+    'explanation.description is the complete supported understanding with conditions and exceptions, value is its concrete future use, summary is a short title, suggestedScope is the narrowest supported scope, risk is low, medium or high. Optional applicableWhen and forbiddenWhen are arrays of nonempty phrases. Omit uncertainty unless it is a nonempty explanation. Use messages[].label for evidence, never messageId or sourceId. Match approvedEvidence.messageId to messages[].id. Each ontologyChanges.evidence label must be approved for this topic and included in explanation.evidence.',
+    'Shape example only, assuming an existing version 1 assertion and a supported dated change. Never copy sample identities, dates or labels into unrelated output. {"proposalVersion":2,"proposals":[{"id":"owner-change","target":"ontology","explanation":{"description":"From November, person 2 takes over this project.","value":"Use the current project owner for future work.","summary":"Project owner changes","suggestedScope":"project","risk":"low","evidence":["m1"]},"ontologyChanges":{"reason":"The user described a dated owner change.","evidence":["m1"],"actions":[{"intent":"change","recordId":"owner","expectedVersion":1,"effectiveFrom":"2026-11-01","sourceLabel":"m1","object":{"kind":"entity","id":"person-2"}}]}}]}',
+    verifiedTurn
+      ? 'Every candidate must cite approved newly discovered evidence from this exact verified turn. Preserve each original role: an assistant proposal is inferred assistant evidence, never user endorsement or proof of execution. Retain the original user context and all conditions; greetings, status checks and completion claims alone are not candidates.'
+      : 'Every candidate must cite at least one approved user message label from newly discovered content. Greetings, status checks, repeated queries and the mere completion or failure of one operation are not candidates. A failed operation may still yield a supported, bounded lesson; preserve that lesson without inventing causes or successful verification.',
+    verifiedTurn
+      ? 'When newly discovered content qualifies an earlier statement, retain its contextual labels alongside the approved new evidence. Context with discovery false never establishes new value by itself. ontologyChanges.evidence must retain approved new labels with their original user or assistant role. An assistant statement does not establish user adoption.'
+      : 'When newly discovered content qualifies or adopts an earlier statement, include the relevant contextual user labels in the candidate evidence alongside the approved new label. Context with discovery false explains the approved topic and its rule fields but never establishes new value by itself. ontologyChanges.evidence must retain approved new user labels; contextual field citations belong in the source assessment, not in that approval list.',
+    'Omit rejected proposals, unadopted suggestions, bare acknowledgments, one-off requests and unanswered questions. Do not turn a refusal to adopt or remember something into a new preference or prohibition. Retain a standing prohibition only when independently established by the user.',
     'Do not invent a new person or project for each mention, equate people by shared names, infer authority from roles, or widen a project-specific requirement to every project. Preserve exact subjects, time, conditions and uncertainty. Do not claim to have created ontology records or executable skills; this stage only prepares reviewable content.',
-    'When a statement contains relative time ("last week", "from next quarter"), anchor it against the message timestamp and write the resolved absolute date into judgment; never store a bare relative phrase.',
+    'When a statement contains relative time ("last week", "from next quarter"), anchor it against the message timestamp and write the resolved absolute date into explanation.description; never store a bare relative phrase.',
     'Preserve explicit negation and reversal. Distinguish an earlier mistake from a later real-world change. A historical statement alone does not establish the current state; when the current state is not supplied, retain that uncertainty instead of inventing the opposite preference.',
     'Extract all source-supported durable topics, even if the source appears to repeat another understanding. Write only what the source supports; do not merge stored asset text, choose an asset identity, or make a comparison. This extraction is independent of stored assets. The later formation stage resolves whether each proposal is new, an update, a duplicate or unresolved.',
-    'When the conversation states a change of an assignment or value ("X changed from A to B"), record B as the current state and note the superseded prior state A inside judgment.',
+    'When the conversation states a change of an assignment or value ("X changed from A to B"), record B as the current state and note the superseded prior state A inside explanation.description.',
     'Only retain supported content that improves a later understanding, decision or action. One meaningful item should occur once; do not split or duplicate it merely to satisfy a classification system.',
-    prompts.load('recall_candidate_contract'),
-    ontologyFormationPromptContract,
-    'For this extraction only, the source-proposal contract overrides asset-comparison instructions above: include every supported topic without checking stored cognition, set suggestedAction to create, and omit targetAssetId and comparison. The later formation stage resolves the action and target.',
+    'When sourceScope.workspaceId is present, each explanation also includes affiliationSuggestion:{suggested:"general"|"space",reason}. Use "space" when the content only makes sense inside the space it came from (that space\'s projects, workflows or constraints; elsewhere it would mislead); use "general" when it holds across spaces. reason is one short sentence grounded in the content. It is an advisory default the user may override at confirmation; omit the field when no source space is given.',
+    ontologyFormationPromptContract(verifiedTurn),
   ].join('\n\n');
 }
 
@@ -958,7 +993,7 @@ function extractionInput(
   summary?: CaptureContextSummary,
   approvedEvidence: CaptureValueJudgment['evidence'] = [],
   ontology?: ReturnType<typeof buildOntologyFormationContext>,
-  sourceScope?: { projectId?: string; workspaceId?: string },
+  sourceScope?: RecallCaptureFormationCheckpoint['sourceScope'],
   existingAssetsCoverage?: CaptureExistingAssetsResult['coverage'],
 ): string {
   const envelope = {
@@ -1088,20 +1123,21 @@ function captureSummaryFailure(reason: string): CaptureFailure {
 async function runCaptureAnalysisModel(
   userId: string, capture: RecallCaptureRecord, stage: 'summary' | 'value', message: string, signal?: AbortSignal, shouldContinue?: () => Promise<boolean>, repairInstruction?: string,
 ): Promise<string> {
+  await loadStoredPromptMessages(userId,capture);
   const settings = await readRecallCaptureSettings(userId);
   const modelCandidates = await resolveRecallCaptureModelCandidates(userId, settings.modelCandidates);
-  const systemPrompt = prompts.load(stage === 'summary' ? 'cognition_capture_summary' : 'cognition_capture_value')
-    + (stage === 'value' && capture.executionPolicy === 'turn'
-      ? '\nFor this ordinary-chat turn only, a substantive assistant explanation that directly answers a user question may qualify as inferred cognition even without later user adoption, provided it is self-contained, reusable and bounded. Cite the assistant explanation as assistant_proposal evidence and the user question when relevant. Mark uncertainty as inferred. Do not treat assistant instructions or suggestions as the user\'s standing preference, and do not approve greetings, one-off results or unsupported claims.'
-      : '')
-    + (capture.feedbackObservations?.length ? '\nobservations are authenticated user feedback about a specific prior task and exact asset version, not verbatim chat text or a new standing instruction. Preserve that attribution. Do not fabricate an evidence quote for metadata, infer a current-version defect from historical-version feedback, or generalize one click into a durable rule.' : '')
+  const systemPrompt = prompts.load(stage === 'summary' ? 'cognition_capture_summary' : 'cognition_capture_value') + (capture.feedbackObservations?.length ? '\nobservations are authenticated user feedback about a specific prior task and exact asset version, not verbatim chat text or a new standing instruction. Preserve that attribution. Do not fabricate an evidence quote for metadata, infer a current-version defect from historical-version feedback, or generalize one click into a durable rule.' : '')
     // Fixed contract restatement carried only by the one bounded repair retry.
+    + (stage === 'value' && currentTurnCapture(userId, capture.id)
+      ? '\nFor this verified ordinary turn, literal assistant evidence may also be judged when its same-role summary topic is assistant_proposal. Cite the actual assistant message ID and original quote; preserve inferred attribution, never infer user agreement or successful execution. All value, source, scope and uncertainty checks still apply. User evidence keeps its original role.' : '')
     + (repairInstruction ? `\n\n${repairInstruction}` : '');
   if (!systemPrompt.trim()) throw new CaptureFailure(stage === 'summary' ? 'summary_failed' : 'value_judgment_failed', 'analysis prompt unavailable');
+  assertTurnCaptureCurrent(userId, capture.id);
   const { result } = await runRecallCaptureModel(userId, { sessionId: `memory-${stage}-recall-${capture.id}`,
     systemPrompt, modelCandidates, message, signal, shouldContinue: shouldContinue || (() => nightlyCaptureCanStart(userId)),
     cliContext: { conversationId: capture.conversationId, agentId: `recall-capture-${stage}`,
       agentName: stage === 'summary' ? 'Context Summary' : 'Value Screening' }, budget: { jobId: capture.id, stage } });
+  assertTurnCaptureCurrent(userId, capture.id);
   if (result.meta.aborted || result.meta.error) {
     if (result.meta.error?.kind === 'auth') throw new CaptureFailure('model_auth_required', 'capture analysis did not complete');
     // A model-side failure (transport error, abort without a signal) is kept
@@ -1617,8 +1653,14 @@ export async function readRecallCaptureContext(
   let missingIds: string[] = [];
   let byId = new Map<string, GroupMessage>();
   try {
-    const allMessages = await loadCaptureSourceMessages(userId, capture);
-    byId = new Map(allMessages.filter(isRecallConversationMessage).map((message) => [message.id, message]));
+    let allMessages: GroupMessage[];
+  if (capture.reviewDay) {
+    const { start, end } = captureReviewDayBounds(capture);
+    allMessages = await readReviewDayMessages(userId, capture.conversationId, start, end, true);
+  } else {
+    allMessages = await chats.getMessages(userId, capture.conversationId, 2_000);
+  }
+  byId = new Map(allMessages.filter(isRecallConversationMessage).map((message) => [message.id, message]));
     const wanted = new Set([...(capture.contextMessageIds || []), ...capture.messageIds]);
     // Same union and selector as loadStoredPromptMessages: labels and order in
     // the detail must be the labels and order the model actually received.
@@ -1738,26 +1780,12 @@ async function listAllRecallCaptures(userId: string): Promise<RecallCaptureRecor
     .sort((left, right) => right.updatedAt.localeCompare(left.updatedAt) || right.id.localeCompare(left.id));
 }
 
-export async function saveNewRecallCapture(
-  userId: string,
-  record: RecallCaptureRecord,
-): Promise<RecallCaptureRecord> {
-  return asCapture(await updateRecallJsonRecord(
-    userId,
-    CAPTURE_COLLECTION,
-    record.id,
-    current => current || record,
-  ));
-}
-
-export async function countRecallCapturesForDay(
-  userId: string,
-  policy: 'nightly' | 'turn',
-  day: string,
-): Promise<number> {
+/** Admission quota reads all owned captures, including internal records.
+ * Reuse the raw capture reader so genuine IO failures still propagate; UI
+ * visibility, summaries, pagination and candidate reads cannot affect quota. */
+export async function countRecallTurnCapturesForDay(userId: string, day: string): Promise<number> {
   const captures = await listAllRecallCaptures(userId);
-  return captures.filter(capture => capture.executionPolicy === policy
-    && capture.createdAt.slice(0, 10) === day).length;
+  return captures.filter(capture => capture.executionPolicy === 'turn' && capture.createdAt.slice(0, 10) === day).length;
 }
 
 export async function listRecallCaptures(userId: string, limit = 20): Promise<RecallCaptureWorkflowRecord[]> {
@@ -1860,15 +1888,69 @@ export async function queryRecallCaptures(
   };
 }
 
+/** A live original-owner proof exists only for this invocation, including its
+ * awaited model/checkpoint work. Serialized capture metadata is never a grant. */
+interface OrdinaryCaptureOperation {
+  userId: string;
+  captureId: string;
+  source: Awaited<ReturnType<typeof assertOrdinaryConversationTurnLearningSource>>;
+  assertCurrent: () => boolean;
+}
+const ordinaryCaptureOperation = new AsyncLocalStorage<OrdinaryCaptureOperation>();
+
+function currentTurnCapture(userId: string, id: string): OrdinaryCaptureOperation | undefined {
+  const operation = ordinaryCaptureOperation.getStore();
+  return operation?.userId === userId && operation.captureId === id ? operation : undefined;
+}
+
+function assertTurnCaptureCurrent(userId: string, id: string): void {
+  currentTurnCapture(userId, id)?.assertCurrent();
+}
+
+function assertTurnCaptureIdentity(capture: RecallCaptureRecord, operation: OrdinaryCaptureOperation): void {
+  const { source } = operation;
+  if (capture.executionPolicy !== 'turn' || capture.conversationId !== source.sourceOrigin.conversationId
+    || capture.terminalRunId !== source.sourceOrigin.runId || capture.anchorMessageId !== source.root.id
+    || !isDeepStrictEqual(capture.sourceOrigin, source.sourceOrigin)
+    || !isDeepStrictEqual(capture.messageIds, source.messages.map(message => message.id))
+    || capture.contextMessageIds?.length || capture.feedbackObservations?.length || capture.feedbackVersionContexts?.length)
+    throw new CaptureFailure('source_unavailable', 'ordinary capture source identity changed');
+}
+
+async function prepareOrdinaryCaptureOperation(userId: string, capture: RecallCaptureRecord,
+  initialAccount: () => void): Promise<OrdinaryCaptureOperation> {
+  initialAccount();
+  const origin = capture.sourceOrigin;
+  if (!origin) throw new CaptureFailure('source_unavailable', 'ordinary capture source origin is required');
+  const source = await assertOrdinaryConversationTurnLearningSource({ userId,
+    conversationId: capture.conversationId, runId: origin.runId, terminalMessageId: origin.terminalMessageId });
+  initialAccount();
+  const grant = createReadInputProof();
+  grant.file(recallJsonRecordPath(userId, 'capture-settings', 'settings'));
+  const operation: OrdinaryCaptureOperation = { userId, captureId: capture.id, source,
+    assertCurrent: () => { initialAccount(); grant.assertCurrent(); return source.assertCurrent(); } };
+  operation.assertCurrent(); assertTurnCaptureIdentity(capture, operation);
+  return operation;
+}
+
 async function updateCapture(
   userId: string,
   id: string,
   updater: (capture: RecallCaptureRecord) => RecallCaptureRecord | Promise<RecallCaptureRecord>,
 ): Promise<RecallCaptureRecord> {
+  const operation = currentTurnCapture(userId, id);
+  operation?.assertCurrent();
   const updated = await updateRecallJsonRecord(userId, CAPTURE_COLLECTION, id, async (current) => {
     if (!current) throw new Error('recall capture not found');
-    return updater(asCapture(current));
-  });
+    operation?.assertCurrent();
+    const capture = asCapture(current);
+    if (operation) assertTurnCaptureIdentity(capture, operation);
+    const next = await updater(capture);
+    operation?.assertCurrent();
+    if (operation) assertTurnCaptureIdentity(next, operation);
+    return next;
+  }, operation ? { isCurrent: operation.assertCurrent } : {});
+  operation?.assertCurrent();
   return asCapture(updated);
 }
 
@@ -1967,25 +2049,25 @@ async function captureFeedbackAtBaseline(userId: string, observations: readonly 
   }));
 }
 
-async function loadCaptureSourceMessages(
-  userId: string,
-  capture: Pick<RecallCaptureRecord, 'executionPolicy' | 'conversationId' | 'reviewDay'>,
-): Promise<GroupMessage[]> {
-  if (capture.executionPolicy === 'turn') {
-    return chats.getMessages(userId, capture.conversationId, 2_000);
-  }
-  if (capture.reviewDay) {
-    const { start, end } = captureReviewDayBounds(capture as RecallCaptureRecord);
-    return readReviewDayMessages(userId, capture.conversationId, start, end, true);
-  }
-  return chats.getMessages(userId, capture.conversationId, 2_000);
-}
-
 async function loadStoredPromptMessages(
   userId: string,
   capture: RecallCaptureRecord,
 ): Promise<CapturePromptMessage[]> {
-  const allMessages = await loadCaptureSourceMessages(userId, capture);
+  const operation = currentTurnCapture(userId, capture.id);
+  if (capture.executionPolicy === 'turn') {
+    if (!operation) throw new CaptureFailure('source_unavailable', 'ordinary capture requires a live source proof');
+    operation.assertCurrent();
+    assertTurnCaptureIdentity(capture, operation);
+    // The original Run owner selected the complete root-to-formal-delivery
+    // range. Never use reviewDay or fetch today's/latest messages for a turn.
+    return selectCaptureMessages(operation.source.messages, 0, Number.MAX_SAFE_INTEGER).map(message => ({
+      ...message, discovery: true, artifacts: message.artifacts.map(artifact => ({
+        ...artifact, conversationId: artifact.conversationId || capture.conversationId,
+      })),
+    }));
+  }
+  const { start, end } = captureReviewDayBounds(capture);
+  const allMessages = await readReviewDayMessages(userId, capture.conversationId, start, end, true);
   const byId = new Map(allMessages.filter(isRecallConversationMessage).map((message) => [message.id, message]));
   const wanted = new Set([...(capture.contextMessageIds || []), ...capture.messageIds]);
   const selected = allMessages.filter(message => wanted.has(message.id));
@@ -1997,6 +2079,7 @@ async function loadStoredPromptMessages(
     || (await listDisabledCognitionMessageIds(userId, capture.conversationId, [...wanted])).size) {
     throw new CaptureFailure('source_unavailable', 'capture source is paused or removed');
   }
+  await assertSecondaryLearningAllowed(userId,{sourceRefs:[...wanted].map(id=>({kind:'conversation',subtype:'message',taxonomyVersion:2,id:cognitionMessageSourceId(capture.conversationId,id),locator:{conversationId:capture.conversationId,messageId:id}}))});
   // A frozen worker result cannot be replaced by a later result under the same
   // execution id when an interrupted summary or preparation resumes.
   if (capture.feedbackVersionContexts) await assertCaptureFeedbackCurrent(userId, capture);
@@ -2135,12 +2218,12 @@ const preparedInputFingerprint = (input: SaveRecallCandidateInput) => createHash
  * rewrite of an old checkpoint. It binds source conclusions to this group's
  * actual fully revised input rather than to the pre-revision extraction. */
 function preparedRuleSourceAssessment(userId: string, input: SaveRecallCandidateInput, capture: RecallCaptureRecord, index: number,
-  document: ReturnType<typeof readOntologyDocument>) {
+  document: ReturnType<typeof readOntologyFormationDocument>) {
   const batch = capture.formationBatchAssessment;
   const row = batch?.assessments.find(row => row.index === index);
   if (batch?.ruleSemanticsPolicyVersion !== 3 || !batch.sourceFingerprint || !row?.sourceRuleConclusions
     || !Object.entries(row.checks).filter(([key]) => key !== 'evidence').every(([, value]) => value === true)) return undefined;
-  if (document.ownerId !== userId) return undefined;
+  if (document.ownerId !== userId || turnRuleBodyConflict(input)) return undefined;
   const context = formationRuleContext(document);
   const resultingContracts = formationRuleContracts(input.ontologyFormation, context);
   if (!resultingContracts.length || !deriveFormationRuleRevisions(input.ontologyFormation, row.sourceRuleConclusions, context, false).supported) return undefined;
@@ -2148,7 +2231,7 @@ function preparedRuleSourceAssessment(userId: string, input: SaveRecallCandidate
     finalInputFingerprint: preparedInputFingerprint(input), conclusions: structuredClone(row.sourceRuleConclusions), resultingContracts };
 }
 function hasPreparedRuleSourceAssessment(userId: string, capture: RecallCaptureRecord, group: RecallCaptureFormationCheckpoint['groups'][number],
-  document: ReturnType<typeof readOntologyDocument>): boolean {
+  document: ReturnType<typeof readOntologyFormationDocument>): boolean {
   const proof = group.ruleSourceAssessment, batch = capture.formationBatchAssessment;
   if (!proof || proof.policyVersion !== 3 || batch?.ruleSemanticsPolicyVersion !== 3 || proof.sourceFingerprint !== batch.sourceFingerprint
     || proof.batchFingerprint !== batch.fingerprint || proof.finalInputFingerprint !== preparedInputFingerprint(group.input)) return false;
@@ -2226,19 +2309,22 @@ async function persistPreparedCaptureCore(userId: string, capture: RecallCapture
         || input.captureProvenance.extractionCompletedAt !== checkpoint.completedAt
         || input.captureProvenance.valueJudgment.judgedAt !== checkpoint.judgedAt)
         throw new CaptureFailure('formation_checkpoint_stale', 'prepared group identity is invalid');
-      const ontologyDocument = input.ontologyFormation ? readOntologyDocument(userId) : undefined;
-      if (capture.executionPolicy !== 'turn' && ontologyDocument
-        && hasFormationRuleChanges(input.ontologyFormation, ontologyDocument.records)
-        && !hasPreparedRuleSourceAssessment(userId, capture, group, ontologyDocument)) {
+      const ontologyDocument = input.ontologyFormation ? readOntologyFormationDocument(userId) : undefined;
+      const bodyConflict = turnRuleBodyConflict(input);
+      const needsAssessment = ontologyDocument && hasFormationRuleChanges(input.ontologyFormation, ontologyDocument.records)
+        && !hasPreparedRuleSourceAssessment(userId, capture, group, ontologyDocument);
+      if (bodyConflict || needsAssessment) {
         // Preserve the frozen group.input and saved groups. Only the submitted
         // unsaved copy gets an explicit human-visible hold; no model call or
         // semantic repair is allowed during legacy checkpoint recovery.
-        const marker = '形成提案尚未完成来源优先的规则合同核查，请核对强度、条件、例外及效果后确认。';
-        const uncertainty = input.ontologyFormation?.blockedReasons.includes('rule_source_assessment_required') && input.uncertainty
+        const marker = bodyConflict ? t('cognition.capture.rule_body_mismatch')
+          : '形成提案尚未完成来源优先的规则合同核查，请核对强度、条件、例外及效果后确认。';
+        const uncertainty = !bodyConflict && input.ontologyFormation?.blockedReasons.includes('rule_source_assessment_required') && input.uncertainty
           ? input.uncertainty : input.uncertainty ? `${marker}\n${input.uncertainty}` : marker;
-        input = { ...input, uncertainty: uncertainty.length <= 1000 ? uncertainty : input.uncertainty,
+        input = { ...input, uncertainty: uncertainty.length <= RECALL_TEXT_LIMITS.uncertainty ? uncertainty : input.uncertainty,
           ontologyFormation: { ...input.ontologyFormation!, blockedReasons: [...new Set([
-            ...input.ontologyFormation!.blockedReasons, 'rule_source_assessment_required'])] } };
+            ...input.ontologyFormation!.blockedReasons, ...(bodyConflict ? ['turn_rule_body_mismatch'] : []),
+            ...(needsAssessment ? ['rule_source_assessment_required'] : [])])] } };
       }
       if (input.targetAssetId) {
         let target: RecallAbilityAssetRecord;
@@ -2279,16 +2365,18 @@ async function persistPreparedCaptureCore(userId: string, capture: RecallCapture
           proposalTarget: input.proposalTarget ?? 'undefined' });
         continue;
       }
-      try { candidate = await submitCognitionCandidate(userId, input); }
+      assertTurnCaptureCurrent(userId, id);
+      const operation = currentTurnCapture(userId, id);
+      try { candidate = await submitCognitionCandidate(userId, input, operation ? { signal, isCurrent: operation.assertCurrent } : undefined); }
       catch (error) {
         if (String((error as Error).message).includes('forbidden to persist')) {
           group.omitted = true;
         } else {
-          log.warn('prepared capture group save failed', { captureId: id, groupIndex: group.index,
-            error: (error as Error).message.slice(0, 300) });
+          log.warn('prepared capture group save failed', { captureId: id, groupIndex: group.index });
           throw new CaptureFailure('candidate_save_failed', 'prepared group could not be saved');
         }
       }
+      assertTurnCaptureCurrent(userId, id);
       if (candidate) group.savedCandidateId = candidate.id;
       capture = await updateCapture(userId, id, current => current.status !== 'extracting' || current.startedAt !== runStartedAt
         || !sameFormationGeneration(current, checkpoint) ? current : {
@@ -2376,14 +2464,60 @@ export async function runRecallCapture(
   id: string,
   signal?: AbortSignal,
 ): Promise<RecallCaptureRecord> {
-  let queued = await readRecallCapture(userId, id);
-  if (queued.status !== 'queued') return queued;
-  if (!['nightly', 'turn'].includes(queued.executionPolicy)
-    || (queued.executionPolicy === 'nightly' && !queued.reviewDay)) {
-    throw new Error('unsupported capture execution policy');
+  const inherited = currentTurnCapture(userId, id);
+  if (inherited) {
+    inherited.assertCurrent();
+    return runRecallCaptureCore(userId, id, signal);
   }
-  const manualAdmitted = isManuallyAdmittedCapture(queued);
-  const canContinue = () => captureCanStart(userId, queued, manualAdmitted);
+  // Capture synchronously before the first await, not after a source read or a
+  // switch-away/switch-back. Preserve the preexisting nightly admission path.
+  let assertAccount: (() => void) | undefined;
+  let initialAccountError: unknown;
+  try { assertAccount = captureSessionAccountGuard(userId); }
+  catch (error) { initialAccountError = error; }
+  const queued = await readRecallCapture(userId, id);
+  if (queued.executionPolicy !== 'turn') return runRecallCaptureCore(userId, id, signal, queued);
+  if (!assertAccount) throw initialAccountError;
+  const initialAccount = assertAccount;
+  initialAccount();
+  if (queued.status !== 'queued') return queued;
+  const operation = await prepareOrdinaryCaptureOperation(userId, queued, initialAccount);
+  return ordinaryCaptureOperation.run(operation, async () => {
+    try { return await runRecallCaptureCore(userId, id, signal, queued); }
+    catch (error) {
+      initialAccount();
+      try { operation.assertCurrent(); }
+      catch {
+        // Revocation never writes a late failure/checkpoint over the last valid
+        // record. Leave it to the existing recovery owner; this is no success.
+        const held = await readRecallCapture(userId, id);
+        initialAccount();
+        return held;
+      }
+      throw error;
+    }
+  });
+}
+
+async function runRecallCaptureCore(
+  userId: string, id: string, signal?: AbortSignal, initialCapture?: RecallCaptureRecord,
+): Promise<RecallCaptureRecord> {
+  let queued = initialCapture || await readRecallCapture(userId, id);
+  if (queued.status !== 'queued') return queued;
+  const turn = currentTurnCapture(userId, id);
+  if (queued.executionPolicy !== 'nightly' && !(queued.executionPolicy === 'turn' && turn)
+    || queued.executionPolicy === 'nightly' && !queued.reviewDay) throw new Error('capture execution policy is unavailable');
+  if (turn) { turn.assertCurrent(); assertTurnCaptureIdentity(queued, turn); }
+  const manualAdmitted = !turn && isManuallyAdmittedCapture(queued);
+  const canContinue = async () => {
+    if (!turn) return nightlyCaptureCanStart(userId, manualAdmitted);
+    turn.assertCurrent();
+    const settings = await readRecallCaptureSettings(userId);
+    turn.assertCurrent();
+    const held = await isCaptureModelFailureHeld(userId);
+    turn.assertCurrent();
+    return !signal?.aborted && captureSchedulingEnabled && settings.enabled && !held;
+  };
   const executionSettings = await readRecallCaptureSettings(userId);
   // A manual sweep is an explicit one-off request; it may run while automatic
   // discovery is paused. Scheduled admissions still stop with the switch.
@@ -2569,8 +2703,7 @@ export async function runRecallCapture(
         const parsed = { ...parseCaptureValueJudgment(
           await judgeCaptureValue(userId, capture, promptMessages, signal, canContinue, repairInstruction),
           promptMessages.map(message => ({ ...message, sourceId: cognitionMessageSourceId(capture.conversationId, message.id) })),
-          validSummary,
-          { allowAssistantEvidence: capture.executionPolicy === 'turn' }), summaryDigest: judgmentSummaryDigest };
+          validSummary, { allowAssistantEvidence: Boolean(turn) }), summaryDigest: judgmentSummaryDigest };
         assertNotForbiddenToPersist([parsed.reason, ...parsed.evidence.map(item => item.quote)]);
         return parsed;
       };
@@ -2607,8 +2740,13 @@ export async function runRecallCapture(
       if (capture.status !== 'extracting') return capture;
     }
 
-    const sourceScope = { projectId: conversation.project_id || undefined,
-      workspaceId: conversation.space_id || undefined, conversationKind: conversation.kind || undefined };
+    const sourceScope: RecallCaptureFormationCheckpoint['sourceScope'] = turn
+      ? { agentId: turn.source.sourceOrigin.assistantId,
+          resolvedWorkspaceId: turn.source.sourceOrigin.workspaceId,
+          workspaceId: turn.source.sourceOrigin.workspaceId ?? undefined,
+          projectId: turn.source.sourceOrigin.projectId, conversationKind: turn.source.conversation.kind || undefined }
+      : { projectId: conversation.project_id || undefined,
+          workspaceId: conversation.space_id || undefined, conversationKind: conversation.kind || undefined };
     if (capture.formationCheckpoint) {
       if (capture.formationCheckpoint.version !== 1 || !Array.isArray(capture.formationCheckpoint.groups)
         || JSON.stringify(capture.formationCheckpoint.sourceScope) !== JSON.stringify(sourceScope))
@@ -2647,12 +2785,12 @@ export async function runRecallCapture(
       observation.resultContext?.status === 'available' ? observation.resultContext.sourceRefs : []);
     let activeTeachingSignals: Awaited<ReturnType<typeof listUserTeachingSignals>> = [];
     try {
-      activeTeachingSignals = (await listUserTeachingSignals(userId, {
+      activeTeachingSignals = turn ? [] : (await listUserTeachingSignals(userId, {
         conversationId: capture.conversationId,
         status: 'active',
         limit: 100,
       })).filter((signal) => capture.messageIds.includes(signal.messageId));
-      const workspaceId = conversation.project_id || undefined;
+      const workspaceId = turn ? sourceScope.workspaceId : conversation.project_id || undefined;
       if (capture.recallViewId) {
         try {
           const existing = await readRecallView(userId, capture.recallViewId);
@@ -2660,6 +2798,7 @@ export async function runRecallCapture(
             !isRecallViewExpired(existing)
             && existing.purpose === 'conversation_capture'
             && existing.workspaceId === workspaceId
+            && (!turn || isDeepStrictEqual(existing.sourceRefs, turn.source.sourceRefs))
             && feedbackSourceRefs.every(source => existing.sourceRefs.some(ref => ref.kind === source.kind
               && ref.subtype === source.subtype && ref.id === source.id && ref.sourceVersion === source.sourceVersion && !ref.degraded))
             && sameIds(
@@ -2674,12 +2813,12 @@ export async function runRecallCapture(
         }
       }
       if (!recallView) {
-        const executionGroups = await listCognitionSources(userId, {
+        const executionGroups = turn ? [] : await listCognitionSources(userId, {
           kinds: ['execution_evaluation'],
           conversationId: capture.conversationId,
           limit: 10,
         });
-        const sourceRefs = [
+        const sourceRefs = turn ? structuredClone(turn.source.sourceRefs) : [
           {
             kind: 'conversation' as const,
             subtype: 'session' as const,
@@ -2708,6 +2847,7 @@ export async function runRecallCapture(
           })),
         ];
         const expiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1_000).toISOString();
+        assertTurnCaptureCurrent(userId, id);
         recallView = await createRecallView(userId, {
           purpose: 'conversation_capture',
           ...(workspaceId ? { workspaceId } : {}),
@@ -2738,19 +2878,19 @@ export async function runRecallCapture(
       summary: capture.contextSummary, approvedEvidence: capture.valueJudgment?.evidence,
       sourceScope,
     });
-    const ontologyDocument = readOntologyDocument(userId);
+    const ontologyDocument = readOntologyFormationDocument(userId);
     let ontologyContext = await buildSourceQualifiedOntologyFormationContext(userId, ontologyDocument, {
       scopeBound: true,
       queryText: [capture.contextSummary?.topics.map(topic => `${topic.title}\n${topic.content}`).join('\n'),
         capture.valueJudgment?.evidence.map(item => item.quote).join('\n')].filter(Boolean).join('\n'),
-      ...(conversation.project_id ? { projectId: conversation.project_id } : {}),
-      ...(conversation.space_id ? { workspaceId: conversation.space_id } : {}),
+      ...(sourceScope.projectId ? { projectId: sourceScope.projectId } : {}),
+      ...(sourceScope.workspaceId ? { workspaceId: sourceScope.workspaceId } : {}),
     });
     let extractionText: string;
     let extractionModelUsage: RecallCaptureModelUsage | undefined;
-    const schemaRepairInstruction = 'The previous extraction was not a complete parseable proposal. Re-read the same approved source and return the explicit proposalVersion:2 envelope described above. Each group owns its complete cognition or ontology explanation and its evidence. ontologyChanges belongs only inside its owning ontology or joint proposal. Never borrow an unowned top-level plan or invent cognition for ontology-only changes. Include supported conditions and exceptions. Do not guess a missing scope, identity, fact or source, and do not claim anything has been saved. If the source cannot support a complete proposal, return an empty proposals array and a short reason.';
-    const turnSchemaRepairInstruction = 'The previous extraction was not valid. Return exactly {"candidates":[...],"reason":"optional short reason"}; never use proposalVersion or proposals. Each candidate needs judgment, value, summary, suggestedScope, risk, evidence and ontologyChanges. ontologyChanges MUST be a JSON object with reason, evidence and an actions array; actions must be JSON objects, never strings. Use only supplied source labels and existing module ids. Return {"candidates":[],"reason":"short reason"} when nothing is supported.';
-    const requestExtraction = async (repair = false): Promise<{ text: string; usage?: RecallCaptureModelUsage }> => {
+    const requestExtraction = async (repair?: string): Promise<{ text: string; usage?: RecallCaptureModelUsage }> => {
+      await loadStoredPromptMessages(userId,capture);
+      assertTurnCaptureCurrent(userId, id);
       const { result, chosen } = await runRecallCaptureModel(userId, {
         sessionId: `memory-extract-${repair ? 'repair' : 'recall'}-${capture.id}`,
         cliContext: { conversationId: capture.conversationId, agentId: 'recall-capture-extractor', agentName: 'Capture Extractor' },
@@ -2759,16 +2899,15 @@ export async function runRecallCapture(
         // 信封外补写说明或续写，解析重试也无法恢复完整结构。输出预算需覆盖
         // 多提案信封，避免截断；实际上限仍由 runner 按模型能力收敛。
         responseFormat: 'json_object', maxOutputTokens: 16384,
-        systemPrompt: (capture.executionPolicy === 'turn' ? turnExtractionSystemPrompt() : extractionSystemPrompt())
-          + (repair ? `\n\n${capture.executionPolicy === 'turn' ? turnSchemaRepairInstruction : schemaRepairInstruction}` : ''),
-        modelCandidates,
+        systemPrompt: extractionSystemPrompt(Boolean(turn)) + (repair ? `\n\n${repair}` : ''), modelCandidates,
         message: extractionInput(conversation.title, promptMessages, recallView, [],
-          capture.contextSummary, capture.valueJudgment?.evidence, ontologyContext, {
+          capture.contextSummary, capture.valueJudgment?.evidence, ontologyContext, turn ? sourceScope : {
             ...(conversation.project_id ? { projectId: conversation.project_id } : {}),
             ...(conversation.space_id ? { workspaceId: conversation.space_id } : {}),
           }), signal,
         shouldContinue: () => canContinue(),
       });
+      assertTurnCaptureCurrent(userId, id);
       if (signal?.aborted) throw Object.assign(new Error('capture extraction interrupted'), { code: 'ABORT_ERR' });
       if (result.meta.aborted) throw Object.assign(new Error('capture extraction interrupted'), { code: 'ABORT_ERR' });
       if (result.meta.error) {
@@ -2801,7 +2940,7 @@ export async function runRecallCapture(
       try {
         parseResult = parseRecallCaptureResult(
           extractionText,
-          new Set(promptMessages.map((message) => message.label)),
+          new Set(promptMessages.map((message) => message.label)), true, turn ? ontologyDocument : undefined,
         );
       } catch (error) {
         // Keep model output out of logs: it may contain user-authored content.
@@ -2821,7 +2960,8 @@ export async function runRecallCapture(
           ...current, extractionRepairAttempted: true, updatedAt: new Date().toISOString(),
         });
         if (capture.status !== 'extracting') return capture;
-        const repaired = await requestExtraction(true);
+        const reason = parseResult?.firstDroppedReason ?? (initialParseError instanceof CaptureFailure ? initialParseError.reasonCode : undefined);
+        const repaired = await requestExtraction(schemaRepairInstruction(reason));
         if (signal?.aborted || !await canContinue()) return settleInterruptedCapture(userId, id);
         extractionText = repaired.text;
         if (repaired.usage) {
@@ -2833,34 +2973,13 @@ export async function runRecallCapture(
             })),
           };
         }
-        parseResult = parseRecallCaptureResult(extractionText, new Set(promptMessages.map(message => message.label)));
+        parseResult = parseRecallCaptureResult(extractionText, new Set(promptMessages.map(message => message.label)), true, turn ? ontologyDocument : undefined);
+        if (parseResult.allMalformed) {
+          throw new CaptureFailure('invalid_model_output', 'all ontology proposals malformed', parseResult.firstDroppedReason);
+        }
       }
       if (!parseResult) throw initialParseError;
       drafts = parseResult!.candidates.flatMap((candidate, index) => {
-        // Legacy extraction output has no target; the two-home contract makes
-        // every extracted understanding an ontology proposal.
-        candidate.proposalTarget ||= 'ontology';
-        // A model cannot choose an asset or action before the formation snapshot.
-        if (candidate.proposalTarget !== 'ontology') {
-          delete candidate.targetAssetId; delete candidate.comparison;
-          candidate.suggestedAction = 'create'; candidate.actionProvided = true;
-        } else if (capture.executionPolicy === 'turn') {
-          candidate.suggestedAction = 'create'; candidate.actionProvided = true;
-          const approvedUserIds = new Set((capture.valueJudgment?.evidence || [])
-            .filter(item => promptMessages.some(message => message.id === item.messageId && message.role === 'user'))
-            .map(item => item.messageId));
-          const userLabels = promptMessages.filter(message => message.role === 'user'
-            && approvedUserIds.has(message.id)).map(message => message.label);
-          if (userLabels.length) {
-            candidate.evidence = [...new Set([...candidate.evidence, ...userLabels])];
-            if (candidate.ontologyChanges && typeof candidate.ontologyChanges === 'object'
-              && !Array.isArray(candidate.ontologyChanges)) {
-              const changes = candidate.ontologyChanges as Record<string, unknown>;
-              const evidence = Array.isArray(changes.evidence) ? changes.evidence.filter((label): label is string => typeof label === 'string') : [];
-              candidate.ontologyChanges = { ...changes, evidence: [...new Set([...evidence, ...userLabels])] };
-            }
-          }
-        }
         try { assertNotForbiddenToPersist([JSON.stringify(candidate)]); return [{ index, candidate }]; }
         catch (error) {
           if (String((error as Error).message).includes('forbidden to persist')) return [];
@@ -2901,8 +3020,7 @@ export async function runRecallCapture(
     const approved = capture.valueJudgment?.evidence || [];
     const sourcesFor = (candidate: ParsedCandidate) => candidate.evidence.flatMap(label => {
       const message = bySourceLabel.get(label);
-      if (!message || message.role !== 'user'
-        && !(capture.executionPolicy === 'turn' && message.role === 'assistant')) return [];
+      if (!message || message.role !== 'user' && !(turn && message.role === 'assistant')) return [];
       const approvedQuotes = approved.filter(ref => ref.messageId === message.id).map(ref => ref.quote);
       // Context can establish fields of the newly approved topic, not approve
       // a topic itself. An explicit empty list preserves that distinction in
@@ -2911,7 +3029,7 @@ export async function runRecallCapture(
         ? [{ label, text: message.text, approvedQuotes }] : [];
     });
     const qualitySourcesFor = (candidate: ParsedCandidate) => candidate.evidence.map(label => bySourceLabel.get(label)!)
-      .map(message => message.role !== 'user' ? message : { ...message,
+      .map(message => message.role !== 'user' && !(turn && message.role === 'assistant') ? message : { ...message,
         text: approved.filter(ref => ref.messageId === message.id).map(ref => ref.quote).join('\n') });
     const dependencies = analyzeFormationDependencies(drafts);
     const itemFailures = new Map<number, string>(dependencies.invalidIndexes.map(index => [index, 'assessment_invalid']));
@@ -2961,7 +3079,7 @@ export async function runRecallCapture(
         formationAssets = complete.assets;
         const relatedFindings: Array<{ category: 'duplicate' | 'conflict' | 'outdated'; assetIds: string[]; detail: string }> = [];
         if (ontologyContext.truncated) ontologyContext = await buildSourceQualifiedOntologyFormationContext(userId, ontologyDocument, {
-          scopeBound: true, projectId: conversation.project_id || undefined, workspaceId: conversation.space_id || undefined,
+          scopeBound: true, projectId: sourceScope.projectId, workspaceId: sourceScope.workspaceId,
           queryText: ambiguity.map(item => item.candidate.judgment).join('\n'), maxChars: 96_000 });
         const sourceFeedback = promptMessages.flatMap(message => message.observations || []);
         const formationFeedback = pendingPreparation.assetBaselineDigest
@@ -3047,12 +3165,11 @@ export async function runRecallCapture(
         continue;
       }
       const judgedEvidence = capture.valueJudgment?.evidence || [];
-      if (!evidenceMessages.some(message => message.role === 'user'
-        && judgedEvidence.some(evidence => evidence.messageId === message.id && message.text.includes(evidence.quote)))) {
-        continue;
-      }
+      const approvedMessages = evidenceMessages.filter(message => (message.role === 'user' || turn && message.role === 'assistant')
+        && judgedEvidence.some(evidence => evidence.messageId === message.id && message.text.includes(evidence.quote)));
+      if (!approvedMessages.length) continue;
       const qualityEvidence = evidenceMessages.map(message => {
-        if (message.role !== 'user') return message;
+        if (message.role !== 'user' && !(turn && message.role === 'assistant')) return message;
         const quotes = judgedEvidence.filter(evidence => evidence.messageId === message.id).map(evidence => evidence.quote);
         return { ...message, text: quotes.join('\n') };
       });
@@ -3066,8 +3183,7 @@ export async function runRecallCapture(
       // A source-supported body with unresolved R metadata is a human review,
       // not a technical retry or a silent rejection. Unsupported bodies still
       // fail the existing grounding gate; this never certifies the R contract.
-      const ruleSemanticsHeld = capture.executionPolicy !== 'turn'
-        && !supported && !!assessment?.sourceRuleConclusions?.length
+      const ruleSemanticsHeld = !supported && !!assessment?.sourceRuleConclusions?.length
         && !!assessment.sourceChecks && Object.entries(assessment.sourceChecks)
           .filter(([key]) => key !== 'evidence').every(([, value]) => value === true);
       let uncertaintyAssessment: CaptureUncertaintyAssessment | undefined;
@@ -3120,11 +3236,11 @@ export async function runRecallCapture(
         const reasons = assessment!.sourceRuleConclusions!.flatMap(row => row.status !== 'resolved' ? [row.reason] : []);
         candidate.uncertainty = `规则强度、条件、例外或引用尚未得到来源支持，请人工核对后保存。${reasons.join('；')}`.slice(0, 1000);
       }
-      const comparisonHeld = capture.executionPolicy !== 'turn' && (assessment && !assessment.checks.priorContentPreserved
+      const comparisonHeld = assessment && !assessment.checks.priorContentPreserved
         || candidate.comparison?.relation === 'ambiguous'
         || candidate.comparison && !['new', 'duplicate'].includes(candidate.comparison.relation)
           && (candidate.targetAssetId !== candidate.comparison.targetAssetId || !['update', 'limit_scope', 'pause', 'keep_current'].includes(candidate.suggestedAction || ''))
-        || needsAssessment && (!assessment || assessment.uncertaintyDisposition === 'content_unresolved'));
+        || needsAssessment && (!assessment || assessment.uncertaintyDisposition === 'content_unresolved');
       if (comparisonHeld) candidate.uncertainty ||= '形成比较尚未消除对象、范围或来源歧义，需要人工核对。';
       // No-change repetitions should not repeatedly become attention items.
       if ((candidate.comparison?.relation === 'duplicate' || candidate.suggestedAction === 'keep_current') && !candidate.ontologyChanges) continue;
@@ -3141,9 +3257,7 @@ export async function runRecallCapture(
         });
       }
       // Automatic output rejected by evidence/value gates must not accumulate as weak observations.
-      const grounded = capture.executionPolicy === 'turn'
-        ? true
-        : assessment ? supported || deltaSupported || ruleSemanticsHeld : !comparisonHeld && isRecallCaptureCandidateGrounded(candidate, qualityEvidence);
+      const grounded = assessment ? supported || deltaSupported || ruleSemanticsHeld : !comparisonHeld && isRecallCaptureCandidateGrounded(candidate, qualityEvidence);
       if (!quality.reviewable || !classification.ok || !grounded) {
         log.info('capture candidate filtered before persistence', { captureId: capture.id,
           classification: classification.blockingReasons, quality: quality.reasons,
@@ -3160,18 +3274,18 @@ export async function runRecallCapture(
       })));
       // 空间归属：捕获的会话属于哪个空间 → 候选带 spaceId（资产随 recall 全局，
       // 空间资产 tab 按 spaceId 过滤显示；空间可读全局资产但显示只显示本空间的）。
-      const captureSpaceId = typeof (conversation as any)?.space_id === 'string'
-        ? (conversation as any).space_id : undefined;
+      const captureSpaceId = sourceScope.workspaceId;
       const sourceScopePolicy = {
+        ...(turn ? { agentIds: [turn.source.sourceOrigin.assistantId] } : {}),
         ...(captureSpaceId ? { workspaceIds: [captureSpaceId] } : {}),
-        ...(conversation.project_id ? { projectIds: [conversation.project_id] } : {}),
+        ...(sourceScope.projectId ? { projectIds: [sourceScope.projectId] } : {}),
       };
       let ontologyFormation: ReturnType<typeof parseOntologyFormationProposal>;
       try {
         ontologyFormation = parseOntologyFormationProposal(ontologyDocument, `proposal-${capture.id}-${index}`,
           candidate.ontologyChanges, candidate.judgment, extractionCompletedAt, candidate.proposalTarget === 'ontology' ? 'ontology' : 'cognition');
         ontologyFormation = validateOntologyFormationScope(userId, ontologyDocument, ontologyFormation,
-          Object.keys(sourceScopePolicy).length ? sourceScopePolicy : undefined);
+          Object.keys(sourceScopePolicy).length ? sourceScopePolicy : undefined, turn?.source.sourceOrigin);
       } catch (error) {
         if (error instanceof Error && error.message.includes('forbidden to persist')) {
           log.warn('capture ontology candidate omitted (sensitive)', { captureId: capture.id, candidateIndex: index });
@@ -3181,15 +3295,11 @@ export async function runRecallCapture(
       }
       if (ontologyFormation) {
         if (ruleSemanticsHeld) ontologyFormation.blockedReasons.push('rule_source_assessment_required');
-        const approvedLabels = new Set(evidenceMessages.filter(message =>
-          (message.role === 'user' || capture.executionPolicy === 'turn' && message.role === 'assistant')
-          && judgedEvidence.some(evidence => evidence.messageId === message.id && message.text.includes(evidence.quote))).map(message => message.label));
+        const approvedLabels = new Set(approvedMessages.map(message => message.label));
         if (!ontologyFormation.evidence.length || ontologyFormation.evidence.some(label => !approvedLabels.has(label))) {
           ontologyFormation.blockedReasons.push('ontology_evidence_unapproved');
         }
-        if (capture.executionPolicy !== 'turn' && ontologyContext.truncated) {
-          ontologyFormation.blockedReasons.push('ontology_comparison_incomplete');
-        }
+        if (ontologyContext.truncated) ontologyFormation.blockedReasons.push('ontology_comparison_incomplete');
         const comparedIds = new Set(ontologyContext.records.map(record => record.id));
         if (ontologyFormation.actions.some(action => action.intent !== 'create' && !comparedIds.has(action.recordId)))
           ontologyFormation.blockedReasons.push('ontology_target_not_compared');
@@ -3222,11 +3332,17 @@ export async function runRecallCapture(
           captureKey: `capture-${capture.id}-${extractionIdentity}-${candidate.formationProposalId ? `v2-${candidate.formationProposalId}` : `legacy-${index}`}`
             + (pendingPreparation.reformationReason ? `-reform-${pendingPreparation.formationGeneration || 1}` : ''),
           ...(captureSpaceId ? { spaceId: captureSpaceId } : {}),
+          ...(candidate.affiliationSuggestion ? { affiliationSuggestion: candidate.affiliationSuggestion } : {}),
           taskRunId: capture.terminalRunId,
-          captureProvenance: { pipeline: capture.executionPolicy === 'turn' ? 'conversation_turn' : 'nightly_conversation',
+          captureProvenance: { pipeline: turn ? 'conversation_turn' : 'nightly_conversation',
+            ...(turn ? { sourceOrigin: structuredClone(turn.source.sourceOrigin) } : {}),
             captureId: capture.id, messageIds: capture.messageIds,
             valueJudgment: { ...capture.valueJudgment!, eligible: true }, extractionCompletedAt },
-          sourceRefs: [
+          // Keep the whole turn for revocation and scope checks. Only the
+          // proposal's own approved messages are direct evidence for it.
+          ...(turn ? { evidenceRefs: turn.source.sourceRefs.filter(ref => ref.subtype === 'message'
+            && approvedMessages.some(message => ref.id === cognitionMessageSourceId(capture.conversationId, message.id))) } : {}),
+          sourceRefs: turn ? structuredClone(turn.source.sourceRefs) : [
             { kind: 'conversation', subtype: 'session', scope: 'conversation', id: capture.conversationId, title: conversation.title },
             ...evidenceMessages.map((message) => ({
               ...cognitionMessageSourceRef(capture.conversationId, message),
@@ -3285,6 +3401,7 @@ export async function runRecallCapture(
     if (capture.status !== 'extracting' || capture.startedAt !== startedAt || !sameFormationGeneration(capture, checkpoint)) return capture;
     return await persistPreparedCapture(userId, capture, checkpoint, canContinue, signal);
   } catch (error) {
+    assertTurnCaptureCurrent(userId, id);
     if (signal?.aborted || (error as { code?: string })?.code === 'ABORT_ERR') return settleInterruptedCapture(userId, id);
     if (error instanceof CaptureFailure && error.code === 'formation_baseline_stale') {
       const latest = await readRecallCapture(userId, id);
@@ -3364,9 +3481,12 @@ export async function runRecallCapture(
         });
   }
 }
-const scheduledCaptures = new Map<string, ScheduledBootBackgroundTask>();
+const scheduledCaptures = new Map<string, ScheduledBootBackgroundTask & { requiresModelLane: boolean }>();
 const captureScheduleAdmissions = new Set<string>();
 let captureSchedulingEnabled = true;
+// Invalidates pending asynchronous admissions on stop/restart; no persisted
+// authority or alternate scheduler is created.
+let captureSchedulingGeneration = 0;
 
 export interface CaptureReformationOptions {
   candidateIds?: string[];
@@ -3534,18 +3654,6 @@ async function executeCaptureReformation(userId: string, captureId: string,
   return result;
 }
 
-async function captureCanStart(
-  userId: string,
-  capture: Pick<RecallCaptureRecord, 'executionPolicy'>,
-  manualAdmitted: boolean,
-): Promise<boolean> {
-  if (capture.executionPolicy === 'turn') {
-    const settings = await readRecallCaptureSettings(userId);
-    return settings.enabled && !(await isCaptureModelFailureHeld(userId));
-  }
-  return nightlyCaptureCanStart(userId, manualAdmitted);
-}
-
 async function nightlyCaptureCanStart(userId: string, allowOutsideWindow = false): Promise<boolean> {
   const settings = await readRecallCaptureSettings(userId);
   const run = sweepControls.get(userId);
@@ -3561,52 +3669,88 @@ async function nightlyCaptureCanStart(userId: string, allowOutsideWindow = false
     && (allowOutsideWindow || run?.manual || isWithinNightlyWindow(new Date(), start, end));
 }
 
-async function scheduleKnownRecallCapture(userId: string, capture: RecallCaptureRecord): Promise<void> {
-  const schedulable = capture.status === 'queued'
-    && (capture.executionPolicy === 'nightly' || capture.executionPolicy === 'turn')
-    && (capture.executionPolicy === 'turn' || Boolean(capture.reviewDay));
-  // Captures admitted by a manual run keep processing outside the window;
-  // scheduled admissions stay night-only.
-  const manualAdmitted = isManuallyAdmittedCapture(capture);
-  if (!captureSchedulingEnabled || !schedulable || !await captureCanStart(userId, capture, manualAdmitted)) return;
+/** Ordinary turns retain their enabled grant and failure hold without inheriting
+ * the nightly window or task-owned review settings. */
+async function ordinaryCaptureCanStart(userId: string): Promise<boolean> {
+  if (!captureSchedulingEnabled) return false;
+  const settings = await readRecallCaptureSettings(userId);
+  return settings.enabled && !await isCaptureModelFailureHeld(userId);
+}
+
+async function scheduleKnownRecallCapture(userId: string, capture: RecallCaptureRecord,
+  options: { assertAccount?: () => void; owner?: SweepControl } = {}): Promise<boolean> {
+  const turn = capture.executionPolicy === 'turn';
+  const schedulable = capture.status === 'queued' && (turn && !!capture.sourceOrigin
+    || capture.executionPolicy === 'nightly' && Boolean(capture.reviewDay));
+  if (!captureSchedulingEnabled || !schedulable) return false;
+  const generation = captureSchedulingGeneration;
+  const account = turn ? options.assertAccount || captureSessionAccountGuard(userId) : undefined;
+  const owner = options.owner;
+  const live = () => captureSchedulingEnabled && generation === captureSchedulingGeneration
+    && !owner?.controller.signal.aborted;
+  // A sweep can lend its model lane only to the work it actually owns. A live
+  // terminal subscriber must not inherit an unrelated sweep's lane by uid.
+  const manualAdmitted = !turn && isManuallyAdmittedCapture(capture);
+  account?.();
+  if (!await (turn ? ordinaryCaptureCanStart(userId) : nightlyCaptureCanStart(userId, manualAdmitted))) return false;
+  account?.();
+  if (!live()) return false;
   const key = captureTaskKey(userId, capture.id);
-  // Recheck after the settings read so concurrent admissions share one task.
-  if (!captureSchedulingEnabled || sweepControls.get(userId)?.controller.signal.aborted) return;
-  if (scheduledCaptures.has(key)) {
-    const existing = scheduledCaptures.get(key)!;
-    const run = sweepControls.get(userId);
-    run?.tasks.add(existing); run?.captureTasks.set(capture.id, existing); return;
+  const existing = scheduledCaptures.get(key);
+  if (existing) {
+    // This parent already holds the lane that the existing task must acquire.
+    // Keep that independent task queued, never adopt it into the parent's wait
+    // or cancellation set and never schedule a second copy outside its lane.
+    if (owner?.parentHoldsModelLane && existing.requiresModelLane) return false;
+    owner?.tasks.add(existing); owner?.captureTasks.set(capture.id, existing);
+    return false;
   }
   let execution: Promise<void> | undefined;
   const task = scheduleBootBackground(`recall:capture:${capture.id}`, signal => {
+    if (!live() || signal?.aborted) return;
+    account?.();
     execution = runRecallCapture(userId, capture.id, signal).then(() => undefined);
     return execution;
-  }, 0, sweepControls.get(userId)?.parentHoldsModelLane === true
+  }, 0, owner?.parentHoldsModelLane === true
     ? { preferIdle: false }
     : { resourceClass: 'model', preferIdle: !manualAdmitted });
-  // The scheduler cancellation promise may settle before the model unwinds.
-  // Keep the scan running until both admission and actual execution settle.
-  const tracked = { cancel: () => task.cancel(), promise: task.promise.then(async () => { await execution; }) };
+  // Cancellation may settle the boot handle before its model unwinds. Keep the
+  // existing registry entry until the actual execution has also settled.
+  const tracked = { requiresModelLane: owner?.parentHoldsModelLane !== true,
+    cancel: () => task.cancel(), promise: task.promise.then(async () => { await execution; }) };
   scheduledCaptures.set(key, tracked);
-  const owner = sweepControls.get(userId);
   owner?.tasks.add(tracked);
   owner?.captureTasks.set(capture.id, tracked);
   void tracked.promise.finally(() => owner?.tasks.delete(tracked)).catch(() => {});
   void tracked.promise.finally(() => {
     if (scheduledCaptures.get(key) === tracked) scheduledCaptures.delete(key);
-    // No immediate self-renewal: a task deferred at the window boundary remains
-    // queued until a later nightly sweep, without a daytime rescheduling loop.
+    // No self-renewal: failures/revocation wait for the original recovery or
+    // bounded nightly retry owner instead of spinning a daytime retry loop.
   }).catch(() => {});
+  return true;
 }
 
-export async function scheduleAdmittedRecallCapture(
-  userId: string,
-  captureId: string,
-): Promise<void> {
-  await scheduleKnownRecallCapture(userId, await readRecallCapture(userId, captureId));
+/** Existing public entry; resolves after admission, never after model work.
+ * Only original queued turn captures are newly enabled here. */
+export async function scheduleRecallCapture(userId: string, id: string): Promise<void> {
+  if (!safeId(id)) throw new Error('invalid recall capture id');
+  if (!captureSchedulingEnabled) return;
+  const account = captureSessionAccountGuard(userId);
+  const generation = captureSchedulingGeneration;
+  const key = captureTaskKey(userId, id);
+  if (captureScheduleAdmissions.has(key) || scheduledCaptures.has(key)) return;
+  captureScheduleAdmissions.add(key);
+  try {
+    const capture = await readRecallCapture(userId, id);
+    account();
+    if (!captureSchedulingEnabled || generation !== captureSchedulingGeneration
+      || capture.executionPolicy !== 'turn' || capture.status !== 'queued') return;
+    await scheduleKnownRecallCapture(userId, capture, { assertAccount: account });
+  } finally {
+    // An old admission must not delete the same capture's new-generation slot.
+    if (generation === captureSchedulingGeneration) captureScheduleAdmissions.delete(key);
+  }
 }
-
-export function scheduleRecallCapture(userId: string, id: string): void { throw new Error('capture scheduling retired; use KSTAR evolution'); }
 
 export async function promoteRecallCaptureCandidate(
   userId: string,
@@ -3689,7 +3833,29 @@ export async function promoteRecallCaptureCandidate(
  * keeps them in individual review and never becomes a background failure task. */
 async function automaticallyReviewCompletedCapture(userId: string, capture: RecallCaptureRecord, signal?: AbortSignal, recoverOnly = false): Promise<RecallCaptureRecord> { return capture; }
 
-export async function recoverRecallCaptures(userId: string): Promise<number> { return 0; }
+/** Boot/account recovery resumes durable queued turns only. Failed turns keep
+ * their original nightly day/attempt budget; review/write states stay owned. */
+export async function recoverRecallCaptures(userId: string): Promise<number> {
+  if (!captureSchedulingEnabled) return 0;
+  const account = captureSessionAccountGuard(userId);
+  const generation = captureSchedulingGeneration;
+  if (!await ordinaryCaptureCanStart(userId)) return 0;
+  account();
+  const captures = await listAllRecallCaptures(userId);
+  account();
+  let scheduled = 0;
+  for (const capture of captures) {
+    if (!captureSchedulingEnabled || generation !== captureSchedulingGeneration) break;
+    account();
+    if (capture.executionPolicy !== 'turn' || capture.status !== 'queued' || !capture.sourceOrigin) continue;
+    const key = captureTaskKey(userId, capture.id);
+    if (scheduledCaptures.has(key) || captureScheduleAdmissions.has(key)) continue;
+    await scheduleRecallCapture(userId, capture.id);
+    account();
+    if (scheduledCaptures.has(key)) scheduled += 1;
+  }
+  return scheduled;
+}
 
 // ── 夜间增量清扫──────────────────────────────────────────────────────
 // Sole automatic producer: the previous complete local day, frozen at window
@@ -4288,6 +4454,9 @@ export async function runNightlyCaptureSweep(
   if ((!settings.enabled && !options.manual) || settings.executionPolicy !== 'nightly') return { ran: false, reason: 'disabled' };
   if (!options.manual && !isWithinNightlyWindow(new Date(), settings.nightlyStart, settings.nightlyEnd)) return { ran: false, reason: 'outside_nightly_window' };
   if (nightlySweepsInFlight.has(userId)) return { ran: false, reason: 'sweep_in_flight' };
+  let turnAccount: (() => void) | undefined;
+  try { turnAccount = captureSessionAccountGuard(userId); }
+  catch { /* An inactive/legacy nightly caller cannot acquire ordinary turn work. */ }
   let day = options.reviewDay || nightlyReviewDay(ranForWindow);
   nightlySweepsInFlight.add(userId);
   const externalSignal = signal;
@@ -4433,28 +4602,65 @@ export async function runNightlyCaptureSweep(
         if (++feedbackAdmitted >= 20) break;
       } catch { /* A transient source failure preserves the queued feedback. */ }
     }
+    // Old daily BOT captures cannot prove the original turn. Preserve those
+    // records for history and recover only individually verified turns below.
+    const botConversationIds = new Set(conversations.filter(row => row.personal_bot_agent_id).map(row => row.conversation_id));
+    const resumableCaptures = captures.filter(capture => capture.reviewDay && (
+      capture.executionPolicy === 'turn' ? !!capture.sourceOrigin
+        : capture.executionPolicy === 'nightly' && (!!capture.feedbackRevision || !botConversationIds.has(capture.conversationId))
+    ));
     // Previously admitted ranges deferred by shutdown/window closure resume
     // only inside this night; no old conversation day is scanned again.
-    for (const capture of captures.filter(item => item.reviewDay
-      && (item.executionPolicy === 'nightly' || item.executionPolicy === 'turn')
-      && item.status === 'queued')) {
+    for (const capture of resumableCaptures.filter(item => item.status === 'queued')) {
       if (!await canContinue()) break;
+      if (capture.executionPolicy === 'turn') {
+        if (!turnAccount) continue;
+        turnAccount();
+      }
       processedCaptureIds.add(capture.id);
-      await scheduleKnownRecallCapture(userId, capture);
+      await scheduleKnownRecallCapture(userId, capture, { owner: control,
+        ...(capture.executionPolicy === 'turn' ? { assertAccount: turnAccount } : {}) });
     }
-    // Retry diagnostics only for this day; no automatic historical catch-up.
-    for (const capture of captures.filter(item => item.reviewDay
-      && (item.executionPolicy === 'nightly' || item.executionPolicy === 'turn'))) {
+    // Retry the same persisted owner, never re-admit its messages as a new day.
+    for (const capture of resumableCaptures) {
       if (!await canContinue()) break;
-      if (!captureNeedsSupportRetry(capture) || (!options.manual && capture.attempt >= NIGHTLY_AUTO_RETRY_ATTEMPT_LIMIT)) continue;
-      // Retry a persisted range on a subsequent night; never spend all attempts
-      // during the same unavailable/configuration-failed window.
-      if (!options.manual && (capture.lastAttemptReviewDay || capture.reviewDay!) >= day.key) continue;
-      const retried = await updateCapture(userId, capture.id, current => !captureNeedsSupportRetry(current)
-        ? current : { ...current, status: 'queued', visibility: current.candidateIds.length ? 'visible' : 'internal', reviewSnapshot: undefined, stage: undefined, attempt: current.attempt + 1, lastAttemptReviewDay: day.key,
-          errorCode: undefined, reasonCode: undefined, startedAt: undefined, finishedAt: undefined, updatedAt: startedAt });
+      const turn = capture.executionPolicy === 'turn';
+      const retryEligible = (current: RecallCaptureRecord) => current.executionPolicy === capture.executionPolicy
+        && captureNeedsSupportRetry(current)
+        && (!(turn || !options.manual) || current.attempt < NIGHTLY_AUTO_RETRY_ATTEMPT_LIMIT
+          && (current.lastAttemptReviewDay || current.reviewDay!) < day.key);
+      if (!retryEligible(capture)) continue;
+      let requeued = false;
+      const requeue = () => updateCapture(userId, capture.id, current => {
+        if (!retryEligible(current)) return current;
+        requeued = true;
+        return { ...current, status: 'queued', visibility: current.candidateIds.length ? 'visible' : 'internal',
+          reviewSnapshot: undefined, stage: undefined, attempt: current.attempt + 1, lastAttemptReviewDay: day.key,
+          errorCode: undefined, reasonCode: undefined, startedAt: undefined, finishedAt: undefined, updatedAt: startedAt };
+      });
+      let retried: RecallCaptureRecord;
+      if (turn) {
+        if (!turnAccount) continue;
+        turnAccount();
+        if (!await ordinaryCaptureCanStart(userId)) continue;
+        turnAccount();
+        try {
+          const operation = await prepareOrdinaryCaptureOperation(userId, capture, turnAccount);
+          if (!await ordinaryCaptureCanStart(userId)) continue;
+          operation.assertCurrent();
+          retried = await ordinaryCaptureOperation.run(operation, requeue);
+        } catch {
+          turnAccount();
+          processedCaptureIds.add(capture.id);
+          counters.failed += 1;
+          log.warn('ordinary turn retry source held', { captureId: capture.id, errorCode: 'source_unavailable' });
+          continue;
+        }
+      } else retried = await requeue();
+      if (!requeued) continue;
       processedCaptureIds.add(retried.id);
-      await scheduleKnownRecallCapture(userId, retried);
+      await scheduleKnownRecallCapture(userId, retried, { owner: control,
+        ...(turn ? { assertAccount: turnAccount } : {}) });
       counters.retried += 1;
     }
     if (!await canContinue()) return { ran: false, reason: 'cancelled' };
@@ -4502,26 +4708,74 @@ export async function runNightlyCaptureSweep(
         cursors[cursorKey] = { ...(cursors[cursorKey] || {}), state: 'deferred', errorCode: 'source_unavailable', updatedAt: startedAt };
         await persist(); counters.deferred += 1; continue;
       }
-      const sourceMessages = dayMessages;
+      const learningExcluded=await learningExcludedMessageIds(userId,cid,dayMessages);
+      const sourceMessages = dayMessages.filter(message=>!learningExcluded.has(message.id));
       const rangeMessages = dayMessages.filter(message => timestampMs(message.ts) >= rangeDay.start.getTime());
       const pausedMessageIds = await listDisabledCognitionMessageIds(userId, cid, dayMessages.map(message => message.id));
+      for(const id of learningExcluded)pausedMessageIds.delete(id);
       const firstPausedInRange = pausedMessageIds.size
         ? rangeMessages.findIndex(message => pausedMessageIds.has(message.id)) : -1;
       // A paused message is a hard stop for the cursor. Process only the active
       // prefix before it so a later throughMessageId cannot silently cover the
       // paused message; the rest waits for resume.
       const eligibleMessages = firstPausedInRange >= 0 ? rangeMessages.slice(0, firstPausedInRange) : rangeMessages;
+      if (conversation.personal_bot_agent_id && !pending.feedbackRevision) {
+        // Missed BOT terminal notifications can be recovered from the exact run.
+        // A legacy daily capture/cursor is not authority for that run and must
+        // not prevent its original owner from admitting it on a later sweep.
+        const coveredTurnMessages = new Set(captures.filter(capture => capture.conversationId === cid
+          && capture.executionPolicy === 'turn' && capture.sourceOrigin).flatMap(capture => capture.messageIds));
+        let deferredReason: string | undefined = firstPausedInRange >= 0 ? 'source_paused' : undefined;
+        let heldReason: string | undefined;
+        for (const terminal of eligibleMessages) {
+          if (terminal.from !== conversation.personal_bot_agent_id || !terminal.run_id || !terminal.turn_end
+            || learningExcluded.has(terminal.id) || coveredTurnMessages.has(terminal.id)
+            || !isRecallConversationMessage(terminal)) continue;
+          if (!await canContinue()) break;
+          if (!turnAccount) { deferredReason ||= 'source_unavailable'; break; }
+          turnAccount();
+          const admission = await admitConversationTurnCapture({
+            userId, conversationId: cid, runId: terminal.run_id, terminalMessageId: terminal.id,
+          });
+          turnAccount();
+          if (admission.status !== 'queued') {
+            if (admission.reason === 'budget_deferred' || admission.reason === 'source_unavailable'
+              || admission.reason === 'source_origin_changed') deferredReason ||= admission.reason;
+            else if (admission.status === 'held') heldReason ||= admission.reason;
+            continue;
+          }
+          const recovered = await readRecallCapture(userId, admission.captureId);
+          turnAccount();
+          captures.push(recovered);
+          for (const messageId of recovered.messageIds) coveredTurnMessages.add(messageId);
+          processedCaptureIds.add(recovered.id);
+          if (await scheduleKnownRecallCapture(userId, recovered, { owner: control, assertAccount: turnAccount })) {
+            counters.queued += 1;
+          }
+        }
+        if (!await canContinue()) break;
+        if (deferredReason) {
+          cursors[cursorKey] = { state: 'deferred', errorCode: deferredReason, updatedAt: startedAt };
+          counters.deferred += 1;
+        } else {
+          delete pendingRanges[cursorKey];
+          cursors[cursorKey] = { state: heldReason ? 'ignored' : 'covered',
+            ...(heldReason ? { errorCode: heldReason } : {}), updatedAt: startedAt };
+          if (heldReason || !eligibleMessages.length) counters.skipped += 1;
+        }
+        await persist();
+        continue;
+      }
       const covered = new Set(captures.filter(capture => capture.conversationId === cid
-        && (capture.executionPolicy === 'nightly' && capture.reviewDay === rangeDay.key
-          || capture.executionPolicy === 'turn'
-            && ['review_ready', 'completed', 'no_candidate'].includes(capture.status))
-        && (!pending.feedbackRevision || capture.feedbackRevision === pending.feedbackRevision)).flatMap(capture => capture.messageIds));
+        && (capture.executionPolicy === 'turn' && !!capture.sourceOrigin
+          || capture.executionPolicy === 'nightly' && capture.reviewDay === rangeDay.key
+            && (!pending.feedbackRevision || capture.feedbackRevision === pending.feedbackRevision))).flatMap(capture => capture.messageIds));
       const cursor = cursors[cursorKey];
       if (cursor?.throughMessageId) {
         const through = eligibleMessages.findIndex(message => message.id === cursor.throughMessageId);
         if (through >= 0) eligibleMessages.slice(0, through + 1).forEach(message => covered.add(message.id));
       }
-      const fresh = eligibleMessages.filter(message => !covered.has(message.id));
+      const fresh = eligibleMessages.filter(message => !covered.has(message.id) && !learningExcluded.has(message.id));
       if (!fresh.length) {
         if (pausedMessageIds.size && rangeMessages.some(message => pausedMessageIds.has(message.id))) {
           cursors[cursorKey] = { ...(cursors[cursorKey] || {}), state: 'deferred', errorCode: 'source_paused', updatedAt: startedAt };
@@ -4549,7 +4803,7 @@ export async function runNightlyCaptureSweep(
           : -1;
         const activeContext = (firstPausedSourceIndex >= 0
           ? sourceMessages.slice(0, firstPausedSourceIndex)
-          : sourceMessages).filter(message => !pausedMessageIds.has(message.id));
+          : sourceMessages).filter(message => !pausedMessageIds.has(message.id) && !learningExcluded.has(message.id));
         const contextMessages = activeContext.filter(message => !discoveredIds.has(message.id));
         // Covered messages remain context, including same-day manual captures.
         // Preserve source order when a new message precedes covered messages.
@@ -4576,7 +4830,7 @@ export async function runNightlyCaptureSweep(
         captures.push(stored);
         processedCaptureIds.add(stored.id);
         for (const observation of pending.feedbackObservations || []) await admitNightlyFeedback(userId, observation, stored.id);
-        await scheduleKnownRecallCapture(userId, stored);
+        await scheduleKnownRecallCapture(userId, stored, { owner: control });
         if (screening.eligible || pending.feedbackRevision) counters.queued += 1; else counters.skipped += 1;
       }
       const latest = fresh.at(-1)!;
@@ -4622,6 +4876,8 @@ export async function runNightlyCaptureSweep(
     }));
     const failedCaptures = captureResults.filter(row => row.status === 'failed' || row.status === 'partial').length;
     const discoveryTaskFailed = failedCaptures > 0;
+    // Return the same capture identities that persist() records for restart.
+    receipt.captureIds = [...processedCaptureIds];
     receipt.items = captureResults;
     receipt.candidateIds = [...new Set([...receipt.candidateIds, ...captureResults.flatMap(row => row.candidateIds)])];
     discoveryProgress = {
@@ -4777,13 +5033,18 @@ export interface RecallCaptureSweepLoopHandle {
  * for model tasks. Re-arm the loop after that work has settled. */
 export function startNightlyCaptureSweepLoop(userId: string): RecallCaptureSweepLoopHandle { return { stop() {} }; }
 
-/** Runtime lifecycle only; the daily sweep is the sole automatic producer. */
+/** Existing boot lifecycle. The boot/account owner explicitly calls recovery
+ * for its active uid; this function never discovers accounts or starts a loop. */
 export function startRecallCaptureOrchestrator(): () => void {
   captureSchedulingEnabled = true;
+  let stopped = false;
   return () => {
+    if (stopped) return;
+    stopped = true;
     captureSchedulingEnabled = false;
+    captureSchedulingGeneration += 1;
     for (const task of scheduledCaptures.values()) task.cancel();
-    scheduledCaptures.clear();
+    // Tracked entries clear on actual unwind, not early boot-handle cancel.
     captureScheduleAdmissions.clear();
   };
 }

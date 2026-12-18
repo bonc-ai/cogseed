@@ -73,17 +73,6 @@ export const AgentConfigSchema = z.object({
   thinkingLevel: z.enum(["off", "low", "high"]).default("off"),
 });
 
-/** Metacognition (intrinsic self-improvement) configuration schema. */
-export const MetacognitionConfigSchema = z.object({
-  /** Whether metacognitive self-improvement is enabled. */
-  enabled: z.boolean().default(true),
-  /** Character limit for COMPETENCE.md (agent self-assessment). */
-  competenceCharLimit: z.number().int().positive().default(3000),
-  // P-r1-45：strategiesCharLimit（default 2500）已删——全仓零消费，且与真实
-  // 门（main/features/metacognition.ts 的 STRATEGIES_CHAR_LIMIT=4000）双源
-  // 分裂；core-agent 配置不再声明这个没人读的上限。
-});
-
 /** Evolution (self-improvement) configuration schema. */
 export const EvolutionConfigSchema = z.object({
   enabled: z.boolean().default(true),
@@ -93,8 +82,6 @@ export const EvolutionConfigSchema = z.object({
   maxSkills: z.number().int().positive().default(200),
   /** Maximum SKILL.md content length in characters. */
   maxSkillContentLength: z.number().int().positive().default(100_000),
-  /** Metacognition subsystem. */
-  metacognition: MetacognitionConfigSchema.default({}),
 });
 
 /** Top-level core-agent configuration schema. */
@@ -114,6 +101,5 @@ export type ProviderConfig = z.infer<typeof ProviderConfigSchema>;
 export type ModelConfig = z.infer<typeof ModelConfigSchema>;
 export type MemoryConfig = z.infer<typeof MemoryConfigSchema>;
 export type AgentConfig = z.infer<typeof AgentConfigSchema>;
-export type MetacognitionConfig = z.infer<typeof MetacognitionConfigSchema>;
 export type EvolutionConfig = z.infer<typeof EvolutionConfigSchema>;
 export type CoreAgentConfig = z.infer<typeof CoreAgentConfigSchema>;

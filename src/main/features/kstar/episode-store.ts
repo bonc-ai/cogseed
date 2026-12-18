@@ -1,5 +1,6 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 
 import { createLogger } from '../../logger';
 import { safeId, writeJson } from '../../storage';
@@ -13,6 +14,14 @@ import {
 } from './types';
 
 const log = createLogger('kstar.episode-store');
+
+// Ontology query and Harness receipts use document and item identities. They
+// are receipt keys only and must never be used as storage path segments.
+const MD_VERSION_KEY = /^md:[A-Za-z0-9_-]{1,120}$|^md-(?:rule|entity|concept):[A-Za-z0-9_-]{1,120}:[^\u0000-\u001f\u007f]{1,200}$/;
+
+function isAbilityAssetVersionKey(key: string): boolean {
+  return safeId(key) || (MD_VERSION_KEY.test(key) && !key.includes('..') && !key.includes('\\'));
+}
 
 function assertPlainObject(value: unknown, context: string): asserts value is Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
@@ -42,7 +51,7 @@ function validateBaseRecord(
   return value as KstarJsonRecord;
 }
 
-function validateEpisode(userId: string, episodeId: string, value: unknown): KstarEpisodeRecord {
+export function validateKstarEpisodeRecord(userId: string, episodeId: string, value: unknown): KstarEpisodeRecord {
   const record = validateBaseRecord(userId, episodeId, value, 'kstar episode');
   assertPlainObject(record.k, 'kstar episode K');
   assertPlainObject(record.s, 'kstar episode S');
@@ -64,9 +73,9 @@ function validateEpisode(userId: string, episodeId: string, value: unknown): Kst
     !Array.isArray(record.k.abilityAssetRefs) ||
     // 版本组契约（2026-09-16）：可选的资产版本映射，值为非空字符串。
     (record.k.abilityAssetVersions !== undefined
-      && (typeof record.k.abilityAssetVersions !== 'object'
+      && (!record.k.abilityAssetVersions || typeof record.k.abilityAssetVersions !== 'object'
         || Array.isArray(record.k.abilityAssetVersions)
-        || Object.entries(record.k.abilityAssetVersions).some(([key, value]) => !safeId(key) || typeof value !== 'string' || !value))) ||
+        || Object.entries(record.k.abilityAssetVersions).some(([key, value]) => !isAbilityAssetVersionKey(key) || typeof value !== 'string' || !value))) ||
     !Array.isArray(record.t.constraints) ||
     !Array.isArray(record.a.toolCalls) ||
     !Array.isArray(record.a.agentActions) ||
@@ -130,11 +139,14 @@ export async function replaceKstarJsonRecord<T extends KstarJsonRecord>(
   userId: string,
   collection: string,
   record: T,
+  options?: { expectedRecord?: KstarJsonRecord | null; isCurrent?: () => boolean },
 ): Promise<T> {
   const validated = validateBaseRecord(userId, record.id, record, `kstar ${collection} record`) as T;
   const recordPath = kstarRecordPath(userId, collection, record.id);
   return fileEditLock(recordPath).runExclusive(async () => {
-    await writeJson(recordPath, validated);
+    if (options?.expectedRecord !== undefined && !isDeepStrictEqual(await readKstarJsonRecord(userId, collection, record.id), options.expectedRecord))
+      throw new Error(`kstar ${collection} record changed before replacement`);
+    await writeJson(recordPath, validated, options?.isCurrent);
     return validated;
   });
 }
@@ -142,6 +154,7 @@ export async function replaceKstarJsonRecord<T extends KstarJsonRecord>(
 export async function listKstarJsonRecords(
   userId: string,
   collection: string,
+  options: { strict?: boolean } = {},
 ): Promise<KstarJsonRecord[]> {
   const dir = path.dirname(kstarRecordPath(userId, collection, 'placeholder'));
   let names: string[];
@@ -155,11 +168,16 @@ export async function listKstarJsonRecords(
   for (const name of names) {
     if (!name.endsWith('.json')) continue;
     const id = name.slice(0, -5);
-    if (!safeId(id)) continue;
+    if (!safeId(id)) {
+      if (options.strict) throw new Error('invalid kstar collection record id');
+      continue;
+    }
     try {
       const record = await readKstarJsonRecord(userId, collection, id);
       if (record) records.push(record);
+      else if (options.strict) throw new Error('kstar collection changed during strict read');
     } catch (error) {
+      if (options.strict) throw error;
       log.warn('skipping degraded kstar record', {
         collection,
         recordId: id,
@@ -172,14 +190,14 @@ export async function listKstarJsonRecords(
 
 export async function readKstarEpisode(userId: string, episodeId: string): Promise<KstarEpisodeRecord | null> {
   const raw = await readJsonFile(kstarEpisodePath(userId, episodeId), 'kstar episode');
-  return raw === null ? null : validateEpisode(userId, episodeId, raw);
+  return raw === null ? null : validateKstarEpisodeRecord(userId, episodeId, raw);
 }
 
 export async function writeKstarEpisode(
   userId: string,
   episode: KstarEpisodeRecord,
 ): Promise<KstarEpisodeRecord> {
-  validateEpisode(userId, episode.id, episode);
+  validateKstarEpisodeRecord(userId, episode.id, episode);
   await writeKstarJsonRecord(userId, 'episodes', episode);
   return episode;
 }
@@ -196,26 +214,29 @@ export async function compareAndPatchKstarEpisodeAssociation(
   expected: KstarEpisodeRecord,
   association: Pick<KstarEpisodeRecord, 'taskId' | 'requirementId' | 'projectionId' | 'forecastId' | 'evidenceRefs' | 's'>,
 ): Promise<KstarEpisodeRecord | null> {
-  validateEpisode(userId, expected.id, expected);
+  validateKstarEpisodeRecord(userId, expected.id, expected);
   const file = kstarEpisodePath(userId, expected.id);
   return fileEditLock(file).runExclusive(async () => {
     const current = await readKstarEpisode(userId, expected.id);
     if (!current || JSON.stringify(current) !== JSON.stringify(expected)
       || current.taskId !== undefined || current.requirementId !== undefined || current.projectionId !== undefined) return null;
-    const next = validateEpisode(userId, current.id, { ...current, ...association });
+    const next = validateKstarEpisodeRecord(userId, current.id, { ...current, ...association });
     if (!next.taskId || !next.requirementId || !next.projectionId) throw new Error('native episode association incomplete');
     await writeJson(file, next);
     return next;
   });
 }
 
-export async function listKstarEpisodes(userId: string): Promise<KstarEpisodeRecord[]> {
-  const records = await listKstarJsonRecords(userId, 'episodes');
+/** Galleries retain tolerant listing by default. Maintenance that certifies
+ * completeness opts into strict parse/read/schema failure propagation. */
+export async function listKstarEpisodes(userId: string, options: { strict?: boolean } = {}): Promise<KstarEpisodeRecord[]> {
+  const records = await listKstarJsonRecords(userId, 'episodes', options);
   const episodes: KstarEpisodeRecord[] = [];
   for (const record of records) {
     try {
-      episodes.push(validateEpisode(userId, record.id, record));
+      episodes.push(validateKstarEpisodeRecord(userId, record.id, record));
     } catch (error) {
+      if (options.strict) throw error;
       log.warn('skipping degraded kstar episode', {
         episodeId: record.id,
         error: (error as Error).message,

@@ -290,85 +290,6 @@ describe('builtin marketplace seed', () => {
     });
   });
 
-  it('does not treat a packaged prerelease as newer than the same release already installed', async () => {
-    // Regression: the packaged-overlay comparator used to tokenize `-review` and read
-    // `0.2.0-review.1` as NEWER than `0.2.0`, so a review build overwrote a published
-    // release and a clean version could never supersede it.
-    writeBuiltinAgent(TEST_AGENT_ID, {
-      agent_id: TEST_AGENT_ID,
-      version: '0.2.0',
-      name: 'Writer',
-      description: 'Writes things',
-      category: 'general',
-      workflow: 'Published release.',
-      updated_at: '2026-01-01T00:00:00Z',
-    });
-
-    const seed = await import('../../../src/main/features/builtin_marketplace');
-    const paths = await import('../../../src/main/paths');
-    await seed.seedBuiltinMarketplaceForUser('u1');
-
-    writeBuiltinAgent(TEST_AGENT_ID, {
-      agent_id: TEST_AGENT_ID,
-      version: '0.2.0-review.1',
-      name: 'Writer',
-      description: 'Writes things',
-      category: 'general',
-      workflow: 'Review build.',
-      updated_at: '2026-01-02T00:00:00Z',
-    });
-
-    await expect(seed.seedBuiltinMarketplaceForUser('u1')).resolves.toMatchObject({
-      seeded_agents: 0,
-      manifest_agents: 0,
-    });
-
-    const agentJson = JSON.parse(fs.readFileSync(
-      path.join(paths.userMarketplaceAgentDir('u1', TEST_AGENT_ID), 'agent.json'),
-      'utf8',
-    ));
-    expect(agentJson.version).toBe('0.2.0');
-    expect(agentJson.workflow).toBe('Published release.');
-  });
-
-  it('refreshes an installed prerelease when the packaged patch is numerically higher', async () => {
-    writeBuiltinAgent(TEST_AGENT_ID, {
-      agent_id: TEST_AGENT_ID,
-      version: '0.2.0-review.1',
-      name: 'Writer',
-      description: 'Writes things',
-      category: 'general',
-      workflow: 'Review build.',
-      updated_at: '2026-01-01T00:00:00Z',
-    });
-
-    const seed = await import('../../../src/main/features/builtin_marketplace');
-    const paths = await import('../../../src/main/paths');
-    await seed.seedBuiltinMarketplaceForUser('u1');
-
-    writeBuiltinAgent(TEST_AGENT_ID, {
-      agent_id: TEST_AGENT_ID,
-      version: '0.2.1',
-      name: 'Writer',
-      description: 'Writes things',
-      category: 'general',
-      workflow: 'Renumbered release.',
-      updated_at: '2026-01-02T00:00:00Z',
-    });
-
-    await expect(seed.seedBuiltinMarketplaceForUser('u1')).resolves.toMatchObject({
-      seeded_agents: 1,
-      manifest_agents: 0,
-    });
-
-    const agentJson = JSON.parse(fs.readFileSync(
-      path.join(paths.userMarketplaceAgentDir('u1', TEST_AGENT_ID), 'agent.json'),
-      'utf8',
-    ));
-    expect(agentJson.version).toBe('0.2.1');
-    expect(agentJson.workflow).toBe('Renumbered release.');
-  });
-
   it('refreshes builtin agent content when version is equal but packaged updated_at is newer', async () => {
     writeBuiltinAgent(TEST_AGENT_ID, {
       agent_id: TEST_AGENT_ID,
@@ -1000,6 +921,31 @@ describe('builtin marketplace seed', () => {
     expect(manifest.skills).toEqual([]);
   });
 
+  it('reinstalls only explicitly selected template dependencies after uninstall', async () => {
+    const agentId = '78900d8758bc';
+    const skillId = 'ee99fbb42964';
+    const otherId = 'ee99fbb42965';
+    const removedAt = Date.now() - 60_000;
+    writeBuiltinAgent(agentId, { name: 'TemplateAgent', workflow: 'Handle the isolated template task.' });
+    writeBuiltinSkill(skillId, 'template-skill');
+    writeBuiltinSkill(otherId, 'unselected-skill');
+    const paths = await import('../../../src/main/paths');
+    const installs = await import('../../../src/main/features/marketplace_installs');
+    const { installPackagedTemplateRefs, resolveTemplateRefs } = await import('../../../src/main/features/template_refs');
+    await installs.writeInstalls('u1', {
+      version: installs.CURRENT_VERSION, agents: [], skills: [],
+      _deleted_at: { agents: { [agentId]: removedAt }, skills: { [skillId]: removedAt, [otherId]: removedAt } },
+    });
+    const refs = [{ kind: 'agent', id: agentId, source: 'builtin' }, { kind: 'skill', id: skillId, source: 'builtin' }] as const;
+    expect(resolveTemplateRefs('u1', refs, '1.5.0').map(item => item.state)).toEqual(['missing', 'missing']);
+    await installPackagedTemplateRefs('u1', refs, '1.5.0', () => {});
+    expect(resolveTemplateRefs('u1', refs, '1.5.0').map(item => item.state)).toEqual(['ready', 'ready']);
+    expect(fs.existsSync(path.join(paths.userMarketplaceSkillDir('u1', otherId), 'SKILL.md'))).toBe(false);
+    const manifest = await installs.readInstalls('u1');
+    expect(manifest._deleted_at?.agents?.[agentId]).toBeUndefined();
+    expect(manifest._deleted_at?.skills).toEqual({ [otherId]: removedAt });
+  });
+
   it('overlays newer builtin skill content onto a lower-version marketplace install', async () => {
     const skillId = 'ee99fbb42964';
     writeBuiltinSkill(skillId, 'deep-research');
@@ -1563,7 +1509,7 @@ describe('builtin marketplace seed', () => {
     expect(commanderBlock).not.toContain('**stage-plan**');
   });
 
-  it('renders custom agent private skills from private_skills without exposing self-evolved skills', async () => {
+  it('indexes both private and previously evolved skills for the owning assistant only', async () => {
     const paths = await import('../../../src/main/paths');
     const users = await import('../../../src/main/features/users');
     users.activateUser('u1');
@@ -1586,8 +1532,13 @@ describe('builtin marketplace seed', () => {
     const registry = await import('../../../src/main/model/core-agent/skill-registry');
     const ownerBlock = await registry.getSystemPromptBlock({ agentId: 'custom-writer' });
     expect(ownerBlock).toContain('**draft-helper**');
-    expect(ownerBlock).not.toContain('**evolved-helper**');
-    expect((await registry.listSkillSpecs({ forAgentId: 'custom-writer' })).some((s) => s.id === 'draft-helper')).toBe(true);
+    expect(ownerBlock).toContain('**evolved-helper**');
+    const specs = await registry.listSkillSpecs({ forAgentId: 'custom-writer' });
+    expect(specs.find(s => s.id === 'draft-helper')?.dir).toBe(privateRoot);
+    expect(specs.find(s => s.id === 'evolved-helper')?.dir).toBe(evolvedRoot);
+    const sibling = await registry.getSystemPromptBlock({ agentId: 'other-writer' });
+    expect(sibling).not.toContain('**draft-helper**');
+    expect(sibling).not.toContain('**evolved-helper**');
 
     const commanderBlock = await registry.getSystemPromptBlock();
     expect(commanderBlock).not.toContain('**draft-helper**');

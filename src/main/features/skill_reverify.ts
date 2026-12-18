@@ -14,6 +14,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 
 import {
+  agentEvolvedSkillsDir,
   agentPrivateSkillsDir,
   userMarketplaceAgentSkillsDir,
   userMarketplaceSkillDir,
@@ -23,6 +24,7 @@ import { safeId } from '../storage';
 import { isScannerSkill, scannerTrustedForLoad } from './scanner_trust';
 import { validateSkillDir } from '../quality';
 import { createLogger } from '../logger';
+import { packageSkillDirFor } from './packages';
 import { isConventionRule } from './skill_verdict';
 import {
   isReceiptStale,
@@ -153,7 +155,28 @@ function _resolveSkillDir(uid: string, skillId: string): string | null {
   for (const dir of [userMarketplaceSkillDir(uid, skillId), path.join(userSkillsDir(uid), skillId)]) {
     if (fs.existsSync(path.join(dir, 'SKILL.md'))) return dir;
   }
-  return null;
+  return _resolvePackageSkillDir(uid, skillId);
+}
+
+/**
+ * Third root: skills contributed by an installed third-party package.
+ *
+ * Without this the gate answered `unknown` for every package skill — the one
+ * verdict `_trustedOf` admits unconditionally — so the install-time scan was the
+ * only check these bytes ever got, and the package tree is a git checkout the
+ * user (or any process) can edit afterwards.
+ *
+ * Resolution lives in `features/packages` (the owner of that tree's shape); the
+ * import is static because a lazy `require` does not exist in the ESM transform
+ * the tests run under, and a resolver that silently returned `null` there would
+ * be the original bug wearing a guard.
+ */
+function _resolvePackageSkillDir(uid: string, skillId: string): string | null {
+  try {
+    return packageSkillDirFor(uid, skillId);
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -927,13 +950,14 @@ export async function partitionSkillsByTrustDeep(
 
 /**
  * Resolve an agent-private skill directory. Mirrors `_resolveSkillDir` for the
- * two private roots: marketplace agent bundle skills and the legacy
- * agent-private tree.
+ * three private roots: marketplace agent bundle skills, the legacy
+ * agent-private tree, and the agent-evolved skills tree.
  */
 function _resolveAgentPrivateSkillDir(uid: string, agentId: string, skillId: string): string | null {
   for (const dir of [
     path.join(userMarketplaceAgentSkillsDir(uid, agentId), skillId),
     path.join(agentPrivateSkillsDir(uid, agentId), skillId),
+    path.join(agentEvolvedSkillsDir(uid, agentId), skillId),
   ]) {
     if (fs.existsSync(path.join(dir, 'SKILL.md'))) return dir;
   }

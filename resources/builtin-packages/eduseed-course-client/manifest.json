@@ -1,20 +1,24 @@
 {
   "manifest_version": "1.0",
   "kind": "eduseed-course-plugin",
-  "course_id": "aix-course-elite20",
   "name": {
     "zh": "EduSeed 课程客户端",
     "en": "EduSeed Course Client"
   },
   "description": {
-    "zh": "EduSeed 课程学习入口。学生端：查看挑战、预检交付物、提交项目、查看评分与教师反馈、课后复盘；教师端：创建挑战、发布作业、跟踪班级进度、完成终审。全部数据同步 EduSeed 平台，评分经 AI 初评、教师终审。",
-    "en": "The EduSeed course portal. Students: browse challenges, precheck deliverables, submit projects, view scores and teacher feedback, and reflect after each challenge. Teachers: create challenges, publish assignments, track class progress, and finalize reviews. All data syncs with the EduSeed platform, with AI first-pass grading and teacher final review."
+    "zh": "一次授权，解锁教育的另一种形态",
+    "en": "One authorization unlocks another form of education"
   },
-  "version": "0.5.5",
+  "version": "0.7.12",
+  "license": {
+    "spdx": "UNLICENSED",
+    "note": "Proprietary. Distributed only as part of the CogSeed product."
+  },
   "compatible_cogseed": ">=1.0.0",
   "audience_roles": [
     "student",
-    "teacher"
+    "teacher",
+    "admin"
   ],
   "skill_roots": [
     "skills"
@@ -26,6 +30,7 @@
       "min_version": "三端分离 v2.0 (a8d694c)"
     },
     "models": [
+      "deepseek-v4-flash",
       "deepseek-chat"
     ],
     "external": [
@@ -35,40 +40,91 @@
   },
   "permissions": {
     "network": [
-      "<EDUSEED_SERVER_URL>",
-      "open.feishu.cn",
-      "api.github.com"
+      "<EDUSEED_SERVER_URL>"
     ],
     "files": {
       "read": [
-        "<学生项目目录，由用户指定>"
+        "<学生项目目录，由用户指定>/**"
       ],
       "write": [
-        "<学生项目目录，由用户指定>/挑战*_材料/**",
-        "<学生项目目录，由用户指定>/挑战*_正文/**",
-        "<学生项目目录，由用户指定>/挑战*_完整资料/**"
+        "<学生项目目录，由用户指定>/challenge-*/**",
+        "<学生项目目录，由用户指定>/*_完整资料/**",
+        "<学生项目目录，由用户指定>/*_材料/**",
+        "<学生项目目录，由用户指定>/*_正文/**"
       ]
     }
   },
-  "license": {
-    "model": "per-class-paid",
-    "unit": "student-seat",
-    "terms": "按班级学生席位数授权；安装不授权，激活才计数；换班/新增班级需新增授权。"
-  },
   "lifecycle": {
-    "status": "draft",
+    "status": "tested",
     "registry": "eduseed-course-registry",
-    "stages": "Draft -> Tested -> Approved for Pilot -> Published -> Deprecated -> Archived"
+    "stages": "Draft -> Tested -> Approved for Pilot -> Published -> Deprecated -> Archived",
+    "removable": false,
+    "disableable": false
   },
   "support": {
     "owner": "EduSeed 平台团队",
-    "known_issues": "见 docs/troubleshooting.md（常见报错与处置）",
+    "known_issues": "见 README.md 第 8 节",
     "feedback_channel": "任务工单 COGSEED-*"
+  },
+  "command_policy": {
+    "version": 1,
+    "confirm": "required",
+    "write_commands": [
+      {
+        "name": "submit-project",
+        "when": "always",
+      "role": "student"
+      },
+      {
+        "name": "submit-and-track",
+        "when": "always",
+      "role": "student"
+      },
+      {
+        "name": "submit-review",
+        "when": "always",
+      "role": "both"
+      },
+      {
+        "name": "notify",
+        "when": "always",
+      "role": "both"
+      },
+      {
+        "name": "publish-challenge",
+        "when": "always",
+      "role": "teacher"
+      },
+      {
+        "name": "publish-from-draft",
+        "when": "always",
+      "role": "teacher"
+      },
+      {
+        "name": "claim-challenge",
+        "when": "always",
+      "role": "student"
+      },
+      {
+        "name": "agent-send",
+        "when": "always",
+      "role": "both"
+      },
+      {
+        "name": "class-add-members",
+        "when": "apply",
+      "role": "teacher"
+      },
+      {
+        "name": "seat-grant",
+        "when": "apply",
+      "role": "teacher"
+      }
+    ]
   },
   "ui": {
     "entry": "ui/confirm.html",
     "commands": [
-      "license-check",
       "health",
       "plugin-version",
       "list-challenges",
@@ -86,8 +142,25 @@
       "submit-project",
       "check-deliverables",
       "publish-challenge",
-      "submit-review"
-    ]
+      "submit-review",
+      "recommend-challenges",
+      "claim-challenge",
+      "draft-challenge",
+      "quality-check",
+      "get-my-binding",
+      "class-list",
+      "class-roster",
+      "student-search",
+      "seat-summary",
+      "class-add-members",
+      "seat-grant",
+      "admin-overview",
+      "org-list",
+      "platform-stats",
+      "audit-search",
+      "export-dashboard"
+    ],
+    "tagline": "一次授权，解锁教育的另一种形态"
   },
   "owner": "EduSeed 平台团队"
 }

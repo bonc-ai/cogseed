@@ -808,6 +808,39 @@ export async function readCreatorPresetVersion(
   return withCreatorStoreLock(userId, () => readPresetVersionInternal(userId, presetId, version));
 }
 
+export type CreatorPresetVersionInspection =
+  | { state: 'found'; manifest: CreatorPresetManifestV1 }
+  | { state: 'absent' }
+  | { state: 'recovery_pending' }
+  | { state: 'unreadable' };
+
+/**
+ * Read-only inspection used by admission projections. It never replays or
+ * compacts the operation journal: a pending journal is reported as
+ * `recovery_pending` and left for the normal store flow to recover. Does not
+ * take the store lock (a display read must not block or mutate recovery).
+ */
+export async function inspectCreatorPresetVersion(
+  userId: string,
+  presetId: string,
+  version: string,
+): Promise<CreatorPresetVersionInspection> {
+  assertCreatorUser(userId);
+  assertIdentifier(presetId, 'preset_id');
+  assertIdentifier(version, 'version');
+  try {
+    if ((await pendingOperations(userId)).length > 0) return { state: 'recovery_pending' };
+  } catch {
+    return { state: 'unreadable' };
+  }
+  try {
+    const manifest = await readPresetVersionInternal(userId, presetId, version);
+    return manifest ? { state: 'found', manifest } : { state: 'absent' };
+  } catch {
+    return { state: 'unreadable' };
+  }
+}
+
 export async function readCreatorPresetState(userId: string, presetId: string): Promise<CreatorPresetState> {
   assertCreatorUser(userId);
   assertIdentifier(presetId, 'preset_id');

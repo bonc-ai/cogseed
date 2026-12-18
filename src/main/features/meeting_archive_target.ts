@@ -160,6 +160,8 @@ export async function resolveArchiveTarget(
   input: {
     docKey: string;
     conversationId?: string;
+    /** Already bound by the host. Caller verifies the binding before committing. */
+    publicationSpaceId?: string | null;
     explicitLibrary?: string | null;
   },
 ): Promise<Result<{ target: ArchiveTarget }>> {
@@ -199,8 +201,8 @@ export async function resolveArchiveTarget(
   }
 
   // ── 优先级 2：会话的空间归属 ────────────────────────────────────────────
-  let spaceId = '';
-  if (input.conversationId) {
+  let spaceId = input.publicationSpaceId ?? '';
+  if (input.publicationSpaceId === undefined && input.conversationId) {
     try {
       const conv = await chats.getConversation(uid, input.conversationId);
       const sid = (conv as { space_id?: string } | null)?.space_id;

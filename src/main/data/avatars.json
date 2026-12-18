@@ -280,6 +280,162 @@
       "label": "Compare",
       "description": "Side-by-side comparison or benchmarking",
       "svg": "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M16 3h5v5\"/><path d=\"M8 21H3v-5\"/><path d=\"M21 3l-7 7\"/><path d=\"M3 21l7-7\"/></svg>"
+    },
+    {
+      "id": "squirrel-classic",
+      "label": "Squirrel · Classic",
+      "description": "Selectable squirrel assistant portrait: classic",
+      "svg": "",
+      "imageUrl": "../resources/avatars/squirrel-classic.webp",
+      "assistant_portrait": true
+    },
+    {
+      "id": "squirrel-round-glasses",
+      "label": "Squirrel · Round glasses",
+      "description": "Selectable squirrel assistant portrait: round-glasses",
+      "svg": "",
+      "imageUrl": "../resources/avatars/squirrel-round-glasses.webp",
+      "assistant_portrait": true
+    },
+    {
+      "id": "squirrel-headset",
+      "label": "Squirrel · Headset",
+      "description": "Selectable squirrel assistant portrait: headset",
+      "svg": "",
+      "imageUrl": "../resources/avatars/squirrel-headset.webp",
+      "assistant_portrait": true
+    },
+    {
+      "id": "squirrel-magnifier",
+      "label": "Squirrel · Magnifier",
+      "description": "Selectable squirrel assistant portrait: magnifier",
+      "svg": "",
+      "imageUrl": "../resources/avatars/squirrel-magnifier.webp",
+      "assistant_portrait": true
+    },
+    {
+      "id": "squirrel-goggles",
+      "label": "Squirrel · Goggles",
+      "description": "Selectable squirrel assistant portrait: goggles",
+      "svg": "",
+      "imageUrl": "../resources/avatars/squirrel-goggles.webp",
+      "assistant_portrait": true
+    },
+    {
+      "id": "squirrel-graduation-cap",
+      "label": "Squirrel · Graduation cap",
+      "description": "Selectable squirrel assistant portrait: graduation-cap",
+      "svg": "",
+      "imageUrl": "../resources/avatars/squirrel-graduation-cap.webp",
+      "assistant_portrait": true
+    },
+    {
+      "id": "squirrel-beret",
+      "label": "Squirrel · Beret",
+      "description": "Selectable squirrel assistant portrait: beret",
+      "svg": "",
+      "imageUrl": "../resources/avatars/squirrel-beret.webp",
+      "assistant_portrait": true
+    },
+    {
+      "id": "squirrel-safety-helmet",
+      "label": "Squirrel · Safety helmet",
+      "description": "Selectable squirrel assistant portrait: safety-helmet",
+      "svg": "",
+      "imageUrl": "../resources/avatars/squirrel-safety-helmet.webp",
+      "assistant_portrait": true
+    },
+    {
+      "id": "squirrel-detective-cap",
+      "label": "Squirrel · Detective cap",
+      "description": "Selectable squirrel assistant portrait: detective-cap",
+      "svg": "",
+      "imageUrl": "../resources/avatars/squirrel-detective-cap.webp",
+      "assistant_portrait": true
+    },
+    {
+      "id": "squirrel-leaf-sprout",
+      "label": "Squirrel · Leaf sprout",
+      "description": "Selectable squirrel assistant portrait: leaf-sprout",
+      "svg": "",
+      "imageUrl": "../resources/avatars/squirrel-leaf-sprout.webp",
+      "assistant_portrait": true
+    },
+    {
+      "id": "squirrel-bandana",
+      "label": "Squirrel · Bandana",
+      "description": "Selectable squirrel assistant portrait: bandana",
+      "svg": "",
+      "imageUrl": "../resources/avatars/squirrel-bandana.webp",
+      "assistant_portrait": true
+    },
+    {
+      "id": "squirrel-wink-wave",
+      "label": "Squirrel · Wink and wave",
+      "description": "Selectable squirrel assistant portrait: wink-wave",
+      "svg": "",
+      "imageUrl": "../resources/avatars/squirrel-wink-wave.webp",
+      "assistant_portrait": true
+    },
+    {
+      "id": "external-codex",
+      "label": "Codex",
+      "description": "Original mechanical companion for Codex: square face and single-sided headset",
+      "svg": "",
+      "imageUrl": "../resources/avatars/external-original/codex.webp",
+      "external_cli": "codex",
+      "source_type": "original-ai-generated",
+      "source_file": "src/resources/avatars/external-original/provenance.json"
+    },
+    {
+      "id": "external-claude",
+      "label": "Claude Code",
+      "description": "Original mechanical companion for Claude Code: round face and folded page",
+      "svg": "",
+      "imageUrl": "../resources/avatars/external-original/claude.webp",
+      "external_cli": "claude",
+      "source_type": "original-ai-generated",
+      "source_file": "src/resources/avatars/external-original/provenance.json"
+    },
+    {
+      "id": "external-hermes",
+      "label": "Hermes",
+      "description": "Original mechanical companion for Hermes: oval face, twin receivers and short antenna",
+      "svg": "",
+      "imageUrl": "../resources/avatars/external-original/hermes.webp",
+      "external_cli": "hermes",
+      "source_type": "original-ai-generated",
+      "source_file": "src/resources/avatars/external-original/provenance.json"
+    },
+    {
+      "id": "external-openclaw",
+      "label": "OpenClaw",
+      "description": "Original mechanical companion for OpenClaw: hexagonal face and short mechanical arms",
+      "svg": "",
+      "imageUrl": "../resources/avatars/external-original/openclaw.webp",
+      "external_cli": "openclaw",
+      "source_type": "original-ai-generated",
+      "source_file": "src/resources/avatars/external-original/provenance.json"
+    },
+    {
+      "id": "external-opencode",
+      "label": "OpenCode",
+      "description": "Original mechanical companion for OpenCode: tall capsule face, vertical visor and folding tool arm",
+      "svg": "",
+      "imageUrl": "../resources/avatars/external-original/opencode.webp",
+      "external_cli": "opencode",
+      "source_type": "original-ai-generated",
+      "source_file": "src/resources/avatars/external-original/provenance.json"
+    },
+    {
+      "id": "external-workbuddy",
+      "label": "WorkBuddy",
+      "description": "Original mechanical companion for WorkBuddy: flattened round face, wide visor and chest clipboard",
+      "svg": "",
+      "imageUrl": "../resources/avatars/external-original/workbuddy.webp",
+      "external_cli": "workbuddy",
+      "source_type": "original-ai-generated",
+      "source_file": "src/resources/avatars/external-original/provenance.json"
     }
   ],
   "colors": [
@@ -385,5 +541,19 @@
       "bg": "#34d399",
       "fg": "#065f46"
     }
+  ],
+  "assistant_defaults": [
+    "squirrel-classic",
+    "squirrel-round-glasses",
+    "squirrel-headset",
+    "squirrel-magnifier",
+    "squirrel-goggles",
+    "squirrel-graduation-cap",
+    "squirrel-beret",
+    "squirrel-safety-helmet",
+    "squirrel-detective-cap",
+    "squirrel-leaf-sprout",
+    "squirrel-bandana",
+    "squirrel-wink-wave"
   ]
 }

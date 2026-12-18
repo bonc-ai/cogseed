@@ -25,10 +25,13 @@
  * a bundled scanner. Nothing here interprets a verdict, and an unparseable
  * response becomes `unknown` — never `pass`.
  */
+import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
 import { createLogger } from '../../logger';
+import { verifyScannerIntegrity } from '../scanner_trust';
+import { enginePath, gateScript, guardrailRoot } from './guardrail-paths';
 
 const log = createLogger('scan-orchestrator');
 
@@ -41,6 +44,131 @@ const log = createLogger('scan-orchestrator');
  * being checked.
  */
 export const SENTRY_SKILL_ID = 'skill-sentry';
+
+/**
+ * Whether the bundled scanner may run at all.
+ *
+ * `gate_tampered` and `engine_tampered` are separate because the remedy differs:
+ * the gate owns the threshold, the engine owns the rules. Both are refusals, not
+ * warnings: a verdict produced by bytes nobody verified is not a weaker verdict,
+ * it is an unknown one.
+ */
+export type ActiveScannerVerification =
+  | { ok: true; root: string; gate: string }
+  | { ok: false; reason: 'gate_tampered' | 'gate_unpinned'
+      | 'engine_tampered' | 'engine_unpinned' | 'engine_unreadable' };
+
+interface VerificationCache {
+  root: string;
+  gateMtimeMs: number;
+  gateSize: number;
+  result: ActiveScannerVerification;
+}
+
+/**
+ * Process-level cache.
+ *
+ * A packaged app's `resources/` is immutable at runtime, so the tree walk is a
+ * once-per-process cost rather than a per-scan one. The gate's mtime and size are
+ * part of the key so a test (or a deployment that swaps the bundle before the
+ * first scan) cannot inherit a verdict about different bytes.
+ *
+ * Residual, stated: a modification to the engine tree after the first scan is
+ * not re-detected in the same process. Closing that would mean hashing 2 MB on
+ * every install; a process restart is the boundary this design chooses.
+ */
+let _verificationCache: VerificationCache | null = null;
+
+/** Test seam: force the next call to re-read the tree. */
+export function _resetActiveScannerVerificationForTest(): void {
+  _verificationCache = null;
+}
+
+/**
+ * Verify the bytes that can change an admission verdict.
+ *
+ * The gate pin is a raw SHA-256 of `scan_gate.py`, stored beside it. The engine
+ * pin is the existing whole-tree hash. An unreadable gate is reported as
+ * `gate_tampered` rather than a separate state: from the caller's point of view
+ * the bytes that were supposed to be there could not be shown to be there.
+ */
+export function verifyActiveScanner(): ActiveScannerVerification {
+  const root = guardrailRoot();
+  const gate = gateScript();
+
+  let gateStat: fs.Stats;
+  try {
+    gateStat = fs.statSync(gate);
+  } catch {
+    return { ok: false, reason: 'gate_tampered' };
+  }
+
+  if (_verificationCache
+    && _verificationCache.root === root
+    && _verificationCache.gateMtimeMs === gateStat.mtimeMs
+    && _verificationCache.gateSize === gateStat.size) {
+    return _verificationCache.result;
+  }
+
+  const result = _verifyActiveScanner(root, gate);
+  _verificationCache = {
+    root,
+    gateMtimeMs: gateStat.mtimeMs,
+    gateSize: gateStat.size,
+    result,
+  };
+  return result;
+}
+
+function _verifyActiveScanner(guardrailDir: string, gate: string): ActiveScannerVerification {
+  let expected = '';
+  try {
+    expected = fs.readFileSync(path.join(guardrailDir, 'scan_gate.INTEGRITY'), 'utf8').trim();
+  } catch {
+    return { ok: false, reason: 'gate_unpinned' };
+  }
+  if (!expected) return { ok: false, reason: 'gate_unpinned' };
+
+  let actual = '';
+  try {
+    actual = crypto.createHash('sha256').update(fs.readFileSync(gate)).digest('hex');
+  } catch {
+    return { ok: false, reason: 'gate_tampered' };
+  }
+  if (actual !== expected) return { ok: false, reason: 'gate_tampered' };
+
+  // `runGate` passes this value as the engine directory to `scan_gate.py`, so it
+  // must be the `skill-sentry` root, not the guardrail bundle's parent. The two
+  // differ by exactly one path segment and the gate reports `unknown` when given
+  // the wrong one.
+  const engineRoot = enginePath();
+  const { status } = verifyScannerIntegrity(engineRoot);
+  switch (status) {
+    case 'verified':
+      return { ok: true, root: engineRoot, gate };
+    case 'tampered':
+      return { ok: false, reason: 'engine_tampered' };
+    case 'unpinned':
+      return { ok: false, reason: 'engine_unpinned' };
+    case 'unreadable':
+      return { ok: false, reason: 'engine_unreadable' };
+  }
+}
+
+/**
+ * Warn at most once per key.
+ *
+ * Resolution runs on every install, and both warnings below describe a property
+ * of the deployment rather than of this scan — repeating them would bury the
+ * one line that matters.
+ */
+const _warnedOnce = new Set<string>();
+
+function _warnOnce(key: string, message: string, meta: Record<string, unknown>): void {
+  if (_warnedOnce.has(key)) return;
+  _warnedOnce.add(key);
+  log.warn(message, meta);
+}
 
 /**
  * Where an externally-installed scanner can live, in resolution order.
@@ -108,10 +236,35 @@ export function activeUidOrNull(): string | null {
  * rather than on the directory or on `SKILL.md`. A skill package that is present
  * but missing the engine cannot perform a scan, and treating it as available
  * would produce `unknown` on every install with no indication why.
+ *
+ * INTEGRITY IS CHECKED HERE, NOT ONLY WHEN THE SCANNER LOADS AS A SKILL
+ * `scanner_trust` already refuses a tampered scanner *skill*; this was the other
+ * door. The engine resolved here is spawned, and its gate decides `pass` or
+ * `blocked` for every later install, so a tree whose bytes differ from its pin
+ * must not become the system's judge. `tampered` therefore disqualifies a
+ * candidate and resolution continues down the list.
+ *
+ * `unpinned` and `unreadable` do NOT disqualify, matching
+ * `scannerTrustedForLoad`: refusing an unverifiable engine turns one missing pin
+ * into a total loss of scanning, and an operator-installed engine legitimately
+ * has no pin shipped with the app. The distinction is logged once per root so
+ * "which scanner produced this verdict" stays answerable in an audit.
  */
 export function findExternalScannerEngine(uid: string | null = activeUidOrNull()): string | null {
   for (const root of candidateRoots(uid)) {
-    if (fs.existsSync(path.join(root, 'sandbox', 'agent_gate.py'))) return root;
+    if (!fs.existsSync(path.join(root, 'sandbox', 'agent_gate.py'))) continue;
+    const { status } = verifyScannerIntegrity(root);
+    if (status === 'tampered') {
+      log.warn('external scanner refused: tree hash does not match its pin', { engineRoot: root });
+      continue;
+    }
+    if (status !== 'verified') {
+      _warnOnce(`unverified:${root}`, 'external scanner used without a pinned tree hash', {
+        engineRoot: root,
+        status,
+      });
+    }
+    return root;
   }
   return null;
 }
@@ -119,25 +272,33 @@ export function findExternalScannerEngine(uid: string | null = activeUidOrNull()
 /**
  * The gate script to drive an external engine with.
  *
- * Prefers one shipped alongside the engine, so a separately-maintained scanner
- * package can evolve its own decision script. Otherwise falls back to the
- * repository's own copy — open source, containing no rules, it reads the
- * engine's report and
- * applies the documented thresholds.
+ * ORDER IS THE WHOLE POINT: the app's own copy wins.
  *
- * The fallback is resolved from the source tree rather than from the (possibly
- * emptied) bundled guardrail root: on a build that omits the scanner, that root
- * is exactly where `scan_gate.py` is NOT, so using it would find an engine and
- * then refuse to drive it.
+ * `scan_gate.py` is the file that turns a report into `pass` / `restricted` /
+ * `blocked`, and it ships with the app (rule-free — it only reads the engine's
+ * report and applies the documented thresholds). A package-supplied gate is a
+ * package-supplied threshold, i.e. the component being trusted chosen by
+ * whatever is being checked — the exact inversion `scanner_trust` exists to
+ * prevent, and this function used to prefer it.
+ *
+ * A package's own gate is still honoured when no other copy exists, because a
+ * distribution may drop the bundled guardrail tree entirely. That case is
+ * logged: the verdict is then produced by a script the audited package brought
+ * with it, which is weaker evidence and must be identifiable afterwards.
  */
 export function resolveExternalGateScript(engineRoot: string, bundledGate: string): string | null {
+  if (fs.existsSync(bundledGate)) return bundledGate;
   for (const candidate of [
-    path.join(engineRoot, 'scan_gate.py'),
     // Sibling of the engine: how a package that vendors both lays them out.
     path.join(path.dirname(engineRoot), 'scan_gate.py'),
-    bundledGate,
+    path.join(engineRoot, 'scan_gate.py'),
   ]) {
-    if (fs.existsSync(candidate)) return candidate;
+    if (!fs.existsSync(candidate)) continue;
+    _warnOnce(`package-gate:${candidate}`, 'using a gate script supplied by the scanned package', {
+      engineRoot,
+      gateScript: candidate,
+    });
+    return candidate;
   }
   return null;
 }

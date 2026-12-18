@@ -145,9 +145,11 @@ function loadExternalSelector() {
   };
   context.window = context;
   vm.createContext(context);
-  for (const module of ['ui-modal.js', 'local-agents.js', 'agents.js']) {
+  for (const module of ['ui-modal.js', 'avatar.js', 'local-agents.js', 'agents.js']) {
     vm.runInContext(fs.readFileSync(path.join(rendererRoot, 'modules', module), 'utf8'), context, { filename: module });
   }
+  context.fixtureAvatarCatalog = JSON.parse(fs.readFileSync(path.join(rendererRoot, '../main/data/avatars.json'), 'utf8'));
+  vm.runInContext('AVATAR_ICONS=fixtureAvatarCatalog.icons;AVATAR_COLORS=fixtureAvatarCatalog.colors', context);
   // Observe completion without replacing the production mount behavior.
   const mount = context.mountExternalCliSelect;
   context.mountExternalCliSelect = (...args: unknown[]) => {
@@ -192,6 +194,17 @@ const healthyExternalPanel = {
 describe('external selector cancel and discovery recovery', () => {
   beforeEach(() => { vi.useFakeTimers(); });
   afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); });
+
+  it('blocks already-bound CLIs while leaving other installed CLIs selectable', async () => {
+    const h = loadExternalSelector();
+    h.open();
+    h.discoveries[0].resolve({ ...healthyExternalPanel, bound: { codex: ['ExistingCodex'] } });
+    await h.settle();
+    expect(h.cards.innerHTML).toMatch(/aria-disabled="true"[^>]*data-ext-cli="codex"/);
+    expect(h.select('codex')).toBeNull();
+    expect(h.select('claude')).toBe('claude');
+    h.cancel();
+  });
 
   it('renders selectable healthy CLI cards after cancel and reopen during a deferred scan', async () => {
     const h = loadExternalSelector();
@@ -269,9 +282,9 @@ describe('external-agent unavailable status copy', () => {
     });
   });
 
-  it('exposes the stable external-agent product contract (eight CLIs, incl. opencode, dsh and zcode)', () => {
+  it('exposes the stable external-agent product contract (six CLIs, incl. opencode)', () => {
     const { externalTypes } = loadStatusHint();
-    expect(externalTypes()).toEqual(['claude', 'codex', 'openclaw', 'opencode', 'hermes', 'workbuddy', 'dsh', 'zcode']);
+    expect(externalTypes()).toEqual(['claude', 'codex', 'openclaw', 'opencode', 'hermes', 'workbuddy']);
   });
 
   it('ships the three recovery messages in every renderer locale', () => {
@@ -298,7 +311,7 @@ describe('external-agent unavailable status copy', () => {
 
     expect(source).toContain('role="radio"');
     expect(source).toContain('aria-label="${escapeHtml(ariaLabel)}"');
-    expect(source).toContain("card.type === focusableType ? '0' : '-1'");
+    expect(source).toContain("selectable && card.type === focusableType ? '0' : '-1'");
     for (const key of ['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End']) {
       expect(source).toContain(`'${key}'`);
     }

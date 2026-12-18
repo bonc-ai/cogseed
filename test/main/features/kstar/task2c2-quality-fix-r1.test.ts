@@ -59,7 +59,7 @@ describe('Task2C2 QUALITY Q1 confirmation retention', () => {
 describe('Task2C2 QUALITY Q3 invocation reads', () => {
   it('reads each ontology stream once per invocation while retaining exact turn/version/start/cutoff/query constraints', async () => {
     const t0 = Date.now(); vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(t0);
-    const receipts = await import('../../../../src/main/features/cognition/ontology/query-receipt');
+    const receipts = await import('../../../../src/main/features/cognition/ontology-shared/query-receipt');
     const ref = (recordId: string, recordVersion = 1) => [{ moduleId: 'mod-a', recordId, recordVersion, kind: 'rule' as const, sourceKind: 'user' as const }];
     await receipts.recordOntologyQueryReadReceipt(uid, 'turn-a', ref('before-start'));
     vi.setSystemTime(t0 + 1000); const ep = await group();
@@ -86,7 +86,7 @@ describe('Task2C2 QUALITY Q3 invocation reads', () => {
     expect(count('ontology-query-receipts')).toBe(1); expect(count('ontology-query-attempts')).toBe(1);
   });
   it('keeps execution and missing-version boundaries independent when reusing a receipt collection', async () => {
-    const receipts = await import('../../../../src/main/features/cognition/ontology/query-receipt');
+    const receipts = await import('../../../../src/main/features/cognition/ontology-shared/query-receipt');
     for (const [task, execution, version] of [['task-a', 'exec-old', 1], ['task-a', undefined, 2], ['task-a', 'exec-own', 3], ['task-b', 'exec-own', 4]] as const) {
       await receipts.recordOntologyQueryReadReceipt(uid, task, [{ moduleId: 'mod-a', recordId: 'rule-a', recordVersion: version, kind: 'rule', sourceKind: 'user' }], execution);
     }

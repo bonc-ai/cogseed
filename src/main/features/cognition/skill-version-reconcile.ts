@@ -7,7 +7,7 @@ import { createLogger } from '../../logger';
 import { getCustomSkillForUser, listCognitionSkillsForUser } from '../skills';
 import { captureSkillTree } from '../skills/snapshot-service';
 import { applySkillTreeVersion } from '../skills/version-mutation-service';
-import { appendFullSkillVersion, readCurrentSkillVersionForUser } from '../skills/version-store';
+import { readCurrentSkillVersionForUser } from '../skills/version-store';
 
 const log = createLogger('skills.reconcile');
 
@@ -42,32 +42,4 @@ export async function reconcileCognitionSkillVersions(userId: string): Promise<A
     }
   }
   return captured;
-}
-
-/** 只给从未进过版本账本的认知技能补一条基线快照；不改技能正文，也不重复补。 */
-export async function ensureCognitionSkillVersionBaselines(userId: string): Promise<Array<{ skillId: string; version: string }>> {
-  const skills = await listCognitionSkillsForUser(userId);
-  const created: Array<{ skillId: string; version: string }> = [];
-  for (const skill of skills) {
-    try {
-      const current = await readCurrentSkillVersionForUser(userId, skill.id);
-      if (current.version) continue;
-      const installed = await getCustomSkillForUser(userId, skill.id);
-      if (!installed?.dir) continue;
-      const live = await captureSkillTree(installed.dir);
-      const record = await appendFullSkillVersion(userId, skill.id, {
-        operation: 'migration',
-        files: live.files,
-        note: 'Baseline snapshot (previously unversioned)',
-        source: { kind: 'migration' },
-        security: { outcome: 'unknown', findingCount: 0 },
-        expectedCurrentRevisionId: null,
-      });
-      created.push({ skillId: skill.id, version: record.version });
-      log.info('skill version baseline created', { userId, skillId: skill.id, version: record.version });
-    } catch (error) {
-      log.warn('skill version baseline skipped', { userId, skillId: skill.id, error: (error as Error).message });
-    }
-  }
-  return created;
 }

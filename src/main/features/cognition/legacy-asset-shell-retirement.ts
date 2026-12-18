@@ -8,16 +8,16 @@ import { userCloudRoot, userLocalRoot } from '../../paths';
 import { nowIso, safeId, writeTextAtomicSync } from '../../storage';
 import { loadCognitionStoreSync, editCognitionDocument } from '../cognition_kernel/store';
 import { withCognitionTransition } from '../cognition_bridge';
-import { commitOntologyCommand, readOntologyDocument } from './ontology/service';
 import {
   legacyAssetAliasFor,
   legacyAssetAliasFromRecord,
   legacyAssetAliasToAssetRecord,
   objectToAssetRecord,
+  ontologyRecordIdFromRefs,
   resolveKnowledgeTarget,
+  resolveOntologyRecordGuidance,
   type LegacyAssetAlias,
 } from './object-compat';
-import { ontologyRecordIdFromRefs, resolveOntologyRecordGuidance } from './ontology/record-guidance';
 import type { CognitionStoreDocument } from '../cognition_kernel/object-model';
 import type { RecallAbilityAssetRecord } from '../recall/candidate-service';
 
@@ -175,18 +175,8 @@ export async function retireLegacyAssetShells(
 
   try {
     if (conditions.length) {
-      const current = readOntologyDocument(uid);
-      await commitOntologyCommand(uid, {
-        commandId: `legacy-asset-shell-conditions-${stamp()}`,
-        expectedRevision: current.revision,
-        actions: conditions.map((row) => ({
-          intent: 'update',
-          recordId: row.recordId,
-          expectedVersion: row.expectedVersion,
-          patch: row.patch,
-          sourceLabel: '旧资产壳退役：条件归位',
-        })),
-      }, { kind: 'legacy', recordId: 'legacy-asset-shell-retirement', label: '旧资产壳退役' });
+      report.errors.push('legacy 6-table ontology condition backfill retired');
+      return report;
     }
     const doc = loadCognitionStoreSync(uid);
     const rebuilt = buildAliases(uid, doc);

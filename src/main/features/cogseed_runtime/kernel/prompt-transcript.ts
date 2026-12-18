@@ -18,7 +18,7 @@ export interface RuntimePromptBlockSnapshot {
   message: RuntimePromptMessage;
 }
 export interface RuntimePromptControl {
-  kind: 'budget' | 'confirmation' | 'empty_response_retry' | 'history_reset';
+  kind: 'budget' | 'confirmation' | 'empty_response_retry' | 'history_reset' | 'terminal_replan';
   version: 1;
 }
 export interface RuntimeHistorySourceCoordinate { rawIndex: number; sourceDigest: string }
@@ -34,7 +34,7 @@ export function promptRecordDigest(row: NativeRuntimeTurnRecord): string {
 }
 export function isRuntimePromptControl(control: unknown): control is RuntimePromptControl {
   const c = control as RuntimePromptControl | undefined;
-  return !!c && c.version === 1 && ['budget', 'confirmation', 'empty_response_retry', 'history_reset'].includes(c.kind);
+  return !!c && c.version === 1 && ['budget', 'confirmation', 'empty_response_retry', 'history_reset', 'terminal_replan'].includes(c.kind);
 }
 function roleFor(row: NativeRuntimeTurnRecord): RuntimePromptMessage['role'] | null {
   if (row.projection_control || row.type !== 'turn' || (row.role === 'tool' && !row.tool)) return null;

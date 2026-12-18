@@ -15,7 +15,7 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 
 // 广播会被打桩：这些用例只验证状态机，不验证渲染层。
 const broadcasts: Array<{ channel: string; payload: unknown }> = [];
-vi.mock('../../../../src/main/ipc', () => ({
+vi.mock('../../../../src/main/ipc/broadcast', () => ({
   broadcastToRenderer: (channel: string, payload: unknown) => {
     broadcasts.push({ channel, payload });
   },

@@ -7,10 +7,19 @@
  */
 
 import type { P3394Envelope } from './envelope';
+import type { ServicePeerPin, ServiceBotIdentity } from './service-identity';
+
+/** Transport-owned context; never copied from envelope extensions/metadata.
+ * local-bearer means loopback + the legacy token, NOT a verified account/BOT. */
+export type P3394ChannelAuthentication =
+  | { kind: 'local-bearer' }
+  | { kind: 'legacy-bearer' }
+  | { kind: 'unverified' }
+  | { kind: 'service-bot'; pin: ServicePeerPin; target: ServiceBotIdentity };
 
 export interface P3394ChannelDeliveryReceipt { channel_id: string; message_id: string; accepted: boolean }
 export interface P3394ChannelListenerResult { ok: boolean; error?: { message: string } }
-export type P3394ChannelListener = (envelope: P3394Envelope) => P3394ChannelListenerResult | void;
+export type P3394ChannelListener = (envelope: P3394Envelope, authentication?: P3394ChannelAuthentication) => P3394ChannelListenerResult | void | Promise<P3394ChannelListenerResult | void>;
 
 /** Adapter descriptor (SDK design §5.3): what this adapter IS and which
  *  semantics it preserves. Every installable adapter declares one. */

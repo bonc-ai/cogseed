@@ -48,7 +48,7 @@ function referencedKeys(): string[] {
         if (entry.name !== 'vendor') walk(full);
         continue;
       }
-      if (!entry.name.endsWith('.js')) continue;
+      if (!/\.(?:js|tsx?)$/.test(entry.name)) continue;
       const source = fs.readFileSync(full, 'utf8')
         // IPC 通道名（recall.assets.list 等）形如词条但不是取词点，先剔除。
         .replace(/api\.(?:call|soft)\(\s*['"][^'"]+['"]/g, 'api.call(/*stripped*/)')
@@ -62,6 +62,7 @@ function referencedKeys(): string[] {
     }
   };
   walk(path.join(root, 'src/renderer/modules'));
+  walk(path.join(root, 'src/renderer-next/src'));
   return [...keys].sort();
 }
 
@@ -76,6 +77,8 @@ describe('认知域词条覆盖', () => {
     // 认知资产前端重建（skills.js 瘦身）后取词点集中在 cognition-assets/
     // （T() 与数组常量），阈值按新分布校准。
     expect(keys.length).toBeGreaterThan(250);
+    expect(keys).toContain('cognition.skill_tab_usage');
+    expect(keys).toContain('cognition.ontmd_graph_incomplete');
     expect(keys).toContain('cognition.tab_control');
     expect(keys).toContain('cognition.tab_approval');
     expect(keys).toContain('cognition.candidate_retired_note');

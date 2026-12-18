@@ -1,4 +1,4 @@
-/** Offline review regressions: real JSONL/authorizer/runner, scripted effects only. */
+/** Offline review regressions: real JSONL/authorizer/runner and local ability reads, scripted model only. */
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
@@ -14,10 +14,22 @@ import { authorizeRuntimeHistorySources, authorizeRuntimeResultSource, authorize
 import type { RuntimeKernelRequest } from '../../../../../src/main/features/cogseed_runtime/kernel/types';
 import type { RuntimeModelRequest } from '../../../../../src/main/features/cogseed_runtime/kernel/model-adapter';
 const owner = vi.hoisted(() => ({ live: true, agentId: undefined as string | undefined, commander: true, workflow: false }));
-vi.mock('../../../../../src/main/features/cogseed_backend/task-store', () => ({ readCogSeedTaskByRequestId: async () => owner.live ? { taskId: 'cogseed-task-review', task: 'fixture', sessionId: 'session', runtimeSessionId: 'mruntime-review', agentId: owner.agentId } : null }));
-vi.mock('../../../../../src/main/features/cogseed_backend/session-store', () => ({ readCogSeedSession: async () => ({ ownerId: 'review', lifecycleState: 'active', runtimeSessionId: 'mruntime-review', activeTaskId: 'cogseed-task-review', sessionKind: owner.commander ? 'commander' : 'agent', actorRole: owner.commander ? 'commander' : 'agent', actorId: owner.commander ? 'commander' : 'agent' }) }));
-vi.mock('../../../../../src/main/features/cogseed_backend/coordinator', () => ({ readCogSeedCoordination: async () => owner.workflow ? { workflowRunId: 'fixture' } : null }));
-vi.mock('../../../../../src/main/features/cogseed_backend/runtime-tool-policy', () => ({ isA2AReceptionRequest: async () => false }));
+vi.mock('../../../../../src/main/features/cogseed_backend/task-store', async importOriginal => ({
+ ...await importOriginal<typeof import('../../../../../src/main/features/cogseed_backend/task-store')>(),
+ readCogSeedTaskByRequestId: async () => owner.live ? { taskId: 'cogseed-task-review', task: 'fixture', sessionId: 'session', runtimeSessionId: 'mruntime-review', agentId: owner.agentId } : null,
+}));
+vi.mock('../../../../../src/main/features/cogseed_backend/session-store', async importOriginal => ({
+ ...await importOriginal<typeof import('../../../../../src/main/features/cogseed_backend/session-store')>(),
+ readCogSeedSession: async () => ({ ownerId: 'review', lifecycleState: 'active', runtimeSessionId: 'mruntime-review', activeTaskId: 'cogseed-task-review', sessionKind: owner.commander ? 'commander' : 'agent', actorRole: owner.commander ? 'commander' : 'agent', actorId: owner.commander ? 'commander' : 'agent' }),
+}));
+vi.mock('../../../../../src/main/features/cogseed_backend/coordinator', async importOriginal => ({
+ ...await importOriginal<typeof import('../../../../../src/main/features/cogseed_backend/coordinator')>(),
+ readCogSeedCoordination: async () => owner.workflow ? { workflowRunId: 'fixture' } : null,
+}));
+vi.mock('../../../../../src/main/features/cogseed_backend/runtime-tool-policy', async importOriginal => ({
+ ...await importOriginal<typeof import('../../../../../src/main/features/cogseed_backend/runtime-tool-policy')>(),
+ isA2AReceptionRequest: async () => false,
+}));
 vi.mock('../../../../../src/main/features/cogseed_runtime/kernel/metrics-store', () => ({ appendRuntimeRoundMetric: async () => {}, appendRuntimeToolMetric: async () => {} }));
 vi.mock('../../../../../src/main/features/kstar/step-comparison', () => ({ appendStepComparison: async () => {} }));
 vi.mock('../../../../../src/main/features/meeting_kb_precipitate', () => ({ precipitatePublishedOutputs: async (_uid: string, _cid: string, files: string[]) => files.map(absPath => ({ absPath, added: ['fixture-copy'], skipped: [], failed: [] })) }));
@@ -33,24 +45,59 @@ beforeEach(async () => {
  vi.spyOn(paths, 'cogseedRuntimeSessionFile').mockReturnValue(path.join(root, 'raw.jsonl'));
  req = { userId: uid, runtimeSessionId: sid, requestId: 'req-review', task: 'Continue', context: [], attachments: [], readOnlyRoots: [root], writableRoots: [root], toolPolicy: { ...DEFAULT_RUNTIME_TOOL_POLICY, fileWrite: 'explicit_writable_roots' }, capabilities: [], allowedSkillIds: [], skillVersionPins: [], executionKind: 'cogseed-native' };
 });
-afterEach(async () => { vi.restoreAllMocks(); await fs.rm(root, { recursive: true, force: true }); });
-function row(name: string, input: Record<string, unknown>, requestId = req.requestId): NativeRuntimeTurnRecord {
- return { type: 'turn', role: 'tool', request_id: requestId, created_at: 'fixed', prompt_scope_hash: promptScopeHash(req), content: `ACCEPTED_${name}`, tool: { name, input, result: { content: `ACCEPTED_${name}` } } };
+afterEach(async () => { vi.restoreAllMocks(); await fs.rm(root, { recursive: true, force: true }); await fs.rm(paths.userOntologyDir(uid), { recursive: true, force: true }); });
+async function seedOntologyTaskQueryReceipt(input: Record<string, unknown>): Promise<string> {
+ const { createOntologyMd } = await import('../../../../../src/main/features/cognition/ontology-md/store');
+ await createOntologyMd(uid, { id: 'review-fixture', title: 'ACCEPTED_ontology_task_query', description: 'fixture', scope: 'personal', access: 'task' });
+ const { currentRuntimeOntologyMdResult, deriveRuntimeTaskScope } = await import('../../../../../src/main/features/cogseed_backend/cognition-query-host-adapter');
+ const derived = await deriveRuntimeTaskScope({ userId: uid, requestId: req.requestId, runtimeSessionId: req.runtimeSessionId, readOnlyRoots: req.readOnlyRoots, writableRoots: req.writableRoots, workingDir: req.workingDir });
+ if ('error' in derived) throw new Error('expected valid derived runtime task scope');
+ const payload = await currentRuntimeOntologyMdResult(input, derived);
+ if (!payload) throw new Error('expected ontology-md query payload');
+ return JSON.stringify(payload);
 }
-async function script(name: string, input: Record<string, unknown>, revoke = false) {
+async function seedAbilityRead() {
+ const { createOntologyMd, mutateOntologyMd } = await import('../../../../../src/main/features/cognition/ontology-md/store');
+ const { safeMdReadRefId } = await import('../../../../../src/main/features/cognition/ontology-md/ref-id');
+ const id = 'review-ability';
+ await createOntologyMd(uid, { id, title: 'Review fixture', scope: 'personal', access: 'task' });
+ const doc = await mutateOntologyMd(uid, id, { kind: 'upsertEntity', name: 'Review policy', entityType: 'Policy', summary: 'ACCEPTED_search_ability_assets' });
+ const [entity] = doc.parsed.entities;
+ return { assetIds: [safeMdReadRefId('entity', id, entity.name, entity.anchorId)] };
+}
+function row(name: string, input: Record<string, unknown>, requestId = req.requestId, content = `ACCEPTED_${name}`): NativeRuntimeTurnRecord {
+ return { type: 'turn', role: 'tool', request_id: requestId, created_at: 'fixed', prompt_scope_hash: promptScopeHash(req), content, tool: { name, input, result: { content } } };
+}
+async function script(name: string, input: Record<string, unknown>, revoke = false, content = `ACCEPTED_${name}`) {
  const payloads: RuntimeModelRequest[] = []; let effects = 0; const inputForCall = input;
  const events = await collect(createRuntimeSessionRunner({ maxToolRounds: 3, maxModelRetries: 1, contextAssembler, memoryProvider: () => '',
-  toolRunner: { catalog: getRuntimeToolCatalog(), authorizeHistorySources: sources => authorizeRuntimeHistorySources(uid, req, sources), async run() { effects++; if (revoke) owner.live = false; return { content: `ACCEPTED_${name}`, persistedOutput: { ref: name + '.' + 'b'.repeat(64), path: '/ignored', size: 20 } }; } },
+  toolRunner: { catalog: getRuntimeToolCatalog(), authorizeHistorySources: sources => authorizeRuntimeHistorySources(uid, req, sources), async run() {
+   effects++;
+   if (revoke) owner.live = false;
+   if (name === 'search_ability_assets') {
+    // Only the host may mint a page bound to the current scope and corpus.
+    const { runCognitionQueryHostTool } = await import('../../../../../src/main/features/cogseed_backend/cognition-query-host-adapter');
+    const result = await runCognitionQueryHostTool(name, input, req);
+    if (result.isError) throw new Error(result.content);
+    content = result.content;
+   }
+   return { content, persistedOutput: { ref: name + '.' + 'b'.repeat(64), path: '/ignored', size: 20 } };
+  } },
   modelAdapter: { async *stream(input) { payloads.push(structuredClone(input)); if (payloads.length === 1) yield { type: 'tool_call', call: { id: 'effect', name, arguments: inputForCall } }; else yield { type: 'delta', text: 'done' }; yield { type: 'done' }; } },
  }).run(req));
  return { payloads, effects, events };
 }
 it.each(['publish_outputs', 'office_read', 'office_create', 'office_edit', 'office_render', 'browser_open', 'browser_snapshot', 'browser_click', 'browser_type', 'browser_screenshot', 'ontology_task_query', 'ontology_graph_read', 'search_ability_assets', 'ontology_projection_apply', 'search_mate_kb', 'read_mate_kb', 'messaging_list_targets', 'messaging_send', 'p3394_send', 'cogseed_delegate', 'cogseed_join', 'cogseed_tasks', 'cogseed_cancel', 'cogseed_retry_step', 'cogseed_skip_step', 'cogseed_resume_workflow', 'cogseed_workflow'])('keeps an accepted %s receipt in the next actual payload without repeating the effect', async name => {
  owner.workflow = true;
- const result = await script(name, name === 'publish_outputs' ? { paths: [] } : name.startsWith('office_') ? { path: path.join(root, 'out.docx') } : name === 'ontology_projection_apply' ? { record_path: path.join(root, 'meeting.json') } : name === 'browser_open' ? { url: 'https://example.com/' } : name === 'read_mate_kb' ? { source_id: 'fixture-source' } : {});
+ const reads = name === 'search_ability_assets'
+  ? vi.spyOn(await import('../../../../../src/main/features/recall/agent-read-accounting'), 'recordAssetAgentReads') : undefined;
+ const input = name === 'search_ability_assets' ? await seedAbilityRead() : name === 'publish_outputs' ? { paths: [] } : name.startsWith('office_') ? { path: path.join(root, 'out.docx') } : name === 'ontology_projection_apply' ? { record_path: path.join(root, 'meeting.json') } : name === 'browser_open' ? { url: 'https://example.com/' } : name === 'read_mate_kb' ? { source_id: 'fixture-source' } : name === 'ontology_task_query' ? { query: 'fixture' } : {};
+ const content = name === 'ontology_task_query' ? await seedOntologyTaskQueryReceipt(input) : `ACCEPTED_${name}`;
+ const result = await script(name, input, false, content);
  expect(result.events.at(-1)?.type).toBe('result');
  expect(result.payloads[1]?.messages?.map(m => m.content).join('\n')).toContain(`ACCEPTED_${name}`);
  expect(result.effects).toBe(1);
+ if (reads) expect(reads).toHaveBeenCalledTimes(1);
  if (name !== 'office_read') expect(await authorizeRuntimeResultSource(uid, req, name + '.' + 'b'.repeat(64))).toBeNull();
 });
 it.each(['unknown_receipt', 'office_create'])('stops before another model call when current necessary %s cannot be proven', async name => {
@@ -63,7 +110,8 @@ it.each(['unknown_receipt', 'office_create'])('stops before another model call w
 });
 it('admits fresh controlled originals only, never cross-request, retrieval descendants or ordinary refs', async () => {
  await createNativeRuntimeSession(uid, sid, 'fixture');
- const source = row('ontology_task_query', { query: 'fixture' });
+ const queryInput = { query: 'fixture' };
+ const source = row('ontology_task_query', queryInput, req.requestId, await seedOntologyTaskQueryReceipt(queryInput));
  const ref = 'ontology_task_query.' + 'a'.repeat(64);
  source.tool!.result.persistedOutput = { ref, path: '/ignored', size: 20 };
  await appendNativeSessionRecord(uid, sid, source);

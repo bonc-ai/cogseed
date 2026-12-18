@@ -70,11 +70,6 @@ import {
 import { executionRunIdForRequest } from './execution-instance-service';
 import {
   admitLearningWrite,
-  confirmationMatches,
-  confirmationMismatchReasons,
-  type ContentIdentity,
-  type ConfirmationBinding,
-  type KnowledgeHome,
   type LearningReasonCode,
 } from './learning-admission';
 import type { KstarJsonRecord } from './types';
@@ -772,100 +767,6 @@ export async function submitFormationDraft(
       }
       return result;
     });
-}
-
-// ── Human-confirmed commit hand-off ──────────────────────────────────────
-
-export interface KnowledgeCommitRequest {
-  referenceId: string;
-  target: KnowledgeHome;
-  contentHash: string;
-  baseVersion: string;
-  evidencePolicyVersion: string;
-  confirmationId: string;
-}
-
-export interface CommitKnowledgeDraftInput {
-  referenceId: string;
-  /** The home that owns the authoritative write. */
-  target: KnowledgeHome;
-  /** The body identity the draft would write now. */
-  current: ContentIdentity;
-  /** The human confirmation of the exact body. */
-  confirmation?: { confirmationId: string; binding: ConfirmationBinding } | null;
-}
-
-export interface FormationCommitDeps {
-  /** The owning writer (ontology or skill revision transaction). */
-  commit?: (input: KnowledgeCommitRequest) => Promise<{ receiptRef?: string }>;
-}
-
-export interface FormationCommitResult {
-  status: 'committed' | 'pending' | 'rejected' | 'conflict' | 'failed';
-  receiptRef?: string;
-  reasons: FormationReasonCode[];
-}
-
-/**
- * Hand a confirmed draft to the knowledge-home writer.
- *
- * This function itself never writes permanent knowledge and never activates a
- * skill: it verifies the reference and the current human confirmation binding,
- * then delegates. A stale content hash/base version/evidence policy is
- * `rejected`, never silently re-confirmed. `committed` is returned only when
- * the writer returns a real receipt; without an injected writer the result is
- * `pending`.
- */
-export async function commitKnowledgeDraft(
-  userId: string,
-  input: CommitKnowledgeDraftInput,
-  deps: FormationCommitDeps = {},
-): Promise<FormationCommitResult> {
-  if (!input || (input.target !== 'ontology' && input.target !== 'skill')) {
-    return { status: 'failed', reasons: ['invalid_target'] };
-  }
-  const loaded = await loadFormationReference(userId, input.referenceId);
-  if (loaded.ok === false) return { status: 'failed', reasons: [loaded.reason] };
-  const reference = loaded.value.reference;
-
-  const confirmation = input.confirmation;
-  if (!confirmation || typeof confirmation.confirmationId !== 'string'
-    || confirmation.confirmationId.trim().length === 0 || !confirmation.binding) {
-    return { status: 'rejected', reasons: ['human_confirmation_missing'] };
-  }
-  if (!confirmationMatches(confirmation.binding, input.current)) {
-    return {
-      status: 'rejected',
-      reasons: confirmationMismatchReasons(confirmation.binding, input.current),
-    };
-  }
-  if (!deps.commit) {
-    return { status: 'pending', reasons: ['commit_trigger_unavailable'] };
-  }
-
-  let committed: { receiptRef?: string } | undefined;
-  try {
-    committed = await deps.commit({
-      referenceId: reference.referenceId,
-      target: input.target,
-      contentHash: input.current.contentHash,
-      baseVersion: input.current.baseVersion,
-      evidencePolicyVersion: input.current.evidencePolicyVersion,
-      confirmationId: confirmation.confirmationId.trim(),
-    });
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    log.warn('knowledge draft commit failed', { instanceId: reference.instanceId, error: message });
-    return /conflict/i.test(message)
-      ? { status: 'conflict', reasons: ['commit_conflict'] }
-      : { status: 'failed', reasons: ['commit_failed'] };
-  }
-  const receiptRef = committed && typeof committed.receiptRef === 'string' ? committed.receiptRef.trim() : '';
-  if (!receiptRef) {
-    // A writer that returns no receipt has not proven a commit. Never claim it.
-    return { status: 'failed', reasons: ['commit_receipt_missing'] };
-  }
-  return { status: 'committed', receiptRef, reasons: ['knowledge_committed'] };
 }
 
 // ── Run-terminal capture (P3 wiring) ─────────────────────────────────────

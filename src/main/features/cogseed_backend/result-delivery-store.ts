@@ -164,6 +164,17 @@ function validateInput(
   };
 }
 
+/** Read-only validation used by the isolated migration preview. It performs no
+ * filesystem writes and does not acquire the delivery mutation lock. */
+export function validatePendingResultDeliveryRecord(
+  userId: string,
+  executionId: string,
+  value: unknown,
+): CogSeedReadablePendingResultDelivery {
+  assertCogSeedUserId(userId);
+  return validateRecord(userId, assertExecutionId(executionId), value);
+}
+
 function isSameDelivery(
   prior: CogSeedReadablePendingResultDelivery,
   input: CogSeedPendingResultDeliveryInput,

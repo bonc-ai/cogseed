@@ -87,25 +87,8 @@
       return true;
     }
 
-    // 背景弹层不得继续拦截按键：上层又开了确认框时，Escape / Tab 归属于上层。
-    function isTopmostModal() {
-      if (typeof document.querySelectorAll !== 'function') return true;
-      const roots = Array.from(document.querySelectorAll('[data-ui-modal-root="true"]'));
-      const index = roots.indexOf(overlay);
-      if (index < 0) return true;
-      for (let i = index + 1; i < roots.length; i += 1) {
-        const node = roots[i];
-        if (!node || node.hidden) continue;
-        if (node.style && node.style.display === 'none') continue;
-        if (typeof node.getClientRects === 'function' && node.getClientRects().length === 0) continue;
-        return false;
-      }
-      return true;
-    }
-
     function onKeyDown(event) {
       if (event.isComposing || event.keyCode === 229) return;
-      if (!isTopmostModal()) return;
       // Cmd/Ctrl+K owns its overlay and Escape path while it is visible.
       if (searchIsOpen()) return;
       if (event.key === 'Escape') {
@@ -158,8 +141,7 @@
         : value.initialFocus;
       const fallback = initial || visibleFocusable(dialog)[0] || dialog;
       if (!dialog.hasAttribute('tabindex')) dialog.setAttribute('tabindex', '-1');
-      // 重绘后复用的业务弹层自己恢复焦点；再次 open 不应把焦点抢回初始控件。
-      if (value.focusOnOpen !== false) requestAnimationFrame(() => fallback.focus());
+      requestAnimationFrame(() => fallback.focus());
     }
 
     function close(reason, closeOptions) {
@@ -300,7 +282,7 @@
         if (dismissible) {
           event.preventDefault();
           event.stopImmediatePropagation();
-          close(null, 'escape');
+          if (!value.isDismissalLocked?.()) close(null, 'escape');
         }
         return;
       }
@@ -324,7 +306,7 @@
 
     function onClick(event) {
       const closeControl = event.target.closest('[data-ui-modal-close]');
-      if (closeControl && dismissible) {
+      if (closeControl && dismissible && !value.isDismissalLocked?.()) {
         close(null, 'close');
         return;
       }
@@ -333,7 +315,7 @@
         close(actionControl.dataset.uiModalAction, 'action');
         return;
       }
-      if (event.target === overlay && dismissible && dismissOnBackdrop) {
+      if (event.target === overlay && dismissible && dismissOnBackdrop && !value.isDismissalLocked?.()) {
         close(null, 'backdrop');
       }
     }
@@ -363,7 +345,8 @@
     if (!String(value.submitLabel || '').trim() || !String(value.busyLabel || '').trim()) {
       throw new TypeError('uiFormModal requires localized submitLabel and busyLabel');
     }
-    const modal = root.uiModal({ ...value, actions: [] });
+    let dismissalLocked = false;
+    const modal = root.uiModal({ ...value, actions: [], isDismissalLocked: () => dismissalLocked });
     const formId = `ui-form-modal-${++modalSequence}`;
     const body = modal.dialog.querySelector('.ui-modal__body');
     const footer = document.createElement('footer');
@@ -382,9 +365,18 @@
       disabledControls.forEach((disabled, control) => { control.disabled = disabled; });
       disabledControls.clear();
     }
-    function setBusy(next) {
+    // Only irreversible submissions opt into this lock. Draft requests and
+    // existing forms stay cancellable. Programmatic close still owns teardown.
+    function setBusy(next, { lockDismissal = false } = {}) {
       if (closed) return;
       busy = Boolean(next);
+      const lock = busy && lockDismissal;
+      if (dismissalLocked !== lock) {
+        dismissalLocked = lock;
+        for (const control of modal.dialog.querySelectorAll('[data-ui-modal-close], [data-ui-form-cancel]')) {
+          control.hidden = control.disabled = lock;
+        }
+      }
       if (busy) {
         for (const control of form.querySelectorAll('input, textarea, select, button')) {
           if (!disabledControls.has(control)) disabledControls.set(control, control.disabled);
@@ -441,7 +433,9 @@
       // footer action here so click and Enter both use browser form validation.
       submitButton.type = 'submit';
       submitButton.setAttribute('form', formId);
-      footer.querySelector('[data-ui-form-cancel]')?.addEventListener('click', () => modal.close(null, 'cancel'));
+      footer.querySelector('[data-ui-form-cancel]')?.addEventListener('click', () => {
+        if (!dismissalLocked) modal.close(null, 'cancel');
+      });
     }
     function update(next) {
       if (closed) return;
@@ -463,7 +457,7 @@
       }
       const cancel = footer.querySelector('[data-ui-form-cancel]');
       if (cancel) cancel.querySelector('.ui-button__label').textContent = value.cancelLabel;
-      setBusy(busy);
+      setBusy(busy, { lockDismissal: dismissalLocked });
       if (replacesBody && focusId) requestAnimationFrame(() => {
         if (closed || busy) return;
         const host = Array.from(form.querySelectorAll('[id]')).find(node => node.id === focusId);

@@ -95,10 +95,20 @@ function _autoAttachDisplayName(item) {
 }
 
 let _autoTasks = [];           // last fetched global list
+let _autoReceiptWatch = null;
+let _autoListRefresh = null;
+let _autoDisplayedOwner = null;
+let _autoListRequest = 0;      // display generation; late reads never replace a newer assistant
 const _autoRunningTaskIds = new Set();
 const _autoRunFailures = new Set();
 let _autoLoadedOnce = false;
 let _autoFormMounted = false;  // shared dialog chrome + _aiSelectMount only once
+let _autoPersonalDraft = null;
+let _autoDialogVersion = 0;
+let _autoViewEpoch = 0;
+const _autoTrialIntents = new Map();
+const _autoAccount = () => typeof currentUserId === 'string' ? currentUserId : '';
+const _autoTrialKey = task => JSON.stringify([_autoAccount(), task.id, task.personal_bot?.agentId]);
 let _autoEditingTaskId = null; // null = create mode, taskId = edit mode
 let _autoModalController = null;
 let _autoPageState = 'loading';
@@ -371,6 +381,13 @@ function _autoTaskCardTitle(task) {
 function _autoTaskCardMeta(task) {
   const parts = [];
   if (_autoRunningTaskIds.has(task.id)) parts.push(t('auto.running_now'));
+  else if (task.personal_bot && task.routineStatus) {
+    const status = task.routineStatus;
+    parts.push(t(status.phase === 'awaiting_reconciliation' ? 'personal_bot.routine_awaiting'
+      : status.executionStatus ? 'personal_bot.status.' + status.executionStatus : 'personal_bot.routine_phase.' + status.phase));
+    if (status.reason === 'routine_background_unconfirmed') parts.push(t('personal_bot.routine_reason.routine_background_unconfirmed'));
+  }
+  else if (task.personal_bot && _autoTrialIntents.has(_autoTrialKey(task))) parts.push(t(_autoTrialIntents.get(_autoTrialKey(task)).accepted ? 'auto.trial_accepted' : 'personal_bot.routine_awaiting'));
   else if (_autoRunFailures.has(task.id)) parts.push(t('auto.start_failed'));
   if (!task.enabled) parts.push(t('auto.paused'));
   if (!_autoIsTaskOnCurrentDevice(task)) parts.push(t('auto.remote_device', { name: _autoDisplayDeviceName(task.device_name || task.device_id) }));
@@ -378,7 +395,9 @@ function _autoTaskCardMeta(task) {
   if (task.last_skip && task.last_skip.at && _autoRelevantRequirementItems(task.last_skip.items).length) {
     parts.push(t('auto.skip_reason', { reason: _autoRequirementSummary(task.last_skip.items) }));
   }
-  const lastRunAt = [task.last_run_at, task.last_manual_run_at].filter(Boolean).sort().pop();
+  const lastRunAt = [task.last_run_at, task.last_manual_run_at]
+    .filter(value => Number.isFinite(Date.parse(value)))
+    .reduce((latest, value) => !latest || Date.parse(value) > Date.parse(latest) ? value : latest, undefined);
   parts.push(_autoFormatLastRun(lastRunAt));
   return parts.join(' · ');
 }
@@ -425,45 +444,88 @@ function _autoPaintRunState(task, updates = {}) {
 }
 
 async function _autoRunNow(task, opts) {
-  if (_autoRunningTaskIds.has(task.id) || !_autoIsTaskOnCurrentDevice(task)) return;
+  const personal = !!task.personal_bot;
+  const key = personal ? _autoTrialKey(task) : null;
+  let intent = personal ? _autoTrialIntents.get(key) : null;
+  if ((personal ? intent?.pending : _autoRunningTaskIds.has(task.id)) || !_autoIsTaskOnCurrentDevice(task)) return;
+  const reconcile = !!intent;
+  if (personal && !intent) {
+    intent = {requestId: `req-trial-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`, accepted: false};
+    _autoTrialIntents.set(key, intent);
+  }
+  const owner = _autoAccount(), epoch = _autoViewEpoch;
+  const assistantId = window.getAutomationAssistant?.()?.agent_id;
+  const current = () => owner === _autoAccount() && epoch === _autoViewEpoch && !document.hidden
+    && assistantId === window.getAutomationAssistant?.()?.agent_id
+    && (!personal || _autoTrialIntents.get(key) === intent);
+  const pending = {};
+  if (intent) intent.pending = pending;
   _autoRunFailures.delete(task.id);
   _autoRunningTaskIds.add(task.id);
   _autoPaintRunState(task);
   _autoTrackClick('auto_task_run_now', { task_id: task.id });
   try {
-    const result = await window.cogseed.invoke('autoTasks.runNow', { taskId: task.id });
+    if (personal && reconcile) {
+      const check = await window.cogseed.invoke('personal_bot.reconcile_routine', {routineId: task.id});
+      if (!current()) return;
+      if (!check || check.ok === false) throw new Error(check?.error || 'reconcile failed');
+      const read = await window.cogseed.invoke('personal_bot.routine_runs', {routineId: task.id});
+      if (!current()) return;
+      if (!read || read.ok === false || read.issues?.length) throw new Error(read?.error || 'routine ledger unreadable');
+      const row = read.runs?.find(row => row.runKey === JSON.stringify(['trial', intent.requestId]));
+      intent.accepted = !!row?.rootTaskId;
+      intent.cid = row?.conversationId;
+      uiToast(t(intent.accepted ? 'auto.trial_accepted' : 'personal_bot.routine_awaiting'), {variant:'warning'});
+      opts?.afterChange?.();
+      return;
+    }
+    const payload = { taskId: task.id };
+    if (personal) payload.requestId = intent.requestId;
+    const result = await window.cogseed.invoke('autoTasks.runNow', payload);
+    if (!current()) return;
     if (!result || !result.ok) {
       _autoRunFailures.add(task.id);
       const error = result && result.error;
-      if (error === 'requirements_not_ready') {
-        await _autoShowRequirementIssues(result.items);
-        return;
-      }
-      const key = error === 'already_running' ? 'auto.run_already_running'
+      if (error === 'requirements_not_ready') { await _autoShowRequirementIssues(result.items); return; }
+      const label = personal && error === 'awaiting_reconciliation' ? 'personal_bot.routine_awaiting'
+        : error === 'already_running' ? 'auto.run_already_running'
         : error === 'device_mismatch' ? 'auto.run_device_mismatch'
         : error === 'recipient_unavailable' ? 'auto.run_recipient_unavailable' : 'auto.run_failed';
-      uiToast(t(key), { variant: 'error' });
+      uiToast(t(label), { variant: 'error' });
       return;
     }
-    task.last_manual_run_at = new Date().toISOString();
-    _autoPaintRunState(task, { last_manual_run_at: task.last_manual_run_at });
-    if (opts && typeof opts.afterChange === 'function') opts.afterChange();
-    if (result.cid) {
-      if (typeof loadConversations === 'function') {
-        await loadConversations().catch((err) => _autoLog.warn('reload after manual run failed', err));
-      }
-      setView('conversation', result.cid);
-    } else {
-      uiToast(t('auto.run_delivered'), { variant: 'success' });
+    if (personal) { intent.accepted = true; intent.cid = result.cid; }
+    else {
+      task.last_manual_run_at = new Date().toISOString();
+      _autoPaintRunState(task, { last_manual_run_at: task.last_manual_run_at });
     }
+    opts?.afterChange?.();
+    if (result.cid) {
+      if (typeof loadConversations === 'function') await loadConversations().catch(err => _autoLog.warn('reload after manual run failed', err));
+      if (current()) setView('conversation', result.cid);
+    } else uiToast(t(personal ? 'auto.trial_accepted' : 'auto.run_delivered'), { variant: 'success' });
   } catch (err) {
+    if (!current()) return;
     _autoRunFailures.add(task.id);
     _autoLog.warn('manual run failed', err);
-    uiToast(t('auto.run_failed'), { variant: 'error' });
+    uiToast(t(personal ? 'personal_bot.routine_awaiting' : 'auto.run_failed'), { variant: 'error' });
   } finally {
-    _autoRunningTaskIds.delete(task.id);
-    _autoPaintRunState(task);
+    if (!intent || intent.pending === pending) {
+      if (intent) { intent.pending = null; intent.presented = true; }
+      if (owner === _autoAccount() && epoch === _autoViewEpoch) _autoRunningTaskIds.delete(task.id);
+      if (current()) _autoPaintRunState(task);
+    }
   }
+}
+
+async function _autoNewTrial(task, opts) {
+  const key = _autoTrialKey(task), intent = _autoTrialIntents.get(key);
+  if (!intent?.presented || intent.pending || typeof uiConfirm !== 'function') return;
+  const epoch=_autoViewEpoch, owner=_autoAccount(), assistantId=window.getAutomationAssistant?.()?.agent_id;
+  if (!await uiConfirm(t('auto.trial_new_confirm')).catch(()=>false)) return;
+  if (epoch!==_autoViewEpoch || owner!==_autoAccount() || assistantId!==window.getAutomationAssistant?.()?.agent_id || _autoTrialIntents.get(key)!==intent) return;
+  _autoTrialIntents.delete(key);
+  return _autoRunNow(task, opts);
 }
 
 function _autoCachedTaskConversations(taskId) {
@@ -684,11 +746,13 @@ function _refreshAutoExpandedTaskConvs() {
 // Business actions only; the shared dropdown owns the shell and interaction.
 function _autoTaskMenuItems(task, opts) {
   const running = _autoRunningTaskIds.has(task.id);
+  const trial = task.personal_bot && _autoTrialIntents.get(_autoTrialKey(task));
   return [
-    { label: t(running ? 'auto.running_now' : 'auto.run_now'), loading: running,
+    { label: t(running ? 'auto.running_now' : trial ? 'auto.trial_reconcile' : 'auto.run_now'), loading: running,
       disabled: !_autoIsTaskOnCurrentDevice(task),
       attrs: { 'data-act': 'run-now', title: t(_autoIsTaskOnCurrentDevice(task) ? 'auto.run_now_hint' : 'auto.run_device_mismatch') },
       onClick: () => _autoRunNow(task, opts) },
+    ...(trial?.presented ? [{label:t('auto.trial_new'),disabled:running,onClick:()=>_autoNewTrial(task,opts)}] : []),
     { label: t('auto.edit_btn'), attrs: { 'data-action': 'edit' },
       onClick: () => opts?.onEdit?.(task) },
     { label: t(task.enabled ? 'auto.disable_btn' : 'auto.enable_btn'), attrs: { 'data-action': 'toggle-enabled' },
@@ -1131,7 +1195,7 @@ function _autoRenderPageHeader(count = _autoTasks.length) {
   const shouldRestoreActionFocus = root.contains(document.activeElement);
   root.innerHTML = uiPageHeader({
     title: t('auto.title'),
-    meta: count > 0 ? t('auto.task_count', { n: count }) : '',
+    meta: [window.getAutomationAssistant?.()?.name, count > 0 ? t('auto.task_count', { n: count }) : ''].filter(Boolean).join(' · '),
     actions: [{
       label: t('auto.add_btn'),
       icon: 'plus',
@@ -1147,6 +1211,7 @@ function _autoRenderPageState(state) {
   const container = document.getElementById('auto-page-state');
   if (!container) return;
   _autoPageState = state;
+  window.renderAssistantAutomationNavigation?.(state === 'list' ? _autoTasks : [], state);
   container.className = `auto-page-state auto-page-state--${state}`;
   container.hidden = state === 'list';
   if (state === 'loading') {
@@ -1218,32 +1283,62 @@ function _autoClearTaskRows(container) {
 async function loadAutoList(force) {
   const listEl = document.getElementById('auto-list');
   if (!listEl) return;
+  _autoManageReceiptWatch();
+  const request = ++_autoListRequest;
+  const account = _autoAccount(), epoch = _autoViewEpoch;
+  const scope = window.getAutomationAssistant?.() || null;
+  const ownerId = scope?.agent_id || '';
+  const isCurrent = () => request === _autoListRequest && account === _autoAccount() && epoch === _autoViewEpoch
+    && (window.getAutomationAssistant?.()?.agent_id || '') === ownerId;
   _autoRenderPageHeader();
   if (_autoLoadedOnce && !force) return;
-  _autoRenderPageState('loading');
-  _autoClearTaskRows(listEl);
+  const displayOwner = JSON.stringify([account, ownerId]);
+  const keepRows = _autoLoadedOnce && _autoPageState === 'list' && _autoDisplayedOwner === displayOwner;
+  if (!keepRows) { _autoRenderPageState('loading'); _autoClearTaskRows(listEl); }
   const tplEl = document.getElementById('auto-templates');
   if (tplEl) tplEl.hidden = true;
+  if (scope?.unavailable) {
+    _autoTasks = [];
+    _autoRenderPageHeader(0);
+    _autoRenderPageState(scope.unavailable === 'error' ? 'error' : 'loading');
+    return;
+  }
   await _refreshAutoSyncNotice();
   // Fetch device ownership before showing manual-run availability.
   await _ensureAutoCurrentDevice();
+  if (!isCurrent()) return;
   try {
     const res = await window.cogseed.invoke('autoTasks.list', {});
-    _autoTasks = (res && Array.isArray(res.tasks)) ? res.tasks : [];
+    if (!isCurrent()) return;
+    _autoTasks = ((res && Array.isArray(res.tasks)) ? res.tasks : []).filter(task => {
+      if (!ownerId) return true;
+      if (scope?.is_default) return !task.personal_bot && !task.project_id
+        && (!task.recipient || task.recipient.kind === 'commander');
+      const owner = task.personal_bot?.agentId
+        || (task.recipient?.kind === 'agent' ? task.recipient.id : null);
+      return owner === ownerId;
+    });
   } catch (err) {
-    _autoTasks = [];
+    if (!isCurrent()) return;
     _autoLog.warn('list failed', err);
+    if (keepRows) {
+      if (typeof uiToast === 'function') uiToast(t('auto.load_failed_hint'), {variant:'warning'});
+      return;
+    }
+    _autoTasks = [];
     _autoLoadedOnce = true;
     _autoRenderPageHeader(0);
     _autoRenderPageState('error');
     return;
   }
   _autoLoadedOnce = true;
+  _autoDisplayedOwner = displayOwner;
   const n = _autoTasks.length;
   _autoRenderPageHeader(n);
   // Templates stay reachable at all times: full hero when empty, compact
   // "add from template" strip under the list once tasks exist.
   if (!_autoTasks.length) {
+    if (keepRows) _autoClearTaskRows(listEl);
     _autoRenderPageState('empty');
     if (tplEl) {
       _autoRenderTemplates(tplEl, { compact: false });
@@ -1254,11 +1349,25 @@ async function loadAutoList(force) {
   _autoRenderPageState('list');
   const onEdit = (task) => openAutoTaskDialog({ task });
   const afterChange = () => loadAutoList(true);
+  const existing = Array.from(listEl.querySelectorAll('.auto-row[data-task-id]'));
+  const sameRows = keepRows && existing.length === _autoTasks.length
+    && existing.every((row, index) => row.dataset.taskId === _autoTasks[index].id);
+  if (sameRows) {
+    for (let index = 0; index < existing.length; index += 1) {
+      const row = existing[index], next = _autoTasks[index];
+      // Menus close over this same task object; retain it while removing stale optional fields.
+      for (const key of Object.keys(row._autoTask)) if (!Object.prototype.hasOwnProperty.call(next, key)) delete row._autoTask[key];
+      Object.assign(row._autoTask, next);
+      _autoUpdateCard(row);
+    }
+  } else {
+    if (keepRows) _autoClearTaskRows(listEl);
   for (const task of _autoTasks) {
     listEl.appendChild(_autoRenderRow(task, {
       onEdit,
       afterChange,
     }));
+  }
   }
   if (tplEl) {
     _autoRenderTemplates(tplEl, { compact: true });
@@ -1638,6 +1747,7 @@ function _mountAutoForm() {
   // 'auto-recipient-chip'. Skills/connectors use the shared inline
   // chat-use token path, so they render inside the composer like Commander.
   window._autoOnRecipientPicked = (rec) => {
+    if (_autoPersonalDraft) return;
     _autoCurrentRecipient = rec && rec.kind ? rec : { kind: 'commander' };
     _repaintAutoRecipientChip();
   };
@@ -1711,6 +1821,8 @@ function _mountAutoForm() {
       initialFocus: '#auto-task-input',
       fallbackFocus: () => document.querySelector('[data-auto-page-action="create"]'),
       onClose: () => {
+        _autoDialogVersion += 1;
+        _autoPersonalDraft = null;
         _autoLockedProjectId = '';
         _autoOnSaved = null;
         _autoSetFormError('');
@@ -2203,8 +2315,8 @@ function _repaintAutoRecipientChip() {
   if (!nameEl) return;
   const rec = _autoCurrentRecipient;
   if (!rec || rec.kind === 'commander' || !rec.id) {
-    nameEl.textContent = t('chat.recipient_commander');
-    nameEl.setAttribute('data-i18n', 'chat.recipient_commander');
+    nameEl.textContent = t('auto.ordinary_chat_recipient');
+    nameEl.setAttribute('data-i18n', 'auto.ordinary_chat_recipient');
   } else {
     nameEl.removeAttribute('data-i18n');
     nameEl.textContent = rec.name || rec.id;
@@ -2224,6 +2336,34 @@ function _autoRefreshRunDevicePicker(resetValue = false) {
   _autoRunDeviceSel.setOptions(options, { value });
 }
 
+function _autoRenderPersonalForm() {
+  const enabled = document.getElementById('auto-enabled-input');
+  if (enabled && typeof uiCheckbox === 'function') {
+    if (!enabled.classList.contains('ui-checkbox')) enabled.outerHTML = uiCheckbox({id:enabled.id,label:t('auto.enabled_label'),checked:enabled.checked});
+    else enabled.setAttribute('aria-label',t('auto.enabled_label'));
+  }
+  let host = document.getElementById('auto-personal-fields');
+  if (!_autoPersonalDraft) { host?.remove(); return; }
+  if (!enabled || typeof uiField !== 'function' || typeof uiSelect !== 'function') return;
+  if (!host) {
+    host = document.createElement('div'); host.id = 'auto-personal-fields';
+    document.getElementById('auto-enabled-input').closest('.form-row').before(host);
+  }
+  const draft = _autoPersonalDraft;
+  const options = [{value:'',label:t('personal_bot.default_space')}].concat(draft.spaces.map(space=>({value:space.space_id,label:space.name||space.space_id})));
+  if (draft.spaceId && !options.some(option=>option.value===draft.spaceId)) options.push({value:draft.spaceId,label:t('personal_bot.missing_space',{id:draft.spaceId})});
+  host.innerHTML = uiField({id:'auto-personal-space',label:t('auto.personal_space'),showRequirement:false,
+    hint:draft.spacesLoading?t('personal_bot.loading'):draft.spacesError?t('personal_bot.routines_failed'):'',
+    control:{kind:'select',native:true,options,value:draft.spaceId||'',disabled:draft.spacesLoading||draft.spacesError}})
+    + uiField({id:'auto-personal-policy',label:t('auto.personal_policy'),showRequirement:false,
+      control:{kind:'select',native:true,value:draft.policy,options:['skip','run_once','ask'].map(value=>({value,label:t('personal_bot.missed_'+value)}))}})
+    + uiField({id:'auto-personal-background',label:t('auto.personal_background'),showRequirement:false,
+      control:{kind:'checkbox',checked:draft.background}});
+  document.getElementById('auto-personal-space').addEventListener('change',event=>{draft.spaceId=event.target.value||null;});
+  document.getElementById('auto-personal-policy').addEventListener('change',event=>{draft.policy=event.target.value;});
+  document.getElementById('auto-personal-background').addEventListener('change',event=>{draft.background=event.target.checked;});
+}
+
 function _autoRepaintLabels() {
   for (const row of document.querySelectorAll('.auto-row[data-task-id]')) _autoUpdateCard(row);
   const titleEl = document.getElementById('auto-task-dialog-title');
@@ -2233,6 +2373,7 @@ function _autoRepaintLabels() {
       : 'auto.create_section_title');
   }
   _autoRenderDialogChrome();
+  _autoRenderPersonalForm();
   _autoRefreshSelectAccessibility();
   _autoRefreshRunDevicePicker();
   _paintAutoSyncNotice();
@@ -2243,6 +2384,7 @@ function _autoRepaintLabels() {
 }
 
 function _autoResetForm() {
+  _autoPersonalDraft = null;
   _autoEditingTaskId = null;
   _autoEditingProjectId = '';
   _autoEditingDeviceTask = null;
@@ -2292,6 +2434,11 @@ function openAutoTaskDialog(opts = {}) {
   _autoSetFormError('');
   _autoSetSubmitBusy(false);
   const task = opts.task || null;
+  _autoPersonalDraft = null;
+  const assistantScope = !task && !opts.projectId ? window.getAutomationAssistant?.() : null;
+  const capturedAssistant = assistantScope?.is_default ? null : assistantScope;
+  const dialogVersion = ++_autoDialogVersion;
+  const dialogAccount = _autoAccount();
   if (task && task.template_origin && task.requirements) {
     _taskTplCtx = {
       template: {
@@ -2322,7 +2469,38 @@ function openAutoTaskDialog(opts = {}) {
   }
 
   if (task) _autoFillForm(task);
-  else _autoResetForm();
+  else {
+    _autoResetForm();
+  }
+  const personal = task?.personal_bot;
+  if (personal || capturedAssistant?.agent_id) {
+    _autoPersonalDraft = {
+      agentId: personal?.agentId || capturedAssistant.agent_id,
+      name: task?.recipient?.name || capturedAssistant?.name || personal?.agentId || capturedAssistant.agent_id,
+      timezone: personal?.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone,
+      spaceId: personal?.space_id || null,
+      policy: personal?.missed_run_policy || 'skip', background: personal?.background_confirmed === true,
+      // Preserve unknown authority references. Only Main can validate/adopt them.
+      grants: Array.isArray(personal?.grant_refs) ? personal.grant_refs.slice() : [],
+      spaces: [], spacesLoading: true, spacesError: false,
+    };
+    const draft = _autoPersonalDraft;
+    _autoCurrentRecipient = {kind:'agent',id:draft.agentId,name:draft.name};
+    if (!task) document.getElementById('auto-enabled-input').checked = false;
+    _repaintAutoRecipientChip();
+    window.cogseed.invoke('spaces.list', {}).then(res => {
+      if (_autoDialogVersion !== dialogVersion || _autoAccount() !== dialogAccount || _autoPersonalDraft !== draft) return;
+      if (!res || res.ok === false || !Array.isArray(res.spaces)) throw new Error('spaces unavailable');
+      draft.spaces = res.spaces.filter(space => typeof space.space_id === 'string');
+      if (!task && typeof opts.spaceId === 'string' && draft.spaces.some(space => space.space_id === opts.spaceId)) draft.spaceId = opts.spaceId;
+      draft.spacesLoading = false;
+      _autoRenderPersonalForm();
+    }).catch(() => {
+      if (_autoDialogVersion !== dialogVersion || _autoAccount() !== dialogAccount || _autoPersonalDraft !== draft) return;
+      draft.spacesLoading = false; draft.spacesError = true; _autoRenderPersonalForm();
+    });
+  }
+
   _autoRefreshProjectOptions();
   _autoRepaintLabels();
   _showAutoDialog();
@@ -2396,6 +2574,9 @@ async function _autoSubmitForm() {
   const titleInput = document.getElementById('auto-title-input');
   const enabledInput = document.getElementById('auto-enabled-input');
   const dateInput = document.getElementById('auto-date-input');
+  const personal = _autoPersonalDraft, version = _autoDialogVersion, owner = _autoAccount();
+  const currentForm = () => version === _autoDialogVersion && owner === _autoAccount() && personal === _autoPersonalDraft;
+  if (submitBtn?.dataset.busy === 'true') return;
   if (!ta || !submitBtn || !_autoFreqSel || !_autoHourSel || !_autoMinuteSel) return;
 
   _autoSetFormError('');
@@ -2459,15 +2640,23 @@ async function _autoSubmitForm() {
     return;
   }
 
+  _autoSetSubmitBusy(true);
   const hubExtra = await _autoTaskTemplateGate(
     type, content, ta, dateInput, { hour, minute }, useState.selections, _autoCurrentRecipient,
-  );
-  if (!hubExtra) return;
+  ).catch(error => {
+    if (currentForm()) _autoSetFormError(t('auto.save_failed',{reason:error?.message||''}),ta);
+    return null;
+  });
+  if (!hubExtra || !currentForm()) {
+    if (currentForm()) _autoSetSubmitBusy(false);
+    return;
+  }
 
   const projectId = _autoSelectedProjectId();
   const isUpdate = !!_autoEditingTaskId;
   if (_autoCurrentAttachments.some((a) => a && a.status === 'uploading')) {
     await uiAlert(t('chat.attach_still_uploading'));
+    if (currentForm()) _autoSetSubmitBusy(false);
     return;
   }
   const readyAttachments = _autoCurrentAttachments
@@ -2504,7 +2693,10 @@ async function _autoSubmitForm() {
       ...(isUpdate && _autoRunDeviceSel && _autoRunDeviceSel.getValue() === 'current'
         ? { run_on_current_device: true }
         : {}),
-      recipient: recipientField,
+      recipient: personal ? {kind:'agent',id:personal.agentId,name:personal.name} : recipientField,
+      ...(personal ? {personal_bot:{agentId:personal.agentId,timezone:personal.timezone,
+        ...(personal.spaceId?{space_id:personal.spaceId}:{}),missed_run_policy:personal.policy,
+        background_confirmed:personal.background,...(personal.grants.length?{grant_refs:personal.grants.slice()}:{})}} : {}),
       // Send `null` to clear an existing chip on update; omit on create.
       ...(skillField ? { skill: skillField } : (_autoEditingTaskId ? { skill: null } : {})),
       ...(connectorField ? { connector: connectorField } : (_autoEditingTaskId ? { connector: null } : {})),
@@ -2526,6 +2718,7 @@ async function _autoSubmitForm() {
     } else {
       res = await window.cogseed.invoke('autoTasks.create', payload);
     }
+    if (!currentForm()) return;
     if (!res || !res.task) {
       _autoTrackEvent(isUpdate ? 'auto_task_update_result' : 'auto_task_create_result', {
         result: 'failure',
@@ -2565,6 +2758,7 @@ async function _autoSubmitForm() {
       try { savedCb(savedTask); } catch (_) { /* ignore */ }
     }
   } catch (err) {
+    if (!currentForm()) return;
     _autoTrackEvent(isUpdate ? 'auto_task_update_result' : 'auto_task_create_result', {
       result: 'failure',
       schedule_type: type,
@@ -2575,7 +2769,7 @@ async function _autoSubmitForm() {
     });
     _autoSetFormError(t('auto.save_failed', { reason: (err && err.message) || err }), ta);
   } finally {
-    _autoSetSubmitBusy(false);
+    if (currentForm()) _autoSetSubmitBusy(false);
   }
 }
 
@@ -2604,19 +2798,54 @@ if (typeof window !== 'undefined') {
   else bindAutoPage();
 }
 
-// ─── Boot-time fire subscription ─────────────────────────────────────────
-// An auto fire creates the conv in main, so the renderer's local
-// `conversations` array doesn't know about it. Subscribe once on boot to
-// the long-lived `autoTasks.events` stream; on each `conv_created`
-// event, reload the conversation list.
+// The existing dashboard stream invalidates the visible list. The host list
+// reader proves the original receipt; event payloads never supply status.
+function _autoReceiptViewVisible() {
+  return !document.hidden && typeof currentView !== 'undefined' && currentView === 'auto';
+}
+function _autoDisposeReceiptWatch() {
+  const previous = _autoReceiptWatch; _autoReceiptWatch = null;
+  previous?.handle?.cancel?.();
+  previous?.fires?.cancel?.();
+  _autoListRefresh = null;
+}
+function _autoManageReceiptWatch() {
+  if (!_autoReceiptViewVisible() || typeof window.cogseed?.stream !== 'function') { _autoDisposeReceiptWatch(); return; }
+  const account = _autoAccount(), epoch = _autoViewEpoch;
+  const assistantId = window.getAutomationAssistant?.()?.agent_id || '';
+  if (_autoReceiptWatch?.account === account && _autoReceiptWatch.epoch === epoch && _autoReceiptWatch.assistantId === assistantId) return;
+  _autoDisposeReceiptWatch();
+  const state = { account, epoch, assistantId, handle: null };
+  _autoReceiptWatch = state;
+  const current = () => _autoReceiptWatch === state && account === _autoAccount() && epoch === _autoViewEpoch && _autoReceiptViewVisible();
+  state.fires = _watchAutoFires(current);
+  state.handle = window.cogseed.stream('cogseed.dashboard.watch', {}, event => {
+    if (current() && event?.type === 'change'
+      && (!event.change?.eventType || event.change.eventType.startsWith('task.'))) void _autoRequestListRefresh();
+  });
+  state.handle.promise?.catch?.(() => { if (_autoReceiptWatch === state) _autoDisposeReceiptWatch(); });
+}
+function _autoRequestListRefresh() {
+  if (!_autoLoadedOnce || !_autoReceiptViewVisible()) return Promise.resolve();
+  const account = _autoAccount(), epoch = _autoViewEpoch;
+  const assistantId = window.getAutomationAssistant?.()?.agent_id || '';
+  const current = () => account === _autoAccount() && epoch === _autoViewEpoch
+    && assistantId === (window.getAutomationAssistant?.()?.agent_id || '') && _autoReceiptViewVisible();
+  if (_autoListRefresh?.current()) { _autoListRefresh.dirty = true; return _autoListRefresh.promise; }
+  const state = { dirty: true, current, promise: null };
+  _autoListRefresh = state;
+  state.promise = Promise.resolve().then(async () => {
+    while (current() && state.dirty) { state.dirty = false; await loadAutoList(true); }
+  }).catch(error => _autoLog.warn('automation status refresh failed', error))
+    .finally(() => { if (_autoListRefresh === state) _autoListRefresh = null; });
+  return state.promise;
+}
 
-function startAutoEventsSubscription() {
-  if (_autoEventsHandle) return;
-  if (!window.cogseed || typeof window.cogseed.stream !== 'function') return;
+function _watchAutoFires(current) {
   try {
-    _autoEventsHandle = window.cogseed.stream('autoTasks.events', {}, (ev) => {
+    const fires = window.cogseed.stream('autoTasks.events', {}, (ev) => {
       const inner = ev && ev.event;
-      if (!inner) return;
+      if (!current() || !inner || inner.user_id !== _autoAccount()) return;
       if (inner.type === 'fire_failed') {
         const taskId = inner.taskId || inner.task_id || '';
         const cid = inner.cid || inner.conversation_id || '';
@@ -2645,20 +2874,17 @@ function startAutoEventsSubscription() {
         if (typeof loadConversations === 'function') {
           loadConversations().catch((err) => _autoLog.warn('reload after fire failed', err));
         }
-      } else {
+      } else if (inner.type !== 'fire_skipped') {
         return;
       }
       // Refresh task last_run if the auto tab has been opened.
-      if (_autoLoadedOnce) loadAutoList(true).catch(() => {});
+      if (_autoLoadedOnce) void _autoRequestListRefresh();
     });
-    _autoEventsHandle.promise.catch(() => { /* ignore */ });
+    fires.promise?.catch?.(() => { /* the view can still refresh manually */ });
+    return fires;
   } catch (err) {
     _autoLog.warn('subscribe autoTasks.events failed', err);
   }
-}
-
-if (typeof window !== 'undefined') {
-  window.startAutoEventsSubscription = startAutoEventsSubscription;
 }
 
 // ---- Auto-task time-adjust suggestion ----
@@ -2836,3 +3062,20 @@ if (typeof module !== 'undefined' && typeof module.exports === 'object') {
     _AUTO_TEMPLATES,
   };
 }
+
+// UI disposal invalidates responses, never the durable intent identity. Returning
+// to an unresolved trial reconciles it instead of sending another request.
+if (typeof document !== 'undefined') document.addEventListener('visibilitychange', () => {
+  _autoViewEpoch += 1; _autoRunningTaskIds.clear();
+  _autoDisposeReceiptWatch();
+  for (const intent of _autoTrialIntents.values()) intent.pending = null;
+  _autoManageReceiptWatch();
+  void _autoRequestListRefresh();
+});
+if (typeof window !== 'undefined') window.addEventListener('cogseed:view-changed', () => {
+  _autoViewEpoch += 1; _autoRunningTaskIds.clear();
+  _autoDisposeReceiptWatch();
+  for (const intent of _autoTrialIntents.values()) intent.pending = null;
+  _autoManageReceiptWatch();
+  void _autoRequestListRefresh();
+});

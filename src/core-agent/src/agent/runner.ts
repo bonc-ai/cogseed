@@ -1,5 +1,5 @@
 import { FileReadProgress } from "./file-read-progress.js";
-import { isToolExecutionUnconfirmed, TOOL_EXECUTION_UNCONFIRMED_CODE, TOOL_EXECUTION_UNCONFIRMED_MESSAGE } from "../shared/tool-execution.js";
+import { normalizeToolExecutionUnconfirmed, isToolExecutionUnconfirmed, TOOL_EXECUTION_UNCONFIRMED_CODE, TOOL_EXECUTION_UNCONFIRMED_MESSAGE } from "../shared/tool-execution.js";
 import { createHash } from "node:crypto";
 import type { Message, MessageContent, Usage } from "../shared/types.js";
 import { isValidTokenCount } from "../shared/types.js";
@@ -47,13 +47,6 @@ const TOOL_HEARTBEAT_TIMEOUT_GRACE_MS = 30_000;
 export const COMPACTED_HISTORY_PLACEHOLDER_ERROR_CODE = "E_COMPACTED_HISTORY_PLACEHOLDER";
 const LEGACY_COMPACTED_TOOL_USE_INPUT_KEY = "__cogseed_compacted_tool_use";
 
-/** Reflection may refine skills and metacognition only. Keep this allowlist
- * aligned with the reflection prompt; shell, arbitrary writes and network tools
- * are excluded. Extend this set and its contract test together. */
-export const REFLECTION_TOOL_ALLOWLIST: ReadonlySet<string> = new Set([
-  "skill_manage",
-  "metacognition",
-]);
 const TOOL_LOOP_LIMIT_SUMMARY_MAX_TOKENS = 1_200;
 export const RUN_CONVERGENCE_SOFT_RATIO = 0.8;
 export const RUN_CONVERGENCE_ELAPSED_MS = 8 * 60 * 1000;
@@ -69,68 +62,6 @@ export const SLOW_COMPACTION_CONVERGENCE_MS = 2 * 60 * 1000;
 // a runaway backstop and can safely track the budget.
 export const MIN_COMPACTION_EPOCHS_PER_RUN = 3;
 export const MIN_COMPACTION_ATTEMPTS_PER_RUN = 3;
-export const MAX_LEAKED_TOOL_MARKUP_RETRIES = 2;
-
-const LEAKED_TOOL_MARKUP_PREFIXES = [
-  "<|DSML|",
-  "<｜DSML｜",
-  "</|DSML|",
-  "</｜DSML｜",
-] as const;
-
-const LEAKED_TOOL_MARKUP_START_RE = /<\/?[|｜]dsml[|｜]/i;
-const LEAKED_TOOL_MARKUP_BLOCK_RE = /<\/?[|｜]dsml[|｜]\s*(?:function_calls|calls|invoke|parameter)\b/i;
-const TRAILING_ORPHAN_TOOL_CLOSING_TAG_RE = /(?:\s*<\/(?:parameter|invoke|function_calls|tool_call)>\s*)+$/i;
-
-/** Strip stray trailing orphan XML tool-closing tags (e.g. `</parameter>`)
- *  occasionally emitted by models at the very end of an otherwise valid
- *  plain-text reply, without touching fenced code blocks. */
-export function stripTrailingOrphanToolMarkup(text: string): string {
-  if (!text || !TRAILING_ORPHAN_TOOL_CLOSING_TAG_RE.test(text)) return text;
-  const fenceCount = (text.match(/```/g) || []).length;
-  if (fenceCount % 2 === 1) return text;
-  return text.replace(TRAILING_ORPHAN_TOOL_CLOSING_TAG_RE, "").trimEnd();
-}
-
-const LEAKED_TOOL_MARKUP_CONTROL =
-  "The previous response emitted raw tool-call markup (such as <|DSML| ...>) as plain text instead of calling a tool. "
-  + "Do not output DSML/XML tool-call tags in assistant text; invoke tools strictly through the structured tool-calling interface.";
-
-/** Earliest index where a raw DSML tool-call marker starts, or -1 if absent. */
-export function findLeakedToolMarkupStart(text: string): number {
-  const match = LEAKED_TOOL_MARKUP_START_RE.exec(text);
-  return match ? match.index : -1;
-}
-
-/** Length of the longest trailing suffix of `text` that is a strict prefix of
- *  a DSML tool-call marker (max 7 chars), so streaming chunks split mid-tag
- *  never flush raw markup before detection kicks in. */
-export function trailingLeakedToolMarkupPrefixLength(text: string): number {
-  if (!text) return 0;
-  const maxPrefix = 7;
-  const start = Math.max(0, text.length - maxPrefix);
-  const lt = text.indexOf("<", start);
-  if (lt < 0) return 0;
-  for (let i = lt; i < text.length; i++) {
-    if (text[i] !== "<") continue;
-    const upper = text.slice(i).toUpperCase();
-    if (LEAKED_TOOL_MARKUP_PREFIXES.some((p) => p.length > upper.length && p.startsWith(upper))) {
-      return text.length - i;
-    }
-  }
-  return 0;
-}
-
-/** Detect unparsed DSML tool-call markup leaked into plain assistant prose.
- *  Fenced code blocks and inline code spans are stripped first so legitimate
- *  explanations/bug reports quoting DSML syntax are not misclassified. */
-export function detectLeakedToolCallMarkup(text: string): boolean {
-  if (!text || !LEAKED_TOOL_MARKUP_START_RE.test(text)) return false;
-  const prose = text
-    .replace(/```[\s\S]*?```/g, "")
-    .replace(/`[^`\n]+`/g, "");
-  return LEAKED_TOOL_MARKUP_BLOCK_RE.test(prose);
-}
 
 /** Effective per-run compaction caps, scaled from the tool-round budget with a
  *  floor. ~one epoch per 3 rounds of headroom keeps a heavy run alive while the
@@ -205,7 +136,10 @@ function unfinishedExecutionPlanStepLabels(plan: ReturnType<Session["getExecutio
 }
 
 function hasExplicitTerminalBoundary(text: string): boolean {
-  return /<plan-interaction\b[^>]*\bstatus=["']open["']/i.test(text)
+  // Only a terminal wait marker stops the plan nudge. A quoted example
+  // inside an explanation must not suppress the unfinished-plan check.
+  return /(?:^|\s)<agent-result\s+status=(["'])waiting_input\1\s*\/>\s*$/i.test(text)
+    || /<plan-interaction\b[^>]*\bstatus=["']open["']/i.test(text)
     || /<agent-input-form\b/i.test(text)
     || /<agent-result\b[^>]*\bstatus=["'](?:failure|partial|blocked)["']/i.test(text);
 }
@@ -821,6 +755,10 @@ export class AgentRunner {
     /** Final runtime allowlist. When present it filters builtins, execution
      * plan, caller tools, and evolution tools before registration. */
     toolAllowlist?: readonly string[];
+    /** Instrument the resolved, allowlisted tool implementations, including
+     * tools added by this constructor. The wrapper must preserve identities;
+     * it cannot add, remove, rename or duplicate exposed capabilities. */
+    instrumentTools?: (tools: readonly AgentTool[]) => readonly AgentTool[];
     /** Restrict learned-skill index to this subset (undefined = all). */
     skillAllowlist?: string[];
     /** Fires after skill_manage(create) with the new skill id — CogSeed
@@ -885,6 +823,17 @@ export class AgentRunner {
     const allowedTools = opts.toolAllowlist ? new Set(opts.toolAllowlist) : null;
     for (const tool of allTools) {
       if (!allowedTools || allowedTools.has(tool.name)) this.tools.set(tool.name, tool);
+    }
+    if (opts.instrumentTools) {
+      const identities = new Set(this.tools.keys());
+      const instrumented = opts.instrumentTools([...this.tools.values()]);
+      if (!Array.isArray(instrumented) || instrumented.length !== identities.size
+        || new Set(instrumented.map(tool => tool?.name)).size !== identities.size
+        || instrumented.some(tool => !identities.has(tool?.name) || typeof tool.execute !== 'function')) {
+        throw new Error("Tool instrumentation must preserve the final tool identities");
+      }
+      this.tools.clear();
+      for (const tool of instrumented) this.tools.set(tool.name, tool);
     }
   }
 
@@ -1086,7 +1035,6 @@ export class AgentRunner {
     let workPhaseActive = [...this.tools.values()].some((tool) => tool.workPhase === true);
     let workPhaseFinalNudgeSent = false;
     let consecutiveWorkPhaseOverruns = 0;
-    let leakedToolMarkupRetries = 0;
 
     // loop_detection state (run-scoped): a runaway agent emits the SAME tool
     // call (name + args) over and over. We count CONSECUTIVE identical calls
@@ -1138,10 +1086,7 @@ export class AgentRunner {
           params.cacheRetention,
           compactionControl,
           accumulateUsage,
-          () => {
-            compactionCount++;
-            fileReadProgress.resetForCompaction();
-          },
+          () => { compactionCount++; },
         );
         timings.compactionMs += Math.max(0, Date.now() - prepareContextStartedAt);
 
@@ -1219,7 +1164,7 @@ export class AgentRunner {
         const streamIter = provider.stream({
           model: modelId,
           // Only the real provider turn injects per-turn ephemeral context;
-          // summary / reflection callers of getMessagesForModel do not, so the
+          // summary callers of getMessagesForModel do not, so the
           // block never leaks into those views (or into persistence).
           messages: withRequestScopedControls(
             requestMessages,
@@ -1233,7 +1178,7 @@ export class AgentRunner {
           // reports mid-stream with `stopReason: "length"`. Use an explicit
           // per-model config override when present; otherwise leave undefined so
           // pi-ai falls back to the model's real cap. Auxiliary calls
-          // (compaction summary / reflection below) keep their own small caps.
+          // (compaction summary below) keep their own small caps.
           maxTokens: this.config.models.catalog[modelId]?.maxOutputTokens,
           signal: roundSignal,
           cacheRetention: params.cacheRetention,
@@ -1261,16 +1206,6 @@ export class AgentRunner {
           withheldText = "";
           yield { type: "text_delta", text };
         };
-        let leakLookahead = "";
-        let leakWithheldText = "";
-        let leakWithholding = false;
-        const flushLeakBufferedText = function* (): Generator<AgentRunEvent> {
-          const text = leakWithheldText + leakLookahead;
-          leakWithheldText = "";
-          leakLookahead = "";
-          leakWithholding = false;
-          if (text) yield { type: "text_delta", text };
-        };
         try {
         for await (const ev of streamIter) {
           if (ev.type === "text_delta" || ev.type === "thinking_delta"
@@ -1278,34 +1213,8 @@ export class AgentRunner {
             || (ev.type === "message_end" && ev.content?.length)) providerEmittedContent = true;
           if (ev.type === "text_delta") {
             streamText += ev.text;
-            if (responseGateRequired || (workPhaseActive && !deliveryPrompt)) {
-              withheldText += ev.text;
-            } else if (toolDefs.length > 0) {
-              if (leakWithholding) {
-                leakWithheldText += ev.text;
-              } else {
-                const combined = leakLookahead + ev.text;
-                leakLookahead = "";
-                const leakAt = findLeakedToolMarkupStart(combined);
-                if (leakAt >= 0) {
-                  if (leakAt > 0) yield { type: "text_delta", text: combined.slice(0, leakAt) };
-                  leakWithholding = true;
-                  leakWithheldText += combined.slice(leakAt);
-                } else {
-                  const keep = trailingLeakedToolMarkupPrefixLength(combined);
-                  if (keep > 0) {
-                    if (combined.length > keep) {
-                      yield { type: "text_delta", text: combined.slice(0, combined.length - keep) };
-                    }
-                    leakLookahead = combined.slice(combined.length - keep);
-                  } else if (combined) {
-                    yield { type: "text_delta", text: combined };
-                  }
-                }
-              }
-            } else {
-              yield { type: "text_delta", text: ev.text };
-            }
+            if (responseGateRequired || (workPhaseActive && !deliveryPrompt)) withheldText += ev.text;
+            else yield { type: "text_delta", text: ev.text };
             if (workPhaseActive && !deliveryPrompt && withheldText.length > WORK_PHASE_TEXT_BUDGET) {
               workPhaseBudgetExceeded = true;
               roundAbort.abort();
@@ -1318,7 +1227,6 @@ export class AgentRunner {
             // This is an intermediate tool-using turn, not the terminal
             // response. Preserve its commentary before surfacing the tool.
             yield* flushWithheldText();
-            yield* flushLeakBufferedText();
             const id = ev.id || `stream_tool_${++streamingToolSeq}`;
             streamingTool = { id, name: ev.name, inputBytes: 0 };
             yield { type: "tool_delta", id, name: ev.name, inputDelta: "", inputBytes: 0 };
@@ -1450,83 +1358,6 @@ export class AgentRunner {
         // Check for tool use
         let toolCalls = result.content.filter((c) => c.type === "tool_use");
 
-        // Recover when a model leaks raw DSML tool-call markup as plain text
-        // instead of emitting structured tool_use blocks. Discard the corrupted
-        // turn (never persist raw markup into session history) and retry with a
-        // corrective control before failing with a clear error.
-        if (
-          toolDefs.length > 0
-          && toolCalls.length === 0
-          && detectLeakedToolCallMarkup(turnText)
-        ) {
-          leakedToolMarkupRetries++;
-          log.warn("leaked tool-call markup detected in assistant text", {
-            sessionId: this.session.getSessionId(),
-            attempt: leakedToolMarkupRetries,
-            maxRetries: MAX_LEAKED_TOOL_MARKUP_RETRIES,
-            textChars: turnText.length,
-          });
-          if (leakedToolMarkupRetries <= MAX_LEAKED_TOOL_MARKUP_RETRIES) {
-            yield {
-              type: "retry",
-              attempt: leakedToolMarkupRetries,
-              reason: "tool_call_markup_leaked",
-            };
-            if (!pendingRequestControls.includes(LEAKED_TOOL_MARKUP_CONTROL)) {
-              pendingRequestControls.push(LEAKED_TOOL_MARKUP_CONTROL);
-            }
-            attempt--;
-            continue;
-          }
-          const failed = this.errorResult(
-            startTime,
-            modelId,
-            provider.id,
-            {
-              kind: "provider_error",
-              code: "MALFORMED_TOOL_CALL_MARKUP",
-              message: "Model emitted raw tool-call markup as plain text instead of invoking a structured tool call after automatic retries.",
-            },
-            lastUsage,
-            lastCallUsage,
-            toolLoops,
-            compactionCount,
-            false,
-            [...toolNamesSet],
-            [...skillsLoadedSet],
-            transientToolErrors,
-            permanentToolErrors,
-            finalizedRunTimings(startTime, timings),
-          );
-          yield { type: "done", result: failed };
-          return;
-        }
-        leakedToolMarkupRetries = 0;
-
-        if (toolCalls.length === 0 && turnText) {
-          const cleanedText = stripTrailingOrphanToolMarkup(turnText);
-          if (cleanedText !== turnText) {
-            turnText = cleanedText;
-            let lastTextIdx = -1;
-            for (let i = finalContent.length - 1; i >= 0; i--) {
-              if (finalContent[i]?.type === "text") {
-                lastTextIdx = i;
-                break;
-              }
-            }
-            if (lastTextIdx >= 0) {
-              const updatedContent = finalContent.slice();
-              const prevBlock = updatedContent[lastTextIdx] as { type: "text"; text: string };
-              updatedContent[lastTextIdx] = {
-                ...prevBlock,
-                text: stripTrailingOrphanToolMarkup(prevBlock.text),
-              };
-              finalContent = updatedContent;
-              result = { ...result, content: finalContent };
-            }
-          }
-        }
-
         if (responseGateRequired && (toolCalls.length === 0 || result.stopReason !== "tool_use")) {
           try {
             const validated = await params.finalResponseGate!.validate({
@@ -1553,9 +1384,11 @@ export class AgentRunner {
           }
         } else {
           yield* flushWithheldText();
-          yield* flushLeakBufferedText();
         }
 
+        // A terminal steer can start a new SDK turn inside this same run.
+        // Capture the turn that actually owns this persisted provider message.
+        const invocationTurnId = this.session.getSerializedContextState()?.activeTurn?.id;
         // Only the approved terminal response is persisted to the session.
         this.session.addAssistantMessage(result.content);
 
@@ -1851,11 +1684,6 @@ export class AgentRunner {
           usableInputTokens,
           toolCallCount: toolCalls.length,
         });
-        const hasGovernedCognitionCall = toolCalls.some((c) =>
-          c.name === "cognition_ontology_query" || c.name === "transcript_corrections_query");
-        const governedReserveTokens = hasGovernedCognitionCall && toolCalls.length > 1
-          ? Math.min(4_000, Math.floor(inlineResultTokensThisRound * 0.25))
-          : 0;
         const toolState: ToolContext["state"] = {
           ...this.toolContextState,
           ...(params.sandboxEnv ? { sandboxEnv: params.sandboxEnv } : {}),
@@ -1864,7 +1692,6 @@ export class AgentRunner {
           toolResultInlineLedger: {
             initialTokens: inlineResultTokensThisRound,
             remainingTokens: inlineResultTokensThisRound,
-            ...(governedReserveTokens > 0 ? { governedReserveTokens } : {}),
           },
           toolResultReadLedger: {
             epoch: compactionCount,
@@ -1996,6 +1823,8 @@ export class AgentRunner {
               workingDir: params.workingDir,
               signal: params.signal,
               state: toolState,
+              sessionId: this.session.getSessionId(),
+              turnId: invocationTurnId,
               toolIdleTimeoutMs: this.config.agent.toolIdleTimeoutMs,
               transformResult: this.transformToolResult,
               beforeExecute: this.beforeToolExecute,
@@ -2109,6 +1938,8 @@ export class AgentRunner {
               workingDir: params.workingDir,
               signal: params.signal,
               state: toolState,
+              sessionId: this.session.getSessionId(),
+              turnId: invocationTurnId,
               toolIdleTimeoutMs: this.config.agent.toolIdleTimeoutMs,
               transformResult: this.transformToolResult,
               beforeExecute: this.beforeToolExecute,
@@ -2401,7 +2232,6 @@ export class AgentRunner {
             });
             compactionControl.epochs++;
             compactionCount++;
-            fileReadProgress.resetForCompaction();
             yield {
               type: "compaction",
               tokensBefore,
@@ -2602,7 +2432,6 @@ export class AgentRunner {
             });
             compactionControl.epochs++;
             compactionCount++;
-            fileReadProgress.resetForCompaction();
             yield {
               type: "compaction",
               tokensBefore,
@@ -2863,14 +2692,7 @@ export class AgentRunner {
       }
     }
 
-    const modelCatalogEntry = this.config.models.catalog[model];
-    const activeUsableInputTokens = typeof modelCatalogEntry?.contextWindow === "number"
-      && Number.isFinite(modelCatalogEntry.contextWindow) && modelCatalogEntry.contextWindow > 0
-      ? Math.max(0, modelCatalogEntry.contextWindow - (modelCatalogEntry.maxOutputTokens ?? 8_192))
-      : undefined;
-    const activeCandidate = this.session.getPendingActiveCheckpoint(
-      activeUsableInputTokens !== undefined ? { usableInputTokens: activeUsableInputTokens } : undefined,
-    );
+    const activeCandidate = this.session.getPendingActiveCheckpoint();
     const activeFingerprint = activeCandidate
       ? `active:${activeCandidate.checkpointThroughMessageIndex}:${activeCandidate.tokensBefore}:${activeCandidate.groups.map((g) => `${g.startIndex}-${g.endIndex}`).join(",")}`
       : "";
@@ -3211,104 +3033,31 @@ export class AgentRunner {
     }
   }
 
-  /**
-   * Run a one-shot reflection turn: send the review prompt to the LLM
-   * with access to the reflection tool allowlist (skill_manage +
-   * metacognition), then return the text response. The reflection session
-   * is ephemeral (no persistence).
-   */
-  async runReflection(
-    reviewPrompt: string,
-    signal?: AbortSignal,
-    sandboxEnv?: Record<string, string>,
-  ): Promise<string> {
-    const agentConfig = this.config.agent;
-    const model = agentConfig.defaultModel;
-    const providerId = agentConfig.defaultProvider;
+  /** One isolated text completion for cognition review and routing. No
+   * parent history, tools, follow-up calls or writes, even if a provider
+   * returns unsolicited tool calls alongside plausible JSON. */
+  async runReflection(reviewPrompt: string, signal?: AbortSignal): Promise<string> {
+    const { defaultModel, defaultProvider } = this.config.agent;
+    const resolved = this.providers.resolveForModel(`${defaultProvider}/${defaultModel}`)
+      ?? this.providers.resolveForModel(defaultModel);
+    if (!resolved) return '';
 
-    let resolved = this.providers.resolveForModel(`${providerId}/${model}`);
-    if (!resolved) resolved = this.providers.resolveForModel(model) ?? undefined;
-    if (!resolved) {
-      log.warn('Reflection skipped: no provider');
+    const review = new Session();
+    review.addMessage('user', [{ type: 'text', text: reviewPrompt }]);
+    try {
+      const result = await resolved.provider.complete({
+        model: resolved.modelId,
+        messages: review.getMessagesForModel(),
+        systemPrompt: 'Follow the requested task and output format exactly. Return text only.',
+        maxTokens: 2048,
+        signal,
+      });
+      if (result.stopReason === 'tool_use' || result.content.some(c => c.type === 'tool_use')) return '';
+      return result.content.map(c => c.type === 'text' ? c.text : '').join('');
+    } catch (error) {
+      log.warn(`Review completion failed: ${formatError(error)}`);
       return '';
     }
-
-    const provider = resolved.provider;
-    const modelId = resolved.modelId;
-    // 反思只拿既定产出通道（见 REFLECTION_TOOL_ALLOWLIST 头注释）：
-    // Only the declared reflection outputs are executable; ordinary task tools
-    // are not inherited by a background reflection.
-    const reflectionTools = new Map(
-      [...this.tools.entries()].filter(([name]) => REFLECTION_TOOL_ALLOWLIST.has(name)),
-    );
-    const toolDefs = [...reflectionTools.values()].map(toToolDefinition);
-    const toolState: ToolContext["state"] = sandboxEnv ? { sandboxEnv } : {};
-
-    // Single-turn reflection: send prompt, execute any tool calls, done.
-    log.info(`Reflection starting: model=${modelId}`);
-    const reflectSession = new Session();
-    reflectSession.addMessage('user', [{ type: 'text', text: reviewPrompt }]);
-
-    for (let loop = 0; loop < 5; loop++) {
-      try {
-        const result = await provider.complete({
-          model: modelId,
-          messages: reflectSession.getMessagesForModel(),
-          systemPrompt: 'You are a self-improvement assistant. Reflect on the conversation summary and refine your skills and self-knowledge. Available tools: skill_manage (create / patch / delete skills) and metacognition (update COMPETENCE.md / LEARNING_STRATEGIES.md).',
-          tools: toolDefs.length > 0 ? toolDefs : undefined,
-          maxTokens: 2048,
-          signal,
-        });
-
-        reflectSession.addAssistantMessage(result.content);
-
-        const toolCalls = result.content.filter(c => c.type === 'tool_use');
-        if (toolCalls.length === 0 || result.stopReason !== 'tool_use') {
-          const text = result.content
-            .filter(c => c.type === 'text')
-            .map(c => (c as { text: string }).text)
-            .join('');
-          log.info(`Reflection done: loops=${loop + 1} responseLen=${text.length}`);
-          return text;
-        }
-
-        // Execute tool calls
-        for (const call of toolCalls) {
-          if (call.type !== 'tool_use') continue;
-          const tool = reflectionTools.get(call.name);
-          if (!tool) {
-            log.warn(`Reflection: unknown tool "${call.name}"`);
-            // addToolResult signature: (id, result, images?, isError?) — pass undefined for images.
-            reflectSession.addToolResult(call.id, `Unknown tool: ${call.name}`, undefined, true);
-            continue;
-          }
-          try {
-            log.info(`Reflection tool: ${call.name}(${JSON.stringify(call.input).slice(0, 200)})`);
-            const toolResult = await executeReflectionTool(
-              tool,
-              call.input,
-              toolState,
-              signal,
-              this.config.agent.toolIdleTimeoutMs,
-              this.beforeToolExecute,
-              this.afterToolExecute,
-            );
-            reflectSession.addToolResult(call.id, toolResult.content, toolResult.images, toolResult.isError);
-            if (toolResult.isError) {
-              log.warn(`Reflection tool ${call.name} returned error: ${toolResult.content.slice(0, 200)}`);
-            }
-          } catch (err) {
-            log.error(`Reflection tool ${call.name} threw: ${formatError(err)}`);
-            reflectSession.addToolResult(call.id, `Error: ${formatError(err)}`, undefined, true);
-          }
-        }
-      } catch (err) {
-        log.error(`Reflection LLM call failed: ${formatError(err)}`);
-        return '';
-      }
-    }
-    log.warn('Reflection: max loops (5) exhausted without completion');
-    return '';
   }
 
   private buildDefaultSystemPrompt(): string {
@@ -3365,6 +3114,8 @@ async function runToolWithWatchdog(opts: {
   workingDir?: string;
   signal?: AbortSignal;
   state: ToolContext["state"];
+  sessionId?: string;
+  turnId?: number;
   toolIdleTimeoutMs: number;
   transformResult?: ToolResultTransformer | null;
   beforeExecute?: ToolExecutionPreflight | null;
@@ -3477,6 +3228,17 @@ async function runToolWithWatchdog(opts: {
       });
     },
   };
+  // The field itself is non-writable as well as its frozen value: a host hook
+  // cannot replace another hook's canonical identity through the shared context.
+  Object.defineProperty(toolCtx, "invocation", {
+    value: Object.freeze({
+      toolUseId: call.id,
+      toolName: call.name,
+      ...(opts.sessionId !== undefined ? { sessionId: opts.sessionId } : {}),
+      ...(opts.turnId !== undefined ? { turnId: opts.turnId } : {}),
+    }),
+    enumerable: true,
+  });
   type ToolCompletion =
     | { ok: true; result: ToolResult }
     | { ok: false; err: unknown };
@@ -3563,11 +3325,7 @@ async function runToolWithWatchdog(opts: {
     // Preserve machine-owned uncertainty before any ordinary failure breaker or
     // result transformer can replace it, infer success, or request finalization.
     if (isToolExecutionUnconfirmed(raced.result.execution)) {
-      const result: ToolResult = {
-        content: `[${TOOL_EXECUTION_UNCONFIRMED_CODE}] ${TOOL_EXECUTION_UNCONFIRMED_MESSAGE}`,
-        isError: true,
-        execution: { ...raced.result.execution },
-      };
+      const result: ToolResult = normalizeToolExecutionUnconfirmed(raced.result.execution);
       emitToolEnd(result, { errorCode: TOOL_EXECUTION_UNCONFIRMED_CODE, errorSeverity: "error" });
       return { result };
     }
@@ -3655,28 +3413,6 @@ function findCompactedToolInputMarker(value: unknown): string | null {
     return null;
   };
   return visit(value);
-}
-
-async function executeReflectionTool(
-  tool: AgentTool,
-  input: Record<string, unknown>,
-  state: ToolContext["state"],
-  signal: AbortSignal | undefined,
-  toolIdleTimeoutMs: number,
-  beforeExecute?: ToolExecutionPreflight | null,
-  afterExecute?: ToolExecutionCompletion | null,
-): Promise<ToolResult> {
-  const outcome = await runToolWithWatchdog({
-    call: { type: "tool_use", id: "reflection", name: tool.name, input },
-    tool,
-    beforeExecute,
-    afterExecute,
-    signal,
-    state,
-    toolIdleTimeoutMs,
-    emitEvent: () => undefined,
-  });
-  return outcome.result;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -3773,24 +3509,11 @@ function finiteProgressNumber(value: unknown): number | null {
 
 /**
  * Build the skills guidance block injected into the system prompt.
- * Tells the agent about skill_manage and metacognition tools.
  */
 function buildSkillsGuidance(skillsIndex: string): string {
   const parts: string[] = [
-    "## Self-improvement: skills & metacognition",
-    "",
-    "You have two tools — `skill_manage` and `metacognition` — for continuously improving yourself.",
-    "",
-    "### Skill management (skill_manage)",
-    "- After finishing a complex task (5+ tool calls), fixing a tricky bug, or discovering a non-obvious workflow, save it as a skill",
-    "- If you find a skill outdated or incomplete while using it, patch it immediately — don't wait for the user to ask",
-    "- Simple one-off tasks don't need to be saved. Confirm with the user before creating or deleting a skill",
-    "",
-    "### Metacognition",
-    "- COMPETENCE.md: record your strong areas and known weaknesses; update whenever you make an important discovery",
-    "- LEARNING_STRATEGIES.md: record effective learning strategies and problem-solving methodologies",
-    "- After being corrected by the user, update COMPETENCE.md to log the weakness",
-    "- After successfully solving a problem in a previously weak area, update COMPETENCE.md to log the improvement",
+    "## Skill management (skill_manage)",
+    "Confirm with the user before creating, editing or deleting a skill.",
   ];
 
   if (skillsIndex) {

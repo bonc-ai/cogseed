@@ -6,9 +6,13 @@ export interface P3394RuntimeEvent { sequence: number; task_id: string; kind: 's
 
 export interface P3394RuntimeAdapter {
   openSession(input: { session_id: string; agent_id: string }): Promise<P3394RuntimeSessionBinding>;
+  /** Host-only read of durable task identity before executor lifecycle mutation. */
+  assertInboundTaskIdentity?(envelope: P3394Envelope): Promise<void>;
   deliver(envelope: P3394Envelope): Promise<{ task_id: string }>;
   /** Streams from the first P3394 event sequence greater than afterSequence. */
   stream(taskId: string, afterSequence?: number): AsyncIterable<P3394RuntimeEvent>;
+  /** Read-only durable event high-water mark; never resume, enqueue or synthesize output. */
+  eventSequenceFor?(taskId: string): Promise<number>;
   resume(sessionId: string): Promise<void>;
   cancel(taskId: string): Promise<void>;
   snapshot(sessionId: string): Promise<P3394RuntimeSnapshot>;

@@ -89,6 +89,8 @@ function loadRuntimeRetryHarness(options: {
       return Promise.resolve({ json: async () => runtime });
     }
     function isConvPending() { return ${options.locallyPending === true}; }
+    function _captureSlowSwitchEventScope() { return { userId: 'test', lifecycle: 0 }; }
+    function _slowSwitchEventScopeCurrent() { return true; }
     function _observeConversationRunFromPlanAction(cid, opts) { calls.observers.push({ cid, opts }); }
     async function uiAlert(message) { calls.alerts.push(message); }
     async function sendInConversation(cid, content, extra) {
@@ -132,7 +134,11 @@ describe('conversation failed assistant retry actions', () => {
     expect(harness.calls.sends).toEqual([]);
     expect(harness.calls.observers).toEqual([{
       cid: 'retry-cid',
-      opts: { attachExisting: true, allowWithController: true },
+      opts: {
+        attachExisting: true,
+        allowWithController: true,
+        slowSwitchScope: { userId: 'test', lifecycle: 0 },
+      },
     }]);
     expect(harness.calls.alerts).toEqual(['chat.retry_task_running']);
     expect(button.disabled).toBe(false);
@@ -201,7 +207,7 @@ describe('conversation failed assistant retry actions', () => {
   });
 
   it('restores running history from authoritative activity without a 15-minute freshness gate', () => {
-    expect(source).toContain('const processingActive = _conversationRuntimeIsActive(convMeta);');
+    expect(source).toContain('const processingActive = _conversationRuntimeIsActive(historyRuntime);');
     expect(source).not.toContain("< 15 * 60 * 1000");
   });
 

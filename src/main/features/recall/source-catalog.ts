@@ -15,6 +15,7 @@ import {
   clearCognitionSourceFailure,
   listCognitionSourceControls,
   markCognitionSourceFailure,
+  readCognitionSourceControl,
   pauseCognitionSource as pauseSourceControl,
   previewCognitionSourceRemoval as previewSourceRemoval,
   reconnectCognitionSource as reconnectSourceControl,
@@ -536,6 +537,79 @@ async function discoverSelectedSources(
   return [...unique.values()];
 }
 
+interface ExactControlLookup {
+  control?: CognitionSourceControlRecord;
+  /** A present but unreadable record: hold this related source only. */
+  held: boolean;
+}
+
+/**
+ * Exact per-identity control reads for owners that already hold the real
+ * source identity (a frozen capture set, a known ref, a scoped conversation).
+ * Decoding the whole account here made one corrupt record in an unrelated
+ * conversation fail every learning caller, so unrelated sources must not be
+ * parsed. Absence stays legacy; a corrupt record holds only its own source.
+ * Management listings that genuinely span the account keep using
+ * `listCognitionSourceControls` and its explicit error.
+ */
+async function readExactSourceControls(
+  userId: string,
+  keys: readonly { kind: CognitionCatalogKind; id: string }[],
+): Promise<Map<string, ExactControlLookup>> {
+  const unique = new Map<string, { kind: CognitionCatalogKind; id: string }>();
+  for (const key of keys) {
+    if (!COGNITION_CATALOG_KINDS.includes(key.kind) || !safeId(key.id)) continue;
+    unique.set(cognitionSourceRefKey(key), key);
+  }
+  const result = new Map<string, ExactControlLookup>();
+  await Promise.all([...unique].map(async ([key, value]) => {
+    try {
+      const control = await readCognitionSourceControl(userId, value);
+      result.set(key, control ? { control, held: false } : { held: false });
+    } catch {
+      result.set(key, { held: true });
+    }
+  }));
+  return result;
+}
+
+function conversationControlKey(conversationId: string): { kind: CognitionCatalogKind; id: string } {
+  return { kind: 'conversation', id: conversationId };
+}
+
+function unavailable(lookup: ExactControlLookup | undefined): boolean {
+  return !lookup || lookup.held || (!!lookup.control && lookup.control.availability !== 'active');
+}
+
+/** Parent availability for a discovered source. Only an exact parent control is
+ *  consulted; unrelated conversations are never decoded. */
+async function parentUnavailable(userId: string, source: Pick<CognitionSourceRef, 'kind' | 'id' | 'locator'>): Promise<boolean> {
+  const parent = source.locator?.conversationId
+    || (source.kind === 'conversation' ? source.id : undefined);
+  if (!parent || !safeId(parent)) return false;
+  const row = (await readExactSourceControls(userId, [conversationControlKey(parent)]))
+    .get(cognitionSourceRefKey(conversationControlKey(parent)));
+  return unavailable(row);
+}
+
+/** Exact related controls for a scoped discovery page, never the account. */
+async function scopedSourceControls(
+  userId: string,
+  sources: readonly DiscoveredSource[],
+): Promise<{ byKey: Map<string, CognitionSourceControlRecord>; held: Set<string> }> {
+  const lookup = await readExactSourceControls(userId, sources.map((source) => ({ kind: source.kind as CognitionCatalogKind, id: source.id })));
+  const byKey = new Map<string, CognitionSourceControlRecord>();
+  const held = new Set<string>();
+  for (const source of sources) {
+    const key = cognitionSourceRefKey(source);
+    const row = lookup.get(key);
+    if (!row) continue;
+    if (row.held) held.add(key);
+    else if (row.control) byKey.set(key, row.control);
+  }
+  return { byKey, held };
+}
+
 export async function listCognitionSources(
   userId: string,
   query: ListCognitionSourcesQuery = {},
@@ -549,14 +623,26 @@ export async function listCognitionSources(
   if (selected.some((kind) => !COGNITION_CATALOG_KINDS.includes(kind))) {
     throw new Error('invalid cognition source kind');
   }
-  const controls = await listCognitionSourceControls(userId);
-  const controlsByKey = new Map(controls.map((control) => [
+  const scopedConversationId = query.conversationId;
+  // An unscoped management listing still answers for the whole account and
+  // keeps its explicit error. A scoped discovery only touches its own controls.
+  const controls = scopedConversationId === undefined ? await listCognitionSourceControls(userId) : undefined;
+  const scopedControls = new Map<string, ExactControlLookup>();
+  let disabledConversationIds: Set<string>;
+  if (scopedConversationId === undefined) {
+    disabledConversationIds = new Set((controls || [])
+      .filter((control) => control.kind === 'conversation' && control.availability !== 'active')
+      .map((control) => control.sourceId));
+  } else {
+    const parent = await readExactSourceControls(userId, [conversationControlKey(scopedConversationId)]);
+    for (const [key, row] of parent) scopedControls.set(key, row);
+    disabledConversationIds = unavailable(scopedControls.get(cognitionSourceRefKey(conversationControlKey(scopedConversationId))))
+      ? new Set([scopedConversationId]) : new Set();
+  }
+  const accountControlsByKey = new Map((controls || []).map((control) => [
     cognitionSourceRefKey({ kind: control.kind, id: control.sourceId }),
     control,
   ]));
-  const disabledConversationIds = new Set(controls
-    .filter((control) => control.kind === 'conversation' && control.availability !== 'active')
-    .map((control) => control.sourceId));
 
   return Promise.all(selected.map(async (kind): Promise<CognitionSourceGroup> => {
     try {
@@ -565,16 +651,22 @@ export async function listCognitionSources(
         ...(query.conversationId ? { conversationId: query.conversationId } : {}),
         disabledConversationIds,
       });
-      if (!query.conversationId) {
+      const controlsByKey = new Map(accountControlsByKey);
+      let usable = discoveredItems;
+      if (scopedConversationId !== undefined) {
+        const scoped = await scopedSourceControls(userId, discoveredItems);
+        for (const [key, control] of scoped.byKey) controlsByKey.set(key, control);
+        usable = discoveredItems.filter((item) => !scoped.held.has(cognitionSourceRefKey(item)));
+      } else {
         const discoveredKeys = new Set(discoveredItems.map(cognitionSourceRefKey));
-        for (const control of controls.filter((item) => item.kind === kind && item.availability === 'removed')) {
+        for (const control of (controls || []).filter((item) => item.kind === kind && item.availability === 'removed')) {
           const ref = controlSourceRef(control);
           if (!discoveredKeys.has(cognitionSourceRefKey(ref))) {
-            discoveredItems.push({ ...ref, status: 'paused', statusReason: 'source_removed' });
+            usable.push({ ...ref, status: 'paused', statusReason: 'source_removed' });
           }
         }
       }
-      const items = discoveredItems.slice(0, limit).map((source): CognitionCatalogSource => ({
+      const items = usable.slice(0, limit).map((source): CognitionCatalogSource => ({
         ...source,
         ...sourceActions(source, controlsByKey.get(cognitionSourceRefKey(source))),
       }));
@@ -625,27 +717,26 @@ export async function cognitionExistingSourceIds(
   const wanted = new Set(sourceIds.filter((id) => safeId(id)));
   const found = new Set<string>();
   if (!COGNITION_CATALOG_KINDS.includes(kind) || !wanted.size) return found;
-  const controls = await listCognitionSourceControls(userId);
-  for (const control of controls) {
-    if (control.kind === kind && wanted.has(control.sourceId)) found.add(control.sourceId);
+  // Known identities are read exactly. A corrupt record holds only its own
+  // source instead of failing an unrelated caller's account-wide decode.
+  const lookup = await readExactSourceControls(userId, [...wanted].map((id) => ({ kind, id })));
+  for (const row of lookup.values()) {
+    if (row.control && wanted.has(row.control.sourceId)) found.add(row.control.sourceId);
   }
   // 控制记录已经答完的就不必再枚举了——这是"尽早返回"的第一档。
   if (found.size === wanted.size) return found;
-  const disabledConversationIds = new Set(controls
-    .filter((control) => control.kind === 'conversation' && control.availability !== 'active')
-    .map((control) => control.sourceId));
+  const remaining = [...wanted].filter((id) => !found.has(id));
   try {
     // **一个 kind 只枚举一次**，把这一批 id 一起判掉。逐条调用会让一次
     // candidate update 新增 N 条同类引用时全量扫 N 遍。
-    const items = await discoverSelectedSources(userId, kind, {
-      limit: Number.MAX_SAFE_INTEGER,
-      disabledConversationIds,
-    });
+    const items = await discoverSelectedSources(userId, kind, { limit: Number.MAX_SAFE_INTEGER });
     for (const item of items) {
-      if (wanted.has(item.id)) {
-        found.add(item.id);
-        if (found.size === wanted.size) break;   // 这一批都齐了，不必扫完
-      }
+      if (!remaining.includes(item.id)) continue;
+      // The frozen parent-availability rule: a message/attachment inside a
+      // stopped conversation is not offered as an existing usable source.
+      if (item.locator && await parentUnavailable(userId, item)) continue;
+      found.add(item.id);
+      if (found.size === wanted.size) break;   // 这一批都齐了，不必扫完
     }
   } catch {
     // 来源不可读时不要武断说"不存在"——那会把一次读故障变成一条永久拒绝。
@@ -660,9 +751,27 @@ export async function readCognitionSourceBaselines(userId: string, refs: readonl
   const wanted = new Set(refs.filter(ref => ref.taxonomyVersion === 2 && !ref.degraded).map(cognitionSourceRefKey));
   const result = new Map<string, string>();
   if (!wanted.size) return result;
-  const controls = await listCognitionSourceControls(userId);
-  const disabledConversationIds = new Set(controls.filter(row => row.kind === 'conversation' && row.availability !== 'active').map(row => row.sourceId));
-  const disabled = new Set(controls.filter(row => row.availability !== 'active').map(row => cognitionSourceRefKey({ kind: row.kind, id: row.sourceId })));
+  // Exact identity reads only: the caller holds the real refs, so no unrelated
+  // control may decide this baseline set. A corrupt related record holds that
+  // source (no baseline) rather than silently treating it as legacy.
+  const lookup = await readExactSourceControls(userId, refs
+    .filter(ref => ref.taxonomyVersion === 2 && !ref.degraded)
+    .map(ref => ({ kind: ref.kind as CognitionCatalogKind, id: ref.id })));
+  const disabled = new Set<string>();
+  for (const [key, row] of lookup) {
+    if (row.held || (row.control && row.control.availability !== 'active')) disabled.add(key);
+  }
+  const disabledConversationIds = new Set<string>();
+  const parentKeys = new Map<string, { kind: CognitionCatalogKind; id: string }>();
+  for (const ref of refs) {
+    if (ref.taxonomyVersion !== 2 || ref.degraded) continue;
+    const parent = ref.locator?.conversationId || (ref.kind === 'conversation' ? ref.id : undefined);
+    if (parent && safeId(parent)) parentKeys.set(parent, conversationControlKey(parent));
+  }
+  const parents = await readExactSourceControls(userId, [...parentKeys.values()]);
+  for (const [parentId, key] of parentKeys) {
+    if (unavailable(parents.get(cognitionSourceRefKey(key)))) disabledConversationIds.add(parentId);
+  }
   // Session references have a canonical metadata read. Do not enumerate other
   // conversations or load their message bodies to resolve attached sessions.
   const sessions = refs.filter(ref => ref.taxonomyVersion === 2 && ref.kind === 'conversation' && ref.subtype === 'session');
@@ -687,7 +796,11 @@ export async function readCognitionSourceBaselines(userId: string, refs: readonl
       readOnlyConversations: options?.readOnlyConversations });
     for (const item of items) {
       const key = cognitionSourceRefKey(item);
-      if (wanted.has(key) && !result.has(key) && !refs.some(ref => cognitionSourceRefKey(ref) === key && ref.locator) && !disabled.has(key)) result.set(key, JSON.stringify({ sourceVersion: item.sourceVersion, subtype: item.subtype, scope: item.scope }));
+      if (!wanted.has(key) || result.has(key) || refs.some(ref => cognitionSourceRefKey(ref) === key && ref.locator) || disabled.has(key)) continue;
+      // A legacy ref cannot reveal its parent until discovery resolves its
+      // locator. Check that real parent before offering a usable baseline.
+      if (item.locator && await parentUnavailable(userId, item)) continue;
+      result.set(key, JSON.stringify({ sourceVersion: item.sourceVersion, subtype: item.subtype, scope: item.scope }));
     }
   }
   return result;

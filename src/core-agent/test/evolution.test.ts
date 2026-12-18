@@ -20,10 +20,6 @@ const DEFAULT_EVOLUTION_CONFIG: EvolutionConfig = {
   skillsDir: "", // overridden per test
   maxSkills: 200,
   maxSkillContentLength: 100_000,
-  metacognition: {
-    enabled: false,
-    competenceCharLimit: 3000,
-  },
 };
 
 let tmpDir: string;
@@ -540,11 +536,6 @@ describe("Evolution: AgentRunner integration", () => {
     const runner = new AgentRunner({ config, providers: registry, tools: [] });
     expect(runner.getSkillStore()).toBeNull();
   });
-
-  // Per-turn `evaluateReflection` path removed in the reflection redesign
-  // (`Common/docs/plans/reflection-redesign.md` §2.4). Reflection now runs only
-  // from the orchestrator (`features/reflection-orchestrator.ts`); the
-  // runner no longer owns reflection triggering.
 
   it("agent can create a skill via tool call", async () => {
     const mockProvider = createMockProvider([

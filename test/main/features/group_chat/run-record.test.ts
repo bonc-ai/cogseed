@@ -57,6 +57,220 @@ async function loadStore() {
 }
 
 describe('group_chat › run record（提交时冻结的协作运行）', () => {
+  it('A2 identical terminal replay contributes once and stale turn cannot add contributions', async () => {
+    const store = await loadStore();
+    const run = await store.createRun({ uid: TEST_UID, cid: CID, submittedText: 'durable result', memberAgentIds: ['agent-a'], mentionAgentIds: ['agent-a'] });
+    await store.recordRunDispatch(TEST_UID, CID, run!.run_id, 'agent-a', 'turn-current');
+    const result = { terminal: 'done' as const, messages: 1, artifacts: ['result'], executionTurnId: 'turn-current' };
+    await store.recordRunActorTerminal(TEST_UID, CID, run!.run_id, 'agent-a', result);
+    await store.recordRunActorTerminal(TEST_UID, CID, run!.run_id, 'agent-a', result);
+    expect((await store.readRun(TEST_UID, CID, run!.run_id))?.actors[0].produced?.messages).toBe(1);
+    const before = await store.readRun(TEST_UID, CID, run!.run_id);
+    await store.recordRunActorTerminal(TEST_UID, CID, run!.run_id, 'agent-a', { ...result, executionTurnId: 'stale-turn', messages: 12 });
+    expect((await store.readRun(TEST_UID, CID, run!.run_id))?.actors).toEqual(before?.actors);
+  });
+
+  it('F3a FINALIZATION persists an undispatched retry behind the uncertainty barrier and fences old receipts', async () => {
+    let store = await loadStore();
+    const run = await store.createRun({ uid: TEST_UID, cid: CID, submittedText: 'blocked retry finalization', memberAgentIds: ['agent-a', 'agent-b'], mentionAgentIds: ['agent-a', 'agent-b'] });
+    await store.recordRunDispatch(TEST_UID, CID, run!.run_id, 'agent-a', 'original-a-turn');
+    await store.recordRunDispatch(TEST_UID, CID, run!.run_id, 'agent-b', 'original-b-turn');
+    await store.recordRunActorTerminal(TEST_UID, CID, run!.run_id, 'agent-b', { terminal: 'failed', reason: 'p3394_gateway_start_failed' });
+    await store.recordRunActorTerminal(TEST_UID, CID, run!.run_id, 'agent-a', { terminal: 'failed', reason: 'p3394_execution_uncertain', executionTurnId: 'original-a-turn' });
+    const prepared = await store.prepareRunRetry(TEST_UID, CID, run!.run_id, ['agent-b']);
+    const retryOwner = prepared?.run.actors.find(actor => actor.agent_id === 'agent-b')?.retry_operation_id;
+    expect(retryOwner).toBeTruthy();
+    const barrier = await store.recordRunDispatch(TEST_UID, CID, run!.run_id, 'agent-b', 'forbidden-b-turn');
+    expect(barrier?.actors.find(actor => actor.agent_id === 'agent-b')?.dispatched).toEqual(['original-b-turn']);
+    const finalized = await store.finalizeRun(TEST_UID, CID, run!.run_id);
+    expect(finalized).not.toBeNull();
+    expect(finalized?.status).toBe('failed');
+    expect(finalized?.summary).toEqual({ contributed: [], missing: [
+      { agent_id: 'agent-a', reason: 'p3394_execution_uncertain' },
+      { agent_id: 'agent-b', reason: 'no_terminal' },
+    ] });
+    expect(finalized?.summary_publication?.status).toBe('pending');
+    vi.resetModules(); store = await loadStore();
+    const reloaded = await store.readRun(TEST_UID, CID, run!.run_id);
+    expect(reloaded).toEqual(finalized);
+    const blocked = reloaded?.actors.find(actor => actor.agent_id === 'agent-b');
+    expect(blocked).toMatchObject({ terminal: 'blocked', reason: 'no_terminal', retry_operation_id: retryOwner, attempts: 1, dispatched: ['original-b-turn'] });
+    const late = await store.recordRunActorTerminal(TEST_UID, CID, run!.run_id, 'agent-b', {
+      terminal: 'failed', reason: 'p3394_execution_uncertain', executionTurnId: 'original-b-turn', messages: 99, artifacts: ['old-output'],
+    });
+    expect(late?.actors).toEqual(reloaded?.actors);
+    expect(late?.status).toBe(reloaded?.status);
+    expect(late?.summary).toEqual(reloaded?.summary);
+    expect(late?.summary_publication).toEqual(reloaded?.summary_publication);
+    // Explicit reconciliation of A and a fresh retry of B still admit and
+    // complete real new attempts; finalization must not strand them either.
+    await store.prepareRunRetry(TEST_UID, CID, run!.run_id, ['agent-a', 'agent-b']);
+    const admitted = await store.recordRunDispatch(TEST_UID, CID, run!.run_id, 'agent-b', 'new-b-turn');
+    expect(admitted?.actors.find(actor => actor.agent_id === 'agent-b')?.dispatched).toContain('new-b-turn');
+    await store.recordRunActorTerminal(TEST_UID, CID, run!.run_id, 'agent-b', { terminal: 'done', messages: 1, artifacts: ['new-output'] });
+    await store.recordRunActorTerminal(TEST_UID, CID, run!.run_id, 'agent-a', { terminal: 'failed', reason: 'p3394_gateway_start_failed' });
+    const finished = await store.finalizeRun(TEST_UID, CID, run!.run_id);
+    expect(finished?.summary?.contributed).toEqual([{ agent_id: 'agent-b', messages: 1, artifacts: ['new-output'] }]);
+    expect(finished?.actors.every(actor => actor.retry_operation_id === undefined)).toBe(true);
+    vi.resetModules(); store = await loadStore();
+    expect(await store.readRun(TEST_UID, CID, run!.run_id)).toEqual(finished);
+  });
+
+  it.each([undefined, 'caller-retry-owner'])('F3a RETRYOWNER protects pending and pre-dispatch stopped retries (%s)', async retryOperationId => {
+    let store = await loadStore();
+    const run = await store.createRun({ uid: TEST_UID, cid: CID, submittedText: 'retry ownership', memberAgentIds: ['agent-a'], mentionAgentIds: ['agent-a'] });
+    await store.recordRunDispatch(TEST_UID, CID, run!.run_id, 'agent-a', 'old-turn');
+    await store.stopRun(TEST_UID, CID, run!.run_id);
+    const late = { terminal: 'failed' as const, reason: 'p3394_execution_uncertain', executionTurnId: 'old-turn' };
+    await store.prepareRunRetry(TEST_UID, CID, run!.run_id, ['agent-a'], retryOperationId);
+    const pending = await store.readRun(TEST_UID, CID, run!.run_id);
+    // The omitted-id compatibility entry point must not let undefined equal
+    // undefined authorize an original receipt against a newer pending retry.
+    expect((await store.recordRunActorTerminal(TEST_UID, CID, run!.run_id, 'agent-a', late))?.actors[0]).toEqual(pending?.actors[0]);
+    const owner = pending?.actors[0].retry_operation_id;
+    expect(owner).toEqual(retryOperationId || expect.any(String));
+    expect(owner).toBeTruthy();
+    for (const terminal of ['stopped', 'removed'] as const) {
+      if (terminal === 'removed') await store.prepareRunRetry(TEST_UID, CID, run!.run_id, ['agent-a'], retryOperationId);
+      const stopped = await store.stopRun(TEST_UID, CID, run!.run_id, { agentIds: ['agent-a'], terminal });
+      vi.resetModules(); store = await loadStore();
+      const reloaded = await store.readRun(TEST_UID, CID, run!.run_id);
+      expect(reloaded?.actors[0].terminal).toBe(terminal);
+      expect(reloaded?.actors[0].retry_operation_id).toBeTruthy();
+      expect((await store.recordRunActorTerminal(TEST_UID, CID, run!.run_id, 'agent-a', late))?.actors[0]).toEqual(stopped?.actors[0]);
+      expect((await store.readRun(TEST_UID, CID, run!.run_id))?.status).toBe(stopped?.status);
+    }
+    const next = await store.prepareRunRetry(TEST_UID, CID, run!.run_id, ['agent-a']);
+    const nextOwner = next?.run.actors[0].retry_operation_id;
+    expect(nextOwner).toBeTruthy(); expect(nextOwner).not.toBe(owner);
+    await store.recordRunDispatch(TEST_UID, CID, run!.run_id, 'agent-a', 'new-turn');
+    const stopped = await store.stopRun(TEST_UID, CID, run!.run_id);
+    expect((await store.recordRunActorTerminal(TEST_UID, CID, run!.run_id, 'agent-a', late))?.actors[0]).toEqual(stopped?.actors[0]);
+    // A real new admitted attempt still owns its late metadata-only diagnosis.
+    const diagnosed = await store.recordRunActorTerminal(TEST_UID, CID, run!.run_id, 'agent-a', {
+      terminal: 'failed', reason: 'p3394_execution_uncertain', executionTurnId: 'new-turn', executionRetryOperationId: nextOwner,
+    });
+    expect(diagnosed?.actors[0]).toEqual({ ...stopped!.actors[0], reason: 'p3394_execution_uncertain' });
+    expect(diagnosed?.status).toBe('stopped');
+    const reconciled = await store.prepareRunRetry(TEST_UID, CID, run!.run_id, ['agent-a']);
+    await store.recordRunDispatch(TEST_UID, CID, run!.run_id, 'agent-a', 'confirmed-turn');
+    await store.recordRunActorTerminal(TEST_UID, CID, run!.run_id, 'agent-a', { terminal: 'done', messages: 1, artifacts: ['confirmed-output'] });
+    vi.resetModules(); store = await loadStore();
+    expect(reconciled?.run.actors[0].retry_operation_id).toBeTruthy();
+    const confirmed = (await store.readRun(TEST_UID, CID, run!.run_id))?.actors[0];
+    expect(confirmed).toMatchObject({ terminal: 'done', produced: { messages: 1, artifacts: ['confirmed-output'] } });
+    expect(confirmed).not.toHaveProperty('retry_operation_id');
+    expect((await store.recordRunActorTerminal(TEST_UID, CID, run!.run_id, 'agent-a', late))?.actors[0]).toEqual(confirmed);
+  });
+
+  it.each(['removed', 'stopped'] as const)('F3a STOPFIRST owned late unknown is metadata only for %s actors', async terminal => {
+    let store = await loadStore();
+    const run = await store.createRun({ uid: TEST_UID, cid: CID, submittedText: 'stop first', memberAgentIds: ['agent-a', 'agent-b'], mentionAgentIds: ['agent-a', 'agent-b'] });
+    await store.recordRunDispatch(TEST_UID, CID, run!.run_id, 'agent-a', 'original-a-turn');
+    const stopped = await store.stopRun(TEST_UID, CID, run!.run_id, terminal === 'removed' ? { agentIds: ['agent-a'], terminal, reason: 'member_removed' } : {});
+    const before = stopped!.actors.find(row => row.agent_id === 'agent-a')!;
+    for (const executionTurnId of [undefined, 'unowned-other-turn']) {
+      const rejected = await store.recordRunActorTerminal(TEST_UID, CID, run!.run_id, 'agent-a', { terminal: 'failed', reason: 'p3394_execution_uncertain', executionTurnId, messages: 99, artifacts: ['unconfirmed-output'] });
+      expect(rejected?.actors.find(row => row.agent_id === 'agent-a')).toEqual(before);
+    }
+    const diagnosed = await store.recordRunActorTerminal(TEST_UID, CID, run!.run_id, 'agent-a', { terminal: 'failed', reason: 'p3394_execution_uncertain', executionTurnId: 'original-a-turn', messages: 99, artifacts: ['unconfirmed-output'] });
+    expect(diagnosed?.status).toBe(stopped?.status);
+    expect(diagnosed?.actors.find(row => row.agent_id === 'agent-a')).toEqual({ ...before, reason: 'p3394_execution_uncertain' });
+    vi.resetModules(); store = await loadStore();
+    await store.prepareRunRetry(TEST_UID, CID, run!.run_id, ['agent-b'], 'retry-unrelated-b');
+    const blocked = await store.recordRunDispatch(TEST_UID, CID, run!.run_id, 'agent-b', 'fresh-b-turn');
+    expect(blocked?.actors.find(row => row.agent_id === 'agent-a')).toEqual({ ...before, reason: 'p3394_execution_uncertain' });
+    expect(blocked?.actors.find(row => row.agent_id === 'agent-b')?.dispatched).not.toContain('fresh-b-turn');
+  });
+
+  it('F3a STOPFIRST late unknown cannot overwrite newer pending retry or admitted/reconciled attempt', async () => {
+    const store = await loadStore();
+    const run = await store.createRun({ uid: TEST_UID, cid: CID, submittedText: 'newer retry ownership', memberAgentIds: ['agent-a'], mentionAgentIds: ['agent-a'] });
+    await store.recordRunDispatch(TEST_UID, CID, run!.run_id, 'agent-a', 'old-turn');
+    await store.stopRun(TEST_UID, CID, run!.run_id, { agentIds: ['agent-a'] });
+    await store.prepareRunRetry(TEST_UID, CID, run!.run_id, ['agent-a'], 'new-retry-owner');
+    const late = { terminal: 'failed' as const, reason: 'p3394_execution_uncertain', executionTurnId: 'old-turn', messages: 99, artifacts: ['old-output'] };
+    const pending = await store.readRun(TEST_UID, CID, run!.run_id);
+    expect((await store.recordRunActorTerminal(TEST_UID, CID, run!.run_id, 'agent-a', late))?.actors[0]).toEqual(pending?.actors[0]);
+    await store.recordRunDispatch(TEST_UID, CID, run!.run_id, 'agent-a', 'new-turn');
+    await store.stopRun(TEST_UID, CID, run!.run_id, { agentIds: ['agent-a'], terminal: 'removed' });
+    const newerStopped = await store.readRun(TEST_UID, CID, run!.run_id);
+    expect((await store.recordRunActorTerminal(TEST_UID, CID, run!.run_id, 'agent-a', late))?.actors[0]).toEqual(newerStopped?.actors[0]);
+    await store.prepareRunRetry(TEST_UID, CID, run!.run_id, ['agent-a'], 'reconcile-newer');
+    await store.recordRunDispatch(TEST_UID, CID, run!.run_id, 'agent-a', 'confirmed-new-turn');
+    await store.recordRunActorTerminal(TEST_UID, CID, run!.run_id, 'agent-a', { terminal: 'done', messages: 1, artifacts: ['confirmed-output'] });
+    const confirmed = await store.readRun(TEST_UID, CID, run!.run_id);
+    expect((await store.recordRunActorTerminal(TEST_UID, CID, run!.run_id, 'agent-a', late))?.actors[0]).toEqual(confirmed?.actors[0]);
+  });
+
+  it.each(['scoped-removal', 'user-stop'] as const)(
+    'F3a STOP preserves unknown execution through %s and unrelated retry', async action => {
+      let store = await loadStore();
+      const run = await store.createRun({ uid: TEST_UID, cid: CID, submittedText: 'original unconfirmed task',
+        memberAgentIds: ['agent-a', 'agent-b'], mentionAgentIds: ['agent-a', 'agent-b'] });
+      await store.recordRunDispatch(TEST_UID, CID, run!.run_id, 'agent-a', 'original-a-turn');
+      await store.recordRunActorTerminal(TEST_UID, CID, run!.run_id, 'agent-a', { terminal: 'failed', reason: 'p3394_execution_uncertain' });
+      const stopped = await store.stopRun(TEST_UID, CID, run!.run_id,
+        action === 'scoped-removal' ? { agentIds: ['agent-a'], terminal: 'removed', reason: 'member_removed' } : {});
+      const expectedTerminal = action === 'scoped-removal' ? 'removed' : 'stopped';
+      expect(stopped?.status).toBe(action === 'scoped-removal' ? 'running' : 'stopped');
+      // Inspect durable state only after reconstructing the loader.
+      vi.resetModules(); store = await loadStore();
+      const read = await store.readRun(TEST_UID, CID, run!.run_id);
+      expect(read?.actors.find(actor => actor.agent_id === 'agent-a')).toMatchObject({ terminal: expectedTerminal,
+        reason: 'p3394_execution_uncertain', attempts: 1, dispatched: ['original-a-turn'] });
+      const blocked = await store.recordRunDispatch(TEST_UID, CID, run!.run_id, 'agent-b', 'unsafe-b-turn');
+      expect(blocked?.actors.find(actor => actor.agent_id === 'agent-b')?.dispatched).not.toContain('unsafe-b-turn');
+      if (action === 'scoped-removal') await store.recordRunActorTerminal(TEST_UID, CID, run!.run_id, 'agent-b', { terminal: 'failed', reason: 'p3394_gateway_start_failed' });
+      const finalized = await store.finalizeRun(TEST_UID, CID, run!.run_id);
+      expect(finalized?.summary?.missing).toContainEqual(expect.objectContaining({ agent_id: 'agent-a', reason: 'p3394_execution_uncertain' }));
+      const unrelated = await store.prepareRunRetry(TEST_UID, CID, run!.run_id, ['agent-b'], 'retry-unrelated-b');
+      expect(unrelated?.run.status).toBe('running');
+      expect(unrelated?.run.actors.find(actor => actor.agent_id === 'agent-a')?.reason).toBe('p3394_execution_uncertain');
+      const stillBlocked = await store.recordRunDispatch(TEST_UID, CID, run!.run_id, 'agent-b', 'unsafe-after-b-retry');
+      expect(stillBlocked?.actors.find(actor => actor.agent_id === 'agent-b')?.dispatched).not.toContain('unsafe-after-b-retry');
+      await store.prepareRunRetry(TEST_UID, CID, run!.run_id, ['agent-a'], 'explicit-reconcile-retry-a');
+      const permitted = await store.recordRunDispatch(TEST_UID, CID, run!.run_id, 'agent-b', 'safe-after-a-retry');
+      expect(permitted?.actors.find(actor => actor.agent_id === 'agent-b')?.dispatched).toContain('safe-after-a-retry');
+    },
+  );
+
+  it('F3a MODEL reconstructs the original-run uncertainty barrier and only explicit retry clears it', async () => {
+    let store = await loadStore();
+    const run = await store.createRun({ uid: TEST_UID, cid: CID, submittedText: 'original submission', memberAgentIds: ['agent-a', 'agent-b'], mentionAgentIds: ['agent-a'] });
+    await store.recordRunDispatch(TEST_UID, CID, run!.run_id, 'agent-a', 'original-turn');
+    await store.recordRunActorTerminal(TEST_UID, CID, run!.run_id, 'agent-a', { terminal: 'failed', reason: 'p3394_execution_uncertain' });
+    vi.resetModules(); store = await loadStore();
+    for (const target of ['agent-a', 'agent-b', 'fresh-fallback']) {
+      const blocked = await store.recordRunDispatch(TEST_UID, CID, run!.run_id, target, 'fresh-turn-' + target);
+      expect(blocked?.actors.find(row => row.agent_id === target)?.dispatched || []).not.toContain('fresh-turn-' + target);
+    }
+    await store.recordRunActorTerminal(TEST_UID, CID, run!.run_id, 'agent-a', { terminal: 'failed', reason: 'run_stopped' });
+    expect((await store.readRun(TEST_UID, CID, run!.run_id))?.actors[0]).toMatchObject({ reason: 'p3394_execution_uncertain', attempts: 1 });
+    const independent = await store.createRun({ uid: TEST_UID, cid: CID, submittedText: 'new explicit user submission', memberAgentIds: ['agent-a'], mentionAgentIds: ['agent-a'] });
+    expect((await store.recordRunDispatch(TEST_UID, CID, independent!.run_id, 'agent-a', 'new-user-turn'))?.actors[0].dispatched).toContain('new-user-turn');
+    await store.prepareRunRetry(TEST_UID, CID, run!.run_id, ['agent-a'], 'explicit-user-retry');
+    expect((await store.recordRunDispatch(TEST_UID, CID, run!.run_id, 'agent-b', 'after-reconciliation'))?.actors.find(row => row.agent_id === 'agent-b')?.dispatched).toContain('after-reconciliation');
+  });
+
+  it('keeps the stored completion and summary on a delayed full-run stop', async () => {
+    const store = await loadStore();
+    const run = await store.createRun({ uid: TEST_UID, cid: CID, submittedText: 'completed run',
+      memberAgentIds: ['agent-a'], mentionAgentIds: ['agent-a'] });
+    await store.recordRunDispatch(TEST_UID, CID, run!.run_id, 'agent-a', 'turn-a');
+    await store.recordRunActorTerminal(TEST_UID, CID, run!.run_id, 'agent-a', {
+      terminal: 'done', messages: 1, artifacts: ['artifact-a'],
+    });
+    const finalized = await store.finalizeRun(TEST_UID, CID, run!.run_id);
+    expect(finalized?.status).toBe('completed');
+    expect(finalized?.summary?.contributed).toEqual([{ agent_id: 'agent-a', messages: 1, artifacts: ['artifact-a'] }]);
+    const file = store.runFileOf(TEST_UID, CID, run!.run_id);
+    const bytes = fs.readFileSync(file);
+
+    expect(await store.stopRun(TEST_UID, CID, run!.run_id)).toEqual(finalized);
+    expect(fs.readFileSync(file)).toEqual(bytes);
+  });
+
   it('建立运行并冻结成员 / 点名 / 来源配置', async () => {
     const store = await loadStore();
     const run = await store.createRun({

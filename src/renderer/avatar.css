@@ -1,0 +1,119 @@
+/* ─── Avatar (icon-on-color circle) ───────────────────────────────────── */
+.avatar-circle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  background: var(--avatar-bg, var(--color-border-soft));
+  color: var(--avatar-fg, var(--color-avatar-fallback-ink));
+  flex-shrink: 0;
+  user-select: none;
+  line-height: 0;
+}
+.avatar-circle svg {
+  display: block;
+  pointer-events: none;
+}
+/* 字母头像（外接 CLI agent：名称前两字母）。.avatar-circle 的 line-height:0
+   会裁掉文字，这里恢复为 1 让字母正常显示并垂直居中。 */
+.avatar-circle .avatar-letter {
+  display: block;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  pointer-events: none;
+  user-select: none;
+}
+/* 头像用原图(品牌 logo 等)：完整显示不裁剪(原图自带透明留白) */
+.avatar-circle .avatar-img {
+  display: block;
+  object-fit: contain;
+  pointer-events: none;
+  -webkit-user-drag: none;
+  border-radius: inherit;
+}
+/* 图片图标(透明底)用白底衬托，避免彩色圆背景干扰 logo 配色 */
+.avatar-circle:has(.avatar-img) {
+  background: var(--color-surface);
+}
+
+/* ─── Avatar picker popover ───────────────────────────────────────────── */
+.avatar-picker {
+  position: fixed;
+  z-index: var(--z-overlay);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px;
+  background: var(--color-surface);
+  border: 1px solid var(--border, var(--color-border-soft));
+  border-radius: 12px;
+  box-shadow: 0 12px 32px color-mix(in srgb, var(--color-shadow-ink) 14%, transparent);
+  width: 296px;
+  max-height: 80vh;
+  overflow-y: auto;
+  max-width: calc(100vw - 24px);
+}
+.avatar-picker[data-ui-modal-popover] { z-index: var(--z-modal-popover); }
+.avatar-picker[hidden] { display: none !important; }
+.avatar-picker [hidden] { display: none !important; }
+.avatar-button--portrait-only .ui-button__label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.avatar-button .avatar-circle { pointer-events: none; }
+.avatar-picker-grid[data-role="icon-grid"] { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.avatar-picker-icon-cell.ui-button {
+  width: 100%;
+  height: 56px;
+  min-width: 0;
+  padding: var(--space-1);
+}
+.avatar-picker-cell:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
+.avatar-picker-section { display: flex; flex-direction: column; gap: 6px; }
+.avatar-picker-label {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.6px;
+  color: var(--color-muted);
+}
+.avatar-picker-grid {
+  display: grid;
+  grid-template-columns: repeat(8, 1fr);
+  gap: 6px;
+}
+.avatar-picker-cell {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 2px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--color-avatar-fallback-ink);
+  cursor: pointer;
+  transition: background 0.1s, border-color 0.1s, transform 0.1s;
+}
+.avatar-picker-icon-cell svg { width: 18px; height: 18px; display: block; }
+.avatar-picker-icon-cell:hover { background: var(--color-surface-2); }
+.avatar-picker-icon-cell.is-active {
+  background: var(--color-accent-wash);
+  color: var(--primary, var(--color-brand));
+  border-color: color-mix(in srgb, var(--color-brand) 40%, transparent);
+}
+.avatar-picker-color-cell {
+  border-radius: 50%;
+  width: 28px;
+  height: 28px;
+}
+.avatar-picker-color-cell.is-active {
+  outline: 2px solid var(--primary, var(--color-brand));
+  outline-offset: 2px;
+  transform: scale(1.05);
+}

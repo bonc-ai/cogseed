@@ -19,6 +19,7 @@
   --color-ink-2: #3E5A4C;
   --color-ink-3: #4C685A;
   --color-muted: #5C7064; /* WCAG：浅底(#edf3ef)上需 ≥4.5，#5E7467 为 4.48，最小加深一档（白底 4.93→5.31） */
+  --color-avatar-fallback-ink: #475569;
   --color-faint: #9CAEA2;
   /* Legacy aliases used by the plugins page; keep their colors stable. */
   --text-primary: var(--color-ink);
@@ -51,10 +52,6 @@
   --color-danger: #A33A2B;
   --color-danger-hover: #8A3024;
   --color-danger-soft: #F8EBE8;
-  --color-diff-add-bg: #CDE9DA;
-  --color-diff-add-ink: #1F4D36;
-  --color-diff-del-bg: #F6D9D1;
-  --color-diff-del-ink: #7E3A2F;
   --color-danger-line: rgba(163, 58, 43, 0.28);
   --color-danger-action-hover: rgba(163, 58, 43, 0.08);
   --color-control-stop: #5B6470;
@@ -629,4 +626,167 @@
   --cp-px-650: 650px;
   --cp-color-d7e2da: #d7e2da;
   --cp-px-880: 880px;
+}
+
+/* Desktop typography, geometry and product color roles. */
+:root {
+  --font-size-micro: 9px;
+  --font-size-micro-plus: 9.5px;
+  --font-size-badge: 10px;
+  --font-size-badge-lg: 10.5px;
+  --font-size-meta-sm: 11.5px;
+  --font-size-ui-md: 13.5px;
+  --font-size-subtitle: 17px;
+  --font-size-section-title: 24px;
+  --radius-mark: 3px;
+  --radius-compact: 5px;
+  --radius-composer: 17px;
+  --color-plugin-hero-start: #e7f4ec;
+  --color-plugin-hero-mid: #f5faf7;
+  --color-plugin-watermark: #8ec4a4;
+  --color-plugin-brand: #15803d;
+  --color-edu-write-ink: #9a5b00;
+  --color-edu-write-border: #ecd3a5;
+  --color-edu-write-background: #fff8eb;
+  --color-edu-row-hover: rgba(0,0,0,0.035);
+  --color-edu-error: #b42318;
+  --color-edu-link: #1f7a50;
+  --color-security-critical: #b83333;
+  --color-security-success: #2b7a4b;
+  --color-security-attention: #b0790f;
+  --color-security-warning: #8a5a00;
+  --color-edu-shadow: rgb(0 0 0 / 8%);
+  --color-contact-overlay: rgba(8, 10, 14, .56);
+  --color-interaction-surface: rgba(0, 0, 0, .03);
+  --color-security-critical-soft: rgba(184, 51, 51, .12);
+  --color-security-attention-soft: rgba(176, 121, 15, .14);
+}
+
+:root[data-color-theme="light"] {
+  color-scheme: light;
+}
+
+/* Override the semantic tokens for the BOT entry, including the shared controls. */
+:root[data-color-theme="dark"] {
+  color-scheme: dark;
+  --color-bg: #151619;
+  --color-sidebar-top: #191a1e;
+  --color-sidebar-bottom: #1c1e22;
+  --color-surface: #222428;
+  --color-surface-2: #2b2d32;
+  --color-surface-3: #33353b;
+  --color-surface-4: #292b30;
+  --color-surface-subtle: #27292e;
+  --surface-raised: var(--color-surface-subtle);
+  --color-border-soft: #3a3d43;
+  --color-line-subtle: rgb(255 255 255 / 6%);
+  --color-line-hairline: rgb(255 255 255 / 8%);
+  --color-line: rgb(255 255 255 / 10%);
+  --color-line-field: rgb(255 255 255 / 14%);
+  --color-line-strong: rgb(255 255 255 / 18%);
+  --color-line-control: rgb(255 255 255 / 26%);
+  --color-overlay-hover: rgb(255 255 255 / 6%);
+  --color-overlay-fill: rgb(255 255 255 / 8%);
+  --color-overlay-disabled: rgb(255 255 255 / 10%);
+  --color-ink: #f0f1f3;
+  --color-ink-body: #e0e1e4;
+  --color-ink-2: #d4d6da;
+  --color-ink-3: #bfc2c8;
+  --color-muted: #a8adb6;
+  --color-faint: #9196a0;
+  --color-brand: #62c99d;
+  --color-brand-hover: #81d8b2;
+  --color-brand-soft: #20382e;
+  --color-accent: #72d2a7;
+  --color-accent-hover: #91e2ba;
+  --color-accent-wash: rgb(114 210 167 / 10%);
+  --color-focus-halo: rgb(114 210 167 / 18%);
+  --bot-primary-background: #08764f;
+  --control-primary-bg: linear-gradient(135deg, var(--bot-primary-background), #086545);
+  --control-primary-bg-hover: #086545;
+  --color-success: #8cd1ab;
+  --color-success-soft: #273531;
+  --color-warning: #f0c175;
+  --color-warning-text: #e7bf7c;
+  --color-warning-soft: #3a3023;
+  --color-danger: #f4a89b;
+  --color-danger-hover: #ffc0b5;
+  --color-danger-soft: #3c2928;
+  --color-danger-line: rgb(244 168 155 / 32%);
+  --color-danger-action-hover: rgb(244 168 155 / 12%);
+  --color-info: #a0bfff;
+  --color-info-soft: #283547;
+  --color-scrim: rgb(0 0 0 / 60%);
+  --color-grid-line: rgb(255 255 255 / 4%);
+  --color-home-background: none;
+}
+
+:root[data-color-theme="light"] .app-shell--bot {
+  --bot-ink: #202925;
+  --bot-ink-2: #46544e;
+  --bot-muted: #606b66;
+  --bot-line: #d9dfdb;
+  --bot-sidebar-fill: linear-gradient(#edf0ee, #e8ecea);
+  --bot-selection: #d3e9dd;
+  --bot-user-bubble: #daede4;
+  --bot-reply-bubble: #fdfefd;
+  --bot-chat-bg:
+    radial-gradient(700px 340px at 88% -6%, rgb(14 159 110 / 6.5%), transparent 70%),
+    radial-gradient(540px 290px at 10% 6%, rgb(66 184 130 / 3.5%), transparent 72%),
+    linear-gradient(#f0f5f1, #f2f3f1 260px);
+  --bot-send-fill: var(--color-brand);
+}
+
+.cognition-tree-page.cognition-workspace-view {
+  --ca-mound-top: #f2eadc;
+  --ca-mound-mid: #e1cfb5;
+  --ca-mound-bottom: #cab190;
+  --ca-mound-highlight: #fbf7ef;
+  --ca-subsoil-top: #e8dac4;
+  --ca-subsoil-mid: #dcc9ad;
+  --ca-subsoil-bottom: #efe6d8;
+  --ca-collar-shadow: #9b7750;
+  --ca-root-top: #ad8558;
+  --ca-root-bottom: #8e6942;
+  --ca-trunk-light: #c39a6d;
+  --ca-trunk-mid: #9e7448;
+  --ca-trunk-dark: #74502e;
+  --ca-trunk-sheen: #f2dec3;
+  --ca-seed-cleft: #e5d7c1;
+  --ca-leaf-light-a: #e2f2ea;
+  --ca-leaf-light-b: #b6d8c5;
+  --ca-leaf-mid-a: #badbc8;
+  --ca-leaf-mid-b: #89b69e;
+  --ca-leaf-deep-a: #98c3ab;
+  --ca-leaf-deep-b: #6e9c84;
+  --ca-leaf-edge: rgb(88 134 108 / 24%);
+  --ca-leaf-vein: #f2fbf6;
+  --ca-glow-color: #2f8f66;
+}
+
+:root[data-color-theme="dark"] .cognition-tree-page.cognition-workspace-view {
+  --ca-mound-top: #504335;
+  --ca-mound-mid: #3f3428;
+  --ca-mound-bottom: #2f261d;
+  --ca-mound-highlight: #73604c;
+  --ca-subsoil-top: #3a3025;
+  --ca-subsoil-mid: #2b231b;
+  --ca-subsoil-bottom: #201a14;
+  --ca-collar-shadow: #1b140d;
+  --ca-root-top: #be9465;
+  --ca-root-bottom: #8e6943;
+  --ca-trunk-light: #cca173;
+  --ca-trunk-mid: #a67c50;
+  --ca-trunk-dark: #7c5835;
+  --ca-trunk-sheen: #f1dec4;
+  --ca-seed-cleft: #65523d;
+  --ca-leaf-light-a: #94d8b5;
+  --ca-leaf-light-b: #62b189;
+  --ca-leaf-mid-a: #73c39b;
+  --ca-leaf-mid-b: #499770;
+  --ca-leaf-deep-a: #57aa81;
+  --ca-leaf-deep-b: #347d5a;
+  --ca-leaf-edge: rgb(175 236 205 / 22%);
+  --ca-leaf-vein: #dcf8ea;
+  --ca-glow-color: #6fd3a7;
 }

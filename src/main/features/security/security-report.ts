@@ -92,8 +92,9 @@ export async function reportForSkill(uid: string, skillId: string): Promise<{
     // 人工放行记录跟判定一起返回：抽屉要在「不要安装」旁边说清「这个技能已经
     // 被人工放行到哪天」，否则刷新一次页面就看不出它为什么还能用。
     const { readReceipt } = await import('../skill_trust');
-    const override = readReceipt(uid, skillId)?.userOverride;
-    const verdict = securityVerdictOf(readReceipt(uid, skillId) || null);
+    const receipt = readReceipt(uid, skillId);
+    const override = receipt?.userOverride;
+    const verdict = securityVerdictOf(receipt || null);
     return {
       ok: true,
       evidence: {

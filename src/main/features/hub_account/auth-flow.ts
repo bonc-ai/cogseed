@@ -24,6 +24,7 @@ import { ensureServiceOriginsResolved } from '../service_origins';
 import { saveHubSession, loadHubSession, clearHubSession, hubSessionGeneration, invalidateHubSessionGeneration } from './tokens';
 import { resolveBuildIdentity } from '../../util/build-identity';
 import { readHubAccountState, writeHubAccountState } from './state';
+import { broadcastHubStateChanged } from './account-events';
 import type { HubSession, HubBindResult } from './types';
 
 const log = createLogger('hub_account:auth-flow');
@@ -247,6 +248,10 @@ const _refreshInFlight = new Map<string, { generation: number; task: Promise<Hub
 /** Terminal auth failure per user — suppresses further silent refreshes. */
 const _refreshTerminal = new Map<string, { generation: number; error: HubApiError }>();
 
+export function hubSessionRefreshIsTerminal(userId: string): boolean {
+  return _refreshTerminal.get(userId)?.generation === hubSessionGeneration(userId);
+}
+
 function sessionFence(userId: string): () => void {
   const generation = hubSessionGeneration(userId);
   const sessionId = loadHubSession(userId)?.session_id;
@@ -313,6 +318,7 @@ export async function refreshSession(userId: string, client: HubClient = hubClie
       isCurrent();
       if (err instanceof HubApiError && isTerminalHubAuthCode(err.code)) {
         _refreshTerminal.set(userId, { generation, error: err });
+        broadcastHubStateChanged({ reason: 'session_expired' });
         log.warn('hub session can no longer be refreshed; re-login required', {
           code: err.code,
           status: err.status,
@@ -401,6 +407,14 @@ export async function listDevices(userId: string): Promise<import('./types').Hub
 
 export async function revokeDevice(userId: string, deviceId: string): Promise<{ revoked_sessions: number }> {
   return withAuthRetry(userId, (token, client) => client.revokeDevice(token, deviceId));
+}
+
+/** Use the same session fence and bounded token-refresh retry for a cross-service Hub request. */
+export function withAuthenticatedHubRequest<T>(
+  userId: string,
+  run: (accessToken: string) => Promise<T>,
+): Promise<T> {
+  return withAuthRetry(userId, run);
 }
 
 export async function listConsents(userId: string): Promise<import('./types').HubConsent[]> {

@@ -61,6 +61,19 @@ describe('connectors/install_confirm', () => {
     }
   });
 
+  it('declines an install across an account switch and rejects the late reply', async () => {
+    const ic = await import('../../../../src/main/features/connectors/install_confirm');
+    const users = await import('../../../../src/main/features/users');
+    let request = '';
+    ic._setBroadcastForTest((_channel, info) => { request = (info as { request_id: string }).request_id; });
+    const pending = ic.requestInstallConfirm({
+      cid: 'c1', displayName: 'Synthetic', transport: { kind: 'streamable-http', url: 'https://x.example/mcp' },
+    });
+    users.activateUser('other');
+    expect(ic.respond(request, true)).toBe(false);
+    await expect(pending).resolves.toBe(false);
+  });
+
   it('stale / unknown respond ids are ignored, cancelForCid declines pending', async () => {
     const ic = await import('../../../../src/main/features/connectors/install_confirm');
     ic._setBroadcastForTest(() => {});

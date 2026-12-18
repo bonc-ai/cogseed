@@ -3,7 +3,7 @@
 import { createHash } from 'node:crypto';
 import { t } from '../../i18n';
 import { esticogseedToolResultTokens } from '../../util/tool-result-cap';
-import { OntologyError } from './ontology/model';
+import { OntologyError } from './ontology-primitives';
 
 export type ManagementReadDomain = 'asset' | 'ontology';
 export const MANAGEMENT_PAGE_TOKENS = 5_500;

@@ -2,9 +2,13 @@ import { describe, expect, it } from 'vitest';
 
 import {
   AGENT_BACKEND_CAPABILITIES,
-  AGENT_CAPABILITIES,
   getMissingAgentCapabilities,
+} from '../../../../src/main/features/agent_execution/capabilities';
+import {
+  AGENT_CAPABILITIES,
   isAgentCapability,
+} from '../../../../src/main/features/agent_execution/capability-catalog';
+import {
   isAgentExecutionRequest,
   isAgentExecutionEvent,
   isAgentFallbackReason,
@@ -13,7 +17,7 @@ import {
   assertAgentExecutionRequest,
   type AgentExecutionEvent,
   type AgentExecutionRequest,
-} from '../../../../src/main/features/agent_execution';
+} from '../../../../src/main/features/agent_execution/types';
 
 const request: AgentExecutionRequest = {
   userId: 'user-1',

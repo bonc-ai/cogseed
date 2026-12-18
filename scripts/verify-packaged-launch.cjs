@@ -9,10 +9,59 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
+const { listPackage } = require('@electron/asar');
 
 const ROOT = path.resolve(__dirname, '..');
 const DEFAULT_TIMEOUT_MS = 90_000;
 const WINDOWS_CLEANUP_ERRORS = new Set(['EPERM', 'EBUSY', 'ENOTEMPTY']);
+
+const REQUIRED_RUNTIME_FILES = Object.freeze([
+  'src/renderer-next/dist/index.html',
+  ...['zh', 'en', 'ja', 'pt'].map(lang => 'src/renderer/locales/' + lang + '.json'),
+  'src/shared/contact-phone.ts',
+  'src/shared/eduseed-bot-contract.ts',
+  'src/shared/hub-content-status.js',
+  'src/shared/personal-bot-actions-contract.ts',
+  'src/shared/personal-bot-directory-contract.ts',
+  'src/shared/personal-bot-shell-output-contract.ts',
+  'src/shared/personal-bot-thread-contract.ts',
+  'src/shared/task-review.ts',
+  'src/shared/workspace-checkpoints-contract.ts',
+  'src/shared/workspace-creation-contract.ts',
+  ...['codex', 'claude', 'hermes', 'openclaw', 'opencode', 'workbuddy']
+    .map(cli => 'src/resources/avatars/external-original/' + cli + '.webp'),
+]);
+
+// Check shared modules before Electron starts. A missing static import can
+// prevent Main from reaching the IPC smoke marker altogether.
+function inspectPackagedAsar(asarPath, listAsar = listPackage, required = REQUIRED_RUNTIME_FILES) {
+  const errors = [];
+  let entries = new Set();
+  try {
+    entries = new Set(listAsar(asarPath).map(entry => entry.replaceAll('\\', '/').replace(/^\/+/, '')));
+  } catch (error) {
+    errors.push(`cannot list app.asar: ${error.message || error}`);
+  }
+  for (const file of required) {
+    if (!entries.has(file)) errors.push(`missing app.asar entry: ${file}`);
+  }
+  for (const file of entries) {
+    // ASAR lists directories too. The main process reads locales directly.
+    if (file.startsWith('src/renderer/') && file !== 'src/renderer/locales'
+        && !/^src\/renderer\/locales\/[^/]+\.json$/.test(file)) {
+      errors.push(`unexpected classic renderer entry in app.asar: ${file}`);
+    }
+    if (file.startsWith('src/renderer-next/')) {
+      const relative = file.slice('src/renderer-next/'.length);
+      const asset = /^dist\/assets\/[^/]+$/.test(relative) && !/\.html?$/i.test(relative);
+      if (!asset && !['dist', 'dist/index.html', 'dist/assets'].includes(relative)) {
+        errors.push(`unexpected unbundled renderer entry in app.asar: ${file}`);
+      }
+    }
+    if (file.startsWith('src/resources/avatars/external/')) errors.push(`unexpected legacy avatar in app.asar: ${file}`);
+  }
+  return { entries, errors };
+}
 
 function verifySmokeMarker(marker) {
   const errors = [];
@@ -22,6 +71,10 @@ function verifySmokeMarker(marker) {
   if (marker?.preloadLoaded !== true) errors.push('smoke marker must confirm preloadLoaded=true');
   if (marker?.rendererLoaded !== true) errors.push('smoke marker must confirm rendererLoaded=true');
   if (marker?.ipcPing !== 'pong') errors.push('smoke marker must confirm ipcPing=pong');
+  if (marker?.rendererEntry !== 'react') errors.push('smoke marker must confirm rendererEntry=react');
+  if (marker?.assistantDirectoryReady !== true && marker?.localOnboardingVerified !== true) {
+    errors.push('smoke marker must confirm React local onboarding or an assistant directory read');
+  }
   return errors;
 }
 
@@ -139,29 +192,60 @@ function cleanupTemporaryRoot(tempRoot) {
   }
 }
 
+// Without a live pin, install-data-root.cjs searches fixed drives for existing
+// user data even if LOCALAPPDATA is empty. Never spawn if this setup fails.
+function pinWindowsSmokeContainer(tempRoot, localAppData) {
+  const container = path.join(tempRoot, '.cogseed');
+  const pinPath = path.join(localAppData, 'CogSeed', 'install-pin.json');
+  fs.mkdirSync(container);
+  fs.mkdirSync(path.dirname(pinPath), { recursive: true });
+  fs.writeFileSync(pinPath, JSON.stringify({ container, chosenAt: new Date().toISOString() }), { flag: 'wx' });
+  const pin = JSON.parse(fs.readFileSync(pinPath, 'utf8'));
+  if (pin?.container !== container || !fs.existsSync(path.parse(container).root)) {
+    throw new Error('invalid Windows smoke install-pin.json');
+  }
+}
+
 async function launchPackagedSmoke(executable, options = {}) {
-  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cogseed-packaged-launch-'));
+  const platform = options.platform || process.platform;
+  const resources = platform === 'darwin'
+    ? path.join(path.dirname(executable), '..', 'Resources')
+    : path.join(path.dirname(executable), 'resources');
+  const { errors } = inspectPackagedAsar(path.join(resources, 'app.asar'), options.listAsar);
+  if (errors.length) throw new Error(errors.join('\n'));
+
+  const tempRoot = fs.mkdtempSync(path.resolve(os.tmpdir(), 'cogseed-packaged-launch-'));
   const markerPath = path.join(tempRoot, 'ready.json');
-  const launchEnv = { ...process.env, ...(options.env || {}) };
-  delete launchEnv.COGSEED_WORKSPACE_ROOT;
-  delete launchEnv.COGSEED_RUNTIME_CONTAINER;
-  const child = spawn(executable, [], {
-    cwd: options.cwd || ROOT,
-    stdio: ['ignore', 'pipe', 'pipe'],
-    env: {
-      ...launchEnv,
-      HOME: tempRoot,
-      USERPROFILE: tempRoot,
-      LOCALAPPDATA: path.join(tempRoot, 'local-app-data'),
-      APPDATA: path.join(tempRoot, 'app-data'),
-      COGSEED_PACKAGED_LAUNCH_SMOKE_FILE: markerPath,
-    },
-  });
+  let child;
   let stdout = '';
   let stderr = '';
-  child.stdout.on('data', (chunk) => { stdout = `${stdout}${chunk}`.slice(-12_000); });
-  child.stderr.on('data', (chunk) => { stderr = `${stderr}${chunk}`.slice(-12_000); });
   try {
+    const launchEnv = { ...process.env, ...(options.env || {}) };
+    // Windows environment keys are case-insensitive. Drop aliases before
+    // assigning the isolated values so spawn cannot pick an inherited path.
+    const reset = new Set([
+      'COGSEED_WORKSPACE_ROOT', 'COGSEED_RUNTIME_CONTAINER', 'NODE_PATH', 'TSX_TSCONFIG_PATH',
+      'HOME', 'USERPROFILE', 'LOCALAPPDATA', 'APPDATA', 'COGSEED_PACKAGED_LAUNCH_SMOKE_FILE',
+    ]);
+    for (const key of Object.keys(launchEnv)) {
+      if (reset.has(key.toUpperCase())) delete launchEnv[key];
+    }
+    const localAppData = path.join(tempRoot, 'local-app-data');
+    if (platform === 'win32') pinWindowsSmokeContainer(tempRoot, localAppData);
+    child = (options.spawn || spawn)(executable, [], {
+      cwd: tempRoot,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: {
+        ...launchEnv,
+        HOME: tempRoot,
+        USERPROFILE: tempRoot,
+        LOCALAPPDATA: localAppData,
+        APPDATA: path.join(tempRoot, 'app-data'),
+        COGSEED_PACKAGED_LAUNCH_SMOKE_FILE: markerPath,
+      },
+    });
+    child.stdout.on('data', (chunk) => { stdout = `${stdout}${chunk}`.slice(-12_000); });
+    child.stderr.on('data', (chunk) => { stderr = `${stderr}${chunk}`.slice(-12_000); });
     const marker = await waitForMarker(markerPath, child, options.timeoutMs || DEFAULT_TIMEOUT_MS);
     const errors = verifySmokeMarker(marker);
     if (errors.length) throw new Error(errors.join('; '));
@@ -189,6 +273,8 @@ async function main() {
 
 module.exports = {
   DEFAULT_TIMEOUT_MS,
+  REQUIRED_RUNTIME_FILES,
+  inspectPackagedAsar,
   executableForMacBundle,
   resolvePackagedExecutable,
   verifySmokeMarker,

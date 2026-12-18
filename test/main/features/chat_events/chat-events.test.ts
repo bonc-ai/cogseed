@@ -14,7 +14,7 @@ import {
   CHAT_TURN_TERMINAL_STATUSES,
   chatStreamEventSchema,
   parseChatStreamEvent,
-} from '../../../../src/main/features/chat_events';
+} from '../../../../src/main/features/chat_events/schema';
 
 describe('chat stream event schema', () => {
   it('接受 turn.started 最小形状', () => {

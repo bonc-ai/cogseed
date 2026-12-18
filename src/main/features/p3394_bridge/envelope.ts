@@ -1,3 +1,5 @@
+import { validPeerReplyParts } from './peer-output-parts';
+
 export const P3394_ENVELOPE_VERSION = 'p3394/1.0' as const;
 
 export const P3394_ENVELOPE_LIMITS = {
@@ -92,6 +94,13 @@ export interface P3394Envelope {
   traceparent?: string;
   extensions?: Record<string, unknown>;
   idempotency_key: string;
+}
+
+// Legacy gateways send failures as ordinary replies with this reserved prefix.
+export function p3394GatewayErrorDetail(text: string): string {
+  const prefix = '[p3394_gateway_error]';
+  const reply = text.trimStart();
+  return reply.startsWith(prefix) ? reply.slice(prefix.length).trim() || 'p3394_gateway_error' : '';
 }
 
 export type P3394EnvelopeValidationReason =
@@ -193,7 +202,7 @@ function validateParticipant(
   return null;
 }
 
-function validatePayloadPart(part: unknown, index: number): P3394EnvelopeValidationResult | null {
+function validatePayloadPart(part: unknown, index: number, inlineReply: boolean): P3394EnvelopeValidationResult | null {
   const field = `payload.parts[${index}]`;
   if (!isRecord(part) || typeof part.type !== 'string' || !PART_TYPES.has(part.type)) {
     return fail('invalid_payload_part', `${field}.type`, `${field}.type must be a supported payload part type`);
@@ -219,6 +228,7 @@ function validatePayloadPart(part: unknown, index: number): P3394EnvelopeValidat
   }
 
   for (const key of ['uri', 'media_type', 'digest', 'name'] as const) {
+    if (key === 'uri' && inlineReply && (part.type === 'resource' || part.type === 'artifact')) continue;
     if (part[key] !== undefined && !isNonEmptyBoundedString(part[key])) {
       return fail(
         'invalid_payload_part',
@@ -310,8 +320,15 @@ export function validateP3394Envelope(input: unknown): P3394EnvelopeValidationRe
   if (input.payload.parts.length > P3394_ENVELOPE_LIMITS.maxPayloadParts) {
     return fail('invalid_payload_part', 'payload.parts', 'payload.parts exceeds the envelope part limit');
   }
+  // Identity fields and ordinary URIs stay bounded. A reply-shaped envelope
+  // may carry a longer inline URI only after all file bytes verify. The hub
+  // still authenticates and matches the original request before retention.
+  const inlineReply = input.kind === 'message' && (input.performative === 'inform' || input.performative === 'response')
+    && isNonEmptyBoundedString(input.reply_to) && isNonEmptyBoundedString(input.task_id)
+    && input.payload.parts.some(p => typeof p?.uri === 'string' && p.uri.length > P3394_ENVELOPE_LIMITS.maxIdentityFieldChars)
+    && validPeerReplyParts(input.payload.parts);
   for (let index = 0; index < input.payload.parts.length; index += 1) {
-    const payloadError = validatePayloadPart(input.payload.parts[index], index);
+    const payloadError = validatePayloadPart(input.payload.parts[index], index, inlineReply);
     if (payloadError) return payloadError;
   }
   if (input.payload.metadata !== undefined) {

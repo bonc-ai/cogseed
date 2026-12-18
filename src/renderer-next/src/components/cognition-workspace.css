@@ -1,0 +1,748 @@
+/* ── 认知资产总工作区：顶部横向导航 + 浅灰纸面背景 + 立体卡片层次 ── */
+
+.cognition-workspace.module-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
+  min-height: 100%;
+  background: var(--bot-subtle);
+}
+
+.cognition-workspace > .module-subnav {
+  position: sticky;
+  top: 0;
+  z-index: var(--z-sticky);
+  padding: 0 clamp(20px, 3vw, 36px);
+  border-bottom: 1px solid var(--bot-line);
+  background: var(--bot-surface);
+}
+
+.cognition-workspace .module-tabs {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1);
+  max-width: 1280px;
+  margin: 0 auto;
+}
+
+.cognition-workspace .module-tabs .ui-tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 44px;
+  padding: 10px 14px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  background: transparent;
+  color: var(--bot-muted);
+  font-size: var(--font-size-3, 13px);
+  font-weight: var(--font-weight-medium, 500);
+  transition: color .15s ease, background-color .15s ease, border-color .15s ease;
+}
+
+.cognition-workspace .module-tabs .ui-tab:hover {
+  background: var(--bot-subtle);
+  color: var(--bot-ink);
+}
+
+.cognition-workspace .module-tabs .ui-tab.is-active {
+  border: 0;
+  border-bottom: 2px solid var(--color-accent);
+  background: transparent;
+  color: var(--bot-ink);
+  font-weight: var(--font-weight-semibold, 600);
+}
+
+.cognition-workspace .module-tabs .ui-tab__count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: var(--radius-pill, 999px);
+  border: 1px solid color-mix(in srgb, var(--color-warning) 35%, var(--bot-line));
+  background: var(--color-warning-soft);
+  color: var(--color-warning-text);
+  font-size: var(--font-size-1, 11px);
+  font-variant-numeric: tabular-nums;
+  font-weight: var(--font-weight-semibold, 600);
+  line-height: 1;
+}
+
+.cognition-workspace > .cognition-workspace-panel.module-content {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  border-left: 0;
+  background: transparent;
+  container-type: inline-size;
+}
+
+.cognition-workspace .cognition-workspace-panel > .recall-kstar,
+.cognition-workspace .cognition-workspace-panel > .cognition-ontology {
+  width: 100%;
+  flex: 1 1 auto;
+  max-width: 1320px;
+  margin: 0 auto;
+  padding: var(--space-4) clamp(20px, 3vw, 32px) var(--space-5);
+}
+
+/* 统一清理全局 .primary-button margin-top:10px 与 styles.css:773 的 .cognition-workspace .secondary-button 覆盖 */
+.cognition-workspace.module-layout :is(.primary-button, .secondary-button, .text-button, .icon-button, summary.text-button) {
+  margin: 0;
+  box-sizing: border-box;
+}
+
+.cognition-workspace.module-layout :is(.primary-button, .secondary-button, .ui-button.secondary-button) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  min-height: 32px;
+  padding: 0 13px;
+  border-radius: var(--radius-control, 8px);
+  font-family: var(--font-sans);
+  font-size: var(--font-size-2, 12px);
+  font-weight: var(--font-weight-semibold, 600);
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.cognition-workspace.module-layout .secondary-button,
+.cognition-workspace.module-layout .ui-button.secondary-button {
+  border: 1px solid var(--bot-line);
+  background: var(--control-secondary-bg);
+  color: var(--control-secondary-text);
+  font-weight: var(--font-weight-medium, 500);
+}
+
+.cognition-workspace.module-layout .secondary-button:hover:enabled,
+.cognition-workspace.module-layout .ui-button.secondary-button:hover:enabled {
+  border-color: color-mix(in srgb, var(--color-accent) 40%, var(--bot-line));
+  background: var(--bot-subtle);
+  color: var(--bot-ink);
+}
+
+.cognition-workspace.module-layout .icon-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  min-height: 32px;
+  padding: 0;
+  border: 1px solid var(--bot-line);
+  border-radius: var(--radius-control, 8px);
+  background: var(--bot-surface);
+  color: var(--bot-muted);
+  flex: 0 0 auto;
+}
+
+.cognition-workspace.module-layout .icon-button:hover:enabled {
+  border-color: color-mix(in srgb, var(--color-accent) 45%, var(--bot-line));
+  color: var(--bot-ink);
+}
+
+.cognition-workspace.module-layout .react-shared-button {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+}
+
+.cognition-workspace.module-layout .react-shared-field {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.cognition-workspace.module-layout select,
+.cognition-workspace.module-layout select.ui-native-select {
+  appearance: none;
+  -webkit-appearance: none;
+  height: 28px;
+  min-height: 28px;
+  padding: 0 28px 0 10px;
+  border: 1px solid var(--color-line-field, var(--bot-line));
+  border-radius: var(--radius-control, 8px);
+  background-color: var(--bot-surface);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M3 4.5L6 7.5L9 4.5' stroke='%236c7772' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 8px center;
+  background-size: 12px 12px;
+  color: var(--bot-ink-2);
+  font-family: var(--font-sans);
+  font-size: var(--font-size-2, 12px);
+  font-weight: var(--font-weight-medium, 500);
+  line-height: 1;
+  cursor: pointer;
+  transition: border-color .14s ease, box-shadow .14s ease, background-color .14s ease;
+}
+
+.cognition-workspace.module-layout select:hover,
+.cognition-workspace.module-layout select.ui-native-select:hover {
+  border-color: color-mix(in srgb, var(--color-accent) 42%, var(--bot-line));
+  color: var(--bot-ink);
+}
+
+.cognition-workspace.module-layout select:focus,
+.cognition-workspace.module-layout select.ui-native-select:focus {
+  border-color: var(--color-accent);
+  box-shadow: 0 0 0 3px var(--color-focus-halo);
+  outline: none;
+}
+
+.cognition-workspace .plugin-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding-bottom: var(--space-4);
+  margin-bottom: var(--space-4);
+  border-bottom: 1px solid var(--bot-line);
+}
+
+.cognition-workspace .plugin-header h2 {
+  margin: 0;
+  font-size: var(--font-size-6, 20px);
+  letter-spacing: var(--tracking-title, -0.01em);
+  color: var(--bot-ink);
+}
+
+.cognition-workspace-view > .plugin-header {
+  display: flex;
+  align-items: center;
+}
+
+.cognition-workspace-view {
+  display: grid;
+  gap: var(--space-4);
+}
+
+.cognition-workspace-view > .plugin-header {
+  margin-bottom: 0;
+}
+
+.cognition-workspace-view h3,
+.cognition-workspace-view h4,
+.cognition-workspace-view p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.cognition-workspace-view h3 {
+  font-size: var(--font-size-title, 15px);
+  font-weight: var(--font-weight-semibold, 600);
+  color: var(--bot-ink);
+}
+
+.cognition-workspace-view h4 {
+  font-size: var(--font-size-3, 13px);
+  font-weight: var(--font-weight-semibold, 600);
+  color: var(--bot-ink);
+}
+
+/* ── 通用胶囊、计数徽章、状态徽章 ── */
+
+.cognition-pill,
+.cognition-status-pill,
+.cognition-count-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 9px;
+  border-radius: var(--radius-pill, 999px);
+  font-size: var(--font-size-1, 11px);
+  font-weight: var(--font-weight-medium, 500);
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.cognition-pill {
+  border: 1px solid var(--bot-line);
+  background: var(--bot-subtle);
+  color: var(--bot-ink-2);
+}
+
+.cognition-pill.is-version {
+  font-family: var(--font-mono, monospace);
+  color: var(--bot-muted);
+}
+
+.cognition-count-badge {
+  padding: 1px 8px;
+  background: var(--bot-subtle);
+  border: 1px solid var(--bot-line);
+  color: var(--bot-ink-2);
+  font-variant-numeric: tabular-nums;
+  font-weight: var(--font-weight-semibold, 600);
+}
+
+.cognition-status-pill {
+  border: 1px solid var(--bot-line);
+  background: var(--bot-subtle);
+  color: var(--bot-ink-2);
+}
+
+.cognition-status-pill[data-state="completed"],
+.cognition-status-pill[data-state="active"],
+.cognition-status-pill[data-state="ready"],
+.cognition-status-pill[data-state="idle"] {
+  border-color: color-mix(in srgb, var(--color-success) 28%, var(--bot-line));
+  background: var(--color-success-soft);
+  color: var(--color-success);
+}
+
+.cognition-status-pill[data-state="running"],
+.cognition-status-pill[data-state="active_window"],
+.cognition-status-pill[data-state="open"] {
+  border-color: color-mix(in srgb, var(--color-accent) 34%, var(--bot-line));
+  background: var(--bot-brand-soft);
+  color: var(--color-accent);
+}
+
+.cognition-status-pill[data-state="failed"],
+.cognition-status-pill[data-state="error"] {
+  border-color: var(--color-danger-line);
+  background: var(--bot-danger-soft);
+  color: var(--bot-danger);
+}
+
+.cognition-status-pill[data-state="paused"],
+.cognition-status-pill[data-state="cancelled"] {
+  border-color: color-mix(in srgb, var(--color-warning) 28%, var(--bot-line));
+  background: var(--color-warning-soft);
+  color: var(--color-warning-text);
+}
+
+/* ── 运行总控台卡片与观测面板 ── */
+
+.cognition-nightly-top-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr));
+  gap: var(--space-4);
+  align-items: stretch;
+}
+
+.cognition-workspace-block {
+  display: grid;
+  align-content: start;
+  gap: var(--space-3);
+  padding: var(--space-5);
+  border: 1px solid var(--bot-line);
+  border-radius: var(--radius-card, 12px);
+  background: var(--bot-surface);
+  box-shadow: var(--shadow-sm);
+}
+
+.cognition-nightly-status-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--font-size-2, 12px);
+}
+
+.cognition-workspace-heading,
+.cognition-workspace-list > li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.cognition-workspace-heading > div,
+.cognition-workspace-row-copy {
+  display: grid;
+  flex: 1 1 235px;
+  min-width: 0;
+  gap: var(--space-1);
+}
+
+.cognition-workspace-search,
+.cognition-window-form input {
+  min-height: 36px;
+  padding: 6px 12px;
+  border: 1px solid var(--color-line-field, var(--bot-line));
+  border-radius: var(--radius-control, 8px);
+  background: var(--bot-surface);
+  color: var(--bot-ink);
+  font: inherit;
+  font-size: var(--font-size-3, 13px);
+  transition: border-color .14s ease, box-shadow .14s ease;
+}
+
+.cognition-workspace-search:focus,
+.cognition-window-form input:focus {
+  border-color: var(--color-accent);
+  box-shadow: 0 0 0 3px var(--color-focus-halo);
+  outline: none;
+}
+
+.cognition-workspace-search {
+  width: min(100%, 380px);
+  margin-block: 0;
+}
+
+.cognition-window-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: var(--space-3);
+}
+
+.cognition-window-form > label {
+  display: grid;
+  gap: var(--space-1);
+  color: var(--bot-muted);
+  font-size: var(--font-size-2, 12px);
+}
+
+.cognition-window-form > button {
+  align-self: end;
+}
+
+.cognition-workspace-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: fit-content;
+  padding: 6px 10px;
+  border: 1px solid var(--bot-line);
+  border-radius: var(--radius-control, 8px);
+  background: var(--bot-subtle);
+  color: var(--bot-ink);
+  font-size: var(--font-size-3, 13px);
+  font-weight: var(--font-weight-medium, 500);
+  cursor: pointer;
+}
+
+.cognition-workspace-switch input {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--color-accent);
+}
+
+.cognition-workspace-note,
+.cognition-workspace-row-copy time {
+  color: var(--bot-muted);
+  font-size: var(--font-size-2, 12px);
+  line-height: 1.5;
+}
+
+.cognition-workspace-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.cognition-workspace-list > li {
+  padding-block: var(--space-3);
+  border-bottom: 1px solid var(--bot-line);
+}
+
+.cognition-workspace-list > li:last-child {
+  border-bottom: 0;
+  padding-bottom: 0;
+}
+
+.cognition-workspace-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-2);
+  margin: 0;
+}
+
+.cognition-workspace-facts dt {
+  color: var(--bot-muted);
+}
+
+.cognition-workspace-facts dd {
+  margin: 0 var(--space-2) 0 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.cognition-obs-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: var(--space-3);
+  margin-top: var(--space-1);
+}
+
+.cognition-obs-box {
+  padding: var(--space-4);
+  border: 1px solid var(--bot-line);
+  border-radius: var(--radius-control, 8px);
+  background: var(--bot-subtle);
+}
+
+.cognition-obs-box h4 {
+  margin: 0 0 var(--space-3);
+  padding-bottom: var(--space-2);
+  border-bottom: 1px solid var(--bot-line);
+  font-size: var(--font-size-3, 13px);
+  font-weight: var(--font-weight-semibold, 600);
+  color: var(--bot-ink);
+}
+
+.cognition-obs-kv {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  font-size: var(--font-size-2, 12px);
+}
+
+.cognition-obs-kv > div {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.cognition-obs-kv dt {
+  color: var(--bot-muted);
+}
+
+.cognition-obs-kv dd {
+  margin: 0;
+  font-weight: var(--font-weight-semibold, 600);
+  font-variant-numeric: tabular-nums;
+  color: var(--bot-ink);
+  text-align: right;
+}
+
+/* ── 认知技能双栏卡片网格 ── */
+
+.cognition-skills-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 360px), 1fr));
+  gap: var(--space-4);
+}
+
+.cognition-skills-grid > li.cognition-skill-card {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-4) var(--space-5);
+  border: 1px solid var(--bot-line);
+  border-radius: var(--radius-card, 12px);
+  background: var(--bot-surface);
+  box-shadow: var(--shadow-sm);
+  transition: border-color .15s ease, box-shadow .15s ease;
+}
+
+.cognition-skills-grid > li.cognition-skill-card:hover {
+  border-color: color-mix(in srgb, var(--color-accent) 45%, var(--bot-line));
+  box-shadow: var(--shadow-card-hover);
+}
+
+.cognition-skill-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.cognition-skill-card-head h3 {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: var(--font-size-title, 15px);
+  line-height: 1.4;
+}
+
+.cognition-skill-card-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+.cognition-skill-card-desc {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+  color: var(--bot-ink-2);
+  font-size: var(--font-size-3, 13px);
+  line-height: 1.55;
+}
+
+.cognition-skill-card-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  margin-top: auto;
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--bot-line);
+}
+
+.cognition-skill-card-pointer {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px;
+  min-width: 0;
+}
+
+/* ── KSTAR 任务复盘列表与详情 ── */
+
+.cognition-workspace .recall-kstar-layout {
+  display: grid;
+  grid-template-columns: minmax(290px, 360px) minmax(0, 1fr);
+  gap: var(--space-5);
+  align-items: start;
+  margin-top: 0;
+}
+
+.cognition-workspace .recall-kstar-list {
+  display: grid;
+  align-content: start;
+  gap: var(--space-2);
+}
+
+.cognition-workspace .recall-kstar-card {
+  display: grid;
+  gap: 6px;
+  width: 100%;
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--bot-line);
+  border-radius: var(--radius-card, 12px);
+  background: var(--bot-surface);
+  color: var(--bot-ink);
+  text-align: left;
+  box-shadow: var(--shadow-sm);
+  transition: border-color .15s ease, background-color .15s ease, box-shadow .15s ease;
+}
+
+.cognition-workspace .recall-kstar-card:hover {
+  border-color: color-mix(in srgb, var(--color-accent) 45%, var(--bot-line));
+  box-shadow: var(--shadow-card-hover);
+}
+
+.cognition-workspace .recall-kstar-card.is-selected {
+  border-color: var(--color-accent);
+  background: color-mix(in srgb, var(--bot-brand-soft) 55%, var(--bot-surface));
+  box-shadow: inset 3px 0 0 var(--color-accent), var(--shadow-sm);
+}
+
+.recall-kstar-card-title {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  font-size: var(--font-size-3, 13px);
+  font-weight: var(--font-weight-semibold, 600);
+  line-height: 1.45;
+  color: var(--bot-ink);
+  overflow-wrap: anywhere;
+}
+
+.recall-kstar-card-summary {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  color: var(--bot-muted);
+  font-size: var(--font-size-2, 12px);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.cognition-workspace .recall-kstar-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  margin-top: 2px;
+  color: var(--bot-muted);
+  font-size: var(--font-size-1, 11px);
+  font-variant-numeric: tabular-nums;
+}
+
+.cognition-workspace .recall-kstar-detail {
+  min-width: 0;
+  padding: var(--space-5) var(--space-6);
+  border: 1px solid var(--bot-line);
+  border-radius: var(--radius-card, 12px);
+  background: var(--bot-surface);
+  box-shadow: var(--shadow-sm);
+}
+
+.cognition-workspace .recall-kstar-detail .recall-kstar-text {
+  max-height: 170px;
+  overflow: auto;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--bot-line);
+  border-radius: var(--radius-control, 8px);
+  background: var(--bot-subtle);
+  font-size: var(--font-size-2, 12px);
+  line-height: 1.55;
+}
+
+.cognition-workspace .kstar-review-panel {
+  margin-top: var(--space-4);
+  padding: var(--space-4);
+  border: 1px solid var(--bot-line);
+  border-radius: var(--radius-control, 8px);
+  background: var(--bot-subtle);
+}
+
+@container (max-width: 720px) {
+  .cognition-workspace .recall-kstar-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .cognition-workspace .recall-kstar-layout[data-kstar-has-selection="true"] .recall-kstar-list,
+  .cognition-workspace .recall-kstar-layout[data-kstar-has-selection="false"] .recall-kstar-detail {
+    display: none;
+  }
+
+  .cognition-workspace .recall-kstar-back {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-1);
+    align-self: flex-start;
+  }
+}
+
+.cognition-ontology-list .cognition-workspace-search {
+  margin-block: 0;
+}
+
+.cognition-ontology-fact {
+  display: contents;
+}
+
+.cognition-nightly-run-detail {
+  display: grid;
+  flex: 1 0 100%;
+  min-width: 0;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  margin-top: var(--space-1);
+  border: 1px solid var(--bot-line);
+  border-radius: var(--radius-control, 8px);
+  background: var(--bot-subtle);
+}
+
+.cognition-growth-evidence-badge {
+  padding: 1px 8px;
+  border: 1px solid color-mix(in srgb, var(--color-accent) 40%, var(--bot-line));
+  border-radius: var(--radius-pill, 999px);
+  background: var(--bot-brand-soft);
+  color: var(--color-accent);
+  font-size: var(--font-size-1, 11px);
+  font-weight: var(--font-weight-medium, 500);
+}

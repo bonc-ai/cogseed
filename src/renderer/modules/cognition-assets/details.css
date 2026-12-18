@@ -86,38 +86,6 @@
   text-align: start;
 }
 #ca-root #ca-scroll .ca-detail-card .ca-detail-body :is(.content-text,.ca-asset-body) { white-space: pre-wrap; }
-#ca-root #ca-scroll .ca-detail-card .ca-detail-body .ca-library-scope-title {
-  display: block;
-  color: var(--text-secondary);
-  font-size: var(--detail-label);
-  font-weight: var(--font-weight-medium);
-}
-#ca-root #ca-scroll .ca-detail-card .ca-detail-body .ca-library-template-slots > ol {
-  margin: var(--space-1) 0 0;
-  padding: 0;
-  list-style: none;
-  counter-reset: template-slot;
-  border-top: 1px solid var(--line-subtle);
-}
-#ca-root #ca-scroll .ca-detail-card .ca-detail-body .ca-library-template-slots > ol > li {
-  counter-increment: template-slot;
-  display: grid;
-  grid-template-columns: var(--space-5) minmax(0, 1fr);
-  gap: var(--space-2);
-  padding: var(--space-2) 0;
-  border-bottom: 1px solid var(--line-subtle);
-}
-#ca-root #ca-scroll .ca-detail-card .ca-detail-body .ca-library-template-slots > ol > li::before {
-  content: counter(template-slot);
-  color: var(--text-secondary);
-  font-size: var(--detail-meta);
-}
-#ca-root #ca-scroll .ca-detail-card .ca-detail-body .ca-library-template-slots code {
-  font-family: var(--font-mono);
-  font-size: var(--detail-label);
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
 #ca-root #ca-scroll .ca-detail-card .ca-detail-body :is(dl,.ca-approval-fact) { display: block; padding: 0; }
 #ca-root #ca-scroll .ca-detail-card .ca-detail-body :is(dt,.field > span,.ui-field__label,.ui-field__label-row > label,.ontology-ws-detail-row > b,.ontology-ws-provenance > b) {
   margin: 0;
@@ -144,7 +112,7 @@
   padding-top: var(--space-4);
   background: transparent;
 }
-#ca-root #ca-scroll .ca-detail-card .ca-detail-body :is(.ca-library-scope,.ca-review-target,.ca-activity-processing) {
+#ca-root #ca-scroll .ca-detail-card .ca-detail-body :is(.ca-library-scope, .ca-activity-processing) {
   margin: 0;
   padding: var(--space-3);
   border: 0;
@@ -223,7 +191,6 @@
   border-top: 1px solid var(--line-subtle);
   background: var(--surface-card);
 }
-#ca-root #ca-scroll .ca-detail-card .ca-detail-footer :is(.ca-library-footer-left,.ca-library-footer-right) { display: flex; flex-wrap: wrap; gap: var(--space-2); min-width: 0; }
 #ca-root #ca-scroll .ca-detail-card .ca-detail-footer button { height: auto; min-height: var(--space-6); font-size: var(--detail-label); }
 /* Ontology has an inline inspector, not a second drawer or document layout. */
 #ca-root #ca-scroll .ont-inspector.ca-detail-card { padding: 0; background: var(--surface-card); }
@@ -307,7 +274,6 @@
 #ca-root #ca-scroll .ca-detail-card:is(.ca-activity-detail,.ca-library-detail) .ca-detail-disclosure:is(.ca-library-related,.ca-review-evidence) > .ca-detail-disclosure-body { gap: var(--space-2); }
 /* Preserve the existing related-link sizing after adding the disclosure body. */
 #ca-root #ca-scroll .ca-detail-card:is(.ca-activity-detail,.ca-library-detail) .ca-library-related > .ca-detail-disclosure-body > .btn { font-size: var(--detail-meta); padding: var(--space-1) 0; }
-#ca-root #ca-scroll .ca-detail-card:is(.ca-activity-detail,.ca-library-detail) .ca-detail-disclosure-body .ca-library-deep-links { border-top: 0; padding-top: 0; }
 /* These reading stacks have a 12px gap. Adjacent disclosure rows share their
  * existing top border; cancel only that stack gap, not gaps around prose. */
 #ca-root #ca-scroll .ca-detail-card:is(.ca-activity-detail,.ca-library-detail) :is(.ca-detail-body,.ca-candidate-detail,.ca-activity-content-stack,.ca-detail-disclosure-body) > .ca-detail-disclosure + .ca-detail-disclosure,
@@ -328,6 +294,6 @@
 #ca-root #ca-scroll .ca-activity-detail.ca-detail-card .ca-detail-footer [data-act="activity-defer"] { margin-left: auto; }
 
 /* Expanded detail header: facts join the title row; close actions stay last. */
-#ca-root #ca-scroll .ca-detail-expand :is(.ca-library-asset-detail,.ca-activity-detail) .ca-library-detail-title { margin-bottom: 0; align-items: flex-start; }
-#ca-root #ca-scroll .ca-detail-expand :is(.ca-library-asset-detail,.ca-activity-detail) .ca-library-detail-title h2 { flex: 1 1 auto; min-width: 0; margin: 0; overflow-wrap: anywhere; }
-#ca-root #ca-scroll .ca-detail-expand :is(.ca-library-asset-detail,.ca-activity-detail) .ca-library-detail-title .ca-library-facts { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--space-2); flex: 0 1 auto; min-width: 0; margin: 0; }
+#ca-root #ca-scroll .ca-detail-expand :is(.ca-activity-detail) .ca-library-detail-title { margin-bottom: 0; align-items: flex-start; }
+#ca-root #ca-scroll .ca-detail-expand :is(.ca-activity-detail) .ca-library-detail-title h2 { flex: 1 1 auto; min-width: 0; margin: 0; overflow-wrap: anywhere; }
+#ca-root #ca-scroll .ca-detail-expand :is(.ca-activity-detail) .ca-library-detail-title .ca-library-facts { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--space-2); flex: 0 1 auto; min-width: 0; margin: 0; }

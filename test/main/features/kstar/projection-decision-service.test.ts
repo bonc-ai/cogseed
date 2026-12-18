@@ -59,21 +59,6 @@ async function seedProjection(options: { confirm?: boolean } = {}) {
   return { task, requirement, projection };
 }
 
-async function seedLegacyPending(status: 'waiting_confirmation' | 'forecasting' | 'world_model_failed' | 'ready_to_dispatch', forecastId?: string) {
-  const groupState = await import('../../../../src/main/features/group_chat/state');
-  await groupState.setPendingProjectionDispatch('user-a', 'cid-legacy', {
-    projectionId: 'proj-legacy',
-    requirementId: 'ksreq-legacy',
-    taskRunId: 'kst-legacy',
-    userMessageId: 'msg-legacy',
-    userMessageText: '帮我修复登录问题',
-    status,
-    ...(forecastId ? { forecastId } : {}),
-    createdAt: new Date().toISOString(),
-    updatedAt: new Date().toISOString(),
-  });
-}
-
 function forecastFiles(): string[] {
   const dir = path.join(tmpDir, 'user-a', 'cloud', 'recall', 'records', 'world-model-forecasts');
   try {
@@ -136,66 +121,6 @@ describe('KStar Projection decision resume', () => {
       }),
     }));
     expect(forecastFiles()).toEqual([]);
-  });
-
-  it.each(['world_model_failed', 'forecasting'] as const)(
-    'translates legacy %s into one Commander continuation with the original text',
-    async (status) => {
-      await seedLegacyPending(status);
-      const module = await import('../../../../src/main/features/kstar/projection-decision-service');
-      const enqueueControl = vi.fn(async () => undefined);
-
-      const first = await module.recoverLegacyPendingProjectionDispatch('user-a', 'cid-legacy', { enqueueControl });
-      const second = await module.recoverLegacyPendingProjectionDispatch('user-a', 'cid-legacy', { enqueueControl });
-
-      expect(first).toBe('resumed');
-      expect(second).toBe('none');
-      expect(enqueueControl).toHaveBeenCalledTimes(1);
-      expect(enqueueControl).toHaveBeenCalledWith(expect.objectContaining({
-        userId: 'user-a',
-        cid: 'cid-legacy',
-        control: expect.objectContaining({
-          type: 'kstar_projection_decision',
-          decision: 'approved',
-          legacy: expect.objectContaining({ originalText: '帮我修复登录问题' }),
-        }),
-      }));
-      expect(JSON.stringify(enqueueControl.mock.calls[0][0].control)).not.toContain('forecastId');
-      const groupState = await import('../../../../src/main/features/group_chat/state');
-      expect((await groupState.readState('user-a', 'cid-legacy')).pending_projection_dispatch).toBeUndefined();
-    },
-  );
-
-  it('translates legacy ready_to_dispatch with its forecast id and clears the marker', async () => {
-    await seedLegacyPending('ready_to_dispatch', 'wmf-legacy');
-    const module = await import('../../../../src/main/features/kstar/projection-decision-service');
-    const enqueueControl = vi.fn(async () => undefined);
-
-    const first = await module.recoverLegacyPendingProjectionDispatch('user-a', 'cid-legacy', { enqueueControl });
-    const second = await module.recoverLegacyPendingProjectionDispatch('user-a', 'cid-legacy', { enqueueControl });
-
-    expect(first).toBe('resumed');
-    expect(second).toBe('none');
-    expect(enqueueControl).toHaveBeenCalledTimes(1);
-    expect(enqueueControl.mock.calls[0][0].control.legacy).toMatchObject({
-      requirementId: 'ksreq-legacy',
-      taskRunId: 'kst-legacy',
-      forecastId: 'wmf-legacy',
-      originalText: '帮我修复登录问题',
-    });
-    const groupState = await import('../../../../src/main/features/group_chat/state');
-    expect((await groupState.readState('user-a', 'cid-legacy')).pending_projection_dispatch).toBeUndefined();
-  });
-
-  it('leaves legacy waiting_confirmation pending for the user card', async () => {
-    await seedLegacyPending('waiting_confirmation');
-    const module = await import('../../../../src/main/features/kstar/projection-decision-service');
-    const enqueueControl = vi.fn(async () => undefined);
-
-    expect(await module.recoverLegacyPendingProjectionDispatch('user-a', 'cid-legacy', { enqueueControl })).toBe('waiting_confirmation');
-    expect(enqueueControl).not.toHaveBeenCalled();
-    const groupState = await import('../../../../src/main/features/group_chat/state');
-    expect((await groupState.readState('user-a', 'cid-legacy')).pending_projection_dispatch?.status).toBe('waiting_confirmation');
   });
 
   it('resumes a confirmed retry without re-confirming side effects', async () => {

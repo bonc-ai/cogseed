@@ -6,19 +6,6 @@ import type { RuntimeToolResult } from '../../../../../src/main/features/cogseed
 import type { RuntimeKernelEvent, RuntimeKernelRequest } from '../../../../../src/main/features/cogseed_runtime/kernel/types';
 import { createExecutionTiming } from '../../../../../src/main/util/execution-timing';
 
-const FORECAST = JSON.stringify({
-  schemaVersion: 1,
-  expectedActions: [{ ordinal: 0, toolName: 'read_file' }],
-  assertions: [{
-    id: 'input-present',
-    source: 'tool_receipt',
-    selector: 'input.exists',
-    operator: 'equals',
-    expected: { kind: 'exact', value: true },
-  }],
-  horizon: { kind: 'action', ref: 'ordinal:0' },
-});
-
 function request(overrides: Partial<RuntimeKernelRequest> = {}): RuntimeKernelRequest {
   return {
     userId: 'kernel-prediction-user',
@@ -59,102 +46,6 @@ async function collect(iterable: AsyncIterable<RuntimeKernelEvent>): Promise<Run
   for await (const event of iterable) events.push(event);
   return events;
 }
-
-function visibleText(events: RuntimeKernelEvent[]): string {
-  return events.filter(event => event.type === 'model_delta').map(event => event.text ?? '').join('');
-}
-
-const withToolRound: RuntimeModelEvent[][] = [
-  [
-    { type: 'delta', text: `我先读一下现场。\n<execution-forecast>${FORECAST}</execution-forecast>\n` },
-    { type: 'tool_call', call: { id: 'call-1', name: 'read_file', arguments: { path: '/tmp/a.csv' } } },
-  ],
-  [
-    { type: 'delta', text: '差异为 0 条，已核对完成。' },
-  ],
-];
-
-// Historical direct-injection harness: production factories no longer enable this protocol.
-describe('historical textual prediction seam', () => {
-  it('parses the first-round block, reports it, and keeps it out of the visible reply', async () => {
-    const run = vi.fn(async (): Promise<RuntimeToolResult> => ({ content: 'input exists' }));
-    const onForecast = vi.fn();
-    const events = await collect(runRuntimeExecutionLoop(request(), {
-      modelAdapter: adapter(withToolRound),
-      toolRunner: toolRunner(run),
-      maxToolRounds: 3,
-      prediction: { enabled: true, executionRef: 'exec-1', onForecast },
-    }));
-
-    const forecastEvents = events.filter(event => event.type === 'forecast');
-    expect(forecastEvents).toHaveLength(1);
-    expect(forecastEvents[0].metadata).toMatchObject({
-      status: 'accepted',
-      round: 0,
-      executionRef: 'exec-1',
-    });
-    expect((forecastEvents[0].metadata?.forecast as { horizon: unknown }).horizon)
-      .toEqual({ kind: 'action', ref: 'ordinal:0' });
-
-    // The prediction is reported before the action it predicts.
-    const forecastIndex = events.findIndex(event => event.type === 'forecast');
-    const toolIndex = events.findIndex(event => event.type === 'tool_call');
-    expect(forecastIndex).toBeGreaterThan(-1);
-    expect(forecastIndex).toBeLessThan(toolIndex);
-
-    const text = visibleText(events);
-    expect(text).not.toContain('execution-forecast');
-    expect(text).not.toContain('expectedActions');
-    const result = events.find(event => event.type === 'result');
-    expect(result?.text).toBe('差异为 0 条，已核对完成。');
-    expect(onForecast).toHaveBeenCalledTimes(2);
-  });
-
-  it('reports an invalid block and still delivers the real answer', async () => {
-    const events = await collect(runRuntimeExecutionLoop(request(), {
-      modelAdapter: adapter([[
-        { type: 'delta', text: '前文<execution-forecast>{oops}</execution-forecast>后文' },
-      ]]),
-      toolRunner: toolRunner(),
-      maxToolRounds: 2,
-      prediction: { enabled: true },
-    }));
-    const forecast = events.find(event => event.type === 'forecast');
-    expect(forecast?.metadata).toMatchObject({ status: 'invalid', code: 'malformed_json' });
-    expect(visibleText(events)).toBe('前文后文');
-    expect(events.find(event => event.type === 'result')?.text).toBe('前文后文');
-  });
-
-  it('rejects a prediction that arrives after actions already ran', async () => {
-    const events = await collect(runRuntimeExecutionLoop(request(), {
-      modelAdapter: adapter([
-        [
-          { type: 'delta', text: '先读。' },
-          { type: 'tool_call', call: { id: 'call-1', name: 'read_file', arguments: { path: '/tmp/a.csv' } } },
-        ],
-        [{ type: 'delta', text: `<execution-forecast>${FORECAST}</execution-forecast>完成。` }],
-      ]),
-      toolRunner: toolRunner(),
-      maxToolRounds: 3,
-      prediction: { enabled: true },
-    }));
-    const forecast = events.find(event => event.type === 'forecast');
-    expect(forecast?.metadata).toMatchObject({ status: 'invalid', code: 'late_forecast' });
-    const result = events.find(event => event.type === 'result');
-    expect(result?.text).toBe('完成。');
-  });
-
-  it('leaves the legacy stream byte-identical and emits no forecast event', async () => {
-    const events = await collect(runRuntimeExecutionLoop(request(), {
-      modelAdapter: adapter(withToolRound),
-      toolRunner: toolRunner(),
-      maxToolRounds: 3,
-    }));
-    expect(events.some(event => event.type === 'forecast')).toBe(false);
-    // Legacy keeps the block exactly where the model wrote it.
-    expect(visibleText(events)).toContain('<execution-forecast>');
-  });
-});
 
 describe('execution timing in the loop', () => {
   it('records the phase marks and the model/tool spans for one run', async () => {

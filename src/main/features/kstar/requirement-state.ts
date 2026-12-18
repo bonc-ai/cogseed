@@ -105,11 +105,3 @@ export async function attachKstarEpisodeToRequirement(
   requirement.updatedAt = nowIso();
   await replaceKstarRequirement(userId, requirement);
 }
-
-/** Backward-compatible current-lifecycle adapter for non-snapshotted callers. */
-export async function attachKstarEpisodeToCurrentRequirement(
-  userId: string,
-  input: { conversationId: string; episodeId: string; projectionId?: string; wakeRequestId?: string },
-): Promise<void> {
-  return attachKstarEpisodeToRequirement(userId, input);
-}

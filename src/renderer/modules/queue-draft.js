@@ -395,7 +395,7 @@ function _writeDraftData(cid, text, references) {
 // them immediately so cross-task transfer survives navigation or reload even
 // when the destination textarea is still empty.
 function _persistQuoteDraft(cid) {
-  if (!cid) return;
+  if (!cid || (cid === DRAFT_CID && window.personalBotThread?.active())) return;
   const previous = _readDraftData(cid);
   const input = cid === currentCid ? document.getElementById('chat-input') : null;
   const text = input ? input.value : (typeof previous.text === 'string' ? previous.text : '');

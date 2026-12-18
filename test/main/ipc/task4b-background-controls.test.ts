@@ -21,7 +21,11 @@ vi.mock('../../../src/main/model/core-agent/runner', () => ({ buildRunner: provi
 const call = (channel: string, payload: unknown = {}) => invokeHandler({ sender: trustedIpcSender() }, { channel, payload });
 
 it('canonical nightly status/read/stop share the real evaluator owner and isolate the requesting user', async () => {
- const f = await seedKstarFormation(); const users = await import('../../../src/main/features/users'); users.activateUser(UID);
+ const f = await seedKstarFormation({ formalGroupSource: true });
+ await (await import('../../../src/main/features/cognition/ontology-md/store')).createOntologyMd(UID,
+  { id: 'reports', title: 'Reports', access: 'owner_only' }); const users = await import('../../../src/main/features/users'); users.activateUser(UID);
+ await (await import('../../../src/main/features/cognition/ontology-md/store')).createOntologyMd(UID,
+  { id: 'personal-verification', title: 'Verification', scope: 'personal', access: 'task' });
  (await import('../../../src/main/ipc/index')).register();
  let entered!: () => void; const started = new Promise<void>(resolve => entered = resolve);
  const evolution = await import('../../../src/main/features/kstar/evolution-evaluate');

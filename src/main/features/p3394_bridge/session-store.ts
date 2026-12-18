@@ -3,10 +3,9 @@
  * (scope, peer) so multi-turn collaboration with the same peer keeps the
  * SAME P3394 session (guide §5.2: session spans multiple turns/tasks).
  *
- * Scope semantics: a conversation path call scopes by conversation id
- * ("this conversation's collaboration with hermes"), the host-tool path
- * scopes by user id. Sessions persist to disk (atomic tmp+rename) so they
- * survive restarts.
+ * BOT callers use the authoritative account/assistant/workspace scope. Older
+ * keys remain on disk for historical requests, including keys carrying a goal.
+ * Sessions persist by atomic replacement and survive restarts.
  */
 import { p3394StateFile } from './runtime-paths';
 import { genId12, readJsonSync, writeJsonSync } from '../../storage';
@@ -16,7 +15,7 @@ const SCHEMA_VERSION = 1 as const;
 interface P3394SessionFile {
   schema_version: number;
   /** 绑定键 → session_id。键形态：`scope\u0000peer`（默认）或
-   *  `scope\u0000peer\u0000goal`（Goal 隔离会话，指南 §5.3）。 */
+   *  `scope\u0000peer\u0000goal`（旧记录）。 */
   sessions: Record<string, string>;
   /** session_id → 最近使用时间。 */
   updated: Record<string, string>;
@@ -42,11 +41,6 @@ function persist(file: P3394SessionFile): void {
   writeJsonSync(sessionFile(), { ...file, saved_at: new Date().toISOString() });
 }
 
-/** Goal 归一化：去首尾空白、压缩内部空白、截断。 */
-export function normalizeGoal(goal: string): string {
-  return String(goal || '').replace(/\s+/g, ' ').trim().slice(0, 200);
-}
-
 function keyFor(scopeKey: string, peer: string): string {
   return (scopeKey || 'global') + '\u0000' + peer;
 }
@@ -59,27 +53,6 @@ function keyFor(scopeKey: string, peer: string): string {
 export function sessionFor(scopeKey: string, peer: string): string {
   const file = load();
   const key = keyFor(scopeKey, peer);
-  const existing = file.sessions[key];
-  if (existing) {
-    file.updated[existing] = new Date().toISOString();
-    persist(file);
-    return existing;
-  }
-  const fresh = 'ses-' + genId12();
-  file.sessions[key] = fresh;
-  file.updated[fresh] = new Date().toISOString();
-  persist(file);
-  return fresh;
-}
-
-/** Goal 自动隔离（指南 §5.3 规则 4/5）：同一 (scope, peer) 下相同 Goal
- *  复用同一 P3394 会话，不同 Goal 开新会话；无 Goal 走默认会话。
- *  Goal 编入绑定键，默认会话与各 Goal 会话互不覆盖。 */
-export function sessionForGoal(scopeKey: string, peer: string, goal?: string): string {
-  const normalized = normalizeGoal(goal || '');
-  if (!normalized) return sessionFor(scopeKey, peer);
-  const file = load();
-  const key = keyFor(scopeKey, peer) + '\u0000' + normalized;
   const existing = file.sessions[key];
   if (existing) {
     file.updated[existing] = new Date().toISOString();

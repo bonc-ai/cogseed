@@ -32,7 +32,17 @@ if (process.env.COGSEED_RECALL_LIVE_DIAG !== '1') {
   globalThis.fetch = require('./recall-live-budget.cjs').installRecallLiveBudget(budgetRoot, observedFetch,
     { maxInputBytes, reservedCeilingCny, limitCny, maxRequests, billingMode });
 }
-process.env.COGSEED_WORKSPACE_ROOT = process.env.COGSEED_RECALL_LIVE_AUTH_ROOT;
+// Like cognition-default-live, isolate user activation (including migrations)
+// from the real workspace. Only auth.ts can resolve the configured profile.
+const isolated = process.env.COGSEED_RECALL_LIVE_BILLING_MODE === 'deepseek-flash';
+if (isolated && process.env.COGSEED_RECALL_LIVE_DIAG === '1') throw new Error('budgeted mode requires the billing gate');
+process.env.COGSEED_WORKSPACE_ROOT = isolated
+  ? require('node:fs').mkdtempSync(path.join(require('node:os').tmpdir(), 'recall-model-'))
+  : process.env.COGSEED_RECALL_LIVE_AUTH_ROOT;
+if (isolated) {
+  const scratch = process.env.COGSEED_WORKSPACE_ROOT;
+  process.once('exit', () => require('node:fs').rmSync(scratch, { recursive: true, force: true }));
+}
 delete process.env.CORE_AGENT_AUTH_DIR;
 req('tsx/cjs');
 req('tsx/esm/api').register();
@@ -43,7 +53,26 @@ req('tsx/esm/api').register();
   const uid = process.env.COGSEED_RECALL_LIVE_AUTH_UID;
   // Isolated credential roots have no in-process boot; tests that copy auth
   // into a fresh workspace opt in to activating that explicit uid here.
-  if (process.env.COGSEED_RECALL_LIVE_ACTIVATE_USER === '1')
+  if (isolated) {
+    if (!/^[A-Za-z0-9_-]+$/.test(uid)) throw new Error('invalid auth user');
+    const Module = require('node:module');
+    const auth = req.resolve(path.join(root, 'src/main/features/auth.ts'));
+    const original = Module._load;
+    let bindings = 0;
+    const config = id => {
+      if (id !== uid) throw new Error('auth user mismatch');
+      return path.join(process.env.COGSEED_RECALL_LIVE_AUTH_ROOT, uid, 'local', 'config');
+    };
+    Module._load = function (request, parent, isMain) {
+      const value = original.call(this, request, parent, isMain);
+      if (parent?.filename !== auth || request !== '../paths') return value;
+      bindings++;
+      return { ...value, userLocalConfigDir: config, userAuthProfilesFile: id => path.join(config(id), 'auth-profiles.json') };
+    };
+    try { req(auth); } finally { Module._load = original; }
+    if (bindings !== 1) throw new Error('auth-only path binding failed');
+  }
+  if (isolated || process.env.COGSEED_RECALL_LIVE_ACTIVATE_USER === '1')
     req(path.join(root, 'src/main/features/users.ts')).activateUser(uid);
   const { readRecallCaptureSettings } = req(path.join(root, 'src/main/features/recall/capture-settings.ts'));
   const { resolveRecallCaptureModelCandidates } = req(path.join(root, 'src/main/features/recall/capture-model-selection.ts'));

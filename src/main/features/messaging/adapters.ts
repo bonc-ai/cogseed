@@ -1314,6 +1314,11 @@ export class FeishuAdapter implements MessagingCardAdapter {
         file,
       },
     });
+    // Upload and posting are separate SDK calls. A task may have been
+    // cancelled or its owner changed while the upload was in flight.
+    lifecycleSignal?.throwIfAborted();
+    await context?.beforeFilePost?.();
+    lifecycleSignal?.throwIfAborted();
     const fileKey = uploaded?.file_key;
     if (typeof fileKey !== 'string' || !fileKey) throw new Error('Feishu file upload failed: no file_key');
     const replyToMessageId = typeof context?.replyToMessageId === 'string' ? context.replyToMessageId.trim() : '';

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 
 import * as paths from '../../../src/main/paths';
+import * as users from '../../../src/main/features/users';
 import { readJsonl } from '../../../src/main/storage';
 import {
   _resetActionApprovalForTest,
@@ -52,7 +53,7 @@ describe('unified Runtime action approval', () => {
     vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
     const approvalInput = { ...input(), action: 'bash' as const, target: 'private long-running shell command' };
     _setActionApprovalBroadcastForTest((_channel, payload: any) => {
-      void respondActionApproval(payload.request_id, 'approve');
+      void respondActionApproval(USER, payload.request_id, 'approve');
     });
     const decision = await (mode === 'auto' ? grantAutoActionApproval(approvalInput) : requestActionApproval(approvalInput));
     if (!decision.approved) throw new Error('fixture approval failed');
@@ -94,7 +95,7 @@ describe('unified Runtime action approval', () => {
   it.each(['manual', 'auto'] as const)('grant TTL regression: unused %s grants still expire and cannot start', async mode => {
     vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
     _setActionApprovalBroadcastForTest((_channel, payload: any) => {
-      void respondActionApproval(payload.request_id, 'approve');
+      void respondActionApproval(USER, payload.request_id, 'approve');
     });
     const decision = await (mode === 'auto' ? grantAutoActionApproval(input()) : requestActionApproval(input()));
     if (!decision.approved) throw new Error('fixture approval failed');
@@ -126,7 +127,7 @@ describe('unified Runtime action approval', () => {
     const pending = requestActionApproval({ ...input(), expiresAt: before + 3600_000 });
     await vi.waitFor(() => expect(pushed).toHaveLength(1));
     expect(Date.parse(pushed[0].expires_at)).toBeLessThanOrEqual(before + 600_100);
-    await respondActionApproval(pushed[0].request_id, 'deny');
+    await respondActionApproval(USER, pushed[0].request_id, 'deny');
     await expect(pending).resolves.toMatchObject({ code: 'E_ACTION_APPROVAL_DENIED' });
   });
 
@@ -144,7 +145,7 @@ describe('unified Runtime action approval', () => {
       scope: 'Only this connector tool with recipient and subject fields',
       risk: 'high',
     });
-    await expect(respondActionApproval(requestId, 'approve')).resolves.toEqual({ handled: true });
+    await expect(respondActionApproval(USER, requestId, 'approve')).resolves.toEqual({ handled: true });
     await expect(waiting).resolves.toEqual(expect.objectContaining({ approved: true, requestId }));
 
     await expect(recordActionApprovalExecution({
@@ -195,8 +196,33 @@ describe('unified Runtime action approval', () => {
     const waiting = requestActionApproval(input());
     await vi.waitFor(() => expect(pushed).toHaveLength(1));
     const requestId = pushed[0].request_id;
-    await expect(respondActionApproval(requestId, 'deny')).resolves.toEqual({ handled: true });
+    await expect(respondActionApproval(USER, requestId, 'deny')).resolves.toEqual({ handled: true });
     await expect(waiting).resolves.toEqual({ approved: false, code: 'E_ACTION_APPROVAL_DENIED' });
-    await expect(respondActionApproval(requestId, 'approve')).resolves.toEqual({ handled: false });
+    await expect(respondActionApproval(USER, requestId, 'approve')).resolves.toEqual({ handled: false });
+  });
+
+  it('only lets the owning account decide a pending approval', async () => {
+    const pushed: any[] = [];
+    _setActionApprovalBroadcastForTest((_channel, payload) => { pushed.push(payload); });
+    const waiting = requestActionApproval(input());
+    await vi.waitFor(() => expect(pushed).toHaveLength(1));
+    const requestId = pushed[0].request_id;
+    await expect(respondActionApproval('another-account', requestId, 'approve')).resolves.toEqual({ handled: false });
+    await expect(respondActionApproval(USER, requestId, 'deny')).resolves.toEqual({ handled: true });
+    await expect(waiting).resolves.toEqual({ approved: false, code: 'E_ACTION_APPROVAL_DENIED' });
+  });
+
+  it('rejects a previous account generation even after returning to the same user', async () => {
+    vi.spyOn(users, 'hasActiveUser').mockReturnValue(true);
+    vi.spyOn(users, 'getActiveUserId').mockReturnValue(USER);
+    const generation = vi.spyOn(users, 'getActiveUserGeneration').mockReturnValue(1);
+    const pushed: any[] = [];
+    _setActionApprovalBroadcastForTest((_channel, payload) => { pushed.push(payload); });
+    const waiting = requestActionApproval(input());
+    await vi.waitFor(() => expect(pushed).toHaveLength(1));
+    generation.mockReturnValue(3);
+
+    await expect(respondActionApproval(USER, pushed[0].request_id, 'approve')).resolves.toEqual({ handled: false });
+    await expect(waiting).resolves.toEqual({ approved: false, code: 'E_ACTION_APPROVAL_CANCELLED' });
   });
 });

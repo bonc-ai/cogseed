@@ -1,6 +1,6 @@
 {
   "name": "eduseed-course-client",
-  "version": "0.5.5",
+  "version": "0.7.12",
   "private": true,
-  "description": "EduSeed 课程客户端（CogSeed Course Plugin）——课程无关薄客户端；课程内容与业务数据在 EduSeed 平台。首门试点课安装包名：aix-course-elite20"
+  "description": "EduSeed 通用课程客户端（CogSeed Course Plugin）——课程无关薄客户端；课程由当前平台账号/授权班级解析，内容与业务数据在 EduSeed 平台。"
 }

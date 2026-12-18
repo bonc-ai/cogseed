@@ -188,15 +188,13 @@ describe('prompts › chat_shared_rules PDF toolchain invariants', () => {
 });
 
 describe('prompts › chat_shared_rules ordinary reply structure', () => {
-  it('keeps normal text/Markdown replies structured without forcing dashboards or reports', () => {
+  it('defaults to conversational prose and preserves intentional structure', () => {
     const body = prompts.load('chat_shared_rules', {});
     expect(body).toContain('## Ordinary reply structure');
-    expect(body).toMatch(/optionally with an inline `:::dashboard` when useful/i);
-    expect(body).toMatch(/Start with the direct conclusion/i);
-    expect(body).toMatch(/key point visible before details/i);
-    expect(body).toMatch(/2-4 short user-facing sections/i);
-    expect(body).toMatch(/most important section first/i);
-    expect(body).toMatch(/structured data, metrics, comparisons, timelines, and status snapshots in `:::dashboard` by default/i);
-    expect(body).toMatch(/full reports, or playbooks/i);
+    expect(body).toMatch(/ordinary conversation uses plain text/i);
+    expect(body).toMatch(/natural paragraphs and normal punctuation/i);
+    expect(body).toMatch(/preserve meaningful symbols/i);
+    expect(body).toMatch(/structured approvals, machine blocks, citations and file deliverables intact/i);
+    expect(body).not.toMatch(/tight bullets|dashboard. by default/i);
   });
 });

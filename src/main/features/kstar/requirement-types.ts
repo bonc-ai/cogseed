@@ -104,7 +104,6 @@ export interface KstarRequirementRecord extends KstarJsonRecord {
   wakeRequestId?: string;
   /** Commander-submitted terminal evidence via kstar_control.finish/abandon. */
   completionEvidence?: KstarCompletionEvidence;
-  closeReason?: 'user_complete' | 'topic_switch' | 'aborted' | 'auto_close' | 'model_finish';
   prmReview?: KstarRequirementPrmReview;
   aar?: KstarAfterActionReview;
   closedAt?: string;
@@ -130,6 +129,7 @@ export interface KstarForecastCheck {
 }
 
 export interface KstarCompletionEvidence {
+  reviewReason?: import('../../../shared/task-review').TaskReviewReason;
   finalStatus?: 'completed' | 'failed' | 'cancelled' | 'timed_out' | 'waiting_confirmation';
   finalText?: string;
   producedFiles: string[];
@@ -166,6 +166,7 @@ export const KSTAR_ROUTING_KINDS = [
   'model_tool_open',
   'model_tool_finish',
   'model_tool_abandon',
+  'host_tool_auto_escalate',
 ] as const;
 
 export type KstarRoutingKind = (typeof KSTAR_ROUTING_KINDS)[number];

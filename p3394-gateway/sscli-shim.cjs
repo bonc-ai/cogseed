@@ -465,10 +465,33 @@ function runCliOnce(requestId, taskId, prompt, extraArgs, cwd) {
     // taskId（deliver 帧 task_id，网关 handleCancel 的取消键）与 requestId
     // （网关内部 req-N，仅应答关联用）分属两个命名空间，都要记——cancel
     // 帧带 task_id，老调用方/无 task_id 场景回退 request_id 比对。
-    activeTurn = { child, requestId, taskId: taskId || null, streamedChars: 0, clearDeadline: null };
+    const turn = { child, requestId, taskId: taskId || null, streamedChars: 0, clearDeadline: null, cancelRequested: false };
+    activeTurn = turn;
     let out = '';
     let errOut = '';
     let errLineBuf = '';
+    // W3a: only the observed bare WorkBuddy stderr line is authoritative.
+    // Keep diagnostic state separate from display stderr/progress caps: retain
+    // at most one exact line plus CR, and discard overlong lines until LF.
+    // Do not trim/unquote/sanitize into a match (prompt/progress lookalikes).
+    const authDiagnostic = 'Authentication required. Please use /login command to sign in to your account';
+    let diagnosticLine = '';
+    let diagnosticOverflow = false;
+    let fatalAuth = false;
+    function endDiagnosticLine() {
+      if (!diagnosticOverflow && (diagnosticLine === authDiagnostic || diagnosticLine === authDiagnostic + '\r')) fatalAuth = true;
+      diagnosticLine = '';
+      diagnosticOverflow = false;
+    }
+    function scanDiagnosticChunk(chunk) {
+      for (const char of chunk.toString('utf8')) {
+        if (char === '\n') endDiagnosticLine();
+        else if (!diagnosticOverflow) {
+          if (diagnosticLine.length < authDiagnostic.length + 1) diagnosticLine += char;
+          else { diagnosticLine = ''; diagnosticOverflow = true; }
+        }
+      }
+    }
     let progressSent = 0;
     let finished = false;
     let terminationError = null;
@@ -512,6 +535,7 @@ function runCliOnce(requestId, taskId, prompt, extraArgs, cwd) {
       emitEvent({ event: 'delta', request_id: requestId, text: visible });
     });
     child.stderr.on('data', (chunk) => {
+      if (CFG.preset === 'workbuddy') scanDiagnosticChunk(chunk);
       if (errOut.length < 8 * 1024) errOut += chunk;
       // 行可能跨 chunk，残行缓冲拼接后逐行走 progress 通道。
       errLineBuf += chunk.toString('utf8');
@@ -525,8 +549,17 @@ function runCliOnce(requestId, taskId, prompt, extraArgs, cwd) {
       }
     });
     child.on('error', (error) => { if (!terminationError) finish(error); });
-    child.on('close', (code) => {
+    child.on('close', (code, signal) => {
       if (terminationError) { finish(terminationError); return; }
+      // Intent belongs to this child/turn, even if close has code 0 and no
+      // signal, or a previous cancel's tree-verification await is still pending.
+      if (turn.cancelRequested) { finish(new Error('agent exited ' + code + ' (cancelled)')); return; }
+      endDiagnosticLine(); // EOF without LF is still a complete diagnostic.
+      // Cancellation/signal termination retains its original failed terminal.
+      if (!signal && fatalAuth) {
+        finish(Object.assign(new Error('p3394_workbuddy_auth_required'), { code: 'p3394_workbuddy_auth_required' }));
+        return;
+      }
       if (code === 0) finish();
       else finish(new Error('agent exited ' + code + (errOut ? ': ' + sanitizeStreamText(errOut.slice(-300)) : '')));
     });
@@ -559,6 +592,7 @@ async function handleDeliver(op) {
         emitEvent({ event: 'completed', request_id: op.request_id, text: out });
         return;
       } catch (err) {
+        if (err && err.code === 'p3394_workbuddy_auth_required') throw err;
         if (!resumeRejectedByText(err && err.message)) throw err;
         clearCliSession(sid);
         // fall through — 回放重试
@@ -585,6 +619,9 @@ async function handleCancel(op) {
   const turn = activeTurn;
   const hit = Boolean(turn && turn.child && targetId
     && (String(turn.taskId) === targetId || String(turn.requestId) === targetId));
+  // Record exact-match intent before kill can synchronously close the child.
+  // This is independent of the verified/unverified termination receipt below.
+  if (hit) turn.cancelRequested = true;
   const termination = hit ? await killProcessTree(turn.child, 'SIGTERM') : null;
   const verified = Boolean(hit && termination && termination.status === 'terminated');
   emit({
@@ -613,7 +650,9 @@ process.stdin.on('data', (chunk) => {
     } else if (op.op === 'deliver') {
       handleDeliver(op).catch((err) => {
         const message = (err && err.message) || String(err);
-        emitEvent({ event: 'failed', request_id: op.request_id, error: message });
+        emitEvent({ event: 'failed', request_id: op.request_id, error: message,
+          ...(err && err.code === 'p3394_workbuddy_auth_required' ? { code: err.code, task_id: op.task_id } : {}),
+        });
       });
     } else if (op.op === 'cancel') {
       // PR209 评审 M6（复核返工）：cancel 帧带的是网关外部 task_id，而

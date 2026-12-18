@@ -20,9 +20,11 @@ function loadWorkspace() {
   const writes: string[] = [];
   const answers = new Map<string, any>();
   const events = new Map<string, () => void>();
+  let modal: any = null;
   const artifactWindow = { innerHTML: '' };
   const artifactList = { getBoundingClientRect: () => ({ top: 0 }) };
   const artifactResults = { set innerHTML(_value: string) { artifactWindow.innerHTML = ''; } };
+  const toast = { textContent: '', classList: { add() {}, remove() {} }, _timer: null };
   const matches = (element: any, selector: string) => selector.split(',').some((part) => {
     const attrs = [...part.matchAll(/\[([^\]=]+)(?:="([^"]*)")?\]/g)];
     return attrs.length > 0 && attrs.every(([, key, value]) => key in element.attrs && (value === undefined || element.attrs[key] === value));
@@ -62,7 +64,7 @@ function loadWorkspace() {
   };
   const document: any = {
     activeElement: null, addEventListener() {},
-    getElementById: (id: string) => id === 'ws-view' ? root : null,
+    getElementById: (id: string) => id === 'ws-view' ? root : id === 'ws-toast' ? toast : null,
     querySelector: (selector: string) => {
       if (selector === '[data-ws="art-results"]' && html.includes('data-ws="art-results"')) return artifactResults;
       if (selector === '[data-ws="art-vlist"]' && html.includes('data-ws="art-vlist"')) return artifactList;
@@ -79,8 +81,25 @@ function loadWorkspace() {
     if (fields[channel]) return { [fields[channel]]: [] };
     return {};
   });
-  const context: any = { document, HTMLInputElement: class {}, Element: class {}, setTimeout, clearTimeout, Date: class extends Date { static now() { return now; } }, Map, Set, Intl, URL };
+  const context: any = { document, currentUserId: 'fixture-user', uiToast: vi.fn(), uiConfirm: vi.fn(async () => true), HTMLInputElement: class {}, Element: class {}, setTimeout, clearTimeout, Date: class extends Date { static now() { return now; } }, Map, Set, Intl, URL };
   context.window = { document, cogseed: { invoke }, addEventListener: (type: string, fn: () => void) => events.set(type, fn) };
+  context.window.uiToast = context.uiToast;
+  context.conversations = [];
+  context.renderConversationList = vi.fn();
+  context.window.getPersonalBotShellContext = () => ({ selected: { agent_id: 'owner', name: 'Owner' } });
+  context.window.uiFormModal = (options: any) => {
+    let resolve!: (value: unknown) => void;
+    const done = new Promise(r => { resolve = r; });
+    const select = { value: '', addEventListener() {} };
+    modal = { options, select, closed: false, busy: false, feedback: '',
+      dialog: { querySelector: (selector: string) => selector === '#ws-conversation-owner' ? select : null }, then: done.then.bind(done),
+      close: (value: unknown) => { modal.closed = true; resolve({ value, reason: 'fixture' }); },
+      update: (next: any) => { Object.assign(options, next); },
+      setBusy: (value: boolean) => { modal.busy = value; },
+      setFeedback: (value: string) => { modal.feedback = value; },
+    };
+    return modal;
+  };
   context.renderAvatarHtml = (_icon: string, _color: string, options: any = {}) => `<span>${options.letter || ''}</span>`;
   context.setView = vi.fn((view: string) => {
     if (view === 'workspace') {
@@ -92,6 +111,8 @@ function loadWorkspace() {
   for (const name of ['ui-button', 'ui-status', 'ui-form', 'ui-empty', 'ui-page-header', 'ui-segmented-control', 'workspace']) vm.runInContext(read(`src/renderer/modules/${name}.js`), context, { filename: `${name}.js` });
   return {
     context, root, invoke, writes, answers, events, html: () => html, artifactHtml: () => artifactWindow.innerHTML,
+    modal: () => modal,
+    submitOwner: async (id: string) => { modal.select.value = id; await modal.options.onSubmit({ currentTarget: { querySelector: () => modal.select } }); await flush(); },
     // Existing recovery tests explicitly refresh; visit models normal navigation.
     enter: () => context.window.renderWorkspace({ force: true }),
     visit: () => context.window.renderWorkspace(),
@@ -115,6 +136,75 @@ function loadWorkspace() {
 }
 
 describe('workspace navigation and asynchronous ownership', () => {
+  const owners = { bots: [{ agent_id: 'owner', name: 'Owner', enabled: true }, { agent_id: 'other', name: 'Other', enabled: true }] };
+  function ownerAnswers(h: ReturnType<typeof loadWorkspace>) {
+    h.answers.set('personal_bot.list_bots:', owners);
+    h.answers.set('spaces.scope.resolve:a', { scope: null });
+    h.answers.set('personal_bot.open:a', { ok: true, created: true, conversation_id: 'created-task' });
+  }
+
+  it('inherits the current assistant and creates a bound conversation through the canonical host route', async () => {
+    const h = loadWorkspace(); ownerAnswers(h); await h.visit(); await h.open('a'); await h.click('new-task');
+    expect(h.invoke).toHaveBeenCalledWith('personal_bot.open', { agentId: 'owner', mode: 'new', spaceId: 'a' });
+    expect(h.invoke.mock.calls.some(([channel]) => channel === 'conversations.create')).toBe(false);
+    expect(h.context.setView).toHaveBeenCalledWith('conversation', 'created-task', expect.anything());
+  });
+
+  it('requires a responsible assistant from an independent space and does not create on cancel', async () => {
+    const h = loadWorkspace(); ownerAnswers(h); h.context.window.getPersonalBotShellContext = () => ({ selected: null });
+    await h.visit(); await h.open('a'); await h.click('new-task');
+    expect(h.modal()).toBeTruthy(); expect(h.modal().options.bodyHtml).toContain('Owner');
+    expect(h.invoke.mock.calls.some(([channel]) => channel === 'personal_bot.open')).toBe(false);
+    h.modal().close(null); await flush();
+    expect(h.invoke.mock.calls.some(([channel]) => channel === 'conversations.create')).toBe(false);
+    expect(h.context.setView).not.toHaveBeenCalledWith('conversation', expect.anything(), expect.anything());
+    await h.click('new-task'); await h.submitOwner('other');
+    expect(h.invoke).toHaveBeenCalledWith('personal_bot.open', { agentId: 'other', mode: 'new', spaceId: 'a' });
+  });
+
+  it('requires explicit scope admission before adding only the chosen assistant', async () => {
+    const h = loadWorkspace(); ownerAnswers(h);
+    h.answers.set('spaces.scope.resolve:a', { scope: { agents: ['codex'], skills: ['receipts'] } });
+    h.answers.set('spaces.resources.add:a', { ok: true });
+    await h.visit(); await h.open('a'); await h.click('new-task');
+    expect(h.modal()).toBeTruthy();
+    expect(h.invoke.mock.calls.some(([channel]) => channel === 'spaces.resources.add')).toBe(false);
+    await h.submitOwner('owner');
+    expect(h.modal().options.submitLabel).toBe('加入并新建会话');
+    expect(h.invoke.mock.calls.some(([channel]) => channel === 'spaces.resources.add')).toBe(false);
+    await h.submitOwner('owner');
+    expect(h.invoke).toHaveBeenCalledWith('spaces.resources.add', { spaceId: 'a', kind: 'agent', id: 'owner' });
+    expect(h.invoke).toHaveBeenCalledWith('personal_bot.open', { agentId: 'owner', mode: 'new', spaceId: 'a' });
+  });
+
+  it('does not create or fall back when admission is denied or the host rejects the owner', async () => {
+    const h = loadWorkspace(); ownerAnswers(h);
+    h.answers.set('spaces.scope.resolve:a', { scope: { agents: ['codex'], skills: [] } });
+    await h.visit(); await h.open('a'); await h.click('new-task'); await h.submitOwner('owner');
+    expect(h.invoke.mock.calls.some(([channel]) => channel === 'personal_bot.open' || channel === 'spaces.resources.add')).toBe(false);
+    h.answers.set('spaces.resources.add:a', { error: 'scope unavailable' });
+    await h.submitOwner('owner'); expect(h.modal().feedback).toContain('scope unavailable');
+    expect(h.invoke.mock.calls.some(([channel]) => channel === 'conversations.create' || channel === 'personal_bot.open')).toBe(false);
+  });
+
+  it('ignores late owner discovery after navigation or an account change', async () => {
+    const h = loadWorkspace(); ownerAnswers(h); const pending = deferred();
+    h.answers.set('personal_bot.list_bots:', pending.promise);
+    await h.visit(); await h.open('a'); await h.click('new-task'); await h.open('b');
+    h.context.currentUserId = 'other-account'; pending.resolve(owners); await flush();
+    expect(h.modal()).toBeNull();
+    expect(h.invoke.mock.calls.some(([channel]) => ['conversations.create', 'spaces.resources.add', 'personal_bot.open'].includes(channel))).toBe(false);
+  });
+
+  it('holds one creation and never navigates a late result into a different space', async () => {
+    const h = loadWorkspace(); ownerAnswers(h); const pending = deferred();
+    h.answers.set('personal_bot.open:a', pending.promise);
+    await h.visit(); await h.open('a'); await h.click('new-task'); await h.click('new-task');
+    expect(h.invoke.mock.calls.filter(([channel]) => channel === 'personal_bot.open')).toHaveLength(1);
+    await h.open('b'); h.context.setView.mockClear(); pending.resolve({ ok: true, created: true, conversation_id: 'late' }); await flush();
+    expect(h.context.setView).not.toHaveBeenCalled();
+    expect(h.context.conversations).toContainEqual(expect.objectContaining({ conversation_id: 'late', personal_bot_agent_id: 'owner', space_id: 'a' }));
+  });
   it('uses one-tab-entry semantics and keyboard navigation in space details', async () => {
     const h = loadWorkspace(); await h.enter(); await h.open('a');
     expect(h.html()).toMatch(/class="ws-space-tabs" role="tablist" aria-orientation="horizontal"/);
@@ -212,14 +302,15 @@ describe('workspace navigation and asynchronous ownership', () => {
     });
     await h.visit(); await h.click('create-space'); await flush();
 
-    expect(h.control('toggle-create-tool', 'id', 'claude').attrs['aria-pressed']).toBe('true');
+    expect(h.control('toggle-create-tool', 'id', 'claude').attrs['aria-pressed']).toBe('false');
     expect(h.control('toggle-create-tool', 'id', 'codex').attrs['aria-pressed']).toBe('false');
 
     await h.click('toggle-create-tool', 'id', 'codex');
     expect(h.control('toggle-create-tool', 'id', 'codex').attrs['aria-pressed']).toBe('true');
 
     await h.click('toggle-create-tool', 'id', 'claude');
-    expect(h.control('toggle-create-tool', 'id', 'claude').attrs['aria-pressed']).toBe('false');
+    expect(h.control('toggle-create-tool', 'id', 'claude').attrs['aria-pressed']).toBe('true');
+    expect(h.html()).not.toContain('selected locked');
   });
 
   it('does not mark visible tasks busy while only an unused artifact read is pending', async () => {
@@ -307,6 +398,7 @@ describe('workspace navigation and asynchronous ownership', () => {
     const h = loadWorkspace(); await h.visit(); await h.open('a'); const old = deferred();
     h.answers.set('spaces.list:', old.promise); const refresh = h.enter();
     h.answers.set('conversations.create:a', { conversation: { conversation_id: 'created-task', space_id: 'a' } });
+    ownerAnswers(h);
     await h.click('new-task');
     h.answers.set('spaces.list:', { spaces: [{ space_id: 'a', name: 'AFTER_CREATION' }] });
     h.invoke.mockClear(); await h.visit();
@@ -523,7 +615,7 @@ describe('workspace navigation and asynchronous ownership', () => {
 
   it('does not navigate when task creation completes after the user leaves its space', async () => {
     const h = loadWorkspace(); await h.enter(); await h.open('a'); const response = deferred();
-    h.answers.set('conversations.create:a', response.promise); await h.click('new-task');
+    ownerAnswers(h); h.answers.set('personal_bot.open:a', response.promise); await h.click('new-task');
     h.context.setView('new-chat'); h.context.setView.mockClear();
     response.resolve({ conversation: { conversation_id: 'created-task', space_id: 'a' } }); await flush();
     expect(h.context.setView).not.toHaveBeenCalled();
@@ -531,7 +623,7 @@ describe('workspace navigation and asynchronous ownership', () => {
 
   it('opens the exact new conversation without waiting for detail refresh IPC', async () => {
     const h = loadWorkspace(); await h.enter(); await h.open('a');
-    h.answers.set('conversations.create:a', { conversation: { conversation_id: 'created-task', space_id: 'a' } });
+    ownerAnswers(h);
     h.answers.set('spaces.conversations.list:a', new Promise(() => {}));
     await h.click('new-task');
     expect(h.context.setView).toHaveBeenLastCalledWith('conversation', 'created-task', { skipLoad: true });

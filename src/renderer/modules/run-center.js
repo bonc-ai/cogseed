@@ -140,6 +140,18 @@
   let filteredArchivedRuns = [];
   let filteredVisibleRuns = [];
 
+  let gateNavigationIntent = 0;
+  let gateAccountGeneration = 0;
+  const gateAccount = () => typeof currentUserId === 'string' ? currentUserId : '';
+  try {
+    for (const channel of ['hub-account:state-changed', 'hub-account:login-result']) {
+      rootWindow.cogseed?.onPushEvent?.(channel, () => { gateAccountGeneration++; gateNavigationIntent++; });
+    }
+  } catch (_) { /* account identity is still checked on completion */ }
+  function captureReadScope() {
+    const account = gateAccount(), generation = gateAccountGeneration;
+    return () => account === gateAccount() && generation === gateAccountGeneration;
+  }
   function panel() { return document.getElementById('run-center-root'); }
   // View tabs live in the shell sidebar (specs/008 D5), outside the panel.
   function navHost() { return document.getElementById('sidebar-run-center-nav'); }
@@ -951,10 +963,11 @@
     const sessionId = String(state.selectedSessionId || '');
     const taskId = String(state.selectedTaskId || '');
     const revision = state.selectionRevision;
+    const currentScope = captureReadScope();
     if (!sessionId) return;
     void invoke('cogseed.session.read', { sessionId, taskId: taskId || undefined })
       .then((detail) => {
-        if (!selectionIsCurrent(revision, sessionId, taskId)) return;
+        if (!currentScope() || !selectionIsCurrent(revision, sessionId, taskId)) return;
         state.detail = detail;
         state.detailError = '';
         const focusSnapshot = captureFocus();
@@ -963,7 +976,7 @@
         if (focusSnapshot) restoreFocus(focusSnapshot);
       })
       .catch((error) => {
-        if (!selectionIsCurrent(revision, sessionId, taskId)) return;
+        if (!currentScope() || !selectionIsCurrent(revision, sessionId, taskId)) return;
         state.detailError = error?.message || String(error);
         const focusSnapshot = captureFocus();
         const scrollSnapshot = captureScroll();
@@ -1019,6 +1032,7 @@
     }
   }
   async function select(sessionId, taskId, options) {
+    const currentScope = captureReadScope();
     let nextSessionId = String(sessionId || '');
     let nextTaskId = String(taskId || '');
     const run = runForSelection(options?.runKey, nextTaskId);
@@ -1046,13 +1060,13 @@
     if (!nextSessionId) return;
     try {
       const detail = await invoke('cogseed.session.read', { sessionId: nextSessionId, taskId: nextTaskId || undefined });
-      if (!selectionIsCurrent(revision, nextSessionId, nextTaskId)) return;
+      if (!currentScope() || !selectionIsCurrent(revision, nextSessionId, nextTaskId)) return;
       state.detail = detail;
     } catch (error) {
-      if (!selectionIsCurrent(revision, nextSessionId, nextTaskId)) return;
+      if (!currentScope() || !selectionIsCurrent(revision, nextSessionId, nextTaskId)) return;
       state.detailError = error?.message || String(error);
     }
-    if (revision !== state.selectionRevision) return;
+    if (!currentScope() || revision !== state.selectionRevision) return;
     if (options?.focusDetail && !state.detailOpen) return;
     const focusSnapshot = options?.preserveFocus ? captureFocus() : null;
     renderForRunSelection();
@@ -1180,10 +1194,21 @@
   }
   async function refresh(options) {
     const background = options?.background === true;
+    const currentScope = captureReadScope();
     if (state.refreshInFlight) {
+      if (options?.requireFresh || state.refreshAccount !== gateAccount()
+        || state.refreshAccountGeneration !== gateAccountGeneration) {
+        await state.refreshInFlight;
+        if (!currentScope()) return;
+        // A previous scope's completion cannot stand in for this scope's
+        // board. Stay serial, then await the current read before gate lookup.
+        return refresh({ ...options, requireFresh: false });
+      }
       state.refreshQueued = true;
       return state.refreshInFlight;
     }
+    state.refreshAccount = gateAccount();
+    state.refreshAccountGeneration = gateAccountGeneration;
     const refreshScrollSnapshot = captureScroll();
     const refreshView = state.view;
     const refreshRunMode = state.runMode;
@@ -1207,17 +1232,18 @@
         state.agentRegistryRequestRevision = registryRevision;
         const registryPromise = invoke('cogseed.agent.list')
           .then((value) => {
-            if (registryRevision !== state.agentRegistryRequestRevision) return;
+            if (!currentScope() || registryRevision !== state.agentRegistryRequestRevision) return;
             state.agentRegistry = value;
             state.agentRegistryError = '';
             renderPreservingFocus();
           })
           .catch((error) => {
-            if (registryRevision !== state.agentRegistryRequestRevision) return;
+            if (!currentScope() || registryRevision !== state.agentRegistryRequestRevision) return;
             state.agentRegistryError = error?.message || String(error);
             renderPreservingFocus();
           });
         const board = await invoke('cogseed.task.list');
+        if (!currentScope()) return;
         state.board = board;
         state.error = '';
         state.stale = false;
@@ -1277,6 +1303,7 @@
         }
         void registryPromise;
       } catch (error) {
+        if (!currentScope()) return;
         const message = error?.message || String(error);
         if (state.board) {
           state.stale = true;
@@ -1292,21 +1319,25 @@
       } finally {
         state.loading = false;
         state.refreshing = false;
-        const preserveInteraction = background || hadProjection;
-        const focusSnapshot = preserveInteraction ? captureFocus() : null;
-        const sameWorkspace = state.view === refreshView && state.runMode === refreshRunMode;
-        const currentScrollSnapshot = captureScroll();
-        const finalScrollSnapshot = state.selectionRevision === refreshSelectionRevision
-          ? currentScrollSnapshot
-          : currentScrollSnapshot.filter((item) => !RUN_SELECTION_DETAIL_SCROLL_KEYS.includes(item.key));
-        render(sameWorkspace ? { scrollSnapshot: finalScrollSnapshot } : {});
-        if (preserveInteraction) {
-          const fallbackSelector = state.view === 'runs' && state.selectedRunKey
-            ? state.runMode === 'board'
-              ? `[data-dashboard-board-run-key="${escapedAttributeValue(state.selectedRunKey)}"]`
-              : `[data-run-center-queue-run-key="${escapedAttributeValue(state.selectedRunKey)}"]`
-            : '';
-          restoreFocus(focusSnapshot, fallbackSelector);
+        if (!currentScope()) {
+          syncRefreshPresentation();
+        } else {
+          const preserveInteraction = background || hadProjection;
+          const focusSnapshot = preserveInteraction ? captureFocus() : null;
+          const sameWorkspace = state.view === refreshView && state.runMode === refreshRunMode;
+          const currentScrollSnapshot = captureScroll();
+          const finalScrollSnapshot = state.selectionRevision === refreshSelectionRevision
+            ? currentScrollSnapshot
+            : currentScrollSnapshot.filter((item) => !RUN_SELECTION_DETAIL_SCROLL_KEYS.includes(item.key));
+          render(sameWorkspace ? { scrollSnapshot: finalScrollSnapshot } : {});
+          if (preserveInteraction) {
+            const fallbackSelector = state.view === 'runs' && state.selectedRunKey
+              ? state.runMode === 'board'
+                ? `[data-dashboard-board-run-key="${escapedAttributeValue(state.selectedRunKey)}"]`
+                : `[data-run-center-queue-run-key="${escapedAttributeValue(state.selectedRunKey)}"]`
+              : '';
+            restoreFocus(focusSnapshot, fallbackSelector);
+          }
         }
       }
     })();
@@ -1726,6 +1757,8 @@
     const target = panel();
     if (!target || state.bound) return;
     state.bound = true;
+    target.addEventListener('pointerdown', () => { gateNavigationIntent++; });
+    target.addEventListener('keydown', () => { gateNavigationIntent++; });
     navHost()?.addEventListener?.('click', (event) => {
       const button = event.target?.closest?.('button[data-run-center-view]');
       if (button) handleViewButton(button);
@@ -2037,8 +2070,36 @@
       Object.assign(state, DEFAULT_RUN_QUERY, options.query);
       state.conversationIdFilter = String(options.query.conversationId || '');
     }
+    const intent = ++gateNavigationIntent;
+    const account = gateAccount();
+    const generation = gateAccountGeneration;
+    const gate = options.focusGate;
+    if (gate) {
+      setSelectedTask('', gate.taskId);
+      state.detailTab = 'collaboration';
+      state.detailOpen = true;
+    }
+    const currentGateIntent = () => intent === gateNavigationIntent && account === gateAccount()
+      && generation === gateAccountGeneration && panel()?.closest('.panel')?.classList.contains('active');
     startWatch();
-    refresh().then(() => {
+    refresh({ requireFresh: !!gate }).then(async () => {
+      if (gate && currentGateIntent()) {
+        const task = (state.board?.tasks || []).find(row => row.taskId === gate.taskId && row.conversationId === gate.conversationId);
+        if (task?.sessionId && state.selectedTaskId === gate.taskId) {
+          await select(task.sessionId, gate.taskId, { preserveFocus: true });
+          // Attempt selection may redirect to its representative. Never focus
+          // a same-named gate on another task, or steal focus after navigation.
+          if (!currentGateIntent() || state.selectedTaskId !== gate.taskId
+            || state.detail?.collaboration?.task?.taskId !== gate.taskId) return;
+          state.detailTab = 'collaboration';
+          state.detailOpen = true;
+          render();
+          const approval = Array.from(panel()?.querySelectorAll('[data-run-center-collaboration-action="approve-gate"]') || [])
+            .find(node => node.dataset.runCenterCollaborationTarget === gate.gateId);
+          if (approval) { approval.scrollIntoView?.({ block: 'center' }); approval.focus?.(); return; }
+        }
+        if (currentGateIntent()) rootWindow.uiToast?.(text('personal_bot.waiting_gate_unavailable'), { variant: 'warning' });
+      }
       if (options.openCreate && state.createMode === '') openCreate('create');
     });
   };

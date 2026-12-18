@@ -941,9 +941,12 @@ function _memInitSettingsEntry() {
   const card = document.getElementById('memory-entry-card');
   if (card && card.dataset.bound !== '1') {
     card.dataset.bound = '1';
-    // 记忆页退役（2026-09-20）：入口改跳认知资产（个人画像/本体分组的新家）。
-    // 认知资产恢复入口（8810255c）时这里漏删了暂停期的置灰，设置页卡片一直点不动。
+    // 认知资产暂停服务：后端两家管线未完整交付前入口置灰禁用。
+    card.disabled = true;
+    card.classList.add('is-disabled');
     card.addEventListener('click', () => {
+      if (card.disabled) return;
+      // 记忆页退役（2026-09-20）：入口改跳认知资产（个人画像/本体分组的新家）。
       if (typeof setView === 'function') setView('recall');
     });
   }

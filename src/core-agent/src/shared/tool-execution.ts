@@ -17,3 +17,10 @@ export function isToolExecutionUnconfirmed(value: unknown): value is ToolExecuti
 export const TOOL_EXECUTION_UNCONFIRMED_CODE = "E_TOOL_EXECUTION_UNCONFIRMED";
 export const TOOL_EXECUTION_UNCONFIRMED_MESSAGE =
   "The action outcome is unknown. Check external state before repeating it; do not replay automatically.";
+
+/** Exact machine-owned result used when a producer reports uncertainty. Exported
+ * for host policy receipts; no ordinary failure/cap policy may touch this body. */
+export function normalizeToolExecutionUnconfirmed(execution: ToolExecutionUnconfirmed) {
+  return { content: `[${TOOL_EXECUTION_UNCONFIRMED_CODE}] ${TOOL_EXECUTION_UNCONFIRMED_MESSAGE}`,
+    isError: true, execution: { ...execution } };
+}

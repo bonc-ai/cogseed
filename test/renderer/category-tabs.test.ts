@@ -174,6 +174,8 @@ function loadCategoryRenderers() {
   }
   vm.runInContext(fs.readFileSync(path.join(__dirname, '../../src/shared/hub-content-status.js'), 'utf8'), context);
   context.uiStatusPill = context.window.uiStatusPill;
+  context.uiButton = context.window.uiButton;
+  context.uiIconButton = context.window.uiIconButton;
   for (const file of ['agents.js', 'skills.js']) {
     const code = fs.readFileSync(path.join(__dirname, '../../src/renderer/modules', file), 'utf8');
     vm.runInContext(code, context, { filename: file });
@@ -564,114 +566,7 @@ describe('agent and skill category tabs', () => {
     expect(html).not.toContain('Disabled Package');
   });
 
-  it('marks a refused skill in the mention picker and makes it unselectable', () => {
-    // The runtime withholds a refused skill at load time. Showing it as an
-    // ordinary row meant the user attached it, the model never received it, and
-    // nothing on screen said why.
-    const { context, el } = loadCategoryRenderers();
-    vm.runInContext(`
-      _skillsCache = [
-        { id: 'blocked-one', name: 'Blocked Skill', source: 'custom', enabled: true,
-          security: { status: 'withheld', reason: 'blocked_by_findings',
-            verdict: { key: 'blocked', loadable: false, rule: 'no_hardcoded_cloud_or_model_key', level: 'EXTREME' } } },
-        { id: 'waived-one', name: 'Waived Skill', source: 'custom', enabled: true,
-          security: { status: 'risk',
-            verdict: { key: 'blocked_overridden', loadable: true, rule: 'no_private_key_material',
-              level: 'EXTREME', overrideUntil: Date.UTC(2026, 10, 26) } } },
-        { id: 'healthy-one', name: 'Healthy Skill', source: 'custom', enabled: true,
-          security: { status: 'verified', verdict: { key: 'pass', loadable: true } } }
-      ];
-      _openSkillsCache = [];
-      _renderSkillPickerList(document.getElementById('agent-picker-list'), '', 'new-chat-recipient-chip');
-    `, context);
-
-    const html = el('agent-picker-list').innerHTML;
-    // Visible, but not attachable.
-    expect(html).toContain('Blocked Skill');
-    expect(html).toMatch(/data-id="blocked-one"\s+data-name="Blocked Skill"\s+data-disabled="1"/);
-    // The rule is named in the row's reason line (rendered through i18n).
-    expect(html).toContain('chat.mention_skill_blocked_rule');
-    // A waiver is stated, and stays selectable.
-    expect(html).toContain('waived-one');
-    expect(html).not.toMatch(/data-id="waived-one"[^>]*data-disabled/);
-    // A healthy skill is unchanged.
-    expect(html).not.toMatch(/data-id="healthy-one"[^>]*data-disabled/);
-  });
-
-  it('keeps the reimbursement agent available in ordinary recipient pickers', () => {
-    const { context, el } = loadCategoryRenderers();
-    vm.runInContext(`
-      _agentsCache = [
-        { agent_id: 'chat-agent', name: 'Chat Agent', source: 'custom', enabled: true },
-        { agent_id: 'expense-agent', name: 'Reimbursement Agent', source: 'marketplace', enabled: true }
-      ];
-      _renderAgentPickerList('', 'new-chat-recipient-chip');
-    `, context);
-
-    const html = el('agent-picker-list').innerHTML;
-    expect(html).toContain('Chat Agent');
-    expect(html).toContain('Reimbursement Agent');
-  });
-
-  it('prepares the expense capability before waiting for Agent-card detail fetch', async () => {
-    const { context } = loadCategoryRenderers();
-    const order: string[] = [];
-    let resolveFetch!: (response: unknown) => void;
-    const fetchResponse = new Promise((resolve) => { resolveFetch = resolve; });
-    let resolvePreparation!: () => void;
-    const preparation = new Promise<void>((resolve) => { resolvePreparation = resolve; });
-    context.window.cogseed.expenseWorkbench = {
-      prepareOpen: () => {
-        order.push('prepare');
-        return preparation;
-      },
-      close: async () => ({ ok: true }),
-    };
-    context.apiFetch = () => {
-      order.push('fetch');
-      return fetchResponse;
-    };
-    context.openExpenseWorkbench = async (_agentId: string, _gesture: string, prepared: boolean) => {
-      order.push(`open:${String(prepared)}`);
-    };
-    vm.runInContext(`
-      _agentsCache = [{
-        agent_id: 'expense-agent',
-        name: 'Expense Workbench',
-        source: 'marketplace',
-        enabled: true,
-        interaction_mode: 'management_only',
-        management_surface: 'expense_workbench',
-        reimbursement_entry_role: 'canonical'
-      }];
-      _renderAgentDetail = () => {};
-      _resetAgentDetailScroll = () => {};
-    `, context);
-
-    const opening = context.useAgent('expense-agent', 'agent_card');
-    expect(order).toEqual(['prepare', 'fetch']);
-    resolveFetch({
-      json: async () => ({
-        ok: true,
-        agent: {
-          agent_id: 'expense-agent',
-          name: 'Expense Workbench',
-          source: 'marketplace',
-          enabled: true,
-          interaction_mode: 'management_only',
-          management_surface: 'expense_workbench',
-          reimbursement_entry_role: 'canonical',
-        },
-      }),
-    });
-    await Promise.resolve();
-    resolvePreparation();
-    await opening;
-
-    expect(order).toEqual(['prepare', 'fetch', 'open:true']);
-  });
-
-  it('keeps external package recipes out of the picker while preserving global open-tier selection', async () => {
+  it('selects global and trusted skills for the intended draft', async () => {
     const { context } = loadCategoryRenderers();
     context.pickedSkillCalls = [];
     context.getChatRecipient = () => ({ kind: 'commander' });
@@ -685,37 +580,13 @@ describe('agent and skill category tabs', () => {
       setChatSkill = (target, id, name) => { pickedSkillCalls.push([target, id, name]); };
     `, context);
 
-    // Commander: no space selected → agents/skills/assets (connectors / library /
-    // ontology removed; artifacts stay space-only — US-601 AC1; 任务页签随
-    // 「完全下线任务经验第三套存储」一并移除，05fa224d 2026-11-11).
-    expect(vm.runInContext('_agentPickerVisibleTabs("new-chat-recipient-chip")', context))
-      .toEqual(['agents', 'skills', 'assets']);
     await context._triggerPickerItem('skill', 'global-helper', 'Global Helper', 'new-chat-recipient-chip');
     expect(context.pickedSkillCalls).toEqual([['new-chat', 'global-helper', 'Global Helper']]);
 
-    // Agent recipient uses the same visible picker tabs; runtime capability
-    // gates live in the main process. Trusted skill selection still works.
     context.pickedSkillCalls = [];
     context.getChatRecipient = () => ({ kind: 'agent', id: 'agent-1', name: 'Agent One' });
-    expect(vm.runInContext('_agentPickerVisibleTabs("new-chat-recipient-chip")', context))
-      .toEqual(['agents', 'skills', 'assets']);
     await context._triggerPickerItem('skill', 'trusted', 'Trusted Skill', 'new-chat-recipient-chip');
     expect(context.pickedSkillCalls).toEqual([['new-chat', 'trusted', 'Trusted Skill']]);
-  });
-
-  it('shows artifacts/assets tabs for a space-scoped picker anchor', () => {
-    const { context } = loadCategoryRenderers();
-    // new-chat chip 选中空间 → 空间会话 tab 集合（智能体/技能/产物/资产）
-    context.window.getNewChatSpaceId = () => 'spc-test-1';
-    expect(vm.runInContext('_agentPickerVisibleTabs("new-chat-recipient-chip")', context))
-      .toEqual(['agents', 'skills', 'artifacts', 'assets']);
-    // 普通新建任务（无空间）→ 智能体/技能/资产（US-601 AC1；产物仍限空间会话）
-    context.window.getNewChatSpaceId = () => '';
-    expect(vm.runInContext('_agentPickerVisibleTabs("new-chat-recipient-chip")', context))
-      .toEqual(['agents', 'skills', 'assets']);
-    // Auto 恒为智能体/技能（自动任务无资产引用落地通道，2026-09-25 Owner 拍板不放开）
-    expect(vm.runInContext('_agentPickerVisibleTabs("auto-recipient-chip")', context))
-      .toEqual(['agents', 'skills']);
   });
 
   it('routes Library picker selections from the auto task composer into auto attachments', async () => {
@@ -846,58 +717,6 @@ describe('skills grid › withheld (failed security check) cards', () => {
     expect(html).toContain('重新安装可恢复');
   });
 
-  it('says "not checked" instead of leaving the state blank', () => {
-    // "No badge" used to mean "never scanned", which reads as "nothing wrong".
-    // The chip exists so absence stops being a claim.
-    const { context, el } = loadCategoryRenderers();
-    context.renderSkillsGrid([
-      { id: 'new-one', name: 'Never Checked', source: 'marketplace', category: '', enabled: true,
-        security: { status: 'unchecked', verdict: { key: 'unchecked', loadable: true } } },
-    ]);
-
-    const html = el('skills-grid').innerHTML;
-    expect(html).toContain('skill-card-chip is-unchecked');
-    expect(html).toContain('未检查');
-    // Not an alarm: nothing is known yet, so the card stays usable.
-    expect(html).not.toMatch(/class="[^"]*skill-card-use[^"]*" disabled/);
-  });
-
-  it('keeps a waived refusal visible on the card, with its deadline', () => {
-    const { context, el } = loadCategoryRenderers();
-    context.renderSkillsGrid([
-      { id: 'waived', name: 'Waived Skill', source: 'marketplace', category: '', enabled: true,
-        security: {
-          status: 'risk',
-          verdict: {
-            key: 'blocked_overridden', loadable: true, rule: 'no_private_key_material',
-            level: 'EXTREME', overrideUntil: Date.UTC(2026, 10, 26),
-          },
-        } },
-    ]);
-
-    const html = el('skills-grid').innerHTML;
-    // The skill loads again, but the card must not look like a clean pass.
-    expect(html).toContain('skill-card-chip is-overridden');
-    // Rendered through i18n with the deadline; the harness returns the key.
-    expect(html).toContain('skills.security_override_chip');
-    expect(html).not.toMatch(/class="[^"]*skill-card-use[^"]*" disabled/);
-  });
-
-  it('shows the shield state with an icon rather than a coloured emoji', () => {
-    // An emoji ignores `color`, so verified and risk rendered identically and the
-    // gap was carried by opacity alone (0.6 vs 0.95 — unreadable at 11px).
-    const { context, el } = loadCategoryRenderers();
-    context.renderSkillsGrid([
-      { id: 'ok', name: 'Verified', source: 'marketplace', category: '', enabled: true,
-        security: { status: 'verified', scannedAt: '2026-03-01T00:00:00Z', verdict: { key: 'pass', loadable: true } } },
-    ]);
-
-    const html = el('skills-grid').innerHTML;
-    expect(html).toContain('data-state="verified"');
-    expect(html).toContain('<svg');
-    expect(html).not.toContain('🛡');
-  });
-
   it('leaves a normal skill card untouched', () => {
     const { context, el } = loadCategoryRenderers();
     context.renderSkillsGrid([
@@ -981,7 +800,7 @@ describe('skills grid › security badge and summary', () => {
     expect(html).toContain('仅本地规则，覆盖较弱');
   });
 
-  it('keeps the shield on a withheld skill as the entry to its evidence', () => {
+  it('does not double-mark a withheld skill with a shield', () => {
     const { context, el } = loadCategoryRenderers();
     context.renderSkillsGrid([
       { id: 'bad', name: 'Tampered', source: 'marketplace', category: '', enabled: true,
@@ -989,12 +808,9 @@ describe('skills grid › security badge and summary', () => {
     ]);
 
     const html = el('skills-grid').innerHTML;
-    // The worded chip explains the state; the shield is how the user reaches
-    // the evidence panel. Suppressing it removed the only security entry from
-    // exactly the skill that needs inspection most.
+    // The worded chip already explains it; a shield too would be noise.
     expect(html).toContain('未通过安检');
-    expect(html).toContain('skill-card-shield');
-    expect(html).toContain('is-risk');
+    expect(html).not.toContain('skill-card-shield');
   });
 
   it('summarizes counts and stays calm when nothing is withheld', () => {
@@ -1127,28 +943,6 @@ describe('skills grid › security badge and summary', () => {
 });
 
 describe('S4 我的智能体 / 我的技能（specs/009 FR-017～021）', () => {
-  it('我的智能体只放自建的；首页不放自建的', () => {
-    const { context, el } = loadCategoryRenderers();
-    const agents = [
-      { agent_id: 'commander', name: 'Commander' },
-      { agent_id: 'mine', name: 'My Agent', source: 'custom' },
-      { agent_id: 'plat', name: 'Platform Agent', source: 'marketplace' },
-      { agent_id: 'cli', name: 'Codex', source: 'custom', runtime: { kind: 'cli', cli: 'codex' } },
-    ];
-    vm.runInContext('_agentsSubView = "mine"', context);
-    context.renderAgentsGrid(agents);
-    const mine = el('agents-grid').innerHTML;
-    expect(mine).toContain('My Agent');
-    expect(mine).not.toContain('Platform Agent');
-    expect(mine).not.toContain('Codex');
-
-    vm.runInContext('_agentsSubView = "home"', context);
-    context.renderAgentsGrid(agents);
-    const home = el('agents-grid').innerHTML;
-    expect(home).toContain('Platform Agent');
-    expect(home).not.toContain('My Agent');
-  });
-
   it('从「我的贡献」等同级页面回到网格时，仍停在「我的」子视图（FR-019）', () => {
     const { context, el } = loadCategoryRenderers();
     const agents = [{ agent_id: 'mine', name: 'My Agent', source: 'custom' }, { agent_id: 'plat', name: 'Platform Agent', source: 'marketplace' }];

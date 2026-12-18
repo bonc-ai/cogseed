@@ -8,10 +8,11 @@ import { drainMainRuntimeForTest } from '../../../helpers/drain-main-runtime';
 
 let root: string;
 let controllers: Array<{ shutdown(): Promise<void> }>;
-beforeEach(() => {
+beforeEach(async () => {
   vi.resetModules();
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'task2b2a-'));
   vi.stubEnv('COGSEED_WORKSPACE_ROOT', root);
+  (await import('../../../../src/main/features/users')).activateUser(USER);
   controllers = [];
 });
 afterEach(async () => {

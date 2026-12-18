@@ -6,7 +6,6 @@
 
 | 错误码 | 含义 | 谁处理 |
 |---|---|---|
-| `SEAT_NOT_LICENSED` | 席位未授权（未购/未开通） | 管理员在 /admin/licenses 开通 |
 | `COURSE_NOT_LICENSED` | 课程未授权 | 管理员检查授权课程范围 |
 | `LICENSE_CHECK_FAILED` | 授权中心不可达（飞书抖动/无缓存） | 平台运维：查飞书连通性，稍后自动恢复 |
 | `AUTH_FAILED` / 401 | 密钥无效/过期，或未走首选调用方式导致凭证未注入 | 先看下节「提示 AUTH_FAILED / agent 反复找凭证」；确认密钥失效后学生去 /companion 重新生成 |
@@ -23,7 +22,7 @@
 
 ### 学生全部提示"未授权"
 1. 管理端 /admin/licenses 确认该学号在 active 名单；
-2. 确认课程 ID 一致（插件 EDUSEED_COURSE_ID = 授权表 course_id）；
+2. 课程由当前账号/授权班级自动解析；只有显式设置 `EDUSEED_COURSE_ID` 时才需要和授权表 course_id 一致；
 3. 确认到期时间未过（expires_at）。
 
 ### 学生全部提示"平台不可达"
@@ -44,7 +43,7 @@
 - 因此 `printenv | grep EDUSEED` 为空 **是正常的**，不代表凭证缺失：**不要**用环境变量判断凭证是否存在，**不要**全盘 `find` / `grep` 搜凭证文件，**不要**使用桌面或下载目录里的历史 `*-config-*.json`（可能是别的学号的旧配置）。
 - 用 `node scripts/runtime.js …` 等绕过 `run-skill.cjs` 的方式直接跑脚本**拿不到凭证**，必然 `AUTH_FAILED`。
 - `health` 是免鉴权端点，它通过**不代表**凭证有效，不能作为凭证就绪的依据。
-- 确认密钥本身失效后，引导学生到平台 `/companion` 重新生成 API Key；**绝不要**关闭授权校验（如 `EDUSEED_REQUIRE_LICENSE=0`），那是安全红线。
+- 确认授权本身失效后，引导学生在 CogSeed「连接 → 插件 → EduSeed 教育平台」点「重新授权」，让浏览器再确认一次。
 
 ### AI 初评全是 fallback（无分数波动）
 1. 管理端 /admin/health：DEEPSEEK_API_KEY 是否存在、metrics 的 ai_eval_failed 是否在涨；
@@ -64,6 +63,17 @@
 ### 插件版本与静默自动更新（v0.2.0 起）
 - **机制**：自动更新默认关闭（安全审查 E-P2c：防无签名静默更新）。显式设置环境变量 `EDUSEED_PLUGIN_AUTOUPDATE=1` 后，每次执行课程命令才后台限流检查平台版本公告栏（6 小时一次）；发现新版本自动静默升级（优先 cogseed-pkg update，含安全扫描），全程不打断使用。
 - **开启自动更新**：环境变量 `EDUSEED_PLUGIN_AUTOUPDATE=1`。
-- **手动立即升级**：随 CogSeed 发版自动升级（内置版），无需手动操作。
+- **手动立即升级**：`"$COGSEED_NODE" "$COGSEED_PC_DIR/bin/cogseed-pkg.cjs" update aix-course-elite20`（安装时已把 token 持久化到插件 git 配置，无需重新输）。内置版（随 CogSeed 发版）无需手动升级，随 App 升级自动更新。
 - **升级失败怎么看**：状态文件 `~/.eduseed/plugin-update-state.json`（lastErrorAt / errorCount；连续失败 3 次自动退避 24 小时）。
 - **v0.1.x 老版本升级失败**：老安装没有持久化 token，手动升级前先跑一次新 install.sh 重新安装（会配置自动更新凭证）。
+
+## 运维工具速查（v0.4.2 新增）
+
+| 工具 | 用途 | 位置 |
+|---|---|---|
+| 健康告警 | 平台挂了自动发飞书群 | 平台后端仓库 `scripts/health-alert.mjs`（常驻，见脚本头部用法）|
+| 回滚手册 | 5 分钟回滚步骤 | 平台后端仓库 `deploy/rollback-runbook.md` |
+| 并发压测 | 上线前容量验证 | 平台后端仓库 `scripts/load-test.mjs`（只读+未授权门路径，零数据污染）|
+| 部署自检 | 上线后逐项核验 | 平台后端仓库 `scripts/deploy-check.sh` |
+
+> 运维联系人：平台运维值班人。线上服务异常先看健康告警群消息，按回滚手册处理。

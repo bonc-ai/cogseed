@@ -139,11 +139,11 @@ const MIND_SYSTEM_PROMPT = `你是知识库结构整理助手。根据提供的�
 要求：
 1. **必须有中心根主题**（root.label）：用一句话概括整个知识库/材料的主题，所有分支从根向外放射，严禁串成单链；
 2. **必须覆盖材料的全部内容，不得只整理开头**：要点里出现的每一个一级章节/主题，都要成为一级分支，一个都不能漏、不能合并（例如要点里有「一、二、三…」或若干并列主题时，一级分支就要对应它们）；
-3. 一级分支 **2–8 个**，按内容主题拆分成并列大类，不要按时间/检索顺序串行排列；同级分支彼此并行；
-4. **层级展开到 3–4 层**：一级分支下 2–6 个子节点；子节点若还能拆（有具体做法、指标、清单、名词、角色），继续拆一层到两层，不要把多个要点堆在一个节点里；整个导图节点总数控制在 **120 个以内**；
+3. 一级分支通常 **2–8 个**，按材料中实际存在的主题组织；短文档允许更少的分支；
+4. 材料细节充分时展开到 **3–4 层**，最多 120 个节点。材料不足时保持简洁，叶子节点使用 "children":[]；
 5. 节点 label 用**能独立看懂的中文短语**（建议 6–24 字，允许完整短语，但不要写成整段话）；完整的标题、文件路径、来源文档等信息放到该节点的 **source** 字段；
 6. 数字、指标、专业名词（如 2 万家企业、Skills、Ontology、MaaS、KSTAR）要保留在对应节点的 label 里，不要丢掉；
-7. 只输出 JSON，不要任何额外文字。`;
+7. 只输出一个合法 JSON 对象。键及字符串用双引号，末项后不能有逗号，不添加代码围栏或说明。`;
 
 const cache = new Map<string, KbMindResult>();
 
@@ -156,20 +156,60 @@ function fingerprint(docLines: string[]): string {
   return createHash('sha256').update(docLines.join('\u0000')).digest('hex').slice(0, 16);
 }
 
-/** 从 LLM 文本中提取层级树 JSON（容忍代码块/前后杂文）。 */
-export function parseMindJson(text: string): KbMindNode {
-  const m = String(text || '').match(/\{[\s\S]*\}/);
-  const data = m ? JSON.parse(m[0]) : {};
-  const walk = (n: any): KbMindNode => {
-    const kids = Array.isArray(n?.children) ? n.children.map(walk) : [];
-    const node: KbMindNode = { label: String(n?.label ?? n?.name ?? n?.title ?? ''), children: kids };
-    const src = n?.source ?? n?.from ?? n?.doc;
-    if (typeof src === 'string' && src.trim()) node.source = src.trim();
-    return node;
+function mindNode(value: unknown): KbMindNode {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid mind map node');
+  const raw = value as Record<string, unknown>;
+  const label = raw.label ?? raw.name ?? raw.title;
+  if (typeof label !== 'string' || !label.trim() || (raw.children !== undefined && !Array.isArray(raw.children))) {
+    throw new Error('Invalid mind map node');
+  }
+  const source = raw.source ?? raw.from ?? raw.doc;
+  return {
+    label: label.trim(),
+    children: Array.isArray(raw.children) ? raw.children.map(mindNode) : [],
+    ...(typeof source === 'string' && source.trim() ? { source: source.trim() } : {}),
   };
-  const root = walk(data?.root ?? data);
-  if (!root.label) root.label = '知识库';
-  return root;
+}
+
+function parseMindObject(text: string): KbMindNode {
+  const value: unknown = JSON.parse(text);
+  return mindNode(value && typeof value === 'object' && Object.hasOwn(value, 'root')
+    ? (value as { root: unknown }).root : value);
+}
+
+/** The model can wrap its tree in a fence or follow it with other JSON. */
+export function parseMindJson(text: string): KbMindNode {
+  for (const match of text.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)) {
+    try { return parseMindObject(match[1]); } catch { /* look for another tree */ }
+  }
+  const output = text.replace(/```[^\r\n]*[\r\n][\s\S]*?```/g, '');
+  let start = -1;
+  let depth = 0;
+  let quoted = false;
+  let escaped = false;
+  for (let index = 0; index < output.length; index += 1) {
+    const char = output[index];
+    if (depth === 0) {
+      if (char === '{' || char === '[') {
+        start = index;
+        depth = 1;
+      }
+    } else if (quoted) {
+      if (escaped) escaped = false;
+      else if (char === '\\') escaped = true;
+      else if (char === '"') quoted = false;
+    } else if (char === '"') {
+      quoted = true;
+    } else if (char === '{' || char === '[') {
+      depth += 1;
+    } else if (char === '}' || char === ']') {
+      depth -= 1;
+      if (depth === 0) {
+        try { return parseMindObject(output.slice(start, index + 1)); } catch { /* skip unrelated JSON */ }
+      }
+    }
+  }
+  throw new Error('No valid mind map tree in model response');
 }
 
 export async function kbMindmap(
@@ -189,44 +229,31 @@ export async function kbMindmap(
   const onMiss = (spaceId: string | null) => ({ reason, candidates }: { reason: string; candidates: number }) =>
     log.warn('kb mindmap docs not found', {
       user_id: maskId(userId),
-      doc: doc || null,
-      docs: requestedDocs || null,
+      requested_files: requestedDocs?.length ?? (doc ? 1 : 0),
       space_id: spaceId,
       reason,
       ready_candidates: candidates,
     });
-  let resolvedSpaceId = opts?.spaceId || null;
-  let docs = isText
-    ? []
-    : collectReadyDocs(userId, {
-      dir: opts?.dir || null,
-      spaceId: resolvedSpaceId,
-      doc,
-      docs: requestedDocs,
-      onMiss: onMiss(resolvedSpaceId),
-    });
-  // 文档级兜底：渲染层的 spaceId 可能残留（刚看过共享库就切回个人库并右键文件），
-  // 于是去共享库索引里找个人库的文件 → 空。这里再按个人库找一次。
-  // 注意兜底**仍然锁定这一份 doc**（不是回退成整库），所以不会重演"整库图冒充本文档图"。
-  if (doc && !docs.length && resolvedSpaceId) {
-    const retry = collectReadyDocs(userId, { dir: null, spaceId: null, doc, onMiss: onMiss(null) });
-    if (retry.length) {
-      log.info('kb mindmap doc found in personal library after space miss', {
-        user_id: maskId(userId),
-        doc,
-        space_id: resolvedSpaceId,
-      });
-      docs = retry;
-      resolvedSpaceId = null;
-    }
-  }
+  const resolvedSpaceId = opts.spaceId || null;
+  const docs = isText ? [] : collectReadyDocs(userId, {
+    dir: opts.dir || null,
+    spaceId: resolvedSpaceId,
+    doc,
+    docs: requestedDocs,
+    onMiss: onMiss(resolvedSpaceId),
+  });
   const docLines = isText
     ? [opts.text!.trim().slice(0, DOC_CHAR_CAP * 8)]
     : docs.map((d) => d.text);
   const scope: KbMindScope = isText ? 'text' : isBatchDocs ? 'docs' : doc ? 'doc' : (opts?.spaceId ? 'space' : 'dir');
   /** 作用域回执：无论成功还是降级，都必须如实带上"这次读了哪些文件"。 */
   const files = isText ? [] : docs.map((d) => d.path);
-  const fp = fingerprint(docLines);
+  const expected = requestedDocs ? [...new Set(requestedDocs)] : doc ? [doc] : null;
+  const fp = fingerprint([userId, scope, resolvedSpaceId ?? '', opts.dir ?? '', ...docLines]);
+  if (!isText && expected && (files.length !== expected.length || !files.every(file =>
+    expected.some(path => path.normalize('NFC') === file.normalize('NFC'))))) {
+    return { root: { label: '知识库', children: [] }, source: 'degraded', reason: 'not-found', fingerprint: fp, scope, files };
+  }
 
   const hit = cache.get(fp);
   if (hit && !opts?.force) return { ...hit, source: 'cached', scope, files };
@@ -260,17 +287,30 @@ async function runMindAttempt(
   files: string[],
 ): Promise<KbMindResult> {
   const startedAt = Date.now();
-  const completion = deps.complete({
+  const request = {
     userId,
     message: `请根据以下知识库文档要点生成层级思维导图：\n\n${docLines.join('\n\n')}`,
     systemPrompt: MIND_SYSTEM_PROMPT,
     sessionId: `aside-kbmind-${userId}`,
+  };
+  const completion = deps.complete(request).then(async (res) => {
+    if (!res.ok) throw new Error(res.error || 'model failed');
+    try {
+      return parseMindJson(res.text);
+    } catch (error) {
+      if (Date.now() - startedAt >= MIND_LLM_TIMEOUT_MS) throw error;
+      // One schema repair shares the original deadline and source selection.
+      const retried = await deps.complete({
+        ...request,
+        systemPrompt: `${request.systemPrompt}\n按示例输出简洁的 JSON 树。每个节点必须有字符串 label 和数组 children。`,
+      });
+      if (!retried.ok) throw new Error(retried.error || 'model failed');
+      return parseMindJson(retried.text);
+    }
   });
 
   try {
-    const res = await withTimeout(completion, MIND_LLM_TIMEOUT_MS);
-    if (!res.ok) throw new Error(res.error || 'model failed');
-    const root = parseMindJson(res.text);
+    const root = await withTimeout(completion, MIND_LLM_TIMEOUT_MS);
     const result: KbMindResult = { root, source: 'generated', fingerprint: fp, scope, files };
     cache.set(fp, result);
     trimCache();
@@ -286,18 +326,13 @@ async function runMindAttempt(
     // 迟到结果兜底缓存：仅在超时降级时挂接——底层请求仍在跑，若最终成功就把结果
     // 写入缓存；用户随即重试（同指纹）即可命中秒出，而不是再等一次完整 LLM。
     if (reason === 'timeout') {
-      completion.then((res) => {
-        if (!res?.ok || !res.text) return;
-        try {
-          const late = parseMindJson(res.text);
-          if (late && late.label) {
-            cache.set(fp, { root: late, source: 'generated', fingerprint: fp, scope, files });
-            log.info('kb mindmap late result cached (arrived after timeout)', {
-              user_id: maskId(userId),
-              wait_ms: Date.now() - startedAt,
-            });
-          }
-        } catch { /* 迟到的文本解析失败不影响已返回的降级结果 */ }
+      completion.then(root => {
+        cache.set(fp, { root, source: 'generated', fingerprint: fp, scope, files });
+        trimCache();
+        log.info('kb mindmap late result cached (arrived after timeout)', {
+          user_id: maskId(userId),
+          wait_ms: Date.now() - startedAt,
+        });
       }).catch(() => { /* 底层请求失败已由降级路径覆盖 */ });
     }
     return { root: { label: '知识库', children: [] }, source: 'degraded', reason, fingerprint: fp, scope, files };

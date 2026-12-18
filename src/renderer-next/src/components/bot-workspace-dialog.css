@@ -1,0 +1,146 @@
+.bot-workspace-form {
+  display: grid;
+  gap: var(--space-3);
+}
+
+.bot-workspace-form label {
+  display: grid;
+  gap: var(--space-1);
+}
+
+.bot-workspace-form :is(input, select) {
+  width: 100%;
+  min-width: 0;
+  min-height: 34px;
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--color-border-soft);
+  border-radius: var(--radius-control);
+  background: var(--color-surface);
+  color: var(--color-ink);
+}
+
+.bot-workspace-members {
+  display: grid;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0 0 var(--space-2);
+  list-style: none;
+  border-bottom: 1px solid var(--color-border-soft);
+}
+
+.bot-workspace-members li {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.bot-workspace-member-name {
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+
+.workspace-setup-fields {
+  display: grid;
+  gap: var(--space-2);
+  min-inline-size: 0;
+  padding: 0;
+  margin: 0;
+  border: 0;
+}
+
+.workspace-setup-fields textarea {
+  width: 100%;
+  min-width: 0;
+  min-height: var(--control-height-lg);
+  padding: var(--space-2);
+  border: 1px solid var(--line-field);
+  border-radius: var(--radius-field);
+  background: var(--surface-card);
+  color: var(--text-body);
+  font: inherit;
+  resize: vertical;
+}
+
+.workspace-setup-fields details {
+  padding: var(--space-2);
+  border: 1px solid var(--line-field);
+  border-radius: var(--radius-field);
+}
+
+.workspace-setup-fields details > summary { cursor: pointer; }
+.workspace-setup-fields details > h3 { margin: var(--space-2) 0 var(--space-1); font-size: var(--font-size-meta); }
+
+.workspace-setup-fields .workspace-setup-resources {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(130px, 100%), 1fr));
+  gap: var(--space-1) var(--space-2);
+  max-height: 120px;
+  overflow: auto;
+}
+
+.workspace-setup-fields .workspace-setup-resources label {
+  display: flex;
+  align-items: center;
+}
+.workspace-setup-fields .workspace-setup-resources input {
+  width: 16px;
+  min-height: 16px;
+  margin: 0;
+  padding: 0;
+  accent-color: var(--color-accent);
+}
+.workspace-setup-directory, .workspace-spaces-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+.workspace-setup-directory > span { overflow-wrap: anywhere; }
+.workspace-spaces-actions .ui-button,
+.bot-workspace-form .ui-button,
+.contacts-dialog-actions .ui-button {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  min-height: var(--control-height-sm);
+  padding: 0 var(--space-2);
+  border: 1px solid var(--line-field);
+  border-radius: var(--radius-control);
+  background: var(--surface-card);
+  color: var(--text-body);
+}
+.workspace-spaces-actions .ui-button--primary,
+.contacts-dialog-actions .ui-button--primary {
+  border-color: transparent;
+  background: var(--control-primary-bg);
+  color: var(--control-primary-text);
+}
+
+.workspace-template-picker {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(190px, 100%), 1fr));
+  gap: var(--space-2);
+}
+
+.workspace-template-picker > p { grid-column: 1 / -1; }
+
+.workspace-template-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-2);
+  padding: var(--space-2);
+  border: 1px solid var(--line-field);
+  border-radius: var(--radius-field);
+  overflow-wrap: anywhere;
+}
+
+.workspace-template-card :is(h3, p) { margin: 0; }
+.workspace-template-card > span:last-child { margin-top: auto; }
+.workspace-dependency-list li > :last-child { text-align: end; }
+.workspace-task-history { display: grid; gap: var(--space-3); }
+.workspace-task-history article { padding-block-end: var(--space-2); border-block-end: 1px solid var(--line-field); }
+.workspace-space-conversations .workspace-conversation-row { flex-wrap: wrap; }
+.workspace-space-conversations .workspace-conversation-row button { white-space: normal; overflow-wrap: anywhere; text-align: start; }
+.workspace-space-conversations .workspace-conversation-row > span:first-child { min-width: 0; }
+.workspace-detail-tabs { margin-block-end: var(--space-2); }

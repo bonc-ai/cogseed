@@ -3,7 +3,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 const calls = vi.hoisted(() => ({ enqueue: vi.fn(async (_input: unknown) => ({})), wait: vi.fn(async (_uid: string, _task: string) => {}), broadcasts: [] as any[] }));
-vi.mock('../../../src/main/ipc', () => ({ broadcastToRenderer: (_channel: string, payload: unknown) => calls.broadcasts.push(payload) }));
+vi.mock('../../../src/main/ipc/broadcast', () => ({ broadcastToRenderer: (_channel: string, payload: unknown) => calls.broadcasts.push(payload) }));
 vi.mock('../../../src/main/features/group_chat/bus', () => ({ enqueue: calls.enqueue }));
 vi.mock('../../../src/main/features/cogseed_backend/runtime-controller', () => ({ cogseedRuntimeController: { waitForTaskTurn: calls.wait } }));
 let api: typeof import('../../../src/main/features/transcript-confirmation');

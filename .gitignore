@@ -25,6 +25,13 @@ task.md
 plan.md
 !specs/001-hub-skill-contribution/plan.md
 !specs/009-agent-skill-pages/plan.md
+!specs/012-security-trust-boundary/plan.md
+!specs/013-security-external-scanner/plan.md
+!specs/015-security-package-install-pin/plan.md
+!specs/016-security-scanner-absence/plan.md
+!specs/018-security-scanner-interpreter/plan.md
+!specs/019-security-local-redlines-failclosed/plan.md
+!specs/020-security-guardrail-consent/plan.md
 .collab-poc/
 
 # Local document/render outputs and workflow state
@@ -62,6 +69,7 @@ package.json.new
 /.build
 /build-info.json
 /dist-dev
+/dist-dev-react
 build-info.json
 
 # Per-machine tool permissions. Plans under .claude/plans/ are shared

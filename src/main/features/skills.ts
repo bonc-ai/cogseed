@@ -1025,8 +1025,9 @@ async function _allSkillListingsCached(userId = getActiveUserId()): Promise<Skil
   } else {
     out = [];
     const seen = new Set<string>();
-    // Platform/builtin first so product-owned skills win id conflicts.
-    const sources: Array<[SkillSource, string]> = [['marketplace', userMarketplaceSkillsDir(userId)], ['custom', CUSTOM_SKILLS_DIR(userId)]];
+    // Custom cloud skills are the explicit user override; marketplace/builtin
+    // is the fallback when the custom directory is absent/empty.
+    const sources: Array<[SkillSource, string]> = [['custom', CUSTOM_SKILLS_DIR(userId)], ['marketplace', userMarketplaceSkillsDir(userId)]];
     for (const [source, baseDir] of sources) {
       if (!fs.existsSync(baseDir)) continue;
       const names = fs.readdirSync(baseDir, { withFileTypes: true })
@@ -1035,8 +1036,8 @@ async function _allSkillListingsCached(userId = getActiveUserId()): Promise<Skil
         .sort();
       for (const name of names) {
         if (seen.has(name)) {
-          if (normalizeSkillSource(source) === 'custom') {
-            log.warn(`id conflict: marketplace and custom both define "${name}" — marketplace wins, rename one`);
+          if (normalizeSkillSource(source) === 'marketplace') {
+            log.warn(`id conflict: custom and marketplace both define "${name}" — custom wins, rename one`);
           }
           continue;
         }
@@ -3256,6 +3257,7 @@ async function writeBoundRecallSkillFile(
   relpath: string,
   content: string,
   sidecarPatch: SkillCogSeedMeta,
+  beforeMutation?: (phase:'before_swap'|'after_swap')=>Promise<void>,
 ): Promise<WriteSkillFileResult | undefined> {
   const bindings = await import('./recall/skill-binding-service');
   const binding = (await bindings.listSkillBindings(userId)).find((item) => item.skillId === skillId);
@@ -3280,6 +3282,9 @@ async function writeBoundRecallSkillFile(
   const mutation = await import('./skills/version-mutation-service');
   const envelope = await versionStore.readSkillVersionEnvelope(userId, skillId);
   await mutation.applySkillTreeVersion({
+    ...(beforeMutation ? { beforeMutation,
+      withCommitOwner: <T>(work: () => Promise<T>) => import('./cognition_bridge').then(bridge => bridge.withCognitionTransition(userId, work)),
+    } : {}),
     userId,
     skillId,
     files,
@@ -3427,6 +3432,7 @@ export async function writeSkillFileForEditCheckedForUser(
   skillId: string,
   relpath: string,
   content: string,
+  beforeMutation?: (phase:'before_swap'|'after_swap')=>Promise<void>,
 ): Promise<WriteSkillFileResult> {
   const isSkillMdWrite = relpath.toUpperCase() === 'SKILL.MD';
   const sidecarPatch = isSkillMdWrite
@@ -3435,9 +3441,13 @@ export async function writeSkillFileForEditCheckedForUser(
   const contentForWrite = isSkillMdWrite ? normalizeSkillMdForWrite(content, skillId) : content;
   const customDir = customSkillDirForUser(userId, skillId);
   if (fs.existsSync(customDir) && fs.statSync(customDir).isDirectory()) {
-    const versioned = await writeBoundRecallSkillFile(userId, skillId, relpath, contentForWrite, sidecarPatch);
+    const versioned = await writeBoundRecallSkillFile(userId, skillId, relpath, contentForWrite, sidecarPatch,beforeMutation);
     if (versioned) return versioned;
-    return writeCustomSkillFileCheckedForUser(userId, skillId, relpath, content);
+    if(!beforeMutation)return writeCustomSkillFileCheckedForUser(userId,skillId,relpath,content);
+    return (await import('./cognition_bridge')).withCognitionTransition(userId,async()=>{
+      await beforeMutation('before_swap');
+      return writeCustomSkillFileCheckedForUser(userId,skillId,relpath,content);
+    });
   }
   if (fs.existsSync(path.join(userMarketplaceSkillsDir(userId), skillId))) {
     return { ok: false };

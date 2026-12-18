@@ -31,6 +31,7 @@ export interface GroupKstarMessageInput {
   id: string;
   ts: string;
   from: string;
+  run_id?: string;
   text: string;
   produced?: string[];
   failure_kind?: string;
@@ -361,6 +362,7 @@ function abilityAssetRefsFromCitations(input: GroupKstarEpisodeInput, messages: 
 
 function messagesInRun(input: GroupKstarEpisodeInput): GroupKstarMessageInput[] {
   return input.messages.filter((message) => {
+    if (message.run_id && input.runId && message.run_id !== input.runId) return false;
     const timestamp = Date.parse(message.ts);
     return Number.isFinite(timestamp) &&
       timestamp >= input.startedAtMs - MESSAGE_TIME_TOLERANCE_MS &&

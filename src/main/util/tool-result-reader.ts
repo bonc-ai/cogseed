@@ -68,6 +68,20 @@ export interface ToolResultReader {
 // response that fits the actual remaining allowance. Never replace readKeys.
 const ledgerTails = new WeakMap<ResultReadLedger, Promise<void>>();
 
+// SDK recreates its ledger each step but retains this exact set. Runtime
+// restores the same coordinates from authorized, versioned read receipts.
+const continuations = new WeakMap<Set<string>, Map<string, number | 'done'>>();
+export function rememberResultCursor(ledger: ResultReadLedger, read: NonNullable<ResultReadResponse['retrieval']>) {
+  if (read.kind !== 'chunk' || read.epoch !== ledger.epoch || read.cursor === undefined
+    || !ledger.readKeys.has(read.readKey) || read.readKey !== resultReadKey(read)
+    || read.covered?.start !== read.cursor || !Number.isSafeInteger(read.covered.end)
+    || read.covered.end < read.cursor || read.nextCursor === undefined
+    || (read.nextCursor !== 'done' && (read.nextCursor !== read.covered.end || read.nextCursor <= read.cursor))) return;
+  let cursors = continuations.get(ledger.readKeys);
+  if (!cursors) continuations.set(ledger.readKeys, cursors = new Map());
+  cursors.set(read.readKey, read.nextCursor);
+}
+
 export function createToolResultReader(options: ToolResultReaderOptions): ToolResultReader {
   const { ledger } = options;
   if (!ledger || !(ledger.readKeys instanceof Set) || !Number.isFinite(ledger.remainingTokens)) {
@@ -98,8 +112,20 @@ export function createToolResultReader(options: ToolResultReaderOptions): ToolRe
           // Even legacy refs without source metadata must identify the bytes
           // actually scanned before checking a durable/recovered read key.
           key = resultReadKey({ epoch, kind, ref, sourceVersion, ...(kind === 'chunk' ? { cursor: Number(suffix) } : { queryDigest: suffix }) });
-          if (ledger.readKeys.has(key)) throw new ReadFailure('E_RESULT_CHUNK_ALREADY_READ',
-            'This result range/query was already read in the current compaction epoch. Reuse the prior observation or request a different narrow range/query.');
+          if (ledger.readKeys.has(key)) {
+            const cursors = continuations.get(ledger.readKeys);
+            let next = cursors?.get(key);
+            // Follow only contiguous committed slices. A search hit or a
+            // disjoint read must never advance the sequential cursor.
+            while (typeof next === 'number') {
+              const following = cursors?.get(resultReadKey({ epoch, kind, ref, sourceVersion, cursor: next }));
+              if (following === undefined) break;
+              next = following;
+            }
+            throw new ReadFailure('E_RESULT_CHUNK_ALREADY_READ', next === undefined
+              ? 'Reuse the prior observation or request a different narrow range/query.'
+              : 'Reuse the prior observation. next_cursor="' + next + '" for this stored result.');
+          }
           if (!budget) throw budgetFailure();
         });
         checkAbort(signal);
@@ -128,17 +154,23 @@ export function createToolResultReader(options: ToolResultReaderOptions): ToolRe
         if (used > budget || used > ledger.remainingTokens) throw budgetFailure();
         ledger.readKeys.add(key);
         ledger.remainingTokens -= used;
-        return { content: output.content, retrieval: {
+        const retrieval: NonNullable<ResultReadResponse['retrieval']> = {
           ref, sourceVersion: output.sourceVersion, epoch, readKey: key, kind,
           ...(kind === 'chunk' ? { cursor: Number(suffix) } : { queryDigest: suffix }),
           sourceStatus: authority.sourceStatus, sourceIsError: authority.sourceIsError,
           sourceUnconfirmed: authority.sourceUnconfirmed,
           ...(output.covered ? { covered: output.covered, nextCursor: output.nextCursor } : {}),
-        } };
+        };
+        rememberResultCursor(ledger, retrieval);
+        return { content: output.content, retrieval };
       });
     } catch (cause) {
       if (signal?.aborted || (cause instanceof ReadFailure && cause.code === 'E_RESULT_READ_ABORTED')) {
         return error('E_RESULT_READ_ABORTED', 'Tool-result read was cancelled.');
+      }
+      if (cause instanceof ReadFailure && cause.code === 'E_RESULT_READ_BUDGET' && kind === 'chunk') {
+        return error(cause.code, 'Pause this step. No new range was delivered. Resume next step with tool_result_read_chunk ref="'
+          + escapeAttr(ref) + '" next_cursor="' + suffix + '" using cursor=' + suffix + '.');
       }
       if (cause instanceof ReadFailure) return error(cause.code, cause.message);
       // A source can disappear after ref resolution. Do not expose a partial

@@ -50,6 +50,8 @@ export interface PendingAuthorize {
 export interface PluginOAuthRecord {
   /** 平台基址；令牌与它配套，换平台必须重新授权。 */
   server_url?: string;
+  /** Hub account that initiated this grant. Older records may need reauthorization. */
+  hub_account_id?: string;
   tokens?: {
     access_token: string;
     refresh_token: string;
@@ -133,6 +135,7 @@ function normalizeRecord(value: unknown): PluginOAuthRecord {
   const src = value as Record<string, unknown>;
   const out: PluginOAuthRecord = {};
   if (str(src.server_url)) out.server_url = str(src.server_url);
+  if (str(src.hub_account_id)) out.hub_account_id = str(src.hub_account_id);
 
   const t = src.tokens as Record<string, unknown> | undefined;
   if (t && typeof t === 'object') {
@@ -194,7 +197,7 @@ export function writePluginOAuth(uid: string, name: string, record: PluginOAuthR
   const empty = !record.tokens && !record.pending && !record.last_error;
   try {
     if (empty) {
-      try { fs.rmSync(file, { force: true }); } catch { /* 已不存在 */ }
+      fs.rmSync(file, { force: true });
       return { ok: true };
     }
     const dir = userPackageSecretsDir(uid);
@@ -214,8 +217,8 @@ export function writePluginOAuth(uid: string, name: string, record: PluginOAuthR
 }
 
 /** 清空（撤销/解绑后调用）。 */
-export function clearPluginOAuth(uid: string, name: string): void {
-  writePluginOAuth(uid, name, {});
+export function clearPluginOAuth(uid: string, name: string): ReturnType<typeof writePluginOAuth> {
+  return writePluginOAuth(uid, name, {});
 }
 
 /**
@@ -303,8 +306,13 @@ export function writeRuntimeCredential(
 }
 
 /** 删除物化文件（断开授权时调用）。 */
-export function clearRuntimeCredential(uid: string, name: string): void {
-  try { fs.rmSync(pluginRuntimeCredentialFile(uid, name), { force: true }); } catch { /* 已不存在 */ }
+export function clearRuntimeCredential(uid: string, name: string): boolean {
+  try {
+    fs.rmSync(pluginRuntimeCredentialFile(uid, name), { force: true });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**

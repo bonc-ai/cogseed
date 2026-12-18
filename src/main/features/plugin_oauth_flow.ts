@@ -7,8 +7,10 @@
  *
  * 流程（三步，全部在 main 进程）：
  *   ① `startPluginAuthorization()` —— 生成 state + PKCE(S256)，把待处理流程
- *      落盘（含 code_verifier），打开系统浏览器到 `/api/oauth/authorize`
- *   ② 用户在浏览器里登录 Hub → 确认课程身份 → 同意
+ *      落盘（含 code_verifier），打开系统浏览器到授权页。
+ *      EduSeed 走 /api/edu/connect（统一同意、连接教育身份、切换教育账号）；
+ *      其他插件仍走 /api/oauth/authorize。
+ *   ② 用户在浏览器里登录 Hub → 确认/切换课程身份 → 同意
  *   ③ OS 把 `cogseed://plugin/authorize/callback?code=…&state=…` 交回本进程
  *      → `handlePluginAuthorizeCallbackUrl()` 校验 state / verifier / 超时
  *      → 换令牌 → 落盘 → 通知界面
@@ -26,12 +28,14 @@ import * as fs from 'node:fs';
 import { createLogger } from '../logger';
 import { normalizeDeepLink } from '../brand';
 import { userPackageSecretsDir } from '../paths';
-import { getActiveUserId } from './users';
+import { getActiveUserGeneration, getActiveUserId } from './users';
 import { getOrCreateDeviceId } from '../util/device_identity';
 import { readPackagesRegistry } from './packages';
 import { HubApiError } from './hub_account/client';
-import { ensureFreshSession } from './hub_account/auth-flow';
-import { loadHubSession } from './hub_account/tokens';
+import { ensureFreshSession, hubSessionRefreshIsTerminal } from './hub_account/auth-flow';
+import { readHubAccountState } from './hub_account/state';
+import { hubSessionGeneration, loadHubSession } from './hub_account/tokens';
+import { EDUSEED_PACKAGE } from '../../shared/eduseed-bot-contract';
 import {
   type PluginOAuthRecord,
   clearPluginOAuth,
@@ -43,7 +47,7 @@ import {
   writeRuntimeCredential,
   sweepStaleRuntimeCredentials,
 } from './plugin_oauth_store';
-import { joinApiUrl, resolveEduSeedBase } from './plugin_platform_url';
+import { isTrustedEduSeedOAuthBase, joinApiUrl, resolveEduSeedBase } from './plugin_platform_url';
 import { ensureServiceOriginsResolved } from './service_origins';
 import {
   type InjectionFailureReason,
@@ -55,6 +59,20 @@ import {
 } from './plugin_oauth_tokens';
 
 const log = createLogger('plugin-oauth-flow');
+const UNTRUSTED_PLATFORM = '课程平台地址与已配置的授权服务不一致。请使用默认平台，或联系管理员配置。';
+
+function educationGrantOwner(uid: string): string | undefined {
+  const state = readHubAccountState(uid);
+  const session = loadHubSession(uid);
+  if ((!state.account_status || state.account_status === 'active')
+    && session && Date.parse(session.refresh_expires_at) > Date.now() && !hubSessionRefreshIsTerminal(uid)) {
+    return state.account_id || undefined;
+  }
+}
+
+function isCurrentEducationGrant(uid: string, record: PluginOAuthRecord): boolean {
+  return Boolean(record.hub_account_id && record.hub_account_id === educationGrantOwner(uid));
+}
 
 /** 固定客户端标识（必须与平台 `ALLOWED_CLIENTS` 一致）。 */
 export const PLUGIN_CLIENT_ID = 'cogseed-desktop';
@@ -65,6 +83,11 @@ export const PLUGIN_CALLBACK_HOST = 'plugin';
 export const PLUGIN_CALLBACK_PATH = '/authorize/callback';
 /** 待处理流程的有效期：10 分钟（契约 §2 规则 8）。 */
 export const FLOW_TIMEOUT_MS = 10 * 60 * 1000;
+
+/** EduSeed 的所有连接入口统一到平台的联合授权/切换账号页。 */
+export function pluginAuthorizeEndpoint(name: string): string {
+  return name === EDUSEED_PACKAGE ? '/api/edu/connect' : '/api/oauth/authorize';
+}
 
 // ── 深链识别与解析 ────────────────────────────────────────────────────────
 
@@ -235,6 +258,7 @@ async function postJson(
       method: 'POST',
       headers,
       body: JSON.stringify(body),
+      redirect: 'error',
       signal: AbortSignal.timeout(opts.timeoutMs ?? 10000),
     });
   } catch (err) {
@@ -259,7 +283,7 @@ async function getJson(
   if (opts.bearer) headers.authorization = `Bearer ${opts.bearer}`;
   let res: Response;
   try {
-    res = await fetch(url, { method: 'GET', headers, signal: AbortSignal.timeout(opts.timeoutMs ?? 10000) });
+    res = await fetch(url, { method: 'GET', headers, redirect: 'error', signal: AbortSignal.timeout(opts.timeoutMs ?? 10000) });
   } catch (err) {
     return { ok: false, code: 'NETWORK_ERROR', message: `无法连接平台（${(err as Error).message}）`, status: 0 };
   }
@@ -305,8 +329,13 @@ export async function startPluginAuthorization(
   if (!base) {
     return { ok: false, error: 'NO_PLATFORM_URL', message: '未配置平台地址，请先在插件配置里填写' };
   }
+  if (!isTrustedEduSeedOAuthBase(base)) {
+    return { ok: false, error: 'UNTRUSTED_PLATFORM', message: UNTRUSTED_PLATFORM };
+  }
 
   let hubToken = '';
+  const generation = hubSessionGeneration(uid);
+  const owner = name === EDUSEED_PACKAGE ? educationGrantOwner(uid) : undefined;
   try {
     hubToken = (await ensureFreshSession(uid)).access_token;
   } catch (err) {
@@ -318,12 +347,17 @@ export async function startPluginAuthorization(
       message: code === 'AUTH_REQUIRED' ? '请先登录 CogSeed 账号，再连接课程平台' : '账号服务暂时不可用，请稍后重试',
     };
   }
+  if (!hubToken || generation !== hubSessionGeneration(uid)
+    || name === EDUSEED_PACKAGE && (!owner || owner !== educationGrantOwner(uid))) {
+    return { ok: false, error: 'AUTH_REQUIRED', message: '请先登录 CogSeed 账号，再连接课程平台' };
+  }
 
   const { state, codeVerifier, codeChallenge } = generatePkce();
   const nowMs = (opts.now ?? (() => Date.now()))();
   const record: PluginOAuthRecord = {
     ...readPluginOAuth(uid, name).record,
     server_url: base,
+    ...(owner ? { hub_account_id: owner } : {}),
     pending: {
       state,
       code_verifier: codeVerifier,
@@ -339,18 +373,20 @@ export async function startPluginAuthorization(
   if (wrote.ok === false) {
     return { ok: false, error: 'STORE_UNAVAILABLE', message: `本地保存授权信息失败：${wrote.error}` };
   }
+  clearRuntimeCredential(uid, name);
 
-  const url = new URL(joinApiUrl(base, '/api/oauth/authorize'));
+  const endpoint = pluginAuthorizeEndpoint(name);
+  const url = new URL(joinApiUrl(base, endpoint));
   url.searchParams.set('client_id', PLUGIN_CLIENT_ID);
   url.searchParams.set('redirect_uri', PLUGIN_REDIRECT_URI);
-  url.searchParams.set('response_type', 'code');
+  if (endpoint === '/api/oauth/authorize') url.searchParams.set('response_type', 'code');
   url.searchParams.set('code_challenge', codeChallenge);
   url.searchParams.set('code_challenge_method', 'S256');
   url.searchParams.set('state', state);
   // hub_token 走查询参数（平台契约如此）；平台侧负责不落日志、页面渲染后清除。
   url.searchParams.set('hub_token', hubToken);
 
-  log.info('plugin authorize started', { package_name: name, base });
+  log.info('plugin authorize started', { package_name: name, base, endpoint });
   return { ok: true, authorizeUrl: url.toString(), state };
 }
 
@@ -411,7 +447,7 @@ function callbackMessage(error: string): { message: string; needsReauth: boolean
  * 校验顺序（契约 §2）：识别 → 参数形状 → 找到待处理流程 → state 相等 →
  * 未超时 → 有 verifier → 换令牌 → 落盘 → 广播。
  */
-export async function handlePluginAuthorizeCallbackUrl(
+async function handlePluginAuthorizeCallbackUrlUnclaimed(
   rawUrl: string,
   opts: { uid?: string; now?: () => number } = {},
 ): Promise<CallbackOutcome> {
@@ -480,6 +516,19 @@ export async function handlePluginAuthorizeCallbackUrl(
   if (!base) {
     return { ok: false, name, error: 'NO_PLATFORM_URL', message: '未配置平台地址', needsReauth: false };
   }
+  if (!isTrustedEduSeedOAuthBase(base)) {
+    return { ok: false, name, error: 'UNTRUSTED_PLATFORM', message: UNTRUSTED_PLATFORM, needsReauth: true };
+  }
+  const hubGeneration = hubSessionGeneration(uid);
+  const belongsToCurrentHub = () => name !== EDUSEED_PACKAGE
+    || (hubGeneration === hubSessionGeneration(uid) && isCurrentEducationGrant(uid, match.record));
+  if (!belongsToCurrentHub()) {
+    return { ok: false, name, error: 'AUTH_REQUIRED', message: '请使用当前 CogSeed 账号重新发起课程授权', needsReauth: true };
+  }
+  const generation = getActiveUserGeneration();
+  const stillPending = (record: PluginOAuthRecord) => generation === getActiveUserGeneration()
+    && belongsToCurrentHub() && record.pending?.state === parsed.state && record.pending.code_verifier === match.pending.code_verifier;
+  const stale = (): CallbackOutcome => ({ ok: false, name, error: 'state_mismatch', ...callbackMessage('state_mismatch') });
 
   const exchanged = await postJson(joinApiUrl(base, '/api/oauth/token'), {
     grant_type: 'authorization_code',
@@ -492,6 +541,8 @@ export async function handlePluginAuthorizeCallbackUrl(
     //    平台那份校验因此**永远不会失败**（缺字段就代入会话自己的值）—— 等于没有。
     device_id: getOrCreateDeviceId(uid),
   });
+  const latestNow = readPluginOAuth(uid, name).record;
+  if (!stillPending(latestNow)) return stale();
 
   if (exchanged.ok === false) {
     const fatal = exchanged.code === 'INVALID_GRANT' || exchanged.code === 'INVALID_CLIENT';
@@ -499,7 +550,6 @@ export async function handlePluginAuthorizeCallbackUrl(
     //    原实现用网络请求**之前**读到的 `match.record` 写回，而它没有 `tokens` 字段：
     //    同一 state 的回调被并发投递两次（或 OS 对同一 URL 触发两次）时，
     //    失败那次会把成功那次刚落盘的令牌**整段抹掉**，用户表现为"点完同意仍是未连接"。
-    const latestNow = readPluginOAuth(uid, name).record;
     if (latestNow.tokens) {
       // 并发下另一个回调已经成功 → 这次失败不得覆盖它（只记日志，不动盘）
       log.warn('plugin token exchange failed, but tokens already present (concurrent success)', {
@@ -544,9 +594,11 @@ export async function handlePluginAuthorizeCallbackUrl(
     personId = typeof binding.data.person_id === 'string' ? binding.data.person_id : '';
     role = typeof binding.data.role === 'string' ? binding.data.role : '';
   }
+  if (!stillPending(readPluginOAuth(uid, name).record)) return stale();
 
   const record: PluginOAuthRecord = {
     server_url: base,
+    ...(match.record.hub_account_id ? { hub_account_id: match.record.hub_account_id } : {}),
     tokens: {
       access_token: accessToken,
       refresh_token: refreshToken,
@@ -566,7 +618,7 @@ export async function handlePluginAuthorizeCallbackUrl(
 
   // 🔴 授权成功就**立刻**物化运行时凭据：用户在浏览器点完同意、切回来就能直接
   //    在对话里用插件，不必先点一次插件页（那条路径才会触发 resolvePluginCredential）。
-  writeRuntimeCredential(uid, name, {
+  if (name !== EDUSEED_PACKAGE) writeRuntimeCredential(uid, name, {
     server_url: base,
     api_key: accessToken,
     student_id: personId || undefined,
@@ -674,14 +726,16 @@ export async function refreshPluginTokens(
   uid: string,
   input: { refreshToken: string; serverUrl: string },
 ): Promise<RefreshResult> {
+  const base = resolveEduSeedBase(input.serverUrl);
+  if (!base) return { ok: false, code: 'NO_PLATFORM_URL', message: '未配置平台地址', needsReauth: false };
+  if (!isTrustedEduSeedOAuthBase(base)) {
+    return { ok: false, code: 'UNTRUSTED_PLATFORM', message: UNTRUSTED_PLATFORM, needsReauth: true };
+  }
   const hub = await currentHubToken(uid);
   if (hub.ok === false) {
     const c = classifyRefreshFailure(hub.code, 0);
     return { ok: false, code: hub.code, message: c.message, needsReauth: c.needsReauth };
   }
-
-  const base = resolveEduSeedBase(input.serverUrl);
-  if (!base) return { ok: false, code: 'NO_PLATFORM_URL', message: '未配置平台地址', needsReauth: false };
 
   const res = await postJson(joinApiUrl(base, '/api/oauth/refresh'), {
     grant_type: 'refresh_token',
@@ -785,16 +839,32 @@ export async function resolvePluginCredential(
     };
   }
 
+  const unavailable = (): ResolveCredentialResult => ({
+    ok: false, reason: 'NOT_AUTHORIZED', message: '请使用当前 CogSeed 账号重新连接课程平台', needsReauth: true,
+  });
+  if (name === EDUSEED_PACKAGE && !isCurrentEducationGrant(uid, record)) return unavailable();
+  const serverUrl = resolveEduSeedBase(record.server_url || legacy.serverUrl);
+  if (!serverUrl || !isTrustedEduSeedOAuthBase(serverUrl)) {
+    return { ok: false, reason: 'NOT_AUTHORIZED', message: UNTRUSTED_PLATFORM, needsReauth: true };
+  }
+
   const state: OAuthTokenState = {
     access_token: record.tokens.access_token,
     refresh_token: record.tokens.refresh_token,
     access_expires_at: record.tokens.access_expires_at,
     refresh_expires_at: record.tokens.refresh_expires_at,
     binding: record.tokens.binding,
-    server_url: record.server_url,
+    server_url: serverUrl,
   };
 
   const gate = gateFor(uid, name);
+  const generation = getActiveUserGeneration();
+  const hubGeneration = hubSessionGeneration(uid);
+  const grantIsCurrent = () => refreshGates.get(`${uid}\u0000${name}`) === gate
+    && generation === getActiveUserGeneration() && hubGeneration === hubSessionGeneration(uid)
+    && (name !== EDUSEED_PACKAGE || isCurrentEducationGrant(uid, record));
+  const matchesOriginal = (latest: PluginOAuthRecord) =>
+    latest.server_url === record.server_url && latest.tokens?.refresh_token === state.refresh_token;
   const outcome = await gate(() =>
     resolveAccessToken({
       now: opts.now,
@@ -802,6 +872,7 @@ export async function resolvePluginCredential(
       save: (next) => {
         // 🔴 只写令牌相关字段，保留 pending/last_error（并发下 pending 不能被抹掉）。
         const latest = readPluginOAuth(uid, name).record;
+        if (!grantIsCurrent() || !matchesOriginal(latest)) throw new Error('plugin grant changed');
         const wrote = writePluginOAuth(uid, name, {
           ...latest,
           server_url: next.server_url ?? latest.server_url,
@@ -820,10 +891,11 @@ export async function resolvePluginCredential(
     }),
   );
 
+  if (!grantIsCurrent()) return unavailable();
+  const latest = readPluginOAuth(uid, name).record;
   if (outcome.ok === false) {
     // 需要重新授权时把原因落盘：界面据此区分「已失效」与「无资格」。
-    if (outcome.needsReauth) {
-      const latest = readPluginOAuth(uid, name).record;
+    if (outcome.needsReauth && matchesOriginal(latest)) {
       writePluginOAuth(uid, name, {
         ...latest,
         last_error: { code: outcome.reason, at: new Date((opts.now ?? (() => Date.now()))()).toISOString() },
@@ -836,12 +908,12 @@ export async function resolvePluginCredential(
     return { ok: false, reason: outcome.reason, message: outcome.message, needsReauth: outcome.needsReauth };
   }
 
-  const serverUrl = record.server_url || legacy.serverUrl || resolveEduSeedBase(undefined) || '';
+  if (latest.tokens?.access_token !== outcome.apiKey) return unavailable();
   // 🔴 物化给 `bin/run-skill.cjs`（对话里让智能体调插件走的是那条路径，
   //    它读不了加密的 oauth 文件；见 plugin_oauth_store.ts 的说明）。
   //    每次解析成功都覆盖，保证它拿到的是**当前有效**的令牌。
-  const latestTokens = readPluginOAuth(uid, name).record.tokens;
-  writeRuntimeCredential(uid, name, {
+  const latestTokens = latest.tokens;
+  if (name !== EDUSEED_PACKAGE) writeRuntimeCredential(uid, name, {
     server_url: serverUrl,
     api_key: outcome.apiKey,
     student_id: latestTokens?.binding?.person_id || legacy.studentId || undefined,
@@ -911,7 +983,7 @@ export function getPluginAuthStatus(
   // Hub 登录态：只读本地会话文件（解密一次），**不发网络请求** ——
   // 状态查询必须能随时被界面调用而不卡顿。
   const hubSignedIn = (() => {
-    try { return !!loadHubSession(uid); } catch { return false; }
+    try { return name === EDUSEED_PACKAGE ? Boolean(educationGrantOwner(uid)) : !!loadHubSession(uid); } catch { return false; }
   })();
   const base = resolveEduSeedBase(record.server_url || legacy.serverUrl);
 
@@ -938,6 +1010,10 @@ export function getPluginAuthStatus(
     || lastError === 'NOT_ELIGIBLE' || lastError === 'NO_SEAT';
 
   if (record.tokens) {
+    if (name === EDUSEED_PACKAGE
+      && (!isCurrentEducationGrant(uid, record) || !base || !isTrustedEduSeedOAuthBase(base))) {
+      return { ...empty, state: hubSignedIn ? 'F' : 'A', needsReauth: true };
+    }
     const display = describeAuthForDisplay(
       {
         access_token: record.tokens.access_token,
@@ -974,6 +1050,9 @@ export function getPluginAuthStatus(
   //    若一直显示 B，界面就永远停在"去浏览器完成确认"，用户无从下手。
   //    超过流程有效期即回落 A（此处**只读不写**：清理由下一次发起授权负责）。
   if (record.pending) {
+    if (name === EDUSEED_PACKAGE && !isCurrentEducationGrant(uid, record)) {
+      return { ...empty, state: 'A', needsReauth: true };
+    }
     const pendingAge = Number.isFinite(Date.parse(record.pending.created_at))
       ? nowMs - Date.parse(record.pending.created_at)
       : Number.POSITIVE_INFINITY;
@@ -1023,14 +1102,15 @@ export async function disconnectPluginAuthorization(
   const base = resolveEduSeedBase(record.server_url);
   const accessToken = record.tokens?.access_token ?? '';
 
-  clearPluginOAuth(uid, name);
   // 🔴 物化文件也要删：否则 run-skill.cjs 那条路径仍能拿到已撤销的令牌
-  clearRuntimeCredential(uid, name);
+  if (!clearRuntimeCredential(uid, name) || !clearPluginOAuth(uid, name).ok) {
+    return { ok: false, error: 'STORE_UNAVAILABLE', message: '未能清理本机插件授权，请重试。' };
+  }
   refreshGates.delete(`${uid}\u0000${name}`);
 
   let revoked = 0;
   let serverRevoked = false;
-  if (accessToken && base) {
+  if (accessToken && base && isTrustedEduSeedOAuthBase(base)) {
     const res = await postJson(joinApiUrl(base, '/api/oauth/revoke'), {
       scope: opts.revokeAll ? 'all' : 'session',
       ...(record.tokens?.refresh_token ? { token: record.tokens.refresh_token } : {}),
@@ -1067,7 +1147,7 @@ export interface PluginAuthChanged {
 export function broadcastAuthChanged(change: PluginAuthChanged): void {
   try {
     // eslint-disable-next-line @typescript-eslint/no-require-imports, global-require
-    const ipc = require('../../ipc') as { broadcastToRenderer?: (channel: string, payload: unknown) => void };
+    const ipc = require('../ipc') as { broadcastToRenderer?: (channel: string, payload: unknown) => void };
     ipc.broadcastToRenderer?.('packages:auth-changed', change);
   } catch {
     /* tests / no IPC bridge */
@@ -1099,7 +1179,11 @@ try {
     try {
       // eslint-disable-next-line @typescript-eslint/no-require-imports, global-require
       const users = require('./users') as { hasActiveUser?: () => boolean; getActiveUserId: () => string };
-      if (users.hasActiveUser?.()) sweepStaleRuntimeCredentials(users.getActiveUserId());
+      if (users.hasActiveUser?.()) {
+        const uid = users.getActiveUserId();
+        clearRuntimeCredential(uid, EDUSEED_PACKAGE);
+        sweepStaleRuntimeCredentials(uid);
+      }
     } catch {
       /* 维护动作，失败不影响功能 */
     }
@@ -1205,4 +1289,34 @@ export function startBackgroundCredentialRefresh(getUid: () => string | null): (
 /** 仅供测试：停掉定时器。 */
 export function _stopBackgroundRefreshForTest(): void {
   if (_refreshTimer) { clearInterval(_refreshTimer); _refreshTimer = null; }
+}
+
+
+const callbackClaims = new Map<string, Promise<CallbackOutcome>>();
+
+/**
+ * Single-flight wrapper for OS/deep-link duplicate delivery. The first
+ * callback for a (uid, state) performs the exchange; duplicate deliveries of
+ * the same URL join that exact outcome. A new authorization start produces a
+ * new state and therefore cannot reuse the old claim. Disconnect/account
+ * switch leave no pending state, so their late callbacks still take the normal
+ * state_mismatch path.
+ */
+export function handlePluginAuthorizeCallbackUrl(
+  rawUrl: string,
+  opts: { uid?: string; now?: () => number } = {},
+): Promise<CallbackOutcome> {
+  const parsed = parsePluginCallback(rawUrl);
+  if (parsed.ok === false) return handlePluginAuthorizeCallbackUrlUnclaimed(rawUrl, opts);
+  let uid: string;
+  try { uid = opts.uid ?? getActiveUserId(); }
+  catch { return handlePluginAuthorizeCallbackUrlUnclaimed(rawUrl, opts); }
+  const key = `${uid}\u0000${getActiveUserGeneration()}\u0000${parsed.state}`;
+  const existing = callbackClaims.get(key);
+  if (existing) return existing;
+  const promise = handlePluginAuthorizeCallbackUrlUnclaimed(rawUrl, { ...opts, uid });
+  callbackClaims.set(key, promise);
+  const clear = () => { if (callbackClaims.get(key) === promise) callbackClaims.delete(key); };
+  void promise.then(clear, clear);
+  return promise;
 }

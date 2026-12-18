@@ -3,13 +3,12 @@
  * dev 主进程守护 —— `npm run dev`
  *
  * 解决什么：`bootstrap.cjs` 用 tsx 在**进程启动那一刻**加载 `src/main/**\/*.ts`，
- * 而渲染层是普通 `.js`、每次刷新窗口都会重读磁盘。只刷新窗口不重启进程，就会出现
+ * 而渲染层刷新时会重读 Vite 的构建产物。只刷新窗口不重启进程，就会出现
  * "界面是新代码、主进程是旧代码"的半更新：新参数被旧主进程静默忽略（真机事故：
  * kb.mindmap 的 `doc` 参数被忽略 → 整库脑图冒充"本文档脑图"，见 util/source-stamp.ts）。
  *
  * 本脚本盯 `src/main`（+ bootstrap.cjs）：有改动就把 Electron 子进程重启，
- * 让"忘记重启"这件事不存在。渲染层改动不需要重启主进程——打印提示让你 ⌘R 刷新即可
- * （渲染层刷新会重读磁盘，本来就是新的）。
+ * 让"忘记重启"这件事不存在。渲染层改动先触发构建，完成后打印刷新提示。
  *
  * 用法：
  *   npm run dev
@@ -28,7 +27,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const { spawn } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 
 const PC_ROOT = path.resolve(__dirname, '..');
 const DEBOUNCE_MS = 400;
@@ -51,13 +50,13 @@ if (typeof electronBin !== 'string') {
 
 /** 参与判定的目录：主进程源码改动 ⇒ 必须重启进程。 */
 const MAIN_WATCH_DIRS = ['src/main'];
-/** 只需刷新窗口的目录（打印提示，不重启）。 */
-const RENDERER_WATCH_DIRS = ['src/renderer'];
+const RENDERER_WATCH_DIRS = ['src/renderer-next/src', 'src/renderer-next/public', 'src/renderer', 'src/shared'];
 const MAIN_WATCH_FILES = ['bootstrap.cjs'];
 
 let child = null;
 let restarting = false;
 let timer = null;
+let rendererTimer = null;
 let pendingReason = '';
 let shuttingDown = false;
 
@@ -135,10 +134,22 @@ for (const rel of MAIN_WATCH_FILES) {
     if (fs.existsSync(abs)) fs.watch(abs, () => scheduleRestart(rel));
   } catch { /* 忽略：单个文件监听失败不影响主目录监听 */ }
 }
-watchDirs(RENDERER_WATCH_DIRS, (rel) => {
-  if (timer || restarting) return; // 正在重启主进程时不必再提示
-  log(`${rel} 有改动：渲染层刷新窗口即可生效（⌘R / Ctrl+R），无需重启主进程`);
-});
+function scheduleRendererBuild(rel) {
+  clearTimeout(rendererTimer);
+  rendererTimer = setTimeout(() => {
+    if (shuttingDown) return;
+    const result = spawnSync(process.execPath, ['scripts/build-bot-renderer.cjs'], {
+      cwd: PC_ROOT, stdio: 'inherit',
+    });
+    if (result.status !== 0) {
+      log(`BOT 渲染层构建失败（${result.error?.message || result.status || result.signal}）`);
+      return;
+    }
+    log(`${rel} 的改动已构建，刷新窗口即可生效（⌘R / Ctrl+R）`);
+  }, DEBOUNCE_MS);
+}
+
+watchDirs(RENDERER_WATCH_DIRS, scheduleRendererBuild);
 
 function shutdown(code) {
   if (shuttingDown) return;

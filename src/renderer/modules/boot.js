@@ -176,22 +176,6 @@ async function bootApp() {
     _consumePendingTaskNotificationConversation();
   }
   if (typeof _ensureCommanderAvatarLoaded === 'function') _ensureCommanderAvatarLoaded();
-  // Inline `delete_file` confirm-card subscription is attached here (NOT in
-  // Stage C) so a tool call fired within the first 2.5 s of boot still has
-  // a receiver. The listener is cheap (one IPC subscribe); deferring it
-  // would risk the main-side `delete_file` tool sitting on a 5-minute
-  // timeout because no renderer was listening yet.
-  if (typeof startDeleteFileConfirmSubscription === 'function') {
-    startDeleteFileConfirmSubscription();
-  }
-
-  // 转写纠错的高危候选确认卡片。同样在 boot 末尾就订阅、不延迟：会议流程里
-  // agent 取到转写后**立刻**发卡，晚订阅就会漏掉推送（卡片不出现，用户只看到
-  // 模型说"请看上面的卡片"）。订阅本身只是一次 IPC 监听，成本可忽略。
-  if (typeof startTranscriptGlossaryConfirmSubscription === 'function') {
-    startTranscriptGlossaryConfirmSubscription();
-  }
-
   const _bootTotalMs = Math.round(performance.now() - _bootT0);
   if (_bootTotalMs > _BOOT_TOTAL_WARN_MS) {
     _bootLog.warn(`boot total slow: ${_bootTotalMs}ms (threshold ${_BOOT_TOTAL_WARN_MS}ms) — likely a new serial await landed in bootApp; see boot stage timings above`);
@@ -203,15 +187,11 @@ async function bootApp() {
   // ── Stage C (deferred ~2.5 s, no impact on first paint) ────────────
   // These do not block first-frame interactivity:
   //   - refreshModelGuard: no-model banner can appear a tick later.
-  //   - subscriptions: passive event sinks, not on the critical path.
   // Skill data deliberately does NOT prefetch here. The Skills tab already
   // loads it on entry; pulling the full catalog at +2.5 s competes with the
   // user's first interactions on low-end devices for no chat-path benefit.
   setTimeout(() => {
     try { refreshModelGuard(); } catch (_) { /* non-fatal */ }
-    if (typeof startAutoEventsSubscription === 'function') {
-      startAutoEventsSubscription();
-    }
   }, 2500);
 }
 
@@ -446,6 +426,7 @@ function _restoreLastView() {
 }
 
 async function initUser() {
+  if (typeof _resetSlowSwitchLifecycle === 'function') _resetSlowSwitchLifecycle();
   try {
     const res = await apiFetch('/api/user/init');
     const data = await res.json();
@@ -498,11 +479,11 @@ function setView(view, cid, opts = {}) {
   currentView = view;
   // 视图变化广播（任何视图）：页面级跨方消息卡据此重算哪些消息已在当前会话里。
   try {
-    window.dispatchEvent(new CustomEvent('cogseed:view-changed', { detail: { view, cid } }));
+    window.dispatchEvent(new CustomEvent('cogseed:view-changed', { detail: {
+      view, cid, preserveTaskContext: opts.preserveTaskContext === true,
+      personalBotThread: opts.personalBotThread === true,
+    } }));
   } catch (_) { /* 无 DOM 环境忽略 */ }
-  if (view !== 'agents' && typeof closeExpenseWorkbench === 'function') {
-    closeExpenseWorkbench();
-  }
   // 切离会话 / 新建会话面板时停止正在进行的语音输入，避免麦克风在别的模块继续收音。
   if (view !== 'conversation' && view !== 'new-chat' && typeof window.__stopSttInputRecording === 'function') {
     window.__stopSttInputRecording();
@@ -526,6 +507,7 @@ function setView(view, cid, opts = {}) {
   if (typeof window.catalogResetJustInstalled === 'function') window.catalogResetJustInstalled();
   document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
   const panelId = view === 'new-chat' ? 'panel-new-chat'
+                : view === 'personal-bots' ? 'panel-personal-bots'
                 : view === 'auto' ? 'panel-auto'
                 : view === 'run-center' ? 'panel-run-center'
                 : view === 'agents' || view === 'contexts' ? 'panel-connections'
@@ -579,6 +561,8 @@ function setView(view, cid, opts = {}) {
     try { window.consultationStrip?.setConversation(cid); } catch { /* 模块未加载 */ }
     // A2A relay 收件箱（H-04）：同一入口启动轮询，把跨方消息渲染在输入框上方。
     try { window.a2aRelayInbox?.start(); } catch { /* 模块未加载 */ }
+    // 个人 Bot 工作台：非 Bot 会话会收起标签，Bot 会话才拉任务（P0-A3）。
+    try { window.syncPersonalBotWorkbench?.(cid); } catch { /* 模块未加载 */ }
     if (opts.openRunContext && window.ConversationInfo?.openAndSetTab) {
       window.ConversationInfo.openAndSetTab(opts.openRunContext);
     }
@@ -624,7 +608,17 @@ function setView(view, cid, opts = {}) {
       Promise.resolve(_dispatchNextQueued(cid)).catch(() => {});
     }
     _updateConvSendUI(cid);
-    setTimeout(() => document.getElementById('chat-input')?.focus(), 50);
+    const focusAtEntry = document.activeElement;
+    setTimeout(() => {
+      // A form or disclosure selected during navigation owns the next keystroke.
+      if (currentView !== 'conversation' || currentCid !== cid) return;
+      if (document.activeElement !== focusAtEntry && document.activeElement !== document.body) return;
+      document.getElementById('chat-input')?.focus();
+    }, 50);
+  } else if (view === 'personal-bots') {
+    currentCid = null;
+    renderMessageQueue(null);
+    void window.loadPersonalBotDirectory?.();
   } else if (view === 'new-chat') {
     // Leaving conversation view: hide any queue panel remnants.
     renderMessageQueue(null);
@@ -632,14 +626,23 @@ function setView(view, cid, opts = {}) {
     // Reset the new-chat ephemeral recipient back to commander every time
     // the landing page is entered — the user explicitly asked for a clean
     // slate here, so prior in-session picks don't leak forward.
-    if (typeof onEnterNewChatView === 'function') onEnterNewChatView();
+    if (typeof onEnterNewChatView === 'function') onEnterNewChatView({ preserveTaskContext: opts.preserveTaskContext === true });
     // Draft attachment chips (commander tab's local `main_chat/` pool): re-paint
     // from the in-memory Map immediately, and re-sync with disk in case a prior
     // session left files on disk without a dataUrl.
     if (typeof _chatAttachRenderChips === 'function') _chatAttachRenderChips(DRAFT_CID);
-    if (typeof _chatAttachRefreshFromServer === 'function') _chatAttachRefreshFromServer(DRAFT_CID);
+    const thread = window.personalBotThread?.capture();
+    if (!thread && typeof _chatAttachRefreshFromServer === 'function') _chatAttachRefreshFromServer(DRAFT_CID);
     if (typeof _renderQuotePreview === 'function') _renderQuotePreview(DRAFT_CID);
-    setTimeout(() => document.getElementById('new-chat-input')?.focus(), 50);
+    const focusAtEntry = document.activeElement;
+    setTimeout(() => {
+      // A keyboard action taken during navigation owns focus, including Shift+F10.
+      if (document.activeElement !== focusAtEntry && document.activeElement !== document.body) return;
+      if (currentView === 'new-chat' && (thread ? thread.isCurrent() : !window.personalBotThread?.active())) {
+        const input = document.getElementById('new-chat-input');
+        if (typeof focusChatRichComposer !== 'function' || !focusChatRichComposer(input)) input?.focus();
+      }
+    }, 50);
   } else if (view === 'skills') {
     currentCid = null;
     _deferSidebarNavWork('skills-tab-refresh', () => {

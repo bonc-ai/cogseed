@@ -8,7 +8,7 @@ import { prompts } from '../../prompts/loader';
 import { fileEditLock } from '../../util/locks';
 import { conversationMessageReadFile } from '../../util/project-layout';
 import type { GroupMessage } from '../group_chat/visibility';
-import { readOntologyDocument } from '../cognition/ontology/service';
+import { readOntologyFormationDocument } from './ontology-formation';
 import { readRecallCaptureSettings } from './capture-settings';
 import { captureContextSourceDigest, type CaptureContextSummary } from './capture-context-summary';
 import { captureSummaryDecisionDigest, verifyCaptureProvenanceForPromotion } from './capture-provenance';
@@ -151,7 +151,7 @@ async function snapshot(userId: string, expected: RecallCandidateRecord, epoch: 
   let ontology: unknown;
   let ontologyRevision: number | undefined;
   if (candidate.ontologyFormation) {
-    const doc = readOntologyDocument(userId);
+    const doc = readOntologyFormationDocument(userId);
     if (doc.revision !== candidate.ontologyFormation.baselineRevision) stale();
     const ids = new Set<string>();
     const collect = (value: unknown): void => {

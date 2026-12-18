@@ -529,6 +529,9 @@ export async function createFeishuDraft(uid: string, input: CreateFeishuDraftInp
   const feishuTenantBrand = normalizeFeishuTenantBrand('feishu_lark', input.feishuTenantBrand, true);
   if (!feishuTenantBrand) throw new Error('Feishu tenant brand required');
   const workspace = normalizeWorkspace(input.workspace);
+  if (workspace.type === 'space' && !await (await import('../spaces')).spaceExists(uid, workspace.spaceId!)) {
+    throw new Error('messaging workspace space not found');
+  }
   const policy = normalizePolicy(input.policy, true);
   const ownerIdentity = normalizeOwnerIdentity('feishu_lark', input, true);
   return getLock(uid).runExclusive(async () => {
@@ -777,6 +780,9 @@ export interface CreateWechatInstanceInput {
 export async function createWechatInstance(uid: string, input: CreateWechatInstanceInput): Promise<MessagingInstanceClient> {
   assertUserId(uid);
   const displayName = boundedText(input.displayName, 'display name', 120);
+  if (input.workspace?.type === 'space' && !await (await import('../spaces')).spaceExists(uid, input.workspace.spaceId!)) {
+    throw new Error('messaging workspace space not found');
+  }
   const secret = validateSecret('wechat_personal', {
     ilinkBotToken: input.ilinkBotToken,
     ilinkBaseUrl: input.ilinkBaseUrl,

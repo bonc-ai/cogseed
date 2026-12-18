@@ -70,6 +70,52 @@ async function seedProtocolEvent(conversationId: string) {
 }
 
 describe('ipc › p3394 protocol event routes', () => {
+  it('reads project-scoped messages through the registered conversation layout', async () => {
+    const paths = await import('../../../src/main/paths');
+    const pid = 'p-protocol';
+    const cid = 'gconv-protocol-project';
+    const project = paths.projectMetaFile(TEST_UID, pid);
+    fs.mkdirSync(path.dirname(project), { recursive: true });
+    fs.writeFileSync(project, JSON.stringify({ project_id: pid, owner_uid: TEST_UID, name: 'Project' }));
+    const target = paths.projectChatJsonlFile(TEST_UID, pid, cid);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, JSON.stringify({ id: 'project-event', from: 'project-agent',
+      process: [{ type: 'event', event: { stream: 'p3394', data: { phase: 'normalized', ok: true } } }],
+    }) + '\n');
+    const result = await call('p3394.listProtocolEvents', { cid });
+    expect(result.protocol_events).toEqual([expect.objectContaining({ message_id: 'project-event' })]);
+  });
+
+  it('keeps same-id legacy space chats separate and omits payloads from the candidate view', async () => {
+    const { createSpace } = await import('../../../src/main/features/spaces');
+    const paths = await import('../../../src/main/paths');
+    const cid = 'gconv-protocol-shared';
+    const ids: string[] = [];
+    for (const label of ['A', 'B']) {
+      const created = await createSpace(TEST_UID, { name: `Protocol ${label}` });
+      if (!created.ok) throw new Error('space seed failed');
+      const spaceId = created.space.space_id;
+      ids.push(spaceId);
+      const index = paths.spaceChatIndexFile(TEST_UID, spaceId);
+      const messages = paths.spaceChatJsonlFile(TEST_UID, spaceId, cid);
+      const now = new Date().toISOString();
+      fs.mkdirSync(path.dirname(index), { recursive: true });
+      fs.writeFileSync(index, JSON.stringify([{ conversation_id: cid, space_id: spaceId, title: label, updated_at: now, created_at: now }]));
+      fs.writeFileSync(messages, JSON.stringify({ id: `msg-${label}`, from: 'assistant',
+        process: [{ type: 'event', event: { stream: 'p3394', data: {
+          phase: 'normalized', ok: false, error: 'speech_act_denied', detail: 'fixture-private-payload',
+        } } }],
+      }) + '\n');
+    }
+    for (const [i, id] of ids.entries()) {
+      const result = await call('p3394.listProtocolEvents', { cid, spaceId: id, view: 'summary' });
+      expect(result.protocol_events).toEqual([expect.objectContaining({
+        message_id: i === 0 ? 'msg-A' : 'msg-B',
+        data: { phase: 'normalized', ok: false, error: 'speech_act_denied' },
+      })]);
+    }
+  });
+
   it('lists protocol events for the active user and requested conversation', async () => {
     await seedProtocolEvent('gconv-protocol-a');
     await seedProtocolEvent('gconv-protocol-b');

@@ -3,8 +3,6 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
-const forecastMock = vi.hoisted(() => ({ commitCommanderForecast: vi.fn() }));
-vi.mock('../../../../src/main/features/kstar/forecast-commit', () => forecastMock);
 vi.mock('../../../../src/main/logger', () => ({ createLogger: () => ({ debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() }) }));
 
 let root: string;

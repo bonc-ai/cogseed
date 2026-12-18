@@ -1,6 +1,4 @@
 export { createCogSeedIpcService, cogseedIpcService } from './ipc-service';
-export { createCogSeedRuntimeController, cogseedRuntimeController } from './runtime-controller';
-export type { CogSeedRuntimeController, CogSeedRuntimeStatus, ResumeCogSeedTaskInput } from './runtime-controller';
 export { readCogSeedTaskEvents } from './event-store';
 export * as cogseedExecutionRecords from './cogseed-execution-store';
 export { cogseedConnectorManager, createCogSeedConnectorManager } from './connector-manager';

@@ -14,10 +14,10 @@ afterEach(async () => { await (await import('../../../../src/main/features/kstar
   fs.rmSync(root, { recursive: true, force: true }); });
 
 async function fixture(skillIds = ['alpha-skill']) {
- const f = await seedKstarFormation(); (await import('../../../../src/main/features/users')).activateUser(UID);
+ const f = await seedKstarFormation({ formalGroupSource: true }); (await import('../../../../src/main/features/users')).activateUser(UID);
  const episodes = await import('../../../../src/main/features/kstar/episode-store');
  const episode = { ...f.episode, sessionId: `gconv-${f.requirement.conversationId}`, sessionKind: 'group_chat' as const,
-  taskRunId: 'own-run', reuseTurnIds: ['own-turn'], updatedAt: new Date(Date.now() + 1000).toISOString() };
+  reuseTurnIds: ['own-turn'], updatedAt: new Date(Date.now() + 1000).toISOString() };
  await episodes.replaceKstarJsonRecord(UID, 'episodes', episode);
  const reviews = await import('../../../../src/main/features/kstar/review-service');
  const review = await reviews.saveKstarReviewRecord(UID, { ...f.review, attribution: 'skill_gap' });
@@ -88,7 +88,7 @@ it('waits for outcome confirmation and preserves skill attribution, version pins
 
 it('drafts a new reusable skill in the canonical candidate pool with quota/source admission and no live install', async () => {
  const f = await fixture([]), reviews = await import('../../../../src/main/features/kstar/review-service');
- await reviews.saveKstarReviewRecord(UID, { ...f.review, outcome: 'met_expected', attribution: 'template_gap',
+ await reviews.saveKstarReviewRecord(UID, { ...f.review, expectedResult: f.requirement.goalText, outcome: 'met_expected', attribution: 'template_gap',
   skillTarget: { mode: 'new', suggestedSkillId: 'verify-delivery', reason: 'Verification procedure' } });
  const evaluate = await import('../../../../src/main/features/kstar/evolution-evaluate');
  const first = await evaluate.runKstarEvolutionForRequirement(UID, f.requirement.id);
@@ -103,13 +103,14 @@ it('drafts a new reusable skill in the canonical candidate pool with quota/sourc
  const second = await evaluate.runKstarEvolutionForRequirement(UID, f.requirement.id);
  expect(second?.targets).toEqual(first?.targets);
  expect((await candidates.listRecallCandidates(UID)).filter(row => row.kstarProvenance?.cardId === f.card.id)).toHaveLength(1);
- expect((await import('../../../../src/main/features/skill_evolution/service')).listSkillEvolutionProposals(UID)).toHaveLength(0);
+ expect((await import('../../../../src/main/features/skill_evolution/service')).listSkillEvolutionProposals(UID))
+  .toEqual([expect.objectContaining({ skillId: target.skillId, mode: 'create', status: 'staged' })]);
 });
 
-it('auto-promotes a task-time skill patch and confirms the review as automatic', async () => {
+it('keeps task-time skill patch in awaiting_confirmation even when approvalMode auto is requested (Decision 3)', async () => {
  const f = await fixture(), skillId = 'alpha-skill';
  const reviews = await import('../../../../src/main/features/kstar/review-service');
- const pending = await reviews.saveKstarReviewRecord(UID, {
+ await reviews.saveKstarReviewRecord(UID, {
   ...f.review, reviewState: 'inferred', reviewStatus: 'pending', confirmedAt: undefined,
  } as Parameters<typeof reviews.saveKstarReviewRecord>[1], f.episode.evidenceRefs);
  const persisted = (await reviews.readKstarReview(UID, f.episode.id))!;
@@ -118,25 +119,17 @@ it('auto-promotes a task-time skill patch and confirms the review as automatic',
   invokedSkillIds: [skillId], runModel: patch, approvalMode: 'auto',
   evalModel: async () => JSON.stringify({ passed: true }),
  });
- expect(result.status).toBe('applied');
- expect(result.targets).toMatchObject([{ skillId, status: 'applied' }]);
- expect(fs.readFileSync(path.join(f.dir(skillId), 'SKILL.md'), 'utf8')).toContain('Check evidence.');
- expect(await reviews.readKstarReview(UID, f.episode.id)).toMatchObject({
-  reviewStatus: 'confirmed', reviewState: 'confirmed', inferenceMethod: 'auto',
- });
- const target = result.targets[0];
- if (target.kind !== 'skill') throw new Error('skill target expected');
- const proposal = (await import('../../../../src/main/features/skill_evolution/service'))
-  .readSkillEvolutionProposal(UID, skillId, target.proposalId)!;
- expect(proposal).toMatchObject({ promotionMode: 'kstar', regression: 'watching' });
- expect(proposal.watchUntil).toEqual(expect.any(String));
+ expect(result.status).toBe('awaiting_confirmation');
+ expect(result.targets).toMatchObject([{ skillId, status: 'awaiting_confirmation' }]);
+ expect(fs.readFileSync(path.join(f.dir(skillId), 'SKILL.md'), 'utf8')).not.toContain('Check evidence.');
+ expect(await reviews.readKstarReview(UID, f.episode.id)).toMatchObject({ reviewStatus: 'pending' });
 });
 
-it('auto-creates a task-time new skill and confirms the review as automatic', async () => {
+it('stages a new skill draft for manual confirmation instead of auto-installing', async () => {
  const f = await fixture([]);
  const reviews = await import('../../../../src/main/features/kstar/review-service');
  await reviews.saveKstarReviewRecord(UID, {
-  ...f.review, outcome: 'met_expected', attribution: 'template_gap',
+  ...f.review, expectedResult: f.requirement.goalText, outcome: 'met_expected', attribution: 'template_gap',
   skillTarget: { mode: 'new', suggestedSkillId: 'verify-delivery', reason: 'Verification procedure' },
   reviewState: 'inferred', reviewStatus: 'pending', confirmedAt: undefined,
  } as Parameters<typeof reviews.saveKstarReviewRecord>[1], f.episode.evidenceRefs);
@@ -144,13 +137,11 @@ it('auto-creates a task-time new skill and confirms the review as automatic', as
  const card = await evaluate.evaluateKstarEvolution(UID, f.requirement.id, {
   runModel: patch, trigger: 'requirement_closed',
  });
- expect(card?.status).toBe('applied');
- expect(card?.targets).toMatchObject([{ kind: 'skill', mode: 'create', status: 'applied' }]);
+ expect(card?.status).toBe('awaiting_confirmation');
+ expect(card?.targets).toMatchObject([{ kind: 'skill', mode: 'create', status: 'awaiting_confirmation' }]);
  const target = card!.targets[0]; if (target.kind !== 'skill') throw new Error('skill target expected');
- expect(fs.readFileSync(path.join(f.dir(target.skillId), 'SKILL.md'), 'utf8')).toContain('Always include the verification section');
- expect(await reviews.readKstarReview(UID, f.episode.id)).toMatchObject({
-  reviewStatus: 'confirmed', reviewState: 'confirmed', inferenceMethod: 'auto',
- });
+ expect(fs.existsSync(f.dir(target.skillId))).toBe(false);
+ expect(await reviews.readKstarReview(UID, f.episode.id)).toMatchObject({ reviewStatus: 'pending' });
 });
 
 it('uses review usage only to narrow independently verified task membership and leaves other skills unchanged', async () => {

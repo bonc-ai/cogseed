@@ -12,7 +12,15 @@
 
 import type { CandidatePool, ContentHome, DeltaEvidenceRef, DeltaTarget } from './types';
 import { resolveHome } from './home-aliases';
-import { validateOntologyDocument, type OntologyDocument } from '../cognition/ontology/model';
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export type OpaqueOntologyDocument = Record<string, any> & {
+  schemaVersion?: number;
+  ownerId?: string;
+  revision?: number;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  records: Record<string, any>;
+};
 
 export type CognitionObjectKind = 'assertion' | 'rule' | 'bundle';
 export type BundleKind = 'template' | 'method';
@@ -284,8 +292,8 @@ export interface CognitionCompatibilityState {
 
 export interface CognitionStoreDocument {
   schemaVersion: 1;
-  /** 本体领域共用认知主档，旧档未创建本体时没有此字段。 */
-  ontology?: OntologyDocument;
+  /** 本体领域共用认知主档（只读兼容历史 JSON 载荷，供 ONTOLOGY.md 迁移器与旧别名读取）。 */
+  ontology?: OpaqueOntologyDocument;
   compatibility?: CognitionCompatibilityState;
   objects: Record<string, CognitionObject>;
   /** 家注册表（数据化：内置两家出厂种子、不可删；旧 7 家归一后读入）。 */
@@ -420,7 +428,19 @@ export function normalizeCognitionStoreDocument(raw: unknown): CognitionStoreDoc
   const doc = emptyCognitionStore();
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return doc;
   const r = raw as Record<string, unknown>;
-  if (r.ontology !== undefined) doc.ontology = validateOntologyDocument(r.ontology);
+  if (r.ontology !== undefined) {
+    if (!r.ontology || typeof r.ontology !== 'object' || Array.isArray(r.ontology)) {
+      throw new Error('invalid ontology document');
+    }
+    const rawOntology = r.ontology as Record<string, unknown>;
+    const rawRecords = rawOntology.records && typeof rawOntology.records === 'object' && !Array.isArray(rawOntology.records)
+      ? { ...(rawOntology.records as Record<string, unknown>) }
+      : {};
+    doc.ontology = {
+      ...rawOntology,
+      records: rawRecords,
+    };
+  }
   const objects: Record<string, CognitionObject> = {};
   if (r.objects && typeof r.objects === 'object' && !Array.isArray(r.objects)) {
     for (const [id, value] of Object.entries(r.objects as Record<string, unknown>)) {

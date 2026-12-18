@@ -227,7 +227,8 @@ describe('Recall candidate capability — cross-entry consistency', () => {
       judgment: '试图改一条已拒绝的候选',
       suggestedType: 'rule',
       suggestedScope: 'product',
-      sourceRefs: [{ kind: 'memory', id: 'mem-4' }],
+      sourceRefs: settled[0].sourceRefs,
+      evidenceRefs: settled[0].evidenceRefs,
     })).rejects.toMatchObject({ code: RECALL_CANDIDATE_TERMINAL_ERROR_CODE });
   });
 });
@@ -245,10 +246,9 @@ describe('Recall candidate capability — normalize and persistence', () => {
       forceWeakObservation: true,
     });
 
-    // 直接把落盘状态改成历史遗留的 superseded，模拟旧版本写下的记录。
-    const file = findCandidateFile(tmpDir, saved.id);
-    const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
-    fs.writeFileSync(file, JSON.stringify({ ...raw, status: 'superseded' }));
+    // 直接把记录状态改成历史遗留的 superseded，模拟旧版本写下的记录。
+    const store = await import('../../../../src/main/features/recall/store');
+    await store.updateRecallJsonRecord(userId, 'candidates', saved.id, current => ({ ...current, status: 'superseded' }));
 
     const reloaded = await candidates.readRecallCandidate(userId, saved.id);
     expect(reloaded.status).toBe('ignored');
@@ -342,8 +342,8 @@ describe('projectReviewQueueCandidates — review-queue 视图', () => {
     expect(ids.filter((id) => id.startsWith('c-'))).not.toContain('c-0');
     expect(ids.filter((id) => id.startsWith('e-'))).toHaveLength(8);
     expect(ids.filter((id) => id.startsWith('e-'))).not.toContain('e-0');
-    // 零消费记录级字段不出视图；渲染层消费的字段保留；capabilities 整体保留。
-    for (const omitted of ['contentFormatVersion', 'taxonomyVersion', 'spaceId', 'userModifiedAt', 'validationCount', 'cooldownUntil']) {
+    // 零消费记录级字段不出视图；渲染层消费的字段（含 spaceId/affiliationSpaceId）保留；capabilities 整体保留。
+    for (const omitted of ['contentFormatVersion', 'taxonomyVersion', 'userModifiedAt', 'validationCount', 'cooldownUntil']) {
       expect(view.some((c) => omitted in c), omitted).toBe(false);
     }
     expect(view.every((c) => 'judgment' in c && 'summary' in c && c.capabilities !== undefined)).toBe(true);

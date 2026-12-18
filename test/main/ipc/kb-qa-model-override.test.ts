@@ -28,6 +28,7 @@ vi.mock('../../../src/main/features/search', () => ({
 
 vi.mock('../../../src/main/features/kb_vector', () => ({
   findBySha1: vi.fn(() => null),
+  listFiles: vi.fn(() => []),
 }));
 
 // kbAskStream 的检索层：让 hasEvidence=true，走到模型调用

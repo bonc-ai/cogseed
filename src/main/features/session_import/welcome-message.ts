@@ -351,11 +351,6 @@ async function generateActionPlan(userId: string, context: string, signal?: Abor
   }
 
   try {
-    // Text-only utility call. `runReflection` must NOT be used here: it is a
-    // self-improvement turn with the metacognition / skill_manage tool
-    // allowlist, so asking it for a one-line plan could (and in a real UI run
-    // did) rewrite the agent's COMPETENCE.md / LEARNING_STRATEGIES.md. Disable
-    // every tool and keep the session in memory.
     const { chatWithModel } = await import('../../model/core-agent/client');
     const res = await chatWithModel({
       userId,

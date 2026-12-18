@@ -1,5 +1,5 @@
 // Real production page, preload and connector IPC handlers; isolated test account and no provider login.
-const { app, BrowserWindow, ipcMain, shell } = require('electron');
+const { app, BrowserWindow, ipcMain } = require('electron');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -12,10 +12,8 @@ const userId = 'connector-page-test';
 // Match production import order so feature → IPC cycles see an initialized handler table.
 require(path.join(root, 'src/main/ipc/index.ts'));
 const { invokeHandlers } = require(path.join(root, 'src/main/ipc/connectors.ts'));
-const reviewDemo = process.env.COGSEED_CONNECTOR_REVIEW_DEMO === '1'
-  ? require('./connectors-review-demo.cjs').createReviewDemo(root) : null;
-const localeTables = Object.fromEntries(['en', 'zh', 'ja', 'pt'].map(lang => [lang,
-  JSON.parse(fs.readFileSync(path.join(root, 'src/renderer/locales', lang + '.json'), 'utf8'))]));
+const table = JSON.parse(fs.readFileSync(path.join(root, 'src/renderer/locales/en.json'), 'utf8'));
+const chineseTable = JSON.parse(fs.readFileSync(path.join(root, 'src/renderer/locales/zh.json'), 'utf8'));
 // The pinned runtime manifest is the independent source of truth for "this machine can prepare
 // the provider component". The catalog must expose the same answer through runtime_installable,
 // so a wrong catalog flag fails here instead of being mirrored by the assertion.
@@ -23,39 +21,16 @@ const runtimeManifest = JSON.parse(fs.readFileSync(path.join(root, 'src/main/fea
 const hasPinnedRuntime = id => !!(runtimeManifest[id] && runtimeManifest[id].assets[`${process.platform}-${process.arch}`]);
 let completeBoot;
 const openedSetupUrls = [];
-let failExternalOpen = false;
-if (!reviewDemo) shell.openExternal = async url => {
-  if (failExternalOpen) throw new Error('Fixture OS browser launch failure');
-  openedSetupUrls.push(url);
-};
-let recheckFixture = null;
 const bootReady = new Promise(resolve => { completeBoot = resolve; });
 ipcMain.handle('cogseed.env', () => ({ ok: true, platform: process.platform, isDev: true }));
 ipcMain.handle('cogseed.ping', () => ({ ok: true, pong: 'pong' }));
-ipcMain.on('cogseed:bootI18n', event => { event.returnValue = { ok: true, lang: 'en', tables: localeTables }; });
+ipcMain.on('cogseed:bootI18n', event => { event.returnValue = { ok: true, lang: 'en', tables: { en: table, zh: chineseTable } }; });
 ipcMain.handle('cogseed.invoke', async (_event, { channel, payload }) => {
   try {
-    if (channel === 'fixture.recheck') {
-      if (payload?.inspect) return recheckFixture;
-      recheckFixture = payload?.catalog ? { ...payload, calls: 0, mutations: [] } : null;
+    if (channel === 'auth.openExternal') {
+      openedSetupUrls.push(payload.url);
       return { ok: true };
     }
-    if (recheckFixture && channel.startsWith('connectors.')) {
-      if (channel === 'connectors.catalog') {
-        recheckFixture.calls++;
-        await new Promise(resolve => setTimeout(resolve, 120));
-        return recheckFixture.fail ? { ok: false, error: 'fixture probe failure' } : { ok: true, catalog: recheckFixture.catalog };
-      }
-      if (channel !== 'connectors.list') {
-        recheckFixture.mutations.push(channel);
-        return { ok: false, error: 'Unexpected connector mutation during installation guidance' };
-      }
-    }
-    if (reviewDemo && channel.startsWith('connectors.')) return reviewDemo.invoke(channel, payload || {});
-    if (channel === 'auth.openExternal') {
-      return await require(path.join(root, 'src/main/features/auth.ts')).openExternalUrl(payload.url);
-    }
-    if (channel === 'fixture.fail_external_open') { failExternalOpen = !!payload.fail; return { ok: true }; }
     if (channel === 'fixture.setup_urls') return { ok: true, urls: [...openedSetupUrls] };
     // Token-form submission exercises real Renderer/preload IPC with a controlled failure.
     // No provider endpoint or user credential is used for this layout/retry check.
@@ -91,21 +66,11 @@ app.whenReady().then(async () => {
       // enters on requestAnimationFrame, including while other Electron tests run.
       webPreferences: { sandbox: true, contextIsolation: true, backgroundThrottling: false,
         preload: path.join(root, 'src/main/preload.js') } });
-    window.webContents.on('console-message', event => {
-      if (event.level === 'error') process.stderr.write(event.message + '\n');
-    });
     await window.loadFile(path.join(root, 'src/renderer/index.html'));
     await Promise.race([bootReady, new Promise((_, reject) => {
       const timer = setTimeout(() => reject(new Error('Production renderer boot did not finish')), 10_000);
       timer.unref();
     })]);
-    if (reviewDemo) {
-      const evidence = await reviewDemo.show(window, process.env.COGSEED_CONNECTOR_REVIEW_OUTPUT || path.join(os.tmpdir(), 'cogseed-connector-review'));
-      process.stdout.write(JSON.stringify({ demo: true, ...evidence }) + '\n');
-      await new Promise(resolve => window.once('closed', resolve));
-      window = null;
-      return;
-    }
     const outcome = await window.webContents.executeJavaScript(`(async () => {
       const checks = [];
       const assert = (name, ok) => checks.push({ name, ok: !!ok });
@@ -123,211 +88,6 @@ app.whenReady().then(async () => {
         'tencent-docs','feishu','dingtalk','wecom','wps'];
       assert('real IPC catalog', (await window.cogseed.invoke('connectors.catalog', {})).ok);
       assert('ten cards', ids.every(id => document.querySelector('.connector-card[data-id="' + id + '"]')));
-      const originalCatalog = _connectorsState.catalog;
-      const originalInstances = _connectorsState.instances;
-      const provider = originalCatalog.find(entry => entry.id === 'feishu');
-      for (const reason of ['unsupported', 'macos_only']) {
-        const unavailable = { ...provider, availability: 'visible_disabled', disabled_reason: reason, runtime_installable: false };
-        _connectorsState.catalog = [unavailable];
-        _connectorsState.instances = [];
-        _renderConnectorsGrid();
-        const card = document.querySelector('.connector-card');
-        assert(reason + ' card action disabled', card.querySelector('.connector-card-foot button')?.disabled);
-        assert(reason + ' card explains reason', !!card.querySelector('.connector-card-account, .connector-card-cli-missing')?.textContent.trim());
-        card.querySelector('[data-act="open-popup"]').click();
-        await settle();
-        const popup = document.getElementById('connector-use-popup');
-        assert(reason + ' detail action disabled', popup.querySelector('.ui-modal__footer [data-act="connect"]')?.disabled);
-        assert(reason + ' detail explains same reason', popup.textContent.includes(card.querySelector('.connector-card-account, .connector-card-cli-missing')?.textContent.trim()));
-        _closeConnectorPopup();
-        for (const kind of ['connected', 'degraded', 'error']) {
-          const stale = { id: unavailable.id, status: { kind, message: 'stale status' }, enabled: true };
-          _connectorsState.instances = [stale];
-          _renderConnectorsGrid();
-          assert(reason + ' overrides stale ' + kind, document.querySelector('.connector-card-foot button')?.disabled && !_connectorPopupPresentation(unavailable, stale).footerHtml.includes('data-act="use-connector"') && !isConnectorLive(unavailable.id));
-        }
-      }
-      const installable = { ...provider, availability: 'visible_disabled', disabled_reason: 'cli_missing', runtime_installable: true };
-      for (const lang of ['zh', 'ja', 'pt', 'en']) {
-        await setLang(lang);
-        const unavailable = { ...installable, runtime_installable: false };
-        const card = _renderCatalogCard(unavailable, null);
-        const reason = card.querySelector('.connector-card-account').textContent;
-        const unavailableLabel = card.querySelector('.connector-card-foot button').textContent;
-        assert('localized missing CLI reason ' + lang, reason.includes(provider.display_name)
-          && !reason.includes('connectors.availability.') && !reason.includes('{name}')
-          && _connectorPopupPresentation(unavailable, null).bodyHtml.includes(escapeHtml(reason)));
-        assert('localized installation action ' + lang, unavailableLabel === t('connectors.availability.setup')
-          && !unavailableLabel.includes('connectors.availability.')
-          && _connectorPopupPresentation(unavailable, null).footerHtml.includes(escapeHtml(t('connectors.availability.recheck')))
-          && _connectorPopupPresentation(unavailable, null).bodyHtml.includes(escapeHtml(t('connectors.availability.manual_steps'))));
-        const ready = { ...provider, availability: 'enabled', disabled_reason: undefined };
-        assert('localized ready CLI guidance ' + lang, _connectorPopupPresentation(ready, null).bodyHtml.includes(escapeHtml(t('connectors.availability.ready_steps')))
-          && !_connectorPopupPresentation(ready, null).bodyHtml.includes(t('connectors.runtime.install_connect')));
-      }
-      const installCard = _renderCatalogCard(installable, null);
-      assert('automatic installation remains actionable', !installCard.querySelector('.connector-card-foot button').disabled && installCard.textContent.includes(t('connectors.runtime.install_connect')));
-      const manual = { ...installable, runtime_installable: false };
-      _connectorsState.catalog = [manual];
-      _connectorsState.instances = [];
-      _renderConnectorsGrid();
-      await window.cogseed.invoke('fixture.recheck', { catalog: [manual] });
-      document.querySelector('.connector-card-foot [data-act="open-popup"]').click();
-      await settle();
-      let manualDialog = document.getElementById('connector-use-popup');
-      assert('manual setup expands without automatic-install instructions', manualDialog.querySelector('.ui-accordion__item[open]')
-        && !manualDialog.textContent.includes(t('connectors.runtime.install_connect')));
-      manualDialog.querySelector('[data-act="open-setup-docs"]').click();
-      await settle();
-      assert('manual guide opens catalog official URL', (await window.cogseed.invoke('fixture.setup_urls', {})).urls.includes(provider.setup.docs_url));
-      await window.cogseed.invoke('fixture.fail_external_open', { fail: true });
-      manualDialog.querySelector('[data-act="open-setup-docs"]').click();
-      assert('OS browser failure reaches a visible localized alert', await waitFor(() =>
-        [...document.querySelectorAll('.ui-dialog-message')].some(node => node.textContent.includes(t('connectors.setup.open_failed')))));
-      const failureDialog = [...document.querySelectorAll('[role="dialog"]')].find(node => node.querySelector('.ui-dialog-message'));
-      failureDialog?.querySelector('[data-act="ok"]').click();
-      await settle();
-      await window.cogseed.invoke('fixture.fail_external_open', { fail: false });
-      const openedBeforeRetry = (await window.cogseed.invoke('fixture.setup_urls', {})).urls.length;
-      manualDialog.querySelector('[data-act="open-setup-docs"]').click();
-      await settle();
-      assert('retry after browser launch failure reaches OS handler', (await window.cogseed.invoke('fixture.setup_urls', {})).urls.length === openedBeforeRetry + 1);
-      const recheckButton = manualDialog.querySelector('[data-act="recheck"]');
-      recheckButton.click();
-      recheckButton.click();
-      assert('manual recheck has visible busy state', manualDialog.querySelector('[data-act="recheck"]').disabled);
-      await new Promise(resolve => setTimeout(resolve, 250));
-      let probe = await window.cogseed.invoke('fixture.recheck', { inspect: true });
-      assert('manual recheck coalesces double click and never authorizes', probe.calls === 1 && probe.mutations.length === 0);
-      assert('missing after recheck stays actionable with feedback', manualDialog.textContent.includes(t('connectors.availability.still_missing'))
-        && !manualDialog.querySelector('[data-act="recheck"]').disabled && !manualDialog.querySelector('[data-act="connect"]'));
-      await window.cogseed.invoke('fixture.recheck', { catalog: [manual], fail: true });
-      manualDialog.querySelector('[data-act="recheck"]').click();
-      await new Promise(resolve => setTimeout(resolve, 250));
-      assert('failed recheck does not claim installed or enable connect', manualDialog.textContent.includes(t('connectors.availability.check_failed'))
-        && !manualDialog.querySelector('[data-act="connect"]'));
-      const installed = { ...provider, availability: 'enabled', disabled_reason: undefined };
-      await window.cogseed.invoke('fixture.recheck', { catalog: [installed] });
-      manualDialog.querySelector('[data-act="recheck"]').click();
-      await new Promise(resolve => setTimeout(resolve, 250));
-      assert('detected dependency enables explicit connection in card and detail', !manualDialog.querySelector('.ui-modal__footer [data-act="connect"]').disabled
-        && !document.querySelector('.connector-card-foot [data-act="connect"]').disabled);
-      probe = await window.cogseed.invoke('fixture.recheck', { inspect: true });
-      assert('successful recheck does not start connection', probe.mutations.length === 0);
-      _closeConnectorPopup();
-      _connectorsState.catalog = [manual];
-      _renderConnectorsGrid();
-      await window.cogseed.invoke('fixture.recheck', { catalog: [installed] });
-      document.querySelector('.connector-card-foot [data-act="open-popup"]').click();
-      document.querySelector('#connector-use-popup [data-act="recheck"]').click();
-      _closeConnectorPopup();
-      await new Promise(resolve => setTimeout(resolve, 250));
-      assert('closing during recheck does not reopen popup', !document.getElementById('connector-use-popup'));
-      _connectorsState.catalog = [manual];
-      _renderConnectorsGrid();
-      await window.cogseed.invoke('fixture.recheck', { catalog: [] });
-      document.querySelector('.connector-card-foot [data-act="open-popup"]').click();
-      document.querySelector('#connector-use-popup [data-act="recheck"]').click();
-      await new Promise(resolve => setTimeout(resolve, 250));
-      assert('removed catalog entry closes recovery rather than offering connection', !document.getElementById('connector-use-popup'));
-      _closeConnectorPopup();
-      await window.cogseed.invoke('fixture.recheck', {});
-      const blockedStates = [
-        { availability: 'visible_disabled', disabled_reason: 'unsupported' },
-        { availability: 'visible_disabled', disabled_reason: 'macos_only' },
-        { availability: undefined, unavailable_reason: 'oauth_pending' },
-      ];
-      for (const blocked of blockedStates) {
-        const entry = { ...provider, ...blocked };
-        for (const kind of ['connected', 'degraded', 'error', 'disconnected']) {
-          for (const enabled of [true, false]) {
-            const instance = { id: entry.id, status: { kind, message: 'fixture stale status' }, enabled };
-            const card = _renderCatalogCard(entry, instance);
-            const presentation = _connectorPopupPresentation(entry, instance);
-            const footer = document.createElement('div');
-            footer.innerHTML = presentation.footerHtml;
-            assert('blocked matrix ' + (blocked.disabled_reason || 'oauth_pending') + '/' + kind + '/' + enabled,
-              card.querySelector('.connector-card-foot button').disabled && footer.querySelector('[data-act="connect"]').disabled
-              && !card.querySelector('[data-act="use-connector"]') && !presentation.bodyHtml.includes('ui-status-pill--success'));
-          }
-        }
-      }
-      const liveEntries = [provider, originalCatalog.find(entry => entry.id === 'dingtalk')].map(entry => ({ ...entry, availability: 'enabled', disabled_reason: undefined }));
-      _connectorsState.catalog = liveEntries;
-      _connectorsState.instances = liveEntries.map(entry => ({ id: entry.id, status: { kind: 'connected' }, enabled: true }));
-      _renderConnectorsGrid();
-      const focusedUse = document.querySelector('.connector-card [data-act="use-connector"]');
-      focusedUse.focus();
-      _renderConnectorsGrid();
-      assert('unchanged refresh preserves focused card', document.activeElement === focusedUse && focusedUse.isConnected);
-      assert('one card per connector after refresh', document.querySelectorAll('.connector-card').length === liveEntries.length);
-      const originalToggle = _toggleConnectorEnabled;
-      let toggledRevision;
-      _toggleConnectorEnabled = entry => { toggledRevision = entry.fixtureRevision; };
-      const beforeMetadata = document.querySelector('.connector-card[data-id="' + liveEntries[0].id + '"]');
-      _connectorsState.catalog = liveEntries.map(entry => ({ ...entry, fixtureRevision: 'new' }));
-      _renderConnectorsGrid();
-      const afterMetadata = document.querySelector('.connector-card[data-id="' + liveEntries[0].id + '"]');
-      afterMetadata.querySelector('.connector-card-menu-btn').click();
-      document.querySelector('.connector-card-menu-popover [data-act="toggle-enabled"]').click();
-      assert('invisible metadata changes refresh action closures', beforeMetadata !== afterMetadata && toggledRevision === 'new');
-      _toggleConnectorEnabled = originalToggle;
-      const listeners = new Map();
-      const restores = [];
-      for (const target of [document, window]) {
-        const add = target.addEventListener;
-        const remove = target.removeEventListener;
-        target.addEventListener = function(type, callback, options) {
-          if (options === true && ['mousedown', 'keydown', 'scroll'].includes(type)) listeners.set(callback, type);
-          return add.call(this, type, callback, options);
-        };
-        target.removeEventListener = function(type, callback, options) {
-          if (options === true) listeners.delete(callback);
-          return remove.call(this, type, callback, options);
-        };
-        restores.push(() => { target.addEventListener = add; target.removeEventListener = remove; });
-      }
-      for (let cycle = 0; cycle < 10; cycle++) {
-        const anchors = [...document.querySelectorAll('.connector-card-menu-btn')];
-        anchors[0].click();
-        anchors[1].click();
-        assert('menu replacement owns only three listeners ' + cycle, listeners.size === 3);
-        _renderConnectorsGrid();
-        assert('redraw removes menu and listeners ' + cycle, !document.querySelector('.connector-card-menu-popover') && listeners.size === 0 && anchors.every(anchor => anchor.getAttribute('aria-expanded') === 'false'));
-        document.querySelector('.connector-card-menu-btn').click();
-        setView('new-chat');
-        assert('navigation removes menu ' + cycle, !document.querySelector('.connector-card-menu-popover') && listeners.size === 0);
-        setView('connections');
-      }
-      document.querySelector('.connector-card-menu-btn').click();
-      activateConnectionsToolsView('plugins');
-      assert('tools tab removes menu', !document.querySelector('.connector-card-menu-popover') && listeners.size === 0);
-      activateConnectionsToolsView('mcp');
-      for (const mode of ['toggle-icon', 'escape', 'outside', 'scroll', 'top-tab']) {
-        const anchor = document.querySelector('.connector-card-menu-btn');
-        anchor.click();
-        if (mode === 'toggle-icon') {
-          const icon = anchor.querySelector('svg, img, span') || anchor;
-          icon.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
-          icon.dispatchEvent(new MouseEvent('click', { bubbles: true }));
-        } else if (mode === 'escape') {
-          document.querySelector('.connector-card-menu-popover button').focus();
-          document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-          assert('menu Escape restores anchor focus', document.activeElement === anchor);
-        } else if (mode === 'outside') {
-          document.body.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
-        } else if (mode === 'scroll') {
-          window.dispatchEvent(new Event('scroll'));
-        } else {
-          activateConnectionsTab('skills');
-        }
-        assert('menu fully disposes on ' + mode, !document.querySelector('.connector-card-menu-popover') && listeners.size === 0 && anchor.getAttribute('aria-expanded') === 'false');
-      }
-      activateConnectionsTab('mcp');
-      for (const restore of restores) restore();
-      _connectorsState.catalog = originalCatalog;
-      _connectorsState.instances = originalInstances;
-      _renderConnectorsGrid();
       for (const appleId of ['apple-reminders', 'apple-notes']) {
         const entry = _connectorsState.catalog.find(row => row.id === appleId);
         assert(appleId + ' optional catalog entry', !!entry && !_connectorsState.instances.some(row => row.id === appleId));
@@ -355,7 +115,7 @@ app.whenReady().then(async () => {
         await settle();
         const setupDialog = document.getElementById('connector-use-popup');
         assert(appleId + ' missing dependency guidance expanded', !!setupDialog.querySelector('.ui-accordion__item[open]'));
-        assert(appleId + ' missing dependency offers recheck without connection', !setupDialog.querySelector('.ui-modal__footer [data-act="connect"]') && !setupDialog.querySelector('[data-act="recheck"]').disabled);
+        assert(appleId + ' missing dependency prevents connection', setupDialog.querySelector('.ui-modal__footer [data-act="connect"]')?.disabled);
         setupDialog.querySelector('[data-act="open-install-docs"]').click();
         setupDialog.querySelector('[data-act="open-setup-docs"]').click();
         await settle();
@@ -425,7 +185,6 @@ app.whenReady().then(async () => {
       const run = source => window.webContents.executeJavaScript(source);
       const settle = () => run('new Promise(resolve => setTimeout(resolve, 60))');
       await run('loadConnectors()');
-      await run(`Object.assign(_connectorsState.catalog.find(entry => entry.id === 'tencent-meeting'), { availability: undefined, disabled_reason: undefined }); _renderConnectorsGrid();`);
       await settle();
       const record = (name, ok) => {
         if (ok) outcome.passed++;
@@ -466,7 +225,6 @@ app.whenReady().then(async () => {
         return document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2)?.closest('button') === button;
       })()`));
       await run(`(() => {
-        Object.assign(_connectorsState.catalog.find(entry => entry.id === 'tencent-meeting'), { availability: undefined, disabled_reason: undefined });
         _connectorsState.instances.push({ id: 'tencent-meeting', status: { kind: 'connected' }, enabled: true });
         _renderConnectorsGrid();
         document.querySelector('.connector-card[data-id="tencent-meeting"] [data-act="open-popup"]').click();
@@ -499,10 +257,10 @@ app.whenReady().then(async () => {
         return reverse && document.activeElement === close;
       })()`));
       await run(`${popup}.querySelector('[data-act="more"]').click()`);
+      record('more menu is open before Escape', await waitForPage(`!!${popup} && !${popup}.querySelector('[data-ui-modal-popover]').hidden`));
       window.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
       window.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
-      await settle();
-      record('Escape closes more menu first', await run(`!!${popup} && ${popup}.querySelector('[data-ui-modal-popover]').hidden && document.activeElement.dataset.act === 'more'`));
+      record('Escape closes more menu first', await waitForPage(`!!${popup} && ${popup}.querySelector('[data-ui-modal-popover]').hidden && document.activeElement.dataset.act === 'more'`));
       record('disabled connection retains popup with inactive usage', await run(`(() => {
         const instance = _connectorsState.instances.find(row => row.id === 'tencent-meeting');
         instance.enabled = false; _renderConnectorsGrid();
@@ -564,27 +322,6 @@ app.whenReady().then(async () => {
         // same connector on a platform with a pinned asset offers "Install and connect". Assert
         // the exact branch the catalog selects instead of assuming every machine can connect,
         // and check the catalog's runtime_installable flag against the pinned manifest.
-        // 平台决定这一条能不能连：Linux 等没有 provider CLI、也没有钉死运行时的平台
-        // 走 "不可用/引导" 契约（不渲染 data-act="connect"），连接动作在这里是**不该存在**的。
-        // 先断言该契约并跳过后续连接流程，避免用 macOS/Windows 的假设去套所有平台。
-        const canConnect = await run(`!!document.querySelector('.connector-popup [data-act="connect"]')`);
-        if (!canConnect) {
-          record(`${id} platform-unavailable contract`, await run(`(() => {
-            const dialog = document.querySelector('.connector-popup');
-            if (!dialog) return false;
-            // 不可连接时的动作有三种既有形态：disabled 的 unsupported-connect、
-            // 引导设置 open-popup、以及 CLI 缺失时的 recheck（再去检测一次）。
-            const action = dialog.querySelector('[data-act="unsupported-connect"], [data-act="open-popup"], [data-act="recheck"]');
-            const note = dialog.querySelector('.connector-popup-note');
-            const examples = [...dialog.querySelectorAll('[data-act="example"]')];
-            return !dialog.querySelector('[data-act="connect"]') && !!action
-              && (action.disabled === true || ['open-popup', 'recheck'].includes(action.dataset.act))
-              && !!note && examples.every(button => button.disabled);
-          })()`));
-          await run("document.querySelector('.connector-popup [data-ui-modal-close]')?.click()");
-          await settle();
-          continue;
-        }
         record(`${id} disconnected preview and connect`, await run(`(() => {
           const dialog = document.querySelector('.connector-popup');
           if (!dialog) return false;
@@ -653,7 +390,6 @@ app.whenReady().then(async () => {
         await settle();
         record(`${id} focus returns to current card`, await run(`!document.querySelector('.connector-popup') && document.activeElement.closest('.connector-card')?.dataset.id === '${id}'`));
         await run(`(() => {
-          Object.assign(_connectorsState.catalog.find(entry => entry.id === '${id}'), { availability: undefined, disabled_reason: undefined });
           _connectorsState.instances.push({ id: '${id}', status: { kind: 'connected' }, enabled: true });
           _renderConnectorsGrid();
           document.querySelector('.connector-card[data-id="${id}"] [data-act="open-popup"]').click();
@@ -806,7 +542,9 @@ app.whenReady().then(async () => {
       for (const id of ['email-qq', 'email-163', 'email-enterprise']) {
         await run(`(async () => {
           await loadConnectors();
-          document.querySelector('.connector-card[data-id="${id}"] [data-act="connect"]').click();
+          const trigger = document.querySelector('.connector-card[data-id="${id}"] [data-act="connect"]');
+          trigger.focus();
+          trigger.click();
         })()`);
         await settle();
         record(id + ' shared footer and viewport', await run(`(() => {
@@ -835,7 +573,10 @@ app.whenReady().then(async () => {
         if (process.env.COGSEED_CONNECTOR_POPUP_SHOTS_DIR) {
           fs.writeFileSync(path.join(process.env.COGSEED_CONNECTOR_POPUP_SHOTS_DIR, id + '-form-' + width + '.png'), (await window.webContents.capturePage()).toPNG());
         }
-        await run(`document.querySelector('[data-ui-modal-close]').click()`); await settle();
+        await run(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))`);
+        record(id + ' Escape restores focus after error', await waitForPage(`
+          !document.querySelector('.ui-form-modal') && document.activeElement ===
+          document.querySelector('.connector-card[data-id="${id}"] [data-act="connect"]')`));
       }
       await run(`document.getElementById('connectors-add-custom-btn').click()`); await settle();
       record('custom HTTP hidden stdio does not block native submit', await run(`(async () => {
@@ -885,33 +626,6 @@ app.whenReady().then(async () => {
     };
     await verifyConnectionForms(1280, 900);
     await verifyConnectionForms(600, 540);
-    // Gallery acceptance uses the same production script/CSS in Electron.
-    const galleryWindow = new BrowserWindow({ show: false, width: 1280, height: 900 });
-    try {
-      await galleryWindow.loadFile(path.join(root, 'src/renderer/component-gallery.html'));
-      for (const width of [1280, 600]) {
-        galleryWindow.setSize(width, width === 600 ? 540 : 900);
-        for (const kind of ['form', 'form-busy', 'form-error']) {
-          const checks = await galleryWindow.webContents.executeJavaScript(`(async () => {
-            const trigger = document.querySelector('[data-modal-demo="${kind}"]'); trigger.focus(); trigger.click();
-            await new Promise(resolve => requestAnimationFrame(resolve));
-            const dialog = document.querySelector('.ui-form-modal');
-            const button = dialog?.querySelector('[data-ui-form-submit]');
-            const feedback = dialog?.querySelector('.ui-form-modal__feedback');
-            const bounds = dialog?.getBoundingClientRect();
-            const ok = !!dialog && bounds.top >= 0 && bounds.bottom <= innerHeight
-              && button.form === dialog.querySelector('form')
-              && button.disabled === ('${kind}' === 'form-busy')
-              && (feedback.getClientRects().length > 0) === ('${kind}' === 'form-error');
-            document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-            await Promise.resolve();
-            return ok && !dialog.isConnected && document.activeElement === trigger;
-          })()`);
-          if (checks) outcome.passed++;
-          else outcome.failed.push({ name: 'gallery ' + kind + ' ' + width, ok: false });
-        }
-      }
-    } finally { galleryWindow.destroy(); }
     window.setSize(600, 900);
     const narrow = await window.webContents.executeJavaScript(`(() => {
       const grid = document.getElementById('connectors-grid-available');

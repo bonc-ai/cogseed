@@ -3,6 +3,8 @@
  * one conclusion per work order, one receipt. Proposals are pending review;
  * this module never writes ontology or skill content.
  */
+import type { OntologyMdMutation } from '../ontology-md/store';
+
 export type CognitionScanTrigger = 'nightly' | 'manual' | 'catchup';
 export type CognitionScanRunStatus = 'queued' | 'running' | 'completed' | 'partial' | 'failed' | 'cancelled' | 'held';
 export type CognitionAssetKind = 'ontology' | 'skill';
@@ -18,6 +20,12 @@ export interface CognitionAssetRef {
   version?: number;
 }
 
+export interface CognitionScanMessageWitness {
+  conversationId: string;
+  messageId: string;
+  contentHash: string;
+}
+
 export interface CognitionScanEvidence {
   conversationIds: string[];
   reviewIds: string[];
@@ -25,9 +33,6 @@ export interface CognitionScanEvidence {
   structuralIssueKeys: string[];
 }
 
-/** Compact, user-readable copy of one cited evidence item. Stored at proposal
- * creation so the approval view can list concrete evidence without re-reading
- * reviews or chats; older proposals simply lack it and fall back to counts. */
 export interface CognitionEvidenceDetail {
   kind: 'review' | 'conversation' | 'usage' | 'structural';
   id: string;
@@ -61,6 +66,10 @@ export interface CognitionProposal {
   mergeIntoVersion?: number;
   /** Bounded ontology patch; validated again inside the approval writer. */
   patch?: Record<string, unknown>;
+  /** Direct Markdown-first ONTOLOGY.md patch applied via mutateOntologyMd upon human approval. */
+  ontologyMdPatch?: { ontologyId: string; expectedVersion?: number; mutation: OntologyMdMutation };
+  /** Owned source messages supplied to the semantic model, excluding review-only proposals. */
+  ontologyMdSourceMessages?: CognitionScanMessageWitness[];
   /** Bounded SKILL patch; the approval writer runs the existing three gates. */
   skillPatch?: { file: string; find?: string; replace?: string; content?: string };
   /** Upstream integration provenance: the official original this cognition copy forks from.
@@ -71,9 +80,8 @@ export interface CognitionProposal {
   summary: string;
   evidence: CognitionScanEvidence;
   /** Exact evidence labels the model relied on; audit only. */
-  evidenceLabels?: string[];
-  /** Readable copy of the cited evidence, used by the approval view. */
   evidenceDetails?: CognitionEvidenceDetail[];
+  evidenceLabels?: string[];
   status: 'pending_review' | 'applied' | 'rejected' | 'superseded';
   createdAt: string;
   resolvedAt?: string;
@@ -147,6 +155,8 @@ export interface CognitionScanState {
   lastRunId?: string;
   /** New conversations at or before this point were covered by a prior scan. */
   lastConversationAt?: string;
+  /** Conversations already checked for new-rule extraction since lastConversationAt (cid -> updatedAt). */
+  scannedCreateConversations?: Record<string, string>;
 }
 
 export interface CognitionScanStatus {

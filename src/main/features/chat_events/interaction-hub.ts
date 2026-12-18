@@ -137,9 +137,11 @@ export function requestInteraction(input: InteractionRequestInput): Promise<Inte
 export function respondInteraction(
   interactionId: string,
   payload: { decision?: unknown; answer?: unknown },
+  expectedUid?: string,
 ): boolean {
   const entry = _pending.get(interactionId);
   if (!entry) return false;
+  if (expectedUid && entry.input.uid !== expectedUid) return false;
 
   if (entry.input.kind === 'approval') {
     const decision = payload.decision === 'allowAlways' && entry.input.allowAlways !== false ? 'allowAlways'

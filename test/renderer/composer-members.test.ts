@@ -35,6 +35,10 @@ interface Harness {
   setContacts: (contacts: unknown[]) => void;
   textarea: { value: string; selectionStart: number; selectionEnd: number; setSelectionRange: (a: number, b: number) => void };
   events: any[];
+  setOwner: (owner: unknown) => void;
+  setDraftOwner: (owner: unknown) => void;
+  setDefaultOwner: (owner: unknown) => void;
+  setConversationOwner: (id: string) => void;
 }
 
 function createHarness(existingStore?: Map<string, string>): Harness {
@@ -45,6 +49,9 @@ function createHarness(existingStore?: Map<string, string>): Harness {
   let candidates: unknown[] | null = null;
   let outOfScope: unknown[] = [];
   let contacts: unknown[] = [];
+  let owner: any = null;
+  let draftOwner: any = null;
+  let defaultOwner: any = null;
   const textarea = {
     value: '',
     selectionStart: 0,
@@ -75,6 +82,9 @@ function createHarness(existingStore?: Map<string, string>): Harness {
     getComposerAgentCandidates: () => (candidates || agents),
     getComposerOutOfScopeAgents: () => outOfScope,
     getComposerContactCandidates: () => contacts,
+    getPersonalBotConversationBinding: () => owner,
+    getNewTaskAssistant: () => draftOwner,
+    getDefaultAssistantForTarget: () => defaultOwner,
     refreshExecConfigChip: () => {},
     escapeHtml: (value: unknown) => String(value == null ? '' : value),
     t: (key: string, vars?: Record<string, unknown>) => (
@@ -89,6 +99,10 @@ function createHarness(existingStore?: Map<string, string>): Harness {
     members: sandbox.window.composerMembers,
     store,
     events,
+    setOwner: (next: unknown) => { owner = next; },
+    setDraftOwner: (next: unknown) => { draftOwner = next; },
+    setDefaultOwner: (next: unknown) => { defaultOwner = next; },
+    setConversationOwner: (id: string) => { sandbox.conversations=[{conversation_id:sandbox.currentCid,personal_bot_agent_id:id}]; },
     textarea,
     setCid: (next: string) => { sandbox.currentCid = next; },
     setAgents: (next: unknown[]) => { agents = next; },
@@ -255,6 +269,40 @@ describe('成员摘要与配置来源分组（FR-002/003/007/008）', () => {
 });
 
 describe('候选列表与原型对齐（勾选态 / 分组顺序）', () => {
+  it('pins the actual owner, excludes Commander, and never persists the projected owner', () => {
+    h.setCid('conv-1');
+    h.setOwner({ agentId: 'task-a', bot: { name: '当前主助手' } });
+    const before = [...h.store.entries()];
+    const rows = h.members.memberRows('conversation', 'members');
+    expect(rows[0]).toMatchObject({ key: 'task-a', name: '当前主助手', checked: true, fixed: true, group: 'owner' });
+    expect(rows.filter((row: any) => row.key === 'task-a')).toHaveLength(1);
+    expect(rows.some((row: any) => row.key === 'commander')).toBe(false);
+    expect(h.members.getMembers('conversation')).toEqual([]);
+    expect([...h.store.entries()]).toEqual(before);
+  });
+
+  it('keeps the owner projected once across scope exclusions and retained collaborators', () => {
+    h.setCid('conv-1');
+    h.setOwner({ agentId: 'task-a', bot: { name: '当前主助手' } });
+    h.setCandidates([]); h.setOutOfScope([AGENTS[2]]);
+    h.members.setMembers('conversation', [{ kind: 'agent', id: 'task-a', name: '旧名称' }, { kind: 'agent', id: 'removed', name: '历史协作者' }]);
+    const rows = h.members.memberRows('conversation', 'members');
+    expect(rows.filter((row: any) => row.key === 'task-a')).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ name: '当前主助手', fixed: true });
+    expect(rows.find((row: any) => row.key === 'removed')).toMatchObject({ retained: true, checked: true });
+  });
+
+  it('allows mentioning the owner without making its members row removable, and isolates other targets', () => {
+    h.setCid('conv-1');
+    h.setOwner({ agentId: 'task-a', bot: { name: '当前主助手' } });
+    const mentions = h.members.memberRows('conversation', 'mentions');
+    expect(mentions[0]).toMatchObject({ key: 'task-a', checked: false, fixed: false });
+    expect(h.members.memberRows('new-chat', 'members').some((row: any) => row.key === 'commander')).toBe(true);
+    h.setDraftOwner({ agent_id: 'task-b', name: '新会话助手' });
+    expect(h.members.memberRows('new-chat', 'members')[0]).toMatchObject({ key: 'task-b', fixed: true });
+    expect(h.members.memberRows('project', 'members').some((row: any) => row.key === 'commander')).toBe(true);
+  });
+
   it('勾选态＝真实已选：名单为空时 CogSeed 也不勾选', () => {
     const rows = h.members.memberRows('conversation', 'members');
     const commander = rows.find((r: any) => r.key === 'commander');
@@ -596,4 +644,23 @@ describe('联系人点名令牌（A2A · D-01）', () => {
     expect(ids).toEqual([]);
   });
 });
+});
+
+describe('default assistant upgrade member projection', () => {
+  it('fixes the legacy default owner without converting its dispatch identity to an agent or writing members', () => {
+    h.setCid('conv-1');
+    h.setDefaultOwner({id:'commander',kind:'commander',name:'CogSeed'});
+    const before=[...h.store.entries()];
+    expect(h.members.memberRows('conversation','members')[0]).toMatchObject({key:'commander',kind:'commander',fixed:true,checked:true,group:'owner'});
+    expect(h.members.getMembers('conversation')).toEqual([]);
+    expect(h.members.memberRows('conversation','mentions')[0]).toMatchObject({key:'commander',fixed:false});
+    expect([...h.store.entries()]).toEqual(before);
+  });
+});
+
+it('shows stored personal ownership while its host binding is loading instead of offering the default receiver',()=>{
+  h.setCid('cold-personal');h.setConversationOwner('task-a');
+  const rows=h.members.memberRows('conversation','members');
+  expect(rows[0]).toMatchObject({key:'task-a',fixed:true,checked:true});
+  expect(rows.some((row:any)=>row.key==='commander')).toBe(false);
 });

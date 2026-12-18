@@ -1,3 +1,5 @@
+import { taskLearningMetadata, normalizeTaskLearningDenyRefs } from '../cogseed_backend/types';
+import type { TaskLearningDenyRef } from '../recall/task-learning-boundary';
 /**
  * Group-chat facade — IPC layer talks only to this module.
  *
@@ -17,17 +19,20 @@ import {
   conversationMessageFile,
   conversationMessageReadFile,
 } from '../../util/project-layout';
+import { INVALID_BATCH, prepareComposerBatch, type ComposerReference } from './composer-references';
 import { readJson, readJsonl, rewriteJsonlLine, rewriteJsonlRecords, genId12, nowIso, safeId, writeJson } from '../../storage';
 import { createLogger } from '../../logger';
 import type { P3394Envelope } from '../p3394_bridge/envelope';
 import { t } from '../../i18n';
-import { logErrorRef } from '../../util/log-redact';
+import { logErrorRef, maskId } from '../../util/log-redact';
+import { isOriginalFormWaiting, sameFormValues } from './form-continuation';
 import { fileEditLock } from '../../util/locks';
+import { createReadInputProof } from '../../util/read-input-proof';
 import { cogSeedRequestFingerprint } from '../cogseed_backend/request-fingerprint';
 
 import {
   COMMANDER_ID, USER_ID, RESERVED_IDS, readMembers, readState, seedReservedActors, purgeGroupDir,
-  setCodingProjectDir, setStatus, actorSessionId, resetConversationRoutingState,
+  setCodingProjectDir, setStatus, actorSessionId, resetConversationRoutingState, addMember,
 } from './state';
 import { isPlaceholderTitle } from './conv_title';
 import {
@@ -45,7 +50,7 @@ import {
   type CollaborationSnapshot,
   type ResolveContextConflictSelectionInput,
 } from './collaboration';
-import { buildRetryResumeModelText } from './retry_resume';
+import { buildRetryResumeModelText, processHasCompletedOrStartedTool, failedTurnUncertain, unconfirmedRetry } from './retry_resume';
 import { detectSequentialIntent, shouldDeferToCommanderForOrder } from './member_scope';
 import { parseConversationSpaceMove, type ConversationSpaceMove } from './conversation-space-change';
 import type { KstarTaskLifecycleSnapshot } from '../kstar/lifecycle-adapter';
@@ -166,15 +171,6 @@ export async function runtimeStatus(
   if (!safeId(cid)) return { processing: false, processing_since: null, in_flight: [], active_turns: [], backend_active: false, waiting_approval: false };
   try {
     const state = await readState(userId, cid, projectIdHint);
-    // Commander-centric KStar: recover legacy pending projection dispatch
-    // states (forecasting / world_model_failed / ready_to_dispatch) exactly
-    // once into the same Commander session. waiting_confirmation is left for
-    // the user card; the service is idempotent and never launches a runner.
-    if (state.pending_projection_dispatch) {
-      void import('../kstar/projection-decision-service')
-        .then((module) => module.recoverLegacyPendingProjectionDispatch(userId, cid))
-        .catch((err) => log.warn(`kstar legacy pending recovery failed user=${userId} cid=${cid}: ${(err as Error).message}`));
-    }
     const runtime = runtimeSnapshot(userId, cid);
     const diskInFlight = Array.isArray(state.in_flight)
       ? state.in_flight.filter(Boolean)
@@ -293,7 +289,7 @@ export const subscribeBus = subscribe;
 
 import type { ChatUseSelection, ChatMessageReference, GroupMessage } from './visibility';
 import {
-  type ChatFormPayload, encodeSubmission, buildMention,
+  type ChatFormPayload, encodeSubmission, buildMention, decodeSubmission,
 } from './router';
 import type { MarketplaceInstallRequest } from './visibility';
 import * as marketplace from '../marketplace';
@@ -494,6 +490,13 @@ export async function sendCommanderMessage(
 }
 
 export interface SendInput {
+  exclude_from_learning?: boolean;
+  /** Host-only routine authority. IPC deliberately does not forward these. */
+  isCurrent?: () => boolean;
+  /** Original personal-thread confirmation owner supplied only by Main. */
+  personalThreadContinuation?: true;
+  groupFormTaskOwner?: import('../cogseed_backend/group-chat-task-bridge').GroupChatFormTaskOwner;
+  routineSubmission?: import('../personal_bot_routine_dispatch').RoutineSubmission;
   userId: string;
   cid: string;
   text: string;
@@ -501,6 +504,7 @@ export interface SendInput {
   attachments?: string[];
   use_selections?: ChatUseSelection[];
   references?: Array<{ source_cid: string; source_msg_id: string }>;
+  composer_references?: ComposerReference[];
   recall_projection_card?: { projectionId: string; authorization?: string; presentation?: 'sidecar' };
   /** Explicit projection receipt ownership on the final user-visible turn message. */
   projection_receipt?: { projectionId: string; authorization: string };
@@ -526,6 +530,42 @@ export interface SendInput {
   /** P3394 信封（翻译官模式）：渠道入站消息投影出的统一信封，随消息贯穿派发；
    * 不传时行为与既往完全一致。 */
   p3394_envelope?: P3394Envelope;
+}
+
+/** Shared pure submission payload/hash. The original send, the DS-T03 route
+ *  pin and contract tests must all consume this one business shape; do not
+ *  duplicate or narrow it for a new caller. */
+export type SubmitPayloadFingerprintInput = Pick<SendInput,
+  'exclude_from_learning' | 'cid' | 'text' | 'model_text' | 'attachments' | 'use_selections'
+  | 'references' | 'composer_references' | 'recipient_agent_id' | 'recipient_origin' | 'execution_config'
+  | 'member_agent_ids' | 'mention_agent_ids' | 'execution_configs'
+  | 'recall_projection_card' | 'kstar_review_card' | 'p3394_envelope' | 'routineSubmission'>;
+
+export function submitPayloadForFingerprint(input: SubmitPayloadFingerprintInput): Record<string, unknown> {
+  return {
+    ...(input.exclude_from_learning === true ? { exclude_from_learning: true } : {}),
+    cid: input.cid,
+    text: input.text,
+    model_text: input.model_text || '',
+    attachments: input.attachments || [],
+    use_selections: input.use_selections || [],
+    references: input.references || [],
+    ...(input.composer_references !== undefined ? { composer_references: input.composer_references } : {}),
+    recipient_agent_id: input.recipient_agent_id || '',
+    recipient_origin: input.recipient_origin || '',
+    execution_config: input.execution_config || null,
+    member_agent_ids: input.member_agent_ids || [],
+    mention_agent_ids: input.mention_agent_ids || [],
+    execution_configs: input.execution_configs || null,
+    recall_projection_card: input.recall_projection_card || null,
+    kstar_review_card: input.kstar_review_card || null,
+    p3394_envelope: input.p3394_envelope || null,
+    ...(input.routineSubmission ? { routineSubmission: input.routineSubmission } : {}),
+  };
+}
+
+export function submitPayloadFingerprint(input: SubmitPayloadFingerprintInput): string {
+  return cogSeedRequestFingerprint('submit', submitPayloadForFingerprint(input));
 }
 
 type ValidatedUserRoute = NonNullable<Parameters<typeof enqueue>[0]['userRoute']>;
@@ -1084,6 +1124,9 @@ export interface SubmitClaim {
   recipient_ids: string[];
   dispatch_turn_ids: Record<string, string>;
   conversation_space_move?: true;
+  task_learning_deny?: true;
+  task_learning_deny_refs?: TaskLearningDenyRef[];
+  task_learning_unresolved?: true;
 }
 
 type SubmitPersistenceHooks = {
@@ -1098,13 +1141,14 @@ export function _setSubmitPersistenceHooksForTest(hooks: SubmitPersistenceHooks 
   _submitPersistenceHooksForTest = hooks;
 }
 
-function _submitClaimFile(userId: string, cid: string, requestId: string): string {
-  return path.join(conversationLayout(userId, cid).groupDir, 'submit-claims', `${requestId}.json`);
+function _submitClaimFile(userId: string, cid: string, requestId: string, projectHint?: string | null): string {
+  return path.join(conversationLayout(userId, cid, projectHint).groupDir, 'submit-claims', `${requestId}.json`);
 }
 
 export function _normSubmitClaim(raw: unknown, requestId: string): SubmitClaim | null {
   if (!raw || typeof raw !== 'object') return null;
   const r = raw as Partial<SubmitClaim>;
+  if (r.task_learning_deny !== undefined && r.task_learning_deny !== true) return null;
   if (r.version !== 1 || r.request_id !== requestId) return null;
   if (r.state !== 'preparing' && r.state !== 'message_persisted' && r.state !== 'accepted') return null;
   if (typeof r.updated_at !== 'string' || !Number.isFinite(Date.parse(r.updated_at))) return null;
@@ -1128,6 +1172,8 @@ export function _normSubmitClaim(raw: unknown, requestId: string): SubmitClaim |
     message_id: r.message_id,
     recipient_ids: Array.from(new Set(r.recipient_ids)),
     dispatch_turn_ids: dispatchTurnIds,
+    ...(r.task_learning_deny === true ? {task_learning_deny:true as const} : {}),
+    ...taskLearningMetadata(r),
     ...(r.conversation_space_move === true ? { conversation_space_move: true as const } : {}),
   };
 }
@@ -1145,10 +1191,11 @@ export async function _writeSubmitClaim(
   cid: string,
   requestId: string,
   claim: SubmitClaim,
+  isCurrent?: () => boolean,
 ): Promise<void> {
   const file = _submitClaimFile(userId, cid, requestId);
   await _submitPersistenceHooksForTest?.beforeClaimWrite?.();
-  await writeJson(file, claim);
+  await writeJson(file, claim, isCurrent);
 }
 
 export async function _clearSubmitClaim(userId: string, cid: string, requestId: string): Promise<void> {
@@ -1185,16 +1232,51 @@ function _stableSubmitId(
   return `${prefix}${cogSeedRequestFingerprint(kind, input).slice(0, 24)}`;
 }
 
-async function _readSubmitClaimStrict(
-  userId: string,
-  cid: string,
-  requestId: string,
-): Promise<SubmitClaim | null> {
-  const file = _submitClaimFile(userId, cid, requestId);
+/** Select the host owner scope. Only the general submit operation retains
+ * the legacy no-metadata path; source/evidence readers must have an owner. */
+async function _resolveSubmitClaimReadFile(
+  userId: string, cid: string, requestId: string, allowMissingOwner: boolean,
+): Promise<string> {
+  if (!safeId(requestId)) throw new Error('invalid submit request id');
+  const { getConversation, readCogSeedConversationDeliveryBinding } = await import('../chats');
+  const conversation = await getConversation(userId, cid);
+  if (!conversation) {
+    if (allowMissingOwner) {
+      // getConversation filters tombstones. Check the original durable owner
+      // before retaining legacy semantics; an active/deleted owner is never
+      // treated as missing, and rejected owner reads propagate unchanged.
+      const binding = await readCogSeedConversationDeliveryBinding(userId, cid);
+      if (binding.state === 'missing') return _submitClaimFile(userId, cid, requestId);
+    }
+    throw new Error('submit claim conversation unavailable');
+  }
+  if (conversation.deleted_at) throw new Error('submit claim conversation unavailable');
+  // A legacy global-path probe may cache null for this cid. A known owner
+  // always pins its persisted project/global scope instead of that hint.
+  const projectHint = conversation.project_id ?? null;
+  if (projectHint !== null && !safeId(projectHint)) throw new Error('invalid submit claim project scope');
+  return _submitClaimFile(userId, cid, requestId, projectHint);
+}
+
+async function _readSubmitClaimFileStrict(file: string, requestId: string): Promise<SubmitClaim | null> {
   const raw = await readJson<unknown>(file);
   const claim = _normSubmitClaim(raw, requestId);
   if (fs.existsSync(file) && !claim) throw new Error('invalid durable submit claim');
   return claim;
+}
+
+/** Source/evidence read: a generic submit receipt is not conversation authority. */
+export async function _readSubmitClaimStrict(
+  userId: string,
+  cid: string,
+  requestId: string,
+): Promise<SubmitClaim | null> {
+  return _readSubmitClaimFileStrict(await _resolveSubmitClaimReadFile(userId, cid, requestId, false), requestId);
+}
+
+/** Compatibility is private to the original send/idempotency operation. */
+async function _readSubmitClaimForSubmit(userId: string, cid: string, requestId: string): Promise<SubmitClaim | null> {
+  return _readSubmitClaimFileStrict(await _resolveSubmitClaimReadFile(userId, cid, requestId, true), requestId);
 }
 
 async function _recoverPersistedSubmit(
@@ -1202,7 +1284,17 @@ async function _recoverPersistedSubmit(
   cid: string,
   claim: SubmitClaim,
   msg: GroupMessage,
+  continuation?: Pick<SendInput, 'isCurrent' | 'groupFormTaskOwner'>,
 ): Promise<void> {
+  if (decodeSubmission(msg.text)) {
+    const source=(await readJsonl<GroupMessage>(mainJsonlFile(userId,cid),100_000)).find(m=>m.native_form_owner && m.form?.submit_request_id===claim.request_id);
+    if(source){
+      await (await import('../cogseed_backend/direct-native-form')).resumeDirectFormMessage(
+        userId,cid,source,msg,undefined,continuation?.isCurrent);
+      return;
+    }
+  }
+  if (await (await import('./bus')).recoverNativeFormResult(userId,cid,claim.run_id,claim.request_id)) return;
   const conversationSpaceMove = claim.conversation_space_move ? parseConversationSpaceMove(msg.text) : undefined;
   for (const recipientId of msg.to) {
     if (recipientId === USER_ID) continue;
@@ -1215,6 +1307,7 @@ async function _recoverPersistedSubmit(
       actionRequestId: claim.request_id,
       recipientId,
       turnId,
+      ...continuation,
       ...(recipientId === COMMANDER_ID && conversationSpaceMove ? { conversationSpaceMove } : {}),
     });
   }
@@ -1222,6 +1315,10 @@ async function _recoverPersistedSubmit(
 
 /** 提交被接受时建立协作运行（设计 §4.1）：成员/点名/配置在此冻结。 */
 async function _startRunForSubmit(params: {
+  taskLearningDenyRefs?: TaskLearningDenyRef[];
+  routineSubmission?: import('./run_store').RoutineSubmissionOrigin;
+  personalBotOwnerId?: string;
+  personalBotRoot?: boolean;
   userId: string;
   cid: string;
   text: string;
@@ -1260,6 +1357,10 @@ async function _startRunForSubmit(params: {
     }
   })();
   const record = await createRun({
+    ...(params.taskLearningDenyRefs ? {taskLearningDenyRefs:params.taskLearningDenyRefs} : {}),
+    ...(params.routineSubmission ? {routineSubmission:params.routineSubmission} : {}),
+    ...(params.personalBotOwnerId ? { personalBotOwnerId: params.personalBotOwnerId } : {}),
+    ...(params.personalBotRoot ? { personalBotRoot: true } : {}),
     uid: params.userId,
     cid: params.cid,
     ...(params.runId ? { runId: params.runId } : {}),
@@ -1276,8 +1377,76 @@ async function _startRunForSubmit(params: {
   return record ? record.run_id : null;
 }
 
-export async function send(
+async function _admitPersonalSelection(
+  userId: string, cid: string,
+  selection: import('../personal_bot_collaboration').PersonalBotCollaboration,
+  enroll: boolean,
+): Promise<void> {
+  const account = (await import('../../model/core-agent/session-store')).captureSessionAccountGuard(userId);
+  const policy = await import('../personal_bot_collaboration');
+  const { capturePersonalBotConversationScopeProof } = await import('../chats');
+  const inputs = capturePersonalBotConversationScopeProof(userId, cid, selection.ownerId);
+  const membersFile = conversationLayout(userId, cid).membersFile;
+  // Membership is this fresh selection's output. Scope uses the same selected
+  // CID semantic authority proof as strict access; each roster write retains
+  // its own pre-write byte fence against concurrent removal/replacement.
+  const proof = { ...inputs, file(file: string) { if (file !== membersFile) inputs.file(file); } };
+  const current = await policy.resolvePersonalBotCollaboration(userId, cid, selection.ownerId,
+    selection.memberIds, selection.requiredIds, proof);
+  if (!current || JSON.stringify(current) !== JSON.stringify(selection)) throw new Error('personal collaboration selection changed');
+  const authority = () => { account(); inputs.assertCurrent(); return true; };
+  authority();
+  if (enroll) {
+    for (const id of selection.memberIds) {
+      const agent = await (await import('../agents')).getAgentForChatDispatch(userId, id, proof);
+      authority();
+      if (!agent) throw new Error('personal collaboration member unavailable');
+      const roster = createReadInputProof(); roster.file(membersFile);
+      await addMember(userId, cid, { kind: 'agent', id, ...(agent.name ? { name: agent.name } : {}) }, undefined,
+        () => { authority(); roster.assertCurrent(); return true; });
+    }
+  }
+  const members = await readMembers(userId, cid);
+  authority();
+  if (selection.memberIds.some(id => !members.actors.some(actor => actor.kind === 'agent' && actor.id === id))) {
+    throw new Error('personal collaboration member unavailable');
+  }
+}
+
+/** Only this owning user-submit entry may enroll a fresh personal selection.
+ * Historical edits, forms, recovery and retries retain current roster authority. */
+export async function send(input: SendInput) {
+  return _send(input, true);
+}
+
+/** Title writes only run after the original accepted receipt is durable.
+ * Check the placeholder/manual title under the conversation write queue. */
+async function titleAcceptedConversation(userId: string, cid: string, text: string, assertAccount: () => void): Promise<void> {
+  try {
+    assertAccount();
+    const isCurrent = () => { assertAccount(); return true; };
+    const { autoTitle, updateConversationAtomic } = await import('../chats');
+    const title = autoTitle(text);
+    const updated = await updateConversationAtomic(userId, cid, current =>
+      !current.title_manually_set && isPlaceholderTitle(current.title) ? { title } : null,
+    undefined, isCurrent);
+    if (!updated) return;
+    assertAccount();
+    const { generateConversationTitle } = await import('../conversation-title');
+    assertAccount();
+    const generated = await generateConversationTitle(userId, cid, text);
+    if (!generated || generated === title) return;
+    await updateConversationAtomic(userId, cid, current =>
+      !current.title_manually_set && current.title === title ? { title: generated } : null,
+    updated.project_id ?? null, isCurrent);
+  } catch (err) {
+    log.warn('accepted conversation title update failed', { cid: maskId(cid), error: logErrorRef(err) });
+  }
+}
+
+async function _send(
   input: SendInput,
+  allowFreshMemberAdmission: boolean,
 ): Promise<{
   ok: boolean;
   accepted?: true;
@@ -1287,54 +1456,191 @@ export async function send(
   error?: string;
 }> {
   const { userId, cid, text, model_text, attachments, use_selections, references, recall_projection_card, kstar_review_card, p3394_envelope } = input;
+  if (input.exclude_from_learning !== undefined && typeof input.exclude_from_learning !== 'boolean') return {ok:false,error:'invalid task learning choice'};
   if (!safeId(cid)) return { ok: false, error: 'invalid cid' };
   if (!text || !text.trim()) return { ok: false, error: 'empty message' };
-  const submitRequestId = input.submit_request_id || `submit_${genId12()}`;
+  const assertTitleAccount = (await import('../../model/core-agent/session-store')).captureSessionAccountGuard(userId);
+  let confirmedFormSource: GroupMessage | undefined;
+  let formRequestId: string | undefined;
+  let unboundReservedFormKey = false;
+  const decodedForm = decodeSubmission(text);
+  // form_* belongs to a persisted host confirmation, even when the incoming
+  // body has no submission tag. Never let unrelated input claim that identity
+  // first (including a guessed future form key before confirmation).
+  const reservedFormKey = input.submit_request_id?.startsWith('form_') === true;
+  if (decodedForm || reservedFormKey) {
+    const rows = await readJsonl<GroupMessage>(mainJsonlFile(userId, cid), 100_000);
+    const reservedSource = reservedFormKey ? rows.find(row => !row.deleted_at && !row.dispatch
+      && row.from === row.form?.agent_id && row.form?.submitted === true
+      && row.form.submit_request_id === input.submit_request_id && row.form.submission_text) : undefined;
+    unboundReservedFormKey = reservedFormKey && !reservedSource;
+    const source = reservedSource || (decodedForm ? rows.find(row => !row.deleted_at && row.from === decodedForm.agent_id
+      && row.form?.form_id === decodedForm.form_id && row.form.agent_id === decodedForm.agent_id) : undefined);
+    if (source?.native_form_owner && !source.form?.submitted) return {ok:false,error:'native form is not confirmed'};
+    if (source?.form?.submit_request_id && source.form.submission_text) {
+      if (!decodedForm || decodedForm.form_id !== source.form.form_id || decodedForm.agent_id !== source.form.agent_id
+        || !source.form.submitted || source.form.submission_text !== text
+        || !sameFormValues(source.form.values, decodedForm.values)
+        || input.submit_request_id && input.submit_request_id !== source.form.submit_request_id) {
+        return { ok: false, error: 'confirmed form submission conflict' };
+      }
+      const fileNames = source.form.fields.filter(field => field.type === 'file').flatMap(field => {
+        const value = source.form!.values?.[field.id];
+        return Array.isArray(value) ? value.filter(item => typeof item === 'string' && item)
+          : typeof value === 'string' && value ? [value] : [];
+      });
+      if (model_text || input.recipient_agent_id !== source.form.agent_id
+        || !sameFormValues(attachments || [], Array.from(new Set(fileNames)))
+        || references?.length || use_selections?.length || recall_projection_card || kstar_review_card || p3394_envelope) {
+        return { ok: false, error: 'confirmed form submission conflict' };
+      }
+      confirmedFormSource = source;
+      formRequestId = source.form.submit_request_id;
+    }
+  }
+  const submitRequestId = formRequestId || input.submit_request_id || `submit_${genId12()}`;
   if (!safeId(submitRequestId)) return { ok: false, error: 'invalid submit request id' };
+  let directFormFence: (()=>boolean) | undefined;
+  let routineFence: (() => boolean) | undefined;
+  let routineOrigin: import('./run_store').RoutineSubmissionOrigin | undefined;
+  let nativeAccepted = false;
+  let routineAccount: (() => void) | undefined;
+  const assertCurrent = () => {
+    if(nativeAccepted){
+      routineAccount?.();
+      if (input.personalThreadContinuation && input.isCurrent && !input.isCurrent()) throw new Error('form continuation authority changed');
+      return true;
+    }
+    if (input.isCurrent && !input.isCurrent()) throw new Error('routine authority changed');
+    if (routineFence && !routineFence()) throw new Error('routine authority changed');
+    if (directFormFence && !directFormFence()) throw new Error('native form authority changed');
+    return true;
+  };
+  const writeClaim = (claim: SubmitClaim) => _writeSubmitClaim(userId, cid, submitRequestId, claim,
+    input.isCurrent ? assertCurrent : undefined);
+  const refreshRoutineFence = async () => {
+    if (input.routineSubmission) {
+      if (!input.isCurrent || input.recipient_agent_id || input.recipient_origin || input.member_agent_ids?.length
+        || input.mention_agent_ids?.length || input.references?.length || input.model_text || input.execution_config
+        || input.execution_configs || input.use_selections?.length || decodedForm || reservedFormKey
+        || recall_projection_card || kstar_review_card || p3394_envelope)
+        throw new Error('routine submission route conflict');
+      routineAccount ||= (await import('../../model/core-agent/session-store')).captureSessionAccountGuard(userId);
+      const captured = await (await import('../personal_bot_routine_dispatch')).capturePersonalBotRoutineSubmission(
+        userId,cid,submitRequestId,text,input.routineSubmission);
+      routineFence=captured.isCurrent;routineOrigin=captured.origin;
+    }
+    assertCurrent();
+  };
   const acceptanceReceipt = {
     accepted: true as const,
     cid,
     submit_request_id: submitRequestId,
   };
-  const payloadHash = cogSeedRequestFingerprint('submit', {
-    cid,
-    text,
-    model_text: model_text || '',
-    attachments: attachments || [],
-    use_selections: use_selections || [],
-    references: references || [],
-    recipient_agent_id: input.recipient_agent_id || '',
-    recipient_origin: input.recipient_origin || '',
-    execution_config: input.execution_config || null,
-    member_agent_ids: input.member_agent_ids || [],
-    mention_agent_ids: input.mention_agent_ids || [],
-    execution_configs: input.execution_configs || null,
-    recall_projection_card: recall_projection_card || null,
-    kstar_review_card: kstar_review_card || null,
-    p3394_envelope: p3394_envelope || null,
-  });
+  const payloadHash = submitPayloadFingerprint(input);
   const identity = { uid: userId, cid, request_id: submitRequestId };
   const lockFile = _submitConversationLockFile(userId, cid);
   try {
     const accepted = await fileEditLock(lockFile).runExclusive(async () => {
-      const claim = await _readSubmitClaimStrict(userId, cid, submitRequestId);
+      const claim = await _readSubmitClaimForSubmit(userId, cid, submitRequestId);
+      if(input.routineSubmission && claim){
+        if(claim.payload_hash!==payloadHash)return {ok:false as const,error:'submit request ID payload conflict'};
+        if(claim.state!=='accepted')return {ok:false as const,error:'routine submission awaiting reconciliation'};
+        const valid=await (await import('../personal_bot_routine_dispatch')).validatePersonalBotRoutineReplay(userId,cid,submitRequestId,text,input.routineSubmission);
+        const original=await _loadClaimedMessage(userId,cid,claim.message_id);
+        return valid&&original?{ok:true as const,msg:original}:{ok:false as const,error:'routine receipt unavailable'};
+      }
+      await refreshRoutineFence();
+      // Old accepted non-form form_* identities remain read-only receipts.
+      // An unbound/future identity may never create or recover executable work.
+      if (unboundReservedFormKey && claim?.state !== 'accepted') {
+        return { ok: false as const, error: 'reserved form submit request id has no confirmed intent' };
+      }
       if (!claim) return null;
       if (claim.payload_hash !== payloadHash) {
         return { ok: false as const, error: 'submit request ID payload conflict' };
       }
-      if (claim.state !== 'accepted') return null;
       const original = await _loadClaimedMessage(userId, cid, claim.message_id);
+      assertCurrent();
+      if (input.routineSubmission) return claim.state === 'accepted' && original
+        ? {ok:true as const,msg:original} : {ok:false as const,error:'routine submission awaiting reconciliation'};
+      if (claim.state !== 'accepted') {
+        // A form continuation may finish before a crashed submit claim is
+        // acknowledged. Recover its already-authorized durable message before
+        // the live waiting-form check (the successful reply cleared that wait).
+        if (!original || (!original.member_snapshot?.personal_bot_owner_id && !formRequestId) || original.run_id !== claim.run_id
+          || !decodeSubmission(original.text)) return null;
+        const run = await (await import('./run_store')).readRun(userId, cid, claim.run_id);
+        if (!run || run.status === 'stopped' || run.actors.some(actor => original.to.includes(actor.agent_id)
+          && (actor.terminal === 'stopped' || actor.terminal === 'removed'))) {
+          return { ok: false as const, error: 'form continuation is no longer waiting' };
+        }
+        await _recoverPersistedSubmit(userId, cid, claim, original, input.personalThreadContinuation
+          ? { isCurrent: assertCurrent, groupFormTaskOwner: input.groupFormTaskOwner } : undefined);
+        await writeClaim({ ...claim, state: 'accepted',
+          recipient_ids: original.to.slice(), updated_at: nowIso() });
+      }
+      if (original && decodeSubmission(original.text)) {
+        await (await import('./bus')).recoverNativeFormResult(userId,cid,claim.run_id,claim.request_id);
+      }
       return { ok: true as const, ...(original ? { msg: original } : {}) };
     });
     if (accepted) return accepted.ok ? { ...accepted, ...acceptanceReceipt } : accepted;
   } catch (err) {
     return { ok: false, error: (err as Error).message };
   }
-  let userRoute: ValidatedUserRoute | null = null;
+  let directForm: Awaited<ReturnType<typeof import('../cogseed_backend/direct-native-form').resolveDirectNativeForm>> = null;
+  if (confirmedFormSource?.native_form_owner) {
+    try {
+      directForm = await (await import('../cogseed_backend/direct-native-form')).resolveDirectNativeForm(userId,cid,confirmedFormSource);
+      directFormFence = directForm?.isCurrent;
+      routineAccount = (await import('../../model/core-agent/session-store')).captureSessionAccountGuard(userId);
+    } catch(error) {return {ok:false,error:(error as Error).message};}
+  }
+  if (confirmedFormSource?.run_id) {
+    const run = await (await import('./run_store')).readRun(userId, cid, confirmedFormSource.run_id);
+    if (!run || run.status === 'stopped' || run.input_snapshot.personal_bot_owner_id
+      && !await isOriginalFormWaiting(userId, cid, confirmedFormSource)) {
+      return { ok: false, error: 'form continuation is no longer waiting' };
+    }
+  }
+  // Personal recipient identity comes from the host binding. New interactive
+  // work uses the bound-agent bus root; existing native waits/forms keep their
+  // original executor and cannot be redirected by a structured recipient.
+  let personalBotRoute: { agentId: string } | null = null;
+  let personalCollaboration: import('../personal_bot_collaboration').PersonalBotCollaboration | null = null;
+  let personalFormContinuation: Awaited<ReturnType<typeof import('../personal_bot_collaboration').resolvePersonalBotFormContinuation>> = null;
   try {
-    userRoute = await _validateUserRoute(userId, cid, input.recipient_agent_id, input.recipient_origin);
+    personalBotRoute = await (await import('../personal_bot')).resolvePersonalBotSendRoute(userId, cid);
   } catch (err) {
-    return { ok: false, error: (err as Error).message || 'invalid recipient route' };
+    return { ok: false, error: (err as Error).message || 'personal bot route unavailable' };
+  }
+  if (directForm && confirmedFormSource?.form) personalFormContinuation={run:directForm.run,actorId:directForm.actorId,formId:confirmedFormSource.form.form_id};
+  if (personalBotRoute) {
+    const requested = typeof input.recipient_agent_id === 'string' ? input.recipient_agent_id.trim() : '';
+    if (requested && !directForm) {
+      try {
+        personalFormContinuation = await (await import('../personal_bot_collaboration')).resolvePersonalBotFormContinuation(
+          userId, cid, personalBotRoute.agentId, requested, text,
+        );
+      } catch (error) { return { ok: false, error: (error as Error).message }; }
+    }
+    if (requested && requested !== personalBotRoute.agentId && !personalFormContinuation) {
+      return { ok: false, error: 'personal bot conversation recipient mismatch' };
+    }
+  }
+  if (input.personalThreadContinuation && (!input.isCurrent || !personalFormContinuation
+    || input.groupFormTaskOwner && (directForm || confirmedFormSource?.id !== input.groupFormTaskOwner.formMessageId
+      || confirmedFormSource?.turn_id !== input.groupFormTaskOwner.formTurnId))) {
+    return { ok: false, error: 'original thread form continuation unavailable' };
+  }
+  let userRoute: ValidatedUserRoute | null = null;
+  if (!personalBotRoute) {
+    try {
+      userRoute = await _validateUserRoute(userId, cid, input.recipient_agent_id, input.recipient_origin);
+    } catch (err) {
+      return { ok: false, error: (err as Error).message || 'invalid recipient route' };
+    }
   }
   // Execution selection is renderer-advisory until member identity and
   // server-owned source capabilities have both been classified below.
@@ -1352,14 +1658,32 @@ export async function send(
     mentionIds = await _validateAgentIdList(userId, input.mention_agent_ids, 'mention_agent_ids', {
       preserveCommander: true,
     });
+    if (confirmedFormSource && (memberIds.length || mentionIds.length || input.execution_config || input.execution_configs)) throw new Error('form continuation cannot change frozen scope');
     if (mentionIds.length && userRoute) throw new Error('mention route conflicts with recipient route');
-    if ((!userRoute || userRoute.agentId === COMMANDER_ID) && !memberIds.length
+    if (personalBotRoute) {
+      if (personalFormContinuation && (memberIds.length || mentionIds.length)) throw new Error('form continuation cannot change collaboration members');
+      // Continue an already-live native owner in its original executor. Routine
+      // admission likewise retains its existing native fresh-root/fence path.
+      let nativeContinuation = false;
+      if (!personalFormContinuation && !input.routineSubmission && !memberIds.length && !mentionIds.length) {
+        const tasks = await import('../cogseed_backend/task-store');
+        const prior = await tasks.readLatestCogSeedTaskForAgent(userId, cid, personalBotRoute.agentId);
+        nativeContinuation = !!prior && !prior.parentTaskId && tasks.isRuntimeOwnedCogSeedTask(prior)
+          && ['created', 'queued', 'running', 'waiting_user', 'recoverable'].includes(prior.status);
+      }
+      if (!personalFormContinuation && !input.routineSubmission && !nativeContinuation) personalCollaboration = await (await import('../personal_bot_collaboration')).resolvePersonalBotCollaboration(
+        userId, cid, personalBotRoute.agentId, memberIds, mentionIds,
+      );
+    }
+    if (!personalCollaboration && (!userRoute || userRoute.agentId === COMMANDER_ID) && !memberIds.length
       && mentionIds.every(id => id === COMMANDER_ID)
       && !attachments?.length && !references?.length && !use_selections?.length
       && !model_text && !p3394_envelope && !recall_projection_card && !kstar_review_card) {
       conversationSpaceMove = parseConversationSpaceMove(text);
     }
-    if (!conversationSpaceMove && !userRoute && !memberIds.length && !mentionIds.length) {
+    // 个人 Bot 会话不解析隐含楼层收件人：那会附加 forceTo，使首轮失去
+    // "隐含楼层"语义而改走 Group Chat 执行器。楼层已在主进程写好。
+    if (!personalBotRoute && !conversationSpaceMove && !userRoute && !memberIds.length && !mentionIds.length) {
       const activeRecipient = (await readState(userId, cid)).active_recipient || '';
       if (safeId(activeRecipient) && activeRecipient !== USER_ID) {
         const validated = await _validateAgentIdList(
@@ -1373,6 +1697,7 @@ export async function send(
     }
     // 外接实例名单：派发时用来源判定，避免内部配置串到外接（FR-007）。
     const selectedAgentIds = Array.from(new Set([
+      ...(personalCollaboration?.memberIds || []),
       ...memberIds,
       ...mentionIds,
       ...(userRoute ? [userRoute.agentId] : []),
@@ -1403,51 +1728,21 @@ export async function send(
   } catch (err) {
     return { ok: false, error: (err as Error).message || 'invalid member selection' };
   }
+  const batch = input.composer_references;
+  if (batch !== undefined && (!batch || !input.isCurrent || !input.submit_request_id || conversationSpaceMove
+    || references?.length || model_text || input.routineSubmission || input.personalThreadContinuation
+    || decodedForm || reservedFormKey || recall_projection_card || kstar_review_card || p3394_envelope)) {
+    return { ok: false, error: INVALID_BATCH };
+  }
   const moveOnly = !!conversationSpaceMove && !conversationSpaceMove.followUp;
   const taskText = conversationSpaceMove?.followUp ?? text;
   await seedReservedActors(userId, cid);
-  // Auto-title: the first real user message in a fresh / unnamed
-  // conversation overwrites the placeholder title so the sidebar item
-  // becomes scannable. Lazy-imported to avoid a chats↔group_chat circular.
-  try {
-    const chats = await import('../chats');
-    const conv = await chats.getConversation(userId, cid);
-    if (!moveOnly && conv && !conv.title_manually_set && isPlaceholderTitle(conv.title)) {
-      const mechanicalTitle = chats.autoTitle(taskText);
-      await chats.updateConversation(
-        userId,
-        cid,
-        { title: mechanicalTitle },
-        conv.project_id || null,
-      );
-      // 机械标题先上（即时、离线可用）；再异步请模型生成一个概括性标题覆盖。
-      // 应用前重新检查：期间用户手动改过（title_manually_set）或标题已被别的
-      // 路径改写（≠ mechanicalTitle）就不再动——模型慢也不许覆盖新状态。
-      if (typeof text === 'string' && text.trim()) {
-        const sourceText = taskText;
-        void (async () => {
-          try {
-            const { generateConversationTitle } = await import('../conversation-title');
-            const generated = await generateConversationTitle(userId, cid, sourceText);
-            if (!generated || generated === mechanicalTitle) return;
-            const latest = await chats.getConversation(userId, cid);
-            if (!latest || latest.title_manually_set || latest.title !== mechanicalTitle) return;
-            await chats.updateConversation(userId, cid, { title: generated }, latest.project_id || null);
-          } catch (err) {
-            log.warn(`model auto-title failed user=${userId} cid=${cid}: ${(err as Error).message}`);
-          }
-        })();
-      }
-    }
-  } catch (err) {
-    log.warn(`auto-title failed user=${userId} cid=${cid}: ${(err as Error).message}`);
-  }
   // 空间任务引用合并（标准 composer @ 产物/资产 → task_references）：所有发送路径
   // （conversations.sendStream / groupChat.send IPC）都汇聚到这里，引用才能真正随消息发出。
   // 顺序意图 + 多点名：交给协调者编排（决策 A）——直接并行派发会让"先…再…"没有任何
   // 依赖可依，强约束（设计 §4.4）也就无从校验。
   const requiresSequential = detectSequentialIntent(taskText);
-  const deferToCommander = shouldDeferToCommanderForOrder({
+  const deferToCommander = !personalCollaboration && shouldDeferToCommanderForOrder({
     requiresSequential,
     mentionIds,
   });
@@ -1458,14 +1753,16 @@ export async function send(
     // text without adding inferred references from the previous space.
     merged = conversationSpaceMove
       ? { refs: undefined, modelText: conversationSpaceMove.followUp, assetRefs: [] }
-      : await _mergeTaskReferences(userId, cid, text, references, model_text);
+      : batch ? { refs: undefined, modelText: undefined, assetRefs: [] }
+        : await _mergeTaskReferences(userId, cid, text, references, model_text);
     resolvedReferences = await _resolveMessageReferences(userId, merged.refs);
   } catch (err) {
     return { ok: false, error: (err as Error).message || 'invalid submission references' };
   }
-  const deterministicRunId = _stableSubmitId('run_', identity);
+  const deterministicRunId = personalFormContinuation?.run.run_id || _stableSubmitId('run_', identity);
   const deterministicMessageId = _stableSubmitId('msg_', identity);
   const runMentionIds = Array.from(new Set([
+    ...(personalCollaboration ? personalCollaboration.requiredIds : []),
     ...mentionIds,
     ...(userRoute && userRoute.agentId !== COMMANDER_ID ? [userRoute.agentId] : []),
     ...(implicitActiveRecipient && implicitActiveRecipient !== COMMANDER_ID
@@ -1478,6 +1775,10 @@ export async function send(
     ...runMentionIds,
     ...(userRoute ? [userRoute.agentId] : []),
     ...(implicitActiveRecipient ? [implicitActiveRecipient] : []),
+    // 个人 Bot 会话不生成结构化路由，收件人来自楼层；但稳定的派发 turn id 必须
+    // 覆盖真正的收件人，否则 enqueue 会以「turn id 未覆盖所有可执行收件人」拒绝。
+    ...(personalBotRoute ? [personalBotRoute.agentId] : []),
+    ...(personalFormContinuation ? [personalFormContinuation.actorId] : []),
   ]));
   const deterministicTurnIds = Object.fromEntries(candidateRecipients.map((recipientId) => [
     recipientId,
@@ -1485,9 +1786,26 @@ export async function send(
   ]));
   try {
     const result = await fileEditLock(lockFile).runExclusive(async () => {
-      let claim = await _readSubmitClaimStrict(userId, cid, submitRequestId);
+      let claim = await _readSubmitClaimForSubmit(userId, cid, submitRequestId);
       if (claim && claim.payload_hash !== payloadHash) {
         return { ok: false, error: 'submit request ID payload conflict' };
+      }
+      if (input.routineSubmission && claim) {
+        if(claim.state!=='accepted')return {ok:false,error:'routine submission awaiting reconciliation'};
+        const valid=await (await import('../personal_bot_routine_dispatch')).validatePersonalBotRoutineReplay(userId,cid,submitRequestId,text,input.routineSubmission);
+        const original = await _loadClaimedMessage(userId,cid,claim.message_id);
+        return valid&&original ? {ok:true,msg:original} : {ok:false,error:'routine receipt unavailable'};
+      }
+      await refreshRoutineFence();
+      const freshClaim = !claim;
+      let composer: Awaited<ReturnType<typeof prepareComposerBatch>> | undefined;
+      if (batch && !claim) {
+        try {
+          composer = await prepareComposerBatch(userId, { cid, requestId: submitRequestId, items: batch,
+            runId: deterministicRunId, messageId: deterministicMessageId, isCurrent: assertCurrent });
+        } catch {
+          return { ok: false, error: INVALID_BATCH };
+        }
       }
       if (!claim) {
         claim = {
@@ -1495,6 +1813,7 @@ export async function send(
           request_id: submitRequestId,
           payload_hash: payloadHash,
           state: 'preparing',
+          ...(input.exclude_from_learning === true && !confirmedFormSource ? {task_learning_deny:true as const} : {}),
           updated_at: nowIso(),
           run_id: deterministicRunId,
           message_id: deterministicMessageId,
@@ -1502,29 +1821,80 @@ export async function send(
           dispatch_turn_ids: deterministicTurnIds,
           ...(conversationSpaceMove ? { conversation_space_move: true as const } : {}),
         };
-        await _writeSubmitClaim(userId, cid, submitRequestId, claim);
+        await writeClaim(claim);
       }
       if (claim.state === 'accepted') {
         const original = await _loadClaimedMessage(userId, cid, claim.message_id);
         return { ok: true, ...(original ? { msg: original } : {}) };
       }
 
+      // The existing submit owner is held. Register before Run/message creation;
+      // no not-yet-created Run is used to mint the first source fact.
+      if (claim.task_learning_unresolved) throw new Error('task_scope_source_unverifiable');
+      if (claim.task_learning_deny && claim.state === 'preparing') {
+        const {withPreparingTaskLearningAdmission}=await import('./task-learning-admission');
+        const {registerTaskScopeDeny}=await import('../recall/source-control');
+        const {cognitionMessageSourceRef}=await import('../recall/source-locator');
+        const control=await withPreparingTaskLearningAdmission(userId,{conversationId:cid,submitRequestId,
+          payloadHash,ownerRunId:claim.run_id,rootMessageId:claim.message_id},cap=>registerTaskScopeDeny(userId,
+            cognitionMessageSourceRef(cid,{id:claim!.message_id,text}),cap));
+        claim={...claim,task_learning_deny_refs:[{...control.task_scope_deny!,sourceControlId:control.id}]};
+        await writeClaim(claim);
+      } else if (confirmedFormSource?.run_id && !claim.task_learning_deny_refs) {
+        const original=await(await import('./run_store')).readRun(userId,cid,confirmedFormSource.run_id);
+        const inherited=taskLearningMetadata(original?.input_snapshot);
+        if(inherited.task_learning_unresolved)throw new Error('task_scope_source_unverifiable');
+        if(inherited.task_learning_deny_refs){claim={...claim,...inherited};await writeClaim(claim);}
+      }
+
       const acceptPersisted = async (persisted: GroupMessage) => {
+        if (input.routineSubmission) return {ok:false as const,error:'routine submission awaiting reconciliation'};
         claim = {
           ...claim!,
           state: 'message_persisted',
           updated_at: nowIso(),
           recipient_ids: persisted.to.slice(),
         };
-        await _writeSubmitClaim(userId, cid, submitRequestId, claim);
-        await _recoverPersistedSubmit(userId, cid, claim, persisted);
+        await writeClaim(claim);
+        await _recoverPersistedSubmit(userId, cid, claim, persisted, input.personalThreadContinuation
+          ? { isCurrent: assertCurrent, groupFormTaskOwner: input.groupFormTaskOwner } : undefined);
         claim = { ...claim, state: 'accepted', updated_at: nowIso() };
-        await _writeSubmitClaim(userId, cid, submitRequestId, claim);
+        await writeClaim(claim);
         return { ok: true as const, msg: persisted };
       };
 
       const alreadyPersisted = await _loadClaimedMessage(userId, cid, claim.message_id);
       if (alreadyPersisted) return acceptPersisted(alreadyPersisted);
+      if (batch) {
+        composer ??= await prepareComposerBatch(userId, { cid, requestId: submitRequestId, items: batch,
+          runId: claim.run_id, messageId: claim.message_id, isCurrent: assertCurrent });
+        resolvedReferences = composer.references;
+      }
+
+      if (directForm && confirmedFormSource) {
+        directForm = await (await import('../cogseed_backend/direct-native-form')).resolveDirectNativeForm(userId,cid,confirmedFormSource,`req-followup-${claim.message_id}`);
+        directFormFence=directForm!.isCurrent;directFormFence();
+      }
+      if (personalFormContinuation) {
+        const store = await import('./run_store');
+        const current = await store.readRun(userId, cid, claim.run_id);
+        const actor = current?.actors.find(row => row.agent_id === personalFormContinuation!.actorId);
+        if (!current || !actor) throw new Error('form continuation task unavailable');
+        if (actor.terminal === 'pending') {
+          if (actor.retry_operation_id !== submitRequestId) throw new Error('form continuation already active');
+        } else {
+          if (actor.terminal !== 'blocked' || actor.reason !== 'waiting_user') throw new Error('form continuation is no longer waiting');
+          const targets = [actor.agent_id, ...current.actors.filter(row => row.terminal === 'blocked' && (row.reason === 'no_terminal'
+            || current.input_snapshot.personal_bot_root && row.agent_id === current.input_snapshot.personal_bot_owner_id && row.reason === 'waiting_user')).map(row => row.agent_id)];
+          if (!await store.prepareRunRetry(userId, cid, claim.run_id, targets, submitRequestId, undefined,
+            input.personalThreadContinuation ? assertCurrent : undefined)) throw new Error('form continuation could not resume original run');
+        }
+      }
+
+      if (personalCollaboration) {
+        await _admitPersonalSelection(userId, cid, personalCollaboration,
+          freshClaim && allowFreshMemberAdmission && !confirmedFormSource && !personalFormContinuation);
+      }
 
       // The host-only command uses the submit claim for idempotency. A turn
       // with a follow-up task also needs its ordinary collaboration ledger.
@@ -1532,17 +1902,21 @@ export async function send(
         const { readRun } = await import('./run_store');
         if (!await readRun(userId, cid, claim.run_id)) {
           await _submitPersistenceHooksForTest?.beforeRunWrite?.();
+          assertCurrent();
           const createdRunId = await _startRunForSubmit({
+            ...(claim.task_learning_deny_refs ? {taskLearningDenyRefs:normalizeTaskLearningDenyRefs(claim.task_learning_deny_refs)} : {}),
+            ...(routineOrigin ? {routineSubmission:routineOrigin} : {}),
             userId,
             cid,
             text,
-            memberIds,
+            memberIds: personalCollaboration?.memberIds || memberIds,
             mentionIds: runMentionIds,
             externalIds: memberExternalIds,
             executionConfigs,
             attachments: attachments ? [...attachments] : [],
             references: resolvedReferences,
             requiresSequential,
+            ...(personalCollaboration ? { personalBotOwnerId: personalCollaboration.ownerId, personalBotRoot: true } : {}),
             runId: claim.run_id,
           });
           if (createdRunId !== claim.run_id || !await readRun(userId, cid, claim.run_id)) {
@@ -1551,8 +1925,28 @@ export async function send(
         }
       }
 
+      if (personalCollaboration) {
+        const run = await (await import('./run_store')).readRun(userId, cid, claim.run_id);
+        if (!run || run.status !== 'running') throw new Error('personal collaboration run is not active');
+        const access = await (await import('../personal_bot_collaboration')).capturePersonalBotCollaborationAccess(
+          userId, cid, run, personalCollaboration.memberIds);
+        access();
+      }
+
+      if (personalFormContinuation && confirmedFormSource) {
+        await (await import('./form-continuation')).admitNativeFormAnswer(userId,cid,claim.run_id,confirmedFormSource,
+          submitRequestId,claim.message_id,claim.dispatch_turn_ids[personalFormContinuation.actorId],
+          input.personalThreadContinuation ? assertCurrent : undefined);
+      }
+
       try {
+        assertCurrent();
         const msg = await enqueue({
+          ...(input.isCurrent || routineFence || directForm ? {isCurrent:assertCurrent} : {}),
+          ...(input.groupFormTaskOwner ? { groupFormTaskOwner: input.groupFormTaskOwner } : {}),
+          ...(input.routineSubmission ? {requireFreshRoot:true} : {}),
+          ...(input.routineSubmission || directForm ? {onNativeAccepted:()=>{nativeAccepted=true;}} : {}),
+          ...taskLearningMetadata(claim),
           uid: userId,
           cid,
           fromActorId: USER_ID,
@@ -1569,12 +1963,14 @@ export async function send(
           ...(attachments && attachments.length ? { attachments: [...attachments] } : {}),
           ...(use_selections && use_selections.length ? { use_selections } : {}),
           ...(resolvedReferences.length ? { references: resolvedReferences } : {}),
+          ...(composer ? { authorizeComposerReferences: composer.authorize, projection_receipt: composer.receipt } : {}),
           ...(recall_projection_card ? { recall_projection_card } : {}),
           ...(kstar_review_card ? { kstar_review_card } : {}),
           ...(userRoute ? { userRoute, forceTo: [userRoute.agentId] } : {}),
           ...(mentionIds.length && !deferToCommander ? { forceTo: mentionIds } : {}),
           ...(implicitActiveRecipient ? { forceTo: [implicitActiveRecipient] } : {}),
           ...(deferToCommander ? { forceTo: [COMMANDER_ID] } : {}),
+          ...(personalCollaboration ? { forceTo: [personalCollaboration.ownerId] } : {}),
           ...(conversationSpaceMove ? { forceTo: [COMMANDER_ID], conversationSpaceMove } : {}),
           ...(!moveOnly ? { runId: claim.run_id } : {}),
           ...(executionConfig ? { executionConfig } : {}),
@@ -1585,7 +1981,8 @@ export async function send(
           ...((memberIds.length || runMentionIds.length || executionConfigs)
             ? {
               member_snapshot: {
-                member_agent_ids: memberIds,
+                member_agent_ids: personalCollaboration?.memberIds || memberIds,
+                ...(personalCollaboration ? { personal_bot_owner_id: personalCollaboration.ownerId, personal_bot_root: true as const } : {}),
                 ...(runMentionIds.length
                   ? { mention_agent_ids: runMentionIds, mention_order: runMentionIds }
                   : {}),
@@ -1596,17 +1993,38 @@ export async function send(
             }
             : {}),
           ...(p3394_envelope ? { p3394_envelope } : {}),
+          ...(personalFormContinuation ? {
+            // A confirmed reply has already passed original form, task, member
+            // and account checks. It belongs to that same actor, not a new
+            // mention requiring another wake decision.
+            ...(!directForm && personalFormContinuation.run.input_snapshot.personal_bot_root
+              ? { userRoute: { agentId: personalFormContinuation.actorId, origin: 'form_continuation' as const } } : {}),
+            forceTo: [personalFormContinuation.actorId],
+            member_snapshot: {
+              member_agent_ids: personalFormContinuation.run.input_snapshot.member_agent_ids,
+              personal_bot_owner_id: personalFormContinuation.run.input_snapshot.personal_bot_owner_id,
+              ...(personalFormContinuation.run.input_snapshot.personal_bot_root ? { personal_bot_root: true as const } : {}),
+              mention_agent_ids: personalFormContinuation.run.input_snapshot.mention_agent_ids,
+              external_agent_ids: personalFormContinuation.run.input_snapshot.external_agent_ids,
+            },
+            ...(personalFormContinuation.run.input_snapshot.source_configs ? {
+              memberConfigs: personalFormContinuation.run.input_snapshot.source_configs,
+              memberConfigScope: { external_ids: personalFormContinuation.run.input_snapshot.external_agent_ids },
+            } : {}),
+          } : {}),
         });
+        assertCurrent();
         await _submitPersistenceHooksForTest?.afterMessageAppend?.();
+        assertCurrent();
         claim = {
           ...claim,
           state: 'message_persisted',
           updated_at: nowIso(),
           recipient_ids: msg.to.slice(),
         };
-        await _writeSubmitClaim(userId, cid, submitRequestId, claim);
+        await writeClaim(claim);
         claim = { ...claim, state: 'accepted', updated_at: nowIso() };
-        await _writeSubmitClaim(userId, cid, submitRequestId, claim);
+        await writeClaim(claim);
         return { ok: true, msg };
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code === 'TEST_CRASH_AFTER_MESSAGE_APPEND') {
@@ -1617,7 +2035,10 @@ export async function send(
         throw err;
       }
     });
-    if (result.ok && !conversationSpaceMove) {
+    if (result.ok && !moveOnly && !confirmedFormSource) {
+      void titleAcceptedConversation(userId, cid, taskText, assertTitleAccount);
+    }
+    if (result.ok && !conversationSpaceMove && !batch) {
       try {
         const chats = await import('../chats');
         await chats.updateConversation(userId, cid, { task_references: [] });
@@ -1727,23 +2148,61 @@ export async function replaceUserMessage(
   }
 
   try {
-    const msg = await enqueue({
-      uid: userId,
-      cid,
-      fromActorId: USER_ID,
+    // A Commander edit is a new user submission. Use the existing owning
+    // submit/Run snapshot path before Main can declare nested SDK calls; a
+    // parent-bearing external call must never fall back to a flat legacy route.
+    const commanderEdit = !!target.member_snapshot?.personal_bot_root
+      || !originalAgentRecipient && (originalRecipients.includes(COMMANDER_ID) || !!originalAgentCandidate);
+    const inherited = {
       text,
       ...(target.attachments?.length ? { attachments: target.attachments.slice() } : {}),
       ...(target.use_selections?.length ? { use_selections: target.use_selections.slice() } : {}),
       ...(target.references?.length ? { references: target.references.slice() } : {}),
-      ...(originalAgentRecipient
-        ? {
-            forceTo: [originalAgentRecipient],
-            userRoute: { agentId: originalAgentRecipient, origin: 'message_edit' as const },
-          }
-        : originalRecipients.includes(COMMANDER_ID) || !!originalAgentCandidate
-          ? { forceTo: [COMMANDER_ID] }
-          : {}),
-    });
+    };
+    let msg: GroupMessage | undefined;
+    if (commanderEdit) {
+      const members = await readMembers(userId, cid);
+      const personalRun = target.member_snapshot?.personal_bot_owner_id && target.run_id
+        ? await (await import('./run_store')).readRun(userId, cid, target.run_id) : null;
+      if (target.member_snapshot?.personal_bot_owner_id) {
+        const snapshot = target.member_snapshot, frozen = personalRun?.input_snapshot;
+        if (!frozen || frozen.personal_bot_owner_id !== snapshot.personal_bot_owner_id
+          || !frozen.personal_bot_root && !frozen.mention_agent_ids.some(id => id !== frozen.personal_bot_owner_id && !RESERVED_IDS.has(id))
+          || (['member_agent_ids','mention_agent_ids','external_agent_ids'] as const).some(key => JSON.stringify(snapshot[key] || []) !== JSON.stringify(frozen[key]))
+          || JSON.stringify(snapshot.execution_configs) !== JSON.stringify(frozen.source_configs)) throw new Error('personal collaboration edit snapshot unavailable');
+        // A personal collaboration returns through its ORIGINAL bound owner
+        // and structured pointed scope. Current binding/Agent/space authority
+        // must hold; an edit cannot retarget owner or re-add removed members.
+        const account = (await import('../../model/core-agent/session-store')).captureSessionAccountGuard(userId);
+        const access = await (await import('../personal_bot_collaboration')).capturePersonalBotCollaborationAccess(userId, cid, personalRun!, frozen.mention_agent_ids);
+        const currentMembers = await readMembers(userId, cid);
+        if (frozen.mention_agent_ids.some(id => !currentMembers.actors.some(a => a.kind === 'agent' && a.id === id))) throw new Error('personal collaboration edit member removed');
+        account();access();
+      }
+      const submitted = await _send({
+        userId, cid, ...inherited,
+        ...(personalRun ? {
+          recipient_agent_id: personalRun.input_snapshot.personal_bot_owner_id!,
+          member_agent_ids: personalRun.input_snapshot.member_agent_ids,
+          mention_agent_ids: personalRun.input_snapshot.mention_agent_ids,
+          ...(personalRun.input_snapshot.source_configs ? { execution_configs: personalRun.input_snapshot.source_configs } : {}),
+        } : {
+          recipient_agent_id: COMMANDER_ID, recipient_origin: 'user_selection' as const,
+          member_agent_ids: target.member_snapshot?.member_agent_ids || members.actors.filter(a => a.kind === 'agent').map(a => a.id),
+          ...(target.member_snapshot?.execution_configs ? { execution_configs: target.member_snapshot.execution_configs } : {}),
+        }),
+      }, false);
+      if (!submitted.ok) throw new Error(submitted.error || 'message edit submit failed');
+      msg = submitted.msg;
+    } else {
+      msg = await enqueue({
+        uid: userId, cid, fromActorId: USER_ID, ...inherited,
+        ...(originalAgentRecipient ? {
+          forceTo: [originalAgentRecipient],
+          userRoute: { agentId: originalAgentRecipient, origin: 'message_edit' as const },
+        } : {}),
+      });
+    }
     await _retitleAfterFirstUserMessageEdit(userId, cid, rows, targetIndex, text);
     log.info(`message-edited cid=${cid} invalidated=${tailIds.size} rewritten=${tombstoned.changed}`);
     return { ok: true, msg };
@@ -1866,17 +2325,6 @@ async function readFailedTurnRetryTargetClaim(
   }
 }
 
-function _processHasCompletedOrStartedTool(msg: GroupMessage): boolean {
-  return (msg.process || []).some((item) => {
-    const event = item && typeof item === 'object' && 'event' in item ? item.event : undefined;
-    if (!event || event.stream !== 'tool') return false;
-    const data = event.data && typeof event.data === 'object'
-      ? event.data as Record<string, unknown>
-      : {};
-    return /^(?:start|running|request|call|begin|end|result)$/.test(String(data.phase || data.status || '').toLowerCase());
-  });
-}
-
 /** Resolve one failed-bubble retry without mutating conversation state. The
  * main process owns this decision so the renderer cannot guess from localized
  * text or stale DOM. */
@@ -1892,6 +2340,7 @@ export async function resolveFailedTurnRetry(
   const failedIndex = rows.findIndex((row) => row.id === failedMessageId && !row.deleted_at);
   if (failedIndex < 0) return { ok: false, error: 'failed message not found' };
   const failed = rows[failedIndex];
+  if (await failedTurnUncertain(userId, cid, rows, failedIndex)) return unconfirmedRetry();
   if (!failed.from || failed.from === USER_ID || failed.dispatch) {
     return { ok: false, error: 'retry target is not an assistant reply' };
   }
@@ -1969,7 +2418,7 @@ export async function resolveFailedTurnRetry(
     && (row.from === USER_ID || row.from === failed.from),
   );
   const hasProduced = attemptRows.some((row) => Array.isArray(row.produced) && row.produced.length > 0);
-  const hasToolState = attemptRows.some(_processHasCompletedOrStartedTool);
+  const hasToolState = attemptRows.some(processHasCompletedOrStartedTool);
   const hasDurableState = !!activeTurnId
     || planBelongsToAttempt
     || completedWorkBelongsToAttempt
@@ -2048,6 +2497,9 @@ export async function retryFailedTurn(
           throw new Error('retry target claim does not match its storage key');
         }
         const rows = await readJsonl<GroupMessage>(mainJsonlFile(input.userId, input.cid), 100_000);
+        const blocked = () => failedTurnUncertain(input.userId, input.cid, rows,
+          rows.findIndex(row => row.id === input.failedMessageId && !row.deleted_at));
+        if (await blocked()) return unconfirmedRetry();
         if (targetClaim && targetClaim.fingerprint !== fingerprint) {
           return { ok: false, error: 'retry target already claimed' };
         }
@@ -2266,6 +2718,7 @@ export async function retryFailedTurn(
           updatedAt: timestamp,
         };
         await writeJson(claimFile, pending);
+        if (await blocked()) return unconfirmedRetry();
         const enqueued = await enqueue({
           ...resolved.value.enqueue,
           actionRequestId: requestId,
@@ -2520,6 +2973,7 @@ export async function retryRun(input: {
   const runStore = await import('./run_store');
   const initialRun = await runStore.readRun(input.userId, input.cid, input.runId);
   if (!initialRun || initialRun.cid !== input.cid) return { ok: false, error: 'run not found' };
+  if (runStore.hasRunExecutionUncertainty(initialRun)) return unconfirmedRetry();
   const requestedSet = new Set(requested);
   const targetActorIds = initialRun.actors
     .filter((actor) => requestedSet.has(actor.agent_id) && actor.terminal !== 'done')
@@ -2555,6 +3009,7 @@ export async function retryRun(input: {
         let run = await readRun(input.userId, input.cid, input.runId);
         if (!run || run.cid !== input.cid) return { ok: false, error: 'run not found' };
 
+        if (runStore.hasRunExecutionUncertainty(run)) return unconfirmedRetry();
         const agentsFeat = await import('../agents');
         let nextGeneration = 1;
         if (operation) {
@@ -2578,6 +3033,11 @@ export async function retryRun(input: {
         if (!operation) {
           const retryIds = retryableRunActorIds(run, targetActorIds);
           if (!retryIds.length) return { ok: false, error: 'no retryable actors' };
+          // An explicit child retry resumes the root's delivery obligation too.
+          // Only retryable root states reopen here; completed child work stays.
+          const rootOwner = run.input_snapshot.personal_bot_root ? run.input_snapshot.personal_bot_owner_id : undefined;
+          if (rootOwner && !retryIds.includes(rootOwner) && retryableRunActorIds(run, [rootOwner]).length) retryIds.push(rootOwner);
+
           const collaboration = await readCollaborationSnapshot(input.userId, input.cid);
           const rejectedGateActorIds = new Set(
             (collaboration?.gates || [])
@@ -2618,7 +3078,10 @@ export async function retryRun(input: {
               return { ok: false, error: `retry actor is unavailable: ${agentId}` };
             }
           }
-          const recipientIds = run.input_snapshot.requires_sequential && retryIds.length > 1
+          const recipientIds = run.input_snapshot.personal_bot_root
+            ? [run.input_snapshot.personal_bot_owner_id!]
+            : run.input_snapshot.personal_bot_owner_id
+            || (run.input_snapshot.requires_sequential && retryIds.length > 1)
             ? [COMMANDER_ID]
             : retryIds;
           const operationId = runRetryOperationId(fingerprint, nextGeneration);
@@ -2697,10 +3160,11 @@ export async function retryRun(input: {
           input.cid,
           input.runId,
           operation.retry_agent_ids,
-          operation.operation_id,
+          operation.operation_id, undefined, undefined, { requireKnownOutcome: true },
         );
         if (!prepared?.retry_agent_ids.length) {
           run = await readRun(input.userId, input.cid, input.runId);
+          if (runStore.hasRunExecutionUncertainty(run)) return unconfirmedRetry();
           if (!operation.retry_agent_ids.every((agentId) => {
             const actor = run?.actors.find((candidate) => candidate.agent_id === agentId);
             return actor?.terminal === 'pending'
@@ -2720,6 +3184,12 @@ export async function retryRun(input: {
           `<collaboration-run-retry run_id="${input.runId}">`,
           `Retry only these unfinished agent ids: ${operation.retry_agent_ids.join(', ')}`,
           'Do not dispatch or repeat work from members that already contributed.',
+          ...(snapshot.personal_bot_root ? [
+            'You are the original primary assistant. Resolve only unfinished work, then review the evidence and deliver yourself. Do not hand off to yourself or repeat completed collaborators.',
+          ] : snapshot.personal_bot_owner_id ? [
+            `After resolving the unfinished work, use hand_off_to ${snapshot.personal_bot_owner_id} for final delivery in this conversation.`,
+            'A prior process contribution by the primary assistant is not final delivery. Preserve completed collaborator results.',
+          ] : []),
           'Original request:',
           snapshot.submitted_text,
           '</collaboration-run-retry>',
@@ -2749,6 +3219,8 @@ export async function retryRun(input: {
             : {}),
           member_snapshot: {
             member_agent_ids: snapshot.member_agent_ids,
+            ...(snapshot.personal_bot_owner_id ? { personal_bot_owner_id: snapshot.personal_bot_owner_id } : {}),
+            ...(snapshot.personal_bot_root ? { personal_bot_root: true as const } : {}),
             mention_agent_ids: operation.retry_agent_ids,
             mention_order: snapshot.mention_order.filter((id) => operation.retry_agent_ids.includes(id)),
             requires_sequential: snapshot.requires_sequential,
@@ -2880,6 +3352,8 @@ export interface MarkFormSubmittedInput {
   userId: string; cid: string; msgId: string;
   formId: string;
   values: Record<string, unknown>;
+  /** Host-only fence for an explicitly selected original Task/Run. */
+  isCurrent?: () => boolean;
 }
 
 /**
@@ -2898,9 +3372,21 @@ export interface MarkFormSubmittedInput {
  */
 export async function markFormSubmittedAndDispatch(
   input: MarkFormSubmittedInput,
-): Promise<{ ok: boolean; error?: string; submission?: { text: string; agent_id: string } }> {
+): Promise<{ ok: boolean; error?: string; submission?: { text: string; agent_id: string; submit_request_id?: string; continuation_pending?: boolean } }> {
+  if (!safeId(input.cid)) return { ok: false, error: 'invalid cid' };
+  try {
+    return await fileEditLock(_submitConversationLockFile(input.userId, input.cid)).runExclusive(() => confirmFormSubmission(input));
+  } catch (error) { return { ok: false, error: (error as Error).message }; }
+}
+
+async function confirmFormSubmission(input: MarkFormSubmittedInput): Promise<{ ok: boolean; error?: string; submission?: { text: string; agent_id: string; submit_request_id?: string; continuation_pending?: boolean } }> {
   const { userId, cid, msgId, formId, values } = input;
   if (!safeId(cid)) return { ok: false, error: 'invalid cid' };
+  const assertHostCurrent = () => {
+    if (input.isCurrent && !input.isCurrent()) throw new Error('form continuation authority changed');
+    return true;
+  };
+  assertHostCurrent();
 
   const file = mainJsonlFile(userId, cid);
   const all = await readJsonl<GroupMessage>(file, 100_000);
@@ -2910,17 +3396,85 @@ export async function markFormSubmittedAndDispatch(
   if (!target.form || target.form.form_id !== formId) return { ok: false, error: 'form id mismatch' };
 
   const agentId = target.form.agent_id;
+  if (target.native_form_owner) {
+    try {
+      const directForm: typeof import('../cogseed_backend/direct-native-form') = await import('../cogseed_backend/direct-native-form');
+      directForm.assertDirectFormValues(target.form.fields, values);
+    } catch (error) {
+      return { ok: false, error: (error as Error).message };
+    }
+  }
+  let continuationPending = false;
+  if (target.run_id) {
+    const run = await (await import('./run_store')).readRun(userId, cid, target.run_id);
+    if (!run || run.status === 'stopped') return { ok: false, error: 'form run is no longer waiting' };
+    if (run.input_snapshot.personal_bot_root) {
+      try {
+        const forms: typeof import('../cogseed_backend/direct-native-form') = await import('../cogseed_backend/direct-native-form');
+        forms.assertDirectFormValues(target.form.fields, values);
+      } catch (error) { return { ok: false, error: (error as Error).message }; }
+    }
+    if (target.native_form_owner || run.input_snapshot.personal_bot_owner_id) {
+      if (!await isOriginalFormWaiting(userId, cid, target)) return { ok: false, error: 'form continuation is no longer waiting' };
+      continuationPending = true;
+    }
+  }
+  if (target.form.submitted) {
+    if (!sameFormValues(target.form.values, values)) return { ok: false, error: 'confirmed form values conflict' };
+    if (target.form.submit_request_id && target.form.submission_text) {
+      const claim = await _readSubmitClaimStrict(userId, cid, target.form.submit_request_id);
+      if (claim && claim.state !== 'preparing') return { ok: false, error: 'form continuation already accepted' };
+      return { ok: true, submission: { text: target.form.submission_text, agent_id: agentId, submit_request_id: target.form.submit_request_id, continuation_pending: continuationPending } };
+    }
+  }
+  const encoded = encodeSubmission(
+    { form_id: formId, agent_id: agentId, fields: target.form.fields },
+    values,
+  );
+  // `buildMention` keeps the display name verbatim (whitespace included);
+  // falling back to the id keeps the dispatch working if the agent was
+  // renamed/disabled between form emit and submit. User-owned plan forms
+  // deliberately keep `@user`: it is stripped from persisted text while
+  // routing the replay to the user actor, which lets plan reconciliation
+  // consume the answer without starting a commander turn.
+  let mention = buildMention(agentId);
+  if (agentId !== USER_ID) {
+    try {
+      const agentsFeat = await import('../agents');
+      const ag = await agentsFeat.getAgentForChatDispatch(userId, agentId);
+      if (ag && ag.name) mention = buildMention(ag.name);
+    } catch (err) {
+      log.warn(`form-submit name lookup failed agent=${agentId}: ${(err as Error).message}`);
+    }
+  }
+  // Newline (not space) between the @-mention and the bullet list so the
+  // markdown renderer treats them as a paragraph followed by a list. With a
+  // space, the leading `- ` of the first bullet sits inline with the mention
+  // and gets parsed as a hyphen in prose, dropping the first field out of
+  // the list and leaving subsequent bullets visually orphaned.
+  const submissionText = `${mention}\n${encoded}`;
+  const requestId = `form_${cogSeedRequestFingerprint('submit', { uid: userId, cid, msgId, formId }).slice(0, 32)}`;
+
   const updated: ChatFormPayload = {
     ...target.form,
     submitted: true,
     values,
-    submitted_at: nowIso(),
+    submitted_at: target.form.submitted_at || nowIso(),
+    submit_request_id: requestId,
+    submission_text: submissionText,
   };
 
+  const directConfirm=target.native_form_owner ? await (await import('../cogseed_backend/direct-native-form')).resolveDirectNativeForm(userId,cid,target) : null;
+  const assertConfirmationCurrent = () => {
+    assertHostCurrent();
+    directConfirm?.isCurrent();
+    return true;
+  };
   const r = await rewriteJsonlLine<GroupMessage>(file, idx, (rec) => {
-    if (!rec || rec.id !== msgId) return null;
+    assertConfirmationCurrent();
+    if (!rec || rec.id !== msgId || (input.isCurrent || target.native_form_owner) && !sameFormValues(rec,target)) return null;
     return { ...rec, form: updated };
-  });
+  }, input.isCurrent || directConfirm ? assertConfirmationCurrent : undefined);
   if (r.ok === false) {
     log.warn(`form mark failed user=${userId} cid=${cid} msgId=${msgId}: ${r.error}`);
     return { ok: false, error: r.error };
@@ -2988,36 +3542,11 @@ export async function markFormSubmittedAndDispatch(
       await rewriteJsonlLine<GroupMessage>(sliceFile, sIdx, (rec) => {
         if (!rec || rec.id !== msgId) return null;
         return { ...rec, form: updated };
-      });
+      }, input.isCurrent ? assertHostCurrent : undefined);
     }
   }
 
-  const encoded = encodeSubmission(
-    { form_id: formId, agent_id: agentId, fields: target.form.fields },
-    values,
-  );
-  // `buildMention` keeps the display name verbatim (whitespace included);
-  // falling back to the id keeps the dispatch working if the agent was
-  // renamed/disabled between form emit and submit. User-owned plan forms
-  // deliberately keep `@user`: it is stripped from persisted text while
-  // routing the replay to the user actor, which lets plan reconciliation
-  // consume the answer without starting a commander turn.
-  let mention = buildMention(agentId);
-  if (agentId !== USER_ID) {
-    try {
-      const agentsFeat = await import('../agents');
-      const ag = await agentsFeat.getAgentForChatDispatch(userId, agentId);
-      if (ag && ag.name) mention = buildMention(ag.name);
-    } catch (err) {
-      log.warn(`form-submit name lookup failed agent=${agentId}: ${(err as Error).message}`);
-    }
-  }
-  // Newline (not space) between the @-mention and the bullet list so the
-  // markdown renderer treats them as a paragraph followed by a list. With a
-  // space, the leading `- ` of the first bullet sits inline with the mention
-  // and gets parsed as a hyphen in prose, dropping the first field out of
-  // the list and leaving subsequent bullets visually orphaned.
-  return { ok: true, submission: { text: `${mention}\n${encoded}`, agent_id: agentId } };
+  return { ok: true, submission: { text: submissionText, agent_id: agentId, submit_request_id: requestId, continuation_pending: continuationPending } };
 }
 
 // ── Marketplace install confirmation ────────────────────────────────────

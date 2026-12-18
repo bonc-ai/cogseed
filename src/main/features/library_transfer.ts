@@ -130,7 +130,7 @@ async function deleteFrom(
   ref: LibraryRef,
   rel: string,
 ): Promise<{ ok: boolean; error?: string; deletedPaths?: string[] }> {
-  if (ref.scope === 'global') return contexts.deleteContextTarget(rel);
+  if (ref.scope === 'global') return contexts.deleteContextTargetForUser(userId, rel);
   return spaceFiles.deleteSpaceEntry(userId, ref.spaceId!, rel);
 }
 

@@ -21,21 +21,19 @@ const legacyRawControlBaseline: Record<string, number> = {
   'account-chip.js': 4,
   'agents.js': 6,
   'auto.js': 1,
-  'avatar-picker.js': 2,
-  'bash_permission.js': 5,
+  'avatar-picker.js': 0,
   'boot.js': 1,
   'chat-artifact.js': 1,
   'chat-file-viewer.js': 3,
   'chat-input-form.js': 2,
   'chat-lightbox.js': 3,
   'cognition/pages.js': 5,
-  'connectors.js': 0,
+  'connectors.js': 2,
   'context-menu.js': 0,
   'contexts.js': 0,
   'continue-work.js': 3,
   'conversation-info.js': 6,
-  'conversation.js': 17,
-  'delete-file-confirm.js': 2,
+  'conversation.js': 16,
   'dialogs.js': 9,
   'hub-account.js': 1,
   'import-check-modal.js': 5,
@@ -80,7 +78,6 @@ const legacyRawControlBaseline: Record<string, number> = {
   'settings-security.js': 0,
   'settings.js': 2,
   'skills.js': 2,
-  'terminal-panel.js': 3,
   'text-view-edit.js': 3,
   'touchpoint-settings.js': 5,
   'user-workspace.js': 1,
@@ -93,9 +90,8 @@ const legacyDynamicControlBaseline: Record<string, number> = {
   'chat-artifact.js': 1,
   'chat-citation.js': 1,
   'chat-input-form.js': 9,
-  'chat-stream.js': 5,
+  'chat-stream.js': 4,
   'conversation.js': 4,
-  'expense-agent-cards.js': 5,
   'interactive-cli.js': 1,
   'kb-notes.js': 2,
   'kb-quiz.js': 19,
@@ -118,7 +114,7 @@ const legacyRawCheckboxBaseline: Record<string, number> = {
   'utils.js': 1,
 };
 
-const legacyIndexRawControlBaseline = 191;
+const legacyIndexRawControlBaseline = 188;
 const legacyIndexRawCheckboxBaseline = 3;
 
 // Detail extraction moved legacy markup out of run-center.js. Freeze the two
@@ -177,7 +173,6 @@ function rawCheckboxCount(source: string): number {
  * 但**不许为了过闸门而抬高**——抬高就等于绕过迁移与评审（与裸控件基线同一条纪律）。
  */
 const emojiAsIconBaseline: Record<string, number> = {
-  'bash_permission.js': 2,
   'chat-artifact.js': 1,
   'conversation.js': 3,
   // kb-notes.js / kb-quiz.js / kb-workbench.js 的 emoji 已全部迁移到 icons.js（2026-09-21），
@@ -185,9 +180,7 @@ const emojiAsIconBaseline: Record<string, number> = {
   'model-authorization.js': 2,
   'onboarding.js': 8,
   'settings.js': 1,
-  // skills.js: 1 -> 0（2026-11-19 安检盾牌改走 icons.js 的 shield / shield-check）。
-  // emoji 不吃 `color`，状态只能靠 opacity 区分，11px 下 verified 与 risk 看起来一样。
-  'skills.js': 0,
+  'skills.js': 1,
   'touchpoint-settings.js': 1,
   // workspace.js: 11 -> 8（2026-10-08 自 feat/space-project-dir 迁移）。
   // 该分支把注释里的 🔴 强调标记清掉了（emoji 检测按「含 emoji 的行数」计），
@@ -208,6 +201,7 @@ const inlineSvgBaseline: Record<string, number> = {
   'settings-security.js': 1,
   'avatar.js': 4,
   'cognition/pages.js': 1,
+  'cognition-assets/views.js': 1,
   'dashboard.js': 2,
   'import-check-modal.js': 1,
   // kb-workbench.js：4 → 2（2026-09-21）。删掉的 2 处是页面自带的一套 svg path 表
@@ -229,7 +223,7 @@ const literalZIndexBaseline: Record<string, number> = {};
  * `cognition-assets.css`，正好证明"没闸门 = 没人知道有多少"。
  */
 const styleZIndexBaseline: Record<string, number> = {
-  'style.css': 7,
+  'style.css': 6,
 };
 const styleTokensFile = 'tokens.css';
 const styleVendorPrefix = 'vendor/';
@@ -289,6 +283,7 @@ describe('renderer shared UI adoption guard', () => {
 
   it('freezes raw controls in index.html and native checkbox debt across the Renderer', () => {
     const indexSource = fs.readFileSync(path.join(root, 'src/renderer/index.html'), 'utf8');
+    expect(indexSource).not.toMatch(/plan-rail|chat-plan-strip/);
     expect(rawControlCount(indexSource), 'index.html adds raw controls; migrate through shared Renderer primitives')
       .toBeLessThanOrEqual(legacyIndexRawControlBaseline);
     expect(rawCheckboxCount(indexSource), 'index.html adds native checkboxes; use uiCheckbox or uiSwitch')

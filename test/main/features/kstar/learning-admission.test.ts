@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
   admitLearningWrite,
-  admitTaskActionWrite,
   confirmationBinding,
   confirmationMatches,
   confirmationMismatch,
@@ -175,48 +174,6 @@ describe('learning write admission (D06/D08/D13)', () => {
       artifactKind: 'draft_candidate',
       sourceAdmitted: true,
     }).status).toBe('unknown');
-  });
-});
-
-describe('explicit user task-action writes', () => {
-  const instruction = { source: 'user' as const, instructionRef: 'msg-1' };
-
-  it('requires an explicit user instruction and a real target', () => {
-    expect(admitTaskActionWrite({ authorization: authorization(), targetHome: 'ontology' }).status)
-      .toBe('rejected');
-    expect(admitTaskActionWrite({
-      authorization: authorization(), instruction, targetHome: 'nope' as never,
-    }).status).toBe('rejected');
-    expect(admitTaskActionWrite({
-      authorization: authorization({ capture: null }), instruction, targetHome: 'ontology',
-    }).status).toBe('rejected');
-  });
-
-  it('never reports "committed" without a real receipt', () => {
-    expect(admitTaskActionWrite({
-      authorization: authorization(), instruction, targetHome: 'ontology',
-    })).toEqual({ committed: false, status: 'pending', reasons: ['commit_receipt_missing'] });
-
-    expect(admitTaskActionWrite({
-      authorization: authorization(), instruction, targetHome: 'ontology', receipt: { receiptRef: '   ' },
-    }).status).toBe('pending');
-
-    expect(admitTaskActionWrite({
-      authorization: authorization(), instruction, targetHome: 'ontology', receipt: { receiptRef: 'write-9' },
-    })).toEqual({ committed: true, status: 'committed', reasons: ['task_action_committed'] });
-  });
-
-  it('surfaces a base-version conflict instead of overwriting', () => {
-    const decision = admitTaskActionWrite({
-      authorization: authorization(),
-      instruction,
-      targetHome: 'ontology',
-      expectedBaseVersion: 'v1',
-      currentBaseVersion: 'v2',
-      receipt: { receiptRef: 'write-9' },
-    });
-    expect(decision.status).toBe('conflict');
-    expect(decision.committed).toBe(false);
   });
 });
 

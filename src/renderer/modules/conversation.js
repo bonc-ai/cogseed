@@ -993,7 +993,13 @@ function _chatRichMentionSidecarFromDom(editor, target = 'conversation', inputTy
       const gap = (next && next.nodeType === Node.TEXT_NODE)
         ? (/^(\s+)/.exec(next.nodeValue || '') || ['', ''])[1]
         : '';
-      const text = base + gap;
+      // Extra user-authored whitespace belongs to the surrounding text, not
+      // the chooser's identity atom. Keep its already-authorized separator
+      // when that exact prefix is still present; never authorize a new chip.
+      const authorized = active.find((token) => token.id === id && token.name === name
+        && token.text.trimEnd() === base);
+      const separator = authorized ? authorized.text.slice(base.length) : gap;
+      const text = base + (gap.startsWith(separator) ? separator : gap);
       out.push({ id, name, start: offset, end: offset + text.length, text });
       offset += base.length;
       return;
@@ -1710,6 +1716,7 @@ function getExecOverride(target) {
 /** Write / merge the task-level override. `patch === null` clears it. */
 function setExecOverride(target, patch) {
   const tg = target || 'conversation';
+  window.composerDraftState?.changed(tg);
   if (patch === null || patch === undefined) {
     if (tg === 'new-chat') _newChatExecOverride = null;
     else if (tg === 'project') _projectExecOverride = null;
@@ -1777,6 +1784,19 @@ function _executionConfigForSend(target, snapshot) {
 // source of truth for "who the user is talking to" — `_evaluateAutoRecipient`
 // derives the composer target from it instead of guessing client-side.
 const _serverFloorByCid = new Map();   // cid → agent id ('' / absent ⇒ commander)
+// A manual draft choice is not an execution grant. Keep it over stale floor
+// snapshots until this exact choice was accepted and the host floor catches up.
+const _recipientDraftPicks = new Map();
+let _recipientDraftAccount = null;
+function _recipientDraftPick(cid) {
+  const uid = typeof currentUserId === 'string' ? currentUserId : '';
+  if (_recipientDraftAccount !== uid) { _recipientDraftPicks.clear(); _recipientDraftAccount = uid; }
+  return _recipientDraftPicks.get(cid);
+}
+function _rememberRecipientDraftPick(cid, recipient) {
+  _recipientDraftPick(cid);
+  _recipientDraftPicks.set(cid, { recipient: { ...recipient }, accepted: false });
+}
 // One-shot: the user picked "commander" in the composer while an agent held the
 // floor. The next send injects `@commander` (the server parses it and resets the
 // floor); the auto-target evaluation respects this until the reset is confirmed.
@@ -1850,7 +1870,8 @@ function _projectIdForConversation(cid) {
   return (conv && conv.project_id) || '';
 }
 
-function _onRecipientChanged(_target) {
+function _onRecipientChanged(_target, options = {}) {
+  if (_target === 'new-chat' && _newTaskDraftRestoring) return;
   if (typeof _markA2AComposerChanged === 'function') {
     _markA2AComposerChanged(
       _target,
@@ -1861,7 +1882,7 @@ function _onRecipientChanged(_target) {
   // the active recipient (agent defaults / API model pick), so it must
   // re-render on every recipient change.
   try {
-    window.dispatchEvent(new CustomEvent('cogseed:recipient-changed', { detail: { target: _target } }));
+    window.dispatchEvent(new CustomEvent('cogseed:recipient-changed', { detail: { target: _target, restoreTaskDraft: options.restoreTaskDraft === true, recipientIdentityChanged: options.recipientIdentityChanged } }));
   } catch (_) { /* non-DOM context */ }
 }
 
@@ -1873,6 +1894,12 @@ function _onRecipientChanged(_target) {
 function setChatRecipient(target, next, _opts = {}) {
   const r = _normRecipient(next);
   if (!r) return;
+  const priorDraftRecipient = _activeRecipient(target);
+  const recipientIdentityChanged = ['kind','id','provider','model','origin'].some(field => priorDraftRecipient?.[field] !== r[field]);
+  if (target === 'conversation' && currentCid && _opts.auto !== true
+    && ['kind','id','provider','model'].some(field => priorDraftRecipient?.[field] !== r[field])) {
+    _rememberRecipientDraftPick(currentCid, r);
+  }
   // 任务级执行配置跟随「当前选中的接收者」：换执行者（含切回指挥官）即清空
   // 旧的临时覆盖，否则「给上一个目标调的模型/强度」会被新目标继承——验收中
   // 「选中 ClaudeCode 却显示 deepseek」就是这条泄漏。三个 target 统一处理，
@@ -1915,7 +1942,7 @@ function setChatRecipient(target, next, _opts = {}) {
     }
   }
   _renderRecipientChip(target);
-  _onRecipientChanged(target);
+  _onRecipientChanged(target, { recipientIdentityChanged });
 }
 
 // Called by the new-chat send path *after* the new conv id is known so the
@@ -1924,6 +1951,8 @@ function setChatRecipient(target, next, _opts = {}) {
 // soon as the conversation panel takes over).
 function _transferNewChatRecipientTo(cid) {
   if (!cid) { _pendingNewChatRecipient = null; return; }
+  // Preparation ends when the draft is adopted by a persisted conversation.
+  _newTaskDraftPreparedOwner = null;
   // 降级标记也要一并转移：new-chat 发送时 CLI fallback 是 applied 到 DRAFT_CID
   // （main_chat）的，而新会话 cid 不同，controller 守卫 `_cliFallbackApplied === id`
   // 会失配 → 又弹「配置 API」。把降级标记和 recipient 一起迁到新 cid。
@@ -1939,6 +1968,7 @@ function _transferNewChatRecipientTo(cid) {
   _pendingNewChatRecipient = null;
   if (r.kind === 'agent' || r.kind === 'model') {
     _recipientByCid[cid] = r;
+    _rememberRecipientDraftPick(cid, r);
     _saveRecipientMap();
   }
   // The task-level execution override picked on the landing page follows the
@@ -1966,15 +1996,43 @@ function _renderRecipientMoreBadge(chipHost, extra) {
 
 /** 成员名单变化 → 回写单接收者语义，并重绘入口摘要。
  *  1 位 agent 成员＝该成员（沿用既有单接收者路由）；2 位以上＝commander 按
- *  分工编排（FR-017：选择顺序不代表执行顺序，独立工作可并行）。 */
+ *  分工编排（FR-017：选择顺序不代表执行顺序，独立工作可并行）。
+ *  已绑定/明确准备的主助手以及默认助手独立于协作者选择；旧群聊沿用原路由。 */
 function _syncRecipientFromMembers(target) {
+  if (target === 'new-chat' && _newTaskDraftRestoring) return;
   const cm = window.composerMembers;
   if (!cm || typeof cm.getMembers !== 'function') return;
   const tg = target === 'new-chat' ? 'new-chat' : 'conversation';
+  const storedOwner = tg === 'conversation' && typeof conversations !== 'undefined'
+    ? conversations.find(row => row.conversation_id === currentCid)?.personal_bot_agent_id : null;
+  const binding = tg === 'conversation' && (window.getPersonalBotConversationBinding?.(currentCid)
+    || (storedOwner ? { agentId: storedOwner } : null));
+  if (binding?.agentId) {
+    // Collaborators are next-turn participants, never a replacement for the
+    // persisted owner. Keep the original form/worker continuation paths intact.
+    const recipient = getChatRecipient(tg);
+    if (recipient.kind !== 'agent' || recipient.id !== binding.agentId) {
+      setChatRecipient(tg, { kind: 'agent', id: binding.agentId, name: binding.bot?.name || binding.agentId });
+    }
+    _renderRecipientChip(tg);
+    return;
+  }
   const members = cm.getMembers(tg);
+  const preparedOwner = tg === 'new-chat'
+    && _newTaskDraftPreparedOwner?.userId === currentUserId
+    && _newTaskDraftPreparedOwner.id === getChatRecipient(tg).id
+    && !!window.getNewTaskAssistant?.();
+  if (preparedOwner || window.getDefaultAssistantForTarget?.(tg)) {
+    // Members are collaborators, not an implicit owner picker. Explicit
+    // assistant navigation still switches and restores its own draft context.
+    _renderRecipientChip(tg);
+    return;
+  }
   if (members.length === 1 && members[0].kind === 'agent') {
     setChatRecipient(tg, { kind: 'agent', id: members[0].id, name: members[0].name });
-  } else {
+  } else if (!preparedOwner) {
+    // Keep the mounted native draft's owner/key, space and execution override.
+    // Member/mention payloads still control dispatch on the first user send.
     setChatRecipient(tg, { kind: 'commander' });
   }
   _renderRecipientChip(tg);
@@ -2004,19 +2062,52 @@ function _renderRecipientChip(target) {
     // on agent/commander renders — reset first, model branch re-sets it.
     nameEl.closest('.chat-recipient-chip')?.removeAttribute('title');
     const chipHost = nameEl.closest('.chat-recipient-chip');
+    const storedOwner = tg === 'conversation' && typeof conversations !== 'undefined'
+      ? conversations.find(row => row.conversation_id === currentCid)?.personal_bot_agent_id : null;
+    const binding = tg === 'conversation' && (window.getPersonalBotConversationBinding?.(currentCid)
+      || (storedOwner ? { agentId: storedOwner } : null));
+    const defaultOwner = window.getDefaultAssistantForTarget?.(tg);
+    if (binding?.agentId || defaultOwner) {
+      const memberList = window.composerMembers?.getMembers(tg) || [];
+      const ownerId = binding?.agentId || defaultOwner.id;
+      const ownerName = binding?.bot?.name || defaultOwner?.name || ownerId;
+      const collaborators = memberList.filter(member => member.id !== ownerId && member.kind !== 'commander');
+      nameEl.textContent = ownerName;
+      nameEl.removeAttribute('data-i18n');
+      _renderRecipientMoreBadge(chipHost, collaborators.length);
+      if (chipHost) {
+        chipHost.removeAttribute('data-i18n-title');
+        chipHost.title = t('composer.members.entry_title', {
+          names: [ownerName, ...collaborators.map(member => member.name)].join('、'), n: collaborators.length + 1,
+        });
+      }
+      continue;
+    }
     // 会话成员名单优先：底部入口显示首位成员 + 其余人数（FR-002/FR-008）。
     // 名单为空时保留原有单接收者渲染（默认由 CogSeed 接收）。
     const memberList = (window.composerMembers && tg !== 'auto')
       ? window.composerMembers.getMembers(tg)
       : [];
     if (memberList.length) {
-      const summary = window.composerMembers.memberSummary(memberList);
+      // Resolve display copies only; stored member identities/config stay intact.
+      const recipient = tg === 'new-chat' && typeof _newTaskDraftUserId !== 'undefined'
+        && typeof currentUserId === 'string' && _newTaskDraftUserId === currentUserId
+        ? _activeRecipient(tg) : null;
+      const displayMembers = tg === 'new-chat' ? memberList.map(member => {
+        if (member.kind !== 'agent') return member;
+        const registered = typeof _agentsCache !== 'undefined' && Array.isArray(_agentsCache)
+          ? _agentsCache.find(agent => agent && agent.agent_id === member.id) : null;
+        const name = registered?.name || (recipient?.kind === 'agent' && recipient.id === member.id
+          && recipient.name !== recipient.id ? recipient.name : '');
+        return name ? { ...member, name } : member;
+      }) : memberList;
+      const summary = window.composerMembers.memberSummary(displayMembers);
       nameEl.textContent = summary.name;
       nameEl.removeAttribute('data-i18n');
       _renderRecipientMoreBadge(chipHost, summary.extra);
       if (chipHost) {
         chipHost.title = t('composer.members.entry_title', {
-          names: memberList.map((m) => m.name).join('、'),
+          names: displayMembers.map((m) => m.name).join('、'),
           n: summary.total,
         });
       }
@@ -2040,6 +2131,10 @@ function _renderRecipientChip(target) {
       if (!display) display = r.name || r.id;
       nameEl.textContent = display;
       nameEl.removeAttribute('data-i18n');
+      if (chipHost) {
+        chipHost.removeAttribute('data-i18n-title');
+        chipHost.title = t('composer.members.entry_title', { names: display, n: 1 });
+      }
     } else if (r.kind === 'model' && r.model) {
       // Unified execution entry: an API-connection model is the execution
       // target — show the model name; the provider rides the tooltip.
@@ -2081,7 +2176,7 @@ function _resetSideColumnForConversation() {
   if (typeof closeSideHost === 'function') closeSideHost();
 }
 
-function onEnterNewChatView() {
+function onEnterNewChatView(options = {}) {
   if (typeof _exitMessageSelection === 'function') _exitMessageSelection();
   // The new-chat input is the only place the recipient is ephemeral. Reset
   // to commander only when the textarea is empty — if the user has typed
@@ -2089,7 +2184,8 @@ function onEnterNewChatView() {
   // already chose, and leave the chip alone.
   const input = document.getElementById('new-chat-input');
   const hasDraft = !!(input && input.value);
-  if (!hasDraft) {
+  if (!hasDraft && options.preserveTaskContext !== true) {
+    _newTaskDraftPreparedOwner = null;
     _newChatRecipient = { ..._COMMANDER };
     // The landing execution override is as ephemeral as the recipient —
     // a fresh visit starts from defaults (unified execution entry).
@@ -2106,6 +2202,137 @@ function onEnterNewChatView() {
   _refreshEmptyStateAll();
   _initEmptyStateScenarios();
 }
+
+// New-task draft contexts — memory-only snapshots; persisted conversation drafts
+// and the shared main_chat attachment pool keep their existing storage paths.
+const _newTaskDraftContexts = new Map();
+// Renderer scripts load before initUser resolves the initial uid.
+let _newTaskDraftUserId = typeof currentUserId === 'string' && currentUserId ? currentUserId : null;
+let _newTaskDraftEpoch = 0;
+let _newTaskDraftContextsEnabled = false;
+let _newTaskDraftRestoring = false;
+// Only explicit task preparation establishes native ownership; member picks do not.
+let _newTaskDraftPreparedOwner = null;
+
+function _newTaskDraftKey(recipient = getChatRecipient('new-chat'), spaceId = window.getNewChatSpaceId?.() || '') {
+  return JSON.stringify([typeof currentUserId === 'string' ? currentUserId : '', recipient.kind, recipient.id || '', spaceId || '']);
+}
+
+// Receipt fences use the stable owner of the existing draft context.
+window.composerNewTaskKey = () => _newTaskDraftKey();
+window.composerDraftIsRestoring = () => _newTaskDraftRestoring;
+
+function _newTaskDraftAttachmentContext(cid) {
+  if (cid !== DRAFT_CID) return null;
+  if (_newTaskDraftUserId === null && currentUserId) _newTaskDraftUserId = currentUserId;
+  return { key: _newTaskDraftKey(), userId: currentUserId, epoch: _newTaskDraftEpoch };
+}
+
+function _newTaskDraftAttachmentValid(owner) {
+  return !owner || (owner.userId === currentUserId && owner.userId === _newTaskDraftUserId && owner.epoch === _newTaskDraftEpoch);
+}
+
+// null means the owner was discarded (account change), never the active list.
+function _newTaskDraftAttachmentSaved(owner) {
+  if (!_newTaskDraftAttachmentValid(owner)) return null;
+  return _newTaskDraftContexts.get(owner.key) || null;
+}
+
+function switchNewTaskDraftContext(agentId, spaceId, knownIdentity) {
+  const userId = typeof currentUserId === 'string' ? currentUserId : '';
+  const accountChanged = _newTaskDraftUserId !== null && userId !== _newTaskDraftUserId;
+  _newTaskDraftContextsEnabled = true;
+  if (accountChanged) {
+    _newTaskDraftContexts.clear();
+    ++_newTaskDraftEpoch;
+  }
+  _newTaskDraftUserId = userId || null;
+  // Directory/creation names are display snapshots, valid only for this uid
+  // and stable target id. They never participate in draft keys or routing.
+  const knownName = agentId && knownIdentity?.agent_id === String(agentId) && knownIdentity.userId === userId
+    && typeof knownIdentity.name === 'string' && knownIdentity.name.trim() && knownIdentity.name !== String(agentId)
+    ? knownIdentity.name : '';
+  const recipient = agentId
+    ? { kind: 'agent', id: String(agentId), name: knownName || (typeof agents !== 'undefined' && agents.find(a => a.agent_id === agentId)?.name) || String(agentId) }
+    : { ..._COMMANDER };
+  const targetKey = _newTaskDraftKey(recipient, spaceId);
+  const sourceKey = _newTaskDraftKey();
+  _newTaskDraftPreparedOwner = agentId ? { userId, id: String(agentId) } : null;
+  if (!accountChanged && sourceKey === targetKey) {
+    // Refresh only identity: do not restore members, selection or config again.
+    if (knownName && getChatRecipient('new-chat').name !== knownName) {
+      setChatRecipient('new-chat', { ...getChatRecipient('new-chat'), name: knownName });
+    }
+    return;
+  }
+
+  const input = document.getElementById('new-chat-input');
+  const members = window.composerMembers;
+  if (!accountChanged) {
+    const selection = getChatRichComposerSelection(input) || {
+      start: input?.selectionStart || 0, end: input?.selectionEnd || 0,
+    };
+    const snapshot = _clonePendingSubmitDraft({
+      text: input?.value || '', composer: members?.draftSelectionSnapshot?.('new-chat'),
+      attachments: _chatAttachList(DRAFT_CID), quotes: _getQuotes(DRAFT_CID),
+    });
+    _newTaskDraftContexts.set(sourceKey, {
+      ...snapshot,
+      recipient: getChatRecipient('new-chat'), exec: getExecOverride('new-chat'),
+      selection: { ...selection, direction: input?.selectionDirection || 'none' },
+    });
+  }
+  const saved = _newTaskDraftContexts.get(targetKey);
+  const savedRecipient = saved?.recipient;
+  // Recover legacy id-only names, but never let an old snapshot retarget a draft.
+  const restoredRecipient = savedRecipient?.kind === recipient.kind && savedRecipient.id === recipient.id
+    ? { ...savedRecipient, name: knownName || (savedRecipient.name && savedRecipient.name !== recipient.id ? savedRecipient.name : recipient.name) }
+    : recipient;
+  const restored = saved ? _clonePendingSubmitDraft(saved) : null;
+  // Member restoration emits synchronous change events. Keep the selected
+  // assistant authoritative until all draft atoms are ready for observers.
+  _newTaskDraftRestoring = true;
+  try {
+    if (input) input.value = restored?.text || '';
+    window.setNewChatSpaceId?.(spaceId || null);
+    setChatRecipient('new-chat', restoredRecipient);
+    // The setter merges patches; a restored snapshot must replace all fields.
+    setExecOverride('new-chat', null);
+    if (saved?.exec) setExecOverride('new-chat', saved.exec);
+    if (restored?.composer) members?.restoreDraftSnapshot?.('new-chat', restored.composer);
+    else members?.resetTarget?.('new-chat');
+    members?.seedDraftTracking?.('new-chat', input?.value || '');
+    const selection = saved?.selection || { start: 0, end: 0, direction: 'none' };
+    input?.setSelectionRange?.(selection.start, selection.end, selection.direction);
+    syncChatRichComposerFromTextarea(input, { force: true });
+    syncChatRichComposerHeight(input, 260);
+    _chatAttachSet(DRAFT_CID, restored?.attachments || []);
+    if (restored?.quotes.length) _quotesByCid.set(DRAFT_CID, restored.quotes);
+    else _quotesByCid.delete(DRAFT_CID);
+    if (typeof _persistQuoteDraft === 'function') _persistQuoteDraft(DRAFT_CID);
+    _renderQuotePreview(DRAFT_CID);
+  } finally {
+    _newTaskDraftRestoring = false;
+  }
+  _renderRecipientChip('new-chat');
+  _onRecipientChanged('new-chat', { restoreTaskDraft: true });
+}
+window.switchNewTaskDraftContext = switchNewTaskDraftContext;
+window.invalidatePersonalBotThreadDrafts = () => {
+  ++_newTaskDraftEpoch;
+  _newTaskDraftPreparedOwner = null;
+  _newTaskDraftContexts.clear();
+  _personalThreadIntents.clear();
+  const input = document.getElementById('new-chat-input');
+  if (input) {
+    input.value = '';
+    syncChatRichComposerFromTextarea(input, { force: true });
+  }
+  window.composerMembers?.resetTarget?.('new-chat');
+  _chatAttachSet(DRAFT_CID, []);
+  _clearQuotes(DRAFT_CID);
+};
+// End new-task draft contexts
 
 // ── Empty-state landing helpers ──────────────────────────────────────────
 // Surface B per PC/docs/design/PATTERNS.md. The time-of-day greeting
@@ -2141,7 +2368,7 @@ const _SCENARIO_CONFIGS = {
   },
   // T4 目标模式：不绑智能体（_scenarioApplyAgent 落 commander 收件人）。
   // 模板激活"目标→拆解→审核→派发"链：KStar 自动追踪 goalText、
-  // commander 出子任务计划（manage_execution_plan → plan rail 展示）、
+  // commander 出子任务计划、
   // 每次派发的智能体唤醒经用户审批（wake gate）。
   goal: {
     templateKey: 'new_chat.quick.tmpl.goal',
@@ -2312,6 +2539,28 @@ function _refreshChatHeader() {
         parts.push('<span class="chat-header-meta-project-swatch" aria-hidden="true"></span>');
         parts.push(`<span class="chat-header-meta-text">${escapeHtml(pname)}</span>`);
       }
+    }
+    const binding = window.getPersonalBotConversationBinding?.(cid);
+    const botAgentId = binding?.agentId || conv?.personal_bot_agent_id;
+    metaEl.toggleAttribute('data-personal-bot', !!botAgentId);
+    if (botAgentId) {
+      const bot = binding ? binding.bot : (typeof _agentsCache !== 'undefined' && Array.isArray(_agentsCache)
+        ? _agentsCache.find((agent) => agent?.agent_id === botAgentId)
+        : null);
+      if (parts.length) parts.push('<span class="chat-header-meta-sep">·</span>');
+      const avatar = renderAvatarHtml(bot?.icon, bot?.color, {
+        size: 16,
+        seed: botAgentId,
+        extraClass: 'chat-header-meta-member',
+      });
+      parts.push(`<span class="chat-header-meta-members">${avatar}</span>`);
+      const name = escapeHtml(bot?.name || t('personal_bot.workbench_tab'));
+      parts.push(`<span class="chat-header-meta-text" title="${name}">${name}</span>`);
+      metaEl.innerHTML = window.personalBotNavigation
+        ? window.personalBotNavigation.identityHtml(parts.join(''), binding?.spaceName || conv?.space_name
+          || (typeof _sidebarSpaces !== 'undefined' && _sidebarSpaces.find(space => space.space_id === conv?.space_id)?.name))
+        : parts.join('');
+      return;
     }
     // Stacked actor avatars: commander only when it actually participated
     // in this conv (`conv.commander_in_chat`, backend-derived from a
@@ -2808,6 +3057,7 @@ document.addEventListener('click', (e) => {
 
 /** 接续点击时的任务状态。欢迎卡里的计划留在历史上下文。 */
 async function _submitWelcomeContinue(cid, block, btn) {
+  const slowSwitchScope = _captureSlowSwitchEventScope();
   let summary = '';
   try {
     const raw = block && block.dataset.welcomeResume;
@@ -2826,10 +3076,12 @@ async function _submitWelcomeContinue(cid, block, btn) {
 
   try {
     const target = await window.cogseed.invoke('chats.getImportedContinuationRequest', { conversationId: cid });
+    if (!_slowSwitchEventScopeCurrent(slowSwitchScope)) return;
     if (!target?.ok) throw new Error(target?.error || 'continuation request unavailable');
     const showStatus = (status) => {
+      if (!_slowSwitchEventScopeCurrent(slowSwitchScope)) return;
       if (status === 'running' && typeof _observeConversationRunFromPlanAction === 'function') {
-        _observeConversationRunFromPlanAction(cid, { attachExisting: true, source: 'imported_welcome_continue' });
+        _observeConversationRunFromPlanAction(cid, { attachExisting: true, source: 'imported_welcome_continue', slowSwitchScope });
       }
       if (btn) btn.disabled = false;
       if (typeof uiToast === 'function') {
@@ -3098,7 +3350,7 @@ function onEnterConversationView() {
   // doesn't bleed into this one (and a quote left in this conv reappears
   // when the user navigates back).
   _renderQuotePreview();
-  const pendingDraft = currentCid ? _pendingSubmitDraftByCid.get(String(currentCid)) : null;
+  const pendingDraft = currentCid ? _pendingSubmitDraftByCid.get(_submitDraftKey(currentCid)) : null;
   if (pendingDraft) _restorePendingSubmitDraft(currentCid, pendingDraft.draft);
   _updateChatInputReserve();
 }
@@ -3116,12 +3368,18 @@ function _forgetCidRecipient(cid) {
     _saveExecOverrideMap();
   }
   _autoRecipientByCid.delete(cid);
+  _recipientDraftPicks.delete(cid);
   _serverFloorByCid.delete(cid);
   _pendingFloorResetByCid.delete(cid);
   _forgetChatStreamAnchors(cid);
   if (_agentStatusPopoverCid === cid) _closeAgentStatusPopover();
   setGroupConversationBusy(cid, false);
   _latestInFlight.delete(cid);
+  _latestRuntimeActive.delete(cid);
+  _runtimeSnapshotRevisions.delete(cid);
+  _runtimeReadTokens.delete(cid);
+  _conversationHistoryReads.delete(cid);
+  _busTerminalRuntimeReads.delete(cid);
   // 会话被丢弃时要连"等批准"标记一起清：否则该 cid 的标签会留在内存里，
   // 一旦同一 cid 再次进入列表就会顶着一个过期状态。
   _latestWaitingApproval.delete(cid);
@@ -3144,6 +3402,12 @@ function _forgetCidRecipient(cid) {
 // Concurrency: re-entrancy guarded by `_autoEvalInflight` so back-to-back
 // state_changed events coalesce.
 const _autoEvalInflight = new Set(); // cid set
+// Aggregate activity also covers native backend work with no bus actor ids.
+const _latestRuntimeActive = new Map(); // cid → boolean
+const _runtimeSnapshotRevisions = new Map();
+const _runtimeReadTokens = new Map();
+const _conversationHistoryReads = new Map();
+const _busTerminalRuntimeReads = new Map();
 const _latestInFlight = new Map();   // cid → string[] (mirrors state_changed.state.in_flight)
 // cid → true 当且仅当 main 的 /runtime 报 waiting_approval：该会话只剩「等用户点
 // 批准」这一件事（run 停在 running、actor 停在 pending，bus 不会收口，wake 也不会
@@ -3212,7 +3476,7 @@ function _groupEventDedupeKey(evData) {
         return `process:event:${actor}:${turnId}:context:${phase}:${payload.tokensBefore || ''}:${payload.tokensAfter || ''}`;
       }
       if (evt.stream === 'runtime') {
-        return `process:event:${actor}:${turnId}:runtime:${payload.duration_ms || payload.durationMs || payload.elapsedMs || ''}:${payload.phase || payload.status || ''}:${payload.attempt || ''}`;
+        return `process:event:${actor}:${turnId}:runtime:${payload.kind || ''}:${payload.duration_ms || payload.durationMs || payload.elapsedMs || ''}:${payload.phase || payload.status || ''}:${payload.attempt || ''}`;
       }
       if (evt.stream === 'tool' && String(phase) === 'progress') {
         const progressPhase = String(payload.progress_phase || '');
@@ -3254,6 +3518,8 @@ function _backgroundGroupEventDedupeKey(evData) {
   return '';
 }
 
+const _bufferedSlowSwitchScopes = new WeakMap();
+
 function _cloneGroupEventForBuffer(evData) {
   try {
     if (typeof structuredClone === 'function') return structuredClone(evData);
@@ -3272,19 +3538,21 @@ function _trimBackgroundGroupEventKeys(cid, max = BACKGROUND_GROUP_EVENT_BUFFER_
   }
 }
 
-function _bufferBackgroundGroupEvent(cid, evData) {
+function _bufferBackgroundGroupEvent(cid, evData, slowSwitchScope) {
+  if (!_slowSwitchEventScopeCurrent(slowSwitchScope)) return;
   if (!cid || !evData || typeof evData !== 'object') return;
   if (evData.type === 'message' && evData.msg?.from === 'user') return;
 
-  const stableKey = _backgroundGroupEventDedupeKey(evData);
+  const eventKey = _backgroundGroupEventDedupeKey(evData);
+  const stableKey = eventKey ? JSON.stringify([slowSwitchScope.userId, slowSwitchScope.lifecycle, eventKey]) : '';
   if (stableKey) {
     let keys = _backgroundGroupEventKeys.get(cid);
     if (!keys) {
       keys = new Map();
       _backgroundGroupEventKeys.set(cid, keys);
     }
-    if (keys.has(stableKey)) return;
-    keys.set(stableKey, Date.now());
+    if (_slowSwitchEventScopeCurrent(keys.get(stableKey))) return;
+    keys.set(stableKey, slowSwitchScope);
     _trimBackgroundGroupEventKeys(cid);
   }
 
@@ -3302,6 +3570,7 @@ function _bufferBackgroundGroupEvent(cid, evData) {
     const prev = buf[buf.length - 1];
     if (
       prev
+      && _bufferedSlowSwitchScopes.get(prev) === slowSwitchScope
       && prev.type === 'process'
       && prev.actor === evData.actor
       && _eventTurnId(prev) === _eventTurnId(evData)
@@ -3314,7 +3583,9 @@ function _bufferBackgroundGroupEvent(cid, evData) {
     }
   }
 
-  buf.push(_cloneGroupEventForBuffer(evData));
+  const buffered = _cloneGroupEventForBuffer(evData);
+  _bufferedSlowSwitchScopes.set(buffered, slowSwitchScope);
+  buf.push(buffered);
   while (buf.length > BACKGROUND_GROUP_EVENT_BUFFER_LIMIT) buf.shift();
 }
 
@@ -3335,11 +3606,13 @@ function _replayBufferedGroupEvents(cid, opts = {}) {
     : null;
   const fallback = pendingState?.loadingEl || null;
   for (const ev of buf) {
+    const slowSwitchScope = _bufferedSlowSwitchScopes.get(ev);
+    if (!_slowSwitchEventScopeCurrent(slowSwitchScope)) continue;
     if (cid !== currentCid) {
-      _bufferBackgroundGroupEvent(cid, ev);
+      _bufferBackgroundGroupEvent(cid, ev, slowSwitchScope);
       continue;
     }
-    _handleGroupBusEvent(cid, fallback, ev, { archive: opts.archive !== false });
+    _handleGroupBusEvent(cid, fallback, ev, { archive: opts.archive !== false, slowSwitchScope });
   }
   return true;
 }
@@ -3383,8 +3656,10 @@ function _stopRuntimeActorRecovery(cid) {
 function _stopGroupEventObserver(cid) {
   const ctrl = _groupObserverCtrls.get(cid);
   if (!ctrl) return;
+  const owned = _slowSwitchEventScopeCurrent(ctrl.slowSwitchScope);
+  _releaseConversationStopResource(cid, 'observer', ctrl);
   _groupObserverCtrls.delete(cid);
-  try { ctrl.abort(); } catch (_) {}
+  if (owned) { try { ctrl.abort(); } catch (_) {} }
 }
 
 function _conversationRuntimeIsActive(data) {
@@ -3395,6 +3670,100 @@ function _conversationRuntimeIsActive(data) {
     || data.backend_active === true
     || inFlight.length > 0
     || activeTurns.length > 0;
+}
+
+// Missing fields are unknown, not an idle receipt. Positive activity always wins.
+function _hasConversationRuntimeSnapshot(data) {
+  return !!data && data.ok !== false && (
+    typeof data.processing === 'boolean' || typeof data.backend_active === 'boolean'
+    || Array.isArray(data.in_flight) || Array.isArray(data.active_turns));
+}
+
+function _captureConversationRuntimeRead(cid) {
+  const token = {};
+  _runtimeReadTokens.set(cid, token);
+  const pending = pendingConvs.get(cid);
+  return {
+    token, revision: _runtimeSnapshotRevisions.get(cid), pending,
+    controller: _convChatCtrls.get(cid), pendingController: pending?.controller,
+    startedAtMs: pending?.startedAtMs,
+    userId: typeof currentUserId === 'undefined' ? '' : currentUserId,
+    slowSwitchScope: _captureSlowSwitchEventScope(),
+  };
+}
+
+function _conversationRuntimeOwnerIsCurrent(cid, read) {
+  const pending = pendingConvs.get(cid);
+  return _slowSwitchEventScopeCurrent(read.slowSwitchScope) && pending === read.pending && pending?.controller === read.pendingController
+    && pending?.startedAtMs === read.startedAtMs
+    && _convChatCtrls.get(cid) === read.controller
+    && (typeof currentUserId === 'undefined' ? '' : currentUserId) === read.userId;
+}
+
+function _conversationRuntimeReadIsCurrent(cid, read) {
+  return _runtimeReadTokens.get(cid) === read.token
+    && _runtimeSnapshotRevisions.get(cid) === read.revision
+    && _conversationRuntimeOwnerIsCurrent(cid, read);
+}
+
+// Bus idle/abort has neither native-backend aggregation nor a generation.
+// Coalesce each incoming terminal batch; a new trigger or owner transition
+// permits a fresh read. A failed/stale query alone never retries.
+function _reconcileBusTerminalRuntime(cid, onIdle, slowSwitchScope = _captureSlowSwitchEventScope()) {
+  if (!_slowSwitchEventScopeCurrent(slowSwitchScope)) return Promise.resolve(false);
+  const existing = _busTerminalRuntimeReads.get(cid);
+  if (existing && _slowSwitchEventScopeCurrent(existing.slowSwitchScope)) {
+    existing.triggerVersion += 1;
+    existing.onIdle = onIdle;
+    return existing.promise;
+  }
+  const entry = { promise: null, triggerVersion: 0, onIdle, slowSwitchScope };
+  _busTerminalRuntimeReads.set(cid, entry);
+  entry.promise = (async () => {
+    try {
+      while (true) {
+        const triggerVersion = entry.triggerVersion;
+        const read = _captureConversationRuntimeRead(cid);
+        const data = await _readConversationRuntime(cid);
+        if (!_slowSwitchEventScopeCurrent(slowSwitchScope) || _busTerminalRuntimeReads.get(cid) !== entry
+            || (typeof currentUserId === 'undefined' ? '' : currentUserId) !== read.userId) return false;
+        // A later terminal may have happened after this query took its
+        // snapshot, even if no controller changed. Consume that latest batch.
+        if (entry.triggerVersion !== triggerVersion || !_conversationRuntimeOwnerIsCurrent(cid, read)) continue;
+        if (!_conversationRuntimeReadIsCurrent(cid, read)) return false;
+        if (!_applyConversationRuntimeSnapshot(cid, data, read.slowSwitchScope)) return false;
+        if (!_conversationRuntimeIsActive(data)) {
+          _stopRuntimeActorRecovery(cid);
+          const observer = _groupObserverCtrls.get(cid);
+          entry.onIdle();
+          if (_groupObserverCtrls.get(cid) === observer) _stopGroupEventObserver(cid);
+        }
+        return true;
+      }
+    } finally {
+      if (_busTerminalRuntimeReads.get(cid) === entry) _busTerminalRuntimeReads.delete(cid);
+    }
+  })();
+  return entry.promise;
+}
+
+// Every accepted snapshot updates the cache and the mounted row together.
+function _applyConversationRuntimeSnapshot(cid, data, slowSwitchScope) {
+  if (!_slowSwitchEventScopeCurrent(slowSwitchScope)) return false;
+  if (!_hasConversationRuntimeSnapshot(data)) return false;
+  _observeSlowSwitchTurns(cid, data.active_turns, slowSwitchScope.userId);
+  const active = _conversationRuntimeIsActive(data);
+  _runtimeSnapshotRevisions.set(cid, (_runtimeSnapshotRevisions.get(cid) || 0) + 1);
+  _latestRuntimeActive.set(cid, active);
+  if (Array.isArray(data.in_flight) || !active) {
+    _latestInFlight.set(cid, active ? data.in_flight.filter(Boolean).map(String) : []);
+  }
+  if (typeof data.waiting_approval === 'boolean') {
+    _setConvWaitingApproval(cid, data.waiting_approval);
+  }
+  setGroupConversationBusy(cid, active);
+  _updateConvSidebarBadge(cid);
+  return true;
 }
 
 async function _readConversationRuntime(cid) {
@@ -3409,6 +3778,8 @@ async function _readConversationRuntime(cid) {
 }
 
 async function _syncPendingActorsFromRuntime(cid, opts = {}) {
+  const slowSwitchScope = opts.slowSwitchScope || _captureSlowSwitchEventScope();
+  if (!_slowSwitchEventScopeCurrent(slowSwitchScope)) return false;
   if (!cid || !isConvPending(cid)) return false;
   const state = pendingConvs.get(cid);
   if (!state || state.aborted) return false;
@@ -3420,8 +3791,10 @@ async function _syncPendingActorsFromRuntime(cid, opts = {}) {
   const hasLiveController = !!state.controller && _convChatCtrls.has(cid);
   if (hasLiveController && !allowController) return false;
   const loadingEl = state.loadingEl;
+  const runtimeRead = _captureConversationRuntimeRead(cid);
   const data = await _readConversationRuntime(cid);
-  if (!data) return false;
+  if (!_slowSwitchEventScopeCurrent(slowSwitchScope) || !data || !_conversationRuntimeReadIsCurrent(cid, runtimeRead)
+      || !_hasConversationRuntimeSnapshot(data)) return false;
   if (cid === currentCid) _mountCollaborationStatusCard(document.getElementById('chat-history'), data.collaboration || null);
   if (!isConvPending(cid) || pendingConvs.get(cid)?.aborted) return false;
   const inFlight = Array.isArray(data.in_flight)
@@ -3431,22 +3804,16 @@ async function _syncPendingActorsFromRuntime(cid, opts = {}) {
   const activeTurns = _normaliseActiveTurns(data.active_turns);
   const processing = _conversationRuntimeIsActive(data);
   // 等批准与"在跑"互斥：真在跑就转圈，只有等用户决定时才显示状态标签。
-  _setConvWaitingApproval(cid, data.waiting_approval === true && !processing);
+  _applyConversationRuntimeSnapshot(cid, data, runtimeRead.slowSwitchScope);
   if (window.ConversationInfo) {
     try { window.ConversationInfo.refreshFiles(cid, { silent: true }); } catch (_) {}
   }
   if (!processing) {
     _stopGroupEventObserver(cid);
     if (hasLiveController) {
-      _latestInFlight.set(cid, []);
-      setGroupConversationBusy(cid, false);
-      _updateConvSidebarBadge(cid, false);
       if (cid === currentCid) _updateConvSendUI(cid);
       return true;
     }
-    _latestInFlight.set(cid, []);
-    setGroupConversationBusy(cid, false);
-    _updateConvSidebarBadge(cid, false);
     if (cid === currentCid) {
       _scheduleHistoryReconcileAfterStream(cid, { force: true });
       _settleDanglingActorPlaceholders(cid);
@@ -3457,11 +3824,8 @@ async function _syncPendingActorsFromRuntime(cid, opts = {}) {
     return true;
   }
 
-  setGroupConversationBusy(cid, true);
-  _latestInFlight.set(cid, inFlight);
   _serverFloorByCid.set(cid, typeof data.active_recipient === 'string' ? data.active_recipient : '');
   if (cid === currentCid) _evaluateAutoRecipient(cid);
-  _updateConvSidebarBadge(cid, true);
   startPolling(cid);
   if (cid === currentCid) _updateConvSendUI(cid);
   if (hasLiveController) {
@@ -3473,7 +3837,7 @@ async function _syncPendingActorsFromRuntime(cid, opts = {}) {
     _observeConversationRunFromPlanAction(cid, {
       attachExisting: true,
       allowWithController: true,
-      source: 'sync_pending_actors_with_controller',
+      source: 'sync_pending_actors_with_controller', slowSwitchScope,
     });
   }
   if (!hasLiveController) {
@@ -3482,14 +3846,14 @@ async function _syncPendingActorsFromRuntime(cid, opts = {}) {
     // stale controller state, or reconnect), attach the group event stream
     // so plan-triggered agents keep streaming instead of only appearing
     // after the final history poll.
-    _observeConversationRunFromPlanAction(cid, { attachExisting: true, source: 'sync_pending_actors' });
+    _observeConversationRunFromPlanAction(cid, { attachExisting: true, source: 'sync_pending_actors', slowSwitchScope });
   }
   if (!inFlight.length && !activeTurns.length) return false;
 
   // Names/avatars are local data; warm members before revealing so the
   // placeholder does not flash as an unknown agent.
   try { await _refreshGroupMembers(cid); } catch (_) { /* best effort */ }
-  if (!isConvPending(cid) || pendingConvs.get(cid)?.aborted) return false;
+  if (!_slowSwitchEventScopeCurrent(slowSwitchScope) || !isConvPending(cid) || pendingConvs.get(cid) !== state || state.aborted) return false;
   if (cid !== currentCid) return true;
   if (hasActiveTurnsField) {
     const activeCommander = activeTurns.some((t) => t.actor === 'commander');
@@ -3508,15 +3872,19 @@ async function _syncPendingActorsFromRuntime(cid, opts = {}) {
 
 function _startRuntimeActorRecovery(cid) {
   if (!cid) return;
+  const ownerState = pendingConvs.get(cid);
+  const slowSwitchScope = _captureSlowSwitchEventScope(() => pendingConvs.get(cid) === ownerState);
   _stopRuntimeActorRecovery(cid);
   let attempts = 0;
   const tick = async () => {
+    if (!_slowSwitchEventScopeCurrent(slowSwitchScope)) return;
     attempts += 1;
     if (!isConvPending(cid) || pendingConvs.get(cid)?.aborted) {
       _stopRuntimeActorRecovery(cid);
       return;
     }
-    const recovered = await _syncPendingActorsFromRuntime(cid, { allowController: true });
+    const recovered = await _syncPendingActorsFromRuntime(cid, { allowController: true, slowSwitchScope });
+    if (!_slowSwitchEventScopeCurrent(slowSwitchScope)) return;
     if (!isConvPending(cid) || pendingConvs.get(cid)?.aborted) {
       _stopRuntimeActorRecovery(cid);
       return;
@@ -3537,6 +3905,10 @@ function _startRuntimeActorRecovery(cid) {
 
 async function _evaluateAutoRecipient(cid) {
   if (!cid || cid !== currentCid) return;
+  // A server floor replay belongs to the running task, not the submitted
+  // composer. Defer presentation until its exact receipt settles ownership.
+  // The canonical floor cache is still updated by the event/history owner.
+  if (_armedPendingComposerSubmission(cid)) return;
   if (_autoEvalInflight.has(cid)) return;
   _autoEvalInflight.add(cid);
   try {
@@ -3547,6 +3919,12 @@ async function _evaluateAutoRecipient(cid) {
     // A pending floor-reset (user chose to return to commander) suppresses the
     // floor until the next send confirms it server-side.
     const floorId = _pendingFloorResetByCid.has(cid) ? '' : (_serverFloorByCid.get(cid) || '');
+    const pick = _recipientDraftPick(cid);
+    if (pick) {
+      const selectedFloor = pick.recipient.kind === 'agent' ? pick.recipient.id : '';
+      if (!pick.accepted || floorId !== selectedFloor) return;
+      _recipientDraftPicks.delete(cid);
+    }
     if (!floorId) {
       if (_autoRecipientByCid.has(cid)) {
         _autoRecipientByCid.delete(cid);
@@ -4205,6 +4583,10 @@ function _repaintPendingActorHeaders(cid) {
        *  members.json is authoritative, so unknown agents are added here (idempotent). */
       function _seedComposerFromBackendActors(actors, { addMissingMembers = true } = {}) {
         if (!Array.isArray(actors) || !window.composerMembers) return;
+        // Roster events may precede the host's accepted receipt. The canonical
+        // cache/header can update now, but must not rewrite the submitted draft
+        // (and its nested recipient/model settings) before it is consumed.
+        if (_deferComposerRosterUntilAcceptance(actors, { addMissingMembers })) return;
         const cm = window.composerMembers;
         if (typeof cm.addMember !== 'function' || typeof cm.getMembers !== 'function') return;
         const existing = cm.getMembers('conversation') || [];
@@ -4223,7 +4605,10 @@ function _repaintPendingActorHeaders(cid) {
           return { ...member, name };
         });
         if (renamed && typeof cm.setMembers === 'function') {
-          cm.setMembers('conversation', refreshed);
+          // Names are display data, not a member/recipient choice. The silent
+          // shared setter preserves selection/config and emits no draft edit.
+          cm.setMembers('conversation', refreshed, { silent: true });
+          _renderRecipientChip('conversation');
         }
         // Contact renames preserve the user's selection, including exclusions.
         if (!addMissingMembers) return;
@@ -4240,11 +4625,16 @@ function _repaintPendingActorHeaders(cid) {
 
 async function _refreshGroupMembers(cid, { addMissingMembers = true } = {}) {
   if (!cid) return [];
+  // Canonical roster reads may outlive submit acceptance. Their UI update
+  // still belongs to the draft that requested it, never a later user edit.
+  const composerFence = cid === currentCid ? window.composerDraftState?.capture('conversation') : null;
   try {
     const res = await apiFetch(_membersRequestUrl(cid));
     const data = await res.json();
     if (data?.ok && Array.isArray(data.actors)) {
       _groupMembersCache.set(cid, data.actors);
+      if (cid === currentCid && typeof _personalBotPane !== 'undefined' && _personalBotPane.cid === cid
+          && typeof _pbRenderPane === 'function') _pbRenderPane();
       _refreshActorPlaceholders(cid);
       _repaintPendingActorHeaders(cid);
       // Sidebar badge stack reads from this same cache as a live overlay
@@ -4266,7 +4656,10 @@ async function _refreshGroupMembers(cid, { addMissingMembers = true } = {}) {
       if (cid === currentCid) {
         try { _ensureConvCreateAgentInline(); } catch (_) { /* non-fatal */ }
       }
-      if (cid === currentCid) _seedComposerFromBackendActors(data.actors, { addMissingMembers });
+      if (cid === currentCid && (!window.composerDraftState
+          || window.composerDraftState.owns('conversation', composerFence))) {
+        _seedComposerFromBackendActors(data.actors, { addMissingMembers });
+      }
       return data.actors;
     }
   } catch (_) { /* non-fatal */ }
@@ -4423,6 +4816,9 @@ function _groupMsgToLegacy(gm) {
     time: gm.ts || new Date().toISOString(),
     _from: fromId,
     _msg_id: gm.id,
+    ...(gm.run_id?{run_id:gm.run_id}:{}),
+    ...(gm.task_learning_deny_refs!==undefined?{task_learning_deny_refs:gm.task_learning_deny_refs}:{}),
+    ...(gm.task_learning_unresolved?{task_learning_unresolved:true}:{}),
     ...(gm.model_text ? { model_text: gm.model_text } : {}),
     ...(label ? { _from_label: label } : {}),
     ...(Array.isArray(gm.attachments) && gm.attachments.length ? { attachments: gm.attachments } : {}),
@@ -4452,9 +4848,10 @@ function _groupMsgToLegacy(gm) {
     ...(gm.run_id ? { run_id: gm.run_id } : {}),
     ...(gm.run_summary ? { run_summary: gm.run_summary } : {}),
     ...(gm.turn_id ? { _turn_id: gm.turn_id } : {}),
+    ...(gm.turn_end === true ? { _turn_end: true } : {}),
+    ...(gm.terminal_status ? { terminal_status: gm.terminal_status } : {}),
     ...(gm.failure_kind ? { failure_kind: gm.failure_kind } : {}),
     ...(gm.failure_code ? { failure_code: gm.failure_code } : {}),
-    ...(gm.terminal_status ? { terminal_status: gm.terminal_status } : {}),
     ...(_groupMessageSystemKind(gm) ? { _system_kind: _groupMessageSystemKind(gm) } : {}),
     ...(Number.isSafeInteger(gm._history_index) ? { _history_index: gm._history_index } : {}),
   };
@@ -4664,12 +5061,12 @@ async function _chatAttachSha256(buf) {
   return _chatAttachHex(digest);
 }
 
-async function _chatAttachPrepareUploadFiles(cid, fileList) {
+async function _chatAttachPrepareUploadFiles(cid, fileList, draftOwner = null) {
   const files = Array.from(fileList || []);
   const rejected = [];
   const prepared = [];
   const seenHashes = new Set(
-    _chatAttachList(cid)
+    _chatAttachList(cid, draftOwner)
       .map((item) => item && item.sha256 ? `${Number(item.bytes) || 0}:${item.sha256}` : '')
       .filter(Boolean),
   );
@@ -4708,7 +5105,10 @@ function _chatMediaUrl(cid, name) {
   return `chat-media://cid/${encodeURIComponent(cid)}/${encodeURIComponent(name)}`;
 }
 
-function _chatAttachList(cid) {
+function _chatAttachList(cid, draftOwner = null) {
+  if (draftOwner && (draftOwner.key !== _newTaskDraftKey() || !_newTaskDraftAttachmentValid(draftOwner))) {
+    return _newTaskDraftAttachmentSaved(draftOwner)?.attachments || [];
+  }
   return _chatAttachments.get(cid) || [];
 }
 
@@ -4722,10 +5122,19 @@ function _a2aAttachmentStateSignature(items) {
   })));
 }
 
-function _chatAttachSet(cid, items) {
+function _chatAttachSet(cid, items, draftOwner = null) {
+  if (draftOwner) {
+    if (!_newTaskDraftAttachmentValid(draftOwner)) return;
+    if (draftOwner.key !== _newTaskDraftKey()) {
+      const saved = _newTaskDraftAttachmentSaved(draftOwner);
+      if (saved) saved.attachments = items;
+      return;
+    }
+  }
   const changed = _a2aAttachmentStateSignature(_chatAttachList(cid))
     !== _a2aAttachmentStateSignature(items);
   _chatAttachments.set(cid, items);
+  if (changed && (cid === currentCid || cid === DRAFT_CID)) window.composerDraftState?.changed(cid === DRAFT_CID ? 'new-chat' : 'conversation');
   if (changed && typeof _markA2AComposerChanged === 'function') {
     _markA2AComposerChanged(cid === DRAFT_CID ? 'new-chat' : 'conversation', cid);
   }
@@ -4736,7 +5145,7 @@ function _chatAttachSet(cid, items) {
 }
 
 async function _chatAttachDeleteItemFile(cid, item) {
-  if (!item || item.status === 'uploading' || item.reused) return;
+  if (!item || item.status === 'uploading' || item.reused || item.attachmentId) return;
   try {
     await apiFetch(`/api/conversations/${encodeURIComponent(cid)}/attachments?name=${encodeURIComponent(item.name)}`, {
       method: 'DELETE',
@@ -4747,17 +5156,23 @@ async function _chatAttachDeleteItemFile(cid, item) {
 }
 
 async function _chatAttachClear(cid, opts = {}) {
-  const changed = _a2aAttachmentStateSignature(_chatAttachList(cid))
+  const draftOwner = _newTaskDraftAttachmentContext(cid);
+  const changed = _a2aAttachmentStateSignature(_chatAttachList(cid, draftOwner))
     !== _a2aAttachmentStateSignature([]);
   const deleteFiles = !!(opts && opts.deleteFiles);
   if (deleteFiles) {
-    const items = _chatAttachList(cid).slice();
+    const items = _chatAttachList(cid, draftOwner).slice();
     for (const item of items) {
       if (item && item.dataUrl && item.dataUrl.startsWith('blob:')) {
         try { URL.revokeObjectURL(item.dataUrl); } catch (_) { /* ignore */ }
       }
+      if (!_newTaskDraftAttachmentValid(draftOwner)) return;
       await _chatAttachDeleteItemFile(cid, item);
     }
+  }
+  if (draftOwner) {
+    _chatAttachSet(cid, [], draftOwner);
+    return;
   }
   _chatAttachments.delete(cid);
   if (changed && typeof _markA2AComposerChanged === 'function') {
@@ -4828,7 +5243,8 @@ function _chatAttachRenderChips(cid) {
 }
 
 async function _chatAttachRemove(cid, idx) {
-  const items = _chatAttachList(cid).slice();
+  const draftOwner = _newTaskDraftAttachmentContext(cid);
+  const items = _chatAttachList(cid, draftOwner).slice();
   const item = items[idx];
   if (!item) return;
   // Revoke object URLs we minted locally for image previews.
@@ -4839,11 +5255,11 @@ async function _chatAttachRemove(cid, idx) {
   // messages, so removing the pending chip must leave the original on disk.
   await _chatAttachDeleteItemFile(cid, item);
   items.splice(idx, 1);
-  _chatAttachSet(cid, items);
+  _chatAttachSet(cid, items, draftOwner);
 }
 
-function _chatAttachReplaceByTempId(cid, tempId, patch) {
-  const items = _chatAttachList(cid).slice();
+function _chatAttachReplaceByTempId(cid, tempId, patch, draftOwner = null) {
+  const items = _chatAttachList(cid, draftOwner).slice();
   const idx = items.findIndex((it) => it.tempId === tempId);
   if (idx < 0) return;
   if (patch === null) {
@@ -4863,13 +5279,16 @@ function _chatAttachReplaceByTempId(cid, tempId, patch) {
       items[idx] = next;
     }
   }
-  _chatAttachSet(cid, items);
+  _chatAttachSet(cid, items, draftOwner);
 }
 
 async function _chatAttachUpload(cid, fileList, source = 'drop') {
+  const threadOwner = cid === DRAFT_CID && window.personalBotThread?.capture();
+  const draftOwner = _newTaskDraftAttachmentContext(cid);
   const clickPayload = _chatAttachPayload(cid, fileList, source);
   _convTrackClick('chat_attachment_upload', clickPayload);
-  const { prepared, rejected } = await _chatAttachPrepareUploadFiles(cid, fileList);
+  const { prepared, rejected } = await _chatAttachPrepareUploadFiles(cid, fileList, draftOwner);
+  if (!_newTaskDraftAttachmentValid(draftOwner)) return;
   if (!prepared.length) {
     if (rejected.length) uiAlert(t('chat.attach_rejected_prefix', { list: rejected.join('\n') }));
     _convTrackEvent('chat_attachment_upload_result', {
@@ -4885,7 +5304,7 @@ async function _chatAttachUpload(cid, fileList, source = 'drop') {
   // Hashing before painting chips prevents one add/drop action with several
   // identical files from flashing duplicate thumbnails above the composer.
   const placeholders = [];
-  const current = _chatAttachList(cid).slice();
+  const current = _chatAttachList(cid, draftOwner).slice();
   for (const item of prepared) {
     const { file, ext, buf, sha256 } = item;
     const kind = _chatAttachKindFromExt(ext);
@@ -4901,23 +5320,35 @@ async function _chatAttachUpload(cid, fileList, source = 'drop') {
     current.push(entry);
     placeholders.push({ tempId, file, ext, buf, sha256 });
   }
-  _chatAttachSet(cid, current);
+  _chatAttachSet(cid, current, draftOwner);
 
   // ── Step 2: upload all in parallel; rendering is already done ─────────
   let uploadFailed = 0;
   await Promise.all(placeholders.map(async (ph) => {
     try {
-      const res = await apiFetch(`/api/conversations/${encodeURIComponent(cid)}/attachments/upload`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/octet-stream',
-          'X-Filename': encodeURIComponent(ph.file.name),
-        },
-        body: ph.buf,
-      });
-      const data = await res.json();
+      let data;
+      if (threadOwner) {
+        const draft = await window.personalBotThread.draftFor(threadOwner);
+        const bytes = new Uint8Array(ph.buf);
+        let binary = '';
+        for (let offset = 0; offset < bytes.length; offset += 32768) {
+          binary += String.fromCharCode(...bytes.subarray(offset, offset + 32768));
+        }
+        data = await window.cogseed.invoke('personal_bot.thread_draft_upload', {
+          ...draft, assistantId: threadOwner.assistantId, spaceId: threadOwner.spaceId,
+          name: ph.file.name, data: btoa(binary),
+        });
+        if (!threadOwner.isAccountCurrent()) return;
+      } else {
+        const res = await apiFetch(`/api/conversations/${encodeURIComponent(cid)}/attachments/upload`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/octet-stream', 'X-Filename': encodeURIComponent(ph.file.name) },
+          body: ph.buf,
+        });
+        data = await res.json();
+      }
       if (!data.ok) {
-        _chatAttachReplaceByTempId(cid, ph.tempId, null);
+        _chatAttachReplaceByTempId(cid, ph.tempId, null, draftOwner);
         uploadFailed += 1;
         rejected.push(t('chat.attach_upload_fail', { name: ph.file.name, reason: data.error || t('chat.attach_upload_generic_fail') }));
         return;
@@ -4932,10 +5363,11 @@ async function _chatAttachUpload(cid, fileList, source = 'drop') {
         bytes: info.bytes,
         reused: !!data.reused,
         sha256: ph.sha256,
+        ...(threadOwner ? { attachmentId: info.attachmentId, revision: info.revision } : {}),
         status: 'ready',
-      });
+      }, draftOwner);
     } catch (err) {
-      _chatAttachReplaceByTempId(cid, ph.tempId, null);
+      _chatAttachReplaceByTempId(cid, ph.tempId, null, draftOwner);
       uploadFailed += 1;
       rejected.push(t('chat.attach_upload_fail', { name: ph.file.name, reason: err.message || t('chat.attach_upload_generic_fail') }));
     }
@@ -4949,7 +5381,7 @@ async function _chatAttachUpload(cid, fileList, source = 'drop') {
     failed_count: failedCount,
   });
 
-  if (rejected.length) {
+  if (rejected.length && (!threadOwner || threadOwner.isCurrent())) {
     uiAlert(t('chat.attach_rejected_prefix', { list: rejected.join('\n') }));
   }
 }
@@ -4961,6 +5393,12 @@ async function _chatAttachUpload(cid, fileList, source = 'drop') {
 // attachment pool. That snapshot is what the model sees as
 // `<folder path=... read_only="true"/>` and reads from on demand.
 async function _chatAttachImportDropped(cid, fileList) {
+  const threadOwner = cid === DRAFT_CID && window.personalBotThread?.capture();
+  if (threadOwner) {
+    return _chatAttachForPersonalThread(threadOwner, async binding =>
+      window.cogseed.importDroppedAttachments(cid, fileList, binding));
+  }
+  const draftOwner = _newTaskDraftAttachmentContext(cid);
   const files = Array.from(fileList || []).filter(Boolean);
   if (!files.length) return;
   const clickPayload = _chatAttachPayload(cid, files, 'drop');
@@ -4969,7 +5407,7 @@ async function _chatAttachImportDropped(cid, fileList) {
   // Paint one chip per dropped item up front; a directory has no extension so
   // the ext classifier would mislabel it as text.
   const placeholders = [];
-  const current = _chatAttachList(cid).slice();
+  const current = _chatAttachList(cid, draftOwner).slice();
   for (const file of files) {
     const displayName = file.name || '';
     if (!displayName) continue;
@@ -4983,7 +5421,7 @@ async function _chatAttachImportDropped(cid, fileList) {
     placeholders.push({ tempId, name: displayName });
   }
   if (!placeholders.length) return;
-  _chatAttachSet(cid, current);
+  _chatAttachSet(cid, current, draftOwner);
 
   let data;
   try {
@@ -4992,7 +5430,7 @@ async function _chatAttachImportDropped(cid, fileList) {
     data = { ok: false, error: err && err.message };
   }
   if (!data || data.ok === false) {
-    for (const ph of placeholders) _chatAttachReplaceByTempId(cid, ph.tempId, null);
+    for (const ph of placeholders) _chatAttachReplaceByTempId(cid, ph.tempId, null, draftOwner);
     _convTrackEvent('chat_attachment_upload_result', {
       ...clickPayload, result: 'failure', uploaded_count: 0, failed_count: placeholders.length,
     });
@@ -5010,7 +5448,7 @@ async function _chatAttachImportDropped(cid, fileList) {
   for (const ph of placeholders) {
     const item = items.find((it) => it && it.displayName === ph.name);
     if (!item || !item.info || !item.info.name) {
-      _chatAttachReplaceByTempId(cid, ph.tempId, null);
+      _chatAttachReplaceByTempId(cid, ph.tempId, null, draftOwner);
       continue;
     }
     const info = item.info;
@@ -5024,7 +5462,7 @@ async function _chatAttachImportDropped(cid, fileList) {
         ? _chatMediaUrl(cid, info.name)
         : null,
       status: 'ready',
-    });
+    }, draftOwner);
   }
 
   _convTrackEvent('chat_attachment_upload_result', {
@@ -5043,7 +5481,49 @@ async function _chatAttachImportDropped(cid, fileList) {
   }
 }
 
+async function _chatAttachForPersonalThread(owner, receive) {
+  const draftOwner = _newTaskDraftAttachmentContext(DRAFT_CID);
+  try {
+    const draft = await window.personalBotThread.draftFor(owner);
+    if (!owner.isCurrent()) return;
+    const result = await receive({ ...draft, assistantId: owner.assistantId, spaceId: owner.spaceId });
+    if (!owner.isAccountCurrent() || !_newTaskDraftAttachmentValid(draftOwner)) return;
+    if (result?.ok === false || !Array.isArray(result?.items)) {
+      throw new Error(result?.error || t('chat.attach_upload_generic_fail'));
+    }
+    const items = _chatAttachList(DRAFT_CID, draftOwner).slice();
+    for (const row of result.items) {
+      const info = row.info || row;
+      if (!info?.name || !info.attachmentId || !info.revision || items.some(item => item.attachmentId === info.attachmentId)) continue;
+      items.push({
+        name: info.name, displayName: row.displayName || info.displayName || info.name,
+        kind: info.kind, bytes: info.bytes, fileCount: info.fileCount, status: 'ready',
+        attachmentId: info.attachmentId, revision: info.revision,
+      });
+    }
+    _chatAttachSet(DRAFT_CID, items, draftOwner);
+    const errors = result.errors || result.failed;
+    if (Array.isArray(errors) && errors.length && owner.isCurrent()) {
+      await uiAlert(t('chat.attach_rejected_prefix', {
+        list: errors.map(error => t('chat.attach_upload_fail', {
+          name: error.name || '', reason: error.error || t('chat.attach_upload_generic_fail'),
+        })).join('\n'),
+      }));
+    }
+  } catch (error) {
+    if (owner.isCurrent()) await uiAlert(t('chat.attach_upload_fail', {
+      name: '', reason: error.message || t('chat.attach_upload_generic_fail'),
+    }));
+  }
+}
+
 async function _chatAttachPickAndUpload(cid, source = 'picker') {
+  const threadOwner = cid === DRAFT_CID && window.personalBotThread?.capture();
+  if (threadOwner) {
+    return _chatAttachForPersonalThread(threadOwner, binding =>
+      window.cogseed.invoke('personal_bot.thread_draft_pick', { ...binding, kind: 'file' }));
+  }
+  const draftOwner = _newTaskDraftAttachmentContext(cid);
   if (!cid) return;
   const basePayload = { source, target: _chatAttachTargetOf(cid) };
   _convTrackClick('chat_attachment_upload', basePayload);
@@ -5061,6 +5541,7 @@ async function _chatAttachPickAndUpload(cid, source = 'picker') {
     await uiAlert(t('chat.attach_upload_fail', { name: '', reason: err.message || t('chat.attach_upload_generic_fail') }));
     return;
   }
+  if (!_newTaskDraftAttachmentValid(draftOwner)) return;
   const picked = Array.isArray(data && data.items) ? data.items : [];
   const failed = Array.isArray(data && data.failed) ? data.failed : [];
   _convTrackEvent('chat_attachment_upload_result', {
@@ -5071,7 +5552,7 @@ async function _chatAttachPickAndUpload(cid, source = 'picker') {
     file_count: picked.length + failed.length,
   });
   if (picked.length) {
-    const current = _chatAttachList(cid).slice();
+    const current = _chatAttachList(cid, draftOwner).slice();
     for (const item of picked) {
       const info = item && item.info;
       if (!info || !info.name) continue;
@@ -5087,7 +5568,7 @@ async function _chatAttachPickAndUpload(cid, source = 'picker') {
         status: 'ready',
       });
     }
-    _chatAttachSet(cid, current);
+    _chatAttachSet(cid, current, draftOwner);
   }
   if (failed.length) {
     const list = failed.map((x) => t('chat.attach_upload_fail', {
@@ -5127,13 +5608,20 @@ function _chatAttachInternalDragItems(dataTransfer) {
 }
 
 async function _chatAttachImportPaths(cid, entries, source = 'internal_drop') {
+  const threadOwner = cid === DRAFT_CID && window.personalBotThread?.capture();
+  if (threadOwner) {
+    const sources = entries.map(entry => ({ sourcePath: entry.path, name: entry.name }));
+    return _chatAttachForPersonalThread(threadOwner, binding =>
+      window.cogseed.invoke('personal_bot.thread_draft_import', { ...binding, entries: sources }));
+  }
+  const draftOwner = _newTaskDraftAttachmentContext(cid);
   const files = Array.isArray(entries) ? entries.filter((it) => it && it.path) : [];
   if (!files.length) return;
   const clickPayload = _chatAttachPayload(cid, files, source);
   _convTrackClick('chat_attachment_upload', clickPayload);
 
   const placeholders = [];
-  const current = _chatAttachList(cid).slice();
+  const current = _chatAttachList(cid, draftOwner).slice();
   for (const item of files) {
     const displayName = item.name || _chatAttachBaseName(item.path);
     const ext = _chatAttachExtOf(displayName);
@@ -5150,7 +5638,7 @@ async function _chatAttachImportPaths(cid, entries, source = 'internal_drop') {
     });
     placeholders.push({ tempId, path: item.path, name: displayName });
   }
-  _chatAttachSet(cid, current);
+  _chatAttachSet(cid, current, draftOwner);
 
   const rejected = [];
   let uploadFailed = 0;
@@ -5163,7 +5651,7 @@ async function _chatAttachImportPaths(cid, entries, source = 'internal_drop') {
       });
       const data = await res.json();
       if (!data.ok) {
-        _chatAttachReplaceByTempId(cid, ph.tempId, null);
+        _chatAttachReplaceByTempId(cid, ph.tempId, null, draftOwner);
         uploadFailed += 1;
         rejected.push(t('chat.attach_upload_fail', { name: ph.name, reason: data.error || t('chat.attach_upload_generic_fail') }));
         return;
@@ -5177,9 +5665,9 @@ async function _chatAttachImportPaths(cid, entries, source = 'internal_drop') {
         dataUrl: (info.kind === 'image' || info.kind === 'video' || info.kind === 'audio') ? _chatMediaUrl(cid, info.name) : null,
         reused: !!data.reused,
         status: 'ready',
-      });
+      }, draftOwner);
     } catch (err) {
-      _chatAttachReplaceByTempId(cid, ph.tempId, null);
+      _chatAttachReplaceByTempId(cid, ph.tempId, null, draftOwner);
       uploadFailed += 1;
       rejected.push(t('chat.attach_upload_fail', { name: ph.name, reason: err.message || t('chat.attach_upload_generic_fail') }));
     }
@@ -5204,19 +5692,22 @@ window.addChatAttachmentsFromPaths = async function addChatAttachmentsFromPaths(
 // Add an already-imported attachment (from a KB "ask the commander about this
 // file" action) to a draft pool's chips. The file is imported server-side into
 // the draft cid's pool; here we just surface it as a ready chip.
-function _addReadyDraftAttachment(cid, info) {
+function _addReadyDraftAttachment(cid, info, draftOwner = null) {
   if (!info || !info.name) return;
-  const items = _chatAttachList(cid).slice();
+  const items = _chatAttachList(cid, draftOwner).slice();
+  const scoped = !!info.attachmentId;
+  if (scoped && items.some(item => item.attachmentId === info.attachmentId)) return;
   items.push({
     name: info.name,
     displayName: info.displayName || info.name,
     kind: info.kind,
     bytes: info.bytes,
-    dataUrl: (info.kind === 'image' || info.kind === 'video' || info.kind === 'audio') ? _chatMediaUrl(cid, info.name) : null,
+    dataUrl: !scoped && ['image', 'video', 'audio'].includes(info.kind) ? _chatMediaUrl(cid, info.name) : null,
+    ...(scoped ? { attachmentId: info.attachmentId, revision: info.revision } : {}),
     reused: !!info.reused,
     status: 'ready',
   });
-  _chatAttachSet(cid, items);
+  _chatAttachSet(cid, items, draftOwner);
 }
 
 function _chatVideoFloatingTitle() {
@@ -5238,10 +5729,34 @@ function _chatVideoFloatingTitle() {
 // and adopts the draft attachments.
 window.COMMANDER_DRAFT_CID = DRAFT_CID;
 window.attachKbFileToDraft = async function attachKbFileToDraft(channel, payload, draftCid, afterNavigate) {
+  const threadOwner = draftCid === DRAFT_CID && window.personalBotThread?.capture();
+  if (threadOwner) {
+    if (channel === 'spaces.files.attachToDraft' && payload?.spaceId !== threadOwner.spaceId) {
+      throw new Error(t('personal_bot.thread_space_denied'));
+    }
+    const draftOwner = _newTaskDraftAttachmentContext(DRAFT_CID);
+    const draft = await window.personalBotThread.draftFor(threadOwner);
+    if (!threadOwner.isCurrent()) return false;
+    const data = await window.cogseed.invoke(channel, {
+      ...(payload || {}), cid: draft.draftCid,
+      personalDraft: { ...draft, assistantId: threadOwner.assistantId, spaceId: threadOwner.spaceId },
+    });
+    if (!threadOwner.isAccountCurrent() || !_newTaskDraftAttachmentValid(draftOwner)) return false;
+    if (!data?.ok || !data.info?.attachmentId || !data.info.revision) {
+      throw new Error(data?.error || t('chat.attach_upload_generic_fail'));
+    }
+    _addReadyDraftAttachment(DRAFT_CID, data.info, draftOwner);
+    return threadOwner.isCurrent();
+  }
+  let draftOwner = _newTaskDraftAttachmentContext(draftCid);
   const data = await window.cogseed.invoke(channel, { ...(payload || {}), cid: draftCid });
+  if (!_newTaskDraftAttachmentValid(draftOwner)) return;
   if (!data || !data.ok) throw new Error((data && data.error) || 'failed');
-  if (typeof afterNavigate === 'function') afterNavigate();
-  _addReadyDraftAttachment(draftCid, data.info);
+  if (!draftOwner || draftOwner.key === _newTaskDraftKey()) {
+    if (typeof afterNavigate === 'function') afterNavigate();
+    draftOwner = _newTaskDraftAttachmentContext(draftCid);
+  }
+  _addReadyDraftAttachment(draftCid, data.info, draftOwner);
 };
 
 // ── 外部模块复用附件管线的小门（workspace 空间任务 composer 的「＋」等）。
@@ -5286,6 +5801,8 @@ function _renderRunSummaryHtml(summary, runId) {
   if (!summary || typeof summary !== 'object' || !runId) return '';
   const contributed = Array.isArray(summary.contributed) ? summary.contributed : [];
   const missing = Array.isArray(summary.missing) ? summary.missing : [];
+  const waiting = missing.filter(entry => entry.terminal === 'blocked' && entry.reason === 'waiting_user');
+  const failed = missing.filter(entry => !waiting.includes(entry));
   const retryIds = window.memberWorkState
     ? window.memberWorkState.retryableAgentIds(summary)
     : [];
@@ -5296,8 +5813,12 @@ function _renderRunSummaryHtml(summary, runId) {
         return `<li><span>${memberLabel(entry)}</span><span>${escapeHtml(t('chat.run_summary.outputs', { count: outputCount }))}</span></li>`;
       }).join('')}</ul></div>`
     : '';
-  const missingHtml = missing.length
-    ? `<div class="chat-run-summary-group is-missing"><div class="chat-run-summary-label">${escapeHtml(t('chat.run_summary.missing'))}</div><ul>${missing.map((entry) => `<li><span>${memberLabel(entry)}</span><span>${escapeHtml(_runSummaryReasonLabel(entry.reason))}</span></li>`).join('')}</ul></div>`
+  const rowsHtml = entries => entries.map((entry) => `<li><span>${memberLabel(entry)}</span><span>${escapeHtml(_runSummaryReasonLabel(entry.reason))}</span></li>`).join('');
+  const waitingHtml = waiting.length
+    ? `<div class="chat-run-summary-group"><div class="chat-run-summary-label">${escapeHtml(t('chat.stream_waiting_input'))}</div><ul>${rowsHtml(waiting)}</ul></div>`
+    : '';
+  const missingHtml = failed.length
+    ? `<div class="chat-run-summary-group is-missing"><div class="chat-run-summary-label">${escapeHtml(t('chat.run_summary.missing'))}</div><ul>${rowsHtml(failed)}</ul></div>`
     : '';
   const retryHtml = retryIds.length
     ? uiButton({
@@ -5308,8 +5829,8 @@ function _renderRunSummaryHtml(summary, runId) {
       })
     : '';
   return `<section class="chat-run-summary" data-run-id="${escapeHtml(runId)}">
-    <div class="chat-run-summary-heading"><strong>${escapeHtml(t('chat.run_summary.title'))}</strong><span>${escapeHtml(t(missing.length ? 'chat.run_summary.incomplete' : 'chat.run_summary.complete'))}</span></div>
-    ${contributedHtml}${missingHtml}
+    <div class="chat-run-summary-heading"><strong>${escapeHtml(t('chat.run_summary.title'))}</strong><span>${escapeHtml(t(failed.length ? 'chat.run_summary.incomplete' : waiting.length ? 'chat.stream_waiting_input' : 'chat.run_summary.complete'))}</span></div>
+    ${contributedHtml}${waitingHtml}${missingHtml}
     ${retryHtml ? `<div class="chat-run-summary-actions">${retryHtml}</div>` : ''}
   </section>`;
 }
@@ -5343,10 +5864,12 @@ function _hydrateRunSummary(root, cid, runId, summary) {
 }
 
 async function _chatAttachRefreshFromServer(cid) {
+  const draftOwner = _newTaskDraftAttachmentContext(cid);
   const startedAt = performance.now();
   try {
     const res = await apiFetch(`/api/conversations/${encodeURIComponent(cid)}/attachments`);
     const data = await res.json();
+    if (!_newTaskDraftAttachmentValid(draftOwner)) return;
     if (!data.ok) return;
     const items = (data.items || []).map((info) => {
       // Preview URL resolves from uid + cid + name on demand via the
@@ -5364,7 +5887,16 @@ async function _chatAttachRefreshFromServer(cid) {
         status: 'ready',
       };
     });
-    _chatAttachSet(cid, items);
+    // main_chat is a shared disk pool. A context may refresh only its own
+    // ready chips; never import another assistant's files or replace uploads.
+    const scopedItems = cid === DRAFT_CID && _newTaskDraftContextsEnabled
+      ? _chatAttachList(cid, draftOwner).map((item) => {
+        if (item.status === 'uploading') return item;
+        const info = items.find(fresh => fresh.name === item.name);
+        return info ? { ...item, ...info, displayName: item.displayName || info.displayName, dataUrl: item.dataUrl || info.dataUrl } : item;
+      })
+      : items;
+    _chatAttachSet(cid, scopedItems, draftOwner);
     _convLog.info('conversation detail attachments ready', {
       cid,
       ms: Math.round(performance.now() - startedAt),
@@ -6847,15 +7379,7 @@ async function _syncWaitingApprovalFlags() {
   } catch (_) { /* 同步失败不影响渲染 */ }
 }
 
-let _waitingApprovalSyncWired = false;
 function _initWaitingApprovalSync() {
-  if (!_waitingApprovalSyncWired) {
-    _waitingApprovalSyncWired = true;
-    // 控制中心批准/拒绝唤醒后广播：侧栏立刻重算，不等下一次列表拉取。
-    if (typeof window.addEventListener === 'function') {
-      window.addEventListener('wake-approval-change', () => { void _syncWaitingApprovalFlags(); });
-    }
-  }
   if (_waitingApprovalSyncTimer) return;
   // 宿主可能没有 setInterval（隔离渲染夹具就是这样，见
   // "renders the list without throwing in a host that has no setInterval"）。
@@ -6875,7 +7399,7 @@ function _setConvWaitingApproval(cid, waiting) {
 function _convTaskStatusLine(cid) {
   if (!cid) return '';
   const inFlight = (_latestInFlight.get(cid) || []).filter(Boolean).length;
-  if (inFlight > 0) {
+  if (inFlight > 0 || _latestRuntimeActive.get(cid) === true) {
     const runningLabel = escapeHtml(t('chat.status.running'));
     return `<span class="conv-task-indicator" role="img" aria-label="${runningLabel}" title="${runningLabel}"></span>`;
   }
@@ -8053,7 +8577,10 @@ async function _deleteSpaceWithConfirm(sid) {
   }
   _sidebarSpaces = _sidebarSpaces.filter((s) => s && s.space_id !== sid);
   _invalidateSidebarSpaces();
-  renderConversationList();
+  await loadConversations();
+  if (window.getPersonalBotConversationBinding?.(currentCid)?.spaceId === sid) {
+    await window.refreshPersonalBotWorkbench?.();
+  }
 }
 
 /** 重新拉取侧栏空间列表（重命名/删除后同步名称）。 */
@@ -8076,8 +8603,16 @@ document.addEventListener('mousedown', (e) => {
   _closeConversationActionMenu();
 }, true);
 window.addEventListener('resize', _closeConversationActionMenu);
+window.addEventListener('personal-bot:conversation', event => {
+  if (currentCid && (!event.detail?.cid || event.detail.cid === currentCid)) {
+    if (window.getPersonalBotConversationBinding?.(currentCid)?.agentId) _syncRecipientFromMembers('conversation');
+    else _renderRecipientChip('conversation');
+    _refreshChatHeader();
+  }
+});
 window.addEventListener('i18n-change', () => {
   _closeConversationActionMenu();
+  _renderRecipientChip();
   renderConversationList();
   _mountConversationResultCard(currentCid);
 });
@@ -8658,6 +9193,13 @@ function renderConversationList() {
   const container = document.getElementById('conversation-list');
   _ensureConversationTimeTicker();
   _sortConversationCacheForSidebar();
+  if (typeof window.renderTaskConversationList === 'function') {
+    _ensureSidebarSpaces();
+    if (window.renderTaskConversationList(container)) {
+      if (typeof _refreshAutoExpandedTaskConvs === 'function') _refreshAutoExpandedTaskConvs();
+      return;
+    }
+  }
   // 三段结构：置顶（pinned）→ 最近（无 space_id，含纯 project_id 旧孤儿 F2-A）→ 空间（space_id）。
   // pin 的会话只在置顶区出现（不重复进空间/最近区）。
   const all = (conversations || []).filter(Boolean);
@@ -9186,10 +9728,6 @@ function _findConversationHistorySearchTarget(container, target = {}) {
 
 function _flashConversationHistorySearchTarget(target) {
   if (!target) return;
-  if (target.classList && target.classList.contains('chat-message')) {
-    _applyUserBubbleClamp(target);
-    if (target.classList.contains('is-bubble-clamped')) _setUserBubbleClamped(target, false);
-  }
   const container = target.closest?.('.chat-history') || target.parentElement;
   if (container) {
     // `.chat-history` has CSS smooth scrolling for ordinary navigation. A
@@ -9469,17 +10007,14 @@ function _appendWelcomeThinkingPlaceholder(cid) {
 }
 
 async function loadConversationHistory(cid, opts = {}) {
+  const runtimeRead = _captureConversationRuntimeRead(cid);
+  _conversationHistoryReads.set(cid, runtimeRead);
   const perfStartedAt = performance.now();
   const container = document.getElementById('chat-history');
   // The composer is shared across conversations. Drop approval cards owned by
   // the previous cid before the new transcript starts loading.
   _wakeRequestHost(cid, { create: false });
   _cancelActiveUserMessageEdit({ focus: false });
-  // 9.1 会话区域统一框架：切换会话时复位顶部执行计划轨道（plan-rail.js）。
-  // 无该会话的 plan 时轨道自隐藏；历史恢复由 _renderPersistedProcess 喂入。
-  if (typeof window.planRail !== 'undefined' && typeof window.planRail.setCid === 'function') {
-    window.planRail.setCid(cid);
-  }
   const preserveScroll = opts && opts.preserveScroll === true;
   const scrollSnapshot = preserveScroll ? _captureHistoryReloadScroll(container) : null;
   container.classList.remove('has-scroll-offset');
@@ -9517,7 +10052,11 @@ async function loadConversationHistory(cid, opts = {}) {
     const agentsStartedAt = performance.now();
     if (typeof loadAgents === 'function'
         && typeof _agentsCache !== 'undefined' && !_agentsCache) {
-      try { await loadAgents(false, { summary: true }); } catch (_) { /* non-fatal */ }
+      try {
+        await loadAgents(false, { summary: true });
+        if (cid === currentCid && typeof _personalBotPane !== 'undefined' && _personalBotPane.cid === cid
+            && typeof _pbRenderPane === 'function') _pbRenderPane();
+      } catch (_) { /* non-fatal */ }
     }
     const agentsReadyMs = Math.round(performance.now() - agentsStartedAt);
     // Member avatars and deleted-Agent fallback names are secondary detail.
@@ -9534,7 +10073,9 @@ async function loadConversationHistory(cid, opts = {}) {
       return;
     }
     if (!data.ok) throw new Error(data.error || 'load failed');
-    if (cid !== currentCid) return;
+    if (cid !== currentCid || _conversationHistoryReads.get(cid) !== runtimeRead
+        || (typeof currentUserId === 'undefined' ? '' : currentUserId) !== runtimeRead.userId
+        || !_slowSwitchEventScopeCurrent(runtimeRead.slowSwitchScope)) return;
     const convMeta = data.conversation || {};
     // Auto-task time-adjust suggestion: check if this conversation was created
     // by a daily auto-task and the user opens it at a different time.
@@ -9584,6 +10125,7 @@ async function loadConversationHistory(cid, opts = {}) {
         ? { ...gm, _history_index: sourceIndex }
         : gm;
     });
+    window.composerDraftState?.bindMessage('conversation',[...indexedHistory].reverse().find(m=>m.form&&(!m.form.submitted||m.form.continuation_pending))||null);
     const visibleGroupHistory = _collapseSupersededInterruptionRecords(
       indexedHistory.filter(_isVisibleGroupHistoryRecord),
     );
@@ -9594,7 +10136,7 @@ async function loadConversationHistory(cid, opts = {}) {
       // out of order so loadConversationHistory matches `_insertByTimestamp`.
       .sort((a, b) => _msTs(a && a.time) - _msTs(b && b.time));
     if (!history.length) {
-      container.innerHTML = `<div class="empty">${escapeHtml(t('chat.empty'))}</div>`;
+      container.innerHTML = `<div class="empty" data-chat-empty>${escapeHtml(t('chat.empty'))}</div>`;
     } else {
       container.innerHTML = '';
       // 兼容旧导入会话（seed 未带 imported_seed 标记）：若会话是 imported 且
@@ -9665,10 +10207,6 @@ async function loadConversationHistory(cid, opts = {}) {
       rows: history.length,
     });
     await _evaluateAutoRecipient(cid);
-    if (typeof window.restoreTranscriptGlossaryConfirmations === 'function') {
-      void window.restoreTranscriptGlossaryConfirmations(cid);
-    }
-
     // Detect unanswered user message (e.g. after page refresh while server was processing).
     // Only show the "thinking…" bubble while the authoritative runtime still
     // reports active work. Elapsed time is display-only and cannot end a task.
@@ -9679,16 +10217,30 @@ async function loadConversationHistory(cid, opts = {}) {
     convAgentEnabledByCid.set(cid, convMeta.agent_enabled !== false);
     _renderConvDisabledBanner(cid);
     _renderPermissionModeSelect(convMeta);
-    const processingActive = _conversationRuntimeIsActive(convMeta);
-    const inFlightActors = Array.isArray(convMeta.in_flight)
-      ? convMeta.in_flight.filter(Boolean).map(String)
+    // A newer live event invalidates only the runtime metadata, not the history
+    // body. Otherwise switching back during a run can stay stuck on loading.
+    const historyRuntime = _conversationRuntimeReadIsCurrent(cid, runtimeRead) ? convMeta : {};
+    const wasPendingBeforeHistoryRecovery = isConvPending(cid);
+    const hasLiveController = !!pendingConvs.get(cid)?.controller && _convChatCtrls.has(cid);
+    if (!hasLiveController && _applyConversationRuntimeSnapshot(cid, historyRuntime, runtimeRead.slowSwitchScope)
+        && !_conversationRuntimeIsActive(historyRuntime)) {
+      _stopRuntimeActorRecovery(cid);
+      _stopGroupEventObserver(cid);
+      pendingConvs.delete(cid);
+      stopPolling(cid);
+      _updateConvSidebarBadge(cid);
+      if (cid === currentCid) _updateConvSendUI(cid);
+    }
+    const processingActive = _conversationRuntimeIsActive(historyRuntime);
+    const inFlightActors = Array.isArray(historyRuntime.in_flight)
+      ? historyRuntime.in_flight.filter(Boolean).map(String)
       : [];
-    const hasActiveTurnsField = Array.isArray(convMeta.active_turns);
-    const activeTurns = _normaliseActiveTurns(convMeta.active_turns);
+    const hasActiveTurnsField = Array.isArray(historyRuntime.active_turns);
+    const activeTurns = _normaliseActiveTurns(historyRuntime.active_turns);
     // Sweep live placeholders whose turn finished while the user was away:
     // their final message is part of the history rendered above, so keeping
     // the entry would let a later annex revive it into a duplicate bubble.
-    if (processingActive || Array.isArray(convMeta.active_turns) || Array.isArray(convMeta.in_flight)) {
+    if (processingActive || Array.isArray(historyRuntime.active_turns) || Array.isArray(historyRuntime.in_flight)) {
       const runningActorIds = new Set(
         (hasActiveTurnsField ? activeTurns.map((t) => String(t.actor)) : inFlightActors).filter(Boolean),
       );
@@ -9700,10 +10252,8 @@ async function loadConversationHistory(cid, opts = {}) {
         }
       }
     }
-    const wasPendingBeforeHistoryRecovery = isConvPending(cid);
     if (processingActive && !wasPendingBeforeHistoryRecovery) {
       setGroupConversationBusy(cid, true);
-      _latestInFlight.set(cid, inFlightActors);
       _updateConvSidebarBadge(cid, true);
       startPolling(cid);
       if (cid === currentCid) _updateConvSendUI(cid);
@@ -9713,15 +10263,17 @@ async function loadConversationHistory(cid, opts = {}) {
       && (lastMsg?.role === 'user'
         || inFlightActors.length > 0
         || activeTurns.length > 0
-        || convMeta.backend_active === true);
+        || historyRuntime.backend_active === true);
     if (shouldRecoverRunningUi) {
       pollMsgCounts.set(cid, String(lastMsg?._msg_id || ''));
       const loadingEl = _createStreamingAssistantMessage(container, { hiddenUntilActor: true });
       pendingConvs.set(cid, {
         loadingEl,
         needsIndicator: false,
-        startedAtMs: Math.max(0, new Date(convMeta.processing_since).getTime() || 0),
+        startedAtMs: Math.max(0, new Date(historyRuntime.processing_since).getTime() || 0),
+        slowSwitchScope: runtimeRead.slowSwitchScope,
       });
+      _checkConversationStopOwner(cid);
       if (hasActiveTurnsField) {
         for (const turn of activeTurns) {
           _ensureActorPlaceholder(cid, turn.actor, loadingEl, turn.turn_id, turn.msg_id, turn.started_at_ms);
@@ -9734,7 +10286,7 @@ async function loadConversationHistory(cid, opts = {}) {
       // Opening/reloading into an already-running plan still needs the
       // group event stream; runtime polling can recover placeholders, but
       // it cannot replay live text deltas.
-      _observeConversationRunFromPlanAction(cid, { attachExisting: true, source: 'load_history_running' });
+      _observeConversationRunFromPlanAction(cid, { attachExisting: true, source: 'load_history_running', slowSwitchScope: runtimeRead.slowSwitchScope });
       _startRuntimeActorRecovery(cid);
       _updateConvSendUI(cid);
     } else if (isConvPending(cid)) {
@@ -9747,8 +10299,9 @@ async function loadConversationHistory(cid, opts = {}) {
       // until stream end / polling rescue.
       let state = pendingConvs.get(cid);
       if (!state) {
-        state = { loadingEl: null, needsIndicator: false, controller: null, aborted: false };
+        state = { loadingEl: null, needsIndicator: false, controller: null, aborted: false, slowSwitchScope: runtimeRead.slowSwitchScope };
         pendingConvs.set(cid, state);
+        _checkConversationStopOwner(cid);
       }
       pollMsgCounts.set(cid, String(lastMsg?._msg_id || ''));
       if (state.loadingEl) {
@@ -9759,7 +10312,6 @@ async function loadConversationHistory(cid, opts = {}) {
         // its activity ticker self-cleaned on detach — re-arm it or the
         // elapsed clock stays frozen at the switch-away snapshot.
         _streamingEnsureActivityTimer(state.loadingEl);
-        _streamingEnsureHeaderTimer(state.loadingEl);
       } else {
         const loadingEl = _createStreamingAssistantMessage(container, { hiddenUntilActor: true });
         state.loadingEl = loadingEl;
@@ -9777,7 +10329,7 @@ async function loadConversationHistory(cid, opts = {}) {
         // Same recovery path for a detached pending state: reconnect to the
         // live group event stream so the bubble streams instead of waiting
         // for the final history reconcile.
-        _observeConversationRunFromPlanAction(cid, { attachExisting: true, source: 'load_history_pending' });
+        _observeConversationRunFromPlanAction(cid, { attachExisting: true, source: 'load_history_pending', slowSwitchScope: runtimeRead.slowSwitchScope });
         _startRuntimeActorRecovery(cid);
       }
       state.needsIndicator = false;
@@ -9827,6 +10379,9 @@ function _messageRecordHasMountedSidecars(gm, el, opts = {}) {
   if (opts.checkMutableState !== false
       && gm.form?.submitted
       && !el.querySelector('.chat-input-form.is-submitted')) return false;
+  if (opts.checkMutableState !== false && gm.form?.submitted
+      && (gm.form.continuation_pending === true)
+        !== (el.querySelector('.chat-input-form')?.dataset.formContinuationPending === '1')) return false;
   if (gm.plan_announcement && !el.querySelector('.chat-plan-announce')) return false;
   if (Array.isArray(gm.references) && gm.references.length && !el.querySelector('.chat-reference-bundle')) return false;
   if (Array.isArray(gm.space_asset_refs) && gm.space_asset_refs.length && !el.querySelector('.chat-space-asset-refs')) return false;
@@ -9873,6 +10428,22 @@ function _scheduleHistoryReconcileAfterStream(cid, opts = {}) {
       const visible = _collapseSupersededInterruptionRecords(
         data.history.filter(_isVisibleGroupHistoryRecord),
       );
+      // Pending confirmations are mutable even when newer mounted rows put
+      // them outside the normal last-eight sidecar probe. Reconcile only
+      // these existing widgets against this authorized history page; retain
+      // message DOM, disclosure state and scroll instead of reloading chat.
+      if (cid !== currentCid) return;
+      const pendingForms = new Map(Array.from(container.querySelectorAll(
+        '.chat-input-form[data-form-continuation-pending="1"]',
+      )).map(host => [host.closest('.chat-message')?.dataset.msgId, host]));
+      for (const gm of visible) {
+        const host = gm?.id && pendingForms.get(String(gm.id));
+        if (!host || !gm.form?.submitted || gm.form.continuation_pending === true) continue;
+        const messageEl = host.closest('.chat-message');
+        if (!messageEl) continue;
+        host.innerHTML = '';
+        _mountChatInputForm(host, messageEl, _groupMsgToLegacy(gm), { cid });
+      }
       for (const gm of visible.slice(-8)) {
         if (!gm || !gm.id) continue;
         const el = _findRenderedMessageForHistoryRecord(container, gm);
@@ -10471,9 +11042,7 @@ if (typeof document !== 'undefined') {
     const ids = ['chat-history', 'skills-chat-messages', 'agents-chat-messages'];
     for (const id of ids) {
       const el = document.getElementById(id);
-      if (!el) continue;
-      if (el._scrollPinActive) _setChatScrollOffset(true, el);
-      if (el._stickyEnabled !== false) _stickBottomIfPinned(el);
+      if (el && el._stickyEnabled !== false) _stickBottomIfPinned(el);
     }
   });
 }
@@ -10639,17 +11208,16 @@ function _syncStatsWidthToComposer() {
 }
 
 // 消息级用量信息条：悬停显示（与 chat-msg-actions 同节奏）。数据来自
-// gm.metrics（可选字段），无数据且无消息时间不渲染。数字与时间戳，无正文
-// 无凭证。挂在操作行（[data-role=msg-actions]）内右对齐——与复制/引用图标
-// 同一行（2026-08-27 反馈：独立成行位置不对）。行不存在就懒创建，与
+// gm.metrics（可选字段），无数据不渲染。数字与时间戳，无正文无凭证。
+// 挂在操作行（[data-role=msg-actions]）内右对齐——与复制/引用图标同一行
+// （2026-08-27 反馈：独立成行位置不对）。行不存在就懒创建，与
 // _attachBubbleActions 共用同一行；flex order 保证图标永远在左。
-function _mountMsgMeta(ph, metrics, ts) {
+function _mountMsgMeta(ph, metrics) {
   // VCache 模板已标注缓存读时不再叠加命中 badge（信息重复）。
   const hasCacheReadLabelled = (parts) => parts.some((p) => String(p.v || '').includes('缓存读'));
   const line = window.conversationMetrics
     ? window.conversationMetrics.messageMetricsLine(metrics) : null;
-  const stamp = ts ? formatTime(ts) : '';
-  if (!line && !stamp) return;
+  if (!line) return;
   let row = ph.querySelector('[data-role="msg-actions"]');
   if (!row) {
     row = document.createElement('div');
@@ -10666,33 +11234,30 @@ function _mountMsgMeta(ph, metrics, ts) {
   }
   // 分段结构与会话统计行同一视觉语言：.mseg > (.k 浅色标签 + .v mono 数值)。
   const parts = [];
-  if (line) {
-    parts.push({ k: t('chat.metrics.durationK'), v: window.conversationMetrics.formatDuration(line.durationMs) });
-    if (line.latencyText) parts.push({ k: t('chat.metrics.ttftK'), v: `${line.latencyText}s` });
-    if (line.inText) {
-      // 主读数 = 纯 fresh 输入（2026-09-08 分层定稿 + PR198 4a 合并）：
-      // 缓存读取是前缀复用非新增输入，并入会让数值虚大。有缓存读时走
-      // PR198 拆分模板 tokensVCache（fresh 输入 + 括注缓存读全量与命中率
-      // ——一眼可核对，数值仍以 fresh 为主）；无缓存回退 tokensV。
-      const hasCacheRead = !!line.cacheReadText;
-      parts.push({
-        k: t('chat.metrics.tokensK'),
-        v: hasCacheRead
-          ? t('chat.metrics.tokensVCache', { i: line.inFreshText || line.inText, c: line.cacheReadText, h: line.cacheHitText || '0%', o: line.outText })
-          : t('chat.metrics.tokensV', { i: line.inFreshText || line.inText, o: line.outText }),
-      });
-    }
-    // 缓存命中正向标记（≥50% 才显示，2026-09-08 分层定稿）：VCache 模板
-    // 已带缓存读全量时 badge 只补命中率达标场景；无 VCache 时 badge 的
-    // title 带缓存读全量——主界面保持小数值，审计明细收在悬停。
-    if (line.cacheBadgeText && !hasCacheReadLabelled(parts)) {
-      const badge = { v: line.cacheBadgeText };
-      if (line.cacheReadText) badge.title = `缓存读 ${line.cacheReadText} tok`;
-      parts.push(badge);
-    }
-    if (line.costText) parts.push({ v: line.costText });
+  parts.push({ k: t('chat.metrics.durationK'), v: window.conversationMetrics.formatDuration(line.durationMs) });
+  if (line.latencyText) parts.push({ k: t('chat.metrics.ttftK'), v: `${line.latencyText}s` });
+  if (line.inText) {
+    // 主读数 = 纯 fresh 输入（2026-09-08 分层定稿 + PR198 4a 合并）：
+    // 缓存读取是前缀复用非新增输入，并入会让数值虚大。有缓存读时走
+    // PR198 拆分模板 tokensVCache（fresh 输入 + 括注缓存读全量与命中率
+    // ——一眼可核对，数值仍以 fresh 为主）；无缓存回退 tokensV。
+    const hasCacheRead = !!line.cacheReadText;
+    parts.push({
+      k: t('chat.metrics.tokensK'),
+      v: hasCacheRead
+        ? t('chat.metrics.tokensVCache', { i: line.inFreshText || line.inText, c: line.cacheReadText, h: line.cacheHitText || '0%', o: line.outText })
+        : t('chat.metrics.tokensV', { i: line.inFreshText || line.inText, o: line.outText }),
+    });
   }
-  if (stamp) parts.push({ v: stamp });
+  // 缓存命中正向标记（≥50% 才显示，2026-09-08 分层定稿）：VCache 模板
+  // 已带缓存读全量时 badge 只补命中率达标场景；无 VCache 时 badge 的
+  // title 带缓存读全量——主界面保持小数值，审计明细收在悬停。
+  if (line.cacheBadgeText && !hasCacheReadLabelled(parts)) {
+    const badge = { v: line.cacheBadgeText };
+    if (line.cacheReadText) badge.title = `缓存读 ${line.cacheReadText} tok`;
+    parts.push(badge);
+  }
+  if (line.costText) parts.push({ v: line.costText });
   meta.textContent = '';
   parts.forEach((s) => {
     const seg = document.createElement('span');
@@ -10709,66 +11274,10 @@ function _mountMsgMeta(ph, metrics, ts) {
     seg.appendChild(v);
     meta.appendChild(seg);
   });
-  meta.title = line ? line.titleLines.join('\n') : '';
+  meta.title = line.titleLines.join('\n');
   // 消息级 meta 更新后同步刷会话统计行（覆盖流式 finalize 路径——它不走
   // appendChatMessage 尾部；Task 8）。
   _refreshSessionStats();
-}
-
-const _USER_BUBBLE_CLAMP_MAX_HEIGHT = 320;
-
-function _setUserBubbleClamped(msgDiv, clamped) {
-  if (!msgDiv || !msgDiv.querySelector) return;
-  const bubble = msgDiv.querySelector('.chat-bubble');
-  if (!bubble) return;
-  bubble.classList.toggle('is-bubble-clamped', clamped);
-  msgDiv.classList.toggle('is-bubble-clamped', clamped);
-  const bar = msgDiv.querySelector('.chat-bubble-clamp-bar');
-  if (!bar) return;
-  bar.dataset.expanded = clamped ? '0' : '1';
-  const btn = bar.querySelector('.chat-bubble-clamp-toggle');
-  if (!btn) return;
-  btn.textContent = clamped ? t('chat.user_bubble_expand') : t('common.collapse');
-  btn.setAttribute('aria-expanded', clamped ? 'false' : 'true');
-}
-
-function _ensureUserBubbleClampBar(msgDiv) {
-  let bar = msgDiv.querySelector('.chat-bubble-clamp-bar');
-  if (bar) return bar;
-  const bubble = msgDiv.querySelector('.chat-bubble');
-  if (!bubble) return null;
-  bar = document.createElement('div');
-  bar.className = 'chat-bubble-clamp-bar';
-  bar.dataset.expanded = '0';
-  bar.innerHTML = uiButton({
-    label: t('chat.user_bubble_expand'),
-    role: 'ghost',
-    size: 'sm',
-    className: 'chat-bubble-clamp-toggle',
-    attrs: { 'aria-expanded': 'false' },
-  });
-  const btn = bar.querySelector('.chat-bubble-clamp-toggle');
-  if (btn) {
-    btn.addEventListener('click', () => {
-      _setUserBubbleClamped(msgDiv, !msgDiv.classList.contains('is-bubble-clamped'));
-    });
-  }
-  msgDiv.insertBefore(bar, bubble.nextSibling || null);
-  return bar;
-}
-
-function _applyUserBubbleClamp(msgDiv) {
-  if (!msgDiv || !msgDiv.querySelector) return;
-  const run = () => {
-    if (!msgDiv.isConnected || msgDiv.classList.contains('is-message-editing')) return;
-    const bubble = msgDiv.querySelector('.chat-bubble');
-    if (!bubble) return;
-    if (Number(bubble.scrollHeight) <= _USER_BUBBLE_CLAMP_MAX_HEIGHT) return;
-    const bar = _ensureUserBubbleClampBar(msgDiv);
-    if (bar) _setUserBubbleClamped(msgDiv, true);
-  };
-  if (msgDiv.isConnected) run();
-  else if (typeof requestAnimationFrame === 'function') requestAnimationFrame(run);
 }
 
 function appendChatMessage(message, autoScroll = true, opts = {}) {
@@ -11027,7 +11536,7 @@ function appendChatMessage(message, autoScroll = true, opts = {}) {
 
   const headerHtml = role === 'user'
     ? `<div class="chat-msg-header chat-msg-header-user"><span class="chat-msg-time">${formatTime(message.time || new Date().toISOString())}</span>${a2aRecipientHtml}${a2aVisHtml}</div>`
-    : `<div class="chat-msg-header">${avatarHtml}<span class="chat-msg-from${_isActorDetailTarget(headerActorId) ? ' is-agent-link' : ''}"${_actorLinkAttrs(headerActorId)}>${escapeHtml(headerName)}</span>${a2aRecipientHtml}${a2aVisHtml}${execMetaHtml}</div>`;
+    : `<div class="chat-msg-header">${avatarHtml}<span class="chat-msg-from${_isActorDetailTarget(headerActorId) ? ' is-agent-link' : ''}"${_actorLinkAttrs(headerActorId)}>${escapeHtml(headerName)}</span>${execMetaHtml}<span class="chat-msg-time">${formatTime(message.time || new Date().toISOString())}</span>${a2aRecipientHtml}${a2aVisHtml}</div>`;
   const planAnnHtml = message._plan_announcement
     ? `<div class="chat-plan-announce">${_uiIconHtml('clipboard-list', 'ui-icon chat-plan-announce-icon')}<span>${escapeHtml(t('chat.plan_announce'))}</span></div>` : '';
   // Deliverables mount last inside the bubble as a footer strip. The separate
@@ -11053,7 +11562,11 @@ function appendChatMessage(message, autoScroll = true, opts = {}) {
   if (role !== 'user' && !isSpaceBuilderCid && headerActorId && !resolvedActorLabel) msgDiv.dataset.actorPending = '1';
   // 消息归属会话（welcome 块「查看依据 / 带着这些继续」事件委托需要）。
   msgDiv.dataset.cid = String(opts.cid || currentCid || '');
-  if (message._turn_id) msgDiv.dataset.turnId = String(message._turn_id);
+  const turnId = message._turn_id || message.turn_id;
+  if (turnId) msgDiv.dataset.turnId = String(turnId);
+  if (role === 'assistant' && (message._turn_end === true || message.turn_end === true)) {
+    msgDiv.dataset.turnEnded = '1';
+  }
   if (message._system_kind) msgDiv.dataset.systemKind = String(message._system_kind);
   if (message.failure_kind) msgDiv.dataset.failureKind = String(message.failure_kind);
   if (message.failure_code) msgDiv.dataset.failureCode = String(message.failure_code);
@@ -11086,11 +11599,11 @@ function appendChatMessage(message, autoScroll = true, opts = {}) {
   else _insertByTimestamp(container, msgDiv);
   if (role === 'user') _moveUserBeforeOrphanLivePlaceholder(container, msgDiv);
   // Token 用量信息条（悬停显示）：历史 gm.metrics 经 _groupMsgToLegacy 透传，
-  // 无 metrics 且无时间不产生节点；`msgDiv._msgMetrics` 供会话级统计行
-  //（Task 8）读取。
+  // 无 metrics 不产生节点；`msgDiv._msgMetrics` 供会话级统计行（Task 8）读取。
+  msgDiv._composerMessageBinding={run_id:message.run_id,task_learning_deny_refs:message.task_learning_deny_refs,task_learning_unresolved:message.task_learning_unresolved};
   msgDiv._msgMetrics = message.metrics || null;
   msgDiv._msgExecMeta = message.exec_meta || null;
-  _mountMsgMeta(msgDiv, message.metrics, role === 'user' ? '' : (message.time || ''));
+  _mountMsgMeta(msgDiv, message.metrics);
   // 挂载完成后直刷会话统计行（历史重载也覆盖；无 metrics 的消息也走到
   // 这里，保证清空会话/切换会话时统计行随最新 DOM 状态更新。Task 8）。
   _refreshSessionStats();
@@ -11120,18 +11633,6 @@ function appendChatMessage(message, autoScroll = true, opts = {}) {
       const formHost = document.createElement('div');
       bubble.appendChild(formHost);
       _mountChatInputForm(formHost, msgDiv, message, opts);
-    }
-  }
-  if (role === 'assistant' && message.expense_setup && typeof window.mountExpenseSetupCard === 'function') {
-    const bubble = msgDiv.querySelector('.chat-bubble');
-    if (bubble && !bubble.querySelector('.expense-agent-setup-card')) {
-      window.mountExpenseSetupCard(bubble, message.expense_setup);
-    }
-  }
-  if (role === 'assistant' && message.expense_submit && typeof window.mountExpenseSubmitCard === 'function') {
-    const bubble = msgDiv.querySelector('.chat-bubble');
-    if (bubble && !bubble.querySelector('.expense-agent-submit-card')) {
-      window.mountExpenseSubmitCard(bubble, message.expense_submit, opts.cid || currentCid);
     }
   }
   // P3394 Wake Gate approval cards are rendered in the current composer
@@ -11227,11 +11728,11 @@ function appendChatMessage(message, autoScroll = true, opts = {}) {
     if (typeof window.chatStreamRenderPersisted === 'function'
         && window.chatStreamRenderPersisted(currentCid, msgDiv, message.process, {
           finalText: bodyText,
+          terminalStatus: message.terminal_status,
           actorName: String(message.from || message._from || message.actor || ''),
-          turnId: message.turn_id || (message._msg_id ? `m:${message._msg_id}` : undefined),
+          turnId: turnId || (message._msg_id ? `m:${message._msg_id}` : undefined),
           expanded,
           metrics: message.metrics,
-          status: message.terminal_status,
         })) {
       // 面板已重建，跳过老 details 渲染。
     } else {
@@ -11239,7 +11740,6 @@ function appendChatMessage(message, autoScroll = true, opts = {}) {
     }
   }
 
-  if (role === 'user') _applyUserBubbleClamp(msgDiv);
   if (autoScroll) {
     // Respect the user's scroll position: only follow if they were already
     // pinned to the bottom (sticky on). This preserves the legacy "new
@@ -11265,9 +11765,23 @@ function appendChatMessage(message, autoScroll = true, opts = {}) {
 function _mountChatInputForm(host, msgDiv, message, opts) {
   const cid = opts.cid || currentCid;
   if (!cid) return;
+  // A confirmed session abort covers mounted older pages too. Keep the exact
+  // form record at its mount seam so clearing pending UI needs no history fetch
+  // and cannot imply that any other execution was accepted.
+  host._clearPendingContinuationAfterAbort = (composerFence) => {
+    if (cid !== currentCid || !message.form?.submitted || message.form.continuation_pending !== true) return;
+    message.form.continuation_pending = false;
+    // An acknowledged stop ends this continuation too, and only its own binding
+    // may be released — never a newer form/run/account/cid binding.
+    window.composerDraftState?.releaseMessage('conversation',
+      { run_id: message.run_id, _msg_id: message._msg_id || msgDiv.dataset.msgId || '' }, composerFence);
+    host.innerHTML = '';
+    _mountChatInputForm(host, msgDiv, message, opts);
+  };
   window.renderChatInputForm(host, message, {
     readonly: !!(message.form && message.form.submitted),
     cid,
+    acquireComposerBinding: opts.historyHydration !== true,
     onSubmit: async (_encodedText, values, attachments) => {
       // Group chat form submit is a TWO-STEP operation:
       //   1. POST `form-submitted` → backend marks the form submitted on
@@ -11279,13 +11793,17 @@ function _mountChatInputForm(host, msgDiv, message, opts) {
       //      stream handler subscribes before calling send(), and send()
       //      includes the user-step plan reconcile, so the downstream agent
       //      dispatch cannot race past the UI listener.
-      const msgId = msgDiv.dataset.msgId || (message._msg_id || '');
+      const msgId = msgDiv.dataset.msgId || (message._msg_id || message.id || '');
       if (!msgId) {
         _convLog.warn('form submit missing msgId');
-        return;
+        throw new Error(t('chat.form.submit_failed'));
       }
+      const composerFence = window.composerDraftState?.captureMessage('conversation',
+        { run_id: message.run_id, _msg_id: msgId });
       let submissionText = null;
       let submissionAgentId = '';
+      let submissionRequestId = '';
+      let continuationPending = false;
       try {
         const res = await apiFetch(`/api/conversations/${cid}/form-submitted`, {
           method: 'POST',
@@ -11295,30 +11813,49 @@ function _mountChatInputForm(host, msgDiv, message, opts) {
         const data = await res.json();
         if (!data || data.ok === false) {
           _convLog.warn('markFormSubmitted failed', data && data.error);
-          return;
+          throw new Error(t('chat.form.submit_failed'));
         }
         submissionText = data.submission && data.submission.text;
         submissionAgentId = String(data.submission && data.submission.agent_id || '').trim();
+        submissionRequestId = String(data.submission && data.submission.submit_request_id || '').trim();
+        continuationPending = data.submission && data.submission.continuation_pending === true;
       } catch (err) {
         _convLog.warn('markFormSubmitted threw', err && err.message ? err.message : err);
-        return;
+        throw new Error(t('chat.form.submit_failed'));
       }
-      if (!submissionText) return;
-      // Skipped forms carry the semantic marker in `values`; main re-encodes
-      // the text, so re-attach the localized note the renderer owns (main has
-      // no `chat.form.*` locale keys).
-      if (values && values.__skipped === true) {
+      if (!submissionText) throw new Error(t('chat.form.submit_failed'));
+      // Legacy hosts need the localized skipped note. A durable submission
+      // already encodes __skipped; preserve its exact saved text on replay.
+      if (!submissionRequestId && values && values.__skipped === true) {
         submissionText = `${t('chat.form.skipped_note')}\n\n${submissionText}`;
       }
+      message.form = { ...message.form, submitted: true, values, continuation_pending: continuationPending };
       const extra = {
+        ...(submissionRequestId ? { submit_request_id: submissionRequestId } : {}),
         ...(Array.isArray(attachments) && attachments.length ? { attachments } : {}),
         ...(submissionAgentId ? {
           recipient_agent_id: submissionAgentId,
           recipient_origin: 'user_selection',
         } : {}),
       };
-      try { await sendInConversation(cid, submissionText, extra); }
-      catch (err) { _convLog.error('form replay send failed', err); }
+      try {
+        const sent = await sendInConversation(cid, submissionText, extra);
+        // Transport/read failure after the exact host receipt cannot reopen an
+        // accepted continuation. Queueing or a clean stream alone is no receipt.
+        if (submissionRequestId && _isExplicitSubmitAcceptance(sent, cid, submissionRequestId)) {
+          message.form.continuation_pending = false;
+          // Only this exact form/run accepted its continuation, so only its own
+          // inherited binding may be released. A late receipt for an older form
+          // must never clear a replacement form's binding.
+          window.composerDraftState?.releaseMessage('conversation',
+            { run_id: message.run_id, _msg_id: msgId }, composerFence);
+          return;
+        }
+        if (sent?.errored || sent?.aborted) throw new Error(t('chat.form.submit_failed'));
+      } catch (err) {
+        _convLog.error('form replay send failed', err);
+        throw new Error(t('chat.form.submit_failed'));
+      }
     },
   });
 }
@@ -11818,14 +12355,166 @@ function _slowSwitchHost(cid, opts = {}) {
   const wrap = document.querySelector('#panel-conversation .chat-input-wrapper');
   if (!wrap) return null;
   let host = wrap.querySelector('.chat-slow-switch-host');
+  if (host && (host.dataset.cid !== String(cid) || host.dataset.userId !== _slowSwitchUserId())) { host.remove(); host = null; }
   if (!host && opts.create !== false) {
     host = document.createElement('div');
     host.className = 'chat-slow-switch-host';
+    host.dataset.cid = String(cid);
+    host.dataset.userId = _slowSwitchUserId();
     const anchor = wrap.querySelector('.chat-input-area');
     wrap.insertBefore(host, anchor || wrap.firstChild);
     try { _updateChatInputReserve(); } catch (_) {}
   }
   return host;
+}
+
+// UI intent only: persisted failure messages and runtime task state stay owned
+// by their existing stores. Retired exact turns cannot be reissued by late
+// process/failure/timer callbacks, including same-CID reentry and new submits.
+const _slowSwitchOwners = new Map();
+const _slowSwitchRetiredTurns = new Set();
+const _slowSwitchSources = new Map();
+let _slowSwitchLifecycle = 0;
+let _slowSwitchToken = 0;
+const _slowSwitchStopScopes = new Map();
+function _slowSwitchUserId() { return typeof currentUserId === 'string' ? currentUserId : ''; }
+// Private UI provenance, captured before an async producer starts. It never
+// enters an IPC payload. Producer identity remains the existing registry slot.
+function _captureSlowSwitchEventScope(isProducerCurrent) {
+  return Object.freeze({ userId: _slowSwitchUserId(), lifecycle: _slowSwitchLifecycle, isProducerCurrent });
+}
+function _slowSwitchEventScopeCurrent(scope) {
+  return !!scope && scope.userId === _slowSwitchUserId() && scope.lifecycle === _slowSwitchLifecycle
+    && (!scope.isProducerCurrent || scope.isProducerCurrent());
+}
+function _slowSwitchKey(cid, actorId, turnId, userId = _slowSwitchUserId()) { return JSON.stringify([userId, cid, actorId, turnId]); }
+function _slowSwitchWatchKey(cid, actorId, userId = _slowSwitchUserId()) { return JSON.stringify([userId, cid, actorId]); }
+function _slowSwitchOwnerCurrent(owner) {
+  return !!owner && !owner.retired && _slowSwitchOwners.get(owner.cid) === owner
+    && owner.userId === (typeof currentUserId === 'string' ? currentUserId : '')
+    && owner.lifecycle === _slowSwitchLifecycle && owner.cid === currentCid
+    && (typeof currentView === 'undefined' || currentView === 'conversation');
+}
+function _disposeSlowSwitchCard(card) {
+  if (!card) return;
+  for (const select of card._slowSelects || []) select.destroy();
+  card._slowSelects = [];
+  card.remove();
+}
+function _retireSlowSwitchIntent(cid, userId = _slowSwitchUserId()) {
+  const owner = _slowSwitchOwners.get(cid);
+  if (owner && owner.userId === userId) {
+    owner.retired = true;
+    _slowSwitchRetiredTurns.add(_slowSwitchKey(cid, owner.actorId, owner.turnId, owner.userId));
+    _disposeSlowSwitchCard(owner.card);
+    _slowSwitchOwners.delete(cid);
+  }
+  for (const [key, watch] of _extSlowWatch) {
+    if (watch.cid !== cid || watch.userId !== userId) continue;
+    _slowSwitchRetiredTurns.add(_slowSwitchKey(cid, watch.actorId, watch.turnId, watch.userId));
+    if (watch.timer) clearTimeout(watch.timer);
+    _extSlowWatch.delete(key);
+  }
+  const wrap = document.querySelector('#panel-conversation .chat-input-wrapper');
+  const host = wrap?.querySelector('.chat-slow-switch-host');
+  if (host?.dataset.cid === String(cid) && host.dataset.userId === userId) { host.remove(); try { _updateChatInputReserve(); } catch (_) {} }
+}
+function _resetSlowSwitchLifecycle() {
+  _slowSwitchLifecycle += 1;
+  // Account init may already have changed the current UID. Retire using the
+  // identities captured by the old owner/watch, never the ambient new UID.
+  for (const subject of [..._slowSwitchOwners.values(), ..._extSlowWatch.values()]) {
+    if (subject.cid) _retireSlowSwitchIntent(subject.cid, subject.userId);
+  }
+  _slowSwitchSources.clear();
+  for (const [cid, scope] of _slowSwitchStopScopes) {
+    if (_slowSwitchEventScopeCurrent(scope)) continue;
+    if (typeof conversationStopRequests !== 'undefined') conversationStopRequests.delete(cid);
+    if (typeof unconfirmedConversationStops !== 'undefined') unconfirmedConversationStops.delete(cid);
+    _slowSwitchStopScopes.delete(cid);
+  }
+}
+function _observeSlowSwitchTurns(cid, turns, userId = _slowSwitchUserId()) {
+  if (!Array.isArray(turns)) return;
+  const owner = _slowSwitchOwners.get(cid);
+  if (owner && owner.userId === userId) {
+    // Snapshots aggregate workers/nested/backend turns. Coexisting turns are
+    // not proof of a new user submit; preserve the exact owner while present.
+    const exactPresent = turns.some(t => t?.actor === owner.actorId && String(t.turn_id || '') === owner.turnId);
+    const sameActorReplacement = turns.some(t => t?.actor === owner.actorId && t?.turn_id && String(t.turn_id) !== owner.turnId);
+    if (!exactPresent && sameActorReplacement) _retireSlowSwitchIntent(cid, owner.userId);
+  }
+  for (const turn of turns) {
+    if (!turn?.actor || !turn?.turn_id || !turn?.msg_id) continue;
+    _slowSwitchSources.set(_slowSwitchKey(cid, String(turn.actor), String(turn.turn_id), userId), String(turn.msg_id));
+  }
+}
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('cogseed:view-changed', event => {
+    const target = event?.detail || {};
+    // boot broadcasts the target BEFORE assigning currentCid.
+    for (const subject of [..._slowSwitchOwners.values(), ..._extSlowWatch.values()]) {
+      if (target.view !== 'conversation' || target.cid !== subject.cid) _retireSlowSwitchIntent(subject.cid, subject.userId);
+    }
+  });
+  window.addEventListener('i18n-change', () => {
+    for (const owner of _slowSwitchOwners.values()) {
+      if (!_slowSwitchOwnerCurrent(owner) || owner.continuing) continue;
+      const host = _slowSwitchHost(owner.cid, { create: false });
+      if (host) { _disposeSlowSwitchCard(owner.card); _renderSlowSwitchCard(host, owner.cid, owner.actorId, owner.name, { ...owner, owner }); }
+    }
+  });
+}
+
+// Read only the proven original task. An exact runtime/source pointer may end
+// early once its failure evidence is verified. Run-only uniqueness requires an
+// exhausted bounded history; a cursor cycle/page-budget exhaustion is unknown.
+async function _resolveSlowSwitchSource(owner) {
+  if (!_slowSwitchOwnerCurrent(owner)) return '';
+  let sourceId = owner.sourceMsgId || _slowSwitchSources.get(_slowSwitchKey(owner.cid, owner.actorId, owner.turnId, owner.userId)) || '';
+  if (!sourceId && !owner.failureMsgId) {
+    const res = await apiFetch(`/api/conversations/${encodeURIComponent(owner.cid)}/runtime`);
+    if (!_slowSwitchOwnerCurrent(owner)) return '';
+    const data = await res.json();
+    if (!_slowSwitchOwnerCurrent(owner) || data?.ok === false) return '';
+    const matches = (Array.isArray(data?.active_turns) ? data.active_turns : []).filter(t => t?.actor === owner.actorId && t?.turn_id === owner.turnId && t?.msg_id);
+    if (matches.length !== 1) return '';
+    sourceId = String(matches[0].msg_id);
+  }
+  const rows = new Map();
+  const cursors = new Set();
+  let cursor = null;
+  for (let page = 0; page < 4; page += 1) {
+    if (!_slowSwitchOwnerCurrent(owner)) return '';
+    const res = await apiFetch(_historyRequestUrl(owner.cid, cursor, 100));
+    if (!_slowSwitchOwnerCurrent(owner)) return '';
+    const data = await res.json();
+    if (!_slowSwitchOwnerCurrent(owner) || data?.ok !== true || !Array.isArray(data.history)) return '';
+    for (const row of data.history) if (row?.id) rows.set(String(row.id), row);
+    const failure = owner.failureMsgId ? rows.get(owner.failureMsgId) : null;
+    let runId = owner.runId;
+    if (failure) {
+      if (failure.deleted_at || failure.from !== owner.actorId || String(failure.turn_id || '') !== owner.turnId
+          || (runId && failure.run_id !== runId)
+          || !(_isP3394GatewayErrorText(failure.text) || failure.terminal_status === 'failed' || failure.failure_kind)) return '';
+      runId = String(failure.run_id || runId || '');
+    }
+    const failureVerified = !owner.failureMsgId || !!failure;
+    const validUser = row => row?.from === 'user' && row.dispatch !== true && !row.deleted_at
+      && String(row.text || '').trim() && (!runId || row.run_id === runId);
+    if (sourceId && failureVerified) {
+      const source = rows.get(sourceId);
+      if (source) return validUser(source) ? String(source.text).trim() : '';
+    }
+    if (data.next_cursor === null) {
+      if (sourceId || !failureVerified || !failure || !runId) return '';
+      const users = [...rows.values()].filter(row => validUser(row) && row.run_id === runId);
+      return users.length === 1 ? String(users[0].text).trim() : '';
+    }
+    if (!Number.isSafeInteger(data.next_cursor) || data.next_cursor < 0 || cursors.has(data.next_cursor)) return '';
+    cursors.add(data.next_cursor); cursor = data.next_cursor;
+  }
+  return '';
 }
 
 function _pruneSlowSwitchHost(host) {
@@ -11838,20 +12527,35 @@ function _pruneSlowSwitchHost(host) {
 
 function _renderSlowSwitchCard(host, cid, actorId, name, opts = {}) {
   const candidates = _externalSwitchCandidates(actorId);
+  const prior = _slowSwitchOwners.get(cid);
+  if (prior && !opts.owner) { prior.retired = true; _disposeSlowSwitchCard(prior.card); }
+  const owner = opts.owner || {
+    cid, actorId: String(actorId || ''), turnId: String(opts.turnId || ''),
+    userId: _slowSwitchUserId(), lifecycle: _slowSwitchLifecycle,
+    token: ++_slowSwitchToken, name: name || actorId, reason: opts.reason, detail: opts.detail,
+    sourceMsgId: String(opts.sourceMsgId || _slowSwitchSources.get(_slowSwitchKey(cid, actorId, String(opts.turnId || ''))) || ''),
+    failureMsgId: String(opts.failureMsgId || ''), runId: String(opts.runId || ''),
+    selectedTarget: candidates[0]?.agentId || '', retired: false, continuing: false,
+  };
+  _slowSwitchOwners.set(cid, owner);
   host.innerHTML = '';
   const card = document.createElement('div');
   card.className = 'chat-slow-switch';
+  card.dataset.cid = String(cid);
+  card._slowSwitchOwner = owner; owner.card = card;
   card.dataset.actorId = String(actorId || '');
+  card.dataset.turnId = String(opts.turnId || '');
+  card.dataset.reason = opts.reason === 'failed' ? 'failed' : 'slow';
   const displayName = name || _knownGroupActorLabel(cid, actorId) || actorId;
   const reason = opts.reason === 'failed' ? 'failed' : 'slow';
   const detail = String(opts.detail || '').trim();
   const titleKey = reason === 'failed' ? 'p3394.slow.title_failed' : 'p3394.slow.title';
   const bodyKey = reason === 'failed' ? 'p3394.slow.body_failed' : 'p3394.slow.body';
-  const optionsHtml = candidates.length
-    ? `<select class="chat-slow-switch-select" data-role="target">
-         ${candidates.map((c) => `<option value="${escapeHtml(c.agentId)}">${escapeHtml(c.name)}</option>`).join('')}
-       </select>`
-    : '';
+  const selectId = `slow-switch-target-${owner.token}`;
+  const optionsHtml = candidates.length ? uiSelect({ id: selectId,
+    ariaLabel: t('p3394.slow.dropdown_label'), value: owner.selectedTarget,
+    options: candidates.map(c => ({ value: c.agentId, label: c.name })),
+  }) : '';
   const detailHtml = (reason === 'failed' && detail)
     ? `<div class="chat-slow-switch-detail">${escapeHtml(detail.length > 160 ? detail.slice(0, 160) + '…' : detail)}</div>`
     : '';
@@ -11872,125 +12576,71 @@ function _renderSlowSwitchCard(host, cid, actorId, name, opts = {}) {
     button.addEventListener('click', (event) => {
       event.preventDefault();
       event.stopPropagation();
-      const targetAgentId = button.dataset.slowDecision === 'switch'
-        ? String(card.querySelector('[data-role="target"]')?.value || '')
-        : '';
+      const targetAgentId = button.dataset.slowDecision === 'switch' ? owner.selectedTarget : '';
       void _resolveSlowSwitchDecision(card, cid, actorId, button.dataset.slowDecision, targetAgentId);
     });
   }
   host.appendChild(card);
+  card._slowSelects = hydrateUiFormSelects(card, { [selectId]: value => {
+    if (_slowSwitchOwnerCurrent(owner) && !owner.continuing) owner.selectedTarget = String(value || '');
+  } }) || [];
   _pruneSlowSwitchHost(host);
 }
 
 async function _showSlowSwitchCard(cid, actorId, turnId, name, opts = {}) {
-  if (!cid || cid !== currentCid) return;
+  if (!_slowSwitchEventScopeCurrent(opts.slowSwitchScope)) return;
+  const userId = opts.userId ?? _slowSwitchUserId();
+  if (userId !== _slowSwitchUserId() || (opts.lifecycle !== undefined && opts.lifecycle !== _slowSwitchLifecycle)) return;
+  if (!cid || cid !== currentCid || _slowSwitchRetiredTurns.has(_slowSwitchKey(cid, actorId, String(turnId || ''), userId))) return;
+  const prior = _slowSwitchOwners.get(cid);
+  if (prior && prior.userId !== userId) _retireSlowSwitchIntent(cid, prior.userId);
+  if (_slowSwitchOwners.get(cid)?.continuing) return;
   const host = _slowSwitchHost(cid);
   if (!host) return;
-  // 已有此 actor 的提示卡 → 不重复叠加。
-  if (host.querySelector(`.chat-slow-switch[data-actor-id="${CSS.escape(String(actorId || ''))}"]`)) return;
-  _renderSlowSwitchCard(host, cid, actorId, name, opts);
+  const watch = _extSlowWatch.get(_slowSwitchWatchKey(cid, actorId, userId));
+  if (watch && (String(watch.turnId || '') !== String(turnId || '')
+      || (watch.ended && opts.reason !== 'failed'))) return;
+  const existing = host.querySelector(`.chat-slow-switch[data-actor-id="${CSS.escape(String(actorId || ''))}"]`);
+  if (existing && existing.dataset.turnId === String(turnId || '') && existing.dataset.reason === (opts.reason || 'slow')) return;
+  _renderSlowSwitchCard(host, cid, actorId, name, { ...opts, turnId });
   _convLog.info('external agent slow switch card shown', { cid, actorId, name, reason: opts.reason || 'slow' });
 }
 
 /** 切换决策：switch → 中止旧 turn + 用目标外部智能体重建并重发同一任务；
  *  wait → 仅关闭提示卡（保留旧 turn 等待）。 */
 async function _resolveSlowSwitchDecision(card, cid, actorId, decision, targetAgentId) {
-  if (!card || card.dataset.busy === '1') return;
+  const owner = card?._slowSwitchOwner;
+  if (!card || card.dataset.busy === '1' || card.isConnected === false
+      || !_slowSwitchOwnerCurrent(owner) || owner.cid !== cid || owner.actorId !== actorId) return;
+  if (decision === 'wait') { _retireSlowSwitchIntent(cid); return; }
+  const targetCurrent = () => _externalSwitchCandidates(actorId).some(c => c.agentId === targetAgentId);
+  if (decision !== 'switch' || !targetAgentId || !targetCurrent()) return;
   card.dataset.busy = '1';
   for (const button of card.querySelectorAll('button')) button.disabled = true;
-  _clearSlowSwitch(cid, actorId);
-  if (decision === 'wait') {
-    card.remove();
-    _pruneSlowSwitchHost(_slowSwitchHost(cid, { create: false }));
-    _convLog.info('external agent slow switch — keep waiting', { cid, actorId });
-    return;
-  }
-  // switch：先 abort 旧 turn（bus 会清队列 + 停 worker），再重发。
-  const abortedOk = (() => {
-    try {
-      abortConvStream(cid);
-      return true;
-    } catch (err) {
-      _convLog.warn('slow switch abort failed', err && err.message ? err.message : String(err));
-      return false;
-    }
-  })();
-  if (!targetAgentId) {
-    card.remove();
-    _pruneSlowSwitchHost(_slowSwitchHost(cid, { create: false }));
-    return;
-  }
-  // 用户已在切换卡里显式选定新目标（重建的 @新智能体）。旧接收者——失败的
-  // 那个外接智能体（可能是此前 CLI fallback / 自动切换写入 _recipientByCid，
-  // 或 active_floor 镜像到 _autoRecipientByCid）——此时已过期。不清掉的话，
-  // handleChatSubmit 会把 @新目标 前缀改写成旧接收者的名字，且结构化
-  // recipient_agent_id 仍指向旧接收者（后端优先按结构化字段路由）→ 出现
-  // 「无论选哪个智能体，切换后仍路由回失败的那个」。这里先清掉旧接收者，
-  // 让重发消息的 @新目标 成为唯一路由依据。
-  _dropStaleSwitchRecipient(cid, actorId);
-  // abort 是异步的（POST /abort fire-and-forget），而 handleChatSubmit 在
-  // `isConvPending` 为真时会走 enqueue 排队而非立即发送——切换要求「马上
-  // 用新 agent 继续」，所以等该 cid 真正空闲再重发，避免新任务被排进队列
-  // 造成「点了切换没反应」。
-  const idle = await _waitForConversationIdle(cid, 2500);
-  if (!idle) {
-    _convLog.warn('slow switch: conversation still busy after abort, resending anyway', { cid, actorId, targetAgentId });
-  }
-  // 原始任务文本：优先取当前 turn 的用户消息（_taskTurnRuns），其次 composer
-  // 草稿，最后从会话历史里取最近一条用户消息（快速失败时 turn 已结束、
-  // 两项都为空——用上次真正发给原 agent 的那条消息继续）。
-  let task = '';
-  const run = typeof _taskTurnRuns !== 'undefined' ? _taskTurnRuns.get(cid) : null;
-  const raw = (run && run.userText) ? String(run.userText) : '';
-  if (raw) {
-    task = raw.replace(/^@[A-Za-z0-9_一-鿿-]+\s?/u, '').trim();
-  }
-  if (!task) {
-    const input = document.getElementById('chat-input');
-    task = (input && input.value) ? String(input.value).trim() : '';
-  }
-  if (!task) {
-    task = await _fetchLatestUserTaskText(cid);
-  }
-  const targetName = _knownGroupActorLabel(cid, targetAgentId) || targetAgentId;
-  card.remove();
-  _pruneSlowSwitchHost(_slowSwitchHost(cid, { create: false }));
-  if (!task) {
-    _convLog.warn('slow switch: no task text to resend', { cid, actorId, targetAgentId });
-    if (typeof uiToast === 'function') {
-      try { uiToast(t('p3394.slow.no_task')) } catch (_) {}
-    }
-    return;
-  }
-  // 无论 task 来自 _taskTurnRuns / composer / 历史兜底，都可能残留旧 @ 前缀
-  // （历史兜底特意保留完整原文）。统一用 _rebuildSwitchMessage 剥旧前缀再
-  // 以目标名重建——否则「提示切到 Codex，实际还是 @ClaudeCode」。
-  const rebuilt = _rebuildSwitchMessage(task, targetName);
-  if (!rebuilt) {
-    _convLog.warn('slow switch: no task text to resend', { cid, actorId, targetAgentId });
-    if (typeof uiToast === 'function') {
-      try { uiToast(t('p3394.slow.no_task')) } catch (_) {}
-    }
-    return;
-  }
-  if (typeof uiToast === 'function') {
-    try { uiToast(t('p3394.slow.switching', { from: (name || actorId), to: targetName })) } catch (_) {}
-  }
-  if (typeof handleChatSubmit === 'function' && cid === currentCid) {
-    const input = document.getElementById('chat-input');
-    if (input) {
-      input.value = rebuilt;
-      autoGrow(input, 200);
-      try { await handleChatSubmit(); } catch (err) {
-        _convLog.warn('slow switch resend failed', err && err.message ? err.message : String(err));
-      }
-    }
-  } else {
-    try {
-      await sendInCurrentConversation(rebuilt);
-    } catch (err) {
-      _convLog.warn('slow switch resend failed (background)', err && err.message ? err.message : String(err));
-    }
+  try {
+    const task = await _resolveSlowSwitchSource(owner);
+    if (!_slowSwitchOwnerCurrent(owner) || !targetCurrent()) return;
+    if (!task) { uiToast(t('p3394.slow.no_task')); return; }
+    const targetName = _knownGroupActorLabel(cid, targetAgentId) || targetAgentId;
+    const rebuilt = _rebuildSwitchMessage(task, targetName);
+    if (!rebuilt) return;
+    owner.continuing = true;
+    // The abort removes its own DOM. Only this captured owner may survive
+    // that cleanup; navigation/account/new-submit still retire it normally.
+    const stopped = await abortConvStream(cid, { slowSwitchOwner: owner });
+    if (!_slowSwitchOwnerCurrent(owner) || stopped !== true || !targetCurrent()) return;
+    const idle = await _waitForConversationIdle(cid, 2500);
+    if (!_slowSwitchOwnerCurrent(owner) || !idle || !targetCurrent()) return;
+    _dropStaleSwitchRecipient(cid, actorId);
+    if (!_slowSwitchOwnerCurrent(owner)) return;
+    uiToast(t('p3394.slow.switching', { from: owner.name, to: targetName }));
+    await sendInConversation(cid, rebuilt, { recipient_agent_id: targetAgentId, recipient_origin: 'user_selection' },
+      { agent_id: targetAgentId, queueIfBusy: false, slowSwitchOwner: owner });
+    if (!_slowSwitchOwnerCurrent(owner)) return;
+  } catch (err) {
+    if (_slowSwitchOwnerCurrent(owner)) _convLog.warn('slow switch resolution failed', err && err.message ? err.message : String(err));
+  } finally {
+    if (_slowSwitchOwners.get(cid) === owner) _retireSlowSwitchIntent(cid, owner.userId);
   }
 }
 
@@ -12010,38 +12660,15 @@ function _waitForConversationIdle(cid, timeoutMs = 2500) {
   });
 }
 
-/** 从会话历史里取最近一条用户消息的原始文本（快速失败切换时兜底）：
- *  turn 已结束 / composer 已清空，原任务只能从历史回捞。返回原始文本
- *  （保留 @ 前缀，由调用方统一剥前缀再重建）。失败返回空串。 */
-async function _fetchLatestUserTaskText(cid) {
-  if (!cid) return '';
-  try {
-    const res = await apiFetch(_historyRequestUrl(cid, null, 100));
-    const data = await res.json();
-    const rawHistory = (data && data.ok && Array.isArray(data.history)) ? data.history : [];
-    const userMsg = [...rawHistory].reverse().find((gm) => gm
-      && gm.from === 'user'
-      && gm.dispatch !== true
-      && String(gm.text || '').trim());
-    const text = userMsg ? String(userMsg.text || '').trim() : '';
-    if (text) _convLog.info('slow switch: recovered task from history', { cid, chars: text.length });
-    return text;
-  } catch (err) {
-    _convLog.warn('slow switch: history task recovery failed', err && err.message ? err.message : String(err));
-    return '';
-  }
-}
-
 // abort / 刷新时清理慢切换 watch，避免悬空定时器与残留卡。
-function _cleanupSlowSwitchForCid(cid) {
-  _pruneAllSlowSwitches(cid);
-  const host = _slowSwitchHost(cid);
-  if (host) {
-    host.innerHTML = '';
-    _pruneSlowSwitchHost(host);
-  }
+function _cleanupSlowSwitchForCid(cid, opts = {}) {
+  const owner = opts.slowSwitchOwner;
+  if (!owner || !_slowSwitchOwnerCurrent(owner)) { _retireSlowSwitchIntent(cid); return; }
+  _pruneAllSlowSwitches(cid, owner.userId);
+  _disposeSlowSwitchCard(owner.card);
+  const host = _slowSwitchHost(cid, { create: false });
+  if (host) { host.innerHTML = ''; _pruneSlowSwitchHost(host); }
 }
-
 
 
 // 9.1 统一框架 · 中间区紧凑结果块（恢复自 e88275e1）：
@@ -12160,12 +12787,6 @@ function _renderPersistedProcess(msgDiv, items, { expanded = false } = {}) {
     const itemEvent = item && item.type === 'event'
       ? item.event
       : (item && item.type === 'progress' ? item.event : null);
-    // 9.1 会话区域统一框架：历史消息中的 plan 事件喂给顶部执行计划轨道
-    // （plan-rail.js，按当前会话幂等合并，重放不重复）。
-    if (itemEvent && itemEvent.stream === 'plan' && typeof window.planRail !== 'undefined'
-        && typeof window.planRail.restorePlanEvent === 'function') {
-      window.planRail.restorePlanEvent(itemEvent);
-    }
     if (item && item.type === 'progress') {
       // 工具调用/思考等结构化事件优先走事件词表（带参数预览/时长/i18n），
       // 网关的降级纯文本仅在无事件时兜底。
@@ -12887,11 +13508,16 @@ function _referenceNewTaskDraftCid(projectId = '') {
 
 function _stageReferencesForNewTask(payloads) {
   if (!Array.isArray(payloads) || !payloads.length) return;
+  const binding = typeof currentCid === 'string' ? window.getPersonalBotConversationBinding?.(currentCid) : null;
+  if (binding?.agentId && window.prepareTaskConversation?.(binding.agentId, binding.spaceId || null) !== true) {
+    if (typeof uiToast === 'function') uiToast(t('personal_bot.binding_unavailable'), { variant: 'warning' });
+    return;
+  }
   const draftCid = _referenceNewTaskDraftCid();
   for (const payload of payloads) _addQuote(draftCid, payload);
   _closeReferenceTargetPicker();
   _exitMessageSelection();
-  setView('new-chat');
+  if (!binding?.agentId) setView('new-chat');
   _renderQuotePreview(DRAFT_CID);
   document.getElementById('new-chat-input')?.focus();
 }
@@ -13385,21 +14011,25 @@ function _retryPayloadFromUserMessage(userMsgEl) {
 }
 
 async function _retryFailedAssistantMessage(msgDiv, btn) {
+  const slowSwitchScope = _captureSlowSwitchEventScope();
+  const cid = currentCid;
   if (!msgDiv || !currentCid) return;
   if (btn && btn.disabled) return;
   if (btn) btn.disabled = true;
   const orig = btn ? btn.innerHTML : '';
   try {
-    const runtime = await _readConversationRuntime(currentCid);
+    const runtime = await _readConversationRuntime(cid);
+    if (!_slowSwitchEventScopeCurrent(slowSwitchScope)) return;
     if (_conversationRuntimeIsActive(runtime) || (!runtime && isConvPending(currentCid))) {
-      _observeConversationRunFromPlanAction(currentCid, {
-        attachExisting: true,
+      _observeConversationRunFromPlanAction(cid, {
+        slowSwitchScope, attachExisting: true,
         allowWithController: true,
       });
       await uiAlert(t('chat.retry_task_running'));
       return;
     }
     const failedMessageId = String(msgDiv.dataset.msgId || '').trim();
+    if(msgDiv._composerMessageBinding?.run_id)window.composerDraftState?.bindMessage('conversation',msgDiv._composerMessageBinding);
     let payload;
     if (failedMessageId) {
       payload = {
@@ -13462,11 +14092,15 @@ function _hasTaskIntent(text, target) {
 
 /** 首页本地提交在途标志：A2A 候选发送由自身状态合并，不占用该锁。 */
 let _newChatSubmitInFlight = false;
+const _personalThreadSends = new Set();
+const _personalThreadIntents = new Map();
 
 async function handleNewChatSubmit() {
   const input = document.getElementById('new-chat-input');
   const raw = (input.value || '').trim();
   const quotes = _getQuotes(DRAFT_CID).slice();
+  const threadOwner = window.personalBotThread?.capture();
+  if (threadOwner && (!threadOwner.canSubmit || _personalThreadSends.has(threadOwner.key))) return;
   if (!raw && !quotes.length) return;
   if (typeof unresolvedOssTemplatePlaceholder === 'function'
     && unresolvedOssTemplatePlaceholder(input)) {
@@ -13486,6 +14120,10 @@ async function handleNewChatSubmit() {
   // cid，后端幂等无法补救。A2A 发送必须先进入自己的状态机（见下），所以普通首页
   // 锁在 A2A 路由之后才取；失败在 finally 里恢复，改完草稿可以立即重试。
   let ownsLocalSubmitLock = false;
+  if (threadOwner) {
+    _personalThreadSends.add(threadOwner.key);
+    window.personalBotThread?.setSubmitting(threadOwner, true);
+  }
   try {
     // A2A 自身按精确发送意图合并。先进入它的状态机，才能让恢复了相同文本的
     // 新调用更新完成上下文；非 A2A 消息仍由下面的普通首页锁串行化。
@@ -13493,6 +14131,10 @@ async function handleNewChatSubmit() {
       ? await _tryA2AContactSend('new-chat', DRAFT_CID, raw)
       : null;
     if (a2aSend && a2aSend.handled) return;
+    if (threadOwner) {
+      if (threadOwner.isCurrent()) await _submitNewChatIntent(input, raw, quotes, threadOwner);
+      return;
+    }
     // 首页本地提交保护：连按 Enter 或双击发送时，只有首个调用能进入
     // 模型检查与会话创建。失败在 finally 里恢复，改完草稿可以立即重试。
     if (_newChatSubmitInFlight) return;
@@ -13505,20 +14147,181 @@ async function handleNewChatSubmit() {
     // 不接住就会变成未处理的 rejection。
     _convLog.warn('new-chat submit failed unexpectedly', err);
     try {
-      if (typeof uiAlert === 'function') {
+      if ((!threadOwner || threadOwner.isCurrent()) && typeof uiAlert === 'function') {
         await uiAlert(t('chat.create_conv_failed_with_reason', { reason: (err && err.message) || String(err) }));
       }
     } catch (_) { /* 提示失败不再改变提交锁语义 */ }
   } finally {
     if (ownsLocalSubmitLock) _newChatSubmitInFlight = false;
+    if (threadOwner) {
+      _personalThreadSends.delete(threadOwner.key);
+      window.personalBotThread?.setSubmitting(threadOwner, false);
+    }
   }
+}
+
+// Inline main-thread continuation for native text-resumable waiting/recoverable
+// tasks. Routes strictly through personal_bot.thread_continue with original task
+// scope (never current header space) and idempotent receipt recovery on retry.
+async function _submitPersonalBotThreadContinuation(owner, continuation, content) {
+  const text = String(content || '').trim();
+  if (!text) return;
+  const fence = window.composerDraftState?.capture('new-chat');
+  const key = JSON.stringify(_submitCanonical([owner.key, 'continue', continuation.taskId, continuation.runId || '', text]));
+  const pending = _personalThreadIntents.get(key);
+  const requestId = pending || _mintSubmitRequestId();
+  const payload = {
+    requestId,
+    taskId: continuation.taskId,
+    ...(continuation.runId ? { runId: continuation.runId } : {}),
+    cid: continuation.cid,
+    assistantId: owner.assistantId,
+    spaceId: continuation.spaceId,
+    projectId: continuation.projectId ?? null,
+    content: text,
+  };
+  const finishAccepted = () => {
+    if (owner.isCurrent() && window.composerDraftState?.owns('new-chat', fence)) {
+      const input = document.getElementById('new-chat-input');
+      if (input) {
+        input.value = '';
+        syncChatRichComposerFromTextarea(input, { force: true });
+        autoGrow(input, 260);
+      }
+      _personalThreadIntents.delete(key);
+    }
+    window.personalBotThread?.clearInlineContinuation?.(owner);
+    window.personalBotThread?.refresh?.(owner);
+  };
+  if (pending) {
+    const status = await window.cogseed.invoke('personal_bot.thread_continuation_status', payload);
+    if (!owner.isAccountCurrent()) return;
+    if (status?.accepted === true) { finishAccepted(); return; }
+    if (status?.action === 'unavailable' && status.reason !== 'receipt_unavailable') {
+      _personalThreadIntents.delete(key);
+      throw new Error(t('personal_bot.thread_continue_unavailable', { reason: status.reason }));
+    }
+    throw new Error(t('personal_bot.thread_submit_unconfirmed'));
+  }
+  _personalThreadIntents.set(key, requestId);
+  const result = await window.cogseed.invoke('personal_bot.thread_continue', payload);
+  if (!owner.isAccountCurrent()) return;
+  if (result?.accepted === true) { finishAccepted(); return; }
+  if (result?.action === 'unavailable') {
+    if (result.reason !== 'receipt_unavailable') _personalThreadIntents.delete(key);
+    throw new Error(t('personal_bot.thread_continue_unavailable', { reason: result.reason || 'unavailable' }));
+  }
+  throw new Error(t('personal_bot.thread_submit_unconfirmed'));
+}
+
+// Pin the existing composer snapshot before transport. Two assistants may have
+// independent sends in progress. A retry only reads the original receipt.
+async function _submitPersonalBotThread(owner, content, draftItems, fields) {
+  content = String(content || '').trim();
+  const selected = draftItems.filter(item => item.status !== 'error')
+    .map(({ name, attachmentId, revision }) => ({ name, attachmentId, revision }));
+  if (selected.some(item => !item.attachmentId || !item.revision)) {
+    throw new Error(t('personal_bot.thread_unsupported_attachment'));
+  }
+  const fence = window.composerDraftState?.capture('new-chat');
+  const draftAttachments = selected.length
+    ? { ...await window.personalBotThread.draftFor(owner), selected } : undefined;
+  if (!owner.isCurrent() || !window.composerDraftState?.owns('new-chat', fence)) return;
+  const {
+    use_selections, references, recipient_agent_id, recipient_origin,
+    member_agent_ids, mention_agent_ids, execution_config, execution_configs,
+  } = fields;
+  const intent = {
+    target: { kind: 'new-work', assistantId: owner.assistantId, spaceId: owner.spaceId },
+    content, references, draftAttachments, useSelections: use_selections,
+    recipientAgentId: recipient_agent_id, recipientOrigin: recipient_origin,
+    memberAgentIds: member_agent_ids, mentionAgentIds: mention_agent_ids,
+    executionConfig: execution_config, executionConfigs: execution_configs,
+  };
+  const key = JSON.stringify(_submitCanonical([owner.key, intent]));
+  const pending = _personalThreadIntents.get(key);
+  const requestId = pending || _mintSubmitRequestId();
+  const accepted = () => {
+    if (owner.isCurrent() && window.composerDraftState?.owns('new-chat', fence)) {
+      const input = document.getElementById('new-chat-input');
+      if (input) {
+        input.value = '';
+        syncChatRichComposerFromTextarea(input, { force: true });
+        autoGrow(input, 260);
+      }
+      window.composerMembers?.setMentionSidecar?.('new-chat', []);
+      _chatAttachClear(DRAFT_CID);
+      _clearQuotes(DRAFT_CID);
+      window.clearChatTaskRefChips?.();
+      _personalThreadIntents.delete(key);
+    }
+    window.personalBotThread?.refresh(owner);
+  };
+  if (pending) {
+    const status = await window.cogseed.invoke('personal_bot.thread_status', { requestId });
+    if (!owner.isAccountCurrent()) return;
+    if (status?.requestId === requestId && status.claim
+      && status.claim.state === 'accepted') accepted();
+    else throw new Error(t('personal_bot.thread_submit_unconfirmed'));
+    return;
+  }
+
+  _personalThreadIntents.set(key, requestId);
+  const receipt = await window.cogseed.invoke('personal_bot.thread_pin', { ...intent, requestId });
+  if (!owner.isAccountCurrent()) return;
+  if (receipt?.requestId !== requestId || !receipt.cid || !Array.isArray(receipt.attachments)) {
+    throw new Error(receipt?.error || t('personal_bot.thread_submit_unconfirmed'));
+  }
+  if (receipt.claim?.state === 'accepted') { accepted(); return; }
+  const cid = receipt.cid;
+  if (owner.isCurrent() && typeof window.commitNewChatTaskRefs === 'function') await window.commitNewChatTaskRefs(cid);
+  if (!owner.isAccountCurrent()) return;
+
+  try {
+    const result = await sendInConversation(cid, content, {
+      ...fields, ...(receipt.attachments.length ? { attachments: receipt.attachments } : {}),
+      submit_request_id: requestId, personal_bot_thread_request_id: requestId,
+    }, {
+      agent_id: owner.assistantId,
+      source_view: 'new_chat',
+      backgroundProjection: true,
+      onStarted() { window.personalBotThread?.setRun(owner, cid); },
+      onAccepted(result) {
+        if (_isExplicitSubmitAcceptance(result, cid, requestId)) accepted();
+      },
+    });
+    if (result?.errored && owner.isCurrent() && _personalThreadIntents.get(key) === requestId) {
+      throw new Error(result.error || t('personal_bot.thread_submit_unconfirmed'));
+    }
+  } finally {
+    window.personalBotThread?.setRun(owner, null);
+    window.personalBotThread?.refresh(owner);
+  }
+}
+
+async function _createNewTaskConversation(assistantId, spaceId) {
+  if (assistantId) {
+    const result = await window.cogseed.invoke('personal_bot.open', { agentId: assistantId, mode: 'new', spaceId: spaceId || null });
+    if (!result?.ok || !result.conversation_id) throw new Error(result?.error || t('personal_bot.open_failed'));
+    return { ok: true, conversation: { conversation_id: result.conversation_id, personal_bot_agent_id: assistantId,
+      ...(spaceId ? { space_id: spaceId } : {}) } };
+  }
+  const response = await apiFetch('/api/conversations/create', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ kind: 'normal', ...(spaceId ? { spaceId } : {}) }),
+  });
+  return response.json();
 }
 
 /** 首页提交主体（模型检查 → 会话创建 → 首条消息派发）。
  *  只由 handleNewChatSubmit 在提交保护内调用；锁语义见那里。 */
-async function _submitNewChatIntent(input, raw, quotes) {
+async function _submitNewChatIntent(input, raw, quotes, threadOwner) {
   const draftText = String(input.value || '');
+  const taskAssistant = window.getNewTaskAssistant?.();
+  const taskSpaceId = window.getNewChatSpaceId?.() || '';
   if (!(await _ensureModelOrCliFallback(DRAFT_CID, 'new-chat', draftText))) return;
+  if (threadOwner && !threadOwner.isCurrent()) return;
+  if ((window.getNewTaskAssistant?.()?.agent_id || '') !== (taskAssistant?.agent_id || '')) return;
 
   // Resolve identity against the full draft before text transforms or clearing
   // can invalidate whitespace-bearing atoms. Outgoing body still uses raw.
@@ -13550,19 +14353,38 @@ async function _submitNewChatIntent(input, raw, quotes) {
   // Snapshot the new-chat recipient *now* so a stray view-change between
   // here and conv-create doesn't reset it before we can transfer.
   const recipientSnapshot = _recipientSnapshotForSend('new-chat');
-  _pendingNewChatRecipient = _normaliseRecipientSnapshot(recipientSnapshot) || { ..._COMMANDER };
+  if (!threadOwner) _pendingNewChatRecipient = _normaliseRecipientSnapshot(recipientSnapshot) || { ..._COMMANDER };
   // Async: an ontology_group token in requestText needs an IPC round-trip to
   // fetch the group's actual content before it can be inlined (see chat-use.js
   // transformWithChatUseAsync). handleNewChatSubmit is already async.
   const transformed = (typeof transformWithChatUseAsync === 'function')
     ? await transformWithChatUseAsync(requestText)
     : transformWithChatUse(requestText);
+  if (threadOwner && !threadOwner.isCurrent()) return;
   const content = applyRecipientPrefix(transformed, 'new-chat', {
     recipientSnapshot,
   });
   const draftItems = _chatAttachList(DRAFT_CID);
   if (draftItems.some((a) => a.status === 'uploading')) {
     await uiAlert(t('chat.attach_still_uploading'));
+    return;
+  }
+  if (threadOwner) {
+    const continuation = window.personalBotThread?.inlineContinuation?.();
+    if (continuation) {
+      await _submitPersonalBotThreadContinuation(threadOwner, continuation, raw);
+      return;
+    }
+    const hasStructuredRecipient = newChatMemberPayload.member_agent_ids?.length || newChatMemberPayload.mention_agent_ids?.length;
+    const execution = _executionConfigForSend('new-chat', recipientSnapshot);
+    await _submitPersonalBotThread(threadOwner, content, draftItems, {
+      ...(useSelections.length ? { use_selections: useSelections } : {}),
+      ...(references.length ? { references } : {}),
+      ...(hasStructuredRecipient ? {} : _recipientRoutingFields(recipientSnapshot)),
+      ...(execution && !newChatMemberPayload.execution_config && !newChatMemberPayload.execution_configs
+        ? { execution_config: execution } : {}),
+      ...newChatMemberPayload,
+    });
     return;
   }
   const draftNames = draftItems.filter((a) => a.status !== 'error').map((a) => a.name);
@@ -13585,28 +14407,11 @@ async function _submitNewChatIntent(input, raw, quotes) {
   let convId;
   try {
     // 工作空间 chip 选中的空间（无 = 默认工作区，普通会话）
-    const newChatSpaceId = (typeof window.getNewChatSpaceId === 'function') ? window.getNewChatSpaceId() : '';
-    const res = await apiFetch('/api/conversations/create', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ kind: 'normal', ...(newChatSpaceId ? { spaceId: newChatSpaceId } : {}) }),
-    });
-    const data = await res.json();
+    const newChatSpaceId = taskSpaceId;
+    const data = await _createNewTaskConversation(taskAssistant?.agent_id, newChatSpaceId);
     if (!data.ok) throw new Error(data.error || t('chat.create_conv_failed'));
     const conv = data.conversation;
     convId = conv.conversation_id;
-    // The remembered space was consumed by this conversation. Keep the
-    // documented "remembers it for the NEXT new chat" semantics instead of
-    // silently binding every later normal conversation to that space.
-    if (newChatSpaceId && typeof window.clearNewChatSpaceId === 'function') {
-      try { window.clearNewChatSpaceId(); } catch (_) { /* best-effort */ }
-    }
-    // Optimistic title from the user-visible text (without recipient routing).
-    // Use the shared `_autoTitle` so this matches backend `autoTitle` —
-    // otherwise the optimistic + backend-refreshed titles disagree and
-    // the sidebar entry flips on the next loadConversations.
-    const titleSeed = (typeof transformChatUseTokens === 'function') ? transformChatUseTokens(requestText) : requestText;
-    conv.title = _autoTitle(titleSeed);
     // Backend `createConversation` returns `created_at`/`updated_at` but
     // NOT the derived `last_active_at` (that lives only in `listConversations`'
     // output). Set it explicitly so `timeBucket` puts the brand-new row in
@@ -13685,6 +14490,8 @@ async function _submitNewChatIntent(input, raw, quotes) {
   }
   _renderRecipientChip('conversation');
   if (newBtn) newBtn.disabled = false;
+  // Consume the selected space after adopting the landing draft.
+  if (taskSpaceId && window.getNewChatSpaceId?.()===taskSpaceId) window.clearNewChatSpaceId?.();
   // @ 选的产物/资产引用（new-chat pending）→ 提交进新会话 task_references，
   // 发送时后端自动并入 AI 可读（groupChat.send 合并 task_references）。
   if (typeof window !== 'undefined' && typeof window.commitNewChatTaskRefs === 'function') {
@@ -13695,7 +14502,7 @@ async function _submitNewChatIntent(input, raw, quotes) {
   // already transferred to convId above, so resolve against the new cid.
   const newChatExecConfig = _executionConfigForSend('conversation', recipientSnapshot);
   // 幂等键同样覆盖落地页首条消息（EC-07）：失败重发复用同一 id。
-  const newChatSubmitRequestId = _submitRequestIdFor(convId, raw);
+  let newChatSubmitRequestId;
   // 首页与会话路径使用相同的成员、点名和按来源配置载荷（复盘 2026-09-20：
   // 之前只有会话路径接了这个，首页手打 @ 的提交把结构化逻辑全绕过了）。
   // 载荷取自转移前的 new-chat 快照（成员/按来源配置随后随首条消息转入 convId），
@@ -13714,9 +14521,8 @@ async function _submitNewChatIntent(input, raw, quotes) {
     ...((newChatHasMembers || newChatHasMentions) ? {} : _recipientRoutingFields(recipientSnapshot)),
     ...(!newChatMemberConfigSent && newChatExecConfig ? { execution_config: newChatExecConfig } : {}),
     ...newChatMemberPayload,
-    submit_request_id: newChatSubmitRequestId,
   };
-  _holdPendingSubmitDraft(convId, newChatSubmitRequestId, {
+  const transport=_freezeSubmitTransport(convId,content,extra,{
     text: draftText,
     mentions: newChatMentionSnapshot,
     quotes,
@@ -13725,12 +14531,16 @@ async function _submitNewChatIntent(input, raw, quotes) {
       && typeof window.composerMembers.draftSelectionSnapshot === 'function'
       ? window.composerMembers.draftSelectionSnapshot('conversation')
       : null,
-  }, raw);
+  });
+  newChatSubmitRequestId=transport.id;
+  const {content:frozenContent,...frozenExtra}=transport.envelope;
+  frozenExtra.submit_request_id=transport.id;
   // 发送即清 composer 引用条（视觉反馈：引用已随消息发出）
   if (typeof window !== 'undefined' && typeof window.clearChatTaskRefChips === 'function') window.clearChatTaskRefChips();
+  _armPendingSubmitDraft(convId, newChatSubmitRequestId);
   let sendResult = null;
   try {
-    sendResult = await sendInCurrentConversation(content, Object.keys(extra).length ? extra : undefined);
+    sendResult = await sendInCurrentConversation(frozenContent,frozenExtra);
   } catch (err) {
     _settlePendingSubmitDraft(convId, newChatSubmitRequestId, null);
     _convLog.warn('new chat submit acceptance unknown', err);
@@ -13786,6 +14596,91 @@ async function _tryTemplateHandoffReply(cid, raw) {
 const _submitIntentByCid = new Map();   // cid → { id, text }
 const _pendingSubmitDraftByCid = new Map(); // cid → { id, draft }; kept until explicit acceptance
 const _pendingSubmitDraftById = new Map(); // `${cid}::${id}` → { id, draft }
+const _deferredComposerRosterByCid = new Map(); // UI-only canonical refresh, never an execution grant
+function _armedPendingComposerSubmission(cid) {
+  const key = _submitDraftKey(cid);
+  const id = _submitIntentByCid.get(key)?.id;
+  const pending = id && _pendingSubmitDraftById.get(`${key}::${id}`);
+  return pending?.armed ? pending : null;
+}
+function _deferComposerRosterUntilAcceptance(actors, options) {
+  if (!currentCid) return false;
+  const key = _submitDraftKey(currentCid);
+  const id = _submitIntentByCid.get(key)?.id;
+  const pending = id && _pendingSubmitDraftById.get(`${key}::${id}`);
+  if (!pending?.armed) return false;
+  _deferredComposerRosterByCid.set(key, { actors: actors.map(actor => ({ ...actor })), options });
+  return true;
+}
+function _flushAcceptedComposerRoster(cid, ownsSubmittedDraft) {
+  const key = _submitDraftKey(cid), refresh = _deferredComposerRosterByCid.get(key);
+  if (!refresh) return;
+  _deferredComposerRosterByCid.delete(key);
+  // A new user draft is authoritative over the old run's pending UI refresh.
+  // Backend roster/cache state was already updated and is never discarded.
+  if (ownsSubmittedDraft && currentCid === cid) _seedComposerFromBackendActors(refresh.actors, refresh.options);
+}
+
+
+// Read the current composer atoms to fence delayed submission receipts.
+window.composerDraftSnapshot = function (target) {
+  const cid = target === 'new-chat' ? (typeof DRAFT_CID === 'string' ? DRAFT_CID : 'main_chat') : currentCid;
+  const selection = window.composerMembers?.draftSelectionSnapshot?.(target);
+  // Display-label refreshes must not invalidate the submitted draft fence.
+  // Identity/order, mentions and source config remain full ownership inputs.
+  const composer = selection && { ...selection, members: selection.members?.map(member => {
+    const { name: _displayName, ...identity } = member; return identity;
+  }) };
+  return JSON.stringify(_submitCanonical({
+    text: document.getElementById(target === 'new-chat' ? 'new-chat-input' : 'chat-input')?.value || '',
+    attachments: typeof _chatAttachList === 'function' ? _chatAttachList(cid) : [],
+    quotes: typeof _getQuotes === 'function' ? _getQuotes(cid) : [],
+    composer,
+    recipient: typeof getChatRecipient === 'function' ? getChatRecipient(target) : null,
+    config: typeof getExecOverride === 'function' ? getExecOverride(target) : null,
+    uses: typeof getChatUseSelections === 'function' ? getChatUseSelections(target) : [],
+  }));
+};
+function _capturePendingDraftFences(pending) {
+  pending.composerFence = window.composerDraftState?.capture('conversation', pending.id);
+  pending.recipientPick = _recipientDraftPick(currentCid);
+}
+function _armPendingSubmitDraft(cid, id) {
+  const pending = _pendingSubmitDraftById.get(`${_submitDraftKey(cid)}::${String(id || '')}`);
+  if (!pending || pending.armed) return;
+  // Rebase once after this submission's synchronous composer clears. A later
+  // retry must never claim edits made while the original receipt was pending.
+  _capturePendingDraftFences(pending);
+  pending.armed = true;
+}
+
+let _submitDraftAccount = null;
+function _submitDraftKey(cid) {
+  const uid=typeof currentUserId==='string'?currentUserId:'';
+  if(_submitDraftAccount!==uid){_submitIntentByCid.clear();_pendingSubmitDraftByCid.clear();_pendingSubmitDraftById.clear();_deferredComposerRosterByCid.clear();_submitDraftAccount=uid;}
+  return JSON.stringify([uid,String(cid||'')]);
+}
+function _submitCanonical(value) {
+  if(Array.isArray(value))return value.map(_submitCanonical);
+  if(value&&typeof value==='object')return Object.fromEntries(Object.keys(value).sort().filter(k=>value[k]!==undefined && k!=='submit_request_id').map(k=>[k,_submitCanonical(value[k])]));
+  return value;
+}
+function _submitPayloadFingerprint(cid,envelope) {
+  const value=envelope&&typeof envelope==='object'?envelope:{content:String(envelope||'')};
+  return JSON.stringify(_submitCanonical({account:typeof currentUserId==='string'?currentUserId:'',cid:String(cid||''),...value}));
+}
+function _freezeSubmitTransport(cid,content,extra,draft) {
+  const envelope=JSON.parse(JSON.stringify({content,...extra}));
+  const pending=_pendingSubmitDraftByCid.get(_submitDraftKey(cid));
+  const atoms=_clonePendingSubmitDraft({...draft,envelope:null});
+  if(pending?.draft.envelope && JSON.stringify(_submitCanonical({...pending.draft,envelope:null}))===JSON.stringify(_submitCanonical(atoms))) {
+    if (window.composerDraftState?.owns('conversation', pending.composerFence)) pending.armed = false;
+    return {id:pending.id,envelope:JSON.parse(JSON.stringify(pending.draft.envelope))};
+  }
+  const id=_submitRequestIdFor(cid,envelope);
+  _holdPendingSubmitDraft(cid,id,{...draft,envelope},envelope);
+  return {id,envelope};
+}
 
 function _clonePendingSubmitDraft(input) {
   const value = input && typeof input === 'object' ? input : {};
@@ -13794,6 +14689,7 @@ function _clonePendingSubmitDraft(input) {
   };
   return {
     text: String(value.text || ''),
+    envelope:clone(value.envelope&&typeof value.envelope==='object'?value.envelope:null),
     mentions: clone(Array.isArray(value.mentions) ? value.mentions : []),
     quotes: clone(Array.isArray(value.quotes) ? value.quotes : []),
     attachments: clone(Array.isArray(value.attachments) ? value.attachments : []),
@@ -13802,12 +14698,13 @@ function _clonePendingSubmitDraft(input) {
 }
 
 function _holdPendingSubmitDraft(cid, id, draft, intentText = draft?.text) {
-  const key = String(cid || '');
+  const key = _submitDraftKey(cid);
   const idKey = `${key}::${String(id || '')}`;
   const existing = _pendingSubmitDraftById.get(idKey);
   if (existing && existing.id === id) return existing.draft;
   const frozen = _clonePendingSubmitDraft(draft);
-  const pending = { id, text: String(intentText || ''), draft: frozen };
+  const pending = { id, text: String(draft?.text || ''), fingerprint:_submitPayloadFingerprint(cid,intentText), draft: frozen };
+  _capturePendingDraftFences(pending);
   _pendingSubmitDraftById.set(idKey, pending);
   return frozen;
 }
@@ -13849,26 +14746,37 @@ function _restorePendingSubmitDraft(cid, draft) {
 }
 
 function _settlePendingSubmitDraft(cid, id, result) {
-  const key = String(cid || '');
+  const key = _submitDraftKey(cid);
   const idKey = `${key}::${String(id || '')}`;
   const pending = _pendingSubmitDraftById.get(idKey);
   if (!pending || pending.id !== id) return false;
   if (_isExplicitSubmitAcceptance(result, cid, id)) {
+    const ownsSubmittedDraft = window.composerDraftState?.owns('conversation', pending.composerFence) === true;
     _pendingSubmitDraftById.delete(idKey);
     if (_pendingSubmitDraftByCid.get(key)?.id === id) _pendingSubmitDraftByCid.delete(key);
+    _flushAcceptedComposerRoster(cid, ownsSubmittedDraft);
+    if (ownsSubmittedDraft && pending.recipientPick && _recipientDraftPick(cid) === pending.recipientPick) {
+      pending.recipientPick.accepted = true;
+    }
+    // Apply server-owned UI updates only to the submitted draft;
+    // a newer user draft must not receive the old task's delayed floor.
+    if (ownsSubmittedDraft) void _evaluateAutoRecipient(cid);
     return true;
   }
   _pendingSubmitDraftByCid.set(key, pending);
-  _restorePendingSubmitDraft(cid, pending.draft);
+  if (window.composerDraftState?.owns('conversation', pending.composerFence)) {
+    _restorePendingSubmitDraft(cid, pending.draft);
+    _capturePendingDraftFences(pending);
+  }
   return false;
 }
 
 function _submitRequestIdFor(cid, text) {
-  const key = String(cid || '');
+  const key = _submitDraftKey(cid);
   const pending = _pendingSubmitDraftByCid.get(key);
-  if (pending && pending.text === String(text || '')) return pending.id;
+  if (pending && pending.fingerprint === _submitPayloadFingerprint(cid,text)) return pending.id;
   const current = _submitIntentByCid.get(key);
-  if (current && current.text === String(text || '')) return current.id;
+  if (current && current.fingerprint === _submitPayloadFingerprint(cid,text)) return current.id;
   return _newSubmitRequestId(cid, text);
 }
 
@@ -13877,14 +14785,14 @@ function _mintSubmitRequestId() {
 }
 
 function _newSubmitRequestId(cid, text) {
-  const key = String(cid || '');
+  const key = _submitDraftKey(cid);
   const id = `req_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
-  _submitIntentByCid.set(key, { id, text: String(text || '') });
+  _submitIntentByCid.set(key, { id, fingerprint:_submitPayloadFingerprint(cid,text) });
   return id;
 }
 
 function _clearSubmitIntent(cid, id) {
-  const key = String(cid || '');
+  const key = _submitDraftKey(cid);
   const current = _submitIntentByCid.get(key);
   if (current && (!id || current.id === id)) _submitIntentByCid.delete(key);
 }
@@ -14341,6 +15249,10 @@ async function handleChatSubmit() {
   const draftText = String(input.value || '');
   const raw = draftText.trim();
   if (!currentCid) return;
+  if (window.getPersonalBotConversationBinding?.(currentCid)?.availability?.canSend === false) {
+    await uiAlert(t('personal_bot.binding_unavailable'));
+    return;
+  }
   // A bare quote with no extra text is a legitimate "look at this" forward;
   // only reject when both the textarea AND the quote are empty.
   if (!raw && !_getQuotes(currentCid).length) return;
@@ -14351,6 +15263,7 @@ async function handleChatSubmit() {
     await uiAlert(t('run_center.create_task_required'));
     return;
   }
+  _retireSlowSwitchIntent(currentCid);
   // A2A 发送侧（AC-04）：点名联系人 ＝ 问对方的助理，不走本地运行，也不需要本方模型。
   const a2aSend = await _tryA2AContactSend('conversation', currentCid, raw);
   if (a2aSend && a2aSend.handled) return;
@@ -14438,27 +15351,16 @@ async function handleChatSubmit() {
     const queuedMemberPayload = memberPayload;
     const queuedHasMemberConfig = !!(queuedMemberPayload.execution_config
       || queuedMemberPayload.execution_configs);
-    const queuedSubmitRequestId = _newSubmitRequestId(cid, requestText);
-    _holdPendingSubmitDraft(cid, queuedSubmitRequestId, {
-      text: draftText,
-      mentions: mentionSnapshot,
-      quotes,
-      attachments: attachList,
-      composer: window.composerMembers
-        && typeof window.composerMembers.draftSelectionSnapshot === 'function'
-        ? window.composerMembers.draftSelectionSnapshot('conversation')
-        : null,
-    }, requestText);
-    enqueueMessage(cid, requestText, null, {
-      recipient: recipientSnapshot,
-      extra: {
-        ...(useSelections.length ? { use_selections: useSelections } : {}),
-        ...(references.length ? { references } : {}),
-        ...(!queuedHasMemberConfig && queuedExecConfig ? { execution_config: queuedExecConfig } : {}),
-        ...queuedMemberPayload,
-        submit_request_id: queuedSubmitRequestId,
-      },
-    });
+    const queuedBody=(typeof transformWithChatUseAsync==='function')?await transformWithChatUseAsync(requestText):transformWithChatUse(requestText);
+    const queuedContent=applyRecipientPrefix(queuedBody,'conversation',{recipientSnapshot});
+    const queuedExtra={...(useSelections.length?{use_selections:useSelections}:{}),
+      ...(references.length?{references}:{}),..._recipientRoutingFields(recipientSnapshot),
+      ...(!queuedHasMemberConfig&&queuedExecConfig?{execution_config:queuedExecConfig}:{}),...queuedMemberPayload};
+    if(queuedMemberPayload.member_agent_ids?.length||queuedMemberPayload.mention_agent_ids?.length){delete queuedExtra.recipient_agent_id;delete queuedExtra.recipient_origin;}
+    const queuedTransport=_freezeSubmitTransport(cid,queuedContent,queuedExtra,{text:draftText,mentions:mentionSnapshot,quotes,attachments:attachList,
+      composer:window.composerMembers?.draftSelectionSnapshot?.('conversation')||null});
+    const {content:queuedFrozenContent,...queuedFrozenExtra}=queuedTransport.envelope;
+
     _clearQuotes(cid);
     input.value = '';
     autoGrow(input, 200);
@@ -14466,6 +15368,8 @@ async function handleChatSubmit() {
       window.composerMembers.resetDraftTracking('conversation');
     }
     _clearDraft(cid);
+    _armPendingSubmitDraft(cid, queuedTransport.id);
+    enqueueMessage(cid,queuedFrozenContent,null,{direct:true,extra:{...queuedFrozenExtra,submit_request_id:queuedTransport.id}});
     return;
   }
 
@@ -14477,15 +15381,6 @@ async function handleChatSubmit() {
     'conversation',
     { recipientSnapshot },
   );
-  _clearQuotes(cid);
-  input.value = '';
-  autoGrow(input, 200);
-  _clearDraft(cid);
-  // Clear chip area immediately — the server will return with the final
-  // attachment state tied to the user message record. If the send fails or
-  // is aborted, the files remain on disk but the user can re-attach via the
-  // "+" button (listAttachments shows what's still there).
-  if (attachments.length) _chatAttachClear(cid);
   // 多 Agent：成员名单存在时由成员载荷接管配置与路由（单成员等价于原
   // recipient 语义；多成员交给 commander 按分工编排。点名身份只来自
   // chooser 边车；手打/粘贴的 @display-name 保留可见文本但不参与路由。
@@ -14500,8 +15395,15 @@ async function handleChatSubmit() {
   const executionConfig = (hasMentions || hasMembers)
     ? undefined
     : _executionConfigForSend('conversation', recipientSnapshot);
-  const submitRequestId = _submitRequestIdFor(cid, raw);
-  _holdPendingSubmitDraft(cid, submitRequestId, {
+  const extra = {
+    ...(attachments.length ? { attachments } : {}),
+    ...(useSelections.length ? { use_selections: useSelections } : {}),
+    ...(references.length ? { references } : {}),
+    ...((hasMentions || hasMembers) ? {} : _recipientRoutingFields(recipientSnapshot)),
+    ...(executionConfig ? { execution_config: executionConfig } : {}),
+    ...((hasMembers || hasMentions) ? memberPayload : {}),
+  };
+  const transport=_freezeSubmitTransport(cid,content,extra,{
     text: draftText,
     mentions: mentionSnapshot,
     quotes,
@@ -14510,24 +15412,28 @@ async function handleChatSubmit() {
       && typeof window.composerMembers.draftSelectionSnapshot === 'function'
       ? window.composerMembers.draftSelectionSnapshot('conversation')
       : null,
-  }, raw);
-  const extra = {
-    ...(attachments.length ? { attachments } : {}),
-    ...(useSelections.length ? { use_selections: useSelections } : {}),
-    ...(references.length ? { references } : {}),
-    ...((hasMentions || hasMembers) ? {} : _recipientRoutingFields(recipientSnapshot)),
-    ...(executionConfig ? { execution_config: executionConfig } : {}),
-    ...((hasMembers || hasMentions) ? memberPayload : {}),
-    submit_request_id: submitRequestId,
-  };
+  });
+  const submitRequestId=transport.id;
+  const {content:frozenContent,...frozenExtra}=transport.envelope;
+  frozenExtra.submit_request_id=submitRequestId;
+  _clearQuotes(cid);
+  input.value = '';
+  autoGrow(input, 200);
+  _clearDraft(cid);
+  // Clear chip area immediately — the server will return with the final
+  // attachment state tied to the user message record. If the send fails or
+  // is aborted, the files remain on disk but the user can re-attach via the
+  // "+" button (listAttachments shows what's still there).
+  if (attachments.length) _chatAttachClear(cid);
   // 发送即清 composer 引用条（视觉反馈：引用已随消息发出）
   if (typeof window !== 'undefined' && typeof window.clearChatTaskRefChips === 'function') window.clearChatTaskRefChips();
   // 「发送后自动清空」不是手动删除标记：重置标记基线，会话成员与模型配置保留
   // （FR-002/FR-016）。
   if (window.composerMembers) window.composerMembers.resetDraftTracking('conversation');
+  _armPendingSubmitDraft(cid, submitRequestId);
   let sendResult = null;
   try {
-    sendResult = await sendInCurrentConversation(content, Object.keys(extra).length ? extra : undefined);
+    sendResult = await sendInCurrentConversation(frozenContent,frozenExtra);
   } catch (err) {
     _settlePendingSubmitDraft(cid, submitRequestId, null);
     _convLog.warn('chat submit acceptance unknown', err);
@@ -14838,8 +15744,10 @@ function _makeConvChatController(cid, options = {}) {
   // — see onDone for why.
   let self = null;
   let activePairId = '';
+  const slowSwitchScope = _captureSlowSwitchEventScope(() => _convChatCtrls.get(cid) === self);
   const ctrl = createChatController({
-    historyEl: 'chat-history',
+    slowSwitchScope,
+    historyEl: options.backgroundProjection ? document.createElement('div') : 'chat-history',
     inputEl: 'chat-input',
     sendBtnEl: 'chat-send-btn',
     // Identity for endpoints/queue; NOT the currently viewed conversation.
@@ -14847,7 +15755,7 @@ function _makeConvChatController(cid, options = {}) {
     // The shared #chat-history DOM must only receive the conversation that is
     // actually on screen. `getCurrentId` is a captured id and must never be
     // used as the "am I still visible?" test (see createChatController).
-    isViewActive: (id) => id === currentCid,
+    isViewActive: (id) => !options.backgroundProjection && id === currentCid && _slowSwitchEventScopeCurrent(slowSwitchScope),
     historyEndpoint: (id) => _historyRequestUrl(id),
     streamEndpoint: (id) => `/api/conversations/${id}/send/stream`,
     features: {
@@ -14857,7 +15765,13 @@ function _makeConvChatController(cid, options = {}) {
       actorIdentity: true,
     },
     hooks: {
+      onAccepted(receipt) {
+        // This is the exact host receipt, independent of stream completion or
+        // whether its original conversation is still the visible one.
+        if (typeof options.onAccepted === 'function') options.onAccepted(receipt);
+      },
       onUserAppended(userMsgEl, _content, _id) {
+        if (!_slowSwitchEventScopeCurrent(slowSwitchScope)) return;
         // Remember the pair so server timestamp reconciliation can keep the
         // user bubble above its own live placeholder even if the persisted
         // user timestamp lands a few milliseconds later than the placeholder.
@@ -14868,6 +15782,7 @@ function _makeConvChatController(cid, options = {}) {
         _injectUserTaskRefFeedback(userMsgEl, cid);
       },
       onAssistantStart(msgEl, id) {
+        if (!_slowSwitchEventScopeCurrent(slowSwitchScope)) return;
         // New send → drop any stale per-actor placeholders left over from a
         // previous turn in this same conv. Their DOM is finalized (or
         // detached on conv switch); leaving them in `_groupPlaceholders`
@@ -14907,8 +15822,10 @@ function _makeConvChatController(cid, options = {}) {
           // cid at abort time can target a newer queued send after the map is
           // replaced by its controller.
           controller: self,
+          slowSwitchScope,
           aborted: false,
         });
+        _checkConversationStopOwner(id);
         if (typeof options.onStarted === 'function') {
           try { options.onStarted(); } catch (_) {}
         }
@@ -14921,6 +15838,7 @@ function _makeConvChatController(cid, options = {}) {
         _startRuntimeActorRecovery(id);
       },
       onAbort(msgEl, id) {
+        if (!_slowSwitchEventScopeCurrent(slowSwitchScope)) return;
         const state = pendingConvs.get(id);
         if (state) state.aborted = true;
         // `onDone` is the single owner of task settlement and queue drain.
@@ -14929,9 +15847,11 @@ function _makeConvChatController(cid, options = {}) {
         // clear and settle the new send.
       },
       onStreamEvent(ev, _msgEl, id) {
+        if (!_slowSwitchEventScopeCurrent(slowSwitchScope)) return;
         _taskTurnRecordStreamEvent(id, ev);
       },
       onError(text, _msgEl, id) {
+        if (!_slowSwitchEventScopeCurrent(slowSwitchScope)) return;
         const run = _taskTurnRun(id);
         if (run) {
           run.errorMessage = String(text || '');
@@ -14940,6 +15860,7 @@ function _makeConvChatController(cid, options = {}) {
         }
       },
       onDone(msgEl, id, result = {}) {
+        if (!_slowSwitchEventScopeCurrent(slowSwitchScope)) return;
         // Final cleanup is owned by the controller that still represents this
         // conversation's active send.
         // `_finishStreamingMsg` synchronously drains the next queued
@@ -14959,7 +15880,10 @@ function _makeConvChatController(cid, options = {}) {
           _scheduleHistoryReconcileAfterStream(id);
           // `_finishStreamingMsg` can synchronously start the next queued
           // controller. Delete only if the map still belongs to this send.
-          if (_convChatCtrls.get(id) === self) _convChatCtrls.delete(id);
+          if (_convChatCtrls.get(id) === self) {
+            _releaseConversationStopResource(id, 'controller', self);
+            _convChatCtrls.delete(id);
+          }
         } else {
           // Stale-guard fallback: a newer controller owns the slot, so this
           // send must not settle it — but if nothing is actually live
@@ -14974,6 +15898,7 @@ function _makeConvChatController(cid, options = {}) {
     },
   });
   self = ctrl;
+  ctrl.slowSwitchScope = slowSwitchScope;
   return ctrl;
 }
 
@@ -15026,7 +15951,7 @@ function _rebuildSwitchMessage(task, targetName) {
 // 插件 / MCP 初始化），不能把「慢但能完成」误判成「不可用」。快速失败
 // （[p3394_gateway_error] 等）仍即时提示，绝不等待这个阈值。
 const _EXT_SLOW_SWITCH_MS = 120_000;
-// cid → { timer, actorId, turnId, name, handled }
+// JSON [userId,cid,actorId] → current attempt with captured UID/lifecycle.
 const _extSlowWatch = new Map();
 
 /** True when the text is a gateway error reply (`[p3394_gateway_error] …`),
@@ -15047,7 +15972,7 @@ function _externalSwitchCandidates(excludeActorId) {
     : [];
   const out = [];
   for (const agent of list) {
-    if (!agent || !agent.agent_id) continue;
+    if (!agent || !agent.agent_id || agent.enabled === false) continue;
     if (excludeActorId && agent.agent_id === excludeActorId) continue;
     const rt = agent.runtime;
     if (!rt) continue;
@@ -15076,40 +16001,72 @@ function _isExternalGroupActor(actorId) {
 }
 
 /** 外接智能体首个 process 事件出现时启动慢检测（阈值 _EXT_SLOW_SWITCH_MS，幂等）。 */
-function _armSlowSwitch(cid, actorId, turnId, name) {
+function _armSlowSwitch(cid, actorId, turnId, name, slowSwitchScope = _captureSlowSwitchEventScope()) {
+  if (!_slowSwitchEventScopeCurrent(slowSwitchScope)) return;
   if (!cid || !actorId || !_isExternalGroupActor(actorId)) return;
-  const key = String(cid) + '::' + String(actorId);
+  const userId = _slowSwitchUserId();
+  const key = _slowSwitchWatchKey(cid, actorId, userId);
   const existing = _extSlowWatch.get(key);
-  if (existing && existing.timer) {
-    // 同 turn 复用；turnId 变化则重挂
-    if (!turnId || !existing.turnId || existing.turnId === turnId) return;
-  }
-  _clearSlowSwitch(cid, actorId);
+  const tid = String(turnId || '');
+  if (_slowSwitchRetiredTurns.has(_slowSwitchKey(cid, actorId, tid, userId))) return;
+  if (typeof _hasRenderedTerminalTurn === 'function' && _hasRenderedTerminalTurn(cid, tid)) return;
+  if (existing && String(existing.turnId || '') === tid && (existing.timer || existing.ended)) return;
+  // A new attempt owns both its timer and any visible card.
+  _clearSlowSwitch(cid, actorId, undefined, { slowSwitchScope });
+  const watch = { timer: null, cid, userId, slowSwitchScope, lifecycle: _slowSwitchLifecycle, actorId, turnId: tid, name: name || actorId };
   const timer = setTimeout(() => {
-    _extSlowWatch.delete(key);
+    if (!_slowSwitchEventScopeCurrent(watch.slowSwitchScope) || watch.userId !== _slowSwitchUserId() || watch.lifecycle !== _slowSwitchLifecycle
+        || _extSlowWatch.get(key) !== watch || watch.ended
+        || (typeof _hasRenderedTerminalTurn === 'function' && _hasRenderedTerminalTurn(cid, tid))) return;
+    // Retain the issued handle until explicit clearance: process activity
+    // alone must not withdraw a hint that is already visible.
     try {
-      void _showSlowSwitchCard(cid, actorId, turnId, name || actorId);
+      void _showSlowSwitchCard(cid, actorId, tid, watch.name, { userId: watch.userId, lifecycle: watch.lifecycle, slowSwitchScope: watch.slowSwitchScope });
     } catch (err) {
       _convLog.warn('slow switch card render failed', err && err.message ? err.message : String(err));
     }
   }, _EXT_SLOW_SWITCH_MS);
+  watch.timer = timer;
   if (typeof timer.unref === 'function') timer.unref();
-  _extSlowWatch.set(key, { timer, actorId, turnId, name: name || actorId });
+  _extSlowWatch.set(key, watch);
 }
 
-/** 收到首条 delta/final（有输出）→ 取消慢检测。 */
-function _clearSlowSwitch(cid, actorId) {
-  const key = String(cid) + '::' + String(actorId);
+/** Clearing a hint retains its attempt owner. A fresh watch object invalidates
+ * dequeued callbacks; nonterminal attempts may re-arm on subsequent process,
+ * while terminal evidence prevents the same attempt from reappearing. */
+function _clearSlowSwitch(cid, actorId, turnId, opts = {}) {
+  if (!_slowSwitchEventScopeCurrent(opts.slowSwitchScope)) return false;
+  const userId = _slowSwitchUserId();
+  const key = _slowSwitchWatchKey(cid, actorId, userId);
   const existing = _extSlowWatch.get(key);
-  if (existing && existing.timer) {
-    clearTimeout(existing.timer);
+  if (turnId !== undefined && existing && String(existing.turnId || '') !== String(turnId || '')) return false;
+  if (turnId !== undefined && existing?.ended) return false;
+  if (existing?.timer) clearTimeout(existing.timer);
+  if (existing || (opts.terminal && turnId)) {
+    _extSlowWatch.set(key, { ...existing, cid, userId, lifecycle: existing?.lifecycle ?? _slowSwitchLifecycle, actorId, turnId: String(turnId ?? existing?.turnId ?? ''),
+      timer: null, ended: !!(opts.terminal || existing?.ended) });
+  } else {
+    _extSlowWatch.delete(key);
   }
-  _extSlowWatch.delete(key);
+  if (typeof document !== 'undefined' && typeof document.querySelector === 'function') {
+    const host = _slowSwitchHost(cid, { create: false });
+    const card = host?.querySelector(`.chat-slow-switch[data-actor-id="${CSS.escape(String(actorId || ''))}"]`);
+    if (card && (turnId === undefined || card.dataset.turnId === String(turnId || ''))
+        && (card.dataset.reason !== 'failed' || turnId === undefined)) {
+      const owner = card._slowSwitchOwner;
+      if (owner && !owner.continuing && _slowSwitchOwners.get(cid) === owner) {
+        owner.retired = true; _slowSwitchOwners.delete(cid);
+      }
+      _disposeSlowSwitchCard(card);
+    }
+    _pruneSlowSwitchHost(host);
+  }
+  return true;
 }
 
-function _pruneAllSlowSwitches(cid) {
+function _pruneAllSlowSwitches(cid, userId = _slowSwitchUserId()) {
   for (const [key, watch] of _extSlowWatch) {
-    if (key.startsWith(String(cid) + '::')) {
+    if (watch.cid === cid && watch.userId === userId) {
       if (watch.timer) clearTimeout(watch.timer);
       _extSlowWatch.delete(key);
     }
@@ -15449,6 +16406,12 @@ async function _maybeAutoSwitchCliOnFailure(cid, ev) {
  * 等仍走 ensureModelConfigured 原逻辑。
  */
 async function _ensureModelOrCliFallback(cid, target = 'conversation', rawContent = '') {
+  if ((target === 'conversation' && window.isPersonalBotConversation?.(cid))
+    || (target === 'new-chat' && window.getNewTaskAssistant?.())) {
+    const active = _activeRecipient(target);
+    if (active && active.kind === 'model' && active.provider) return true;
+    return ensureModelConfigured({ message: t('personal_bot.connect_model_hint') });
+  }
   const selected = _activeRecipient(target);
   if (selected && selected.kind === 'agent' && selected.id) return true;
   // Unified execution entry: an API-connection model pick implies the user
@@ -15523,6 +16486,11 @@ async function _cliFallbackGuideUser() {
 
 async function sendInConversation(cid, content, extra, options = {}) {
   if (!cid) return { started: false, aborted: false, errored: false, result: 'failure' };
+  const slowSwitchScope = _captureSlowSwitchEventScope();
+  const switchOwner = options?.slowSwitchOwner;
+  if (switchOwner) {
+    if (!_slowSwitchOwnerCurrent(switchOwner) || switchOwner.cid !== cid) return { started: false, errored: true, result: 'failure' };
+  } else _retireSlowSwitchIntent(cid);
   const startedAt = performance.now();
   // 任务耗时本地计时（交互设计 2026-09-08 需求）：用户点击发送的瞬间（渲染
   // 进程墙钟）——计时完全本地，不含 IPC/网络往返，不依赖模型侧任何数据
@@ -15565,6 +16533,8 @@ async function sendInConversation(cid, content, extra, options = {}) {
     }
   }
 
+  const frozenPending=extra?.submit_request_id && _pendingSubmitDraftById.get(`${_submitDraftKey(cid)}::${extra.submit_request_id}`);
+  if(frozenPending?.draft.envelope){const {content:body,...fields}=frozenPending.draft.envelope;content=body;extra={...fields,submit_request_id:extra.submit_request_id};}
   let doneResult = null;
   let taskStarted = false;
   const submitRequestId = String(extra?.submit_request_id || '');
@@ -15605,8 +16575,16 @@ async function sendInConversation(cid, content, extra, options = {}) {
   // appending it here would land *before* userMsg/asstMsg in DOM order,
   // padding the top instead of the bottom and defeating the pin.
 
+  if (!_slowSwitchEventScopeCurrent(slowSwitchScope) || (switchOwner && !_slowSwitchOwnerCurrent(switchOwner))) return { started: false, errored: true, result: 'failure' };
   const ctrl = _makeConvChatController(cid, {
     sendWallMs,
+    backgroundProjection: sendOptions.backgroundProjection === true,
+    onAccepted(receipt) {
+      settleSubmit(receipt);
+      if (typeof sendOptions.onAccepted === 'function') {
+        try { sendOptions.onAccepted(receipt); } catch (_) {}
+      }
+    },
     onStarted() {
       taskStarted = true;
       _taskTurnStart(cid, content, extra, Date.now());
@@ -15673,7 +16651,7 @@ async function sendInConversation(cid, content, extra, options = {}) {
         error_message: err && err.message ? err.message : String(err),
       });
     }
-    if (taskStarted && _convChatCtrls.get(cid) === ctrl) {
+    if (_slowSwitchEventScopeCurrent(slowSwitchScope) && taskStarted && _convChatCtrls.get(cid) === ctrl) {
       _taskTurnFinish(cid, {
         errored: true,
         error: err && err.message ? err.message : String(err),
@@ -15819,6 +16797,14 @@ function _makeStreamPaintYield() {
 
 function _observeConversationRunFromPlanAction(cid, opts = {}) {
   if (!cid) return null;
+  const originScope = opts.slowSwitchScope || _captureSlowSwitchEventScope();
+  if (!_slowSwitchEventScopeCurrent(originScope)) return null;
+  const oldObserver = _groupObserverCtrls.get(cid);
+  if (oldObserver && !_slowSwitchEventScopeCurrent(oldObserver.slowSwitchScope)) _groupObserverCtrls.delete(cid);
+  const oldController = _convChatCtrls.get(cid);
+  if (oldController && !_slowSwitchEventScopeCurrent(oldController.slowSwitchScope)) _convChatCtrls.delete(cid);
+  const oldPending = pendingConvs.get(cid);
+  if (oldPending && !_slowSwitchEventScopeCurrent(oldPending.slowSwitchScope)) pendingConvs.delete(cid);
   const attachExisting = !!opts.attachExisting;
   const allowWithController = !!opts.allowWithController;
   if (_convChatCtrls.has(cid) && !allowWithController) return null;
@@ -15837,21 +16823,29 @@ function _observeConversationRunFromPlanAction(cid, opts = {}) {
     allow_with_controller: allowWithController,
   });
 
+  const ownerController = _convChatCtrls.get(cid);
   const controller = new AbortController();
   let msgEl = null;
   let sawActivity = attachExisting;
   let settled = false;
   let activated = false;
+  let activatedState = null;
 
+  const slowSwitchScope = _captureSlowSwitchEventScope(() => _slowSwitchEventScopeCurrent(originScope)
+    && (allowWithController ? _groupObserverCtrls.get(cid) === ctrl
+      && (!ownerController || _convChatCtrls.get(cid) === ownerController) : _convChatCtrls.get(cid) === ctrl));
   const ctrl = {
+    slowSwitchScope,
     abort: () => {
       try { controller.abort(); } catch (_) {}
     },
   };
   if (allowWithController) _groupObserverCtrls.set(cid, ctrl);
+  else _convChatCtrls.set(cid, ctrl);
+  _checkConversationStopOwner(cid);
 
   const activate = () => {
-    if (activated || controller.signal.aborted) return;
+    if (activated || controller.signal.aborted || !_slowSwitchEventScopeCurrent(slowSwitchScope)) return;
     const existing = pendingConvs.get(cid) || {};
     if (existing.aborted) return;
     activated = true;
@@ -15866,14 +16860,22 @@ function _observeConversationRunFromPlanAction(cid, opts = {}) {
     if (!allowWithController) {
       _convChatCtrls.set(cid, ctrl);
     }
-    pendingConvs.set(cid, {
-      ...existing,
+    // Registration already rejected stale resources. Activating a passive
+    // observer must not replace this same owner's pending identity: recovery
+    // ticks and runtime reads deliberately retain that object. Keep a valid
+    // resource scope (not the shorter-lived subscription scope) as well.
+    const resourceScope = _slowSwitchEventScopeCurrent(existing.slowSwitchScope)
+      ? existing.slowSwitchScope : slowSwitchScope;
+    activatedState = Object.assign(existing, {
       loadingEl: msgEl,
       needsIndicator: false,
       startedAtMs: Number(existing.startedAtMs || Date.now()),
       controller: allowWithController ? (existing.controller || ctrl) : ctrl,
+      slowSwitchScope: resourceScope,
       aborted: false,
     });
+    pendingConvs.set(cid, activatedState);
+    _checkConversationStopOwner(cid);
     setGroupConversationBusy(cid, true);
     _updateConvSidebarBadge(cid, true);
     startPolling(cid);
@@ -15881,7 +16883,7 @@ function _observeConversationRunFromPlanAction(cid, opts = {}) {
   };
 
   const noActivityTimer = setTimeout(() => {
-    if (!sawActivity && !settled) ctrl.abort();
+    if (_slowSwitchEventScopeCurrent(slowSwitchScope) && !sawActivity && !settled) ctrl.abort();
   }, 30000);
 
   if (attachExisting) activate();
@@ -15914,7 +16916,7 @@ function _observeConversationRunFromPlanAction(cid, opts = {}) {
           let evData;
           try { evData = JSON.parse(dataLines.join('\n')); }
           catch (_) { continue; }
-          if (!evData || evData.type === 'done') continue;
+          if (!evData || evData.type === 'done' || !_slowSwitchEventScopeCurrent(slowSwitchScope)) continue;
           if (controller.signal.aborted || pendingConvs.get(cid)?.aborted) continue;
           if (evData.type === 'process') {
             sawActivity = true;
@@ -15939,13 +16941,13 @@ function _observeConversationRunFromPlanAction(cid, opts = {}) {
           if (allowWithController && _convChatCtrls.has(cid) && _isUndedupableLiveEvent(evData)) {
             continue;
           }
-          _handleGroupBusEvent(cid, msgEl, evData, { archive: true });
+          _handleGroupBusEvent(cid, msgEl, evData, { archive: true, slowSwitchScope });
           const paintWait = maybeYieldToPaint();
           if (paintWait) await paintWait;
         }
       }
     } catch (err) {
-      if (err?.name !== 'AbortError' && !controller.signal.aborted) {
+      if (_slowSwitchEventScopeCurrent(slowSwitchScope) && err?.name !== 'AbortError' && !controller.signal.aborted) {
         _convLog.warn(`plan recovery event stream failed cid=${cid}: ${err && err.message}`);
         if (msgEl && msgEl.parentElement && msgEl.dataset.finalized !== '1') {
           _streamingSetError(msgEl, err?.message || String(err));
@@ -15954,12 +16956,23 @@ function _observeConversationRunFromPlanAction(cid, opts = {}) {
     } finally {
       settled = true;
       clearTimeout(noActivityTimer);
+      // An explicitly detached passive subscription may still settle its
+      // exact pending resource. A fresh registry/pending owner always wins.
+      const ownedAtSettle = _slowSwitchEventScopeCurrent(slowSwitchScope)
+        || (_slowSwitchEventScopeCurrent(originScope) && activatedState
+          && pendingConvs.get(cid) === activatedState
+          && (!_groupObserverCtrls.has(cid) || _groupObserverCtrls.get(cid) === ctrl)
+          && (!_convChatCtrls.has(cid) || _convChatCtrls.get(cid) === ctrl || _convChatCtrls.get(cid) === ownerController));
       if (allowWithController) {
-        if (_groupObserverCtrls.get(cid) === ctrl) _groupObserverCtrls.delete(cid);
+        if (_groupObserverCtrls.get(cid) === ctrl) {
+          _releaseConversationStopResource(cid, 'observer', ctrl);
+          _groupObserverCtrls.delete(cid);
+        }
       } else if (_convChatCtrls.get(cid) === ctrl) {
+        _releaseConversationStopResource(cid, 'controller', ctrl);
         _convChatCtrls.delete(cid);
       }
-      if (activated) {
+      if (activated && ownedAtSettle) {
         if (_observerShouldDeferCleanup(cid, allowWithController)) {
           if (window.ConversationInfo) window.ConversationInfo.refreshFiles(cid, { silent: true });
           // Deferred cleanup hands finalization to the primary controller.
@@ -16063,10 +17076,9 @@ function _watchChatScrollOffset(container, lastUser, spacer) {
 }
 
 // Append/remove a sized spacer as the last child of the messages container
-// so a short user message can still scroll to the very top. While streaming,
-// the spacer is watched: as the reply consumes it and outgrows the pinned
-// viewport, the pin hands off to the sticky bottom-follow so live output
-// never strands below the fold.
+// so a short user message can still scroll to the very top. This is a
+// one-shot positioning helper for send time; streaming output must not keep
+// refreshing the spacer or auto-follow to the bottom.
 function _setChatScrollOffset(on, containerOrId = 'chat-history') {
   const container = typeof containerOrId === 'string'
     ? document.getElementById(containerOrId)
@@ -16100,17 +17112,11 @@ function _setChatScrollOffset(on, containerOrId = 'chat-history') {
   const naturalMaxScrollTop = Math.max(0, naturalScrollHeight - container.clientHeight);
   const needed = Math.max(0, targetScrollTop - naturalMaxScrollTop);
   spacer.style.height = `${needed}px`;
-  _watchChatScrollOffset(container, lastUser, spacer);
+  // Place the sent user message near the top once. Later stream mutations
+  // leave the outer chat scroll alone.
   const isStillFollowingPin = Math.abs(container.scrollTop - targetScrollTop) <= 48
     || _isNearBottom(container);
   if (_isStickyPausedByUser(container)) return;
-  if (naturalScrollHeight > targetScrollTop + container.clientHeight) {
-    _setChatScrollOffset(false, container);
-    container._stickyEnabled = true;
-    container._stickyUserPaused = false;
-    _stickBottomIfPinned(container);
-    return;
-  }
   if (!isStillFollowingPin) return;
   const prev = container.style.scrollBehavior;
   container.style.scrollBehavior = 'auto';
@@ -16314,8 +17320,8 @@ function _createStreamingAssistantMessage(container, opts = {}) {
   const msg = document.createElement('div');
   msg.className = 'chat-message assistant';
   // The streaming placeholder mirrors the bubble layout from
-  // appendChatMessage: header strip (sender chip + turn clock + exec
-  // meta), then process / thinking / final body. The from chip stays
+  // appendChatMessage: header strip (sender chip + time) inside the
+  // bubble, then process / thinking / final body. The from chip stays
   // empty until we know which actor (commander vs an agent) produced the
   // first reply — _handleGroupBusEvent.message replaces this whole bubble
   // with a freshly-rendered one carrying the right name.
@@ -16329,8 +17335,8 @@ function _createStreamingAssistantMessage(container, opts = {}) {
     <div class="chat-msg-header">
       <span class="chat-msg-avatar-slot" data-role="from-avatar">${opts.hiddenUntilActor ? _renderActorAvatarHtml('commander') : ''}</span>
       <span class="chat-msg-from" data-role="from-chip"></span>
-      <span class="chat-msg-timer" data-role="msg-timer" hidden></span>
       <span class="chat-msg-exec-meta" data-role="exec-meta" hidden></span>
+      <span class="chat-msg-time">${formatTime(new Date().toISOString())}</span>
     </div>
     <div class="chat-bubble">
       <div class="stream-process" data-role="process-container" style="display:none">
@@ -16362,8 +17368,6 @@ function _createStreamingAssistantMessage(container, opts = {}) {
   msg.dataset.ts = String(Date.now());
   _appendBeforeSpacer(container, msg);
   _streamingUpdateActivity(msg, t('chat.activity_receiving'));
-  _streamingEnsureHeaderTimer(msg);
-  _bindHeaderTimerToggle(msg);
   return msg;
 }
 
@@ -16542,7 +17546,11 @@ function _eventProcessKind(evt, text) {
   if (stream === 'item') return 'think';
   if (stream === 'plan') return 'plan';
   if (stream === 'context' || stream === 'compaction') return 'context';
-  if (stream === 'runtime') return 'bound';
+  if (stream === 'runtime' || String(stream).startsWith('task.')) {
+    const kind = stream === 'runtime' ? data.kind : stream;
+    return kind === 'task.failed' ? 'err'
+      : kind === 'task.cancelled' || kind === 'task.waiting_user' ? 'warn' : 'bound';
+  }
   if (stream === 'tool') return data.isError && !recoverableToolGuard ? 'err' : 'tool';
   if (stream === 'command_output') return (!data.stdout && data.stderr) ? 'warn' : 'out';
   if (stream === 'patch') return 'patch';
@@ -16787,13 +17795,8 @@ function _streamingFinishActivity(msg, text, state) {
     clearInterval(msg._activityTimer);
     msg._activityTimer = null;
   }
-  _streamingStopHeaderTimer(msg);
   const row = msg.querySelector('[data-role="activity"]');
   if (!row) return;
-  if (msg.querySelector('.cs-flow')) {
-    row.style.display = 'none';
-    return;
-  }
   const textEl = row.querySelector('[data-role="activity-text"]');
   if (textEl) textEl.textContent = String(text || '').replace(/\s+/g, ' ').trim();
   row.classList.remove('is-terminal', 'is-completed', 'is-failed', 'is-cancelled');
@@ -16803,75 +17806,6 @@ function _streamingFinishActivity(msg, text, state) {
   _streamingPaintActivityMeta(msg);
   const meta = row.querySelector('[data-role="activity-meta"]');
   if (meta) meta.hidden = true;
-}
-
-function _streamingHeaderTimerStart(msg) {
-  const cid = (msg && msg.dataset && msg.dataset.cid) || '';
-  const state = (typeof pendingConvs !== 'undefined' && pendingConvs.get)
-    ? pendingConvs.get(cid) : null;
-  const t0 = Number(state && state.startedAtMs)
-    || Number(msg && msg.dataset && msg.dataset.localSendMs)
-    || Number(msg && msg.dataset && msg.dataset.msgTimerStart)
-    || Date.now();
-  if (msg && msg.dataset) msg.dataset.msgTimerStart = String(t0);
-  return t0;
-}
-
-function _streamingPaintHeaderTimer(msg) {
-  if (!msg) return;
-  const el = msg.querySelector ? msg.querySelector('[data-role="msg-timer"]') : null;
-  if (!el) return;
-  if (msg.querySelector('.cs-flow-summary')) {
-    _streamingStopHeaderTimer(msg);
-    return;
-  }
-  const secs = Math.max(0, Math.floor((Date.now() - _streamingHeaderTimerStart(msg)) / 1000));
-  const mm = Math.floor(secs / 60);
-  el.textContent = `${mm}:${String(secs % 60).padStart(2, '0')}`;
-  el.hidden = false;
-}
-
-function _streamingEnsureHeaderTimer(msg) {
-  if (!msg || msg._msgTimer) return;
-  _streamingPaintHeaderTimer(msg);
-  msg._msgTimer = setInterval(() => {
-    if (!msg.isConnected) {
-      _streamingStopHeaderTimer(msg);
-      return;
-    }
-    _streamingPaintHeaderTimer(msg);
-  }, 1000);
-}
-
-function _streamingStopHeaderTimer(msg) {
-  if (!msg) return;
-  if (msg._msgTimer) {
-    clearInterval(msg._msgTimer);
-    msg._msgTimer = null;
-  }
-  const el = msg.querySelector ? msg.querySelector('[data-role="msg-timer"]') : null;
-  if (el) el.hidden = true;
-}
-
-function _bindHeaderTimerToggle(msg) {
-  const el = msg && msg.querySelector ? msg.querySelector('[data-role="msg-timer"]') : null;
-  if (!el) return;
-  if (el.dataset) el.dataset.csFlowCollapsed = '0';
-  el.setAttribute('role', 'button');
-  el.setAttribute('tabindex', '0');
-  el.setAttribute('title', (typeof t === 'function' ? t('chat.stream.toggle_process') : '') || '展开/收起执行过程');
-  el.setAttribute('aria-expanded', 'true');
-  const toggle = () => {
-    if (!msg.isConnected) return;
-    if (typeof window.chatStreamToggleFlowCollapsed !== 'function') return;
-    window.chatStreamToggleFlowCollapsed(msg);
-  };
-  el.addEventListener('click', toggle);
-  el.addEventListener('keydown', (e) => {
-    if (e.key !== 'Enter' && e.key !== ' ') return;
-    e.preventDefault();
-    toggle();
-  });
 }
 
 function _activityMonotonicNow() {
@@ -17301,6 +18235,7 @@ function _finishStreamingMsg(cid) {
   _stopGroupEventObserver(cid);
   _lastGroupWorkEventAt.delete(cid);
   _groupEventDedupe.delete(cid);
+  _releaseConversationStopResource(cid, 'pending', pendingConvs.get(cid));
   pendingConvs.delete(cid);
   // Observation-stream completion is not a failed stop's idle receipt.
   if (isGroupConversationBusy(cid) || unconfirmedConversationStops.has(cid)) startPolling(cid);
@@ -17348,23 +18283,27 @@ let _backendRediscoveryTimers = new Map(); // cid → timeout id
 
 function _scheduleBackendRunRediscovery(cid) {
   if (!cid) return;
+  const slowSwitchScope = _captureSlowSwitchEventScope();
   const existing = _backendRediscoveryTimers.get(cid);
   if (existing) clearTimeout(existing);
   _backendRediscoveryTimers.set(cid, setTimeout(() => {
+    if (!_slowSwitchEventScopeCurrent(slowSwitchScope)) return;
     _backendRediscoveryTimers.delete(cid);
     if (isConvPending(cid) || cid !== currentCid) return;
-    void _rediscoverBackendRun(cid);
+    void _rediscoverBackendRun(cid, slowSwitchScope);
   }, 2000));
 }
 
-async function _rediscoverBackendRun(cid) {
+async function _rediscoverBackendRun(cid, slowSwitchScope = _captureSlowSwitchEventScope()) {
+  if (!_slowSwitchEventScopeCurrent(slowSwitchScope)) return;
   if (!cid || isConvPending(cid)) return;
+  const read = _captureConversationRuntimeRead(cid);
   const data = await _readConversationRuntime(cid);
-  if (!_conversationRuntimeIsActive(data) || isConvPending(cid)) return;
+  if (!_conversationRuntimeReadIsCurrent(cid, read) || !_slowSwitchEventScopeCurrent(slowSwitchScope) || !_conversationRuntimeIsActive(data) || isConvPending(cid)) return;
   // Re-establish the run: pending state, streaming placeholder, group event
   // observer (untilIdle — ends when the Backend task's terminal projection
   // clears backendTurns and the bus goes quiescent) and history polling.
-  _observeConversationRunFromPlanAction(cid, { attachExisting: true, allowWithController: true, source: 'rediscover_backend_run' });
+  _observeConversationRunFromPlanAction(cid, { attachExisting: true, allowWithController: true, source: 'rediscover_backend_run', slowSwitchScope });
 }
 
 // Scroll the given message to the top of the visible chat area.
@@ -17459,6 +18398,7 @@ function _pinMessageToTopWithDynamicSpacer(msgEl, container) {
 function createChatController(config) {
   const features = { archive: false, scrollPin: true, bindInput: true, queue: false, actorIdentity: false, ...(config.features || {}) };
   const hooks = config.hooks || {};
+  const uiSourceCurrent = () => !config.slowSwitchScope || _slowSwitchEventScopeCurrent(config.slowSwitchScope);
   let pending = null;   // { controller, msgEl, userMsgEl, aborted, errored }
 
   const historyEl = typeof config.historyEl === 'string'
@@ -17774,6 +18714,7 @@ function createChatController(config) {
   }
 
   async function send(rawContent, extraBody) {
+    if (!uiSourceCurrent()) return { started: false, aborted: false, errored: false, reason: 'stale_ui_source' };
     if (pending) return { started: false, aborted: false, errored: false, reason: 'busy' };
     const id = config.getCurrentId();
     if (!id) return { started: false, aborted: false, errored: false, reason: 'missing_id' };
@@ -17826,6 +18767,7 @@ function createChatController(config) {
       content = transformed;
     }
 
+    if (!uiSourceCurrent()) return { started: false, aborted: false, errored: false, reason: 'stale_ui_source' };
     const attachmentsForBubble = Array.isArray(extraBody && extraBody.attachments)
       ? extraBody.attachments
       : undefined;
@@ -17863,7 +18805,7 @@ function createChatController(config) {
     // Paired with a dynamic tail spacer so even short messages can be
     // scrolled to the top; the controller is responsible for toggling it
     // so each scene doesn't copy-paste the same logic.
-    // Programmatic sends (e.g. delete-file-confirm auto-trigger) can set
+    // Programmatic sends can set
     // `data-suppress-scroll-pin="1"` on the history container to skip the
     // pin once; without this the historic bubbles get pushed out of view
     // by the spacer and the user sees a "messages disappeared" flash.
@@ -17918,16 +18860,21 @@ function createChatController(config) {
                 && ev.accepted === true
                 && String(ev.cid || '') === String(id)
                 && String(ev.submit_request_id || '') === submitRequestId) {
+              const firstAcceptance = !acceptedReceipt;
               acceptedReceipt = {
                 accepted: true,
                 cid: String(id),
                 submit_request_id: submitRequestId,
               };
+              // Consume the submitted draft at acceptance, not at the end of
+              // the (possibly long-running) stream. New user edits after this
+              // point belong to the next draft and cannot be cleared later.
+              if (firstAcceptance && hooks.onAccepted) hooks.onAccepted(acceptedReceipt, id);
             }
             // Post-abort events can still arrive while main's for-await drains
             // its buffer — drop them so the bubble stays frozen at the "stopped" state
             // instead of accumulating more deltas / a final reply behind it.
-            if (pending?.aborted) continue;
+            if (!uiSourceCurrent() || pending?.aborted) continue;
             // Switched away mid-stream: the placeholder bubble was detached by
             // the new view's history reset, so rendering deltas into it is wasted
             // work on an orphan node (markdown / typeset / strip). The turn keeps
@@ -17942,7 +18889,7 @@ function createChatController(config) {
               ? config.isViewActive(id) === true
               : true;
             if (viewActive) {
-              _handleStreamEvent(id, msgEl, ev, { archive: features.archive, actorIdentity: !!features.actorIdentity });
+              _handleStreamEvent(id, msgEl, ev, { archive: features.archive, actorIdentity: !!features.actorIdentity, slowSwitchScope: config.slowSwitchScope });
             }
             if (hooks.onStreamEvent) hooks.onStreamEvent(ev, msgEl, id);
             if (ev.type === 'final' && hooks.onFinal) hooks.onFinal(ev, msgEl, id);
@@ -17973,7 +18920,9 @@ function createChatController(config) {
         }
       }
     } catch (err) {
-      if (err?.name === 'AbortError' || pending?.aborted) {
+      if (!uiSourceCurrent()) {
+        // Accepted backend execution is independent of this stale UI reader.
+      } else if (err?.name === 'AbortError' || pending?.aborted) {
         _streamingMarkAborted(msgEl);
         if (hooks.onAbort) hooks.onAbort(msgEl, id);
       } else {
@@ -17990,7 +18939,7 @@ function createChatController(config) {
       const wasErrored = pending?.errored;
       // conv-core 兜底：断流/中止时时间线面板里未交回的正文也要落回
       // 气泡（正常完成路径 turn.completed 已交回，此处幂等跳过）。
-      if (typeof window.chatStreamFinalize === 'function') {
+      if (uiSourceCurrent() && typeof window.chatStreamFinalize === 'function') {
         try { window.chatStreamFinalize(id); } catch (_) { /* 面板兜底失败不阻塞收尾 */ }
       }
       terminalResult = {
@@ -18000,13 +18949,15 @@ function createChatController(config) {
         ...(acceptedReceipt || {}),
       };
       pending = null;
-      _updateSendUI();
-      if (features.scrollPin) _setChatScrollOffset(false, historyEl);
-      if (hooks.onDone) hooks.onDone(msgEl, id, terminalResult);
-      // No re-pin at stream end — respect the user's scroll position
-      // if they scrolled up mid-stream.
-      // Drain one queued message if any, matching main-chat behaviour.
-      if (features.queue) _qDispatchNext();
+      if (uiSourceCurrent()) {
+        _updateSendUI();
+        if (features.scrollPin) _setChatScrollOffset(false, historyEl);
+        if (hooks.onDone) hooks.onDone(msgEl, id, terminalResult);
+        // No re-pin at stream end — respect the user's scroll position
+        // if they scrolled up mid-stream.
+        // Drain one queued message if any, matching main-chat behaviour.
+        if (features.queue) _qDispatchNext();
+      }
     }
     return terminalResult;
   }
@@ -18098,11 +19049,17 @@ function createChatController(config) {
   return { loadHistory, send, abort, clear, isBusy, enqueue, renderQueue };
 }
 
-function _handleStreamEvent(cid, msg, ev, { archive = false, actorIdentity = false } = {}) {
+function _handleStreamEvent(cid, msg, ev, { archive = false, actorIdentity = false, slowSwitchScope } = {}) {
+  if (slowSwitchScope && !_slowSwitchEventScopeCurrent(slowSwitchScope)) return;
   // NOTE: do not gate on `currentCid` here. createChatController is also used
   // by the Agent/Skill editors, whose ids are not conversation cids. The
   // conversation controller passes `isViewActive`; _ensureActorPlaceholder
   // keeps the shared chat-history writers scoped.
+  if (!actorIdentity && ['delta', 'final'].includes(ev.type)) {
+    const actor = String(ev.actorId || ev.actor || msg?.dataset?.fromActor || '');
+    const turnId = _eventTurnId(ev) || String(msg?.dataset?.turnId || '');
+    if (actor && turnId) _clearSlowSwitch(cid, actor, turnId, { terminal: ev.type === 'final', slowSwitchScope });
+  }
   if (ev.type === 'progress') {
     const evt = ev.event && ev.event.stream ? ev.event : null;
     const line = evt ? (_formatEventLine(evt) || ev.text) : ev.text;
@@ -18120,6 +19077,20 @@ function _handleStreamEvent(cid, msg, ev, { archive = false, actorIdentity = fal
       // 与下方 group 老协议并行渲染。锚点按 actor 解析（一个 actor 一条气泡），
       // 否则派单链的 worker 过程会落进 commander 的气泡。
       const chatEvent = inner.data;
+      const turnId = _eventTurnId(chatEvent);
+      const owner = String(chatEvent.actorId || _chatStreamAnchors.get(_chatAnchorKey(cid, turnId))?.actorId
+        || [..._extSlowWatch.values()].find(watch => watch.cid === cid && watch.userId === _slowSwitchUserId()
+          && turnId && watch.turnId === turnId)?.actorId || '');
+      if (owner && turnId && _isExternalGroupActor(owner)) {
+        if (chatEvent.type === 'chat.turn.completed') {
+          const current = _clearSlowSwitch(cid, owner, turnId, { terminal: true, slowSwitchScope });
+          if (current && chatEvent.status === 'failed') void _showSlowSwitchCard(cid, owner, turnId,
+            _knownGroupActorLabel(cid, owner) || owner, { slowSwitchScope, reason: 'failed', detail: chatEvent.error?.message || chatEvent.error || '', sourceMsgId: _slowSwitchSources.get(_slowSwitchKey(cid, owner, turnId)) });
+        } else if (chatEvent.type === 'chat.item' && chatEvent.kind === 'text' && chatEvent.payload?.delta) {
+          _clearSlowSwitch(cid, owner, turnId, { slowSwitchScope });
+        }
+      }
+      if (actorIdentity && _hasRenderedTerminalTurn(cid, chatEvent.turnId)) return;
       const chatAnchor = _resolveChatStreamAnchor(cid, chatEvent, msg, chatEvent.turnId);
       const chatActorId = String(chatEvent.actorId || '');
       window.chatStreamHandleEvent(cid, chatAnchor, chatEvent, {
@@ -18131,11 +19102,10 @@ function _handleStreamEvent(cid, msg, ev, { archive = false, actorIdentity = fal
         // 执行过程默认折叠（页面高度不增长），点徽章才展开。
         collapseByDefault: !!actorIdentity && !!chatActorId && chatActorId !== 'commander',
       });
-      _stickBottomFromMsg(chatAnchor);
       return;
     }
     if (inner.stream === 'group' && inner.data) {
-      _handleGroupBusEvent(cid, msg, inner.data, { archive });
+      _handleGroupBusEvent(cid, msg, inner.data, { archive, slowSwitchScope });
       return;
     }
     if (inner.stream === 'agent_created' && inner.data && inner.data.agent_id) {
@@ -18165,7 +19135,13 @@ function _handleStreamEvent(cid, msg, ev, { archive = false, actorIdentity = fal
         if (typeof ev.msgIndex === 'number') msg.dataset.msgIndex = String(ev.msgIndex);
         const host = document.createElement('div');
         bubble.appendChild(host);
-        _mountChatInputForm(host, msg, { role: 'assistant', form: ev.form }, { cid });
+        // Keep the exact host run/learning metadata of the streamed final
+        // form. A constrained Run must not read as a clean draft here.
+        _mountChatInputForm(host, msg, { role: 'assistant', form: ev.form,
+          ...(ev.run_id||ev.runId?{run_id:ev.run_id||ev.runId}:{}),
+          ...(ev._msg_id||ev.msgId||ev.msg_id?{_msg_id:ev._msg_id||ev.msgId||ev.msg_id}:{}),
+          ...(ev.task_learning_deny_refs!==undefined?{task_learning_deny_refs:ev.task_learning_deny_refs}:{}),
+          ...(ev.task_learning_unresolved?{task_learning_unresolved:true}:{}) }, { cid });
       }
     }
     // Created-agent chips also arrive on the final event payload — attach
@@ -18194,6 +19170,15 @@ function _phKey(cid, actorId, turnId) {
 
 function _eventTurnId(evData) {
   return _normaliseTurnId(evData && (evData.turn_id || evData.turnId));
+}
+
+// A persisted turn-end reply wins over delayed process events for that turn.
+// Intermediate messages can carry the same turn ID while work is still live.
+function _hasRenderedTerminalTurn(cid, turnId) {
+  if (!cid || cid !== currentCid || !turnId) return false;
+  return !!document.getElementById('chat-history')?.querySelector(
+    `.chat-message[data-cid="${CSS.escape(cid)}"][data-turn-id="${CSS.escape(turnId)}"][data-turn-ended="1"]`,
+  );
 }
 
 // chat.* 结构化事件（conv-core）的过程折叠条锚点。一个 actor 一条气泡：
@@ -18351,6 +19336,7 @@ function _ensureActorPlaceholder(cid, actorId, fallbackPh, turnId, triggerMsgId,
   // event would otherwise appear under the new conversation's header.
   if (typeof currentCid !== 'undefined' && cid !== currentCid) return null;
   const tid = _normaliseTurnId(turnId);
+  if (_hasRenderedTerminalTurn(cid, tid)) return null;
   const sourceMsgId = _normaliseTurnId(triggerMsgId);
   const k = _phKey(cid, actorId, tid);
   const allowFallback = !!actorId && actorId !== 'commander';
@@ -18427,7 +19413,6 @@ function _ensureActorPlaceholder(cid, actorId, fallbackPh, turnId, triggerMsgId,
       // clock keeps ticking after revival instead of freezing at the
       // detach snapshot.
       _streamingEnsureActivityTimer(live);
-      _streamingEnsureHeaderTimer(live);
     }
     _groupPlaceholders.delete(liveK);
     if (tid) live.dataset.turnId = tid;
@@ -18675,6 +19660,10 @@ function _finalizeActorPlaceholder(ph, gm, cid, archive) {
   if (gm.failure_code) ph.dataset.failureCode = String(gm.failure_code);
   _stampRenderedGroupMessage(ph, gm);
 
+  // Update the header timestamp to the message's actual ts (placeholder
+  // showed the moment we started waiting; persisted msg has the real time).
+  const timeEl = ph.querySelector('.chat-msg-time');
+  if (timeEl && gm.ts) timeEl.textContent = formatTime(gm.ts);
   // Keep the live placeholder's DOM position. In long plan runs, users read
   // the conversation in execution-start order; moving the finalized bubble to
   // `gm.ts` completion order makes parallel / resumed steps appear to shuffle.
@@ -18722,11 +19711,11 @@ function _finalizeActorPlaceholder(ph, gm, cid, archive) {
     ph.appendChild(actionsRow);
   }
 
-  // Token 用量信息条（悬停显示）：落盘 gm 带 metrics / 时间才渲染；
+  // Token 用量信息条（悬停显示）：落盘 gm 带 metrics（Task 4/5）才渲染；
   // `ph._msgMetrics` 同步给会话级统计行（Task 8）读取。
   ph._msgMetrics = gm.metrics || null;
   ph._msgExecMeta = gm.exec_meta || null;
-  _mountMsgMeta(ph, gm.metrics, gm.ts);
+  _mountMsgMeta(ph, gm.metrics);
 
   // Created-agent chips (commander quick-create / quick-edit) — same actions row.
   const gmCreated = _normalizeCreatedAgents(gm);
@@ -18760,20 +19749,13 @@ function _finalizeActorPlaceholder(ph, gm, cid, archive) {
         role: 'assistant',
         form: gm.form,
         _msg_id: gm.id,
+        // The realtime group mount must keep the exact host run/learning
+        // metadata; dropping it would make a constrained Run look clean.
+        ...(gm.run_id?{run_id:gm.run_id}:{}),
+        ...(gm.task_learning_deny_refs!==undefined?{task_learning_deny_refs:gm.task_learning_deny_refs}:{}),
+        ...(gm.task_learning_unresolved?{task_learning_unresolved:true}:{}),
       };
       _mountChatInputForm(host, ph, formMessage, { cid });
-    }
-  }
-  if (gm.expense_setup && typeof window.mountExpenseSetupCard === 'function') {
-    const bubble = ph.querySelector('.chat-bubble');
-    if (bubble && !bubble.querySelector('.expense-agent-setup-card')) {
-      window.mountExpenseSetupCard(bubble, gm.expense_setup);
-    }
-  }
-  if (gm.expense_submit && typeof window.mountExpenseSubmitCard === 'function') {
-    const bubble = ph.querySelector('.chat-bubble');
-    if (bubble && !bubble.querySelector('.expense-agent-submit-card')) {
-      window.mountExpenseSubmitCard(bubble, gm.expense_submit, cid);
     }
   }
 
@@ -18832,8 +19814,10 @@ window.__cogseedLiveBusTracker = { has: (id) => _recentLiveBusMsgIds.has(id) };
 //   { type: 'state_changed', cid, state: { status, in_flight }, active_turns? }
 //   { type: 'member_joined', cid, actor }
 //   { type: 'aborted', cid }
-function _handleGroupBusEvent(cid, streamingMsg, evData, { archive = false } = {}) {
+function _handleGroupBusEvent(cid, streamingMsg, evData, { archive = false, runtimeConfirmed = false, slowSwitchScope } = {}) {
+  if (!_slowSwitchEventScopeCurrent(slowSwitchScope)) return;
   if (!evData || typeof evData !== 'object') return;
+  if (evData.type === 'process' && _hasRenderedTerminalTurn(cid, _eventTurnId(evData))) return;
   if (evData.type === 'message' && evData.msg) _rememberLiveBusMsgId(evData.msg.id);
   if (evData.type === 'agent_run_result') {
     if (window.ConversationInfo && typeof window.ConversationInfo.refreshAgentActivity === 'function') {
@@ -18892,6 +19876,20 @@ function _handleGroupBusEvent(cid, streamingMsg, evData, { archive = false } = {
       try { loadSkills(true); } catch (_) {}
     }
   }
+  if (!runtimeConfirmed && (evData.type === 'state_changed' || evData.type === 'aborted')) {
+    const st = evData.state || {};
+    const snapshot = {
+      ...st,
+      ...(st.status === 'running' ? { processing: true } : {}),
+      ...(Array.isArray(evData.active_turns) ? { active_turns: evData.active_turns } : {}),
+    };
+    if (evData.type === 'aborted' || !_conversationRuntimeIsActive(snapshot)) {
+      return _reconcileBusTerminalRuntime(cid, () => {
+        _handleGroupBusEvent(cid, streamingMsg, evData, { archive, runtimeConfirmed: true, slowSwitchScope });
+      }, slowSwitchScope);
+    }
+    _applyConversationRuntimeSnapshot(cid, snapshot, slowSwitchScope);
+  }
   // Cross-cid leakage guard: per-cid controllers stay alive when the user
   // navigates away mid-stream (a legit pattern — let the conv finish in
   // the background, sidebar badge tracks completion). But all cids share
@@ -18905,22 +19903,26 @@ function _handleGroupBusEvent(cid, streamingMsg, evData, { archive = false } = {
   // and on switch-back `loadConversationHistory` rebuilds the cid's view
   // from disk — so dropping live UI updates here is safe.
   if (cid !== currentCid) {
-    _bufferBackgroundGroupEvent(cid, evData);
+    if (evData.type !== 'state_changed' && evData.type !== 'aborted') _bufferBackgroundGroupEvent(cid, evData, slowSwitchScope);
     return;
   }
   if (evData.type !== 'process' && _rememberGroupEventIfDuplicate(cid, evData)) return;
   if (evData.type === 'message') {
     const gm = evData.msg;
     if (!gm) return;
-    // 外接智能体快速失败（网关回信 `[p3394_gateway_error]`，常见于该 CLI
-    // 自身 API/账号/服务不可用）→ 立即给切换提示，不等慢检测阈值。这条
-    // 错误是网关 postReply 的普通文本，无 failure_kind，只能按前缀识别。
-    if (gm.from && gm.from !== 'user' && gm.from !== 'commander') {
-      const text = String(gm.text || gm.content || '');
-      if (_isP3394GatewayErrorText(text)) {
-        _clearSlowSwitch(cid, gm.from);
-        _showSlowSwitchCard(cid, gm.from, _eventTurnId(evData),
-          _knownGroupActorLabel(cid, gm.from) || gm.from, { reason: 'failed', detail: text });
+    const turnId = _eventTurnId(evData) || _eventTurnId(gm);
+    const text = String(gm.text || gm.content || '');
+    const gatewayFailed = _isP3394GatewayErrorText(text);
+    // The explicit legacy gateway receipt remains proof even before directory
+    // hydration or after the CLI directory hides a historical actor id.
+    if (turnId && gm.from && gm.from !== 'user' && gm.from !== 'commander'
+        && (gatewayFailed || _isExternalGroupActor(gm.from))) {
+      const failed = gatewayFailed || gm.terminal_status === 'failed'
+        || (!gm.terminal_status && !!gm.failure_kind);
+      if (evData.turn_end || failed) {
+        const current = _clearSlowSwitch(cid, gm.from, turnId, { terminal: true, slowSwitchScope });
+        if (failed && current) void _showSlowSwitchCard(cid, gm.from, turnId,
+          _knownGroupActorLabel(cid, gm.from) || gm.from, { slowSwitchScope, reason: 'failed', detail: text, failureMsgId: gm.id, runId: gm.run_id, sourceMsgId: evData.source_msg_id });
       }
     }
     // Host-internal KStar review replies (self-evolution signal) are never
@@ -19075,7 +20077,7 @@ function _handleGroupBusEvent(cid, streamingMsg, evData, { archive = false } = {
     try {
       if (data.type === 'delta' && typeof data.text === 'string') {
         // 首条输出已到达 → 取消该外接智能体的「慢响应」检测。
-        _clearSlowSwitch(cid, actor);
+        _clearSlowSwitch(cid, actor, turnId, { slowSwitchScope });
         // conv-core：chat-stream 时间线接管正文渲染（文字段与工具行真实
         // 交错），回合收尾由面板把全文交回本管道（_streamingAppendFinalDelta）。
         const _csTimelineOwns = typeof window.chatStreamHasPanel === 'function'
@@ -19087,7 +20089,7 @@ function _handleGroupBusEvent(cid, streamingMsg, evData, { archive = false } = {
       } else if (data.type === 'progress' && data.text) {
         // 外接智能体有 process 活动但尚无首条输出 → 开始慢检测（阈值见
         // _EXT_SLOW_SWITCH_MS）；有实际文本输出后由 delta 分支取消。
-        _armSlowSwitch(cid, actor, turnId, _knownGroupActorLabel(cid, actor) || actor);
+        _armSlowSwitch(cid, actor, turnId, _knownGroupActorLabel(cid, actor) || actor, slowSwitchScope);
         const evt = data.event && data.event.stream ? data.event : null;
         if (evt) _setProcessSummaryRuntimeFromEvent(target, evt);
         // conv-core：chat-stream 过程面板接管该会话的过程显示后，老 rail
@@ -19102,7 +20104,7 @@ function _handleGroupBusEvent(cid, streamingMsg, evData, { archive = false } = {
         else _streamingUpdateActivity(target, t('chat.activity_working'));
       } else if (data.type === 'event') {
         // 事件型 process（工具调用、状态等）同样证明活动但未输出文本。
-        _armSlowSwitch(cid, actor, turnId, _knownGroupActorLabel(cid, actor) || actor);
+        _armSlowSwitch(cid, actor, turnId, _knownGroupActorLabel(cid, actor) || actor, slowSwitchScope);
         // Unified execution entry: the turn's actual execution config (model
         // / effort / CLI) rides a dedicated live-only event — show it on the
         // placeholder's header meta instead of the process rail.
@@ -19119,12 +20121,6 @@ function _handleGroupBusEvent(cid, streamingMsg, evData, { archive = false } = {
         const _chatPanelOwnsEvt = typeof window.chatStreamHasPanel === 'function'
           && window.chatStreamHasPanel(cid);
         if (!_chatPanelOwnsEvt && !_evtCorrection) _renderAgentEvent(target, data.event);
-        // 9.1 会话区域统一框架：把 plan 事件实时转发给顶部执行计划轨道
-        // （plan-rail.js）。消息流内的 plan-announce 标签保持不变。
-        if (evt.stream === 'plan' && typeof window.planRail !== 'undefined'
-            && typeof window.planRail.onPlanEvent === 'function') {
-          window.planRail.onPlanEvent(cid, evt);
-        }
         if (!_chatPanelOwnsEvt && !_evtCorrection) {
           const line = evt.stream === 'tool' ? _formatEventLine(evt) : null;
           if (line && _processLineCount(target) <= before) {
@@ -19188,7 +20184,6 @@ function _handleGroupBusEvent(cid, streamingMsg, evData, { archive = false } = {
     if (_floorNow && typeof window.chatStreamYieldFloor === 'function') {
       try { window.chatStreamYieldFloor(cid, _floorNow); } catch (_) { /* 终态化失败不阻塞状态同步 */ }
     }
-    setGroupConversationBusy(cid, st.status === 'running' || inFlight.length > 0 || activeTurns.length > 0);
     if (hasActiveTurnsField) {
       for (const turn of activeTurns) {
         _ensureActorPlaceholder(cid, turn.actor, streamingMsg, turn.turn_id, turn.msg_id, turn.started_at_ms);
@@ -19228,7 +20223,6 @@ function _handleGroupBusEvent(cid, streamingMsg, evData, { archive = false } = {
       _groupPlaceholders.delete(k);
       if (ph && ph.parentElement) ph.remove();
     }
-    _latestInFlight.set(cid, inFlight);
     // Floor already mirrored above (before seeding). Re-point the composer chip.
     _evaluateAutoRecipient(cid);
     if (window.ConversationInfo) window.ConversationInfo.refreshFiles(cid, { silent: true });
@@ -19236,8 +20230,6 @@ function _handleGroupBusEvent(cid, streamingMsg, evData, { archive = false } = {
     if (cid === currentCid) _updateConvSendUI(cid);
   } else if (evData.type === 'aborted') {
     _stopRuntimeActorRecovery(cid);
-    setGroupConversationBusy(cid, false);
-    _latestInFlight.set(cid, []);
     _refreshTaskSurfacesAfterAbort(cid);
     _scheduleHistoryReconcileAfterStream(cid, { force: true });
     // Only drop EMPTY placeholders here (queued-but-not-yet-running workers
@@ -19278,6 +20270,8 @@ function _handleGroupBusEvent(cid, streamingMsg, evData, { archive = false } = {
     //       useful to preserve; an empty zombie bubble is just noise.
     const actorId = String(evData.actor || '');
     if (actorId) {
+      const turnId = _eventTurnId(evData);
+      if (turnId) _clearSlowSwitch(cid, actorId, turnId, { terminal: true, slowSwitchScope });
       const ph = _consumeActorPlaceholder(cid, actorId, _eventTurnId(evData));
       if (ph) {
         const processBody = ph.querySelector('[data-role="process"]');
@@ -19490,14 +20484,6 @@ function _stripAgentFormBlockForStream(buf) {
   return out;
 }
 
-function _stripExpenseCardBlockForStream(buf) {
-  if (!buf) return buf;
-  const placeholder = _streamPlaceholderHtml('expense_agent.card.streaming_placeholder');
-  return buf
-    .replace(/(?:^|\n)[ \t]*<expense-setup-form[ \t]*\/>[ \t]*(?=\n|$)/g, placeholder)
-    .replace(/(?:^|\n)[ \t]*<expense-submit-form[ \t]+case_id="[A-Za-z0-9_-]{1,128}"[ \t]*\/>[ \t]*(?=\n|$)/g, placeholder);
-}
-
 function _stripDashboardBlocksForStream(buf) {
   if (!buf || typeof _replaceUnclosedDashboardBlocks !== 'function') return buf;
   return _replaceUnclosedDashboardBlocks(
@@ -19541,10 +20527,8 @@ function _flushStreamingFinalPaint(msg, finalEl) {
     _stripAgentCreateBlocksForStream(
       _stripAutoTaskBlocksForStream(
         _stripAgentFormBlockForStream(
-          _stripExpenseCardBlockForStream(
-            _stripDashboardBlocksForStream(
-              _stripSkillFileBlocksForStream(buf),
-            ),
+          _stripDashboardBlocksForStream(
+            _stripSkillFileBlocksForStream(buf),
           ),
         ),
       ),
@@ -19668,6 +20652,28 @@ function _formatEventLine(evt) {
       return t('chat.stream.compaction_tokens', { before, after });
     }
     return t('chat.stream.compaction');
+  }
+
+  // Native event identity belongs to the envelope (legacy) or data.kind
+  // (canonical), never to an arbitrary field in a legacy payload.
+  const nativeKind = stream === 'runtime' ? data?.kind
+    : (String(stream).startsWith('task.') ? stream : null);
+  if (typeof nativeKind === 'string') {
+    const labels = {
+      'task.started': 'chat.stream.native_started',
+      'task.completed': 'chat.stream.native_completed',
+      'task.failed': 'chat.stream.native_failed',
+      'task.cancelled': 'chat.stream.native_cancelled',
+      'task.waiting_user': 'chat.stream.native_waiting_user',
+      'task.recoverable': 'chat.stream.native_recoverable',
+    };
+    const label = t(labels[nativeKind] || 'chat.stream.native_updated');
+    // Duration pulses keep the established total/breakdown formatting below.
+    if (stream !== 'runtime' || _runtimeDurationMsFromEvent(evt) === null) {
+      const detail = nativeKind === 'task.failed' && typeof data?.error === 'string'
+        ? data.error.replace(/\s+/g, ' ').trim().slice(0, 500) : '';
+      return detail ? `${label} · ${detail}` : label;
+    }
   }
 
   if (stream === 'runtime') {
@@ -20149,7 +21155,8 @@ function _updateConvSendUI(cid) {
   sendBtn.disabled = false;
   sendBtn.title = pending ? t('chat.stop_reply') : t('chat.send_title');
   if (input) {
-    input.placeholder = pending ? t('chat.input_placeholder_queue') : t('chat.input_placeholder');
+    const placeholder = window.isPersonalBotConversation?.(cid) ? 'personal_bot.composer_hint' : 'chat.input_placeholder';
+    input.placeholder = pending ? t('chat.input_placeholder_queue') : t(placeholder);
   }
   if (!pending) input?.focus();
 }
@@ -20184,22 +21191,54 @@ function _refreshTaskSurfacesAfterAbort(cid) {
   } catch (_) {}
 }
 
-function abortConvStream(cid) {
+function abortConvStream(cid, options = {}) {
   if (!cid) return Promise.resolve(false);
+  const originScope = _captureSlowSwitchEventScope();
+  const composerFence = cid === currentCid ? window.composerDraftState?.captureMessage('conversation') : null;
+  const ownerController = _convChatCtrls.get(cid);
   const existing = conversationStopRequests.get(cid);
-  if (existing) return existing;
+  if (existing && _slowSwitchEventScopeCurrent(existing.slowSwitchScope)) return existing;
+  // Actual resource references, not CID/null equivalence. Only an explicit
+  // release by this exact stop's cleanup can advance an expected slot to absent.
+  const resources = { pending: pendingConvs.get(cid), observer: _groupObserverCtrls.get(cid), controller: ownerController };
+  let retired = false;
+  let requestReleased = false;
+  const ownerCurrent = () => {
+    if (!retired && _slowSwitchEventScopeCurrent(originScope)
+        && pendingConvs.get(cid) === resources.pending
+        && _groupObserverCtrls.get(cid) === resources.observer
+        && _convChatCtrls.get(cid) === resources.controller) return true;
+    retired = true; // A replaced owner cannot become current again after B settles.
+    return false;
+  };
+  const sourceCurrent = () => ownerCurrent() && conversationStopRequests.get(cid) === stop;
+  const settlementCurrent = () => ownerCurrent() && (conversationStopRequests.get(cid) === stop
+    || (requestReleased && !conversationStopRequests.has(cid)));
   // Register before aborting the local stream: its synchronous callbacks may
   // settle the controller or try to drain queued work on the same stack.
   const stop = Promise.resolve().then(async () => {
     let acknowledged = false;
     try {
+      if (!sourceCurrent()) return false;
       const response = await apiFetch(`/api/conversations/${encodeURIComponent(cid)}/abort`, { method: 'POST' });
       const result = await response.json();
+      if (!sourceCurrent()) return false;
       if (!response.ok || result?.ok !== true) throw new Error('conversation stop was not acknowledged');
       acknowledged = true;
+      // Only the acknowledged cid may lose its mounted pending continuations.
+      // Latest-page reconciliation cannot reach forms loaded on older pages.
+      if (cid === currentCid) {
+        document.getElementById('chat-history')?.querySelectorAll(
+          '.chat-input-form[data-form-continuation-pending="1"]',
+        ).forEach(host => host._clearPendingContinuationAfterAbort?.(composerFence));
+      }
       unconfirmedConversationStops.delete(cid);
       setGroupConversationBusy(cid, false);
+      // A stopped passive observer no longer owns its subscription registry.
+      // Settle only the exact pending resource captured by this stop.
+      if (state && pendingConvs.get(cid) === state && state.controller !== _convChatCtrls.get(cid)) _finishStreamingMsg(cid);
     } catch (_) {
+      if (!sourceCurrent()) return false;
       // The host can reject while a worker still runs. Keep the stop action
       // retryable and use authoritative history polling to recover its state.
       unconfirmedConversationStops.add(cid);
@@ -20208,27 +21247,51 @@ function abortConvStream(cid) {
       _convLog.warn('conversation stop was not acknowledged');
       try { uiToast(t('chat.stop_failed'), { variant: 'error' }); } catch (_) {}
     } finally {
-      if (conversationStopRequests.get(cid) === stop) conversationStopRequests.delete(cid);
-      if (!acknowledged && cid === currentCid) {
-        const button = document.getElementById('chat-send-btn');
-        if (button) {
-          button.classList.remove('aborting');
-          delete button.dataset.abortingCid;
-        }
+      const ownsSettlement = sourceCurrent();
+      if (conversationStopRequests.get(cid) === stop) {
+        conversationStopRequests.delete(cid);
+        requestReleased = true;
       }
-      _refreshTaskSurfacesAfterAbort(cid);
-      _scheduleHistoryReconcileAfterStream(cid, { force: true });
-      _updateConvSidebarBadge(cid, false);
-      if (cid === currentCid) _updateConvSendUI(cid);
+      if (ownsSettlement && settlementCurrent()) {
+        if (acknowledged) _slowSwitchStopScopes.delete(cid);
+        if (!acknowledged && cid === currentCid) {
+          const button = document.getElementById('chat-send-btn');
+          if (button) {
+            button.classList.remove('aborting');
+            delete button.dataset.abortingCid;
+          }
+        }
+        _refreshTaskSurfacesAfterAbort(cid);
+        _scheduleHistoryReconcileAfterStream(cid, { force: true });
+        _updateConvSidebarBadge(cid, false);
+        if (cid === currentCid) _updateConvSendUI(cid);
+      }
     }
     // Preserve existing FIFO semantics, but never admit the next request
     // while the host is still cancelling the preceding task.
-    if (acknowledged) Promise.resolve(_dispatchNextQueued(cid)).catch(() => {});
-    return acknowledged;
+    const accepted = acknowledged && settlementCurrent();
+    if (accepted) Promise.resolve(_dispatchNextQueued(cid)).catch(() => {});
+    return accepted;
   });
+  stop.slowSwitchScope = _captureSlowSwitchEventScope(ownerCurrent);
+  stop.releaseResource = (kind, resource) => {
+    if (!resource || !sourceCurrent() || resources[kind] !== resource) return false;
+    resources[kind] = undefined;
+    return true;
+  };
   conversationStopRequests.set(cid, stop);
-  _cleanupSlowSwitchForCid(cid);
-  const state = pendingConvs.get(cid);
+  _slowSwitchStopScopes.set(cid, stop.slowSwitchScope);
+  _cleanupSlowSwitchForCid(cid, options);
+  const pendingState = pendingConvs.get(cid);
+  const state = _slowSwitchEventScopeCurrent(pendingState?.slowSwitchScope) ? pendingState : null;
+  if (pendingState && !state) {
+    _releaseConversationStopResource(cid, 'pending', pendingState);
+    pendingConvs.delete(cid);
+  }
+  if (ownerController && !_slowSwitchEventScopeCurrent(ownerController.slowSwitchScope)) {
+    _releaseConversationStopResource(cid, 'controller', ownerController);
+    _convChatCtrls.delete(cid);
+  }
   _stopRuntimeActorRecovery(cid);
   _stopGroupEventObserver(cid);
   _clearBackgroundGroupEvents(cid);
@@ -20246,6 +21309,7 @@ function abortConvStream(cid) {
   // the host stop request does the actual work. Drop the orphan placeholder,
   // but keep admission closed through conversationStopRequests until ack.
   if (!state.controller) {
+    _releaseConversationStopResource(cid, 'pending', state);
     pendingConvs.delete(cid);
     stopPolling(cid);
     if (state.loadingEl && state.loadingEl.isConnected) state.loadingEl.remove();
@@ -20267,24 +21331,32 @@ function abortConvStream(cid) {
   return stop;
 }
 
-// Paint a prominent status badge on the sidebar conversation item that
-// reflects *both* streaming state and queued-but-unsent messages. The second
-// arg is ignored (kept for call-site compatibility) — state is computed from
-// pendingConvs / messageQueues directly so callers don't have to stay in sync.
+// Release notifications come only from actual registry/pending cleanup, before
+// deleting that exact resource. Registration checks latch a replacement even if
+// it later leaves all slots empty before the old host acknowledgement arrives.
+function _releaseConversationStopResource(cid, kind, resource) {
+  if (typeof conversationStopRequests === 'undefined') return;
+  conversationStopRequests.get(cid)?.releaseResource?.(kind, resource);
+}
+
+function _checkConversationStopOwner(cid) {
+  if (typeof conversationStopRequests === 'undefined') return;
+  const stop = conversationStopRequests.get(cid);
+  if (stop) _slowSwitchEventScopeCurrent(stop.slowSwitchScope);
+}
+
+// Refresh the existing row's runtime indicator and the global running count.
+// The second argument remains ignored for call-site compatibility.
 function _updateConvSidebarBadge(cid, _unused) {
-  // 侧栏行不显示「进行中/排队」徽标（用户设计确认：行内无装饰状态）。
-  // 仅保留全局运行计数（顶部新聊天按钮 chip）与会话头状态更新。
+  _refreshConvTaskLine(cid);
   _refreshCommanderRunningChip();
   if (cid === currentCid) {
     try { _refreshChatHeader(); } catch (_) { /* not yet bound */ }
   }
 }
 
-// Repaint badges on every visible conversation item. Called after re-render
-// of the sidebar list so previously-known pending/queued state is reapplied.
-// 每行徽标已空化：_updateConvSidebarBadge 对每行做的是同一个全局 chip 刷新 +
-// 当前会话头刷新（最多一行命中）。改成 O(1) 单次刷新，消除侧栏重建后
-// O(N×P) 的重复 pendingConvs 遍历。
+// Rebuilt rows already render their cached runtime indicators. Refresh the
+// global count/header once, avoiding repeated pendingConvs traversal.
 function _refreshAllConvBadges() {
   _refreshCommanderRunningChip();
   if (currentCid) {
@@ -20382,53 +21454,6 @@ function _refreshCommanderRunningChip() {
   mount.hidden = false;
 }
 
-// ─── Chat-history right-click menu (selection-only) ───────────────────────
-// Two items: Copy / 临时编辑. Without an active selection we let the
-// browser's default context menu show (which still carries the Devtools
-// "Inspect" entry that we rely on in dev). Wired once via event delegation
-// on the chat-history root — works for every bubble, present and future.
-function _initChatSelectionMenu() {
-  const container = document.getElementById('chat-history');
-  if (!container) return;
-  if (container.dataset.selectionMenuBound === '1') return;
-  container.dataset.selectionMenuBound = '1';
-  container.addEventListener('contextmenu', (e) => {
-    const sel = window.getSelection();
-    const text = sel && !sel.isCollapsed ? sel.toString() : '';
-    if (!text.trim()) return;
-    // Only intercept when the cursor target is inside a rendered message.
-    // Right-click on the empty area between bubbles falls through to the
-    // browser default. Class is `.chat-message` (see appendChatMessage in
-    // this file) — not `.chat-msg` (that's the attachment / produced-chip
-    // namespace).
-    if (!(e.target instanceof Element) || !e.target.closest('.chat-message')) return;
-    e.preventDefault();
-    const snapshot = String(text);   // copy now — getSelection() can be cleared by the click
-    if (typeof showContextMenu !== 'function') return;
-    showContextMenu(e, [
-      {
-        label: t('chat.menu.copy'),
-        onClick: () => {
-          try { navigator.clipboard.writeText(snapshot); }
-          catch (_) { /* swallow — older Electron/old clipboard API */ }
-        },
-      },
-      {
-        label: t('chat.menu.scratch_edit'),
-        icon: 'edit-pencil',
-        onClick: () => {
-          if (typeof openChatMdDrawer !== 'function') return;
-          openChatMdDrawer({
-            source: { kind: 'ephemeral', initialText: snapshot },
-            initialMode: 'edit',
-            title: t('chat.md_drawer.scratch_title'),
-          });
-        },
-      },
-    ]);
-  });
-}
-
 if (typeof window !== 'undefined') {
   // T6: an authoritative contacts refresh has already updated persisted names
   // under the state lock. Refresh the visible roster through its normal read
@@ -20439,7 +21464,6 @@ if (typeof window !== 'undefined') {
     }
   });
   const initConversationComposerControls = () => {
-    _initChatSelectionMenu();
     _bindPermissionModeSelect();
     // 权限选择器常驻底部栏，先按安全默认值「请求批准」填好；历史加载后
     // 再由 _renderPermissionModeSelect(convMeta) 精确回填当前会话状态。

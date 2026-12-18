@@ -7,6 +7,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import {
+  cogseedPublishedOutputsDir,
   userCloudConfigDir,
   userCloudRoot,
   userCognitionDir,
@@ -32,6 +33,7 @@ function canonicalForGuard(candidate: string): string {
 export function runtimeProtectedRoots(userId: string): string[] {
   return [
     userCognitionDir(userId),
+    cogseedPublishedOutputsDir(userId),
     path.join(userCloudRoot(userId), 'recall'),
     userMemoryDir(userId),
     userCloudConfigDir(userId),

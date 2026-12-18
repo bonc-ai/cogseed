@@ -6,6 +6,13 @@ import { formationComparisonSchema } from './formation-comparison';
 const text = (limit: number) => z.string().min(1).max(limit).refine(value => Boolean(value.trim()));
 const labels = z.array(text(160)).min(1).max(100);
 const boundaries = z.array(text(500)).max(32).optional();
+// Model-side affiliation judgment: whether the proposal only makes sense inside
+// the space it came from, or holds generally. Advisory only — the user reviews
+// and may override before confirmation.
+const affiliationSuggestion = z.object({
+  suggested: z.enum(['general', 'space']),
+  reason: text(300),
+}).strict().optional();
 const cognition = z.object({
   judgment: text(4000), value: text(1000), summary: text(1000),
   contentCategory: z.string().max(100).optional(),
@@ -15,11 +22,13 @@ const cognition = z.object({
   targetAssetId: z.string().regex(/^[A-Za-z0-9_-]+$/).max(160).optional(),
   applicableWhen: boundaries, forbiddenWhen: boundaries, uncertainty: text(1000).optional(),
   comparison: formationComparisonSchema.optional(),
+  affiliationSuggestion,
 }).strict();
 const explanation = z.object({
   description: text(4000), value: text(1000), summary: text(1000),
   suggestedScope: text(500), risk: z.enum(['low', 'medium', 'high']), evidence: labels,
   applicableWhen: boundaries, forbiddenWhen: boundaries, uncertainty: text(1000).optional(),
+  affiliationSuggestion,
 }).strict();
 // Full action/identity/version validation belongs to ontology-formation. This
 // envelope establishes ownership and evidence before that canonical validation.
@@ -50,6 +59,8 @@ export interface FormationProposalEnvelopeResult {
   proposals: FormationProposal[];
   /** Raw proposal count the model emitted, including dropped ones. */
   emittedCount: number;
+  malformedCount: number;
+  sourceRejectedCount: number;
   /** Reason the model may attach to an explicitly empty extraction. */
   reason?: string;
   /** First per-proposal violation as a schema path plus issue code (or a
@@ -70,18 +81,20 @@ export function parseFormationProposalEnvelope(raw: unknown, validLabels: Readon
   const parsed = envelopeShell.parse(raw);
   const proposals: FormationProposal[] = [];
   const ids = new Set<string>();
+  let malformedCount = 0, sourceRejectedCount = 0;
   let firstDroppedReason: string | undefined;
   const drop = (reason: string) => { firstDroppedReason ??= reason; };
   for (const item of parsed.proposals) {
     const checked = proposal.safeParse(item);
     if (!checked.success) {
+      malformedCount++;
       const issue = checked.error.issues[0];
       drop(`proposal schema ${issue.path.map(part => String(part)).join('.') || 'root'} ${issue.code}`);
       continue;
     }
     const value = checked.data;
     const content = value.target === 'ontology' ? value.explanation : value.cognition;
-    if (content.evidence.some(label => !validLabels.has(label))) { drop('unknown formation evidence label'); continue; }
+    if (content.evidence.some(label => !validLabels.has(label))) { sourceRejectedCount++; drop('unknown formation evidence label'); continue; }
     if (ids.has(value.id)) throw new Error('duplicate formation proposal id');
     ids.add(value.id);
     if (value.target !== 'cognition') {
@@ -90,7 +103,7 @@ export function parseFormationProposalEnvelope(raw: unknown, validLabels: Readon
     }
     proposals.push(value);
   }
-  return { proposals, emittedCount: parsed.proposals.length,
+  return { proposals, malformedCount, sourceRejectedCount, emittedCount: parsed.proposals.length,
     ...(parsed.reason ? { reason: parsed.reason } : {}),
     ...(firstDroppedReason ? { firstDroppedReason } : {}) };
 }

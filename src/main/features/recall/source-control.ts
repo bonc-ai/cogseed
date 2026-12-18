@@ -1,3 +1,6 @@
+import type { TaskScopeDeny } from './task-learning-boundary';
+import { assertTaskDenyRegistrationCapability, type TaskDenyRegistrationCapability } from '../group_chat/task-learning-admission';
+import { isDeepStrictEqual } from 'node:util';
 import { createHash } from 'node:crypto';
 import { cognitionMessageSourceId } from './source-identity';
 import { withCognitionTransition } from '../cognition_bridge';
@@ -32,6 +35,7 @@ export interface CognitionSourceControlRecord extends RecallJsonRecord {
   title?: string;
   sourceVersion?: string;
   locator?: CognitionSourceRef['locator'];
+  task_scope_deny?: TaskScopeDeny;
   availability: CognitionSourceAvailability;
   lastErrorCode?: string;
   createdAt: string;
@@ -100,6 +104,16 @@ function asSourceControl(value: RecallJsonRecord): CognitionSourceControlRecord 
   });
   if (!source || source.taxonomyVersion !== 2) throw new Error('malformed cognition source control source');
   if (cognitionSourceControlId(source) !== value.id) throw new Error('cognition source control identity mismatch');
+  if (value.task_scope_deny !== undefined) {
+    const d = value.task_scope_deny as TaskScopeDeny;
+    if (!d || typeof d !== 'object' || d.version !== 1
+      || Object.keys(d).some(k => !['version','conversationId','ownerRunId','submitRequestId','rootMessageId'].includes(k))
+      || [d.conversationId,d.ownerRunId,d.submitRequestId,d.rootMessageId].some(id => typeof id !== 'string' || !safeId(id))
+      || source.kind !== 'conversation' || source.subtype !== 'message'
+      || source.id !== cognitionMessageSourceId(d.conversationId,d.rootMessageId)
+      || source.locator?.conversationId !== d.conversationId || source.locator.messageId !== d.rootMessageId
+      || source.locator.attachmentName || source.locator.range) throw new Error('task_scope_source_unverifiable');
+  }
   return {
     ...value,
     kind: source.kind as CognitionSourceType,
@@ -160,7 +174,10 @@ async function setSourceControl(
   const now = new Date().toISOString();
   const updated = await withCognitionTransition(userId, () => updateRecallJsonRecord(userId, SOURCE_CONTROL_COLLECTION, id, (current) => {
     const previous = current ? asSourceControl(current) : undefined;
-    return {
+    if (previous?.task_scope_deny && (source.kind !== previous.kind || source.id !== previous.sourceId
+      || source.subtype !== previous.subtype || source.locator && !isDeepStrictEqual(source.locator,previous.locator)))
+      throw new Error('task_scope_source_unverifiable');
+    return asSourceControl({
       schemaVersion: 1,
       ownerId: userId,
       id,
@@ -171,13 +188,31 @@ async function setSourceControl(
       ...(source.title ? { title: source.title } : previous?.title ? { title: previous.title } : {}),
       ...(source.sourceVersion ? { sourceVersion: source.sourceVersion } : previous?.sourceVersion ? { sourceVersion: previous.sourceVersion } : {}),
       ...(source.locator ? { locator: source.locator } : previous?.locator ? { locator: previous.locator } : {}),
+      ...(previous?.task_scope_deny ? {task_scope_deny:previous.task_scope_deny} : {}),
       availability,
       ...(lastErrorCode ? { lastErrorCode } : {}),
       createdAt: previous?.createdAt || now,
       updatedAt: now,
-    } satisfies CognitionSourceControlRecord;
+    } satisfies CognitionSourceControlRecord);
   }));
   return asSourceControl(updated);
+}
+
+/** Only a live real preparing-claim callback may create this immutable fact. */
+export async function registerTaskScopeDeny(userId:string,rootSource:CognitionSourceRef,capability:TaskDenyRegistrationCapability):Promise<CognitionSourceControlRecord>{
+  const source=requireCatalogSource(rootSource);
+  return withCognitionTransition(userId,async()=>{
+    const deny=await assertTaskDenyRegistrationCapability(userId,source,capability);
+    const id=cognitionSourceControlId(source),now=new Date().toISOString();
+    const record=await updateRecallJsonRecord(userId,SOURCE_CONTROL_COLLECTION,id,async current=>{
+      await assertTaskDenyRegistrationCapability(userId,source,capability);
+      const previous=current?asSourceControl(current):undefined;
+      if(previous?.task_scope_deny){if(!isDeepStrictEqual(previous.task_scope_deny,deny))throw new Error('task_scope_source_unverifiable');return previous;}
+      return asSourceControl({...previous,schemaVersion:1,ownerId:userId,id,kind:source.kind,sourceId:source.id,subtype:source.subtype,
+        ...(source.scope?{scope:source.scope}:{}),locator:source.locator,availability:previous?.availability||'active',
+        task_scope_deny:deny,createdAt:previous?.createdAt||now,updatedAt:now});
+    });return asSourceControl(record);
+  });
 }
 
 export function pauseCognitionSource(userId: string, source: CognitionSourceRef): Promise<CognitionSourceControlRecord> {
@@ -230,14 +265,20 @@ export async function listDisabledCognitionMessageIds(
 ): Promise<Set<string>> {
   const wanted = new Set(messageIds);
   if (!safeId(conversationId) || !wanted.size) return new Set();
-  const bySourceId = new Map([...wanted].map(id => [cognitionMessageSourceId(conversationId, id), id]));
   const disabled = new Set<string>();
-  for (const control of await listCognitionSourceControls(userId)) {
-    if (control.kind !== 'conversation' || control.availability === 'active') continue;
-    const byLocator = control.locator?.conversationId === conversationId && wanted.has(control.locator.messageId)
-      ? control.locator.messageId : undefined;
-    const messageId = byLocator || bySourceId.get(control.sourceId);
-    if (messageId) disabled.add(messageId);
+  // Frozen capture identities already identify the exact records. Never parse
+  // another conversation's control to decide whether this source is usable.
+  for (const messageId of wanted) {
+    if (!safeId(messageId)) { disabled.add(messageId); continue; }
+    try {
+      const control = await readCognitionSourceControl(userId, {
+        kind: 'conversation', id: cognitionMessageSourceId(conversationId, messageId),
+      });
+      if (control && control.availability !== 'active') disabled.add(messageId);
+    } catch {
+      // A corrupt present record holds this related source; absence is legacy.
+      disabled.add(messageId);
+    }
   }
   return disabled;
 }

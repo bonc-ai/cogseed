@@ -60,16 +60,37 @@ export async function recoverCogSeedTasksAtBoot(userId: string): Promise<CogSeed
     }
   }
 
+  await (await import('./direct-native-form')).recoverDirectNativeFormWaits(userId);
   for (const task of await listCogSeedTasks(userId)) {
+    // A direct form's queued slot belongs to its confirmed-source repair.
+    // A generic empty event would destroy its continuation receipt identity.
+    if (task.status === 'queued' && task.nativeFormWait?.closedByRequestId) continue;
+    if (await nativeFormOwnsTerminalArtifact(userId, task)) continue;
     await ensureCogSeedTaskLifecycleArtifact(userId, task.taskId);
   }
-  const taskRecovery = await recoverCogSeedTasks(userId, { activeTaskIds: [] });
+  const {readOriginalBackgroundProtection,retainExpiredOriginalBackgrounds}=await import('../p3394_bridge/background-recovery');
+  await retainExpiredOriginalBackgrounds(userId);
+  const taskRecovery = await recoverCogSeedTasks(userId, { activeTaskIds: [],isTaskActive:async task=>{
+    if (task.status === 'queued' && task.nativeFormWait?.closedByRequestId) {
+      const w = task.nativeFormWait;
+      const event = await (await import('./event-store')).findCogSeedTaskEvent(userId, task.taskId,
+        e => e.type === 'task.queued' && e.sessionId === task.sessionId && e.agentId === task.agentId
+          && e.conversationId === task.conversationId && e.runId === task.groupChatRunId
+          && e.payload.nativeFormMessageId === w.messageId && e.payload.continuationRequestId === w.closedByRequestId);
+      if (!event) return true; // Hold uncertainty; no model is started at boot.
+    }
+    if(!task.conversationId||!task.groupChatRunId)return false;
+    const proof=await readOriginalBackgroundProtection(userId,task.conversationId,task.groupChatRunId);
+    proof.isCurrent();return proof.taskIds.includes(task.taskId);
+  } });
 
   // Card/worker side of the same story: a run actor left `pending` by a previous
   // process has no live worker behind it, so the card would read as "running"
   // forever. Closing it here is what makes the UI honest after a crash or a
   // killed turn (task state alone could not tell the user that).
-  const runActorRecovery = await closeStaleRunActorsAtBoot(userId);
+  const runActorRecovery = await closeStaleRunActorsAtBoot(userId,async(cid,runId,actorId)=>{
+    const proof=await readOriginalBackgroundProtection(userId,cid,runId);proof.isCurrent();return proof.actorIds.includes(actorId);
+  });
 
   const { reconcileProductionFormationCapture } = await import('../kstar/formation-recovery');
   for (const task of await listCogSeedTasks(userId)) {
@@ -89,4 +110,24 @@ export async function recoverCogSeedTasksAtBoot(userId: string): Promise<CogSeed
     retainedResultsQuarantined,
     closedRunActors: runActorRecovery.closedActors,
   };
+}
+
+
+/** Classification only: never authorize a native result or write its event at
+ * boot. Its explicit owning entry must repair/read back source+formRequestId.
+ * Do not condition deferral on current access: a revoked form still owns this
+ * event slot and a generic {} repair would poison a later authorized retry.
+ * Ordinary and external tasks retain the existing generic boot path. */
+async function nativeFormOwnsTerminalArtifact(
+  userId: string, task: import('./types').CogSeedTaskRecord,
+): Promise<boolean> {
+  if (task.ownerId !== userId || task.executionKind !== 'group-chat'
+    || !task.conversationId || !task.groupChatRunId || !['completed','failed'].includes(task.status)) return false;
+  const run = await (await import('../group_chat/run_store')).readRun(userId, task.conversationId, task.groupChatRunId);
+  if (!run?.input_snapshot.personal_bot_owner_id) return false;
+  return !!run.execution_ledger?.executions.some(({kind,owner,nativeForm}) => kind === 'native' && !!nativeForm?.admission
+    && owner.uid === userId && owner.cid === task.conversationId && owner.runId === task.groupChatRunId
+    && owner.observedTaskId === task.taskId && owner.rootTaskId === task.parentTaskId && owner.actorId === task.agentId
+    && owner.sourceMessageId === task.groupChatSourceMessageId && nativeForm.admission.turnId === task.groupChatTurnId
+    && owner.workflowRunId === task.groupChatWorkflowRunId && owner.workflowStepId === task.groupChatWorkflowStepId);
 }

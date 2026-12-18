@@ -184,6 +184,52 @@ describe('messaging continuity lifecycle (manager harness)', () => {
     };
   }
 
+  it('acknowledges reserved data commands once without starting a group chat turn', async () => {
+    const { manager, instanceId, groupSend } = await boot();
+    for (const [index, text] of ['/权限', '/遗忘 all', '/遗忘 确认'].entries()) {
+      const inbound = envelope(instanceId, text, `data-${index}`);
+      expect((await manager.ingestInbound('user-1', inbound)).accepted).toBe(true);
+      expect((await manager.ingestInbound('user-1', inbound)).duplicate).toBe(true);
+    }
+    await vi.waitFor(() => expect(sendMessage).toHaveBeenCalledTimes(3));
+    const { t } = await import('../../../src/main/i18n');
+    for (const call of sendMessage.mock.calls) expect(call[1]).toContain(t('messaging.personal_data_unavailable'));
+    expect(groupSend).not.toHaveBeenCalled();
+  });
+
+  it('keeps commands separate from burst traffic and never crosses workspace bindings', async () => {
+    const { manager, instanceId, groupSend } = await boot();
+    const spaces = await import('../../../src/main/features/spaces');
+    const chats = await import('../../../src/main/features/chats');
+    const bindings = await import('../../../src/main/features/messaging/bindings');
+    const created = await spaces.createSpace('user-1', { name: 'IM lab' });
+    if (!created.ok) throw new Error(created.error);
+    const spaceId = created.space.space_id;
+    await expect(manager.updateInstance('user-1', instanceId, {
+      workspace: { type: 'space', spaceId: 'missing' },
+    })).rejects.toThrow('space not found');
+    await manager.updateInstance('user-1', instanceId, { workspace: { type: 'space', spaceId } });
+    const [plain] = await Promise.all([
+      manager.enqueueInbound('user-1', envelope(instanceId, 'ordinary', 'burst-1')),
+      manager.enqueueInbound('user-1', { ...envelope(instanceId, '@bot /权限', 'burst-2'), botMentionTokens: ['@bot'] }),
+      manager.enqueueInbound('user-1', envelope(instanceId, '/遗忘 all', 'burst-3')),
+    ]);
+    expect(groupSend).toHaveBeenCalledTimes(1);
+    expect(groupSend).toHaveBeenCalledWith(expect.objectContaining({ cid: plain.cid, text: 'ordinary' }));
+    expect((await chats.getConversation('user-1', plain.cid!))?.space_id).toBe(spaceId);
+    expect(sendMessage).toHaveBeenCalledTimes(2);
+    await manager.updateInstance('user-1', instanceId, { workspace: { type: 'all' } });
+    const outside = await manager.ingestInbound('user-1', envelope(instanceId, 'outside', 'burst-4'));
+    expect(outside.cid).not.toBe(plain.cid);
+    expect((await chats.getConversation('user-1', outside.cid!))?.space_id).toBeFalsy();
+    const [binding] = await bindings.listBindings('user-1');
+    expect(await bindings.pointBindingToTask('user-1', binding.key, plain.cid!)).toBeNull();
+    await manager.unbindInstance('user-1', instanceId);
+    expect(await manager.getLiveInstanceStatus('user-1', instanceId)).toBeNull();
+    expect((await manager.ingestInbound('user-1', envelope(instanceId, 'late', 'burst-5'))).accepted).toBe(false);
+    expect(groupSend).toHaveBeenCalledTimes(2);
+  });
+
   it('/agent switches the executor floor and confirms in-channel', async () => {
     const { manager, instanceId } = await boot();
     const switched = await manager.ingestInbound('user-1', envelope(instanceId, '/agent cod', 'm-1a'));
@@ -261,6 +307,28 @@ describe('messaging continuity lifecycle (manager harness)', () => {
     expect(reopened.accepted).toBe(true);
     const after = await manager.ingestInbound('user-1', envelope(instanceId, 'hello again', 'm-14'));
     expect(after.accepted).toBe(true);
+  });
+
+  it.each(['moved', 'deleted'])('keeps /unbind in force when the old conversation is %s', async change => {
+    const { manager, instanceId, groupSend } = await boot();
+    const chats = await import('../../../src/main/features/chats');
+    const bindings = await import('../../../src/main/features/messaging/bindings');
+    const first = await manager.ingestInbound('user-1', envelope(instanceId, 'hello', 'open'));
+    await manager.ingestInbound('user-1', envelope(instanceId, '/unbind', 'revoke'));
+    if (change === 'moved') {
+      expect(await chats.setConversationSpace('user-1', first.cid!, 'different-space')).toBeTruthy();
+    } else {
+      expect(await chats.deleteConversation('user-1', first.cid!)).toBe(true);
+    }
+    const rejected = await manager.ingestInbound('user-1', envelope(instanceId, 'ordinary', 'late'));
+    expect(rejected).toMatchObject({ accepted: false, reason: 'binding_unbound' });
+    expect(await bindings.listBindings('user-1')).toMatchObject([{ cid: first.cid, unboundedAt: expect.any(String) }]);
+    expect(groupSend).toHaveBeenCalledTimes(1);
+    const reset = await manager.ingestInbound('user-1', envelope(instanceId, '/new', 'new'));
+    expect(reset.accepted).toBe(true);
+    expect(reset.cid).not.toBe(first.cid);
+    expect(await manager.ingestInbound('user-1', envelope(instanceId, 'resume', 'after'))).toMatchObject({ accepted: true, cid: reset.cid });
+    expect(groupSend).toHaveBeenCalledTimes(2);
   });
 
   it('a second /unbind and other slash commands are rejected the same way after unbind', async () => {
@@ -355,7 +423,13 @@ describe('messaging continuity lifecycle (manager harness)', () => {
     expect(entry?.cid).toBe(first.cid);
   });
 
-  it('badges the finalized Feishu streaming card with the executor (F1 card path)', async () => {
+  it.each(['unchanged', 'moved'])('checks live ownership before Feishu cards, approvals and replies (%s)', async change => {
+    const spaces = await import('../../../src/main/features/spaces');
+    const chats = await import('../../../src/main/features/chats');
+    const firstSpace = await spaces.createSpace('user-1', { name: 'A' });
+    const secondSpace = await spaces.createSpace('user-1', { name: 'B' });
+    if (!firstSpace.ok || !secondSpace.ok) throw new Error('missing fixture space');
+    const sendApprovalCard = vi.fn(async () => ({}));
     let cardListener: ((event: unknown) => void) | undefined;
     const sendCard = vi.fn(async () => ({ deliveryId: 'om_card_1' }));
     const updateCard = vi.fn(async () => ({}));
@@ -374,6 +448,7 @@ describe('messaging continuity lifecycle (manager harness)', () => {
       },
       sendMessage: vi.fn(async () => ({})),
       sendCard,
+      sendApprovalCard,
       updateCard,
     };
     cardListener = undefined;
@@ -400,6 +475,7 @@ describe('messaging continuity lifecycle (manager harness)', () => {
       platform: 'feishu_lark',
       displayName: 'Feishu bot',
       responseMode: 'streaming_card',
+      workspace: { type: 'space', spaceId: firstSpace.space.space_id },
       policy: { allowUserIds: ['user-1'] },
       secret: { appId: 'cli_1234567890abcdef', appSecret: 'app-secret' },
     });
@@ -425,12 +501,33 @@ describe('messaging continuity lifecycle (manager harness)', () => {
     expect(cardListener).toBeTypeOf('function');
     cardListener?.({ type: 'process', actor: 'agent-codex', turn_id: 'turn-card-1', data: { type: 'delta', text: '正在生成…' } });
     await vi.waitFor(() => expect(sendCard).toHaveBeenCalledTimes(1));
+    const request = { type: 'wake_request', request: { id: 'wake', status: 'pending', agent_id: 'agent-codex', objective: 'Approval' } };
+    cardListener?.(request);
+    expect(sendApprovalCard).toHaveBeenCalledTimes(1);
+    if (change === 'moved') {
+      // A debounce is queued before the move. No inbound or restart intervenes.
+      cardListener?.({ type: 'process', turn_id: 'late', data: { type: 'delta', text: 'waiting' } });
+      expect((await chats.setConversationSpace('user-1', first.cid!, secondSpace.space.space_id))?.space_id).toBe(secondSpace.space.space_id);
+      cardListener?.(request);
+      cardListener?.({ type: 'process', turn_id: 'other', data: { type: 'delta', text: 'private' } });
+      cardListener?.({ type: 'message', turn_end: true, turn_id: 'plain', msg: { id: 'ordinary', from: 'agent-codex', text: 'private' } });
+    }
     cardListener?.({
       type: 'message',
       turn_end: true,
       turn_id: 'turn-card-1',
       msg: { id: 'reply-card-1', from: 'agent-codex', text: '幻灯片已完成' },
     });
+    if (change === 'moved') {
+      const runtime = manager._managerTestHooks.runtimeMap('user-1').get(created.id)!;
+      await vi.waitFor(() => expect(runtime.cardStates.size).toBe(0));
+      await runtime.waitForOutboundDeliveries();
+      expect(sendApprovalCard).toHaveBeenCalledTimes(1);
+      expect(sendCard).toHaveBeenCalledTimes(1);
+      expect(updateCard).not.toHaveBeenCalled();
+      expect(adapter.sendMessage).not.toHaveBeenCalled();
+      return;
+    }
     await vi.waitFor(() => expect(updateCard).toHaveBeenCalledTimes(1));
     const card = updateCard.mock.calls[0][1] as {
       header?: { title?: { content?: string } };

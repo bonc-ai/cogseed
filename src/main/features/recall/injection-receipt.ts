@@ -5,6 +5,17 @@ import type { RecallJsonRecord } from './types';
 import { safeId } from '../../storage';
 import { validDispatchBinding, type DispatchBinding } from './execution-result-content';
 
+import { isMdEntityReadRefId, isOntologyMdRefId, parseMdRecordRef } from '../cognition/ontology-md/ref-id';
+
+// Asset references are data, never the filename or key of the receipt stream.
+function validAssetRef(row: Record<string, unknown>): boolean {
+  const id = row.assetId;
+  if (safeId(id) || (isOntologyMdRefId(id) && id === id.trim() && parseMdRecordRef(id)?.kind === 'rule')) return true;
+  // An entity read never conveys a projection or a delegation grant.
+  return row.channel === 'agent_read' && row.status === 'injected' && row.boundary === 'real'
+    && row.projectionId === undefined && row.dispatchBinding === undefined && isMdEntityReadRefId(id);
+}
+
 export interface InjectionReceipt extends RecallJsonRecord {
   schemaVersion: 1;
   taskRunId: string;
@@ -78,7 +89,7 @@ function asInjectionReceipt(userId: string, value: RecallJsonRecord): InjectionR
     || !safeId(value.id)
     || !safeId(value.taskRunId)
     || (value.projectionId !== undefined && !safeId(value.projectionId))
-    || !safeId(value.assetId)
+    || !validAssetRef(value)
     || typeof value.assetVersion !== 'string'
     || !value.assetVersion.trim()
     || !INJECTION_BOUNDARIES.has(value.boundary as InjectionReceipt['boundary'])
@@ -110,7 +121,7 @@ export async function recordInjectionReceipt(
     !safeId(userId)
     || !safeId(input.taskRunId)
     || (input.projectionId !== undefined && !safeId(input.projectionId))
-    || !safeId(input.assetId)
+    || !validAssetRef(input)
     || typeof input.assetVersion !== 'string'
     || !input.assetVersion.trim()
     || !INJECTION_BOUNDARIES.has(input.boundary)

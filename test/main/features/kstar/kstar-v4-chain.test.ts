@@ -64,7 +64,7 @@ beforeEach(async () => {
   const closure = await import('../../../../src/main/features/kstar/task-closure');
   closure._setAutoCloseQuietMsForTest(50);
   // Start the terminal subscriber so scheduleAutoClose runs on completed runs.
-  _stopClosure = closure.startDesktopConversationKstarClosure();
+  _stopClosure = closure.startGroupKstarClosure();
 });
 
 afterEach(async () => {

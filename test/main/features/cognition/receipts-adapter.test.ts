@@ -7,7 +7,7 @@ const mocks = vi.hoisted(() => ({
   executionRead: vi.fn(),
 }));
 
-vi.mock('../../../../src/main/features/p3394', () => ({
+vi.mock('../../../../src/main/features/p3394/context-reuse-receipt', () => ({
   listReceipts: mocks.listReceipts,
   readReceipt: mocks.readReceipt,
 }));

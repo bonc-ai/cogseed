@@ -36,6 +36,8 @@ export interface WorldModelAbilityAsset {
   causalRule?: CausalRule;
   ontologyRefs: AbilityAssetOntologyRef[];
   evidenceRefs: CognitionSourceRef[];
+  /** 归属空间（缺失/null=通用；有值=绑定该空间）。提示注入侧据此标注。 */
+  affiliationSpaceId?: string;
 }
 
 export interface WorldModelCausalRuleRef {

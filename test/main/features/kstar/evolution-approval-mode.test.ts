@@ -20,34 +20,39 @@ afterEach(async () => {
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-describe('event-driven approval split', () => {
-  it('commits task-time and nightly work automatically; console and unknown stay manual', async () => {
+describe('manual-only approval split (background auto-evolution retired)', () => {
+  it('routes all triggers to manual confirmation (Decision 3)', async () => {
     const { evolutionApprovalMode } = await import('../../../../src/main/features/kstar/evolution-approval');
-    expect(evolutionApprovalMode('nightly_catchup')).toBe('auto');
+    expect(evolutionApprovalMode('nightly_catchup')).toBe('manual');
     expect(evolutionApprovalMode('manual')).toBe('manual');
     expect(evolutionApprovalMode(undefined)).toBe('manual');
-    expect(evolutionApprovalMode('review_confirmed')).toBe('auto');
-    expect(evolutionApprovalMode('requirement_closed')).toBe('auto');
-    expect(evolutionApprovalMode('requirement_abandoned')).toBe('auto');
+    expect(evolutionApprovalMode('review_confirmed')).toBe('manual');
+    expect(evolutionApprovalMode('requirement_closed')).toBe('manual');
+    expect(evolutionApprovalMode('requirement_abandoned')).toBe('manual');
   });
 
-  it('commits a task-time ontology change without a pending confirmation card', async () => {
-    const f = await seedKstarFormation();
+  it('stages a task-time ONTOLOGY.md change for user confirmation without mutating active rules', async () => {
+    const f = await seedKstarFormation({ formalGroupSource: true });
+    const store = await import('../../../../src/main/features/cognition/ontology-md/store');
+    await store.createOntologyMd(UID, { id: 'private-auto', title: 'Private auto', access: 'owner_only' });
     const evaluator = await import('../../../../src/main/features/kstar/evolution-evaluate');
-    const service = await import('../../../../src/main/features/recall/candidate-service');
-    const ontology = await import('../../../../src/main/features/cognition/ontology/service');
-    const model = vi.fn(async () => JSON.stringify(ruleProposal(f.review.id, f.episode.id)));
+    const model = vi.fn(async () => JSON.stringify({
+      ontologyId: 'private-auto',
+      summary: 'Verify deliverable before finishing.',
+      evidence: [`kstar-review:${f.review.id}`],
+      mutation: { kind: 'upsertRule', title: 'Verify delivery', body: 'Always verify the delivery.' },
+    }));
     const card = await evaluator.evaluateKstarEvolution(UID, f.requirement.id, { runModel: model, trigger: 'requirement_closed' });
-    expect(card?.status).toBe('applied');
-    expect(card?.approvalMode).toBe('auto');
-    expect(card?.targets).toMatchObject([{ kind: 'ontology', status: 'applied', autoApply: true }]);
-    expect(ontology.readOntologyDocument(UID).records['rule-kstar-verify']).toBeDefined();
-    expect((await service.listRecallCandidates(UID)).filter(row => row.kstarProvenance)).toHaveLength(1);
-    expect((await service.listRecallCandidates(UID)).find(row => row.kstarProvenance)?.status).toBe('integrated');
+    expect(card?.status).toBe('awaiting_confirmation');
+    expect(card?.approvalMode).toBe('manual');
+    expect(card?.targets).toMatchObject([{ kind: 'ontology', status: 'awaiting_confirmation', autoApply: false }]);
+    expect(store.readOntologyMd(UID, 'private-auto')?.parsed.rules).toEqual([]);
   });
 
-  it('commits a pending review draft even when the nightly draft toggle is off', async () => {
-    const f = await seedKstarFormation();
+  it('stages a pending review draft manually even when the nightly draft toggle is off', async () => {
+    const f = await seedKstarFormation({ formalGroupSource: true });
+    const store = await import('../../../../src/main/features/cognition/ontology-md/store');
+    await store.createOntologyMd(UID, { id: 'private-draft', title: 'Private draft', access: 'owner_only' });
     const reviews = await import('../../../../src/main/features/kstar/review-service');
     await reviews.saveKstarReviewRecord(UID, {
       ...f.review, reviewState: 'inferred', reviewStatus: 'pending', confirmedAt: undefined,
@@ -55,52 +60,34 @@ describe('event-driven approval split', () => {
     const settings = await import('../../../../src/main/features/recall/capture-settings');
     await settings.updateRecallCaptureSettings(UID, { kstarDraftsEnabled: false });
     const evaluator = await import('../../../../src/main/features/kstar/evolution-evaluate');
-    const ontology = await import('../../../../src/main/features/cognition/ontology/service');
-    const model = vi.fn(async () => JSON.stringify(ruleProposal(f.review.id, f.episode.id)));
-    const card = await evaluator.evaluateKstarEvolution(UID, f.requirement.id, { runModel: model, trigger: 'requirement_closed' });
-    expect(card?.status).toBe('applied');
-    expect(card?.targets).toMatchObject([{ kind: 'ontology', status: 'applied', autoApply: true }]);
-    expect(ontology.readOntologyDocument(UID).records['rule-kstar-verify']).toBeDefined();
-    expect(await reviews.readKstarReview(UID, f.episode.id)).toMatchObject({
-      reviewStatus: 'confirmed', reviewState: 'confirmed', inferenceMethod: 'auto',
-    });
-  });
-
-  it('auto-applies a structural ontology change and records its observation window', async () => {
-    const f = await seedKstarFormation();
-    const evaluator = await import('../../../../src/main/features/kstar/evolution-evaluate');
     const model = vi.fn(async () => JSON.stringify({
-      reason: 'The review justifies one reusable verification type.',
-      evidence: [`kstar-review:${f.review.id}`, `kstar-episode:${f.episode.id}`],
-      actions: [{
-        intent: 'create', recordId: 'def-kstar-structural', sourceLabel: 'Synthetic review',
-        record: {
-          kind: 'definition', moduleId: 'mod-evolution', name: '验证类型', description: '',
-          definitionKind: 'type', subjectTypes: [], objectTypes: [], valueType: 'entity',
-          cardinality: 'many', cardinalityAnchor: 'subject', access: 'task',
-        },
-      }],
-      refs: [{ moduleId: 'mod-evolution', recordId: 'def-kstar-structural', versionPolicy: 'current' }],
-      identityEvidence: [],
+      ontologyId: 'private-draft',
+      summary: 'Verify deliverable before finishing.',
+      evidence: [`kstar-review:${f.review.id}`],
+      mutation: { kind: 'upsertRule', title: 'Verify delivery', body: 'Always verify the delivery.' },
     }));
     const card = await evaluator.evaluateKstarEvolution(UID, f.requirement.id, { runModel: model, trigger: 'requirement_closed' });
-    expect(card?.status).toBe('applied');
-    const target = card?.targets[0];
-    expect(target).toMatchObject({ kind: 'ontology', box: 'structural', status: 'applied' });
-    if (!target || target.kind !== 'ontology') throw new Error('ontology target expected');
-    expect(target.observation).toMatchObject({ status: 'watching', until: expect.any(String), commandId: expect.any(String) });
-    expect(target.observation?.recordIds).toContain('def-kstar-structural');
+    expect(card?.status).toBe('awaiting_confirmation');
+    expect(card?.targets).toMatchObject([{ kind: 'ontology', status: 'awaiting_confirmation', autoApply: false }]);
+    expect(store.readOntologyMd(UID, 'private-draft')?.parsed.rules).toEqual([]);
+    expect(await reviews.readKstarReview(UID, f.episode.id)).toMatchObject({ reviewStatus: 'pending' });
   });
 
-  it('applies a nightly ontology outcome automatically', async () => {
-    const f = await seedKstarFormation();
+  it('stages a nightly ontology outcome for manual confirmation', async () => {
+    const f = await seedKstarFormation({ formalGroupSource: true });
+    const store = await import('../../../../src/main/features/cognition/ontology-md/store');
+    await store.createOntologyMd(UID, { id: 'private-nightly', title: 'Private nightly', access: 'owner_only' });
     const evaluator = await import('../../../../src/main/features/kstar/evolution-evaluate');
-    const ontology = await import('../../../../src/main/features/cognition/ontology/service');
-    const model = vi.fn(async () => JSON.stringify(ruleProposal(f.review.id, f.episode.id)));
+    const model = vi.fn(async () => JSON.stringify({
+      ontologyId: 'private-nightly',
+      summary: 'Nightly verification rule.',
+      evidence: [`kstar-review:${f.review.id}`],
+      mutation: { kind: 'upsertRule', title: 'Nightly rule', body: 'Check outputs during nightly review.' },
+    }));
     const card = await evaluator.evaluateKstarEvolution(UID, f.requirement.id, { runModel: model, trigger: 'nightly_catchup' });
-    expect(card?.status).toBe('applied');
-    expect(card?.approvalMode).toBe('auto');
-    expect(card?.targets).toMatchObject([{ kind: 'ontology', status: 'applied', autoApply: true }]);
-    expect(ontology.readOntologyDocument(UID).records['rule-kstar-verify']).toBeDefined();
+    expect(card?.status).toBe('awaiting_confirmation');
+    expect(card?.approvalMode).toBe('manual');
+    expect(card?.targets).toMatchObject([{ kind: 'ontology', status: 'awaiting_confirmation', autoApply: false }]);
+    expect(store.readOntologyMd(UID, 'private-nightly')?.parsed.rules).toEqual([]);
   });
 });

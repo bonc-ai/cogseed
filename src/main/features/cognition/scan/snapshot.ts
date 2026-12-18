@@ -1,4 +1,5 @@
 import * as fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import * as path from 'node:path';
 
 import { userSkillsDir } from '../../../paths';
@@ -10,12 +11,37 @@ import { readCognitionSkillForkInfo } from '../skill-fork-status';
 import { listKstarJsonRecords } from '../../kstar/episode-store';
 import { listAssetUsageReceipts } from '../../recall/asset-usage-receipt';
 import { readTwoHomesInspectionReport } from '../two-homes-inspection';
-import { listOntologyUsageReceipts } from '../ontology/usage-receipt';
-import { readOntologyDocument } from '../ontology/service';
-import type { CognitionAssetRef } from './types';
+import { listOntologyUsageReceipts } from '../ontology-shared/usage-receipt';
+import { assessOntologyMdVolume } from '../ontology-md/model';
+import { safeMdReadRefId } from '../ontology-md/ref-id';
+import { listOntologiesMd, readOntologyMd } from '../ontology-md/store';
+import { isP3FeatureEnabled, type P3FeatureFlags } from '../p3-feature-flags';
+import { learningExcludedMessageIds } from '../../recall/task-learning-boundary';
+import { isCognitionSourceEnabled } from '../../recall/source-control';
+import {
+  clusterScanAssets,
+  computeDecayedActivityScore,
+  screenClusterContradictions,
+  type AssetCluster,
+  type ContradictionCandidate,
+  type NliScorer,
+} from './clustering';
+import type { CognitionAssetRef, CognitionScanMessageWitness } from './types';
+
+export interface OntologyMdDocVolumeStat {
+  id: string;
+  title: string;
+  ruleCount: number;
+  charCount: number;
+  overRules?: boolean;
+  overChars?: boolean;
+  warningReasons?: string[];
+}
 
 export interface CognitionAssetSnapshotEntry {
   ref: CognitionAssetRef;
+  /** Optional hidden anchor id (`r_...` / `e_...` / `c_...`) for ONTOLOGY.md entries. */
+  anchorId?: string;
   /** Read-only matching text from the asset body; never persisted in the receipt. */
   matchText: string;
   /** Active rules/entities with the same key are adjustment candidates. */
@@ -30,6 +56,10 @@ export interface CognitionAssetSnapshotEntry {
   usageReceiptIds: string[];
   reviewIds: string[];
   structuralIssueKeys: string[];
+  /** P3-2 exponential time-decay activity score (populated only when scanVectorClustering is enabled). */
+  activityScore?: number;
+  stale?: boolean;
+  clusterId?: string;
 }
 
 export interface CognitionReviewEvidence {
@@ -46,10 +76,18 @@ export interface CognitionAssetSnapshot {
   ontologyRecords: number;
   skills: number;
   reviews: Record<string, CognitionReviewEvidence>;
+  /** Per-document rule/char stats from ONTOLOGY.md for volume discipline checks (P2a prep). */
+  ontologyDocs?: OntologyMdDocVolumeStat[];
+  /** P3-2 clustering and NLI contradiction pre-screen summary (only when scanVectorClustering is enabled). */
+  p3Clustering?: {
+    clusters: AssetCluster[];
+    contradictions: ContradictionCandidate[];
+    usedFallback: boolean;
+  };
 }
 
 export interface CognitionConversationSnapshot {
-  conversations: Array<{ id: string; title: string; updatedAt: string; messages: string[] }>;
+  conversations: Array<{ id: string; title: string; updatedAt: string; messages: string[]; sourceMessages: CognitionScanMessageWitness[] }>;
   skipped: number;
   errors: string[];
 }
@@ -60,55 +98,84 @@ function normalized(value: unknown): string {
   return String(value || '').replace(/\s+/g, ' ').trim();
 }
 
-function ontologyTitle(record: Record<string, unknown>): string {
-  if (typeof record.name === 'string' && record.name.trim()) return record.name.trim();
-  if (typeof record.definitionId === 'string') return `${String(record.subjectId || '')} · ${record.definitionId}`;
-  return String(record.id || '');
-}
-
-function ontologyMatchText(record: Record<string, unknown>): string {
-  return [record.name, record.requirement, record.description, record.statement, record.scopeNote]
-    .filter((value): value is string => typeof value === 'string' && value.trim().length > 0)
-    .join(' ');
-}
-
-function readOntologyEntries(userId: string): CognitionAssetSnapshotEntry[] {
+function readOntologyMdEntries(userId: string): {
+  entries: CognitionAssetSnapshotEntry[];
+  ontologyDocs: OntologyMdDocVolumeStat[];
+} {
   const entries: CognitionAssetSnapshotEntry[] = [];
-  for (const record of Object.values(readOntologyDocument(userId).records)) {
-    // Modules and skill pointers are structure, not knowledge bodies. The skill
-    // home is enumerated separately below.
-    if (String(record.kind) === 'module' || String(record.kind) === 'reference') continue;
-    const row = record as unknown as Record<string, unknown>;
-    if (row.status !== 'active') continue;
-    const id = String(row.id || '');
-    if (!safeId(id)) continue;
-    const ref: CognitionAssetRef = {
-      kind: 'ontology',
-      id,
-      title: ontologyTitle(row),
-      ...(typeof row.moduleId === 'string' ? { moduleId: row.moduleId } : {}),
-      ...(typeof row.typeId === 'string' ? { typeId: row.typeId } : {}),
-      ...(typeof row.version === 'number' ? { version: row.version } : {}),
-    };
-    const requirement = normalized(row.requirement).toLowerCase();
-    const entityName = normalized(row.name).toLowerCase();
-    const duplicate = row.kind === 'rule' && typeof row.moduleId === 'string' && requirement
-      ? { duplicateKey: `${row.moduleId}\u0000rule\u0000${requirement}`, duplicateMode: 'archive_delete' as const }
-      : row.kind === 'entity' && row.identityStatus === 'confirmed'
-        && typeof row.moduleId === 'string' && typeof row.typeId === 'string' && entityName
-        ? { duplicateKey: `${row.moduleId}\u0000entity\u0000${row.typeId}\u0000${entityName}\u0000${String(row.access || '')}`, duplicateMode: 'merge' as const }
-        : {};
-    entries.push({
-      ref,
-      matchText: `${ref.title} ${ontologyMatchText(row)}`,
-      usageReceiptIds: [],
-      reviewIds: [],
-      structuralIssueKeys: [],
-      ontologyKind: String(row.kind),
-      ...duplicate,
+  const ontologyDocs: OntologyMdDocVolumeStat[] = [];
+  for (const summary of listOntologiesMd(userId, { includeArchived: false })) {
+    const doc = readOntologyMd(userId, summary.id);
+    if (!doc) continue;
+    const { meta, rules, entities, concepts } = doc.parsed;
+    const volume = assessOntologyMdVolume(doc.parsed, doc.raw.length);
+    const volumeIssueKeys = (volume.overRules || volume.overChars) ? [`volume_exceeded:${doc.id}`] : [];
+    ontologyDocs.push({
+      id: doc.id,
+      title: meta.title || doc.id,
+      ruleCount: volume.ruleCount,
+      charCount: volume.charCount,
+      overRules: volume.overRules,
+      overChars: volume.overChars,
+      ...(volume.warningReasons.length ? { warningReasons: volume.warningReasons } : {}),
     });
+    for (const rule of rules) {
+      const normBody = normalized(rule.body).toLowerCase();
+      entries.push({
+        ref: {
+          kind: 'ontology',
+          id: safeMdReadRefId('rule', doc.id, rule.title, rule.anchorId),
+          title: rule.title,
+          moduleId: doc.id,
+          version: meta.version,
+        },
+        ...(rule.anchorId ? { anchorId: rule.anchorId } : {}),
+        matchText: `${rule.title} ${rule.condition || ''} ${rule.body} ${rule.exception || ''}`.trim(),
+        usageReceiptIds: [],
+        reviewIds: [],
+        structuralIssueKeys: [...volumeIssueKeys],
+        ontologyKind: 'rule',
+        ...(normBody ? { duplicateKey: `${doc.id}\u0000rule\u0000${normBody}`, duplicateMode: 'archive_delete' as const } : {}),
+      });
+    }
+    for (const entity of entities) {
+      const rels = entity.relations.map((r) => `${r.predicate} ${r.target}`).join(' ');
+      const facts = entity.facts.map((f) => `${f.key} ${f.value}`).join(' ');
+      entries.push({
+        ref: {
+          kind: 'ontology',
+          id: safeMdReadRefId('entity', doc.id, entity.name, entity.anchorId),
+          title: entity.name,
+          moduleId: doc.id,
+          version: meta.version,
+        },
+        ...(entity.anchorId ? { anchorId: entity.anchorId } : {}),
+        matchText: `${entity.name} ${entity.entityType || ''} ${entity.summary || ''} ${rels} ${facts}`.trim(),
+        usageReceiptIds: [],
+        reviewIds: [],
+        structuralIssueKeys: [...volumeIssueKeys],
+        ontologyKind: 'entity',
+      });
+    }
+    for (const concept of concepts) {
+      entries.push({
+        ref: {
+          kind: 'ontology',
+          id: safeMdReadRefId('concept', doc.id, concept.name, concept.anchorId),
+          title: concept.name,
+          moduleId: doc.id,
+          version: meta.version,
+        },
+        ...(concept.anchorId ? { anchorId: concept.anchorId } : {}),
+        matchText: `${concept.name} ${concept.description} ${concept.boundary}`.trim(),
+        usageReceiptIds: [],
+        reviewIds: [],
+        structuralIssueKeys: [...volumeIssueKeys],
+        ontologyKind: 'definition',
+      });
+    }
   }
-  return entries;
+  return { entries, ontologyDocs };
 }
 
 function readUpstreamUpdate(userId: string, skillId: string): CognitionAssetSnapshotEntry['upstreamUpdate'] {
@@ -168,11 +235,22 @@ function readSkillEntries(userId: string): CognitionAssetSnapshotEntry[] {
   return entries;
 }
 
+export interface ReadCognitionAssetSnapshotOptions {
+  p3Flags?: Partial<P3FeatureFlags> | null;
+  now?: Date;
+  vectors?: ReadonlyMap<string, number[]>;
+  embedTexts?: (texts: readonly string[]) => Promise<Array<number[] | null>>;
+  nliScorer?: NliScorer;
+}
+
 /** Read every in-use knowledge body: active ontology knowledge records and
  * cognition-owned skills. The snapshot is the only asset input of one scan. */
-export async function readCognitionAssetSnapshot(userId: string): Promise<CognitionAssetSnapshot> {
+export async function readCognitionAssetSnapshot(
+  userId: string,
+  options: ReadCognitionAssetSnapshotOptions = {},
+): Promise<CognitionAssetSnapshot> {
   if (!safeId(userId)) throw new Error('invalid cognition scan user');
-  const ontologyEntries = readOntologyEntries(userId);
+  const { entries: ontologyEntries, ontologyDocs } = readOntologyMdEntries(userId);
   const skillEntries = readSkillEntries(userId);
   const entries = [...ontologyEntries, ...skillEntries];
   const [ontologyReceipts, assetReceipts, reviews] = await Promise.all([
@@ -235,11 +313,95 @@ export async function readCognitionAssetSnapshot(userId: string): Promise<Cognit
       .filter((issue) => issue.status === 'open' && issue.key.includes(entry.ref.id))
       .map((issue) => issue.key));
   }
+  if (isP3FeatureEnabled('scanVectorClustering', options.p3Flags, { userId })) {
+    const nowMs = (options.now || new Date()).getTime();
+    const msPerDay = 86_400_000;
+
+    for (const entry of entries) {
+      let latestCitationMs = 0;
+      let overrideCount = 0;
+
+      if (entry.ref.kind === 'ontology') {
+        for (const receipt of ontologyReceipts) {
+          if (receipt.recordId !== entry.ref.id) continue;
+          const ms = Date.parse(receipt.createdAt);
+          if (Number.isFinite(ms) && ms > latestCitationMs) latestCitationMs = ms;
+        }
+      } else {
+        for (const receipt of assetReceipts) {
+          if (receipt.assetId !== entry.ref.id) continue;
+          if (receipt.status === 'contradicted') overrideCount += 1;
+          const ms = Date.parse(receipt.createdAt);
+          if (Number.isFinite(ms) && ms > latestCitationMs) latestCitationMs = ms;
+        }
+      }
+
+      let positiveReviewCount = 0;
+      let negativeReviewCount = 0;
+      for (const reviewId of entry.reviewIds) {
+        const rev = reviewEvidence[reviewId];
+        if (!rev) continue;
+        if (rev.outcome === 'worse_than_expected' || rev.outcome === 'failed') negativeReviewCount += 1;
+        else if (rev.outcome === 'better_than_expected' || rev.outcome === 'as_expected' || rev.outcome === 'met') positiveReviewCount += 1;
+      }
+
+      const daysSinceLastCitation = latestCitationMs > 0
+        ? Math.max(0, (nowMs - latestCitationMs) / msPerDay)
+        : 60;
+      const activity = computeDecayedActivityScore({
+        citationCount: entry.usageReceiptIds.length,
+        daysSinceLastCitation,
+        positiveReviewCount,
+        negativeReviewCount,
+        overrideCount,
+      });
+      entry.activityScore = activity.score;
+      entry.stale = activity.stale;
+    }
+
+    const clusterable = entries.map((entry) => ({
+      id: `${entry.ref.kind}:${entry.ref.id}`,
+      kind: entry.ref.kind,
+      title: entry.ref.title,
+      matchText: entry.matchText,
+      ...(entry.duplicateKey ? { duplicateKey: entry.duplicateKey } : {}),
+      ...(entry.ontologyKind ? { ontologyKind: entry.ontologyKind } : {}),
+    }));
+    const clustering = await clusterScanAssets(clusterable, {
+      vectors: options.vectors,
+      embedTexts: options.embedTexts,
+    });
+    const contradictions = await screenClusterContradictions(clusterable, clustering.clusters, {
+      nliScorer: options.nliScorer,
+    });
+    const entryByKey = new Map(entries.map((e) => [`${e.ref.kind}:${e.ref.id}`, e]));
+    for (const cluster of clustering.clusters) {
+      for (const memberId of cluster.memberIds) {
+        const entry = entryByKey.get(memberId);
+        if (entry) entry.clusterId = cluster.clusterId;
+      }
+    }
+
+    return {
+      entries,
+      ontologyRecords: ontologyEntries.length,
+      skills: skillEntries.length,
+      reviews: reviewEvidence,
+      ontologyDocs,
+      p3Clustering: {
+        clusters: clustering.clusters,
+        contradictions,
+        usedFallback: clustering.usedFallback,
+      },
+    };
+  }
+
   return {
     entries,
     ontologyRecords: ontologyEntries.length,
     skills: skillEntries.length,
     reviews: reviewEvidence,
+    ontologyDocs,
   };
 }
 
@@ -247,6 +409,10 @@ function messageText(row: Record<string, unknown>): string {
   const text = typeof row.text === 'string' ? row.text : '';
   if (text.trim()) return text;
   return typeof row.model_text === 'string' ? row.model_text : '';
+}
+
+export function cognitionScanMessageHash(row: Record<string, unknown>): string {
+  return createHash('sha256').update(JSON.stringify([row.from, row.run_id, messageText(row)])).digest('hex');
 }
 
 /** Freeze the conversations touched since the last successful scan. Reading a
@@ -267,7 +433,13 @@ export async function readCognitionConversationSnapshot(
   } catch (error) {
     return { conversations, skipped, errors: [`conversation_list_unavailable:${(error as Error).message}`] };
   }
-  const ordered = [...rows].sort((a, b) => String(b.updated_at || '').localeCompare(String(a.updated_at || '')));
+  // 增量扫描（存在 lastConversationAt 水位线）按时间升序取批，配合水位线分批前推避免饿死旧对话；
+  // 首次全量回填按最新倒序取最近 limit 条，作为有界冷启动窗口。
+  const ordered = [...rows].sort((a, b) => (
+    sinceMs > 0
+      ? String(a.updated_at || '').localeCompare(String(b.updated_at || ''))
+      : String(b.updated_at || '').localeCompare(String(a.updated_at || ''))
+  ));
   for (const conversation of ordered) {
     const updatedAt = String(conversation.updated_at || '');
     if (sinceMs && (!Number.isFinite(Date.parse(updatedAt)) || Date.parse(updatedAt) <= sinceMs)) continue;
@@ -275,16 +447,21 @@ export async function readCognitionConversationSnapshot(
     const cid = String(conversation.conversation_id || '');
     if (!safeId(cid)) continue;
     let messages: string[] = [];
+    let sourceMessages: CognitionScanMessageWitness[] = [];
     try {
       const layout = conversationLayout(userId, cid, conversation.project_id || null);
+      if (!(await isCognitionSourceEnabled(userId, { kind: 'conversation', id: cid }))) continue;
       const raw = await readJsonl<Record<string, unknown>>(layout.messageFile, 500);
-      messages = raw
-        .filter((row) => {
-          const ts = typeof row.ts === 'string' ? row.ts : '';
-          return !sinceMs || (Number.isFinite(Date.parse(ts)) && Date.parse(ts) > sinceMs);
-        })
-        .map(messageText)
-        .filter((text) => text.trim().length > 0);
+      const candidates = raw.filter((row): row is Record<string, unknown> & { id: string } => {
+        if (row.deleted_at || row.origin_auto_task_id) return false;
+        const ts = typeof row.ts === 'string' ? row.ts : '';
+        return safeId(row.id) && messageText(row).trim().length > 0
+          && (!sinceMs || (Number.isFinite(Date.parse(ts)) && Date.parse(ts) > sinceMs));
+      });
+      const excluded = await learningExcludedMessageIds(userId, cid, candidates);
+      const readable = candidates.filter((row) => !excluded.has(row.id));
+      messages = readable.map(messageText);
+      sourceMessages = readable.map((row) => ({ conversationId: cid, messageId: row.id, contentHash: cognitionScanMessageHash(row) }));
     } catch (error) {
       errors.push(`conversation_unavailable:${cid}:${(error as Error).message}`);
     }
@@ -297,6 +474,7 @@ export async function readCognitionConversationSnapshot(
       title: normalized(conversation.title) || cid,
       updatedAt,
       messages,
+      sourceMessages,
     });
   }
   return { conversations, skipped, errors };

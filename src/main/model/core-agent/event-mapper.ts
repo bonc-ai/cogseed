@@ -161,9 +161,6 @@ export function extractPersistedOutputPath(result: string): { path: string; size
 export function friendlyRetryReason(reason: string): string {
   const r = (reason || '').toLowerCase();
   if (!r) return t('errors.network');
-  if (/tool_call_markup_leaked|malformed_tool_call_markup/.test(r)) {
-    return t('errors.tool_call_markup_leaked');
-  }
   // 5xx gateway/upstream failures first — "504 Gateway Timeout" contains
   // the word "timeout" but is really an upstream problem, not our client.
   if (/\b(502|503|504)\b|bad gateway|service unavailable|gateway timeout/.test(r)) {

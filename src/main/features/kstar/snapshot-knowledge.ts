@@ -4,7 +4,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { safeId } from '../../storage';
 import { readRun } from '../group_chat/run_store';
-import { createOntologyQueryReceiptReader } from '../cognition/ontology/query-receipt';
+import { createOntologyQueryReceiptReader } from '../cognition/ontology-shared/query-receipt';
 import { read as readExecution } from '../execution-records';
 import { readCogSeedTaskByRequestId } from '../cogseed_backend/task-store';
 import { normalizeStoredKstarKnowledge, parseKstarForecastEnvelope } from '../cogseed_runtime/kernel/kstar-forecast';

@@ -1,6 +1,7 @@
 import * as fs from 'node:fs/promises';
+import { isDeepStrictEqual } from 'node:util';
 
-import { appendJsonlAtomic, genId12, invalidateLineCount, nowIso } from '../../storage';
+import { AtomicAppendUncertainError, appendJsonlAtomic, genId12, invalidateLineCount, nowIso } from '../../storage';
 import { createLogger } from '../../logger';
 import { fileEditLock } from '../../util/locks';
 import { logErrorRef } from '../../util/log-redact';
@@ -24,8 +25,6 @@ const COGSEED_TASK_EVENT_TYPES = new Set<string>([
   'task.recoverable',
   'task.archived',
   'artifact',
-  // 与写入端既成事实对齐（见 types.ts CogSeedTaskEventType 注）。
-  'progress',
 ]);
 const log = createLogger('cogseed-backend:event-store');
 
@@ -36,6 +35,8 @@ export interface CogSeedDashboardChange {
   taskId: string;
   sessionId: string;
   occurredAt: string;
+  /** Optional invalidation metadata; never execution authority or a durable cursor. */
+  eventType?: CogSeedTaskEventType;
   /** A task event invalidates each derived operations-center projection. */
   domains: Array<'tasks' | 'sessions' | 'agents' | 'collaboration'>;
 }
@@ -45,7 +46,7 @@ type CogSeedDashboardChangeListener = (change: CogSeedDashboardChange) => void;
 const dashboardChangeListeners = new Map<string, Set<CogSeedDashboardChangeListener>>();
 const dashboardRevisions = new Map<string, number>();
 
-function publishDashboardChange(userId: string, event: CogSeedTaskEvent): void {
+export function publishDashboardChange(userId: string, event: Pick<CogSeedTaskEvent, 'taskId' | 'sessionId' | 'createdAt' | 'type'>): void {
   const revision = (dashboardRevisions.get(userId) ?? 0) + 1;
   dashboardRevisions.set(userId, revision);
   const change: CogSeedDashboardChange = {
@@ -55,6 +56,7 @@ function publishDashboardChange(userId: string, event: CogSeedTaskEvent): void {
     taskId: event.taskId,
     sessionId: event.sessionId,
     occurredAt: event.createdAt,
+    eventType: event.type,
     domains: ['tasks', 'sessions', 'agents', 'collaboration'],
   };
   for (const listener of dashboardChangeListeners.get(userId) ?? []) {
@@ -103,7 +105,7 @@ function validateEvent(taskId: string, value: unknown): CogSeedTaskEvent {
   return row as unknown as CogSeedTaskEvent;
 }
 
-async function readAllEventsUnlocked(userId: string, taskId: string): Promise<CogSeedTaskEvent[]> {
+async function readAllEventsUnlocked(userId: string, taskId: string, readOnly = false): Promise<CogSeedTaskEvent[]> {
   const file = cogseedTaskEventsFile(userId, taskId);
   let bytes: Buffer;
   try { bytes = await fs.readFile(file); }
@@ -113,6 +115,7 @@ async function readAllEventsUnlocked(userId: string, taskId: string): Promise<Co
   }
 
   if (bytes.length > 0 && bytes[bytes.length - 1] !== 0x0a) {
+    if (readOnly) throw new Error('incomplete CogSeed event receipt');
     const lastNewline = bytes.lastIndexOf(0x0a);
     const completeLength = lastNewline + 1;
     const tail = bytes.subarray(completeLength).toString('utf8');
@@ -153,6 +156,16 @@ async function readAllEventsUnlocked(userId: string, taskId: string): Promise<Co
   return events;
 }
 
+/** Owning task callers must not roll back terminal JSON after this: its
+ * event exists or the actual append was attempted. Authority requires a
+ * fresh owning operation to verify the exact durable event. */
+export class CogSeedTaskEventAppendUncertainError extends Error {
+  constructor(readonly originalError: unknown) {
+    super('CogSeed task event append requires original readback recovery');
+    this.name = 'CogSeedTaskEventAppendUncertainError';
+  }
+}
+
 export async function appendCogSeedTaskEvent(
   userId: string,
   taskId: string,
@@ -162,30 +175,70 @@ export async function appendCogSeedTaskEvent(
   /** Optional traceability refs (cid / agent / run) recorded on the event so a
    *  run can be attributed without parsing the session id. */
   refs?: { conversationId?: string; agentId?: string; runId?: string },
+  /** Owning execution proof, rechecked after event/storage lock waits. */
+  authorize?: () => Promise<void>,
 ): Promise<CogSeedTaskEvent> {
   assertCogSeedUserId(userId);
   assertCogSeedTaskId(taskId);
   if (!sessionId.startsWith('cogseed-session-')) throw new Error('invalid CogSeed session id');
   const file = cogseedTaskEventsFile(userId, taskId);
+  let inserted = false;
   const event = await fileEditLock(file).runExclusive(async () => {
-    const prior = await readAllEventsUnlocked(userId, taskId);
-    const event: CogSeedTaskEvent = {
-      schemaVersion: COGSEED_AGENT_BACKEND_SCHEMA_VERSION,
-      eventId: `cogseed-event-${genId12()}`,
-      taskId,
-      sessionId,
-      sequence: prior.length + 1,
-      type,
-      createdAt: nowIso(),
-      ...(refs?.conversationId ? { conversationId: refs.conversationId } : {}),
-      ...(refs?.agentId ? { agentId: refs.agentId } : {}),
-      ...(refs?.runId ? { runId: refs.runId } : {}),
-      payload: validatePayload(payload),
-    };
-    await appendJsonlAtomic(file, event);
-    return event;
+    let durableEventObserved = false;
+    try {
+      await authorize?.();
+      const prior = await readAllEventsUnlocked(userId, taskId);
+      const expected = {
+        taskId, sessionId, type,
+        ...(refs?.conversationId ? { conversationId: refs.conversationId } : {}),
+        ...(refs?.agentId ? { agentId: refs.agentId } : {}),
+        ...(refs?.runId ? { runId: refs.runId } : {}),
+        payload: validatePayload(payload),
+      };
+      const verifyReadback = async (expectedRows: CogSeedTaskEvent[]) => {
+        const readback = await readAllEventsUnlocked(userId, taskId);
+        await authorize?.();
+        if (!isDeepStrictEqual(readback, expectedRows)) throw new Error('CogSeed event append readback conflict');
+      };
+      // Owning terminal projection alone opts in. Never mint a second random
+      // terminal after a durable append whose acknowledgment/readback failed.
+      if (authorize && ['task.completed','task.failed','task.cancelled'].includes(type)) {
+        const terminal = prior.filter(row => ['task.completed','task.failed','task.cancelled'].includes(row.type));
+        if (terminal.length) {
+          const row = terminal[0];
+          if (terminal.length !== 1
+            || !isDeepStrictEqual(row, {schemaVersion:COGSEED_AGENT_BACKEND_SCHEMA_VERSION,
+              eventId:row.eventId,sequence:row.sequence,createdAt:row.createdAt,...expected})
+            || prior.slice(row.sequence).some(later => later.type.startsWith('task.'))) {
+            throw new Error('CogSeed original terminal event conflict');
+          }
+          durableEventObserved = true;
+          await authorize();
+          await verifyReadback(prior);
+          return row;
+        }
+      }
+      const event: CogSeedTaskEvent = {
+        schemaVersion: COGSEED_AGENT_BACKEND_SCHEMA_VERSION,
+        eventId: `cogseed-event-${genId12()}`,
+        sequence: prior.length + 1,
+        createdAt: nowIso(),
+        ...expected,
+      };
+      await authorize?.();
+      await appendJsonlAtomic(file, event, { authorize });
+      durableEventObserved = true;
+      if (authorize) await verifyReadback([...prior,event]);
+      inserted = true;
+      return event;
+    } catch (error) {
+      if (authorize && (durableEventObserved || error instanceof AtomicAppendUncertainError)) {
+        throw new CogSeedTaskEventAppendUncertainError(error);
+      }
+      throw error;
+    }
   });
-  publishDashboardChange(userId, event);
+  if (inserted) publishDashboardChange(userId, event);
   return event;
 }
 
@@ -194,15 +247,40 @@ export async function readCogSeedTaskEvents(
   taskId: string,
   afterSequence = 0,
   limit = 200,
+  /** Read the newest window in one validated store read; ordinary replay
+   * remains oldest-first after the supplied cursor. */
+  options: { latest?: boolean } = {},
 ): Promise<CogSeedTaskEvent[]> {
   assertCogSeedUserId(userId);
   assertCogSeedTaskId(taskId);
   const after = Math.max(0, Math.floor(Number(afterSequence) || 0));
   const max = Math.max(1, Math.min(Math.floor(Number(limit) || 1), 500));
   const file = cogseedTaskEventsFile(userId, taskId);
-  return fileEditLock(file).runExclusive(async () => (
-    (await readAllEventsUnlocked(userId, taskId))
-      .filter((event) => event.sequence > after)
-      .slice(0, max)
-  ));
+  return fileEditLock(file).runExclusive(async () => {
+    const events = (await readAllEventsUnlocked(userId, taskId)).filter(event => event.sequence > after);
+    return options.latest ? events.slice(-max) : events.slice(0, max);
+  });
+}
+
+/** Locate a durable receipt across the whole task stream, not the default
+ * first replay window. The owning caller still validates its exact identity. */
+export async function findCogSeedTaskEvent(
+  userId: string,
+  taskId: string,
+  matches: (event: CogSeedTaskEvent) => boolean,
+  options: { readOnly?: boolean } = {},
+): Promise<CogSeedTaskEvent | undefined> {
+  if (options.readOnly) {
+    assertCogSeedUserId(userId);
+    assertCogSeedTaskId(taskId);
+    const file = cogseedTaskEventsFile(userId, taskId);
+    return fileEditLock(file).runExclusive(async () => (await readAllEventsUnlocked(userId, taskId, true)).find(matches));
+  }
+  let after = 0;
+  for (;;) {
+    const batch = await readCogSeedTaskEvents(userId, taskId, after, 500);
+    const found = batch.find(matches);
+    if (found || batch.length < 500) return found;
+    after = batch[batch.length - 1].sequence;
+  }
 }

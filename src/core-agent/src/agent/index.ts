@@ -1,7 +1,7 @@
 export { AgentRunner } from "./runner.js";
 export { Session } from "./session.js";
 export { PersistentSession } from "./persistent-session.js";
-export type { ToolProtocolRepairReport } from "./persistent-session.js";
+export type { ToolProtocolRepairReport, RetainedToolResult, RetainedToolResultReconciliationReceipt } from "./persistent-session.js";
 export type {
   CompletedWorkEntry,
   CompletedWorkInput,

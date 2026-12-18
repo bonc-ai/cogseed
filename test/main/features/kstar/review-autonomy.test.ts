@@ -56,7 +56,7 @@ describe('kstar review auto-settlement', () => {
     expect(decideReviewSettlement({ needsConfirmation: false, outcome: 'met_expected', deltaR: 0, deltaA: 1, confidence: 0.9 }))
       .toMatchObject({ action: 'confirm', fields: { reviewState: 'confirmed', reviewStatus: 'confirmed', inferenceMethod: 'auto' } });
     expect(decideReviewSettlement({ needsConfirmation: false, outcome: 'unclear', deltaR: 'unknown', deltaA: 'unknown', confidence: 0.3 }))
-      .toMatchObject({ action: 'skip', fields: { reviewState: 'unknown', reviewStatus: 'skipped', outcome: 'unclear' } });
+      .toMatchObject({ action: 'skip', fields: { reviewState: 'unknown', reviewStatus: 'skipped', inferenceMethod: 'auto' } });
     expect(decideReviewSettlement({ needsConfirmation: true, outcome: 'unclear', deltaR: 'unknown', deltaA: 'unknown', confidence: 0.3 }))
       .toEqual({ action: 'pending' });
   });

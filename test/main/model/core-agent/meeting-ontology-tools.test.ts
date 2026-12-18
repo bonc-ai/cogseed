@@ -36,28 +36,31 @@ const RECORD = {
   action_items: [{ id: 'A1', text: '整理接口需求给本体同事', derived_from: ['D1'], source_refs: [] }],
 };
 
-describe('meeting ontology core-agent tools', () => {
-  it('exposes the same tool names and parameters as the Runtime host tools', async () => {
-    const { createMeetingOntologyTools } = await import('../../../../src/main/model/core-agent/meeting-ontology-tools');
+describe('meeting ontology Runtime host tools', () => {
+  function scope() {
+    return { userId: UID, requestId: 'req-1', runtimeSessionId: 'mruntime-1',
+      readOnlyRoots: [workspace], writableRoots: [], workingDir: workspace };
+  }
+
+  it('exposes graph reads and projection only through the declared host parameter contracts', async () => {
     const { getRuntimeToolCatalog } = await import('../../../../src/main/features/cogseed_runtime/kernel/tools/catalog');
-    const core = createMeetingOntologyTools({ userId: UID });
-    for (const tool of core) {
-      const runtime = getRuntimeToolCatalog().find((entry) => entry.name === tool.name);
-      expect(runtime, tool.name).toBeDefined();
-      expect(Object.keys((tool.inputSchema as { properties: object }).properties).sort())
-        .toEqual(Object.keys((runtime!.parameters as { properties: object }).properties).sort());
+    const expected = {
+      ontology_graph_read: ['category', 'domain', 'entity_id', 'include_archived', 'offset', 'query'],
+      ontology_projection_apply: ['record_path'],
+    };
+    for (const [name, keys] of Object.entries(expected)) {
+      const tool = getRuntimeToolCatalog().find(entry => entry.name === name);
+      expect(tool).toMatchObject({ kind: 'host', parameters: { additionalProperties: false } });
+      expect(Object.keys((tool!.parameters as { properties: object }).properties).sort()).toEqual(keys);
     }
   });
 
-  it('projects a record from a visible root and stays idempotent across both execution paths', async () => {
-    const { createMeetingOntologyTools } = await import('../../../../src/main/model/core-agent/meeting-ontology-tools');
+  it('projects a record once across relative and absolute paths, then reads the graph', async () => {
     const { runOntologyHostTool } = await import('../../../../src/main/features/cogseed_backend/ontology-host-adapter');
     const graph = await import('../../../../src/main/features/ontology_graph');
     fs.writeFileSync(path.join(workspace, 'record.json'), JSON.stringify(RECORD), 'utf8');
 
-    const tools = createMeetingOntologyTools({ userId: UID, extraRoots: [workspace] });
-    const apply = tools.find((tool) => tool.name === 'ontology_projection_apply')!;
-    const result = await apply.execute({ record_path: 'record.json' }, { workingDir: workspace } as never);
+    const result = await runOntologyHostTool('ontology_projection_apply', { record_path: 'record.json' }, scope());
     expect(result.isError).toBeFalsy();
     expect(JSON.parse(result.content).entities).toMatchObject({ created: 3 });
 
@@ -67,19 +70,17 @@ describe('meeting ontology core-agent tools', () => {
     expect(JSON.parse(viaRuntime.content).entities).toEqual({ created: 0, updated: 0, unchanged: 3, archived: 0 });
     expect((await graph.readOntologyGraph(UID)).entities).toHaveLength(3);
 
-    const read = tools.find((tool) => tool.name === 'ontology_graph_read')!;
-    const page = JSON.parse((await read.execute({ category: '会议决议' }, { workingDir: workspace } as never)).content);
+    const read = await runOntologyHostTool('ontology_graph_read', { category: '会议决议' }, scope());
+    const page = JSON.parse(read.content);
     expect(page.entities).toEqual([expect.objectContaining({ name: '会议与本体结合先做原型', category: '决策 > 会议决议' })]);
   });
 
   it('rejects record files outside the conversation-visible roots', async () => {
-    const { createMeetingOntologyTools } = await import('../../../../src/main/model/core-agent/meeting-ontology-tools');
+    const { runOntologyHostTool } = await import('../../../../src/main/features/cogseed_backend/ontology-host-adapter');
     const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'cogseed-meeting-ontology-outside-'));
     try {
       fs.writeFileSync(path.join(outside, 'record.json'), JSON.stringify(RECORD), 'utf8');
-      const tools = createMeetingOntologyTools({ userId: UID, extraRoots: [workspace] });
-      const apply = tools.find((tool) => tool.name === 'ontology_projection_apply')!;
-      const result = await apply.execute({ record_path: path.join(outside, 'record.json') }, { workingDir: workspace } as never);
+      const result = await runOntologyHostTool('ontology_projection_apply', { record_path: path.join(outside, 'record.json') }, scope());
       expect(result).toEqual({ content: expect.stringMatching(/^\[E_PATH_OUT_OF_SCOPE\]/), isError: true });
     } finally {
       fs.rmSync(outside, { recursive: true, force: true });

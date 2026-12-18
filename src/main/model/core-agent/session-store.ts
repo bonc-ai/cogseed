@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from 'node:util';
+import { createHash } from 'node:crypto';
 /**
  * Session store — maps a session_id (one per conversation) to a
  * `PersistentSession` backed by a JSONL file under
@@ -32,20 +34,27 @@
 import * as path from 'node:path';
 import * as fs from 'node:fs';
 import * as fsp from 'node:fs/promises';
+import type { RetainedToolResult, ToolInvocationIdentity } from '#core-agent';
 
 import {
   cogseedRuntimeSessionFile,
   cogseedRuntimeSessionToolResultsDir,
   sessionToolResultsDir,
   userLocalSessionFile,
+  userRoot,
 } from '../../paths';
 import {
   cloudSessionFileFor,
   cloudSessionToolResultsDirFor,
 } from '../../util/project-layout';
 import { getActiveUserId } from '../../features/users';
+import { assertSessionActiveAccount, captureSessionAccountGuard, invalidateSessionAccountGuards } from '../../features/session-account';
+import { isPathAllowed } from '../../util/path-sandbox';
 import { createLogger } from '../../logger';
 import { logErrorRef, logPathRef, maskId } from '../../util/log-redact';
+
+// Compatibility exports for session-store clients. The backend imports the owner directly.
+export { assertSessionActiveAccount, captureSessionAccountGuard };
 
 const log = createLogger('model');
 
@@ -146,43 +155,140 @@ export function toolResultsDirForSession(userId: string, sessionId: string): str
     : cloudSessionToolResultsDirFor(userId, sessionId);
 }
 
-/**
- * Lazy cache of loaded `PersistentSession` instances keyed by session_id.
- * Two concurrent calls with the same session_id get the same instance so
- * the in-memory history stays consistent — the per-session Mutex in
- * `util/locks.sessionLock` serializes them upstream anyway.
- */
+/** Only canonical, single-segment ids may cross the strict session boundary. */
+function strictSessionPath(userId: string, sessionId: string): string {
+  for (const value of [userId, sessionId]) {
+    if (typeof value !== 'string' || !value || value === '.' || value === '..'
+      || /[\\/\x00-\x1f]/.test(value)) throw new Error('invalid strict session path identity');
+  }
+  const file = resolveSessionPath(userId, sessionId);
+  if (!isPathAllowed(file, [userRoot(userId)])) throw new Error('session path exceeds captured user ceiling');
+  return file;
+}
+
+function assertStrictSessionSidecar(userId: string, file: string): void {
+  if (!isPathAllowed(`${file}.context.json`, [userRoot(userId)])) throw new Error('session context path exceeds captured user ceiling');
+}
+
+export type StoredToolInvocation = Readonly<Required<ToolInvocationIdentity>>;
+
+/** Strict READ-ONLY proof of one durable tagged SDK call. Does not construct a
+ * session, consult a trimmed cache, infer turns from context, or run orphan
+ * repair. A missing/swallowed SDK append therefore fails before bound wire I/O.
+ * Repeated provider ids in other explicitly tagged turns remain distinct. */
+export function verifyStoredToolInvocation(userId: string, invocation: StoredToolInvocation): void {
+  assertSessionActiveAccount(userId);
+  if (!invocation || Object.keys(invocation).some(key => !['sessionId', 'toolUseId', 'toolName', 'turnId'].includes(key))
+    || typeof invocation.toolUseId !== 'string' || !invocation.toolUseId.trim()
+    || typeof invocation.toolName !== 'string' || !invocation.toolName.trim()
+    || !Number.isSafeInteger(invocation.turnId) || invocation.turnId <= 0) {
+    throw new Error('invalid stored tool invocation');
+  }
+  const file = strictSessionPath(userId, invocation.sessionId);
+  const lines = fs.readFileSync(file, 'utf8').split('\n');
+  let matches = 0;
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    const row = JSON.parse(line);
+    if (!row || !['user', 'assistant', 'system'].includes(row.role) || !Array.isArray(row.content)
+      || (row.turnId !== undefined && (!Number.isSafeInteger(row.turnId) || row.turnId <= 0))) {
+      throw new Error('invalid durable session row');
+    }
+    const calls = row.content.filter((block: unknown) => block && typeof block === 'object'
+      && (block as { type?: unknown }).type === 'tool_use');
+    for (const call of calls) {
+      if (call.id !== invocation.toolUseId) continue;
+      if (row.role !== 'assistant' || row.turnId === undefined) throw new Error('untagged or invalid persisted tool_use');
+      if (row.turnId !== invocation.turnId) continue;
+      const ids = calls.map((c: { id?: unknown }) => c.id);
+      if (ids.some((id: unknown) => typeof id !== 'string' || !id) || new Set(ids).size !== ids.length) {
+        throw new Error('ambiguous persisted tool_use cluster');
+      }
+      if (call.name !== invocation.toolName || !call.input || typeof call.input !== 'object' || Array.isArray(call.input)) {
+        throw new Error('persisted tool_use name or shape mismatch');
+      }
+      matches++;
+    }
+  }
+  if (matches !== 1) throw new Error('requires one unique durable tagged tool_use');
+  assertSessionActiveAccount(userId);
+}
+
+/** Host has already validated its account/run/execution/attempt and canonical
+ * result. Strict reconciliation is uncached initial-load ONLY. Caller continues
+ * to own the existing sessionLock; this API never evicts or acquires a writer. */
+export interface SessionInitialLoadOptions {
+  userId: string;
+  retainedToolResults: readonly RetainedToolResult[];
+  /** HOST semantic proof after all initialization awaits; no model-owned policy. */
+  authorizeInitialLoad?: () => Promise<() => void>;
+}
+
 type PersistentSessionCtor = typeof import('#core-agent').PersistentSession;
 type PersistentSessionInstance = InstanceType<PersistentSessionCtor>;
-
-const cache = new Map<string, PersistentSessionInstance>();
-
+const cache = new Map<string, { userId: string; session: PersistentSessionInstance }>();
+const loading = new Map<string, { userId: string; promise: Promise<PersistentSessionInstance> }>();
 let _ctorPromise: Promise<PersistentSessionCtor> | null = null;
 async function getCtor(): Promise<PersistentSessionCtor> {
-  if (!_ctorPromise) {
-    _ctorPromise = import('#core-agent').then((m) => m.PersistentSession);
-  }
+  if (!_ctorPromise) _ctorPromise = import('#core-agent').then((m) => m.PersistentSession);
   return _ctorPromise;
 }
 
-/**
- * Load (or reuse a cached) PersistentSession for a session id. The
- * constructor transparently reads any prior jsonl lines into memory.
- */
-export async function getSession(sessionId: string): Promise<PersistentSessionInstance> {
-  const cached = cache.get(sessionId);
-  if (cached) return cached;
-
+export async function getSession(sessionId: string, options?: SessionInitialLoadOptions): Promise<PersistentSessionInstance> {
   const userId = getActiveUserId();
-  const file = resolveSessionPath(userId, sessionId);
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-
-  const Ctor = await getCtor();
-  const session = new Ctor({
-    sessionFile: file,
-  });
-  cache.set(sessionId, session);
-  return session;
+  const account = captureSessionAccountGuard(userId);
+  let retainedToolResults: readonly RetainedToolResult[] | undefined;
+  let authorizeInitialLoad: SessionInitialLoadOptions['authorizeInitialLoad'];
+  if (options !== undefined) {
+    if (!options || Object.keys(options).some(key => !['userId', 'retainedToolResults', 'authorizeInitialLoad'].includes(key))
+      || typeof options.userId !== 'string' || !options.userId || !Array.isArray(options.retainedToolResults)
+      || (options.authorizeInitialLoad !== undefined && typeof options.authorizeInitialLoad !== 'function')) {
+      throw new Error('invalid retained session initial-load options');
+    }
+    assertSessionActiveAccount(options.userId);
+    retainedToolResults = structuredClone(options.retainedToolResults);
+    authorizeInitialLoad = options.authorizeInitialLoad;
+  }
+  const file = options !== undefined ? strictSessionPath(userId, sessionId) : resolveSessionPath(userId, sessionId);
+  const cached = cache.get(sessionId);
+  const pending = loading.get(sessionId);
+  if (options !== undefined && (cached || pending)) throw new Error('retained session already cached or loading');
+  if (cached) {
+    if (cached.userId !== userId) throw new Error('cached session account mismatch');
+    return cached.session;
+  }
+  if (pending) {
+    if (pending.userId !== userId) throw new Error('loading session account mismatch');
+    return pending.promise;
+  }
+  const promise = (async () => {
+    const Ctor = await getCtor();
+    account();
+    // This getSession owns its pending entry. HOST proof reads durable inputs;
+    // it must not reuse the external cached/loading admission guard here.
+    const fence = authorizeInitialLoad ? await authorizeInitialLoad() : undefined;
+    if (authorizeInitialLoad && typeof fence !== 'function') throw new Error('initial-load authority must return a synchronous fence');
+    if (authorizeInitialLoad) {
+      account();
+    }
+    if (options !== undefined) {
+      strictSessionPath(userId, sessionId);
+      assertStrictSessionSidecar(userId, file);
+    }
+    // Strict missing files must fail without creating a transcript or directory.
+    if (options === undefined) fs.mkdirSync(path.dirname(file), { recursive: true });
+    // Final synchronous input/account fence: no await before construction,
+    // whose reconciliation may write both transcript and context sidecar.
+    fence?.();
+    const session = new Ctor({ sessionFile: file,
+      ...(retainedToolResults !== undefined ? { retainedToolResults } : {}),
+    });
+    cache.set(sessionId, { userId, session }); // Constructor errors never enter cache.
+    return session;
+  })();
+  loading.set(sessionId, { userId, promise });
+  try { return await promise; }
+  finally { if (loading.get(sessionId)?.promise === promise) loading.delete(sessionId); }
 }
 
 export interface SessionMessageRecord {
@@ -378,10 +484,128 @@ export function deleteSessionFileForUser(userId: string, sessionId: string): voi
 
 /** Flush all cached sessions — called by `features/users.activateUser()` on uid switch. */
 export function _evictAll(): void {
+  invalidateSessionAccountGuards();
   cache.clear();
 }
 
 /** For diagnostics / tests. */
 export function _cacheSize(): number {
   return cache.size;
+}
+
+/** Read the exact original declaration cluster before initial strict loading.
+ * Every sibling needs an existing or host-retained result. Unsupported pending
+ * calls and results outside the original cluster fail closed. */
+export function readStoredToolCluster(userId: string, target: StoredToolInvocation,
+  retained: readonly RetainedToolResult[]): RetainedToolResult[] {
+  verifyStoredToolInvocation(userId, target);
+  const rows = fs.readFileSync(strictSessionPath(userId,target.sessionId),'utf8').split('\n').filter(l => l.trim()).map(l => JSON.parse(l));
+  const clusters = rows.flatMap((row,i) => row.role === 'assistant' && row.turnId === target.turnId
+    ? [{ index:i,calls:row.content.filter((b: any) => b.type === 'tool_use') }] : []);
+  const result: RetainedToolResult[] = [];
+  for (const cluster of clusters) {
+    const index = cluster.index;
+    let end = index+1;
+    while (end < rows.length && rows[end].role === 'user' && rows[end].content.length
+      && rows[end].content.every((b: any) => b.type === 'tool_result' || b.type === 'image')) end++;
+    for (const call of cluster.calls) {
+    verifyStoredToolInvocation(userId,{ sessionId:target.sessionId,turnId:target.turnId,toolUseId:call.id,toolName:call.name });
+    const supplied = retained.filter(r => r.toolUseId === call.id && r.toolName === call.name && r.turnId === target.turnId);
+    if (supplied.length > 1) throw new Error('ambiguous retained cluster result');
+    const found: any[] = [];
+    rows.forEach((row, i) => { if (row.turnId !== undefined && row.turnId !== target.turnId) return;
+      for (const b of row.content) if (b.type === 'tool_result' && b.toolUseId === call.id) {
+        if (row.role !== 'user' || i <= index || i >= end || row.turnId !== undefined && row.turnId !== target.turnId) throw new Error('result outside original cluster');
+        found.push(b);
+      }
+    });
+    if (found.length > 1) throw new Error('ambiguous existing cluster result');
+    const old = found[0];
+    if (old && (typeof old.content !== 'string' || Object.keys(old).some(k => !['type','toolUseId','content','isError','execution'].includes(k)))) throw new Error('invalid canonical cluster result');
+    const canonical = old ? { content:old.content,...(old.isError !== undefined ? { isError:old.isError } : {}),...(old.execution !== undefined ? { execution:old.execution } : {}) } : undefined;
+    if (canonical && supplied.length && !isDeepStrictEqual(canonical,supplied[0].result)) throw new Error('existing cluster result conflict');
+    if (!canonical && !supplied.length) throw new Error('pending sibling in original cluster');
+    result.push({ toolUseId:call.id,toolName:call.name,turnId:target.turnId,result:structuredClone(canonical || supplied[0].result) });
+  }
+  }
+  assertSessionActiveAccount(userId); return result;
+}
+
+/** Read-only guard for host admission. Strict getSession repeats this under
+ * caller's sessionLock; this never evicts a live/cached/default-healed session. */
+export function assertSessionInitialLoadAvailable(userId: string, sessionId: string): void {
+  assertSessionActiveAccount(userId); strictSessionPath(userId,sessionId);
+  if (cache.has(sessionId) || loading.has(sessionId)) throw new Error('retained session already cached or loading');
+}
+
+/** Generic raw durable evidence ONLY. Unlike readStoredToolCluster this reports
+ * each exact assistant declaration separately, including unresolved later rows.
+ * Never constructs/loads/heals a session or consults its cache. Host business
+ * authorization and readiness remain outside this model-layer seam. */
+export interface StoredSessionFrontier {
+  transcriptSha256: string;
+  contextSha256: string;
+  activeTurnId?: number;
+  completedTurnIds: number[];
+  latestAssistantIndex: number;
+  assistants: Array<{ messageIndex: number; turnId: number; sha256: string;
+    calls: Array<{ toolUseId: string; toolName: string; input: Record<string, unknown>; result?: RetainedToolResult['result'] }> }>;
+}
+export function readStoredSessionFrontier(userId: string, sessionId: string): StoredSessionFrontier {
+  const account = captureSessionAccountGuard(userId);
+  const file = strictSessionPath(userId,sessionId); assertStrictSessionSidecar(userId,file);
+  const raw = fs.readFileSync(file,'utf8'), contextRaw = fs.readFileSync(`${file}.context.json`,'utf8');
+  const hash = (v: string) => createHash('sha256').update(v).digest('hex');
+  const stable = (v: any): any => Array.isArray(v) ? v.map(stable) : v && typeof v === 'object'
+    ? Object.fromEntries(Object.keys(v).sort().filter(k=>v[k]!==undefined).map(k=>[k,stable(v[k])])) : v;
+  const rows: any[] = raw.split('\n').filter(l=>l.trim()).map(l=>JSON.parse(l));
+  if (!rows.length || rows.some(r=>!r || !['user','assistant','system'].includes(r.role) || !Array.isArray(r.content)
+    || r.content.some((b:any)=>!b || typeof b!=='object' || typeof b.type!=='string')
+    || r.turnId!==undefined && (!Number.isSafeInteger(r.turnId)||r.turnId<=0))) throw new Error('invalid durable frontier rows');
+  let context = JSON.parse(contextRaw);
+  const commit = context?.retainedToolResultCommit;
+  if (commit) {
+    if (commit.version!==1 || !commit.before || !commit.after) throw new Error('invalid frontier context binding');
+    const selected = [commit.after,commit.before].find(c=>c.transcriptSha256===hash(raw));
+    if (!selected) throw new Error('frontier context transcript conflict'); context=selected.context;
+  }
+  if (!context || context.version!==1 || !Number.isSafeInteger(context.nextTurnId) || context.nextTurnId<=0
+    || !Array.isArray(context.completedTurns)) throw new Error('invalid durable frontier context');
+  const anchor = (t:any,completed:boolean) => t && Number.isSafeInteger(t.id) && t.id>0
+    && Number.isSafeInteger(t.startIndex) && Number.isSafeInteger(t.userMessageIndex)
+    && t.startIndex===t.userMessageIndex && rows[t.startIndex]?.role==='user' && rows[t.startIndex].turnId===t.id
+    && (!completed || Number.isSafeInteger(t.endIndex) && t.endIndex>=t.startIndex && t.endIndex<rows.length);
+  if (context.activeTurn && !anchor(context.activeTurn,false) || context.completedTurns.some((t:any)=>!anchor(t,true))) throw new Error('invalid frontier turn anchor');
+  const turns = [...context.completedTurns,...(context.activeTurn?[context.activeTurn]:[])];
+  if (new Set(turns.map(t=>t.id)).size!==turns.length || turns.some(t=>t.id>=context.nextTurnId)
+    || context.activeTurn && rows.slice(context.activeTurn.startIndex).some(r=>r.turnId!==context.activeTurn.id)) throw new Error('durable frontier turn conflict');
+  const assistants: StoredSessionFrontier['assistants'] = [];
+  const usedResults = new Set<object>();
+  for (const [index,row] of rows.entries()) {
+    if (row.role!=='assistant') continue;
+    if (!Number.isSafeInteger(row.turnId) || row.turnId<=0) throw new Error('untagged durable assistant frontier');
+    const declared=row.content.filter((b:any)=>b.type==='tool_use');
+    if (declared.some((c:any)=>typeof c.id!=='string'||!c.id||typeof c.name!=='string'||!c.name||!c.input||typeof c.input!=='object'||Array.isArray(c.input))
+      || new Set(declared.map((c:any)=>c.id)).size!==declared.length) throw new Error('ambiguous frontier cluster');
+    let end=index+1;
+    while(end<rows.length && rows[end].role==='user' && rows[end].content.length && rows[end].content.every((b:any)=>['tool_result','image'].includes(b.type))) end++;
+    const calls: StoredSessionFrontier['assistants'][number]['calls'] = declared.map((c:any)=>{
+      const found:any[]=[];
+      rows.forEach((r,i)=>{for(const b of r.content) if(b.type==='tool_result' && b.toolUseId===c.id && (r.turnId===undefined||r.turnId===row.turnId)) {
+        if(r.role!=='user'||i<=index||i>=end) throw new Error('result outside exact frontier cluster'); found.push(b); usedResults.add(b);
+      }});
+      if(found.length>1)throw new Error('duplicate durable frontier result');
+      const old=found[0];
+      if(old && (typeof old.content!=='string'||Object.keys(old).some(k=>!['type','toolUseId','content','isError','execution'].includes(k))
+        || old.isError!==undefined && typeof old.isError!=='boolean')) throw new Error('invalid canonical frontier result');
+      return {toolUseId:c.id,toolName:c.name,input:c.input,...(old?{result:{content:old.content,...(old.isError!==undefined?{isError:old.isError}:{}),...(old.execution!==undefined?{execution:old.execution}:{})}}:{})};
+    });
+    assistants.push({messageIndex:index,turnId:row.turnId,sha256:hash(JSON.stringify(stable(row))),calls});
+  }
+  if(rows.some(r=>r.content.some((b:any)=>b.type==='tool_result'&&!usedResults.has(b))))throw new Error('unmatched durable frontier result');
+  const identities=assistants.flatMap(a=>a.calls.map(c=>JSON.stringify([a.turnId,c.toolUseId])));
+  if(new Set(identities).size!==identities.length)throw new Error('ambiguous durable frontier invocation');
+  account();
+  return structuredClone({transcriptSha256:hash(raw),contextSha256:hash(contextRaw),activeTurnId:context.activeTurn?.id,
+    completedTurnIds:context.completedTurns.map((t:any)=>t.id),latestAssistantIndex:assistants.at(-1)?.messageIndex??-1,assistants});
 }

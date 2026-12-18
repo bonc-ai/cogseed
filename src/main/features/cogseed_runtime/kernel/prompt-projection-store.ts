@@ -249,6 +249,10 @@ export async function preparePriorTranscript(
     || !visiblePriorRecord(request, rawRecords[s.rawIndex], scopeHash, true)).map(s => s.rawIndex));
   for (let rawIndex = 0; rawIndex < rawRecords.length; rawIndex += 1) {
     const row = rawRecords[rawIndex];
+    if (request.serviceExecution && row.request_id !== request.requestId) {
+      reasons.add('scope_changed'); omittedByReason.scope_changed++; omittedRawIndices.push(rawIndex);
+      continue;
+    }
     if (row.projection_control || (!includeCurrent && row.request_id === request.requestId) || (row.role === 'system' && !isRuntimePromptControl(row.control))) continue;
     const valid = validPromptBlock(row, scopeHash, rawIndex);
     const dependencies = valid ? row.prompt_block!.sourceRecordIds : null;

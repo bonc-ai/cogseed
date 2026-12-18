@@ -41,8 +41,7 @@
 // to break.
 
 import { describe, it, expect } from 'vitest';
-// eslint-disable-next-line @typescript-eslint/no-var-requires
-const strip = require('../../src/renderer/modules/strip-structural-blocks.js');
+import * as strip from '../../src/renderer-next/src/components/structuralBlocks';
 const {
   _splitMarkdownProseCode,
   _findOuterTagRanges,
@@ -58,22 +57,7 @@ const {
   _simplifyKnownSkillFollowPhrasesForDisplay,
   _normalizeKnownSkillRefsForDisplay,
   _collapseRepeatedStructuralPlaceholders,
-} = strip as {
-  _splitMarkdownProseCode: (text: string) => Array<{ kind: 'prose' | 'code'; text: string; xmlFence?: boolean }>;
-  _findOuterTagRanges: (text: string, tagName: string) => Array<[number, number]>;
-  _stripOuterTagBlocks: (text: string, tagName: string) => string;
-  _replaceOuterTagBlocks: (buf: string, tagName: string, placeholder: string) => string;
-  _findOuterAgentRanges: (text: string) => Array<[number, number]>;
-  _stripSurvivingAgentBlocks: (text: string) => string;
-  _replaceOuterAgentBlocks: (buf: string, placeholder: string) => string;
-  _stripSkillCreateContainer: (buf: string, fallbackPlaceholder: string) => string;
-  _stripSurvivingStructuralBlocks: (text: string) => string;
-  _stripUserStructuralBlocksForDisplay: (text: string) => string;
-  _replaceKnownSkillIdsForDisplay: (text: string, skills: Array<{ id: string; name?: string }>) => string;
-  _simplifyKnownSkillFollowPhrasesForDisplay: (text: string, skills: Array<{ id: string; name?: string }>) => string;
-  _normalizeKnownSkillRefsForDisplay: (text: string, skills: Array<{ id: string; name?: string }>) => string;
-  _collapseRepeatedStructuralPlaceholders: (buf: string, placeholder: string) => string;
-};
+} = strip;
 
 const PH = '⟨PLACEHOLDER⟩';
 
@@ -470,6 +454,16 @@ describe('user message display stripping', () => {
     expect(_stripUserStructuralBlocksForDisplay(buf)).toBe(buf);
   });
 
+  it('formats generated field labels while keeping ordinary messages and answer punctuation intact', () => {
+    const summary = '- 明天做什么？：整理反馈：按项目分组\n- 工时：8\n- Next step?：Review';
+    const tag = '<agent-input-submission form_id="abc12345" agent_id="reporter">\n{"hours":8}\n</agent-input-submission>';
+    expect(_stripUserStructuralBlocksForDisplay('@日报助手\n' + summary + '\n\n' + tag))
+      .toBe('明天做什么？\n整理反馈：按项目分组\n工时：8\nNext step?\nReview');
+    expect(_stripUserStructuralBlocksForDisplay(summary)).toBe(summary);
+    const example = '@日报助手\n' + summary + '\n`<agent-input-submission>`';
+    expect(_stripUserStructuralBlocksForDisplay(example)).toBe(example);
+  });
+
   it('strips the routing @mention only for real form submission replays', () => {
     const buf = [
       '@Research Agent',
@@ -756,7 +750,7 @@ describe('_stripSurvivingStructuralBlocks (final-time safety strip)', () => {
 });
 
 // --- Custom-fence blocks: `<<<skill-file path=X ... >>>` ----------------
-// Different delimiter family from XML tags above (see strip-structural-blocks.js
+// Different delimiter family from XML tags above (see structuralBlocks.ts
 // header). The skill-file block wraps **arbitrary file content** that may
 // contain naked `<` / `>` chars (Python, TypeScript, HTML, JSX, configs);
 // using XML tags would force the LLM to escape — instead the LLM-side
@@ -767,20 +761,14 @@ describe('_stripSurvivingStructuralBlocks (final-time safety strip)', () => {
 // survives, while a real block (containing arbitrary file content with
 // naked backticks / fences inside) is stripped/replaced atomically.
 
-const skill = require('../../src/renderer/modules/strip-structural-blocks.js');
+
 const {
   _findOuterSkillFileRanges,
   _stripOuterSkillFileBlocks,
   _replaceOuterSkillFileBlocks,
   _extractSkillFilePath,
   _replaceUnclosedDashboardBlocks,
-} = skill as {
-  _findOuterSkillFileRanges: (text: string) => Array<[number, number]>;
-  _stripOuterSkillFileBlocks: (text: string) => string;
-  _replaceOuterSkillFileBlocks: (buf: string, makePlaceholder: (path: string) => string) => string;
-  _extractSkillFilePath: (blockText: string) => string;
-  _replaceUnclosedDashboardBlocks: (buf: string, placeholder: string) => string;
-};
+} = strip;
 
 const SKILL_PH = (path: string) => `⟨SKILL:${path || '?'}⟩`;
 

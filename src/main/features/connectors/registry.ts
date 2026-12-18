@@ -269,8 +269,9 @@ function _rt(grant: ConnectorInstance['oauth_grant']): string {
   return crypto.createHash('sha256').update(t).digest('hex').slice(0, 12);
 }
 
-export async function upsert(uid: string, inst: ConnectorInstance): Promise<void> {
+export async function upsert(uid: string, inst: ConnectorInstance, signal?: AbortSignal): Promise<void> {
   await _writeMutex.runExclusive(async () => {
+    signal?.throwIfAborted();
     const cur = _readSync(uid);
     const before = cur.connections[inst.id];
     log.info('registry.upsert', {

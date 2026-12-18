@@ -487,9 +487,9 @@ describe('first-version renderer components', () => {
   });
 });
 
-describe('component gallery integration contract', () => {
+describe('shared component integration contract', () => {
   const index = read('src/renderer/index.html');
-  const gallery = read('src/renderer/component-gallery.html');
+
   const css = read('src/renderer/ui-components.css');
   const rendererCss = read('src/renderer/style.css');
   const workspaceCss = read('src/renderer/workspace.css');
@@ -501,29 +501,6 @@ const modal = read('src/renderer/modules/ui-modal.js');
   it('loads tokens before legacy styles and shared component CSS after them', () => {
     expect(index.indexOf('./tokens.css')).toBeLessThan(index.indexOf('./style.css'));
     expect(index.indexOf('./ui-components.css')).toBeGreaterThan(index.indexOf('./style.css'));
-  });
-
-  it('renders the gallery from the same production component files', () => {
-    for (const asset of [
-      './tokens.css',
-      './ui-components.css',
-      './shell-navigation.css',
-      './modules/ui-button.js',
-      './modules/ui-card.js',
-      './modules/ui-drawer.js',
-      './modules/ui-user-menu.js',
-      './modules/ui-sidebar-tools.js',
-      './modules/ui-segmented-control.js',
-      './modules/ui-tabs.js',
-      './modules/ui-status.js',
-      './modules/ui-structure.js',
-      './modules/ui-form.js',
-      './modules/ui-empty.js',
-      './modules/ui-page-header.js',
-      './modules/ui-modal.js',
-    ]) {
-      expect(gallery).toContain(asset);
-    }
   });
 
   it('maps the open-source design system into production tokens and shared chrome', () => {
@@ -551,24 +528,6 @@ const modal = read('src/renderer/modules/ui-modal.js');
     expect(css).toContain('border-radius: var(--radius-dialog);');
   });
 
-  it('documents the production mapping instead of the retired spike contract', () => {
-    const galleryCss = read('src/renderer/component-gallery.css');
-
-    expect(gallery).toContain('OPEN SOURCE DESIGN SYSTEM / PRODUCTION MAPPING');
-    expect(gallery).toContain('4 个角色 × 3 个尺寸 × 6 个可核对状态');
-    expect(gallery).toContain('id="segmented-controls"');
-    expect(gallery).toContain('原生按钮、Tab 访问和 aria-pressed');
-    expect(gallery).toContain('正文基线 15px');
-    expect(gallery).toContain('4/7/8/9/11/12/14/∞');
-    expect(gallery).not.toContain('首版范围');
-    expect(gallery).not.toContain('UX Quality Spike');
-    expect(galleryCss).toContain('grid-template-columns: var(--layout-sidebar-width) minmax(0, 1fr);');
-    expect(galleryCss).toContain('.gallery-radius-scale .rw { border-radius: var(--radius-window); }');
-    expect(gallery).toContain('id="search-selection-components"');
-    expect(gallery).toContain('id="composer"');
-    expect(gallery).toContain('18 / 18 已定义');
-  });
-
   it('integrates the open-source shell into real high-frequency pages', () => {
     expect(rendererCss).toContain('font-family: var(--font-sans);');
     expect(rendererCss).toContain('min-height: var(--control-height);');
@@ -586,44 +545,26 @@ const modal = read('src/renderer/modules/ui-modal.js');
     expect(workspaceCss).toContain('border-radius: var(--radius-card); background: var(--ws-surface);');
     expect(workspaceCss).toContain('max-width: var(--layout-card-grid-width);');
     expect(recallCss).toContain('background: var(--surface-app);');
-    expect(recallCss).toContain('border-bottom-color: var(--color-ink);');
+    expect(read('src/renderer/cognition-assets.css')).toContain('.ca-tab.is-on { border-bottom-color: var(--ca-green); }');
     expect(recallCss).toContain('max-width: var(--layout-card-grid-width);');
-    expect(rendererCss).toContain('flex: 0 0 var(--info-panel-width, var(--layout-info-panel-width));');
+    expect(rendererCss).toContain('flex: 0 0 var(--layout-info-panel-width);');
+    expect(rendererCss).not.toMatch(/\.(?:sidebar|conversation-info)-resize-handle/);
+    expect(read('src/renderer/index.html')).not.toMatch(/(?:sidebar|conversation-info)-resize-handle|info-panel-resize\.js/);
     expect(rendererCss).toContain('calc((100% - var(--layout-thread-width)) / 2)');
     expect(rendererCss).toContain('#panel-conversation .chat-message.user > .chat-bubble');
   });
 
-  it('lets PageHeader own every gallery action appearance', () => {
-    const galleryScript = read('src/renderer/component-gallery.js');
-    const pageHeaderCases = galleryScript.slice(
-      galleryScript.indexOf('function renderPageHeaders'),
-      galleryScript.indexOf('function renderTabs'),
-    );
-    const automationHeader = galleryScript.slice(
-      galleryScript.indexOf("byId('automation-preview').innerHTML = uiPageHeader"),
-      galleryScript.indexOf('hydrateUiIcons', galleryScript.indexOf("byId('automation-preview').innerHTML = uiPageHeader")),
-    );
-
-    expect(pageHeaderCases).not.toContain('role:');
-    expect(pageHeaderCases).not.toContain('size:');
-    expect(automationHeader).not.toContain('role:');
-    expect(automationHeader).not.toContain('size:');
-  });
-
   it('reuses the existing AiSelect behavior instead of adding a second custom dropdown', () => {
-    const galleryScript = read('src/renderer/component-gallery.js');
+
     const formModule = read('src/renderer/modules/ui-form.js');
-    expect(gallery).toContain('./modules/utils.js');
+
     expect(formModule).toContain('root._aiSelectMount(');
     expect(formModule).toContain("`${host.id}-selected-value`");
     expect(formModule).toContain("[config.labelId, valueLabel && valueLabel.id]");
-    expect(galleryScript).toContain('hydrateUiFormSelects(');
-    expect(galleryScript).not.toContain('<select');
-    expect(gallery).toContain('id="form-controls"');
+
     expect(css).toContain('.form-input');
     expect(css).toContain('.ai-select-trigger');
-    expect(galleryScript).toContain('searchable: true');
-    expect(galleryScript).toContain('uiDateRangePicker({');
+
     expect(css).toContain('.ai-select-search-input');
     expect(css).toContain('.date-range-picker');
   });

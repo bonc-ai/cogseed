@@ -5,17 +5,20 @@
  * 延续当前任务」，需要开/关任务时调用本工具，宿主经 executeKstarControl
  * 执行（代码闸全保留），结果作为工具回执进入同一回合的上下文。
  */
+import type { TaskReviewReason } from '../../../shared/task-review';
 import type { AgentTool, ToolResult } from '#core-agent';
 import { executeKstarControl } from '../kstar/control-service';
 import { readContextProjection } from '../recall/context-projection';
-import { readTaskRuleDigest } from '../cognition/ontology/task-rule-digest';
-import { readConversationTaskState, recordKstarRoutingDecision } from '../kstar/requirement-store';
+import { readTaskRuleDigest } from '../cognition/ontology-md/task-rule-digest';
+import { readConversationTaskState, readKstarRequirement, recordKstarRoutingDecision } from '../kstar/requirement-store';
 import { readKstarTaskLifecycle } from '../kstar/lifecycle-adapter';
 import { readKnowledgeRecord } from '../cognition/knowledge-service';
 import { listActionSnapshots } from '../kstar/action-snapshot';
 import { groupRunSessionId } from '../kstar/episode-builder';
 import type { KstarEvidenceItem, KstarForecastCheck, KstarForecastCheckItem } from '../kstar/requirement-types';
 import { findConversationMessageById } from '../recall/conversation-message-lookup';
+import { sessionLock } from '../../util/locks';
+import { hasMissingOutputValue } from '../produced_files';
 import { safeId } from '../../storage';
 
 /** Host-owned actor execution and its ordered real source members. Model
@@ -52,6 +55,9 @@ export interface KstarTaskToolInput {
   executeControl?: typeof executeKstarControl;
   /** 回合开始时是否已有未结任务；由 bus 读取生命周期后传入。 */
   taskOpen?: boolean;
+  /** Host-only checks. The model cannot attest to its own deliverables. */
+  hasIncompleteOutputs?: () => boolean | Promise<boolean | 'unverified_output' | 'incomplete_output'>;
+  onReviewRequired?: (reason: TaskReviewReason) => void | Promise<void>;
 }
 
 function alreadyClosedResult(): ToolResult {
@@ -133,7 +139,7 @@ function classifyEvidenceItem(text: string): KstarEvidenceItem {
 }
 
 /** 行动前预测冻在 run 级快照里；收口要求模型逐条回显验收信号。 */
-async function forecastSignals(uid: string, runId?: string, actor?: { cid: string; actorId: string }): Promise<{ signals: string[]; ids: string[] }> {
+async function forecastSignals(uid: string, runId?: string, actor?: { cid: string; actorId: string; turnId: string }): Promise<{ signals: string[]; ids: string[]; ownershipUnverified?: true }> {
   if (!runId) return { signals: [], ids: [] };
   try {
     const all = await listActionSnapshots(uid, groupRunSessionId(runId));
@@ -142,13 +148,20 @@ async function forecastSignals(uid: string, runId?: string, actor?: { cid: strin
       const ownRequestId = `${actor.cid}:${runId}:${actor.actorId}`;
       const legacyRequestId = `${actor.cid}:${runId}`;
       const own = all.filter((row) => row.instance && row.instance.requestId === ownRequestId);
-      snapshots = own.length ? own : all.filter((row) => row.instance && row.instance.requestId === legacyRequestId);
+      // Legacy run-wide request ids were written by the Commander path.
+      // They are usable only with its exact host-owned actor turn, never by
+      // another actor or from a legacy row lacking that turn proof.
+      const legacy = actor.actorId === 'commander' && actor.turnId
+        ? all.filter(row => row.instance?.requestId === legacyRequestId && row.knowledgePin?.turnId === actor.turnId)
+        : [];
+      snapshots = own.length ? own : legacy;
+      if (!snapshots.length && all.length) return { signals: [], ids: [], ownershipUnverified: true };
     }
     const signals = [...new Set(snapshots.flatMap((snapshot) => snapshot.rHat.acceptanceSignals))].filter(Boolean);
     const summaries = [...new Set(snapshots.map((snapshot) => snapshot.rHat.summary).filter(Boolean))];
     return { signals: (signals.length ? signals : summaries).slice(0, 24), ids: snapshots.map((snapshot) => snapshot.id) };
   } catch {
-    return { signals: [], ids: [] };
+    return { signals: [], ids: [], ownershipUnverified: true };
   }
 }
 
@@ -261,6 +274,12 @@ export function buildKstarTaskTool(input: KstarTaskToolInput): AgentTool {
   const runControl = input.executeControl ?? executeKstarControl;
   // Capture scope, not source authority: the host source is resolved afresh
   // before any state read, supersede, control mutation or routing audit.
+  const projectedReviews = new Set<string>();
+  async function projectReview(requirementId: string, reason: TaskReviewReason) {
+    if (!input.onReviewRequired || projectedReviews.has(requirementId)) return;
+    await input.onReviewRequired(reason);
+    projectedReviews.add(requirementId);
+  }
   const fixedSource: KstarTaskSource | undefined = input.actorId && input.turnId && input.sourceMessageId ? {
     uid, cid, actorId: input.actorId, turnId: input.turnId, runId: input.runId,
     messages: [{ messageId: input.sourceMessageId, turnId: input.turnId }],
@@ -274,7 +293,7 @@ export function buildKstarTaskTool(input: KstarTaskToolInput): AgentTool {
       'Call action "finish" as the LAST work action, BEFORE you write the final reply, when the open tracked task is done. Any text you stream before finish returns is working trace, not the delivered reply. While the task is open, keep assistant text to short progress notes: the host stops a long premature answer, so do not write the deliverable before finish.',
       'Call action "abandon" (with a short reason) only when the tracked task is being dropped without a new task — user changed their mind, cancelled, or the goal is no longer relevant. Abandon closes the task as abandoned; never use finish to claim completion for dropped work.',
       'For "finish", cite acceptance evidence in "evidence". Prefix each item with its form when possible: "artifact:" for a produced file/write receipt, "reply_excerpt:" for a locatable fragment of the final reply (section title + key sentence), "check:" for a passed check. Without evidence the task closes as UNVERIFIED (not completed) and awaits user review.',
-      'If a forecast was frozen this run, report a closing calibration in "forecast_check": one entry per frozen acceptance signal, giving verdict met | not_met | unknown and optional evidence. Entries may omit "signal" and simply follow the frozen signal order (preferred); the host fills in the signal text. A missing or malformed check never blocks the close: the task closes UNVERIFIED (not completed) and waits for user review. Any not_met, or an all-unknown check, also keeps the task unverified instead of completed.',
+      'If a forecast was frozen this run, report a closing calibration in "forecast_check": one entry per frozen acceptance signal, giving verdict met | not_met | unknown and optional evidence. Entries may omit "signal" and follow the frozen signal order; the host fills in the signal text. A missing or malformed check closes the task UNVERIFIED (not completed) and waits for user review.',
       'If the goal requires a write (delete/create/edit/convert/SKILL) and the evidence only proves investigation or says nothing was changed, finish records waiting_confirmation, not completed; the final reply must ask the user to confirm and must not claim the change was made.',
       'After finish returns, the host opens one tool-free delivery round: write the complete final reply there, standing on its own — never refer to earlier notes as "above". The host rejects a closing-only reply when substantial working text preceded finish, so restate the deliverable itself.',
       'If finish returns a failure, the tracked task remains open (persistence failures are retried inside the tool): say closing failed and the task remains open — never claim it is closed. If finish finds no open task, it was already closed: say so; do not claim this call closed it.',
@@ -312,10 +331,10 @@ export function buildKstarTaskTool(input: KstarTaskToolInput): AgentTool {
               verdict: { type: 'string', enum: ['met', 'not_met', 'unknown'] },
               evidence: { type: 'string', maxLength: 1000 },
             },
-            required: ['signal', 'verdict'],
+            required: ['verdict'],
             additionalProperties: false,
           },
-          description: 'For "finish": closing calibration, one entry per frozen acceptance signal. Prefer ordered entries [{"verdict":"met|not_met|unknown","evidence":"optional"}] in the frozen signal order; legacy entries may name the signal. A missing or invalid check closes the task unverified instead of blocking.',
+          description: 'For "finish": one verdict per frozen acceptance signal, in frozen order. Signal text is optional. Missing or invalid calibration closes unverified instead of blocking.',
         },
       },
       required: ['action'],
@@ -326,16 +345,24 @@ export function buildKstarTaskTool(input: KstarTaskToolInput): AgentTool {
       if (action !== 'open' && action !== 'finish' && action !== 'abandon') {
         return { content: '[E_KSTAR_TASK_INVALID] action must be "open", "finish" or "abandon".', isError: true };
       }
+      // Serialize the entire read/supersede/create/project sequence, including
+      // across rebuilt tools. Never retarget queued calls to a newer steer.
+      let queued: KstarTaskSource | undefined;
+      try { queued = input.resolveSource ? input.resolveSource() : fixedSource; }
+      catch { return { content: '[E_KSTAR_TASK_SOURCE] Source is no longer available.', isError: true }; }
+      const queuedMember = queued?.messages.at(-1);
+      const release = await sessionLock(JSON.stringify(['kstar-task', uid, cid])).acquire();
       const sourceChanged = new Error('The host actor turn or source changed during this operation.');
       const committedControls: Array<{
         idempotencyKey: string;
         result: Extract<Awaited<ReturnType<typeof executeKstarControl>>, { ok: true }>;
       }> = [];
+      let pendingReviewId: string | undefined;
       let checkLiveSource: (() => void) | undefined;
       try {
         const source = input.resolveSource ? input.resolveSource() : fixedSource;
         const member = source?.messages.at(-1);
-        if (!source || source.uid !== uid || source.cid !== cid
+        if (!source || member?.messageId !== queuedMember?.messageId || member?.turnId !== queuedMember?.turnId || source.uid !== uid || source.cid !== cid
           || source.actorId !== input.actorId || source.turnId !== input.turnId
           || source.runId !== input.runId
           || !safeId(uid) || !safeId(cid) || !safeId(source.actorId) || !safeId(source.turnId)
@@ -385,17 +412,43 @@ export function buildKstarTaskTool(input: KstarTaskToolInput): AgentTool {
         assertCurrentSource();
         const decisionsForMessage = (state?.routingDecisions || [])
           .filter((decision) => decision.sourceMessageId === sourceMessageId);
+        const prefix = `kstar-task-${cid}:${messageKey}:`;
+        const receipts = state?.controlReceipts?.filter(row => row.status === 'ok' && row.conversationId === cid) ?? [];
+        const priorOpen = receipts.find(row => row.idempotencyKey === prefix + 'open');
+        const priorClose = receipts.find(row => ['finish', 'finish-retry', 'abandon'].some(op => row.idempotencyKey === prefix + op));
+        // Recover a crash between the durable finish and its separate UI
+        // projection. Only the original source's current receipt may do this.
+        if (action === 'finish' && priorClose?.operation === 'finish' && priorClose.requirementId
+          && priorClose.requirementId === state?.currentRequirementId && input.onReviewRequired) {
+          const closed = await readKstarRequirement(uid, priorClose.requirementId);
+          assertCurrentSource();
+          if (closed?.conversationId === cid && closed.taskId === priorClose.taskId && closed.status === 'waiting_review'
+            && (closed.completionEvidence?.finalStatus === 'waiting_confirmation'
+              || (!closed.completionEvidence?.finalStatus && !closed.completionEvidence?.acceptanceEvidence.length))) {
+            pendingReviewId = priorClose.requirementId;
+            // Pre-versioned closures carry no reason. Do not turn a replay of
+            // an acknowledged legacy finding into a new missing-evidence alert.
+            await projectReview(priorClose.requirementId, closed.completionEvidence?.reviewReason ?? 'legacy');
+            assertCurrentSource();
+          }
+        }
+        // An old source must never supersede or close the newer current task.
+        if (priorClose || decisionsForMessage.some(d => d.kind === 'model_tool_finish' || d.kind === 'model_tool_abandon')
+          || (priorOpen && (state?.taskComplete || priorOpen.requirementId !== state?.currentRequirementId))) {
+          if (action === 'open') return { content: '[E_KSTAR_TASK_CLOSED] This source already has a closed or superseded task.', isError: true };
+          return action === 'abandon' ? alreadyClosedAbandonResult() : alreadyClosedResult();
+        }
         if (action === 'open') {
           const goal = String(raw?.goal || '').replace(/\s+/g, ' ').trim().slice(0, 4_000);
           if (!goal) {
             return { content: '[E_KSTAR_TASK_INVALID] "open" requires a one-line goal.', isError: true };
           }
-          const alreadyOpened = decisionsForMessage.some((decision) => decision.kind === 'model_tool_open');
+          const alreadyOpened = !!priorOpen || decisionsForMessage.some((decision) => decision.kind === 'model_tool_open');
           if (!alreadyOpened) {
             const open = await openRequirementOf(uid, cid);
             assertCurrentSource();
             if (open) {
-              await runScopedControl({
+              const superseded = await runScopedControl({
                 operation: 'finish',
                 idempotencyKey: `kstar-task-${cid}:${messageKey}:supersede`,
                 result: {
@@ -406,6 +459,7 @@ export function buildKstarTaskTool(input: KstarTaskToolInput): AgentTool {
                   closeReason: 'user moved to a new task',
                 },
               });
+              if (superseded.ok === false) return finishFailedResult(superseded.message);
             }
             assertCurrentSource();
             await recordKstarRoutingDecision(uid, cid, {
@@ -485,9 +539,7 @@ export function buildKstarTaskTool(input: KstarTaskToolInput): AgentTool {
               ...(ruleDigest.rules.length ? { projected_rules_complete: ruleDigest.complete } : {}),
               ...(ruleDigest.errorCode ? { projected_rules_error: ruleDigest.errorCode } : {}),
               ...(ruleDigest.rules.length ? {
-                projected_rules_note: ruleDigest.rules.some((rule) => rule.retrieval === 'semantic')
-                  ? 'Rules marked retrieval=semantic are meaning-based candidates, not confirmed applicability: read their citation and verify the recorded conditions before applying. Other rules apply to this task now. A rule match does not mean the rule was executed.'
-                  : 'The rules above apply to this task now. Read their citation before planning; a rule match does not mean the rule was executed.',
+                projected_rules_note: 'The rules above apply to this task now. Read their citation before planning; a rule match does not mean the rule was executed.',
               } : {}),
               note: 'Task tracked. The projected assets apply from the next turn; titles above are for your awareness now. Before your first real action, call kstar_forecast once to freeze what you expect (actions, tools, expected result, acceptance signals) — the host compares the actual steps against it.',
             }),
@@ -552,27 +604,41 @@ export function buildKstarTaskTool(input: KstarTaskToolInput): AgentTool {
         const open = await openRequirementOf(uid, cid);
         assertCurrentSource();
         if (!open) return alreadyClosedResult();
-        const forecast = await forecastSignals(uid, source.runId, { cid, actorId: source.actorId });
+        const forecast = await forecastSignals(uid, source.runId, { cid, actorId: source.actorId, turnId: source.turnId });
         assertCurrentSource();
-        const parsedCheck = parseForecastCheck(raw?.forecast_check, forecast.signals);
-        const calibration: 'not_required' | 'present' | 'missing' | 'invalid' = !forecast.signals.length
-          ? 'not_required'
-          : parsedCheck.check ? 'present' : parsedCheck.missing ? 'missing' : 'invalid';
+        const parsedCheck = forecast.ownershipUnverified
+          ? { missing: true as const, check: undefined, invalid: undefined }
+          : parseForecastCheck(raw?.forecast_check, forecast.signals);
+        const calibration: 'not_required' | 'present' | 'missing' | 'invalid' = forecast.ownershipUnverified
+          ? 'missing'
+          : !forecast.signals.length ? 'not_required'
+            : parsedCheck.check ? 'present' : parsedCheck.missing ? 'missing' : 'invalid';
         const forecastCheck = parsedCheck.check;
         const evidenceItems = evidence.map(classifyEvidenceItem);
         const forecastBlocksCompletion = calibration === 'missing' || calibration === 'invalid'
           || forecastCheck?.verdict === 'not_met' || forecastCheck?.verdict === 'unknown';
-        const calibrationNote = calibration === 'missing'
+        const calibrationNote = forecast.ownershipUnverified
+          ? 'The frozen forecast ownership could not be verified for this host actor turn. The task closes UNVERIFIED (not completed).'
+          : calibration === 'missing'
           ? 'The frozen forecast was not checked: forecast_check was missing, so the task closes UNVERIFIED (not completed).'
           : calibration === 'invalid'
             ? `The frozen forecast check did not match the forecast (${parsedCheck.invalid}). The task closes UNVERIFIED (not completed).`
             : undefined;
         const writeNeedsConfirmation = finishNeedsConfirmation(open.goalText, evidence);
-        const awaitingConfirmation = writeNeedsConfirmation || (evidence.length > 0 && forecastBlocksCompletion);
+        const hostOutput = await input.hasIncompleteOutputs?.();
+        const incompleteOutput = hostOutput || evidence.some(row =>
+          hasMissingOutputValue(row.replace(EVIDENCE_PREFIX_RE, '')));
+        assertCurrentSource();
+        const awaitingConfirmation = incompleteOutput || writeNeedsConfirmation || (evidence.length > 0 && forecastBlocksCompletion);
         const finalStatus = awaitingConfirmation
           ? 'waiting_confirmation' as const
           : evidence.length ? 'completed' as const : undefined;
+        const reviewReason: TaskReviewReason | undefined = finalStatus === 'completed' ? undefined
+          : hostOutput === 'unverified_output' ? 'unverified_output'
+          : incompleteOutput ? 'incomplete_output' : !evidence.length ? 'missing_evidence'
+          : writeNeedsConfirmation ? 'unverified_write' : calibrationNote ? 'missing_forecast_check' : 'unmet_forecast';
         const finishResult = {
+          ...(reviewReason ? { reviewReason } : {}),
           // 无验收依据不带 completed 断言：收口记 unknown，等用户评审（R04）。
           // 目标要求写动作、证据却没有写回执时同样不能记 completed。
           ...(finalStatus ? { finalStatus } : {}),
@@ -618,6 +684,11 @@ export function buildKstarTaskTool(input: KstarTaskToolInput): AgentTool {
           sourceMessageId,
         }).catch(() => undefined);
         assertCurrentSource();
+        if (reviewReason) {
+          pendingReviewId = open.requirementId;
+          await projectReview(open.requirementId, reviewReason);
+          assertCurrentSource();
+        }
         const replyExcerpts = evidenceItems.filter((item) => item.kind === 'reply_excerpt').map((item) => item.text);
         return {
           workPhase: false,
@@ -633,7 +704,9 @@ export function buildKstarTaskTool(input: KstarTaskToolInput): AgentTool {
             ...(calibration !== 'not_required' ? { calibration } : {}),
             ...(forecast.signals.length ? { forecast_signals: forecast.signals } : {}),
             ...(calibrationNote ? { calibration_note: calibrationNote } : {}),
-            ...(calibrationNote ? {
+            ...(incompleteOutput ? {
+              note: 'The deliverable contains missing values and requires user review.',
+            } : calibrationNote ? {
               note: `${calibrationNote} It waits for the user to confirm or request more work.`,
             } : forecastCheck && forecastBlocksCompletion ? {
               note: 'One or more frozen forecast signals were marked not met or unverified. The task is NOT marked completed; it waits for the user to confirm or request more work.',
@@ -648,8 +721,10 @@ export function buildKstarTaskTool(input: KstarTaskToolInput): AgentTool {
           finalizeWithPrompt: [
             'KSTAR loop closed. No more tool calls are available.',
             ...(forecastCheck ? forecastFinalizeNotes(forecastCheck) : []),
-            ...(calibrationNote ? [
-              'The frozen forecast was not checked at closing (missing or invalid forecast_check). In the final reply, state that the task is UNVERIFIED and awaits user review; do not claim full completion.',
+            ...(incompleteOutput || !evidence.length ? [
+              'Explain what remains unverified and ask the user to review it. Do not claim completion.',
+            ] : calibrationNote ? [
+              'The frozen forecast was not checked at closing (missing or invalid forecast_check). State that the task is UNVERIFIED and awaits user review; do not claim full completion.',
             ] : forecastCheck && forecastBlocksCompletion ? [
               "Because the forecast check is not fully met, state in the final reply that the task is waiting for the user and do not claim full completion.",
             ] : awaitingConfirmation ? [
@@ -688,6 +763,16 @@ export function buildKstarTaskTool(input: KstarTaskToolInput): AgentTool {
               message: 'The host execution or source changed. This call stopped before further work.' }),
           };
         }
+        if (pendingReviewId) {
+          // The control already committed. A failed display write must not
+          // roll it back, mark it unknown, or induce another finish action.
+          return {
+            workPhase: false,
+            content: JSON.stringify({ ok: true, action: 'finish', requirement_id: pendingReviewId,
+              acceptance: 'waiting_confirmation', review_projection: 'pending' }),
+            finalizeWithPrompt: 'The result awaits review. The review label could not be saved. Tell the user what is unverified and do not claim completion.',
+          };
+        }
         if (action === 'finish') {
           // A thrown control may have persisted before losing its response.
           // Unlike an explicit rejection, it cannot establish "still open".
@@ -703,7 +788,7 @@ export function buildKstarTaskTool(input: KstarTaskToolInput): AgentTool {
           content: JSON.stringify({ ...failure, code: 'E_KSTAR_TASK_REJECTED', message: operationError }),
           isError: true,
         };
-      }
+      } finally { release(); }
     },
   };
 }

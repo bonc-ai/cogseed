@@ -194,6 +194,7 @@ describe('CogSeed renderer-safe projections', () => {
     };
     const degradedChild = {
       ...childTask,
+      conversationId: groupParent.conversationId,
       status: 'failed' as const,
       errorCode: 'coordinator_agent_idle',
       parentTaskId: groupParent.taskId,
@@ -248,6 +249,7 @@ describe('CogSeed renderer-safe projections', () => {
       readSession: vi.fn(async (_userId: string, sessionId: string) => (sessionId === session.sessionId ? session : null)),
       readEvents: vi.fn(async (_userId: string, taskId: string) => (taskId === degradedChild.taskId ? childEvents : [])),
       readCoordination: vi.fn(async () => null),
+      isConversationAvailable: vi.fn(async () => true),
     } as any);
 
     const result = await service.collaborationSnapshot('renderer-user', { taskId: groupParent.taskId });
@@ -267,7 +269,7 @@ describe('CogSeed renderer-safe projections', () => {
     expect(JSON.stringify(result)).not.toContain('"arguments"');
   });
 
-  it('classifies a timeout-shaped failure as retryable instead of leaving it running', async () => {
+  it('classifies a timeout-shaped failure as open-task recovery instead of blind retry', async () => {
     const timedOut = {
       ...parentTask,
       status: 'failed' as const,
@@ -286,8 +288,9 @@ describe('CogSeed renderer-safe projections', () => {
     const timeoutResult = await service.collaborationSnapshot('renderer-user', { taskId: timedOut.taskId });
 
     expect(timeoutResult.recoveryAdvice).toEqual(expect.objectContaining({
-      kind: 'retry',
-      reasonKey: 'run_center.recovery_timeout_retry',
+      kind: 'open-task',
+      reasonKey: 'run_center.recovery_open_task',
+      taskId: timedOut.taskId,
     }));
     expect(timeoutResult.recoveryAdvice?.taskId).toBe(timedOut.taskId);
     expect(JSON.stringify(timeoutResult)).not.toContain('/Users/alice');

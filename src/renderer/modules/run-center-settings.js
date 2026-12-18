@@ -32,6 +32,10 @@
     diagnosticsError: '',
     diagnosticsRevision: 0,
     pendingAnchor: '',
+    remoteNodes: [],
+    remoteError: '',
+    remoteRevision: 0,
+    remoteDialog: null,
   };
 
   const log = typeof createLogger === 'function'
@@ -67,6 +71,234 @@
   }
 
   function host(id) { return document.getElementById(id); }
+
+  // SERVICE-PV-001: owner-specific content in the existing configuration
+  // surface. Shared controls and modal own all structure and keyboard behavior.
+  function serviceText(key, params) { return text(`remote_service.${key}`, '', params); }
+
+  function serviceError(error) {
+    const code = String(error?.message || error || '');
+    if (/preview|snapshot|changed|stale/.test(code)) return serviceText('stale');
+    if (/account|session|login|hub/.test(code)) return serviceText('account_required');
+    if (/contact/.test(code)) return serviceText('contact_required');
+    if (/workspace|root|directory/.test(code)) return serviceText('workspace_error');
+    if (/target|native|agent|bot/.test(code)) return serviceText('target_error');
+    return serviceText('failed');
+  }
+
+  function remoteSection() {
+    const rows = state.remoteNodes.map(node => `<article class="run-center-settings-runtime-row"><div><strong>${escapeText(node.label || node.id)}</strong><small>${escapeText(node.endpoint)}</small></div>${button({
+      label: serviceText('details'), size: 'sm', attrs: { 'data-remote-node-detail': node.id },
+    })}</article>`).join('');
+    return `<section class="run-center-settings-subsection"><header><h3>${escapeText(text('dashboard.remote_section', 'Remote nodes'))}</h3>${button({ label: text('dashboard.add_remote'), size: 'sm', attrs: { 'data-remote-node-add': true } })}</header>${state.remoteError
+      ? `<p role="alert">${escapeText(state.remoteError)}</p>` : rows || empty({ kind: 'quiet', title: text('dashboard.remote_empty', 'No remote nodes'), hint: serviceText('no_nodes') })}</section>`;
+  }
+
+  async function refreshRemoteNodes() {
+    const revision = ++state.remoteRevision;
+    try {
+      const result = await invoke('p3394.remote.list');
+      if (!state.active || revision !== state.remoteRevision) return;
+      if (result?.ok === false) throw new Error(result.error);
+      state.remoteNodes = list(result?.nodes); state.remoteError = '';
+    } catch (error) {
+      if (!state.active || revision !== state.remoteRevision) return;
+      state.remoteNodes = []; state.remoteError = serviceError(error);
+    }
+    if (state.active && revision === state.remoteRevision) renderRegistry();
+  }
+
+  function ownerModal(options) {
+    state.remoteDialog?.close(null, 'replaced');
+    const modal = root.uiFormModal({ closeLabel: text('common.close', 'Close'), cancelLabel: text('common.cancel', 'Cancel'),
+      busyLabel: serviceText('busy'), ...options });
+    state.remoteDialog = modal;
+    modal.submitKey = options.submitKey || 'remote_service.preview';
+    modal.setSubmitKey = key => { modal.submitKey = key; modal.update({ submitLabel: text(key) }); };
+    modal.refreshLocale = () => {
+      modal.update({ ...(options.titleKey ? { title: text(options.titleKey) } : {}), closeLabel: text('common.close', 'Close'),
+        cancelLabel: text('common.cancel', 'Cancel'), busyLabel: serviceText('busy'), submitLabel: text(modal.submitKey) });
+      modal.dialog.querySelectorAll('[data-service-field]').forEach(field => {
+        const label = field.querySelector('label, .ui-field__label');
+        if (label) label.textContent = serviceText(field.dataset.serviceField);
+      });
+      modal.dialog.querySelectorAll('[data-service-copy]').forEach(el => { el.textContent = serviceText(el.dataset.serviceCopy); });
+      modal.dialog.querySelectorAll('[data-remote-service-action]').forEach(el => {
+        const key = el.dataset.remoteServiceAction === 'import' ? 'import_receipt' : el.dataset.remoteServiceAction;
+        el.querySelector('.ui-button__label').textContent = serviceText(key);
+      });
+      modal.dialog.querySelectorAll('select option[value=""]').forEach(el => { el.textContent = serviceText('choose'); });
+      if (modal.feedbackError) modal.setFeedback(serviceError(modal.feedbackError));
+      if (modal.feedbackKey) modal.setFeedback(serviceText(modal.feedbackKey));
+      modal.renderPreview?.();
+    };
+    modal.then(() => { if (state.remoteDialog === modal) state.remoteDialog = null; });
+    return modal;
+  }
+
+  function serviceField(id, key, value, options = {}) {
+    return labeledServiceField(key, { id, required: options.required, control: { kind: 'input', value, ...options } });
+  }
+
+  function labeledServiceField(key, options) {
+    return root.uiField({ ...options, label: serviceText(key), showRequirement: false })
+      .replace('<div class="ui-field', `<div data-service-field="${escapeText(key)}" class="ui-field`);
+  }
+
+  async function openRemoteNode(id) {
+    const creating = !id;
+    const node = creating ? { label: '', endpoint: '', enabled: true } : state.remoteNodes.find(row => row.id === id);
+    if (!node || !state.active) return;
+    const fields = [serviceField('remote-label', 'node_label', node.label || ''),
+      serviceField('remote-endpoint', 'endpoint', node.endpoint, { required: true, type: 'url' }),
+      serviceField('remote-token', 'token', '', { required: creating, type: 'password', attrs: { autocomplete: 'off' } }),
+      serviceField('remote-identity', 'identity', node.expected_identity || '')];
+    const modal = ownerModal({ title: creating ? text('dashboard.add_remote') : node.label || text('dashboard.remote_section', 'Remote nodes'),
+      submitKey: 'common.save', submitLabel: text('common.save', 'Save'), bodyHtml: root.uiForm({ fields: [...fields, {
+        html: `<p data-service-copy="connection_only">${escapeText(serviceText('connection_only'))}</p>` + (creating ? '' : button({ label: text('dashboard.test'), attrs: { 'data-remote-node-test': id } })
+          + button({ label: serviceText('pair'), disabled: !node.enabled, attrs: { 'data-remote-service-action': 'pair' } })
+          + button({ label: serviceText('grant'), disabled: !node.enabled, attrs: { 'data-remote-service-action': 'grant' } })
+          + button({ label: serviceText('import_receipt'), disabled: !node.enabled, attrs: { 'data-remote-service-action': 'import' } })),
+      }] }), onSubmit: async () => {
+        modal.setBusy(true); modal.feedbackError = null; modal.feedbackKey = null; modal.setFeedback('');
+        try {
+          const token = modal.dialog.querySelector('#remote-token').value;
+          const result = await invoke(creating ? 'p3394.remote.add' : 'p3394.remote.update', { ...(creating ? {} : { id }), label: modal.dialog.querySelector('#remote-label').value,
+            endpoint: modal.dialog.querySelector('#remote-endpoint').value, expected_identity: modal.dialog.querySelector('#remote-identity').value,
+            ...(token ? { token } : {}) });
+          if (result?.ok === false) throw new Error(result.error);
+          modal.close(); if (state.active) await refreshRemoteNodes();
+        } catch (error) { modal.feedbackError = error; modal.setFeedback(serviceError(error)); }
+        finally { modal.setBusy(false); }
+      } });
+    modal.dialog.addEventListener('click', event => {
+      if (event.target.closest('[data-remote-node-test]')) {
+        modal.setBusy(true); modal.feedbackError = null; modal.setFeedback('');
+        void invoke('p3394.remote.test', { id }).then(result => {
+          if (result?.ok === false) throw new Error('remote_test_failed');
+          modal.setFeedback(text('dashboard.test_ok', '', { id: result?.peer_agent_id || node.expected_identity || '' }));
+        }).catch(() => modal.setFeedback(text('dashboard.test_failed'))).finally(() => modal.setBusy(false));
+        return;
+      }
+      const action = event.target.closest('[data-remote-service-action]');
+      if (!action || action.disabled) return;
+      modal.close(); void openServiceForm(node, action.dataset.remoteServiceAction);
+    });
+  }
+
+  async function openServiceForm(node, mode) {
+    const titleKey = `remote_service.${mode === 'pair' ? 'pair' : mode === 'import' ? 'import_receipt' : 'grant'}`;
+    const modal = ownerModal({ title: text(titleKey), titleKey,
+      submitLabel: serviceText('preview'), bodyHtml: root.uiForm({ fields: [{ html: `<p>${escapeText(serviceText('loading'))}</p>` }] }) });
+    modal.setBusy(true);
+    let options;
+    try {
+      const result = await invoke('p3394.remote.service.options', { nodeId: node.id });
+      if (state.remoteDialog !== modal || !state.active) return;
+      if (result?.ok === false) throw new Error(result.error);
+      options = result.options;
+      if (!options) throw new Error('service_scope_unavailable');
+      // Display only this connection's pins. Main still independently validates
+      // the selected pin/receipt; this filter is presentation, never authority.
+      options = { ...options, pins: list(options.pins).filter(pin => pin.endpoint === node.endpoint) };
+    } catch (error) { modal.feedbackError = error; modal.setFeedback(serviceError(error)); modal.setBusy(false); return; }
+    let preview = null, revision = 0;
+    const select = (id, key, entries) => labeledServiceField(key, { id, required: true,
+      control: { kind: 'select', native: true, ariaLabel: serviceText(key), value: '',
+        options: [{ value: '', label: serviceText('choose') }, ...entries] } });
+    const showReceipt = (grantId, scopeDigest, receipt) => {
+      modal.renderPreview = null;
+      modal.submitKey = 'common.done';
+      modal.update({ submitLabel: text('common.done', 'Done'), onSubmit: () => modal.close(), bodyHtml: root.uiForm({ fields: [{
+        html: `<p data-service-copy="receipt_saved">${escapeText(serviceText('receipt_saved'))}</p><dl><dt data-service-copy="grant_id">${escapeText(serviceText('grant_id'))}</dt><dd>${escapeText(grantId)}</dd><dt data-service-copy="scope_digest">${escapeText(serviceText('scope_digest'))}</dt><dd>${escapeText(scopeDigest)}</dd></dl>`,
+      }, ...(receipt ? [{ html: labeledServiceField('signed_receipt', { id: 'service-signed-receipt',
+        control: { kind: 'textarea', readOnly: true, value: JSON.stringify(receipt, null, 2) } }) }] : [])] }) });
+    };
+    if (mode === 'import') {
+      modal.submitKey = 'remote_service.import_receipt';
+      modal.update({ submitLabel: serviceText('import_receipt'), bodyHtml: root.uiForm({ fields: [
+        select('service-receipt-pin', 'caller', list(options.pins).map(p => ({ value: p.id, label: `${p.accountId} / ${p.botId}` }))),
+        labeledServiceField('signed_receipt', { id: 'service-receipt-json', required: true,
+          control: { kind: 'textarea', value: '' } }),
+        { html: `<p data-service-copy="import_hint">${escapeText(serviceText('import_hint'))}</p>` },
+      ] }), onSubmit: async () => {
+        modal.setBusy(true); modal.feedbackError = null; modal.feedbackKey = null; modal.setFeedback('');
+        try {
+          const pinId = modal.dialog.querySelector('#service-receipt-pin').value;
+          const receipt = JSON.parse(modal.dialog.querySelector('#service-receipt-json').value);
+          const result = await invoke('p3394.remote.service.importReceipt', { pinId, receipt });
+          if (state.remoteDialog !== modal || !state.active) return;
+          if (result?.ok === false) throw new Error(result.error);
+          showReceipt(result.grantId, result.scopeDigest);
+        } catch (error) { modal.feedbackError = error; modal.setFeedback(serviceError(error)); }
+        finally { modal.setBusy(false); }
+      } });
+      modal.setBusy(false);
+      if (!list(options.pins).length) (modal.feedbackKey = 'scope_required', modal.setFeedback(serviceText('scope_required')));
+      return;
+    }
+    const fields = mode === 'grant' ? [
+      select('service-pin', 'caller', list(options.pins).map(p => ({ value: p.id, label: `${p.accountId} / ${p.botId}` }))),
+      select('service-target', 'target', list(options.agents).map(b => ({ value: b.agentId, label: `${b.name} (${b.agentId})` }))),
+      serviceField('service-workspace', 'workspace', '', { required: true }),
+      serviceField('service-expiry', 'expiry', '', { required: true, placeholder: '2030-01-01T00:00:00.000Z' }),
+      { html: `<p data-service-copy="capability">${escapeText(serviceText('capability'))}</p>` },
+    ] : [
+      select('service-account', 'peer_account', list(options.contacts).map(c => ({ value: c.accountId, label: `${c.name || c.accountId} (${c.accountId})` }))),
+      serviceField('service-peer-bot', 'peer_bot', '', { required: true }),
+      serviceField('service-application', 'application', '', { required: true }),
+      labeledServiceField('public_key', { id: 'service-public-key', required: true, control: { kind: 'textarea', value: '' } }),
+    ];
+    const readSelection = () => {
+      const value = id => modal.dialog.querySelector(`#${id}`).value.trim();
+      return mode === 'grant' ? { pinId: value('service-pin'), targetBotId: value('service-target'),
+        capability: 'workspace.summary.read.v1', workspace: value('service-workspace'), expiresAt: value('service-expiry') }
+        : { remoteNodeId: node.id, peerAccountId: value('service-account'), peerBotId: value('service-peer-bot'),
+          applicationId: value('service-application'), publicKey: value('service-public-key') };
+    };
+    const bodyHtml = root.uiForm({ fields: [...fields, { html: '<div data-service-preview role="status" aria-live="polite"></div>' }] });
+    modal.renderPreview = () => {
+      const shown = preview?.value;
+      if (!shown) return;
+      const details = mode === 'grant' ? [shown.callerAccountId, shown.callerBotId, shown.targetName,
+        shown.targetBotId, serviceText('capability'), shown.workspaceRoot, shown.expiresAt]
+        : [shown.peerAccountId, shown.peerBotId, shown.applicationId, shown.publicKeyFingerprint, shown.endpoint];
+      modal.dialog.querySelector('[data-service-preview]').textContent = details.filter(Boolean).join('\n');
+    };
+    modal.update({ bodyHtml, onSubmit: async () => {
+      const selection = readSelection(), key = JSON.stringify(selection), captured = revision;
+      const confirming = preview && preview.key === key;
+      modal.setBusy(true); modal.feedbackError = null; modal.feedbackKey = null; modal.setFeedback('');
+      try {
+        const channel = mode === 'grant' ? `p3394.remote.service.${confirming ? 'confirm' : 'preview'}`
+          : `p3394.remote.service.${confirming ? 'pairConfirm' : 'pairPreview'}`;
+        const result = await invoke(channel, confirming ? { ...selection, expectedPreviewSnapshot: preview.value.snapshot, confirmation: 'owner-confirmed' } : selection);
+        if (state.remoteDialog !== modal || !state.active || revision !== captured) return;
+        if (result?.ok === false) throw new Error(result.error);
+        if (confirming) {
+          if (mode === 'grant') showReceipt(result.grant?.id, result.grant?.scopeDigest, result.receipt);
+          else { modal.close(); await refreshRemoteNodes(); }
+          return;
+        }
+        if (!result.preview?.snapshot) throw new Error('service_preview_unavailable');
+        preview = { key, value: result.preview };
+        modal.renderPreview();
+        modal.setSubmitKey('remote_service.confirm');
+      } catch (error) {
+        preview = null; modal.setSubmitKey('remote_service.preview'); modal.feedbackError = error; modal.setFeedback(serviceError(error));
+      } finally { modal.setBusy(false); }
+    } });
+    const invalidate = () => {
+      revision++; preview = null;
+      modal.dialog.querySelector('[data-service-preview]').textContent = '';
+      modal.setSubmitKey('remote_service.preview');
+    };
+    modal.dialog.querySelector('form').addEventListener('input', invalidate);
+    modal.dialog.querySelector('form').addEventListener('change', invalidate);
+    modal.setBusy(false);
+    if (mode === 'grant' && (!list(options.pins).length || !list(options.agents).length)) (modal.feedbackKey = 'scope_required', modal.setFeedback(serviceText('scope_required')));
+    if (mode === 'pair' && !list(options.contacts).length) (modal.feedbackKey = 'contact_required', modal.setFeedback(serviceText('contact_required')));
+  }
 
   function invoke(channel, payload) {
     if (!root.cogseed?.invoke) return Promise.reject(new Error('IPC unavailable'));
@@ -155,6 +387,17 @@
   }
 
   function mountOwnedSurfaces() {
+    // The former execution-region DOM was retired. Keep this bounded owner
+    // entry inside the existing Configuration pane, without restoring those
+    // regions or a navigation item. Legacy hosts remain supported below.
+    if (!host('run-center-settings-gateways') && !host('remote-nodes-settings-host')) {
+      const configuration = document.querySelector('[data-settings-pane="configuration"]');
+      if (configuration) {
+        const remote = document.createElement('div');
+        remote.id = 'remote-nodes-settings-host'; remote.className = 'settings-group ui-settings-section';
+        configuration.appendChild(remote);
+      }
+    }
     const agentsHost = host('run-center-settings-agents-host');
     const agentsPanel = host('panel-agents');
     if (agentsHost && agentsPanel && agentsPanel.parentElement !== agentsHost) {
@@ -171,7 +414,11 @@
 
   function renderRegistry() {
     const target = host('run-center-settings-gateways');
-    if (!target) return;
+    if (!target) {
+      const remote = host('remote-nodes-settings-host');
+      if (remote) remote.innerHTML = remoteSection();
+      return;
+    }
     const projection = state.registry;
     if (state.registryLoading && !projection) {
       target.innerHTML = empty({ kind: 'quiet', title: text('settings.execution.gateways_loading', 'Loading gateways…') });
@@ -231,7 +478,7 @@
     }).join('')}</div>` : empty({ kind: 'quiet', title: text('settings.execution.no_runtimes', 'No external executors detected') });
     const channelList = channels.length ? `<ul class="run-center-settings-channel-list">${channels.map((channel) => `<li><span>${icon('message-square')}</span><div><strong>${escapeText(channel.displayName || channel.channelId)}</strong><small>${escapeText(channel.platform || '')}</small></div><span class="run-center-agent-health is-${escapeText(channel.health || 'unknown')}">${escapeText(text(`run_center.agent_health_${channel.health}`, channel.health || 'unknown'))}</span></li>`).join('')}</ul>`
       : empty({ kind: 'quiet', title: text('settings.execution.no_channels', 'No message channels configured') });
-    target.innerHTML = `${warning}<div class="run-center-settings-subsection"><header><h3>${escapeText(text('settings.execution.gateway_list', 'Managed gateways'))}</h3>${button({ label: text('common.refresh', 'Refresh'), size: 'sm', icon: 'refresh', attrs: { 'data-run-center-settings-gateways-retry': true } })}</header>${runtimeList}</div><div class="run-center-settings-subsection"><header><h3>${escapeText(text('settings.execution.channel_list', 'Message channel status'))}</h3></header>${channelList}</div>`;
+    target.innerHTML = `${warning}<div class="run-center-settings-subsection"><header><h3>${escapeText(text('settings.execution.gateway_list', 'Managed gateways'))}</h3>${button({ label: text('common.refresh', 'Refresh'), size: 'sm', icon: 'refresh', attrs: { 'data-run-center-settings-gateways-retry': true } })}</header>${runtimeList}</div><div class="run-center-settings-subsection"><header><h3>${escapeText(text('settings.execution.channel_list', 'Message channel status'))}</h3></header>${channelList}</div>${remoteSection()}`;
   }
 
   function renderWorktrees() {
@@ -529,12 +776,14 @@
   }
 
   function bind() {
-    const container = host('settings-execution-collaboration');
+    const container = host('settings-execution-collaboration') || host('remote-nodes-settings-host');
     if (!container || state.bound) return;
     state.bound = true;
     container.addEventListener('click', (event) => {
-      const control = event.target?.closest?.('[data-run-center-settings-gateways-retry], [data-run-center-settings-gateway], [data-run-center-settings-worktrees-retry], [data-run-center-settings-worktree-create], [data-run-center-settings-worktree-remove], [data-run-center-settings-diagnostics-retry], [data-run-center-settings-diagnostics-export]');
+      const control = event.target?.closest?.('[data-remote-node-add], [data-remote-node-detail], [data-run-center-settings-gateways-retry], [data-run-center-settings-gateway], [data-run-center-settings-worktrees-retry], [data-run-center-settings-worktree-create], [data-run-center-settings-worktree-remove], [data-run-center-settings-diagnostics-retry], [data-run-center-settings-diagnostics-export]');
       if (!control) return;
+      if (control.dataset.remoteNodeAdd !== undefined) { void openRemoteNode(); return; }
+      if (control.dataset.remoteNodeDetail) { void openRemoteNode(control.dataset.remoteNodeDetail); return; }
       if (control.dataset.runCenterSettingsGatewaysRetry !== undefined) { refreshRegistry(); return; }
       if (control.dataset.runCenterSettingsGateway !== undefined) {
         toggleGateway(control.dataset.runCenterSettingsGateway, control.dataset.runCenterSettingsGatewayAction);
@@ -564,7 +813,7 @@
       }
     });
     root.addEventListener?.('i18n-change', () => {
-      if (state.active) renderAll();
+      if (state.active) { renderAll(); state.remoteDialog?.refreshLocale?.(); }
     });
   }
 
@@ -597,6 +846,7 @@
       const pending = Promise.all([
         refreshAgentManagement(),
         refreshRegistry(),
+        refreshRemoteNodes(),
         refreshWorktrees(),
         refreshDiagnostics(),
       ]).finally(() => {
@@ -616,6 +866,8 @@
 
   function deactivate() {
     state.active = false;
+    state.remoteRevision++;
+    state.remoteDialog?.close(null, 'deactivated');
     state.loadRevision += 1;
     state.loadPromise = null;
     state.registryRevision += 1;

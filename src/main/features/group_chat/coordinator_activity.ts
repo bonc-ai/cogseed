@@ -9,6 +9,7 @@ export type CoordinatorStallReason = 'tool_idle' | 'agent_idle';
 export type CoordinatorActivityEvent =
   | { kind: 'activity' }
   | { kind: 'idle_heartbeat' }
+  | { kind: 'background_wait';callId:string;deadline:number }
   | { kind: 'tool_start'; callId?: string; tool: string; longRunning?: boolean }
   | { kind: 'tool_result'; callId?: string; tool?: string }
   | { kind: 'awaiting_user' }
@@ -33,6 +34,7 @@ export class TurnActivityTracker {
   private phaseValue: 'agent_idle' | 'tool_in_flight' | 'awaiting_user' | 'terminal' = 'agent_idle';
   private lastActivityAtValue: number;
   private probeSentAtValue: number | undefined;
+  private readonly backgroundDeadlines=new Map<string,number>();
   private readonly openTools = new Map<OpenToolKey, OpenTool>();
 
   constructor(
@@ -45,9 +47,17 @@ export class TurnActivityTracker {
   observe(event: CoordinatorActivityEvent, now: number): void {
     if (this.phaseValue === 'terminal') return;
     if (event.kind === 'idle_heartbeat') return;
+    if(event.kind==='background_wait') {
+      if(!event.callId||!Number.isFinite(event.deadline)||event.deadline<=now||event.deadline-now>60*60*1000)return;
+      if(!this.backgroundDeadlines.has(event.callId)&&this.backgroundDeadlines.size>=128)return;
+      const original=this.backgroundDeadlines.get(event.callId);
+      this.backgroundDeadlines.set(event.callId,original===undefined?event.deadline:Math.min(original,event.deadline));
+      return;
+    }
     if (event.kind === 'terminal') {
       this.phaseValue = 'terminal';
       this.openTools.clear();
+      this.backgroundDeadlines.clear();
       return;
     }
     if (event.kind === 'awaiting_user') {
@@ -72,6 +82,7 @@ export class TurnActivityTracker {
         renewed = true;
       }
     } else if (event.kind === 'tool_result') {
+      if(event.callId)this.backgroundDeadlines.delete(event.callId);
       let matchedKey: OpenToolKey | undefined;
       if (event.callId && this.openTools.has(event.callId)) {
         matchedKey = event.callId;
@@ -99,11 +110,13 @@ export class TurnActivityTracker {
     }
     const idleMs = Math.max(0, now - this.lastActivityAtValue);
     if (this.phaseValue === 'tool_in_flight') {
-      const hasNormalTool = [...this.openTools.values()].some((tool) => !tool.longRunning);
+      const hasNormalTool = [...this.openTools.entries()].some(([id,tool]) => !tool.longRunning
+        && (typeof id!=='string'||(this.backgroundDeadlines.get(id)||0)<=now));
       return hasNormalTool && idleMs >= this.config.toolIdleMs
         ? { kind: 'abort', reason: 'tool_idle', idleMs }
         : { kind: 'none' };
     }
+    if([...this.backgroundDeadlines.values()].some(deadline=>deadline>now))return {kind:'none'};
     if (idleMs >= this.config.agentAbortMs) {
       return { kind: 'abort', reason: 'agent_idle', idleMs };
     }

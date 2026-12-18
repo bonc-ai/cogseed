@@ -86,8 +86,8 @@ describe('promoteRecallCandidate — SKILL 家改道', () => {
     expect(skillText).toContain('周报按进展/风险/下周计划三段写。');
     expect(skillText).toContain('周报三段模板');
 
-    const store = JSON.parse(fs.readFileSync(path.join(root, uid, 'cloud', 'cognition', 'cognition-store.json'), 'utf8'));
-    expect(store.ontology.records[`ref-skill-${first.asset.id}`]).toMatchObject({ kind: 'reference', targetRecordId: first.asset.id });
+    const registry = JSON.parse(fs.readFileSync(path.join(root, uid, 'cloud', 'cognition', 'skill-references.json'), 'utf8'));
+    expect(registry.records[`ref-skill-${first.asset.id}`]).toMatchObject({ kind: 'reference', targetRecordId: first.asset.id });
     const storeAfter = JSON.parse(fs.readFileSync(path.join(root, uid, 'cloud', 'cognition', 'cognition-store.json'), 'utf8'));
     expect(storeAfter.compatibility.records.candidates[CANDIDATE_ID]).toMatchObject({ status: 'confirmed', promotedAssetId: first.asset.id });
 

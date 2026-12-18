@@ -1,3 +1,4 @@
+import { writeTextAtomicSync } from '../storage';
 /**
  * Knowledge base — single-region model (user-owned directory tree).
  *
@@ -28,19 +29,20 @@ import * as path from 'node:path';
 import * as crypto from 'node:crypto';
 import { shell } from 'electron';
 
-import { userContextsDir } from '../paths';
+import { userCloudRoot, userContextsDir } from '../paths';
 import * as search from './search';
 import * as kbIndexer from './kb_indexer';
 import * as kbVector from './kb_vector';
 import { recordImportLinkForUser } from './local_file_links';
 import { createLogger } from '../logger';
 import { t } from '../i18n';
-import { getActiveUserId } from './users';
+import { getActiveUserGeneration, getActiveUserId } from './users';
 import { officePreviewKindForExt } from '../util/office-preview';
 import { buildOfficePreview } from './office/office_preview';
 import {
   assertLocalImportTarget,
   copyLocalFileAtomic,
+  copyVersionedLocalFile,
   inspectLocalImportSource,
   withLocalImportLock,
 } from '../util/file-import';
@@ -177,7 +179,7 @@ export function hasHiddenContextPathSegment(relpath: string): boolean {
 function resolvePathForRoot(rootDir: string, relpath: string, { mustExist = false }: ResolveOpts = {}): string {
   if (typeof relpath !== 'string') throw new Error('path required');
   const s = relpath.trim().replace(/^\/+|\/+$/g, '');
-  if (!s) return path.resolve(contextsRoot());
+  if (!s) return path.resolve(rootDir);
   const parts = contextPathSegments(s);
   if (parts.some((p) => p === '' || p === '.' || p === '..')) throw new Error('invalid path segment');
   if (parts.some((p) => p.includes('\x00'))) throw new Error('invalid character');
@@ -499,21 +501,28 @@ function checkDuplicateContent(
  * （同一会话/15 分钟内有效）。记 token 而不是把源文件绝对路径回给渲染层：
  * 覆盖导入只允许"刚刚被拦下的那一份"，不构成任意路径读取的入口。
  */
-const PENDING_DUPLICATE_IMPORTS = new Map<string, { sourceAbs: string; targetRel: string; at: number }>();
+const PENDING_DUPLICATE_IMPORTS = new Map<string, {
+  uid: string;
+  generation: number;
+  sourceAbs: string;
+  sha1: string;
+  targetRel: string;
+  at: number;
+}>();
 const PENDING_DUPLICATE_TTL_MS = 15 * 60 * 1000;
 
-function rememberDuplicateImport(sourceAbs: string, targetRel: string): string {
+function rememberDuplicateImport(uid: string, generation: number, sourceAbs: string, sha1: string, targetRel: string): string {
   const now = Date.now();
   for (const [key, value] of PENDING_DUPLICATE_IMPORTS) {
     if (now - value.at > PENDING_DUPLICATE_TTL_MS) PENDING_DUPLICATE_IMPORTS.delete(key);
   }
   const token = crypto.randomBytes(12).toString('hex');
-  PENDING_DUPLICATE_IMPORTS.set(token, { sourceAbs, targetRel, at: now });
+  PENDING_DUPLICATE_IMPORTS.set(token, { uid, generation, sourceAbs, sha1, targetRel, at: now });
   return token;
 }
 
 /** 同目录下找一个没占用的名字：`名称-2.pdf`（与 IPC 层 `_uniqueContextImportPath` 同约定）。 */
-function uniqueRelPathForImport(relPath: string): string {
+function uniqueRelPathForImport(root: string, relPath: string): string {
   const norm = String(relPath || '').replace(/\\/g, '/');
   const dir = path.posix.dirname(norm);
   const base = path.posix.basename(norm);
@@ -521,10 +530,10 @@ function uniqueRelPathForImport(relPath: string): string {
   const stem = dot > 0 ? base.slice(0, dot) : base;
   const ext = dot > 0 ? base.slice(dot) : '';
   const join = (name: string) => (dir && dir !== '.' ? `${dir}/${name}` : name);
-  if (!fs.existsSync(resolvePath(norm))) return norm;
+  if (!fs.existsSync(resolvePathForRoot(root, norm))) return norm;
   for (let i = 2; i < 1000; i += 1) {
     const candidate = join(`${stem}-${i}${ext}`);
-    if (!fs.existsSync(resolvePath(candidate))) return candidate;
+    if (!fs.existsSync(resolvePathForRoot(root, candidate))) return candidate;
   }
   return join(`${stem}-${Date.now()}${ext}`);
 }
@@ -536,30 +545,12 @@ function uniqueRelPathForImport(relPath: string): string {
 export async function importContextFileAsDuplicate(token: string): Promise<Result<{ path: string; bytes: number }>> {
   const key = String(token || '');
   const pending = key ? PENDING_DUPLICATE_IMPORTS.get(key) : undefined;
-  if (!pending) return { ok: false, error: 'duplicate import token expired', code: 'E_IMPORT_TOKEN' };
-  PENDING_DUPLICATE_IMPORTS.delete(key);
-  if (Date.now() - pending.at > PENDING_DUPLICATE_TTL_MS) {
+  if (!pending || pending.uid !== getActiveUserId() || pending.generation !== getActiveUserGeneration()
+    || Date.now() - pending.at > PENDING_DUPLICATE_TTL_MS) {
     return { ok: false, error: 'duplicate import token expired', code: 'E_IMPORT_TOKEN' };
   }
-  const target = uniqueRelPathForImport(pending.targetRel);
-  const result = await importContextFileFromPath(target, pending.sourceAbs, { allowDuplicateContent: true });
-  const failure = (result as { error?: string }).error;
-  const bytes = (result as { bytes?: number }).bytes;
-  if (failure) {
-    log.warn('duplicate override import failed', {
-      user_id: maskId(getActiveUserId()),
-      path: logPathRef(target),
-      error: logErrorSummary(new Error(failure)),
-    });
-  } else {
-    log.info('imported local library file (duplicate override)', {
-      user_id: maskId(getActiveUserId()),
-      path: logPathRef(target),
-      ext: extOf(target),
-      bytes,
-    });
-  }
-  return result;
+  PENDING_DUPLICATE_IMPORTS.delete(key);
+  return importContextFileFromPath(pending.targetRel, pending.sourceAbs, { duplicateSha1: pending.sha1 });
 }
 
 function kbKindForContextName(name: string): kbVector.KbKind {
@@ -592,7 +583,9 @@ export function writeContextFile(relpath: string, content: string): Result<{ pat
   return writeContextFileForUser(getActiveUserId(), relpath, content);
 }
 
-export function writeContextFileForUser(uid: string, relpath: string, content: string): Result<{ path: string }> {
+export function writeContextFileForUser(
+  uid: string, relpath: string, content: string, options: { createOnly?: boolean } = {},
+): Result<{ path: string }> {
   let p: string;
   try { p = resolvePathForRoot(contextsRootForUser(uid), relpath); }
   catch (err) { return { ok: false, error: (err as Error).message }; }
@@ -617,8 +610,13 @@ export function writeContextFileForUser(uid: string, relpath: string, content: s
     const dup = checkDuplicateContentForUser(uid, sha1, relpath);
     if (dup) return dup;
   }
-  try { fs.writeFileSync(p, body, 'utf8'); }
-  catch (err) { return { ok: false, error: (err as Error).message }; }
+  try { fs.writeFileSync(p, body, { encoding: 'utf8', flag: options.createOnly ? 'wx' : 'w' }); }
+  catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'EEXIST') {
+      return { ok: false, code: 'target_exists', error: 'destination already exists' };
+    }
+    return { ok: false, error: (err as Error).message };
+  }
   if (uid === getActiveUserId()) invalidateIndex();
   if (path.basename(p) !== CONTEXTS_INDEX_FILENAME) {
     search.upsertContext(uid, relpath);
@@ -714,12 +712,20 @@ export function uploadContextFile(relpath: string, raw: Buffer | Uint8Array | nu
 export async function importContextFileFromPath(
   relpath: string,
   sourceAbs: string,
-  opts: { allowDuplicateContent?: boolean } = {},
+  opts: { duplicateSha1?: string; assertCurrent?: () => void } = {},
 ): Promise<Result<{ path: string; bytes: number }>> {
   const startedAt = Date.now();
   const uid = getActiveUserId();
+  const generation = getActiveUserGeneration();
+  const root = contextsRootForUser(uid);
+  const assertCurrent = () => {
+    opts.assertCurrent?.();
+    if (getActiveUserId() !== uid || getActiveUserGeneration() !== generation) {
+      throw Object.assign(new Error('library account changed during import'), { code: 'E_IMPORT_ACCOUNT_CHANGED' });
+    }
+  };
   let target: string;
-  try { target = resolvePath(relpath); }
+  try { target = resolvePathForRoot(root, relpath); }
   catch (err) { return { ok: false, error: (err as Error).message, code: 'E_IMPORT_TARGET' }; }
   if (!isAllowedName(path.basename(target))) {
     return { ok: false, error: t('errors.contexts.formats_only', { allowed: [...ALLOWED_EXTS].sort().join(', ') }), code: 'E_IMPORT_EXT' };
@@ -727,14 +733,20 @@ export async function importContextFileFromPath(
   if (path.basename(target) === CONTEXTS_INDEX_FILENAME) {
     return { ok: false, error: t('errors.cant_edit_index'), code: 'E_IMPORT_TARGET' };
   }
-  if (fs.existsSync(target) && fs.statSync(target).isDirectory()) {
+  if (opts.duplicateSha1 === undefined && fs.existsSync(target) && fs.statSync(target).isDirectory()) {
     return { ok: false, error: 'path is a directory', code: 'E_IMPORT_TARGET' };
   }
   try {
+    assertCurrent();
     const source = await inspectLocalImportSource(sourceAbs, MAX_FILE_BYTES);
+    const isDuplicateOverride = opts.duplicateSha1 !== undefined;
+    if (isDuplicateOverride && source.sha1 !== opts.duplicateSha1) {
+      return { ok: false, error: 'source file changed during import; retry the upload', code: 'E_IMPORT_SOURCE_CHANGED' };
+    }
     const result = await withLocalImportLock(`contexts:${uid}`, async () => {
-      const dup = source.bytes > 0
-        ? checkDuplicateContent(source.sha1, relpath, { allowDuplicate: opts.allowDuplicateContent === true })
+      assertCurrent();
+      const dup = source.bytes > 0 && !isDuplicateOverride
+        ? checkDuplicateContentForUser(uid, source.sha1, relpath)
         : null;
       if (dup) {
         // 命中去重也一样是"用户指明了这份库内文件的本机出处"：内容 sha1 相同，就是同一份文件。
@@ -749,16 +761,21 @@ export async function importContextFileFromPath(
           existing: logPathRef(String((dup as { existingPath?: string }).existingPath || '')),
           bytes: source.bytes,
         });
-        return { ...dup, duplicateToken: rememberDuplicateImport(source.absPath, relpath) };
+        return { ...dup, duplicateToken: rememberDuplicateImport(uid, generation, source.absPath, source.sha1, relpath) };
       }
-      await assertLocalImportTarget(contextsRoot(), target);
-      await copyLocalFileAtomic(source.absPath, target, source);
+      // A local import adds a file. Only the explicit edit APIs may replace existing bytes.
+      // Choose the name under the import lock, and refuse any later race at publication.
+      const publishedPath = uniqueRelPathForImport(root, relpath);
+      const publishedTarget = publishedPath === relpath ? target : resolvePathForRoot(root, publishedPath);
+      await assertLocalImportTarget(root, publishedTarget);
+      assertCurrent();
+      await copyLocalFileAtomic(source.absPath, publishedTarget, source, { beforePublish: assertCurrent, exclusive: true });
       try {
         // Publish a pending row before releasing the import lock. Without this,
         // a second same-content import can arrive before the async index worker
         // creates its row and both copies slip past content deduplication.
-        await kbVector.setFileStatus(uid, relpath, 'pending', {
-          kind: kbKindForContextName(relpath),
+        await kbVector.setFileStatus(uid, publishedPath, 'pending', {
+          kind: kbKindForContextName(publishedPath),
           bytes: source.bytes,
           mtime: source.mtimeMs / 1000,
           sha1: source.sha1,
@@ -768,15 +785,15 @@ export async function importContextFileFromPath(
         // file and let enqueue/reconcile rebuild it rather than failing import.
         log.warn('failed to publish pending library row after import', {
           user_id: maskId(uid),
-          path: logPathRef(relpath),
+          path: logPathRef(publishedPath),
           error: logErrorSummary(err),
         });
       }
       invalidateIndex();
-      search.upsertContext(uid, relpath);
-      kbIndexer.enqueue(uid, relpath, 'upsert');
-      notifyDirtyContext(relpath);
-      return { ok: true as const, path: relpath, bytes: source.bytes };
+      search.upsertContext(uid, publishedPath);
+      kbIndexer.enqueue(uid, publishedPath, 'upsert');
+      notifyDirtyContext(publishedPath);
+      return { ok: true as const, path: publishedPath, bytes: source.bytes };
     });
     if (!result.ok) return result;
     // 记下"这份库内文件是从本地哪个文件复制来的"：库内是副本，不留这条线索，
@@ -784,8 +801,8 @@ export async function importContextFileFromPath(
     recordImportLinkForUser(uid, result.path, source.absPath);
     log.info('imported local library file', {
       user_id: maskId(uid),
-      path: logPathRef(relpath),
-      ext: extOf(relpath),
+      path: logPathRef(result.path),
+      ext: extOf(result.path),
       bytes: source.bytes,
       duration_ms: Date.now() - startedAt,
     });
@@ -875,56 +892,6 @@ export function createContextDir(relpath: string): Result<{ path: string; existe
   return { ok: true, path: relpath };
 }
 
-// ── 个人知识库元数据（封面/描述）：<contextsRoot>/.kb/lib-meta.json ──
-// 个人库本身是 contexts 根下的目录；共享库的封面/描述在服务端，个人库用这份
-// 内部 JSON 对齐同款创建弹窗。`.kb` 为内部保留目录（渲染层路径变更进不来），
-// 只有这里的主进程内部读写会触碰它。
-function libMetaPath(): string {
-  return path.join(contextsRoot(), '.kb', 'lib-meta.json');
-}
-
-type LibMetaEntry = { description?: string; cover?: string };
-
-function readLibMetaMap(): Record<string, LibMetaEntry> {
-  try {
-    const parsed = JSON.parse(fs.readFileSync(libMetaPath(), 'utf8'));
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? parsed as Record<string, LibMetaEntry>
-      : {};
-  } catch { return {}; }
-}
-
-function resolveLibMetaKey(name: string): string | null {
-  try {
-    const rel = path.relative(contextsRoot(), resolvePath(name));
-    if (!rel || rel.startsWith('..') || rel.split(path.sep).length !== 1) return null;
-    return rel;
-  } catch { return null; }
-}
-
-export function setContextLibMeta(name: string, patch: { description?: string; cover?: string }): Result {
-  const key = resolveLibMetaKey(name);
-  if (!key) return { ok: false, error: 'lib name must be a top-level directory' };
-  try {
-    const meta = readLibMetaMap();
-    const prev = meta[key] || {};
-    meta[key] = {
-      ...prev,
-      ...(patch.description !== undefined ? { description: String(patch.description).slice(0, 500) } : {}),
-      ...(patch.cover !== undefined ? { cover: String(patch.cover) } : {}),
-    };
-    fs.mkdirSync(path.dirname(libMetaPath()), { recursive: true });
-    fs.writeFileSync(libMetaPath(), JSON.stringify(meta, null, 2));
-    return { ok: true };
-  } catch (err) { return { ok: false, error: (err as Error).message }; }
-}
-
-export function getContextLibMeta(name: string): LibMetaEntry | null {
-  const key = resolveLibMetaKey(name);
-  if (!key) return null;
-  return readLibMetaMap()[key] || null;
-}
-
 function validateContextCopySource(sourceAbs: string): Result<{ fileCount: number; bytes: number }> {
   const stack = [sourceAbs];
   let fileCount = 0;
@@ -955,6 +922,37 @@ function validateContextCopySource(sourceAbs: string): Result<{ fileCount: numbe
     bytes += st.size;
   }
   return { ok: true, fileCount, bytes };
+}
+
+function indexCopiedContext(uid: string, rel: string): void {
+  search.upsertContext(uid, rel);
+  kbIndexer.enqueue(uid, rel, 'upsert');
+  notifyDirtyContext(rel);
+}
+
+/** Terminal task copies use their original account, never the active user's root. */
+export async function archiveContextFileForUser(
+  uid: string, sourceAbs: string, rel: string, assertCurrent: () => void, expectedSha256?: string,
+) {
+  if (!isAllowedName(path.basename(sourceAbs))) throw new Error('unsupported archive source');
+  return copyVersionedLocalFile(sourceAbs, rel, {
+    expectedSha256,
+    lock: `contexts:${uid}`,
+    root: userCloudRoot(uid),
+    maxBytes: MAX_FILE_BYTES,
+    resolve: (candidate) => {
+      const target = resolvePathForRoot(contextsRootForUser(uid), candidate);
+      if (!isAllowedName(path.basename(target)) || path.basename(target) === CONTEXTS_INDEX_FILENAME) {
+        throw new Error('unsupported archive destination');
+      }
+      return target;
+    },
+    assertCurrent,
+    onPublished: (published) => {
+      invalidateIndex();
+      indexCopiedContext(uid, published);
+    },
+  });
 }
 
 /** Copy a trusted internal source entry into the global Library without the
@@ -998,12 +996,64 @@ export function copyContextEntryFromPath(
 
   invalidateIndex();
   const uid = getActiveUserId();
-  for (const rel of _collectRelsUnder(targetAbs, targetRel)) {
-    search.upsertContext(uid, rel);
-    kbIndexer.enqueue(uid, rel, 'upsert');
-    notifyDirtyContext(rel);
-  }
+  for (const rel of _collectRelsUnder(targetAbs, targetRel)) indexCopiedContext(uid, rel);
   return { ok: true, path: targetRel, fileCount: checked.fileCount, bytes: checked.bytes };
+}
+
+type LibraryMetadata = { description?: string; cover?: string };
+
+function libraryMetadataFile(userId: string): string {
+  return path.join(contextsRootForUser(userId), '.kb', 'lib-meta.json');
+}
+
+function readLibraryMetadata(userId: string): Record<string, LibraryMetadata> {
+  try {
+    const stored: unknown = JSON.parse(fs.readFileSync(libraryMetadataFile(userId), 'utf8'));
+    return stored && typeof stored === 'object' && !Array.isArray(stored)
+      ? Object.assign(Object.create(null), stored) : Object.create(null);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return Object.create(null);
+    throw error;
+  }
+}
+
+function libraryMetadataKey(userId: string, name: string): string {
+  const root = contextsRootForUser(userId);
+  const directory = resolvePathForRoot(root, name, { mustExist: true });
+  const relative = path.relative(root, directory);
+  if (!relative || relative.includes(path.sep) || !fs.lstatSync(directory).isDirectory()) {
+    throw new Error('invalid library directory');
+  }
+  return relative;
+}
+
+export function getContextLibMeta(userId: string, name: string): LibraryMetadata {
+  const key = libraryMetadataKey(userId, name);
+  const entry = readLibraryMetadata(userId)[key];
+  return {
+    ...(typeof entry?.description === 'string' ? { description: entry.description } : {}),
+    ...(typeof entry?.cover === 'string' ? { cover: entry.cover } : {}),
+  };
+}
+
+export function setContextLibMeta(userId: string, name: string, patch: LibraryMetadata): Result {
+  try {
+    const key = libraryMetadataKey(userId, name);
+    if (patch.cover !== undefined && patch.cover !== '' &&
+      (patch.cover.length > 4 * 1024 * 1024 + 128 ||
+        !/^data:image\/(?:png|jpeg|gif|webp);base64,[a-z0-9+/=]+$/i.test(patch.cover))) {
+      return { ok: false, error: 'invalid library cover' };
+    }
+    const entries = readLibraryMetadata(userId);
+    entries[key] = { ...entries[key], ...patch,
+      ...(patch.description !== undefined ? { description: patch.description.trim().slice(0, 500) } : {}) };
+    const file = libraryMetadataFile(userId);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    writeTextAtomicSync(file, JSON.stringify(entries, null, 2));
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, error: (error as Error).message };
+  }
 }
 
 export function renameContextEntry(srcRel: string, dstRel: string): Result<{ src: string; dst: string }> {
@@ -1022,15 +1072,43 @@ export function renameContextEntry(srcRel: string, dstRel: string): Result<{ src
     if (!sameEntry) return { ok: false, error: 'destination already exists' };
   }
   const srcIsFile = fs.statSync(src).isFile();
+  if (src === dst) return { ok: true, src: srcRel, dst: dstRel };
   if (srcIsFile && !isAllowedName(path.basename(dst))) {
     return { ok: false, error: 'destination has unsupported extension' };
+  }
+  const uid = getActiveUserId();
+  const root = contextsRootForUser(uid);
+  const oldKey = path.relative(root, src);
+  const newKey = path.relative(root, dst);
+  let metadata: Record<string, LibraryMetadata> | undefined;
+  if (!srcIsFile && !oldKey.includes(path.sep) && !newKey.includes(path.sep)) {
+    try {
+      const entries = readLibraryMetadata(uid);
+      if (Object.hasOwn(entries, oldKey)) {
+        if (Object.hasOwn(entries, newKey)) return { ok: false, error: 'destination already has library metadata' };
+        entries[newKey] = entries[oldKey];
+        delete entries[oldKey];
+        metadata = entries;
+      }
+    } catch (error) { return { ok: false, error: (error as Error).message }; }
   }
   const oldRels = _collectRelsUnder(src, srcRel);
   fs.mkdirSync(path.dirname(dst), { recursive: true });
   try { fs.renameSync(src, dst); }
   catch (err) { return { ok: false, error: (err as Error).message }; }
+  if (metadata) {
+    try { writeTextAtomicSync(libraryMetadataFile(uid), JSON.stringify(metadata, null, 2)); }
+    catch (error) {
+      try { fs.renameSync(dst, src); }
+      catch (rollbackError) {
+        log.error('library rename rollback failed', logErrorSummary(rollbackError));
+        invalidateIndex();
+        return { ok: false, error: 'could not restore library after metadata write failed' };
+      }
+      return { ok: false, error: (error as Error).message };
+    }
+  }
   invalidateIndex();
-  const uid = getActiveUserId();
   for (const r of oldRels) {
     search.dropContext(uid, r);
     kbIndexer.enqueue(uid, r, 'delete');

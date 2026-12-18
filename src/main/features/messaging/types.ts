@@ -236,6 +236,8 @@ export interface MessagingInboundLedgerFile {
 }
 
 export interface DeliveryLedgerEntry {
+  /** Bus replies must still belong to this exact channel binding on retry. */
+  replyBinding?: { key: string; cid: string };
   /** New agent sends require a current host gate on every attempt; missing recovery context never permits delivery. */
   requiresOperationPreflight?: boolean;
   key: string;
@@ -380,6 +382,8 @@ export interface MessagingCardAdapter extends MessagingAdapter {
 export type JsonCompatibleValue = string | number | boolean | null | JsonCompatibleValue[] | { [key: string]: JsonCompatibleValue };
 
 export interface MessagingSendContext {
+  /** Runtime only. A file upload is not permission to post its result. */
+  beforeFilePost?: () => Promise<void>;
   replyToMessageId?: string;
   threadId?: string;
   replyInThread?: boolean;

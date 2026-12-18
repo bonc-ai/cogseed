@@ -2,7 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { UID, seedKstarFormation, formationInput } from '../../../helpers/kstar-formation-fixture';
+import { UID, seedKstarFormation as seedFormation, formationInput } from '../../../helpers/kstar-formation-fixture';
+const seedKstarFormation = (options?: Parameters<typeof seedFormation>[0]) => seedFormation({ ...options, formalGroupSource: true });
 let tmp: string, previous: string | undefined;
 beforeEach(() => { vi.resetModules(); tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kstar-proof-')); previous = process.env.COGSEED_WORKSPACE_ROOT; process.env.COGSEED_WORKSPACE_ROOT = tmp; });
 afterEach(async () => { await (await import('../../../helpers/drain-main-runtime')).drainMainRuntimeForTest(UID); if (previous === undefined) delete process.env.COGSEED_WORKSPACE_ROOT; else process.env.COGSEED_WORKSPACE_ROOT = previous; fs.rmSync(tmp, { recursive: true, force: true }); });
@@ -78,7 +79,7 @@ describe('persisted KSTAR new-write proof', () => {
     await expect(submit({ ...input, judgment: 'Changed model body' })).rejects.toThrow(/payload|conflict/i);
     expect((await service.findCaptureCandidateReceipt(UID, input.captureKey!))?.id).toBe(first.id);
   });
-  it('retains the actual dedup candidate identity in a receipt and recovers after response loss', async () => {
+  it('replays a dedup receipt after response loss and requires the independent persisted receipt', async () => {
     const f = await seedKstarFormation(); const input = await formationInput(f); const first = await submit(input);
     // A new persisted card/source identity produces the same semantic proposal.
     const requirements = await import('../../../../src/main/features/kstar/requirement-store');
@@ -88,13 +89,17 @@ describe('persisted KSTAR new-write proof', () => {
     const service = await import('../../../../src/main/features/recall/candidate-service');
     expect((await service.findCaptureCandidateReceipt(UID, secondInput.captureKey!))?.id).toBe(first.id);
     const { recallJsonRecordPath } = await import('../../../../src/main/features/recall/paths');
-    fs.unlinkSync(recallJsonRecordPath(UID, 'capture-candidate-receipts', service.candidateIdForCaptureKey(secondInput.captureKey!)));
-    expect((await service.findCaptureCandidateReceipt(UID, secondInput.captureKey!))?.id).toBe(first.id);
+    const receiptPath = recallJsonRecordPath(UID, 'capture-candidate-receipts', service.candidateIdForCaptureKey(secondInput.captureKey!));
+    const originalReceipt = fs.readFileSync(receiptPath);
     await service.updateRecallCandidate(UID, first.id, { ...secondInput, suggestedType: 'cognition', judgment: 'User edit after the merge.' });
     const replay = await submit(secondInput); expect(replay.id).toBe(first.id); expect(replay.judgment).toBe('User edit after the merge.');
+    fs.unlinkSync(receiptPath);
+    await expect(submit(secondInput)).rejects.toThrow(/original source payload conflict/);
+    expect(fs.existsSync(receiptPath)).toBe(false);
+    fs.writeFileSync(receiptPath, originalReceipt);
     expect(await service.listRecallCandidates(UID)).toHaveLength(1);
   });
-  it('keeps the actual purged candidate identity through suppression and immutable receipt replay', async () => {
+  it('retains purged candidate identity without restoring its erased proof on replay', async () => {
     const f = await seedKstarFormation(); const input = await formationInput(f); const first = await submit(input);
     const store = await import('../../../../src/main/features/recall/store');
     const assets = await import('../../../../src/main/features/recall/asset-service');
@@ -112,14 +117,15 @@ describe('persisted KSTAR new-write proof', () => {
     expect(result.id).toBe(first.id); expect(result.contentPurgedAt).toEqual(expect.any(String)); expect(result.judgment).toBe('');
     const service = await import('../../../../src/main/features/recall/candidate-service');
     expect((await service.findCaptureCandidateReceipt(UID, next.captureKey!))?.id).toBe(first.id);
-    expect((await submit(next)).id).toBe(first.id); expect(await service.listRecallCandidates(UID)).toHaveLength(1);
+    await expect(submit(next)).rejects.toThrow(/paired source contract conflict/);
+    expect(await service.listRecallCandidates(UID)).toHaveLength(1);
+    expect((await service.readRecallCandidate(UID, first.id)).judgment).toBe('');
     await expect(submit({ ...next, judgment: 'A different payload under the same suppressed identity.' })).rejects.toThrow(/payload|conflict/);
   });
   it('validates ontology source scope from actions even when a caller forges the preview', async () => {
     const f = await seedKstarFormation({ workspaceId: 'space-evolution' }); const input = await formationInput(f);
     const formation = await import('../../../../src/main/features/recall/ontology-formation');
-    const { readOntologyDocument } = await import('../../../../src/main/features/cognition/ontology/service');
-    const broad = formation.parseOntologyFormationProposal(readOntologyDocument(UID), input.ontologyFormation!.candidateId, {
+    const broad = formation.parseOntologyFormationProposal(formation.readOntologyFormationDocument(UID), input.ontologyFormation!.candidateId, {
       reason: 'Synthetic scope forgery probe', evidence: ['synthetic'], identityEvidence: [], refs: [],
       actions: [{ intent: 'create', recordId: 'mod-wide', sourceLabel: 'synthetic', record: { kind: 'module', name: 'Wide', description: 'Synthetic wide module',
         scope: { kind: 'personal' }, access: 'task' } }],
@@ -154,10 +160,14 @@ describe('persisted KSTAR new-write proof', () => {
     });
     await acquired;
     const service = await import('../../../../src/main/features/recall/candidate-service');
-    const pending = expect(service.saveRecallCandidate(UID, input)).rejects.toThrow(/grant/i);
+    const pending = service.saveRecallCandidate(UID, input).then(
+      candidate => ({ candidate }),
+      (error: unknown) => ({ error }),
+    );
     try { await expect.poll(() => locks.fileEditLock(path.join(userCognitionDir(UID), 'cognition-transition')).isLocked()).toBe(true); }
     finally { release(); }
-    await owner; await pending;
+    await owner;
+    expect(await pending).toEqual({ error: expect.objectContaining({ message: expect.stringMatching(/grant/i) }) });
     expect(await service.listRecallCandidates(UID)).toEqual([]);
   });
   it('rejects proofless KSTAR markers and mixed formation origins at bottom save', async () => {

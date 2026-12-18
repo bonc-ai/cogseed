@@ -4,11 +4,8 @@
  *  长文仍由对象承载。对象上的 ontologyRefs 是本体记录与对象之间的唯一指针。
  *  迁移幂等：记录按固定 id 创建，重复执行只补缺失项和指针。
  */
-import { createHash } from 'node:crypto';
 import { nowIso } from '../../storage';
-import { editCognitionDocument, loadCognitionStoreSync } from '../cognition_kernel/store';
-import { withCognitionTransition } from '../cognition_bridge';
-import { commitOntologyCommand, readOntologyDocument } from './ontology/service';
+import { loadCognitionStoreSync } from '../cognition_kernel/store';
 import type { CognitionStoreDocument } from '../cognition_kernel/object-model';
 
 const SOURCE_LABEL = '由旧认知资产整理';
@@ -357,40 +354,8 @@ export async function placeKnowledgeIntoOntology(
 
   report.plannedRecords = missing.map(({ record }) => record.id);
   report.plannedUpdates = updates.map(({ record }) => record.id);
-  if (!options.dryRun && (missing.length || updates.length)) {
-    const actions = [
-      ...missing.map(({ spec, record }) => ({
-        intent: 'create' as const,
-        recordId: record.id,
-        record: record.record,
-        sourceLabel: SOURCE_LABEL,
-        sourceRefs: [{ kind: 'asset' as const, id: spec.objectId }],
-      })),
-      ...updates.map(({ record, patch, expectedVersion }) => ({
-        intent: 'update' as const,
-        recordId: record.id,
-        expectedVersion,
-        patch,
-        sourceLabel: SOURCE_LABEL,
-      })),
-    ];
-    const commandId = 'knowledge-placement-' + createHash('sha256')
-      .update(JSON.stringify(actions)).digest('hex').slice(0, 32);
-    const outcome = await commitOntologyCommand(uid, {
-      commandId,
-      expectedRevision: readOntologyDocument(uid).revision,
-      actions,
-    });
-    const createdIds = new Set(missing.map(({ record }) => record.id));
-    const updatedIds = new Set(updates.map(({ record }) => record.id));
-    report.created = outcome.receipt.changedIds.filter((id) => createdIds.has(id));
-    report.updated = outcome.receipt.changedIds.filter((id) => updatedIds.has(id));
-  }
-
-  if (!options.dryRun) {
-    await withCognitionTransition(uid, () => editCognitionDocument(uid, (draft) => {
-      linkObjects(draft, specs, report.linked);
-    }, { skipVersionJournal: true }));
+  if (!options.dryRun && (missing.length || updates.length || report.plannedLinks.length)) {
+    report.errors.push('legacy 6-table ontology knowledge placement retired; use ONTOLOGY.md');
   }
   return report;
 }

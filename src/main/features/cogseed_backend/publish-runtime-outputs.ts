@@ -16,6 +16,7 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 
+import { t } from '../../i18n';
 import { createLogger } from '../../logger';
 import { logErrorRef } from '../../util/log-redact';
 import { isPathAllowed } from '../../util/path-sandbox';
@@ -26,7 +27,9 @@ import {
 } from '../meeting_kb_precipitate';
 import type { CogSeedHostToolResult } from './office-adapter';
 import { listCogSeedTasks, readCogSeedTaskByRequestId } from './task-store';
+import { checkWrittenOutputs } from '../produced_files';
 import { collectRuntimeWrittenPaths } from './runtime-written-paths';
+import { publishedOutputSnapshotPath, snapshotPublishedOutput } from './published-output-snapshots';
 
 const log = createLogger('cogseed-backend:publish-outputs');
 
@@ -47,6 +50,8 @@ export interface PublishEntryResult {
   path: string;
   status: PublishEntryStatus;
   reason?: string;
+  message?: string;
+  snapshotVersion?: string;
   artifactKind?: string;
   meetingKey?: string;
   target?: PublishedPrecipitationResult['target'];
@@ -91,7 +96,7 @@ async function readWrittenPaths(
   workingDir: string | undefined,
 ): Promise<Set<string>> {
   const session = await readNativeRuntimeSession(userId, runtimeSessionId);
-  return collectRuntimeWrittenPaths(session.records, workingDir);
+  return collectRuntimeWrittenPaths(session.records, workingDir, { includeBrowserScreenshots: true });
 }
 
 /**
@@ -176,6 +181,12 @@ export async function runPublishRuntimeOutputs(
       results.push({ path: absPath, status: 'missing' });
       continue;
     }
+    const [validation] = await checkWrittenOutputs([absPath]);
+    if (validation?.status !== 'ready') {
+      results.push({ path: absPath, status: 'failed', reason: validation?.failure_code ?? 'invalid_output',
+        ...(validation?.failure_code === 'validation_incomplete' ? { message: t('agent.output_unverified') } : {}) });
+      continue;
+    }
     accepted.push(absPath);
   }
 
@@ -191,13 +202,36 @@ export async function runPublishRuntimeOutputs(
     return { content: JSON.stringify({ published: 0, inLibrary: 0, requested: 0, results: [] }) };
   }
 
+  const versions = new Map<string, string>();
+  const sourceVersions = new Map<string, string>();
+  if (task.conversationId) {
+    for (const file of accepted) {
+      try {
+        const version = await snapshotPublishedOutput(params.userId, task.conversationId, file, params.writableRoots);
+        if (!version) continue;
+        const snapshotPath = publishedOutputSnapshotPath(params.userId, task.conversationId, version, path.basename(file));
+        if (!snapshotPath) continue;
+        versions.set(file, version);
+        sourceVersions.set(file, snapshotPath);
+      } catch (error) {
+        log.warn('could not preserve the published file version', { error: logErrorRef(error) });
+      }
+    }
+  }
+
   const settled = await withDeadline(
-    precipitatePublishedOutputs(params.userId, task.conversationId, accepted),
+    task.conversationId
+      ? precipitatePublishedOutputs(params.userId, task.conversationId, accepted, sourceVersions, task.spaceId ?? null)
+      : precipitatePublishedOutputs(params.userId, task.conversationId, accepted),
     PRECIPITATE_TIMEOUT_MS,
   );
   if (!settled.ok) {
     for (const absPath of accepted) {
-      results.push({ path: absPath, status: 'timeout', reason: 'precipitation still running; retry or check the ledger' });
+      const snapshotVersion = versions.get(absPath);
+      results.push({
+        path: absPath, status: 'timeout', reason: 'precipitation still running; retry or check the ledger',
+        ...(snapshotVersion ? { snapshotVersion } : {}),
+      });
     }
     return { content: JSON.stringify({ published: 0, requested: requested.length, results }) };
   }
@@ -210,9 +244,11 @@ export async function runPublishRuntimeOutputs(
         : outcome.added.length
           ? 'added'
           : 'skipped';
+    const snapshotVersion = versions.get(outcome.absPath);
     results.push({
       path: outcome.absPath,
       status,
+      ...(snapshotVersion ? { snapshotVersion } : {}),
       ...(outcome.notIndexable ? { reason: 'not_indexable' } : {}),
       artifactKind: outcome.artifactKind,
       meetingKey: outcome.meetingKey,
@@ -234,6 +270,8 @@ export async function runPublishRuntimeOutputs(
     published,
     failed: results.filter((entry) => entry.status === 'failed').length,
   });
+  // Once a deliverable was accepted, report collection failures per file.
+  // A tool-wide error would also hide valid snapshots from the conversation.
   return {
     content: JSON.stringify({ published, inLibrary, requested: requested.length, results }),
   };

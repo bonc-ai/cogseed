@@ -3,11 +3,6 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
-const forecastMock = vi.hoisted(() => ({
-  commitCommanderForecast: vi.fn(),
-}));
-
-vi.mock('../../../../src/main/features/kstar/forecast-commit', () => forecastMock);
 vi.mock('../../../../src/main/logger', () => ({
   createLogger: () => ({ debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() }),
 }));
@@ -17,7 +12,6 @@ let previousWorkspaceRoot: string | undefined;
 
 beforeEach(() => {
   vi.resetModules();
-  forecastMock.commitCommanderForecast.mockReset();
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cogseed-kstar-control-'));
   previousWorkspaceRoot = process.env.COGSEED_WORKSPACE_ROOT;
   process.env.COGSEED_WORKSPACE_ROOT = tmpDir;
@@ -61,7 +55,7 @@ function createStateInput(idempotencyKey = 'turn-a:create') {
   };
 }
 
-async function seedOpenControlState() {
+async function seedOpenControlState(options: { legacyMissingRequirementScope?: boolean } = {}) {
   const store = await import('../../../../src/main/features/kstar/requirement-store');
   const task = store.createKstarTaskRecord('user-a', {
     conversationId: 'cid-a',
@@ -74,6 +68,9 @@ async function seedOpenControlState() {
     userMessageIds: ['msg-a'],
     title: 'Existing requirement',
     goalText: 'Complete the existing requirement',
+    // Positive recovery fixtures carry the original same-task space proof.
+    // Historical missing proof is explicit and remains a rejection fixture.
+    ...(!options.legacyMissingRequirementScope ? { workspaceId: task.workspaceId } : {}),
   });
   task.requirementIds = [requirement.id];
   task.currentRequirementId = requirement.id;
@@ -243,7 +240,7 @@ describe('KStar Commander control service', () => {
       });
   });
 
-  it('records an unevidenced quiet close as waiting_confirmation and propagates the real close reason', async () => {
+  it('strips an unevidenced completed claim and propagates the real close reason', async () => {
     const seeded = await seedOpenControlState();
     const service = await import('../../../../src/main/features/kstar/control-service');
 
@@ -261,9 +258,8 @@ describe('KStar Commander control service', () => {
 
     expect(result).toMatchObject({ ok: true, status: 'finished' });
     const requirement = await seeded.store.readKstarRequirement('user-a', seeded.requirement.id);
-    expect(requirement?.completionEvidence?.finalStatus).toBe('waiting_confirmation');
+    expect(requirement?.completionEvidence?.finalStatus).toBeUndefined();
     expect(requirement?.completionEvidence?.closeReason).toBe('auto_close_quiet');
-    expect(requirement?.closeReason).toBe('auto_close');
     await expect(seeded.store.readKstarTask('user-a', seeded.task.id))
       .resolves.toMatchObject({ status: 'closing', closeReason: 'auto_close' });
   });
@@ -347,7 +343,7 @@ describe('KStar Commander control service', () => {
       taskId: seeded.task.id,
       requirementId: seeded.requirement.id,
       projectionId: expect.stringMatching(/^proj-/),
-      next_step: expect.stringContaining('commit_forecast'),
+      next_step: expect.stringContaining('kstar_forecast'),
     });
     await expect(seeded.store.readKstarRequirement('user-a', seeded.requirement.id))
       .resolves.toMatchObject({
@@ -398,142 +394,6 @@ describe('KStar Commander control service', () => {
       .resolves.toHaveLength(1);
   });
 
-  it('commits Forecast candidates with the host-bound allowed tool set', async () => {
-    const seeded = await seedOpenControlState();
-    const service = await import('../../../../src/main/features/kstar/control-service');
-    await seeded.store.replaceKstarRequirement('user-a', {
-      ...seeded.requirement,
-      projectionId: 'proj-a',
-      projectionIds: ['proj-a'],
-    });
-    forecastMock.commitCommanderForecast.mockResolvedValue({
-      id: 'wf-a',
-      forecast: { selectedCandidateId: 'path-a' },
-    });
-
-    const result = await service.executeKstarControl(hostContext(), {
-      operation: 'commit_forecast',
-      idempotencyKey: 'turn-a:forecast',
-      forecast: {
-        taskRunId: seeded.task.id,
-        requirementId: seeded.requirement.id,
-        projectionId: 'proj-a',
-        candidates: [{ id: 'path-a' }, { id: 'path-b' }],
-        constraints: ['No public API change'],
-        acceptanceCriteria: ['Tests pass'],
-      },
-    });
-
-    expect(result).toMatchObject({
-      ok: true,
-      status: 'forecast_committed',
-      taskId: seeded.task.id,
-      requirementId: seeded.requirement.id,
-      projectionId: 'proj-a',
-      forecastId: 'wf-a',
-      selectedCandidateId: 'path-a',
-    });
-    expect(forecastMock.commitCommanderForecast).toHaveBeenCalledWith('user-a', expect.objectContaining({
-      taskRunId: seeded.task.id,
-      requirementId: seeded.requirement.id,
-      projectionId: 'proj-a',
-      taskText: seeded.requirement.goalText,
-      allowedToolNames: new Set(['read_file', 'kstar_control']),
-    }));
-  });
-
-  it('accepts a STRINGIFIED forecast payload (deepseek emits nested objects as JSON strings) and resolves real ids from state', async () => {
-    const seeded = await seedOpenControlState();
-    const service = await import('../../../../src/main/features/kstar/control-service');
-    await seeded.store.replaceKstarRequirement('user-a', {
-      ...seeded.requirement,
-      projectionId: 'proj-a',
-      projectionIds: ['proj-a'],
-    });
-    forecastMock.commitCommanderForecast.mockResolvedValue({
-      id: 'wf-string',
-      forecast: { selectedCandidateId: 'path-a' },
-    });
-
-    // Live-observed shape: forecast arrives as a quoted JSON string, and the
-    // model GUESSED ids it cannot know (taskRunId filled with the projection
-    // id). The host must parse the string and resolve real ids from state.
-    const result = await service.executeKstarControl(hostContext(), {
-      operation: 'commit_forecast',
-      idempotencyKey: 'turn-a:forecast-string',
-      forecast: JSON.stringify({
-        taskRunId: 'proj-a', // model-guessed, wrong
-        requirementId: 'ksreq-guessed',
-        projectionId: 'proj-a',
-        taskText: 'Review obsidian code',
-        candidates: [
-          { id: 'path-a', plan: ['explore'], expectedTools: ['list_files'], expectedActors: ['commander'], predictedResult: 'report' },
-          { id: 'path-b', plan: ['read'], expectedTools: ['read_file'], expectedActors: ['commander'], predictedResult: 'report' },
-        ],
-      }),
-    });
-
-    expect(result).toMatchObject({ ok: true, status: 'forecast_committed', forecastId: 'wf-string' });
-    // The host resolved REAL ids from state, not the model's guesses.
-    expect(forecastMock.commitCommanderForecast).toHaveBeenCalledWith('user-a', expect.objectContaining({
-      taskRunId: seeded.task.id,
-      requirementId: seeded.requirement.id,
-      projectionId: 'proj-a',
-      taskText: seeded.requirement.goalText,
-    }));
-  });
-
-  it('rejects a stringified forecast whose payload is not valid JSON', async () => {
-    const seeded = await seedOpenControlState();
-    const service = await import('../../../../src/main/features/kstar/control-service');
-    await seeded.store.replaceKstarRequirement('user-a', {
-      ...seeded.requirement,
-      projectionId: 'proj-a',
-      projectionIds: ['proj-a'],
-    });
-
-    const result = await service.executeKstarControl(hostContext(), {
-      operation: 'commit_forecast',
-      idempotencyKey: 'turn-a:forecast-bad-string',
-      forecast: 'not json at all',
-    });
-
-    expect(result).toMatchObject({ ok: false, code: 'kstar_control_invalid_input' });
-  });
-
-  it('accepts forecast constraints/acceptanceCriteria flattened to single strings', async () => {
-    const seeded = await seedOpenControlState();
-    const service = await import('../../../../src/main/features/kstar/control-service');
-    await seeded.store.replaceKstarRequirement('user-a', {
-      ...seeded.requirement,
-      projectionId: 'proj-a',
-      projectionIds: ['proj-a'],
-    });
-    forecastMock.commitCommanderForecast.mockResolvedValue({
-      id: 'wf-constraints',
-      forecast: { selectedCandidateId: 'path-a' },
-    });
-
-    const result = await service.executeKstarControl(hostContext(), {
-      operation: 'commit_forecast',
-      idempotencyKey: 'turn-a:forecast-constraints',
-      forecast: JSON.stringify({
-        candidates: [
-          { id: 'path-a', plan: 'do the work', expectedTools: [], expectedActors: ['commander'], predictedResult: { summary: 'done' } },
-          { id: 'path-b', plan: 'do it differently', expectedTools: [], expectedActors: ['commander'], predictedResult: { summary: 'done too' } },
-        ],
-        constraints: 'No public API change',
-        acceptanceCriteria: 'Tests pass',
-      }),
-    });
-
-    expect(result).toMatchObject({ ok: true, status: 'forecast_committed' });
-    expect(forecastMock.commitCommanderForecast).toHaveBeenCalledWith('user-a', expect.objectContaining({
-      constraints: ['No public API change'],
-      acceptanceCriteria: ['Tests pass'],
-    }));
-  });
-
   it('persists closing calibration and keeps a not-met forecast out of completed', async () => {
     const seeded = await seedOpenControlState();
     const service = await import('../../../../src/main/features/kstar/control-service');
@@ -568,5 +428,93 @@ describe('KStar Commander control service', () => {
       ],
       forecastCheck: { verdict: 'not_met' },
     });
+  });
+});
+
+
+async function pr314ScopedOpen(key = 'pr314:scope:create') {
+  const service = await import('../../../../src/main/features/kstar/control-service');
+  const store = await import('../../../../src/main/features/kstar/requirement-store');
+  const result = await service.executeKstarControl(hostContext(), createStateInput(key));
+  expect(result.ok).toBe(true);
+  if (!result.ok || !('taskId' in result) || !('requirementId' in result)) throw new Error('fixture scope create failed');
+  return { service, store, taskId: result.taskId!, requirementId: result.requirementId! };
+}
+
+describe('PR314 control scope', () => {
+  it('persists the original host workspace consistently in new task, requirement and exact projection', async () => {
+    const f = await pr314ScopedOpen();
+    expect((await f.store.readKstarTask('user-a', f.taskId))?.workspaceId).toBe('workspace-a');
+    expect((await f.store.readKstarRequirement('user-a', f.requirementId))?.workspaceId).toBe('workspace-a');
+    const result = await f.service.executeKstarControl(hostContext(), { operation: 'request_projection', idempotencyKey: 'pr314:scope:projection',
+      projection: { requirementId: f.requirementId, purpose: 'review' } });
+    expect(result).toMatchObject({ ok: true, status: 'projection_confirmed' });
+    if (!result.ok || !('projectionId' in result)) throw new Error('fixture projection failed');
+    const projections = await import('../../../../src/main/features/recall/context-projection');
+    expect((await projections.readContextProjection('user-a', result.projectionId!)).workspaceId).toBe('workspace-a');
+  });
+
+  it('keeps a newly switched task and requirement on the same original host workspace', async () => {
+    const f = await pr314ScopedOpen();
+    const result = await f.service.executeKstarControl(hostContext(), createStateInput('pr314:scope:switch'));
+    expect(result.ok).toBe(true);
+    if (!result.ok || !('taskId' in result) || !('requirementId' in result)) throw new Error('fixture task switch failed');
+    expect(result.taskId).not.toBe(f.taskId);
+    expect((await f.store.readKstarTask('user-a', result.taskId!))?.workspaceId).toBe('workspace-a');
+    expect((await f.store.readKstarRequirement('user-a', result.requirementId!))?.workspaceId).toBe('workspace-a');
+  });
+
+  it('creates the next requirement under the existing original host task workspace', async () => {
+    const f = await pr314ScopedOpen();
+    const task = (await f.store.readKstarTask('user-a', f.taskId))!;
+    await f.store.replaceKstarTask('user-a', { ...task, currentRequirementId: undefined });
+    const state = (await f.store.readConversationTaskState('user-a', 'cid-a'))!;
+    await f.store.replaceConversationTaskState('user-a', { ...state, currentRequirementId: undefined });
+    const result = await f.service.executeKstarControl(hostContext(), { operation: 'upsert_state', idempotencyKey: 'pr314:scope:next-req',
+      task: { operation: 'keep' }, requirement: { operation: 'create', goalText: 'Next original-space requirement' } });
+    expect(result.ok).toBe(true);
+    if (!result.ok || !('requirementId' in result)) throw new Error('fixture new requirement failed');
+    expect((await f.store.readKstarRequirement('user-a', result.requirementId!))?.workspaceId).toBe('workspace-a');
+  });
+
+  it.each([undefined, 'workspace-b'])('holds continuation of an existing requirement with scope %s instead of rebinding it', async scope => {
+    const f = await pr314ScopedOpen();
+    const requirement = (await f.store.readKstarRequirement('user-a', f.requirementId))!;
+    const { workspaceId: _oldScope, ...withoutScope } = requirement;
+    await f.store.replaceKstarRequirement('user-a', { ...withoutScope, ...(scope ? { workspaceId: scope } : {}) });
+    const { kstarRequirementPath } = await import('../../../../src/main/features/kstar/paths');
+    const file = kstarRequirementPath('user-a', f.requirementId), bytes = fs.readFileSync(file);
+    const result = await f.service.executeKstarControl(hostContext(), { operation: 'upsert_state', idempotencyKey: 'pr314:scope:hold-update',
+      task: { operation: 'keep' }, requirement: { operation: 'update', goalText: 'Must not enter the current space' } });
+    expect(result.ok).toBe(false);
+    expect(fs.readFileSync(file)).toEqual(bytes);
+  });
+
+  it('holds projection when a historical requirement has absent space despite the current host space', async () => {
+    const { store, task, requirement } = await seedOpenControlState({ legacyMissingRequirementScope: true });
+    const { kstarRequirementPath } = await import('../../../../src/main/features/kstar/paths');
+    const file = kstarRequirementPath('user-a', requirement.id), bytes = fs.readFileSync(file);
+    const service = await import('../../../../src/main/features/kstar/control-service');
+    const result = await service.executeKstarControl(hostContext(), { operation: 'request_projection', idempotencyKey: 'pr314:scope:hold-projection',
+      projection: { requirementId: requirement.id, purpose: 'review' } });
+    expect(result.ok).toBe(false);
+    expect(fs.readFileSync(file)).toEqual(bytes);
+    const projections = await import('../../../../src/main/features/recall/context-projection');
+    expect(await projections.listContextProjections('user-a', { taskRunId: task.id })).toEqual([]);
+    expect((await store.readKstarRequirement('user-a', requirement.id))?.workspaceId).toBeUndefined();
+  });
+
+  it('does not treat project or model-proposal workspace as original host workspace', async () => {
+    const service = await import('../../../../src/main/features/kstar/control-service');
+    const store = await import('../../../../src/main/features/kstar/requirement-store');
+    const input = createStateInput('pr314:scope:forged');
+    const result = await service.executeKstarControl(hostContext({ workspaceId: undefined, projectId: 'project-is-not-space' }), {
+      ...input, workspaceId: 'model-top-space',
+      task: { ...input.task, workspaceId: 'model-task-space' },
+      requirement: { ...input.requirement, workspaceId: 'model-req-space' } });
+    expect(result.ok).toBe(true);
+    if (!result.ok || !('taskId' in result) || !('requirementId' in result)) throw new Error('fixture unscoped create failed');
+    expect((await store.readKstarTask('user-a', result.taskId!))?.workspaceId).toBeUndefined();
+    expect((await store.readKstarRequirement('user-a', result.requirementId!))?.workspaceId).toBeUndefined();
   });
 });

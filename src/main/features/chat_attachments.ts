@@ -47,13 +47,16 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as crypto from 'node:crypto';
 
-import { chatAttachmentDir, chatAttachmentDraftDir, userChatAttachmentsDir } from '../paths';
+import { chatAttachmentDir, chatAttachmentDraftDir, userChatAttachmentDraftsDir, userChatAttachmentsDir } from '../paths';
+import { writeJson } from '../storage';
+import { createReadInputProof } from '../util/read-input-proof';
 import {
   chatAttachmentDirForConversation,
   chatAttachmentRelPath,
   conversationMessageReadFile,
 } from '../util/project-layout';
 import { createLogger } from '../logger';
+import { captureSessionAccountGuard } from '../model/core-agent/session-store';
 import { t } from '../i18n';
 import { toCompressedGrayJpeg } from '../util/image-transform';
 import { MAX_BYTES_DOCX, MAX_BYTES_OFFICE, MAX_BYTES_PDF } from '../util/document-size-limits';
@@ -132,6 +135,10 @@ export interface AttachmentInfo {
   displayName?: string;
   /** Number of regular files copied into a folder snapshot. */
   fileCount?: number;
+  /** Personal-draft owner identity; absent for legacy/committed attachments. */
+  attachmentId?: string;
+  /** Content/version identity of the exact bytes for a personal draft. */
+  revision?: string;
 }
 
 interface FolderAttachmentRecord {
@@ -362,13 +369,135 @@ export async function warmConversationSpace(uid: string, cid: string): Promise<v
 /** Conversation attachment directory (used by the P3394 bridge to stage
  *  inbound peer artifacts next to the conversation). */
 export function attachmentDirForCid(userId: string, cid: string): string {
+  if (isPersonalDraftCid(cid)) {
+    // Personal drafts are an owner-scoped local pool. They deliberately are not
+    // returned by isDraftAttachmentCid, so legacy adopt/migration never sees
+    // them as main_chat/projchat drafts.
+    return chatAttachmentDraftDir(userId, cid);
+  }
   if (isDraftAttachmentCid(cid)) {
     migrateLegacyDraftCloudDir(userId, cid);
     return chatAttachmentDraftDir(userId, cid);
   }
-  // 空间会话附件优先落在空间目录（写入口已缓存空间归属；未缓存 = 老数据/非空间会话 → 全局）
-  const sid = cachedConversationSpace(userId, cid);
-  return chatAttachmentDirForConversation(userId, cid, null, sid);
+  // Preserve this entry's existing global attachment location without
+  // setting projectHint:null: that also clears the conversation's project
+  // routing cache, causing the following root guard to read the wrong Run.
+  return chatAttachmentDir(userId, cid);
+}
+
+const PERSONAL_DRAFT_CID_RE = /^pdraft\.[a-f0-9]{32,96}$/;
+const PERSONAL_DRAFT_BINDING_FILE = '.personal-draft.json';
+
+export function isPersonalDraftCid(cid: unknown): cid is string {
+  return typeof cid === 'string' && PERSONAL_DRAFT_CID_RE.test(cid);
+}
+
+interface PersonalDraftEntry {
+  name: string;
+  attachmentId: string;
+  revision: string;
+}
+
+interface PersonalDraftBinding {
+  version: 1;
+  ownerId: string;
+  assistantId: string;
+  spaceId: string | null;
+  bindingToken: string;
+  createdAt: string;
+  entries: Record<string, PersonalDraftEntry>;
+}
+
+export interface PersonalDraftHandle {
+  draftCid: string;
+  bindingToken: string;
+  assistantId: string;
+  spaceId: string | null;
+}
+
+export interface PersonalDraftSelection {
+  draftCid: string;
+  bindingToken: string;
+  selected: PersonalDraftEntry[];
+}
+
+export interface PersonalDraftAdoption {
+  draftCid: string;
+  items: Array<PersonalDraftEntry & { destinationName: string }>;
+}
+
+function assertPersonalDraftHandle(binding: PersonalDraftBinding, handle: PersonalDraftHandle): void {
+  if (binding.assistantId !== handle.assistantId || binding.spaceId !== handle.spaceId
+    || !sameDraftToken(binding.bindingToken, handle.bindingToken)) {
+    throw new Error('personal draft binding or scope mismatch');
+  }
+}
+
+function personalDraftBindingFile(userId: string, draftCid: string): string {
+  return path.join(chatAttachmentDraftDir(userId, draftCid), PERSONAL_DRAFT_BINDING_FILE);
+}
+
+function personalDraftIdentity(draftCid: string, name: string): string {
+  return `att_${crypto.createHash('sha256').update(`${draftCid}\0${name}`, 'utf8').digest('hex').slice(0, 32)}`;
+}
+
+function validDraftEntry(raw: unknown): PersonalDraftEntry | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const row = raw as Record<string, unknown>;
+  if (typeof row.name !== 'string' || typeof row.attachmentId !== 'string' || !row.attachmentId
+    || typeof row.revision !== 'string' || !/^[a-f0-9]{64}$/.test(row.revision)) return null;
+  if (!parseFolderReference(row.name)) {
+    try { if (safeAttachmentName(row.name) !== row.name) return null; } catch { return null; }
+  }
+  return { name: row.name, attachmentId: row.attachmentId, revision: row.revision };
+}
+
+function parsePersonalDraftBinding(userId: string, draftCid: string, raw: unknown): PersonalDraftBinding {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('personal draft binding is corrupt');
+  const row = raw as Record<string, any>;
+  if (row.version !== 1 || row.ownerId !== userId
+    || typeof row.assistantId !== 'string' || !row.assistantId
+    || (row.spaceId !== null && (typeof row.spaceId !== 'string' || !row.spaceId))
+    || typeof row.bindingToken !== 'string' || !/^[a-f0-9]{64}$/.test(row.bindingToken)
+    || typeof row.createdAt !== 'string' || !Number.isFinite(Date.parse(row.createdAt))
+    || !row.entries || typeof row.entries !== 'object' || Array.isArray(row.entries)) {
+    throw new Error('personal draft binding is corrupt');
+  }
+  const entries: Record<string, PersonalDraftEntry> = {};
+  for (const [name, value] of Object.entries(row.entries)) {
+    const entry = validDraftEntry(value);
+    if (!entry || entry.name !== name) throw new Error('personal draft binding is corrupt');
+    entries[name] = entry;
+  }
+  return {
+    version: 1, ownerId: userId, assistantId: row.assistantId, spaceId: row.spaceId,
+    bindingToken: row.bindingToken, createdAt: row.createdAt, entries,
+  };
+}
+
+function readPersonalDraftBinding(userId: string, draftCid: string): PersonalDraftBinding {
+  if (!isPersonalDraftCid(draftCid)) throw new Error('not a personal draft');
+  let raw: unknown;
+  try { raw = JSON.parse(fs.readFileSync(personalDraftBindingFile(userId, draftCid), 'utf8')); }
+  catch { throw new Error('personal draft binding is unavailable'); }
+  return parsePersonalDraftBinding(userId, draftCid, raw);
+}
+
+async function writePersonalDraftBinding(
+  userId: string,
+  draftCid: string,
+  binding: PersonalDraftBinding,
+  isCurrent?: () => boolean,
+): Promise<void> {
+  const target = personalDraftBindingFile(userId, draftCid);
+  // Reuse the repository storage owner's atomic guarded JSON writer.
+  await writeJson(target, binding, isCurrent);
+  try { fs.chmodSync(target, 0o600); } catch { /* best effort on platforms without POSIX modes */ }
+}
+
+function sameDraftToken(expected: string, actual: unknown): boolean {
+  if (typeof actual !== 'string' || !/^[a-f0-9]{64}$/.test(actual)) return false;
+  return crypto.timingSafeEqual(Buffer.from(expected, 'utf8'), Buffer.from(actual, 'utf8'));
 }
 
 function ensureDir(userId: string, cid: string): string {
@@ -489,11 +618,127 @@ async function findDuplicateByHash(
 
 // ── Public API ───────────────────────────────────────────────────────────
 
+/** Create one host-issued personal draft scope. The opaque dotted cid is not
+ *  recognized by legacy isDraftAttachmentCid/IPC safeId, so old adopt/migration
+ *  and ordinary attachment routes cannot claim it. */
+export async function createPersonalDraft(
+  userId: string,
+  input: { assistantId: string; spaceId: string | null },
+): Promise<{ draftCid: string; bindingToken: string }> {
+  if (typeof userId !== 'string' || !userId) throw new Error('userId required');
+  const assistantId = typeof input?.assistantId === 'string' ? input.assistantId : '';
+  if (!assistantId) throw new Error('assistantId required');
+  if (!input || !Object.prototype.hasOwnProperty.call(input, 'spaceId')) throw new Error('spaceId required');
+  const rawSpaceId = input.spaceId;
+  if (rawSpaceId === undefined) throw new Error('spaceId required');
+  if (rawSpaceId !== null && (typeof rawSpaceId !== 'string' || !rawSpaceId || rawSpaceId !== rawSpaceId.trim())) {
+    throw new Error('invalid spaceId');
+  }
+  const spaceId: string | null = rawSpaceId;
+  const account = captureSessionAccountGuard(userId);
+  const scopeProof = createReadInputProof();
+  const current = () => { account(); scopeProof.assertCurrent(); return true; };
+  const { resolvePersonalBotAgent, validatePersonalBotSpace } = await import('./personal_bot');
+  current();
+  await resolvePersonalBotAgent(userId, assistantId, { submit: true, proof: scopeProof });
+  current();
+  await validatePersonalBotSpace(userId, spaceId, assistantId, scopeProof, 'execute');
+  current();
+  const draftCid = `pdraft.${crypto.randomBytes(24).toString('hex')}`;
+  const bindingToken = crypto.randomBytes(32).toString('hex');
+  const dir = chatAttachmentDraftDir(userId, draftCid);
+  let createdDir = false;
+  try {
+    fs.mkdirSync(path.dirname(dir), { recursive: true, mode: 0o700 });
+    fs.mkdirSync(dir, { mode: 0o700 });
+    createdDir = true;
+    await writePersonalDraftBinding(userId, draftCid, {
+      version: 1, ownerId: userId, assistantId, spaceId, bindingToken,
+      createdAt: new Date().toISOString(), entries: {},
+    }, current);
+    current();
+    return { draftCid, bindingToken };
+  } catch (error) {
+    // Never clear a pre-existing directory that this call did not create.
+    if (createdDir) { try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ } }
+    throw error;
+  }
+}
+
+async function assertPersonalDraftExecutionScope(
+  userId: string,
+  binding: PersonalDraftBinding,
+  account: () => void,
+  proof: ReturnType<typeof createReadInputProof>,
+): Promise<void> {
+  account();
+  const { resolvePersonalBotAgent, validatePersonalBotSpace } = await import('./personal_bot');
+  account();
+  await resolvePersonalBotAgent(userId, binding.assistantId, { submit: true, proof });
+  account();
+  await validatePersonalBotSpace(userId, binding.spaceId, binding.assistantId, proof, 'execute');
+  account();
+  proof.assertCurrent();
+}
+
+function assertPersonalDraftPhysicalRoot(userId: string, draftCid: string): void {
+  const dir = chatAttachmentDraftDir(userId, draftCid);
+  let lst: fs.Stats;
+  try { lst = fs.lstatSync(dir); } catch { throw new Error('personal draft unavailable'); }
+  if (lst.isSymbolicLink() || !lst.isDirectory()) throw new Error('personal draft is not a local directory');
+  const realRoot = fs.realpathSync(userChatAttachmentDraftsDir(userId));
+  const realDir = fs.realpathSync(dir);
+  if (realDir !== path.join(realRoot, draftCid)) throw new Error('personal draft escaped local draft root');
+  try { fs.accessSync(dir, fs.constants.R_OK | fs.constants.W_OK); }
+  catch { throw new Error('personal draft is not writable'); }
+}
+
+function personalDraftUniqueTarget(dir: string, name: string): string {
+  const ext = path.extname(name);
+  const stem = name.slice(0, name.length - ext.length);
+  for (let index = 0; index < 10_000; index += 1) {
+    const candidate = path.join(dir, index === 0 ? name : `${stem}-${index}${ext}`);
+    if (!fs.existsSync(candidate)) return candidate;
+  }
+  throw new Error('personal draft filename exhausted');
+}
+
+async function personalDraftInfoForUpload(
+  userId: string,
+  draftCid: string,
+  dir: string,
+  info: AttachmentInfo,
+  binding: PersonalDraftBinding,
+  account: () => void,
+  proof: ReturnType<typeof createReadInputProof>,
+  bindingProof: ReturnType<typeof createReadInputProof>,
+): Promise<AttachmentInfo> {
+  bindingProof.assertCurrent();
+  const attachment = await captureStoredAttachmentVersion(dir, info.name);
+  const { revision } = attachment;
+  bindingProof.assertCurrent();
+  const existing = binding.entries[info.name];
+  const attachmentId = existing?.attachmentId || personalDraftIdentity(draftCid, info.name);
+  binding.entries[info.name] = { name: info.name, attachmentId, revision };
+  await writePersonalDraftBinding(userId, draftCid, binding, () => {
+    account();
+    proof.assertCurrent();
+    bindingProof.assertCurrent();
+    attachment.assertCurrent();
+    return true;
+  });
+  account();
+  proof.assertCurrent();
+  return { ...info, attachmentId, revision };
+}
+
+
 export async function uploadAttachment(
   userId: string,
   cid: string,
   name: string,
   raw: Buffer | Uint8Array | null | undefined,
+  draft?: PersonalDraftHandle,
 ): Promise<Result<{ info: AttachmentInfo; reused?: boolean }>> {
   let safeName: string;
   let safeConvId: string;
@@ -515,49 +760,351 @@ export async function uploadAttachment(
     }
   }
 
-  // 空间化落盘：解析会话空间并缓存，附件写入空间目录
-  await warmConversationSpace(userId, safeConvId);
+  const personalDraft = isPersonalDraftCid(safeConvId);
+  if (draft && (!personalDraft || draft.draftCid !== safeConvId)) {
+    return { ok: false, error: 'invalid personal draft identity' };
+  }
+  // Capture the account before any lock wait. Binding/space proofs are captured
+  // INSIDE the original per-cid write lock, before this operation's first read.
+  const account = personalDraft ? captureSessionAccountGuard(userId) : undefined;
+  if (!personalDraft) await warmConversationSpace(userId, safeConvId);
 
-  const dir = ensureDir(userId, safeConvId);
   const incomingHash = hashBuffer(buf);
   return withAttachmentWriteLock(userId, safeConvId, async () => {
+    let dir: string;
+    let binding: PersonalDraftBinding | undefined;
+    let bindingProof: ReturnType<typeof createReadInputProof> | undefined;
+    let scopeProof: ReturnType<typeof createReadInputProof> | undefined;
+    if (personalDraft) {
+      dir = chatAttachmentDraftDir(userId, safeConvId);
+      try {
+        assertPersonalDraftPhysicalRoot(userId, safeConvId);
+        bindingProof = createReadInputProof();
+        bindingProof.file(personalDraftBindingFile(userId, safeConvId));
+        binding = readPersonalDraftBinding(userId, safeConvId);
+        if (draft) assertPersonalDraftHandle(binding, draft);
+        scopeProof = createReadInputProof();
+        await assertPersonalDraftExecutionScope(userId, binding, account!, scopeProof);
+        bindingProof.assertCurrent();
+        scopeProof.assertCurrent();
+      } catch { return { ok: false, error: 'personal draft scope unavailable' }; }
+    } else {
+      dir = ensureDir(userId, safeConvId);
+    }
+
     const duplicate = await findDuplicateByHash(dir, buf.length, incomingHash);
     if (duplicate) {
       log.info(`upload dedupe user=${userId} cid=${safeConvId} reuse=${duplicate.name} bytes=${duplicate.bytes}`);
+      if (personalDraft) {
+        try {
+          return {
+            ok: true,
+            info: await personalDraftInfoForUpload(
+              userId, safeConvId, dir, duplicate, binding!, account!, scopeProof!, bindingProof!,
+            ),
+            reused: true,
+          };
+        } catch { return { ok: false, error: 'personal draft scope unavailable' }; }
+      }
       return { ok: true, info: duplicate, reused: true };
     }
 
-    const target = uniqueTarget(dir, safeName);
+    const target = personalDraft ? personalDraftUniqueTarget(dir, safeName) : uniqueTarget(dir, safeName);
     const finalName = path.basename(target);
-    try { fs.writeFileSync(target, buf); }
+    if (personalDraft) {
+      try {
+        // Recheck the same operation-local proofs after the dedupe await,
+        // immediately before creating bytes.
+        account!();
+        bindingProof!.assertCurrent();
+        scopeProof!.assertCurrent();
+      } catch { return { ok: false, error: 'personal draft scope unavailable' }; }
+    }
+    try { fs.writeFileSync(target, buf, personalDraft ? { flag: 'wx' } : undefined); }
     catch (err) {
-      // Roll back the mkdir from `ensureDir` if the directory ended up empty
-      // (i.e., this was the first attachment for the cid and the write failed
-      // before producing anything). Best-effort: a non-empty dir means a
-      // previous successful upload owns it and must not be touched.
       try {
         if (fs.readdirSync(dir).length === 0) fs.rmdirSync(dir);
       } catch { /* best-effort */ }
       return { ok: false, error: (err as Error).message };
     }
 
-    // No upload-time preprocessing: extract / grayscale happen lazily in
-    // features/file_indexer when the model's tools first touch this file.
-    // Video is display-only and never preprocessed.
-
     const st = fs.statSync(target);
     const kind = kindOf(ext);
     log.info(`upload user=${userId} cid=${safeConvId} name=${finalName} kind=${kind} bytes=${st.size}`);
     notifyAttachmentDirtyIfSyncable(userId, safeConvId, finalName);
-    return {
-      ok: true,
-      info: {
-        name: finalName,
-        bytes: st.size,
-        kind,
-        mtime: Math.floor(st.mtimeMs / 1000),
-      },
+    const info: AttachmentInfo = {
+      name: finalName,
+      bytes: st.size,
+      kind,
+      mtime: Math.floor(st.mtimeMs / 1000),
     };
+    if (personalDraft) {
+      try {
+        return {
+          ok: true,
+          info: await personalDraftInfoForUpload(
+            userId, safeConvId, dir, info, binding!, account!, scopeProof!, bindingProof!,
+          ),
+        };
+      } catch {
+        // Do not leave a new file without its owner metadata receipt.
+        try {
+          const remaining = fs.lstatSync(target);
+          if (remaining.dev === st.dev && remaining.ino === st.ino) fs.unlinkSync(target);
+        } catch { /* best effort */ }
+        return { ok: false, error: 'personal draft scope unavailable' };
+      }
+    }
+    return { ok: true, info };
+  });
+}
+
+/** Validate a selected personal-draft set against the owner-issued binding,
+ *  exact current bytes and original assistant/space authority. Throws on any
+ *  mismatch; success is only a pre-submit selection receipt, not an adoption. */
+export async function verifyPersonalDraftSelection(
+  userId: string,
+  input: PersonalDraftHandle & Pick<PersonalDraftSelection, 'selected'>,
+): Promise<{ ok: true; draftCid: string; items: Array<PersonalDraftEntry & { bytes: number }>; assertCurrent(): void }> {
+  const draftCid = typeof input?.draftCid === 'string' ? input.draftCid : '';
+  if (!isPersonalDraftCid(draftCid)) throw new Error('invalid personal draft');
+  // Validate the physical draft root before reading its binding metadata.
+  assertPersonalDraftPhysicalRoot(userId, draftCid);
+  const bindingProof = createReadInputProof();
+  bindingProof.file(personalDraftBindingFile(userId, draftCid));
+  const binding = readPersonalDraftBinding(userId, draftCid);
+  assertPersonalDraftHandle(binding, input);
+  const { assistantId, spaceId } = binding;
+  if (!Array.isArray(input?.selected)) throw new Error('personal draft selection is required');
+  const account = captureSessionAccountGuard(userId);
+  const proof = createReadInputProof();
+  const { resolvePersonalBotAgent, validatePersonalBotSpace } = await import('./personal_bot');
+  account();
+  await resolvePersonalBotAgent(userId, assistantId, { submit: true, proof });
+  account();
+  await validatePersonalBotSpace(userId, spaceId, assistantId, proof, 'execute');
+  account();
+  proof.assertCurrent();
+  bindingProof.assertCurrent();
+  const dir = chatAttachmentDraftDir(userId, draftCid);
+  let realRoot = '';
+  let realDir = '';
+  try {
+    realRoot = fs.realpathSync(userChatAttachmentDraftsDir(userId));
+    realDir = fs.realpathSync(dir);
+  } catch { throw new Error('personal draft unavailable'); }
+  if (realDir !== path.join(realRoot, draftCid)) throw new Error('personal draft escaped local draft root');
+  const items: Array<{ attachmentId: string; name: string; revision: string; bytes: number }> = [];
+  const assertFiles: Array<() => void> = [];
+  const used = new Set<string>();
+  for (const selected of input.selected) {
+    if (!selected || typeof selected.attachmentId !== 'string' || typeof selected.name !== 'string'
+      || typeof selected.revision !== 'string') throw new Error('invalid personal draft selection');
+    const entry = binding.entries[selected.name];
+    if (!entry || entry.attachmentId !== selected.attachmentId || entry.revision !== selected.revision) {
+      throw new Error('personal draft selection version mismatch');
+    }
+    if (used.has(entry.attachmentId)) throw new Error('duplicate personal draft selection');
+    used.add(entry.attachmentId);
+    const actual = await captureStoredAttachmentVersion(dir, entry.name);
+    if (actual.revision !== entry.revision) throw new Error('personal draft revision changed');
+    assertFiles.push(actual.assertCurrent);
+    items.push({ ...entry, bytes: actual.bytes });
+  }
+  const assertCurrent = () => {
+    account();
+    proof.assertCurrent();
+    bindingProof.assertCurrent();
+    for (const assertFile of assertFiles) assertFile();
+  };
+  assertCurrent();
+  return { ok: true, draftCid, items, assertCurrent };
+}
+
+function captureRegularAttachment(file: string): () => void {
+  const identity = () => {
+    const stat = fs.lstatSync(file, { bigint: true });
+    if (!stat.isFile()) throw new Error('personal attachment path is not a regular file');
+    return [fs.realpathSync(file), stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':');
+  };
+  const original = identity();
+  return () => {
+    if (identity() !== original) throw new Error('personal attachment bytes changed');
+  };
+}
+
+interface AttachmentVersion {
+  revision: string;
+  bytes: number;
+  fileCount: number;
+  assertCurrent(): void;
+}
+
+async function captureFolderVersion(snapshot: string): Promise<AttachmentVersion> {
+  const proof = createReadInputProof();
+  const files: Array<() => void> = [];
+  const digest = crypto.createHash('sha256');
+  let bytes = 0;
+  async function walk(dir: string, relative: string): Promise<void> {
+    if (!fs.lstatSync(dir).isDirectory()) throw new Error('personal attachment is not a folder snapshot');
+    proof.directory(dir);
+    digest.update(JSON.stringify(['dir', relative]));
+    const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+    for (const entry of entries) {
+      const target = path.join(dir, entry.name);
+      const child = relative ? `${relative}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) { await walk(target, child); continue; }
+      if (!entry.isFile()) throw new Error('personal attachment is not a regular folder snapshot');
+      const assertFile = captureRegularAttachment(target);
+      bytes += fs.statSync(target).size;
+      if (files.length >= MAX_FOLDER_IMPORT_FILES || bytes > MAX_FOLDER_IMPORT_BYTES) throw new Error('personal folder snapshot exceeds limits');
+      digest.update(JSON.stringify(['file', child, await hashFile(target)]));
+      files.push(assertFile);
+    }
+  }
+  await walk(snapshot, '');
+  const assertCurrent = () => {
+    proof.assertCurrent();
+    for (const assertFile of files) assertFile();
+  };
+  assertCurrent();
+  return { revision: digest.digest('hex'), bytes, fileCount: files.length, assertCurrent };
+}
+
+async function captureStoredAttachmentVersion(directory: string, name: string): Promise<AttachmentVersion> {
+  const folder = parseFolderReference(name);
+  if (folder) {
+    const proof = createReadInputProof();
+    proof.file(folderIndexPath(directory));
+    const record = readFolderIndex(directory).find(row => row.id === folder.id && row.name === folder.displayName);
+    if (!record) throw Object.assign(new Error('personal folder snapshot is unavailable'), { code: 'ENOENT' });
+    const snapshot = await captureFolderVersion(path.join(folderStorageDir(directory), folder.id));
+    if (record.bytes !== snapshot.bytes || record.fileCount !== snapshot.fileCount) throw new Error('personal folder snapshot index changed');
+    proof.assertCurrent();
+    return { ...snapshot, assertCurrent() { proof.assertCurrent(); snapshot.assertCurrent(); } };
+  }
+  const file = path.join(directory, safeAttachmentName(name));
+  const assertCurrent = captureRegularAttachment(file);
+  if (path.dirname(fs.realpathSync(file)) !== fs.realpathSync(directory)) throw new Error('personal draft escaped its physical root');
+  const bytes = fs.statSync(file).size;
+  const revision = await hashFile(file);
+  assertCurrent();
+  return { revision, bytes, fileCount: 1, assertCurrent };
+}
+
+/** Destination names are allocated before the pin is written, and survive retries.
+ * The token is intentionally excluded from the durable plan. */
+export function personalDraftAdoptionPlan(
+  requestId: string, draftCid: string, selected: readonly PersonalDraftEntry[],
+): PersonalDraftAdoption {
+  if (!isPersonalDraftCid(draftCid) || !Array.isArray(selected) || !selected.length || selected.length > 64) {
+    throw new Error('invalid personal draft selection');
+  }
+  const seen = new Set<string>();
+  const items = selected.map(raw => {
+    const entry = validDraftEntry(raw);
+    if (!entry || !/^att_[a-f0-9]{32}$/.test(entry.attachmentId) || seen.has(entry.attachmentId)) {
+      throw new Error('invalid personal draft attachment');
+    }
+    seen.add(entry.attachmentId);
+    const suffix = hashBuffer(Buffer.from(JSON.stringify([requestId, draftCid, entry.attachmentId]))).slice(0, 16);
+    const folder = parseFolderReference(entry.name);
+    const ext = folder ? '' : path.extname(entry.name);
+    const stem = Array.from(entry.name.slice(0, -ext.length)).slice(0, 46).join('');
+    const destinationName = folder ? folderReference(`folder-${suffix}`, folder.displayName)
+      : safeAttachmentName(`${stem}-${suffix}${ext}`);
+    return { ...entry, destinationName };
+  });
+  return { draftCid, items };
+}
+
+export async function captureAdoptedPersonalDraft(
+  userId: string, cid: string, projectId: string | null, spaceId: string | null, plan: PersonalDraftAdoption,
+): Promise<() => void> {
+  const directory = chatAttachmentDirForConversation(userId, cid, projectId, spaceId);
+  const checks = [];
+  for (const item of plan.items) {
+    const version = await captureStoredAttachmentVersion(directory, item.destinationName);
+    if (version.revision !== item.revision) throw new Error('adopted attachment bytes changed');
+    checks.push(version.assertCurrent);
+  }
+  return () => { for (const check of checks) check(); };
+}
+
+/** Resume an original pinned set without overwrite or duplicate copies. A
+ * temporary copy is never visible to readers until verified and linked. */
+export async function adoptPersonalDraftSelection(
+  userId: string,
+  target: { cid: string; projectId: string | null; spaceId: string | null; assistantId: string },
+  plan: PersonalDraftAdoption,
+  bindingToken: string,
+  assertRoute: () => void,
+): Promise<void> {
+  const source = await verifyPersonalDraftSelection(userId, {
+    draftCid: plan.draftCid,
+    bindingToken,
+    assistantId: target.assistantId,
+    spaceId: target.spaceId,
+    selected: plan.items,
+  });
+  const current = () => { assertRoute(); source.assertCurrent(); };
+  const dest = chatAttachmentDirForConversation(userId, target.cid, target.projectId, target.spaceId);
+  const draft = chatAttachmentDraftDir(userId, plan.draftCid);
+  await withAttachmentWriteLock(userId, target.cid, async () => {
+    current();
+    fs.mkdirSync(dest, { recursive: true });
+    for (const item of plan.items) {
+      current();
+      const folder = parseFolderReference(item.name);
+      const targetFolder = parseFolderReference(item.destinationName);
+      if (folder && targetFolder) {
+        const storage = folderStorageDir(dest);
+        fs.mkdirSync(storage, { recursive: true });
+        const snapshot = path.join(storage, targetFolder.id);
+        if (!fs.existsSync(snapshot)) {
+          const staging = path.join(storage, `.${crypto.randomBytes(12).toString('hex')}.folder-tmp`);
+          try {
+            await fs.promises.cp(path.join(folderStorageDir(draft), folder.id), staging,
+              { recursive: true, force: false, errorOnExist: true });
+            const copied = await captureFolderVersion(staging);
+            if (copied.revision !== item.revision) throw new Error('personal draft folder revision changed');
+            current();
+            if (!fs.existsSync(snapshot)) fs.renameSync(staging, snapshot);
+          } finally {
+            await fs.promises.rm(staging, { recursive: true, force: true }).catch(() => undefined);
+          }
+        }
+        const copied = await captureFolderVersion(snapshot);
+        if (copied.revision !== item.revision) throw new Error('personal draft folder destination conflict');
+        current(); copied.assertCurrent();
+        const records = readFolderIndex(dest);
+        const existing = records.find(row => row.id === targetFolder.id);
+        if (existing && (existing.name !== targetFolder.displayName || existing.bytes !== copied.bytes || existing.fileCount !== copied.fileCount)) {
+          throw new Error('personal draft folder index conflict');
+        }
+        if (!existing) writeFolderIndex(dest, [...records, {
+          id: targetFolder.id, name: targetFolder.displayName, bytes: copied.bytes, fileCount: copied.fileCount,
+          mtime: Math.floor(Date.now() / 1000),
+        }]);
+        continue;
+      }
+      const file = path.join(dest, item.destinationName);
+      const tmp = path.join(dest, `.${crypto.randomBytes(12).toString('hex')}.attachment-tmp`);
+      await fs.promises.copyFile(path.join(draft, item.name), tmp, fs.constants.COPYFILE_EXCL);
+      try {
+        if (await hashFile(tmp) !== item.revision) throw new Error('personal draft copy revision changed');
+        current();
+        try { await fs.promises.link(tmp, file); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; }
+        const assertFile = captureRegularAttachment(file);
+        if (await hashFile(file) !== item.revision) throw new Error('personal draft attachment destination conflict');
+        assertFile();
+        notifyAttachmentDirtyIfSyncable(userId, target.cid, item.destinationName);
+      } finally {
+        await fs.promises.unlink(tmp).catch(() => undefined);
+      }
+    }
+    current();
   });
 }
 
@@ -684,6 +1231,7 @@ export async function importFolderAttachment(
   userId: string,
   cid: string,
   sourcePath: string,
+  draft?: PersonalDraftHandle,
 ): Promise<Result<{ info: AttachmentInfo }>> {
   let safeConvId: string;
   try { safeConvId = safeCid(cid); }
@@ -696,10 +1244,29 @@ export async function importFolderAttachment(
   if (!sourceStat.isDirectory() || sourceStat.isSymbolicLink()) return { ok: false, error: 'folder not found' };
   const sourceName = path.basename(source);
   if (!sourceName || sourceName.length > MAX_FILENAME_LEN) return { ok: false, error: 'invalid folder name' };
+  if (isPersonalDraftCid(safeConvId) && (!draft || draft.draftCid !== safeConvId)) {
+    return { ok: false, error: 'invalid personal draft identity' };
+  }
+  const account = draft ? captureSessionAccountGuard(userId) : () => undefined;
 
   return withAttachmentWriteLock(userId, safeConvId, async () => {
-    await warmConversationSpace(userId, safeConvId);
-    const attachmentDir = ensureDir(userId, safeConvId);
+    let binding: PersonalDraftBinding | undefined;
+    const proof = createReadInputProof();
+    const bindingProof = createReadInputProof();
+    const current = () => { account(); proof.assertCurrent(); bindingProof.assertCurrent(); };
+    if (draft) {
+      try {
+        assertPersonalDraftPhysicalRoot(userId, safeConvId);
+        bindingProof.file(personalDraftBindingFile(userId, safeConvId));
+        binding = readPersonalDraftBinding(userId, safeConvId);
+        assertPersonalDraftHandle(binding, draft);
+        await assertPersonalDraftExecutionScope(userId, binding, account, proof);
+        current();
+      } catch { return { ok: false, error: 'personal draft scope unavailable' }; }
+    } else {
+      await warmConversationSpace(userId, safeConvId);
+    }
+    const attachmentDir = draft ? chatAttachmentDraftDir(userId, safeConvId) : ensureDir(userId, safeConvId);
     const storage = folderStorageDir(attachmentDir);
     fs.mkdirSync(storage, { recursive: true });
     const id = `folder-${Date.now().toString(36)}-${crypto.randomBytes(8).toString('hex')}`;
@@ -744,6 +1311,7 @@ export async function importFolderAttachment(
     try {
       fs.mkdirSync(staging, { recursive: true });
       copy(source, staging);
+      current();
       fs.renameSync(staging, snapshot);
       const record: FolderAttachmentRecord = {
         id,
@@ -757,13 +1325,48 @@ export async function importFolderAttachment(
       writeFolderIndex(attachmentDir, records);
       notifyAttachmentDirtyIfSyncable(userId, safeConvId, folderReference(id, sourceName));
       log.info(`folder import user=${userId} cid=${safeConvId} name=${sourceName} files=${fileCount} bytes=${bytes}`);
-      return { ok: true, info: folderInfo(record) };
+      const info = folderInfo(record);
+      return { ok: true, info: binding
+        ? await personalDraftInfoForUpload(userId, safeConvId, attachmentDir, info, binding, account, proof, bindingProof)
+        : info };
     } catch (err) {
       cleanup();
       try { fs.rmSync(snapshot, { recursive: true, force: true }); } catch { /* best-effort */ }
       return { ok: false, error: (err as Error).message };
     }
   });
+}
+
+/** Original picker/drag inputs are admitted into their fixed personal pool. */
+export async function importPersonalDraftPath(
+  userId: string, draft: PersonalDraftHandle, sourcePath: string, name?: string,
+  trustedLibrary = false,
+): Promise<Result<{ info: AttachmentInfo }>> {
+  try {
+    if (!path.isAbsolute(sourcePath)) throw new Error('invalid attachment path');
+    const scope = await verifyPersonalDraftSelection(userId, { ...draft, selected: [] });
+    const stat = fs.lstatSync(sourcePath);
+    if (!trustedLibrary || stat.isDirectory()) {
+      const { denyReason } = await import('./granted_roots');
+      const denied = denyReason(sourcePath);
+      if (denied) throw new Error(denied);
+    }
+    if (stat.isDirectory()) {
+      scope.assertCurrent();
+      return importFolderAttachment(userId, draft.draftCid, sourcePath, draft);
+    }
+    if (!stat.isFile()) throw new Error('not a file');
+    const chosenName = safeAttachmentName(name || path.basename(sourcePath));
+    const cap = maxBytesFor(path.extname(chosenName));
+    if (stat.size > cap) throw new Error(t('errors.file_too_large_mb', { mb: Math.round(cap / 1024 / 1024) }));
+    const currentFile = captureRegularAttachment(sourcePath);
+    const bytes = await fs.promises.readFile(sourcePath);
+    currentFile();
+    scope.assertCurrent();
+    return uploadAttachment(userId, draft.draftCid, chosenName, bytes, draft);
+  } catch (error) {
+    return { ok: false, error: (error as Error).message };
+  }
 }
 
 export function listAttachments(userId: string, cid: string): AttachmentInfo[] {
@@ -1170,6 +1773,11 @@ export async function adoptDraftAttachments(
   try { srcSafe = safeCid(fromCid); dstSafe = safeCid(toCid); }
   catch (err) { return { ok: false, error: (err as Error).message }; }
   if (srcSafe === dstSafe) return { ok: false, error: 'same cid' };
+  // The legacy whole-pool adopt/migration never recognizes a personal draft.
+  // Reject before reading either side or warming a conversation space.
+  if (isPersonalDraftCid(srcSafe) || isPersonalDraftCid(dstSafe)) {
+    return { ok: false, error: 'personal draft cannot be adopted by legacy path' };
+  }
 
   const src = attachmentDirForCid(userId, srcSafe);
   if (!fs.existsSync(src)) return { ok: true, count: 0 };

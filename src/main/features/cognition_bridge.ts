@@ -18,7 +18,6 @@ import { cognitionStorePath, loadCognitionStoreSync, editCognitionCompatibility,
 import type { CognitionCompatibilityState, CognitionObject, CognitionStoreDocument } from './cognition_kernel/object-model';
 import type { RecallAbilityAssetRecord } from './recall/candidate-service';
 import type { PoDocument } from './po/model';
-import { synchronizeOntologyRuleBodies } from './cognition/ontology/shared-body';
 import { assetRecordToObjectFields, legacyAssetAliasFor, legacyAssetAliasIds, legacyAssetAliasToAssetRecord, objectToAssetRecord, skillAliasToAssetRecord } from './cognition/object-compat';
 import { refreshPendingAssetVersion } from './recall/asset-version-journal';
 
@@ -152,6 +151,7 @@ function sourceObjects(c: CognitionCompatibilityState, includePoValues = true): 
     if (!Number.isSafeInteger(version) || version < 1) throw new Error(`invalid asset version: ${String(a.id)}`);
     const projection = projected.get(String(a.id));
     const fieldName = projection?.g.fields.find(f => f.id === projection.v.fieldId)?.name;
+    const { assetMeta } = assetRecordToObjectFields(a as unknown as RecallAbilityAssetRecord);
     out.push({
       id: String(a.id),
       kind: assetType === 'rule' ? 'rule' : assetType === 'template' || assetType === 'skill_method' ? 'bundle' : 'assertion',
@@ -160,6 +160,7 @@ function sourceObjects(c: CognitionCompatibilityState, includePoValues = true): 
       status: status === 'revoked' ? 'paused' : status === 'purged' ? 'deleted' : status as CognitionObject['status'],
       version, createdAt: String(a.createdAt ?? ''), updatedAt: String(a.updatedAt ?? ''),
       managedSource: `recall:${String(a.id)}`,
+      ...(assetMeta ? { assetMeta } : {}),
       ...(assetType === 'template' || assetType === 'skill_method' ? { bundleKind: assetType === 'template' ? 'template' as const : 'method' as const } : {}),
       ...(assetType === 'personal' || assetType === 'fact' ? { fieldName: fieldName ?? String(a.title ?? ''), ...(projection ? { groupId: projection.g.id } : {}) } : {}),
       ...(a.deletedAt ? { deletedAt: String(a.deletedAt) } : {}),
@@ -200,7 +201,7 @@ export async function replaceCognitionSources(uid: string, c: CognitionCompatibi
 }
 /** mirror 失写不能让已提交的旧库操作变成假失败；完整旧记录就是重放日志。
  * 切权威必须再次全量核对。unified 失写则直接失败，绝不回落旧库。 */
-async function commitSourceChange(uid: string, change: (c: CognitionCompatibilityState) => void, dirty: NonNullable<CognitionCompatibilityState['projectionChanges']>, dependencyRecord?: Record<string, unknown>): Promise<void> {
+async function commitSourceChange(uid: string, change: (c: CognitionCompatibilityState) => void, dirty: NonNullable<CognitionCompatibilityState['projectionChanges']>, dependencyRecord?: Record<string, unknown>, isCurrent?: () => boolean): Promise<void> {
   await editCognitionCompatibility(uid, doc => {
     if (!doc.compatibility) throw new Error('missing compatibility state');
     const committingAssetVersion = Boolean(dependencyRecord && dirty.records['ability-assets']?.length
@@ -214,7 +215,6 @@ async function commitSourceChange(uid: string, change: (c: CognitionCompatibilit
         dirty.records[collection] = [...new Set([...(dirty.records[collection] || []), ...ids])];
       }
     }
-    if (dependencyRecord && dirty.records['ability-assets']?.length) synchronizeOntologyRuleBodies(doc, dependencyRecord);
     // Joint ontology edits can add canonical references to the actual asset.
     // Queue that final snapshot in this same atomic draft, so interrupted ledger
     // appends recover the saved version exactly. Metadata-only writes must never
@@ -249,9 +249,9 @@ async function commitSourceChange(uid: string, change: (c: CognitionCompatibilit
         && (x.groupId ?? '') === (object.groupId ?? '') && x.fieldName === object.fieldName)) throw new Error('unmanaged cognition slot conflicts with source');
       Object.defineProperty(doc.objects, id, { value: object, enumerable: true, configurable: true, writable: true });
     }
-  });
+  }, { isCurrent });
 }
-export async function persistCognitionSource(uid: string, collection: string, id: string, record: Record<string, unknown>, legacyWrite: () => Promise<void>, options: { signal?: AbortSignal } = {}): Promise<void> {
+export async function persistCognitionSource(uid: string, collection: string, id: string, record: Record<string, unknown>, legacyWrite: () => Promise<void>, options: { signal?: AbortSignal; isCurrent?: () => boolean } = {}): Promise<void> {
   options.signal?.throwIfAborted();
   const c = cognitionCompatibility(uid);
   if (collection === 'ability-assets' && (c?.assetRetirement || c?.assetShellRetirement)) {
@@ -283,7 +283,7 @@ export async function persistCognitionSource(uid: string, collection: string, id
         });
       }
       doc.updatedAt = new Date().toISOString();
-    }, { skipVersionJournal: true });
+    }, { skipVersionJournal: true, isCurrent: options.isCurrent });
     return;
   }
   if (collection === 'ability-assets' && c?.assetAliases?.[id]) {
@@ -303,7 +303,7 @@ export async function persistCognitionSource(uid: string, collection: string, id
   if (!c) { beginCognitionCommit(uid); await legacyWrite(); return; }
   const commit = (cancellable = false) => commitSourceChange(uid, next => {
     if (cancellable) options.signal?.throwIfAborted();
-    Object.defineProperty(next.records[collection] ??= {}, id, { value: record, writable: true, enumerable: true, configurable: true }); }, { records: { [collection]: [id] } }, record);
+    Object.defineProperty(next.records[collection] ??= {}, id, { value: record, writable: true, enumerable: true, configurable: true }); }, { records: { [collection]: [id] } }, record, options.isCurrent);
   if (c.mode === 'mirror') {
     beginCognitionCommit(uid);
     await legacyWrite();

@@ -17,9 +17,9 @@ import {
 } from './kernel/model-adapter';
 import { createRuntimeToolRunner, type RuntimeToolRunner } from './kernel/tools/runner';
 import type { RuntimeHostToolClient } from './kernel/tools/host-tools';
-import type { RuntimeEventEnvelope, RuntimeRunRequest } from './protocol';
+import type { RuntimeEventEnvelope, RuntimeRunRequest, RuntimeSteerMessage } from './protocol';
 
-export type RuntimeExecutor = ((request: RuntimeRunRequest, opts?: { signal?: AbortSignal | null }) => AsyncIterable<RuntimeEventEnvelope>) & {
+export type RuntimeExecutor = ((request: RuntimeRunRequest, opts?: { signal?: AbortSignal | null; drainSteer?: () => RuntimeSteerMessage[] }) => AsyncIterable<RuntimeEventEnvelope>) & {
   disposeSession?(userId: string, runtimeSessionId: string): void;
   dispose?(): void;
 };
@@ -42,6 +42,7 @@ export function runtimeKernelRequestFromProtocol(request: RuntimeRunRequest): Ru
     runtimeSessionId: request.runtime_session_id,
     ...(request.trace_id ? { traceId: request.trace_id } : {}),
     task: request.task,
+    ...(request.service_execution ? { serviceExecution: true as const } : {}),
     context: request.context,
     attachments: request.attachments,
     readOnlyRoots: request.read_only_roots ?? [],
@@ -84,6 +85,9 @@ export function kernelEventToRuntimeEnvelope(event: RuntimeKernelEvent): Runtime
   }
   if (event.type === 'model_delta') {
     return { type: 'event', ...base, status: 'running', ...(event.text ? { text: event.text } : {}) };
+  }
+  if (event.type === 'tool_output') {
+    return { type: 'event', ...base, status: 'running', event: { stream: 'tool-output', data: { ...event.metadata, text: event.text } } };
   }
   if (event.type === 'tool_call' || event.type === 'tool_result') {
     const isCall = event.type === 'tool_call';
@@ -135,6 +139,12 @@ export function kernelEventToRuntimeEnvelope(event: RuntimeKernelEvent): Runtime
       metadata: { ...meta, kernel_event: event.type },
     };
   }
+  if (event.type === 'steer_consumed') {
+    return {
+      type: 'event', ...base, status: 'running',
+      metadata: { ...(event.metadata ?? {}), kernel_event: 'steer_consumed' },
+    };
+  }
   if (event.type === 'result') {
     return { type: 'result', ...base, status: 'completed', text: event.text ?? '' };
   }
@@ -151,7 +161,11 @@ export function createNativeRuntimeExecutor(deps: NativeRuntimeExecutorDeps = {}
   return Object.assign(async function* runNativeRuntimeRequest(request: RuntimeRunRequest, opts: { signal?: AbortSignal | null } = {}) {
     const kernelRequest = runtimeKernelRequestFromProtocol(request);
     const toolRunner = deps.toolRunnerFactory?.(kernelRequest);
-    const executionRoute = request.execution_route === 'joint-v1' ? 'joint-v1' as const : 'legacy' as const;
+    const rawRoute = (request as { execution_route?: unknown }).execution_route;
+    if (rawRoute !== undefined && rawRoute !== 'joint-v1') {
+      throw new Error(`Invalid runtime execution_route: ${String(rawRoute)}`);
+    }
+    const executionRoute = 'joint-v1' as const;
     // One recorder per run, on this process's monotonic clock. The main process
     // correlates by ids; it never subtracts this process's clock.
     const timing = createExecutionTiming({
@@ -180,23 +194,53 @@ export function createNativeRuntimeExecutor(deps: NativeRuntimeExecutorDeps = {}
       timing,
       // The PR's kstar_forecast control tool is the sole native prediction
       // producer. Historical textual-envelope injection remains a kernel seam.
-      requireIntentBarrier: executionRoute === 'joint-v1',
-      // joint-v1: a mutating action runs only after its intent is durable in
-      // this process's journal. The host event stream alone cannot order a side
-      // effect against host persistence (KACC-02).
-      ...(executionRoute === 'joint-v1'
+      requireIntentBarrier: true,
+      ...(deps.hostToolClient
         ? {
-          intentBarrier: async (input: { request: { userId: string; requestId: string; runtimeSessionId: string }; call: { id: string; name: string }; sequence: number }) => {
-            await appendRuntimeIntent(input.request.userId, {
-              requestId: input.request.requestId,
-              runtimeSessionId: input.request.runtimeSessionId,
-              actionRef: input.call.id,
-              toolName: input.call.name,
-              sequence: input.sequence,
-            });
+          checkTerminal: async (ctx) => {
+            try {
+              const res = await deps.hostToolClient!.call({
+                requestId: ctx.request.requestId,
+                runtimeSessionId: ctx.request.runtimeSessionId,
+                name: 'kstar_check_terminal',
+                input: {
+                  executed_tool_calls: ctx.executedToolCalls,
+                  replan_count: ctx.replanCount,
+                },
+                signal: opts.signal,
+              });
+              if (res.isError) return null;
+              const parsed = JSON.parse(res.content) as {
+                accepted?: boolean;
+                retryable?: boolean;
+                code?: string;
+                feedback?: string;
+              };
+              if (typeof parsed.accepted !== 'boolean') return null;
+              return {
+                accepted: parsed.accepted,
+                retryable: parsed.retryable === true,
+                ...(parsed.code ? { code: parsed.code } : {}),
+                ...(parsed.feedback ? { feedback: parsed.feedback } : {}),
+              };
+            } catch {
+              return null;
+            }
           },
         }
         : {}),
+      // joint-v1: a mutating action runs only after its intent is durable in
+      // this process's journal. The host event stream alone cannot order a side
+      // effect against host persistence (KACC-02).
+      intentBarrier: async (input: { request: { userId: string; requestId: string; runtimeSessionId: string }; call: { id: string; name: string }; sequence: number }) => {
+        await appendRuntimeIntent(input.request.userId, {
+          requestId: input.request.requestId,
+          runtimeSessionId: input.request.runtimeSessionId,
+          actionRef: input.call.id,
+          toolName: input.call.name,
+          sequence: input.sequence,
+        });
+      },
     });
     try {
       for await (const event of kernel.run(kernelRequest, opts)) {
@@ -251,6 +295,7 @@ export function createDefaultNativeRuntimeExecutor(
   return createNativeRuntimeExecutor({
     modelAdapter,
     ...(deps.kernelFactory ? { kernelFactory: deps.kernelFactory } : {}),
+    ...(deps.hostToolClient ? { hostToolClient: deps.hostToolClient } : {}),
     toolRunnerFactory: (request) => createRuntimeToolRunner({
       userId: request.userId,
       runtimeSessionId: request.runtimeSessionId,
@@ -261,6 +306,7 @@ export function createDefaultNativeRuntimeExecutor(
       ...(request.workspaceRoot ? { workspaceRoot: request.workspaceRoot } : {}),
       pcDir: PC_ROOT,
       toolPolicy: request.toolPolicy,
+      ...(request.serviceExecution ? { serviceExecution: true as const } : {}),
       capabilities: request.capabilities,
       allowedSkillIds: request.allowedSkillIds,
       skillVersionPins: request.skillVersionPins,

@@ -15,7 +15,6 @@ import {
 } from './cognition/context/CognitionKBContextService';
 import type { CognitionContextMode } from './cognition/context/types';
 import { maskId } from '../util/log-redact';
-import { buildMathConflictCandidateDraft } from './kb_agent/math/conflict-candidate';
 import { createLogger } from '../logger';
 
 const log = createLogger('kb-qa-agent');
@@ -46,24 +45,6 @@ export interface KbAgentInput {
   maxKstarAssets?: number;
   traceId?: string;
   taskRunId?: string;
-}
-
-/** 统一问答流的产物事件：在 StreamEvent 之上补充严格协议字段
- *  （KB 内联证据 refs、无资料/低置信声明与未找到标记）。 */
-export interface KbAgentStreamEvent extends StreamEvent {
-  evidence?: Array<{
-    source: string;
-    scope: string;
-    path: string;
-    chunkIdx: number;
-    snippet?: string;
-    score?: number;
-    spaceId?: string;
-  }>;
-  noMaterial?: boolean;
-  reason?: 'no_material' | 'low_confidence';
-  /** 明确"未找到/无相关"结论：渲染层据此把回答按浅灰提示块展示。 */
-  notFound?: boolean;
 }
 
 export interface KbAgentDeps {
@@ -109,7 +90,7 @@ export async function* kbAgentStream(
   userId: string,
   input: KbAgentInput,
   deps: KbAgentDeps = {},
-): AsyncGenerator<KbAgentStreamEvent, void, unknown> {
+): AsyncGenerator<StreamEvent, void, unknown> {
   const query = String(input.query || '').trim();
   if (!query) {
     yield { type: 'error', text: 'empty question' };
@@ -118,7 +99,6 @@ export async function* kbAgentStream(
   const mode: CognitionContextMode = input.mode === 'strict_kb'
     || input.mode === 'kb_agent' || input.mode === 'core_agent'
     ? input.mode : 'kb_agent';
-  const turnStartedAt = Date.now();
   try {
     const traceId = input.traceId ?? crypto.randomUUID();
     const taskRunId = `kbqa-${traceId.replace(/-/g, '')}`;
@@ -149,42 +129,7 @@ export async function* kbAgentStream(
       ontology_records: packet.ontology.records.length,
       kstar_assets: packet.kstar.applicableAssets.length,
     });
-    // ── 统一模式的严格保证：KB 无证据（或仅低置信）且本体/KSTAR 也没有可用
-    // 记录时，不调用模型，直接确定性回复"未找到/存疑"——把严格模式的防编造
-    // 协议从提示词约束升级为管道级行为。KB 有缺口但本体/KSTAR 有命中时仍
-    // 放行，由智能体综合多源上下文作答。
-    if (packet.kb.noMaterial
-      && !packet.ontology.records.length
-      && !packet.kstar.applicableAssets.length) {
-      yield contextEvent(packet);
-      const reason: 'no_material' | 'low_confidence' = packet.kb.reason === 'low_confidence'
-        ? 'low_confidence'
-        : 'no_material';
-      const noMaterialReply: KbAgentStreamEvent = {
-        type: 'final',
-        text: reason === 'low_confidence'
-          ? '找到的相关资料很弱，无法给出可靠回答。建议换个问法或补充资料。'
-          : '资料中未找到与问题相关的内容。我是只基于当前资料库回答的问答助手：可以把问题问得更具体（例如「某文件讲了什么」），或补充资料后再问。',
-        noMaterial: true,
-        reason,
-        evidence: [],
-        notFound: true,
-      };
-      yield noMaterialReply;
-      return;
-    }
     yield contextEvent(packet);
-    // 统一模式同样给 final 携带 KB 内联证据：答案文本中的 path#chunk N 引用
-    // 与引用 chips / 原文跳转复用严格模式同一套渲染路径。
-    const kbEvidence: KbAgentStreamEvent['evidence'] = packet.kb.chunks.map((chunk) => ({
-      source: chunk.source || 'library',
-      scope: chunk.scope || 'global',
-      path: chunk.path,
-      chunkIdx: chunk.chunkIndex,
-      snippet: chunk.text,
-      score: chunk.score,
-      ...(input.spaceId ? { spaceId: input.spaceId } : {}),
-    }));
     const stream = deps.stream || streamChatWithModel;
     const events = stream({
       userId,
@@ -217,8 +162,6 @@ export async function* kbAgentStream(
             packet,
             verification,
             outputHash,
-            latencyMs: Date.now() - turnStartedAt,
-            tokenCost: packet.tokenBudget.total,
           };
           if (deps.recordTrace) await deps.recordTrace(traceInput);
           else await recordCognitionContextTrace(userId, traceInput);
@@ -228,18 +171,6 @@ export async function* kbAgentStream(
             trace_id: packet.traceId,
             error: (traceError as Error).message,
           });
-        }
-        const learningCandidates = citations.conflicts.flatMap(conflict => {
-          try { return [buildMathConflictCandidateDraft(conflict)]; } catch { return []; }
-        });
-        if (learningCandidates.length) {
-          yield {
-            type: 'event',
-            event: {
-              stream: 'learning_candidates',
-              data: { trace_id: packet.traceId, candidates: learningCandidates },
-            },
-          };
         }
         yield {
           type: 'event',
@@ -264,8 +195,6 @@ export async function* kbAgentStream(
             },
           };
         }
-        yield { ...event, evidence: kbEvidence };
-        continue;
       }
       yield event;
     }

@@ -183,6 +183,10 @@ describe('P3394OutboundHub › two-phase background relay', () => {
     expect(reply.kind).toBe('background');
     expect(reply.background).toMatchObject({ phase: 'accepted', job_id: 'bg-hermes-tsk-bg-out-1' });
     expect(reply.text).toBe('accepted note');
+    expect(hub.isSessionBusy('ses-bg-out-1')).toBe(false);
+    expect(hub.isPeerBusy('hermes')).toBe(true);
+    expect(hub.tryReservePeerWorkspaceChange('hermes')).toBeNull();
+    expect(hub.isPeerBusy('codex')).toBe(false);
 
     const jobs = loadBackgroundJobs(uid);
     expect(jobs).toHaveLength(1);
@@ -196,6 +200,35 @@ describe('P3394OutboundHub › two-phase background relay', () => {
     expect(jobs[0].deadline > new Date().toISOString()).toBe(true);
     // Phase 1 is the terminal acknowledgement: duplicate acks are swallowed.
     expect(hub.tryResolveReply(acceptedEnvelope({ message_id: 'msg-bg-accepted-dup' } as never))).toBe(true);
+    await hub.close();
+  });
+
+  it('delivers out-of-order replies on one shared session to their exact original conversations', async () => {
+    const endpoint = await startPeer();
+    const delivered: Array<string | undefined> = [];
+    const hub = hubFor(endpoint, {
+      conversationIdFor: () => 'wrong-session-level-destination',
+      deliverBackgroundResult: async ({ job }) => { delivered.push(job.conversation_id); return 'delivered'; },
+    });
+    const first = hub.sendAndWait('hermes', envelope(), undefined, { replyConversation: { uid, cid: 'first-conversation' } });
+    await waitForReceived(1);
+    expect(hub.tryResolveReply(acceptedEnvelope())).toBe(true);
+    await first;
+    const second = hub.sendAndWait('hermes', envelope({ task_id: 'tsk-two', message_id: 'msg-two', idempotency_key: 'idem-two' }),
+      undefined, { replyConversation: { uid, cid: 'second-conversation' } });
+    await waitForReceived(2);
+    expect(hub.tryResolveReply(acceptedEnvelope({ message_id: 'msg-bg-accepted-replay' }))).toBe(true);
+    await expect(hub.deliverBackgroundResultAwaited(finishedEnvelope({ reply_to: 'msg-two' })))
+      .rejects.toThrow('p3394_background_origin_conflict');
+    expect(hub.tryResolveReply(acceptedEnvelope({ task_id: 'tsk-two', reply_to: 'msg-two',
+      extensions: { background: { phase: 'accepted', job_id: 'bg-hermes-tsk-two' } } }))).toBe(true);
+    await second;
+    await hub.deliverBackgroundResultAwaited(finishedEnvelope({ task_id: 'tsk-two', reply_to: 'msg-two',
+      extensions: { background: { phase: 'finished', job_id: 'bg-hermes-tsk-two', outcome: 'completed' } } }));
+    await hub.flushBackgroundDeliveries();
+    await hub.deliverBackgroundResultAwaited(finishedEnvelope());
+    await hub.flushBackgroundDeliveries();
+    expect(delivered).toEqual(['second-conversation', 'first-conversation']);
     await hub.close();
   });
 

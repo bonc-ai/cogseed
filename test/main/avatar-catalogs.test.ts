@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createHash } from 'node:crypto';
 
 import { describe, expect, it } from 'vitest';
 
@@ -50,6 +51,53 @@ function validateCatalog(label: string, relPath: string, catalog: any): void {
 }
 
 describe('avatar catalogs', () => {
+  it('bundles six distinct original companions outside the frozen native seed pool', () => {
+    const catalog = JSON.parse(fs.readFileSync(path.join(repoRoot, catalogs[0][1]), 'utf8'));
+    const brands = catalog.icons.filter((icon: any) => icon.external_cli);
+    expect(brands.map((icon: any) => icon.external_cli).sort()).toEqual(['claude', 'codex', 'hermes', 'openclaw', 'opencode', 'workbuddy']);
+    const provenance = JSON.parse(fs.readFileSync(path.join(repoRoot, 'src/resources/avatars/external-original/provenance.json'), 'utf8'));
+    const hashes = new Set<string>();
+    for (const icon of brands) {
+      expect(icon.id).toBe('external-' + icon.external_cli);
+      expect(icon.assistant_portrait).not.toBe(true);
+      expect(catalog.assistant_defaults).not.toContain(icon.id);
+      expect(icon.source_url).toBeUndefined();
+      expect(icon.source_type).toBe('original-ai-generated');
+      expect(icon.source_file).toBe('src/resources/avatars/external-original/provenance.json');
+      expect(icon.imageUrl).toBe('../resources/avatars/external-original/' + icon.external_cli + '.webp');
+      const file = path.resolve(repoRoot, 'src/renderer', icon.imageUrl);
+      const bytes = fs.readFileSync(file);
+      const hash = createHash('sha256').update(bytes).digest('hex');
+      const source = provenance.assets.find((row: any) => row.id === icon.id);
+      expect(source?.sha256).toBe(hash);
+      expect(source?.dimensions).toEqual([256, 256]);
+      expect(bytes.toString('ascii', 0, 4)).toBe('RIFF');
+      expect(bytes.toString('ascii', 8, 12)).toBe('WEBP');
+      hashes.add(hash);
+    }
+    expect(hashes.size).toBe(6);
+    expect(catalog.commander_default).toEqual({ icon: 'cogseed', color: 'mint' });
+    expect(catalog.assistant_defaults).toEqual([
+      'squirrel-classic', 'squirrel-round-glasses', 'squirrel-headset', 'squirrel-magnifier',
+      'squirrel-goggles', 'squirrel-graduation-cap', 'squirrel-beret', 'squirrel-safety-helmet',
+      'squirrel-detective-cap', 'squirrel-leaf-sprout', 'squirrel-bandana', 'squirrel-wink-wave',
+    ]);
+  });
+  it('ships every selectable portrait and keeps the default identity pool valid', () => {
+    const catalog = JSON.parse(fs.readFileSync(path.join(repoRoot, catalogs[0][1]), 'utf8'));
+    const portraits = catalog.icons.filter((icon: any) => icon.assistant_portrait);
+    expect(portraits.length).toBeGreaterThanOrEqual(12);
+    for (const icon of portraits) {
+      const file = path.resolve(repoRoot, 'src/renderer', icon.imageUrl);
+      const bytes = fs.readFileSync(file);
+      expect(bytes.toString('ascii', 0, 4)).toBe('RIFF');
+      expect(bytes.toString('ascii', 8, 12)).toBe('WEBP');
+    }
+    expect(new Set(catalog.assistant_defaults).size).toBe(12);
+    for (const id of catalog.assistant_defaults) expect(portraits.some((icon: any) => icon.id === id)).toBe(true);
+    const build = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8')).build;
+    expect(build.files).toContain('src/resources/avatars/**/*');
+  });
   it('keeps the bundled avatar resource valid', () => {
     const rows = catalogs.map(([label, relPath]) => {
       const catalog = JSON.parse(fs.readFileSync(path.join(repoRoot, relPath), 'utf8'));

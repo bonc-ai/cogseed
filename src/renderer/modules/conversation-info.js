@@ -31,6 +31,42 @@ const ConversationInfo = (() => {
   let _resumeEvidenceCid = '';
   // 「本次运行」默认只展示最近 10 条，展开后显示全部（运行证明真实全量保留）。
   let _carriedRunsExpanded = false;
+  let _selectedTaskId = '';
+  let _boundAccount = '';
+  let _executionSeq = 0;
+  let _executionReadGeneration = 0;
+  let _executionBindingSeq = 0;
+  let _nativePageSeq = 0;
+  let _receiptOwner = '';
+  const _receiptNodes = new Map();
+  const _receiptToggles = new Map();
+  let _executionRefresh = null;
+  let _executionRefreshAt = 0;
+  function _account() { return typeof currentUserId === 'undefined' ? '' : currentUserId; }
+  // Real lifecycle generation + authoritative conversation row (space/owner):
+  // an A→B→A or a same-cid space/unbind change invalidates an in-flight read.
+  let _accountGeneration = 0;
+  try {
+    const onPush = typeof window !== 'undefined' && window.cogseed && typeof window.cogseed.onPushEvent === 'function';
+    if (onPush) {
+      const bump = () => { _accountGeneration += 1; };
+      window.cogseed.onPushEvent('hub-account:state-changed', bump);
+      window.cogseed.onPushEvent('hub-account:login-result', bump);
+    }
+  } catch (_) { /* the uid check still catches observed switches */ }
+  function _authorityKey(cid) {
+    try {
+      const row = typeof conversations !== 'undefined' && Array.isArray(conversations)
+        ? conversations.find((item) => item && item.conversation_id === cid) : null;
+      if (!row) return '';
+      return `${typeof row.space_id === 'string' ? row.space_id : ''}|${typeof row.personal_bot_agent_id === 'string' ? row.personal_bot_agent_id : ''}`;
+    } catch (_) { return ''; }
+  }
+  function _executionScope(cid, seq, account, generation, authority) {
+    return cid === _cid && seq === _executionSeq && account === _account() && account === _boundAccount
+      && generation === _accountGeneration && authority === _authorityKey(cid);
+  }
+
   let _snapshot = {
     conversation: null,
     history: [],
@@ -299,12 +335,136 @@ const ConversationInfo = (() => {
     }
   }
 
-  async function _load(cid) {
+  // Both sources are independent facts. A failed query must never become an empty ledger.
+  async function _readExecutionSource(channel, payload) {
+    try {
+      const data = await window.cogseed.invoke(channel, payload);
+      if (!data || data.ok === false) throw new Error('unavailable');
+      return data;
+    } catch (_) { return null; }
+  }
+
+  async function _loadExecutionSources(cid, options = {}) {
+    const previous = cid === _cid && _account() === _boundAccount ? _snapshot : {};
+    const generation = ++_executionReadGeneration;
+    const requested = options.focusTaskId || _selectedTaskId;
+    const [native, legacy] = await Promise.all([
+      _readExecutionSource('cogseed.task.conversation', { conversationId: cid, limit: 20, rootOffset: options.rootOffset || 0 }),
+      _readExecutionSource('p3394.execution.list', {}),
+    ]);
+    const validTask = task => task && typeof task.taskId === 'string' && task.conversationId === cid;
+    const nativeFailed = !native || native.conversationId !== cid || !Array.isArray(native.roots)
+      || native.roots.some(root => !validTask(root) || root.rootTaskId !== root.taskId || !Array.isArray(root.children) || root.children.some(child => !validTask(child) || child.rootTaskId !== root.taskId));
+    const roots = nativeFailed ? ((previous.executionSources && previous.executionSources.roots) || []) : native.roots;
+    const focus = requested || (roots[0] && roots[0].taskId);
+    let detail = null;
+    let detailFailed = false;
+    if (focus && (!options.current || options.current())) {
+      const res = await _readExecutionSource('cogseed.session.read', { taskId: focus });
+      const process = res && res.collaboration;
+      if (!process || !validTask(process.task) || process.task.taskId !== focus
+        || (Array.isArray(process.tasks) && process.tasks.some(task => !validTask(task)))) detailFailed = true;
+      else detail = process;
+    }
+    return {
+      executions: legacy && Array.isArray(legacy.executions) ? legacy.executions.filter(item => item && item.conversationId === cid) : (previous.executions || []),
+      executionSources: {
+        roots,
+        readGeneration: generation,
+        taskGenerations: nativeFailed ? ((previous.executionSources && previous.executionSources.taskGenerations) || {})
+          : Object.fromEntries(roots.flatMap(root => [root, ...root.children]).map(task => [task.taskId, generation])),
+        focusTaskId: focus || '',
+        detailAttemptGeneration: generation,
+        detailGeneration: detail ? generation : ((previous.executionSources && previous.executionSources.detailGeneration) || 0),
+        firstPageTaskIds: nativeFailed ? ((previous.executionSources && previous.executionSources.firstPageTaskIds) || []) : roots.map(root => root.taskId),
+        detail: detail || (detailFailed && previous.executionSources && previous.executionSources.detail
+          && previous.executionSources.detail.task.taskId === focus ? previous.executionSources.detail : null), nativeFailed, detailFailed,
+        legacyFailed: !legacy || !Array.isArray(legacy.executions),
+        ...(nativeFailed ? (previous.executionSources && Number.isInteger(previous.executionSources.nextRootOffset) ? { nextRootOffset: previous.executionSources.nextRootOffset } : {})
+          : Number.isInteger(native.nextRootOffset) && native.nextRootOffset > (options.rootOffset || 0) ? { nextRootOffset: native.nextRootOffset } : {}),
+      },
+    };
+  }
+
+  // UI-envelope generations describe acquisition ownership, never wall-clock
+  // similarity. A native row owns its bundle's facts; only a newer successful
+  // focused detail may update a retained older row, preserving projection fields.
+  function _reconcileSelectedTask(state) {
+    const selected = state.detail && state.detail.task;
+    if (!selected || selected.taskId !== state.focusTaskId || state.detailFailed) return state;
+    const generations = { ...state.taskGenerations };
+    const update = task => {
+      if (task.taskId !== selected.taskId || state.detailGeneration <= (generations[task.taskId] || 0)) return task;
+      generations[task.taskId] = state.detailGeneration;
+      // The newer detail owns the whole status group: replace execution, wait,
+      // recovery, actions and outputs together so no stale field survives.
+      return { ...task,
+        status: selected.status, errorCode: selected.errorCode,
+        ...(selected.updatedAt ? { updatedAt: selected.updatedAt } : {}),
+        ...(typeof selected.resumable === 'boolean' ? { resumable: selected.resumable } : {}),
+        resultDeliveryState: selected.resultDeliveryState,
+        executionState: selected.executionState,
+        waitingFor: selected.waitingFor,
+        recovery: selected.recovery,
+        actions: selected.actions || {},
+        ...(Array.isArray(selected.outputs) ? { outputs: selected.outputs } : {}),
+      };
+    };
+    return { ...state, taskGenerations: generations,
+      roots: state.roots.map(root => ({ ...update(root), children: root.children.map(update) })),
+    };
+  }
+
+  function _mergePageRows(previous, incoming) {
+    const known = new Map((previous.roots || []).flatMap(root => [root, ...root.children]).map(task => [task.taskId, task]));
+    const generations = { ...previous.taskGenerations };
+    for (const task of incoming.roots.flatMap(root => [root, ...root.children])) {
+      if (!known.has(task.taskId) || incoming.readGeneration >= (generations[task.taskId] || 0)) {
+        known.set(task.taskId, task); generations[task.taskId] = incoming.readGeneration;
+      }
+    }
+    const roots = incoming.roots.map(root => {
+      const owned = known.get(root.taskId);
+      return { ...owned, children: owned.children.map(child => {
+        const candidate = known.get(child.taskId);
+        return candidate && candidate.rootTaskId === owned.taskId ? candidate : child;
+      }) };
+    });
+    return { roots, taskGenerations: generations };
+  }
+
+  function _mergeDetailOwnership(previous, incoming) {
+    const owner = (incoming.detailAttemptGeneration || 0) >= (previous.detailAttemptGeneration || 0) ? incoming : previous;
+    return { focusTaskId: owner.focusTaskId, detail: owner.detail,
+      detailFailed: owner.detailFailed, detailGeneration: owner.detailGeneration,
+      detailAttemptGeneration: owner.detailAttemptGeneration };
+  }
+
+  // First-page refreshes retain loaded older roots. Page and detail acquisition
+  // ownership is resolved here, before rendering; old evidence never overlays UI.
+  function _mergeExecutionRefresh(data) {
+    const previous = _snapshot.executionSources || { roots: [], taskGenerations: {} };
+    const next = data.executionSources;
+    const page = next.nativeFailed ? { roots: previous.roots, taskGenerations: previous.taskGenerations } : _mergePageRows(previous, next);
+    const firstPage = new Set(previous.firstPageTaskIds || previous.roots.map(root => root.taskId));
+    const incomingIds = new Set(page.roots.map(root => root.taskId));
+    const older = next.roots.length && Number.isInteger(next.nextRootOffset)
+      ? previous.roots.filter(root => !firstPage.has(root.taskId) && !incomingIds.has(root.taskId)) : [];
+    const state = { ...next, ..._mergeDetailOwnership(previous, next),
+      roots: page.roots.concat(older), taskGenerations: page.taskGenerations };
+    return { ...data,
+      executions: next.legacyFailed ? (_snapshot.executions || []) : data.executions,
+      executionSources: _reconcileSelectedTask(state),
+    };
+  }
+
+  async function _load(cid, executionOptions) {
     const enc = encodeURIComponent(cid);
+    const previousHistory = { conversation: _snapshot.conversation, history: _snapshot.history || [] };
     const [historyData, filesData, attachmentData, syncEnabled, activity, wakeData, protocolData, executionsData, assetsData, extractionData, candidatesData, kstarTraceData] = await Promise.all([
       _fetchJson(typeof _historyRequestUrl === 'function'
         ? _historyRequestUrl(cid)
-        : `/api/conversations/${enc}/history?limit=10`),
+        : `/api/conversations/${enc}/history?limit=10`).catch(() => ({ ...previousHistory, historyFailed: true })),
       _fetchJson(`/api/conversations/${enc}/files`).catch((err) => {
         _infoLog.warn('file list load failed', { cid, error: err && err.message });
         return { items: [], root: '', rootExists: false, truncated: false, count: 0, scanSkipped: false };
@@ -317,13 +477,7 @@ const ConversationInfo = (() => {
       _loadAgentActivitySnapshot(cid),
       _fetchJson(`/api/conversations/${enc}/wake-requests`).catch(() => ({ requests: [] })),
       _fetchJson(`/api/conversations/${enc}/protocol-events`).catch((err) => ({ events: [], error: (err && err.message) || String(err) })),
-      // 9.1 右侧「本次携带」：真实执行记录（状态 / 权限 / 边界 / 回执关联）。
-      // IPC 已存在；加载失败或环境无 IPC 时静默降级为空列表。
-      _invokeOrDefault('p3394.execution.list', {}, { ok: false }).then((data) => (
-        data && Array.isArray(data.executions)
-          ? data.executions.filter((item) => item && item.conversationId === cid)
-          : []
-      )).catch(() => []),
+      _loadExecutionSources(cid, executionOptions),
       // 能力资产（cognition.assets.list）：跨会话的个人能力资产，右侧「认知资产」段展示。
       // 读取失败可辨（迭代轮 5）：失败置 cognitionFailed，段内如实说「读不到」。
       _invokeCognition('cognition.assets.list', { limit: 500 }).then((outcome) => ({
@@ -350,6 +504,7 @@ const ConversationInfo = (() => {
     ]);
     return {
       conversation: historyData.conversation || null,
+      historyFailed: historyData.historyFailed === true,
       history: Array.isArray(historyData.history) ? historyData.history : [],
       files: Array.isArray(filesData.items) ? filesData.items : [],
       fileRoot: typeof filesData.root === 'string' ? filesData.root : '',
@@ -365,7 +520,7 @@ const ConversationInfo = (() => {
       wakeRequests: Array.isArray(wakeData.requests) ? wakeData.requests : [],
       protocolEvents: Array.isArray(protocolData.events) ? protocolData.events : (Array.isArray(protocolData.protocol_events) ? protocolData.protocol_events : []),
       protocolError: protocolData.error ? String(protocolData.error) : '',
-      executions: Array.isArray(executionsData) ? executionsData : [],
+      ...executionsData,
       assets: assetsData && Array.isArray(assetsData.list) ? assetsData.list : [],
       extraction: extractionData || null,
       candidates: candidatesData && Array.isArray(candidatesData.list) ? candidatesData.list : [],
@@ -472,9 +627,14 @@ const ConversationInfo = (() => {
   async function _primeCogSeedProjection(cid, opts = {}) {
     if (!cid || !window.cogseedProjection || typeof window.cogseedProjection.session !== 'function') return null;
     const seq = ++_cogseedProjectionSeq;
+    const account = _account();
+    const generation = _accountGeneration;
+    const authority = _authorityKey(cid);
+    const current = () => seq === _cogseedProjectionSeq && cid === _cid && account === _account()
+      && account === _boundAccount && generation === _accountGeneration && authority === _authorityKey(cid);
     const entry = window.cogseedProjection.session(cid, {
       onUpdate: (value) => {
-        if (seq !== _cogseedProjectionSeq || cid !== _cid) return;
+        if (!current()) return;
         const next = value || null;
         _snapshot = {
           ..._snapshot,
@@ -498,7 +658,7 @@ const ConversationInfo = (() => {
     try {
       await entry.refresh;
     } catch (err) {
-      if (seq !== _cogseedProjectionSeq || cid !== _cid) return null;
+      if (!current()) return null;
       _setCogSeedProjectionState({ session: null, collaboration: null, sessions: _snapshot.cogseed.sessions, loading: false, error: (err && err.message) || String(err) }, seq);
     }
     return entry;
@@ -1313,7 +1473,7 @@ const ConversationInfo = (() => {
       timed_out: '超时',
       queued: '排队',
     }[String(status || '')] || String(status || '');
-    return key ? _label(key, fallback) : fallback;
+    return key ? _label(key, fallback) : _label('run_center.status_' + String(status || ''), fallback);
   }
 
   function _carriedBoundaryLabel(boundary) {
@@ -1351,7 +1511,13 @@ const ConversationInfo = (() => {
   function _carriedExecutorLabel(execution) {
     const explicit = String(execution && (execution.agentId || execution.cli) || '');
     const kind = String(execution && execution.kind || '');
-    if (explicit && explicit !== 'commander') return explicit;
+    if (explicit && explicit !== 'commander') {
+      const roster = [].concat((_snapshot.executionSources && _snapshot.executionSources.detail && _snapshot.executionSources.detail.actors) || [], _snapshot.actors || []);
+      const actor = roster.find(row => row && (row.actorId === explicit || row.id === explicit || row.agent_id === explicit));
+      const registry = typeof _agentsCache !== 'undefined' && Array.isArray(_agentsCache) ? _agentsCache : [];
+      const known = _account() === _boundAccount && registry.find(row => row && (row.agent_id === explicit || row.id === explicit));
+      return String((known && known.name) || (actor && (actor.displayName || actor.name)) || explicit);
+    }
     if (kind === 'core-agent' || explicit === 'commander') return _label('conversation_info.carried.executor_core', 'Commander');
     if (kind === 'codex') return _label('conversation_info.carried.executor_codex', 'Codex');
     if (kind === 'local-agent') return _label('conversation_info.carried.executor_local_agent', 'Local agent');
@@ -1371,8 +1537,14 @@ const ConversationInfo = (() => {
     const truthNote = statusRaw === 'running'
       ? `<div class="conversation-info-carried-run-truth">${escapeHtml(_label('conversation_info.carried.truth_running', '任务仍在运行；不会用动画或预设文本冒充已完成。'))}</div>`
       : '';
-    const receiptBtn = execution && execution.receiptId
-      ? `<button type="button" class="conversation-info-carried-receipt-toggle" data-receipt-execution-id="${escapeHtml(executionId)}">${escapeHtml(_label('conversation_info.carried.receipt_view', '查看回执'))}</button>`
+    const detail = _snapshot.executionSources && _snapshot.executionSources.detail;
+    const tools = execution.nativeTask && detail && Array.isArray(detail.timeline)
+      ? [...new Set(detail.timeline.filter(event => event.taskId === execution.taskId && event.toolName).map(event => event.toolName))] : [];
+    const outputs = Array.isArray(execution.outputs) ? execution.outputs : [];
+    const evidence = tools.concat(outputs.map(file => file.name).filter(Boolean));
+    const receiptBtn = execution && execution.receiptId && executionId
+      ? _button({ label: _label('conversation_info.carried.receipt_view', '查看回执'), role: 'ghost', size: 'sm',
+        className: 'conversation-info-carried-receipt-toggle', attrs: { 'data-receipt-execution-id': executionId } })
       : '';
     return `<div class="conversation-info-carried-run is-${escapeHtml(statusRaw) || 'unknown'}">
       <div class="conversation-info-carried-run-head">
@@ -1388,6 +1560,10 @@ const ConversationInfo = (() => {
         ${artifacts ? `<span>${_uiIcon('file-text', '')}${artifacts} ${escapeHtml(_label('conversation_info.carried.artifacts', '个产物'))}</span>` : ''}
         ${time ? `<span>${escapeHtml(time)}</span>` : ''}
       </div>
+      ${execution.nativeTask ? `<div class="conversation-info-carried-run-truth">${escapeHtml(execution.title || '')}</div>
+        <div class="conversation-info-carried-run-meta">${escapeHtml(_label('conversation_info.native.source', '原生任务'))}${execution.rootTaskId && execution.rootTaskId !== execution.taskId ? ' · ' + escapeHtml(_label('personal_bot.child_task', '协作子任务')) : ''}${execution.executionLinked ? ' · ' + escapeHtml(_label('conversation_info.native.legacy_source', '执行回执 / CLI')) : ''}</div>
+        <div class="conversation-info-carried-run-truth">${escapeHtml(evidence.length ? evidence.join(' · ') : _label('conversation_info.native.evidence_unavailable', '暂无可用的工具或文件证据；不代表任务未运行或失败。'))}</div>`
+        : `<div class="conversation-info-carried-run-meta">${escapeHtml(_label('conversation_info.native.legacy_source', '执行回执 / CLI'))}</div>`}
       ${truthNote}
       <div class="conversation-info-carried-run-receipt" data-receipt-container="${escapeHtml(executionId)}" hidden></div>
       ${receiptBtn}
@@ -1477,7 +1653,7 @@ const ConversationInfo = (() => {
     const boundaryHtml = `<dl class="conversation-info-carried-rows">${boundaryRows.map(([k, v]) => `<div><dt>${escapeHtml(k)}</dt><dd>${escapeHtml(v)}</dd></div>`).join('')}</dl>`;
     const permissionNote = latestRun && latestRun.permissionMode
       ? _label('conversation_info.carried.permission_note', '本会话最近一次执行的权限模式：{mode}', { mode: _carriedPermissionLabel(latestRun.permissionMode) })
-      : _label('conversation_info.carried.permission', '只读 · 仅本次任务；外发、删除、放宽范围或正式资产变更会单独确认。');
+      : _label('conversation_info.native.permission_unknown', '未记录权限模式');
 
     return `<div class="conversation-info-carried">
       ${resumeHtml}
@@ -1542,6 +1718,84 @@ const ConversationInfo = (() => {
   // 替代旧的 tab 互斥模式：五段垂直排列，每段是 <details> 可折叠，
   // 聚焦段(默认段 ① )展开渲染全文，其余段折叠显示摘要。
   // 各段数据源已就绪，不新增 IPC。
+  function _executionMatchesTask(record, task) {
+    if (record.taskId && record.taskId !== task.taskId) return false;
+    if (record.executionId && task.executionId && record.executionId !== task.executionId) return false;
+    return record.taskId === task.taskId || !!(task.executionId && record.executionId === task.executionId);
+  }
+
+  function _taskExecutionDisplay(task, linked) {
+    // Only these recorded display facts cross the proven join. Task identity,
+    // title, actor and primary state always remain the task projection's facts.
+    return { ...task,
+      executionId: linked && linked.executionId,
+      receiptId: linked && linked.receiptId,
+      permissionMode: linked && linked.permissionMode,
+      boundary: linked && linked.boundary,
+      artifactIds: linked && linked.artifactIds,
+      executionLinked: !!linked,
+    };
+  }
+
+  function _nativeRunGroups(executions) {
+    const state = _snapshot.executionSources || {};
+    const roots = (state.roots || []).slice();
+    const detail = state.detail;
+    const selected = _selectedTaskId && detail && detail.task && detail.task.taskId === _selectedTaskId ? detail.task : null;
+    if (selected && !roots.some(root => root.taskId === selected.taskId || root.children.some(child => child.taskId === selected.taskId))) {
+      // The selected task may be outside the first root page. Follow only explicit parents.
+      const tasks = (detail.tasks || []).concat(selected);
+      const byId = new Map(tasks.map(task => [task.taskId, task]));
+      let root = selected;
+      const seen = new Set();
+      while (root.parentTaskId && byId.has(root.parentTaskId) && !seen.has(root.taskId)) {
+        seen.add(root.taskId); root = byId.get(root.parentTaskId);
+      }
+      const descendants = tasks.filter(task => {
+        let row = task;
+        const visited = new Set();
+        while (row && !visited.has(row.taskId)) {
+          if (row.taskId === root.taskId) return task.taskId !== root.taskId;
+          visited.add(row.taskId); row = byId.get(row.parentTaskId);
+        }
+        return false;
+      });
+      const index = roots.findIndex(item => item.taskId === root.taskId);
+      if (index < 0) roots.unshift({ ...root, children: [...new Map(descendants.map(row => [row.taskId, row])).values()] });
+      else roots[index] = { ...roots[index], children: [...new Map(roots[index].children.concat(descendants).map(row => [row.taskId, row])).values()] };
+    }
+    roots.sort((a, b) => Number(b.taskId === _selectedTaskId || b.children.some(child => child.taskId === _selectedTaskId))
+      - Number(a.taskId === _selectedTaskId || a.children.some(child => child.taskId === _selectedTaskId)));
+    const hostedTasks = window.personalBotNavigation?.isHosted()
+      ? new Set(Array.from(document.getElementById('chat-side-workbench-body')?.querySelectorAll?.('[data-personal-bot-task-id]') || [])
+        .map(node => node.dataset.personalBotTaskId)) : new Set();
+    const consumed = new Set();
+    const groups = roots.map(root => {
+      const rows = [root, ...root.children];
+      rows.sort((a, b) => Number(b.taskId === _selectedTaskId) - Number(a.taskId === _selectedTaskId));
+      return rows.map(task => {
+        const matches = executions.filter(record => !consumed.has(record) && _executionMatchesTask(record, task));
+        const linked = matches[0];
+        matches.forEach(record => consumed.add(record));
+        // Task controls and publications already live in the original workbench
+        // card. Keep separate CLI receipts, but never list that native task twice.
+        if (hostedTasks.has(task.taskId)) return matches.map(_carriedRunHtml).join('');
+        return _carriedRunHtml({ ..._taskExecutionDisplay(task, linked), nativeTask: true, kind: task.executionKind,
+          startedAt: task.createdAt,
+        });
+      }).join('') + (root.childrenTruncated ? '<div class="conversation-info-carried-run-meta">' + escapeHtml(_label('personal_bot.children_truncated', '此视图已省略更多子任务。')) + '</div>' : '');
+    });
+    const seen = new Set();
+    executions.forEach(record => {
+      if (consumed.has(record)) return;
+      const key = record.executionId || record.taskId;
+      if (key && seen.has(key)) return;
+      if (key) seen.add(key);
+      groups.push(_carriedRunHtml(record));
+    });
+    return groups.filter(Boolean);
+  }
+
   function _renderRunContext() {
     var executions = Array.isArray(_snapshot.executions) ? _snapshot.executions : [];
     var sorted = executions.slice().sort(function (a, b) {
@@ -1549,11 +1803,17 @@ const ConversationInfo = (() => {
       var bt = b && b.startedAt ? String(b.startedAt) : '';
       return bt.localeCompare(at);
     });
-    var totalRuns = sorted.length;
+    var runGroups = _nativeRunGroups(sorted);
+    var totalRuns = runGroups.length;
+    var sourceState = _snapshot.executionSources || {};
+    var sourceFailed = sourceState.nativeFailed || sourceState.legacyFailed || sourceState.detailFailed;
     var files = (typeof _collectVisibleFiles === 'function') ? _collectVisibleFiles() : [];
     var attachments = Array.isArray(_snapshot.attachments) ? _snapshot.attachments : [];
     var protocolEvents = Array.isArray(_snapshot.protocolEvents) ? _snapshot.protocolEvents : [];
-    var latestRun = sorted[0] || null;
+    var focusId = _selectedTaskId || sourceState.focusTaskId;
+    var focusTask = (sourceState.roots || []).flatMap(root => [root, ...root.children]).find(task => task.taskId === focusId)
+      || (sourceState.detail && sourceState.detail.task) || (sourceState.roots && sourceState.roots[0]);
+    var latestRun = focusTask ? _taskExecutionDisplay(focusTask, sorted.find(record => _executionMatchesTask(record, focusTask))) : sorted[0] || null;
     var cogseedState = _snapshot.cogseed || {};
     var hasCollab = !!(_snapshot.collaboration || cogseedState.session || cogseedState.loading);
 
@@ -1562,19 +1822,28 @@ const ConversationInfo = (() => {
       ? _label('conversation_info.run_context.runs_count', '{count} 次执行', { count: totalRuns })
       : _label('conversation_info.carried.runs_empty', '本会话暂无执行记录。');
     var RUNS_VISIBLE_LIMIT = 10;
-    var visibleRuns = _carriedRunsExpanded ? sorted : sorted.slice(0, RUNS_VISIBLE_LIMIT);
+    var visibleRuns = _carriedRunsExpanded ? runGroups : runGroups.slice(0, RUNS_VISIBLE_LIMIT);
     var runsList = visibleRuns.length
-      ? '<div class="conversation-info-carried-runs">' + visibleRuns.map(_carriedRunHtml).join('') + '</div>'
+      ? '<div class="conversation-info-carried-runs">' + visibleRuns.join('') + '</div>'
       : '';
     var runsCountLine = totalRuns
       ? '<div class="conversation-info-carried-runs-summary">' + escapeHtml(_label('conversation_info.carried.runs_total', '共 {count} 次运行', { count: totalRuns })) + '</div>'
       : '';
     var runsToggle = totalRuns > RUNS_VISIBLE_LIMIT
-      ? '<button type="button" class="conversation-info-carried-runs-toggle" data-carried-runs-toggle>' + escapeHtml(_label(_carriedRunsExpanded ? 'conversation_info.carried.runs_collapse' : 'conversation_info.carried.runs_expand', _carriedRunsExpanded ? '收起' : '展开全部')) + '</button>'
+      ? _button({ label: _label(_carriedRunsExpanded ? 'conversation_info.carried.runs_collapse' : 'conversation_info.carried.runs_expand', _carriedRunsExpanded ? '收起' : '展开全部'),
+        role: 'ghost', size: 'sm', className: 'conversation-info-carried-runs-toggle', attrs: { 'data-carried-runs-toggle': true } })
       : '';
-    var runsHtml = totalRuns
+    var moreRuns = Number.isInteger(sourceState.nextRootOffset)
+      ? _button({ label: _label('conversation_info.native.load_more', '加载更早任务'), role: 'ghost', size: 'sm', attrs: { 'data-native-runs-more': true } }) : '';
+    var sourceWarning = sourceFailed
+      ? '<div class="conversation-info-empty is-small">' + escapeHtml(_label('conversation_info.native.partial_error', '部分执行明细暂时无法读取；可重试。')) + '</div>'
+        + _button({ label: _label('conversation_info.native.retry', '重试'), role: 'ghost', size: 'sm', attrs: { 'data-native-runs-retry': true } }) : '';
+    var hosted = window.personalBotNavigation?.isHosted() === true;
+    if (hosted && _activeRunContextTab === 'runs') _activeRunContextTab = 'proof';
+    var hasTaskCards = hosted && !!document.getElementById('chat-side-workbench-body')?.querySelector?.('[data-personal-bot-task-id]');
+    var runsHtml = (totalRuns
       ? runsCountLine + runsList + runsToggle
-      : '<div class="conversation-info-empty is-small">' + escapeHtml(_label('conversation_info.carried.runs_empty', '本会话暂无执行记录。')) + '</div>';
+      : sourceFailed || hasTaskCards ? '' : '<div class="conversation-info-empty is-small">' + escapeHtml(_label('conversation_info.carried.runs_empty', '本会话暂无执行记录。')) + '</div>') + moreRuns + sourceWarning;
     var viewAllRuns = _cid && typeof window.openRunCenterForTask === 'function' && typeof window.uiButton === 'function'
       ? window.uiButton({
         label: _label('conversation_info.run_context.view_all_runs', '查看全部运行'),
@@ -1614,8 +1883,11 @@ const ConversationInfo = (() => {
     // --- 权限（并入段 1 本次运行） ---
     var permissionSummary = latestRun && latestRun.permissionMode
       ? _carriedPermissionLabel(latestRun.permissionMode)
-      : _label('conversation_info.carried.permission', '只读');
+      : _label('conversation_info.native.permission_unknown', '未记录权限模式');
     var permissionRows = [];
+    if (latestRun && latestRun.executionLinked) {
+      permissionRows.push([_label('conversation_info.carried.source', '来源'), _label('conversation_info.native.legacy_source', '执行回执 / CLI')]);
+    }
     if (latestRun && (latestRun.agentId || latestRun.cli || latestRun.kind)) {
       permissionRows.push([_label('conversation_info.carried.executor', '执行方'), _carriedExecutorLabel(latestRun)]);
     }
@@ -1627,10 +1899,10 @@ const ConversationInfo = (() => {
     }
     var permissionDetailHtml = permissionRows.length
       ? '<dl class="conversation-info-carried-rows">' + permissionRows.map(function (r) { return '<div><dt>' + escapeHtml(r[0]) + '</dt><dd>' + escapeHtml(r[1]) + '</dd></div>'; }).join('') + '</dl>'
-      : '<div class="conversation-info-empty is-small">' + escapeHtml(_label('conversation_info.carried.permission', '只读 · 仅本次任务；外发、删除、放宽范围或正式资产变更会单独确认。')) + '</div>';
+      : '<div class="conversation-info-empty is-small">' + escapeHtml(_label('conversation_info.native.permission_unknown', '未记录权限模式')) + '</div>';
     var permissionNote = latestRun && latestRun.permissionMode
       ? _label('conversation_info.carried.permission_note', '本会话最近一次执行的权限模式：{mode}', { mode: _carriedPermissionLabel(latestRun.permissionMode) })
-      : _label('conversation_info.carried.permission', '只读 · 仅本次任务；外发、删除、放宽范围或正式资产变更会单独确认。');
+      : _label('conversation_info.native.permission_unknown', '未记录权限模式');
 
     // --- 段 3 运行与协作：运行证明 + 协作参与者 ---
     var proofSummary = _label('conversation_info.run_context.protocol_count', '{count} 个协议事件', { count: protocolEvents.length });
@@ -1655,20 +1927,23 @@ const ConversationInfo = (() => {
       return '<div class="run-context-pane"' + (runTab === key ? '' : ' hidden') + ' data-run-context-pane="' + key + '">';
     };
 
+    // Personal inspector owns current/history task cards. Preserve the original
+    // execution sources and their guards; expose receipts/context/permissions in
+    // the existing proof view, leaving ordinary/group conversation layout intact.
+    var executionDetailsHtml = resumeHtml + runsHtml + viewAllRuns + contextRefHtml
+      + permissionDetailHtml
+      + '<div class="conversation-info-carried-permission">' + _uiIcon('shield-check', 'conversation-info-carried-permission-icon')
+      + '<span>' + escapeHtml(permissionNote) + '</span></div>';
+
     return '<div class="run-context">' +
-      '<div class="run-context-tabs" role="tablist">' +
+      (hosted ? '' : '<div class="run-context-tabs" role="tablist">' +
         tabBtn('runs', _label('conversation_info.run_context.section_runs', '本次运行')) +
         tabBtn('source', _label('conversation_info.run_context.section_source', '来源与产物')) +
         tabBtn('proof', _label('conversation_info.run_context.section_proof', '运行与协作')) +
         tabBtn('assets', _label('conversation_info.run_context.section_assets', '认知资产')) +
-      '</div>' +
+      '</div>') +
       paneOpen('runs') +
-        resumeHtml +
-        runsHtml +
-        viewAllRuns +
-        contextRefHtml +
-        permissionDetailHtml +
-        '<div class="conversation-info-carried-permission">' + _uiIcon('shield-check', 'conversation-info-carried-permission-icon') + '<span>' + escapeHtml(permissionNote) + '</span></div>' +
+        (hosted ? '' : executionDetailsHtml) +
       '</div>' +
       paneOpen('source') +
         '<dl class="conversation-info-carried-rows"><div><dt>' + escapeHtml(_label('conversation_info.carried.source', '来源')) + '</dt><dd>' + escapeHtml(sourceTitle) + '</dd></div></dl>' +
@@ -1676,6 +1951,7 @@ const ConversationInfo = (() => {
         _renderAttachments() +
       '</div>' +
       paneOpen('proof') +
+        (hosted ? executionDetailsHtml : '') +
         '<div class="run-context-subsection">' +
           '<div class="run-context-subsection-title">' + escapeHtml(_label('conversation_info.run_context.subsection_proof', '运行证明')) + '</div>' +
           _renderKstarTrace() +
@@ -1923,6 +2199,46 @@ const ConversationInfo = (() => {
   }
 
   function _renderBody() {
+    const body = document.getElementById('conversation-info-body');
+    if (!body) return;
+    const owner = JSON.stringify([_account(), _cid]);
+    const sameOwner = owner === _receiptOwner;
+    if (!sameOwner) {
+      _receiptOwner = owner;
+      _receiptNodes.clear();
+      _receiptToggles.clear();
+    }
+    // A full refresh may pass through a loading placeholder. Keep the exact
+    // mounted receipt and toggle across that gap as well as task-card repaints:
+    // pending IPC callbacks must still write to the node the user can see.
+    for (const [selector, cache, field] of [['[data-receipt-container]', _receiptNodes, 'receiptContainer'],
+      ['[data-receipt-execution-id]', _receiptToggles, 'receiptExecutionId']]) {
+      if (sameOwner) for (const node of body.querySelectorAll?.(selector) || []) cache.set(node.dataset[field], node);
+    }
+    _renderBodyContent();
+    for (const [selector, cache, field] of [['[data-receipt-container]', _receiptNodes, 'receiptContainer'],
+      ['[data-receipt-execution-id]', _receiptToggles, 'receiptExecutionId']]) {
+      for (const next of body.querySelectorAll?.(selector) || []) {
+        const node = cache.get(next.dataset[field]);
+        if (node) next.replaceWith(node);
+        else cache.set(next.dataset[field], next);
+      }
+    }
+    // Refresh localized labels in place: identity/expansion must survive an
+    // i18n repaint, but the previous language must not be cached with the DOM.
+    for (const node of _receiptNodes.values()) {
+      if (node._receiptValue) node.innerHTML = _renderReceiptDetailHtml(node._receiptValue);
+      else if (node._receiptFailed) node.innerHTML = `<div class="conversation-info-empty is-small is-error">${escapeHtml(_label('conversation_info.carried.receipt_failed', '回执读取失败。'))}</div>`;
+    }
+    for (const [id, toggle] of _receiptToggles) {
+      const receipt = _receiptNodes.get(id);
+      toggle.textContent = receipt && receipt.dataset.loaded === '1' && !receipt.hidden
+        ? _label('conversation_info.carried.receipt_hide', '收起回执')
+        : _label('conversation_info.carried.receipt_view', '查看回执');
+    }
+  }
+
+  function _renderBodyContent() {
     _closeFileMenu();
     const body = document.getElementById('conversation-info-body');
     if (!body) return;
@@ -1938,8 +2254,12 @@ const ConversationInfo = (() => {
       _renderCognitionStrip();
       return;
     }
-    if (_error) {
-      body.innerHTML = `<div class="conversation-info-empty is-error">${escapeHtml(_label('conversation_info.load_failed', 'Could not load conversation info', { reason: _error }))}</div>`;
+    if (_error || _snapshot.historyFailed) {
+      const message = _error ? _label('conversation_info.load_failed', 'Could not load conversation info', { reason: _error })
+        : _label('conversation_info.native.history_unavailable', '会话历史暂时无法读取。');
+      body.innerHTML = `<div class="conversation-info-empty is-error">${escapeHtml(message)}</div>`;
+      if (_snapshot.executionSources) body.innerHTML += _renderRunContext();
+      if (typeof window.hydrateUiIcons === 'function') window.hydrateUiIcons(body);
       _refreshTabCounts();
       _renderCognitionStrip();
       return;
@@ -1960,6 +2280,7 @@ const ConversationInfo = (() => {
       toggle.classList.toggle('is-active', _open);
       toggle.setAttribute('aria-expanded', _open ? 'true' : 'false');
     }
+    window.personalBotNavigation?.infoVisibility(_open, _activeRunContextTab);
   }
 
   function _beginLoading(source, seq) {
@@ -1996,6 +2317,13 @@ const ConversationInfo = (() => {
     const target = cid || _cid;
     if (!target || target !== _cid || !_open) return;
     const seq = ++_seq;
+    const account = _account();
+    if (account !== _boundAccount) return;
+    const executionSeq = ++_executionSeq;
+    const generation = _accountGeneration;
+    const authority = _authorityKey(target);
+    const current = () => seq === _seq && target === _cid && account === _account() && account === _boundAccount
+      && generation === _accountGeneration && authority === _authorityKey(target);
     const silent = !!opts.silent;
     if (silent && _loadingSource === 'full') {
       _clearLoading('full', seq, { clearAnyForSource: true });
@@ -2006,13 +2334,14 @@ const ConversationInfo = (() => {
       _beginLoading('full', seq);
     }
     try {
-      const snapshot = await _load(target);
-      if (seq !== _seq || target !== _cid) return;
+      const snapshot = await _load(target, { current });
+      if (!current()) return;
       // 保留「查看依据」的接续准备依据（_load 返回里没有该字段，整体覆盖会
       // 把它清掉）；仅当依据仍属于当前会话时才保留，切换会话即丢弃。
       const keepResume = !!(_snapshot.resumeEvidence && _resumeEvidenceCid === target);
       _snapshot = {
-        ...snapshot,
+        ..._mergeExecutionRefresh(snapshot),
+        ...(executionSeq === _executionSeq ? {} : { executions: _snapshot.executions, executionSources: _snapshot.executionSources }),
         cogseed: _snapshot.cogseed || { session: null, collaboration: null, sessions: [], loading: false, error: '' },
         resumeEvidence: keepResume ? _snapshot.resumeEvidence : null,
       };
@@ -2020,12 +2349,19 @@ const ConversationInfo = (() => {
       _error = '';
       void _primeCogSeedProjection(target, { render: silent }).catch(() => {});
     } catch (err) {
-      if (seq !== _seq || target !== _cid) return;
+      if (!current()) return;
       _error = (err && err.message) || String(err);
     } finally {
-      if (seq === _seq && target === _cid) {
+      if (current()) {
         _clearLoading('full', seq, { clearAnyForSource: silent });
         _renderBody();
+      } else if (seq === _seq && target === _cid) {
+        // The original response lost account/space ownership. Detach its
+        // loading state and read the current scope; never leave a spinner
+        // waiting for a response that is intentionally barred from committing.
+        _clearLoading('full', seq, { clearAnyForSource: true });
+        if (account !== _account() || account !== _boundAccount) unbind();
+        else if (_open) void refresh(target);
       }
     }
   }
@@ -2107,7 +2443,18 @@ const ConversationInfo = (() => {
     }
   }
 
-  function bind(cid) {
+  function bind(cid, options = {}) {
+    _boundAccount = _account();
+    _executionBindingSeq++;
+    _nativePageSeq++;
+    _selectedTaskId = String(options.taskId || '');
+    _executionSeq++;
+    _executionRefreshAt = 0;
+    if (_executionRefresh) {
+      clearTimeout(_executionRefresh.timer);
+      _executionRefresh.resolve();
+      _executionRefresh = null;
+    }
     _cid = cid || null;
     _open = false;
     _resumeEvidenceCid = '';
@@ -2306,7 +2653,7 @@ const ConversationInfo = (() => {
     const row = anchorBtn.closest('.conversation-info-file, .conversation-info-dir-summary, .chat-msg-produced-item');
     if (row) row.classList.add('is-menu-open');
     _positionFileMenu(menu, anchorBtn);
-    _fileMenuScrollHost = anchorBtn.closest('.chat-msg-produced');
+    _fileMenuScrollHost = anchorBtn.closest('.chat-msg-produced, #personal-bot-details-content');
     if (_fileMenuScrollHost && _fileMenuScrollHost.addEventListener) {
       _fileMenuScrollHost.addEventListener('scroll', _closeFileMenu, { passive: true });
     }
@@ -2545,6 +2892,16 @@ const ConversationInfo = (() => {
           void refresh(_cid);
           return;
         }
+        if (ev.target.closest('[data-native-runs-more]')) {
+          ev.preventDefault(); ev.stopPropagation();
+          void _loadMoreNativeRuns();
+          return;
+        }
+        if (ev.target.closest('[data-native-runs-retry]')) {
+          ev.preventDefault(); ev.stopPropagation();
+          void refreshExecutions(_cid);
+          return;
+        }
         // 「本次运行」展开/收起（默认显示最近 10 条，展开后全量展示）。
         const runsToggle = ev.target.closest('[data-carried-runs-toggle]');
         if (runsToggle) {
@@ -2612,17 +2969,20 @@ const ConversationInfo = (() => {
           if (!executionId || !container) return;
           if (container.dataset.loaded === '1') {
             container.hidden = !container.hidden;
+            receiptToggle.textContent = _label(container.hidden ? 'conversation_info.carried.receipt_view' : 'conversation_info.carried.receipt_hide', container.hidden ? '查看回执' : '收起回执');
             return;
           }
           receiptToggle.disabled = true;
           const invoke = window && window.cogseed && typeof window.cogseed.invoke === 'function'
             ? window.cogseed.invoke.bind(window.cogseed)
             : null;
-          if (!invoke) return;
+          if (!invoke) { receiptToggle.disabled = false; return; }
           invoke('p3394.contextReuseReceipt.read', { executionId })
             .then((res) => {
               const receipt = res && res.receipt ? res.receipt : null;
-              if (!receipt) return;
+              if (!receipt) throw new Error('context reuse receipt unavailable');
+              container._receiptValue = receipt;
+              container._receiptFailed = false;
               container.innerHTML = _renderReceiptDetailHtml(receipt);
               container.dataset.loaded = '1';
               container.hidden = false;
@@ -2631,9 +2991,11 @@ const ConversationInfo = (() => {
             .catch((err) => {
               _infoLog.warn('carried receipt read failed', { executionId, error: err && err.message });
               container.innerHTML = `<div class="conversation-info-empty is-small is-error">${escapeHtml(_label('conversation_info.carried.receipt_failed', '回执读取失败。'))}</div>`;
+              container._receiptFailed = true;
               container.hidden = false;
               receiptToggle.disabled = false;
-            });
+            })
+            .finally(() => { receiptToggle.disabled = false; });
           return;
         }
         const cogseedAction = ev.target.closest('[data-cogseed-action]');
@@ -2748,7 +3110,8 @@ const ConversationInfo = (() => {
     if (Object.prototype.hasOwnProperty.call(filters, 'result')) _protocolFilters.result = String(filters.result || '');
     _renderBody();
   }
-  function openAndSetTab(tab) {
+  function openAndSetTab(tab, options = {}) {
+    if (options.taskId) _selectedTaskId = String(options.taskId);
     const requested = String(tab || '').trim();
     _activeRunContextTab = ['runs', 'source', 'proof', 'assets'].includes(requested) ? requested : 'proof';
     _setOpen(true);
@@ -2770,32 +3133,85 @@ const ConversationInfo = (() => {
     void refresh(_cid, { silent: true }).catch(() => {});
   }
 
-  // 右栏实时刷新执行记录（原型「运行与证明」rail 的真实状态）：由
-  // conversation.js 在执行事件时调用。仅 carried tab 激活且 cid 匹配时生效，
-  // 带 2s 节流与状态签名去抖，避免 process 事件洪峰导致右栏抖动。
-  let _executionsSig = '';
-  let _executionsRefreshAt = 0;
-  async function refreshExecutions(cid) {
-    if (!cid || cid !== _cid) return;
-    const now = Date.now();
-    if (now - _executionsRefreshAt < 2000) return;
-    _executionsRefreshAt = now;
-    try {
-      const res = await window.cogseed.invoke('p3394.execution.list', {});
-      const list = (res && Array.isArray(res.executions))
-        ? res.executions.filter((item) => item && item.conversationId === cid)
-        : [];
-      const sig = list.map((e) => `${e.executionId || ''}:${e.status || ''}`).join('|');
-      if (sig === _executionsSig) return;
-      _executionsSig = sig;
-      _snapshot = { ..._snapshot, executions: list };
-      const body = document.getElementById('conversation-info-body');
-      if (body) {
-        body.innerHTML = _renderRunContext();
-        if (typeof window.hydrateUiIcons === 'function') window.hydrateUiIcons(body);
+  // Event-driven leading/trailing coalescing: bursts produce at most one read
+  // per window, and the last (possibly terminal) event is never discarded.
+  function refreshExecutions(cid) {
+    if (!cid || cid !== _cid || !_open || _account() !== _boundAccount) return Promise.resolve();
+    if (_executionRefresh) {
+      _executionRefresh.dirty = true;
+      return _executionRefresh.promise;
+    }
+    const account = _account();
+    const binding = _executionBindingSeq;
+    const sameBinding = () => binding === _executionBindingSeq && cid === _cid && account === _account() && account === _boundAccount;
+    const pending = { dirty: false, timer: null, resolve: null, promise: null };
+    pending.promise = new Promise(resolve => { pending.resolve = resolve; });
+    _executionRefresh = pending;
+    const run = async () => {
+      if (_executionRefresh !== pending || !sameBinding()) {
+        if (_executionRefresh === pending) _executionRefresh = null;
+        pending.resolve(); return;
       }
-    } catch (_) { /* 刷新失败保持现状 */ }
+      pending.dirty = false;
+      _executionRefreshAt = Date.now();
+      const seq = ++_executionSeq;
+      const requestSeq = _seq;
+      const accountGeneration = _accountGeneration;
+      const authority = _authorityKey(cid);
+      const current = () => sameBinding() && requestSeq === _seq && _executionScope(cid, seq, account, accountGeneration, authority);
+      const data = await _loadExecutionSources(cid, { current });
+      if (current()) { _snapshot = { ..._snapshot, ..._mergeExecutionRefresh(data) }; _renderBody(); }
+      // A newer read can reject this response, but cannot consume a later real
+      // event. Replay it under the current request version on this binding.
+      if (pending.dirty && sameBinding()) {
+        pending.timer = setTimeout(run, Math.max(0, 2000 - (Date.now() - _executionRefreshAt)));
+      } else {
+        if (_executionRefresh === pending) _executionRefresh = null;
+        pending.resolve();
+      }
+    };
+    const delay = Math.max(0, 2000 - (Date.now() - _executionRefreshAt));
+    if (delay) pending.timer = setTimeout(run, delay);
+    else void run();
+    return pending.promise;
   }
+
+  async function _loadMoreNativeRuns() {
+    const state = _snapshot.executionSources;
+    if (!state || !Number.isInteger(state.nextRootOffset)) return;
+    const cid = _cid;
+    const account = _account();
+    const binding = _executionBindingSeq;
+    const pageSeq = ++_nativePageSeq;
+    const selection = _selectedTaskId;
+    const generation = _accountGeneration;
+    const authority = _authorityKey(cid);
+    const focusTaskId = selection || state.focusTaskId || (state.detail && state.detail.task && state.detail.task.taskId)
+      || (state.roots[0] && state.roots[0].taskId);
+    const offset = state.nextRootOffset;
+    const current = () => cid === _cid && binding === _executionBindingSeq && pageSeq === _nativePageSeq
+      && selection === _selectedTaskId && account === _account() && account === _boundAccount
+      && generation === _accountGeneration && authority === _authorityKey(cid);
+    const data = await _loadExecutionSources(cid, { rootOffset: offset, focusTaskId, current });
+    if (!current()) return;
+    const latest = _snapshot.executionSources;
+    const incoming = data.executionSources;
+    let executionSources = { ...latest, ..._mergeDetailOwnership(latest, incoming) };
+    if (!incoming.nativeFailed) {
+      const page = _mergePageRows(latest, incoming);
+      const byId = new Map(page.roots.map(root => [root.taskId, root]));
+      const roots = latest.roots.map(root => byId.get(root.taskId) || root)
+        .concat(page.roots.filter(root => !latest.roots.some(known => known.taskId === root.taskId)));
+      executionSources = { ...executionSources, roots, taskGenerations: page.taskGenerations, nativeFailed: false };
+      delete executionSources.nextRootOffset;
+      if (Number.isInteger(incoming.nextRootOffset)) executionSources.nextRootOffset = incoming.nextRootOffset;
+      _carriedRunsExpanded = true;
+    } else executionSources.nativeFailed = true;
+    executionSources = _reconcileSelectedTask(executionSources);
+    _snapshot = { ..._snapshot, executionSources };
+    _renderBody();
+  }
+
   function openFileMenu(anchorBtn, absPath, displayName, options = {}) {
     return _openFileMenu(anchorBtn, absPath, displayName, 'file', options);
   }
@@ -2817,6 +3233,8 @@ const ConversationInfo = (() => {
     setProtocolFilters,
     showResumeEvidence,
     refreshExecutions,
+    // Presentation-only seam for native task cards sharing this scroll area.
+    refreshPresentation: () => { if (_open) _renderBody(); },
     openFileMenu,
   };
 })();

@@ -70,17 +70,21 @@ function stripComments(source) {
 }
 
 function cssFiles() {
-  if (!fs.existsSync(CSS_DIR)) return [];
-  return fs
-    .readdirSync(CSS_DIR)
-    .filter((file) => file.endsWith('.css') && !EXEMPT.has(file))
-    .sort();
+  const app = path.join(ROOT, 'src', 'renderer-next', 'src');
+  const shared = fs.readdirSync(CSS_DIR)
+    .filter(file => file.endsWith('.css') && !EXEMPT.has(file))
+    .map(file => [file, path.join(CSS_DIR, file)]);
+  const pages = fs.readdirSync(app, { recursive: true })
+    .filter(file => file.endsWith('.css'))
+    .map(file => ['src/' + file.split(path.sep).join('/'), path.join(app, file)]);
+  if (!pages.length) throw new Error('Missing React renderer styles');
+  return [...shared, ...pages].sort(([a], [b]) => a.localeCompare(b));
 }
 
 function measure() {
   const report = {};
-  for (const file of cssFiles()) {
-    const source = stripComments(fs.readFileSync(path.join(CSS_DIR, file), 'utf8'));
+  for (const [file, location] of cssFiles()) {
+    const source = stripComments(fs.readFileSync(location, 'utf8'));
     const counts = {};
     for (const rule of RULES) {
       const hits = rule.scan(source);

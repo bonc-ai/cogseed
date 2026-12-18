@@ -39,6 +39,38 @@ const forbiddenImports = [
   'personal_ontology_candidates',
 ];
 
+/**
+ * Module specifiers that actually pull recall code in at runtime.
+ *
+ * A blanket substring search cannot tell a bridge from a data path or a type
+ * reference: `cloud/recall/records/ability-assets/<id>.json` is a file the
+ * migration writes, and `import('../recall/x').Type` in a type position is
+ * erased by the compiler. Both used to count as violations, which made the
+ * guard report things it was not meant to police (and hid the real ones in the
+ * noise).
+ *
+ * So collect specifiers instead: `import`/`export … from '<spec>'`, and
+ * dynamic `import('<spec>')` when it is *not* in a type position (`: import(…)`,
+ * `as import(…)`, `<import(…)`).
+ */
+function runtimeSpecifiers(content: string): string[] {
+  const specs: string[] = [];
+  for (const m of content.matchAll(/^\s*(?:import|export)\b[^'"`]*?from\s+['"]([^'"]+)['"]/gm)) {
+    specs.push(m[1]);
+  }
+  for (const m of content.matchAll(/([^\s])\s*import\s*\(\s*['"]([^'"]+)['"]\s*\)/g)) {
+    const [, before, spec] = m;
+    if (before === ':' || before === '<' || before === 's') continue; // type position / `as import(`
+    specs.push(spec);
+  }
+  return specs;
+}
+
+/** Specifiers that reach into a forbidden module. */
+function forbiddenSpecifiers(content: string): string[] {
+  return runtimeSpecifiers(content).filter((spec) => forbiddenImports.some((token) => spec.includes(token)));
+}
+
 const forbiddenFileTokens = ['candidate', 'ability-asset', 'asset-version'];
 
 function resolveRuntimeFiles(rel: string): string[] {
@@ -63,10 +95,8 @@ describe('task runtime scope boundary', () => {
     for (const rel of runtimePaths) {
       for (const file of resolveRuntimeFiles(rel)) {
         const content = fs.readFileSync(file, 'utf8');
-        for (const token of forbiddenImports) {
-          if (content.includes(token)) {
-            offenders.push(`${path.relative(root, file)} imports ${token}`);
-          }
+        for (const spec of forbiddenSpecifiers(content)) {
+          offenders.push(`${path.relative(root, file)} imports ${spec}`);
         }
       }
     }
@@ -95,10 +125,8 @@ describe('task runtime scope boundary', () => {
     const offenders: string[] = [];
     for (const file of workerFiles) {
       const content = fs.readFileSync(file, 'utf8');
-      for (const token of forbiddenImports) {
-        if (content.includes(token)) {
-          offenders.push(`${path.relative(root, file)} imports ${token}`);
-        }
+      for (const spec of forbiddenSpecifiers(content)) {
+        offenders.push(`${path.relative(root, file)} imports ${spec}`);
       }
     }
     expect(offenders).toEqual([]);
@@ -109,6 +137,20 @@ describe('task runtime scope boundary', () => {
     // line: assemble in main, ship through context, never let the worker read
     // recall). The pre-existing recall-bridge.ts predates M-1 and is out of
     // scope for this guard.
+    //
+    // Two files are sanctioned by *specifier*, not by whole file — a blanket
+    // filename skip would let them import any recall module later:
+    //   - account-migration-files.ts validates each store's records with that
+    //     store's own parser while moving account data, the same way it uses
+    //     `validateKstarEpisodeRecord` / `validateKstarReviewRecord`. It is a
+    //     data migration, not a runtime bridge.
+    //   - ipc-service.ts reads injection receipts to build task evidence.
+    //     `recall/injection-receipt` is a shared feature module here, imported
+    //     the same way by product_analytics and group_chat.
+    const sanctionedSpecifiers: Record<string, RegExp[]> = {
+      'account-migration-files.ts': [/^\.\.\/recall\/asset-service$/, /^\.\.\/recall\/store$/],
+      'ipc-service.ts': [/^\.\.\/recall\/injection-receipt$/],
+    };
     const backendDir = path.join(srcDir, 'cogseed_backend');
     const offenders: string[] = [];
     for (const entry of fs.readdirSync(backendDir, { withFileTypes: true })) {
@@ -119,10 +161,9 @@ describe('task runtime scope boundary', () => {
       if (entry.name === 'runtime-asset-context.ts' || entry.name === 'recall-bridge.ts'
         || entry.name === 'runtime-controller.ts' || entry.name === 'cognition-query-host-adapter.ts') continue;
       const content = fs.readFileSync(path.join(backendDir, entry.name), 'utf8');
-      for (const token of forbiddenImports) {
-        if (content.includes(token)) {
-          offenders.push(`${entry.name} imports ${token}`);
-        }
+      for (const spec of forbiddenSpecifiers(content)) {
+        if (sanctionedSpecifiers[entry.name]?.some((re) => re.test(spec))) continue;
+        offenders.push(`${entry.name} imports ${spec}`);
       }
     }
     expect(offenders).toEqual([]);

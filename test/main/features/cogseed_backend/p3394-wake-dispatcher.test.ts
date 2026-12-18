@@ -20,9 +20,10 @@ vi.mock('../../../../src/main/features/cogseed_backend/runtime-controller', () =
   cogseedRuntimeController: { startCogSeedTask, cancelCogSeedTask },
 }));
 
-vi.mock('../../../../src/main/features/cogseed_backend/coordinator', () => ({
-  readCogSeedCoordination: vi.fn(),
-}));
+vi.mock('../../../../src/main/features/cogseed_backend/coordinator', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../../src/main/features/cogseed_backend/coordinator')>();
+  return { ...actual, readCogSeedCoordination: vi.fn() };
+});
 
 vi.mock('../../../../src/main/features/cogseed_backend/agent-execution-context', () => ({
   resolveCogSeedAgentExecutionContext,

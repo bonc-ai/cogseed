@@ -180,6 +180,14 @@ export interface KstarReviewRecord extends KstarJsonRecord {
   evidenceLayer?: KstarEvidenceLayer;
   reviewStatus?: KstarReviewStatus;
   confirmedAt?: string;
+  /** Original workflow fields retained when an inferred draft is approved.
+   * The reviewed evidence and lesson remain live in this same record. */
+  draftApproval?: {
+    confirmedAt: string;
+    originalConfirmedAt?: string;
+    originalInferenceMethod?: KstarReviewInferenceMethod;
+    originalNeedsConfirmation?: false;
+  };
   /** Model-reasoned reusable lesson ("why the gap happened + what is worth
    *  reusing"). When present it becomes the precipitation judgment instead
    *  of a fixed template sentence. */

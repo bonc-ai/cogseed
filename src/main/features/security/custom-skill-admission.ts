@@ -51,6 +51,21 @@ const log = createLogger('security/custom-admission');
 
 export type CustomAdmissionOutcome = 'pass' | 'restricted' | 'blocked' | 'unknown';
 
+/** Everything the authored admission decided, frozen before any commit owner is
+ *  re-entered. Model work produced these facts; they are never caller input and
+ *  they do not by themselves authorize a write. */
+export interface CustomSkillAdmissionFacts {
+  outcome: CustomAdmissionOutcome;
+  skillId: string;
+  /** Post-skeleton report when a validation ran on the admitted tree. */
+  report: ValidationReport | null;
+  scan: SentryScanResult | null;
+  escalatedSkillShape: string[];
+  reason?: string;
+  /** Payload hash of the admitted (post-skeleton) tree, when one was produced. */
+  payloadHash?: string;
+}
+
 export interface CustomAdmissionResult {
   outcome: CustomAdmissionOutcome;
   skillId: string;
@@ -136,7 +151,65 @@ export async function admitCustomSkill(
   if (!fs.existsSync(path.join(dir, 'SKILL.md'))) {
     return _unknown(skillId, 'artifact_missing', {});
   }
+  const facts = await prepareCustomSkillAdmissionOn(uid, skillId, dir, { escalateSkillShape: opts.escalateSkillShape,
+    onSkeleton: () => opts.localMutationObserver?.before() });
+  if (facts.outcome === 'blocked' || facts.outcome === 'unknown') {
+    return { ...facts, receipt: opts.recordBlockedReceipt === true && facts.report
+      ? _recordBlockedReceipt(uid, skillId, dir, facts.report, facts.scan) : null };
+  }
+  const receipt = writeAdmissionReceipt(uid, skillId, facts, dir);
+  opts.localMutationObserver?.after();
+  if (!receipt) return _unknown(skillId, 'admission_receipt_unavailable', { report: facts.report, scan: facts.scan });
+  return { ...facts, receipt };
+}
 
+/**
+ * Lock-free authored admission of one exclusive tree. Runs the local red lines,
+ * the real deep scan, the skeleton completion and the post-skeleton
+ * re-validation, and freezes the admitted payload hash. It writes no receipt
+ * and never touches a live skill tree, so a slow scanner/model cannot run under
+ * cognition, source, candidate, proposal or skill owners.
+ */
+export async function prepareCustomSkillAdmission(
+  uid: string,
+  skillId: string,
+  dir: string,
+  opts: { escalateSkillShape?: boolean;
+    /** The version owner verifies the complete authored tree before skeleton
+     * writes and captures ownership immediately after the synchronous phase. */
+    localMutationObserver?: { before(): void; after(): void };
+  } = {},
+): Promise<CustomSkillAdmissionFacts> {
+  if (!safeId(skillId)) return refusedFacts(skillId, 'invalid_skill_id');
+  if (!fs.existsSync(path.join(dir, 'SKILL.md'))) return refusedFacts(skillId, 'artifact_missing');
+  return prepareCustomSkillAdmissionOn(uid, skillId, dir, {
+    escalateSkillShape: opts.escalateSkillShape,
+    onSkeleton: () => opts.localMutationObserver?.before(),
+    onPrepared: () => opts.localMutationObserver?.after(),
+  });
+}
+
+function refusedFacts(skillId: string, reason: string): CustomSkillAdmissionFacts {
+  return { outcome: 'unknown', skillId, report: null, scan: null, escalatedSkillShape: [], reason };
+}
+
+const ESCALATED_SKILL_SHAPE_RULES: ReadonlySet<string> = new Set([
+  'shape_frontmatter_incomplete',
+  'shape_trigger_missing',
+  'shape_antitrigger_missing',
+  'shape_input_contract_missing',
+  'shape_output_contract_missing',
+  'shape_ontology_slice_missing',
+  'shape_runtime_contracts_missing',
+  'shape_runtime_guard_violation',
+]);
+
+async function prepareCustomSkillAdmissionOn(
+  uid: string,
+  skillId: string,
+  dir: string,
+  opts: { escalateSkillShape?: boolean; onSkeleton?: () => void; onPrepared?: () => void } = {},
+): Promise<CustomSkillAdmissionFacts> {
   // 1. Local red lines on the authored tree, unconditionally.
   const pre = validateSkillDir(dir, { enforceSkillRunner: false });
   if (!pre.ok) {
@@ -144,30 +217,20 @@ export async function admitCustomSkill(
       skillId,
       rules: pre.violations.filter((v) => (v.original_level || v.level) === 'EXTREME').map((v) => v.rule),
     });
-    return _blocked(skillId, 'local_red_lines', {
-      report: pre,
-      ...(opts.recordBlockedReceipt === true
-        ? { receipt: _recordBlockedReceipt(uid, skillId, dir, pre, null) }
-        : {}),
-    });
+    return { outcome: 'blocked', skillId, report: pre, scan: null, escalatedSkillShape: [], reason: 'local_red_lines' };
   }
 
   // 2. Deep scan on the authored tree. Never throws (maps to `unknown`).
   const scan = await scanSkillDir(dir, 'community');
   if (scanVerdictBlocksInstall(scan.outcome)) {
     if (scan.outcome === 'unknown') {
-      return _unknown(skillId, scan.unavailableReason || 'scan_unavailable', { report: pre, scan });
+      return { outcome: 'unknown', skillId, report: pre, scan, escalatedSkillShape: [],
+        reason: scan.unavailableReason || 'scan_unavailable' };
     }
-    return _blocked(skillId, 'deep_scan_refused', {
-      report: pre,
-      scan,
-      ...(opts.recordBlockedReceipt === true
-        ? { receipt: _recordBlockedReceipt(uid, skillId, dir, pre, scan) }
-        : {}),
-    });
+    return { outcome: 'blocked', skillId, report: pre, scan, escalatedSkillShape: [], reason: 'deep_scan_refused' };
   }
 
-  opts.localMutationObserver?.before();
+  opts.onSkeleton?.();
 
   // 3. Skill skeleton — fills the missing artifacts only, never overwrites.
   try {
@@ -202,16 +265,6 @@ export async function admitCustomSkill(
   //    generated skill restricted for a declaration already made.
   //    `shape_tier` — informational tier label (Level A/B), not a
   //    finding.
-  const ESCALATED_SKILL_SHAPE_RULES: ReadonlySet<string> = new Set([
-    'shape_frontmatter_incomplete',
-    'shape_trigger_missing',
-    'shape_antitrigger_missing',
-    'shape_input_contract_missing',
-    'shape_output_contract_missing',
-    'shape_ontology_slice_missing',
-    'shape_runtime_contracts_missing',
-    'shape_runtime_guard_violation',
-  ]);
   const post = validateSkillDir(dir, { enforceSkillRunner: false });
   const escalatedSkillShape = opts.escalateSkillShape === true
     ? post.violations
@@ -221,26 +274,48 @@ export async function admitCustomSkill(
   if (escalatedSkillShape.length) {
     log.warn('custom skill admission escalated skill-shape findings', { skillId, rules: escalatedSkillShape });
   }
+  const facts: CustomSkillAdmissionFacts = {
+    outcome: (escalatedSkillShape.length || scan.outcome === 'restricted') ? 'restricted' : 'pass',
+    skillId,
+    report: post,
+    scan,
+    escalatedSkillShape,
+    payloadHash: skillPayloadHash(dir),
+  };
+  opts.onPrepared?.();
+  return facts;
+}
 
-  // 5. Receipt over the final tree. The effective scan outcome is `restricted`
-  //    when skill-shape escalation fired, so `writeInstallReceipt` records `risk`
-  //    rather than `pass` — the panel explains the shape gap instead of
-  //    showing a clean badge.
-  const payloadHash = skillPayloadHash(dir);
-  const topSkillShape = escalatedSkillShape.length
+/**
+ * Model-free receipt over the exact admitted tree. Re-hashes the target bytes
+ * and refuses when they no longer match the prepared admission, so a prepared
+ * scan can never back a different tree. This is the only receipt writer on the
+ * prepared commit path; it never scans.
+ */
+export function writeAdmissionReceipt(
+  uid: string,
+  skillId: string,
+  facts: CustomSkillAdmissionFacts,
+  dir?: string,
+): SecurityReceipt | null {
+  const target = dir || path.join(userSkillsDir(uid), skillId);
+  if (!facts.report) return null;
+  if (facts.outcome === 'blocked' || facts.outcome === 'unknown' || !facts.scan) return null;
+  const payloadHash = skillPayloadHash(target);
+  if (!payloadHash) return null;
+  if (facts.payloadHash && payloadHash !== facts.payloadHash) {
+    log.warn('custom skill admission receipt refused: admitted bytes changed', { skillId });
+    return null;
+  }
+  const post = facts.report;
+  const topSkillShape = facts.escalatedSkillShape.length
     ? post.violations.find((v) => v.rule.startsWith('shape_'))
     : undefined;
-  const effectiveScan: SentryScanResult = escalatedSkillShape.length
-    ? { ...scan, outcome: 'restricted' }
-    : scan;
-  const receipt = writeInstallReceipt(uid, skillId, payloadHash, effectiveScan, {
+  const effectiveScan: SentryScanResult = facts.escalatedSkillShape.length
+    ? { ...facts.scan, outcome: 'restricted' }
+    : facts.scan;
+  return writeInstallReceipt(uid, skillId, payloadHash, effectiveScan, {
     violationCount: post.violations.length,
     ...(topSkillShape ? { topRule: topSkillShape.rule, topLevel: topSkillShape.level as 'MEDIUM' | 'LOW' } : {}),
-  }, undefined, dir);
-
-  opts.localMutationObserver?.after();
-
-  const outcome: CustomAdmissionOutcome =
-    (escalatedSkillShape.length || scan.outcome === 'restricted') ? 'restricted' : 'pass';
-  return { outcome, skillId, report: post, scan, receipt, escalatedSkillShape };
+  }, undefined, target);
 }
