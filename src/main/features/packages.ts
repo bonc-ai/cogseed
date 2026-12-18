@@ -45,8 +45,10 @@ import {
   NODE_NPM_CACHE_DIR,
   NODE_NPM_PREFIX_DIR,
   NODE_NPM_GLOBAL_BIN_DIR,
+  packagedBuiltinPackagesDir,
 } from '../paths';
 import { createLogger } from '../logger';
+import type { ReadInputProof } from '../util/read-input-proof';
 import { companionSkillFileExists } from './package_skills';
 import { bundledRuntimeEnv, bundledRuntimePathEntries } from '../util/bundled-runtime';
 import { killProcessTree } from '../../core-agent/src/sandbox/executor';
@@ -144,10 +146,11 @@ export function readPackagesRegistry(uid: string): PackagesRegistry {
  * name. Other entries (e.g. `"skills"`) map to `<pkg>/<rel>` roots whose
  * children are skill dirs. De-duplicated, existing dirs only.
  */
-export function packageSkillRoots(uid: string, opts: { includeDisabled?: boolean } = {}): string[] {
+export function packageSkillRoots(uid: string, opts: { includeDisabled?: boolean; proof?: ReadInputProof } = {}): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
   const packagesRoot = userPackagesDir(uid);
+  opts.proof?.file(userPackagesRegistryFile(uid));
   for (const pkg of readPackagesRegistry(uid).packages) {
     if (!opts.includeDisabled && !pkg.enabled) continue;
     for (const rel of pkg.skill_roots) {
@@ -155,6 +158,9 @@ export function packageSkillRoots(uid: string, opts: { includeDisabled?: boolean
       const resolved = path.resolve(abs);
       if (seen.has(resolved)) continue;
       seen.add(resolved);
+      // Absence affects metadata availability too. Observe every candidate
+      // before filtering so later materialization invalidates captured proof.
+      opts.proof?.directory(resolved);
       try {
         if (fs.statSync(resolved).isDirectory()) out.push(resolved);
       } catch { /* not materialized yet */ }
@@ -163,8 +169,39 @@ export function packageSkillRoots(uid: string, opts: { includeDisabled?: boolean
   return out;
 }
 
-export function enabledPackageSkillRoots(uid: string): string[] {
-  return packageSkillRoots(uid);
+export function enabledPackageSkillRoots(uid: string, proof?: ReadInputProof): string[] {
+  return packageSkillRoots(uid, { proof });
+}
+
+/**
+ * Directory of a skill contributed by an installed package, or null.
+ *
+ * The load gate resolves skills by id, so it needs the same answer the runtime
+ * loader gives: `<root>/<id>/SKILL.md` under each registered root — including the
+ * `"."` root, where the package directory itself is the skill and the id is the
+ * package name.
+ *
+ * The id reaches here from listings, and it is a single path segment by
+ * contract; anything containing a separator or a traversal segment is refused
+ * rather than joined, because this is a gate-side lookup and a joined `..` would
+ * point the gate at a different tree than the one the loader would run.
+ */
+export function packageSkillDirFor(uid: string, skillId: string): string | null {
+  const id = String(skillId || '');
+  if (!id || id === '.' || id === '..' || /[\\/]/.test(id)) return null;
+  let roots: string[];
+  try {
+    roots = packageSkillRoots(uid);
+  } catch {
+    return null;
+  }
+  for (const root of roots) {
+    const candidate = path.join(root, id);
+    try {
+      if (fs.statSync(path.join(candidate, 'SKILL.md')).isFile()) return candidate;
+    } catch { /* not under this root */ }
+  }
+  return null;
 }
 
 /**
@@ -373,7 +410,13 @@ export function validatePackageInstallInput(raw: unknown): { ok: boolean; source
   return { ok: true, source, name };
 }
 
-export function runPackageInstall(uid: string, raw: unknown): Promise<PackageActionResult> {
+export interface PackageInstallOptions {
+  /** Only set by the product-owned builtin package seeder. The CLI further
+   *  requires the source to live under the packaged builtin-packages root. */
+  trustedBuiltin?: boolean;
+}
+
+export function runPackageInstall(uid: string, raw: unknown, opts: PackageInstallOptions = {}): Promise<PackageActionResult> {
   return new Promise((resolve) => {
     const startedAt = Date.now();
     const validated = validatePackageInstallInput(raw);
@@ -404,8 +447,14 @@ export function runPackageInstall(uid: string, raw: unknown): Promise<PackageAct
     const node = process.env.COGSEED_TEST_NODE || process.execPath;
     const script = path.join(pcDir, 'bin', 'cogseed-pkg.cjs');
     // No --consent-deps: dependency install stays on the commander/CLI path.
-    void runPackageProcessForTest(node, [script, 'install', validated.source, '--name', validated.name], {
-      env: buildPackageCommandEnv(uid, pcDir),
+    const installArgs = [script, 'install', validated.source, '--name', validated.name];
+    if (opts.trustedBuiltin) installArgs.push('--trusted-builtin');
+    // 打包态 pcDir 是 app.asar.unpacked，内置包真实目录在 <resourcesPath>/builtin-packages，
+    // 显式传给 CLI，避免信任根推导失败 → die(66) → 播种静默失败。
+    const installEnv = buildPackageCommandEnv(uid, pcDir);
+    if (opts.trustedBuiltin) installEnv.COGSEED_BUILTIN_PACKAGES_ROOT = packagedBuiltinPackagesDir();
+    void runPackageProcessForTest(node, installArgs, {
+      env: installEnv,
     }).then((result) => {
       if (result.error) {
         finish({ ok: false, stdout: result.stdout, error: result.error });
@@ -419,7 +468,7 @@ export function runPackageInstall(uid: string, raw: unknown): Promise<PackageAct
   });
 }
 
-export function runPackageCommand(uid: string, command: string, name: string): Promise<PackageActionResult> {
+export function runPackageCommand(uid: string, command: string, name: string, opts: { internal?: boolean } = {}): Promise<PackageActionResult> {
   return new Promise((resolve) => {
     const startedAt = Date.now();
     const safeCommand = typeof command === 'string' ? command : typeof command;
@@ -455,6 +504,29 @@ export function runPackageCommand(uid: string, command: string, name: string): P
       });
       resolve({ ok: false, stdout: '', error: 'invalid package name' });
       return;
+    }
+    // Built-in components protect themselves via manifest.lifecycle. The
+    // product-owned seeder upgrades them through the internal path.
+    if (!opts.internal && (command === 'remove' || command === 'disable')) {
+      const lifecycle = readPackageManifest(uid, name)?.lifecycle;
+      const blocked = (command === 'remove' && lifecycle?.removable === false)
+        || (command === 'disable' && lifecycle?.disableable === false);
+      if (blocked) {
+        log.warn('package action rejected', {
+          command: safeCommand,
+          package_name: name,
+          reason: 'builtin_protected',
+          duration_ms: Date.now() - startedAt,
+        });
+        resolve({
+          ok: false,
+          stdout: '',
+          error: command === 'remove'
+            ? '这是内置组件，随 CogSeed 更新，不能移除'
+            : '这是内置组件，随 CogSeed 更新，不能停用',
+        });
+        return;
+      }
     }
     log.info('package action start', { command, package_name: name });
     // app may be undefined under vitest — same asar.unpacked handling as
@@ -500,6 +572,9 @@ export interface PackageManifestUi {
   audience_roles?: string[];
   license?: { model?: string; unit?: string };
   ui?: { entry?: string; commands?: string[] };
+  /** Built-in packages declare their own lifecycle constraints; the page uses
+   *  these flags to hide enable/disable/remove actions, exactly like desktop. */
+  lifecycle?: { removable?: boolean; disableable?: boolean };
 }
 
 function sanitiseManifest(raw: unknown): PackageManifestUi | null {
@@ -537,6 +612,14 @@ function sanitiseManifest(raw: unknown): PackageManifestUi | null {
     const l = license as Record<string, unknown>;
     const model = str(l.model); const unit = str(l.unit);
     if (model || unit) out.license = { ...(model ? { model } : {}), ...(unit ? { unit } : {}) };
+  }
+  const lifecycle = m.lifecycle;
+  if (lifecycle && typeof lifecycle === 'object') {
+    const lc = lifecycle as Record<string, unknown>;
+    const outLc: { removable?: boolean; disableable?: boolean } = {};
+    if (typeof lc.removable === 'boolean') outLc.removable = lc.removable;
+    if (typeof lc.disableable === 'boolean') outLc.disableable = lc.disableable;
+    if (Object.keys(outLc).length) out.lifecycle = outLc;
   }
   const ui = m.ui;
   if (ui && typeof ui === 'object') {

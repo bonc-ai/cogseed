@@ -117,6 +117,18 @@ describe('plugin_ui › resolvePluginUiFile', () => {
     fs.symlinkSync(outside, path.join(pkgDir('withui'), 'ui', 'leak.html'));
     expect(resolvePluginUiFile(TEST_UID, 'withui', 'ui/leak.html').ok).toBe(false);
   });
+
+  it.runIf(FILE_SYMLINKS_SUPPORTED)('rejects a declared UI directory redirected outside the installed package', async () => {
+    const { pluginUiInfo, resolvePluginUiFile } = await loadPluginUi();
+    installPkg('withui');
+    const outside = path.join(tmpDir, 'outside');
+    fs.mkdirSync(outside);
+    fs.writeFileSync(path.join(outside, 'index.html'), '<html>outside the package</html>');
+    fs.symlinkSync(outside, path.join(pkgDir('withui'), 'ui'), 'dir');
+
+    expect(resolvePluginUiFile(TEST_UID, 'withui', 'ui/index.html')).toMatchObject({ ok: false, code: 'bad_path' });
+    expect((await pluginUiInfo(TEST_UID, 'withui')).info?.ui).toMatchObject({ entryAvailable: false });
+  });
 });
 
 describe('plugin_ui › runtime config store', () => {
@@ -383,6 +395,132 @@ describe('packages › validatePackageInstallInput', () => {
       expect(validatePackageInstallInput({ source: localDir, name: 'bad name' }).ok).toBe(false);
     } finally {
       fs.rmSync(localDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('plugin_ui › disabled package boundary', () => {
+  it('rejects runtime invoke after the package is disabled, before credentials/process', async () => {
+    installPkg('off', { skills: ['health'] });
+    writeRegistry([{ name: 'off', kind: 'skill', skill_roots: ['skills'], bin_entries: [], enabled: false }]);
+    const { invokePluginRuntime } = await loadPluginUi();
+    await expect(invokePluginRuntime(TEST_UID, 'off', 'runtime', {
+      skill: 'health', command: 'health',
+    })).resolves.toEqual({ ok: false, error: 'package not installed or disabled' });
+  });
+
+  it('rejects save-config while the package is disabled', async () => {
+    installPkg('off', { skills: ['health'] });
+    writeRegistry([{ name: 'off', kind: 'skill', skill_roots: ['skills'], bin_entries: [], enabled: false }]);
+    const { savePluginRuntimeConfig } = await loadPluginUi();
+    await expect(savePluginRuntimeConfig(TEST_UID, 'off', { api_key: 'k1', role: 'student', student_id: 'S-1' }))
+      .resolves.toEqual({ ok: false, error: 'package disabled' });
+  });
+
+  it('rechecks the installed package after asynchronous identity lookup', async () => {
+    installPkg('withui');
+    const { savePluginRuntimeConfig, readPluginRuntimeConfig } = await loadPluginUi();
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      writeRegistry([{ name: 'withui', kind: 'skill', skill_roots: ['skills'], bin_entries: [], enabled: false }]);
+      return new Response(JSON.stringify({ ok: true, role: 'student', person_id: 'S-7' }), { status: 200 });
+    }));
+    try {
+      await expect(savePluginRuntimeConfig(TEST_UID, 'withui', { api_key: 'fixture-key-for-plugin' }))
+        .resolves.toEqual({ ok: false, error: 'package disabled' });
+      expect(readPluginRuntimeConfig(TEST_UID, 'withui')).toEqual({});
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('rechecks the installed package before starting a command after credential resolution', async () => {
+    installPkg('withui', { skills: ['health'] });
+    const oauth = await import('../../../src/main/features/plugin_oauth_flow');
+    const packages = await import('../../../src/main/features/packages');
+    const resolve = vi.spyOn(oauth, 'resolvePluginCredential').mockImplementation(async () => {
+      writeRegistry([{ name: 'withui', kind: 'skill', skill_roots: ['skills'], bin_entries: [], enabled: false }]);
+      return { ok: true, apiKey: 'fixture-key-for-plugin', serverUrl: 'https://fixture.invalid', method: 'oauth', refreshed: false };
+    });
+    const run = vi.spyOn(packages, 'runPackageProcessForTest').mockResolvedValue({ code: 0, stdout: '{}', stderr: '' });
+    try {
+      const { invokePluginRuntime } = await loadPluginUi();
+      await expect(invokePluginRuntime(TEST_UID, 'withui', 'runtime', { skill: 'health', command: 'health' }))
+        .resolves.toEqual({ ok: false, error: 'package not installed or disabled' });
+      expect(run).not.toHaveBeenCalled();
+    } finally {
+      run.mockRestore();
+      resolve.mockRestore();
+    }
+  });
+});
+
+it('masks the synthetic credential in both plugin output and structured data', async () => {
+  installPkg('withui', { skills: ['health'] });
+  const oauth = await import('../../../src/main/features/plugin_oauth_flow');
+  const packages = await import('../../../src/main/features/packages');
+  const fixtureKey = 'fixture-key-with-"quotation"';
+  const resolve = vi.spyOn(oauth, 'resolvePluginCredential').mockResolvedValue({
+    ok: true, apiKey: fixtureKey, serverUrl: 'https://fixture.invalid', method: 'oauth', refreshed: false,
+  });
+  const run = vi.spyOn(packages, 'runPackageProcessForTest').mockResolvedValue({
+    code: 0, stdout: JSON.stringify({ label: 'healthy', nested: [{ detail: fixtureKey }] }), stderr: '',
+  });
+  try {
+    const { invokePluginRuntime } = await loadPluginUi();
+    const result = await invokePluginRuntime(TEST_UID, 'withui', 'runtime', { skill: 'health', command: 'health' });
+    expect(result).toMatchObject({ ok: true, result: { label: 'healthy', nested: [{ detail: '***REDACTED***' }] } });
+    expect(JSON.parse(result.stdout!)).toEqual(result.result);
+    expect(run).toHaveBeenCalledOnce();
+  } finally {
+    run.mockRestore();
+    resolve.mockRestore();
+  }
+});
+
+
+describe('plugin_ui › EduSeed model read flag', () => {
+  it('allows unlisted EduSeed read commands only with the flag and refuses writes', async () => {
+    installPkg('eduseed-course-client', {
+      skills: ['eduseed-student-submit'],
+      manifest: {
+        manifest_version: '1.0', name: { zh: 'EduSeed', en: 'EduSeed' }, version: '0.7.11',
+        audience_roles: ['student'], license: { spdx: 'UNLICENSED' }, skill_roots: ['skills'],
+        ui: { entry: 'ui/index.html', commands: ['health'] },
+        command_policy: {
+          version: 1, confirm: 'required',
+          write_commands: [{ name: 'submit-project', when: 'always', role: 'student' }],
+        },
+      },
+    });
+    const oauth = await import('../../../src/main/features/plugin_oauth_flow');
+    const packages = await import('../../../src/main/features/packages');
+    const resolve = vi.spyOn(oauth, 'resolvePluginCredential').mockResolvedValue({
+      ok: true, apiKey: 'fixture-key-for-plugin', serverUrl: 'https://fixture.invalid', method: 'oauth', refreshed: false,
+    });
+    const run = vi.spyOn(packages, 'runPackageProcessForTest').mockResolvedValue({
+      code: 0, stdout: JSON.stringify({ ok: true, challenges: [] }), stderr: '',
+    });
+    try {
+      const { invokePluginRuntime } = await loadPluginUi();
+      const assertAuthority = () => {};
+      const denied = await invokePluginRuntime(TEST_UID, 'eduseed-course-client', 'runtime',
+        { skill: 'eduseed-student-submit', command: 'list-challenges', args: {} }, { assertAuthority });
+      expect(denied).toMatchObject({ ok: false, error: 'command not allowed: list-challenges' });
+
+      const allowed = await invokePluginRuntime(TEST_UID, 'eduseed-course-client', 'runtime',
+        { skill: 'eduseed-student-submit', command: 'list-challenges', args: {} },
+        { assertAuthority, allowUnlistedReadCommands: true });
+      expect(allowed.ok).toBe(true);
+      expect(run).toHaveBeenCalledTimes(1);
+
+      const write = await invokePluginRuntime(TEST_UID, 'eduseed-course-client', 'runtime',
+        { skill: 'eduseed-student-submit', command: 'submit-project', args: {} },
+        { assertAuthority, allowUnlistedReadCommands: true });
+      expect(write).toMatchObject({ ok: false, error: expect.stringContaining('write approval required') });
+      expect(run).toHaveBeenCalledTimes(1);
+    } finally {
+      run.mockRestore();
+      resolve.mockRestore();
     }
   });
 });

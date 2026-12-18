@@ -20,12 +20,12 @@ import { normalizeAbilityAssetOntologyRefs } from './ontology-refs';
 import type { RecallAbilityAssetRecord, RecallAbilityAssetLifecycleStatus } from './candidate-service';
 import { readAbilityAssetRelationContract } from './asset-relations';
 import { readAbilityAssetSemantics } from './asset-semantics';
-import { hasLegacyGenericAssetScope, normalizeAbilityAssetScopePolicy, resolveScopeForAsset, normalizeAssetScopeValue, isRecallScopeTerm, UNSPECIFIED_ASSET_SCOPE, type RecallAbilityAssetScopePolicy } from './scope-policy';
+import { normalizeAbilityAssetScopePolicy, resolveScopeForAsset, normalizeAssetScopeValue, isRecallScopeTerm, UNSPECIFIED_ASSET_SCOPE, type RecallAbilityAssetScopePolicy } from './scope-policy';
 import { RECALL_TEXT_LIMITS, normalizeStatementText } from './content-contract';
 import { assertNotForbiddenToPersist } from '../../util/cognition-sensitivity';
 import { fileEditLock } from '../../util/locks';
 import { normalizeCausalRule } from './world-model-types';
-import { readKstarScopeEvidence, resolveExecutionEvidenceRefs } from './evidence-resolution';
+import { resolveExecutionEvidenceRefs } from './evidence-resolution';
 import { assertCompliantAbilityAssetTitle, assertReviewedAbilityAssetTitle, isReviewedAbilityAssetTitle, recallTitleIssue } from './title-policy';
 import { createLogger } from '../../logger';
 import { organizationContentAssetIds, purgedOrganizationRecord } from './organization-content-lifecycle';
@@ -287,6 +287,7 @@ function hasFutureDeletedAt(
   return Number.isFinite(deletedAt) && deletedAt > now.getTime();
 }
 
+export { asAsset as parseAbilityAssetRecord };
 function asAsset(value: RecallJsonRecord): RecallAbilityAssetRecord {
   if (
     typeof value.candidateId !== 'string' || typeof value.title !== 'string' ||
@@ -1333,71 +1334,6 @@ export async function migrateLegacyUserFacingTitles(userId: string): Promise<num
   return migrated;
 }
 
-function legacyScopeMigrationTarget(asset: RecallAbilityAssetRecord): string | undefined {
-  if (hasLegacyGenericAssetScope(asset)) return UNSPECIFIED_ASSET_SCOPE;
-  // The task itself is the recorded condition on a source-backed boundary.
-  // Do not reinterpret phrases within that task as legacy vocabulary aliases.
-  if (isRecallScopeTerm(asset.scope) || asset.applicableWhen?.includes(asset.scope)) return undefined;
-  return normalizeAssetScopeValue(asset.scope) ?? undefined;
-}
-
-/** Normalize known aliases and recover the source task for KStar's old
- *  generic fallback. Refresh committed projection versions after each edit. */
-export async function migrateLegacyFreeTextScopes(userId: string, signal?: AbortSignal): Promise<number> {
-  let migrated = 0;
-  for (const asset of await listAbilityAssets(userId)) {
-    if (signal?.aborted) break;
-    // 迁移不触碰终态或删除保留期内的资产。
-    if (asset.status !== 'active' && asset.status !== 'paused' && asset.status !== 'archived') continue;
-    if (!legacyScopeMigrationTarget(asset)) continue;
-    try {
-      let changed = false;
-      const updated = await updateRecallJsonRecord(userId, 'ability-assets', asset.id, async (raw) => {
-        if (!raw) throw new Error('recall ability asset not found');
-        const current = asAsset(raw);
-        assertMutableAbilityAsset(current);
-        // Derive the repair from the locked record and its current evidence.
-        // The listing above is only a filter for likely migration candidates.
-        const target = legacyScopeMigrationTarget(current);
-        if (!target) return current;
-        current.scope = target;
-        if (target === UNSPECIFIED_ASSET_SCOPE) {
-          const boundary = await readKstarScopeEvidence(userId, current.evidenceRefs, current.learningProvenance?.episodeId);
-          if (boundary) {
-            assertNotForbiddenToPersist([boundary]);
-            current.scope = boundary;
-            current.applicableWhen = [boundary];
-          } else {
-            delete current.applicableWhen;
-          }
-        }
-        current.version = nextVersion(current.version);
-        // 同上：scope 是会进版本快照与注入的内容维度，在用版
-        // 指针必须跟随迁移后的新快照，不能留在 select 过的旧版上。
-        current.activeVersion = current.version;
-        current.updatedAt = new Date().toISOString();
-        changed = true;
-        return current;
-      });
-      if (!changed) continue;
-      const migratedAsset = asAsset(updated);
-      // committed 投影冻结了旧版本号：必须同步刷新（动态 import 避免依赖环）。
-      const { refreshCommittedProjectionAssetVersion } = await import('./context-projection');
-      const refreshed = await refreshCommittedProjectionAssetVersion(userId, asset.id, migratedAsset.version);
-      if (refreshed > 0) {
-        log.info(`scope migration refreshed committed projections assetId=${asset.id} count=${refreshed}`);
-      }
-      await appendVersion(userId, migratedAsset, { reason: 'legacy task scope corrected', actor: 'system' });
-      await appendAudit(userId, asset.id, 'updated', { note: 'legacy task scope corrected', actor: 'system' });
-      migrated += 1;
-    } catch (err) {
-      log.warn(`ability asset scope migration skipped id=${asset.id}: ${(err as Error).message}`);
-    }
-  }
-  if (migrated) log.info(`ability asset legacy scopes migrated count=${migrated}`);
-  return migrated;
-}
-
 /** 授予或撤回持久跨作用域许可；撤回后重新要求跨范围确认。 */
 export async function setAbilityAssetCrossScopeConfirmation(
   userId: string,
@@ -1709,20 +1645,14 @@ async function sweepPurgedAssetRetainedCopies(userId: string, assetId: string): 
   }
 }
 
-/** Scrub ontology history, its sideline archives and the unified-store version
- *  stream for one purged asset. The tombstone is already committed; any failure
- *  propagates so the retry/startup sweep can finish the remaining copies. */
+/** Scrub the unified-store copy for one purged asset. The tombstone is already
+ *  committed; any failure propagates so the retry/startup sweep can finish it. */
 async function sweepPurgedCognitionCopies(
   userId: string,
   assetId: string,
-  ontologyRecordIds: readonly string[],
+  _ontologyRecordIds: readonly string[],
 ): Promise<void> {
-  const [{ purgeCognitionObject }, { purgeOntologyAssetCopies, scrubOntologyArchives }] = await Promise.all([
-    import('../cognition_kernel/store'),
-    import('../cognition/ontology/purge'),
-  ]);
-  const ontology = await purgeOntologyAssetCopies(userId, assetId, ontologyRecordIds);
-  await scrubOntologyArchives(userId, assetId, ontology.recordIds);
+  const { purgeCognitionObject } = await import('../cognition_kernel/store');
   await purgeCognitionObject(userId, assetId);
 }
 

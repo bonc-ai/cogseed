@@ -58,7 +58,7 @@ describe('group_chat output_format prompt hints', () => {
       expect(hint).toContain('### Presentation preference');
       expect(hint).not.toContain('### Output format');
       expect(hint).toContain('automatic output layout');
-      expect(hint).toContain('Use plain text or Markdown');
+      expect(hint).toContain('Use plain text and natural paragraphs');
       expect(hint).toContain('Use `:::dashboard`');
       expect(hint).toContain('valid fenced `:::dashboard` JSON block');
       expect(hint).toContain('Use `create_artifact` only');
@@ -203,7 +203,7 @@ describe('group_chat plan interaction prompt hints', () => {
     expect(hint).toMatch(/one `<agent-input-form>`/i);
     expect(hint).toMatch(/Required open shape/i);
     expect(hint).toContain('<plan-interaction status="open" />');
-    expect(hint).toMatch(/at most 2-3 focused fields/i);
+    expect(hint).toMatch(/at most three required fields/i);
     expect(hint).toMatch(/recommendation, diagnosis, plan, report/i);
     expect(hint).toMatch(/form fields are the questions/i);
   });

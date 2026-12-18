@@ -1,6 +1,6 @@
 /** Retrieval evidence for the model-facing asset catalog and explicit search. */
 import type { RecallAbilityAssetRecord } from './candidate-service';
-import { catalogVectors } from './catalog-vector-cache';
+import { catalogVectors, type CatalogVectorOptions } from './catalog-vector-cache';
 import { CATALOG_RETRIEVAL } from './catalog-params';
 import { cosineScore } from './similarity';
 
@@ -70,6 +70,7 @@ export async function catalogMatches(
   userId: string,
   queryText: string,
   assets: readonly CatalogSearchAsset[],
+  options?: CatalogVectorOptions,
 ): Promise<Map<string, CatalogMatch>> {
   const query = queryText.trim();
   if (!query) return new Map();
@@ -99,7 +100,7 @@ export async function catalogMatches(
 
   const semantic = new Map<string, number>();
   try {
-    const vectors = await catalogVectors(userId, query, profiles);
+    const vectors = await catalogVectors(userId, query, profiles, options);
     if (vectors.query) {
       for (const asset of assets) {
         const vector = vectors.byId.get(asset.id);

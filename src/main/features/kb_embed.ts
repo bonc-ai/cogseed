@@ -11,8 +11,7 @@
  * vectorization — two `worker_threads` both racing onnxruntime-node's native
  * init (OpenMP threadpool + native allocators) is a known-unsafe pattern.
  * Reverted to single-session; parallelism lives on the cross-file pipeline
- * in `kb_indexer.ts` instead. If we want true embed parallelism in future,
- * use `child_process` (separate OS process per session) rather than threads.
+ * in `kb_indexer.ts` instead.
  *
  * Testability: the whole module is mock-friendly via `vi.mock('../features/kb_embed')`.
  * Tests should mock to avoid the 95MB model load on every test run.
@@ -36,41 +35,68 @@ const log = createLogger('kb_embed');
  */
 const EMBED_BATCH_SIZE = 32;
 
-// ── 隔离子进程优先，进程内回退 ─────────────────────────────────────────
-// ONNX 推理是同步原生计算，放主进程会成批占用事件循环。优先走独立子进程
-// （bin/cogseed-embed-worker.cjs），worker 不可用（spawn 失败 / 握手超时 /
-// 中途崩溃 / 请求超时）时自动回退到进程内推理——功能永不因 worker 缺失
-// 而丢失，回退后本进程内只发生一次（_workerFailed 粘性标记）。
+// ── 隔离子进程优先，单条查询进程内兜底 ───────────────────────────────
+// ONNX 推理是同步原生计算，放主进程会成批占用事件循环。子进程不可用
+// （spawn 失败 / 握手超时 / 中途崩溃 / 请求超时）时：
+//   · 批量 embed（索引链路）直接失败上抛 → 文件标 failed、队列继续，
+//     绝不把大批量推理塞回负责界面的主进程；
+//   · 仅单条查询（kb_search 的 1 条文本，毫秒级）允许进程内兜底。
+// worker 失败不粘性：失败即丢弃桥接，下一次调用自动重建子进程（自愈）。
 let _bridge: EmbedBridge | null = null;
-let _workerFailed = false;
+/** closeEmbedder 之后的硬停位：应用退出流程中不再重建子进程。 */
+let _closed = false;
 const _bridgeStartLock = new Mutex();
 
-async function ensureBridge(): Promise<EmbedBridge | null> {
-  if (_workerFailed) return null;
+export interface EmbedOptions {
+  /** 外部取消信号：abort 触发协议级 cancel，推理在批次边界协作中止。 */
+  signal?: AbortSignal;
+  /** 桥接层请求超时（业务超时 + 余量）。缺省 10 分钟兜底。 */
+  requestTimeoutMs?: number;
+}
+
+function cancelledError(): Error {
+  const err = new Error('embed request cancelled');
+  (err as Error & { code?: string }).code = 'E_EMBED_CANCELLED';
+  return err;
+}
+
+function isCancellation(err: unknown, signal?: AbortSignal): boolean {
+  return (err as { code?: unknown } | null)?.code === 'E_EMBED_CANCELLED' || !!signal?.aborted;
+}
+
+async function ensureBridge(): Promise<EmbedBridge> {
+  if (_closed) throw new Error('embedder closed');
   if (_bridge) return _bridge;
   return _bridgeStartLock.runExclusive(async () => {
-    if (_workerFailed) return null;
+    if (_closed) throw new Error('embedder closed');
     if (_bridge) return _bridge;
+    const bridge = createEmbedBridge();
+    _bridge = bridge;
     try {
-      const bridge = createEmbedBridge();
       await bridge.ready;
-      _bridge = bridge;
-      log.info('embed worker ready');
-      return bridge;
     } catch (err) {
-      _workerFailed = true;
-      log.warn('embed worker unavailable; falling back to in-process embedding', {
-        error: (err as Error)?.message || String(err),
-      });
-      return null;
+      // spawn/握手失败：丢弃占位，下一次调用自动重试（不粘性）。
+      if (_bridge === bridge) _bridge = null;
+      throw err;
     }
+    log.info('embed worker ready');
+    return bridge;
   });
 }
 
-async function embedViaWorker(texts: string[]): Promise<number[][]> {
+async function embedViaWorker(texts: string[], opts: EmbedOptions): Promise<number[][]> {
   const bridge = await ensureBridge();
-  if (!bridge) throw new Error('embed worker unavailable');
-  return bridge.embedTexts(texts);
+  try {
+    return await bridge.embedTexts(texts, {
+      ...(opts.requestTimeoutMs ? { timeoutMs: opts.requestTimeoutMs } : {}),
+      ...(opts.signal ? { signal: opts.signal } : {}),
+    });
+  } catch (err) {
+    // worker 已死/卡死被 kill → 丢弃桥接，下一次调用自动 respawn。
+    // 请求级错误（含协作取消 ack）保留健康 worker，避免无谓的模型重载。
+    if (bridge.isFailed()) dropBridge();
+    throw err;
+  }
 }
 
 function dropBridge(): void {
@@ -113,7 +139,7 @@ async function embedInProcess(texts: string[]): Promise<number[][]> {
     for (const v of batch) {
       out.push(Array.isArray(v) ? v : Array.from(v as ArrayLike<number>));
     }
-    // 回退路径的批次间让出主循环（子进程路径不需要）：推理是同步原生
+    // 兜底路径的批次间让出主循环（子进程路径不需要）：推理是同步原生
     // 计算，长文本回填时连续占用事件循环会让 IPC/UI 排队。每批之间让
     // 一次 macrotask 轮转；结果完全一致。
     await new Promise<void>((resolve) => setImmediate(resolve));
@@ -127,23 +153,39 @@ async function embedInProcess(texts: string[]): Promise<number[][]> {
 /**
  * Produce a 512-dim unit-normalised embedding for each input text. Preserves
  * input order 1:1. Throws on empty input or model load failure.
+ *
+ * 失败策略（分级回退）：
+ *   · 批量（texts.length > 1）：worker 失败直接上抛，不做进程内兜底——
+ *     索引链路标 failed 继续队列，主进程绝不承接批量推理；
+ *   · 单条（texts.length === 1，kb_search 查询）：worker 失败时进程内
+ *     兜底一次，毫秒级计算不构成 UI 威胁；
+ *   · 取消（signal abort / E_EMBED_CANCELLED）：任何规模都不兜底。
  */
-export async function embedTexts(texts: string[]): Promise<number[][]> {
+export async function embedTexts(texts: string[], opts: EmbedOptions = {}): Promise<number[][]> {
   if (!texts.length) return [];
-  if (!_workerFailed) {
-    try {
-      return await embedViaWorker(texts);
-    } catch (err) {
-      // worker 中途失效（崩溃/请求超时）：本次请求进程内重试一次保证
-      // 结果正确，之后粘性回退到进程内路径。
-      _workerFailed = true;
-      dropBridge();
-      log.warn('embed worker failed mid-flight; retrying in-process', {
+  if (opts.signal?.aborted) throw cancelledError();
+  try {
+    return await embedViaWorker(texts, opts);
+  } catch (err) {
+    if (isCancellation(err, opts.signal)) throw err;
+    if (texts.length !== 1) {
+      log.warn('embed worker failed; batch rejected without in-process fallback', {
+        batch: texts.length,
         error: (err as Error)?.message || String(err),
       });
+      throw err;
     }
+    log.warn('embed worker unavailable; single-query in-process fallback', {
+      error: (err as Error)?.message || String(err),
+    });
   }
   return embedInProcess(texts);
+}
+
+/** Test seam: install a fake embedder so unit tests never load the 95MB model. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export function _setEmbedderForTests(embedder: any): void {
+  _embedder = embedder;
 }
 
 /** Embed a single query. Shortcut for `embedTexts([q])[0]`. */
@@ -154,6 +196,7 @@ export async function embedQuery(query: string): Promise<number[]> {
 
 /** Close + release the ONNX session. Should be called on app shutdown. */
 export function closeEmbedder(): void {
+  _closed = true;
   dropBridge();
   if (!_embedder) return;
   try {

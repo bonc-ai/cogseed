@@ -76,9 +76,11 @@ describe('automation page shared-component integration', () => {
 
   it('routes the saved task through the authenticated main IPC handler', () => {
     const ipc = read('src/main/ipc/index.ts');
-    expect(auto).toContain("invoke('autoTasks.runNow', { taskId: task.id })");
-    expect(ipc).toContain("'autoTasks.runNow': async ({ taskId } = {}, ctx)");
-    expect(ipc).toContain('return autoTasks.runTaskNow(ctx.userId, taskId)');
+    expect(auto).toContain("invoke('autoTasks.runNow', payload)");
+    expect(auto).toContain("const payload = { taskId: task.id }");
+    expect(auto).toContain("if (personal) payload.requestId = intent.requestId");
+    expect(ipc).toContain("'autoTasks.runNow': async ({ taskId, requestId } = {}, ctx)");
+    expect(ipc).toContain('return autoTasks.runTaskNow(ctx.userId, taskId, requestId === undefined ? undefined : { requestId })');
   });
 
   it('uses the shared three-column resource-card geometry for templates', () => {

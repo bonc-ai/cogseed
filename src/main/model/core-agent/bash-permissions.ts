@@ -8,7 +8,7 @@
  *
  *   1. THREE outcomes — `allow_once`, `allow_run`, `deny` — not a boolean.
  *   2. NO persistent store. "Allow for this run" is an IN-MEMORY grant keyed
- *      by (cid, agentId) → set of risk categories, cleared when the run ends
+ *      by (account generation, cid, agentId) → set of risk categories, cleared when the run ends
  *      (`cancelForCid`). It deliberately does NOT survive a restart or apply
  *      to another conversation: a one-time "stop asking me for the rest of
  *      this task" convenience, not a durable policy. (Durable per-pattern
@@ -22,6 +22,8 @@
  */
 
 import * as crypto from 'node:crypto';
+import type { applyPromptMode } from '../../features/permissions';
+import { activeUserSignal, getActiveUserGeneration, getActiveUserId } from '../../features/users';
 
 import { createLogger } from '../../logger';
 import { maskId } from '../../util/log-redact';
@@ -42,7 +44,7 @@ const COMMAND_PREVIEW_MAX = 800;
 // ── Run-scoped "allow for this run" grants (in-memory only) ──────────────────
 
 function runKey(cid: string, agentId: string): string {
-  return `${cid} ${agentId}`;
+  return JSON.stringify([cid, getActiveUserGeneration(), agentId]);
 }
 
 const _runAllow = new Map<string, Set<RiskCategory>>();
@@ -77,6 +79,8 @@ export interface BashPermissionInfo {
 }
 
 interface Pending {
+  uid: string;
+  generation: number;
   cid: string;
   agentId: string;
   reasons: RiskCategory[];
@@ -85,6 +89,17 @@ interface Pending {
 }
 
 const _pending = new Map<string, Pending>();
+let watched: AbortSignal | undefined;
+
+function watchActivation() {
+  const signal = activeUserSignal();
+  if (watched === signal) return;
+  watched = signal;
+  signal.addEventListener('abort', () => {
+    _runAllow.clear();
+    for (const [id, pending] of _pending) cancelPending(id, pending);
+  }, { once: true });
+}
 
 // Lazy ipc lookup — avoids a static model→ipc import cycle and degrades
 // cleanly in tests / headless builds (same pattern as bridge_permissions).
@@ -130,9 +145,11 @@ export async function requestBashDecision(opts: {
    *  直接放行不弹窗；`ask` 或未传走既有弹窗。 */
   permissionMode?: 'full' | 'auto_approve' | 'ask';
 }): Promise<BashDecision> {
-  // 每会话访问权限：full（完全访问）/ auto_approve（帮我批准）直接放行，不弹窗。
+  try {
+    if (!opts.uid || getActiveUserId() !== opts.uid) return 'deny';
+  } catch { return 'deny'; }
   if (opts.permissionMode === 'full' || opts.permissionMode === 'auto_approve') return 'allow_run';
-
+  watchActivation();
   const reasons = opts.reasons.slice();
   if (isCoveredByRun(opts.cid, opts.agentId, reasons)) return 'allow_run';
 
@@ -167,7 +184,7 @@ export async function requestBashDecision(opts: {
       try { opts.onWaiting(Date.now() - startedAt); }
       catch (err) { log.warn('bash permission waiting callback failed', { request_id: maskId(requestId), error: (err as Error)?.message || String(err) }); }
     };
-    const pending: Pending = { cid: opts.cid, agentId: opts.agentId, reasons, resolve };
+    const pending: Pending = { uid: opts.uid, generation: getActiveUserGeneration(), cid: opts.cid, agentId: opts.agentId, reasons, resolve };
     _pending.set(requestId, pending);
     if (!_broadcast('bash:permission', info)) {
       _pending.delete(requestId);
@@ -187,11 +204,33 @@ export async function requestBashDecision(opts: {
 /** Renderer answer (via `bash.permission_response`). Unknown ids are ignored
  *  (stale dialog after cancellation). Returns true when a pending request was
  *  resolved. */
-export function respond(requestId: string, decision: BashDecision): boolean {
+export function respond(requestId: string, decision: BashDecision, beforeAllow?: () => ReturnType<typeof applyPromptMode>): boolean {
   const pending = _pending.get(requestId);
   if (!pending) return false;
   _pending.delete(requestId);
   if (pending.heartbeat) clearInterval(pending.heartbeat);
+  // Claim before running a synchronous settings write. No stale or replayed
+  // answer can update the durable mode, including a switch away and back.
+  let mode: ReturnType<typeof applyPromptMode> | undefined;
+  try {
+    if (pending.generation !== getActiveUserGeneration() || pending.uid !== getActiveUserId()) {
+      pending.resolve('deny');
+      return false;
+    }
+    if (decision !== 'deny' && beforeAllow) mode = beforeAllow();
+  } catch {
+    mode = false;
+  }
+  // Only Main can attest that a decision took effect. No command, path or user data.
+  log.info('bash_risk_prompt_result', {
+    decision: mode === false ? 'deny' : decision,
+    categories: pending.reasons.join('|'),
+    ...(mode || { mode_changed: false }),
+  });
+  if (mode === false) {
+    pending.resolve('deny');
+    return false;
+  }
   if (decision === 'allow_run') {
     recordRunAllow(pending.cid, pending.agentId, pending.reasons);
   }
@@ -199,19 +238,21 @@ export function respond(requestId: string, decision: BashDecision): boolean {
   return true;
 }
 
+function cancelPending(id: string, pending: Pending) {
+  _pending.delete(id);
+  if (pending.heartbeat) clearInterval(pending.heartbeat);
+  pending.resolve('deny');
+  _broadcast('bash:permission-closed', { request_id: id, cid: pending.cid });
+}
+
 /** Abandon every pending request for a conversation AND drop its run-scoped
  *  grants (run ended / aborted). Pending requests resolve to `deny`. */
 export function cancelForCid(cid: string): void {
   for (const [id, pending] of _pending) {
     if (pending.cid !== cid) continue;
-    _pending.delete(id);
-    if (pending.heartbeat) clearInterval(pending.heartbeat);
-    pending.resolve('deny');
-    // Request-specific closure releases the renderer FIFO as well as the tool.
-    // Failure to deliver must never interrupt denial or other pending cleanup.
-    _broadcast('bash:permission-closed', { request_id: id, cid });
+    cancelPending(id, pending);
   }
   for (const key of [..._runAllow.keys()]) {
-    if (key.startsWith(`${cid} `)) _runAllow.delete(key);
+    if (key.startsWith(`[${JSON.stringify(cid)},`)) _runAllow.delete(key);
   }
 }

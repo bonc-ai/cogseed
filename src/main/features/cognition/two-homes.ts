@@ -10,18 +10,17 @@ import * as path from 'node:path';
 
 import { userSkillsDir } from '../../paths';
 import { safeId } from '../../storage';
-import { loadCognitionStoreSync } from '../cognition_kernel/store';
-import { resolveHome } from '../cognition_kernel/home-aliases';
 import { listCognitionSkillsForUser, type SkillCognitionSource } from '../skills';
 import { readSkillVersionEnvelope } from '../skills/version-store';
 import { readSkillTaskUsage, type SkillTaskUsageSummary } from './skill-task-usage';
-import type { OntologyRecord } from './ontology/model';
 import type { CandidatePool } from '../cognition_kernel/types';
 import type { RecallCandidateStatus, SaveRecallCandidateInput } from '../recall/candidate-service';
 import { resolveCapabilityDomain } from './capability-router';
 import { submitCognitionCandidate } from './candidate-submission';
-import { readRegisteredSkillReferences } from './skill-home';
+import { readRegisteredSkillReferences, type SkillReferenceRecord } from './skill-home';
 import { readCognitionSkillForkInfo } from './skill-fork-status';
+import { listOntologiesMd, readOntologyMd } from './ontology-md/store';
+import { safeMdReadRefId } from './ontology-md/query';
 
 export type KnowledgeHomeId = 'ontology' | 'skill';
 
@@ -141,69 +140,74 @@ function skillVersionSummary(envelope: Awaited<ReturnType<typeof readSkillVersio
   };
 }
 
-function ontologyRecordTitle(record: OntologyRecord): string {
-  if (record.kind === 'definition' || record.kind === 'entity' || record.kind === 'module') return record.name;
-  return record.id;
-}
-
-function ontologyRecordDescription(record: OntologyRecord): string {
-  switch (record.kind) {
-    case 'definition':
-    case 'entity':
-    case 'module':
-      return record.description;
-    case 'assertion':
-      return record.object.kind === 'literal' ? String(record.object.value) : record.object.id;
-    case 'rule':
-      return record.requirement;
-    case 'reference':
-      return `→ ${record.targetModuleId}/${record.targetRecordId ?? ''}`.trim();
-  }
-}
-
 export async function readTwoHomes(
   userId: string,
   query: TwoHomesReadQuery = {},
 ): Promise<TwoHomesReadResult> {
   if (!safeId(userId)) return { items: [], counts: { ontology: 0, skill: 0 }, issues: ['invalid user'] };
-  const doc = loadCognitionStoreSync(userId);
   const issues: string[] = [];
   const items: TwoHomesReadItem[] = [];
 
   if (!query.home || query.home === 'ontology') {
-    for (const object of Object.values(doc.objects)) {
-      if (resolveHome(object.home) !== 'ontology') continue;
-      items.push({
-        id: object.id,
-        home: 'ontology',
-        kind: object.kind,
-        title: object.title,
-        description: object.statement,
-        version: String(object.version),
-        status: object.status,
-        pointer: { kind: 'ontology_record', id: object.id, version: String(object.version) },
-        updatedAt: object.updatedAt,
-      });
-    }
-    for (const record of Object.values(doc.ontology?.records ?? {})) {
-      if (record.kind === 'module' || record.kind === 'reference') continue;
-      items.push({
-        id: record.id,
-        home: 'ontology',
-        kind: record.kind,
-        title: ontologyRecordTitle(record),
-        description: ontologyRecordDescription(record),
-        version: String(record.version),
-        status: record.status,
-        pointer: { kind: 'ontology_record', id: record.id, version: String(record.version) },
-        updatedAt: record.updatedAt ?? record.createdAt ?? '',
-      });
+    for (const summary of listOntologiesMd(userId, { includeArchived: true })) {
+      const mdDoc = readOntologyMd(userId, summary.id);
+      if (!mdDoc) continue;
+      const { meta, rules, entities, concepts } = mdDoc.parsed;
+      const ver = String(Math.max(1, meta.version || 1));
+      const updatedAt = meta.updatedAt || meta.createdAt || '';
+      for (const rule of rules) {
+        const rid = safeMdReadRefId('rule', mdDoc.id, rule.title, rule.anchorId);
+        items.push({
+          id: rid,
+          home: 'ontology',
+          kind: 'rule',
+          title: rule.title,
+          description: rule.body,
+          version: ver,
+          status: meta.status,
+          pointer: { kind: 'ontology_record', id: rid, version: ver },
+          updatedAt,
+        });
+      }
+      for (const ent of entities) {
+        const rid = safeMdReadRefId('entity', mdDoc.id, ent.name, ent.anchorId);
+        const descParts = [
+          ent.summary,
+          ...ent.relations.map((r) => `${r.predicate} → ${r.target}`),
+          ...ent.facts.map((f) => `${f.key}：${f.value}`),
+        ].filter(Boolean);
+        items.push({
+          id: rid,
+          home: 'ontology',
+          kind: 'entity',
+          title: ent.name,
+          description: descParts.join('；') || ent.entityType || ent.name,
+          version: ver,
+          status: meta.status,
+          pointer: { kind: 'ontology_record', id: rid, version: ver },
+          updatedAt,
+        });
+      }
+      for (const concept of concepts) {
+        const rid = safeMdReadRefId('concept', mdDoc.id, concept.name, concept.anchorId);
+        items.push({
+          id: rid,
+          home: 'ontology',
+          kind: 'definition',
+          title: concept.name,
+          description: concept.boundary ? `${concept.description}（${concept.boundary}）` : concept.description,
+          version: ver,
+          status: meta.status,
+          pointer: { kind: 'ontology_record', id: rid, version: ver },
+          updatedAt,
+        });
+      }
     }
   }
 
   if (!query.home || query.home === 'skill') {
     // 呈现侧按「已登记」读指针（活跃 + 暂停）：技能停用后记录仍在，不能显示成未登记。
-    const references = new Map<string, Extract<OntologyRecord, { kind: 'reference' }>>();
+    const references = new Map<string, SkillReferenceRecord>();
     for (const { skillId, record } of readRegisteredSkillReferences(userId)) {
       if (record.kind === 'reference') references.set(skillId, record);
     }

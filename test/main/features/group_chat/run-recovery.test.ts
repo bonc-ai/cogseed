@@ -54,6 +54,27 @@ describe('run actor recovery', () => {
     expect(RUN_ACTOR_RESTART_REASON).toBe('worker_restart');
   });
 
+  it('F2 closes a real canonical conversation once while preserving waiting_user and completed histories', async () => {
+    const chats = await import('../../../../src/main/features/chats');
+    const store = await import('../../../../src/main/features/group_chat/run_store');
+    const conversation = await chats.createConversation(USER, { title: 'Synthetic boot recovery' });
+    const cid = conversation.conversation_id;
+    expect((await chats.listConversations(USER))[0].conversation_id).toBe(cid);
+    const create = () => store.createRun({ uid: USER, cid, submittedText: 'synthetic', memberAgentIds: ['worker-a'], mentionAgentIds: ['worker-a'] });
+    const stale = (await create())!;
+    const waiting = (await create())!;
+    await store.recordRunActorTerminal(USER, cid, waiting.run_id, 'worker-a', { terminal: 'blocked', reason: 'waiting_user' });
+    const done = (await create())!;
+    await store.recordRunActorTerminal(USER, cid, done.run_id, 'worker-a', { terminal: 'done' });
+    await store.updateRun(USER, cid, done.run_id, run => ({ ...run, status: 'completed' }));
+    const before = [await store.readRun(USER, cid, waiting.run_id), await store.readRun(USER, cid, done.run_id)];
+    const { closeStaleRunActorsAtBoot } = await recovery();
+    expect(await closeStaleRunActorsAtBoot(USER)).toEqual({ scannedConversations: 1, scannedRuns: 3, closedActors: 1 });
+    expect((await store.readRun(USER, cid, stale.run_id))?.actors[0]).toMatchObject({ terminal: 'blocked', reason: 'worker_restart' });
+    expect([await store.readRun(USER, cid, waiting.run_id), await store.readRun(USER, cid, done.run_id)]).toEqual(before);
+    expect((await closeStaleRunActorsAtBoot(USER)).closedActors).toBe(0);
+  });
+
   it('closes stale actors at boot and reports how many (nothing to close here)', async () => {
     const { closeStaleRunActorsAtBoot } = await recovery();
     // No conversations in a fresh workspace: recovery must be a no-op, not a throw.

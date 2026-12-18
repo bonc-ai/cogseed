@@ -19,6 +19,7 @@ const _wsLog = (typeof createLogger === 'function')
 let _spacesCache = [];
 let _spacesLoading = null;
 let _workspaceMenuOpenSeq = 0;
+let _workspaceAccountEpoch = 0;
 
 /** new-chat 面板选中的空间 id（后续新对话创建带 space_id）；localStorage 持久化。 */
 const _NEW_CHAT_SPACE_KEY = 'chat.newChatSpaceId.v1';
@@ -34,24 +35,31 @@ function _saveNewChatSpaceId() {
 
 async function _loadSpaces() {
   if (_spacesLoading) return _spacesLoading;
-  _spacesLoading = (async () => {
+  const epoch = _workspaceAccountEpoch;
+  const owner = typeof currentUserId === 'string' ? currentUserId : '';
+  const current = () => epoch === _workspaceAccountEpoch
+    && owner === (typeof currentUserId === 'string' ? currentUserId : '');
+  const request = Promise.resolve().then(async () => {
     try {
       const res = await window.cogseed.invoke('spaces.list', {});
+      if (!current()) return;
       _spacesCache = Array.isArray(res && res.spaces) ? res.spaces : [];
-      // new-chat 记忆的空间若已被删除 → 清掉（避免 chip 显示失效 sid）
-      if (_newChatSpaceId && !_spacesCache.some((s) => s.space_id === _newChatSpaceId)) {
+      // A stale personal selection must fail closed instead of becoming default.
+      if (!window.personalBotThread?.active() && _newChatSpaceId && !_spacesCache.some((s) => s.space_id === _newChatSpaceId)) {
         _newChatSpaceId = '';
         _saveNewChatSpaceId();
         _updateAllChips();
       }
     } catch (err) {
+      if (!current()) return;
       _wsLog.warn('load spaces failed', err);
       _spacesCache = [];
     } finally {
-      _spacesLoading = null;
+      if (_spacesLoading === request) _spacesLoading = null;
     }
-  })();
-  return _spacesLoading;
+  });
+  _spacesLoading = request;
+  return request;
 }
 
 function _spaceById(sid) {
@@ -105,6 +113,11 @@ function _updateAllChips() {
 
 async function _pickSpace(target, sid) {
   if (target === 'new-chat') {
+    if (window.personalBotThread?.active()) {
+      await window.personalBotThread.selectSpace(sid || null);
+      _refreshComposerPlaceholder();
+      return;
+    }
     _newChatSpaceId = sid;
     _saveNewChatSpaceId();
     _updateAllChips();
@@ -373,6 +386,12 @@ function getNewChatSpaceId() {
   return _newChatSpaceId;
 }
 
+function setNewChatSpaceId(spaceId) {
+  _newChatSpaceId = typeof spaceId === 'string' ? spaceId : '';
+  if (!window.personalBotThread?.active()) _saveNewChatSpaceId();
+  _updateAllChips();
+}
+
 /**
  * Public: 本次新会话已经消费掉记住的空间选择，恢复“默认工作区”。
  *
@@ -389,7 +408,22 @@ function clearNewChatSpaceId() {
 }
 
 if (typeof window !== 'undefined') {
+  const invalidateSpaces = () => {
+    ++_workspaceAccountEpoch;
+    ++_workspaceMenuOpenSeq;
+    _spacesCache = [];
+    _spacesLoading = null;
+    document.getElementById('workspace-menu')?.__closeWorkspaceMenu?.();
+  };
+  window.cogseed?.onPushEvent?.('hub-account:state-changed', event => {
+    if (event?.reason === 'signed_out' || event?.reason === 'account_deleted') invalidateSpaces();
+  });
+  window.cogseed?.onPushEvent?.('hub-account:login-result', event => {
+    if (event?.result === 'success') invalidateSpaces();
+  });
+  window.openPersonalBotThreadWorkspacePicker = anchor => _showWorkspaceDropdown(anchor, 'new-chat');
   window.getNewChatSpaceId = getNewChatSpaceId;
+  window.setNewChatSpaceId = setNewChatSpaceId;
   window.clearNewChatSpaceId = clearNewChatSpaceId;
   window.refreshWorkspaceChip = refreshWorkspaceChip;
   window.initUserWorkspace = initUserWorkspace;

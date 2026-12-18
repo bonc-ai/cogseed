@@ -90,6 +90,15 @@ export interface LegacyAccountLocalIdMigrationResult {
 // ── In-memory active uid ─────────────────────────────────────────────────
 
 let ACTIVE_UID: string | null = null;
+// Account authority belongs to this owner, independent of best-effort cache
+// eviction hooks or the module loader used to reach downstream stores.
+let activeUserGeneration = 0;
+let activation = new AbortController();
+
+/** Synchronous end of this activation, including a return to the same uid. */
+export function activeUserSignal(): AbortSignal {
+  return activation.signal;
+}
 type CurrentUserField = 'current_user_id' | 'dev_current_user_id';
 let CURRENT_USER_FIELD: CurrentUserField = 'current_user_id';
 
@@ -112,6 +121,12 @@ export function getActiveUserId(): string {
     throw new Error('no active user — activateUser() must run before any user-scoped feature');
   }
   return ACTIVE_UID;
+}
+
+/* Read-only process-local activation generation. Capture it before awaits;
+ * uid equality alone cannot distinguish A → B → A. Never persisted. */
+export function getActiveUserGeneration(): number {
+  return activeUserGeneration;
 }
 
 /** For tests / diagnostics — has `activateUser` been called yet? */
@@ -382,6 +397,10 @@ export function activateUser(uid: string): void {
   } catch { /* not loaded yet */ }
 
   ACTIVE_UID = uid;
+  activeUserGeneration++;
+  const outgoing = activation;
+  activation = new AbortController();
+  outgoing.abort();
 
   // Persist the current-user flip for this environment.
   const reg = readRegistry();
@@ -402,6 +421,15 @@ export function activateUser(uid: string): void {
   }
 
   log.info('active user changed', { userId: maskId(uid) });
+  if (process.env.NODE_ENV !== 'test') {
+    const generation = activeUserGeneration;
+    scheduleBootBackground('recall:recover-queued-turns', async signal => {
+      if (signal?.aborted || ACTIVE_UID !== uid || activeUserGeneration !== generation) return;
+      const recall = await import('./recall/capture-service');
+      if (signal?.aborted || ACTIVE_UID !== uid || activeUserGeneration !== generation) return;
+      await recall.recoverRecallCaptures(uid);
+    }, 0, { resourceClass: 'disk', preferIdle: true });
+  }
 }
 
 /**

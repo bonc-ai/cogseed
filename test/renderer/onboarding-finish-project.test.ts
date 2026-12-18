@@ -75,6 +75,22 @@ function loadOnboardingRenderer() {
 }
 
 describe('onboarding invisible workspace matching (space semantics)', () => {
+  it('reuses an existing gateway-backed CLI without creating or starting another agent', async () => {
+    const { context, calls } = loadOnboardingRenderer();
+    expect(await vm.runInContext('_csEnsureCliAgent("workbuddy", [{runtime:{kind:"p3394-gateway",cli:"workbuddy"}}])', context)).toBe('exists');
+    expect(calls).toHaveLength(0);
+  });
+
+  it('treats a concurrent CLI binding as already connected', async () => {
+    const { context, calls } = loadOnboardingRenderer();
+    context.window.cogseed.invoke = async (channel: string) => {
+      calls.push([channel]);
+      return { ok: false, code: 'E_AGENT_CLI_TAKEN' };
+    };
+    expect(await vm.runInContext('_csEnsureCliAgent("codex", [])', context)).toBe('exists');
+    expect(calls.map(([channel]) => channel)).toEqual(['agents.create']);
+  });
+
   it('creates a scenario workspace (primary template) and binds imported sessions via conversations.setSpace', async () => {
     const { context, calls, loadProjectsCalls, loadConversationProjectCalls } = loadOnboardingRenderer();
     vm.runInContext('_csImportedConversationIds = ["c1", "c2"];', context);

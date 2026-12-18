@@ -8,16 +8,10 @@
  * 本模块只做「识别 + 分发注册表」，是纯函数、零业务依赖：
  *   - `matchInboundCommand`：文本 → 命令（/权限、/遗忘 [确认|取消|scope]）
  *   - `registerInboundCommand` / `dispatchInboundCommand`：handler 注册表，
- *     业务 handler 由上层注册（personal_context/commands.ts 注册
- *     /权限 /遗忘），messaging 不静态依赖任何业务模块。
- *
- * 命令语法（草案 docs/research/2026-08-10-permission-forget-command-draft.md）：
- *   /权限                  → 只读展示授权全景
- *   /遗忘 <scope>          → 预览将遗忘的范围（不执行）
- *   /遗忘 确认             → 执行上一条预览（绑定预览快照）
- *   /遗忘 取消             → 放弃预览
+ *     已识别的个人数据命令不可回落到模型。渠道未开放本机数据管理。
  */
 
+import { t } from '../../i18n';
 import type { InboundEnvelope, MessagingInstance } from './types';
 import { sanitizeFailureText } from './runtime';
 
@@ -117,10 +111,15 @@ export function matchInboundCommand(text: string): InboundCommand | null {
 
 // ── 分发 ─────────────────────────────────────────────────────────────────
 
-/** 分发命令给已注册 handler；未注册（无业务接线）时返回未消费，消息走正常流程。 */
+/** Preserve ordinary command fallback, but never dispatch personal data commands as prompts. */
 export async function dispatchInboundCommand(ctx: InboundCommandContext): Promise<InboundCommandOutcome> {
   const handler = handlers.get(ctx.command.name);
-  if (!handler) return { consumed: false };
+  if (!handler) {
+    if (ctx.command.name === 'permission' || ctx.command.name === 'forget') {
+      return { consumed: true, replyText: t('messaging.personal_data_unavailable') };
+    }
+    return { consumed: false };
+  }
   try {
     return await handler(ctx);
   } catch (err) {

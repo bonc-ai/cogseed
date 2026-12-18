@@ -1,12 +1,11 @@
+import { isTaskReviewReason } from '../../../shared/task-review';
 import { createHash } from 'node:crypto';
 
 import { createLogger } from '../../logger';
 import { nowIso, safeId } from '../../storage';
 import { maskId } from '../../util/log-redact';
 import { listContextProjections, previewContextProjection } from '../recall/context-projection';
-import { commitCommanderForecast } from './forecast-commit';
 import { assertKstarTransition, KstarInvalidTransitionError } from './state-machine';
-import { kstarRequirementCloseReason } from './requirement-closure';
 import {
   createInitialConversationTaskState,
   createKstarRequirementRecord,
@@ -34,7 +33,6 @@ import type {
   KstarControlOperation,
   KstarControlReceipt,
   KstarControlResult,
-  KstarForecastProposal,
   KstarProjectionProposal,
   KstarRequirementMutation,
   KstarResultProposal,
@@ -47,7 +45,6 @@ const IDEMPOTENCY_KEY = /^[A-Za-z0-9_.:-]{1,160}$/;
 const OPERATIONS = new Set<KstarControlOperation>([
   'upsert_state',
   'request_projection',
-  'commit_forecast',
   'finish',
   'abandon',
 ]);
@@ -173,34 +170,6 @@ function projectionProposal(value: unknown): KstarProjectionProposal {
   };
 }
 
-function forecastProposal(value: unknown): KstarForecastProposal {
-  // The Commander's tool call may arrive with `forecast` as a JSON STRING
-  // (deepseek-v4-flash serializes nested objects into strings — live
-  // observed: forecast was a quoted JSON blob), or with the runtime IDs
-  // guessed/absent (the model cannot know taskRunId/requirementId/
-  // projectionId — those are host-generated). Both shapes must be accepted;
-  // commitForecast resolves the REAL ids from the current state and ignores
-  // any model-supplied ones.
-  let parsed: unknown = value;
-  if (typeof value === 'string') {
-    const trimmed = value.trim();
-    if (!trimmed) throw new ControlInputError('forecast proposal is required');
-    try { parsed = JSON.parse(trimmed); }
-    catch { throw new ControlInputError('forecast proposal is invalid'); }
-  }
-  if (!plain(parsed)) throw new ControlInputError('forecast proposal is required');
-  if (!Array.isArray(parsed.candidates)) throw new ControlInputError('forecast.candidates is invalid');
-  return {
-    candidates: parsed.candidates,
-    ...(stringList(parsed.constraints, 'forecast.constraints', 20, 1_000)
-      ? { constraints: stringList(parsed.constraints, 'forecast.constraints', 20, 1_000) }
-      : {}),
-    ...(stringList(parsed.acceptanceCriteria, 'forecast.acceptanceCriteria', 20, 1_000)
-      ? { acceptanceCriteria: stringList(parsed.acceptanceCriteria, 'forecast.acceptanceCriteria', 20, 1_000) }
-      : {}),
-  };
-}
-
 function evidenceItems(value: unknown): KstarEvidenceItem[] | undefined {
   if (value === undefined) return undefined;
   if (!Array.isArray(value) || !value.length || value.length > 24) throw new ControlInputError('result.evidenceItems is invalid');
@@ -246,6 +215,7 @@ function resultProposal(value: unknown): KstarResultProposal | undefined {
     throw new ControlInputError('result.finalStatus is invalid');
   }
   return {
+    ...(isTaskReviewReason(value.reviewReason) ? { reviewReason: value.reviewReason } : {}),
     ...(finalStatus ? { finalStatus: finalStatus as KstarResultProposal['finalStatus'] } : {}),
     ...(text(value.finalText, 'result.finalText', 4_000) ? { finalText: text(value.finalText, 'result.finalText', 4_000) } : {}),
     ...(stringList(value.producedFiles, 'result.producedFiles', 50, 1_000)
@@ -280,9 +250,6 @@ function normalizeInput(value: unknown): KstarControlInput {
   }
   if (operation === 'request_projection') {
     return { operation, idempotencyKey, projection: projectionProposal(value.projection) };
-  }
-  if (operation === 'commit_forecast') {
-    return { operation, idempotencyKey, forecast: forecastProposal(value.forecast) };
   }
   return {
     operation,
@@ -335,6 +302,15 @@ async function currentRecords(
   return { task, requirement };
 }
 
+/** Only the original host task/requirement scope can authorize continuing
+ * work or a projection. Absence is exact; current-space fallback is not proof. */
+function assertControlWorkspace(
+  context: KstarControlHostContext, task: KstarTaskRecord, requirement?: KstarRequirementRecord | null,
+): void {
+  if (task.workspaceId !== context.workspaceId || (requirement && requirement.workspaceId !== task.workspaceId))
+    throw new ControlInputError('original Task/Requirement workspace does not match host scope');
+}
+
 function assertOwnedId(submitted: string | undefined, current: string, field: string): void {
   if (submitted !== undefined && submitted !== current) throw new ControlInputError(`${field} does not match current state`);
 }
@@ -377,6 +353,7 @@ async function upsertState(
     });
     requirement = createKstarRequirementRecord(context.userId, {
       taskId: task.id,
+      ...(task.workspaceId !== undefined ? { workspaceId: task.workspaceId } : {}),
       conversationId: context.conversationId,
       userMessageIds: context.sourceMessageId ? [context.sourceMessageId] : [],
       title: goalText.slice(0, 200),
@@ -402,6 +379,8 @@ async function upsertState(
     };
   }
 
+  assertControlWorkspace(context, task, requirement);
+
   if (taskMutation.operation === 'create') {
     // B2: new-task switch while a task is open. Automatically close the old
     // task/requirement into the closure pipeline, precipitate requirement-level
@@ -415,7 +394,6 @@ async function upsertState(
       requirement = await replaceKstarRequirement(context.userId, {
         ...requirement,
         status: 'waiting_review',
-        closeReason: 'topic_switch',
         updatedAt: now,
       });
     }
@@ -461,6 +439,7 @@ async function upsertState(
     });
     const nextRequirement = createKstarRequirementRecord(context.userId, {
       taskId: nextTask.id,
+      ...(nextTask.workspaceId !== undefined ? { workspaceId: nextTask.workspaceId } : {}),
       conversationId: context.conversationId,
       userMessageIds: context.sourceMessageId ? [context.sourceMessageId] : [],
       title: goalText.slice(0, 200),
@@ -493,6 +472,7 @@ async function upsertState(
     if (!goalText) throw new ControlInputError('Requirement goal is required');
     requirement = createKstarRequirementRecord(context.userId, {
       taskId: task.id,
+      ...(task.workspaceId !== undefined ? { workspaceId: task.workspaceId } : {}),
       conversationId: context.conversationId,
       userMessageIds: context.sourceMessageId ? [context.sourceMessageId] : [],
       title: goalText.slice(0, 200),
@@ -529,7 +509,7 @@ async function upsertState(
     assertKstarTransition('task', task.status, 'closing');
     assertKstarTransition('requirement', requirement.status, 'waiting_review');
     task = { ...task, status: 'closing', closeReason: 'user_complete', updatedAt: now };
-    requirement = { ...requirement, status: 'waiting_review', closeReason: 'user_complete', updatedAt: now };
+    requirement = { ...requirement, status: 'waiting_review', updatedAt: now };
     state = {
       ...state,
       requirementJustClosed: requirement.id,
@@ -569,7 +549,8 @@ async function requestProjection(
   if (proposal.requirementId && proposal.requirementId !== requirement.id) {
     assertOwnedId(proposal.requirementId, requirement.id, 'projection.requirementId');
   }
-  const workspaceId = context.workspaceId || task.workspaceId;
+  assertControlWorkspace(context, task, requirement);
+  const workspaceId = requirement.workspaceId;
   // Projection creation and requirement binding are separate durable writes.
   // If the process dies after the first write, retry the same logical request
   // by binding the already-confirmed workspace-policy projection instead of
@@ -580,6 +561,7 @@ async function requestProjection(
     status: 'confirmed',
   })).find((projection) => (
     projection.authorization === 'workspace_policy'
+    && projection.workspaceId === workspaceId
     && projection.purpose === proposal.purpose
   ));
   const projection = existing || await previewContextProjection(context.userId, {
@@ -593,6 +575,7 @@ async function requestProjection(
     authorization: 'workspace_policy',
     confirm: true,
   });
+  if (projection.workspaceId !== workspaceId) throw new ControlInputError('projection workspace does not match original Requirement');
   assertKstarTransition('requirement', requirement.status, 'waiting_review');
   assertKstarTransition('task', task.status, 'closing');
   await replaceKstarRequirement(context.userId, {
@@ -608,51 +591,7 @@ async function requestProjection(
       taskId: task.id,
       requirementId: requirement.id,
       projectionId: projection.id,
-      // Hard next-step instruction: the projection being confirmed means the
-      // Commander MUST commit a forecast before executing — this is the
-      // predict-then-execute contract, not a suggestion.
-      next_step: `Projection ${projection.id} is confirmed. You MUST now call kstar_control with operation 'commit_forecast' (2-4 candidates with plan/expectedTools/expectedActors/predictedResult) BEFORE executing any work. Execution before commit_forecast is a contract violation.`,
-    },
-    state,
-  };
-}
-
-async function commitForecast(
-  context: KstarControlHostContext,
-  state: KstarConversationTaskStateRecord,
-  proposal: KstarForecastProposal,
-): Promise<{ result: KstarControlResult; state: KstarConversationTaskStateRecord }> {
-  const { task, requirement } = await currentRecords(context, state);
-  if (!task || !requirement) throw new ControlInputError('an active Task and Requirement are required');
-  // The Commander cannot know the host-generated runtime ids (taskRunId /
-  // requirementId / projectionId) and live model output guessed or omitted
-  // them. Resolve the REAL ids from the current state here — model-supplied
-  // ids are advisory at most and must never be trusted.
-  if (!requirement.projectionId) throw new ControlInputError('a confirmed projection is required before forecasting');
-  const record = await commitCommanderForecast(context.userId, {
-    taskRunId: task.id,
-    requirementId: requirement.id,
-    projectionId: requirement.projectionId,
-    candidates: proposal.candidates,
-    allowedToolNames: context.allowedToolNames,
-    ...(context.workspaceId || task.workspaceId
-      ? { workspaceId: context.workspaceId || task.workspaceId }
-      : {}),
-    taskText: requirement.goalText,
-    constraints: proposal.constraints,
-    acceptanceCriteria: proposal.acceptanceCriteria || requirement.rHat?.acceptanceSignals || [],
-  });
-  const selectedCandidateId = record.forecast.selectedCandidateId;
-  if (!selectedCandidateId) throw new ControlInputError('Forecast selected candidate is missing');
-  return {
-    result: {
-      ok: true,
-      status: 'forecast_committed',
-      taskId: task.id,
-      requirementId: requirement.id,
-      projectionId: requirement.projectionId,
-      forecastId: record.id,
-      selectedCandidateId,
+      next_step: `Projection ${projection.id} is confirmed. Call kstar_forecast before risky or external actions to record your pre-action prediction and knowledge basis.`,
     },
     state,
   };
@@ -675,10 +614,6 @@ async function finish(
     ? undefined
     : result?.finalStatus;
   if (finalStatus === 'completed' && result?.forecastCheck?.verdict === 'not_met') finalStatus = 'waiting_confirmation';
-  if (result?.closeReason === 'auto_close_quiet' && !finalStatus
-    && producedFiles.length === 0 && acceptanceEvidence.length === 0 && !(result?.evidenceItems?.length)) {
-    finalStatus = 'waiting_confirmation';
-  }
   if (result?.finalStatus === 'completed' && !finalStatus) {
     log.info('kstar.finish completed claim without acceptance basis recorded as unknown', {
       cid: maskId(context.conversationId),
@@ -688,6 +623,7 @@ async function finish(
   const completionEvidence: KstarCompletionEvidence = {
     producedFiles,
     acceptanceEvidence,
+    ...(result?.reviewReason ? { reviewReason: result.reviewReason } : {}),
     ...(result?.evidenceItems?.length ? { evidenceItems: result.evidenceItems } : {}),
     ...(result?.forecastCheck ? { forecastCheck: result.forecastCheck } : {}),
     ...(finalStatus ? { finalStatus } : {}),
@@ -698,14 +634,16 @@ async function finish(
     ...requirement,
     status: 'waiting_review',
     completionEvidence,
-    closeReason: kstarRequirementCloseReason(result?.closeReason) ?? 'user_complete',
     updatedAt: now,
   });
   await replaceKstarTask(context.userId, {
     ...task,
     status: 'closing',
     // 任务级 closeReason 是枚举；自由文本原因留在 completionEvidence。
-    closeReason: kstarRequirementCloseReason(result?.closeReason) ?? 'user_complete',
+    closeReason: result?.closeReason === 'auto_close_quiet' ? 'auto_close'
+      : result?.closeReason === 'model_finish' ? 'model_finish'
+      : result?.closeReason === 'user moved to a new task' ? 'topic_switch'
+      : 'user_complete',
     updatedAt: now,
   });
   state = {
@@ -741,7 +679,6 @@ async function abandon(
       ...requirement,
       status: 'abandoned',
       completionEvidence,
-      closeReason: 'aborted',
       updatedAt: now,
     });
   }
@@ -887,8 +824,6 @@ export async function executeKstarControl(
       );
     } else if (input.operation === 'request_projection') {
       committed = await requestProjection(context, state, input.projection!);
-    } else if (input.operation === 'commit_forecast') {
-      committed = await commitForecast(context, state, input.forecast!);
     } else if (input.operation === 'finish') {
       committed = await finish(context, state, input.result);
     } else {

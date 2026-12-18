@@ -13,7 +13,7 @@ import { logErrorRef, maskId } from '../../util/log-redact';
 import { recordAssetAgentReads } from '../../features/recall/agent-read-accounting';
 import type { ResolvePersonalFieldsRequest } from '../../features/cognition_kernel/types';
 import { createTranscriptMemoryTools } from './transcript-memory-tools';
-import { createOntologyTools } from './ontology-tools';
+import { createOntologyTools, type OntologyTaskReadScope } from './ontology-tools';
 import { createCognitionStatusTools } from './cognition-status-tools';
 const log = createLogger('cognition-kernel-tools');
 
@@ -106,6 +106,23 @@ export function createCognitionKernelTools(opts: CognitionKernelToolsOpts): Agen
     ...createCognitionStatusTools({ userId: opts.userId }),
     ...(opts.allowTranscriptRead === false ? [] : createTranscriptMemoryTools(opts)),
     ...createOntologyTools({ userId: opts.userId, turnId: opts.turnId, cid: opts.cid, context: opts.context,
+      resolveContext: async (): Promise<OntologyTaskReadScope> => {
+        const context: OntologyTaskReadScope = { ...opts.context };
+        delete context.resolvedWorkspaceId; // discard any stale caller snapshot
+        // No CID/current conversation means unknown, never default-space proof.
+        if (!opts.cid) return context;
+        try {
+          const { getConversation } = await import('../../features/chats');
+          const conversation = await getConversation(opts.userId, opts.cid);
+          if (!conversation || conversation.deleted_at) return context;
+          const currentSpace = conversation.space_id || undefined;
+          if (context.workspaceId !== undefined && context.workspaceId !== currentSpace
+            || opts.spaceId !== undefined && opts.spaceId !== currentSpace
+            || context.projectId !== undefined && context.projectId !== (conversation.project_id || undefined)) return context;
+          return { ...context, workspaceId: currentSpace, projectId: conversation.project_id || undefined,
+            resolvedWorkspaceId: currentSpace === undefined ? null : currentSpace };
+        } catch { return context; }
+      },
       sourceMessageId: opts.sourceMessageId, sourceMessageFromUser: opts.sourceMessageFromUser, taskText: opts.taskText }),
   ];
 }

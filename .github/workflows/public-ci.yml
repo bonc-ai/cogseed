@@ -34,6 +34,7 @@ jobs:
       - run: npm run sbom:check
       - run: npm run tokens:check
       - run: npm run builtin:manifest:check
+      - run: npm run security:pin:check
       - run: npm run readme:check
       - run: npm run community:skills:check
       - run: node scripts/check-skipped-tests.mjs --strict
@@ -82,6 +83,8 @@ jobs:
       - run: npm ci
         env:
           ONNXRUNTIME_NODE_INSTALL_CUDA: skip
+      - name: Install renderer-next dependencies
+        run: npm ci --prefix src/renderer-next --ignore-scripts
       - run: npm run test:resources:setup
       - name: Configure Chromium sandbox for Linux fixtures
         run: |
@@ -117,6 +120,8 @@ jobs:
           path: resources/embedding-model
           key: embedding-model-v1-${{ hashFiles('bin/packaged-resource-gate.cjs') }}
       - run: npm ci
+      - name: Install renderer-next dependencies
+        run: npm ci --prefix src/renderer-next --ignore-scripts
       - run: npm run test:resources:setup
       - run: npm run test:js -- --maxWorkers=1 --retry=1 --shard=${{ matrix.shard }}/4
       - if: matrix.shard == 1
@@ -146,6 +151,8 @@ jobs:
           key: embedding-model-v1-${{ hashFiles('bin/packaged-resource-gate.cjs') }}
       - run: npm ci --foreground-scripts
         timeout-minutes: 10
+      - name: Install renderer-next dependencies
+        run: npm ci --prefix src/renderer-next --ignore-scripts
       - run: npm run test:resources:setup
       - run: npm run test:js -- --maxWorkers=1 --retry=1 --shard=${{ matrix.shard }}/4
       - if: matrix.shard == 1

@@ -24,6 +24,17 @@ function setup() {
 }
 
 describe('CogSeed coordinator', () => {
+  it('persists the host parent conversation on new children through both start adapters', async () => {
+    const p = (await createCogSeedTask(UID, { requestId: 'req-conversation-parent', task: 'Coordinate finance', conversationId: 'finance-conversation' })).task;
+    const h = setup();
+    const child = await h.coordinator.delegate(UID, p.requestId, { requestId: 'req-bound-child', task: 'Check rules' });
+    expect(h.startTask).toHaveBeenCalledWith(UID, expect.objectContaining({ conversationId: p.conversationId }));
+    expect(child.conversationId).toBe(p.conversationId);
+    const defaultCoordinator = createCogSeedCoordinator();
+    const next = await defaultCoordinator.delegate(UID, p.requestId, { requestId: 'req-bound-default-child', task: 'Check totals' });
+    expect(next.conversationId).toBe(p.conversationId);
+  });
+
   it('delegates a linked depth-one child idempotently', async () => {
     const p = await parent(); const h = setup();
     const first = await h.coordinator.delegate(UID, p.requestId, { requestId: 'req-child-1', task: 'Research A', role: 'researcher' });

@@ -3,9 +3,9 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const { listPackage, extractFile } = require('@electron/asar');
+const { extractFile } = require('@electron/asar');
 const { expectedDevAppPath } = require('./package-dev-mac.cjs');
-const { launchPackagedSmoke, verifySmokeMarker } = require('./verify-packaged-launch.cjs');
+const { REQUIRED_RUNTIME_FILES, inspectPackagedAsar, launchPackagedSmoke, verifySmokeMarker } = require('./verify-packaged-launch.cjs');
 
 const ROOT = path.resolve(__dirname, '..');
 const ASAR_REQUIRED = Object.freeze([
@@ -15,20 +15,21 @@ const ASAR_REQUIRED = Object.freeze([
   '.build/build-info.json',
   'src/main/index.ts',
   'src/main/util/image-transform.ts',
-  'src/renderer/modules/agents.js',
+  ...REQUIRED_RUNTIME_FILES,
   // 飞书图片链（G-17）的 webp 解码器 wasm：asarUnpack 后 asar 头中仍保留
   // 条目（内容指向 unpacked 树）——缺失=发布版图片功能必坏，打包校验必须拦下。
   'node_modules/@jsquash/webp/codec/dec/webp_dec.wasm',
 ]);
-const RESOURCE_REQUIRED = Object.freeze([
-  ['builtin', '_manifest.json'],
-  ['runtime', 'manifest.json'],
-  ['officecli', 'officecli-mac-arm64'],
-]);
-
-function normalizeAsarEntry(entry) {
-  return String(entry || '').replaceAll('\\', '/').replace(/^\/+/, '');
+// package-dev-mac builds for the running Node architecture.
+function requiredResources(arch) {
+  return [
+    ['builtin', '_manifest.json'],
+    ['builtin-packages', 'eduseed-course-client', 'manifest.json'],
+    ['runtime', 'manifest.json'],
+    ['officecli', `officecli-mac-${arch}`],
+  ];
 }
+const RESOURCE_REQUIRED = Object.freeze(requiredResources(process.arch));
 
 function verifyPackagedDevBundle(appPath, options = {}) {
   const errors = [];
@@ -38,15 +39,8 @@ function verifyPackagedDevBundle(appPath, options = {}) {
   if (!exists(appPath)) errors.push(`missing app bundle: ${appPath}`);
   if (!exists(asarPath)) errors.push(`missing app.asar: ${asarPath}`);
 
-  let entries = new Set();
-  const listAsar = options.listAsar || listPackage;
-  if (exists(asarPath)) {
-    try { entries = new Set(listAsar(asarPath).map(normalizeAsarEntry)); }
-    catch (error) { errors.push(`cannot list app.asar: ${error.message || error}`); }
-  }
-  for (const required of ASAR_REQUIRED) {
-    if (!entries.has(required)) errors.push(`missing app.asar entry: ${required}`);
-  }
+  const { entries, errors: asarErrors } = inspectPackagedAsar(asarPath, options.listAsar, ASAR_REQUIRED);
+  errors.push(...asarErrors);
   // PR209 评审 M11：wasm 校验升级——asar 头条目存在不等于打包态可加载。
   // ①校验 asarUnpack 后的物理文件真实存在于 app.asar.unpacked 树；
   // ②用 new WebAssembly.Module 真编译字节（坏的/被裁剪的 wasm 立刻暴露）。
@@ -63,7 +57,7 @@ function verifyPackagedDevBundle(appPath, options = {}) {
       errors.push(`uncompilable wasm (packaged corrupt?): ${wasmEntry}: ${error.message || error}`);
     }
   }
-  for (const parts of RESOURCE_REQUIRED) {
+  for (const parts of options.arch ? requiredResources(options.arch) : RESOURCE_REQUIRED) {
     const requiredPath = path.join(resources, ...parts);
     if (!exists(requiredPath)) errors.push(`missing packaged resource: ${parts.join('/')}`);
   }
@@ -83,7 +77,7 @@ function verifyPackagedDevBundle(appPath, options = {}) {
 async function launchSmoke(appPath) {
   const executable = path.join(appPath, 'Contents', 'MacOS', 'CogSeed Dev');
   if (!fs.existsSync(executable)) throw new Error(`missing packaged executable: ${executable}`);
-  return launchPackagedSmoke(executable, { cwd: ROOT });
+  return launchPackagedSmoke(executable);
 }
 
 async function main() {

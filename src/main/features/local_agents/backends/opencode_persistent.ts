@@ -255,6 +255,7 @@ class OpencodeWindow implements PersistentWindow {
   /** POST /session/:id/message, suspended to terminal state; the
    *  SSE feed streams into `turn` while we wait. */
   private postMessage(opts: PersistentSendOpts, turn: TurnState): Promise<any> {
+    opts.beforeDispatch?.();
     return new Promise<any>((resolve, reject) => {
       const data = JSON.stringify({ parts: [{ type: 'text', text: opts.prompt }] });
       const req = http.request(

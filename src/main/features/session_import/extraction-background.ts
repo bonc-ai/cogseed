@@ -5,9 +5,7 @@
 // of seconds). B+ flips it: materialize returns instantly with a placeholder
 // seed ("正在提炼"), and extraction runs in the background. When it finishes
 // the seed message is rewritten in place with the real brief, the continuation
-// snapshot is built from the real summary, cognitions are routed to Recall,
-// and the renderer is notified (via the `sessionImport.events` stream) so the
-// open conversation can swap "extracting" for the real carry details.
+// snapshot is built from the real summary, cognitions are routed to Recall.
 //
 // State is persisted under <uid>/local/session_import/extractions.json so a
 // reloaded renderer can still show the right phase, and a second import of
@@ -16,8 +14,8 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 
+import { stateFile, readState, getExtractionState, type ExtractionState } from './extraction-state';
 import { createLogger } from '../../logger';
-import { userLocalRoot } from '../../paths';
 import { conversationMessageFile } from '../../util/project-layout';
 import { nowIso, rewriteJsonlLine } from '../../storage';
 import { extractSession, type ExtractionResult } from './extractor';
@@ -27,17 +25,6 @@ import type { NormalizedTranscript } from './transcript-normalize';
 import type { GroupMessage } from '../group_chat/visibility';
 
 const log = createLogger('session-import:extraction-bg');
-
-export type ExtractionPhase = 'pending' | 'done' | 'failed';
-
-export interface ExtractionState {
-  status: ExtractionPhase;
-  startedAt: string;
-  finishedAt?: string;
-  reason?: string;
-  cognitions?: { personal: number; rule: number; template: number; skill_method: number };
-  degraded?: boolean;
-}
 
 export interface ExtractionEvent {
   type: 'extraction_done' | 'extraction_failed';
@@ -78,31 +65,11 @@ export interface BackgroundExtractionInput {
   prepare?: () => Promise<PreparedExtraction>;
 }
 
-function stateFile(userId: string): string {
-  return path.join(userLocalRoot(userId), 'session_import', 'extractions.json');
-}
-
-async function readState(userId: string): Promise<Record<string, ExtractionState>> {
-  try {
-    const raw = await fs.readFile(stateFile(userId), 'utf8');
-    const parsed = JSON.parse(raw) as Record<string, ExtractionState>;
-    return parsed && typeof parsed === 'object' ? parsed : {};
-  } catch {
-    return {};
-  }
-}
-
 async function writeState(userId: string, next: Record<string, ExtractionState>): Promise<void> {
   await fs.mkdir(path.dirname(stateFile(userId)), { recursive: true });
   await fs.writeFile(stateFile(userId), `${JSON.stringify(next, null, 2)}\n`, 'utf8');
 }
 
-export async function getExtractionState(userId: string, cid: string): Promise<ExtractionState | null> {
-  const all = await readState(userId);
-  return all[cid] || null;
-}
-
-// ── Event bus: renderer stream (`sessionImport.events`) subscribes here. ──
 type ExtractionListener = (ev: ExtractionEvent) => void;
 const listeners = new Set<ExtractionListener>();
 
@@ -121,11 +88,6 @@ function emit(ev: ExtractionEvent): void {
       log.warn('extraction event listener threw', { error: String(err) });
     }
   }
-}
-
-/** Whether a conversation is still waiting for its background extraction. */
-export function isExtractionPending(state: ExtractionState | null | undefined): boolean {
-  return !!state && state.status === 'pending';
 }
 
 /**

@@ -3,12 +3,8 @@ export type {
   SkillSummary,
   SkillFrontmatter,
   EvolutionConfig,
-  MetacognitionConfig,
 } from "./types.js";
 
 export { SkillStore, parseFrontmatter, serializeFrontmatter } from "./skill-store.js";
 export { createSkillManageTool } from "./skill-tools.js";
-export {
-  detectUserCorrection,
-  buildReviewPrompt,
-} from "./metacognition.js";
+export { detectUserCorrection } from "./user-correction.js";

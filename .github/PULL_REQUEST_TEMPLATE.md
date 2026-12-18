@@ -18,3 +18,11 @@ Fixes #(issue)
 - [ ] `npm test` passes
 - [ ] Tests added/updated for the change
 - [ ] Signed off with `git commit -s` (DCO)
+
+## Local changed gate
+
+- Command `npm run gate:changed`
+- HEAD / develop merge-base
+- Receipt status, passed / failed / skipped counts, local log reference
+- Exceptions and expiry, if any, from `docs/local-gate-baseline.json`
+- Separate desktop results and outstanding CI checks

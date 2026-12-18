@@ -2,9 +2,15 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { UID, seedKstarFormation, formationInput } from '../../../helpers/kstar-formation-fixture';
+import { UID, seedKstarFormation as seedFormation, formationInput } from '../../../helpers/kstar-formation-fixture';
+const seedKstarFormation = (options?: Parameters<typeof seedFormation>[0]) => seedFormation({ ...options, formalGroupSource: true });
 let root: string;
-beforeEach(() => { vi.resetModules(); root = fs.mkdtempSync(path.join(os.tmpdir(), 'formation-consumer-')); vi.stubEnv('COGSEED_WORKSPACE_ROOT', root); });
+beforeEach(async () => {
+  vi.resetModules();
+  root = fs.mkdtempSync(path.join(os.tmpdir(), 'formation-consumer-'));
+  vi.stubEnv('COGSEED_WORKSPACE_ROOT', root);
+  (await import('../../../../src/main/features/users')).initActiveUser({ defaultLocalId: UID });
+});
 afterEach(async () => { await (await import('../../../helpers/drain-main-runtime')).drainMainRuntimeForTest(UID); vi.restoreAllMocks(); vi.unstubAllEnvs(); fs.rmSync(root, { recursive: true, force: true }); });
 const sourceApi = () => import('../../../../src/main/features/recall/kstar-formation-provenance');
 const consumer = () => import('../../../../src/main/features/kstar/formation-consumer');
@@ -52,7 +58,7 @@ it.each(['edited source', 'deleted source', 'foreign episode', 'scope mismatch']
 async function hostFixture(options: { grant?: boolean; native?: boolean } = {}) {
   const f = await seedKstarFormation({ grant: options.grant });
   const tasks = await import('../../../../src/main/features/cogseed_backend/task-store');
-  const created = await tasks.createCogSeedTask(UID, { requestId: 'req-consumer', conversationId: f.conversation.conversation_id, task: 'Synthetic report', executionRoute: 'joint-v1' });
+  const created = await tasks.createCogSeedTask(UID, { requestId: 'req-consumer', conversationId: f.conversation.conversation_id, task: 'Synthetic report', executionRoute: 'joint-v1', executionKind: 'cogseed-native', agentId: f.conversation.personal_bot_agent_id });
   const host = await tasks.updateCogSeedTask(UID, created.task.taskId, row => ({ ...row, kstarTaskId: f.task.id, kstarRequirementId: f.requirement.id, kstarProjectionId: f.episode.projectionId }));
   const execution = await import('../../../../src/main/features/kstar/execution-instance-service');
   const instance = await execution.startOrdinaryInstance(UID, { taskId: host.taskId, requestId: host.requestId, runtimeSessionId: host.runtimeSessionId, route: 'joint-v1',
@@ -74,6 +80,7 @@ async function hostFixture(options: { grant?: boolean; native?: boolean } = {}) 
 
 it('reconciles intake before episode, review, card and actual receipt, without another reservation after restart/midnight', async () => {
   const f = await hostFixture();
+  f.req.context = [{ type: 'text', label: 'Formal Agent execution context', content: 'Review project results.' }];
   const deps = (await import('../../../../src/main/features/kstar/formation-receiver')).createProductionFormationDeps(UID);
   const auth = await (await import('../../../../src/main/features/kstar/authorization-adapter')).readCurrentAuthorization(UID, { ...deps.authorizationDeps, source: 'kstar_formation', kstarSourceAdmitted: () => true });
   expect((await f.formation.submitFormationDraft(UID, { referenceId: f.ref.referenceId, authorization: auth }, deps)).status).toBe('draft');
@@ -85,19 +92,23 @@ it('reconciles intake before episode, review, card and actual receipt, without a
   expect(await c.reconcileFormationReference(UID, f.ref.referenceId)).toMatchObject({ status: 'pending', reason: 'episode_pending' });
   const closure = await import('../../../../src/main/features/kstar/task-closure');
   const closed = await closure.captureRuntimeKstarClosure({ userId: UID, runId: f.runId, request: f.req, events: [f.terminal], inferReview: async () => { throw new Error('no model'); } });
+  expect(closed.episode.k.contextRefs).toEqual(['context-0']);
   expect(closed.episode).toMatchObject({ taskId: f.task.id, requirementId: f.requirement.id, projectionId: f.episode.projectionId, taskRunId: f.runId });
   expect((await f.tasks.readCogSeedTask(UID, f.host.taskId))?.runtimeRunId).toBe(f.runId);
   const reqs = await import('../../../../src/main/features/kstar/requirement-store');
   expect((await reqs.readKstarRequirement(UID, f.requirement.id))!.episodeIds).toContain(closed.episode.id);
   expect(await c.reconcileFormationReference(UID, f.ref.referenceId)).toMatchObject({ status: 'held', reason: 'review_unusable' });
   const reviews = await import('../../../../src/main/features/kstar/review-service');
-  const review = await reviews.saveKstarReviewRecord(UID, { ...f.review, id: `ksr-${closed.episode.id}`, episodeId: closed.episode.id, evidenceRefs: [f.source] });
+  const review = await reviews.saveKstarReviewRecord(UID, { ...f.review, id: `ksr-${closed.episode.id}`, episodeId: closed.episode.id, evidenceRefs: closed.episode.evidenceRefs });
   const cards = await import('../../../../src/main/features/kstar/evolution-card');
   const card = (await cards.notifyRequirementSettled(UID, f.requirement.id, 'review_confirmed'))!;
   const pending = await c.reconcileFormationReference(UID, f.ref.referenceId);
   expect(pending).toMatchObject({ status: 'pending', reason: 'candidate_receipt_pending' });
   const currentReq = (await reqs.readKstarRequirement(UID, f.requirement.id))!;
   const input = await formationInput({ ...f, requirement: currentReq, card, episode: closed.episode, review });
+  for (const refs of [input.sourceRefs, input.evidenceRefs]) {
+    expect(refs).not.toContainEqual(expect.objectContaining({ id: 'context-0' }));
+  }
   const saved = await submit(input);
   expect(input.captureKey).not.toBe(priorInput.captureKey);
   expect(saved.id).toBe(prior.id);
@@ -108,10 +119,49 @@ it('reconciles intake before episode, review, card and actual receipt, without a
   const before = JSON.stringify(await receiver.readProductionFormationDrafts(UID));
   const hash = (await submission()).formationReferenceHash(f.ref);
   vi.useFakeTimers({ toFake: ['Date'] }); vi.setSystemTime(new Date('2026-11-14T00:01:00Z'));
-  try { vi.resetModules(); expect(await (await consumer()).reconcileFormationReference(UID, f.ref.referenceId)).toMatchObject({ status: 'linked', candidateId: saved.id }); }
+  try {
+    vi.resetModules();
+    (await import('../../../../src/main/features/users')).initActiveUser({ defaultLocalId: UID });
+    expect(await (await consumer()).reconcileFormationReference(UID, f.ref.referenceId)).toMatchObject({ status: 'linked', candidateId: saved.id }); }
   finally { vi.useRealTimers(); }
   expect(JSON.stringify(await receiver.readProductionFormationDrafts(UID))).toBe(before);
   expect((await submission()).formationReferenceHash((await f.formation.loadFormationReference(UID, f.ref.referenceId) as any).value.reference)).toBe(hash);
+});
+
+it('refuses a native context slot outside the verified episode or carrying extra source metadata', async () => {
+  const f = await acceptedConsumerFixture();
+  const { episode } = await (await import('../../../../src/main/features/kstar/task-closure')).captureRuntimeKstarClosure({
+    userId: UID, runId: f.runId, request: { ...f.req, context: [{ type: 'text', content: 'Review results.' }] },
+    events: [f.terminal], inferReview: async () => { throw new Error('no model'); },
+  });
+  const reviews = await import('../../../../src/main/features/kstar/review-service');
+  const review = await reviews.saveKstarReviewRecord(UID, { ...f.review, id: `ksr-${episode.id}`, episodeId: episode.id, evidenceRefs: [f.source] });
+  const card = (await (await import('../../../../src/main/features/kstar/evolution-card')).notifyRequirementSettled(UID, f.requirement.id, 'review_confirmed'))!;
+  const api = await sourceApi();
+  const capture = () => api.captureKstarFormationSource(UID, { cardId: card.id, episodeId: episode.id, reviewId: review.id,
+    target: 'ontology', expectedAttempt: 1, expectedFingerprint: card.fingerprint });
+  await expect(capture()).resolves.toHaveProperty('provenance.sourceOrigin');
+  const episodes = await import('../../../../src/main/features/kstar/episode-store');
+  const slot = episode.evidenceRefs.find(ref => ref.kind === 'context')!;
+  for (const changed of [{ ...slot, id: 'context-1' }, { ...slot, sourceVersion: 'stale' }]) {
+    await episodes.replaceKstarJsonRecord(UID, 'episodes', { ...episode, evidenceRefs: episode.evidenceRefs.map(ref => ref === slot ? changed : ref) });
+    await expect(capture()).rejects.toThrow(/source evidence unavailable/);
+  }
+  await episodes.replaceKstarJsonRecord(UID, 'episodes', episode);
+  for (const evidenceRefs of [
+    [slot],
+    [...episode.evidenceRefs, f.source],
+    [...episode.evidenceRefs].reverse(),
+    episode.evidenceRefs.map(ref => ref === slot ? { ...ref, excerpt: 'Edited after the run' } : ref),
+  ]) {
+    await reviews.saveKstarReviewRecord(UID, { ...review, evidenceRefs });
+    await expect(capture()).rejects.toThrow(/source evidence unavailable/);
+  }
+  await reviews.saveKstarReviewRecord(UID, review);
+  const store = await import('../../../../src/main/features/recall/store');
+  // The native host froze the projection in its original source revision.
+  await store.updateRecallJsonRecord(UID, 'projections', episode.projectionId!, row => ({ ...row!, sourceRefs: episode.evidenceRefs }));
+  await expect(capture()).rejects.toThrow('task_review_native_origin_scope_mismatch');
 });
 
 it.each(['missing native', 'foreign meta', 'foreign event', 'stale origin', 'continuation'])('keeps %s held/pending without borrowing local identity', async kind => {
@@ -163,7 +213,7 @@ it('links the actual suppressed tombstone receipt without reviving its candidate
 
 it('binds two backend runs sharing a requirement independently of the latest reverse host pointer', async () => {
   const f = await hostFixture();
-  const created = await f.tasks.createCogSeedTask(UID, { requestId: 'req-consumer-second', conversationId: f.conversation.conversation_id, task: 'Synthetic second report', executionRoute: 'joint-v1' });
+  const created = await f.tasks.createCogSeedTask(UID, { requestId: 'req-consumer-second', conversationId: f.conversation.conversation_id, task: 'Synthetic second report', executionRoute: 'joint-v1', executionKind: 'cogseed-native', agentId: f.conversation.personal_bot_agent_id });
   let second = await f.tasks.updateCogSeedTask(UID, created.task.taskId, row => ({ ...row, kstarTaskId: f.task.id,
     kstarRequirementId: f.requirement.id, kstarProjectionId: f.episode.projectionId }));
   const origin = await (await import('../../../../src/main/features/kstar/host-execution-origin')).resolveHostExecutionOrigin(UID, second);
@@ -256,7 +306,7 @@ async function publishNativeEvidence(f: Awaited<ReturnType<typeof hostFixture>>)
   await native.appendRuntimeRunEvent(UID, f.runId, f.terminal);
 }
 
-it.each(['repair', 'closure'] as const)('SPEC-r1 keeps owning membership durable when the %s outer append crashes after the episode persisted', async mode => {
+it.each(['repair', 'closure'] as const)('SPEC-r1 retries owning membership after %s episode persisted then append crashed', async mode => {
   const f = await acceptedConsumerFixture(mode === 'closure');
   const closure = await import('../../../../src/main/features/kstar/task-closure');
   const input = { userId: UID, runId: f.runId, request: f.req, events: [f.terminal], createdAt: f.card.createdAt,
@@ -264,14 +314,15 @@ it.each(['repair', 'closure'] as const)('SPEC-r1 keeps owning membership durable
   if (mode === 'repair') { await closure.captureRuntimeKstarClosure(input); await publishNativeEvidence(f); }
   const episodes = await import('../../../../src/main/features/kstar/episode-store');
   const requirements = await import('../../../../src/main/features/kstar/requirement-store');
+  if (mode === 'closure') {
+    vi.spyOn(requirements, 'appendKstarEpisodeMembership').mockRejectedValueOnce(new Error('injected early membership write failure'));
+  }
   const originalAppend = requirements.appendNativeKstarEpisodeMembership;
   let injected = false;
   const fault = vi.spyOn(requirements, 'appendNativeKstarEpisodeMembership').mockImplementationOnce(async (_uid, id) => {
     expect(await episodes.readKstarEpisode(UID, id)).toMatchObject({ taskId: f.task.id, requirementId: f.requirement.id,
       projectionId: f.episode.projectionId, taskRunId: f.runId });
-    const durableMembership = (await requirements.readKstarRequirement(UID, f.requirement.id))!.episodeIds;
-    if (mode === 'closure') expect(durableMembership).toContain(id);
-    else expect(durableMembership).not.toContain(id);
+    expect((await requirements.readKstarRequirement(UID, f.requirement.id))!.episodeIds).not.toContain(id);
     injected = true;
     throw new Error('injected crash after episode persist before membership');
   });
@@ -341,7 +392,7 @@ it.each(['newer facts', 'foreign partial association'] as const)('SPEC-r1 preser
 // must not read unrelated ledgers/references; only explicit recovery scans them.
 async function secondAcceptedRun(f: Awaited<ReturnType<typeof acceptedConsumerFixture>>) {
   const created = await f.tasks.createCogSeedTask(UID, { requestId: 'req-quality-second', conversationId: f.conversation.conversation_id,
-    task: 'Synthetic second report', executionRoute: 'joint-v1' });
+    task: 'Synthetic second report', executionRoute: 'joint-v1', executionKind: 'cogseed-native', agentId: f.conversation.personal_bot_agent_id });
   const host = await f.tasks.updateCogSeedTask(UID, created.task.taskId, row => ({ ...row, kstarTaskId: f.task.id,
     kstarRequirementId: f.requirement.id, kstarProjectionId: f.episode.projectionId }));
   const instance = await (await import('../../../../src/main/features/kstar/execution-instance-service')).startOrdinaryInstance(UID, {
@@ -428,9 +479,6 @@ it('QUALITY-r1 candidate callback recovers the requested older run merged receip
   const merged = await submit(input); fault.mockRestore();
   expect(merged.id).toBe(prior.id); expect(merged.kstarProvenance!.episodeIds).toEqual([f.episode.id]);
   expect((await (await submission()).readFormationSubmission(UID, f.ref.referenceId))!.consumer!.status).toBe('pending');
-  const candidate = await candidateApi();
-  const { recallJsonRecordPath } = await import('../../../../src/main/features/recall/paths');
-  fs.unlinkSync(recallJsonRecordPath(UID, 'capture-candidate-receipts', candidate.candidateIdForCaptureKey(input.captureKey!)));
   expect((await cards.readEvolutionCard(UID, card.id))!.targets).toEqual([]);
   const secondBefore = JSON.stringify(await (await submission()).readFormationSubmission(UID, g.ref.referenceId));
   const quotaBefore = JSON.stringify(await (await import('../../../../src/main/features/kstar/formation-receiver')).readProductionFormationDrafts(UID));
@@ -470,4 +518,60 @@ it('QUALITY-r1 explicit history recovery still discovers accepted references bef
   expect((await (await submission()).readFormationSubmission(UID, f.ref.referenceId))!.consumer).toMatchObject({ runtimeRunId: f.runId,
     reason: 'review_unusable' });
   expect((await (await import('../../../../src/main/features/kstar/requirement-store')).readKstarRequirement(UID, f.requirement.id))!.episodeIds).toContain(`kse-${f.runId}`);
+});
+
+it('keeps one readable task→episode→review→reference→draft→candidate chain across duplicate closure events', async () => {
+  const f = await hostFixture();
+  const receiver = await import('../../../../src/main/features/kstar/formation-receiver');
+  const deps = receiver.createProductionFormationDeps(UID);
+  const auth = await (await import('../../../../src/main/features/kstar/authorization-adapter')).readCurrentAuthorization(UID,
+    { ...deps.authorizationDeps, source: 'kstar_formation', kstarSourceAdmitted: () => true });
+  expect((await f.formation.submitFormationDraft(UID, { referenceId: f.ref.referenceId, authorization: auth }, deps)).status).toBe('draft');
+  const closed = await closeConsumerRun(f);
+  const cards = await import('../../../../src/main/features/kstar/evolution-card');
+  const card = (await cards.notifyRequirementSettled(UID, f.requirement.id, 'review_confirmed'))!;
+  const requirements = await import('../../../../src/main/features/kstar/requirement-store');
+  const requirement = (await requirements.readKstarRequirement(UID, f.requirement.id))!;
+  const input = await formationInput({ ...f, requirement, card, episode: closed.episode, review: closed.review });
+  const candidate = await submit(input);
+  const draftRows = await receiver.readProductionFormationDrafts(UID);
+  const state = (await (await submission()).readFormationSubmission(UID, f.ref.referenceId))!;
+  expect(draftRows).toHaveLength(1);
+  expect(draftRows[0]).toMatchObject({
+    referenceId: f.ref.referenceId,
+    instanceId: f.instance.instanceId,
+    receipt: { referenceId: f.ref.referenceId, draftId: expect.any(String) },
+  });
+  expect(state).toMatchObject({
+    phase: 'accepted',
+    draftId: draftRows[0].receipt.draftId,
+    consumer: {
+      status: 'linked', reason: 'candidate_receipt_verified',
+      runtimeRunId: f.runId, episodeId: closed.episode.id,
+      cardId: card.id, reviewId: closed.review.id, candidateId: candidate.id,
+    },
+  });
+  expect(closed.episode).toMatchObject({
+    id: `kse-${f.runId}`, taskId: f.task.id,
+    requirementId: f.requirement.id, taskRunId: f.runId,
+  });
+  expect(closed.review).toMatchObject({ id: `ksr-${closed.episode.id}`, episodeId: closed.episode.id });
+  expect(requirement.episodeIds).toContain(closed.episode.id);
+
+  const { kstarRecordPath } = await import('../../../../src/main/features/kstar/paths');
+  const episodeFile = kstarRecordPath(UID, 'episodes', closed.episode.id);
+  const reviewFile = kstarRecordPath(UID, 'reviews', closed.review.id);
+  const episodeBefore = fs.readFileSync(episodeFile);
+  const reviewBefore = fs.readFileSync(reviewFile);
+  const draftBefore = JSON.stringify(draftRows);
+  const closure = await import('../../../../src/main/features/kstar/task-closure');
+  const run = { userId: UID, runId: f.runId, request: f.req, events: [f.terminal],
+    createdAt: f.card.createdAt, inferReview: async () => { throw new Error('no model'); } };
+  await closure.captureRuntimeKstarClosure(run);
+  await closure.captureRuntimeKstarClosure(run);
+  expect(fs.readFileSync(episodeFile)).toEqual(episodeBefore);
+  expect(fs.readFileSync(reviewFile)).toEqual(reviewBefore);
+  expect(JSON.stringify(await receiver.readProductionFormationDrafts(UID))).toBe(draftBefore);
+  const after = (await (await submission()).readFormationSubmission(UID, f.ref.referenceId))!;
+  expect(after.consumer).toMatchObject({ status: 'linked', candidateId: candidate.id, episodeId: closed.episode.id });
 });

@@ -478,15 +478,26 @@ function loadFormReplay() {
   `, {});
 }
 
+const draftStateSource = fs.readFileSync(
+  path.join(__dirname, '../../src/renderer/modules/composer-draft-state.js'), 'utf8',
+);
+
+// Load the real draft ownership and fingerprint helpers with the same scope
+// as the pending snapshots. Only the surrounding UI is simulated.
 function loadPendingDraftRecovery() {
   const functions = [
-    '_clonePendingSubmitDraft',
-    '_holdPendingSubmitDraft',
-    '_isExplicitSubmitAcceptance',
-    '_restorePendingSubmitDraft',
-    '_settlePendingSubmitDraft',
+    '_recipientDraftPick', '_capturePendingDraftFences', '_flushAcceptedComposerRoster',
+    '_submitDraftKey', '_submitCanonical', '_submitPayloadFingerprint',
+    '_clonePendingSubmitDraft', '_holdPendingSubmitDraft', '_armPendingSubmitDraft',
+    '_isExplicitSubmitAcceptance', '_restorePendingSubmitDraft', '_settlePendingSubmitDraft',
+    '_newSubmitRequestId', '_submitRequestIdFor',
   ].map(extractFunction).join('\n\n');
   return vm.runInNewContext(`
+    let _submitDraftAccount = null;
+    let _recipientDraftAccount = null;
+    const _recipientDraftPicks = new Map();
+    const _deferredComposerRosterByCid = new Map();
+    const _submitIntentByCid = new Map();
     const _pendingSubmitDraftByCid = new Map();
     const _pendingSubmitDraftById = new Map();
     const input = { value: 'visible B draft' };
@@ -509,9 +520,16 @@ function loadPendingDraftRecovery() {
     function autoGrow() {}
     function _renderQuotePreview() {}
     function syncChatRichComposerFromTextarea() {}
+    document.addEventListener = window.addEventListener = () => {};
+    function _evaluateAutoRecipient() {}
+    ${draftStateSource}
     ${functions}
     ({
+      next: _newSubmitRequestId,
+      stable: _submitRequestIdFor,
       hold: _holdPendingSubmitDraft,
+      arm: _armPendingSubmitDraft,
+      edited: () => window.composerDraftState.changed('conversation'),
       settle: _settlePendingSubmitDraft,
       input,
       quotes: (cid = 'conv-draft') => _quotesByCid.get(cid),
@@ -519,32 +537,8 @@ function loadPendingDraftRecovery() {
       composer: () => composer,
       mentions: () => mentions,
       taskRefRenders: () => taskRefRenders,
-      pending: (cid = 'conv-draft') => _pendingSubmitDraftByCid.get(cid),
+      pending: (cid = 'conv-draft') => _pendingSubmitDraftByCid.get(_submitDraftKey(cid)),
       setCurrentCid: (cid) => { currentCid = cid; },
-    });
-  `, {});
-}
-
-function loadSubmitIntentHarness() {
-  const functions = [
-    '_clonePendingSubmitDraft',
-    '_holdPendingSubmitDraft',
-    '_isExplicitSubmitAcceptance',
-    '_settlePendingSubmitDraft',
-    '_newSubmitRequestId',
-    '_submitRequestIdFor',
-  ].map(extractFunction).join('\n\n');
-  return vm.runInNewContext(`
-    const _submitIntentByCid = new Map();
-    const _pendingSubmitDraftByCid = new Map();
-    const _pendingSubmitDraftById = new Map();
-    function _restorePendingSubmitDraft() {}
-    ${functions}
-    ({
-      next: (cid, text) => _newSubmitRequestId(cid, text),
-      stable: (cid, text) => _submitRequestIdFor(cid, text),
-      hold: (cid, id, draft, text) => _holdPendingSubmitDraft(cid, id, draft, text),
-      settle: (cid, id, result) => _settlePendingSubmitDraft(cid, id, result),
     });
   `, {});
 }
@@ -563,6 +557,16 @@ function loadRecipientRoutingFields() {
 }
 
 describe('正文点名标记（FR-004/FR-005）', () => {
+  it.each(['  ', ' \t', ' \n'])('keeps chooser identity when the user extends its separator to %j', (gap) => {
+    const c = loadEditor([{ id: 'cli-codex', name: 'Codex', start: 0, end: 7, text: '@Codex ' }]);
+    const editor = c.render('@Codex 核对');
+    const chip = chipsOf(editor)[0];
+    const separator = editor.childNodes[editor.childNodes.indexOf(chip) + 1];
+    separator.nodeValue = separator.nodeValue.replace(/^ /, gap);
+    expect(c.serialize(editor)).toBe('@Codex' + gap + '核对');
+    expect(c.ingest(editor).map((token: any) => token.id)).toEqual(['cli-codex']);
+  });
+
   it('已注册 Agent 名渲染成绑定身份的不可编辑 chip，值无损往返', () => {
     const value = '@Codex 解释这段代码';
     const c = loadEditor([{ id: 'cli-codex', name: 'Codex', start: 0, end: 7, text: '@Codex ' }]);
@@ -761,6 +765,23 @@ describe('正文点名标记（FR-004/FR-005）', () => {
     expect(c.members.getMembers('conversation')).toEqual([]);
   });
 
+  it('restores the original authorized atom on Undo after extending its whitespace', () => {
+    const c = loadMentionUndoHarness();
+    const chip = c.firstChip();
+    const gap = c.editor.childNodes[c.editor.childNodes.indexOf(chip) + 1];
+    gap.nodeValue = ' ' + gap.nodeValue;
+    c.editor.emitInput('insertText');
+    expect(c.members.mentionIdsForTarget('conversation', c.textarea.value)).toEqual(['cli-codex']);
+    chip.parentNode.removeChild(chip);
+    c.editor.emitInput('deleteContentBackward');
+    expect(c.members.getMembers('conversation')).toEqual([]);
+    c.insertAtStart(chip);
+    c.editor.emitInput('historyUndo');
+    expect(c.textarea.value).toBe('@Codex  task');
+    expect(c.members.mentionIdsForTarget('conversation', c.textarea.value)).toEqual(['cli-codex']);
+    expect(c.members.getMembers('conversation').map((member: any) => member.id)).toEqual(['cli-codex']);
+  });
+
   it.each(['Backspace', 'Delete'])('%s 让 contenteditable 原生整块删除点名并进入 undo/redo 历史', (key) => {
     const c = loadMentionUndoHarness();
     const deletion = c.dispatchDeleteKey(key);
@@ -863,6 +884,7 @@ describe('提交接受前的完整草稿', () => {
     };
     recovery.hold(cid, 'req-stable-optimistic', draft);
     recovery.setCurrentCid(cid);
+    recovery.arm(cid, 'req-stable-optimistic');
     recovery.settle(cid, 'req-stable-optimistic', {
       started: true,
       errored: true,
@@ -935,8 +957,19 @@ describe('提交接受前的完整草稿', () => {
     expect(recovery.attachments('conv-a')).toBeUndefined();
   });
 
+  it('does not overwrite a newer edit when an earlier rejection arrives', () => {
+    const draft = loadPendingDraftRecovery();
+    draft.hold('conv-draft', 'earlier', { text: 'previous' });
+    draft.arm('conv-draft', 'earlier');
+    draft.input.value = 'new draft';
+    draft.edited();
+    draft.settle('conv-draft', 'earlier', { accepted: false });
+    expect(draft.input.value).toBe('new draft');
+    expect(draft.pending().id).toBe('earlier');
+  });
+
   it('allocates a distinct submit id for each queued duplicate intent', () => {
-    const intents = loadSubmitIntentHarness();
+    const intents = loadPendingDraftRecovery();
     const first = intents.stable('conv-queue', 'same text');
     const queued = intents.next('conv-queue', 'same text');
     expect(queued).not.toBe(first);
@@ -944,7 +977,7 @@ describe('提交接受前的完整草稿', () => {
   });
 
   it('reuses the restored submit id when a queued duplicate overwrote the current intent', () => {
-    const intents = loadSubmitIntentHarness();
+    const intents = loadPendingDraftRecovery();
     const active = intents.stable('conv-queue', 'same text');
     intents.hold('conv-queue', active, { text: 'same text' }, 'same text');
     const queued = intents.next('conv-queue', 'same text');

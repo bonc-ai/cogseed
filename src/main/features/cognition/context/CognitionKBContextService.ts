@@ -6,7 +6,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createLogger } from '../../../logger';
 import { askMaterials } from '../../../model/core-agent/ask-materials';
-import { runOntologyTaskQuery } from '../ontology/task-query';
+import { runOntologyTaskQuery } from '../ontology-md/task-query';
 import { analyzeMathQuery } from '../../kb_agent/math/query-understanding';
 import { readMathOntology } from '../../kb_agent/math/ontology-provider';
 import {

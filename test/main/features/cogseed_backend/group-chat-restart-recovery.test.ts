@@ -88,11 +88,48 @@ describe('Group Chat runs orphaned by an app restart', () => {
     const ipc = await import('../../../../src/main/features/cogseed_backend/ipc-service');
     const { taskId } = await orphanedGroupChatRun('req-restart-exit-2');
 
-    const delegated: string[] = [];
-    const svc = service(ipc, { abortGroupChat: async (_userId: string, cid: string) => { delegated.push(cid); } });
+    const delegated: Array<{ cid: string; runId: string }> = [];
+    const svc = service(ipc, {
+      abortGroupChat: async (_userId: string, cid: string, runId: string) => { delegated.push({ cid, runId }); },
+    });
     await svc.action(USER, { taskId, action: 'abort' });
 
-    expect(delegated).toEqual([CID]);
+    expect(delegated).toEqual([{ cid: CID, runId: 'gcrun-req-restart-exit-2' }]);
+  });
+
+  it('stops only the selected persisted run in the same conversation', async () => {
+    const ipc = await import('../../../../src/main/features/cogseed_backend/ipc-service');
+    const tasks = await import('../../../../src/main/features/cogseed_backend/task-store');
+    const users = await import('../../../../src/main/features/users');
+    const runs = await import('../../../../src/main/features/group_chat/run_store');
+    users.activateUser(USER);
+    const chats = await import('../../../../src/main/features/chats');
+    const { conversation_id: cid } = await chats.createConversation(USER, { title: 'Two isolated runs' });
+    async function createRunAndTask(runId: string) {
+      await runs.createRun({ uid: USER, cid, runId, submittedText: runId, memberAgentIds: [], mentionAgentIds: [] });
+      const { task } = await tasks.createCogSeedTask(USER, {
+        requestId: `req-${runId}`, task: runId, conversationId: cid, executionKind: 'group-chat',
+        groupChatRunId: runId,
+      });
+      return task.taskId;
+    }
+    const originalRun = 'run-dashboard-original';
+    const latestRun = 'run-dashboard-latest';
+    const originalTask = await createRunAndTask(originalRun);
+    const latestTask = await createRunAndTask(latestRun);
+    const latestBefore = await runs.readRun(USER, cid, latestRun);
+    expect(latestBefore?.status).toBe('running');
+    const originalAction = { taskId: originalTask, action: 'abort' };
+    const svc = ipc.createCogSeedIpcService();
+
+    const result = await svc.action(USER, originalAction);
+    const stoppedRun = await runs.readRun(USER, cid, originalRun);
+    expect(stoppedRun?.status).toBe('stopped');
+    expect(result.task.status).toBe('cancelled');
+    await svc.action(USER, originalAction);
+    expect(await runs.readRun(USER, cid, originalRun)).toEqual(stoppedRun);
+    expect(await runs.readRun(USER, cid, latestRun)).toEqual(latestBefore);
+    expect((await tasks.readCogSeedTask(USER, latestTask))?.status).toBe('created');
   });
 
   it('leaves a live Group Chat run for Group Chat to terminate instead of forcing it cancelled', async () => {

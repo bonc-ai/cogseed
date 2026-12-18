@@ -1,6 +1,6 @@
 // ─── Shared markdown viewer/editor ───
 // Single implementation behind both knowledge-base file editing (contexts.js)
-// and chat-side scratch / generated-md editing (chat-md-drawer.js). Two body
+// and the file viewer (chat-file-viewer.js). Two body
 // modes — `view` (renderMarkdown + clickable task lists) and `edit` (textarea
 // + markdown toolbar + preview toggle) — and a `source.kind` dispatch table
 // for read / write / delete that lets each host plug its own backend in

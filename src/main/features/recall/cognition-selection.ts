@@ -143,6 +143,8 @@ export interface SelectedCognition {
     title: string;
     statement: string;
     scope: string;
+    /** 归属空间（只读快照）：绑定该空间时随提示注入标注，跨空间时模型可见。 */
+    affiliationSpaceId?: string;
   };
   /** 原样携带，交给模型自限并展示给用户。**本模块不判定它们。** */
   applicableWhen?: string[];
@@ -256,10 +258,12 @@ export function classifyInheritedAsset(
   });
   for (const reason of runtime.reasons) {
     if (reason === 'status_not_active') reasons.push(STATUS_REASON[asset.status]);
-    else if (reason === 'maturity_below_default_use') reasons.push('use_policy_never');
+    else if (reason === 'maturity_below_default_use' || reason === 'owner_only') reasons.push('use_policy_never');
   }
 
-  if (runtime.defaultUsePolicy === 'never' && !reasons.includes('use_policy_never')) reasons.push('use_policy_never');
+  if ((runtime.usePolicy === 'never' || runtime.defaultUsePolicy === 'never') && !reasons.includes('use_policy_never')) {
+    reasons.push('use_policy_never');
+  }
 
   // 内容完整性：出生时冻结的是哪一版、哪一份内容，现在还对不对得上。
   if (ref.version !== asset.version) reasons.push('version_changed');
@@ -290,6 +294,7 @@ function toSelected(
       title: asset.title,
       statement: asset.statement,
       scope: asset.scope,
+      ...(asset.affiliationSpaceId ? { affiliationSpaceId: asset.affiliationSpaceId } : {}),
     },
     ...(asset.applicableWhen ? { applicableWhen: asset.applicableWhen } : {}),
     ...(asset.forbiddenWhen ? { forbiddenWhen: asset.forbiddenWhen } : {}),

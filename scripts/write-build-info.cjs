@@ -109,6 +109,13 @@ function main(argv = process.argv, env = process.env, root = path.resolve(__dirn
     commit: git(root, ['rev-parse', 'HEAD']),
     dirty: git(root, ['status', '--porcelain']).length > 0,
     builtAt: new Date().toISOString(),
+    // What this build is about to ship, recorded from the tree itself rather than
+    // from a manual flag: the runtime refuses to call a missing scanner "by
+    // design" without this declaration, so forgetting it would silently turn a
+    // stripped build into one that cannot install anything.
+    guardrailScanner: fs.existsSync(path.join(root, 'resources', 'guardrail', 'skill-sentry'))
+      ? 'bundled'
+      : 'absent',
   };
   if (decision.value) info.hubApiBase = decision.value;
   const outFile = argValue('out', argv) || path.join(root, '.build', 'build-info.json');

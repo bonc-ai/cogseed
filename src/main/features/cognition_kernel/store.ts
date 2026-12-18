@@ -17,9 +17,6 @@
 import * as fs from 'node:fs';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
-import { applyOntologyCommand, type OntologyCommandOutcome, type OntologyCommandSourceOverride } from '../cognition/ontology/commands';
-import { emptyOntologyDocument, OntologyError, validateOntologyDocument } from '../cognition/ontology/model';
-import type { CognitionEditDecision } from '../cognition/edit-decision';
 import * as path from 'node:path';
 import { fileEditLock } from '../../util/locks';
 import { corruptRecordFor, readTextGuarded, reportCorruptFile } from '../../util/corrupt-guard';
@@ -334,7 +331,6 @@ export interface ApplyDeltasOutcome {
   results: DeltaApplyResult[];
   appliedCount: number;
   pendingHistory?: boolean;
-  ontology?: Omit<OntologyCommandOutcome, 'document'>;
 }
 
 interface VersionLine {
@@ -373,8 +369,9 @@ type CognitionDocumentBatch = {
   /** 管理面自己维护版本账本时（旧资产账本迁入 cognition/asset-versions），
    *  文档写入不再生成对象版本行，避免同一版本两份历史。 */
   skipVersionJournal?: boolean;
+  /** Same source-owner fence, checked after tmp fsync before the first main-file rename. */
+  isCurrent?: () => boolean;
 };
-export type OntologyDeltaBatch = { kind: 'ontology'; command: unknown; sourceOverride?: OntologyCommandSourceOverride; userEditDecision?: CognitionEditDecision };
 
 /** Retry projections under the same store lock. The durable main-file journal is authoritative until drained. */
 function drainJournal(uid: string, doc: CognitionStoreDocument): boolean {
@@ -404,7 +401,7 @@ function drainJournal(uid: string, doc: CognitionStoreDocument): boolean {
   return remaining.length > 0;
 }
 
-export async function applyCognitionDeltas(uid: string, deltas: readonly CognitionDelta[] | OntologyDeltaBatch | CognitionDocumentBatch): Promise<ApplyDeltasOutcome> {
+export async function applyCognitionDeltas(uid: string, deltas: readonly CognitionDelta[] | CognitionDocumentBatch): Promise<ApplyDeltasOutcome> {
   if (!safeId(uid)) return { ok: false, error: 'invalid uid', results: [], appliedCount: 0 };
   const filePath = cognitionStorePath(uid);
   return fileEditLock(filePath).runExclusive(async () => {
@@ -413,43 +410,30 @@ export async function applyCognitionDeltas(uid: string, deltas: readonly Cogniti
     if (corruptRecordFor(filePath)) return { ok: false, error: 'cognition store corrupt; write refused', results: [], appliedCount: 0 };
     const draft: CognitionStoreDocument = JSON.parse(JSON.stringify(doc));
     const results: DeltaApplyResult[] = [];
-    let ontology: ApplyDeltasOutcome['ontology'];
     let appliedCount = 0;
+    let isCurrent: (() => boolean) | undefined;
     draft.pendingJournal ??= [];
     if (!Array.isArray(deltas)) {
-      const batch = deltas as OntologyDeltaBatch | CognitionDocumentBatch;
-      if (batch.kind === 'document') {
-        if (batch.edit(draft) === false) return { ok: true, results, appliedCount: 0 };
-        if (!batch.skipVersionJournal) {
-          const commitKey = createHash('sha256').update(JSON.stringify([doc, draft])).digest('hex');
-          for (const id of new Set([...Object.keys(doc.objects), ...Object.keys(draft.objects)])) {
-            const before = doc.objects[id], after = draft.objects[id];
-            if (JSON.stringify(before) === JSON.stringify(after)) continue;
-            draft.pendingJournal.push({ key: `document-${commitKey}-${id}`, objectId: id, line: {
-              at: new Date().toISOString(), deltaId: `document-${commitKey}-${id}`, op: after ? before ? 'update' : 'add' : 'remove',
-              version: after?.version ?? (before.version + 1), origin: 'projection', before: before?.statement, after: after?.statement,
-              evidenceRefs: after?.evidenceRefs ?? before?.evidenceRefs ?? [],
-            } });
-          }
-          draft.pendingJournal.push({ key: `document-${commitKey}`, line: { at: new Date().toISOString(), kind: 'compatibility', commitKey } });
-        }
-        appliedCount = 1;
-      } else {
-      const current = draft.ontology ?? emptyOntologyDocument(uid);
-      if (current.ownerId !== uid) throw new OntologyError('store_corrupt', 'ontology owner mismatch');
-      const outcome = applyOntologyCommand(current, batch.command, new Date().toISOString(), batch.sourceOverride);
-      if (!outcome.duplicate) {
-        if (batch.userEditDecision) {
-          outcome.receipt.userEditDecision = batch.userEditDecision;
-          outcome.document.receipts[outcome.receipt.commandId] = outcome.receipt;
-        }
-        if (Buffer.byteLength(JSON.stringify(outcome.document), 'utf8') > 16 * 1024 * 1024) throw new OntologyError('capacity_exceeded', 'ontology document exceeds size limit');
-        draft.ontology = outcome.document;
-        appliedCount = 1;
-        draft.pendingJournal.push({ key: `ontology-${outcome.receipt.commandId}`, line: { at: nowIso(), kind: 'ontology', receipt: outcome.receipt } });
+      const batch = deltas as CognitionDocumentBatch;
+      if (batch.kind !== 'document') {
+        return { ok: false, error: 'legacy 6-table ontology batch retired', results, appliedCount: 0 };
       }
-      ontology = { receipt: outcome.receipt, duplicate: outcome.duplicate };
+      isCurrent = batch.isCurrent;
+      if (batch.edit(draft) === false) return { ok: true, results, appliedCount: 0 };
+      if (!batch.skipVersionJournal) {
+        const commitKey = createHash('sha256').update(JSON.stringify([doc, draft])).digest('hex');
+        for (const id of new Set([...Object.keys(doc.objects), ...Object.keys(draft.objects)])) {
+          const before = doc.objects[id], after = draft.objects[id];
+          if (JSON.stringify(before) === JSON.stringify(after)) continue;
+          draft.pendingJournal.push({ key: `document-${commitKey}-${id}`, objectId: id, line: {
+            at: new Date().toISOString(), deltaId: `document-${commitKey}-${id}`, op: after ? before ? 'update' : 'add' : 'remove',
+            version: after?.version ?? (before.version + 1), origin: 'projection', before: before?.statement, after: after?.statement,
+            evidenceRefs: after?.evidenceRefs ?? before?.evidenceRefs ?? [],
+          } });
+        }
+        draft.pendingJournal.push({ key: `document-${commitKey}`, line: { at: new Date().toISOString(), kind: 'compatibility', commitKey } });
       }
+      appliedCount = 1;
     } else {
       let receiptCount = Object.keys(draft.deltaReceipts ?? {}).length;
       for (const delta of deltas) {
@@ -468,24 +452,32 @@ export async function applyCognitionDeltas(uid: string, deltas: readonly Cogniti
           op: delta.op, home: delta.target.home, origin: delta.origin, summary: summary(delta.after ?? delta.before ?? delta.deltaId) }] } });
       }
     }
-    if (!appliedCount && !draft.pendingJournal.length) return { ok: true, results, appliedCount, ontology };
+    if (!appliedCount && !draft.pendingJournal.length) return { ok: true, results, appliedCount };
     if (appliedCount) draft.updatedAt = nowIso();
     if (Buffer.byteLength(JSON.stringify(draft), 'utf8') > 64 * 1024 * 1024) return { ok: false, error: 'cognition store capacity exceeded', results, appliedCount: 0 };
     beginCognitionCommit(uid);
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    writeStoreFileSync(filePath, draft);
+    writeStoreFileSync(filePath, draft, isCurrent);
     const pendingHistory = drainJournal(uid, draft);
     // Projection cleanup is optional: a crash or failure leaves replayable entries in the committed file.
     try { writeStoreFileSync(filePath, draft); } catch (error) { log.warn('cognition journal cleanup pending', { uid, error: String(error) }); }
-    return { ok: true, results, appliedCount, pendingHistory, ontology };
+    return { ok: true, results, appliedCount, pendingHistory };
   });
 }
 
-function writeStoreFileSync(filePath: string, doc: CognitionStoreDocument): void {
+function writeStoreFileSync(filePath: string, doc: CognitionStoreDocument, isCurrent?: () => boolean): void {
   const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}`;
   const fd = fs.openSync(tmp, 'w');
   try { fs.writeFileSync(fd, JSON.stringify(doc, null, 2), 'utf8'); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-  fs.renameSync(tmp, filePath);
+  try {
+    // Reject before the authoritative rename and cache epoch change. The caller's
+    // exact synchronous source proof must survive serialization and temp fsync.
+    if (isCurrent && !isCurrent()) throw new Error('cognition source changed before commit');
+    fs.renameSync(tmp, filePath);
+  } catch (error) {
+    try { fs.unlinkSync(tmp); } catch { /* Preserve the original commit refusal. */ }
+    throw error;
+  }
   // 同毫秒同长度的重写极端情况下 mtime+size 都不变；本进程写入用纪元兜底失效。
   cognitionStoreWriteEpoch.set(filePath, (cognitionStoreWriteEpoch.get(filePath) ?? 0) + 1);
   if (process.platform !== 'win32') {
@@ -628,93 +620,7 @@ export async function archiveCognitionOntologyHistory(
   if (!Number.isSafeInteger(keepHistory) || keepHistory < 0 || keepHistory > 100000
     || !Number.isSafeInteger(keepReceipts) || keepReceipts < 0 || keepReceipts > 20000)
     return { ok: false, error: 'invalid archive bounds (history 0..100000, receipts 0..20000)', ...empty };
-  const filePath = cognitionStorePath(uid);
-  return fileEditLock(filePath).runExclusive(async () => {
-    assertCognitionCommitActive(uid);
-    const doc = loadCognitionStoreSync(uid);
-    if (corruptRecordFor(filePath)) return { ok: false, error: 'cognition store corrupt; write refused', ...empty };
-    const ontology = doc.ontology;
-    if (!ontology) return { ok: true, ...empty };
-    const allHistory = ontology.history;
-    // Keep every current record's latest history, every retained receipt's
-    // complete command unit, and the newest keepHistory entries. Slicing by
-    // count alone can drop another record's latest version or a receipt's
-    // changed-id coverage, which the validator (correctly) rejects.
-    const latestIndex = new Map<string, number>();
-    for (let index = 0; index < allHistory.length; index++) latestIndex.set(allHistory[index].after.id, index);
-    const keepIndexes = new Set<number>();
-    for (const record of Object.values(ontology.records)) {
-      if (record.source.kind === 'legacy') continue;
-      const index = latestIndex.get(record.id);
-      if (index !== undefined) keepIndexes.add(index);
-    }
-    for (let index = Math.max(0, allHistory.length - keepHistory); index < allHistory.length; index++) keepIndexes.add(index);
-    const newestReceipts = Object.entries(ontology.receipts)
-      .sort((left, right) => right[1].revision - left[1].revision)
-      .slice(0, keepReceipts).map(([commandId]) => commandId);
-    const retainedReceipts = new Set(newestReceipts);
-    const addCommandUnit = (commandId: string): boolean => {
-      let added = false;
-      for (let index = 0; index < allHistory.length; index++) {
-        if (allHistory[index].commandId === commandId && !keepIndexes.has(index)) {
-          keepIndexes.add(index);
-          added = true;
-        }
-      }
-      return added;
-    };
-    let changed = true;
-    while (changed) {
-      changed = false;
-      for (const index of keepIndexes) {
-        const commandId = allHistory[index].commandId;
-        if (!retainedReceipts.has(commandId)) { retainedReceipts.add(commandId); changed = true; }
-      }
-      for (const commandId of [...retainedReceipts]) if (addCommandUnit(commandId)) changed = true;
-    }
-    const keptHistory = allHistory.filter((_, index) => keepIndexes.has(index));
-    const removedHistory = allHistory.filter((_, index) => !keepIndexes.has(index));
-    const removedReceipts = Object.entries(ontology.receipts).filter(([commandId]) => !retainedReceipts.has(commandId));
-    if (!removedHistory.length && !removedReceipts.length) return { ok: true, ...empty };
-
-    // Validate the trimmed document before writing the sideline archive: a
-    // rejected trim must not leave an archive that claims history was moved.
-    const next = structuredClone(ontology);
-    next.history = keptHistory.map(entry => structuredClone(entry));
-    next.receipts = Object.fromEntries([...retainedReceipts]
-      .filter(commandId => ontology.receipts[commandId])
-      .sort((left, right) => ontology.receipts[left].revision - ontology.receipts[right].revision)
-      .map(commandId => [commandId, structuredClone(ontology.receipts[commandId])]));
-    next.revision += 1;
-    validateOntologyDocument(next);
-
-    const archivePath = `${filePath}.archive-${new Date().toISOString().replace(/[:.]/g, '-')}-${process.pid}.jsonl`;
-    const lines = [
-      ...removedHistory.map(entry => JSON.stringify({ kind: 'history', entry })),
-      ...removedReceipts.map(([commandId, receipt]) => JSON.stringify({ kind: 'receipt', commandId, receipt })),
-    ];
-    fs.mkdirSync(path.dirname(archivePath), { recursive: true });
-    const archive = fs.openSync(archivePath, 'wx');
-    try {
-      fs.writeFileSync(archive, lines.join('\n') + '\n', 'utf8');
-      fs.fsyncSync(archive);
-    } finally { fs.closeSync(archive); }
-
-    const draft: CognitionStoreDocument = structuredClone(doc);
-    draft.ontology = next;
-    draft.pendingJournal ??= [];
-    draft.pendingJournal.push({ key: `ontology-archive-${next.revision}-${Date.now()}`, line: {
-      at: nowIso(), kind: 'ontology_archive', revision: next.revision,
-      archivedHistory: removedHistory.length, archivedReceipts: removedReceipts.length,
-      keepHistory, keepReceipts, archivePath,
-    } });
-    draft.updatedAt = nowIso();
-    beginCognitionCommit(uid);
-    writeStoreFileSync(filePath, draft);
-    const pendingHistory = drainJournal(uid, draft);
-    try { writeStoreFileSync(filePath, draft); } catch (error) { log.warn('cognition archive journal cleanup pending', { uid, error: String(error) }); }
-    return { ok: true, archivedHistory: removedHistory.length, archivedReceipts: removedReceipts.length, archivePath, pendingHistory };
-  });
+  return { ok: true, ...empty };
 }
 
 // ── 家注册表写口 ─────────────────────────────────────────────────────────
@@ -765,16 +671,17 @@ export function listCognitionVersions(uid: string, objectId: string): CognitionV
  * 变更不会伪造新内容版本；版本/审计 JSONL 由既有资产业务服务维护。 */
 export async function editCognitionDocument(
   uid: string, edit: (doc: CognitionStoreDocument) => void | false,
-  options: { skipVersionJournal?: boolean } = {},
+  options: { skipVersionJournal?: boolean; isCurrent?: () => boolean } = {},
 ): Promise<void> {
   if (!safeId(uid)) throw new Error('invalid uid');
-  const outcome = await applyCognitionDeltas(uid, { kind: 'document', edit, ...(options.skipVersionJournal ? { skipVersionJournal: true } : {}) });
+  const outcome = await applyCognitionDeltas(uid, { kind: 'document', edit, isCurrent: options.isCurrent, ...(options.skipVersionJournal ? { skipVersionJournal: true } : {}) });
   if (!outcome.ok) throw new Error(outcome.error || 'cognition document commit failed');
 }
 
 /** 保留兼容桥的既有调用契约。 */
 export async function editCognitionCompatibility(
   uid: string, edit: (doc: CognitionStoreDocument) => void,
+  options: { isCurrent?: () => boolean } = {},
 ): Promise<void> {
-  return editCognitionDocument(uid, edit);
+  return editCognitionDocument(uid, edit, options);
 }

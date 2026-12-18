@@ -142,7 +142,6 @@ export async function runSkillEvals(input: {
         const result = await runSkillScriptEval({
           userId: input.userId,
           skillId: input.skillId,
-          skillDir: input.dir,
           script: row.script!,
           ...(row.args ? { args: row.args } : {}),
           cwd: workDir,

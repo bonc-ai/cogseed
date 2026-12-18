@@ -47,11 +47,15 @@ import {
   listPackageSkills,
   buildPackageCommandEnv,
   runPackageProcessForTest,
+  type PackageEntry,
 } from './packages';
 import { platformApiBase, validatePlatformServerUrl } from './plugin_platform_url';
+import { EDUSEED_PACKAGE } from '../../shared/eduseed-bot-contract';
+import { eduSeedWriteNeedsApproval, findEduSeedWritePolicy, readEduSeedCommandPolicy } from './eduseed_write_gate';
 import { selectedServices } from './service_origins';
 import { readPluginOAuth } from './plugin_oauth_store';
 import { resolvePluginCredential, getPluginAuthStatus } from './plugin_oauth_flow';
+import { getActiveUserGeneration } from './users';
 
 const log = createLogger('plugin-ui');
 
@@ -79,6 +83,7 @@ export const PLUGIN_BRIDGE_JS = `(function(){
     });
   }
   function onMessage(ev){
+    if (!ev || ev.source !== parent) return;
     var data = ev && ev.data;
     if (!data || typeof data !== 'object' || data.__cogseedPlugin !== true) return;
     if (data.type === 'invoke-result' && data.id && pending[data.id]) {
@@ -228,19 +233,20 @@ export function resolvePluginUiFile(uid: string, name: string, relPath: string):
     return { ok: false, code: 'bad_ext', error: `extension not allowed: ${ext || '(none)'}` };
   }
   let real: string;
+  let realRoot: string;
+  let packageRoot: string;
   let st: fs.Stats;
   try {
+    packageRoot = fs.realpathSync(pkgDir);
+    realRoot = fs.realpathSync(uiRootAbs);
     real = fs.realpathSync(candidate);
     st = fs.statSync(real);
   } catch {
     return { ok: false, code: 'not_found', error: 'file not found' };
   }
   if (!st.isFile()) return { ok: false, code: 'not_file', error: 'not a regular file' };
-  // The realpath must still live inside the (symlink-resolved) UI root.
-  const realRoot = (() => {
-    try { return fs.realpathSync(uiRootAbs); } catch { return uiRootAbs; }
-  })();
-  if (real !== realRoot && !real.startsWith(realRoot + path.sep)) {
+  if ((realRoot !== packageRoot && !realRoot.startsWith(packageRoot + path.sep))
+    || (real !== realRoot && !real.startsWith(realRoot + path.sep))) {
     return { ok: false, code: 'bad_path', error: 'symlink escapes UI root' };
   }
   return { ok: true, absPath: real, mime: PLUGIN_UI_MIME[ext] || 'application/octet-stream' };
@@ -332,6 +338,10 @@ export async function savePluginRuntimeConfig(
   if (!isSafePackageName(name)) return { ok: false, error: 'invalid package name' };
   const pkg = readPackagesRegistry(uid).packages.find((p) => p.name === name);
   if (!pkg) return { ok: false, error: 'package not installed' };
+  // A disabled package's panel may still be open; it must not persist new
+  // runtime credentials until the owner re-enables it.
+  if (pkg.enabled === false) return { ok: false, error: 'package disabled' };
+  const generation = getActiveUserGeneration();
   if (!raw || typeof raw !== 'object') return { ok: false, error: 'invalid config' };
   const input = raw as Record<string, unknown>;
 
@@ -439,6 +449,12 @@ export async function savePluginRuntimeConfig(
     }
   }
 
+  if (generation !== getActiveUserGeneration()) return { ok: false, error: 'session account generation changed' };
+  const current = readPackagesRegistry(uid).packages.find(p => p.name === name);
+  if (!current) return { ok: false, error: 'package not installed' };
+  if (!current.enabled) return { ok: false, error: 'package disabled' };
+  if (!samePluginInstallation(pkg, current)) return { ok: false, error: 'package installation changed' };
+
   try {
     const dir = userPackageSecretsDir(uid);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -457,6 +473,32 @@ export async function savePluginRuntimeConfig(
 
 // ── Invoke surface (bridge → IPC → here) ─────────────────────────────────
 
+/**
+ * Clear legacy manual credentials (api_key / student_id / role), preserving the
+ * platform URL. Used from the advanced section after moving to OAuth.
+ */
+export function clearPluginLegacyConfig(uid: string, name: string): { ok: true } | { ok: false; error: string } {
+  if (!isSafePackageName(name)) return { ok: false, error: 'invalid package name' };
+  const file = pluginSecretsFile(uid, name);
+  try {
+    if (!fs.existsSync(file)) return { ok: true };
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8')) as Record<string, unknown>;
+    if (!raw || typeof raw !== 'object') return { ok: false, error: 'config file is not an object' };
+    delete raw.api_key;
+    delete raw.student_id;
+    delete raw.role;
+    const tmp = `${file}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(raw, null, 2), { mode: 0o600 });
+    fs.renameSync(tmp, file);
+    try { fs.chmodSync(file, 0o600); } catch { /* best effort on win32 */ }
+    log.info('plugin legacy config cleared', { package_name: name });
+    return { ok: true };
+  } catch (err) {
+    log.warn('plugin legacy config clear failed', { package_name: name, error: (err as Error).message });
+    return { ok: false, error: (err as Error).message };
+  }
+}
+
 export interface PluginUiInfoResult {
   name: string;
   display_name?: string;
@@ -469,9 +511,11 @@ export interface PluginUiInfoResult {
   license?: { model?: string; unit?: string };
   skill_count: number;
   skills: string[];
-  ui?: { entry: string; commands: string[] };
+  ui?: { entry: string; commands: string[]; entryAvailable: boolean };
   config: {
     configured: boolean;
+    has_manual_key?: boolean;
+    manual_key_ignored?: boolean;
     key_format?: 'v2' | 'legacy';
     server_url?: string;
     role?: string;
@@ -558,6 +602,7 @@ export async function pluginUiInfo(uid: string, name: string): Promise<{ ok: boo
   const manifest = readPackageManifest(uid, name);
   const config = readPluginRuntimeConfig(uid, name);
   const uiInfo = resolvePluginUiInfo(uid, name);
+  const authStatus = getPluginAuthStatus(uid, name, { apiKey: config.api_key, serverUrl: config.server_url });
   // 只读缓存 + 后台刷新：详情页不再为了版本公告等一次网络往返（见上方注释）。
   const announceBase = (config.api_key && config.server_url) ? platformApiBase(config.server_url) : null;
   if (announceBase && config.api_key) refreshVersionAnnouncement(announceBase, config.api_key);
@@ -574,9 +619,11 @@ export async function pluginUiInfo(uid: string, name: string): Promise<{ ok: boo
     ...(manifest?.license ? { license: manifest.license } : {}),
     skill_count: listPackageSkills(uid, pkg).length,
     skills: listPackageSkills(uid, pkg),
-    ...(uiInfo ? { ui: { entry: uiInfo.entry, commands: uiInfo.commands } } : {}),
+    ...(uiInfo ? { ui: { entry: uiInfo.entry, commands: uiInfo.commands, entryAvailable: resolvePluginUiFile(uid, name, uiInfo.entry).ok } } : {}),
     config: {
       configured: !!config.api_key,
+      has_manual_key: !!config.api_key,
+      manual_key_ignored: authStatus.method === 'oauth',
       // v2 密钥自带平台地址 → 前端隐藏地址输入框；老格式 key 才显示。
       key_format: (config.api_key || '').startsWith('eduseed1.') ? 'v2' : 'legacy',
       ...(config.server_url ? { server_url: config.server_url } : {}),
@@ -598,25 +645,22 @@ export async function pluginUiInfo(uid: string, name: string): Promise<{ ok: boo
           : {};
       })(),
     },
-    auth: (() => {
-      const s = getPluginAuthStatus(uid, name, { apiKey: config.api_key, serverUrl: config.server_url });
-      return {
-        state: s.state,
-        method: s.method,
-        authorized: s.authorized,
-        masked_access: s.maskedAccess,
-        expires_in_seconds: s.expiresInSeconds,
-        needs_refresh: s.needsRefresh,
-        person_id: s.personId,
-        role: s.role,
-        server_url: s.serverUrl,
-        needs_reauth: s.needsReauth,
-        corrupt: s.corrupt,
-        last_error_code: s.lastErrorCode,
-        has_platform_url: s.hasPlatformUrl,
-        hub_signed_in: s.hubSignedIn,
-      };
-    })(),
+    auth: {
+      state: authStatus.state,
+      method: authStatus.method,
+      authorized: authStatus.authorized,
+      masked_access: authStatus.maskedAccess,
+      expires_in_seconds: authStatus.expiresInSeconds,
+      needs_refresh: authStatus.needsRefresh,
+      person_id: authStatus.personId,
+      role: authStatus.role,
+      server_url: authStatus.serverUrl,
+      needs_reauth: authStatus.needsReauth,
+      corrupt: authStatus.corrupt,
+      last_error_code: authStatus.lastErrorCode,
+      has_platform_url: authStatus.hasPlatformUrl,
+      hub_signed_in: authStatus.hubSignedIn,
+    },
   };
   return { ok: true, info };
 }
@@ -634,12 +678,24 @@ export interface PluginRuntimeInvoke {
   needs_reauth?: boolean;
 }
 
-function lastJsonLine(stdout: string): { parsed: unknown; raw: string } | null {
+function samePluginInstallation(previous: PackageEntry, current: PackageEntry): boolean {
+  return previous.installed_at === current.installed_at && previous.commit === current.commit
+    && previous.updated_at === current.updated_at;
+}
+
+function lastJsonLine(stdout: string, redact: (value: string) => string): { parsed: unknown; raw: string } | null {
   const lines = stdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   for (let i = lines.length - 1; i >= 0; i--) {
     const line = lines[i];
     if (!line.startsWith('{') && !line.startsWith('[')) continue;
-    try { return { parsed: JSON.parse(line), raw: line }; } catch { /* keep scanning */ }
+    try {
+      const parsed = JSON.parse(line, (_key, value: unknown) => {
+        if (typeof value === 'string') return redact(value);
+        if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+        return Object.fromEntries(Object.entries(value).map(([key, item]) => [redact(key), item]));
+      });
+      return { parsed, raw: line };
+    } catch { /* keep scanning */ }
   }
   return null;
 }
@@ -653,18 +709,36 @@ const RUNTIME_COMMAND_MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
  * must live inside the package's own skill_roots. Credentials come from the
  * per-package secrets file; they never enter the renderer.
  */
+interface PluginRuntimeInvokeOptions {
+  assertAuthority?: (method: 'legacy' | 'oauth', role: string | undefined,
+    personId: string | undefined, serverUrl: string) => void;
+  /** 已获用户确认的写操作批准文件（0.7.11 写门）；由宿主签发，runtime 单次消费。 */
+  writeApprovalFile?: string;
+  /** 模型/宿主写工具路径：允许调用 command_policy 声明的写命令（不受插件卡片
+   *  ui.commands 白名单限制）。必须同时提供 writeApprovalFile。 */
+  allowPolicyCommands?: boolean;
+  /** 模型读工具路径（edu_read）：允许调用未列入 ui.commands 的教育包读命令；
+   * 写命令仍会被 command_policy 拒绝（必须走 writeApprovalFile 路径）。 */
+  allowUnlistedReadCommands?: boolean;
+}
+
 export async function invokePluginRuntime(
   uid: string,
   name: string,
   method: string,
   params: unknown,
+  options: PluginRuntimeInvokeOptions = {},
 ): Promise<PluginRuntimeInvoke> {
   if (method !== 'runtime') {
     return { ok: false, error: `unsupported method: ${method}` };
   }
+  if (name === EDUSEED_PACKAGE && !options.assertAuthority) {
+    return { ok: false, error: 'Use the authorized education BOT for EduSeed actions.' };
+  }
   if (!isSafePackageName(name)) return { ok: false, error: 'invalid package name' };
   const pkg = readPackagesRegistry(uid).packages.find((p) => p.name === name);
   if (!pkg || !pkg.enabled) return { ok: false, error: 'package not installed or disabled' };
+  const generation = getActiveUserGeneration();
   const uiInfo = resolvePluginUiInfo(uid, name);
   if (!uiInfo) return { ok: false, error: 'package UI not available' };
   if (!(params && typeof params === 'object')) return { ok: false, error: 'params required' };
@@ -672,7 +746,19 @@ export async function invokePluginRuntime(
   const skill = typeof input.skill === 'string' ? input.skill : '';
   const command = typeof input.command === 'string' ? input.command : '';
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(skill)) return { ok: false, error: 'invalid skill' };
-  if (!uiInfo.commands.includes(command)) return { ok: false, error: `command not allowed: ${command}` };
+  const listed = uiInfo.commands.includes(command);
+  if (options.allowPolicyCommands) {
+    if (!options.writeApprovalFile) return { ok: false, error: 'write approval required for unlisted commands' };
+  } else if (!listed) {
+    if (!options.allowUnlistedReadCommands || name !== EDUSEED_PACKAGE) {
+      return { ok: false, error: `command not allowed: ${command}` };
+    }
+    // 读工具跳过 ui 白名单前再校验一次写策略：需要用户确认的写命令不能走读路径。
+    const entry = findEduSeedWritePolicy(readEduSeedCommandPolicy(uid), command);
+    if (entry && eduSeedWriteNeedsApproval(entry, input.args)) {
+      return { ok: false, error: 'write approval required for this EduSeed command' };
+    }
+  }
   const skills = listPackageSkills(uid, pkg);
   if (!skills.includes(skill)) return { ok: false, error: `skill not in package: ${skill}` };
   let argsJson = '';
@@ -701,6 +787,10 @@ export async function invokePluginRuntime(
     apiKey: config.api_key,
     serverUrl: config.server_url,
   });
+  if (generation !== getActiveUserGeneration()) return { ok: false, error: 'session account generation changed' };
+  const current = readPackagesRegistry(uid).packages.find(p => p.name === name);
+  if (!current?.enabled) return { ok: false, error: 'package not installed or disabled' };
+  if (!samePluginInstallation(pkg, current)) return { ok: false, error: 'package installation changed' };
   if (credential.ok === false) {
     // 不静默失败：把原因与"要不要重新连接"一并回给界面（契约 §4）。
     log.warn('plugin credential unavailable', {
@@ -731,6 +821,7 @@ export async function invokePluginRuntime(
   };
   const studentId = bindingPersonId || config.student_id;
   const role = bindingRole || config.role;
+  options.assertAuthority?.(credential.method, role, studentId, credential.serverUrl);
   if (studentId) {
     injected.EDUSEED_STUDENT_ID = studentId;
   }
@@ -740,6 +831,7 @@ export async function invokePluginRuntime(
   if (config.cohort) injected.EDUSEED_COHORT = config.cohort;
   if (config.course_id) injected.EDUSEED_COURSE_ID = config.course_id;
   Object.assign(env, injected);
+  if (options.writeApprovalFile) env.EDUSEED_WRITE_APPROVAL_FILE = options.writeApprovalFile;
 
   // 🔴 输出脱敏（安全审计 2026-09-21）：凭据是经**子进程环境变量**交给第三方插件脚本的，
   //    脚本（或它 spawn 的任何 shell/python）只要把它打印出来，令牌就会原样进入 stdout，
@@ -750,9 +842,10 @@ export async function invokePluginRuntime(
   const secretValues = [credential.apiKey, config.api_key].filter(
     (s): s is string => typeof s === 'string' && s.length >= 8,
   );
+  const secretForms = [...new Set(secretValues.flatMap(secret => [secret, JSON.stringify(secret).slice(1, -1)]))];
   const redact = (text: string): string => {
     let out = text ?? '';
-    for (const s of secretValues) out = out.split(s).join('***REDACTED***');
+    for (const s of secretForms) out = out.split(s).join('***REDACTED***');
     return out;
   };
 
@@ -766,16 +859,18 @@ export async function invokePluginRuntime(
     timeoutMs: RUNTIME_COMMAND_TIMEOUT_MS,
     maxOutputBytes: RUNTIME_COMMAND_MAX_OUTPUT_BYTES,
   });
-  if (result.error) return { ok: false, stdout: redact(result.stdout), error: redact(result.error) };
+  if (generation !== getActiveUserGeneration()) return { ok: false, error: 'session account generation changed' };
+  const stdout = redact(result.stdout);
+  if (result.error) return { ok: false, stdout, error: redact(result.error) };
   if (result.code === 0) {
-    const parsed = lastJsonLine(result.stdout);
-    return { ok: true, stdout: redact(result.stdout), result: parsed ? parsed.parsed : null };
+    const parsed = lastJsonLine(stdout, redact);
+    return { ok: true, stdout, result: parsed ? parsed.parsed : null };
   }
-  const parsedErr = lastJsonLine(result.stderr || result.stdout);
+  const parsedErr = lastJsonLine(redact(result.stderr) || stdout, redact);
   const error = parsedErr && typeof parsedErr.parsed === 'object'
     ? String((parsedErr.parsed as Record<string, unknown>).error || parsedErr.raw)
     : (result.stderr.trim() || `run-skill exited ${result.code}`);
-  return { ok: false, stdout: redact(result.stdout), error: redact(error).slice(0, 4096) };
+  return { ok: false, stdout, error: redact(error).slice(0, 4096) };
 }
 
 /**

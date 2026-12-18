@@ -27,8 +27,7 @@ export interface ImportSessionResult {
   materialize?: MaterializeResult;
   cognitions: RoutedCognitionCounts;
   /** True when the conversation was materialized immediately and extraction
-   *  runs in the background (B+ fast import). The renderer shows "正在提炼"
-   *  and swaps in the real carry details on the `sessionImport.events` stream. */
+   *  runs in the background. The persisted state records its completion. */
   extractionPending?: boolean;
   degraded: boolean;
   /** Transcript was too large to read whole; only recent turns were imported. */

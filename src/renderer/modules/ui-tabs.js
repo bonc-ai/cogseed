@@ -113,8 +113,9 @@
         const index = tabs.indexOf(current);
         if (index < 0) return;
         let next = null;
-        if (event.key === 'ArrowRight') next = tabs[(index + 1) % tabs.length];
-        else if (event.key === 'ArrowLeft') next = tabs[(index - 1 + tabs.length) % tabs.length];
+        const vertical = group.getAttribute('aria-orientation') === 'vertical';
+        if (event.key === (vertical ? 'ArrowDown' : 'ArrowRight')) next = tabs[(index + 1) % tabs.length];
+        else if (event.key === (vertical ? 'ArrowUp' : 'ArrowLeft')) next = tabs[(index - 1 + tabs.length) % tabs.length];
         else if (event.key === 'Home') next = tabs[0];
         else if (event.key === 'End') next = tabs[tabs.length - 1];
         else if (event.key === 'Enter' || event.key === ' ') next = current;

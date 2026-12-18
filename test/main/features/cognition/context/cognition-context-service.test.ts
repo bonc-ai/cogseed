@@ -5,7 +5,7 @@ vi.mock('../../../../../src/main/model/core-agent/ask-materials', () => ({
   formatEvidence: vi.fn(),
 }));
 
-vi.mock('../../../../../src/main/features/cognition/ontology/task-query', () => ({
+vi.mock('../../../../../src/main/features/cognition/ontology-md/task-query', () => ({
   runOntologyTaskQuery: vi.fn(),
 }));
 
@@ -14,7 +14,7 @@ vi.mock('../../../../../src/main/features/recall/asset-service', () => ({
 }));
 
 import { askMaterials } from '../../../../../src/main/model/core-agent/ask-materials';
-import { runOntologyTaskQuery } from '../../../../../src/main/features/cognition/ontology/task-query';
+import { runOntologyTaskQuery } from '../../../../../src/main/features/cognition/ontology-md/task-query';
 import { listAbilityAssets } from '../../../../../src/main/features/recall/asset-service';
 import {
   buildCognitionKBContext,

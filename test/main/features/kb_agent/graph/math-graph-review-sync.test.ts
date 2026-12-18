@@ -2,22 +2,18 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import type { MathCandidateNode } from '../../../../../src/main/features/kb_agent/graph/math-graph-types';
 import { SqliteMathGraphStore } from '../../../../../src/main/features/kb_agent/graph/math-graph-store';
 import {
   listMathGraphReview,
   reviewMathGraphRow,
   mergeMathGraphNodes,
 } from '../../../../../src/main/features/kb_agent/graph/math-graph-review-service';
-import {
-  buildApprovedGraphOntologyActions,
-  syncApprovedMathGraphToOntology,
-} from '../../../../../src/main/features/kb_agent/graph/math-graph-ontology-sync';
-import type { MathCandidateNode } from '../../../../../src/main/features/kb_agent/graph/math-graph-types';
 
 let dir: string;
 let dbPath: string;
 
-const node = (overrides: Record<string, unknown> = {}): MathCandidateNode => ({
+const node = (overrides: Record<string, unknown> = {}) => ({
   nodeId: 'node-source',
   userId: 'user-1',
   domain: 'math-calculus',
@@ -121,68 +117,5 @@ describe('math graph review service', () => {
     expect(after.listEdges({ userId: 'user-1', domain: 'math-calculus' })).toHaveLength(1);
     expect(after.listEvidence({ userId: 'user-1', domain: 'math-calculus' })[0]?.ownerId).toBe('node-b');
     after.close();
-  });
-});
-
-describe('approved math graph ontology sync', () => {
-  const document = {
-    schemaVersion: 1,
-    ownerId: 'user-1',
-    revision: 7,
-    records: {},
-    history: [],
-    receipts: {},
-  } as never;
-
-  it('projects approved rules and entities with graph provenance', () => {
-    const result = buildApprovedGraphOntologyActions(document, [
-      node({ nodeId: 'theorem-1', domainKind: 'theorem' }),
-      node({ nodeId: 'concept-1', nodeType: 'concept', domainKind: 'concept', name: '驻点', statement: '一阶导数为零的点。' }),
-      node({ nodeId: 'candidate-1', status: 'candidate', domainKind: 'theorem' }),
-      node({ nodeId: 'missing-kind-1', status: 'approved', domainKind: undefined }),
-    ], { domain: 'math-calculus', moduleId: 'math', entityTypeId: 'math-concept' });
-    expect(result.records).toHaveLength(2);
-    const rule = result.actions[0] as any;
-    expect(rule.record).toMatchObject({
-      kind: 'rule', moduleId: 'math', domainKind: 'theorem', strength: 'required',
-    });
-    expect(rule.record.source.refs[0].kind).toBe('candidate');
-    const entity = result.actions[1] as any;
-    expect(entity.record).toMatchObject({
-      kind: 'entity', typeId: 'math-concept', domainKind: 'concept',
-    });
-    expect(result.skipped).toEqual(['candidate-1', 'missing-kind-1']);
-  });
-
-  it('commits bounded ontology commands and reports skipped rows', async () => {
-    const store = openStore();
-    await store.upsertNodes({ userId: 'user-1', domain: 'math-calculus', items: [
-      node({ nodeId: 'theorem-1' }),
-      node({ nodeId: 'candidate-1', name: '候选', status: 'candidate' }),
-    ] });
-    await store.upsertEdges({ userId: 'user-1', domain: 'math-calculus', items: [{
-      edgeId: 'edge-1', userId: 'user-1', domain: 'math-calculus', fromNodeId: 'theorem-1',
-      toNodeId: 'candidate-1', relation: 'supports', confidence: 0.8, status: 'approved',
-      source: 'manual', sourceChunkIds: [], evidenceRefs: [],
-      createdAt: '2026-11-24T00:00:00Z', updatedAt: '2026-11-24T00:00:00Z',
-    }] });
-    store.close();
-
-    const commits: Array<Record<string, unknown>> = [];
-    const result = await syncApprovedMathGraphToOntology({
-      userId: 'user-1', domain: 'math-calculus', moduleId: 'math',
-    }, {
-      store: openStore(),
-      readDocument: () => document,
-      commit: async (_userId, command) => {
-        commits.push(command as Record<string, unknown>);
-        return { receipt: { commandId: 'math-graph-sync-test', revision: 8, intent: 'math graph sync', recordedAt: '2026-11-24T00:00:00Z', changedIds: ['mgn-theorem-1'] }, duplicate: false };
-      },
-    });
-    expect(commits).toHaveLength(1);
-    expect(result.syncedRecords[0]).toMatch(/^mgn-/);
-    expect(result.skippedApprovedNodes).toEqual([]);
-    expect(result.approvedEdges).toBe(1);
-    expect(result.commandIds).toEqual(['math-graph-sync-test']);
   });
 });

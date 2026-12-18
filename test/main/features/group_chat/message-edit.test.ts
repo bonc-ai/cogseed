@@ -11,14 +11,15 @@ const mocks = vi.hoisted(() => ({
     to: ['commander'],
     text: input.text,
   })),
-  runtimeSnapshot: vi.fn(() => ({ processing: false, inFlight: [] })),
+  runtimeSnapshot: vi.fn(() => ({ processing: false, inFlight: [] as string[], activeTurns: [] })),
   evictSession: vi.fn(),
   deleteSessionFileForUser: vi.fn(),
   clearForConversation: vi.fn(async () => undefined),
   getAgentForChatDispatch: vi.fn(async (_userId: string, agentId: string) => ({ agent_id: agentId })),
 }));
 
-vi.mock('../../../../src/main/features/group_chat/bus', () => ({
+vi.mock('../../../../src/main/features/group_chat/bus', async original => ({
+  ...await original<typeof import('../../../../src/main/features/group_chat/bus')>(),
   abort: vi.fn(async () => undefined),
   dropConv: vi.fn(async () => undefined),
   enqueue: mocks.enqueue,
@@ -27,7 +28,8 @@ vi.mock('../../../../src/main/features/group_chat/bus', () => ({
   subscribe: vi.fn(),
 }));
 
-vi.mock('../../../../src/main/model/core-agent/session-store', () => ({
+vi.mock('../../../../src/main/model/core-agent/session-store', async original => ({
+  ...await original<typeof import('../../../../src/main/model/core-agent/session-store')>(),
   evictSession: mocks.evictSession,
   deleteSessionFileForUser: mocks.deleteSessionFileForUser,
 }));
@@ -148,13 +150,15 @@ describe('group_chat user message replacement', () => {
     expect(await groupChat.replaceUserMessage({ userId: UID, cid: CID, messageId: row.id, text: 'Replacement' }))
       .toMatchObject({ ok: false });
     expect(await available()).toBe(true);
-    expect(await groupChat.replaceUserMessage({ userId: UID, cid: CID, messageId: row.id, text: 'Replacement' }))
-      .toMatchObject({ ok: true });
+    expect(mocks.enqueue).toHaveBeenCalledTimes(1);
+    const edited = await groupChat.replaceUserMessage({ userId: UID, cid: CID, messageId: row.id, text: 'Replacement' });
+    expect(edited, edited.error).toMatchObject({ ok: true });
     expect(await available()).toBe(false);
   });
 
   it('rejects assistant, deleted, invalid, and running targets before any rewrite', async () => {
     const { layout, groupChat } = await writeConversationRows([
+      { id: 'running-msg', ts: '2026-08-06T10:59:00.000Z', from: 'user', to: ['commander'], text: 'In progress' },
       { id: 'assistant-msg', ts: '2026-08-06T11:00:00.000Z', from: 'commander', to: ['user'], text: 'reply' },
       { id: 'deleted-msg', ts: '2026-08-06T11:01:00.000Z', from: 'user', to: ['commander'], text: '', deleted_at: '2026-08-06T11:02:00.000Z' },
     ]);
@@ -163,9 +167,10 @@ describe('group_chat user message replacement', () => {
       await expect(groupChat.replaceUserMessage({ userId: UID, cid: CID, messageId, text: 'replacement' }))
         .resolves.toMatchObject({ ok: false });
     }
-    mocks.runtimeSnapshot.mockReturnValueOnce({ processing: true, inFlight: ['commander'] });
-    await expect(groupChat.replaceUserMessage({ userId: UID, cid: CID, messageId: 'assistant-msg', text: 'replacement' }))
-      .resolves.toMatchObject({ ok: false });
+    const { t } = await import('../../../../src/main/i18n');
+    mocks.runtimeSnapshot.mockReturnValueOnce({ processing: true, inFlight: ['commander'], activeTurns: [] });
+    await expect(groupChat.replaceUserMessage({ userId: UID, cid: CID, messageId: 'running-msg', text: 'replacement' }))
+      .resolves.toMatchObject({ ok: false, error: t('errors.message_edit_running') });
 
     expect(mocks.enqueue).not.toHaveBeenCalled();
     expect(fs.readFileSync(layout.messageFile, 'utf8')).toContain('"reply"');

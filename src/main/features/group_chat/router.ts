@@ -286,7 +286,7 @@ export function resolveRecipients(opts: ResolveOpts): RouteResolution {
 import * as crypto from 'node:crypto';
 import {
   type AgentInput,
-  validateAgentInputs,
+  validateRuntimeFormInputs,
   type ExtractedFields,
 } from '../agents';
 import { createLogger } from '../../logger';
@@ -305,6 +305,11 @@ export interface ChatFormPayload {
   submitted: boolean;
   values?: Record<string, unknown>;
   submitted_at?: string;
+  /** Host-owned exact two-step continuation intent, persisted on confirmation. */
+  submit_request_id?: string;
+  submission_text?: string;
+  /** Read-only UI projection; never authority for sending. */
+  continuation_pending?: boolean;
 }
 
 // Form block regexes. Primary protocol is XML `<agent-input-form>...</agent-input-form>`
@@ -322,72 +327,8 @@ const FORM_FENCE_RE_LEGACY = /(?:^|\n)```\s*agent[\s\-]*input[\s\-]*form[ \t]*\r
 
 export interface ExtractFormResult {
   cleanText: string;
+  error?: 'invalid_runtime_input_form';
   form?: { agent_id: string; fields: AgentInput[] };
-}
-
-/** Host-rendered reimbursement setup card. It intentionally carries no
- * credential fields: the renderer sends those directly over IPC and never
- * serializes them into a chat message. */
-export interface ExpenseSetupCardPayload {
-  agent_id: string;
-}
-
-/** Host-rendered reimbursement submission card. Feishu submission still
- * requires the native main-process confirmation after this card is clicked. */
-export interface ExpenseSubmitCardPayload {
-  agent_id: string;
-  case_id: string;
-}
-
-export interface ExtractExpenseCardResult {
-  cleanText: string;
-  setup?: ExpenseSetupCardPayload;
-  submit?: ExpenseSubmitCardPayload;
-}
-
-const EXPENSE_SETUP_FORM_RE = /(?:^|\n)[ \t]*<expense-setup-form[ \t]*\/>[ \t]*(?=\n|$)/g;
-const EXPENSE_SUBMIT_FORM_RE = /(?:^|\n)[ \t]*<expense-submit-form[ \t]+case_id="([A-Za-z0-9_-]{1,128})"[ \t]*\/>[ \t]*(?=\n|$)/g;
-
-function isInsideMarkdownFence(text: string, index: number): boolean {
-  return (text.slice(0, index).match(/^\s*```/gm) || []).length % 2 === 1;
-}
-
-/** Extract exactly one host-owned reimbursement card from an agent reply.
- * Tags in code/prose, malformed attributes, duplicate tags, and tags from an
- * unknown emitter stay visible as ordinary text instead of producing a
- * privileged UI control. */
-export function extractExpenseCardFromFinal(
-  text: string,
-  defaultAgentId?: string,
-): ExtractExpenseCardResult {
-  if (!text || typeof text !== 'string') return { cleanText: text || '' };
-  if (!defaultAgentId || !safeId(defaultAgentId)) return { cleanText: text };
-  if (!text.includes('<expense-setup-form') && !text.includes('<expense-submit-form')) {
-    return { cleanText: text };
-  }
-
-  const setupMatches = Array.from(text.matchAll(EXPENSE_SETUP_FORM_RE))
-    .filter((match) => !isInsideMarkdownFence(text, match.index || 0));
-  const submitMatches = Array.from(text.matchAll(EXPENSE_SUBMIT_FORM_RE))
-    .filter((match) => !isInsideMarkdownFence(text, match.index || 0));
-  if (setupMatches.length + submitMatches.length !== 1) {
-    log.warn('expense card tag rejected: expected exactly one valid tag');
-    return { cleanText: text };
-  }
-
-  if (setupMatches.length === 1) {
-    return {
-      cleanText: text.replace(EXPENSE_SETUP_FORM_RE, '\n').replace(/\n{3,}/g, '\n\n').trim(),
-      setup: { agent_id: defaultAgentId },
-    };
-  }
-
-  const caseId = submitMatches[0]?.[1] || '';
-  if (!safeId(caseId)) return { cleanText: text };
-  return {
-    cleanText: text.replace(EXPENSE_SUBMIT_FORM_RE, '\n').replace(/\n{3,}/g, '\n\n').trim(),
-    submit: { agent_id: defaultAgentId, case_id: caseId },
-  };
 }
 
 export type PlanInteractionStatus = 'open' | 'closed';
@@ -419,14 +360,14 @@ export function extractFormFromFinal(text: string, defaultAgentId?: string): Ext
   if (!m) return { cleanText: text };
 
   const body = (m[1] || '').trim();
-  if (!body) { log.warn('form block empty'); return { cleanText: text }; }
+  if (!body) { log.warn('form block empty'); return { cleanText: text, error: 'invalid_runtime_input_form' }; }
 
   let parsed: unknown;
   try { parsed = JSON.parse(body); }
-  catch (err) { log.warn(`form JSON parse failed: ${(err as Error).message}`); return { cleanText: text }; }
+  catch { log.warn('runtime form JSON parse failed'); return { cleanText: text, error: 'invalid_runtime_input_form' }; }
 
-  if (!parsed || typeof parsed !== 'object') {
-    log.warn('form top-level not an object'); return { cleanText: text };
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    log.warn('form top-level not an object'); return { cleanText: text, error: 'invalid_runtime_input_form' };
   }
   const obj = parsed as Record<string, unknown>;
   // agent_id is optional in agent-emitted forms; default to the emitting
@@ -434,11 +375,12 @@ export function extractFormFromFinal(text: string, defaultAgentId?: string): Ext
   let agentId = typeof obj.agent_id === 'string' ? obj.agent_id.trim() : '';
   if (!agentId && defaultAgentId) agentId = defaultAgentId;
   if (!agentId || !safeId(agentId)) {
-    log.warn(`form agent_id invalid: ${JSON.stringify(obj.agent_id)}`); return { cleanText: text };
+    log.warn('runtime form agent id invalid'); return { cleanText: text, error: 'invalid_runtime_input_form' };
   }
-  const fields = validateAgentInputs(obj.fields);
+  const fields = validateRuntimeFormInputs(obj.fields);
   if (!fields.length) {
-    log.warn(`form has no valid fields (agent_id=${agentId})`); return { cleanText: text };
+    log.warn(`runtime form schema rejected (agent_id=${agentId})`);
+    return { cleanText: text, error: 'invalid_runtime_input_form' };
   }
 
   const cleanText = text.replace(re, '\n').replace(/\n{3,}/g, '\n\n').trim();

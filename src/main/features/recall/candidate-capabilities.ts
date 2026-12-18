@@ -403,9 +403,10 @@ export function withRecallCandidateCapabilities<T extends { status: string }>(
 const REVIEW_QUEUE_TERMINAL_LIMIT = 8;
 const REVIEW_QUEUE_PROCESSED_LIMIT = 5;
 /** 渲染层零消费的记录级字段，review-queue 视图不出 IPC（全形状读口保留）。
- * `failureCode` 必须保留：渲染层用它区分"保存失败但可重试"与不可操作的失败。 */
+ * `failureCode` 必须保留：渲染层用它区分"保存失败但可重试"与不可操作的失败。
+ * `spaceId`/`affiliationSpaceId` 必须保留：确认卡要展示来源空间并选择归属。 */
 const REVIEW_QUEUE_OMIT_FIELDS = new Set([
-  'contentFormatVersion', 'taxonomyVersion', 'decisionNote', 'spaceId',
+  'contentFormatVersion', 'taxonomyVersion', 'decisionNote',
   'cooldownUntil', 'failureMessage', 'failedAt', 'validationCount',
   'lastValidatedAt', 'consecutiveFailures', 'appliedValidationIds', 'userModifiedAt',
 ]);

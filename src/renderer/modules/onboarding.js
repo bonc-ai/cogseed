@@ -334,7 +334,7 @@ function _csObShellHtml() {
           </div>
 
           <div class="cs-auth-actions">
-            <small data-i18n="onboarding.connect.action_note">点击「执行」只会把该 Agent 接入本机，授权前不会读取任何 Session 内容。</small>
+            <small data-i18n="onboarding.connect.action_note">点击「连接」只会把该 Agent 接入本机，授权前不会读取任何 Session 内容。</small>
             <div class="cs-auth-btns">
               ${_csButton({ label: _csT('common.back', '返回'), i18nKey: 'common.back', role: 'ghost', icon: 'arrow-left', attrs: { 'data-csnext': '0' } })}
               ${_csButton({ label: _csT('onboarding.refresh', '重新检测'), i18nKey: 'onboarding.refresh', role: 'secondary', icon: 'refresh', attrs: { id: 'cs-team-refresh' } })}
@@ -1189,7 +1189,7 @@ async function _csLoadTeam(force) {
   } catch (err) {
     const msg = (err && err.message) || String(err);
     _obLog.warn('agent detect failed', { error: msg });
-    box.innerHTML = `<div class="cs-state err">${_csEsc(_csT('onboarding.agent.detect_failed', '检测本机 Agent 失败：{reason}。可稍后在设置的「AI 团队」里手动添加。', { reason: msg }))}</div>`;
+    box.innerHTML = `<div class="cs-state err">${_csEsc(_csT('onboarding.agent.detect_failed', '检测本机 Agent 失败：{reason}。可点击「重新检测」，或稍后到「智能体 / 技能 / 连接」的「助手与智能体」页添加外接智能体。', { reason: msg }))}</div>`;
   }
 }
 
@@ -1268,12 +1268,12 @@ async function _csEnsureCliAgent(cli, existingAgents) {
   try {
     const already = (existingAgents || []).some((a) => {
       const rt = a && a.runtime;
-      return rt && rt.kind === 'cli' && rt.cli === cli;
+      return rt && (rt.kind === 'cli' || rt.kind === 'p3394-gateway') && rt.cli === cli;
     });
     if (already) return 'exists';
     const res = await window.cogseed.invoke('agents.create', {
       name: _csAgentNameForCli(cli),
-      description: _csT('cli_fallback.agent_description', '本机 {name} 命令行，作为 AI 团队成员执行任务', {
+      description: _csT('cli_fallback.agent_description', '本机 {name} 命令行，作为外接智能体执行任务', {
         name: _csAgentNameForCli(cli),
       }),
       icon: 'code',
@@ -1292,6 +1292,7 @@ async function _csEnsureCliAgent(cli, existingAgents) {
       }
       return 'created';
     }
+    if (res?.code === 'E_AGENT_CLI_TAKEN') return 'exists';
     _obLog.warn('team CLI agent create returned no agent', { cli });
     return 'error';
   } catch (err) {
@@ -1339,9 +1340,9 @@ function _csRenderTeam(localClis) {
     if (!available) {
       hints.push(_csT('onboarding.agent.install_refresh', '请安装或更新后重新检测'));
     } else if (cliAuth) {
-      hints.push(_csT('onboarding.agent.connected_auth_hint', '执行 Agent → AI 团队（{auth}，无需 Key 即可派发任务）', { auth: cliAuth }));
+      hints.push(_csT('onboarding.agent.connected_auth_hint', '外接执行智能体（{auth}，使用本机 CLI 登录与配置）', { auth: cliAuth }));
     } else {
-      hints.push(_csT('onboarding.agent.connected_hint', '执行 Agent → AI 团队（可派发任务）'));
+      hints.push(_csT('onboarding.agent.connected_hint', '外接执行智能体（连接后可供任务调用）'));
     }
     // 「连接并存储 API」下拉已移除：可用 agent 直接连接。登录态/代理提示保留。
     const ep = info && info.endpoint;
@@ -1364,7 +1365,7 @@ function _csRenderTeam(localClis) {
     // 可用 → 执行按钮；不可用 → 无执行动作。
     const action = available
       ? `<div class="cs-team-actions">
-        ${_csButton({ label: _csT('onboarding.agent.run', '执行'), role: 'primary', size: 'sm', icon: 'play', className: 'cs-team-connect', attrs: { 'data-app-type': appType } })}
+        ${_csButton({ label: _csT('onboarding.agent.run', '连接'), role: 'primary', size: 'sm', icon: 'play', className: 'cs-team-connect', attrs: { 'data-app-type': appType } })}
       </div>`
       : '';
 
@@ -1499,14 +1500,14 @@ async function _csConnectTeam(box, appType, shouldStoreApi = false) {
 
     // Honest, combined summary of what actually happened.
     const parts = [];
-    if (cliResult === 'created') parts.push(_csT('onboarding.agent.created_member', '新增 1 位 CLI 成员'));
-    else if (cliResult === 'exists') parts.push(_csT('onboarding.agent.existing_member', 'CLI 成员已在团队'));
+    if (cliResult === 'created') parts.push(_csT('onboarding.agent.created_member', '已新增 1 个外接 CLI 智能体'));
+    else if (cliResult === 'exists') parts.push(_csT('onboarding.agent.existing_member', '外接 CLI 智能体已存在'));
     if (storedApi) parts.push(_csT('onboarding.agent.api_stored', '已存储当前正在使用的 API'));
     if (cliResult === 'error') {
-      _csToast(_csT('onboarding.agent.team_error', '连接「{label}」失败，可稍后在「AI 团队」里手动新建', { label }));
+      _csToast(_csT('onboarding.agent.team_error', '连接「{label}」失败，可稍后到「智能体 / 技能 / 连接」的「助手与智能体」页添加外接智能体', { label }));
     } else {
       _csToast(parts.length
-        ? _csT('onboarding.agent.team_summary', '已把「{label}」连接到 AI 团队（{details}）', { label, details: parts.join('，') })
+        ? _csT('onboarding.agent.team_summary', '已接入外接智能体「{label}」（{details}）', { label, details: parts.join('，') })
         : _csT('onboarding.agent.connected_summary', '已连接「{label}」', { label }));
     }
     _obLog.info('team connect finished', { appType, cli, cliResult, storedApi });
@@ -1514,7 +1515,7 @@ async function _csConnectTeam(box, appType, shouldStoreApi = false) {
     const msg = (err && err.message) || String(err);
     _obLog.warn('team connect failed', { appType, error: msg });
     _csToast(_csT('onboarding.agent.connect_failed', '连接「{label}」失败：{reason}', { label, reason: msg }));
-    if (btn) { btn.disabled = false; _csSetButtonLabel(btn, _csT('onboarding.agent.run', '执行')); }
+    if (btn) { btn.disabled = false; _csSetButtonLabel(btn, _csT('onboarding.agent.run', '连接')); }
   }
 }
 
@@ -1530,7 +1531,7 @@ async function _csLoadAgents(force) {
   } catch (err) {
     const msg = (err && err.message) || String(err);
     _obLog.warn('onboarding agent detection failed', { error: msg });
-    box.innerHTML = `<div class="cs-state err">${_csEsc(_csT('onboarding.agent.detect_failed', '检测本地 Agent 失败：{reason}。你仍可继续，稍后可在设置中重试。', { reason: msg }))}</div>`;
+    box.innerHTML = `<div class="cs-state err">${_csEsc(_csT('onboarding.agent.detect_failed', '检测本机 Agent 失败：{reason}。可点击「重新检测」，或稍后到「智能体 / 技能 / 连接」的「助手与智能体」页添加外接智能体。', { reason: msg }))}</div>`;
   }
 }
 

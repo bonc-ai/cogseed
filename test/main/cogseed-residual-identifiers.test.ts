@@ -42,7 +42,9 @@ describe('CogSeed residual identifiers', () => {
       expect(source, file).not.toContain(['10.1', '12.6'].join('.'));
     }
     const readme = read('README.md');
-    expect(readme).toContain('github.com/bonc-ai/cogseed.git');
+    for (const guide of [readme, read('README.zh-CN.md')]) {
+      expect(guide).toContain('git clone --branch develop https://github.com/bonc-ai/cogseed-bot-internal.git');
+    }
     expect(readme).toContain('window.cogseed');
     expect(readme).toContain('npm test');
     expect(readme).toContain('.cogseed');

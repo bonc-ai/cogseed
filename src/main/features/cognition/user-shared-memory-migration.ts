@@ -2,9 +2,13 @@
  * lifecycle verification are owned by migrated-memory-authority. Original bytes
  * remain intact; completed mappings never resurrect archived/corrected facts. */
 import type { MemoryRecord } from '../memory-records';
-import type { OntologyAction } from './ontology/commands';
-import type { OntologyDocument } from './ontology/model';
-import { migrateMemoryAuthority, verifyMemoryAuthority, type MemoryMigrationReport } from './migrated-memory-authority';
+import {
+  migrateMemoryAuthority,
+  verifyMemoryAuthority,
+  type MemoryMigrationReport,
+  type OpaqueOntologyAction,
+  type OpaqueOntologyDocument,
+} from './migrated-memory-authority';
 import { SHARED_MEMORY_MODULE_ID, SHARED_MEMORY_TYPE_ID, SHARED_MEMORY_ENTITY_ID, SHARED_MEMORY_DEFINITION_ID } from './shared-memory-ontology';
 
 export const USER_SHARED_MEMORY_MIGRATION_VERSION = 2;
@@ -12,14 +16,14 @@ const SOURCE_LABEL = '从 MEMORY.md 迁移';
 export type UserSharedMemoryMigrationReport = MemoryMigrationReport;
 export interface UserSharedMemoryMigrationVerification { ok: boolean; checked: number; errors: string[] }
 
-function createAction(recordId: string, record: Record<string, unknown>): Extract<OntologyAction, { intent: 'create' }> {
+function createAction(recordId: string, record: Record<string, unknown>): OpaqueOntologyAction {
   return { intent: 'create', recordId, record, sourceLabel: SOURCE_LABEL };
 }
 
-export function planUserSharedMemoryActions(doc: OntologyDocument, entries: MemoryRecord[]): OntologyAction[] {
+export function planUserSharedMemoryActions(doc: OpaqueOntologyDocument, entries: MemoryRecord[]): OpaqueOntologyAction[] {
   if (!entries.length) return [];
   const records = doc.records;
-  const actions: OntologyAction[] = [];
+  const actions: OpaqueOntologyAction[] = [];
   if (!records[SHARED_MEMORY_MODULE_ID]) {
     actions.push(createAction(SHARED_MEMORY_MODULE_ID, {
       kind: 'module', name: '共享事实', description: '跨会话、跨空间的长期事实与约定。',

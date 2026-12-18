@@ -24,18 +24,14 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import * as crypto from 'node:crypto';
+import { permissionQueue } from './permission_queue';
 
 import { userLocalConfigDir } from '../../paths';
 import { createLogger } from '../../logger';
-import { logErrorRef, maskId } from '../../util/log-redact';
+import { maskId } from '../../util/log-redact';
 
 const log = createLogger('bridge-permissions');
 
-// Human-in-the-loop confirmation window. A connector call is still denied if
-// unanswered, but 2 minutes was too easy to hit when the user stepped away
-// during a long-running agent task.
-const RESPONSE_TIMEOUT_MS = 10 * 60 * 1000;
 
 interface StoreFile {
   version: 1;
@@ -84,6 +80,7 @@ export function recordAlwaysAllow(uid: string, agentId: string, connectorId: str
 
 export interface PermissionRequestInfo {
   request_id: string;
+  expires_at: string;
   agent_id: string;
   agent_name: string;
   connector_id: string;
@@ -92,107 +89,17 @@ export interface PermissionRequestInfo {
   cid: string;
 }
 
-interface Pending {
-  info: PermissionRequestInfo;
-  uid: string;
-  resolve: (allowed: boolean) => void;
-  timer: NodeJS.Timeout;
-}
+const queue = permissionQueue<PermissionRequestInfo>('bridge:permission', (uid, info, always) => {
+  if (always) recordAlwaysAllow(uid, info.agent_id, info.connector_id);
+});
+export const { respond, cancelForCid, _setBroadcastForTest } = queue;
 
-const _pending = new Map<string, Pending>();
-
-/** Lazy ipc lookup — same pattern `connectors/registry.ts` uses for
- *  `connectors:changed`; avoids a static feature→ipc import cycle and
- *  degrades cleanly in tests / the open-source build builds without the IPC bridge. */
-function _broadcast(channel: string, payload: unknown): boolean {
-  if (_broadcastOverride) {
-    _broadcastOverride(channel, payload);
-    return true;
-  }
-  try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports, global-require
-    const ipc = require('../../ipc') as { broadcastToRenderer?: (channel: string, payload: unknown) => void };
-    if (!ipc.broadcastToRenderer) return false;
-    ipc.broadcastToRenderer(channel, payload);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/** Test seam: capture the `bridge:permission` push without loading the
- *  electron-backed ipc module. Pass null to restore the default. */
-let _broadcastOverride: ((channel: string, payload: unknown) => void) | null = null;
-export function _setBroadcastForTest(fn: ((channel: string, payload: unknown) => void) | null): void {
-  _broadcastOverride = fn;
-}
-
-/**
- * Gate one bridge connector call. Resolves true (allowed) / false.
- * Never throws — a broken push channel degrades to deny-after-timeout.
- */
 export async function requestPermission(opts: {
-  uid: string;
-  cid: string;
-  agentId: string;
-  agentName: string;
-  connectorId: string;
-  connectorName: string;
-  toolName: string;
+  uid: string; cid: string; agentId: string; agentName: string;
+  connectorId: string; connectorName: string; toolName: string;
 }): Promise<boolean> {
-  if (hasAlwaysAllow(opts.uid, opts.agentId, opts.connectorId)) return true;
-
-  const requestId = crypto.randomBytes(8).toString('hex');
-  const info: PermissionRequestInfo = {
-    request_id: requestId,
-    agent_id: opts.agentId,
-    agent_name: opts.agentName,
-    connector_id: opts.connectorId,
-    connector_name: opts.connectorName,
-    tool_name: opts.toolName,
-    cid: opts.cid,
-  };
-
-  return new Promise<boolean>((resolve) => {
-    const timer = setTimeout(() => {
-      _pending.delete(requestId);
-      log.warn('permission request timed out → deny', {
-        request_id: maskId(requestId),
-        agent_id: maskId(opts.agentId),
-        connector_id: maskId(opts.connectorId),
-        tool: opts.toolName,
-      });
-      resolve(false);
-    }, RESPONSE_TIMEOUT_MS);
-    if (typeof timer.unref === 'function') timer.unref();
-    _pending.set(requestId, { info, uid: opts.uid, resolve, timer });
-    if (!_broadcast('bridge:permission', info)) {
-      log.warn('no renderer broadcast available — permission will deny on timeout', { request_id: maskId(requestId) });
-    }
-  });
-}
-
-/** Renderer answer (via `bridge.permission_response`). Unknown ids are
- *  ignored (stale dialog after timeout). */
-export function respond(requestId: string, allow: boolean, always: boolean): boolean {
-  const pending = _pending.get(requestId);
-  if (!pending) return false;
-  _pending.delete(requestId);
-  clearTimeout(pending.timer);
-  if (allow && always) {
-    try { recordAlwaysAllow(pending.uid, pending.info.agent_id, pending.info.connector_id); }
-    catch (err) { log.warn('always-allow persist failed', { error: logErrorRef(err) }); }
-  }
-  pending.resolve(allow);
-  return true;
-}
-
-/** Abandon every pending request for a conversation (run ended / aborted). */
-export function cancelForCid(cid: string): void {
-  for (const [id, pending] of _pending) {
-    if (pending.info.cid !== cid) continue;
-    _pending.delete(id);
-    clearTimeout(pending.timer);
-    pending.resolve(false);
-  }
+  return queue.ask(opts.uid, {
+    agent_id: opts.agentId, agent_name: opts.agentName, cid: opts.cid,
+    connector_id: opts.connectorId, connector_name: opts.connectorName, tool_name: opts.toolName,
+  }, () => hasAlwaysAllow(opts.uid, opts.agentId, opts.connectorId));
 }

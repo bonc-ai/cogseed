@@ -22,7 +22,7 @@ afterEach(() => {
 });
 
 async function seedReadReceipt(taskRunId: string, executionId?: string) {
-  const { recordOntologyQueryReadReceipt } = await import('../../../src/main/features/cognition/ontology/query-receipt');
+  const { recordOntologyQueryReadReceipt } = await import('../../../src/main/features/cognition/ontology-shared/query-receipt');
   return recordOntologyQueryReadReceipt(userId, taskRunId, [{ moduleId: 'project-module', recordId: 'owner-rule', recordVersion: 3,
     kind: 'rule', sourceKind: 'user' }], executionId);
 }
@@ -30,7 +30,7 @@ async function seedReadReceipt(taskRunId: string, executionId?: string) {
 describe('ontology usage receipt', () => {
   it('records a same-turn citation from the persisted answer without copying answer text', async () => {
     const [{ finalizeOntologyUsageCitations, listOntologyUsageReceipts }, store] = await Promise.all([
-      import('../../../src/main/features/cognition/ontology/usage-receipt'),
+      import('../../../src/main/features/cognition/ontology-shared/usage-receipt'),
       import('../../../src/main/features/recall/store'),
     ]);
     const read = await seedReadReceipt('turn-ontology-applied');
@@ -50,7 +50,7 @@ describe('ontology usage receipt', () => {
   });
 
   it('does not turn a citation into adoption evidence unless that exact version was queried in this turn', async () => {
-    const { finalizeOntologyUsageCitations, listOntologyUsageReceipts } = await import('../../../src/main/features/cognition/ontology/usage-receipt');
+    const { finalizeOntologyUsageCitations, listOntologyUsageReceipts } = await import('../../../src/main/features/cognition/ontology-shared/usage-receipt');
     await seedReadReceipt('turn-query-a');
     const wrongTurn = await finalizeOntologyUsageCitations(userId, { taskRunId: 'turn-query-b', messageId: 'message-final',
       finalText: '[[ontology:project-module/owner-rule@3]]' });
@@ -65,8 +65,8 @@ describe('ontology usage receipt', () => {
   });
 
   it('does not count a read from another execution of the same task', async () => {
-    const { recordOntologyQueryReadReceipt } = await import('../../../src/main/features/cognition/ontology/query-receipt');
-    const { finalizeOntologyUsageCitations } = await import('../../../src/main/features/cognition/ontology/usage-receipt');
+    const { recordOntologyQueryReadReceipt } = await import('../../../src/main/features/cognition/ontology-shared/query-receipt');
+    const { finalizeOntologyUsageCitations } = await import('../../../src/main/features/cognition/ontology-shared/usage-receipt');
     const ref = { moduleId: 'project-module', recordId: 'owner-rule', recordVersion: 3, kind: 'rule' as const, sourceKind: 'user' as const };
     await recordOntologyQueryReadReceipt(userId, 'task-exec', [ref], 'exec-1');
     await recordOntologyQueryReadReceipt(userId, 'task-exec', [{ ...ref, recordVersion: 4 }], 'exec-2');
@@ -81,5 +81,33 @@ describe('ontology usage receipt', () => {
     });
     expect(current).toHaveLength(1);
     expect(current[0]).toMatchObject({ recordVersion: 4, taskRunId: 'task-exec' });
+  });
+
+  it('persists and reloads ONTOLOGY.md md-* citations for KSTAR observation and usage views', async () => {
+    const { recordOntologyQueryReadReceipt } = await import('../../../src/main/features/cognition/ontology-shared/query-receipt');
+    const { finalizeOntologyUsageCitations, listOntologyUsageReceipts } = await import('../../../src/main/features/cognition/ontology-shared/usage-receipt');
+    const mdRef = {
+      moduleId: 'personal',
+      recordId: 'md-rule:personal:周报规范',
+      recordVersion: 3,
+      kind: 'rule' as const,
+      sourceKind: 'user' as const,
+    };
+    await recordOntologyQueryReadReceipt(userId, 'turn-md-use-1', [mdRef]);
+    const finalText = '按规范输出：[[ontology:personal/md-rule:personal:周报规范@3]]';
+    const finalized = await finalizeOntologyUsageCitations(userId, {
+      taskRunId: 'turn-md-use-1',
+      messageId: 'msg-md-final-1',
+      finalText,
+    });
+    expect(finalized).toHaveLength(1);
+    expect(finalized[0]).toMatchObject({
+      moduleId: 'personal',
+      recordId: 'md-rule:personal:周报规范',
+      recordVersion: 3,
+      recordKind: 'rule',
+    });
+    const reloaded = await listOntologyUsageReceipts(userId, 'turn-md-use-1');
+    expect(reloaded).toEqual(finalized);
   });
 });

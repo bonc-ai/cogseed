@@ -7,7 +7,8 @@
 import { createHash } from 'node:crypto';
 
 import { createLogger } from '../../logger';
-import { nowIso, safeId } from '../../storage';
+import { nowIso, safeId, writeJson } from '../../storage';
+import { createReadInputProof } from '../../util/read-input-proof';
 import { fileEditLock } from '../../util/locks';
 import { kstarRecordPath } from './paths';
 import {
@@ -60,6 +61,9 @@ export interface KstarEvolutionOntologyObservation {
   commandId: string;
   recordIds: string[];
   recordVersions: Record<string, number>;
+  /** ONTOLOGY.md records: per-record content fingerprint at apply time. Document versions move on
+   *  unrelated edits, so later receipts still count when the record content is unchanged. */
+  recordFingerprints?: Record<string, string>;
   baselineRevision: number;
   appliedRevision?: number;
   checkedAt?: string;
@@ -121,6 +125,15 @@ export interface KstarEvolutionCardRecord extends KstarJsonRecord {
   riskClass: KstarEvolutionRiskClass;
   /** Task-time cards auto-approve; nightly cards wait for the user. */
   approvalMode?: 'auto' | 'manual';
+  /** Evidence tiering and cross-task recurrence verdict recorded during evaluation. */
+  evidenceGate?: {
+    tier: 'hard_evidence' | 'model_self_eval';
+    signals: string[];
+    recurrenceKey: string;
+    distinctTaskCount: number;
+    minDistinctTasks: number;
+    gateReason: string;
+  };
   reviewIds: string[];
   evidence: {
     episodeIds: string[];
@@ -202,8 +215,9 @@ export async function listEvolutionCards(userId: string): Promise<KstarEvolution
   return cards.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
 }
 
-async function writeCard(userId: string, card: KstarEvolutionCardRecord): Promise<KstarEvolutionCardRecord> {
-  return replaceKstarJsonRecord(userId, 'evolution-cards', card);
+async function writeCard(userId: string, card: KstarEvolutionCardRecord,
+  options?: { isCurrent?: () => boolean }): Promise<KstarEvolutionCardRecord> {
+  return replaceKstarJsonRecord(userId, 'evolution-cards', card, options);
 }
 
 function cardFingerprint(input: {
@@ -228,29 +242,56 @@ function cardFingerprint(input: {
  * 收口通知：只建/更新卡片，不做模型调用和写入。真正的演进评估在
  * evolution-evaluate 里异步执行。重复触发按 fingerprint 幂等。
  */
+/** Only an empty legacy input hold is retireable. Existing targets, even
+ * when partially recorded, remain real decisions/faults and are never erased. */
 export function isNoInputBlockedEvolutionCard(card: KstarEvolutionCardRecord): boolean {
-  const hasFailure = card.targets.some((target) => Boolean(target.failureCode)
-    || ('failureDetails' in target && Array.isArray(target.failureDetails) && target.failureDetails.length > 0));
-  if (hasFailure) return false;
-  const reasons = card.attempts[card.attempts.length - 1]?.reasons ?? [];
-  return reasons.length > 0 && reasons.every((reason) => reason === 'no_review' || reason === 'no_episode');
+  if (card.targets.length || card.reviewIds.length || card.evidence.episodeIds.length) return false;
+  const reasons = card.attempts.at(-1)?.reasons ?? [];
+  return reasons.length > 0 && reasons.every(reason => reason === 'no_review' || reason === 'no_episode');
 }
 
-export async function retireNoInputEvolutionCards(userId: string): Promise<number> {
-  const { readKstarRequirement } = await import('./requirement-store');
+/** Strict membership repair completes before empty input can be concluded.
+ * Lifecycle lock + fresh record lock/re-read protect newer real decisions;
+ * account and requirement proofs cross the actual atomic write commit. */
+export async function retireNoInputEvolutionCards(
+  userId: string, options: { signal?: AbortSignal; assertCurrent?: () => void } = {},
+): Promise<number> {
+  options.assertCurrent?.();
+  const { captureSessionAccountGuard } = await import('../../model/core-agent/session-store');
+  const account = captureSessionAccountGuard(userId);
+  const assertCurrent = () => {
+    account(); options.assertCurrent?.();
+    if (options.signal?.aborted) throw new Error('kstar_noinput_reconcile_aborted');
+  };
+  assertCurrent();
+  const { reconcileKstarEpisodeMembership } = await import('./task-closure');
+  await reconcileKstarEpisodeMembership(userId, { ...options, assertCurrent });
+  assertCurrent();
+  const records = await listKstarJsonRecords(userId, 'evolution-cards', { strict: true });
+  assertCurrent();
   let retired = 0;
-  for (const card of await listEvolutionCards(userId)) {
-    if (card.status !== 'blocked' || !isNoInputBlockedEvolutionCard(card)) continue;
-    const requirement = await readKstarRequirement(userId, card.requirementId).catch(() => null);
-    if (!requirement || requirement.episodeIds.length) continue;
-    await replaceEvolutionCard(userId, {
-      ...card,
-      status: 'no_change',
-      evaluatedFingerprint: card.fingerprint ?? card.evaluatedFingerprint,
-      evaluatedInputFingerprint: card.currentInputFingerprint,
-      ...(card.checkpoint ? { checkpoint: { ...card.checkpoint, state: 'complete', reason: 'no_input' } } : {}),
-    });
-    retired += 1;
+  for (const listed of records) {
+    assertCurrent();
+    if (!isCardRecord(listed)) throw new Error('malformed kstar evolution card');
+    const file = cardPath(userId, listed.id);
+    await fileEditLock(`${file}.evolution`).runExclusive(() => fileEditLock(file).runExclusive(async () => {
+      assertCurrent();
+      const card = await readEvolutionCard(userId, listed.id);
+      assertCurrent();
+      if (!card || card.status !== 'blocked' || !isNoInputBlockedEvolutionCard(card)) return;
+      const proof = createReadInputProof();
+      proof.file(kstarRecordPath(userId, 'requirements', card.requirementId));
+      const requirement = await readKstarRequirement(userId, card.requirementId);
+      assertCurrent(); proof.assertCurrent();
+      if (!requirement || !['closed', 'abandoned'].includes(requirement.status) || requirement.episodeIds.length) return;
+      const next: KstarEvolutionCardRecord = { ...card, status: 'no_change',
+        evaluatedFingerprint: card.fingerprint ?? card.evaluatedFingerprint,
+        evaluatedInputFingerprint: card.currentInputFingerprint,
+        ...(card.checkpoint ? { checkpoint: { ...card.checkpoint, state: 'complete', reason: 'no_input' } } : {}),
+        updatedAt: nowIso() };
+      await writeJson(file, next, () => { assertCurrent(); proof.assertCurrent(); return true; });
+      assertCurrent(); retired += 1;
+    }));
   }
   return retired;
 }
@@ -296,12 +337,15 @@ export async function notifyRequirementSettled(
   trigger: KstarEvolutionTrigger,
 ): Promise<KstarEvolutionCardRecord | null> {
   const snapshot = await settledCardSnapshot(userId, requirementId);
-  if (!snapshot || !snapshot.episodeIds.length) return null;
+  if (!snapshot) return null;
   const { requirement, episodeIds, reviewIds, fingerprint } = snapshot;
   const cardId = evolutionCardId(requirementId);
   const lock = fileEditLock(`${cardPath(userId, cardId)}.evolution`);
   return lock.runExclusive(async () => {
     const existing = await readEvolutionCard(userId, cardId);
+    // No fabricated empty-input card. Preserve existing target decisions/faults
+    // so a missing membership record cannot silently hide a real failure.
+    if (!episodeIds.length) return existing?.targets.length ? existing : null;
     if (existing && existing.fingerprint === fingerprint) {
       return existing;
     }
@@ -334,6 +378,7 @@ export async function notifyRequirementSettled(
     log.info('kstar evolution card settled', { requirementId, trigger, status: saved.status });
     return saved;
   }).then(async saved => {
+    if (!saved) return null;
     await import('./formation-consumer').then(m => m.reconcileAcceptedFormationReferences(userId, requirementId)).catch(() => {
       log.warn('formation card consumer deferred', { requirementId });
     });
@@ -346,7 +391,7 @@ export async function notifyRequirementSettled(
 export async function stampDraftResolution(
   userId: string,
   requirementId: string,
-  input: { status: 'applied' | 'no_change'; candidateId?: string; failureCode?: string },
+  input: { status: 'applied' | 'no_change'; candidateId?: string; failureCode?: string; appliedRevision?: number },
 ): Promise<KstarEvolutionCardRecord | null> {
   const cardId = evolutionCardId(requirementId);
   const lock = fileEditLock(`${cardPath(userId, cardId)}.evolution`);
@@ -359,7 +404,8 @@ export async function stampDraftResolution(
       if (target.kind !== 'ontology') return target;
       if (input.candidateId && target.candidateId && target.candidateId !== input.candidateId) return target;
       return input.status === 'applied'
-        ? { ...target, status: 'applied' as const }
+        ? { ...target, status: 'applied' as const,
+          ...(input.appliedRevision !== undefined ? { appliedRevision: input.appliedRevision } : {}) }
         : { ...target, status: 'rejected' as const, failureCode: input.failureCode || 'candidate_rejected' };
     });
     return replaceEvolutionCard(userId, {
@@ -377,7 +423,8 @@ export async function stampDraftResolution(
 export async function replaceEvolutionCard(
   userId: string,
   card: KstarEvolutionCardRecord,
+  options?: { isCurrent?: () => boolean },
 ): Promise<KstarEvolutionCardRecord> {
   const next: KstarEvolutionCardRecord = { ...card, updatedAt: nowIso() };
-  return writeCard(userId, next);
+  return writeCard(userId, next, options);
 }

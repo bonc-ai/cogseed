@@ -2,7 +2,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import type { KstarEpisodeRecord } from '../../../../src/main/features/kstar/types';
 
 let tmpDir: string;
 let previousWorkspaceRoot: string | undefined;
@@ -382,7 +381,7 @@ describe('routing decisions do not materialise task state on their own', () => {
       } as never, { requireExistingState: true });
       expect(after?.routingDecisions ?? []).toHaveLength(1);
     }
-    expect(types.KSTAR_ROUTING_KINDS).toEqual(['model_tool_open', 'model_tool_finish', 'model_tool_abandon']);
+    expect(types.KSTAR_ROUTING_KINDS).toEqual(['model_tool_open', 'model_tool_finish', 'model_tool_abandon', 'host_tool_auto_escalate']);
   });
 
   it('drops a kind that is not in the type, so the list stays the source of truth', async () => {
@@ -397,48 +396,68 @@ describe('routing decisions do not materialise task state on their own', () => {
   });
 });
 
-describe('KSTAR episode membership append', () => {
-  it('appends a desktop episode without a runtime request id, idempotently, and rejects association drift', async () => {
-    const { store } = await storeModules();
-    const episodes = await import('../../../../src/main/features/kstar/episode-store');
-    const task = store.createKstarTaskRecord('user-a', { conversationId: 'cid-membership', title: 'Membership task' });
-    const requirement = store.createKstarRequirementRecord('user-a', {
-      taskId: task.id,
-      conversationId: 'cid-membership',
-      userMessageIds: ['msg-membership'],
-      title: 'Membership task',
-      goalText: 'Ship the result',
-    });
-    requirement.projectionIds = ['proj-membership'];
-    await store.replaceKstarTask('user-a', { ...task, requirementIds: [requirement.id], currentRequirementId: requirement.id });
-    await store.replaceKstarRequirement('user-a', requirement);
-    const episode: KstarEpisodeRecord = {
-      schemaVersion: 1,
-      ownerId: 'user-a',
-      id: 'kse-membership-1',
-      sessionId: 'gconv-cid-membership',
-      taskId: task.id,
-      requirementId: requirement.id,
-      projectionId: 'proj-membership',
-      taskRunId: 'membership-1',
-      runtimeSessionId: 'grun-membership-1',
-      k: { memoryRefs: [], contextRefs: [], abilityAssetRefs: [] },
-      s: {},
-      t: { userGoal: 'Ship the result', constraints: [] },
-      a: { toolCalls: [], agentActions: [] },
-      r: { status: 'completed', finalText: 'done', producedFiles: [] },
-      evidenceRefs: [],
-      createdAt: '2026-12-01T00:00:00.000Z',
-      updatedAt: '2026-12-01T00:00:00.000Z',
-    };
-    await episodes.writeKstarEpisode('user-a', episode);
 
-    await store.appendKstarEpisodeMembership('user-a', episode.id, episode);
-    await store.appendKstarEpisodeMembership('user-a', episode.id, episode);
-    const saved = await store.readKstarRequirement('user-a', requirement.id);
-    expect(saved?.episodeIds).toEqual([episode.id]);
+async function pr314MembershipFixture(extra: Partial<import('../../../../src/main/features/kstar/types').KstarEpisodeRecord> = {}) {
+  const { store, paths } = await storeModules();
+  const episodes = await import('../../../../src/main/features/kstar/episode-store');
+  const task = store.createKstarTaskRecord('user-a', { conversationId: 'cid-pr314-membership', title: 'Membership' });
+  const requirement = store.createKstarRequirementRecord('user-a', { taskId: task.id, conversationId: task.conversationId,
+    userMessageIds: ['source-membership'], title: 'Membership', goalText: 'Deliver the original result' });
+  const saved = { ...requirement, status: 'closed' as const, closedAt: '2026-12-01T00:00:00.000Z', projectionIds: ['proj-membership'] };
+  await store.replaceKstarTask('user-a', { ...task, requirementIds: [requirement.id] });
+  await store.replaceKstarRequirement('user-a', saved);
+  const episode: import('../../../../src/main/features/kstar/types').KstarEpisodeRecord = {
+    schemaVersion: 1, ownerId: 'user-a', id: 'kse-pr314-membership', sessionId: 'gconv-cid-pr314-membership',
+    taskId: task.id, requirementId: requirement.id, projectionId: 'proj-membership', taskRunId: 'run-membership',
+    runtimeSessionId: 'grun-membership', k: { memoryRefs: [], contextRefs: [], abilityAssetRefs: [] }, s: {},
+    t: { userGoal: requirement.goalText, constraints: [] }, a: { toolCalls: [], agentActions: [] },
+    r: { status: 'completed', finalText: 'Delivered', producedFiles: [] }, evidenceRefs: [],
+    createdAt: '2026-12-01T00:00:00.000Z', updatedAt: '2026-12-01T00:01:00.000Z', ...extra };
+  await episodes.writeKstarEpisode('user-a', episode);
+  return { store, paths, episode, requirement: saved };
+}
 
-    await expect(store.appendKstarEpisodeMembership('user-a', episode.id, { ...episode, taskRunId: 'other-run' }))
-      .rejects.toThrow(/association changed/);
+describe('PR314 membership', () => {
+  it('appends a request-less desktop episode to its original closed requirement without changing verdicts', async () => {
+    const { store, paths, episode, requirement } = await pr314MembershipFixture();
+    expect(store.appendKstarEpisodeMembership).toBeTypeOf('function');
+    await store.appendKstarEpisodeMembership('user-a', episode.id, episode);
+    const actual = await store.readKstarRequirement('user-a', requirement.id);
+    expect(actual).toMatchObject({ ...requirement, episodeIds: [episode.id], updatedAt: expect.any(String) });
+    const file = paths.kstarRequirementPath('user-a', requirement.id), bytes = fs.readFileSync(file);
+    await store.appendKstarEpisodeMembership('user-a', episode.id, episode);
+    expect(fs.readFileSync(file)).toEqual(bytes);
+  });
+
+  it('native membership still rejects an expected-absent forecast id that exists in persisted evidence', async () => {
+    const { store, episode } = await pr314MembershipFixture({ requestId: 'req-membership', forecastId: 'forecast-persisted' });
+    const { forecastId: _ignored, ...expected } = episode;
+    await expect(store.appendNativeKstarEpisodeMembership('user-a', episode.id, expected)).rejects.toThrow(/association changed/);
+  });
+
+  it('refuses desktop run/projection/workspace drift without adding membership', async () => {
+    const { store, paths, episode, requirement } = await pr314MembershipFixture();
+    expect(store.appendKstarEpisodeMembership).toBeTypeOf('function');
+    const file = paths.kstarRequirementPath('user-a', requirement.id), bytes = fs.readFileSync(file);
+    for (const patch of [{ taskRunId: 'foreign-run' }, { projectionId: 'foreign-projection' }, { s: { workspaceId: 'foreign-space' } }]) {
+      await expect(store.appendKstarEpisodeMembership('user-a', episode.id, { ...episode, ...patch })).rejects.toThrow();
+    }
+    expect(fs.readFileSync(file)).toEqual(bytes);
+  });
+});
+
+
+describe('PR314 review mustfix persisted native membership', () => {
+  it.each([false, true])('generic entry refuses request-less persisted native evidence even with expected kind disguised (disguise=%s)', async disguise => {
+    const { store, paths, episode, requirement } = await pr314MembershipFixture({ sessionKind: 'cogseed_runtime' });
+    const file = paths.kstarRequirementPath('user-a', requirement.id);
+    const originalBytes = fs.readFileSync(file);
+    // Dispatch mode must come from the fresh persisted episode, never a
+    // caller's desktop DTO or the generic wrapper's boolean parameter.
+    const expected = disguise ? { ...episode, sessionKind: 'group_chat' } : episode;
+    const result = await store.appendKstarEpisodeMembership('user-a', episode.id, expected).then(() => null, error => error);
+    expect(result).toBeInstanceOf(Error);
+    expect(fs.readFileSync(file)).toEqual(originalBytes);
+    expect((await store.readKstarRequirement('user-a', requirement.id))?.episodeIds).toEqual([]);
   });
 });

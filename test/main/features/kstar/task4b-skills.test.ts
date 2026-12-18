@@ -21,10 +21,10 @@ beforeEach(() => { vi.resetModules(); passedEvalModel.mockClear(); provider.buil
 afterEach(() => { vi.restoreAllMocks(); if (previous === undefined) delete process.env.COGSEED_WORKSPACE_ROOT; else process.env.COGSEED_WORKSPACE_ROOT = previous;
  fs.rmSync(root, { recursive: true, force: true }); expect(provider.build).not.toHaveBeenCalled(); });
 async function fixture() {
- const f = await seedKstarFormation();
+ const f = await seedKstarFormation({ formalGroupSource: true });
  const episodes = await import('../../../../src/main/features/kstar/episode-store');
  const now = new Date(Date.now() + 1000).toISOString();
- const episode = { ...f.episode, sessionId: `gconv-${f.requirement.conversationId}`, sessionKind: 'group_chat' as const, taskRunId: 'own-run', reuseTurnIds: ['own-turn'], updatedAt: now };
+ const episode = { ...f.episode, sessionId: `gconv-${f.requirement.conversationId}`, sessionKind: 'group_chat' as const, reuseTurnIds: ['own-turn'], updatedAt: now };
  await episodes.replaceKstarJsonRecord(UID, 'episodes', episode);
  const review = { ...f.review, attribution: 'skill_gap' as const };
  await (await import('../../../../src/main/features/kstar/review-service')).saveKstarReviewRecord(UID, review);
@@ -48,7 +48,7 @@ async function fixture() {
   fs.writeFileSync(path.join(dir, 'SKILL.md'), `---\nname: "${skill}"\ndescription: "Verify claims"\n---\n\n# Verification\nOriginal text.\n`);
   fs.writeFileSync(path.join(dir, 'evals', 'evals.json'), JSON.stringify({ cases: [{ input: 'x', expect: 'y' }] }));
  }
- (await import('../../../../src/main/features/users')).activateUser('different-active-user');
+ (await import('../../../../src/main/features/users')).activateUser(UID);
  return { ...f, episode, review, card };
 }
 it('only explicit uid exact episode/turn/actor/final-message positives select targets; injected IDs cannot widen', async () => {
@@ -165,11 +165,16 @@ async function regressionSource(f: Awaited<ReturnType<typeof fixture>>, suffix: 
  const requirements = await import('../../../../src/main/features/kstar/requirement-store');
  const episodes = await import('../../../../src/main/features/kstar/episode-store');
  const reviews = await import('../../../../src/main/features/kstar/review-service');
- const requirement = { ...f.requirement, id: `ksr-regression-${suffix}`, episodeIds: [`kse-regression-${suffix}`] };
+ const recallStore = await import('../../../../src/main/features/recall/store');
+ const regTask = { ...f.task, id: `kst-regression-${suffix}`, requirementIds: [`ksr-regression-${suffix}`] };
+ await requirements.replaceKstarTask(UID, regTask);
+ const projId = `proj-regression-${suffix}`;
+ const origProj = await recallStore.readRecallJsonRecord(UID, 'projections', f.episode.projectionId!);
+ await recallStore.writeRecallJsonRecord(UID, 'projections', projId, { ...origProj!, id: projId, taskRunId: regTask.id });
+ const requirement = { ...f.requirement, id: `ksr-regression-${suffix}`, taskId: regTask.id,
+  projectionId: projId, projectionIds: [projId], episodeIds: [`kse-regression-${suffix}`] };
  await requirements.replaceKstarRequirement(UID, requirement);
- const task = (await requirements.readKstarTask(UID, requirement.taskId))!;
- await requirements.replaceKstarTask(UID, { ...task, requirementIds: [...new Set([...task.requirementIds, requirement.id])] });
- const episode = { ...f.episode, id: requirement.episodeIds[0], requirementId: requirement.id };
+ const episode = { ...f.episode, id: requirement.episodeIds[0], taskId: regTask.id, requirementId: requirement.id, projectionId: projId };
  await episodes.replaceKstarJsonRecord(UID, 'episodes', episode);
  // This negative execution actually used the published versions. Membership
  // alone does not establish which promotion is eligible for a fresh rollback.

@@ -73,7 +73,6 @@ it('详情密度调整不缩小章节、字段标签和值，展开态沿用同�
     ['.ca-review-footnote', '--detail-label'],
     ['.ca-source-excerpt>summary', '--detail-label'],
     ['.ca-source-more>summary', '--detail-label'],
-    ['.ca-proof-more>summary', '--detail-label'],
   ];
   for (const [role, token] of roles) {
     const rules = [...prototype.matchAll(/[^{}]+\{[^{}]*\}/g)]
@@ -96,10 +95,14 @@ it('展开态资产卡折叠头为单行箭头，不残留原生三角与堆叠�
   expect(css).toMatch(/\.ca-detail-expand \.ca-detail-card \.ca-detail-disclosure>summary::marker\{content:''\}/);
 });
 
-it('展开详情覆盖 display:contents，保持单列 head/body/footer', () => {
+it('展开详情使用实际活动卡，保持单列布局并仅滚动正文', () => {
   const css = readFileSync(resolve('src/renderer/modules/cognition-assets/prototype.css'), 'utf8');
-  expect(css).toMatch(/\.ca-library-asset-detail\{display:contents\}/);
-  expect(css).toMatch(/\.ca-detail-expand \.ca-library-asset-detail\{display:flex !important/);
+  const view = readFileSync(resolve('src/renderer/modules/cognition-assets/review-views.js'), 'utf8');
+  expect(view).toContain('ca-detail-card ca-activity-detail');
+  expect(view).toContain('class="ca-detail-expand"');
+  expect(css).toMatch(/\.ca-detail-expand-panel>[^{}]*\.ca-activity-detail[^{}]*\{display:flex;flex-direction:column/);
+  expect(css).toMatch(/\.ca-detail-expand [^{}]*\.ca-detail-body[^{}]*\{flex:1 1 auto;min-height:0;overflow:auto/);
+  expect(css).not.toContain('.ca-library-asset-detail');
 });
 
 it('hides expanded mirrors without removing their layout slot and styles review results', () => {

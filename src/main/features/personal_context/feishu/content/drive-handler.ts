@@ -51,9 +51,9 @@ export function normalizeDriveFileContent(input: DriveContentInput): NormalizedC
     throw new Error('drive content requires tenant, unionId, file id, name and updatedAt');
   }
   const type = resourceType(input.file);
-  const readable = canReadBody(input);
+  const readable = type !== 'folder' && canReadBody(input);
   const resourceId = buildResourceKey('feishu', input.tenant, type, input.file.id);
-  const body = typeof input.body === 'string' ? input.body.trim() : '';
+  const body = readable && typeof input.body === 'string' ? input.body.trim() : '';
   const resource: ExternalResource = {
     resourceId,
     resourceType: type,

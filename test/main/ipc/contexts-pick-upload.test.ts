@@ -64,6 +64,32 @@ async function invoke(channel: string, payload: any): Promise<any> {
 }
 
 describe('contexts.pickAndUpload', () => {
+  it.each([
+    ['contexts.pickAndUpload', false],
+    ['contexts.pickAndUploadDir', true],
+  ] as const)('invalidates a pending %s after the active account changes', async (channel, switchBack) => {
+    const source = path.join(tmpDir, 'selected-library');
+    const file = path.join(source, 'late.md');
+    fs.mkdirSync(source);
+    fs.writeFileSync(file, '# Late selection');
+    const electron = await import('electron') as any;
+    const users = await import('../../../src/main/features/users');
+    const other = 'uContextPickUploadOther';
+    electron.dialog.showOpenDialog.mockImplementationOnce(async () => {
+      users.activateUser(other);
+      if (switchBack) users.activateUser(TEST_UID);
+      return { canceled: false, filePaths: [switchBack ? source : file] };
+    });
+
+    const result = await invoke(channel, {});
+    expect(result.ok).toBe(false);
+    for (const uid of [TEST_UID, other]) {
+      const root = path.join(tmpDir, uid, 'cloud', 'contexts');
+      expect(fs.existsSync(path.join(root, 'late.md'))).toBe(false);
+      expect(fs.existsSync(path.join(root, 'selected-library', 'late.md'))).toBe(false);
+    }
+  });
+
   it('rejects dot-prefixed and unsupported files returned by the native picker', async () => {
     const sourceDir = path.join(tmpDir, 'source');
     fs.mkdirSync(sourceDir, { recursive: true });
@@ -136,5 +162,76 @@ describe('contexts.pickAndUpload', () => {
       if (prevGuard === undefined) delete process.env.COGSEED_TCC_GUARD_FORCE;
       else process.env.COGSEED_TCC_GUARD_FORCE = prevGuard;
     }
+  });
+});
+
+describe('space library picker', () => {
+  it.each(['spaces.files.pickAndUpload', 'spaces.files.pickAndUploadDir'])(
+    'does not publish %s after the picker crosses an account generation',
+    async channel => {
+      const { createSpace } = await import('../../../src/main/features/spaces');
+      const { spaceFilesDir } = await import('../../../src/main/paths');
+      const users = await import('../../../src/main/features/users');
+      const electron = await import('electron');
+      const space = await createSpace(TEST_UID, { name: 'Isolated library' });
+      if (!space.ok) throw new Error('cannot seed isolated space');
+      const spaceId = space.space.space_id;
+      const source = path.join(tmpDir, 'picked');
+      const file = path.join(source, 'late.md');
+      fs.mkdirSync(source);
+      fs.writeFileSync(file, '# Late picker result');
+      vi.mocked(electron.dialog.showOpenDialog).mockImplementationOnce(async () => {
+        users.activateUser('uOtherSpacePicker');
+        users.activateUser(TEST_UID);
+        return { canceled: false, filePaths: [channel.endsWith('Dir') ? source : file] };
+      });
+
+      const result = await invoke(channel, { spaceId, targetDir: 'nested' });
+      expect(result.ok).toBe(false);
+      expect(fs.existsSync(path.join(spaceFilesDir(TEST_UID, spaceId), 'nested'))).toBe(false);
+    },
+  );
+
+  it('keeps a space file when the recycle archive is unavailable', async () => {
+    const { createSpace } = await import('../../../src/main/features/spaces');
+    const { spaceFilesDir, userRecycleDir } = await import('../../../src/main/paths');
+    const space = await createSpace(TEST_UID, { name: 'Recycle unavailable' });
+    if (!space.ok) throw new Error('cannot seed isolated space');
+    const spaceId = space.space.space_id;
+    const file = path.join(spaceFilesDir(TEST_UID, spaceId), 'original.md');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, '# Original');
+    const recycleDir = userRecycleDir(TEST_UID);
+    fs.mkdirSync(path.dirname(recycleDir), { recursive: true });
+    fs.writeFileSync(recycleDir, 'simulated archive path collision');
+    const result = await invoke('spaces.files.delete', { spaceId, name: 'original.md' });
+    expect(result).toMatchObject({ ok: false, error: 'space_file_recycle_failed' });
+    expect(fs.readFileSync(file, 'utf8')).toBe('# Original');
+  });
+
+  it('imports into the nested space directory and reads original bytes from its recycle receipt', async () => {
+    const { createSpace } = await import('../../../src/main/features/spaces');
+    const { spaceFilesDir } = await import('../../../src/main/paths');
+    const { listRecycleBatches, restoreRecycleBatch } = await import('../../../src/main/features/recycle_bin');
+    const electron = await import('electron');
+    const space = await createSpace(TEST_UID, { name: 'Isolated library' });
+    if (!space.ok) throw new Error('cannot seed isolated space');
+    const spaceId = space.space.space_id;
+    const source = path.join(tmpDir, 'document.md');
+    fs.writeFileSync(source, '# Selected document');
+    vi.mocked(electron.dialog.showOpenDialog).mockResolvedValueOnce({ canceled: false, filePaths: [source] });
+    const result = await invoke('spaces.files.pickAndUpload', { spaceId, targetDir: 'nested' });
+    expect(result.files[0]).toMatchObject({ ok: true, info: { relPath: 'nested/document.md' } });
+    const textPath = path.join(spaceFilesDir(TEST_UID, spaceId), 'nested', 'document.md');
+    expect(fs.readFileSync(textPath, 'utf8')).toBe('# Selected document');
+    const removed = await invoke('spaces.files.delete', { spaceId, name: 'nested/document.md' });
+    expect(removed.ok).toBe(true);
+    expect(fs.existsSync(textPath)).toBe(false);
+    const [batch] = await listRecycleBatches(TEST_UID);
+    const rel = `cloud/spaces/${path.basename(path.dirname(spaceFilesDir(TEST_UID, spaceId)))}/contexts/nested/document.md`;
+    expect(batch?.items).toEqual([expect.objectContaining({ path: rel })]);
+    const restored = await restoreRecycleBatch(TEST_UID, batch.id);
+    expect(restored.restored_paths).toContain(rel);
+    expect(fs.readFileSync(textPath, 'utf8')).toBe('# Selected document');
   });
 });

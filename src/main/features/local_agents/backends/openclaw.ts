@@ -53,7 +53,7 @@ export const openclawBackend: LocalBackend = {
   async run(opts: BackendRunOptions): Promise<void> {
     const sessionId = opts.resumeSessionId || crypto.randomUUID();
     const args = buildOpenclawArgs(opts, sessionId);
-    const child = spawnCli(opts.binPath, args, opts.cwd, process.env, { ...opts.providerEnv, ...executionContextEnv(opts.executionContext) });
+    const child = spawnCli(opts.binPath, args, opts.cwd, process.env, { ...opts.providerEnv, ...executionContextEnv(opts.executionContext) }, undefined, opts.beforeDispatch);
     const detachAbort = bindAbort(child, opts.signal);
     const tail = new StderrTail();
     const startedAt = Date.now();

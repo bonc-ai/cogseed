@@ -3,23 +3,7 @@
 /* 一级页面 header 统一由 uiPageHeader() 渲染（页面骨架规格 PH-01..PH-06），
    .skills-cognition-header* 的手写标题 / eyebrow / 副标题 / 操作已删除。 */
 #cognition-page-header .ui-page-header { width: 100%; box-sizing: border-box; }
-#ca-root .ca-page-header .ui-page-header__title { flex: 0 0 auto; max-width: 45%; }
-#ca-root .ca-page-header .ui-page-header__meta { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.skills-cognition-tabs { display: block; flex: none; min-width: 0; padding: 0 var(--space-6); overflow-x: hidden; overflow-y: visible; border-bottom: 1px solid var(--line-default); background: var(--surface-card); }
-.skills-cognition-tabs-row { display: flex; min-width: 0; align-items: stretch; gap: var(--space-3); }
-.skills-cognition-tabs-row .skills-cognition-tab-group { flex: 1 1 auto; min-width: 0; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; }
-.skills-cognition-tabs-row .skills-cognition-tab-group::-webkit-scrollbar { display: none; }
-.skills-cognition-tabs-row .cognition-refresh-btn { flex: none; align-self: center; }
-.skills-cognition-tab { display: flex; flex: 0 0 auto; min-width: max-content; min-height: var(--row-height-table); align-items: center; margin: 0 0 -1px; padding: var(--space-3) 0; border: 0; border-bottom: 1.5px solid transparent; border-radius: 0; background: transparent; color: var(--text-muted); cursor: pointer; font: inherit; font-size: var(--font-size-3); font-weight: var(--font-weight-regular); text-align: left; white-space: nowrap; transition: border-color var(--duration-control) var(--easing-ui), color var(--duration-control) var(--easing-ui); }
-.skills-cognition-tab:hover { color: var(--text-heading); }
-.skills-cognition-tab.is-active { border-bottom-color: var(--color-ink); color: var(--text-heading); font-weight: var(--font-weight-medium); }
-.skills-cognition-tab:focus-visible { outline: var(--focus-width) solid var(--color-accent); outline-offset: var(--focus-offset); }
 .skills-cognition-tab-label { white-space: nowrap; }
-.skills-cognition-page { height: 100%; min-height: 0; overflow: auto; padding: var(--space-5) var(--space-6) var(--space-7); background: var(--surface-app); }
-.skills-cognition-page { min-height: 100%; height: auto; box-sizing: border-box; overflow: visible; padding: var(--space-5) var(--space-6) var(--space-7); background: var(--surface-app); }
-/* style.css 里 .skills-cognition-page 是 display:flex，会压掉 UA [hidden] 的 display:none，
-   导致六个 tab 页全部同时显示（点 tab 无反应、看着像同一个页面）。这里显式补覆盖。 */
-.skills-cognition-page[hidden] { display: none; }
 .skills-cognition-overview { display: grid; gap: var(--space-4); max-width: var(--layout-card-grid-width); margin: 0 auto; }
 .cognition-task-hero { max-width: var(--layout-card-grid-width); margin: 0 auto var(--space-6); padding: var(--space-2) 0 var(--space-6); border-bottom: 1px solid var(--line-hairline); }
 .skills-cognition-overview > .cognition-task-hero { width: 100%; margin-bottom: 2px; }
@@ -496,8 +480,6 @@
   .recall-capture-task-time { display: none; }
 }
 @media (max-width: 560px) {
-  .skills-cognition-page { padding-left: 16px; padding-right: 16px; }
-  .skills-cognition-tabs { padding-left: 16px; padding-right: 16px; }
   .skills-cognition-columns { grid-template-columns: 1fr; }
   .skills-cognition-band-head { align-items: flex-start; flex-direction: column; gap: 3px; }
   .recall-overview-activity-grid { grid-template-columns: 1fr; }
@@ -610,18 +592,6 @@
   background: var(--surface-app);
 }
 
-.skills-cognition-surface {
-  display: flex;
-  flex-direction: column;
-  height: 100%;
-  min-height: 0;
-  overflow: hidden;
-  border: 0;
-  border-radius: 0;
-  background: var(--surface-card);
-  box-shadow: none;
-}
-
 .cognition-refresh-btn {
   display: grid;
   width: 34px;
@@ -636,19 +606,6 @@
   flex: 1 1 auto;
   min-height: 0;
   overflow: hidden;
-}
-
-.skills-cognition-tab-group {
-  display: flex;
-  width: max-content;
-  align-items: stretch;
-  gap: var(--space-5);
-  padding: 0;
-}
-.skills-cognition-tab-group + .skills-cognition-tab-group {
-  margin: 0 0 0 2px;
-  padding-left: 10px;
-  border-left: 1px solid var(--border, #e5e7eb);
 }
 .skills-cognition-tab-group-label {
   display: none;
@@ -748,10 +705,6 @@
   scrollbar-gutter: stable;
 }
 @media (max-width: 1100px) {
-  .skills-cognition-surface .skills-cognition-tabs { min-height: 0; padding: 0 var(--space-6); overflow: hidden; }
-  .skills-cognition-tab-group { display: flex; width: max-content; }
-  .skills-cognition-surface .skills-cognition-tab { padding: var(--space-3) 0; }
-  .skills-cognition-surface .skills-cognition-page { padding: var(--space-5) var(--space-6) var(--space-7); }
   .cognition-task-hero-row { align-items: flex-start; flex-direction: column; gap: 16px; }
   .cognition-task-metrics { width: 100%; }
   .cognition-task-metric { min-width: 0; flex: 1 1 0; }
@@ -760,10 +713,6 @@
 }
 
 @media (max-width: 600px) {
-  .skills-cognition-surface .skills-cognition-tabs { padding: 0 var(--space-4); overflow: hidden; }
-  .skills-cognition-tab-group { display: flex; width: max-content; }
-  .skills-cognition-surface .skills-cognition-tab { width: auto; }
-  .skills-cognition-surface .skills-cognition-page { padding: var(--space-4) var(--space-4) var(--space-6); }
   .recall-workbench-summary { grid-template-columns: 1fr; }
   .recall-workbench-summary > div { border-left: 0; border-top: 1px solid var(--border, #e5e7eb); }
   .recall-workbench-summary > div:first-child { border-top: 0; }
@@ -848,8 +797,7 @@
 .ability-asset-summary-card small { color: var(--muted-fg, #6b7280); font-size: 11px; }
 #skills-cognition-assets-summary { margin-bottom: 18px; }
 .recall-asset-section-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 10px; }
-.recall-asset-section-head[hidden],
-.recall-personal-ontology-section[hidden] { display: none; }
+.recall-asset-section-head[hidden] { display: none; }
 .recall-asset-section-head h2 { margin: 0; color: var(--fg, #111827); font-size: 14px; line-height: 1.45; }
 .recall-asset-section-head p { margin: 4px 0 0; color: var(--muted-fg, #6b7280); font-size: 11px; line-height: 1.5; }
 #skills-cognition-assets {
@@ -868,49 +816,6 @@
   --personal-onto-shadow: none;
   position: relative;
   overflow-x: hidden;
-  overscroll-behavior: auto;
-  scrollbar-gutter: stable;
-}
-.recall-personal-ontology-section { margin-bottom: 24px; }
-.recall-personal-ontology-frame {
-  width: 100%;
-  height: clamp(420px, calc(100dvh - 300px), 580px);
-  min-width: 0;
-  min-height: 0;
-  max-height: 580px;
-  overflow: hidden;
-  border: 1px solid var(--border, #e5e7eb);
-  border-radius: 8px;
-  background: var(--card, #fff);
-  color: var(--fg, #111827);
-}
-.recall-personal-ontology-frame .personal-onto-layout,
-.recall-personal-ontology-frame .personal-onto-sidebar,
-.recall-personal-ontology-frame .personal-onto-main { min-width: 0; min-height: 0; }
-.recall-personal-ontology-frame .personal-onto-sidebar { width: 260px; }
-.recall-personal-ontology-frame .personal-onto-nav,
-.recall-personal-ontology-frame .personal-onto-main-body {
-  overflow-x: hidden;
-  overflow-y: auto;
-  overscroll-behavior: auto;
-  scrollbar-gutter: stable;
-}
-.recall-personal-ontology-frame .personal-onto-main-header { min-height: 46px; padding: 12px 18px; }
-.recall-personal-ontology-frame .personal-onto-main-title { font-size: 14px; }
-.recall-personal-ontology-frame .personal-onto-main-body { min-width: 0; min-height: 0; padding: 16px 18px; }
-.recall-personal-ontology-frame .personal-onto-modal {
-  display: flex;
-  max-height: min(720px, calc(100dvh - 48px));
-  min-height: 0;
-  flex-direction: column;
-  overflow: hidden;
-}
-.recall-personal-ontology-frame .personal-onto-modal-body { min-height: 0; overflow: hidden; }
-.recall-personal-ontology-frame .personal-onto-library-modal .personal-onto-modal-body { display: flex; flex-direction: column; }
-.recall-personal-ontology-frame .personal-onto-library-list {
-  flex: 0 0 160px;
-  min-height: 0;
-  max-height: none;
   overscroll-behavior: auto;
   scrollbar-gutter: stable;
 }
@@ -1044,12 +949,6 @@
   .ability-asset-list-body { min-height: 0; overflow-x: hidden; overflow-y: auto; overscroll-behavior: auto; scrollbar-gutter: stable; }
   .ability-asset-detail { max-height: min(480px, 58dvh); overflow-x: hidden; overflow-y: auto; overscroll-behavior: auto; scrollbar-gutter: stable; }
 }
-@media (max-width: 720px) {
-  .recall-personal-ontology-frame { height: max(360px, calc(100dvh - 160px)); max-height: 680px; }
-  .recall-personal-ontology-frame .personal-onto-layout { display: grid; grid-template-rows: minmax(148px, 34%) minmax(0, 1fr); height: 100%; }
-  .recall-personal-ontology-frame .personal-onto-sidebar { width: 100%; max-height: none; border-right: 0; border-bottom: 1px solid var(--border, #e5e7eb); }
-  .recall-personal-ontology-frame .personal-onto-main { min-height: 0; }
-}
 @media (max-width: 620px) {
   .recall-skill-draft-state { align-items: stretch; flex-direction: column; }
   .recall-skill-draft-state > .btn { align-self: flex-start; }
@@ -1067,12 +966,6 @@
   border-color: var(--primary, #0E9F6E);
   background: color-mix(in srgb, var(--primary, #0E9F6E) 6%, var(--card, #fff));
 }
-
-.skills-cognition-surface :is(button, input, select, textarea):focus-visible {
-  outline: 2px solid color-mix(in srgb, var(--primary, #0E9F6E) 62%, transparent);
-  outline-offset: 2px;
-}
-.skills-cognition-tab:focus-visible,
 .recall-capture-task-summary:focus-visible,
 .ability-asset-list-row:focus-visible {
   outline-offset: -2px;
@@ -1084,18 +977,6 @@
   height: fit-content;
   min-height: 0;
   white-space: nowrap;
-}
-
-@media (max-width: 620px) {
-  .ew-guide-intro { flex-direction: column; gap: 8px; }
-  .ew-guide-intro .btn { align-self: flex-start; }
-  .ew-guide-steps { grid-template-columns: 1fr; }
-  .ew-guide-step { padding: 9px 10px; }
-  .ew-guide-step small { display: none; }
-  .ew-guide-card { padding: 18px; }
-  .ew-business-guide { padding: 14px; }
-  .ew-service-state { min-height: 260px; padding: 24px 16px; }
-  .ew-service-callout .btn { width: 100%; }
 }
 
 /* 教学卡样式已删（2026-09-28 四病整改 7.0 修7）：教学回执并入保存回执卡

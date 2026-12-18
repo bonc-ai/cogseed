@@ -23,6 +23,7 @@ vi.mock('../../../src/main/features/kb_indexer', () => ({
   kbEvents: { on: () => {}, off: () => {}, emit: () => {} },
 }));
 vi.mock('../../../src/main/features/search', () => ({
+  invalidateChatDisplayCatalog: () => {},
   upsertContext: () => {},
   dropContext: () => {},
 }));
@@ -325,4 +326,63 @@ describe('sweepConversationMeetingArtifacts', () => {
     expect(report.failed.length).toBe(0);
     expect(fs.existsSync(path.join(contextsRoot(), 'meetings'))).toBe(false);
   });
+});
+
+it('retries only the owning publication with its original bytes after the working path is reused', async () => {
+  const mod = await loadMod();
+  const { createSegmentOutputs } = await import('../../../src/main/features/group_chat/segment-outputs');
+  const { emitProducedOutputs, subscribeProducedOutputs } = await import('../../../src/main/features/produced_outputs_bus');
+  const chats = await import('../../../src/main/features/chats');
+  const { conversation_id: cid } = await chats.createConversation(TEST_UID, { title: '合成评审' });
+  const file = path.join(tmpDir, '合成评审_会议纪要.md');
+  fs.writeFileSync(file, '500.00');
+  const publication = await createSegmentOutputs(TEST_UID, cid, [tmpDir]).capture([file]);
+  if (!publication?.sourceVersions) throw new Error('missing publication');
+  const dir = path.join(contextsRoot(), 'meetings', '合成评审');
+  const target = path.join(dir, '会议纪要.md');
+  fs.mkdirSync(path.dirname(dir), { recursive: true });
+  fs.writeFileSync(dir, 'blocked');
+  const change = subscribeProducedOutputs(event => fs.writeFileSync(event.acceptedAbsPaths[0], '568.00'));
+  const stop = mod.startProducedOutputsPrecipitation();
+  let terminal: (event: { user_id: string; conversation_id: string; status: string }) => void;
+  const sweep = mod.startMeetingTerminalSweep({
+    subscribeTerminals(listener) { terminal = listener; return () => {}; },
+  });
+  try {
+    emitProducedOutputs({ uid: TEST_UID, conversationId: cid, ...publication });
+    await vi.waitFor(() => expect(mod.pendingPrecipitationFailures()).toBe(1));
+    fs.unlinkSync(dir);
+    terminal!({ user_id: 'other', conversation_id: cid, status: 'completed' });
+    terminal!({ user_id: TEST_UID, conversation_id: 'other', status: 'completed' });
+    expect(mod.pendingPrecipitationFailures()).toBe(1);
+    fs.writeFileSync(file, '600.00');
+    const originalVersion = publication.sourceVersions.get(file)!;
+    fs.writeFileSync(originalVersion, 'changed');
+    terminal!({ user_id: TEST_UID, conversation_id: cid, status: 'completed' });
+    await vi.waitFor(() => expect(mod.pendingPrecipitationFailures()).toBe(1));
+    expect(fs.existsSync(target)).toBe(false);
+    fs.writeFileSync(originalVersion, '500.00');
+    terminal!({ user_id: TEST_UID, conversation_id: cid, status: 'completed' });
+    await vi.waitFor(() => expect(fs.readFileSync(target, 'utf8')).toBe('500.00'));
+    expect(mod.pendingPrecipitationFailures()).toBe(0);
+    expect(fs.readFileSync(file, 'utf8')).toBe('600.00');
+  } finally {
+    change();
+    stop();
+    sweep();
+    mod.clearPrecipitationFailures();
+  }
+});
+
+it('refuses a wrong-conversation snapshot instead of falling back to the working file', async () => {
+  const mod = await loadMod();
+  const { createSegmentOutputs } = await import('../../../src/main/features/group_chat/segment-outputs');
+  const file = path.join(tmpDir, '错配_会议纪要.md');
+  fs.writeFileSync(file, 'declared');
+  const publication = await createSegmentOutputs(TEST_UID, 'original', [tmpDir]).capture([file]);
+  if (!publication?.sourceVersions) throw new Error('missing publication');
+  fs.writeFileSync(file, 'not declared');
+  const results = await mod.precipitatePublishedOutputs(TEST_UID, 'other', [file], publication.sourceVersions);
+  expect(results[0]).toMatchObject({ absPath: file, added: [], failed: [{ error: 'publication_snapshot_unavailable' }] });
+  expect(fs.existsSync(path.join(contextsRoot(), 'meetings', '错配'))).toBe(false);
 });

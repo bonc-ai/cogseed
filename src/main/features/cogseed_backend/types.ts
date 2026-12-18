@@ -87,7 +87,8 @@ export interface CogSeedFormationCapture {
   reasons: string[];
 }
 
-export interface CogSeedTaskRecord {
+export interface CogSeedTaskRecord extends TaskLearningMetadata {
+  nativeFormWait?: import('./native-form-record').DirectNativeFormWait;
   schemaVersion: typeof COGSEED_AGENT_BACKEND_SCHEMA_VERSION;
   taskId: string;
   sessionId: string;
@@ -109,6 +110,11 @@ export interface CogSeedTaskRecord {
   spaceId?: string;
   worktreeName?: string;
   conversationId?: string;
+  /** Machine identity that accepted the task (`util/device_identity.ts`). Written
+   * at acceptance so the workbench can say which device executed a task instead
+   * of guessing. Absent on records written before this field existed, and the
+   * projection reports those as unknown rather than substituting today's device. */
+  deviceId?: string;
   /** Decision 1B/2: the p3394 background job this task was promoted into. */
   backgroundJobId?: string;
   agentId?: string;
@@ -151,6 +157,8 @@ export interface CogSeedTaskRecord {
   workingDir?: string;
   retryOfTaskId?: string;
   lastResumeRequestId?: string;
+  /** Reserved continuation identities. Durable queued events prove admission. */
+  resumeRequestIds?: string[];
   /** SHA-256 of the last resume payload; raw continuation data is not stored here. */
   lastResumeRequestFingerprint?: string;
   coordinationId?: string;
@@ -168,6 +176,11 @@ export interface CogSeedTaskRecord {
   /** Optional durable bridge to the governed KSTAR records. */
   kstarTaskId?: string;
   kstarRequirementId?: string;
+  /** Result verification is independent from execution and form waiting. */
+  reviewStatus?: 'waiting_confirmation' | 'acknowledged';
+  reviewVersion?: number;
+  reviewReasons?: import('../../../shared/task-review').TaskReviewReason[];
+  reviewReceipt?: { requestId: string; acknowledgedAt: string; previousCount: number; count: number };
   kstarProjectionId?: string;
   kstarForecastId?: string;
 }
@@ -278,4 +291,38 @@ export interface CogSeedCoordinationRecord {
   maxDepth: number;
   createdAt: string;
   updatedAt: string;
+}
+
+/** Host-only learning lineage. Pure decoding here avoids backend/store -> Recall
+ * initialization cycles. Malformed present metadata remains marked and held. */
+export interface TaskLearningMetadata {
+  task_learning_deny_refs?: import('../recall/task-learning-boundary').TaskLearningDenyRef[];
+  task_learning_unresolved?: true;
+}
+export function normalizeTaskLearningDenyRefs(value: unknown): import('../recall/task-learning-boundary').TaskLearningDenyRef[] {
+  if (!Array.isArray(value) || !value.length || value.length > 256) throw new Error('task_scope_source_unverifiable');
+  const fields = ['version', 'sourceControlId', 'conversationId', 'ownerRunId', 'submitRequestId', 'rootMessageId'];
+  const refs = value.map(raw => {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw) || raw.version !== 1
+      || Object.keys(raw).some(k => !fields.includes(k))
+      || !/^srcctl-[a-f0-9]{24}$/.test(raw.sourceControlId)
+      || fields.slice(2).some(k => typeof raw[k] !== 'string' || !/^[A-Za-z0-9_-]+$/.test(raw[k])))
+      throw new Error('task_scope_source_unverifiable');
+    return { version: 1 as const, sourceControlId: raw.sourceControlId as string,
+      conversationId: raw.conversationId as string, ownerRunId: raw.ownerRunId as string,
+      submitRequestId: raw.submitRequestId as string, rootMessageId: raw.rootMessageId as string };
+  });
+  return [...new Map(refs.map(ref => [JSON.stringify(ref), ref])).values()].sort((a,b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+}
+export function taskLearningMetadata(value: unknown): TaskLearningMetadata {
+  if (!value || typeof value !== 'object') return {};
+  const raw = value as Record<string, unknown>;
+  let refs: TaskLearningMetadata['task_learning_deny_refs'];
+  let unresolved = raw.task_learning_unresolved !== undefined;
+  if (raw.task_learning_deny_refs !== undefined) {
+    try { refs = normalizeTaskLearningDenyRefs(raw.task_learning_deny_refs); }
+    catch { unresolved = true; refs = raw.task_learning_deny_refs as TaskLearningMetadata['task_learning_deny_refs']; }
+  }
+  return { ...(refs !== undefined ? { task_learning_deny_refs: refs } : {}),
+    ...(unresolved ? { task_learning_unresolved: true as const } : {}) };
 }

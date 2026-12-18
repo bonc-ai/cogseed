@@ -34,6 +34,53 @@ describe('KSTAR stored evidence before deduplication', () => {
     expect(writes).toHaveBeenCalled();
   });
 
+  it('validates each excerpt of the same message before combining references', async () => {
+    const f = await seedKstarFormation();
+    // The requirement already owns the full original message. Cite a separate
+    // message twice so the two excerpts are its only source bindings.
+    const { appendJsonlAtomic } = await import('../../../../src/main/storage');
+    const { cognitionMessageSourceRef } = await import('../../../../src/main/features/recall/source-locator');
+    const note = { id: 'msg-evidence', ts: f.conversation.created_at, from: 'user',
+      to: ['commander'], text: 'Include a verification checklist.' };
+    await appendJsonlAtomic(f.layout.messageFile, note);
+    const source = cognitionMessageSourceRef(f.conversation.conversation_id, note);
+    const excerpt = (start: number, end: number) => ({
+      ...source, locator: { ...source.locator!, range: { start, end } },
+    });
+    const first = excerpt(0, 7);
+    const second = excerpt(10, 16);
+    await persistRefs(f, 'episode', [first, second]);
+    const { captureKstarFormationSource } = await import('../../../../src/main/features/recall/kstar-formation-provenance');
+    const capture = () => captureKstarFormationSource(UID, {
+      cardId: f.card.id, episodeId: f.episode.id, reviewId: f.review.id,
+      target: 'ontology', expectedAttempt: 1, expectedFingerprint: f.card.fingerprint,
+    });
+    const captured = await capture();
+    expect(captured.sourceRefs).toContainEqual(f.source);
+    expect(captured.sourceRefs.filter(ref => ref.id === source.id)).toMatchObject([excerpt(0, 16)]);
+
+    for (const invalid of [excerpt(10, 10000), { ...second, sourceVersion: 'stale' }]) {
+      await persistRefs(f, 'episode', [first, invalid]);
+      await expect(capture()).rejects.toThrow(/source evidence unavailable or changed/);
+    }
+  });
+
+  it('holds raw message IDs with conflicting metadata or declared outside the verified group episode', async () => {
+    const f = await seedKstarFormation({ formalGroupSource: true });
+    const raw = { kind: 'conversation', subtype: 'message', taxonomyVersion: 2, id: f.source.locator!.messageId };
+    for (const invalid of [{ ...raw, sourceVersion: 'stale' }, { ...raw, scope: 'personal' }, { ...raw, id: f.source.id }]) {
+      await persistRefs(f, 'episode', [...f.episode.evidenceRefs, invalid]);
+      await expect(formationInput(f)).rejects.toThrow(/locator|message_unavailable/);
+    }
+    await persistRefs(f, 'episode', [...f.episode.evidenceRefs, raw]);
+    await expect(formationInput(f)).resolves.toHaveProperty('kstarProvenance.sourceOrigin');
+    for (const owner of ['review', 'projection']) {
+      await persistRefs(f, owner, [f.source, raw]);
+      await expect(formationInput(f)).rejects.toThrow(/locator/);
+      await persistRefs(f, owner, [f.source]);
+    }
+  });
+
   it.each(['episode', 'review', 'projection'])('blocks $owner message binding without a locator before catalogue fallback', async owner => {
     const f = await seedKstarFormation();
     const { locator: _locator, ...unlocated } = f.source;
@@ -74,7 +121,7 @@ const races = [
 ];
 describe('KSTAR final save shares actual source owners', () => {
   it.each(races)('fences $owner parent $mutation after final source read', async ({ owner, mutation }) => {
-    const f = await seedKstarFormation();
+    const f = await seedKstarFormation({ formalGroupSource: true });
     const chats = await import('../../../../src/main/features/chats');
     const storage = await import('../../../../src/main/storage');
     const layoutApi = await import('../../../../src/main/util/project-layout');
@@ -82,10 +129,16 @@ describe('KSTAR final save shares actual source owners', () => {
     const group = await import('../../../../src/main/features/group_chat');
     const guard = await import('../../../../src/main/features/cogseed_backend/conversation-operation-guard');
     let cid = f.conversation.conversation_id, mid = f.source.locator!.messageId;
-    if (owner !== 'requirement') {
+    if (owner === 'episode') {
+      // Episodes can only freeze messages from their own run. Delete the
+      // assistant's formal delivery, distinct from the requirement message.
+      await persistRefs(f, 'review', [f.source]);
+      mid = f.episode.evidenceRefs.find(ref => ref.locator && ref.locator.messageId !== mid)!.locator!.messageId;
+    } else if (owner !== 'requirement') {
       cid = `gconv-evidence-${owner}`; mid = `msg-evidence-${owner}`;
       const layout = layoutApi.conversationLayout(UID, cid, null);
-      const conversation = { ...f.conversation, conversation_id: cid, session_id: `gconv-${cid}` };
+      const { personal_bot_agent_id: _bot, ...ordinary } = f.conversation;
+      const conversation = { ...ordinary, conversation_id: cid, session_id: `gconv-${cid}` };
       await storage.writeJson(layout.metaFile, conversation);
       await storage.writeJson(layout.indexFile, [f.conversation, conversation]);
       await storage.appendJsonlAtomic(layout.messageFile, { id: mid, ts: f.card.createdAt, from: 'user', text: 'Additional persisted evidence.', to: ['commander'] });
@@ -93,6 +146,13 @@ describe('KSTAR final save shares actual source owners', () => {
       await persistRefs(f, owner, [f.source, cognitionMessageSourceRef(cid, { id: mid, text: 'Additional persisted evidence.' })]);
     }
     const input = await formationInput(f);
+    if (cid !== f.conversation.conversation_id) {
+      // Additional evidence participates in validation only. The task is
+      // still the sole owner of the candidate's admitted source references.
+      for (const refs of [input.sourceRefs, input.evidenceRefs]) {
+        expect(refs).not.toContainEqual(expect.objectContaining({ locator: expect.objectContaining({ conversationId: cid }) }));
+      }
+    }
     const service = await import('../../../../src/main/features/recall/candidate-service');
     const reached = deferred(), release = deferred();
     const events: string[] = [], heldFiles = new Set<string>();
@@ -116,7 +176,7 @@ describe('KSTAR final save shares actual source owners', () => {
       const result = await update(uid, collection, id, updater); events.push('commit'); return result;
     });
     const save = service.saveRecallCandidate(UID, input);
-    await reached.promise;
+    await Promise.race([reached.promise, save.then(() => { throw new Error('candidate save bypassed storage'); })]);
     let writer: Promise<unknown> | undefined;
     try {
       if (mutation === 'message') {
@@ -126,11 +186,16 @@ describe('KSTAR final save shares actual source owners', () => {
           return rewrite(file, transform);
         });
         writer = group.deleteMessages(UID, cid, [mid]).then(result => { expect(result.ok).toBe(true); events.push('writer'); });
-        await attempted.promise;
+        await Promise.race([attempted.promise, writer.then(() => { throw new Error('message deletion bypassed rewrite'); })]);
       } else if (mutation === 'project') {
         writer = chats.updateConversationAtomic(UID, cid, row => { events.push('writer'); return { project_id: 'project-moved' }; });
       } else if (mutation === 'workspace') {
-        writer = chats.setConversationSpace(UID, cid, 'workspace-moved').then(result => { expect(result?.space_id).toBe('workspace-moved'); events.push('writer'); });
+        // Personal bot chats cannot be moved by the space UI. Exercise a
+        // metadata change through the actual index owner as for project moves.
+        const move = owner === 'requirement'
+          ? chats.updateConversationAtomic(UID, cid, () => ({ space_id: 'workspace-moved' }))
+          : chats.setConversationSpace(UID, cid, 'workspace-moved');
+        writer = move.then(result => { expect(result?.space_id).toBe('workspace-moved'); events.push('writer'); });
       } else {
         writer = chats.deleteConversation(UID, cid).then(result => { expect(result).toBe(true); events.push('writer'); });
         await expect.poll(() => guard.isCogSeedConversationDeletingOrDeleted(UID, cid)).toBe(true);
@@ -141,7 +206,7 @@ describe('KSTAR final save shares actual source owners', () => {
       expect(events).toEqual([]);
       expect(heldFiles.has(layoutApi.conversationMessageFile(UID, cid))).toBe(true);
       expect(heldFiles.has(layoutApi.conversationMessageReadFile(UID, cid))).toBe(true);
-    } finally { release.resolve(); await save; if (writer) await writer; }
+    } finally { release.resolve(); await Promise.all([save, writer]); }
     expect(events).toEqual(['commit', 'writer']);
     expect(await service.listRecallCandidates(UID)).toHaveLength(1);
     await expect(service.saveRecallCandidate(UID, input)).rejects.toThrow(/source|scope|message|unavailable|projection/i);

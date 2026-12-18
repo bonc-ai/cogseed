@@ -95,24 +95,6 @@ function _skillCardChipsHtml(s) {
       `<span class="skill-card-chip is-withheld" title="${escapeHtml(_withheldHint(s))}">`
       + `${escapeHtml(t('skills.security_withheld'))}</span>`,
     );
-  } else {
-    const verdict = s && s.security && s.security.verdict;
-    // A waiver keeps the skill usable but must stay visible: without a chip the
-    // card looks like any passing skill and the next person cannot tell that a
-    // refusal is being carried by someone's dated decision.
-    if (verdict && verdict.key === 'blocked_overridden' && verdict.overrideUntil) {
-      parts.unshift(
-        `<span class="skill-card-chip is-overridden" title="${escapeHtml(t('skills.security_override_chip_hint'))}">`
-        + `${escapeHtml(t('skills.security_override_chip', { time: _formatDay(verdict.overrideUntil) }))}</span>`,
-      );
-    } else if (verdict && verdict.key === 'unchecked') {
-      // "No badge" used to mean "never checked", which read as "nothing wrong".
-      // The state gets words so absence is no longer a claim.
-      parts.unshift(
-        `<span class="skill-card-chip is-unchecked" title="${escapeHtml(t('skills.security_unchecked_hint'))}">`
-        + `${escapeHtml(t('skills.security_unchecked_chip'))}</span>`,
-      );
-    }
   }
   return parts.join('');
 }
@@ -170,14 +152,6 @@ function _formatScannedAgo(iso) {
   return t('skills.security_scanned_days_ago', { n: Math.floor(hours / 24) });
 }
 
-/** yyyy-MM-dd for an epoch-ms deadline; '—' when the value is unusable. */
-function _formatDay(ms) {
-  const d = new Date(Number(ms));
-  if (Number.isNaN(d.getTime())) return '—';
-  const pad = (n) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-}
-
 /**
  * Shield badge for a marketplace skill's security state.
  *
@@ -194,14 +168,12 @@ function _skillSecurityBadgeHtml(s) {
   const sec = s && s.security;
   if (!sec || !sec.status) return '';
   const status = String(sec.status);
-  // 被拦截的技能也保留盾牌：卡片的「已拦截」chip 解释状态，盾牌才是看证据的
-  // 入口。此前这里直接返回 ''，于是安全上最需要被查看的那个技能反而没有入口。
-  const withheld = status === 'withheld';
+  // Withheld already renders as a worded chip; a second marker would be noise.
+  if (status === 'withheld') return '';
 
   const ago = _formatScannedAgo(sec.scannedAt);
   const lines = [];
-  if (withheld) lines.push(`${t('skills.security_withheld')} · ${_withheldHint(s)}`);
-  else if (status === 'verified') lines.push(t('skills.security_verified'));
+  if (status === 'verified') lines.push(t('skills.security_verified'));
   else if (status === 'risk') lines.push(t('skills.security_risk'));
   else lines.push(t('skills.security_unchecked'));
   if (ago) lines.push(ago);
@@ -239,28 +211,14 @@ function _skillSecurityBadgeHtml(s) {
   // the full ruleset blocks — so it is toned down too. `deep` and older receipts
   // with no recorded depth keep the plain verdict colour.
   const weakened = sec.rulesDegraded || sec.scanner === 'local';
-  // A refused skill the user waived is still a refused skill; the marker stays,
-  // and the waiver is stated in the tooltip rather than turning the badge green.
-  const overridden = !!(sec.verdict && sec.verdict.key === 'blocked_overridden');
-  const tone = (weakened && status === 'verified') || overridden || withheld ? 'risk'
-    : status;
-  if (overridden && sec.verdict && sec.verdict.overrideUntil) {
-    lines.push(t('skills.security_override_until', { time: _formatDay(sec.verdict.overrideUntil) }));
-  }
-  // An icon, not a glyph: the state used to be carried by CSS `opacity` on an
-  // emoji (verified .6 / risk .95), which at 11px was invisible in practice, and
-  // an emoji ignores `color`, so "risk" and "fine" looked identical.
-  // The button is a 24px hit target for the same reason: this is the only
-  // affordance that opens the evidence panel, and it used to be 11×11.
-  const glyph = tone === 'verified'
-    ? _skillUiIconHtml('shield-check', 'skill-card-shield-icon')
-    : _skillUiIconHtml('shield', 'skill-card-shield-icon');
+  const tone = weakened && status === 'verified' ? 'risk' : status;
+  // A button, not a decorative span: the same disclosures are available on hover
+  // as a tooltip, but hover is unreachable by keyboard and by touch, and the
+  // attack-surface breakdown is too long for a title attribute. Clicking opens
+  // the full panel.
   return `<button type="button" class="skill-card-shield is-${escapeHtml(tone)}"`
     + ` data-skill-security="${escapeHtml(String(s.id || ''))}"`
-    + ` data-state="${escapeHtml(tone)}"`
-    + ` title="${escapeHtml(lines.join(' · '))}" aria-label="${escapeHtml(lines.join(' · '))}">`
-    + `${glyph}</button>`;
-
+    + ` title="${escapeHtml(lines.join(' · '))}" aria-label="${escapeHtml(lines.join(' · '))}">🛡</button>`;
 }
 
 /**
@@ -427,27 +385,18 @@ function _skillSecurityPanelText(s) {
 function _skillsSecuritySummaryHtml(skills) {
   const rows = (skills || []).filter((s) => s && s.security && s.security.status);
   if (!rows.length) return '';
-  const counts = { verified: 0, risk: 0, withheld: 0, waived: 0, unchecked: 0 };
+  const counts = { verified: 0, risk: 0, withheld: 0, unchecked: 0 };
   for (const s of rows) {
-    // 人工放行不是「有提示」：拒绝仍然成立，只是带到期日可用。横幅必须把这
-    // 一档单独说出来，否则用户处理过的技能会被读成"还剩一条提示要看"。
-    const verdict = s.security.verdict;
-    if (verdict && verdict.key === 'blocked_overridden') {
-      counts.waived += 1;
-      continue;
-    }
     const k = String(s.security.status);
     if (counts[k] !== undefined) counts[k] += 1;
   }
   const parts = [t('skills.security_summary_label'), t('skills.security_summary_verified', { n: counts.verified })];
   if (counts.risk) parts.push(t('skills.security_summary_risk', { n: counts.risk }));
-  if (counts.waived) parts.push(t('skills.security_summary_waived', { n: counts.waived }));
   if (counts.withheld) parts.push(t('skills.security_summary_withheld', { n: counts.withheld }));
   if (counts.unchecked) parts.push(t('skills.security_summary_unchecked', { n: counts.unchecked }));
-  const attention = counts.withheld > 0 || counts.waived > 0;
+  const attention = counts.withheld > 0;
   return `<div class="skills-security-summary${attention ? ' needs-attention' : ''}">`
     + `<span class="skills-security-summary-text">${escapeHtml(parts.join(' · '))}</span>`
-    + _skillUiButton({ label: t('skills.security_view'), role: 'ghost', size: 'sm', attrs: { 'data-skills-security-open': '' } })
     + _skillUiButton({ label: t('skills.security_recheck'), size: 'sm', className: 'skills-security-recheck', attrs: { 'data-skills-recheck': '' } })
     + `</div>`;
 }
@@ -1247,15 +1196,6 @@ function renderSkillsGrid(skills) {
         attrs: { 'data-skill-contribute': true, title: t('skills.contribute_hint'), 'aria-label': t('skills.contribute_hint') },
       })
       : '';
-    // A blocked card's ONLY actionable path used to be "open the dialog and read
-    // a sentence that names a settings page". Put the reason one click away.
-    const securityLink = withheld
-      ? _skillUiButton({
-        label: t('skills.security_view_reason'), role: 'ghost', size: 'sm',
-        className: 'skill-card-security-link',
-        attrs: { 'data-skill-security-open': String(s.id || '') },
-      })
-      : '';
     return `
       <div class="skill-card ui-resource-card${enabled && !hubDisabled ? '' : ' is-disabled'}${withheld ? ' is-withheld' : ''}" data-id="${escapeHtml(s.id)}" data-source="${escapeHtml(s.source || '')}">
         <div class="skill-card-header">
@@ -1268,7 +1208,6 @@ function renderSkillsGrid(skills) {
         <div class="skill-card-actions">
           ${cardChips}${userDisabledChip}
           ${contributeBtn}
-          ${securityLink}
           ${useBtn}
         </div>
       </div>
@@ -1342,15 +1281,9 @@ function renderSkillsGrid(skills) {
   const filtering = Boolean(_skillsSearchQuery.trim()) || _skillsActiveCategory !== '';
   const tail = !isMine && typeof catalogPlatformTail === 'function'
     ? catalogPlatformTail('skill', catalogLayout.notInstalled.length, filtering) : { cards: '', note: '' };
-  // 平台不可达时这一组只有缓存内容，计数不能继续冒充「本轮看到的数量」。
-  const catalogState = typeof catalogStatus === 'function' ? catalogStatus('skill') : null;
-  const platformOffline = !!(catalogState && catalogState.error && !catalogState.loading);
-  const platformHead = platformOffline
-    ? `${marketplaceGroupLabel} · ${t('skills.platform_count_cached', { n: platformCount })}`
-    : `${marketplaceGroupLabel} · ${platformCount}`;
   const platformHtml = !isMine && (platformCount || tail.cards || tail.note) ? `
       <section class="skills-source-section">
-        <div class="skills-source-section-head">${escapeHtml(platformHead)}</div>
+        <div class="skills-source-section-head">${escapeHtml(marketplaceGroupLabel)} · ${platformCount}</div>
         <div class="skills-source-section-grid ui-resource-grid">
           ${groups.marketplace.map(cardHtml).join('')}${filteredPending.map((row) => (keptSkills.has(String(row.id)) ? cardHtml(keptSkills.get(String(row.id))) : _catalogSkillCardHtml(row, lang))).join('')}${tail.cards}
         </div>
@@ -1661,12 +1594,6 @@ function _openSkillsSectionHtml(options = {}) {
 
 /** Re-run trust verification without spawning one scanner per skill at once. */
 function _wireSkillsSecurityRecheck(gridEl) {
-  for (const open of gridEl.querySelectorAll('[data-skills-security-open]')) {
-    open.addEventListener('click', (e) => {
-      e.stopPropagation();
-      _openSecurityOverview();
-    });
-  }
   const btn = gridEl.querySelector('[data-skills-recheck]');
   if (!btn) return;
   btn.addEventListener('click', async (e) => {
@@ -1693,29 +1620,6 @@ function _wireSkillsSecurityRecheck(gridEl) {
   });
 }
 
-/**
- * Jump to this skill's evidence in 设置 · 安全与信任.
- *
- * Skills and the security page are separate views, and the security page is a
- * lazily loaded module that reads on demand. The id is left in a one-shot global
- * so the page can open its drawer after its first read; the alternative — making
- * the user remember a settings path — is what the old copy did.
- */
-function _openSecurityForSkill(skillId) {
-  const id = String(skillId || '');
-  if (!id) return;
-  try { window.__pendingSecuritySkill = id; } catch (_) { /* storage-less context */ }
-  if (typeof window.setView === 'function') {
-    window.setView('settings', undefined, { settingsTab: 'security' });
-  }
-}
-
-function _openSecurityOverview() {
-  if (typeof window.setView === 'function') {
-    window.setView('settings', undefined, { settingsTab: 'security' });
-  }
-}
-
 function _wireSkillSecurityPanels(gridEl) {
   for (const btn of gridEl.querySelectorAll('[data-skill-security]')) {
     btn.addEventListener('click', async (e) => {
@@ -1725,22 +1629,7 @@ function _wireSkillSecurityPanels(gridEl) {
       const skill = (_skillsCache || []).find((s) => s && String(s.id) === id);
       if (!skill) return;
       const heading = `${skill.name || id} · ${t('skills.secpanel_title')}`;
-      // A plain alert was a dead end: it explained the verdict but offered no
-      // way to see the findings, recheck, or waive. The next step is one click.
-      const action = await uiChoice({
-        title: heading,
-        message: _skillSecurityPanelText(skill),
-        choices: [{ id: 'open', label: t('skills.security_open_details') }],
-        cancelLabel: t('common.close'),
-      });
-      if (action === 'open') _openSecurityForSkill(id);
-    });
-  }
-  for (const link of gridEl.querySelectorAll('[data-skill-security-open]')) {
-    link.addEventListener('click', (e) => {
-      e.stopPropagation();
-      e.preventDefault();
-      _openSecurityForSkill(link.dataset.skillSecurityOpen || '');
+      await uiAlert(`${heading}\n\n${_skillSecurityPanelText(skill)}`);
     });
   }
 }
@@ -2290,7 +2179,7 @@ async function _renderSkillEvolutionPanel(source, id) {
   const section = document.getElementById('skills-section-evolution');
   const panel = document.getElementById('skills-evolution-panel');
   if (!section || !panel) return;
-  const state = { source, id, generation: ++_skillEvolutionGeneration, loading: true, proposals: [], error: null };
+  const state = { source, id, generation: ++_skillEvolutionGeneration, loading: true, proposals: [], error: null, pending: null };
   _skillEvolutionState = state;
   section.style.display = '';
   _watchSkillEvolutionVisibility(section);
@@ -2310,7 +2199,7 @@ async function _renderSkillEvolutionPanel(source, id) {
 
 function _paintSkillEvolutionPanel(state) {
   if (!_isSkillEvolutionCurrent(state)) return;
-  const { proposals } = state;
+  const { source, id, proposals } = state;
   const panel = document.getElementById('skills-evolution-panel');
   if (state.loading) {
     panel.innerHTML = `<div class="skills-evolution-hint">${escapeHtml(t('skills.evolution.loading'))}</div>`;
@@ -2322,7 +2211,7 @@ function _paintSkillEvolutionPanel(state) {
       action: { label: t('common.retry'), attrs: { 'data-evolution-retry': true } },
     });
     panel.querySelector('[data-evolution-retry]')?.addEventListener('click', () => {
-      if (_isSkillEvolutionCurrent(state)) return _renderSkillEvolutionPanel(state.source, state.id);
+      if (_isSkillEvolutionCurrent(state)) return _renderSkillEvolutionPanel(source, id);
     });
     return;
   }
@@ -2340,17 +2229,63 @@ function _paintSkillEvolutionPanel(state) {
   };
   const rows = proposals.slice(0, 8).map((proposal) => {
     const status = String(proposal.status || '');
-    const inactive = proposal.actionability?.actionable === false && (status === 'staged' || status === 'confirmed');
     const gates = Array.isArray(proposal.gates) ? proposal.gates : [];
     const gateText = gates.map((gate) => `${String(gate.gate || '')}: ${t(gate.ok ? 'skills.evolution.gate_passed' : 'skills.evolution.gate_failed')}`).join(' · ');
     const file = String(proposal.patch?.file || '');
+    const actions = [];
+    if (status === 'staged') {
+      actions.push(_skillUiButton({
+        role: 'primary', size: 'sm', label: t('skills.evolution.confirm'),
+        disabled: Boolean(state.pending), loading: state.pending === String(proposal.id || ''),
+        attrs: { 'data-evolution-act': 'confirm', 'data-proposal-id': String(proposal.id || '') },
+      }));
+    } else if (status === 'confirmed') {
+      actions.push(_skillUiButton({
+        role: 'primary', size: 'sm', label: t('skills.evolution.promote'),
+        disabled: Boolean(state.pending), loading: state.pending === String(proposal.id || ''),
+        attrs: { 'data-evolution-act': 'promote', 'data-proposal-id': String(proposal.id || '') },
+      }));
+    }
     return `<li class="skills-evolution-item">
-      <div class="skills-evolution-line">${uiStatusPill({ label: inactive ? t('skills.evolution.status_inactive') : labelFor(status), tone: inactive ? 'neutral' : toneFor(status) })}<span class="skills-evolution-file">${escapeHtml(file)}</span></div>
+      <div class="skills-evolution-line">${uiStatusPill({ label: labelFor(status), tone: toneFor(status) })}<span class="skills-evolution-file">${escapeHtml(file)}</span></div>
       <div class="skills-evolution-rationale">${escapeHtml(String(proposal.rationale || ''))}</div>
       ${gateText ? `<div class="skills-evolution-gates">${escapeHtml(gateText)}</div>` : ''}
+      ${actions.length ? `<div class="skills-evolution-actions">${actions.join('')}</div>` : ''}
     </li>`;
   }).join('');
-  panel.innerHTML = `<p class="skills-evolution-hint">${escapeHtml(t('skills.evolution.readonly_hint'))}</p><ul class="skills-evolution-list">${rows}</ul>`;
+  panel.innerHTML = `<ul class="skills-evolution-list">${rows}</ul>`;
+  panel.querySelectorAll('[data-evolution-act]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const act = btn.getAttribute('data-evolution-act');
+      const proposalId = btn.getAttribute('data-proposal-id');
+      if (!_isSkillEvolutionCurrent(state) || !panel.contains(btn) || !act || !proposalId || btn.disabled || state.pending) return;
+      state.pending = proposalId;
+      _paintSkillEvolutionPanel(state);
+      try {
+        const response = await window.cogseed.invoke(
+          act === 'confirm' ? 'skills.evolution.confirm' : 'skills.evolution.promote',
+          { skillId: id, proposalId, acknowledgedAt: new Date().toISOString() },
+        );
+        if (!_isSkillEvolutionCurrent(state)) return;
+        const result = response?.result || response;
+        if (response?.ok === false || result?.ok === false
+          || result?.[act === 'confirm' ? 'confirmed' : 'promoted'] !== true) {
+          throw response?.ok === false ? response : result;
+        }
+      } catch (error) {
+        if (!_isSkillEvolutionCurrent(state)) return;
+        const reason = _skillEvolutionFailureReason(error);
+        uiToast('', {
+          i18nKey: reason ? 'skills.evolution.action_failed_with' : 'skills.evolution.action_failed',
+          i18nVars: { reason }, variant: 'error',
+        });
+        state.pending = null;
+        _paintSkillEvolutionPanel(state);
+        return;
+      }
+      if (_isSkillEvolutionCurrent(state)) await _renderSkillEvolutionPanel(source, id);
+    });
+  });
 }
 
 // Switch the detail pane to the "installed as an external package" state.
@@ -2638,7 +2573,7 @@ function renderTreeNodes(nodes, source, id, depth) {
     }
     return `
       <div class="skill-tree-node skill-tree-file" data-type="file" data-path="${escapeHtml(n.path)}" data-ext="${n.ext || ''}" style="padding-left:${indent}px">
-        <span class="skill-tree-caret skill-tree-caret-empty"></span>
+        <span class="skill-tree-caret"></span>
         <span class="skill-tree-icon icon-file" data-ext="${n.ext || ''}">${fileIconSvg(n.ext)}</span>
         <span class="skill-tree-label">${escapeHtml(n.name)}</span>
       </div>
@@ -3755,23 +3690,6 @@ function _switchSkillTab(tab) {
     if (el) el.focus();
   }, 30);
 }
-/**
- * Drop the cached skill list and reload it from main.
- *
- * Skills carry a derived `security.verdict` that only main can resolve (receipt +
- * waiver + trust partition). After a security action — a manual waiver, a revoke,
- * a recheck from the settings page — the cards must re-read that verdict instead
- * of keeping the one fetched before the action. Without this, a granted waiver
- * left the card reading "未通过安检 / 使用 禁用" until the user happened to hit
- * 「重新检查」, which reads as "the waiver failed".
- */
-window.cogseedRefreshSkills = async function cogseedRefreshSkills() {
-  _skillsCache = null;
-  await loadSkills(true);
-  const picker = document.querySelector('.skill-picker-list');
-  if (picker) picker.innerHTML = '';
-};
-
 window._switchSkillTab = _switchSkillTab;
 
 async function openSkillModal(editId) {

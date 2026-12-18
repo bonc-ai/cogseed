@@ -1,0 +1,329 @@
+/* ── 认知技能双栏工作台 ── */
+
+.cognition-skills-layout,
+.cognition-workspace .cognition-skills-layout.recall-kstar-layout {
+  display: grid;
+  grid-template-columns: minmax(270px, 310px) minmax(0, 1fr);
+  gap: var(--space-4);
+  align-items: stretch;
+  min-height: calc(100vh - 140px);
+}
+
+.cognition-skills-list,
+.cognition-workspace .cognition-skills-list.recall-kstar-list {
+  position: sticky;
+  top: 60px;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  height: calc(100vh - 140px);
+  min-height: 440px;
+  min-width: 0;
+  padding: var(--space-4);
+  border: 1px solid var(--bot-line);
+  border-radius: var(--radius-card, 12px);
+  background: var(--bot-surface);
+  box-shadow: var(--shadow-sm);
+  overflow-y: auto;
+}
+
+.cognition-skills-list-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  margin-bottom: var(--space-1);
+}
+
+.cognition-skills-list-bar .cognition-workspace-search {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 32px;
+  min-height: 32px;
+  padding: 0 10px;
+  margin: 0;
+  font-size: var(--font-size-2, 12px);
+}
+
+.cognition-skills-card-btn {
+  flex: 0 0 auto;
+  display: grid;
+  align-content: start;
+  justify-items: start;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  padding: var(--space-3);
+  border: 1px solid var(--bot-line);
+  border-radius: var(--radius-control, 8px);
+  background: var(--bot-subtle);
+  color: var(--bot-ink);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color .15s ease, background-color .15s ease, box-shadow .15s ease;
+}
+
+.cognition-skills-card-btn:hover {
+  border-color: color-mix(in srgb, var(--color-accent) 45%, var(--bot-line));
+  background: var(--bot-surface);
+}
+
+.cognition-skills-card-btn.is-selected {
+  border-color: var(--color-accent);
+  background: color-mix(in srgb, var(--bot-brand-soft) 55%, var(--bot-surface));
+  box-shadow: inset 3px 0 0 var(--color-accent);
+}
+
+.cognition-skills-card-title {
+  font-size: var(--font-size-3, 13px);
+  font-weight: var(--font-weight-semibold, 600);
+  color: var(--bot-ink);
+  overflow-wrap: anywhere;
+}
+
+.cognition-skills-card-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  color: var(--bot-muted);
+  font-size: var(--font-size-1, 11px);
+}
+
+.cognition-skills-candidates {
+  margin-top: var(--space-1);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--bot-line);
+  display: grid;
+  gap: var(--space-2);
+}
+
+.cognition-skills-candidates summary {
+  cursor: pointer;
+  font-size: var(--font-size-2, 12px);
+  font-weight: var(--font-weight-semibold, 600);
+  color: var(--bot-ink-2);
+}
+
+.cognition-skills-candidates-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: var(--space-2);
+}
+
+.cognition-skills-candidates-list > li {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--bot-line);
+  border-radius: var(--radius-control, 8px);
+  background: var(--bot-subtle);
+}
+
+.cognition-skills-candidate-copy strong {
+  display: block;
+  font-size: var(--font-size-2, 12px);
+  color: var(--bot-ink);
+}
+
+.cognition-skills-candidate-copy p {
+  margin: 2px 0 0;
+  font-size: var(--font-size-1, 11px);
+  color: var(--bot-muted);
+  line-height: 1.45;
+}
+
+/* ── 右侧技能详情纸面 ── */
+
+.cognition-skills-detail,
+.cognition-workspace .cognition-skills-detail.recall-kstar-detail {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  min-width: 0;
+  min-height: calc(100vh - 140px);
+  padding: var(--space-5) var(--space-6);
+  border: 1px solid var(--bot-line);
+  border-radius: var(--radius-card, 12px);
+  background: var(--bot-surface);
+  box-shadow: var(--shadow-sm);
+}
+
+.cognition-skills-detail-head {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.cognition-skills-detail-head h3 {
+  margin: 0;
+  font-size: var(--font-size-heading, 20px);
+  color: var(--bot-ink);
+}
+
+.cognition-skills-detail-desc {
+  margin: 0;
+  color: var(--bot-muted);
+  font-size: var(--font-size-3, 13px);
+  line-height: 1.6;
+}
+
+.cognition-skills-detail-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.cognition-skills-ont-link {
+  padding: 2px 10px;
+  border: 1px solid color-mix(in srgb, var(--color-accent) 34%, var(--bot-line));
+  border-radius: var(--radius-pill, 999px);
+  background: var(--bot-brand-soft);
+  color: var(--color-accent);
+  font-size: var(--font-size-1, 11px);
+  font-weight: var(--font-weight-medium, 500);
+  cursor: pointer;
+}
+
+.cognition-skills-subtabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+  padding-bottom: var(--space-2);
+  border-bottom: 1px solid var(--bot-line);
+}
+
+.cognition-skills-subtab {
+  padding: 6px 12px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-control, 8px);
+  background: transparent;
+  color: var(--bot-muted);
+  font: inherit;
+  font-size: var(--font-size-2, 12px);
+  font-weight: var(--font-weight-medium, 500);
+  cursor: pointer;
+  transition: background-color .14s ease, color .14s ease;
+}
+
+.cognition-skills-subtab:hover {
+  background: var(--bot-subtle);
+  color: var(--bot-ink);
+}
+
+.cognition-skills-subtab.is-active {
+  border-color: var(--bot-line);
+  background: var(--bot-subtle);
+  color: var(--bot-ink);
+  font-weight: var(--font-weight-semibold, 600);
+}
+
+.cognition-skills-markdown {
+  min-width: 0;
+  max-width: 820px;
+}
+
+.cognition-skills-history,
+.cognition-skills-usage {
+  display: grid;
+  gap: var(--space-4);
+}
+
+.cognition-skills-subblock {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.cognition-skills-subblock h4 {
+  margin: 0;
+  font-size: var(--font-size-3, 13px);
+  color: var(--bot-ink);
+}
+
+.cognition-skills-missing-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid color-mix(in srgb, var(--color-warning) 40%, var(--bot-line));
+  border-radius: var(--radius-control, 8px);
+  background: var(--color-warning-soft);
+  color: var(--color-warning-text, var(--bot-ink));
+  font-size: var(--font-size-2, 12px);
+}
+
+.cognition-skills-backlinks {
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--bot-line);
+}
+
+.cognition-skills-backlinks-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.cognition-skills-backlink-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: var(--space-2);
+}
+
+.cognition-skills-backlink-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--bot-line);
+  border-radius: var(--radius-control, 8px);
+  background: var(--bot-subtle);
+}
+
+.cognition-skills-backlink-main {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.cognition-skills-backlink-btn {
+  padding: 0;
+  font-size: var(--font-size-2, 12px);
+  font-weight: var(--font-weight-semibold, 600);
+}
+
+@container (max-width: 720px) {
+  .cognition-skills-layout,
+  .cognition-workspace .cognition-skills-layout.recall-kstar-layout {
+    grid-template-columns: minmax(0, 1fr);
+    min-height: 0;
+  }
+
+  .cognition-skills-list,
+  .cognition-workspace .cognition-skills-list.recall-kstar-list {
+    position: static;
+    height: auto;
+    min-height: 0;
+  }
+
+  .cognition-skills-detail,
+  .cognition-workspace .cognition-skills-detail.recall-kstar-detail {
+    min-height: 0;
+  }
+
+  .cognition-skills-layout[data-cognition-skills-has-selection="true"] .cognition-skills-list,
+  .cognition-skills-layout[data-cognition-skills-has-selection="false"] .cognition-skills-detail {
+    display: none;
+  }
+}

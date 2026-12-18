@@ -26,6 +26,26 @@ function record(overrides: Partial<CogSeedTaskRecord> = {}): CogSeedTaskRecord {
 }
 
 describe('Group Chat task bridge', () => {
+  it('resumes the latest linked attempt even when a same-second cancelled ancestor sorts first', async () => {
+    const store = await import('../../../../src/main/features/cogseed_backend/task-store');
+    const original = record({ taskId: 'task-z', status: 'cancelled' });
+    const retry = record({ taskId: 'task-a', status: 'running', retryOfTaskId: original.taskId });
+    const list = vi.spyOn(store, 'listCogSeedTasks').mockResolvedValue([original, retry]);
+    const createTask = vi.fn();
+    try {
+      const bridge = createGroupChatTaskBridge({ createTask });
+      const resumed = await bridge.startRun({
+        userId: 'user-a', conversationId: 'conv-a', runId: 'run-a', sourceMessageId: 'msg-1',
+        resumeWaiting: true, continuationId: 'resume-attempt',
+      });
+      expect(resumed).toEqual(retry);
+      expect(createTask).not.toHaveBeenCalled();
+      expect(original.status).toBe('cancelled');
+    } finally {
+      list.mockRestore();
+    }
+  });
+
   it('creates parent and actor tasks without copying prompts into the task store', async () => {
     const tasks = new Map<string, CogSeedTaskRecord>();
     let sequence = 0;

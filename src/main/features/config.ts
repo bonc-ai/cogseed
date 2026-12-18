@@ -62,14 +62,8 @@ export interface UserPreferences {
    * `renderer/modules/avatar.js`. Missing → renderer falls back to the
    * commander default (crown + gold). */
   commander_avatar?: CommanderAvatar;
-  /** Metacognition-level agent self-evolution toggle. undefined / any
-   * non-false value → treated as enabled (preserving the historical
-   * default); explicit false → disabled. The env var
-   * `COGSEED_METACOGNITION='0'` remains a higher-priority kill switch.
-   * Reads go through `features/metacognition.isFeatureEnabled`. */
-  metacognition_enabled?: boolean;
   /** Close-to-tray (keep running in the background) toggle. undefined / any
-   * non-false value → treated as enabled, matching `metacognition_enabled`;
+   * non-false value → treated as enabled;
    * only an explicit false closes the window for real. Stored per-uid in the
    * same preferences file as every other settings toggle. */
   close_to_tray_enabled?: boolean;
@@ -355,25 +349,9 @@ export function setModelThinkingLevel(
   return next;
 }
 
-// ── Metacognition (self-evolution) toggle ────────────────────────────────
-// Defaults to ON: never-written = undefined → treated as true, matching
-// historical behavior. Only an explicit false disables it. Reads go
-// through features/metacognition.isFeatureEnabled, which additionally
-// layers the env `COGSEED_METACOGNITION='0'` kill switch on top.
-
-export function getMetacognitionEnabled(): boolean {
-  const v = readPreferences().metacognition_enabled;
-  return v !== false;
-}
-
-export function setMetacognitionEnabled(enabled: boolean): boolean {
-  writePreferences({ metacognition_enabled: !!enabled });
-  return !!enabled;
-}
-
 // ── Close-to-tray (background run) ───────────────────────────────────────
 // Defaults to ON: never-written = undefined → treated as true. Reads and
-// writes go through the per-uid preferences file, same as metacognition.
+// writes go through the per-uid preferences file.
 
 // A2A 两个开关（FR-33）**默认关**：没有这条偏好就是没开过，不是「没关过」。
 // 这与设计 §2.1、Hub 的 consent 口径一致；默认开等于默认允许被手机号搜到、

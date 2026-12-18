@@ -1,0 +1,31 @@
+.im-page > section { padding-block: var(--space-4); }
+.im-page > section + section { border-top: 1px solid var(--bot-line); }
+.im-page h3 { margin: 0; font-size: var(--font-size-3); }
+.im-page small { color: var(--bot-muted); line-height: 1.6; }
+.im-content, .im-fields, .im-fields label, .im-routes label {
+  display: grid;
+  min-width: 0;
+  gap: var(--space-2);
+  overflow-wrap: anywhere;
+}
+.im-content pre {
+  margin: 0;
+  padding: var(--space-3);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  background: var(--bot-subtle);
+  border-radius: var(--radius-field);
+  font: inherit;
+}
+.im-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); }
+.im-routes {
+  display: grid;
+  gap: var(--space-3);
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr));
+  font-size: var(--font-size-2);
+}
+.im-fields { padding: 0; margin: 0; border: none; }
+.im-fields .im-check { display: flex; align-items: center; }
+.im-fields :is(input, select), .im-routes select { min-width: 0; max-width: 100%; }
+.im-qr { align-self: center; max-width: 100%; image-rendering: pixelated; }
+.im-page [role="alert"], .im-fields + [role="alert"] { color: var(--bot-danger); }

@@ -78,11 +78,12 @@ describe.skipIf(process.platform === 'win32')('COGSEED-689.5 host bash read guid
         const useCwd = kind.endsWith('cwd');
         const result = await run(useCwd ? LOOP : `cd ${quote(base)} && ${LOOP}`, useCwd ? base : workspace);
         expect(result.isError).toBe(true);
-        expect(result.content).toMatch(/E_BASH_DYNAMIC_PATH_UNSUPPORTED|E_SENSITIVE_PATH_DENIED|E_BASH_READ_PATH_OUT_OF_SCOPE/);
-        expect(probes(), 'guard must not list a sensitive directory before approval').toHaveLength(0);
+        expect(result.content).toMatch(/E_BASH_DYNAMIC_PATH_UNSUPPORTED|E_SENSITIVE_PATH_DENIED/);
+        expect(probes(), 'guidance must not list a sensitive directory before approval').toHaveLength(0);
         expect(result.content).not.toMatch(/^cat -- /m);
-        // Any prompt that fires must happen before any directory listing.
-        expect(prompts.every((count) => count === 0)).toBe(true);
+        // Only the pre-existing literal cd path gate may ask; guidance itself
+        // must never add a prompt (including for a sensitive symlink target).
+        expect(prompts).toEqual(kind === 'literal cd' ? [0] : []);
       } finally {
         readdir.mockClear();
         permissions._setBroadcastForTest(null);
@@ -100,7 +101,7 @@ describe.skipIf(process.platform === 'win32')('COGSEED-689.5 host bash read guid
     expect(result.content).not.toMatch(/^cat -- /m);
   });
 
-  it('blocks a static for-loop when a matching md symlink targets a sensitive file inside the workspace', async () => {
+  it('withholds guidance when a matching md symlink targets a sensitive file inside the workspace', async () => {
     const docs = path.join(workspace, 'docs');
     const sensitive = path.join(workspace, '.ssh');
     fs.mkdirSync(docs);
@@ -119,8 +120,9 @@ describe.skipIf(process.platform === 'win32')('COGSEED-689.5 host bash read guid
       const result = await bash.execute({ command: `cd ${quote(docs)} && ${LOOP}`, timeoutMs: 5000 },
         { workingDir: workspace, state: {} } as any);
       expect(result.isError).toBe(true);
-      expect(result.content).toMatch(/E_SENSITIVE_PATH_DENIED|E_BASH_READ_PATH_OUT_OF_SCOPE/);
+      expect(result.content).toContain('E_BASH_DYNAMIC_PATH_UNSUPPORTED');
       expect(beforeExecute).not.toHaveBeenCalled();
+      expect(prompt).not.toHaveBeenCalled();
       expect(result.content).not.toContain('SENSITIVE-SYMLINK-CONTENT');
       expect(result.content).not.toMatch(/^cat -- /m);
     } finally {
@@ -130,13 +132,19 @@ describe.skipIf(process.platform === 'win32')('COGSEED-689.5 host bash read guid
   });
 
   it.each(['plain', 'space dir', "single'quote dir", 'same cwd', 'relative cd'])(
-    'executes safe statically verifiable same-scope for-loop directly: %s', async kind => {
+    'rejects the original loop and executes its concrete same-scope alternative: %s', async kind => {
       const dir = kind === 'same cwd' ? workspace : path.join(workspace, kind);
       mdFixture(dir);
       const command = kind === 'same cwd' ? LOOP
         : `cd ${kind === 'plain' ? dir : quote(kind === 'relative cd' ? `./${kind}` : dir)} && ${LOOP}`;
       const run = await hostBash();
-      const read = await run(command);
+      const rejected = await run(command);
+      expect(rejected.isError).toBe(true);
+      expect(rejected.content).toContain('E_BASH_DYNAMIC_PATH_UNSUPPORTED');
+      const alternative = rejected.content.split('\n').find(line => line.startsWith('cat -- '));
+      expect(alternative, rejected.content).toBe(`cat -- ${quote(dir)}/*.md`);
+      expect(rejected.content).not.toMatch(/all.files|<dir>|<literal dir>/i);
+      const read = await run(alternative!);
       expect(read.isError, read.content).toBeFalsy();
       expect(read.content).toContain('FIRST-MARKDOWN');
       expect(read.content).toContain('SECOND-MARKDOWN');
@@ -144,18 +152,20 @@ describe.skipIf(process.platform === 'win32')('COGSEED-689.5 host bash read guid
     },
   );
 
-  it('keeps unknown dynamic reads/writes and dangerous look-alikes rejected', async () => {
+  it('keeps unknown dynamic reads/writes and dangerous look-alikes rejected without a concrete rewrite', async () => {
     const run = await hostBash();
+    const marker = path.join(workspace, 'must-not-run');
     for (const command of [
       'cat "$UNKNOWN_DIR/x"',
       'printf nope > "$UNKNOWN_TARGET"',
       `cd "$UNKNOWN_DIR" && ${LOOP}`,
       `cd "$(pwd)" && ${LOOP}`,
+      `DIR=${quote(workspace)}; cd "$DIR" && ${LOOP}`,
+      `${LOOP}; touch ${quote(marker)}`,
       LOOP.replace('cat "$f"', 'cat "$f" > "$OUTPUT"'),
       LOOP.replace('cat "$f"', 'cat "$(echo "$f")"'),
+      LOOP.replace('*.md', '*.txt'),
       LOOP.replace('cat "$f"', 'cat "$f" /etc/passwd'),
-      'for f in $(ls *.md); do cat "$f"; done',
-      'for f in *.md; do rm "$f"; done',
     ]) {
       const result = await run(command);
       expect(result.isError, command).toBe(true);
@@ -163,9 +173,10 @@ describe.skipIf(process.platform === 'win32')('COGSEED-689.5 host bash read guid
       expect(result.content, command).not.toMatch(/^cat -- /m);
       expect(result.content, command).not.toMatch(/all.files/i);
     }
+    expect(fs.existsSync(marker)).toBe(false);
   });
 
-  it('rejects a static for-loop on an outside base or escaping symlink, including a matching md symlink', async () => {
+  it('withholds guidance for an outside base or escaping symlink, including a matching md symlink', async () => {
     const outside = path.join(tmpDir, 'outside');
     mdFixture(outside);
     fs.symlinkSync(outside, path.join(workspace, 'escape'));

@@ -54,6 +54,8 @@ export interface PersistentTurnResult {
  *  fields the current persistent adapters can't act on (bridge,
  *  executionContext, …) stay on the one-shot path. */
 export interface PersistentSendOpts {
+  /** Per-turn host source fence; never serialized to the CLI. */
+  beforeDispatch?: () => void;
   prompt: string;
   cwd: string;
   model?: string;

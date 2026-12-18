@@ -5,6 +5,10 @@ import type { Skill, SkillSummary, SkillFrontmatter, EvolutionConfig } from "./t
 
 const log = createLogger("skill-store");
 
+/** Host-provided final admission around a short local filesystem mutation.
+ * The SDK has no dependency on host account/lifecycle policy. */
+export type SkillWriteGuard = <T>(write: () => Promise<T>) => Promise<T>;
+
 const SKILL_FILENAME = "SKILL.md";
 const NAME_MAX_LEN = 64;
 const DESC_MAX_LEN = 1024;
@@ -23,20 +27,37 @@ export class SkillStore {
   private readonly skillsDir: string;
   private readonly config: EvolutionConfig;
 
-  constructor(skillsDir: string, config: EvolutionConfig) {
+  constructor(
+    skillsDir: string,
+    config: EvolutionConfig,
+    private readonly writeGuard?: SkillWriteGuard,
+    // Host account fence repeated after SDK awaits, immediately before each
+    // filesystem mutation. Generic callback: the SDK never imports Main.
+    private readonly assertCurrent?: () => void,
+  ) {
     this.skillsDir = path.resolve(skillsDir);
     this.config = config;
   }
 
   /** Ensure the skills directory exists. */
   async init(): Promise<void> {
-    await fs.mkdir(this.skillsDir, { recursive: true });
+    await this.withWriteGuard(async () => {
+      await fs.mkdir(this.skillsDir, { recursive: true });
+    });
+  }
+
+  private withWriteGuard<T>(write: () => Promise<T>): Promise<T> {
+    const currentWrite = () => { this.assertCurrent?.(); return write(); };
+    return this.writeGuard ? this.writeGuard(currentWrite) : currentWrite();
   }
 
   /** List all skills (summary only, no full body). */
   async list(): Promise<SkillSummary[]> {
-    await this.init();
-    const entries = await fs.readdir(this.skillsDir, { withFileTypes: true });
+    // A read must not recreate a deleted assistant's private directory.
+    const entries = await fs.readdir(this.skillsDir, { withFileTypes: true }).catch(err => {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw err;
+    });
     const summaries: SkillSummary[] = [];
 
     for (const entry of entries) {
@@ -98,43 +119,47 @@ export class SkillStore {
       );
     }
 
-    // Check name collision
-    const existing = await this.read(opts.id);
-    if (existing) {
-      throw new Error(`Skill already exists: ${opts.id}`);
-    }
-
-    // LRU eviction when at capacity
-    const all = await this.list();
-    if (all.length >= this.config.maxSkills) {
-      const evicted = this.pickLruCandidate(all);
-      if (evicted) {
-        log.info(`Evicting least-recently-used skill "${evicted.id}" to make room (${all.length}/${this.config.maxSkills})`);
-        await this.delete(evicted.id);
-      } else {
-        throw new Error(`Maximum skill limit reached (${this.config.maxSkills}) and no eviction candidate found`);
+    return this.withWriteGuard(async () => {
+      // Check name collision
+      const existing = await this.read(opts.id);
+      if (existing) {
+        throw new Error(`Skill already exists: ${opts.id}`);
       }
-    }
 
-    const now = new Date().toISOString();
-    const frontmatter: SkillFrontmatter = {
-      name: opts.name,
-      description: opts.description,
-      createdAt: now,
-      updatedAt: now,
-      patchCount: 0,
-      tags: opts.tags,
-    };
+      // LRU eviction when at capacity
+      const all = await this.list();
+      if (all.length >= this.config.maxSkills) {
+        const evicted = this.pickLruCandidate(all);
+        if (evicted) {
+          log.info(`Evicting least-recently-used skill "${evicted.id}" to make room (${all.length}/${this.config.maxSkills})`);
+          await this.deleteUnderWriteGuard(evicted.id);
+        } else {
+          throw new Error(`Maximum skill limit reached (${this.config.maxSkills}) and no eviction candidate found`);
+        }
+      }
 
-    const content = serializeFrontmatter(frontmatter) + opts.body;
-    const skillDir = path.join(this.skillsDir, opts.id);
-    const skillPath = path.join(skillDir, SKILL_FILENAME);
+      const now = new Date().toISOString();
+      const frontmatter: SkillFrontmatter = {
+        name: opts.name,
+        description: opts.description,
+        createdAt: now,
+        updatedAt: now,
+        patchCount: 0,
+        tags: opts.tags,
+      };
 
-    await fs.mkdir(skillDir, { recursive: true });
-    await fs.writeFile(skillPath, content, "utf-8");
+      const content = serializeFrontmatter(frontmatter) + opts.body;
+      const skillDir = path.join(this.skillsDir, opts.id);
+      const skillPath = path.join(skillDir, SKILL_FILENAME);
 
-    log.info(`Created skill: ${opts.id}`);
-    return { id: opts.id, frontmatter, body: opts.body, path: skillPath };
+      this.assertCurrent?.();
+      await fs.mkdir(skillDir, { recursive: true });
+      this.assertCurrent?.();
+      await fs.writeFile(skillPath, content, "utf-8");
+
+      log.info(`Created skill: ${opts.id}`);
+      return { id: opts.id, frontmatter, body: opts.body, path: skillPath };
+    });
   }
 
   /**
@@ -147,54 +172,63 @@ export class SkillStore {
     newString: string,
     replaceAll = false,
   ): Promise<Skill> {
-    const skill = await this.read(id);
-    if (!skill) {
-      throw new Error(`Skill not found: ${id}`);
-    }
+    return this.withWriteGuard(async () => {
+      const skill = await this.read(id);
+      if (!skill) {
+        throw new Error(`Skill not found: ${id}`);
+      }
 
-    if (oldString === newString) {
-      throw new Error("old_string and new_string are identical");
-    }
+      if (oldString === newString) {
+        throw new Error("old_string and new_string are identical");
+      }
 
-    if (!skill.body.includes(oldString)) {
-      throw new Error(
-        `old_string not found in skill body. ` +
-        `Skill body starts with: "${skill.body.slice(0, 100)}..."`,
-      );
-    }
+      if (!skill.body.includes(oldString)) {
+        throw new Error(
+          `old_string not found in skill body. ` +
+          `Skill body starts with: "${skill.body.slice(0, 100)}..."`,
+        );
+      }
 
-    let newBody: string;
-    if (replaceAll) {
-      newBody = skill.body.split(oldString).join(newString);
-    } else {
-      const idx = skill.body.indexOf(oldString);
-      newBody =
-        skill.body.slice(0, idx) + newString + skill.body.slice(idx + oldString.length);
-    }
+      let newBody: string;
+      if (replaceAll) {
+        newBody = skill.body.split(oldString).join(newString);
+      } else {
+        const idx = skill.body.indexOf(oldString);
+        newBody =
+          skill.body.slice(0, idx) + newString + skill.body.slice(idx + oldString.length);
+      }
 
-    if (newBody.length > this.config.maxSkillContentLength) {
-      throw new Error(
-        `Patched content too long: ${newBody.length} chars (max ${this.config.maxSkillContentLength})`,
-      );
-    }
+      if (newBody.length > this.config.maxSkillContentLength) {
+        throw new Error(
+          `Patched content too long: ${newBody.length} chars (max ${this.config.maxSkillContentLength})`,
+        );
+      }
 
-    const updatedFrontmatter: SkillFrontmatter = {
-      ...skill.frontmatter,
-      updatedAt: new Date().toISOString(),
-      patchCount: skill.frontmatter.patchCount + 1,
-    };
+      const updatedFrontmatter: SkillFrontmatter = {
+        ...skill.frontmatter,
+        updatedAt: new Date().toISOString(),
+        patchCount: skill.frontmatter.patchCount + 1,
+      };
 
-    const content = serializeFrontmatter(updatedFrontmatter) + newBody;
-    await fs.writeFile(skill.path, content, "utf-8");
+      const content = serializeFrontmatter(updatedFrontmatter) + newBody;
+      this.assertCurrent?.();
+      await fs.writeFile(skill.path, content, "utf-8");
 
-    log.info(`Patched skill: ${id} (patch #${updatedFrontmatter.patchCount})`);
-    return { id, frontmatter: updatedFrontmatter, body: newBody, path: skill.path };
+      log.info(`Patched skill: ${id} (patch #${updatedFrontmatter.patchCount})`);
+      return { id, frontmatter: updatedFrontmatter, body: newBody, path: skill.path };
+    });
   }
 
   /** Delete a skill by id. Returns true if deleted, false if not found. */
   async delete(id: string): Promise<boolean> {
+    return this.withWriteGuard(() => this.deleteUnderWriteGuard(id));
+  }
+
+  /** Internal to one admitted mutation, including create's LRU eviction. */
+  private async deleteUnderWriteGuard(id: string): Promise<boolean> {
     const skillDir = path.join(this.skillsDir, id);
     try {
+      this.assertCurrent?.();
       await fs.rm(skillDir, { recursive: true });
       log.info(`Deleted skill: ${id}`);
       return true;
@@ -206,16 +240,19 @@ export class SkillStore {
 
   /** Update lastUsedAt timestamp for a skill (called on skill_manage read). */
   async touch(id: string): Promise<void> {
-    const skill = await this.read(id);
-    if (!skill) return;
+    await this.withWriteGuard(async () => {
+      const skill = await this.read(id);
+      if (!skill) return;
 
-    const updatedFrontmatter: SkillFrontmatter = {
-      ...skill.frontmatter,
-      lastUsedAt: new Date().toISOString(),
-    };
+      const updatedFrontmatter: SkillFrontmatter = {
+        ...skill.frontmatter,
+        lastUsedAt: new Date().toISOString(),
+      };
 
-    const content = serializeFrontmatter(updatedFrontmatter) + skill.body;
-    await fs.writeFile(skill.path, content, "utf-8");
+      const content = serializeFrontmatter(updatedFrontmatter) + skill.body;
+      this.assertCurrent?.();
+      await fs.writeFile(skill.path, content, "utf-8");
+    });
   }
 
   /** Build a concise skills index string for system prompt injection.

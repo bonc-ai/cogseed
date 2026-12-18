@@ -1,0 +1,873 @@
+/* 本体关系图：卡片式本地实时图谱样式（适配 renderer-next 浅色 / 深色主题与设计令牌）。 */
+
+.cognition-ontology-graph-shell {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 560px;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3, 12px);
+}
+
+.cognition-ontology-graph-bar {
+  flex: 0 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3, 12px);
+}
+
+.cognition-ontology-graph-scope {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border: 1px solid var(--border-soft, var(--bot-line));
+  border-radius: var(--radius-control, 8px);
+  background: var(--color-surface-subtle, var(--bot-subtle));
+}
+
+.cognition-ontology-graph-scope .text-button {
+  height: 28px;
+  min-height: 0;
+  padding: 0 11px;
+  border: 0;
+  border-radius: var(--radius-1, 6px);
+  background: transparent;
+  color: var(--color-muted, var(--bot-muted));
+  font-size: var(--font-size-2, 12px);
+  font-weight: var(--font-weight-medium, 500);
+  line-height: 1;
+  transition: background-color 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.cognition-ontology-graph-scope .text-button:hover {
+  color: var(--color-ink, var(--bot-ink));
+}
+
+.cognition-ontology-graph-scope .text-button.is-active {
+  background: var(--color-surface, var(--bot-surface));
+  color: var(--color-ink, var(--bot-ink));
+  font-weight: var(--font-weight-semibold, 600);
+  box-shadow: var(--shadow-sm);
+}
+
+.cognition-ontology-graph-host {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 520px;
+  height: calc(100vh - 300px);
+  display: flex;
+  flex-direction: column;
+}
+
+.cognition-ontology-graph-state {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2, 8px);
+  padding: var(--space-6, 24px);
+  border: 1px solid var(--border-soft, var(--bot-line));
+  border-radius: var(--radius-2, 10px);
+  background: var(--color-surface-subtle, var(--bot-subtle));
+  text-align: center;
+  color: var(--color-muted, var(--bot-muted));
+}
+
+.cognition-ontology-graph-state h4 {
+  margin: 0;
+  color: var(--color-ink, var(--bot-ink));
+  font-size: var(--font-size-4, 14px);
+  font-weight: var(--font-weight-semibold, 600);
+}
+
+.cognition-ontology-graph-state p {
+  margin: 0;
+  max-width: 420px;
+  font-size: var(--font-size-2, 12px);
+  line-height: 1.55;
+}
+
+/* ── CogOntologyGraph 卡片画布样式 ── */
+
+.cognition-ontology-graph-shell .cog-og.cog-og--cards {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 520px;
+  height: 100%;
+  border: 1px solid var(--border-soft, var(--bot-line));
+  border-radius: var(--radius-2, 10px);
+  background: var(--color-surface, var(--bot-surface));
+  color: var(--color-ink, var(--bot-ink));
+  overflow: hidden;
+  box-shadow: none;
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-body {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 316px;
+  grid-template-rows: minmax(0, 1fr);
+  flex: 1 1 auto;
+  min-height: 0;
+  height: 100%;
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-body.is-collapsed {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-body.is-collapsed .cog-og-inspector {
+  display: none;
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-stage {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  overflow: hidden;
+  cursor: grab;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
+  background-color: var(--color-surface-4, var(--bot-subtle));
+  background-image: radial-gradient(color-mix(in srgb, var(--color-muted, var(--bot-muted)) 26%, transparent) 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-stage.is-panning {
+  cursor: grabbing;
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-world {
+  position: absolute;
+  inset: 0;
+  transform-origin: 0 0;
+  will-change: transform;
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-svg-host {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 0;
+  height: 0;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-svg {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 1px;
+  height: 1px;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-edges-layer,
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-edge-labels-layer,
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-nodes-layer {
+  position: absolute;
+  top: 0;
+  left: 0;
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-marker.is-primary { fill: var(--color-brand, var(--color-accent)); }
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-marker.is-success { fill: var(--color-accent); }
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-marker.is-warning { fill: var(--color-warning-text, var(--color-warning)); }
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-marker.is-muted { fill: var(--color-muted, var(--bot-muted)); }
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-edge {
+  transition: opacity 0.16s ease;
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-edge.is-dimmed {
+  opacity: 0.16;
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-edge-hit {
+  fill: none;
+  stroke: transparent;
+  stroke-width: 16;
+  pointer-events: stroke;
+  cursor: pointer;
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-edge-line {
+  fill: none;
+  stroke: var(--color-muted, var(--bot-muted));
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  pointer-events: none;
+  transition: stroke-width 0.16s ease, opacity 0.16s ease;
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-edge.is-primary .cog-og-edge-line {
+  stroke: var(--color-brand, var(--color-accent));
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-edge.is-success .cog-og-edge-line {
+  stroke: var(--color-accent);
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-edge.is-warning .cog-og-edge-line {
+  stroke: var(--color-warning-text, var(--color-warning));
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-edge--rule .cog-og-edge-line,
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-edge--schema .cog-og-edge-line,
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-edge.is-uncertain .cog-og-edge-line {
+  stroke-dasharray: 5 4;
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-edge.is-highlighted .cog-og-edge-line,
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-edge.is-selected .cog-og-edge-line {
+  stroke-width: 2.4;
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-edge-pill {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  padding: 2px var(--space-2, 8px);
+  border: 1px solid var(--border-soft, var(--bot-line));
+  border-radius: var(--radius-pill, 999px);
+  background: var(--color-surface, var(--bot-surface));
+  color: var(--color-muted, var(--bot-muted));
+  font-size: var(--font-size-1, 11px);
+  line-height: 1.35;
+  white-space: nowrap;
+  cursor: pointer;
+  box-shadow: var(--shadow-sm);
+  transition: opacity 0.16s ease, border-color 0.16s ease, color 0.16s ease;
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-edge-pill:hover,
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-edge-pill.is-selected {
+  border-color: var(--color-brand, var(--color-accent));
+  color: var(--color-accent);
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-edge-pill.is-dimmed {
+  opacity: 0.15;
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-node {
+  position: absolute;
+  cursor: grab;
+  transition: opacity 0.16s ease;
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-node:active {
+  cursor: grabbing;
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-node:focus-visible {
+  outline: none;
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-node.is-dimmed {
+  opacity: 0.22;
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-card {
+  border: 1px solid var(--border-soft, var(--bot-line));
+  border-radius: var(--radius-2, 10px);
+  background: var(--color-surface, var(--bot-surface));
+  color: var(--color-ink, var(--bot-ink));
+  padding: var(--space-3, 12px);
+  box-shadow: var(--shadow-sm);
+  transition: border-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-node:hover .cog-og-card {
+  border-color: var(--color-line-strong, var(--bot-line));
+  box-shadow: var(--shadow-card, var(--shadow-sm));
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-node.is-selected .cog-og-card,
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-node:focus-visible .cog-og-card {
+  border-color: var(--color-brand, var(--color-accent));
+  box-shadow: 0 0 0 2px var(--color-brand-soft, var(--bot-brand-soft)), var(--shadow-card, var(--shadow-sm));
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-card--root {
+  border: 2px solid var(--color-brand, var(--color-accent));
+  padding: 14px;
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-card--group {
+  padding: var(--space-2, 8px) var(--space-3, 12px);
+  text-align: center;
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-group-head {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-card--rule {
+  padding: 10px var(--space-3, 12px);
+  border-left-width: 3px;
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-card--rule.is-standing {
+  border-left-color: var(--color-brand, var(--color-accent));
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-card--rule.is-ondemand {
+  border-left-color: var(--color-line-strong, var(--bot-line));
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-card--schema {
+  padding: var(--space-2, 8px) var(--space-3, 12px);
+  background: var(--color-surface-subtle, var(--bot-subtle));
+  border-style: dashed;
+  border-color: var(--color-warning-text, var(--color-warning));
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-card--ref,
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-card--entity.is-referenced,
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-card--entity.is-skill {
+  border-style: dashed;
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-card--module.is-personal {
+  border-color: var(--color-brand, var(--color-accent));
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-card-meta,
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-rule-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-2, 8px);
+  margin-bottom: 4px;
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-card-kicker {
+  font-size: var(--font-size-1, 11px);
+  color: var(--color-muted, var(--bot-muted));
+  white-space: nowrap;
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px var(--space-2, 8px);
+  border-radius: var(--radius-pill, 999px);
+  background: var(--color-surface-subtle, var(--bot-subtle));
+  color: var(--color-ink-2, var(--bot-ink-2));
+  font-size: var(--font-size-1, 11px);
+  font-weight: var(--font-weight-medium, 500);
+  white-space: nowrap;
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-pill.is-brand {
+  background: var(--color-brand-soft, var(--bot-brand-soft));
+  color: var(--color-accent);
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-box-tag {
+  padding: 0 5px;
+  border-radius: var(--radius-1, 6px);
+  background: var(--color-surface-subtle, var(--bot-subtle));
+  border: 1px solid var(--border-soft, var(--bot-line));
+  color: var(--color-muted, var(--bot-muted));
+  font-family: var(--font-mono, monospace);
+  font-size: var(--font-size-badge);
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-card-title {
+  font-size: var(--font-size-2, 12px);
+  font-weight: var(--font-weight-semibold, 600);
+  color: var(--color-ink, var(--bot-ink));
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-card-title--lg {
+  font-size: var(--font-size-3, 13px);
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-card-sub {
+  margin-top: 2px;
+  font-size: var(--font-size-1, 11px);
+  color: var(--color-muted, var(--bot-muted));
+  line-height: 1.4;
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-card-desc {
+  margin: 4px 0 0;
+  font-size: var(--font-size-1, 11px);
+  color: var(--color-muted, var(--bot-muted));
+  line-height: 1.5;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-card-foot {
+  margin-top: var(--space-2, 8px);
+  padding-top: var(--space-2, 8px);
+  border-top: 1px solid var(--border-soft, var(--bot-line));
+  font-size: var(--font-size-1, 11px);
+  font-weight: var(--font-weight-medium, 500);
+  color: var(--color-ink-2, var(--bot-ink-2));
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-card-attr {
+  margin-top: 6px;
+  padding-top: 5px;
+  border-top: 1px solid var(--border-soft, var(--bot-line));
+  font-size: var(--font-size-1, 11px);
+  color: var(--color-muted, var(--bot-muted));
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-card-attr b {
+  font-weight: var(--font-weight-medium, 500);
+  color: var(--color-ink-2, var(--bot-ink-2));
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-attr-list {
+  margin-top: var(--space-2, 8px);
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-attr-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-2, 8px);
+  padding: 6px 0;
+  border-top: 1px solid var(--border-soft, var(--bot-line));
+  font-size: var(--font-size-1, 11px);
+  line-height: 1.45;
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-attr-key {
+  color: var(--color-muted, var(--bot-muted));
+  flex: 0 0 auto;
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-attr-val {
+  color: var(--color-ink, var(--bot-ink));
+  font-weight: var(--font-weight-medium, 500);
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-attr-more {
+  padding-top: 4px;
+  font-size: var(--font-size-1, 11px);
+  color: var(--color-muted, var(--bot-muted));
+  text-align: right;
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-standing-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--font-size-1, 11px);
+  font-weight: var(--font-weight-medium, 500);
+  color: var(--color-accent);
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-ondemand-tag {
+  font-size: var(--font-size-1, 11px);
+  color: var(--color-muted, var(--bot-muted));
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-pill, 999px);
+  flex: 0 0 auto;
+  background: var(--color-muted, var(--bot-muted));
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-dot.is-brand { background: var(--color-brand, var(--color-accent)); }
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-dot.is-success { background: var(--color-accent); }
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-dot.is-warning { background: var(--color-warning-text, var(--color-warning)); }
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-dot.is-muted { background: var(--color-muted, var(--bot-muted)); }
+
+/* 悬浮控制层：左上摘要胶囊 + 右上概念与专业视图开关 + 左下图例 + 右下缩放条 */
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-top-left {
+  position: absolute;
+  top: var(--space-3, 12px);
+  left: var(--space-3, 12px);
+  z-index: var(--z-raised);
+  pointer-events: none;
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-summary-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2, 8px);
+  padding: 5px var(--space-3, 12px);
+  border: 1px solid var(--border-soft, var(--bot-line));
+  border-radius: var(--radius-pill, 999px);
+  background: color-mix(in srgb, var(--color-surface, var(--bot-surface)) 92%, transparent);
+  backdrop-filter: blur(8px);
+  color: var(--color-ink-2, var(--bot-ink-2));
+  font-size: var(--font-size-1, 11px);
+  font-weight: var(--font-weight-medium, 500);
+  box-shadow: var(--shadow-sm);
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-top-right {
+  position: absolute;
+  top: var(--space-3, 12px);
+  right: var(--space-3, 12px);
+  z-index: var(--z-raised);
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2, 8px);
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-schema-btn {
+  height: 30px;
+  min-height: 0;
+  padding: 0 var(--space-3, 12px);
+  gap: 6px;
+  border: 1px solid var(--border-soft, var(--bot-line));
+  border-radius: var(--radius-pill, 999px);
+  background: color-mix(in srgb, var(--color-surface, var(--bot-surface)) 94%, transparent);
+  color: var(--color-ink-2, var(--bot-ink-2));
+  font-size: var(--font-size-1, 11px);
+  font-weight: var(--font-weight-medium, 500);
+  box-shadow: var(--shadow-sm);
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-schema-btn:hover {
+  border-color: var(--color-brand, var(--color-accent));
+  color: var(--color-ink, var(--bot-ink));
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-schema-btn.is-active {
+  border-color: var(--color-brand, var(--color-accent));
+  background: var(--color-brand-soft, var(--bot-brand-soft));
+  color: var(--color-accent);
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-pro-strip {
+  position: absolute;
+  top: 48px;
+  left: var(--space-3, 12px);
+  right: var(--space-3, 12px);
+  z-index: var(--z-raised);
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2, 8px) var(--space-3, 12px);
+  padding: 6px var(--space-3, 12px);
+  border: 1px solid var(--border-soft, var(--bot-line));
+  border-radius: var(--radius-2, 10px);
+  background: color-mix(in srgb, var(--color-surface, var(--bot-surface)) 94%, transparent);
+  backdrop-filter: blur(8px);
+  box-shadow: var(--shadow-sm);
+  font-size: var(--font-size-1, 11px);
+  color: var(--color-muted, var(--bot-muted));
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-pro-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-pro-item strong {
+  color: var(--color-ink, var(--bot-ink));
+  font-weight: var(--font-weight-semibold, 600);
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-legend {
+  position: absolute;
+  bottom: var(--space-3, 12px);
+  left: var(--space-3, 12px);
+  z-index: var(--z-raised);
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-3, 12px);
+  padding: 5px var(--space-3, 12px);
+  border: 1px solid var(--border-soft, var(--bot-line));
+  border-radius: var(--radius-pill, 999px);
+  background: color-mix(in srgb, var(--color-surface, var(--bot-surface)) 92%, transparent);
+  backdrop-filter: blur(8px);
+  color: var(--color-muted, var(--bot-muted));
+  font-size: var(--font-size-1, 11px);
+  box-shadow: var(--shadow-sm);
+  pointer-events: none;
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-dock {
+  position: absolute;
+  bottom: var(--space-3, 12px);
+  right: var(--space-3, 12px);
+  z-index: var(--z-raised);
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px;
+  border: 1px solid var(--border-soft, var(--bot-line));
+  border-radius: var(--radius-2, 10px);
+  background: color-mix(in srgb, var(--color-surface, var(--bot-surface)) 95%, transparent);
+  backdrop-filter: blur(8px);
+  box-shadow: var(--shadow-sm);
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-dock-btn {
+  height: 28px;
+  min-height: 0;
+  min-width: 28px;
+  padding: 0 var(--space-2, 8px);
+  border: 0;
+  border-radius: var(--radius-1, 6px);
+  background: transparent;
+  color: var(--color-ink-2, var(--bot-ink-2));
+  font-size: var(--font-size-1, 11px);
+  font-weight: var(--font-weight-medium, 500);
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-dock-btn:hover {
+  background: var(--color-surface-subtle, var(--bot-subtle));
+  color: var(--color-ink, var(--bot-ink));
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-zoom-value {
+  min-width: 42px;
+  text-align: center;
+  font-family: var(--font-mono, monospace);
+  font-size: var(--font-size-1, 11px);
+  color: var(--color-muted, var(--bot-muted));
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-dock-sep {
+  width: 1px;
+  height: 14px;
+  margin: 0 3px;
+  background: var(--border-soft, var(--bot-line));
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-5, 20px);
+  color: var(--color-muted, var(--bot-muted));
+  font-size: var(--font-size-3, 13px);
+  pointer-events: none;
+}
+
+/* 右侧详情抽屉 */
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-inspector {
+  display: flex;
+  flex-direction: column;
+  width: auto;
+  min-width: 0;
+  min-height: 0;
+  max-height: none;
+  border: 0;
+  border-left: 1px solid var(--border-soft, var(--bot-line));
+  padding: 0;
+  background: var(--color-surface, var(--bot-surface));
+  overflow: hidden;
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-inspector-head {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2, 8px);
+  padding: var(--space-3, 12px) var(--space-4, 16px);
+  border-bottom: 1px solid var(--border-soft, var(--bot-line));
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-inspector-close {
+  color: var(--color-muted, var(--bot-muted));
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-inspector-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--space-4, 16px);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3, 12px);
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-inspector-body h3 {
+  margin: 0;
+  font-size: var(--font-size-4, 14px);
+  font-weight: var(--font-weight-semibold, 600);
+  color: var(--color-ink, var(--bot-ink));
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-inspector-stats {
+  font-size: var(--font-size-2, 12px);
+  font-weight: var(--font-weight-medium, 500);
+  color: var(--color-accent);
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-inspector-text {
+  margin: 0;
+  font-size: var(--font-size-2, 12px);
+  line-height: 1.65;
+  color: var(--color-ink-body, var(--bot-ink-2));
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-inspector-note {
+  padding: var(--space-2, 8px) var(--space-3, 12px);
+  border-left: 2px solid var(--color-line-strong, var(--bot-line));
+  background: var(--color-surface-subtle, var(--bot-subtle));
+  font-size: var(--font-size-2, 12px);
+  line-height: 1.55;
+  color: var(--color-ink-2, var(--bot-ink-2));
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-inspector-section {
+  padding-top: var(--space-3, 12px);
+  border-top: 1px solid var(--border-soft, var(--bot-line));
+  display: grid;
+  gap: var(--space-2, 8px);
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-inspector-section h4 {
+  margin: 0;
+  font-size: var(--font-size-1, 11px);
+  font-weight: var(--font-weight-semibold, 600);
+  color: var(--color-muted, var(--bot-muted));
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-inspector-kv {
+  display: grid;
+  gap: 2px;
+  padding: var(--space-2, 8px);
+  border: 1px solid var(--border-soft, var(--bot-line));
+  border-radius: var(--radius-1, 6px);
+  background: var(--color-surface-subtle, var(--bot-subtle));
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-inspector-k {
+  font-size: var(--font-size-1, 11px);
+  color: var(--color-muted, var(--bot-muted));
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-inspector-v {
+  font-size: var(--font-size-2, 12px);
+  font-weight: var(--font-weight-medium, 500);
+  color: var(--color-ink, var(--bot-ink));
+  overflow-wrap: anywhere;
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-inspector-links {
+  display: grid;
+  gap: var(--space-1, 4px);
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-detail-link {
+  width: 100%;
+  height: auto;
+  min-height: 30px;
+  padding: 6px var(--space-2, 8px);
+  justify-content: flex-start;
+  text-align: left;
+  border: 1px solid transparent;
+  border-radius: var(--radius-1, 6px);
+  background: var(--color-surface-subtle, var(--bot-subtle));
+  color: var(--color-ink, var(--bot-ink));
+  font-size: var(--font-size-2, 12px);
+  white-space: normal;
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-detail-link:hover {
+  border-color: var(--color-brand, var(--color-accent));
+  color: var(--color-accent);
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-edge-endpoints {
+  display: grid;
+  gap: var(--space-1, 4px);
+  padding: var(--space-2, 8px);
+  border: 1px solid var(--border-soft, var(--bot-line));
+  border-radius: var(--radius-1, 6px);
+  background: var(--color-surface-subtle, var(--bot-subtle));
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-edge-arrow {
+  padding-left: var(--space-2, 8px);
+  font-size: var(--font-size-1, 11px);
+  font-weight: var(--font-weight-medium, 500);
+  color: var(--color-accent);
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-inspector-source {
+  padding-top: var(--space-3, 12px);
+  border-top: 1px solid var(--border-soft, var(--bot-line));
+  font-size: var(--font-size-1, 11px);
+  line-height: 1.5;
+  color: var(--color-muted, var(--bot-muted));
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-inspector-actions {
+  flex: 0 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2, 8px);
+  padding: var(--space-3, 12px) var(--space-4, 16px);
+  border-top: 1px solid var(--border-soft, var(--bot-line));
+}
+
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-open-primary,
+.cognition-ontology-graph-shell .cog-og--cards .cog-og-open-secondary {
+  flex: 1 1 auto;
+  justify-content: center;
+}
+
+@media (max-width: 900px) {
+  .cognition-ontology-graph-shell .cog-og--cards .cog-og-legend {
+    display: none;
+  }
+  .cognition-ontology-graph-shell .cog-og--cards .cog-og-body:not(.is-collapsed) {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr) auto;
+  }
+  .cognition-ontology-graph-shell .cog-og--cards .cog-og-inspector {
+    max-height: 44%;
+    border-left: 0;
+    border-top: 1px solid var(--border-soft, var(--bot-line));
+  }
+}

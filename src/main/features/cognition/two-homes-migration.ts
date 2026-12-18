@@ -21,8 +21,8 @@ import {
   type CognitionObject,
   type CognitionStoreDocument,
   type HomeRegistryEntry,
+  type OpaqueOntologyDocument,
 } from '../cognition_kernel/object-model';
-import { emptyOntologyDocument, type OntologyRecord } from './ontology/model';
 import { ensureSkillSkeleton } from '../skill_skeleton';
 import { isDeepStrictEqual } from 'node:util';
 import { appendMigrationJournalEntry, createMigrationPhaseEntry } from '../cogseed_backend/migration-journal';
@@ -191,7 +191,7 @@ function writeJsonAtomic(file: string, value: unknown): void {
   writeTextAtomicSync(file, JSON.stringify(value, null, 2) + '\n');
 }
 
-function moduleRecord(uid: string, at: string): OntologyRecord {
+function moduleRecord(_uid: string, at: string): Record<string, unknown> {
   return {
     id: TWO_HOMES_SKILLS_MODULE_ID,
     kind: 'module',
@@ -205,7 +205,7 @@ function moduleRecord(uid: string, at: string): OntologyRecord {
     description: 'SKILL 正文的描述与指针；正文随技能包留磁盘目录。',
     scope: { kind: 'personal' },
     scopeNote: '系统结构模块，不承载用户知识正文。',
-  } as OntologyRecord;
+  };
 }
 
 function referenceRecord(input: {
@@ -215,7 +215,7 @@ function referenceRecord(input: {
   assetId?: string;
   assetVersion?: number;
   title: string;
-}): OntologyRecord {
+}): Record<string, unknown> & { id: string } {
   const pinned = Number.isSafeInteger(input.assetVersion) && (input.assetVersion as number) > 0;
   return {
     id: `ref-skill-${input.skillId}`,
@@ -235,7 +235,7 @@ function referenceRecord(input: {
     targetRecordId: input.skillId,
     versionPolicy: pinned ? 'pinned' : 'current',
     ...(pinned ? { targetVersion: input.assetVersion } : {}),
-  } as OntologyRecord;
+  };
 }
 
 /** 迁移出来的 SKILL 属于认知资产；标记写在侧车，正文不动。 */
@@ -443,7 +443,14 @@ async function migrateCognitionTwoHomesLocked(
         if (!compatibility) throw new Error('missing compatibility state');
         if (!isDeepStrictEqual(compatibility.records['ability-assets'], assets)) throw new Error('two-homes source changed before commit');
         draft.homes = normalizeHomeRegistry(draft.homes);
-        const ontology = draft.ontology ?? emptyOntologyDocument(uid);
+        const ontology: OpaqueOntologyDocument = draft.ontology ?? {
+          schemaVersion: 1,
+          ownerId: uid,
+          revision: 0,
+          records: {},
+          history: [],
+          receipts: {},
+        };
         if (!ontology.records[TWO_HOMES_SKILLS_MODULE_ID]) {
           ontology.records[TWO_HOMES_SKILLS_MODULE_ID] = moduleRecord(uid, at);
         }

@@ -3,9 +3,7 @@ import {
   Session,
   ACTIVE_CHECKPOINT_EXACT_FACTS_HEADING,
   ACTIVE_CHECKPOINT_ERROR_RESULT_MAX_CHARS,
-  ACTIVE_PROCESS_TRIGGER_MAX_TOKENS,
   ACTIVE_PROCESS_TRIGGER_TOKENS,
-  activeProcessTriggerTokensFor,
   ACTIVE_CHECKPOINT_TOOL_INPUT_MAX_CHARS,
   ACTIVE_CHECKPOINT_TOOL_RESULT_MAX_CHARS,
   ARCHIVED_TOOL_RESULT_MARKER,
@@ -314,23 +312,6 @@ describe("Session", () => {
     expect(serialized).toContain("result-3");
     expect(serialized).toContain("call-4");
     expect(serialized).toContain("result-4");
-  });
-
-  it("scales active checkpoint trigger with usableInputTokens so large-window models avoid premature compaction", () => {
-    expect(activeProcessTriggerTokensFor(undefined)).toBe(ACTIVE_PROCESS_TRIGGER_TOKENS);
-    expect(activeProcessTriggerTokensFor(30_000)).toBe(ACTIVE_PROCESS_TRIGGER_TOKENS);
-    expect(activeProcessTriggerTokensFor(120_000)).toBe(42_000);
-    expect(activeProcessTriggerTokensFor(500_000)).toBe(ACTIVE_PROCESS_TRIGGER_MAX_TOKENS);
-
-    const session = new Session();
-    session.beginUserTurn([{ type: "text", text: "Organize 5 weekly markdown logs" }]);
-    for (let i = 0; i < 5; i++) {
-      session.addAssistantMessage([{ type: "tool_use", id: `read-${i}`, name: "read_file", input: { path: `day-${i}.md` } }]);
-      session.addToolResult(`read-${i}`, `day-${i}\n${"x".repeat(15_000)}`, undefined, false);
-    }
-    // ~19K tokens triggers for default/small window, but NOT for a 128K+ window.
-    expect(session.getPendingActiveCheckpoint()).toBeTruthy();
-    expect(session.getPendingActiveCheckpoint({ usableInputTokens: 120_000 })).toBeNull();
   });
 
   it("preserves a mid-turn interrupt steer that an active checkpoint archives past", () => {

@@ -187,4 +187,31 @@ describe('KSTAR episode builders', () => {
     expect(episode.reuseTurnIds).toEqual(boundedTurnIds.slice(-100));
     expect(episode.reuseTurnIdsTruncated).toBe(true);
   });
+
+  it('excludes messages explicitly tagged with another run_id within the same timestamp window', async () => {
+    const { buildGroupKstarEpisode } = await import('../../../../src/main/features/kstar/episode-builder');
+    const episode = buildGroupKstarEpisode({
+      userId: 'builder-user',
+      runId: 'run-current',
+      conversationId: 'cid-run-filter',
+      status: 'completed',
+      startedAtMs: Date.parse('2026-12-14T12:47:31.000Z'),
+      finishedAtMs: Date.parse('2026-12-14T12:47:59.000Z'),
+      messages: [
+        { id: 'msg-user', ts: '2026-12-14T12:47:31.000Z', from: 'user', run_id: 'run-current', text: 'Run target task' },
+        { id: 'msg-agent', ts: '2026-12-14T12:47:59.000Z', from: 'bot-a', run_id: 'run-current', text: 'Done target task' },
+        { id: 'msg-legacy-no-runid', ts: '2026-12-14T12:47:58.000Z', from: 'bot-a', text: 'Legacy note' },
+        { id: 'run-summary-run-prev', ts: '2026-12-14T12:47:59.000Z', from: 'bot-a', run_id: 'run-prev', text: 'Stale summary' },
+      ],
+    });
+
+    const msgIds = episode.evidenceRefs
+      .filter((ref) => ref.kind === 'conversation' && ref.subtype === 'message')
+      .map((ref) => ref.id);
+    expect(msgIds).toContain('msg-user');
+    expect(msgIds).toContain('msg-agent');
+    expect(msgIds).toContain('msg-legacy-no-runid');
+    expect(msgIds).not.toContain('run-summary-run-prev');
+    expect(episode.a.agentActions.map((a) => a.action)).not.toContain('Stale summary');
+  });
 });

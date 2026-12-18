@@ -35,12 +35,14 @@ describe('composer popover coordination', () => {
   it('uses the shared AiSelect popover for conversation permissions', () => {
     const html = read('src/renderer/index.html');
     const conversation = read('src/renderer/modules/conversation.js');
-    const css = read('src/renderer/ui-components.css');
+    const css = read('src/renderer/composer-chrome.css');
 
     expect(html).toContain('<div class="chat-permission-select" id="chat-permission-mode-select"></div>');
     expect(html).not.toContain('<select class="chat-permission-select"');
     expect(conversation).toContain("window._aiSelectMount(host, {");
     expect(conversation).toContain("popover?.classList.add('composer-popover', 'chat-permission-popover')");
+    expect(read('src/renderer/ui-components.css')).toContain('@import "./composer-chrome.css"');
+    expect(read('src/renderer-next/src/main.tsx')).toContain("import '../../renderer/composer-chrome.css'");
     expect(css).toMatch(/\.composer-popover\s*\{[\s\S]*?border:\s*1px solid var\(--line-field\);[\s\S]*?box-shadow:\s*var\(--shadow-card\);/);
   });
 

@@ -222,8 +222,12 @@ export class P3394WebSocketChannel implements P3394ChannelAdapter {
     }
     let rejected: { message: string } | null = null;
     for (const listener of [...this.listeners]) {
-      const result = listener(validation.envelope);
-      if (result && result.ok === false && !rejected) rejected = result.error ?? null;
+      try {
+        const result = await listener(validation.envelope);
+        if (result && result.ok === false && !rejected) rejected = result.error ?? { message: 'rejected' };
+      } catch {
+        rejected ??= { message: 'p3394_inbound_delivery_failed' };
+      }
     }
     if (rejected) {
       this.reply(ws, { ok: false, error: rejected.message ?? 'rejected', message_id: probeMessageId });

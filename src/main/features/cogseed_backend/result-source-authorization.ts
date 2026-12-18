@@ -4,6 +4,7 @@
  * History and result reads share this owning service and ancestry checks.
  */
 import * as path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { filterRuntimeToolCatalogByCapabilities, filterRuntimeToolCatalogByPolicy, getRuntimeToolCatalog } from '../cogseed_runtime/kernel/tools/catalog';
 import { promptRecordDigest, type RuntimeHistorySourceCoordinate, type RuntimeHistoryAuthorization } from '../cogseed_runtime/kernel/prompt-transcript';
 import { assertRuntimePathAllowed } from '../cogseed_runtime/kernel/tools/protected-paths';
@@ -103,10 +104,6 @@ async function authorizeRecord(userId: string, request: RuntimeKernelRequest, ro
     }
     if (['read_file', 'stat_file'].includes(name)) {
       if (request.toolPolicy.fileRead === 'none' || typeof input.path !== 'string') return null;
-      // A refused file read that produced no persisted output leaked no file bytes;
-      // keep the refusal receipt replayable in history so the model can report the
-      // permission boundary instead of crashing the turn.
-      if (history && result.isError === true && !receipt) return own;
       normalizeReadableRuntimePath(input.path, { userId, toolPolicy: request.toolPolicy,
         allowedRoots: [...request.readOnlyRoots, ...request.writableRoots] });
       return own;
@@ -167,7 +164,7 @@ async function authorizeHistoryReceipt(userId: string, request: RuntimeKernelReq
   const { name, input } = row.tool!;
   const hostScope = { userId, requestId: request.requestId, runtimeSessionId: request.runtimeSessionId,
     readOnlyRoots: request.readOnlyRoots, writableRoots: request.writableRoots, workingDir: request.workingDir };
-  const { deriveRuntimeTaskScope } = await import('./cognition-query-host-adapter');
+  const { currentRuntimeOntologyMdResult, deriveRuntimeTaskScope } = await import('./cognition-query-host-adapter');
   const derived = await deriveRuntimeTaskScope(hostScope);
   if ('error' in derived || derived.agentId !== request.agentId) return false;
   assertCapabilityScope(userId, capabilityScope);
@@ -197,7 +194,9 @@ async function authorizeHistoryReceipt(userId: string, request: RuntimeKernelReq
       if (input.paths.length > 0 && requested.length === 0) return false;
       const { collectRuntimeWrittenPaths } = await import('./runtime-written-paths');
       // Only earlier successful writes in this raw session prove publication.
-      const written = collectRuntimeWrittenPaths(rows.slice(0, rows.indexOf(row)), request.workingDir);
+      const written = collectRuntimeWrittenPaths(rows.slice(0, rows.indexOf(row)), request.workingDir, {
+        includeBrowserScreenshots: true,
+      });
       return requested.every(file => allowedPath(file, 'write') && written.has(file));
     }
     case 'browser_open': {
@@ -214,14 +213,39 @@ async function authorizeHistoryReceipt(userId: string, request: RuntimeKernelReq
         && browserScreenshotPathAllowed(input.path as string | undefined, hostScope)
         && (input.path === undefined || path.extname(input.path as string).toLowerCase() === '.png');
     }
-    case 'ontology_task_query': {
+    case 'ontology_task_query': case 'search_ability_assets': {
       if (row.request_id !== request.requestId) return false;
       // Cognition's owning query adapter rejects child/reception reads. A
       // receipt cannot inherit a grant after its task loses that authority.
       const { isA2AReceptionRequest } = await import('./runtime-tool-policy');
-      return !derived.childTask && !await isA2AReceptionRequest(userId, request.requestId, request.runtimeSessionId);
+      if (derived.childTask || await isA2AReceptionRequest(userId, request.requestId, request.runtimeSessionId)) return false;
+      if (row.tool!.result.isError) return true;
+      if (name === 'search_ability_assets') {
+        // An old page is not a read grant. Recheck its exact record versions
+        // without re-running retrieval, embedding, or recording another read.
+        const { readAbilitySearchCorpus } = await import('./cognition-query-host-adapter');
+        const { knowledgeActiveVersion } = await import('../cognition/knowledge-service');
+        const { records: readable, snapshot } = await readAbilitySearchCorpus(input, derived);
+        const byId = new Map(readable.map(record => [record.id, record]));
+        const { assets, total, sourceDigest } = JSON.parse(row.tool!.result.content);
+        return sourceDigest === snapshot && Array.isArray(assets) && Number.isSafeInteger(total) && total <= readable.length && assets.every(item => {
+          const record = byId.get(item.id);
+          return !!record && item.version === knowledgeActiveVersion(record)
+            && (item.title === record.title || item.title === record.title.slice(0, 240))
+            && (item.statement === undefined || item.statement === record.statement
+              && isDeepStrictEqual(item.applicableWhen, record.applicableWhen)
+              && isDeepStrictEqual(item.forbiddenWhen, record.forbiddenWhen));
+        });
+      }
+      const parsed = JSON.parse(row.tool!.result.content);
+      if (parsed.source !== 'ontology-md') {
+        const { shouldPreferOntologyMdForStanding } = await import('../cognition/ontology-md/standing');
+        return !shouldPreferOntologyMdForStanding(userId);
+      }
+      const { readReceipt: _receipt, ...recorded } = parsed;
+      return isDeepStrictEqual(recorded, await currentRuntimeOntologyMdResult(input, derived));
     }
-    case 'ontology_graph_read': case 'search_ability_assets':
+    case 'ontology_graph_read':
       return row.request_id === request.requestId;
     case 'read_mate_kb':
       return row.request_id === request.requestId && typeof input.source_id === 'string'

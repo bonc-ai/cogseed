@@ -1,10 +1,7 @@
-import * as fs from 'node:fs';
-import * as path from 'node:path';
 import { createCollaborationEngine } from '../collaboration_control/engine';
 import { createCogSeedCollaborationStore } from './collaboration-store-adapter';
 import { createCogSeedCollaborationDispatcher } from './collaboration-dispatcher';
 import { readCogSeedCoordination } from './coordinator';
-import { assertRuntimePathAllowed } from '../cogseed_runtime/kernel/tools/protected-paths';
 import type { WakeDispatcher } from '../p3394/wake-dispatcher';
 import type { AgentWakeRequest } from '../p3394/types';
 import type { CogSeedLocalCliConfig } from './types';
@@ -17,35 +14,6 @@ function taskText(request: AgentWakeRequest): string {
   return request.dispatch_payload.model_text?.trim() || request.dispatch_payload.text;
 }
 
-const MAX_REFERENCED_FILES = 8;
-
-/** 提取移交任务文本中显式指明的本地只读文件路径（跳过 URL、不存在路径与受保护路径），
- *  使获批唤醒的原生子智能体可直接 read_file 读取用户提供的外部材料，不授予写权限。 */
-export function extractReadableReferencedFiles(userId: string, text: string, excludeRoot?: string): string[] {
-  const found: string[] = [];
-  const seen = new Set<string>();
-  const resolvedExclude = excludeRoot ? path.resolve(excludeRoot) : '';
-  const pattern = /(^|[\s:："'([{（【`])((?:[A-Za-z]:[\\/]|[\\/])(?:[^\s"'`<>|\\/，。！？；：）】》]+[\\/])+[^\s"'`<>|\\/，。！？；：）】》]+)/g;
-  for (const match of String(text || '').matchAll(pattern)) {
-    const raw = match[2];
-    if (!raw || raw.startsWith('//')) continue;
-    const resolved = path.resolve(raw);
-    if (seen.has(resolved)) continue;
-    if (resolvedExclude && (resolved === resolvedExclude || resolved.startsWith(`${resolvedExclude}${path.sep}`))) continue;
-    try {
-      const stat = fs.statSync(resolved);
-      if (!stat.isFile()) continue;
-      assertRuntimePathAllowed(userId, resolved, 'read');
-      seen.add(resolved);
-      found.push(resolved);
-      if (found.length >= MAX_REFERENCED_FILES) break;
-    } catch {
-      // 不存在、不可访问或属于受保护路径：静默跳过，绝不阻断唤醒。
-    }
-  }
-  return found;
-}
-
 /**
  * The only P3394 wake dispatcher. Group Chat is an entry/event surface; both
  * direct and workflow-bound wakes enter the CogSeed backend here.
@@ -53,6 +21,14 @@ export function extractReadableReferencedFiles(userId: string, text: string, exc
 export const cogseedWakeDispatcher: WakeDispatcher = {
   async dispatch(userId, request) {
     const runtime = (await import('./runtime-controller')).cogseedRuntimeController;
+
+    const routing = await import('../group_chat/recipient-intent');
+    const sourceBound = routing.isSourceBoundUserWake(request);
+    const sourceGuard = sourceBound ? await routing.captureWakeRecipientAuthority(userId, request) : undefined;
+    if (sourceBound && await routing.readAdmittedWakeTask(userId, request)) {
+      await routing.synchronizeAdmittedWakeRecipient(userId, request);
+      return; // Durable admission is a receipt, even after the actor completed.
+    }
 
     // A Wake decision can arrive long after the original dispatch was staged.
     // Re-read the durable collaboration ledger before resolving execution
@@ -174,6 +150,12 @@ export const cogseedWakeDispatcher: WakeDispatcher = {
         ? conversation.space_id
         : undefined;
       const task = await runtime.startCogSeedTask(userId, {
+        ...(sourceGuard ? { groupChatSourceMessageId: request.source_message_id } : {}),
+        isCurrent: () => {
+          if (sourceGuard && !sourceGuard()) return false;
+          executionContext.assertSkillInstructionsCurrent?.();
+          return true;
+        },
         requestId: `req-wake-${request.id}`,
         task: taskText(request),
         sessionId: `gconv-${request.conversation_id}`,
@@ -203,19 +185,13 @@ export const cogseedWakeDispatcher: WakeDispatcher = {
           ...(!localCli && workingDir
             ? [{ type: 'file' as const, path: workingDir, label: 'working directory' }]
             : []),
-          ...(!localCli
-            ? extractReadableReferencedFiles(userId, taskText(request), workingDir).map((filePath) => ({
-              type: 'file' as const,
-              path: filePath,
-              label: 'referenced file',
-            }))
-            : []),
         ],
         ...(request.dispatch_payload.attachments?.length ? { attachments: request.dispatch_payload.attachments } : {}),
       });
       if (task.status === 'failed' || task.status === 'cancelled') {
         throw new Error(`CogSeed wake task ${task.status}`);
       }
+      if (sourceBound) await routing.synchronizeAdmittedWakeRecipient(userId, request);
     };
 
     // Legacy Group Chat handoffs may carry a workflow_step_id while their

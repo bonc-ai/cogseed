@@ -36,7 +36,7 @@ describe('KstarExperienceProvider integration', () => {
       userId,
       query,
       ...understanding,
-    });
+    }, { listAssets: async () => [seed.asset] });
     expect(assets.applicableAssets).toEqual(expect.arrayContaining([
       expect.objectContaining({
         assetId: seed.asset.id,

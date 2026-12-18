@@ -50,13 +50,23 @@ it('surfaces the Hub quota rejection instead of falling back to a local miss', a
   expect(fetchMock).toHaveBeenCalledTimes(2);
 });
 
-it('still falls back to the local lookup when Hub is unreachable', async () => {
+it('keeps a network failure distinct from a confirmed unregistered number', async () => {
   await signIn();
   vi.stubGlobal('fetch', vi.fn(async () => { throw new Error('network down'); }));
   const { lookupPhone } = await import('../../../../src/main/features/contacts/store');
-  await expect(lookupPhone(uid, '13900000011')).resolves.toEqual({
-    registered: false,
-    discoverable: false,
-    is_contact: false,
-  });
+  await expect(lookupPhone(uid, '13900000011')).rejects.toMatchObject({ code: 'HUB_UNREACHABLE' });
+});
+
+it('accepts explicit negative Hub answers and rejects missing or malformed lookup data', async () => {
+  await signIn();
+  const mock = vi.fn();
+  vi.stubGlobal('fetch', mock);
+  const { lookupPhone } = await import('../../../../src/main/features/contacts/store');
+  for (const data of [null, {}, { registered: 'false', is_contact: false, discoverable: false }]) {
+    mock.mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ ok: true, data }) });
+    await expect(lookupPhone(uid, '13900000011')).rejects.toMatchObject({ code: 'HUB_BAD_RESPONSE' });
+  }
+  const data = { registered: false, is_contact: false, discoverable: false };
+  mock.mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ ok: true, data }) });
+  await expect(lookupPhone(uid, '13900000011')).resolves.toEqual(data);
 });

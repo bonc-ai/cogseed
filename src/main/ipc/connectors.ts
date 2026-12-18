@@ -8,7 +8,7 @@
  *   connectors.add_custom    → { instance }  (user-supplied MCP server; validated form input)
  *   connectors.remove        → { removed }
  *   connectors.refresh       → { tools, instance }
- *   connectors.set_subtools  → { instance }
+ *   connectors.cancel_oauth  → { cancelled }
  *
  * Catalog onboarding follows the provider's OAuth, local CLI, email credentials, or
  * interactive-token flow. Server-bridge providers use a registered OAuth app; MCP DCR
@@ -21,7 +21,6 @@
 import * as path from 'node:path';
 import { prepareConnectorRuntime, cancelConnectorRuntime } from '../features/connectors/cli-runtime';
 import { connectEmail, emailConnectionSettings, type EmailServerSettings } from '../features/connectors/email-auth';
-import { cancelTencentSurveyAuth } from '../features/connectors/tencent-survey-auth';
 
 import * as connectors from '../features/connectors';
 import type { ConnectorInstance, ConnectorStatus, ToolSchema } from '../features/connectors';
@@ -124,18 +123,6 @@ export const invokeHandlers = {
     return { instances };
   },
 
-  /** Re-verify installed connectors whose last successful connect is older than the verify TTL,
-   *  then hand back the fresh rows. Called on Connectors-panel entry: `connectors.list` alone only
-   *  re-reads persisted status, so a connector whose backend died stays green until something
-   *  happens to call one of its tools. TTL + live-connection checks live in the manager, so repeat
-   *  panel opens cost nothing — see `verifyUsableConnectors` for the full cost rationale. */
-  'connectors.verify': async (_payload: unknown, ctx: { userId: string }) => {
-    const verified = await connectors.verifyUsableConnectors(ctx.userId, 'connectors_panel');
-    const raw = connectors.listInstances(ctx.userId).filter((inst) => isConnectorRuntimeEnabled(ctx.userId, inst.id));
-    const instances = raw.map((inst) => toClientInstance(inst, isConnectorEnabled(ctx.userId, inst.id)));
-    return { verified, instances };
-  },
-
   'connectors.set_enabled': async (
     payload: { id?: unknown; enabled?: unknown },
     ctx: { userId: string },
@@ -175,14 +162,11 @@ export const invokeHandlers = {
     return { ok: true, id: instance.id, status: instance.status };
   },
 
-  'connectors.cancel_oauth': async (payload: { catalog_id?: unknown }, ctx: { userId: string }) => {
-    if (payload?.catalog_id === 'tencent-survey') return { cancelled: cancelTencentSurveyAuth(ctx.userId) };
-    // Both authorization shapes are cancellable through the one renderer affordance: the
-    // Server-driven/deep-link OAuth flows, and the `local_cli` login that waits on a browser tab.
-    // Whichever is in flight aborts; the other is a no-op.
-    const oauthCancelled = connectors.cancelInFlightOAuth();
-    const localCliCancelled = connectors.cancelLocalCliAuth();
-    return { cancelled: oauthCancelled || localCliCancelled };
+  'connectors.cancel_oauth': async (payload: { catalog_id?: unknown; attempt_id?: unknown }, ctx: { userId: string }) => {
+    if (typeof payload?.catalog_id !== 'string' || typeof payload?.attempt_id !== 'string' || !payload.attempt_id) {
+      throw new Error('invalid connector attempt');
+    }
+    return { cancelled: connectors.cancelOAuthConnect(ctx.userId, payload.catalog_id, payload.attempt_id) };
   },
 
   /** Renderer answer to a `connectors:install-confirm` push (commander
@@ -228,31 +212,5 @@ export const invokeHandlers = {
       tools,
       instance: toClientInstance(instance, isConnectorEnabled(ctx.userId, instance.id)),
     };
-  },
-
-  'connectors.set_subtools': async (
-    payload: { id?: unknown; subtools?: unknown },
-    ctx: { userId: string },
-  ) => {
-    if (typeof payload?.id !== 'string' || !connectors.isValidInstanceId(payload.id)) throw new Error('invalid id');
-    let subset: string[] | null;
-    if (payload.subtools === null) subset = null;
-    else if (Array.isArray(payload.subtools)) {
-      subset = payload.subtools.filter((s): s is string => typeof s === 'string');
-    } else throw new Error('subtools must be null or string[]');
-    const instance = await connectors.setEnabledSubtools(ctx.userId, payload.id, subset);
-    if (!instance) throw new Error('instance not found');
-    return { instance: toClientInstance(instance, isConnectorEnabled(ctx.userId, instance.id)) };
-  },
-
-  'connectors.google_sheets_authorize_files': async (
-    payload: { file_ids?: unknown },
-    ctx: { userId: string },
-  ) => {
-    const fileIds = Array.isArray(payload?.file_ids)
-      ? payload.file_ids.filter((x): x is string => typeof x === 'string' && !!x.trim())
-      : [];
-    const picked_file_ids = await connectors.authorizeGoogleSheetsFiles(ctx.userId, fileIds);
-    return { picked_file_ids };
   },
 };

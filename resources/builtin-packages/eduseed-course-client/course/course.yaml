@@ -14,4 +14,4 @@ roles:
   student:
     skills: [eduseed-student-submit, eduseed-student-aar, eduseed-student-review]
   teacher:
-    skills: [eduseed-teacher-publish]
+    skills: [eduseed-teacher-publish, eduseed-student-review]

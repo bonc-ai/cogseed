@@ -1,11 +1,18 @@
-/** Read existing scoped correction pairs and canonical ontology names. */
+/** Read existing scoped correction pairs and canonical ONTOLOGY.md names. */
 import type { AgentTool } from '#core-agent';
 import { loadGlossary } from '../../features/transcript_glossary';
-import { readOntologyDocument } from '../../features/cognition/ontology/service';
-import { ontologyModuleVisibleToTask } from '../../features/cognition/ontology/query';
 import type { ResolvePersonalFieldsRequest } from '../../features/cognition_kernel/types';
-import { OntologyError } from '../../features/cognition/ontology/model';
+import { OntologyError } from '../../features/cognition/ontology-primitives';
 import { cognitionQueryFailure, queryModuleId } from './cognition-query-error';
+import { ontologyMdVisibleToTask } from '../../features/cognition/ontology-md/standing';
+import { listOntologiesMd, readOntologyMd } from '../../features/cognition/ontology-md/store';
+import { safeMdReadRefId } from '../../features/cognition/ontology-md/ref-id';
+
+function normalizeMdDocId(rawModuleId: string): string {
+  if (rawModuleId.startsWith('md:')) return rawModuleId.slice(3).trim();
+  if (rawModuleId.startsWith('mod-')) return rawModuleId.slice(4).trim();
+  return rawModuleId;
+}
 
 export function createTranscriptMemoryTools(options: { userId: string; cid?: string; context?: ResolvePersonalFieldsRequest['context'] }): AgentTool[] {
   if (!options.cid) return [];
@@ -16,13 +23,43 @@ export function createTranscriptMemoryTools(options: { userId: string; cid?: str
     async execute(input) {
       try {
         const moduleId = queryModuleId(input.moduleId);
-        const ontology = readOntologyDocument(options.userId), module = moduleId ? ontology.records[moduleId] : null;
-        if (moduleId && (!module || module.kind !== 'module' || module.status !== 'active' || !ontologyModuleVisibleToTask(module, options.context)))
+        const visibleDocs = listOntologiesMd(options.userId, { includeArchived: false })
+          .map((s) => readOntologyMd(options.userId, s.id))
+          .filter((d): d is NonNullable<typeof d> => d !== null && ontologyMdVisibleToTask(d.parsed.meta, options.context));
+        const wantedId = moduleId ? normalizeMdDocId(moduleId) : undefined;
+        const targetDoc = moduleId
+          ? visibleDocs.find((d) => d.id === moduleId || d.id === wantedId)
+          : undefined;
+        if (moduleId && !targetDoc) {
           throw new OntologyError('not_authorized', 'module outside task scope');
-        const entries = loadGlossary(options.userId).entries.filter(entry => {
-          if (entry.ontologyRef) { const linked = ontology.records[entry.ontologyRef.fieldId]; if (!linked || linked.kind !== 'entity' || linked.access !== 'task' || linked.status !== 'active' || linked.identityStatus !== 'confirmed' || linked.certainty && linked.certainty !== 'confirmed' || linked.name !== entry.correct && !linked.aliases.includes(entry.correct)) return false; }
-          return entry.status === 'active' && (entry.scope.global || entry.scope.docIds.includes(`chat:${options.cid}`) || module && entry.scope.scenarioTags.includes(`ontology:${module.id}`)); });
-        const canonicalNames = Object.values(ontology.records).filter(record => record.kind === 'entity' && record.moduleId === module?.id && record.access === 'task' && record.status === 'active' && record.identityStatus === 'confirmed' && (!record.certainty || record.certainty === 'confirmed')).map(record => ({ id: record.id, name: record.kind === 'entity' ? record.name : '', aliases: record.kind === 'entity' ? record.aliases : [], version: record.version }));
+        }
+        const matchesVisibleMdEntity = (groupId: string, fieldId: string, correct: string): boolean => {
+          const doc = visibleDocs.find(item => item.id === groupId);
+          return doc?.parsed.entities.some(entity => entity.name === correct
+            && (safeMdReadRefId('entity', doc.id, entity.name, entity.anchorId) === fieldId
+              || safeMdReadRefId('entity', doc.id, entity.name) === fieldId)) === true;
+        };
+        const entries = loadGlossary(options.userId).entries.filter((entry) => {
+          if (entry.ontologyRef && !matchesVisibleMdEntity(entry.ontologyRef.groupId, entry.ontologyRef.fieldId, entry.correct)) {
+            return false;
+          }
+          return entry.status === 'active' && (
+            entry.scope.global
+            || entry.scope.docIds.includes(`chat:${options.cid}`)
+            || (targetDoc && (
+              entry.scope.scenarioTags.includes(`ontology:${targetDoc.id}`)
+              || entry.scope.scenarioTags.includes(`ontology:mod-${targetDoc.id}`)
+            ))
+          );
+        });
+        const canonicalNames = targetDoc
+          ? targetDoc.parsed.entities.map((ent) => ({
+              id: safeMdReadRefId('entity', targetDoc.id, ent.name, ent.anchorId),
+              name: ent.name,
+              aliases: [],
+              version: Math.max(1, targetDoc.parsed.meta.version),
+            }))
+          : [];
         return { content: JSON.stringify({ entries, canonicalNames, policy: 'Confirmed evidence only; do not infer speaker identities or extend correction scope.' }) };
       } catch (error) { return cognitionQueryFailure('transcript_corrections_query', error, options.userId); }
     },

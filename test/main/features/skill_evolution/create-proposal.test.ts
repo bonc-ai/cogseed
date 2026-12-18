@@ -97,7 +97,14 @@ it.each(['waiting', 'scan', 'eval', 'writer_scan', 'admission'] as const)(
     const installCollision = () => { fs.mkdirSync(marketplaceDir, { recursive: true }); };
     if (phase === 'waiting') installCollision();
     if (phase === 'writer_scan') scanner.hook = installCollision;
-    if (phase === 'admission') scanner.hook = () => { scanner.hook = installCollision; };
+    if (phase === 'admission') {
+      const admission = await import('../../../../src/main/features/security/custom-skill-admission');
+      const realWriteReceipt = admission.writeAdmissionReceipt;
+      vi.spyOn(admission, 'writeAdmissionReceipt').mockImplementationOnce((...args) => {
+        installCollision();
+        return realWriteReceipt(...args);
+      });
+    }
     const result = await service.promoteConfirmedSkillEvolution(UID, skillId, staged.proposalId, ack, {
       scan: async () => { if (phase === 'scan') installCollision(); return { blocked: false }; },
       evalModel: async () => { if (phase === 'eval') installCollision(); return JSON.stringify({ passed: true }); },

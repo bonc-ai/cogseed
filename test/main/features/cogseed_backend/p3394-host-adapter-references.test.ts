@@ -1,7 +1,6 @@
 /**
  * T1 引用信封化 — buildP3394OutboundEnvelope 的 payload.metadata.references
- * 槽位（Tutti 式 "@" 引用经 P3394 可达）：快照落位、数量/文本截断、与
- * goal 共存、无引用时不产生 metadata.references。
+ * 槽位（Tutti 式 "@" 引用经 P3394 可达）：快照落位、数量/文本截断、无引用时不产生 metadata.references。
  */
 import { afterAll, describe, expect, it, vi, beforeEach } from 'vitest';
 import * as fs from 'node:fs';
@@ -39,10 +38,9 @@ describe('buildP3394OutboundEnvelope › metadata.references (T1)', () => {
     mocks.resolveP3394Peer.mockResolvedValue(null);
   });
 
-  it('carries quote snapshots in payload.metadata.references alongside goal', () => {
+  it('carries quote snapshots in payload.metadata.references', () => {
     const env = buildP3394OutboundEnvelope('hermes', 'review this', 'src-key', {
       scopeKey: 'conv-ref-1',
-      goal: 'req:r1',
       references: [
         { source_cid: 'c1', source_msg_id: 'm1', from_actor: 'user', from_name: '测试用户乙', source_ts: 't1', text: '原始需求' },
       ],
@@ -50,7 +48,7 @@ describe('buildP3394OutboundEnvelope › metadata.references (T1)', () => {
     const refs = (env.payload.metadata as { references?: Array<Record<string, unknown>> }).references;
     expect(refs).toHaveLength(1);
     expect(refs![0]).toMatchObject({ source_cid: 'c1', source_msg_id: 'm1', from_actor: 'user', from_name: '测试用户乙', text: '原始需求' });
-    expect((env.payload.metadata as { goal?: string }).goal).toBe('req:r1');
+    expect(env.payload.metadata).not.toHaveProperty('goal');
   });
 
   it('caps reference count at 20 and per-reference text at 500 chars', () => {
@@ -63,7 +61,7 @@ describe('buildP3394OutboundEnvelope › metadata.references (T1)', () => {
     expect(String(refs![0].text).length).toBe(500);
   });
 
-  it('omits metadata.references (and metadata entirely) when no goal and no references', () => {
+  it('omits metadata.references (and metadata entirely) when there are no references', () => {
     const env = buildP3394OutboundEnvelope('hermes', 'plain', 'src', { scopeKey: 'conv-ref-3' });
     expect(env.payload.metadata).toBeUndefined();
   });

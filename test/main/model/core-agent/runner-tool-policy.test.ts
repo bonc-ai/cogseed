@@ -79,9 +79,10 @@ describe('buildRunner final constructor tool policy', () => {
     expect(next.toolDefs).toEqual(first.toolDefs);
   });
 
-  it('denies execution planning while retaining normal reads, shell and evolution tools', async () => {
+  it('denies execution planning while retaining normal reads and shell tools without mounting System B skill_manage', async () => {
     const names = toolNames(baseline);
-    expect(names).toEqual(expect.arrayContaining(['manage_execution_plan', 'read_file', 'bash', 'skill_manage']));
+    expect(names).toEqual(expect.arrayContaining(['manage_execution_plan', 'read_file', 'bash']));
+    expect(names).not.toContain('skill_manage');
     const denied = await build({ toolDenylist: ['manage_execution_plan'], extraTools: [extraTool('manage_execution_plan')] });
     expect(toolNames(denied)).toEqual(names.filter(name => name !== 'manage_execution_plan'));
     expect(denied.toolDefs.map(tool => tool.name)).not.toContain('manage_execution_plan');
@@ -94,9 +95,11 @@ describe('buildRunner final constructor tool policy', () => {
     expect(denied.toolDefs.map(tool => tool.name)).not.toContain(name);
   });
 
-  it('denies late-added skill_manage without losing execution planning or ordinary tools', async () => {
+  it('keeps System B skill_manage disabled even when named in allowlist or denylist', async () => {
+    const allowed = await build({ toolAllowlist: ['read_file', 'skill_manage'] });
+    expect(toolNames(allowed)).toEqual(['read_file']);
     const denied = await build({ toolDenylist: ['skill_manage'] });
-    expect(toolNames(denied)).toEqual(toolNames(baseline).filter(name => name !== 'skill_manage'));
+    expect(toolNames(denied)).toEqual(toolNames(baseline));
   });
 
   it.each([{ toolDenylist: [] }, { toolDenylist: ['nonexistent_tool'] }])('preserves the assembled map for an empty or irrelevant denial $toolDenylist', async ({ toolDenylist }) => {
@@ -107,8 +110,8 @@ describe('buildRunner final constructor tool policy', () => {
 
   it('intersects the caller allowlist even when it names denied constructor tools', async () => {
     const built = await build({
-      toolAllowlist: ['read_file', 'write_file', 'manage_execution_plan', 'skill_manage'],
-      toolDenylist: ['manage_execution_plan', 'skill_manage'],
+      toolAllowlist: ['read_file', 'write_file', 'manage_execution_plan'],
+      toolDenylist: ['manage_execution_plan'],
     });
     expect(toolNames(built)).toEqual(['read_file', 'write_file']);
   });

@@ -6,6 +6,7 @@
  * Running tests under the same runtime keeps one native ABI in node_modules and
  * avoids rebuilding the addon before and after every test run.
  */
+import { checkLaunch, completion } from './test-env/test-child.cjs';
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
@@ -32,14 +33,25 @@ const sourcemapGuard = resolve(here, 'test-env', 'convert-source-map-guard.cjs')
 // → std::terminate → abort，每次全量跑留下十几份假「Electron 崩溃」报告。护栏把
 // 已被要求终止的进程直接升级成 SIGKILL（无析构、无报告）。见该文件头注释。
 const signalGuard = resolve(here, 'test-env', 'child-signal-guard.cjs');
+// NODE_OPTIONS is a string parsed by Node. On Windows a raw `--require` path
+// loses its backslashes when parsed, so normalize to forward slashes only for
+// that string (the spawn argv below keeps the native path).
+const optionPath = value => value.replace(/\\/g, '/');
+// Paths are double-quoted inside NODE_OPTIONS: the checkout may live under a
+// directory containing spaces (e.g. ".../Cogseed bot/..."), and Node splits
+// unquoted NODE_OPTIONS entries on whitespace — a split --require path then
+// fails with MODULE_NOT_FOUND in internal/preload. The double quotes are
+// consumed by Node's NODE_OPTIONS parser, so unquoted environments still work.
 const nodeOptions = [
   process.env.NODE_OPTIONS,
-  `--require=${sourcemapGuard}`,
-  `--require=${signalGuard}`,
+  `--require="${optionPath(sourcemapGuard)}"`,
+  `--require="${optionPath(signalGuard)}"`,
 ].filter(Boolean).join(' ');
 
+const cwd = resolve(here, '..');
+checkLaunch(cwd, vitestBin);
 const child = spawn(electronBin, ['--require', sourcemapGuard, '--require', signalGuard, vitestBin, ...forwardedArgs], {
-  stdio: 'inherit',
+  cwd, stdio: 'inherit',
   env: {
     ...process.env,
     ELECTRON_RUN_AS_NODE: '1',
@@ -72,18 +84,14 @@ for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGQUIT']) {
   process.on(signal, handler);
 }
 
-child.once('error', (error) => {
-  removeSignalHandlers();
-  console.error(`[run-tests] failed to start Electron's Node runtime: ${error.message}`);
+const { code, signal, error } = await completion(child);
+removeSignalHandlers();
+const terminalSignal = forwardedSignal || signal;
+if (error) {
+  console.error(`[run-tests] ${error.syscall || 'spawn'}: ${error.message}`);
   process.exitCode = 1;
-});
-
-child.once('exit', (code, signal) => {
-  removeSignalHandlers();
-  const terminalSignal = forwardedSignal || signal;
-  if (terminalSignal) {
-    process.kill(process.pid, terminalSignal);
-    return;
-  }
-  process.exit(code ?? 1);
-});
+} else if (terminalSignal) {
+  process.kill(process.pid, terminalSignal);
+} else {
+  process.exitCode = code ?? 1;
+}

@@ -1,3 +1,5 @@
+import { captureHostTaskAction, assertHostTaskAction } from '../recall/task-learning-boundary';
+import { createHash } from 'node:crypto';
 /**
  * 任务内修改认知技能正文：只对已纳入认知的自建技能开放，系统自带技能只读。
  * 用户当前指令点名技能才允许写；补丁必须唯一定位，或用户明确要求整篇重写。
@@ -84,6 +86,16 @@ function explicitlyDeclined(taskText: string, skillId: string, skillName: string
     || new RegExp(`${denied}[^。；;\\n]{0,24}${name}[^。；;\\n]{0,24}${action}`, 'i').test(taskText));
 }
 
+/** Reuse the original skill owner's named/unique-deictic and scoped veto
+ * semantics. Host source/hash/grant checks are a separate shared boundary. */
+export async function assertSkillTaskTarget(userId:string,host:CognitionEditHost,target:{id:string;name:string}):Promise<void>{
+  const missing=requiresUserInstruction(host);if(missing)throw new Error(missing);
+  const taskText=String(host.taskText||'');
+  if(!mentionsSkill(taskText,target.id,target.name) && !await deicticTargetMatches(userId,taskText,target.id))
+    throw new Error('用户没有点名这个技能，也没有唯一可识别的「这个技能/这条链路」；先向用户确认要修改的技能名称');
+  if(explicitlyDeclined(taskText,target.id,target.name))throw new Error('用户明确表示不要修改这个技能');
+}
+
 function resolveNextContent(before: string, input: CognitionSkillEditInput): string | { reason: string } {
   const hasPatch = input.find !== undefined || input.replace !== undefined;
   if (input.content !== undefined && hasPatch) return { reason: 'content 与 find/replace 只能二选一' };
@@ -119,21 +131,21 @@ export async function editCognitionSkill(
   if (!meta.cognitionOwned) {
     return blocked(input.skillId, '这是普通自建技能，尚未纳入认知；请先在认知资产中纳入为认知技能');
   }
-  const taskText = String(host.taskText || '');
-  if (!mentionsSkill(taskText, input.skillId, skill.name)) {
-    if (!await deicticTargetMatches(userId, taskText, input.skillId)) {
-      return blocked(input.skillId, '用户没有点名这个技能，也没有唯一可识别的「这个技能/这条链路」；先向用户确认要修改的技能名称');
-    }
-  }
-  if (explicitlyDeclined(taskText, input.skillId, skill.name)) {
-    return blocked(input.skillId, '用户明确表示不要修改这个技能');
-  }
+  let instruction:Awaited<ReturnType<typeof captureHostTaskAction>>;
+  try {
+    await assertSkillTaskTarget(userId,host,{id:input.skillId,name:skill.name});
+    instruction=await captureHostTaskAction(userId,host,{id:input.skillId,name:skill.name,home:'skill'});
+  } catch(error) { return blocked(input.skillId,error instanceof Error?error.message:'task_action_not_instructed'); }
 
   if (input.delete) {
     if ((input.mode || 'apply_if_authorized') !== 'apply_if_authorized') {
       return blocked(input.skillId, '删除不可预览；用户明确要求时才能执行');
     }
+    await assertHostTaskAction(userId,instruction);
+    await assertSkillTaskTarget(userId,host,{id:input.skillId,name:(await getCustomSkillForUser(userId,input.skillId))?.name||skill.name});
     await unmarkSkillCognitionForUser(userId, input.skillId);
+    await assertHostTaskAction(userId,instruction);
+    await assertSkillTaskTarget(userId,host,{id:input.skillId,name:(await getCustomSkillForUser(userId,input.skillId))?.name||skill.name});
     const deleted = await deleteCustomSkillForUser(userId, input.skillId);
     return deleted
       ? { status: 'applied', skillId: input.skillId, reason: '技能包已物理删除（含版本，不可恢复）' }
@@ -177,7 +189,16 @@ export async function editCognitionSkill(
     };
   }
 
-  const written = await writeSkillFileForEditCheckedForUser(userId, input.skillId, file, next);
+  const baseRevision=(await readSkillVersionEnvelope(userId,input.skillId)).currentRevisionId;
+  const baseHash=createHash('sha256').update(before).digest('hex');
+  const finalGuard=async(phase:'before_swap'|'after_swap')=>{
+    await assertHostTaskAction(userId,instruction);
+    await assertSkillTaskTarget(userId,host,{id:input.skillId,name:(await getCustomSkillForUser(userId,input.skillId))?.name||skill.name});
+    const current=fs.readFileSync(path.join(skill.dir!,file),'utf8');
+    if(phase==='before_swap' && (createHash('sha256').update(current).digest('hex')!==baseHash || (await readSkillVersionEnvelope(userId,input.skillId)).currentRevisionId!==baseRevision))throw new Error('base_version_conflict');
+    // after_swap owns the new tree; never compare it to the old live baseline.
+  };
+  const written = await writeSkillFileForEditCheckedForUser(userId, input.skillId, file, next, finalGuard);
   if (!written.ok) {
     const violations = (written.report?.violations || [])
       .filter((row) => row.level === 'EXTREME')

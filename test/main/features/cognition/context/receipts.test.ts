@@ -56,8 +56,6 @@ describe('cognition context trace receipts', () => {
       eventType: 'context_built',
       query: '闭区间最值',
       packet,
-      latencyMs: 18.4,
-      tokenCost: 41.6,
     });
     const rows = await receipts.listCognitionContextTraces('user-1', 'kbqa-test');
     expect(rows).toHaveLength(1);
@@ -65,8 +63,6 @@ describe('cognition context trace receipts', () => {
       traceId: 'trace-1',
       taskRunId: 'kbqa-test',
       eventType: 'context_built',
-      latencyMs: 18,
-      tokenCost: 42,
     });
     expect(rows[0].contextRefs.kstar).toContain('kstar:asset-endpoint@1');
     expect(JSON.stringify(rows[0])).not.toContain('闭区间最值');

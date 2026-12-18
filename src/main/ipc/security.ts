@@ -9,6 +9,18 @@ const SAFE_NAME_RE = /^[A-Za-z0-9._:-]+$/;
 
 export interface IpcSenderLike {
   getURL?: () => string;
+  mainFrame?: IpcFrameLike;
+}
+
+interface IpcFrameLike {
+  url: string;
+  parent: IpcFrameLike | null;
+}
+
+let mainRenderer: { sender: IpcSenderLike; entry: string } | undefined;
+
+export function bindMainRendererIpc(sender: IpcSenderLike, entry: string): void {
+  mainRenderer = { sender, entry: path.resolve(entry) };
 }
 
 export interface IpcEnvelope {
@@ -29,15 +41,18 @@ function recordPayload(value: unknown): Record<string, unknown> | null {
   return value as Record<string, unknown>;
 }
 
-/** Only the packaged/dev renderer entry is allowed to reach privileged IPC. */
-export function isTrustedIpcSender(sender: IpcSenderLike | null | undefined): boolean {
+/** The app binds exactly one window and top-level document to privileged IPC. */
+export function isTrustedIpcSender(sender: IpcSenderLike | null | undefined, frame?: IpcFrameLike | null): boolean {
   if (!sender || typeof sender.getURL !== 'function') return false;
   try {
-    const url = new URL(sender.getURL());
-    if (url.protocol !== 'file:') return false;
-    const candidate = path.resolve(fileURLToPath(url));
-    const expected = path.resolve(SRC_ROOT, 'renderer', 'index.html');
-    return candidate === expected;
+    const entry = mainRenderer?.entry ?? path.resolve(SRC_ROOT, 'renderer-next', 'dist', 'index.html');
+    const isEntry = (raw: string) => {
+      const url = new URL(raw);
+      return url.protocol === 'file:' && path.resolve(fileURLToPath(url)) === entry;
+    };
+    if (mainRenderer && (mainRenderer.sender !== sender || !frame || sender.mainFrame !== frame
+      || frame.parent !== null || !isEntry(frame.url))) return false;
+    return isEntry(sender.getURL());
   } catch {
     return false;
   }

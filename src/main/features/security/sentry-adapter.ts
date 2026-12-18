@@ -31,12 +31,13 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 
 import { bundledPythonExecutable } from '../../util/bundled-runtime';
+import { resolveBuildIdentity } from '../../util/build-identity';
 import { createLogger } from '../../logger';
-import { packagedGuardrailDir } from '../../paths';
 import {
   prefilterInstructionRisk, auditInstructionsWithModel, decideInstructionVerdict,
 } from './instruction-audit';
-import { resolveExternalScanner, activeUidOrNull } from './scan-orchestrator';
+import { enginePath, gateScript } from './guardrail-paths';
+import { resolveExternalScanner, verifyActiveScanner, activeUidOrNull } from './scan-orchestrator';
 import { chatWithModel } from '../../model/client';
 import { prompts } from '../../prompts/loader';
 import { installBlockingViolations, validateSkillDir } from '../../quality';
@@ -422,7 +423,8 @@ export interface SentryScanResult {
     rule: string;
     /** "<relpath>" or "<relpath>:<line>", as the validator reports position. */
     file: string;
-    level: 'EXTREME' | 'MEDIUM' | 'LOW';
+    /** `EXTREME` | `MEDIUM` | `LOW`, read through test/vendor demotion. */
+    level: string;
     remediation: string;
   }>;
   /**
@@ -496,7 +498,7 @@ export interface SentryScanResult {
  * gate reads through it.
  */
 function localRedLines(skillDir: string): LocalRedLineScan {
-  const empty: LocalRedLineScan = { ruleIds: [], details: [] };
+  const empty: LocalRedLineScan = { ruleIds: [], details: [], failed: false };
   try {
     const report = validateSkillDir(skillDir, { enforceSkillRunner: false });
     const violations = installBlockingViolations(report);
@@ -512,75 +514,61 @@ function localRedLines(skillDir: string): LocalRedLineScan {
         level: v.original_level || v.level,
         remediation: v.suggested_fix,
       })),
+      failed: false,
     };
   } catch {
-    // A local-scan failure must not mask sentry's verdict; the caller still has
-    // the primary result. Returning empty is the same direction as the rest of
-    // this module: never turn an infrastructure error into a threat claim.
-    return empty;
+    // Returning "no findings" here is the one thing a failed check must never be
+    // mistaken for: the local rules are the layer that always runs, and the
+    // engine demonstrably misses shapes they catch (plaintext credential
+    // exfiltration scores 100). Reporting the failure lets the caller refuse to
+    // produce a verdict instead of publishing a weaker one under the same name.
+    return { ...empty, failed: true };
   }
 }
 
 interface LocalRedLineScan {
   ruleIds: string[];
   details: NonNullable<SentryScanResult['localRedLineDetails']>;
-}
-
-/**
- * Root of the guardrail bundle.
- *
- * `COGSEED_GUARDRAIL_DIR` lets a deployment keep the scanner engine outside the
- * repository tree — a slim build can omit the component while a deployment
- * that wants it points at its own copy. Falls back to the packaged location,
- * which is what every current build uses.
- */
-function guardrailRoot(): string {
-  const override = (process.env.COGSEED_GUARDRAIL_DIR || '').trim();
-  return override || packagedGuardrailDir();
-}
-
-function enginePath(): string {
-  return path.join(guardrailRoot(), 'skill-sentry');
-}
-
-/**
- * Marker declaring that this build intentionally ships without the deep scanner.
- *
- * A file rather than a compile-time flag: the packaging step decides what goes
- * into `resources/`, and it can drop this marker in the same place it omits the
- * scanner. A build-time constant would have to be kept in sync with packaging by
- * hand, and the failure mode of getting that wrong is silent.
- */
-function absentMarkerPath(): string {
-  return path.join(guardrailRoot(), 'SCANNER_ABSENT');
+  /** True when the rules could not run at all (as opposed to: ran, found nothing). */
+  failed: boolean;
 }
 
 /**
  * Decide whether the scanner is available, and whose fault it is if not.
  *
- * Order matters: the marker is only consulted once the engine is known to be
- * missing. A build that ships both the scanner and a stale marker should use the
- * scanner — the artifact on disk is stronger evidence than a leftover claim
- * about it.
+ * `present` is an observation: the files that perform a scan are on disk.
+ * `absent_by_build` is a CLAIM, and only the build may make it. It used to be
+ * read from `SCANNER_ABSENT` inside the guardrail tree, which made the hole
+ * trivial: deleting the engine and dropping a marker file was cheaper than
+ * forging a pin, and the result downgraded every admission from "the check could
+ * not run, refuse" to "this build has reduced coverage, admit". The declaration
+ * now comes from `build-info.json`, written at package time from the tree that
+ * was packaged and baked into the signed app — a deletion cannot produce it.
+ *
+ * A build that ships both the scanner and a declaration is still `present`: the
+ * artifact that can actually scan outranks a record of what was packed.
  */
 export function scannerAvailability(): ScannerAvailability {
   const hasEngine = fs.existsSync(path.join(enginePath(), 'sandbox', 'agent_gate.py'));
   const hasGate = fs.existsSync(gateScript());
   if (hasEngine && hasGate) return 'present';
-  return fs.existsSync(absentMarkerPath()) ? 'absent_by_build' : 'broken';
+  return declaredGuardrailScanner() === 'absent' ? 'absent_by_build' : 'broken';
 }
 
 /**
- * The shared decision script, run by this adapter and by `bin/cogseed-pkg.cjs`.
+ * What the packaging step says this build contains.
  *
- * One script rather than one threshold per caller. The package CLI is a separate
- * Node process that cannot import this module, so the alternative was a second
- * copy of the blocking rules in CJS — and a duplicated *security* threshold
- * drifts silently: the weaker copy keeps installing things and nothing looks
- * broken. That is exactly the failure this session started with.
+ * Read on every call rather than cached: it is one small JSON read, the callers
+ * are admission paths (not hot loops), and a cache would make the answer depend
+ * on which test or launch happened first. Failures degrade to `unknown`, which
+ * `scannerAvailability()` treats as "not declared" — the safe direction.
  */
-function gateScript(): string {
-  return path.join(guardrailRoot(), 'scan_gate.py');
+function declaredGuardrailScanner(): 'bundled' | 'absent' | 'unknown' {
+  try {
+    return resolveBuildIdentity().guardrailScanner;
+  } catch {
+    return 'unknown';
+  }
 }
 
 /** Map the shared script's outcome string onto our enum, defaulting to unknown. */
@@ -657,12 +645,8 @@ function scannerAbsent(): SentryScanResult {
  * probe for a usable interpreter rather than assuming one, and prefer whichever
  * can load the real rules.
  */
-function pythonCandidates(): string[] {
-  const out: string[] = [];
-  const bundled = bundledPythonExecutable();
-  if (bundled) out.push(bundled);
-  out.push(process.platform === 'win32' ? 'python' : 'python3');
-  return out;
+function environmentPythonCandidates(): string[] {
+  return [process.platform === 'win32' ? 'python' : 'python3'];
 }
 
 /** True when this interpreter can import PyYAML, i.e. can load the full ruleset.
@@ -692,25 +676,40 @@ function hasPyYaml(python: string): boolean {
 /**
  * Pick the interpreter to scan with.
  *
+ * THE BUILD DECIDES, OR NOBODY DOES.
+ * This used to be `[bundled?, 'python3']` filtered by a PyYAML probe, so a
+ * bundled payload that could not import the ruleset — a corrupt tree, a missing
+ * vendor directory, a stripped runtime — silently handed the verdict to whatever
+ * `python3` resolved to on `PATH`. That binary is not part of the build; it is
+ * chosen by the environment, and the environment is what an attacker on the
+ * machine controls. Coverage degrades when the payload cannot load the ruleset
+ * (reported as `rulesDegraded`); the judge must not change with it.
+ *
+ * With no build-owned interpreter (a source checkout, or a runtime that was
+ * never installed) the environment is the only source. That path is kept — it is
+ * how development and slim deployments work — and logged, so the weaker
+ * provenance is attributable instead of invisible.
+ *
  * Cached: the probe spawns a process, and the answer cannot change within a
  * session.
  */
 let _pythonCandidates: string[] | null = null;
 function resolvePythonCandidates(): string[] {
   if (_pythonCandidates) return _pythonCandidates;
-  const candidates = pythonCandidates();
-  const usable = candidates.filter(hasPyYaml);
-  if (usable.length) {
-    _pythonCandidates = usable;
-  } else {
-    // No interpreter has PyYAML. Still scan — built-in rules plus our local red
-    // lines are better than nothing — but the verdict carries `rulesDegraded`
-    // so callers can disclose the weaker coverage.
-    _pythonCandidates = candidates.slice(0, 1);
-    log.warn('no python with PyYAML found; sentry will run on built-in rules only', {
-      tried: candidates.length,
-    });
+
+  const bundled = bundledPythonExecutable();
+  if (bundled) {
+    _pythonCandidates = [bundled];
+    return _pythonCandidates;
   }
+
+  const candidates = environmentPythonCandidates();
+  const usable = candidates.filter(hasPyYaml);
+  _pythonCandidates = usable.length ? usable : candidates.slice(0, 1);
+  log.warn('no build-owned python runtime; scanning with the environment interpreter', {
+    interpreter: _pythonCandidates[0],
+    rulesLoadable: usable.length > 0,
+  });
   return _pythonCandidates;
 }
 
@@ -950,11 +949,18 @@ async function _scanSkillCode(
   // pure local regex with no external dependency.
   const redLines = localRedLines(skillDir);
   // A local red line is a refusal, and every field that describes the refusal
-  // has to say so. Earlier this only forced `outcome` and left the scanner's
-  // own `recommendation` ("allow") and `hardBlocked` (false) untouched, so the
-  // panel rendered "已拦截" beside "部署建议：可以使用" for the same skill.
-  const withRedLines = <T extends SentryScanResult>(r: T): T => (
-    redLines.ruleIds.length
+  // has to say so. Forcing only `outcome` would leave the scanner's own
+  // `recommendation` ("allow") and `hardBlocked` (false) untouched, so the panel
+  // would render "已拦截" beside "部署建议：可以使用" for the same skill.
+  const withRedLines = <T extends SentryScanResult>(r: T): T => {
+    if (redLines.failed) {
+      // A refusal that already happened stays one — replacing "this is
+      // dangerous" with "we could not check" loses information. Anything else
+      // loses its only independent detector here, so it must not be published as
+      // a verdict; `unknown` is what install admission treats as "stop".
+      return (r.outcome === 'blocked' ? r : unknown('local_scan_failed')) as T;
+    }
+    return redLines.ruleIds.length
       ? {
         ...r,
         outcome: 'blocked' as const,
@@ -963,8 +969,8 @@ async function _scanSkillCode(
         localRedLines: redLines.ruleIds,
         localRedLineDetails: redLines.details,
       }
-      : r
-  );
+      : r;
+  };
 
   if (!fs.existsSync(path.join(root, 'sandbox', 'agent_gate.py'))
     || !fs.existsSync(gateScript())) {
@@ -993,7 +999,20 @@ async function _scanSkillCode(
     );
   }
 
-  return withRedLines(await runGate(gateScript(), root, skillDir, source, redLines.ruleIds, detail, signal));
+  // The engine and the gate are spawned to produce this verdict, so a tree whose
+  // bytes differ from its release pin must not become the system's judge: an
+  // unverified scanner has produced no verdict, not a weaker one.
+  const verification = verifyActiveScanner();
+  if (verification.ok === false) {
+    log.warn('sentry scan refused: guardrail integrity check failed', {
+      reason: verification.reason,
+    });
+    return withRedLines(unknown(verification.reason));
+  }
+
+  return withRedLines(await runGate(
+    verification.gate, verification.root, skillDir, source, redLines.ruleIds, detail, signal,
+  ));
 }
 
 /**

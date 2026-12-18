@@ -31,38 +31,52 @@ async function writeStrategies(text: string): Promise<string> {
 }
 
 async function seedOntologyRules(): Promise<void> {
-  const service = await import('../../../../src/main/features/cognition/ontology/service');
-  const doc = service.readOntologyDocument(uid);
-  const actions: Array<Record<string, unknown>> = [];
-  if (!doc.records['mod-personal']) {
-    actions.push({
-      intent: 'create', recordId: 'mod-personal',
-      record: { kind: 'module', name: '个人画像', description: '个人画像。', scope: { kind: 'personal' } },
-      sourceLabel: 'test',
-    });
-  }
-  for (const [id, name] of [
-    ['rule-cognition-ppt-visual-design', '公开演示PPT须有高设计感'],
-    ['rule-cognition-bottom-up-explanation', '解释问题须从最底层概念讲起'],
-    ['rule-user-ontology-cognition-dev', '本体与认知资产讨论中视用户为该模块开发者'],
-  ] as const) {
-    if (doc.records[id]) continue;
-    actions.push({
-      intent: 'create', recordId: id,
-      record: {
-        kind: 'rule', moduleId: 'mod-personal', name, requirement: name,
-        strength: 'default', condition: null, effect: { kind: 'note' }, exception: '',
-      },
-      sourceLabel: 'test',
-    });
-  }
-  if (actions.length) {
-    await service.commitOntologyCommand(uid, {
-      commandId: 'seed-metacognition-rules',
-      expectedRevision: doc.revision,
-      actions,
-    });
-  }
+  const { editCognitionDocument } = await import('../../../../src/main/features/cognition_kernel/store');
+  const now = '2026-11-01T00:00:00.000Z';
+  await editCognitionDocument(uid, (doc) => {
+    doc.ontology ??= { schemaVersion: 1, ownerId: uid, revision: 0, records: {}, history: [], receipts: {} };
+    const records = doc.ontology.records;
+    if (!records['mod-personal']) {
+      records['mod-personal'] = {
+        id: 'mod-personal',
+        kind: 'module',
+        version: 1,
+        status: 'active',
+        access: 'task',
+        createdAt: now,
+        updatedAt: now,
+        source: { kind: 'user', label: 'test' },
+        name: '个人画像',
+        description: '个人画像。',
+        scope: { kind: 'personal' },
+      };
+    }
+    for (const [id, name] of [
+      ['rule-cognition-ppt-visual-design', '公开演示PPT须有高设计感'],
+      ['rule-cognition-bottom-up-explanation', '解释问题须从最底层概念讲起'],
+      ['rule-user-ontology-cognition-dev', '本体与认知资产讨论中视用户为该模块开发者'],
+    ] as const) {
+      if (records[id]) continue;
+      records[id] = {
+        id,
+        kind: 'rule',
+        moduleId: 'mod-personal',
+        version: 1,
+        status: 'active',
+        access: 'task',
+        createdAt: now,
+        updatedAt: now,
+        source: { kind: 'user', label: 'test' },
+        name,
+        requirement: name,
+        strength: 'default',
+        condition: null,
+        effect: { kind: 'note' },
+        exception: '',
+      };
+    }
+    doc.ontology.revision = Number(doc.ontology.revision ?? 0) + 1;
+  });
 }
 
 describe('元认知重复用户知识清理', () => {

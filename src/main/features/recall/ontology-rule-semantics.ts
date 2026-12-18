@@ -1,7 +1,7 @@
 /** Shared source-meaning contract for formation, batch correction and automatic
  * approval. It is semantic guidance, never a keyword-to-permission compiler. */
 import { z } from 'zod';
-import { validateOntologyRecord } from '../cognition/ontology/model';
+import { isCalendarDate, OntologyError, validateOntologyId } from '../cognition/ontology-primitives';
 import { parseCaptureGroundingAssessment, type GroundingSource } from './capture-grounding';
 
 export const ONTOLOGY_RULE_SEMANTICS = `Preserve each rule's actual modality, conditions, exceptions and typed effect from the whole attributed source. required means an obligation/prohibition when its conditions hold; default means a defeasible default preference; suggestion is optional advice; logic is an explicitly supported logical rule. A conditional obligation is still required, not default merely because it has an exception. Do not classify by spotting a word such as "must": a quotation, rejected proposal, negated obligation or someone else's statement does not establish the user's rule. Never weaken an obligation to default/suggestion, strengthen a preference, erase a condition/exception, or invent an executable binding. A correct complete requirement body cannot compensate for incorrect structured fields. Reconstruct the expected contract from source meaning, not from a proposed metadata value or a preservation boolean.
@@ -56,11 +56,55 @@ export function formationRuleContext(ontology: unknown): RuleContext[] {
     ...(Array.isArray(context?.history) ? context.history.map(row => row.after) : [])] as RuleContext[];
 }
 
+const safeRuleIdSchema = z.string().refine((value) => {
+  try { validateOntologyId(value); return true; } catch { return false; }
+}, 'invalid ontology id');
+const ruleNameSchema = z.string().trim().min(1).max(200);
+const ruleLiteralSchema = z.object({
+  kind: z.literal('literal'),
+  valueType: z.enum(['text', 'number', 'boolean', 'date']),
+  value: z.union([z.string().max(10000), z.number().finite(), z.boolean()]),
+}).strict().superRefine((v, ctx) => {
+  const expected = v.valueType === 'number' ? 'number' : v.valueType === 'boolean' ? 'boolean' : 'string';
+  if (typeof v.value !== expected || (v.valueType === 'date' && !isCalendarDate(String(v.value)))) {
+    ctx.addIssue({ code: 'custom', message: 'literal type mismatch' });
+  }
+});
+const ruleValueSchema = z.union([
+  z.object({ kind: z.literal('entity'), id: safeRuleIdSchema }).strict(),
+  ruleLiteralSchema,
+]);
+const ruleConditionSchema: z.ZodTypeAny = z.lazy(() => z.union([
+  z.object({ kind: z.literal('task'), field: z.enum(['purpose', 'taskKind', 'entityId']), equals: ruleNameSchema }).strict(),
+  z.object({ kind: z.literal('assertion'), subjectId: safeRuleIdSchema, definitionId: safeRuleIdSchema, object: ruleValueSchema.optional() }).strict(),
+  z.object({ kind: z.enum(['all', 'any']), conditions: z.array(ruleConditionSchema).min(1).max(32) }).strict(),
+  z.object({ kind: z.literal('not'), condition: ruleConditionSchema }).strict(),
+]));
+const ruleEffectSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('include_recipient'), entityId: safeRuleIdSchema }).strict(),
+  z.object({ kind: z.literal('required_section'), name: ruleNameSchema }).strict(),
+  z.object({ kind: z.literal('choice'), key: ruleNameSchema, value: z.string().max(1000) }).strict(),
+  z.object({ kind: z.literal('note') }).strict(),
+]);
+const ruleSemanticsValidationSchema = z.object({
+  recordId: safeRuleIdSchema,
+  strength: z.enum(['required', 'default', 'suggestion', 'logic']),
+  condition: ruleConditionSchema.nullable(),
+  effect: ruleEffectSchema,
+  exception: z.string().max(4000),
+}).strict();
+
 function validateSemantics(value: FormationRuleRevision): void {
-  const { recordId, ...fields } = value;
-  validateOntologyRecord({ id: recordId, kind: 'rule', version: 1, status: 'active', access: 'task',
-    createdAt: null, updatedAt: null, source: { kind: 'user', label: 'semantic revision validation' },
-    moduleId: 'validation-module', name: 'semantic revision', requirement: 'unchanged source-bound body', ...fields });
+  const parsed = ruleSemanticsValidationSchema.safeParse(value);
+  if (!parsed.success) {
+    throw new OntologyError('invalid_input', 'invalid ontology record', {
+      issues: parsed.error.issues.map((i) => ({
+        path: i.path.join('.'),
+        message: i.message,
+        ...(i.code === 'unrecognized_keys' ? { keys: i.keys } : {}),
+      })),
+    });
+  }
 }
 function isRuleCreate(record: Record<string, unknown> | undefined): boolean {
   return record?.kind === 'rule' || !!record && record.kind === undefined

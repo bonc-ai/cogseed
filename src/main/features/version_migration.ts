@@ -89,21 +89,22 @@ function clearOnboardingState(): boolean {
 /**
  * 清理所有用户的 CLI Agent
  */
-function clearCliAgents(): number {
+async function clearCliAgents(): Promise<{ clearedCount: number; failures: number }> {
   let clearedCount = 0;
+  let failures = 0;
 
   try {
     // 只清理当前活跃用户的 Agent
     const userId = getActiveUserId();
     if (!userId) {
       log.info('no active user, skip clearing CLI agents');
-      return 0;
+      return { clearedCount, failures };
     }
 
     const agentsDir = userAgentsDir(userId);
     if (!fs.existsSync(agentsDir)) {
       log.info('agents directory does not exist', { userId });
-      return 0;
+      return { clearedCount, failures };
     }
 
     const agentDirs = fs.readdirSync(agentsDir, { withFileTypes: true })
@@ -125,7 +126,8 @@ function clearCliAgents(): number {
         // 因此这里改为在 agent.json 上写停用标记（保持 JSON 合法、保留全部配置与
         // 自定义字段），让用户/支持可以据此重建或恢复，而不是丢掉数据。
         if (runtime && (runtime.kind === 'cli' || runtime.kind === 'p3394-gateway')) {
-          const disabledAt = new Date().toISOString();
+          const disabledAt = agentJson.disabled_reason === 'cli-runtime-retired' && typeof agentJson.disabled_at === 'string'
+            ? agentJson.disabled_at : new Date().toISOString();
           const tombstoned = {
             ...agentJson,
             disabled_at: disabledAt,
@@ -138,15 +140,7 @@ function clearCliAgents(): number {
           // `enabled` from it (agents.ts reads readDisabledSets), so a tombstoned
           // agent is presented as disabled instead of looking usable and then
           // failing when the user picks it.
-          try {
-            setAgentEnabled(userId, agentDir.name, false);
-          } catch (err) {
-            log.warn('failed to disable tombstoned agent in component sets', {
-              userId,
-              agentId: agentDir.name,
-              error: err instanceof Error ? err.message : String(err),
-            });
-          }
+          await setAgentEnabled(userId, agentDir.name, false);
           clearedCount++;
           log.info('disabled CLI agent (tombstoned, not deleted)', {
             userId,
@@ -157,6 +151,7 @@ function clearCliAgents(): number {
           });
         }
       } catch (err) {
+        failures++;
         log.warn('failed to process agent', {
           userId,
           agentId: agentDir.name,
@@ -165,10 +160,11 @@ function clearCliAgents(): number {
       }
     }
   } catch (err) {
+    failures++;
     log.warn('failed to clear CLI agents', { error: err instanceof Error ? err.message : String(err) });
   }
 
-  return clearedCount;
+  return { clearedCount, failures };
 }
 
 /**
@@ -214,7 +210,15 @@ export async function runVersionMigration(): Promise<MigrationResult> {
     result.clearedOnboarding = clearOnboardingState();
 
     // 清理旧的 CLI Agent，让用户在引导中重新连接
-    result.clearedAgents = clearCliAgents();
+    const cleanup = await clearCliAgents();
+    result.clearedAgents = cleanup.clearedCount;
+    if (cleanup.failures) {
+      // Keep the old version stamp: next boot retries failed agents, whose
+      // metadata/config remain recoverable. Successful agents alone are counted.
+      result.reason = `CLI agent migration incomplete: ${cleanup.failures} failed; retry required`;
+      log.warn('migration incomplete', result);
+      return result;
+    }
 
     // 更新版本信息
     writeVersionInfo({
@@ -236,13 +240,17 @@ export async function runVersionMigration(): Promise<MigrationResult> {
 /**
  * 强制清理所有数据（用于测试）
  */
-export function forceCleanAll(): MigrationResult {
+export async function forceCleanAll(): Promise<MigrationResult> {
+  const clearedOnboarding = clearOnboardingState();
+  const cleanup = await clearCliAgents();
   const result: MigrationResult = {
     migrated: true,
-    clearedOnboarding: clearOnboardingState(),
-    clearedAgents: clearCliAgents(),
+    clearedOnboarding,
+    clearedAgents: cleanup.clearedCount,
+    ...(cleanup.failures ? { reason: `CLI agent migration incomplete: ${cleanup.failures} failed; retry required` } : {}),
   };
 
-  log.info('force clean completed', result);
+  if (cleanup.failures) log.warn('force clean incomplete', result);
+  else log.info('force clean completed', result);
   return result;
 }

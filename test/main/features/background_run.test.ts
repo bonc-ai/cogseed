@@ -21,6 +21,7 @@ import {
   startBackgroundRun,
   statusLabelFor,
   buildMenuItems,
+  describeBackgroundCapability,
   STATUS_REFRESH_MS,
 } from '../../../src/main/features/background_run';
 import type {
@@ -582,4 +583,19 @@ describe('main locale coverage', () => {
       expect(table[key], `${lang} is missing ${key}`).toBeTruthy();
     }
   });
+
+describe('background capability — what closing the window really does', () => {
+  it('only promises background scheduling when the tray actually exists', () => {
+    const cases: Array<[Parameters<typeof describeBackgroundCapability>[0], string, boolean]> = [
+      [{ platform: 'darwin', trayAvailable: true, closeToTrayEnabled: true }, 'scheduling_enabled', true],
+      [{ platform: 'win32', trayAvailable: true, closeToTrayEnabled: true }, 'scheduling_enabled', true],
+      [{ platform: 'darwin', trayAvailable: true, closeToTrayEnabled: false }, 'tray_off', false],
+      [{ platform: 'win32', trayAvailable: false, closeToTrayEnabled: true }, 'tray_unavailable', false],
+      [{ platform: 'linux', trayAvailable: true, closeToTrayEnabled: true }, 'unsupported_platform', false],
+    ];
+    for (const [input, code, scheduling] of cases) {
+      expect(describeBackgroundCapability(input)).toEqual({ scheduling, code });
+    }
+  });
+});
 });

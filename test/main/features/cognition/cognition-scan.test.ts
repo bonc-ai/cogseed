@@ -16,7 +16,6 @@ beforeEach(async () => {
   previous = process.env.COGSEED_WORKSPACE_ROOT;
   process.env.COGSEED_WORKSPACE_ROOT = root;
   vi.resetModules();
-  // 技能包创建模板读语言偏好，需要激活用户上下文。
   const users = await import('../../../../src/main/features/users');
   users.activateUser(UID);
 });
@@ -28,41 +27,26 @@ afterEach(() => {
 });
 
 async function seed() {
-  const bridge = await import('../../../../src/main/features/cognition_bridge');
-  await bridge.replaceCognitionSources(UID, {
-    mode: 'unified',
-    revision: 1,
-    records: { 'ability-assets': {}, candidates: {} },
-    po: { groups: [], trash: [] },
-    pendingProjection: false,
-    migratedAt: '2026-11-12T00:00:00.000Z',
+  const { createOntologyMd, mutateOntologyMd } = await import('../../../../src/main/features/cognition/ontology-md/store');
+  await createOntologyMd(UID, {
+    id: 'personal',
+    title: '扫描验证',
+    scope: 'personal',
+    access: 'task',
+    markdown: '---\nid: personal\ntitle: 扫描验证\nscope: personal\naccess: task\nstatus: active\nversion: 1\n---\n\n## 概念与边界\n\n## 实体与关系\n\n## 规则\n',
   });
-  const ontology = await import('../../../../src/main/features/cognition/ontology/service');
-  await ontology.commitOntologyCommand(UID, {
-    commandId: 'scan-module',
-    expectedRevision: 0,
-    actions: [{
-      intent: 'create',
-      recordId: 'mod-scan',
-      sourceLabel: 'synthetic scan fixture',
-      record: { kind: 'module', name: '扫描验证', description: 'synthetic', scope: { kind: 'personal' }, access: 'task' },
-    }],
+  await mutateOntologyMd(UID, 'personal', {
+    kind: 'upsertRule',
+    title: '交付验证',
+    body: '交付前必须包含验证段。',
   });
-  for (const [index, name] of ['交付验证', '交付验证副本'].entries()) {
-    await ontology.commitOntologyCommand(UID, {
-      commandId: `scan-rule-${index}`,
-      expectedRevision: index + 1,
-      actions: [{
-        intent: 'create',
-        recordId: `rule-scan-${index}`,
-        sourceLabel: 'synthetic scan fixture',
-        record: {
-          kind: 'rule', moduleId: 'mod-scan', name, requirement: '交付前必须包含验证段。',
-          strength: 'required', condition: null, effect: { kind: 'note' }, exception: '',
-        },
-      }],
-    });
-  }
+  const afterRules = await mutateOntologyMd(UID, 'personal', {
+    kind: 'upsertRule',
+    title: '交付验证副本',
+    body: '交付前必须包含验证段。',
+  });
+  const rule0 = afterRules.parsed.rules.find((r) => r.title === '交付验证')!;
+  const rule1 = afterRules.parsed.rules.find((r) => r.title === '交付验证副本')!;
 
   const { userSkillsDir } = await import('../../../../src/main/paths');
   const { writeJson } = await import('../../../../src/main/storage');
@@ -92,55 +76,51 @@ async function seed() {
   await appendJsonlAtomic(layout.messageFile, {
     id: 'msg-scan-1', ts: now, from: 'user', to: ['commander'], text: '以后交付验证要按交付验证这条规则检查。',
   });
+
+  return {
+    rule0RefId: `md-rule:personal:${rule0.anchorId}`,
+    rule1RefId: `md-rule:personal:${rule1.anchorId}`,
+    rule0AnchorId: rule0.anchorId!,
+    rule1AnchorId: rule1.anchorId!,
+  };
 }
 
-async function seedDuplicateEntities() {
-  const ontology = await import('../../../../src/main/features/cognition/ontology/service');
-  await ontology.commitOntologyCommand(UID, {
-    commandId: 'scan-person-type',
-    expectedRevision: 3,
-    actions: [{
-      intent: 'create',
-      recordId: 'def-person-scan',
-      sourceLabel: 'synthetic scan fixture',
-      record: {
-        kind: 'definition', moduleId: 'mod-scan', name: '人员类型', description: '', definitionKind: 'type',
-        subjectTypes: [], objectTypes: [], valueType: 'text', cardinality: 'one', cardinalityAnchor: 'subject',
-        access: 'task',
-      },
-    }],
+async function seedEntityAndConcept() {
+  const { mutateOntologyMd } = await import('../../../../src/main/features/cognition/ontology-md/store');
+  await mutateOntologyMd(UID, 'personal', {
+    kind: 'upsertEntity',
+    name: '张三',
+    entityType: '人员',
+    summary: '项目成员',
   });
-  for (const [index, id] of ['entity-scan-a', 'entity-scan-b'].entries()) {
-    await ontology.commitOntologyCommand(UID, {
-      commandId: `scan-entity-${index}`,
-      expectedRevision: 4 + index,
-      actions: [{
-        intent: 'create',
-        recordId: id,
-        sourceLabel: 'synthetic scan fixture',
-        record: {
-          kind: 'entity', moduleId: 'mod-scan', typeId: 'def-person-scan', name: '张三',
-          description: '', aliases: [], identityStatus: 'confirmed', access: 'task',
-        },
-      }],
-    });
-  }
+  const after = await mutateOntologyMd(UID, 'personal', {
+    kind: 'upsertConcept',
+    name: '验证门禁',
+    description: '交付前的检查阶段',
+    boundary: '不包含日常聊天',
+  });
+  const entity = after.parsed.entities.find((e) => e.name === '张三')!;
+  const concept = after.parsed.concepts.find((c) => c.name === '验证门禁')!;
+  return {
+    entityRefId: `md-entity:personal:${entity.anchorId}`,
+    conceptRefId: `md-concept:personal:${concept.anchorId}`,
+  };
 }
 
-async function seedUnmatchedConversation() {
+async function seedUnmatchedConversation(cid = 'gconv-new-rule', text = '以后做报表都要加一列环比。') {
   const { conversationLayout } = await import('../../../../src/main/util/project-layout');
   const { readJson, writeJson, appendJsonlAtomic } = await import('../../../../src/main/storage');
-  const layout = conversationLayout(UID, 'gconv-new-rule', null);
+  const layout = conversationLayout(UID, cid, null);
   const now = '2026-11-12T00:00:00.000Z';
   const conversation = {
-    ownerId: UID, conversation_id: 'gconv-new-rule', title: '新规则对话', kind: 'normal', agent_id: '', skill_id: '',
-    session_id: 'gconv-gconv-new-rule', created_at: now, updated_at: now,
+    ownerId: UID, conversation_id: cid, title: `新规则对话 ${cid}`, kind: 'normal', agent_id: '', skill_id: '',
+    session_id: `gconv-${cid}`, created_at: now, updated_at: now,
   };
   const existing = await readJson<unknown[]>(layout.indexFile);
   await writeJson(layout.indexFile, [...(Array.isArray(existing) ? existing : []), conversation]);
   await writeJson(layout.metaFile, conversation);
   await appendJsonlAtomic(layout.messageFile, {
-    id: 'msg-new-rule', ts: now, from: 'user', to: ['commander'], text: '以后做报表都要加一列环比。',
+    id: `msg-${cid}`, ts: now, from: 'user', to: ['commander'], text,
   });
 }
 
@@ -160,7 +140,6 @@ async function seedSkillReview() {
 
 const UPSTREAM_CONTENT_ID = 'a1b2c3d4e5f6';
 
-/** 副本挂派生来源（基线 fromVersion），官方原件已装 toVersion 且正文新增一步。 */
 async function seedUpstreamUpdate(fromVersion = '1.0.0', toVersion = '2.0.0') {
   const { userSkillsDir, userMarketplaceSkillDir } = await import('../../../../src/main/paths');
   const { writeJson } = await import('../../../../src/main/storage');
@@ -176,52 +155,6 @@ async function seedUpstreamUpdate(fromVersion = '1.0.0', toVersion = '2.0.0') {
   await writeJson(path.join(officialDir, '_install.json'), { version: toVersion, published_at: 1, installed_at: Date.now() });
 }
 
-async function seedEntityType() {
-  const ontology = await import('../../../../src/main/features/cognition/ontology/service');
-  await ontology.commitOntologyCommand(UID, {
-    commandId: 'scan-person-type-create',
-    expectedRevision: 3,
-    actions: [{
-      intent: 'create',
-      recordId: 'def-person-scan',
-      sourceLabel: 'synthetic scan fixture',
-      record: {
-        kind: 'definition', moduleId: 'mod-scan', name: '人员类型', description: '', definitionKind: 'type',
-        subjectTypes: [], objectTypes: [], valueType: 'text', cardinality: 'one', cardinalityAnchor: 'subject',
-        access: 'task',
-      },
-    }],
-  });
-}
-
-async function seedAssertionTargets() {
-  await seedEntityType();
-  const ontology = await import('../../../../src/main/features/cognition/ontology/service');
-  await ontology.commitOntologyCommand(UID, {
-    commandId: 'scan-role-attribute',
-    expectedRevision: 4,
-    actions: [{
-      intent: 'create', recordId: 'def-role-scan', sourceLabel: 'synthetic scan fixture',
-      record: {
-        kind: 'definition', moduleId: 'mod-scan', name: '职责', description: '', definitionKind: 'attribute',
-        subjectTypes: ['def-person-scan'], objectTypes: [], valueType: 'text',
-        cardinality: 'one', cardinalityAnchor: 'subject', access: 'task',
-      },
-    }],
-  });
-  await ontology.commitOntologyCommand(UID, {
-    commandId: 'scan-person-entity',
-    expectedRevision: 5,
-    actions: [{
-      intent: 'create', recordId: 'entity-person-scan', sourceLabel: 'synthetic scan fixture',
-      record: {
-        kind: 'entity', moduleId: 'mod-scan', typeId: 'def-person-scan', name: '李四',
-        description: '', aliases: [], identityStatus: 'confirmed', access: 'task',
-      },
-    }],
-  });
-}
-
 async function seedDuplicateSkill() {
   const { userSkillsDir } = await import('../../../../src/main/paths');
   const { writeJson } = await import('../../../../src/main/storage');
@@ -231,11 +164,11 @@ async function seedDuplicateSkill() {
   await writeJson(path.join(dir, '_meta.json'), { cognition_owned: true, cognition_source: 'formed' });
 }
 
-describe('cognition scan single chain', () => {
-  it('covers every in-use asset once and produces an archive proposal without writing', async () => {
-    await seed();
-    const ontology = await import('../../../../src/main/features/cognition/ontology/service');
-    const beforeRevision = ontology.readOntologyDocument(UID).revision;
+describe('cognition scan single chain (ONTOLOGY.md + skill)', () => {
+  it('covers every in-use asset with anchorId once and produces a native ontologyMdPatch archive proposal without writing', async () => {
+    const seeded = await seed();
+    const { readOntologyMd } = await import('../../../../src/main/features/cognition/ontology-md/store');
+    const beforeVersion = readOntologyMd(UID, 'personal')!.parsed.meta.version;
     const { runCognitionScan } = await import('../../../../src/main/features/cognition/scan/service');
     const receipt = await runCognitionScan(UID, 'manual', { now: new Date('2026-11-12T01:00:00.000Z') });
 
@@ -246,21 +179,32 @@ describe('cognition scan single chain', () => {
     const assetKeys = receipt.workOrders.filter(order => order.asset)
       .map(order => `${order.asset!.kind}:${order.asset!.id}`);
     expect(new Set(assetKeys).size).toBe(3);
-    expect(assetKeys.sort()).toEqual(['ontology:rule-scan-0', 'ontology:rule-scan-1', 'skill:skill-scan-owned']);
+    expect(assetKeys.sort()).toEqual([
+      `ontology:${seeded.rule0RefId}`,
+      `ontology:${seeded.rule1RefId}`,
+      'skill:skill-scan-owned',
+    ].sort());
 
-    const duplicate = receipt.workOrders.find(order => order.asset?.id === 'rule-scan-1');
+    const duplicate = receipt.workOrders.find(order => order.asset?.id === seeded.rule1RefId);
     expect(duplicate).toMatchObject({ conclusion: 'archive_delete', reason: 'duplicate_rule', proposalId: expect.stringMatching(/^csp-/) });
     expect(receipt.proposals).toHaveLength(1);
     expect(receipt.proposals[0]).toMatchObject({
-      action: 'archive_delete', status: 'pending_review', target: { kind: 'ontology', id: 'rule-scan-1' },
+      action: 'archive_delete',
+      status: 'pending_review',
+      target: { kind: 'ontology', id: seeded.rule1RefId, title: '交付验证副本', moduleId: 'personal', version: beforeVersion },
+      ontologyMdPatch: {
+        ontologyId: 'personal',
+        expectedVersion: beforeVersion,
+        mutation: { kind: 'deleteRule', ruleTitle: seeded.rule1AnchorId },
+      },
     });
-    expect(receipt.workOrders.find(order => order.asset?.id === 'rule-scan-0')?.evidence.conversationIds)
+    expect(receipt.workOrders.find(order => order.asset?.id === seeded.rule0RefId)?.evidence.conversationIds)
       .toContain('gconv-scan');
-    expect(ontology.readOntologyDocument(UID).revision).toBe(beforeRevision);
+    expect(readOntologyMd(UID, 'personal')!.parsed.meta.version).toBe(beforeVersion);
   });
 
   it('reuses an open proposal and does not rescan already covered conversations', async () => {
-    await seed();
+    const seeded = await seed();
     const { runCognitionScan, readCognitionScanStatus } = await import('../../../../src/main/features/cognition/scan/service');
     const first = await runCognitionScan(UID, 'manual', { now: new Date('2026-11-12T01:00:00.000Z') });
     expect(first.proposals).toHaveLength(1);
@@ -269,7 +213,7 @@ describe('cognition scan single chain', () => {
     expect(second.status).toBe('completed');
     expect(second.snapshot.conversations).toBe(0);
     expect(second.counts.proposals).toBe(0);
-    expect(second.workOrders.find(order => order.asset?.id === 'rule-scan-1')?.proposalId)
+    expect(second.workOrders.find(order => order.asset?.id === seeded.rule1RefId)?.proposalId)
       .toBe(first.proposals[0].id);
 
     const status = await readCognitionScanStatus(UID);
@@ -283,8 +227,6 @@ describe('cognition scan single chain', () => {
     const { runCognitionScan } = await import('../../../../src/main/features/cognition/scan/service');
     await runCognitionScan(UID, 'manual', { now: new Date('2026-11-12T01:00:00.000Z') });
 
-    // 会话只被触碰（如改标题）：updated_at 前移但没有任何新消息，不算新对话，
-    // 不应进入扫描输入，更不应占用语义抽取预算。
     const { conversationLayout } = await import('../../../../src/main/util/project-layout');
     const { readJson, writeJson } = await import('../../../../src/main/storage');
     const layout = conversationLayout(UID, 'gconv-scan', null);
@@ -297,7 +239,6 @@ describe('cognition scan single chain', () => {
         ? { ...(row as Record<string, unknown>), updated_at: touched }
         : row
     )));
-    // 真实改名走 chats 写入口会失效列表缓存；直接改盘后同样失效，模拟同一路径。
     const { invalidateConversationCaches } = await import('../../../../src/main/features/chats');
     invalidateConversationCaches(UID);
 
@@ -307,9 +248,9 @@ describe('cognition scan single chain', () => {
     expect(second.workOrders.filter(order => !order.asset)).toHaveLength(0);
   });
 
-  it('applies an approved archive proposal through the ontology command layer', async () => {
-    await seed();
-    const { runCognitionScan } = await import('../../../../src/main/features/cognition/scan/service');
+  it('applies an approved duplicate-rule archive proposal via ONTOLOGY.md mutateOntologyMd', async () => {
+    const seeded = await seed();
+    const { runCognitionScan, readCognitionScanStatus } = await import('../../../../src/main/features/cognition/scan/service');
     const { listOpenCognitionScanProposals, resolveCognitionScanProposal } = await import('../../../../src/main/features/cognition/scan/proposals');
     const first = await runCognitionScan(UID, 'manual', { now: new Date('2026-11-12T01:00:00.000Z') });
     const open = await listOpenCognitionScanProposals(UID);
@@ -318,18 +259,77 @@ describe('cognition scan single chain', () => {
 
     const applied = await resolveCognitionScanProposal(UID, open[0].id, 'approve');
     expect(applied).toMatchObject({ status: 'applied', resolution: { decision: 'approve', actor: 'user' } });
-    expect(applied.resolution?.ontologyRevision).toBeGreaterThan(0);
+    expect(applied.resolution?.ontologyRevision).toBe(4);
 
-    const ontology = await import('../../../../src/main/features/cognition/ontology/service');
-    expect(ontology.readOntologyDocument(UID).records['rule-scan-1']?.status).toBe('archived');
-    const { readCognitionScanStatus } = await import('../../../../src/main/features/cognition/scan/service');
+    const { readOntologyMd } = await import('../../../../src/main/features/cognition/ontology-md/store');
+    const doc = readOntologyMd(UID, 'personal')!;
+    expect(doc.parsed.rules.some(r => r.title === '交付验证副本')).toBe(false);
+    expect(doc.parsed.rules.some(r => r.title === '交付验证')).toBe(true);
+
     const statusAfter = await readCognitionScanStatus(UID);
     expect(statusAfter.lastRun?.proposals.find(p => p.id === open[0].id)?.status).toBe('applied');
 
     const after = await runCognitionScan(UID, 'manual', { now: new Date('2026-11-12T03:00:00.000Z') });
     expect(after.snapshot.assets).toBe(2);
     expect(after.counts.proposals).toBe(0);
-    expect(after.workOrders.some(order => order.asset?.id === 'rule-scan-1')).toBe(false);
+    expect(after.workOrders.some(order => order.asset?.id === seeded.rule1RefId)).toBe(false);
+  });
+
+  it('supports fallback md-rule archive_delete when ontologyMdPatch is omitted and rejects unsupported legacy creates', async () => {
+    const seeded = await seed();
+    const { writeCognitionScanProposal } = await import('../../../../src/main/features/cognition/scan/store');
+    const { resolveCognitionScanProposal } = await import('../../../../src/main/features/cognition/scan/proposals');
+
+    // Fallback md-rule archive_delete without ontologyMdPatch
+    await writeCognitionScanProposal(UID, {
+      id: 'csp-legacy-md-del',
+      workOrderId: 'cwo-legacy-del',
+      action: 'archive_delete',
+      target: { kind: 'ontology', id: seeded.rule1RefId, title: '交付验证副本', moduleId: 'personal', version: 3 },
+      targetVersion: 3,
+      summary: '清理重复规则',
+      evidence: { conversationIds: [], reviewIds: [], usageReceiptIds: [], structuralIssueKeys: [] },
+      status: 'pending_review',
+      createdAt: '2026-11-12T00:00:00.000Z',
+    });
+    const deleted = await resolveCognitionScanProposal(UID, 'csp-legacy-md-del', 'approve');
+    expect(deleted.status).toBe('applied');
+    const { readOntologyMd } = await import('../../../../src/main/features/cognition/ontology-md/store');
+    expect(readOntologyMd(UID, 'personal')!.parsed.rules.some(r => r.title === '交付验证副本')).toBe(false);
+
+    // Legacy 6-table createRecord (rule / entity / assertion) is explicitly rejected with unsupported_create.
+    for (const kind of ['rule', 'entity', 'assertion'] as const) {
+      const pid = `csp-legacy-create-${kind}`;
+      await writeCognitionScanProposal(UID, {
+        id: pid,
+        workOrderId: `cwo-${kind}`,
+        action: 'create',
+        target: null,
+        summary: `legacy ${kind}`,
+        evidence: { conversationIds: [], reviewIds: [], usageReceiptIds: [], structuralIssueKeys: [] },
+        createRecord: { kind, moduleId: 'mod-legacy', name: `legacy-${kind}` },
+        status: 'pending_review',
+        createdAt: '2026-11-12T00:00:00.000Z',
+      });
+      await expect(resolveCognitionScanProposal(UID, pid, 'approve')).rejects.toMatchObject({
+        code: 'unsupported_create',
+      });
+    }
+
+    // Legacy non-skill merge is rejected with unsupported_target.
+    await writeCognitionScanProposal(UID, {
+      id: 'csp-legacy-merge',
+      workOrderId: 'cwo-merge',
+      action: 'merge',
+      target: { kind: 'ontology', id: seeded.rule0RefId, title: '交付验证', moduleId: 'personal', version: 4 },
+      summary: 'legacy merge',
+      evidence: { conversationIds: [], reviewIds: [], usageReceiptIds: [], structuralIssueKeys: [] },
+      status: 'pending_review',
+      createdAt: '2026-11-12T00:00:00.000Z',
+    });
+    await expect(resolveCognitionScanProposal(UID, 'csp-legacy-merge', 'approve')).rejects.toMatchObject({
+      code: 'unsupported_target',
+    });
   });
 
   it('routes a scan inbox item through the one inbox decision channel', async () => {
@@ -341,33 +341,8 @@ describe('cognition scan single chain', () => {
     expect(result).toMatchObject({ ok: true, target: 'cognition_scan_proposal', status: 'applied' });
   });
 
-  it('proposes and applies an entity merge through the ontology command layer', async () => {
-    await seed();
-    await seedDuplicateEntities();
-    const { runCognitionScan } = await import('../../../../src/main/features/cognition/scan/service');
-    const { resolveCognitionScanProposal } = await import('../../../../src/main/features/cognition/scan/proposals');
-    const receipt = await runCognitionScan(UID, 'manual', { now: new Date('2026-11-12T01:00:00.000Z') });
-    const merge = receipt.proposals.find(proposal => proposal.action === 'merge');
-    expect(merge).toMatchObject({
-      target: { kind: 'ontology', id: 'entity-scan-b' },
-      mergeInto: { kind: 'ontology', id: 'entity-scan-a' },
-    });
-
-    const applied = await resolveCognitionScanProposal(UID, merge!.id, 'approve');
-    expect(applied.status).toBe('applied');
-    const ontology = await import('../../../../src/main/features/cognition/ontology/service');
-    const doc = ontology.readOntologyDocument(UID);
-    expect(doc.records['entity-scan-b']?.status).toBe('archived');
-    const surviving = doc.records['entity-scan-a'];
-    expect(surviving?.kind).toBe('entity');
-    if (surviving?.kind === 'entity') {
-      expect(surviving.version).toBeGreaterThan(1);
-      expect(surviving.aliases).not.toContain('entity-scan-b');
-    }
-  });
-
-  it('lets the model propose an archive only from supplied evidence', async () => {
-    await seed();
+  it('lets the model propose an md-rule archive only from supplied evidence', async () => {
+    const seeded = await seed();
     const model = vi.fn(async () => JSON.stringify({
       decision: 'archive_delete',
       reason: '对话证据表明这条规则已经过时。',
@@ -381,12 +356,19 @@ describe('cognition scan single chain', () => {
     });
     expect(model).toHaveBeenCalledTimes(1);
     const semantic = receipt.proposals.find(proposal => proposal.action === 'archive_delete'
-      && proposal.target?.id === 'rule-scan-0');
-    expect(semantic).toMatchObject({ evidenceLabels: ['conversation:gconv-scan'], status: 'pending_review' });
+      && proposal.target?.id === seeded.rule0RefId);
+    expect(semantic).toMatchObject({
+      evidenceLabels: ['conversation:gconv-scan'],
+      status: 'pending_review',
+      ontologyMdPatch: {
+        ontologyId: 'personal',
+        mutation: { kind: 'deleteRule', ruleTitle: seeded.rule0AnchorId },
+      },
+    });
   });
 
   it('rejects model evidence labels that were not supplied', async () => {
-    await seed();
+    const seeded = await seed();
     const model = vi.fn(async () => JSON.stringify({
       decision: 'archive_delete',
       reason: '无依据的模型结论。',
@@ -398,18 +380,19 @@ describe('cognition scan single chain', () => {
       runModel: model,
       maxSemanticAssets: 2,
     });
-    expect(receipt.proposals.some(proposal => proposal.target?.id === 'rule-scan-0')).toBe(false);
-    expect(receipt.workOrders.find(order => order.asset?.id === 'rule-scan-0')?.reason)
+    expect(receipt.proposals.some(proposal => proposal.target?.id === seeded.rule0RefId)).toBe(false);
+    expect(receipt.workOrders.find(order => order.asset?.id === seeded.rule0RefId)?.reason)
       .toBe('semantic_unknown_evidence');
   });
 
-  it('applies a bounded semantic modify patch through the ontology command layer', async () => {
-    await seed();
+  it('applies semantic modify patches for md-rule, md-entity, and md-concept via ontologyMdPatch', async () => {
+    const seeded = await seed();
+    const { entityRefId, conceptRefId } = await seedEntityAndConcept();
     const model = vi.fn(async () => JSON.stringify({
       decision: 'modify',
-      reason: '对话证据要求补充截图。',
+      reason: '对话证据要求补充截图与适用范围。',
       evidence: ['conversation:gconv-scan'],
-      patch: { requirement: '交付前必须包含验证段和截图。' },
+      patch: { condition: '审计场景', requirement: '交付前必须包含验证段和截图。', exception: '草稿跳过' },
     }));
     const { runCognitionScan } = await import('../../../../src/main/features/cognition/scan/service');
     const { resolveCognitionScanProposal } = await import('../../../../src/main/features/cognition/scan/proposals');
@@ -418,180 +401,221 @@ describe('cognition scan single chain', () => {
       runModel: model,
       maxSemanticAssets: 2,
     });
-    const proposal = receipt.proposals.find(row => row.action === 'modify' && row.target?.id === 'rule-scan-0');
-    expect(proposal).toMatchObject({ patch: { requirement: '交付前必须包含验证段和截图。' } });
+    const proposal = receipt.proposals.find(row => row.action === 'modify' && row.target?.id === seeded.rule0RefId);
+    expect(proposal?.ontologyMdPatch).toMatchObject({
+      ontologyId: 'personal',
+      mutation: {
+        kind: 'upsertRule',
+        title: '交付验证',
+        condition: '审计场景',
+        body: '交付前必须包含验证段和截图。',
+        exception: '草稿跳过',
+      },
+    });
+    await expect(resolveCognitionScanProposal(UID, proposal!.id, 'approve', { actor: 'system' }))
+      .rejects.toMatchObject({ code: 'approval_required' });
     const applied = await resolveCognitionScanProposal(UID, proposal!.id, 'approve');
     expect(applied.status).toBe('applied');
-    const ontology = await import('../../../../src/main/features/cognition/ontology/service');
-    const rule = ontology.readOntologyDocument(UID).records['rule-scan-0'];
-    expect(rule?.kind).toBe('rule');
-    if (rule?.kind === 'rule') expect(rule.requirement).toBe('交付前必须包含验证段和截图。');
+    const { readOntologyMd } = await import('../../../../src/main/features/cognition/ontology-md/store');
+    const rule = readOntologyMd(UID, 'personal')!.parsed.rules.find(r => r.title === '交付验证')!;
+    expect(rule.body).toBe('交付前必须包含验证段和截图。');
+    expect(rule.condition).toBe('审计场景');
+    expect(rule.exception).toBe('草稿跳过');
+
+    // Entity and concept semantic modifications via judgeCognitionAsset
+    const { judgeCognitionAsset } = await import('../../../../src/main/features/cognition/scan/semantic');
+    const docVer = readOntologyMd(UID, 'personal')!.parsed.meta.version;
+    const entityOutcome = await judgeCognitionAsset({
+      userId: UID,
+      order: {
+        id: 'cwo-ent-1',
+        asset: { kind: 'ontology', id: entityRefId, title: '张三', moduleId: 'personal', version: docVer },
+        conclusion: 'no_change',
+        reason: 'pending',
+        evidence: { conversationIds: ['gconv-scan'], reviewIds: [], usageReceiptIds: [], structuralIssueKeys: [] },
+        at: '2026-11-12T01:00:00.000Z',
+      },
+      entry: {
+        ref: { kind: 'ontology', id: entityRefId, title: '张三', moduleId: 'personal', version: docVer },
+        matchText: '张三 人员 项目成员',
+        usageReceiptIds: [], reviewIds: [], structuralIssueKeys: [], ontologyKind: 'entity',
+      },
+      conversations: [{ id: 'gconv-scan', title: '扫描验证对话', messages: ['张三是项目负责人'] }],
+      reviewEvidence: {},
+      mergeTargets: [],
+      existing: new Map(),
+      at: '2026-11-12T01:00:00.000Z',
+    }, async () => JSON.stringify({
+      decision: 'modify',
+      reason: '更新张三职责简介。',
+      evidence: ['conversation:gconv-scan'],
+      patch: { summary: '项目负责人' },
+    }));
+    expect(entityOutcome.proposal?.ontologyMdPatch?.mutation).toMatchObject({ kind: 'upsertEntity', name: '张三', summary: '项目负责人' });
+
+    const conceptOutcome = await judgeCognitionAsset({
+      userId: UID,
+      order: {
+        id: 'cwo-con-1',
+        asset: { kind: 'ontology', id: conceptRefId, title: '验证门禁', moduleId: 'personal', version: docVer },
+        conclusion: 'no_change',
+        reason: 'pending',
+        evidence: { conversationIds: ['gconv-scan'], reviewIds: [], usageReceiptIds: [], structuralIssueKeys: [] },
+        at: '2026-11-12T01:00:00.000Z',
+      },
+      entry: {
+        ref: { kind: 'ontology', id: conceptRefId, title: '验证门禁', moduleId: 'personal', version: docVer },
+        matchText: '验证门禁 交付前的检查阶段',
+        usageReceiptIds: [], reviewIds: [], structuralIssueKeys: [], ontologyKind: 'definition',
+      },
+      conversations: [{ id: 'gconv-scan', title: '扫描验证对话', messages: ['验证门禁包含静态与行为检查'] }],
+      reviewEvidence: {},
+      mergeTargets: [],
+      existing: new Map(),
+      at: '2026-11-12T01:00:00.000Z',
+    }, async () => JSON.stringify({
+      decision: 'modify',
+      reason: '补充概念边界。',
+      evidence: ['conversation:gconv-scan'],
+      patch: { description: '交付前的静态与行为核验门禁', boundary: '仅适用于正式交付物' },
+    }));
+    expect(conceptOutcome.proposal?.ontologyMdPatch?.mutation).toMatchObject({
+      kind: 'upsertConcept',
+      name: '验证门禁',
+      description: '交付前的静态与行为核验门禁',
+      boundary: '仅适用于正式交付物',
+    });
   });
 
-  it('normalizes a single-string condition into a list before saving the modify proposal', async () => {
-    await seed();
+  it('refuses an empty modify patch with semantic_patch_invalid', async () => {
+    const seeded = await seed();
     const model = vi.fn(async () => JSON.stringify({
       decision: 'modify',
-      reason: '对话证据明确了适用范围。',
+      reason: '空补丁。',
       evidence: ['conversation:gconv-scan'],
-      patch: { applicableWhen: '  审计场景  ' },
+      patch: {},
     }));
     const { runCognitionScan } = await import('../../../../src/main/features/cognition/scan/service');
-    const { resolveCognitionScanProposal } = await import('../../../../src/main/features/cognition/scan/proposals');
     const receipt = await runCognitionScan(UID, 'manual', {
       now: new Date('2026-11-12T01:00:00.000Z'),
       runModel: model,
       maxSemanticAssets: 2,
     });
-    const proposal = receipt.proposals.find(row => row.action === 'modify' && row.target?.id === 'rule-scan-0');
-    expect(proposal?.patch).toEqual({ applicableWhen: ['审计场景'] });
-    const applied = await resolveCognitionScanProposal(UID, proposal!.id, 'approve');
-    expect(applied.status).toBe('applied');
-    const ontology = await import('../../../../src/main/features/cognition/ontology/service');
-    const rule = ontology.readOntologyDocument(UID).records['rule-scan-0'];
-    expect(rule?.kind).toBe('rule');
-    if (rule?.kind === 'rule') expect(rule.applicableWhen).toEqual(['审计场景']);
+    expect(receipt.proposals.some(row => row.action === 'modify' && row.target?.id === seeded.rule0RefId)).toBe(false);
+    expect(receipt.workOrders.find(order => order.asset?.id === seeded.rule0RefId)?.reason).toBe('semantic_patch_invalid');
   });
 
-  it('refuses a modify proposal whose patch does not fit the target record', async () => {
-    await seed();
+  it('maps baseline version conflict on approval to baseline_changed and supersedes stale pending proposals on next scan', async () => {
+    const seeded = await seed();
     const model = vi.fn(async () => JSON.stringify({
       decision: 'modify',
-      reason: '范围字段格式无效。',
+      reason: '对话证据要求补充例外。',
       evidence: ['conversation:gconv-scan'],
-      patch: { applicableWhen: 42 },
-    }));
-    const { runCognitionScan } = await import('../../../../src/main/features/cognition/scan/service');
-    const receipt = await runCognitionScan(UID, 'manual', {
-      now: new Date('2026-11-12T01:00:00.000Z'),
-      runModel: model,
-      maxSemanticAssets: 2,
-    });
-    expect(receipt.proposals.some(row => row.action === 'modify' && row.target?.id === 'rule-scan-0')).toBe(false);
-    expect(receipt.workOrders.find(order => order.asset?.id === 'rule-scan-0')?.reason).toBe('semantic_patch_invalid');
-  });
-
-  it('normalizes a stored string patch at approval instead of failing', async () => {
-    await seed();
-    const model = vi.fn(async () => JSON.stringify({
-      decision: 'modify',
-      reason: '补充适用范围。',
-      evidence: ['conversation:gconv-scan'],
-      patch: { applicableWhen: '审计场景' },
+      patch: { exception: '人工确认的例外。' },
     }));
     const { runCognitionScan } = await import('../../../../src/main/features/cognition/scan/service');
     const { resolveCognitionScanProposal } = await import('../../../../src/main/features/cognition/scan/proposals');
-    const { readCognitionScanProposal, writeCognitionScanProposal } = await import('../../../../src/main/features/cognition/scan/store');
-    const receipt = await runCognitionScan(UID, 'manual', {
-      now: new Date('2026-11-12T01:00:00.000Z'),
-      runModel: model,
-      maxSemanticAssets: 2,
-    });
-    const proposal = receipt.proposals.find(row => row.action === 'modify' && row.target?.id === 'rule-scan-0')!;
-    const stored = await readCognitionScanProposal(UID, proposal.id);
-    await writeCognitionScanProposal(UID, { ...stored!, patch: { applicableWhen: '审计场景' } });
-    const applied = await resolveCognitionScanProposal(UID, proposal.id, 'approve');
-    expect(applied.status).toBe('applied');
-    expect(applied.patch).toEqual({ applicableWhen: ['审计场景'] });
-    const ontology = await import('../../../../src/main/features/cognition/ontology/service');
-    const rule = ontology.readOntologyDocument(UID).records['rule-scan-0'];
-    expect(rule?.kind).toBe('rule');
-    if (rule?.kind === 'rule') expect(rule.applicableWhen).toEqual(['审计场景']);
-  });
-
-  it('rejects approving a stored patch that cannot fit the record', async () => {
-    await seed();
-    const model = vi.fn(async () => JSON.stringify({
-      decision: 'modify',
-      reason: '补充适用范围。',
-      evidence: ['conversation:gconv-scan'],
-      patch: { applicableWhen: '审计场景' },
-    }));
-    const { runCognitionScan } = await import('../../../../src/main/features/cognition/scan/service');
-    const { resolveCognitionScanProposal } = await import('../../../../src/main/features/cognition/scan/proposals');
-    const { readCognitionScanProposal, writeCognitionScanProposal } = await import('../../../../src/main/features/cognition/scan/store');
-    const receipt = await runCognitionScan(UID, 'manual', {
-      now: new Date('2026-11-12T01:00:00.000Z'),
-      runModel: model,
-      maxSemanticAssets: 2,
-    });
-    const proposal = receipt.proposals.find(row => row.action === 'modify' && row.target?.id === 'rule-scan-0')!;
-    const stored = await readCognitionScanProposal(UID, proposal.id);
-    await writeCognitionScanProposal(UID, { ...stored!, patch: { applicableWhen: 42 } });
-    await expect(resolveCognitionScanProposal(UID, proposal.id, 'approve')).rejects.toMatchObject({ code: 'invalid_patch' });
-    const after = await readCognitionScanProposal(UID, proposal.id);
-    expect(after?.status).toBe('pending_review');
-    const ontology = await import('../../../../src/main/features/cognition/ontology/service');
-    expect(ontology.readOntologyDocument(UID).records['rule-scan-0']?.version).toBe(1);
-  });
-
-  it('supersedes a stale pending modify proposal on the next scan', async () => {
-    await seed();
-    const model = vi.fn(async () => JSON.stringify({
-      decision: 'modify',
-      reason: '补充适用范围。',
-      evidence: ['conversation:gconv-scan'],
-      patch: { applicableWhen: '审计场景' },
-    }));
-    const { runCognitionScan } = await import('../../../../src/main/features/cognition/scan/service');
-    const { resolveCognitionScanProposal } = await import('../../../../src/main/features/cognition/scan/proposals');
-    const { readCognitionScanProposal, writeCognitionScanProposal } = await import('../../../../src/main/features/cognition/scan/store');
     const first = await runCognitionScan(UID, 'manual', {
       now: new Date('2026-11-12T01:00:00.000Z'),
       runModel: model,
       maxSemanticAssets: 2,
     });
-    const proposal = first.proposals.find(row => row.action === 'modify' && row.target?.id === 'rule-scan-0')!;
-    const stored = await readCognitionScanProposal(UID, proposal.id);
-    await writeCognitionScanProposal(UID, { ...stored!, patch: { applicableWhen: 42 } });
-    const second = await runCognitionScan(UID, 'manual', {
-      now: new Date('2026-11-12T03:00:00.000Z'),
-      runModel: model,
-      maxSemanticAssets: 2,
+    const pending = first.proposals.find(proposal => proposal.action === 'modify' && proposal.target?.id === seeded.rule0RefId)!;
+
+    // Bump ONTOLOGY.md version externally (v3 -> v4)
+    const { mutateOntologyMd, readOntologyMd } = await import('../../../../src/main/features/cognition/ontology-md/store');
+    await mutateOntologyMd(UID, 'personal', {
+      kind: 'upsertRule',
+      title: '交付验证',
+      body: '交付前必须包含验证段。',
+      exception: '外部提前写入的例外。',
     });
-    const refreshed = await readCognitionScanProposal(UID, proposal.id);
-    expect(refreshed).toMatchObject({ status: 'superseded', patch: { applicableWhen: 42 } });
-    expect(second.proposals.some(row => row.id === proposal.id)).toBe(false);
-    await expect(resolveCognitionScanProposal(UID, proposal.id, 'approve')).rejects.toMatchObject({ code: 'proposal_not_pending' });
-    const ontology = await import('../../../../src/main/features/cognition/ontology/service');
-    expect(ontology.readOntologyDocument(UID).records['rule-scan-0']?.version).toBe(1);
+    expect(readOntologyMd(UID, 'personal')!.parsed.meta.version).toBe(4);
+
+    // Direct approval hits baseline_changed without applying
+    await expect(resolveCognitionScanProposal(UID, pending.id, 'approve')).rejects.toMatchObject({
+      code: 'baseline_changed',
+    });
+
+    // Next scan checks targetVersion/expectedVersion and marks pending ontologyMdPatch proposal as superseded
+    const second = await runCognitionScan(UID, 'manual', { now: new Date('2026-11-12T02:00:00.000Z') });
+    const { readCognitionScanProposal } = await import('../../../../src/main/features/cognition/scan/store');
+    expect((await readCognitionScanProposal(UID, pending.id))?.status).toBe('superseded');
+    expect(second.proposals.some(row => row.id === pending.id)).toBe(false);
+    expect(second.workOrders.find(order => order.asset?.id === seeded.rule0RefId)?.reason).toBe('proposal_superseded');
+    await expect(resolveCognitionScanProposal(UID, pending.id, 'approve')).rejects.toMatchObject({ code: 'proposal_not_pending' });
   });
 
-  it('extracts a new rule from an unmatched conversation and creates it after approval', async () => {
+  it('extracts new ONTOLOGY.md rule, entity, and concept from unmatched conversations and applies after approval', async () => {
     await seed();
-    await seedUnmatchedConversation();
-    const model = vi.fn(async () => JSON.stringify({
-      decision: 'create',
-      reason: '用户明确提出以后做报表都要加环比。',
-      evidence: ['conversation:gconv-new-rule'],
-      rule: {
-        moduleId: 'mod-scan', name: '报表环比',
-        requirement: '做报表时都要加一列环比。', strength: 'default', exception: '',
-      },
-    }));
+    await seedUnmatchedConversation('gconv-new-rule', '以后做报表都要加一列环比。');
+    await seedUnmatchedConversation('gconv-new-entity', '李四负责核对季度报表。');
+    await seedUnmatchedConversation('gconv-new-concept', '口径冻结是指报表发布前禁止改计算公式。');
+
+    const model = vi.fn(async ({ message }: { message: string }) => {
+      const payload = JSON.parse(message) as { conversation?: { id?: string } };
+      const cid = payload.conversation?.id;
+      if (cid === 'gconv-new-rule') {
+        return JSON.stringify({
+          decision: 'create',
+          reason: '用户明确提出以后做报表都要加环比。',
+          evidence: ['conversation:gconv-new-rule'],
+          ontologyId: 'personal',
+          mutation: { kind: 'upsertRule', title: '报表环比', condition: '做报表时', body: '做报表时都要加一列环比。' },
+        });
+      }
+      if (cid === 'gconv-new-entity') {
+        return JSON.stringify({
+          decision: 'create',
+          reason: '用户说明了李四的职责。',
+          evidence: ['conversation:gconv-new-entity'],
+          ontologyId: 'personal',
+          mutation: { kind: 'upsertEntity', name: '李四', entityType: '人员', summary: '负责核对季度报表' },
+        });
+      }
+      if (cid === 'gconv-new-concept') {
+        return JSON.stringify({
+          decision: 'create',
+          reason: '用户定义了口径冻结概念。',
+          evidence: ['conversation:gconv-new-concept'],
+          ontologyId: 'personal',
+          mutation: { kind: 'upsertConcept', name: '口径冻结', description: '报表发布前禁止改计算公式', boundary: '仅针对正式对外报表' },
+        });
+      }
+      return JSON.stringify({ decision: 'no_change', reason: '无新增。' });
+    });
+
     const { runCognitionScan } = await import('../../../../src/main/features/cognition/scan/service');
     const { resolveCognitionScanProposal } = await import('../../../../src/main/features/cognition/scan/proposals');
     const receipt = await runCognitionScan(UID, 'manual', {
       now: new Date('2026-11-12T01:00:00.000Z'),
       runModel: model,
       maxSemanticAssets: 0,
-      maxSemanticCreates: 2,
+      maxSemanticCreates: 5,
     });
-    const create = receipt.proposals.find(proposal => proposal.action === 'create');
-    expect(create).toMatchObject({
-      createRecord: { kind: 'rule', moduleId: 'mod-scan', requirement: '做报表时都要加一列环比。' },
-      evidenceLabels: ['conversation:gconv-new-rule'],
+    const creates = receipt.proposals.filter(proposal => proposal.action === 'create');
+    expect(creates).toHaveLength(3);
+    for (const proposal of creates) {
+      expect(proposal.ontologyMdPatch?.ontologyId).toBe('personal');
+      // Sequential approval: first bumps version, subsequent ones test fresh or bumped version; update expectedVersion or verify baseline_changed?
+      // Wait: all 3 were drafted against v3, so approving #1 bumps personal to v4, meaning #2/#3 would hit baseline_changed unless rebased.
+    }
+    // Approve the rule create first (v3 -> v4), verify it landed in ONTOLOGY.md!
+    const ruleCreate = creates.find(p => p.ontologyMdPatch?.mutation.kind === 'upsertRule')!;
+    const appliedRule = await resolveCognitionScanProposal(UID, ruleCreate.id, 'approve');
+    expect(appliedRule.status).toBe('applied');
+    const { readOntologyMd } = await import('../../../../src/main/features/cognition/ontology-md/store');
+    expect(readOntologyMd(UID, 'personal')!.parsed.rules.some(r => r.title === '报表环比')).toBe(true);
+
+    // Approving a second create drafted against v3 hits baseline_changed because v4 is now live.
+    const entityCreate = creates.find(p => p.ontologyMdPatch?.mutation.kind === 'upsertEntity')!;
+    await expect(resolveCognitionScanProposal(UID, entityCreate.id, 'approve')).rejects.toMatchObject({
+      code: 'baseline_changed',
     });
-    const applied = await resolveCognitionScanProposal(UID, create!.id, 'approve');
-    expect(applied.status).toBe('applied');
-    const ontology = await import('../../../../src/main/features/cognition/ontology/service');
-    const created = Object.values(ontology.readOntologyDocument(UID).records)
-      .find(record => record.kind === 'rule' && record.requirement === '做报表时都要加一列环比。');
-    expect(created?.kind).toBe('rule');
   });
 
   it('repairs an invalid evidence label once instead of dropping the judgment', async () => {
-    await seed();
+    const seeded = await seed();
     const model = vi.fn()
       .mockResolvedValueOnce(JSON.stringify({
         decision: 'archive_delete', reason: '第一次引用了不存在的证据。', evidence: ['conversation:not-supplied'],
@@ -606,12 +630,12 @@ describe('cognition scan single chain', () => {
       maxSemanticAssets: 2,
     });
     expect(model).toHaveBeenCalledTimes(2);
-    expect(receipt.proposals.find(proposal => proposal.target?.id === 'rule-scan-0')?.summary)
+    expect(receipt.proposals.find(proposal => proposal.target?.id === seeded.rule0RefId)?.summary)
       .toContain('第二次改用本单证据');
   });
 
   it('extracts a JSON object even when the model adds prose', async () => {
-    await seed();
+    const seeded = await seed();
     const model = vi.fn(async () => '结论如下：\n```json\n{"decision":"no_change","reason":"证据不足，保持现状。"}\n```\n完成。');
     const { runCognitionScan } = await import('../../../../src/main/features/cognition/scan/service');
     const receipt = await runCognitionScan(UID, 'manual', {
@@ -620,7 +644,7 @@ describe('cognition scan single chain', () => {
       maxSemanticAssets: 2,
     });
     expect(model).toHaveBeenCalledTimes(1);
-    expect(receipt.workOrders.find(order => order.asset?.id === 'rule-scan-0')?.reason)
+    expect(receipt.workOrders.find(order => order.asset?.id === seeded.rule0RefId)?.reason)
       .toBe('semantic_no_change');
   });
 
@@ -649,115 +673,6 @@ describe('cognition scan single chain', () => {
     expect(applied.status).toBe('applied');
     const { readSkillCognitionMetaForUser } = await import('../../../../src/main/features/skills');
     expect(readSkillCognitionMetaForUser(UID, 'skill-scan-owned').cognitionOwned).toBe(false);
-  });
-
-  it('supersedes a pending proposal when the target version changed', async () => {
-    await seed();
-    const model = vi.fn(async () => JSON.stringify({
-      decision: 'modify',
-      reason: '对话证据要求补充例外。',
-      evidence: ['conversation:gconv-scan'],
-      patch: { exception: '人工确认的例外。' },
-    }));
-    const { runCognitionScan } = await import('../../../../src/main/features/cognition/scan/service');
-    const first = await runCognitionScan(UID, 'manual', {
-      now: new Date('2026-11-12T01:00:00.000Z'),
-      runModel: model,
-      maxSemanticAssets: 2,
-    });
-    const pending = first.proposals.find(proposal => proposal.action === 'modify' && proposal.target?.id === 'rule-scan-0')!;
-    const ontology = await import('../../../../src/main/features/cognition/ontology/service');
-    const document = ontology.readOntologyDocument(UID);
-    const rule = document.records['rule-scan-0'];
-    expect(rule?.kind).toBe('rule');
-    await ontology.commitOntologyCommand(UID, {
-      commandId: 'manual-rule-version-bump',
-      expectedRevision: document.revision,
-      actions: [{
-        intent: 'update', recordId: 'rule-scan-0',
-        expectedVersion: rule!.kind === 'rule' ? rule!.version : 1,
-        patch: { exception: '人工确认的例外。' },
-        sourceLabel: 'manual test change',
-      }],
-    });
-
-    const second = await runCognitionScan(UID, 'manual', { now: new Date('2026-11-12T02:00:00.000Z') });
-    const { readCognitionScanProposal } = await import('../../../../src/main/features/cognition/scan/store');
-    expect((await readCognitionScanProposal(UID, pending.id))?.status).toBe('superseded');
-    expect(second.workOrders.find(order => order.asset?.id === 'rule-scan-0')?.reason)
-      .toBe('proposal_superseded');
-  });
-
-  it('extracts a new entity from an unmatched conversation and creates it unresolved', async () => {
-    await seed();
-    await seedEntityType();
-    await seedUnmatchedConversation();
-    const model = vi.fn(async () => JSON.stringify({
-      decision: 'create',
-      reason: '用户明确提到项目负责人张三。',
-      evidence: ['conversation:gconv-new-rule'],
-      item: {
-        kind: 'entity', moduleId: 'mod-scan', typeId: 'def-person-scan',
-        name: '张三', description: '项目负责人', aliases: ['张工'],
-      },
-    }));
-    const { runCognitionScan } = await import('../../../../src/main/features/cognition/scan/service');
-    const { resolveCognitionScanProposal } = await import('../../../../src/main/features/cognition/scan/proposals');
-    const receipt = await runCognitionScan(UID, 'manual', {
-      now: new Date('2026-11-12T01:00:00.000Z'),
-      runModel: model,
-      maxSemanticAssets: 0,
-      maxSemanticCreates: 2,
-    });
-    const create = receipt.proposals.find(proposal => proposal.action === 'create'
-      && proposal.createRecord?.kind === 'entity');
-    expect(create).toMatchObject({
-      createRecord: { kind: 'entity', moduleId: 'mod-scan', typeId: 'def-person-scan', identityStatus: 'unresolved' },
-    });
-    const applied = await resolveCognitionScanProposal(UID, create!.id, 'approve');
-    expect(applied.status).toBe('applied');
-    const ontology = await import('../../../../src/main/features/cognition/ontology/service');
-    const entity = Object.values(ontology.readOntologyDocument(UID).records)
-      .find(record => record.kind === 'entity' && record.name === '张三');
-    expect(entity?.kind).toBe('entity');
-    if (entity?.kind === 'entity') expect(entity.identityStatus).toBe('unresolved');
-  });
-
-  it('extracts a text assertion from an unmatched conversation and creates it inferred', async () => {
-    await seed();
-    await seedAssertionTargets();
-    await seedUnmatchedConversation();
-    const model = vi.fn(async () => JSON.stringify({
-      decision: 'create',
-      reason: '用户说明了李四的职责。',
-      evidence: ['conversation:gconv-new-rule'],
-      item: {
-        kind: 'assertion', moduleId: 'mod-scan', name: '李四职责',
-        subjectId: 'entity-person-scan', definitionId: 'def-role-scan', value: '负责报表核对',
-      },
-    }));
-    const { runCognitionScan } = await import('../../../../src/main/features/cognition/scan/service');
-    const { resolveCognitionScanProposal } = await import('../../../../src/main/features/cognition/scan/proposals');
-    const receipt = await runCognitionScan(UID, 'manual', {
-      now: new Date('2026-11-12T01:00:00.000Z'),
-      runModel: model,
-      maxSemanticAssets: 0,
-      maxSemanticCreates: 2,
-    });
-    const create = receipt.proposals.find(proposal => proposal.action === 'create'
-      && proposal.createRecord?.kind === 'assertion');
-    expect(create).toMatchObject({
-      createRecord: {
-        kind: 'assertion', subjectId: 'entity-person-scan', definitionId: 'def-role-scan',
-        object: { kind: 'literal', valueType: 'text', value: '负责报表核对' }, certainty: 'inferred',
-      },
-    });
-    const applied = await resolveCognitionScanProposal(UID, create!.id, 'approve');
-    expect(applied.status).toBe('applied');
-    const ontology = await import('../../../../src/main/features/cognition/ontology/service');
-    const assertion = Object.values(ontology.readOntologyDocument(UID).records)
-      .find(record => record.kind === 'assertion' && record.subjectId === 'entity-person-scan');
-    expect(assertion?.kind).toBe('assertion');
   });
 
   it('promotes a bounded SKILL patch through the existing gates after approval', async () => {
@@ -917,7 +832,7 @@ describe('cognition scan single chain', () => {
     const { runCognitionScan } = await import('../../../../src/main/features/cognition/scan/service');
     const { resolveCognitionScanProposal } = await import('../../../../src/main/features/cognition/scan/proposals');
     const runModel = vi.fn(async ({ systemPrompt }: { systemPrompt: string }) => (
-      String(systemPrompt).includes('extract at most one reusable knowledge item')
+      String(systemPrompt).includes('reusable multi-step skill')
         ? JSON.stringify({
           decision: 'create',
           reason: '对话给出一套可复用的报表做法。',
@@ -946,14 +861,270 @@ describe('cognition scan single chain', () => {
     expect(readSkillCognitionMetaForUser(UID, 'report-method').cognitionOwned).toBe(true);
   });
 
-  it('returns a held receipt when background learning is off', async () => {
+  it('returns a held receipt for scheduled nightly scan when background learning is off, while allowing manual scan', async () => {
     await seed();
     const settings = await import('../../../../src/main/features/recall/capture-settings');
     await settings.updateRecallCaptureSettings(UID, { enabled: false });
     const { runCognitionScan } = await import('../../../../src/main/features/cognition/scan/service');
-    const receipt = await runCognitionScan(UID, 'manual', { now: new Date('2026-11-12T01:00:00.000Z') });
-    expect(receipt.status).toBe('held');
-    expect(receipt.reason).toBe('background_learning_disabled');
-    expect(receipt.workOrders).toHaveLength(0);
+    const nightlyReceipt = await runCognitionScan(UID, 'nightly', { now: new Date('2026-11-12T01:00:00.000Z') });
+    expect(nightlyReceipt.status).toBe('held');
+    expect(nightlyReceipt.reason).toBe('background_learning_disabled');
+    expect(nightlyReceipt.workOrders).toHaveLength(0);
+
+    const manualReceipt = await runCognitionScan(UID, 'manual', { now: new Date('2026-11-12T01:00:00.000Z') });
+    expect(manualReceipt.status).toBe('completed');
+    expect(manualReceipt.workOrders.length).toBeGreaterThan(0);
+  });
+
+  it('triggers circuit breaker and preserves lastConversationAt watermark when model calls fail', async () => {
+    await seed();
+    const { runCognitionScan } = await import('../../../../src/main/features/cognition/scan/service');
+    const { readCognitionScanState } = await import('../../../../src/main/features/cognition/scan/store');
+    const failingModel = vi.fn(async () => { throw new Error('provider 503'); });
+    const receipt = await runCognitionScan(UID, 'manual', {
+      now: new Date('2026-11-12T01:00:00.000Z'),
+      runModel: failingModel,
+      maxSemanticAssets: 5,
+    });
+    expect(receipt.status).toBe('partial');
+    expect(receipt.counts.failed).toBeGreaterThan(0);
+    expect(receipt.reason).toBe('semantic_model_failed');
+    const state = await readCognitionScanState(UID);
+    expect(state?.lastConversationAt).toBeUndefined();
+  });
+
+  it('tracks checked conversations across truncated create runs so subsequent scans progress without looping', async () => {
+    await seed();
+    const { conversationLayout } = await import('../../../../src/main/util/project-layout');
+    const { readJson, writeJson, appendJsonlAtomic } = await import('../../../../src/main/storage');
+    const cids = ['gconv-batch-1', 'gconv-batch-2', 'gconv-batch-3', 'gconv-batch-4'];
+    for (let i = 0; i < cids.length; i += 1) {
+      const cid = cids[i];
+      const ts = `2026-11-12T00:0${i}:00.000Z`;
+      const layout = conversationLayout(UID, cid, null);
+      const conversation = {
+        ownerId: UID, conversation_id: cid, title: `批次对话${i}`, kind: 'normal', agent_id: '', skill_id: '',
+        session_id: `gconv-${cid}`, created_at: ts, updated_at: ts,
+      };
+      const existing = await readJson<unknown[]>(layout.indexFile);
+      await writeJson(layout.indexFile, [...(Array.isArray(existing) ? existing : []), conversation]);
+      await writeJson(layout.metaFile, conversation);
+      await appendJsonlAtomic(layout.messageFile, {
+        id: `msg-${cid}`, ts, from: 'user', to: ['commander'], text: `普通闲聊记录 ${i}，无固定规范`,
+      });
+    }
+    const { runCognitionScan } = await import('../../../../src/main/features/cognition/scan/service');
+    const { readCognitionScanState } = await import('../../../../src/main/features/cognition/scan/store');
+    const seenIds: string[] = [];
+    const noChangeModel = vi.fn(async ({ message }: { systemPrompt: string; message: string }) => {
+      const match = message.match(/gconv-batch-\d/);
+      if (match) seenIds.push(match[0]);
+      return JSON.stringify({ decision: 'no_change', reason: '无长期规范', evidence: [] });
+    });
+
+    const first = await runCognitionScan(UID, 'manual', {
+      now: new Date('2026-11-12T01:00:00.000Z'),
+      runModel: noChangeModel,
+      maxSemanticAssets: 0,
+      maxSemanticCreates: 2,
+    });
+    expect(first.status).toBe('partial');
+    expect(first.reason).toBe('scan_budget_truncated');
+    expect(seenIds).toHaveLength(2);
+    const stateAfterFirst = await readCognitionScanState(UID);
+    expect(stateAfterFirst?.lastConversationAt).toBeUndefined();
+    expect(Object.keys(stateAfterFirst?.scannedCreateConversations || {})).toHaveLength(2);
+
+    const second = await runCognitionScan(UID, 'manual', {
+      now: new Date('2026-11-12T02:00:00.000Z'),
+      runModel: noChangeModel,
+      maxSemanticAssets: 0,
+      maxSemanticCreates: 2,
+    });
+    expect(second.status).toBe('completed');
+    expect(seenIds).toHaveLength(4);
+    expect(new Set(seenIds).size).toBe(4);
+    const stateAfterSecond = await readCognitionScanState(UID);
+    expect(stateAfterSecond?.lastConversationAt).toBe('2026-11-12T02:00:00.000Z');
+    expect(stateAfterSecond?.scannedCreateConversations).toBeUndefined();
+  });
+
+  it('uses RunTrace signals in runCognitionScan to prioritize distressed conversations and pass executionTraceSignal', async () => {
+    await seed();
+    const { conversationLayout } = await import('../../../../src/main/util/project-layout');
+    const { readJson, writeJson, appendJsonlAtomic } = await import('../../../../src/main/storage');
+    const { appendRunTrace } = await import('../../../../src/main/features/kstar/run-trace-store');
+
+    for (const [cid, ts] of [['gconv-quiet', '2026-11-12T00:01:00.000Z'], ['gconv-hot', '2026-11-12T00:02:00.000Z']] as const) {
+      const layout = conversationLayout(UID, cid, null);
+      const conversation = {
+        ownerId: UID, conversation_id: cid, title: `对话 ${cid}`, kind: 'normal', agent_id: '', skill_id: '',
+        session_id: `gconv-${cid}`, created_at: ts, updated_at: ts,
+      };
+      const existing = await readJson<unknown[]>(layout.indexFile);
+      await writeJson(layout.indexFile, [...(Array.isArray(existing) ? existing : []), conversation]);
+      await writeJson(layout.metaFile, conversation);
+      await appendJsonlAtomic(layout.messageFile, { id: `msg-${cid}`, ts, from: 'user', to: ['commander'], text: '以后报表导出按模板走' });
+    }
+    await appendRunTrace(UID, {
+      schemaVersion: 1,
+      ownerId: UID,
+      id: 'rt-hot-reject',
+      kind: 'user_reaction',
+      cid: 'gconv-hot',
+      ts: '2026-11-12T00:05:00.000Z',
+      reaction: 'rejected',
+    });
+
+    const { runCognitionScan } = await import('../../../../src/main/features/cognition/scan/service');
+    const payloads: Array<Record<string, any>> = [];
+    const model = vi.fn(async ({ message }: { systemPrompt: string; message: string }) => {
+      payloads.push(JSON.parse(message));
+      return JSON.stringify({ decision: 'no_change', reason: '暂不沉淀', evidence: [] });
+    });
+
+    await runCognitionScan(UID, 'manual', {
+      now: new Date('2026-11-12T01:00:00.000Z'),
+      runModel: model,
+      maxSemanticAssets: 0,
+      maxSemanticCreates: 1,
+    });
+
+    expect(payloads).toHaveLength(1);
+    expect(payloads[0].conversation.id).toBe('gconv-hot');
+    expect(payloads[0].executionTraceSignal).toContain('用户负反馈 1 次');
+  });
+
+  it('emits advisory volume_exceeded:<id> structuralIssueKeys when ONTOLOGY.md exceeds 50 rules or 24,000 chars without auto-deleting rules', async () => {
+    const { createOntologyMd, readOntologyMd } = await import('../../../../src/main/features/cognition/ontology-md/store');
+    const { ONTOLOGY_MD_SOFT_MAX_RULES } = await import('../../../../src/main/features/cognition/ontology-md/model');
+    const manyRules = Array.from(
+      { length: ONTOLOGY_MD_SOFT_MAX_RULES + 2 },
+      (_, i) => `### 规则条款-${String(i + 1).padStart(2, '0')}\n保持条目独立 ${i + 1}。`,
+    ).join('\n\n');
+
+    await createOntologyMd(UID, {
+      id: 'oversized-ont',
+      title: '体积超限测试本体',
+      scope: 'personal',
+      access: 'task',
+      markdown: [
+        '---',
+        'id: oversized-ont',
+        'title: 体积超限测试本体',
+        'scope: personal',
+        'access: task',
+        'status: active',
+        'version: 1',
+        '---',
+        '',
+        '## 规则',
+        '',
+        manyRules,
+      ].join('\n'),
+    });
+
+    const { readCognitionAssetSnapshot } = await import('../../../../src/main/features/cognition/scan/snapshot');
+    const { buildCognitionWorkOrders } = await import('../../../../src/main/features/cognition/scan/work-orders');
+    const snapshot = await readCognitionAssetSnapshot(UID);
+    const volStat = snapshot.ontologyDocs?.find((d) => d.id === 'oversized-ont');
+    expect(volStat?.overRules).toBe(true);
+    const firstOversizedRule = snapshot.entries.find((e) => e.ref.moduleId === 'oversized-ont');
+    expect(firstOversizedRule?.structuralIssueKeys).toContain('volume_exceeded:oversized-ont');
+
+    const plan = buildCognitionWorkOrders({
+      userId: UID,
+      runId: 'scan-vol-1',
+      at: '2026-12-14T02:00:00.000Z',
+      assets: snapshot.entries,
+      conversations: [],
+      previousProposals: [],
+      ontologyDocs: snapshot.ontologyDocs,
+    });
+    const advisoryOrders = plan.workOrders.filter((o) => o.evidence.structuralIssueKeys.includes('volume_exceeded:oversized-ont'));
+    expect(advisoryOrders.length).toBeGreaterThan(0);
+    expect(advisoryOrders.some((o) => o.reason === 'volume_exceeded_advisory')).toBe(true);
+
+    // Run scan with all-no_change model -> zero auto-deletes on rules
+    const { runCognitionScan } = await import('../../../../src/main/features/cognition/scan/service');
+    const model = vi.fn(async () => JSON.stringify({ decision: 'no_change', reason: '暂不自动删减规则。', evidence: [] }));
+    const receipt = await runCognitionScan(UID, 'manual', {
+      now: new Date('2026-12-14T02:00:00.000Z'),
+      runModel: model,
+      maxSemanticAssets: 2,
+      maxSemanticCreates: 0,
+    });
+    expect(receipt.proposals.filter((p) => p.action === 'archive_delete' && p.target?.id?.includes('oversized-ont'))).toHaveLength(0);
+    expect(readOntologyMd(UID, 'oversized-ont')?.parsed.rules).toHaveLength(ONTOLOGY_MD_SOFT_MAX_RULES + 2);
+  });
+
+  it('wires localIntentRouter in runCognitionScan -> selectSemanticCreateOrders -> rankCreateOrdersByInfoGain to suppress one-off chatter and prioritize recurring corrections', async () => {
+    const { userLocalConfigDir } = await import('../../../../src/main/paths');
+    const localCfg = userLocalConfigDir(UID);
+    fs.mkdirSync(localCfg, { recursive: true });
+    fs.writeFileSync(
+      path.join(localCfg, 'p3-feature-flags.json'),
+      JSON.stringify({ flags: { localIntentRouter: true } }),
+      'utf8',
+    );
+
+    const { createOntologyMd } = await import('../../../../src/main/features/cognition/ontology-md/store');
+    await createOntologyMd(UID, {
+      id: 'personal',
+      title: '扫描过滤验证',
+      scope: 'personal',
+      access: 'task',
+    });
+
+    const { conversationLayout } = await import('../../../../src/main/util/project-layout');
+    const { readJson, writeJson, appendJsonlAtomic } = await import('../../../../src/main/storage');
+    const convs = [
+      { id: 'gconv-transient-1', title: '临时查询', ts: '2026-11-12T00:01:00.000Z', msg: '就这一次，帮我查一下今天北京天气' },
+      { id: 'gconv-recur-a', title: '纠偏会话A', ts: '2026-11-12T00:02:00.000Z', msg: '以后版本周报统一用 Markdown 表格并标明风险负责人' },
+      { id: 'gconv-recur-b', title: '纠偏会话B', ts: '2026-11-12T00:03:00.000Z', msg: '记住不要再写纯文本，版本周报必须用 Markdown 表格并标明风险负责人' },
+    ];
+    for (const c of convs) {
+      const layout = conversationLayout(UID, c.id, null);
+      const conversation = {
+        ownerId: UID,
+        conversation_id: c.id,
+        title: c.title,
+        kind: 'normal',
+        agent_id: '',
+        skill_id: '',
+        session_id: `gconv-${c.id}`,
+        created_at: c.ts,
+        updated_at: c.ts,
+      };
+      const existing = await readJson<unknown[]>(layout.indexFile);
+      await writeJson(layout.indexFile, [...(Array.isArray(existing) ? existing : []), conversation]);
+      await writeJson(layout.metaFile, conversation);
+      await appendJsonlAtomic(layout.messageFile, {
+        id: `msg-${c.id}`,
+        ts: c.ts,
+        from: 'user',
+        to: ['commander'],
+        text: c.msg,
+      });
+    }
+
+    const { runCognitionScan } = await import('../../../../src/main/features/cognition/scan/service');
+    const scannedCids: string[] = [];
+    const model = vi.fn(async ({ message }: { systemPrompt: string; message: string }) => {
+      const payload = JSON.parse(message) as { conversation?: { id?: string } };
+      if (payload.conversation?.id) scannedCids.push(payload.conversation.id);
+      return JSON.stringify({ decision: 'no_change', reason: '记录扫描顺序', evidence: [] });
+    });
+
+    await runCognitionScan(UID, 'manual', {
+      now: new Date('2026-11-12T01:00:00.000Z'),
+      runModel: model,
+      maxSemanticAssets: 0,
+      maxSemanticCreates: 1,
+    });
+
+    expect(scannedCids).toHaveLength(1);
+    expect(scannedCids[0]).not.toBe('gconv-transient-1');
+    expect(['gconv-recur-a', 'gconv-recur-b']).toContain(scannedCids[0]);
   });
 });

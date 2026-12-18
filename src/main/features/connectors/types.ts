@@ -2,14 +2,10 @@
  * Connector types (MCP-based).
  *
  * A connector instance = one configured MCP server connection. Same service can have multiple
- * instances (gmail-personal + gmail-work) with distinct ids.
- *
- * Connector tools are **not** flattened into the model's `tools[]`: since 2026-05 the model
- * reaches them through the `list_connector_tools` / `call_connector_tool` umbrella meta-tools
- * (`model/core-agent/connector-meta-tools.ts`), and `tools-adapter.ts::resolveVisibleConnectors`
- * decides which instances those meta-tools may surface. The per-instance tool schema cache lives
- * on the instance so `list_connector_tools` can answer without waiting on a live server
- * (cold-start instances surface a stale cache; reconcile happens on first successful reconnect).
+ * instances (gmail-personal + gmail-work) with distinct ids. Tool calls flow through the MCP
+ * client manager (`manager.ts`); the tool schema cache lives on the instance so the LLM tools[]
+ * array can be assembled without waiting on a live server (cold-start instances surface a stale
+ * cache; reconcile happens on first successful reconnect).
  */
 
 export type Transport =
@@ -34,8 +30,7 @@ export interface StreamableHttpTransport {
 }
 
 export interface ToolSchema {
-  /** Tool name exactly as the MCP server reported it, and exactly what
-   *  `call_connector_tool` takes back as `tool_name`. Never prefixed with the instance id. */
+  /** Tool name as reported by the MCP server (unprefixed). */
   name: string;
   description: string;
   input_schema: Record<string, unknown>;
@@ -118,10 +113,8 @@ export interface ConnectorAuthError {
 }
 
 export interface ConnectorInstance {
-  /** Stable id chosen by the user at install time (e.g. "github-personal"). This is the
-   *  `connector_id` the model passes to `list_connector_tools` / `call_connector_tool` — it is
-   *  **not** a tool-name prefix; connector tools never enter the model's `tools[]` (see the file
-   *  header). */
+  /** Stable id chosen by the user at install time (e.g. "github-personal"). Becomes the prefix on
+   *  every tool name emitted into the AgentRunner tool list: `<id>__<tool_name>`. */
   id: string;
   display_name: string;
   /** Where the instance came from. Missing/undefined = 'catalog' (pre-existing rows).
@@ -131,11 +124,10 @@ export interface ConnectorInstance {
    *  docs/plans/open-ecosystem-architecture.md §C. */
   origin?: 'catalog' | 'custom';
   transport: Transport;
-  /** Which of this connector's advertised tools the model may see. `null` = all reported tools;
-   *  `string[]` = whitelist of tool names. Applied in `resolveVisibleConnectors`. */
+  /** Tool subset to expose. `null` = all reported tools; `string[]` = whitelist of tool names. */
   enabled_subtools: string[] | null;
-  /** Last-known tool schemas, served to the model by `list_connector_tools` without waiting for a
-   *  live reconnect. Refreshed on every successful `list_tools` call. */
+  /** Last-known tool schemas; used to assemble the LLM tools[] array without waiting for live
+   *  reconnect. Refreshed on every successful `list_tools` call. */
   tools_cache: ToolSchema[];
   tools_cached_at: number;
   status: ConnectorStatus;

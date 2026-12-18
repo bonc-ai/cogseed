@@ -983,6 +983,7 @@ function inlineFormat(text) {
 // :::chart-bar directives, etc). Call sites use `renderMarkdown(str)` without
 // caring about the level of support.
 const renderMarkdown = renderMarkdownFull;
+if (typeof window !== 'undefined') window.renderMarkdown = renderMarkdown;
 
 // Route supported external link clicks through main's strict validator +
 // shell.openExternal so they always land in the system handler regardless of
@@ -1029,19 +1030,6 @@ function nowIsoLocal() {
   const pad = (n) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
-
-/** Compose a sidebar title from arbitrary user-message text. Mirrors
- *  backend `chats.ts::autoTitle` so the optimistic renderer-side title
- *  and the backend-persisted title agree — without this match the new
- *  conv first paints the optimistic value, then `loadConversations`
- *  refreshes with backend's value and the sidebar entry visibly flips.
- *  Empty input returns '' so the caller can fall back to its own
- *  placeholder (`t('chat.new_conv_title')` for the conv list). */
-// `_autoTitle` + its regex constants live in `modules/auto-title.js` so the
-// regex set has a single renderer-side home and a clean target for the
-// `test/renderer/auto-title-parity.test.ts` parity check against
-// `src/main/util/auto-title.ts`. The new file is loaded before consumers
-// via `<script src="./modules/auto-title.js">` in index.html.
 
 function formatTime(iso) {
   if (!iso) return '-';

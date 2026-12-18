@@ -104,6 +104,33 @@ describe('用户 @ 钉住的资产：回显与撤销（US-601 AC2/AC3 的 IPC �
     expect(await projection.listContextProjections(UID, { conversationId: 'conv-pin-list', status: 'confirmed' })).toEqual([]);
   });
 
+  it('按实际固定的会话筛选后再限量，其他会话的证据引用不能占位或泄露', async () => {
+    const users = await import('../../../../src/main/features/users');
+    users.activateUser(UID);
+    const assets = await import('../../../../src/main/features/recall/asset-service');
+    const projection = await import('../../../../src/main/features/recall/context-projection');
+    const { writeRecallJsonRecord } = await import('../../../../src/main/features/recall/store');
+    const asset = await seedActiveAsset(assets, 'aa-pin-owner', '检查固定资料的会话归属。');
+    const conversationId = 'conv-' + asset.id;
+    const pin = await projection.previewContextProjection(UID, {
+      ...attachInput(asset.id, 'user-attach-owner'), conversationId,
+    });
+    const sourceRefs = [{ kind: 'conversation', id: conversationId, taxonomyVersion: 2, subtype: 'session' }];
+    for (let i = 0; i < 21; i++) {
+      const id = 'projection-elsewhere-' + i;
+      await writeRecallJsonRecord(UID, 'projections', id, {
+        ...pin, id, sourceRefs, conversationId: 'other-conversation',
+        createdAt: new Date(Date.parse(pin.createdAt) + i + 1).toISOString(),
+      });
+    }
+    const related = await projection.listContextProjections(UID, { conversationId, status: 'confirmed' });
+    expect(related).toHaveLength(20);
+    expect(related.every(row => row.conversationId === 'other-conversation')).toBe(true);
+    expect(await projection.listUserPinnedAssets(UID, conversationId)).toEqual([
+      { projectionId: pin.id, assetId: asset.id, title: asset.title, version: '1' },
+    ]);
+  });
+
   it('模型自选投影不进用户引用条（两条授权线互不串台）', async () => {
     const users = await import('../../../../src/main/features/users');
     users.activateUser(UID);

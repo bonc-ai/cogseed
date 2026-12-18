@@ -250,32 +250,23 @@ describe('agent picker space refs (@ 空间化改造)', () => {
     expect(html.replace(/<[^>]+>/g, ' ')).not.toContain('as-2');
   });
 
-  it('loads space assets and plain-session assets through the unified cognition list', async () => {
-    const loaded = loadAgentPicker();
-    const { context } = loaded;
-    const calls: Array<{ channel: string; payload: any }> = [];
-    context.window.cogseed.invoke = async (channel: string, payload: any) => {
+  it('sends the selected space to cognition and keeps a plain request unscoped', async () => {
+    const { context } = loadAgentPicker();
+    const calls: unknown[] = [];
+    context.window.cogseed.invoke = async (channel: string, payload: unknown) => {
       calls.push({ channel, payload });
-      // 空间隔离废止（2026-09-25 US-601）后两类会话共用 cognition.assets.list，
-      // 空间会话只是多带一个 spaceId。
-      if (channel === 'cognition.assets.list') {
-        return {
-          assets: [
-            { id: 'as-1', title: '配色规范', type: 'rule', status: 'active', activeVersion: '2' },
-            { id: 'as-9', title: '已清除的旧规范', type: 'rule', status: 'purged', version: '1' },
-          ],
-        };
-      }
-      return {};
+      return { assets: [
+        { id: 'as-1', title: '配色规范', type: 'rule', status: 'active', activeVersion: '2' },
+        ...['archived', 'deleted', 'purged'].map(status => ({ id: status, title: status, status })),
+      ] };
     };
-
     const spaceRows = await context._loadAssetPickerRows('spc-a');
-    expect(calls.some((c) => c.channel === 'cognition.assets.list' && c.payload.spaceId === 'spc-a')).toBe(true);
+    expect(calls).toEqual([{ channel: 'cognition.assets.list', payload: { spaceId: 'spc-a' } }]);
     expect(spaceRows).toEqual([{ asset_id: 'as-1', title: '配色规范', asset_type: 'rule', status: 'active', version: '2' }]);
 
     calls.length = 0;
     const plainRows = await context._loadAssetPickerRows('');
-    expect(calls.some((c) => c.channel === 'cognition.assets.list' && c.payload.spaceId === undefined)).toBe(true);
+    expect(calls).toEqual([{ channel: 'cognition.assets.list', payload: {} }]);
     // 归档/已删/已清除的不进选择器（根本无法引用）；暂停/撤回保留，选中时才拦并说明规则。
     expect(plainRows).toEqual([{ asset_id: 'as-1', title: '配色规范', asset_type: 'rule', status: 'active', version: '2' }]);
   });

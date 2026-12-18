@@ -11,9 +11,10 @@
  * 这里用真进程锁行为差异：终止信号到达后，装护栏的进程是 **SIGKILL**（无析构、
  * 无 crash report），不装的是 Node 默认的 SIGTERM 退出。
  */
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { tmpdir } from 'node:os';
 import { describe, expect, it } from 'vitest';
 
 const REPO = process.cwd();
@@ -102,8 +103,26 @@ describe('child signal guard — runner 接线', () => {
   it('injects the guard for the vitest process and for every forked worker', () => {
     expect(runner).toMatch(/const signalGuard = resolve\(here, 'test-env', 'child-signal-guard\.cjs'\)/);
     // NODE_OPTIONS 让 worker 继承；主进程自身同样先加载。
-    expect(runner).toMatch(/--require=\$\{signalGuard\}/);
+    expect(runner).toMatch(/--require="\$\{optionPath\(signalGuard\)\}"/);
     expect(runner).toMatch(/'--require', signalGuard, vitestBin/);
+  });
+
+  it('loads the inherited guard from a checkout path with spaces', () => {
+    const dir = fs.mkdtempSync(path.join(tmpdir(), 'BOT checkout '));
+    try {
+      const copy = path.join(dir, path.basename(GUARD));
+      fs.copyFileSync(GUARD, copy);
+      const option = runner.match(/--require="\$\{optionPath\(signalGuard\)\}"/)?.[0];
+      expect(option).toBeDefined();
+      const result = spawnSync(NODE, ['-e', "process.stdout.write(String(process.listenerCount('SIGTERM')))"], {
+        env: { ...process.env, NODE_OPTIONS: option!.replace('${optionPath(signalGuard)}', () => copy.replace(/\\/g, '/')), COGSEED_TEST_SIGNAL_GUARD: '1' },
+        encoding: 'utf8', timeout: 5000,
+      });
+      expect(result.status, result.stderr).toBe(0);
+      expect(Number(result.stdout)).toBeGreaterThan(0);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('escalates to SIGKILL without stealing other listeners, and stays opt-outable', () => {

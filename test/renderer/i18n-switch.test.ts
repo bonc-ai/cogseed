@@ -336,24 +336,6 @@ describe('dynamic language refresh', () => {
       .toContain("window.addEventListener('i18n-change', _refreshEmptyStateGreeting);");
   });
 
-  it('localizes empty-data fallback labels instead of leaking Chinese into English UI', () => {
-    const en = localeTable('renderer', 'en');
-    expect(en['onboarding.agent.other']).toBe('Other Agent');
-    expect(en['chat.conv_space_mark']).toBe('S');
-    expect(en['ws.space_mark']).toBe('S');
-    expect(en['ws.template_mark']).toBe('T');
-    expect(en['ws.scene_mark']).toBe('S');
-    expect(onboardingSource).toContain("_csT('onboarding.agent.other', '其他 Agent')");
-    expect(conversationSource).toContain("t('chat.conv_space_mark')");
-    expect(workspaceSource).toContain("_icon(_spaceIconName(s.space_type), 'ui-icon')");
-    expect(workspaceSource).not.toContain("_t('ws.space_mark', '空')");
-    expect(stateSource).toContain("t('common.unknown_error')");
-    // 认知域空态文案的取词点随 skills.js 瘦身迁至 cognition-assets（T()，
-    // 2026-09-14）。asset_no_proofs 的调用点随"用过几次"行删除（2026-09-17
-    // 详细信息按版本下沉），改断言仍在用的空态 key。
-    expect(cognitionAssetsSource).toContain("T('cognition.asset_scope_unset', '还没设置')");
-  });
-
   it('repaints Continue Work without repeating source/session reads or import work', () => {
     const calls: Array<[string, unknown?]> = [];
     const state = { backdrop: { isConnected: true }, done: false, step: 2, busy: false };

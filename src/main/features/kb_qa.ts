@@ -65,6 +65,8 @@ export interface KbEvidenceRef {
   score: number;
   /** 共享库（scope='space'）引用跳转原文所需；个人库留空。 */
   spaceId?: string;
+  /** Index version at retrieval, before the model streams. */
+  version?: { bytes: number; mtime: number };
 }
 
 /** 跨库引导：当前个人库目录没找到，但另一个个人库目录有对应内容。 */
@@ -81,6 +83,9 @@ export interface KbAskEvent {
   text?: string;
   /** 证据包：final 时携带，渲染层据此绘制引用 chip（点击回跳原文）。 */
   evidence?: KbEvidenceRef[];
+  evidenceKind?: 'cited' | 'retrieved' | 'overview';
+  /** UTF-16 offsets into the unmodified final text, end exclusive. */
+  citations?: Array<{ start: number; end: number; evidenceIndex: number }>;
   noMaterial?: boolean;
   reason?: 'no_material' | 'low_confidence';
   /** 明确“未找到/无相关”结论：渲染层据此把回答按浅灰提示块展示。 */
@@ -91,7 +96,7 @@ export interface KbAskEvent {
   sysNote?: string | null;
 }
 
-const KB_SYSTEM_PROMPT = `你是知识库问答助手。只依据提供的 ask_materials 证据回答；每条结论都标注引用 \`path#chunk N\`；资料里没有的内容明确归入「资料未说明」，不编造、不联网。
+const KB_SYSTEM_PROMPT = `你是知识库问答助手。只依据提供的 ask_materials 证据回答；每条结论都用反引号标注引用 \`path#chunk N\`，逐字保留证据中的完整路径和片段编号；资料里没有的内容明确归入「资料未说明」，不编造、不联网。
 
 回答结构请遵循：
 1. 开头先用一句话直接给出结论或一句话概括（如问“X 是什么”，第一句就给定义与定位，不要埋在大段中间）。
@@ -179,7 +184,7 @@ export function isLibraryScopeQuestion(question: string): boolean {
   return LIBRARY_SCOPE_RE.test(q) && (LIBRARY_META_CUE_RE.test(q) || LIBRARY_SOFT_CUE_RE.test(q));
 }
 
-function toEvidenceRefs(hits: MaterialHit[]): KbEvidenceRef[] {
+function toEvidenceRefs(hits: MaterialHit[], spaceId?: string | null): KbEvidenceRef[] {
   return hits.map((h) => ({
     source: h.source,
     scope: h.scope,
@@ -187,6 +192,7 @@ function toEvidenceRefs(hits: MaterialHit[]): KbEvidenceRef[] {
     chunkIdx: h.chunkIdx,
     snippet: h.snippet,
     score: h.score,
+    ...(h.scope === 'space' && spaceId ? { spaceId } : {}),
   }));
 }
 
@@ -205,12 +211,63 @@ export function diversifyHits(hits: MaterialHit[], cap: number, limit?: number):
   return out;
 }
 
-/** 回答文本是否真正引用了该证据锚点。优先全路径精确匹配；再容忍只用文件名 + `#chunk N`。 */
-export function isAnchorCited(answer: string, r: { path: string; chunkIdx: number }): boolean {
-  const exact = `${r.path}#chunk ${r.chunkIdx}`;
-  if (answer.includes(exact)) return true;
-  const base = r.path.slice(r.path.lastIndexOf('/') + 1);
-  return base !== r.path && answer.includes(`${base}#chunk ${r.chunkIdx}`);
+/** Match complete anchors against this turn's evidence, never model-supplied paths.
+ * A basename is an alias only if it identifies a single document, even when
+ * two documents have different chunk numbers. Keep occurrences separate from
+ * distinct evidence so repeated inline links can share one excerpt.
+ */
+function verifyCitations(answer: string, evidence: KbEvidenceRef[], paths: Iterable<string>) {
+  // Index known names once. A longer path can disqualify a suffix even
+  // when it did not enter this turn's evidence. Only evidence grants links.
+  const known = new Set(paths);
+  const lengths = new Set<number>();
+  const byName = new Map<string, string | null>();
+  for (const file of known) {
+    const name = path.posix.basename(file);
+    lengths.add(file.length);
+    lengths.add(name.length);
+    if (!byName.has(name)) byName.set(name, file);
+    else if (byName.get(name) !== file) byName.set(name, null);
+  }
+  const longestFirst = [...lengths].sort((a, b) => b - a);
+
+  const cited: KbEvidenceRef[] = [];
+  const citations: NonNullable<KbAskEvent['citations']> = [];
+  // Explicit delimiters exclude path suffixes, larger numbers, decimals and units.
+  const chunk = /#chunk[ \t]+(0|[1-9]\d*)(?=$|[\s|，。；：！？、,;:!?）】》」』”’"'\x60)\]*]|\.(?![\p{L}\p{N}]))/gu;
+  // A code span quotes one full path. A space inside it cannot start a new path.
+  const quoted = answer.matchAll(/`([^`\n]+)`/g);
+  let span = quoted.next().value;
+  for (const match of answer.matchAll(chunk)) {
+    while (span && span.index + span[0].length <= match.index) span = quoted.next().value;
+    const end = match.index + match[0].length;
+    // Resolve the longest document name before checking its chunk. A wrong
+    // number must not redirect a spaced filename to a shorter suffix.
+    let file: string | null | undefined;
+    let start = 0;
+    for (const length of longestFirst) {
+      start = match.index - length;
+      if (start < 0 || (start > 0 && !/[\s|，。；：！？、,;!?（【《「『“‘"'\x60(\[*]/.test(answer[start - 1]))) continue;
+      if (span && span.index < match.index && (start !== span.index + 1 || end !== span.index + span[0].length - 1)) continue;
+      const alias = answer.slice(start, match.index);
+      if (byName.has(alias)) {
+        file = byName.get(alias);
+        break;
+      }
+      if (known.has(alias)) {
+        file = alias;
+        break;
+      }
+    }
+    if (!file) continue;
+    const ref = evidence.find(item => item.path === file && item.chunkIdx === Number(match[1]));
+    if (!ref) continue;
+    if (start < (citations.at(-1)?.end ?? 0)) continue;
+    let evidenceIndex = cited.indexOf(ref);
+    if (evidenceIndex < 0) evidenceIndex = cited.push(ref) - 1;
+    citations.push({ start, end, evidenceIndex });
+  }
+  return { evidence: cited, citations };
 }
 
 /** 回答是否为明确的“未找到相关内容”声明。此时不挂引用 chips（没有支撑证据可展示）。 */
@@ -263,11 +320,12 @@ export function findReadyByBasenameInSpace(
   uid: string,
   spaceId: string,
   base: string,
+  dir: string | null = null,
 ): string[] {
   const want = base.toLowerCase();
   return spaceLibrary
     .listFiles(uid, spaceId)
-    .filter((f) => f.status === 'ready')
+    .filter((f) => f.status === 'ready' && isWithinScope(f.rel_path, dir))
     .filter((f) => f.rel_path.slice(f.rel_path.lastIndexOf('/') + 1).toLowerCase() === want)
     .map((f) => f.rel_path);
 }
@@ -421,7 +479,7 @@ export async function* kbAskStream(
         },
       });
       const docs = Array.isArray(overview.docs) ? overview.docs : [];
-      const scope = dirScope ? `「${dirScope}」` : '个人知识库';
+      const scope = input.spaceId ? '当前空间知识库' : dirScope ? `「${dirScope}」` : '个人知识库';
       let text: string;
       if (docs.length) {
         const rows = docs.slice(0, 10).map((d, i) => {
@@ -448,7 +506,7 @@ export async function* kbAskStream(
           ...(input.spaceId ? { spaceId: String(input.spaceId) } : {}),
         }));
       // 状态行与正文分离：渲染层以浅灰小字置于回答顶部（sysNote 随事件回传，见调用点 yield）
-      return { type: 'final', text, evidence, sysNote: '已读取知识库信息' };
+      return { type: 'final', text, evidence, evidenceKind: 'overview', sysNote: '已读取知识库信息' };
     } catch (err) {
       log.warn('library-overview summary failed; falling back to normal retrieval', {
         user_id: maskId(userId),
@@ -478,11 +536,12 @@ export async function* kbAskStream(
   }
 
   // 按文件名提问且该文件在当前范围存在：置顶命中，避免检索不到文件本身。
-  const hadEvidenceBeforePin = res.hasEvidence;  const fname = detectTargetFilename(question);
+  const hadEvidenceBeforePin = res.hasEvidence;
+  const fname = detectTargetFilename(question);
   const pinned: MaterialHit[] = fname
     ? (input.spaceId
       // 空间问答：只允许当前空间内的同名文件置顶，绝不混入其他知识库
-      ? findReadyByBasenameInSpace(userId, input.spaceId, fname)
+      ? findReadyByBasenameInSpace(userId, input.spaceId, fname, dir)
           .slice(0, DIVERSIFY_PER_FILE)
           .flatMap((p) => pinnedSpaceHitsForFile(userId, input.spaceId!, p))
       : findReadyByBasename(userId, fname, dir).slice(0, DIVERSIFY_PER_FILE).flatMap((p) => pinnedHitsForFile(userId, p)))
@@ -500,12 +559,19 @@ export async function* kbAskStream(
   const merged: MaterialHit[] = [];
   const seenKeys = new Set<string>();
   for (const h of [...pinned, ...(res.hits || [])]) {
+    if (h.source !== 'library' || h.scope !== (input.spaceId ? 'space' : 'global') ||
+        !isWithinScope(h.path, dir) || /[\\:\0]/.test(h.path) ||
+        h.path.split('/').some(part => !part || part === '.' || part === '..') ||
+        !Number.isSafeInteger(h.chunkIdx) || h.chunkIdx < 0) continue;
     const key = `${h.scope}\u0000${h.path}\u0000${h.chunkIdx}`;
     if (seenKeys.has(key)) continue;
     seenKeys.add(key);
     merged.push(h);
   }
 
+  if (res.hasEvidence && !merged.length) {
+    res = { ...res, hasEvidence: false, reason: 'no_material', hits: [] };
+  }
   if (!res.hasEvidence) {
     // 库级兜底①：检索空手而归、而问题在问"整个库"时，改用全库概览。
     // 单点检索结构上答不出库级问题，直接回"未找到"属于答非所问。
@@ -551,7 +617,15 @@ export async function* kbAskStream(
     hits: chosen.map((h) => `${h.path}#chunk ${h.chunkIdx}@${h.score.toFixed(4)}`),
   });
 
-  const evidence = toEvidenceRefs(chosen);
+  const evidence = toEvidenceRefs(chosen, input.spaceId);
+  const files = (input.spaceId ? spaceLibrary.listFiles(userId, input.spaceId) : kbVector.listFiles(userId))
+    .filter(file => isWithinScope(file.rel_path, dir));
+  const versions = new Map(files.filter(file => file.status === 'ready')
+    .map(file => [file.rel_path, { bytes: file.bytes, mtime: file.mtime }]));
+  for (const ref of evidence) {
+    const version = versions.get(ref.path);
+    if (version) ref.version = version;
+  }
   const systemPrompt = `${KB_SYSTEM_PROMPT}\n\n${formatEvidence({ ...res, hits: chosen })}${await formatAttachments(userId, input.attachPaths)}${formatHistory(input.history)}`;
   let answer = '';
   try {
@@ -580,11 +654,14 @@ export async function* kbAskStream(
     return;
   }
 
-  // 引用口径：只把回答文本里真实出现的锚点当作“引用”；回答明确“未找到”时不挂
-  // chips（可附跨库 suggestion）；只有模型确实作答却没标任何锚点时才回退本次证据。
-  const cited = evidence.filter((r) => isAnchorCited(answer, r));
-  if (cited.length) {
-    yield { type: 'final', text: answer, evidence: cited };
+  const verified = verifyCitations(answer, evidence, [...files.map(file => file.rel_path), ...merged.map(hit => hit.path)]);
+  if (verified.citations.length) {
+    yield { type: 'final', text: answer, evidenceKind: 'cited', ...verified };
+    return;
+  }
+  // Invalid anchors must never turn into links to other retrieved files.
+  if (/#\s*chunk/i.test(answer)) {
+    yield { type: 'final', text: answer, evidence: [], citations: [] };
     return;
   }
   if (isNotFoundAnswer(answer)) {
@@ -613,18 +690,12 @@ export async function* kbAskStream(
     yield { type: 'final', text: answer, evidence: [], notFound: true, suggestion };
     return;
   }
-  log.warn('kb answer carries no path#chunk anchors; falling back to retrieval evidence', {
-    user_id: maskId(userId),
-    dir,
-    query: question.slice(0, 80),
-  });
-  yield { type: 'final', text: answer, evidence };
+  yield { type: 'final', text: answer, evidenceKind: 'retrieved', evidence, citations: [] };
 }
 
 export const _internals = {
   toEvidenceRefs,
   diversifyHits,
-  isAnchorCited,
   isNotFoundAnswer,
   detectTargetFilename,
   findReadyByBasename,

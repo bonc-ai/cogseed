@@ -12,6 +12,8 @@ it('persists control-plane state only inside the CogSeed coordination domain', a
   const context: any = { version: 1, id: 'ctx-1', cid: scope.scopeId, run_id: 'run-1', objective: 'x', phase: 'x', revision: 1, constraints: [], facts: [], decisions: [], open_questions: [], risks: [], artifacts: [], agent_outputs: {}, gates: [], proposals: [], conflicts: [], updated_at: 't' };
   await store.withLock(scope, async () => { await store.writeRun(scope, run); await store.writeContext(scope, context); await store.appendEvent(scope, { version: 1, id: 'e1', cid: scope.scopeId, run_id: 'run-1', type: 'workflow_created', created_at: 't' }); });
   await expect(store.readRun(scope, 'run-1')).resolves.toMatchObject({ id: 'run-1' }); await expect(store.readEvents(scope)).resolves.toHaveLength(1);
+  expect(() => store.readRun({ ...scope, domain: 'group_chat' }, run.id)).toThrow(/cogseed domain/);
+  expect(await store.readRun({ ...scope, ownerId: 'another-user' }, run.id)).toBeNull();
   expect(fs.existsSync(paths.cogseedAgentCoordinationsDir(UID))).toBe(true);
   expect(fs.existsSync(paths.groupChatDir(UID, scope.scopeId))).toBe(false);
 });

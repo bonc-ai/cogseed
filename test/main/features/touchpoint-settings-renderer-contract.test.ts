@@ -69,7 +69,7 @@ describe('touchpoint settings renderer contract', () => {
     const ipc = fs.readFileSync(path.resolve(process.cwd(), 'src/main/ipc/personal-context.ts'), 'utf8');
     expect(ipc).toContain("'personal_context.setup_guide'");
     expect(ipc).toContain("'personal_context.setup_guide.confirm'");
-    const manager = fs.readFileSync(path.resolve(process.cwd(), 'src/main/features/personal_context/manager.ts'), 'utf8');
+    const manager = fs.readFileSync(path.resolve(process.cwd(), 'src/main/features/personal_context/management.ts'), 'utf8');
     expect(manager).toContain('export async function getSetupGuide(uid: string, instanceId?: string)');
     expect(manager).toContain('export async function confirmRedirectConfigured(uid: string)');
   });

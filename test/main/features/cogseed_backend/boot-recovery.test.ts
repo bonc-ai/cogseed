@@ -11,11 +11,14 @@ const USER = 'cogseed-boot-recovery-user';
 let tmpDir: string;
 let previousWorkspaceRoot: string | undefined;
 
-beforeEach(() => {
+beforeEach(async () => {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cogseed-boot-recovery-'));
   previousWorkspaceRoot = process.env.COGSEED_WORKSPACE_ROOT;
   process.env.COGSEED_WORKSPACE_ROOT = tmpDir;
   vi.resetModules();
+  // Match the real boot order: activate the account before any user-scoped
+  // recovery/projection work. The synthetic account is the first-boot user.
+  (await import('../../../../src/main/features/users')).initActiveUser({ defaultLocalId: USER });
 });
 
 afterEach(async () => {

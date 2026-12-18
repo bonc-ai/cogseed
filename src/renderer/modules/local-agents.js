@@ -22,10 +22,10 @@ const _localAgentsLog = createLogger('local-agents');
 
 // Product-supported external Agent presets. Keep this list intentionally
 // narrower than the low-level local CLI registry: OpenCode may be runnable by
-// internal/dev surfaces, but the External tab is a stable seven-Agent product
+// internal/dev surfaces, but the External tab is a stable five-Agent product
 // contract whose entries auto-configure a managed P3394 gateway on confirm.
 // Product-supported external Agent presets. This is the stable external-agent
-// product contract (renderer status test locks these eight); the gateway preset
+// product contract (renderer status test locks these six); the gateway preset
 // inventory is intentionally a superset (gemini/aider templates remain usable
 // via the gateway but are not exposed as first-class External-tab entries yet).
 const EXTERNAL_DEFAULT_CLI_TYPES = Object.freeze([
@@ -35,8 +35,6 @@ const EXTERNAL_DEFAULT_CLI_TYPES = Object.freeze([
   'opencode',
   'hermes',
   'workbuddy',
-  'dsh',
-  'zcode',
 ]);
 
 // Single source of truth for default name + description per CLI type.
@@ -78,27 +76,6 @@ const CLI_DEFAULTS = {
     description_zh: '代码研发智能体——通过 P3394 协议接入本机 WorkBuddy（CodeBuddy CLI），在本地项目里端到端做软件开发：实现新功能、修复 bug、跨多文件重构、写测试、调试；适合"实现一下这个功能"、"把这个 bug 修了"、"重构这个模块"、"给这段代码加测试"；触发词：写代码、开发、实现、修 bug、重构、加功能、写测试、改代码、调试',
     description_en: "Coding agent connected to the local WorkBuddy CodeBuddy CLI through P3394 — builds features, fixes bugs, refactors across files, writes tests, and debugs in your local project; For: 'implement this feature', 'fix this bug', 'refactor this module', 'add tests for this code'; Triggers: code, develop, implement, fix bug, refactor, add feature, write tests, edit code, debug",
     isCoding: true,
-  },
-  dsh: {
-    name: 'DeepSeek Harness',
-    description_zh: '代码研发智能体——通过 P3394 协议接入本机 DeepSeek Harness（dsh 无头模式），在本地项目里端到端做软件开发：实现新功能、修复 bug、跨多文件重构、写测试、调试，也能读懂现有代码库；适合"实现一下这个功能"、"把这个 bug 修了"、"重构这个模块"、"给这段代码加测试"；触发词：写代码、开发、实现、修 bug、重构、加功能、写测试、改代码、调试',
-    description_en: "Coding agent connected to the local DeepSeek Harness (dsh headless) through P3394 — builds features, fixes bugs, refactors across files, writes tests, debugs, and reads an existing codebase in your local project; For: 'implement this feature', 'fix this bug', 'refactor this module', 'add tests for this code'; Triggers: code, develop, implement, fix bug, refactor, add feature, write tests, edit code, debug",
-    // Not a `cliIsCodingAgent` (main-side CODING_CLIS = claude/codex/workbuddy):
-    // `dsh headless` is one task per process with no session binding to a
-    // project directory, so the project-dir input/switch surface would have
-    // nothing to bind. Runs in the conversation workspace like opencode/hermes.
-    isCoding: false,
-  },
-  zcode: {
-    name: 'ZCode',
-    description_zh: '代码研发智能体——通过 P3394 协议接入本机 ZCode（无头模式），在本地项目里端到端做软件开发：实现新功能、修复 bug、跨多文件重构、写测试、调试，也能读懂现有代码库；适合"实现一下这个功能"、"把这个 bug 修了"、"重构这个模块"、"给这段代码加测试"；触发词：写代码、开发、实现、修 bug、重构、加功能、写测试、改代码、调试',
-    description_en: "Coding agent connected to the local ZCode CLI (headless) through P3394 — builds features, fixes bugs, refactors across files, writes tests, debugs, and reads an existing codebase in your local project; For: 'implement this feature', 'fix this bug', 'refactor this module', 'add tests for this code'; Triggers: code, develop, implement, fix bug, refactor, add feature, write tests, edit code, debug",
-    // Not a `cliIsCodingAgent` (main-side CODING_CLIS = claude/codex/workbuddy):
-    // the project-dir binding surface is gated to CLIs verified through the
-    // agent-creation UI flow. zcode sessions do bind per cwd, but that path
-    // is unverified here — v1 runs in the conversation workspace like
-    // dsh/opencode/hermes.
-    isCoding: false,
   },
 };
 
@@ -251,6 +228,7 @@ let _extCliOnChange = null;
 let _extCliCards = [];
 
 function _extCliStatusText(card) {
+  if (card.boundNames.length) return t('agent_modal.ext_card_connected');
   if (!card.available) return t('agent_modal.ext_card_missing');
   const bits = [];
   if (card.version) bits.push(`v${String(card.version).replace(/^v/i, '')}`);
@@ -258,6 +236,10 @@ function _extCliStatusText(card) {
   else if (card.boundNames.length) bits.push(t('agent_modal.ext_card_bound', { n: card.boundNames.length }));
   else bits.push(t('agent_modal.ext_card_installed'));
   return bits.join(' · ');
+}
+
+function _externalCliCanSelect(card) {
+  return card.available && !card.boundNames.length;
 }
 
 function _resetExternalPickHint() {
@@ -270,19 +252,23 @@ function _resetExternalPickHint() {
 
 function _renderExternalCliCards(mount) {
   if (!mount) return;
-  // 统一的字母图标（品牌绿底；未检测到的灰底），不用按名字随机配色。
-  const avatar = (card) => `<span class="agent-ext-card__letter">${escapeHtml(Array.from(card.name).slice(0, 2).join(''))}</span>`;
+  // Same official product identity as registered agents; initials are fallback only.
+  const avatar = (card) => renderAvatarHtml(externalAvatarIcon(card.type), '', {
+    size: 36, seed: card.type, letter: card.name,
+  });
   // ARIA radio 组使用 roving tabindex：已选项是唯一 Tab 落点；还没选时用第一个可用项。
-  const focusableType = (_extCliCards.find((card) => card.available && card.type === _extCliValue)
-    || _extCliCards.find((card) => card.available) || {}).type || '';
+  const focusableType = (_extCliCards.find((card) => _externalCliCanSelect(card) && card.type === _extCliValue)
+    || _extCliCards.find(_externalCliCanSelect) || {}).type || '';
   mount.innerHTML = _extCliCards.map((card) => {
-    const selected = card.available && card.type === _extCliValue;
-    const unavailableReason = card.available ? '' : getLocalCliUnavailableHint(card.entry);
+    const selectable = _externalCliCanSelect(card);
+    const selected = selectable && card.type === _extCliValue;
+    const unavailableReason = card.boundNames.length ? t('agents.cli_taken')
+      : card.available ? '' : getLocalCliUnavailableHint(card.entry);
     const titleText = unavailableReason || (card.boundNames.length ? card.boundNames.join(' / ') : '');
     const title = titleText ? ` title="${escapeHtml(titleText)}"` : '';
     const ariaLabel = [card.name, _extCliStatusText(card), unavailableReason].filter(Boolean).join('. ');
-    return `<div class="agent-ext-card${selected ? ' is-selected' : ''}${card.available ? '' : ' is-unavailable'}" role="radio"
-        aria-label="${escapeHtml(ariaLabel)}" aria-checked="${selected ? 'true' : 'false'}"${card.available ? '' : ' aria-disabled="true"'} tabindex="${card.available && card.type === focusableType ? '0' : '-1'}" data-ext-cli="${escapeHtml(card.type)}"${title}>
+    return `<div class="agent-ext-card${selected ? ' is-selected' : ''}${selectable ? '' : ' is-unavailable'}" role="radio"
+        aria-label="${escapeHtml(ariaLabel)}" aria-checked="${selected ? 'true' : 'false'}"${selectable ? '' : ' aria-disabled="true"'} tabindex="${selectable && card.type === focusableType ? '0' : '-1'}" data-ext-cli="${escapeHtml(card.type)}"${title}>
         <span class="agent-ext-card__avatar">${avatar(card)}</span>
         <span class="agent-ext-card__text"><strong>${escapeHtml(card.name)}</strong><span>${escapeHtml(_extCliStatusText(card))}</span></span>
         <span class="agent-ext-card__check" aria-hidden="true">${selected && typeof uiIconHtml === 'function' ? uiIconHtml('check', 'ui-icon') : ''}</span>
@@ -304,6 +290,14 @@ function _renderExternalCliCards(mount) {
     const card = _extCliCards.find((c) => c.type === el.dataset.extCli);
     const hint = document.getElementById('agent-ext-missing-hint');
     if (!card) return;
+    if (card.boundNames.length) {
+      if (hint) {
+        hint.textContent = t('agents.cli_taken');
+        hint.title = hint.textContent;
+        hint.classList.add('is-warning');
+      }
+      return;
+    }
     if (!card.available) {
       // 不静默：告诉用户为什么不能选、该怎么处理（WorkBuddy 无需注册 PATH，见 getLocalCliUnavailableHint）。
       // 原因写进标题行的提示里，不新增一行，弹窗高度不变。
@@ -326,7 +320,7 @@ function _renderExternalCliCards(mount) {
       return;
     }
     if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End'].includes(e.key)) return;
-    const available = _extCliCards.filter((card) => card.available);
+    const available = _extCliCards.filter(_externalCliCanSelect);
     if (!available.length) return;
     e.preventDefault();
     const currentIndex = Math.max(0, available.findIndex((card) => card.type === current.dataset.extCli));
@@ -368,7 +362,7 @@ async function mountExternalCliSelect(onChange) {
     .filter(Boolean)
     .map((entry) => {
       const gw = gateways.find((g) => g && g.cli === entry.type);
-      // 同 CLI 允许多个外接 agent；已绑定只标注不禁用（名字放在 title 里，方便识别）。
+      // One CLI can be connected once; current bindings remain visible, read-only.
       const boundNames = (bound && Array.isArray(bound[entry.type])) ? bound[entry.type] : [];
       return {
         type: entry.type,
@@ -393,6 +387,8 @@ async function mountExternalCliSelect(onChange) {
 function getExternalCliValue() {
   const v = _extCliValue;
   if (!v || v === EXT_CLI_NONE) return null;
+  const card = _extCliCards.find(row => row.type === v);
+  if (!card || !_externalCliCanSelect(card)) return null;
   return v;
 }
 

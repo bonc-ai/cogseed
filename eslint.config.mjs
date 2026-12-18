@@ -12,10 +12,11 @@ export default [
       'output/**',
       'resources/**',
       'src/renderer/vendor/**',
+      'src/renderer-next/dist/**',
     ],
   },
   {
-    files: ['**/*.{js,cjs,mjs,ts}'],
+    files: ['**/*.{js,cjs,mjs,ts,tsx}'],
     linterOptions: {
       // The codebase contains legacy disable directives from an earlier ESLint
       // setup. Keep them from masking the baseline checks while migration is

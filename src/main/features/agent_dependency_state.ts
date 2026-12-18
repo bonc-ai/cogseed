@@ -12,6 +12,7 @@
  * - 依赖本机缺失 → 只给提示，不禁用（用户可重装 Agent 补齐）。
  */
 import * as fs from 'node:fs';
+import type { ReadInputProof } from '../util/read-input-proof';
 import * as path from 'node:path';
 
 import {
@@ -72,19 +73,26 @@ export function withUserDisabledDependencies(
 }
 
 /** 该 Agent 的随包私有 Skill id：安装时解到 `<agent>/skills/<id>/SKILL.md`。 */
-export function privateSkillIds(uid: string, agentId: string): Set<string> {
+export function privateSkillIds(uid: string, agentId: string, proof?: ReadInputProof): Set<string> {
   const out = new Set<string>();
   const dir = userMarketplaceAgentSkillsDir(uid, agentId);
+  proof?.directory(dir);
   let entries: fs.Dirent[];
   try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return out; }
   for (const entry of entries) {
-    if (entry.isDirectory() && fs.existsSync(path.join(dir, entry.name, 'SKILL.md'))) out.add(entry.name);
+    if (entry.isDirectory()) {
+      proof?.file(path.join(dir, entry.name, 'SKILL.md'));
+      if (fs.existsSync(path.join(dir, entry.name, 'SKILL.md'))) out.add(entry.name);
+    }
   }
   return out;
 }
 
-export function localSkillState(uid: string): (skillId: string) => LocalSkillState {
+export function localSkillState(uid: string, proof?: ReadInputProof): (skillId: string) => LocalSkillState {
   return (skillId) => {
+    proof?.file(path.join(userSkillsDir(uid), skillId, 'SKILL.md'));
+    proof?.file(path.join(userMarketplaceSkillDir(uid, skillId), 'SKILL.md'));
+    proof?.file(path.join(userMarketplaceSkillDir(uid, skillId), '_install.json'));
     const present = fs.existsSync(path.join(userSkillsDir(uid), skillId, 'SKILL.md'))
       || fs.existsSync(path.join(userMarketplaceSkillDir(uid, skillId), 'SKILL.md'));
     if (!present) return { present: false, disabled: false };
@@ -98,10 +106,11 @@ export function localSkillState(uid: string): (skillId: string) => LocalSkillSta
  * 客户端内置能力在本机是否具备：在开放清单内、对应系统 Skill 已就位、客户端版本不低于引入版本。
  * 任何一项不满足都算不具备（失败关闭）。
  */
-export function builtinCapabilityAvailable(uid: string, name: string, appVersion: string): boolean {
+export function builtinCapabilityAvailable(uid: string, name: string, appVersion: string, proof?: ReadInputProof): boolean {
   const capability = getBuiltinCapability(name);
   if (!capability) return false;
   if (!satisfiesMinAppVersion(appVersion, capability.introducedIn)) return false;
+  proof?.file(path.join(userSystemSkillDir(uid, name), 'SKILL.md'));
   try { return fs.existsSync(path.join(userSystemSkillDir(uid, name), 'SKILL.md')); } catch { return false; }
 }
 
@@ -111,11 +120,12 @@ export function builtinCapabilityAvailable(uid: string, name: string, appVersion
 export function readAgentDependencyState(
   uid: string, agentId: string, skillList: readonly string[] | undefined, appVersion = '',
   userDisabledSkills?: ReadonlySet<string> | ((ref: string) => string),
+  proof?: ReadInputProof,
 ): AgentDependencyState {
   if (!skillList || skillList.length === 0) return READY;
-  const privateIds = privateSkillIds(uid, agentId);
+  const privateIds = privateSkillIds(uid, agentId, proof);
   const state = dependencyStateFromPlan(planAgentDependencies(
-    skillList, privateIds, localSkillState(uid), (name) => builtinCapabilityAvailable(uid, name, appVersion),
+    skillList, privateIds, localSkillState(uid, proof), (name) => builtinCapabilityAvailable(uid, name, appVersion, proof),
   ));
   if (!userDisabledSkills) return state;
   if (typeof userDisabledSkills === 'function') return withUserDisabledDependencies(state, skillList, privateIds, userDisabledSkills);

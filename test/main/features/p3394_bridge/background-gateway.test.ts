@@ -128,7 +128,7 @@ function writeSilentSlowCliWithExitStamp(): { file: string; stampFile: string } 
   return { file, stampFile };
 }
 
-function writeFakeCli(delayMs: number): string {
+function writeFakeCli(): string {
   const file = path.join(tmpDir, 'fake-cli.cjs');
   fs.writeFileSync(file, [
     "'use strict';",
@@ -159,6 +159,7 @@ async function spawnGateway(opts: {
   promoteOnDeadline?: boolean;
   /** 'sscli' routes through sscli-shim.cjs; default is the oneshot backend. */
   agentMode?: 'oneshot' | 'sscli';
+  ownedBackground?: Array<{job_id:string;gateway_id:string;peer:string;message_id:string;session_id:string;task_id:string}>;
 }): Promise<SpawnedGateway> {
   const port = await freePort();
   const home = opts.home ?? path.join(tmpDir, 'gateway-home');
@@ -182,6 +183,7 @@ async function spawnGateway(opts: {
     P3394_DISABLE_ONESHOT_STREAM: '1',
     P3394_BACKGROUND_JOB_DEADLINE_MS: String(opts.jobDeadlineMs ?? 5000),
     FAKE_DELAY_MS: String(opts.deliverMs ?? 700),
+    ...(opts.ownedBackground ? {P3394_GATEWAY_MANAGED_BACKGROUND:JSON.stringify(opts.ownedBackground)} : {}),
   };
   const child = spawn(process.execPath, [GATEWAY], { env: childEnv, stdio: ['ignore', 'pipe', 'pipe'] });
   children.push(child);
@@ -244,20 +246,20 @@ function readJobFile(home: string): Array<Record<string, unknown>> {
 describe('p3394 gateway › two-phase background relay', () => {
   it('answers phase 1 before completion and pushes phase 2 to the saved reply target', async () => {
     const stub = await startStub();
-    const fakeCli = writeFakeCli(900);
-    const gateway = await spawnGateway({ stub, fakeCli, jobDeadlineMs: 5000 });
+    const fakeCli = writeFakeCli();
+    const gateway = await spawnGateway({ stub, fakeCli, jobDeadlineMs: 5000, deliverMs: 900 });
     const started = Date.now();
     await postEnvelope(gateway.port, taskEnvelope(stub));
 
     const accepted = await waitFor(() => stub.backgroundFrames().find((frame) => frame.phase === 'accepted'))
     .catch((error) => { throw new Error(String(error) + '\n--- gateway output ---\n' + gateway.output()); });
     const acceptedAt = Date.now() - started;
-    expect(accepted).toMatchObject({ phase: 'accepted', job_id: 'bg-cogseed-tsk-bg-gw-1' });
+    expect(accepted).toMatchObject({ phase: 'accepted', job_id: 'bg-fake-tsk-bg-gw-1' });
     // The fake CLI sleeps 900 ms; phase 1 must not wait for it.
     expect(acceptedAt).toBeLessThan(800);
 
     const finished = await waitFor(() => stub.backgroundFrames().find((frame) => frame.phase === 'finished'));
-    expect(finished).toMatchObject({ phase: 'finished', job_id: 'bg-cogseed-tsk-bg-gw-1', outcome: 'completed' });
+    expect(finished).toMatchObject({ phase: 'finished', job_id: 'bg-fake-tsk-bg-gw-1', outcome: 'completed' });
     expect(finished.summary).toContain('DONE');
 
     const jobs = await waitFor(() => {
@@ -265,7 +267,7 @@ describe('p3394 gateway › two-phase background relay', () => {
       return rows.length && rows.every((row) => row.state === 'delivered') ? rows : null;
     });
     expect(jobs[0]).toMatchObject({
-      job_id: 'bg-cogseed-tsk-bg-gw-1',
+      job_id: 'bg-fake-tsk-bg-gw-1',
       peer: 'cogseed',
       state: 'delivered',
     });
@@ -274,21 +276,41 @@ describe('p3394 gateway › two-phase background relay', () => {
     }
   }, 20_000);
 
+  it('persists a single cancelled outcome after promotion and acknowledges the control frame separately', async () => {
+    const stub = await startStub();
+    const gateway = await spawnGateway({ stub, fakeCli: writeFakeCli(), jobDeadlineMs: 10_000, deliverMs: 5000 });
+    const original = taskEnvelope(stub);
+    await postEnvelope(gateway.port, original);
+    const accepted = await waitFor(() => stub.backgroundFrames().find(frame => frame.phase === 'accepted'));
+    await postEnvelope(gateway.port, {
+      ...original, kind: 'control', performative: 'cancel', message_id: 'msg-cancel', idempotency_key: 'cancel-1',
+      payload: { parts: [{ type: 'control', data: { message_id: original.message_id } }] },
+    });
+    const ack = await waitFor(() => stub.envelopes.find(reply => reply.reply_to === 'msg-cancel'));
+    expect(ack).toMatchObject({ payload: { parts: [{ type: 'text', text: '[已取消]' }] } });
+    const saved = await waitFor(() => readJobFile(gateway.home).find(row => row.state === 'delivered'));
+    const terminal = { phase: 'finished', outcome: 'failed', job_id: accepted.job_id, error: { code: 'p3394_background_cancelled' } };
+    expect(saved).toMatchObject({ job_id: accepted.job_id, result: terminal });
+    expect(stub.backgroundFrames()).toMatchObject([accepted, terminal]);
+    expect(stub.envelopes.filter(reply => reply.reply_to === 'msg-cancel')).toHaveLength(1);
+    expect(JSON.stringify(stub.envelopes)).not.toContain('DONE');
+  }, 20_000);
+
   it('reports timeout at the independent job ceiling (not the agent timeout)', async () => {
     const stub = await startStub();
-    const fakeCli = writeFakeCli(10_000);
-    const gateway = await spawnGateway({ stub, fakeCli, jobDeadlineMs: 250 });
+    const fakeCli = writeFakeCli();
+    const gateway = await spawnGateway({ stub, fakeCli, jobDeadlineMs: 250, deliverMs: 10_000 });
     await postEnvelope(gateway.port, taskEnvelope(stub));
 
     await waitFor(() => stub.backgroundFrames().find((frame) => frame.phase === 'accepted'));
     const finished = await waitFor(() => stub.backgroundFrames().find((frame) => frame.phase === 'finished'));
-    expect(finished).toMatchObject({ phase: 'finished', job_id: 'bg-cogseed-tsk-bg-gw-1', outcome: 'timeout' });
+    expect(finished).toMatchObject({ phase: 'finished', job_id: 'bg-fake-tsk-bg-gw-1', outcome: 'timeout' });
     expect(finished.error?.code).toBe('p3394_background_timeout');
   }, 20_000);
 
   it('replays a finished-but-undelivered job exactly once across restarts', async () => {
     const stub = await startStub();
-    const fakeCli = writeFakeCli(1);
+    const fakeCli = writeFakeCli();
     const home = path.join(tmpDir, 'replay-home');
     fs.mkdirSync(home, { recursive: true });
     const now = new Date();
@@ -332,12 +354,16 @@ describe('p3394 gateway › two-phase background relay', () => {
       ],
     }, null, 2));
 
-    const first = await spawnGateway({ stub, fakeCli, home });
+    const first = await spawnGateway({ stub, fakeCli, home, ownedBackground:[
+      {job_id:'bg-replay-gw-1',gateway_id:'fake',peer:'cogseed',message_id:'msg-replay-gw-1',session_id:'ses-replay-gw-1',task_id:'tsk-replay-gw-1'},
+      {job_id:'bg-replay-expired',gateway_id:'fake',peer:'cogseed',message_id:'msg-replay-gw-2',session_id:'ses-replay-gw-2',task_id:'tsk-replay-gw-2'},
+    ] });
     await waitFor(() => stub.backgroundFrames().find((frame) => frame.phase === 'finished' && frame.job_id === 'bg-replay-gw-1'));
     await waitFor(() => stub.backgroundFrames().find((frame) => frame.phase === 'finished' && frame.job_id === 'bg-replay-expired'));
     const firstFrames = stub.backgroundFrames().filter((frame) => frame.phase === 'finished');
     expect(firstFrames.map((frame) => frame.job_id).sort()).toEqual(['bg-replay-expired', 'bg-replay-gw-1']);
     expect(firstFrames.find((frame) => frame.job_id === 'bg-replay-expired')?.outcome).toBe('timeout');
+    expect(firstFrames.find((frame) => frame.job_id === 'bg-replay-expired')?.error?.code).toBe('p3394_execution_uncertain');
     await waitFor(() => {
       const rows = readJobFile(home);
       return rows.length === 2 && rows.every((row) => row.state === 'delivered') ? rows : null;
@@ -367,7 +393,7 @@ it('promotes at the agent deadline when enabled, without a CLI sentinel', async 
 
   // Phase 1 must come from the deadline path (~400ms), not from a CLI marker.
   const accepted = await waitFor(() => stub.backgroundFrames().find((frame) => frame.phase === 'accepted'));
-  expect(accepted.job_id).toBe('bg-cogseed-tsk-bg-gw-1');
+  expect(accepted.job_id).toBe('bg-fake-tsk-bg-gw-1');
 
   // The child was NOT killed at the deadline: it finishes later and the gateway
   // pushes phase 2 with that result.
@@ -404,7 +430,7 @@ it('promotes through the sscli shim too, carrying the CLI text into phase 2', as
     () => stub.backgroundFrames().find((frame) => frame.phase === 'accepted'),
     8_000,
   );
-  expect(accepted).toMatchObject({ phase: 'accepted', job_id: 'bg-cogseed-tsk-bg-gw-1' });
+  expect(accepted).toMatchObject({ phase: 'accepted', job_id: 'bg-fake-tsk-bg-gw-1' });
   // The promote ack echoes the deliver's request_id. If the gateway resolves the
   // deliver on that ack, this frame lands within milliseconds — long before the
   // CLI exits — and the summary is empty.

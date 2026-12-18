@@ -5,6 +5,13 @@ const path = require('node:path');
 
 const pcDir = process.env.COGSEED_PC_DIR || path.resolve(__dirname, '..');
 
+// Load via the app root so the bootstrap can resolve undici inside ASAR.
+// Install fetch before loading the provider and keep the bridge credentials
+// out of the environment inherited by Runtime shell and skill processes.
+require(path.join(pcDir, 'bin', 'proxy-bootstrap.cjs'));
+delete process.env.COGSEED_PROXY_BRIDGE_URL;
+delete process.env.COGSEED_PROXY_BRIDGE_TOKEN;
+
 // stdout is the host-facing JSONL protocol channel. electron-log caches the
 // original console writers at module load, so the entry's console diversion
 // alone cannot stop its console transport from writing to stdout; tell the

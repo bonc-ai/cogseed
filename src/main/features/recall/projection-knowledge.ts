@@ -223,6 +223,7 @@ export async function loadOntologyAssets(
         ...(record.forbiddenWhen ? { forbiddenWhen: [...record.forbiddenWhen] } : {}),
         scope: record.scope,
         maturity: record.maturity,
+        ...(record.affiliationSpaceId ? { affiliationSpaceId: record.affiliationSpaceId } : {}),
         ontologyRefs: (record.ontologyRefs || []).map((ref) => ({ ...ref })),
         evidenceRefs: record.evidenceRefs.slice(0, MAX_EVIDENCE_REFS).map((ref) => ({ ...ref })),
       });

@@ -91,8 +91,6 @@ it('delivers static source rules in shared and native prompts (delivery only)', 
   const { buildRuntimeSystemPrompt } = await import('../../../src/main/features/cogseed_runtime/kernel/prompt-assembler');
   for (const text of [shared, buildRuntimeSystemPrompt()]) {
     expect(text).toContain('repo + full SHA');
-    expect(text).toContain('gh api');
-    expect(text).toContain('git clone');
     expect(text).toContain('payload.ref_type');
     expect(text).toContain('attempted/succeeded/failed');
     expect(text).toContain('404');

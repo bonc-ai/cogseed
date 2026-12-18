@@ -7,14 +7,6 @@ export class FileReadProgress {
   private readonly snapshots = new Map<string, { total: number; ranges: Array<[number, number]> }>();
   private rangeCount = 0;
 
-  /** Clear remembered coverage after context compaction folds or prunes earlier
-   *  read_file results out of the model view, so deliberate re-reads in the new
-   *  compaction epoch earn progress again while same-epoch replay stays blocked. */
-  resetForCompaction(): void {
-    this.snapshots.clear();
-    this.rangeCount = 0;
-  }
-
   observe(result: ToolResult): boolean {
     if (result.isError || result.persistedOutput || result.streamedOutput || result.execution) return false;
     const e: FileReadEvidence | undefined = result.fileRead;

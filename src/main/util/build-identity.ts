@@ -3,6 +3,18 @@ import * as path from 'node:path';
 import { app } from 'electron';
 
 export type BuildChannel = 'dev' | 'packaged-dev' | 'release' | 'unknown';
+
+/**
+ * Whether the packaged guardrail tree contained the deep scanner.
+ *
+ * A packaging fact, not a runtime observation: `scripts/write-build-info.cjs`
+ * inspects the tree it is about to package and bakes the answer into the signed
+ * app metadata. `unknown` is the honest answer for a source checkout, an older
+ * build, or malformed metadata — callers must compare against `'absent'`
+ * explicitly, so unknown never reads as "this build has no scanner".
+ */
+export type GuardrailScannerShape = 'bundled' | 'absent' | 'unknown';
+
 export interface BuildIdentity {
   channel: BuildChannel;
   commit: string;
@@ -19,6 +31,8 @@ export interface BuildIdentity {
    * double-clicked `.app`.
    */
   hubApiBase: string;
+  /** Whether this build shipped the deep scanner. See `GuardrailScannerShape`. */
+  guardrailScanner: GuardrailScannerShape;
 }
 
 function channelOf(value: unknown): BuildChannel {
@@ -30,6 +44,9 @@ function dirtyOf(value: unknown): boolean | null {
   return null;
 }
 function text(value: unknown): string { return typeof value === 'string' ? value.trim() : ''; }
+function scannerShapeOf(value: unknown): GuardrailScannerShape {
+  return value === 'bundled' || value === 'absent' ? value : 'unknown';
+}
 
 export function resolveBuildIdentity(options: {
   env?: Record<string, string | undefined>;
@@ -37,7 +54,8 @@ export function resolveBuildIdentity(options: {
   readFile?: (filePath: string) => string;
 } = {}): BuildIdentity {
   const env = options.env || process.env;
-  const envHasIdentity = !!(env.COGSEED_BUILD_CHANNEL || env.COGSEED_BUILD_COMMIT || env.COGSEED_BUILD_TIME || env.COGSEED_BUILD_DIRTY);
+  const envHasIdentity = !!(env.COGSEED_BUILD_CHANNEL || env.COGSEED_BUILD_COMMIT || env.COGSEED_BUILD_TIME
+    || env.COGSEED_BUILD_DIRTY || env.COGSEED_BUILD_GUARDRAIL_SCANNER);
   if (envHasIdentity) {
     return {
       channel: channelOf(env.COGSEED_BUILD_CHANNEL),
@@ -47,6 +65,7 @@ export function resolveBuildIdentity(options: {
       // Source-mode runs resolve service bases from env/channel defaults;
       // an injected base only ever exists in a packaged build-info.json.
       hubApiBase: '',
+      guardrailScanner: scannerShapeOf(env.COGSEED_BUILD_GUARDRAIL_SCANNER),
     };
   }
   const readBuildInfo = (filePath: string): BuildIdentity | null => {
@@ -59,6 +78,7 @@ export function resolveBuildIdentity(options: {
         dirty: dirtyOf(parsed?.dirty),
         builtAt: text(parsed?.builtAt),
         hubApiBase: text(parsed?.hubApiBase),
+        guardrailScanner: scannerShapeOf(parsed?.guardrailScanner),
       };
     } catch { return null; /* missing/malformed build metadata */ }
   };
@@ -86,12 +106,23 @@ export function resolveBuildIdentity(options: {
         const pkg = JSON.parse(pkgRaw) as { cogseedBuildChannel?: unknown };
         const fallbackChannel = channelOf(pkg?.cogseedBuildChannel);
         if (fallbackChannel !== 'unknown') {
-          return { channel: fallbackChannel, commit: '', dirty: null, builtAt: '', hubApiBase: '' };
+          return {
+            channel: fallbackChannel,
+            commit: '',
+            dirty: null,
+            builtAt: '',
+            hubApiBase: '',
+            // The package.json fallback carries a channel only; it says nothing
+            // about what was packaged, so the shape stays unknown.
+            guardrailScanner: 'unknown',
+          };
         }
       } catch { /* not found / malformed → unknown below */ }
     }
   } catch { /* not running under electron / app api missing */ }
-  return { channel: 'unknown', commit: '', dirty: null, builtAt: '', hubApiBase: '' };
+  return {
+    channel: 'unknown', commit: '', dirty: null, builtAt: '', hubApiBase: '', guardrailScanner: 'unknown',
+  };
 }
 
 export function shortBuildCommit(commit: string): string { return text(commit).slice(0, 7); }

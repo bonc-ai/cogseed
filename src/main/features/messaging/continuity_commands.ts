@@ -277,8 +277,11 @@ async function handlePair(ctx: InboundCommandContext): Promise<InboundCommandOut
   if (pair.sourceInstanceId === instance.id && pair.sourceKey === binding.key) {
     return { consumed: true, replyText: t('messaging.continuity.pair_same_channel') };
   }
-  const pointed = await bindings.pointBindingToTask(uid, binding.key, pair.targetCid);
   pendingPairs.delete(args);
+  const source = (await bindings.listBindingsForTask(uid, pair.targetCid)).find(item => item.key === pair.sourceKey);
+  if (!source || !await bindings.pointBindingToTask(uid, binding.key, pair.targetCid)) {
+    return { consumed: true, replyText: t('messaging.continuity.pair_invalid') };
+  }
   log.info('continuity pair joined', {
     uid,
     fromCid: binding.cid,
@@ -289,7 +292,7 @@ async function handlePair(ctx: InboundCommandContext): Promise<InboundCommandOut
   return {
     consumed: true,
     replyText: t('messaging.continuity.pair_joined', {
-      title: pointed ? pair.targetTitle : binding.externalChatTitle || pair.targetCid,
+      title: pair.targetTitle,
     }),
   };
 }

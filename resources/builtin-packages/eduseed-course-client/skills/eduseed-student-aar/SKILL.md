@@ -3,6 +3,9 @@ name: eduseed-student-aar
 description: ① 按七维模板引导课后 AAR 复盘并产出 KSTAR 学习信号（学到了什么/流程/与AI协作/完成了什么/卡点与突破/改进方向/ΔR归因），配合学习记录工具回顾证据;② 适合"帮我写 AAR""复盘这次挑战""总结我学到了什么";③ 触发词:AAR、复盘、总结、反思、进步
 ---
 
+> 宿主工具（0.7.11 起）：如果当前宿主提供 `edu_read` / `edu_write` 工具，读命令（不需要用户确认的，含 when=apply 的 preview）请用 `edu_read`，需要用户确认的写命令必须用 `edu_write`；不提供 bash / run_skill 的会话（如 CogSeed BOT 的个人助手）只能通过这两个工具执行。没有这两个工具时，再按本文件下面的 run-skill / bash 方式调用。
+
+
 # EduSeed AAR 复盘｜七维结构化反思（Plugin 版）
 
 本 Skill 是 EduSeed 课程客户端（Course Plugin）的学生侧技能，与 `eduseed-student-submit`
@@ -25,7 +28,7 @@ description: ① 按七维模板引导课后 AAR 复盘并产出 KSTAR 学习信
 - bash 里 `printenv` 看不到 `EDUSEED_*` **是正常的**，不代表凭证缺失；
 - **不要**用环境变量判断凭证是否存在，**不要**全盘 `find` / `grep` 搜凭证文件，**不要**用桌面或下载目录里的历史 `*-config-*.json`（可能是别的学号的旧配置）；
 - 需要鉴权的命令**只用上面那条命令**即可，凭证会自动到位；`health` 是免鉴权端点，通过**不代表**凭证有效；
-- 报 `AUTH_FAILED` 时，正确处置是引导学生到平台 `/companion` 重新生成 API Key；**绝不要**关闭授权校验（如 `EDUSEED_REQUIRE_LICENSE=0`）。
+- 报 `AUTH_FAILED` 时，正确处置是引导学生在 CogSeed 里重新授权（连接 → 插件 → EduSeed 教育平台 → 重新授权）。
 
 ## 本技能常用命令
 

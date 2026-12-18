@@ -1,0 +1,78 @@
+.bot-conversation-details {
+  min-width: 0;
+}
+
+.bot-detail-tabs {
+  display: flex;
+  gap: var(--space-1);
+  margin: var(--space-2) 0;
+  overflow-x: auto;
+  border-bottom: 1px solid var(--bot-line);
+  scrollbar-width: thin;
+}
+
+.bot-detail-tabs .ui-tab {
+  flex: none;
+  min-height: 36px;
+  padding: var(--space-1) var(--space-2);
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  white-space: nowrap;
+  color: var(--bot-muted);
+  font: inherit;
+  font-size: var(--font-size-2);
+}
+
+.bot-detail-tabs .ui-tab:focus-visible {
+  outline-offset: -2px;
+}
+
+.bot-detail-tabs .ui-tab:is(:hover, .is-active) {
+  color: var(--bot-ink);
+}
+
+.bot-detail-tabs .ui-tab.is-active {
+  border-bottom-color: var(--color-accent);
+  font-weight: 650;
+}
+
+.bot-detail-items {
+  display: grid;
+  gap: var(--space-2);
+  padding: 0;
+  margin: var(--space-2) 0;
+  list-style: none;
+}
+
+.bot-detail-items li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-1) var(--space-2);
+  min-width: 0;
+  padding: var(--space-2);
+  border: 1px solid var(--bot-line);
+  border-radius: var(--radius-card);
+  background: var(--bot-surface);
+}
+
+.bot-detail-items strong {
+  display: inline-flex;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: var(--font-size-2);
+}
+
+.bot-detail-items span:not(.app-icon), .bot-detail-items small {
+  color: var(--bot-muted);
+  overflow-wrap: anywhere;
+  font-size: var(--font-size-1);
+}
+
+.bot-detail-items small {
+  flex-basis: 100%;
+}

@@ -63,7 +63,6 @@ const REQUIRED_BUILTIN_INVENTORY = Object.freeze({
     'e064dca9e1bd',
     'fb836f8b51ca',
     'fce0f5110ab2',
-    'c045605cb916',
   ]),
   marketplace_skills: Object.freeze([
     'c09e11d17a01',

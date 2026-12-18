@@ -114,13 +114,69 @@ function seedStore(): void {
 }
 
 async function modules() {
-  const [placement, store, service, compat] = await Promise.all([
+  const [placement, store, compat] = await Promise.all([
     import('../../../../src/main/features/cognition/knowledge-placement'),
     import('../../../../src/main/features/cognition_kernel/store'),
-    import('../../../../src/main/features/cognition/ontology/service'),
     import('../../../../src/main/features/cognition/object-compat'),
   ]);
-  return { placement, store, service, compat };
+  return { placement, store, compat };
+}
+
+async function seedPlacedOpaqueState(store: Awaited<ReturnType<typeof modules>>['store']) {
+  await store.editCognitionDocument(uid, (doc) => {
+    const records = doc.ontology!.records;
+    const rule = (id: string, moduleId: string, name: string, assetId: string, objectId: string) => {
+      const obj = doc.objects[objectId];
+      records[id] = {
+        id, kind: 'rule', moduleId, version: 1, status: 'active', access: 'task', createdAt: AT, updatedAt: AT,
+        source: { kind: 'user', label: '由旧认知资产整理', refs: [{ kind: 'asset', id: assetId }] },
+        name, requirement: obj.statement, strength: 'default', condition: null, effect: { kind: 'note' },
+        exception: (obj.forbiddenWhen ?? []).join('；'),
+        ...(obj.applicableWhen ? { applicableWhen: obj.applicableWhen } : {}),
+        ...(obj.forbiddenWhen ? { forbiddenWhen: obj.forbiddenWhen } : {}),
+        conversationGuidance: obj.statement,
+      };
+      obj.ontologyRefs = [{ groupId: moduleId, moduleId, recordId: id, versionPolicy: 'current', sharedBody: true }];
+    };
+    rule('rule-cognition-technical-expression', 'mod-personal', '技术表达与解释规范', 'aa-2db0703fbf29d64c9fb1ef48', 'aa-2db0703fbf29d64c9fb1ef48');
+    rule('rule-cognition-ppt-visual-design', 'mod-personal', '公开演示PPT须有高设计感', 'aa-91ca0783796682f907e413f2', 'aa-91ca0783796682f907e413f2');
+    rule('rule-cognition-bottom-up-explanation', 'mod-personal', '解释问题须从最底层概念讲起', 'aa-e762568c1cf16f5c22423582', 'aa-e762568c1cf16f5c22423582');
+    records['def-personal-current-focus'] = {
+      id: 'def-personal-current-focus', kind: 'definition', moduleId: 'mod-personal', version: 1, status: 'active', access: 'task',
+      createdAt: AT, updatedAt: AT, source: { kind: 'user', label: 'seed', refs: [{ kind: 'asset', id: 'aa-20e87048a37887c4580f097a' }] },
+      name: '当前主攻方向', definitionKind: 'attribute',
+    };
+    records['assert-personal-current-focus'] = {
+      id: 'assert-personal-current-focus', kind: 'assertion', moduleId: 'mod-personal', subjectId: 'ent-user',
+      definitionId: 'def-personal-current-focus', version: 1, status: 'active', access: 'task', createdAt: AT, updatedAt: AT,
+      source: { kind: 'user', label: 'seed', refs: [{ kind: 'asset', id: 'aa-20e87048a37887c4580f097a' }] },
+      object: { kind: 'literal', valueType: 'text', value: '记忆体系' },
+    };
+    doc.objects['aa-20e87048a37887c4580f097a'].ontologyRefs = [{ groupId: 'mod-personal', moduleId: 'mod-personal', recordId: 'assert-personal-current-focus', versionPolicy: 'current' }];
+    records['type-cogseed-ontology-cognition'] = {
+      id: 'type-cogseed-ontology-cognition', kind: 'definition', moduleId: 'csmodel-cognition-module', version: 1, status: 'active', access: 'task',
+      createdAt: AT, updatedAt: AT, source: { kind: 'user', label: 'seed', refs: [{ kind: 'asset', id: 'aa-a860d2ac574b36af3beb38ec' }] },
+      name: '本体与认知资产', definitionKind: 'type',
+    };
+    records['ent-cogseed-ontology-cognition'] = {
+      id: 'ent-cogseed-ontology-cognition', kind: 'entity', moduleId: 'csmodel-cognition-module', typeId: 'type-cogseed-ontology-cognition',
+      version: 1, status: 'active', access: 'task', createdAt: AT, updatedAt: AT,
+      source: { kind: 'user', label: 'seed', refs: [{ kind: 'asset', id: 'aa-a860d2ac574b36af3beb38ec' }] },
+      name: 'CogSeed 的本体与认知资产',
+    };
+    records['def-cogseed-ontology-cognition-relation'] = {
+      id: 'def-cogseed-ontology-cognition-relation', kind: 'definition', moduleId: 'csmodel-cognition-module', version: 1, status: 'active', access: 'task',
+      createdAt: AT, updatedAt: AT, source: { kind: 'user', label: 'seed', refs: [{ kind: 'asset', id: 'aa-a860d2ac574b36af3beb38ec' }] },
+      name: '存储与接口关系', definitionKind: 'attribute',
+    };
+    records['assert-cognition-two-homes'] = {
+      id: 'assert-cognition-two-homes', kind: 'assertion', moduleId: 'csmodel-cognition-module', subjectId: 'ent-cogseed-ontology-cognition',
+      definitionId: 'def-cogseed-ontology-cognition-relation', version: 1, status: 'active', access: 'task', createdAt: AT, updatedAt: AT,
+      source: { kind: 'user', label: 'seed', refs: [{ kind: 'asset', id: 'aa-a860d2ac574b36af3beb38ec' }] },
+      object: { kind: 'literal', valueType: 'text', value: '底层一体，接口两张皮' },
+    };
+    doc.objects['aa-a860d2ac574b36af3beb38ec'].ontologyRefs = [{ groupId: 'csmodel-cognition-module', moduleId: 'csmodel-cognition-module', recordId: 'assert-cognition-two-homes', versionPolicy: 'current' }];
+  });
 }
 
 describe('扁平知识归入本体模块', () => {
@@ -140,111 +196,51 @@ describe('扁平知识归入本体模块', () => {
     expect(after).toBe(before);
   });
 
-  it('创建规则/事实记录并回链对象，重复执行幂等', async () => {
-    seedStore();
-    const { placement, store } = await modules();
-
-    const first = await placement.placeKnowledgeIntoOntology(uid, { dryRun: false });
-    expect(first.errors).toEqual([]);
-    expect(first.created).toHaveLength(9);
-    expect(new Set(first.linked)).toEqual(new Set([
-      'aa-2db0703fbf29d64c9fb1ef48', 'aa-91ca0783796682f907e413f2', 'aa-e762568c1cf16f5c22423582',
-      'aa-20e87048a37887c4580f097a', 'aa-a860d2ac574b36af3beb38ec',
-    ]));
-
-    const doc = store.loadCognitionStoreSync(uid);
-    const technical = doc.ontology!.records['rule-cognition-technical-expression'] as Record<string, unknown>;
-    expect(technical).toMatchObject({ kind: 'rule', moduleId: 'mod-personal', strength: 'default' });
-    expect(technical.requirement).toBe(doc.objects['aa-2db0703fbf29d64c9fb1ef48'].statement);
-    expect(technical.source).toMatchObject({ kind: 'user', refs: [{ kind: 'asset', id: 'aa-2db0703fbf29d64c9fb1ef48' }] });
-    expect(technical.applicableWhen).toEqual(doc.objects['aa-2db0703fbf29d64c9fb1ef48'].applicableWhen);
-    expect(technical.conversationGuidance).toBe(doc.objects['aa-2db0703fbf29d64c9fb1ef48'].statement);
-    const ppt = doc.ontology!.records['rule-cognition-ppt-visual-design'] as Record<string, unknown>;
-    expect(ppt.requirement).toBe(doc.objects['aa-91ca0783796682f907e413f2'].statement);
-    expect(ppt.applicableWhen).toEqual(doc.objects['aa-91ca0783796682f907e413f2'].applicableWhen);
-    expect(ppt.conversationGuidance).toBe(doc.objects['aa-91ca0783796682f907e413f2'].statement);
-    const bottomUp = doc.ontology!.records['rule-cognition-bottom-up-explanation'] as Record<string, unknown>;
-    expect(bottomUp.exception).toContain('只给结论');
-    expect(bottomUp.requirement).toBe(doc.objects['aa-e762568c1cf16f5c22423582'].statement);
-    expect(bottomUp.forbiddenWhen).toEqual(doc.objects['aa-e762568c1cf16f5c22423582'].forbiddenWhen);
-    expect(bottomUp.conversationGuidance).toBe(doc.objects['aa-e762568c1cf16f5c22423582'].statement);
-
-    const focus = doc.ontology!.records['assert-personal-current-focus'] as Record<string, unknown>;
-    expect(focus).toMatchObject({ kind: 'assertion', moduleId: 'mod-personal', subjectId: 'ent-user', definitionId: 'def-personal-current-focus' });
-    expect(focus.object).toEqual({ kind: 'literal', valueType: 'text', value: '记忆体系' });
-    expect(focus.validity).toMatchObject({ from: '2026-11-05' });
-    const twoHomes = doc.ontology!.records['assert-cognition-two-homes'] as Record<string, unknown>;
-    expect(twoHomes).toMatchObject({ kind: 'assertion', moduleId: 'csmodel-cognition-module', subjectId: 'ent-cogseed-ontology-cognition' });
-    expect((twoHomes.object as Record<string, unknown>).value).toBe('底层一体，接口两张皮');
-    expect(doc.ontology!.records['ent-cogseed-ontology-cognition']).toMatchObject({ kind: 'entity', typeId: 'type-cogseed-ontology-cognition' });
-
-    for (const id of ['aa-2db0703fbf29d64c9fb1ef48', 'aa-91ca0783796682f907e413f2', 'aa-e762568c1cf16f5c22423582']) {
-      const refs = doc.objects[id].ontologyRefs as Array<Record<string, unknown>>;
-      expect(refs).toContainEqual(expect.objectContaining({ recordId: expect.any(String), sharedBody: true }));
-    }
-    const focusRefs = doc.objects['aa-20e87048a37887c4580f097a'].ontologyRefs as Array<Record<string, unknown>>;
-    expect(focusRefs).toContainEqual(expect.objectContaining({ recordId: 'assert-personal-current-focus', versionPolicy: 'current' }));
-    expect(focusRefs.some((ref) => ref.sharedBody === true)).toBe(false);
-
-    const second = await placement.placeKnowledgeIntoOntology(uid, { dryRun: false });
-    expect(second.errors).toEqual([]);
-    expect(second.created).toEqual([]);
-    expect(second.plannedRecords).toEqual([]);
-    expect(second.linked).toEqual([]);
-    const after = store.loadCognitionStoreSync(uid);
-    expect(Object.keys(after.ontology!.records).sort()).toEqual(Object.keys(doc.ontology!.records).sort());
-  });
-
-  it('verify 校验 9 条记录与 6 条对象关联', async () => {
+  it('dryRun=false 对旧 6 表放置返回明确退役错误，不写盘', async () => {
     seedStore();
     const { placement } = await modules();
-    await placement.placeKnowledgeIntoOntology(uid, { dryRun: false });
+    const before = fs.readFileSync(path.join(root, uid, 'cloud', 'cognition', 'cognition-store.json'), 'utf8');
+
+    const res = await placement.placeKnowledgeIntoOntology(uid, { dryRun: false });
+    expect(res.errors).toEqual(['legacy 6-table ontology knowledge placement retired; use ONTOLOGY.md']);
+    expect(res.created).toEqual([]);
+    expect(fs.readFileSync(path.join(root, uid, 'cloud', 'cognition', 'cognition-store.json'), 'utf8')).toBe(before);
+  });
+
+  it('verify 校验 9 条记录与 6 条对象关联（读不透明存量本体）', async () => {
+    seedStore();
+    const { placement, store } = await modules();
+    await seedPlacedOpaqueState(store);
 
     const result = placement.verifyKnowledgePlacement(uid);
     expect(result.ok).toBe(true);
     expect(result.checked).toBe(9);
     expect(result.errors).toEqual([]);
+
+    const repeated = await placement.placeKnowledgeIntoOntology(uid, { dryRun: false });
+    expect(repeated.errors).toEqual([]);
+    expect(repeated.existing).toHaveLength(9);
   });
 
-  it('为既有规则补回本体条件，重复执行幂等', async () => {
+  it('verify 发现规则条件与认知对象不一致时报错', async () => {
     seedStore();
-    const { placement, service, store } = await modules();
-    await placement.placeKnowledgeIntoOntology(uid, { dryRun: false });
-
-    const before = service.readOntologyDocument(uid);
-    const rule = before.records['rule-cognition-ppt-visual-design'] as Record<string, unknown>;
-    await service.commitOntologyCommand(uid, {
-      commandId: 'strip-ppt-guidance',
-      expectedRevision: before.revision,
-      actions: [{
-        intent: 'update', recordId: rule.id, expectedVersion: Number(rule.version),
-        patch: { applicableWhen: [], conversationGuidance: '' }, sourceLabel: 'test',
-      }],
+    const { placement, store } = await modules();
+    await seedPlacedOpaqueState(store);
+    await store.editCognitionDocument(uid, (doc) => {
+      doc.ontology!.records['rule-cognition-ppt-visual-design'].applicableWhen = [];
+      doc.ontology!.records['rule-cognition-ppt-visual-design'].conversationGuidance = '';
     });
+
     expect(placement.verifyKnowledgePlacement(uid).errors).toEqual(expect.arrayContaining([
       'rule applicable conditions differ from cognition object: rule-cognition-ppt-visual-design',
       'rule conversation guidance differs from cognition object: rule-cognition-ppt-visual-design',
     ]));
-
-    const restored = await placement.placeKnowledgeIntoOntology(uid, { dryRun: false });
-    expect(restored.errors).toEqual([]);
-    expect(restored.updated).toEqual(['rule-cognition-ppt-visual-design']);
-    const doc = store.loadCognitionStoreSync(uid);
-    const object = doc.objects['aa-91ca0783796682f907e413f2'];
-    const after = service.readOntologyDocument(uid).records['rule-cognition-ppt-visual-design'] as Record<string, unknown>;
-    expect(after.applicableWhen).toEqual(object.applicableWhen);
-    expect(after.conversationGuidance).toBe(object.statement);
-    expect(placement.verifyKnowledgePlacement(uid).ok).toBe(true);
-
-    const repeated = await placement.placeKnowledgeIntoOntology(uid, { dryRun: false });
-    expect(repeated.updated).toEqual([]);
-    expect(repeated.plannedUpdates).toEqual([]);
   });
 
   it('对象解析优先给共享规则，供引用卡跳到正文', async () => {
     seedStore();
-    const { placement, compat } = await modules();
-    await placement.placeKnowledgeIntoOntology(uid, { dryRun: false });
+    const { store, compat } = await modules();
+    await seedPlacedOpaqueState(store);
 
     expect(compat.resolveKnowledgeTarget(uid, 'aa-e762568c1cf16f5c22423582')).toMatchObject({
       home: 'ontology', id: 'aa-e762568c1cf16f5c22423582',
@@ -253,24 +249,5 @@ describe('扁平知识归入本体模块', () => {
     expect(compat.resolveKnowledgeTarget(uid, 'aa-64e170f26d3311a82e22d95e')).toMatchObject({
       home: 'ontology', moduleId: 'mod-personal', recordId: 'rule-user-ontology-cognition-dev',
     });
-  });
-
-  it('退休后更新关联规则不再因旧资产兼容表缺失而报错', async () => {
-    seedStore();
-    const { placement, service } = await modules();
-    await placement.placeKnowledgeIntoOntology(uid, { dryRun: false });
-
-    const doc = service.readOntologyDocument(uid);
-    const rule = doc.records['rule-cognition-ppt-visual-design'] as Record<string, unknown>;
-    await expect(service.commitOntologyCommand(uid, {
-      commandId: 'test-rule-exception-update',
-      expectedRevision: doc.revision,
-      actions: [{
-        intent: 'update', recordId: rule.id, expectedVersion: rule.version,
-        patch: { exception: '测试例外' }, sourceLabel: 'test',
-      }],
-    })).resolves.toBeTruthy();
-    const updated = service.readOntologyDocument(uid).records['rule-cognition-ppt-visual-design'] as Record<string, unknown>;
-    expect(updated.exception).toBe('测试例外');
   });
 });

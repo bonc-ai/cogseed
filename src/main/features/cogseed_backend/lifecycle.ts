@@ -8,6 +8,7 @@ import {
   updateCogSeedTaskWithEvent,
 } from './task-store';
 import type { CogSeedTaskRecord, CogSeedTaskStatus } from './types';
+export { isCogSeedTaskActiveStatus, isCogSeedTaskExecutingStatus } from './task-status';
 
 const TRANSITIONS: Readonly<Record<CogSeedTaskStatus, readonly CogSeedTaskStatus[]>> = {
   planned: ['queued', 'cancelled'],
@@ -38,24 +39,6 @@ function isTerminal(status: CogSeedTaskStatus): boolean {
   return status === 'completed' || status === 'cancelled';
 }
 
-export function isCogSeedTaskActiveStatus(status: CogSeedTaskStatus): boolean {
-  // Decision 1B: a promoted run is still alive (it can end later), so the
-  // operations view keeps counting it as active.
-  return status === 'created' || status === 'queued' || status === 'running'
-    || status === 'waiting_user' || status === 'background';
-}
-
-/**
- * 执行中（executing）＝真的有活在跑。区别于 isCogSeedTaskActiveStatus 的
- * 运营口径"还挂着"：`waiting_user` 表示任务已停止执行、正在等用户回话
- * （状态机 TRANSITIONS 里它只在用户再说话时回到 queued），算进运行态会让
- * 会话被判定为"正在回复"——发送按钮卡在停止态、后续消息被错排队
- * （2026-09-11 实机事故）。运行中心/看板的活跃计数仍用上面那个宽口径。
- */
-export function isCogSeedTaskExecutingStatus(status: CogSeedTaskStatus): boolean {
-  return status === 'created' || status === 'queued' || status === 'running';
-}
-
 export async function archiveCogSeedTask(userId: string, taskId: string): Promise<CogSeedTaskRecord> {
   assertCogSeedUserId(userId);
   assertCogSeedTaskId(taskId);
@@ -82,6 +65,7 @@ export async function transitionCogSeedTask(
   taskId: string,
   nextStatus: CogSeedTaskStatus,
   payload: Record<string, unknown> = {},
+  isCurrent?: () => boolean,
 ): Promise<CogSeedTaskRecord> {
   assertCogSeedUserId(userId);
   assertCogSeedTaskId(taskId);
@@ -100,10 +84,17 @@ export async function transitionCogSeedTask(
       ...(nextStatus === 'completed' && task.executionRoute === 'joint-v1'
         ? { formationCapture: { requestId: task.lastResumeRequestId ?? task.requestId, status: 'pending' as const, reasons: [] } } : {}),
     };
+    if(nextStatus==='queued' && payload.nativeFormMessageId){
+      if(!task.nativeFormWait || task.nativeFormWait.messageId!==payload.nativeFormMessageId || task.nativeFormWait.closedByRequestId
+        || task.lastResumeRequestId!==payload.continuationRequestId)throw new Error('native form queued owner mismatch');
+      next.nativeFormWait={...task.nativeFormWait,closedByRequestId:task.lastResumeRequestId};
+    }
     delete next.errorCode;
     if (errorCode && (nextStatus === 'failed' || nextStatus === 'recoverable')) next.errorCode = errorCode;
     return next;
-  }, { type: eventType(nextStatus), payload });
+  }, { type: eventType(nextStatus), payload }, isCurrent ? async () => {
+    if (!isCurrent()) throw new Error('native admission changed');
+  } : undefined, isCurrent);
 }
 
 export async function markCogSeedTaskRecoverable(userId: string, taskId: string, errorCode: string): Promise<CogSeedTaskRecord> {
@@ -177,6 +168,9 @@ export async function retryCogSeedTask(userId: string, taskId: string, requestId
     ...(previous.conversationId ? { conversationId: previous.conversationId } : {}),
     ...(previous.agentId ? { agentId: previous.agentId } : {}),
     ...(previous.executionKind ? { executionKind: previous.executionKind } : {}),
+    ...(previous.executionRoute ? { executionRoute: previous.executionRoute } : {}),
+    ...(previous.acceptance ? { acceptance: previous.acceptance } : {}),
+    ...(previous.milestones ? { milestones: previous.milestones } : {}),
     ...(previous.allowedSkillIds !== undefined ? { allowedSkillIds: previous.allowedSkillIds } : {}),
     ...(previous.skillVersionPins !== undefined ? { skillVersionPins: previous.skillVersionPins } : {}),
     ...(previous.skillVersionPinStatus ? { skillVersionPinStatus: previous.skillVersionPinStatus } : {}),

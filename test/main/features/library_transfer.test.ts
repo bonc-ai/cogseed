@@ -12,8 +12,8 @@ vi.mock('../../../src/main/features/contexts', () => ({
     if (target.includes('conflict')) return { ok: false, error: 'target_exists' };
     return { ok: true, path: target, fileCount: 1, bytes: 10 };
   },
-  deleteContextTarget: (rel: string) => {
-    state.calls.push({ op: 'delete-global', args: [rel] });
+  deleteContextTargetForUser: (uid: string, rel: string) => {
+    state.calls.push({ op: 'delete-global', args: [uid, rel] });
     return state.failDelete === `global:${rel}`
       ? { ok: false, error: 'delete_failed' }
       : { ok: true, deletedPaths: [rel] };
@@ -187,7 +187,7 @@ describe('library_transfer', () => {
     expect(result).toMatchObject({ ok: true, succeeded: 1, failed: 0 });
     expect(state.calls).toEqual([
       { op: 'copy-space', args: ['p1', '/global/note.md', 'note.md'] },
-      { op: 'delete-global', args: ['note.md'] },
+      { op: 'delete-global', args: ['u1', 'note.md'] },
       { op: 'record-removed-contexts', args: ['u1', ['note.md']] },
     ]);
   });

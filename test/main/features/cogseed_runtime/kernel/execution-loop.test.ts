@@ -55,6 +55,78 @@ afterEach(() => {
 });
 
 describe('CogSeed Runtime native execution loop', () => {
+  it('delivers shell output before a tool result is available and stops accepting chunks when the call ends', async () => {
+    const model = adapterFromRuns([
+      [{ type: 'tool_call', call: { id: 'shell-one', name: 'bash', arguments: { command: 'printf ready' } } }, { type: 'done' }],
+      [{ type: 'delta', text: 'Done.' }, { type: 'done' }],
+    ]);
+    let output: ((stream: 'stdout' | 'stderr', text: string) => void) | undefined;
+    let finished = false;
+    const runner = createRuntimeSessionRunner({ modelAdapter: model, maxToolRounds: 2, toolRunner: {
+      catalog: [], async run(_name, _args, options) {
+        output = options?.onOutput;
+        output?.('stdout', 'first\n');
+        await new Promise(resolve => setTimeout(resolve, 35));
+        output?.('stderr', 'second\n');
+        finished = true;
+        return { content: 'tool result' };
+      },
+    } });
+    const received: string[] = [];
+    for await (const event of runner.run(request())) {
+      if (event.type === 'tool_output') {
+        expect(event.metadata?.id).toBe('shell-one');
+        if (!received.length) expect(finished).toBe(false);
+        received.push(`${event.metadata?.stream}:${event.text}`);
+      }
+      if (event.type === 'tool_result') output?.('stdout', 'late');
+    }
+    expect(received).toEqual(['stdout:first\n', 'stderr:second\n']);
+  });
+
+  it('reports Shell preview truncation once when a tool produces more chunks than the preview can retain', async () => {
+    const model = adapterFromRuns([
+      [{ type: 'tool_call', call: { id: 'shell-many', name: 'bash', arguments: { command: 'printf ready' } } }, { type: 'done' }],
+      [{ type: 'delta', text: 'Done.' }, { type: 'done' }],
+    ]);
+    const runner = createRuntimeSessionRunner({ modelAdapter: model, maxToolRounds: 2, toolRunner: {
+      catalog: [], async run(_name, _args, options) {
+        for (let i = 0; i < 60; i++) options?.onOutput?.('stdout', 'line\n');
+        return { content: 'tool result' };
+      },
+    } });
+    const frames = (await collect(runner.run(request()))).filter(event => event.type === 'tool_output');
+    expect(frames).toHaveLength(49);
+    expect(frames.filter(frame => frame.metadata?.truncated)).toMatchObject([{ text: '', metadata: { id: 'shell-many' } }]);
+  });
+
+  it('folds a terminal steer into a new round and reports consumption', async () => {
+    const model = adapterFromRuns([
+      [{ type: 'delta', text: 'First answer.' }, { type: 'done' }],
+      [{ type: 'delta', text: 'Second answer after steering.' }, { type: 'done' }],
+    ]);
+    let drains = 0;
+    const runner = createRuntimeSessionRunner({ modelAdapter: model, maxToolRounds: 4,
+      toolRunner: { catalog: [], async run() { return { content: '' }; } } });
+    const events = await collect(runner.run(request(), {
+      drainSteer: () => {
+        drains += 1;
+        // Round 0's opening drain is empty; the terminal drain receives the
+        // steer that arrived while the first final answer was being produced.
+        return drains === 2 ? [{ id: 'steer_1', content: 'Also verify the source.' }] : [];
+      },
+    }));
+    expect(events.filter(event => event.type === 'steer_consumed')).toEqual([{
+      type: 'steer_consumed', requestId: 'req-loop', runtimeSessionId: SESSION,
+      metadata: { steer_id: 'steer_1' },
+    }]);
+    expect(events.at(-1)).toMatchObject({ type: 'result', text: 'Second answer after steering.' });
+    const session = await readNativeRuntimeSession(UID, SESSION);
+    expect(session.records.some(record => record.type === 'turn' && record.role === 'user'
+      && record.content === 'Also verify the source.')).toBe(true);
+    expect(model.seen).toHaveLength(2);
+  });
+
   it('executes tool calls the model wrote as text instead of showing the markup as its answer', async () => {
     const model = adapterFromRuns([
       [{ type: 'delta', text: '<tool_calls>\n<tool_call name="read_file">\n<parameter name="path">/w/minutes.md</parameter>\n</tool_call>\n</tool_calls>' }, { type: 'done' }],

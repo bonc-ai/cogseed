@@ -14,11 +14,11 @@ import {
   listOntologyQueryEmptyResults,
   listOntologyQueryReadReceipts,
   type OntologyQueryReceiptReader,
-} from '../cognition/ontology/query-receipt';
+} from '../cognition/ontology-shared/query-receipt';
 import { querySignalsForUser, type Signal, type SkillBodyReadEvidence } from '../expert_signals';
 import { readKstarEpisode } from './episode-store';
 import { read as readExecution } from '../execution-records';
-import { resolveOntologyRecordRefForUser, stripOntologyModulePrefix } from '../cognition/ontology/record-ref';
+import { resolveOntologyRecordRefForUser, stripOntologyModulePrefix } from '../cognition/ontology-md/record-ref';
 
 const log = createLogger('kstar.knowledge-audit');
 

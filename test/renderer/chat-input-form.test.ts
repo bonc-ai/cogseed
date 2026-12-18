@@ -52,8 +52,16 @@ class FakeElement {
   }
 
   set innerHTML(value: string) {
-    if (value === '') this.children = [];
+    this.children = [];
+    if (value.includes('<button')) {
+      const button = new FakeElement('button');
+      button.textContent = value.match(/ui-button__label[^>]*>([^<]*)/)?.[1] || '';
+      button.className = 'ui-button';
+      this.appendChild(button);
+    }
   }
+  get firstElementChild() { return this.children[0] || null; }
+
 
   get innerHTML() {
     return this.children.map((c) => c.textContent).join('');
@@ -105,6 +113,7 @@ function loadFormModule() {
     Set,
     Math,
     t: (key: string, vars?: Record<string, unknown>) => ({
+      'common.continue': 'Continue',
       'chat.form.title': 'Form',
       'chat.form.readonly_title': 'Submitted form',
       'chat.form.submit': 'Submit',
@@ -136,6 +145,8 @@ function loadFormModule() {
   context.window.window = context.window;
   vm.createContext(context);
   const source = fs.readFileSync(path.join(__dirname, '../../src/renderer/modules/chat-input-form.js'), 'utf8');
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '../../src/renderer/modules/ui-button.js'), 'utf8'), context);
+  context.uiButton = context.window.uiButton;
   vm.runInContext(source, context);
   return context;
 }
@@ -151,6 +162,127 @@ const baseMessage = {
 };
 
 describe('chat input form widget', () => {
+  it('F2 awaits async submit failure, unlocks for explicit retry and prevents double submission', async () => {
+    const context = loadFormModule();
+    const container = new FakeElement('div');
+    let calls = 0;
+    let fail!: (error: Error) => void;
+    const pending = new Promise((_resolve, reject) => { fail = reject; });
+    pending.catch(() => {});
+    context.window.renderChatInputForm(container, baseMessage, { cid: 'c1', onSubmit: () => { calls++; return pending; } });
+    container.querySelectorAll('input')[0].value = 'confirmed';
+    const submit = container.querySelectorAll('button').find(btn => btn.textContent === 'Submit')!;
+    submit.dispatch('click'); submit.dispatch('click');
+    expect(calls).toBe(1);
+    expect(submit.disabled).toBe(true);
+    fail(new Error('synthetic send failure'));
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(submit.disabled).toBe(false);
+    expect(container.querySelectorAll('input')[0].value).toBe('confirmed');
+  });
+
+  it('F2 freezes ordinary confirmed send failures and explicitly retries the exact payload while unconfirmed failures stay editable', async () => {
+    const context = loadFormModule();
+    const message: any = { form: { ...baseMessage.form, fields: [
+      ...baseMessage.form.fields,
+      { id: 'proofs', label: 'Proofs', type: 'file', multiple: true, default: ['same.txt', 'same.txt', 'other.txt'] },
+    ] } };
+    const container = new FakeElement('div');
+    const calls: any[] = [];
+    context.window.renderChatInputForm(container, message, { cid: 'ordinary', onSubmit: async (...args: any[]) => {
+      calls.push(JSON.parse(JSON.stringify(args)));
+      if (calls.length === 1) throw new Error('mark failed before confirmation');
+      message.form = { ...message.form, submitted: true, values: args[1], continuation_pending: false };
+      if (calls.length < 4) throw new Error('ordinary send failed after confirmation');
+    } });
+    const submit = () => container.querySelectorAll('button').find(btn => btn.textContent === 'Submit')!;
+    submit().dispatch('click');
+    expect(calls).toHaveLength(0); // Validation is still editable and never marks.
+    let input = container.querySelectorAll('input')[0];
+    expect(input.disabled).toBe(false);
+    input.value = 'before mark failure';
+    submit().dispatch('click');
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(input.disabled).toBe(false);
+    input.value = 'frozen <value> & exact';
+    submit().dispatch('click');
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(calls).toHaveLength(2);
+    input = container.querySelectorAll('input')[0];
+    expect(input.disabled).toBe(true);
+    expect(input.value).toBe('frozen <value> & exact');
+    expect(container.querySelectorAll('button').some(btn => ['Skip', 'Reset'].includes(btn.textContent))).toBe(false);
+    expect(submit()?.className).toContain('ui-button');
+    const frozen = calls[1];
+    expect(frozen[0]).toBe(context.window.encodeChatFormSubmission(message.form, frozen[1]));
+    expect(frozen[1]).toEqual({ topic: 'frozen <value> & exact', proofs: ['same.txt', 'same.txt', 'other.txt'] });
+    expect(frozen[2]).toEqual(['same.txt', 'other.txt']);
+    // Even injected DOM edits must never be recollected/revalidated on retry.
+    input.value = '';
+    input.dispatch('input');
+    submit().dispatch('click'); submit().dispatch('click');
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(calls).toHaveLength(3);
+    expect(calls[2]).toEqual(frozen);
+    expect(input.disabled).toBe(true);
+    expect(submit().disabled).toBe(false); // Another explicit retry remains possible.
+    submit().dispatch('click');
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(calls).toHaveLength(4);
+    expect(calls[3]).toEqual(frozen);
+    expect(message.form.values).toEqual(frozen[1]);
+    expect(container.querySelectorAll('input')[0].value).toBe('frozen <value> & exact');
+    expect(container.querySelectorAll('input')[0].disabled).toBe(true);
+    expect(submit()).toBeUndefined();
+    const reopened = new FakeElement('div');
+    context.window.renderChatInputForm(reopened, message, { cid: 'ordinary', onSubmit: () => { throw new Error('reopen dispatched'); } });
+    expect(reopened.querySelectorAll('button').filter(btn => !btn.disabled && btn.style.display !== 'none')).toHaveLength(0);
+    expect(calls).toHaveLength(4);
+  });
+
+  it('F2 exposes shared Continue only for confirmed pending values and retries without editing them', async () => {
+    const context = loadFormModule();
+    const message = { ...baseMessage, form: { ...baseMessage.form, submitted: true,
+      values: { topic: 'confirmed' }, continuation_pending: true } };
+    const container = new FakeElement('div');
+    const calls: any[] = [];
+    let fail!: (error: Error) => void;
+    const pending = new Promise((_resolve, reject) => { fail = reject; });
+    pending.catch(() => {});
+    context.window.renderChatInputForm(container, message, { cid: 'c1', onSubmit: (...args: any[]) => { calls.push(args); return pending; } });
+    expect(calls).toHaveLength(0);
+    const input = container.querySelectorAll('input')[0];
+    expect(input.disabled).toBe(true);
+    expect(input.value).toBe('confirmed');
+    const button = container.querySelectorAll('button').find(btn => btn.textContent === 'Continue');
+    expect(button?.className).toContain('ui-button');
+    button!.dispatch('click'); button!.dispatch('click');
+    expect(calls).toHaveLength(1);
+    expect(calls[0][1]).toEqual({ topic: 'confirmed' });
+    fail(new Error('ack lost'));
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(button!.disabled).toBe(false);
+    expect(input.disabled).toBe(true);
+    const settled = new FakeElement('div');
+    context.window.renderChatInputForm(settled, { ...message, form: { ...message.form, continuation_pending: false } }, {});
+    expect(settled.querySelectorAll('button')).toHaveLength(0);
+  });
+
+  it('F2 never reenables Continue after an accepted receipt even when the callback reports a later failure', async () => {
+    const context = loadFormModule();
+    const message = { ...baseMessage, form: { ...baseMessage.form, submitted: true, values: { topic: 'confirmed' }, continuation_pending: true } };
+    const container = new FakeElement('div');
+    context.window.renderChatInputForm(container, message, { cid: 'c1', onSubmit: async () => {
+      message.form = { ...message.form, continuation_pending: false };
+      throw new Error('stream read failed after exact acceptance');
+    } });
+    container.querySelectorAll('button').find(btn => btn.textContent === 'Continue')!.dispatch('click');
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(container.querySelectorAll('button')).toHaveLength(0);
+    expect(container.querySelectorAll('input')[0].disabled).toBe(true);
+    expect(container.querySelectorAll('input')[0].value).toBe('confirmed');
+  });
+
   it('blocks required empty text fields before submit', () => {
     const context = loadFormModule();
     const container = new FakeElement('div');
@@ -166,6 +298,23 @@ describe('chat input form widget', () => {
 
     expect(submissions).toEqual([]);
     expect(container.innerHTML).toContain('Topic: Required');
+  });
+
+  it.each([true, false])('keeps a cleared numeric field empty without substituting zero (required=%s)', required => {
+    const context = loadFormModule(), container = new FakeElement('div'), submissions: any[] = [];
+    const message = { ...baseMessage, form: { ...baseMessage.form, form_id: 'numeric-empty-' + required,
+      fields: [{ id: 'amount', label: 'Amount', type: 'number', default: 9, required, min: 0, max: 100 }] } };
+    context.window.renderChatInputForm(container, message, { cid: 'numeric-' + required,
+      onSubmit: (_encoded: string, values: Record<string, unknown>) => submissions.push(values) });
+    const input = container.querySelectorAll('input')[0]; input.value = ''; input.dispatch('input');
+    const submit = container.querySelectorAll('button').find(b => b.textContent === 'Submit')!;
+    submit.dispatch('click');
+    if (!required) { expect(submissions).toEqual([{ amount: '' }]); return; }
+    expect(submissions).toEqual([]);
+    expect(container.innerHTML).toContain('Amount: Required');
+    expect(input.disabled).toBe(false);
+    input.value = '0'; input.dispatch('input'); submit.dispatch('click');
+    expect(submissions).toEqual([{ amount: 0 }]);
   });
 
   it('locks the form immediately so double-click submit sends once', () => {

@@ -4,7 +4,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 
 vi.mock('../../../../src/main/logger', () => ({
-  createLogger: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn() }),
+  createLogger: () => ({ debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() }),
 }));
 
 const uid = 'skill-proposal-tools-user';
@@ -42,6 +42,19 @@ function seedSkill(skillId: string): string {
   return dir;
 }
 
+async function proposalHost() {
+  const { conversationLayout } = await import('../../../../src/main/util/project-layout');
+  const { appendJsonlAtomic } = await import('../../../../src/main/storage');
+  const cid = 'proposal-conversation';
+  const sourceMessageId = 'proposal-instruction';
+  const taskText = 'Update skill proposal-skill with a whole-tree staged proposal.';
+  await appendJsonlAtomic(conversationLayout(uid, cid).messageFile, {
+    id: sourceMessageId, from: 'user', text: taskText, ts: new Date().toISOString(),
+  });
+  return { userId: uid, cid, sourceMessageId, sourceMessageFromUser: true, turnId: 'proposal-turn',
+    taskText, extraRoots: [path.join(root, 'staging')] };
+}
+
 describe('propose_skill_tree_update tool', () => {
   it('stages a complete-tree update without touching live', async () => {
     const live = seedSkill('proposal-skill');
@@ -49,8 +62,9 @@ describe('propose_skill_tree_update tool', () => {
     fs.cpSync(live, staging, { recursive: true });
     fs.writeFileSync(path.join(staging, 'SKILL.md'), `---\nname: "proposal-skill"\ndescription: "seed"\n---\n\n# proposal-skill\n\n新正文\n`);
     const factory = await import('../../../../src/main/model/core-agent/cognition-skill-proposal-tools');
-    const [tool] = factory.createCognitionSkillProposalTools({ userId: uid, extraRoots: [path.join(root, 'staging')] });
+    const [tool] = factory.createCognitionSkillProposalTools(await proposalHost());
     const result = await tool.execute({ skillId: 'proposal-skill', sourceDir: staging, rationale: 'update body' }, {} as never);
+    expect(result.isError, String(result.content)).not.toBe(true);
     const parsed = JSON.parse(String(result.content)) as { status: string; proposalId: string; reasons?: string[] };
     expect(parsed.status).toBe('staged');
     expect(parsed.proposalId).toBeTruthy();
@@ -60,11 +74,26 @@ describe('propose_skill_tree_update tool', () => {
     expect(proposal?.mode).toBe('patch');
   });
 
+  it('refuses an indirect turn or a source message that does not match the host instruction', async () => {
+    const live = seedSkill('proposal-skill');
+    const sourceDir = path.join(root, 'staging', 'proposal-skill');
+    fs.cpSync(live, sourceDir, { recursive: true });
+    const host = await proposalHost();
+    const factory = await import('../../../../src/main/model/core-agent/cognition-skill-proposal-tools');
+    for (const patch of [{ sourceMessageFromUser: false }, { taskText: 'Update skill proposal-skill immediately.' }]) {
+      const [tool] = factory.createCognitionSkillProposalTools({ ...host, ...patch });
+      const result = await tool.execute({ skillId: 'proposal-skill', sourceDir, rationale: 'update body' }, {} as never);
+      expect(result.isError).toBe(true);
+      expect(result.content).toContain('taskText' in patch ? 'task_action_not_instructed' : 'requires a direct user turn');
+    }
+  });
+
   it('rejects a staging directory outside the visible roots', async () => {
     seedSkill('proposal-skill');
-    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'outside-'));
+    const outside = path.join(root, 'outside');
+    fs.mkdirSync(outside);
     const factory = await import('../../../../src/main/model/core-agent/cognition-skill-proposal-tools');
-    const [tool] = factory.createCognitionSkillProposalTools({ userId: uid });
+    const [tool] = factory.createCognitionSkillProposalTools(await proposalHost());
     const result = await tool.execute({ skillId: 'proposal-skill', sourceDir: outside, rationale: 'x' }, {} as never);
     expect(result.isError).toBe(true);
     expect(String(result.content)).toContain('outside');

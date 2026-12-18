@@ -1,8 +1,11 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as crypto from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { p3394StateFile } from './runtime-paths';
 import { P3394HttpChannel } from './http-channel';
+import { publicServiceAgentId, type ServicePeerPin } from './service-identity';
+import { currentHubIdentity, isHubIdentityCurrent } from '../hub_account/transport';
 
 /**
  * 第二期 Dashboard：远端 P3394 节点的配置存储与连通性校验。
@@ -82,9 +85,39 @@ function toView(node: P3394RemoteNode): P3394RemoteNodeView {
   };
 }
 
+/** Only explicit, usable configurations opt in to listening. No probe. */
+export function hasEnabledRemoteNode(disabledPeers: ReadonlySet<string>): boolean {
+  return Object.values(readFile().nodes).some(node => node?.enabled === true
+    && (!node.expected_identity || !disabledPeers.has(node.expected_identity))
+    && !!normalizeEndpoint(node.endpoint) && typeof node.token === 'string' && !!node.token.trim());
+}
+
 export function listRemoteNodes(): { ok: true; nodes: P3394RemoteNodeView[] } {
   const data = readFile();
   return { ok: true, nodes: Object.values(data.nodes).map(toView) };
+}
+
+/** Native routing proof only, not a BOT grant or identity proof. The pin must
+ * already come from service admission. Never export this token-bearing result
+ * through IPC; Renderer continues to receive only P3394RemoteNodeView. */
+export function captureServiceRemoteConnection(userId: string, pin: ServicePeerPin, assertHostCurrent: () => void): {
+  nodeId: string; bearerToken: string; assertCurrent(): void;
+} {
+  if (typeof assertHostCurrent !== 'function') throw new Error('service_host_guard_required');
+  assertHostCurrent();
+  const scope = currentHubIdentity(userId);
+  if (!scope || pin.ownerAccountId !== scope.accountId) throw new Error('service_connection_account_changed');
+  const matches = Object.values(readFile().nodes).filter(node => node.enabled === true && node.endpoint === pin.endpoint
+    && node.expected_identity === pin.applicationId && typeof node.token === 'string' && node.token.length > 0);
+  if (matches.length !== 1) throw new Error('service_connection_unavailable');
+  const selected = structuredClone(matches[0]);
+  const assertCurrent = () => {
+    assertHostCurrent();
+    if (!isHubIdentityCurrent(userId, scope)) throw new Error('service_connection_account_changed');
+    if (!isDeepStrictEqual(readFile().nodes[selected.id], selected)) throw new Error('service_connection_changed');
+  };
+  assertCurrent();
+  return { nodeId: selected.id, bearerToken: selected.token, assertCurrent };
 }
 
 export function addRemoteNode(input: {
@@ -110,7 +143,11 @@ export function addRemoteNode(input: {
   if (duplicate) {
     return { ok: false, error: { reason: 'duplicate_endpoint', message: `该端点已配置为「${duplicate.label}」` } };
   }
-  const id = `remote_${crypto.createHash('sha256').update(endpoint).digest('hex').slice(0, 12)}`;
+  // A moved connection keeps its id for existing grants. Re-registering
+  // the former address must not overwrite that connection or inherit its id.
+  const baseId = `remote_${crypto.createHash('sha256').update(endpoint).digest('hex').slice(0, 12)}`;
+  let id = baseId;
+  for (let n = 2; Object.hasOwn(data.nodes, id); n++) id = baseId + '_' + n;
   const node: P3394RemoteNode = {
     id,
     label,
@@ -143,6 +180,7 @@ export function updateRemoteNode(id: unknown, input: {
   endpoint?: unknown;
   token?: unknown;
   expected_identity?: unknown;
+  enabled?: unknown;
 }): { ok: true; node: P3394RemoteNodeView } | { ok: false; error: { reason: string; message: string } } {
   if (typeof id !== 'string' || !id) return { ok: false, error: { reason: 'invalid_id', message: '节点 id 无效' } };
   const data = readFile();
@@ -157,6 +195,10 @@ export function updateRemoteNode(id: unknown, input: {
     if (duplicate) {
       return { ok: false, error: { reason: 'duplicate_endpoint', message: `该端点已配置为「${duplicate.label}」` } };
     }
+    // Credentials belong to the old origin. Never carry them to a new host.
+    if (typeof input.token !== 'string' || !input.token.trim()) {
+      return { ok: false, error: { reason: 'invalid_token', message: '更换地址时请重新填写访问令牌' } };
+    }
   }
   const nextToken = typeof input.token === 'string' && input.token.trim() ? input.token.trim() : node.token;
   const nextLabel = input.label === undefined
@@ -170,6 +212,7 @@ export function updateRemoteNode(id: unknown, input: {
     label: nextLabel,
     endpoint: nextEndpoint || node.endpoint,
     token: nextToken,
+    ...(typeof input.enabled === 'boolean' ? { enabled: input.enabled } : {}),
     ...(nextIdentity ? { expected_identity: nextIdentity } : {}),
   };
   data.nodes[id] = updated;
@@ -232,4 +275,63 @@ export async function testRemoteNode(input: {
   } finally {
     await channel.close().catch(() => {});
   }
+}
+
+/** Opt-in service pairing extension of the existing remote-node entry. The
+ * normal connectivity probe/add/update APIs remain connection-only. The host
+ * must independently confirm account + BOT + key fingerprint before calling;
+ * adding a remote node or choosing expected_identity never calls this. */
+export async function bindRemoteNodeServiceIdentity(userId: string, id: string, input: {
+  peerAccountId: string; peerBotId: string; applicationId: string; publicKey: string;
+  confirmation: 'owner-confirmed';
+}, hostAssertCurrent?: () => void) {
+  hostAssertCurrent?.();
+  const node = readFile().nodes[id];
+  if (!node?.enabled) throw new Error('service_remote_node_unavailable');
+  if (node.expected_identity && node.expected_identity !== input.applicationId) throw new Error('service_application_identity_mismatch');
+  const { confirmServicePeer } = await import('../contacts/service-authorizations');
+  hostAssertCurrent?.();
+  const pin = await confirmServicePeer(userId, { ...input, endpoint: node.endpoint }, hostAssertCurrent);
+  hostAssertCurrent?.();
+  return { pin, nodeId: node.id, publicAgentId: publicServiceAgentId(pin) };
+}
+
+/** Register a confirmed pin into the existing routing registry. This is a hint,
+ * not proof or permission. It never copies aliases/identity from a hello. */
+export async function registerServiceRemoteNode(userId: string, id: string, pinId: string, registry: import('./registry').P3394PeerRegistry, hostAssertCurrent?: () => void) {
+  hostAssertCurrent?.();
+  const node = readFile().nodes[id];
+  const { getServicePeerPin } = await import('../contacts/service-authorizations');
+  const pin = await getServicePeerPin(userId, pinId);
+  hostAssertCurrent?.();
+  if (!node?.enabled || !pin || pin.endpoint !== node.endpoint || node.expected_identity && node.expected_identity !== pin.applicationId) throw new Error('service_remote_pin_mismatch');
+  const { buildP3394BridgeManifest } = await import('./manifest');
+  hostAssertCurrent?.();
+  const publicAgentId = publicServiceAgentId(pin);
+  const result = buildP3394BridgeManifest({ agent_id: publicAgentId, name: node.label, description_zh: '', description_en: '', workflow: '', category: 'general' } as never);
+  if (!result.ok) throw new Error('service_manifest_invalid');
+  const previous = registry.list().find(peer => peer.identity.agent_id === publicAgentId);
+  if (previous && previous.service_pin_id !== pin.id) throw new Error('service_registry_identity_conflict');
+  if (previous?.disabled) throw new Error('service_peer_disabled');
+  hostAssertCurrent?.();
+  return registry.register({ identity: result.manifest.identity, manifest: result.manifest, endpoints: [pin.endpoint], locality: 'external',
+    expected_identity: pin.applicationId, dial_token: node.token, service_pin_id: pin.id, trust_policy: 'owner-pinned-service' });
+}
+
+/** Live verification is explicit. It never enrolls the returned identity and
+ * does not grant capabilities. Tests use injected HTTP request doubles. */
+export async function testServiceRemoteNodeById(userId: string, id: string, pinId: string): Promise<RemoteNodeTestResult> {
+  const node = readFile().nodes[id];
+  const { getServicePeerPin } = await import('../contacts/service-authorizations');
+  const pin = await getServicePeerPin(userId, pinId);
+  if (!node?.enabled || !pin || pin.endpoint !== node.endpoint || node.expected_identity && node.expected_identity !== pin.applicationId) {
+    return { ok: false, error: { reason: 'service_pin_mismatch', message: 'Service identity pin is unavailable.' } };
+  }
+  const channel = new P3394HttpChannel('remote-service-probe', { dial: {
+    endpoints: [node.endpoint], bearerToken: node.token, expected_identity: pin.applicationId, expected_service_identity: pin,
+  } });
+  try {
+    const result = await channel.negotiate();
+    return result.ok ? { ok: true, peer_agent_id: publicServiceAgentId(pin) } : { ok: false, error: { reason: 'service_identity_unverified', message: 'Service identity verification failed.' } };
+  } finally { await channel.close(); }
 }

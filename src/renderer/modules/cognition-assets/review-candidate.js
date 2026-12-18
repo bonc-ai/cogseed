@@ -508,7 +508,7 @@
       .map((item) => [String(item[idField]), String(item.name || item.displayName || item[idField])]));
     const agentNames = names(options.agents, 'agent_id');
     const spaceNames = names(options.spaces, 'space_id');
-    if (!agentNames.has('commander')) agentNames.set('commander', T('cognition.asset_scope_main_agent', '主助手'));
+    if (!agentNames.has('commander')) agentNames.set('commander', T('cognition.asset_scope_main_agent', '普通聊天执行者（Commander，兼容）'));
     const policyLine = (key, label, lookup) => {
       if (!Object.prototype.hasOwnProperty.call(policy, key)) return '';
       const values = Array.isArray(policy[key]) ? policy[key].map(String) : [];

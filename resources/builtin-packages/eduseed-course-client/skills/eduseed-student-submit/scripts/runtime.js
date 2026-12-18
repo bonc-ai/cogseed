@@ -1,19 +1,4 @@
 "use strict";
-/**
- * CogSeed local patch (2026-09-28) — Windows has no HOME.
- *
- * The bundled sources used a bare HOME lookup with an empty-string fallback, which on Windows (where
- * only USERPROFILE / HOMEDRIVE+HOMEPATH exist) collapses to the empty string and
- * turns the KSTAR episode directory into a CWD-relative `.eduseed` path: records
- * were written wherever the skill happened to run and became unreadable as soon
- * as the working directory changed. os.homedir() is correct on every platform
- * and is already used elsewhere in this bundle for plugin-update state.
- *
- * Pending the same fix in upstream plugin-runtime.ts.
- */
-function __eduseedHomeDir() {
-  return process.env.HOME || require("node:os").homedir();
-}
 var __create = Object.create;
 var __defProp = Object.defineProperty;
 var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
@@ -15158,10 +15143,14 @@ var plugin_runtime_exports = {};
 __export(plugin_runtime_exports, {
   COMMANDS: () => COMMANDS,
   CURRENT_PLUGIN_VERSION: () => CURRENT_PLUGIN_VERSION,
+  RECOMMENDATION_LIMIT: () => RECOMMENDATION_LIMIT,
+  challengeDirName: () => challengeDirName2,
   compareVersions: () => compareVersions,
   default: () => plugin_runtime_default,
+  fixedRecommendationLimit: () => fixedRecommendationLimit,
   parseRuntimeArgs: () => parseRuntimeArgs,
-  resolveClassProfile: () => resolveClassProfile
+  resolveClassProfile: () => resolveClassProfile,
+  sanitizeDirSegment: () => sanitizeDirSegment
 });
 module.exports = __toCommonJS(plugin_runtime_exports);
 
@@ -15176,13 +15165,8 @@ var ConfigError = class extends Error {
 function loadConfig(env = process.env) {
   const pick2 = (name) => env[name];
   const mock = pick2("EDUSEED_MOCK") === "1" || pick2("EDUSEED_MOCK") === "true";
-  // CogSeed local patch (2026-09-28): SKILL.md documents check-deliverables and
-  // prepare-submission as 离线 (local-only), so they must run without injected
-  // credentials instead of failing in loadConfig before the exempt check.
-  const offline = pick2("EDUSEED_OFFLINE") === "1";
   const missing = REQUIRED_VARS.filter((name) => {
-    if ((mock || offline) && (name === "EDUSEED_API_KEY" || name === "EDUSEED_SERVER_URL")) return false;
-    if (offline && name === "EDUSEED_STUDENT_ID") return false;
+    if (mock && (name === "EDUSEED_API_KEY" || name === "EDUSEED_SERVER_URL")) return false;
     return !pick2(name)?.trim();
   });
   if (missing.length > 0) {
@@ -15207,7 +15191,7 @@ function loadConfig(env = process.env) {
     studentId: (pick2("EDUSEED_STUDENT_ID") ?? "").trim(),
     cohort: (pick2("EDUSEED_COHORT") ?? "").trim(),
     mock,
-    role: pick2("EDUSEED_ROLE") === "teacher" ? "teacher" : "student"
+    role: (function () { var r = pick2("EDUSEED_ROLE"); return r === "teacher" ? "teacher" : r === "admin" ? "admin" : "student"; })()
   };
 }
 function maskKey(key) {
@@ -15306,6 +15290,10 @@ function platformMessageToDomainCode(message) {
 // src/client.ts
 var RETRYABLE_STATUS = /* @__PURE__ */ new Set([429, 500, 502, 504]);
 var MAX_RETRIES = 3;
+// 请求 deadline。裸 fetch 没有超时，平台侧不回包时技能进程会无限挂起
+// （2026-12-11 实测：平台 4 秒完成、客户端转圈 80s+）。读接口短、写接口长。
+var REQUEST_TIMEOUT_GET_MS = 1e4;
+var REQUEST_TIMEOUT_WRITE_MS = 3e4;
 var RETRY_BACKOFF_MS = [500, 1e3, 2e3];
 var RATE_LIMIT_MARKERS = ["230020", "230006", "rate limit", "too many requests"];
 var PlatformClient = class {
@@ -15313,21 +15301,31 @@ var PlatformClient = class {
   apiKey;
   fromAgent;
   mock;
+  /** 2026-11-10：缓存隔离维度。只按“平台+学号”会让同一学生换角色/换班后短暂读到旧挑战列表。 */
+  role;
+  cohort;
   maskedKey;
   constructor(config2) {
     this.base = config2.serverUrl;
     this.apiKey = config2.apiKey;
     this.fromAgent = fromAgentOf(config2);
     this.mock = config2.mock;
+    this.role = config2.role;
+    this.cohort = config2.cohort;
     this.maskedKey = maskKey(config2.apiKey);
   }
   /** 平台地址（本地缓存键用，不含密钥）。 */
   get baseUrl() {
     return this.base;
   }
-  /** 缓存键身份：学号（从 from_agent 派生，不落明文学号到缓存文件名）。 */
+  /**
+   * 缓存键身份：角色 + 学号 + 班级。
+   * 2026-11-10：此前只用学号 → 同一学生换角色/换班（或切换课程绑定）时，
+   * 90 秒 TTL 内可能读到旧列表；加角色/班级做最小隔离。
+   * 课程 ID 当前由平台按 API Key 解析、插件配置不携带，仍建议写路径/切换时清缓存。
+   */
   get cacheIdentity() {
-    return this.fromAgent.replace(/^student-companion-/, "");
+    return `${this.role}:${this.fromAgent}:${this.cohort}`;
   }
   /** mock 模式标记（缓存只在真实模式写入）。 */
   get isMock() {
@@ -15336,6 +15334,23 @@ var PlatformClient = class {
   /** GET JSON（平台 REST API） */
   async get(path7) {
     return this.request(path7, { method: "GET" });
+  }
+  /**
+   * 最小埋点：fire-and-forget，失败绝不阻塞业务。
+   * 只上报白名单事件名，平台端点 /api/plugin/events 只做计数。
+   */
+  track(event) {
+    if (this.mock) return;
+    try {
+      const signal = typeof AbortSignal.timeout === "function" ? AbortSignal.timeout(2e3) : void 0;
+      void fetch(`${this.base}/api/plugin/events`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-api-key": this.apiKey },
+        body: JSON.stringify({ event }),
+        ...signal ? { signal } : {}
+      }).catch(() => void 0);
+    } catch {
+    }
   }
   /** GET 二进制（材料下载，G4 2026-09-07）：返回原始字节；失败返回 null。 */
   async download(path7) {
@@ -15395,10 +15410,14 @@ var PlatformClient = class {
     let lastErr;
     for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
       try {
+        const timeoutMs = init.method === "GET" ? REQUEST_TIMEOUT_GET_MS : REQUEST_TIMEOUT_WRITE_MS;
         const resp = await fetch(`${this.base}${path7}`, {
           method: init.method,
           headers,
-          ...init.body !== void 0 ? { body: JSON.stringify(init.body) } : {}
+          ...init.body !== void 0 ? { body: JSON.stringify(init.body) } : {},
+          // 超时后按网络错误进入下面的重试分支，最多 MAX_RETRIES 次。
+          // 写请求的重试依赖服务端幂等（提交按 audit_trace_pointer 去重）。
+          ...typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function" ? { signal: AbortSignal.timeout(timeoutMs) } : {}
         });
         if (resp.ok) {
           return await resp.json();
@@ -15497,18 +15516,10 @@ function mockResponse(path7, method = "GET") {
   if (path7 === "/api/plugin/version") {
     return Promise.resolve({
       ok: true,
-      course_id: "aix-course-elite20",
+      course_id: "",
       latest_version: "0.1.1",
       min_version: "",
       checked_at: (/* @__PURE__ */ new Date()).toISOString()
-    });
-  }
-  if (path7 === "/api/license/check") {
-    return Promise.resolve({
-      ok: true,
-      licensed: true,
-      mode: "off",
-      message: "mock \u6A21\u5F0F\uFF1A\u6388\u6743\u6821\u9A8C\u8DF3\u8FC7"
     });
   }
   if (path7 === "/api/eduseed") {
@@ -15529,8 +15540,8 @@ function mockResponse(path7, method = "GET") {
       ok: true,
       total: 2,
       contacts: [
-        { agent_id: "teacher-companion-t001", name: "\u793A\u4F8B\u6559\u5E08", kind: "teacher", relation: "teacher", feishu_bound: false, online: true },
-        { agent_id: "student-companion-20230001", name: "\u793A\u4F8B\u5B66\u751F", kind: "student", relation: "classmate", feishu_bound: true, online: false, class_id: "C-1" }
+        { agent_id: "teacher-companion-t001", name: "\u738B\u8001\u5E08", kind: "teacher", relation: "teacher", feishu_bound: false, online: true },
+        { agent_id: "student-companion-20230001", name: "\u674E\u540C\u5B66", kind: "student", relation: "classmate", feishu_bound: true, online: false, class_id: "C-1" }
       ]
     });
   }
@@ -15538,8 +15549,8 @@ function mockResponse(path7, method = "GET") {
 }
 
 // src/plugin-runtime.ts
-var import_node_fs3 = require("node:fs");
-var import_node_path3 = require("node:path");
+var import_node_fs4 = require("node:fs");
+var import_node_path4 = require("node:path");
 var import_node_os3 = require("node:os");
 
 // src/tools/local.ts
@@ -15550,9 +15561,6 @@ function parsePatterns(raw) {
   return raw.split(/[,，、\n]/).map((p) => p.trim()).filter((p) => p.length > 0);
 }
 function patternToRegExp(pattern) {
-  // CogSeed local patch (2026-09-28): patterns are authored with "/" while
-  // Windows relative paths use "\", so normalise the pattern before matching.
-  pattern = String(pattern).replace(/\\/g, "/");
   const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&");
   const globbed = escaped.replace(/\*/g, ".*").replace(/\?/g, ".");
   return new RegExp(`^${globbed}$`, "i");
@@ -15576,7 +15584,7 @@ function listFilesRecursive(dir) {
       if (entry.isDirectory()) {
         stack.push(full);
       } else if (entry.isFile()) {
-        out.push(path.relative(dir, full).split(path.sep).join("/")); // CogSeed local patch (2026-09-28): Windows "\" never matched "/" patterns
+        out.push(path.relative(dir, full).replace(/\\/g, "/"));
       }
     }
   }
@@ -15636,10 +15644,26 @@ var import_node_fs = __toESM(require("node:fs"), 1);
 var import_node_os = __toESM(require("node:os"), 1);
 var import_node_path = __toESM(require("node:path"), 1);
 var CHALLENGE_CACHE_TTL_MS = 9e4;
-function challengeCachePath(serverUrl, studentIdentity) {
-  const h = (0, import_node_crypto.createHash)("sha256").update(`${serverUrl}\0${studentIdentity}`).digest("hex").slice(0, 16);
+function challengeCachePath(serverUrl, identity) {
+  const h = (0, import_node_crypto.createHash)("sha256").update(`${serverUrl}\0${identity}`).digest("hex").slice(0, 16);
   return import_node_path.default.join(import_node_os.default.tmpdir(), "eduseed-plugin-cache", `challenges-${h}.json`);
 }
+/**
+ * 写操作后主动失效挑战列表缓存。
+ *
+ * 🔴 缓存 TTL 90 秒且命中即返回旧列表（后台异步刷新）。发布/改挑战之后
+ *    用户或模型立刻 list-challenges 自检，会看到"新挑战不存在"，从而误判
+ *    发布失败（2026-12-12 实测：发布后列表总数仍是旧值）。
+ */
+function invalidateChallengeCache(client) {
+  try {
+    const f = challengeCachePath(client.baseUrl, client.cacheIdentity);
+    import_node_fs.default.rmSync(f, { force: true });
+  } catch {
+    /* 缓存删不掉不影响业务 */
+  }
+}
+
 function readChallengeCache(file2, now = Date.now()) {
   try {
     const raw = import_node_fs.default.readFileSync(file2, "utf8");
@@ -15741,10 +15765,7 @@ function spawnChallengeCacheRefresh() {
     const child = spawn(process.execPath, [self, "list-challenges"], {
       env: { ...process.env, EDUSEED_CACHE_REFRESH: "1" },
       detached: true,
-      stdio: "ignore",
-      // CogSeed local patch (2026-09-28): without this the detached refresh can
-      // flash a console window on Windows.
-      windowsHide: true
+      stdio: "ignore"
     });
     child.unref();
   } catch {
@@ -15848,15 +15869,7 @@ async function listMaterials(client, challengeId) {
     if (!resp.ok || !Array.isArray(resp.materials)) {
       return { ok: false, materials: [], error: { code: "FETCH_FAILED", message: resp.error ?? "\u6750\u6599\u6E05\u5355\u83B7\u53D6\u5931\u8D25" } };
     }
-    // macOS AppleDouble 垃圾文件（._*）过滤（2026-09-08）：平台 staging 曾混入，
-    // 运行时默认不下发、不回传；仅在 junk_skipped 中报告数量，便于平台侧清理。
-    const real = resp.materials.filter((m) => typeof m.name === "string" && !m.name.startsWith("._"));
-    const junkCount = resp.materials.length - real.length;
-    return {
-      ok: true,
-      materials: real.map((m) => ({ name: m.name, size: m.size, mtime: m.mtime })),
-      ...(junkCount > 0 ? { junk_skipped: junkCount } : {})
-    };
+    return { ok: true, materials: resp.materials.map((m) => ({ name: m.name, size: m.size, mtime: m.mtime })) };
   } catch (err) {
     return { ok: false, materials: [], error: { code: "INTERNAL", message: err instanceof Error ? err.message : String(err) } };
   }
@@ -15868,59 +15881,6 @@ async function downloadMaterial(client, challengeId, fileName) {
     );
     if (!data || data.length === 0) {
       return { ok: false, data: null, error: { code: "FETCH_FAILED", message: "\u6750\u6599\u4E0B\u8F7D\u5931\u8D25" } };
-    }
-    return { ok: true, data };
-  } catch (err) {
-    return { ok: false, data: null, error: { code: "INTERNAL", message: err instanceof Error ? err.message : String(err) } };
-  }
-}
-// G3 正文全文（2026-09-08）：平台 /api/challenges/content —— CHALLENGE.md / challenge.yaml / rubric.json
-async function getChallengeContent(client, challengeId) {
-  try {
-    const resp = await client.get(
-      `/api/challenges/content?challengeId=${encodeURIComponent(challengeId)}`
-    );
-    if (!resp.ok || !resp.content) {
-      return { ok: false, content: null, error: { code: "FETCH_FAILED", message: resp.error ?? "\u6311\u6218\u6B63\u6587\u672A\u5165\u5E93\uFF08\u5E73\u53F0\u672A\u5F00\u653E G3 \u6216\u8BE5\u6311\u6218\u672A\u767B\u8BB0\u5185\u5BB9\u6E90\uFF09" } };
-    }
-    return {
-      ok: true,
-      content: {
-        markdown: resp.content.markdown ?? "",
-        yaml: resp.content.yaml ?? "",
-        rubric: resp.content.rubric ?? ""
-      }
-    };
-  } catch (err) {
-    return { ok: false, content: null, error: { code: "INTERNAL", message: err instanceof Error ? err.message : String(err) } };
-  }
-}
-function sha256Hex(input) {
-  try {
-    return require("node:crypto").createHash("sha256").update(input).digest("hex");
-  } catch {
-    return "";
-  }
-}
-// 课程级公共资料（P3，2026-09-08）：平台 /api/courses/materials —— 体系文档/先修课/群公告与参考资料
-async function listCourseMaterials(client, scope) {
-  try {
-    const resp = await client.get(`/api/courses/materials?scope=${encodeURIComponent(scope)}`);
-    if (!resp.ok || !Array.isArray(resp.materials)) {
-      return { ok: false, materials: [], error: { code: "FETCH_FAILED", message: resp.error ?? "\u516C\u5171\u8D44\u6599\u6E05\u5355\u83B7\u53D6\u5931\u8D25" } };
-    }
-    return { ok: true, materials: resp.materials.map((m) => ({ name: m.name, size: m.size, mtime: m.mtime })) };
-  } catch (err) {
-    return { ok: false, materials: [], error: { code: "INTERNAL", message: err instanceof Error ? err.message : String(err) } };
-  }
-}
-async function downloadCourseMaterial(client, scope, fileName) {
-  try {
-    const data = await client.download(
-      `/api/courses/materials?scope=${encodeURIComponent(scope)}&file=${encodeURIComponent(fileName)}`
-    );
-    if (!data || data.length === 0) {
-      return { ok: false, data: null, error: { code: "FETCH_FAILED", message: "\u516C\u5171\u8D44\u6599\u4E0B\u8F7D\u5931\u8D25" } };
     }
     return { ok: true, data };
   } catch (err) {
@@ -15964,7 +15924,7 @@ async function submitProject(client, args, challengeRequiredDeliverables) {
         localIssues,
         error: {
           code: "INPUT_MISSING",
-          // 领域错误码：课程模板 taxonomy
+          // 领域错误码：Richard 模板 taxonomy
           message: `\u7F3A\u5C11\u4EA4\u4ED8\u7269: ${check2.missing.join("\u3001")}\u3002\u8BF7\u8865\u5145\u540E\u91CD\u65B0\u63D0\u4EA4\u3002`,
           ...check2.missing.length === 1 ? { field: check2.missing[0] } : {}
         }
@@ -16090,8 +16050,47 @@ init_zod();
 var publishChallengeOutputSchema = {
   ok: external_exports.boolean(),
   challengeId: external_exports.string().optional(),
+  taskId: external_exports.string().optional(),
+  warning: external_exports.string().optional(),
   error: external_exports.object({ code: external_exports.string(), message: external_exports.string() }).optional()
 };
+/**
+ * 发布成功后解析真实挑战编号。
+ *
+ * 平台一次性写库并返回 task_id，但没有在响应里带 challenge_id；
+ * 编号只能从挑战列表读回。这里**不走本地缓存**（缓存可能还没刷新），
+ * 直接查一次 /api/challenges，按标题精确匹配。
+ */
+async function resolvePublishedChallenge(client, title, taskId) {
+  const wanted = String(title ?? "").trim();
+  // 先清缓存：否则下面的回读极可能命中发布前的旧列表。
+  invalidateChallengeCache(client);
+  try {
+    const resp = await client.get("/api/challenges");
+    const list = Array.isArray(resp.challenges) ? resp.challenges : [];
+    const matches = list.filter((c) => String(c && c.title || "").trim() === wanted);
+    if (matches.length === 1) {
+      return { challengeId: String(matches[0].challenge_id || "") };
+    }
+    if (matches.length > 1) {
+      const latest = matches[matches.length - 1];
+      return {
+        challengeId: String(latest.challenge_id || ""),
+        warning: `存在 ${matches.length} 条同名挑战，已取最新一条`
+      };
+    }
+    return {
+      taskId: String(taskId || ""),
+      warning: "发布已成功，但回读挑战列表时没找到同标题条目；请用 list-challenges 核对"
+    };
+  } catch (err) {
+    return {
+      taskId: String(taskId || ""),
+      warning: `发布已成功，但回读挑战列表失败：${err && err.message ? err.message : String(err)}`
+    };
+  }
+}
+
 async function publishChallenge(client, args) {
   try {
     const resp = await client.postEnvelope("challenge_publish", "submission-task-agent-001", {
@@ -16102,9 +16101,16 @@ async function publishChallenge(client, args) {
       rubric: args.rubric,
       ...args.requiredDeliverables ? { required_deliverables: args.requiredDeliverables } : {},
       ...args.rubricDimensions ? { rubric_dimensions: args.rubricDimensions } : {},
+      ...args.difficulty ? { difficulty: args.difficulty } : {},
       deadline: args.deadline
     });
-    return { ok: true, challengeId: `task:${resp.task_id ?? "-"}` };
+    // 🔴 发布接口的 HTTP 响应只有 { ok, task_id }，**没有**挑战编号；
+    //    此前把受理号写成 `task:${task_id}` 冒充 challengeId，导致调用方拿它去
+    //    get-challenge / get-task 全部失败（404 / 403），模型转而反复自查，
+    //    一次 185ms 的发布被拖成数十秒（2026-12-11 实测）。
+    //    正确做法：发布成功后回读一次挑战列表，按标题定位真实 challenge_id。
+    const resolved = await resolvePublishedChallenge(client, args.title, resp.task_id);
+    return { ok: true, ...resolved };
   } catch (err) {
     return failPublish(err);
   }
@@ -16116,6 +16122,325 @@ function failPublish(err) {
   }
   const msg = err instanceof Error ? err.message : String(err);
   return { ok: false, error: { code: "INTERNAL", message: msg } };
+}
+
+// src/capability-client.ts
+function mockRecommendation(args) {
+  return {
+    ok: true,
+    mode: "starting",
+    shadow: true,
+    basis: { confidence: 0, attempts: 0, evidence: 0, candidateCount: 1, rulesVersion: "mock" },
+    recommendations: [
+      {
+        challengeId: "ch-mock-c03",
+        title: "C03 \xB7 \u63D0\u793A\u8BCD\u5DE5\u7A0B\uFF08mock\uFF09",
+        difficulty: "\u5165\u95E8",
+        deadline: "2026-12-31",
+        targetFamilies: ["F2"],
+        currentProficiency: null,
+        evidence: { score: 0, missing: ["AAR \u590D\u76D8"] },
+        reasons: [{ kind: "starting", text: "\u6570\u636E\u4E0D\u8DB3\uFF0C\u5148\u505A\u8FD9\u4E00\u5173\u6253\u5E95\uFF08mock\uFF09" }],
+        estimatedHours: "2-3"
+      }
+    ],
+    starting_policy: {
+      source: "course_order",
+      challengeIds: ["ch-mock-c03"],
+      priority: ["teacher_marked", "course_order", "student_goal"],
+      fallback: "difficulty_intro_then_publish_time",
+      maxItems: args.limit ?? 3,
+      note: "mock \u6570\u636E"
+    }
+  };
+}
+async function recommendChallenges(client, args = {}) {
+  if (client.isMock) return mockRecommendation(args);
+  client.track?.("recommend_request");
+  const params = new URLSearchParams();
+  if (args.goal) params.set("goal", args.goal);
+  if (args.limit !== void 0) params.set("limit", String(args.limit));
+  const query = params.toString();
+  const path7 = `/api/v1/challenges/recommendations${query ? `?${query}` : ""}`;
+  const raw = await client.get(path7);
+  if (!raw?.ok) {
+    client.track?.("recommend_failure");
+    return { ok: false, error: { code: "RECOMMEND_FAILED", message: raw?.error || "\u63A8\u8350\u6682\u4E0D\u53EF\u7528" } };
+  }
+  const data = raw.data ?? {};
+  const result = {
+    ok: true,
+    mode: String(data.mode ?? ""),
+    basis: data.basis ?? {},
+    recommendations: data.items ?? [],
+    shadow: data.shadow === true
+  };
+  if (data.startingPolicy !== void 0) {
+    result.starting_policy = data.startingPolicy;
+  }
+  client.track?.("recommend_success");
+  return result;
+}
+async function claimChallenge(client, args) {
+  if (!args.challengeId) {
+    return { ok: false, error: { code: "INPUT_MISSING", message: "\u7F3A\u5C11 challengeId" } };
+  }
+  if (client.isMock) {
+    return { ok: true, created: true, claim: { challengeId: args.challengeId, status: "claimed", mock: true }, persisted: true };
+  }
+  const body = { source: args.source ?? "recommendation" };
+  if (args.recommendationRank !== void 0) body.recommendation_rank = args.recommendationRank;
+  const raw = await client.post(
+    `/api/v1/challenges/${encodeURIComponent(args.challengeId)}/claims`,
+    body
+  );
+  if (!raw?.ok) {
+    client.track?.("claim_failure");
+    return { ok: false, error: { code: "CLAIM_FAILED", message: raw?.error || "\u9886\u53D6\u5931\u8D25" } };
+  }
+  const data = raw.data ?? {};
+  client.track?.("claim_success");
+  return {
+    ok: true,
+    created: data.created === true,
+    claim: data.claim ?? {},
+    persisted: data.persisted === true
+  };
+}
+async function draftChallenge(client, args) {
+  if (client.isMock) {
+    return {
+      ok: true,
+      degraded: false,
+      draft: {
+        title: args.title ?? "\u672A\u547D\u540D\u6311\u6218\uFF08mock\uFF09",
+        brief: args.materialText ?? "mock \u6750\u6599",
+        objective: "\u5B8C\u6210\u53EF\u9A8C\u6536\u4EA7\u7269\uFF08mock\uFF09",
+        deliverables: "README + \u94FE\u63A5 + AAR \u590D\u76D8",
+        rubricDimensions: [],
+        deadline: args.deadline ?? "2026-12-31",
+        difficulty: args.difficulty ?? "\u8FDB\u9636",
+        aiEvidenceRequired: true,
+        source: "template"
+      },
+      quality: { score: 100, blocking: [], warnings: [], rules_version: "mock" },
+      feature_mode: "shadow",
+      note: "mock"
+    };
+  }
+  const raw = await client.post(
+    "/api/v1/challenges/drafts",
+    args
+  );
+  if (!raw?.ok) {
+    return { ok: false, error: { code: "DRAFT_FAILED", message: raw?.error || "\u8349\u7A3F\u751F\u6210\u5931\u8D25" } };
+  }
+  const data = raw.data ?? {};
+  return {
+    ok: true,
+    draft: data.draft ?? {},
+    quality: data.quality ?? {},
+    degraded: data.degraded === true,
+    degraded_reason: data.degraded_reason ?? null,
+    feature_mode: String(data.feature_mode ?? ""),
+    note: String(data.note ?? "")
+  };
+}
+async function qualityCheck(client, args) {
+  if (client.isMock) {
+    return { ok: true, quality: { score: 100, blocking: [], warnings: [], rules_version: "mock" }, can_publish: true };
+  }
+  const raw = await client.post(
+    "/api/v1/challenges/drafts/quality-check",
+    args
+  );
+  if (!raw?.ok) {
+    return { ok: false, error: { code: "QUALITY_CHECK_FAILED", message: raw?.error || "\u8D28\u91CF\u68C0\u67E5\u5931\u8D25" } };
+  }
+  const data = raw.data ?? {};
+  return {
+    ok: true,
+    quality: data.quality ?? {},
+    can_publish: data.can_publish === true,
+    note: String(data.note ?? "")
+  };
+}
+async function publishFromDraft(client, args) {
+  if (!args.title || !args.deadline || !args.deliverables) {
+    return { ok: false, error: { code: "INPUT_MISSING", message: "\u7F3A\u5C11 title/deadline/deliverables" } };
+  }
+  const rubric = (args.rubric ?? "").trim() || JSON.stringify({ dimensions: args.rubricDimensions ?? [] });
+  if (!rubric || rubric === "{}") {
+    return { ok: false, error: { code: "INPUT_MISSING", message: "\u7F3A\u5C11\u8BC4\u5206\u6807\u51C6\uFF08rubric \u6216 rubricDimensions\uFF09" } };
+  }
+  if (client.isMock) {
+    return { ok: true, challengeId: "ch-mock-published", deduped: false };
+  }
+  const publishArgs = {
+    title: args.title,
+    deadline: args.deadline,
+    deliverables: args.deliverables,
+    rubric
+  };
+  if (args.brief !== void 0) publishArgs.brief = args.brief;
+  if (args.objective !== void 0) publishArgs.objective = args.objective;
+  if (args.requiredDeliverables !== void 0) publishArgs.requiredDeliverables = args.requiredDeliverables;
+  if (args.difficulty !== void 0) publishArgs.difficulty = args.difficulty;
+  if (args.rubricDimensions !== void 0) publishArgs.rubricDimensions = JSON.stringify({ dimensions: args.rubricDimensions });
+  const result = await publishChallenge(client, publishArgs);
+  if (!result.ok) {
+    return { ok: false, error: { code: "PUBLISH_FAILED", message: "\u53D1\u5E03\u5931\u8D25\uFF08\u8BE6\u89C1\u5E73\u53F0\u8FD4\u56DE\uFF09" } };
+  }
+  const out = { ok: true };
+  if (result.challengeId !== void 0) out.challengeId = result.challengeId;
+  const deduped = result.deduped;
+  if (deduped !== void 0) out.deduped = deduped;
+  return out;
+}
+
+// src/tools/compat.ts
+var import_node_crypto2 = require("node:crypto");
+var import_node_fs2 = require("node:fs");
+var import_node_path2 = require("node:path");
+var sha256 = (data) => (0, import_node_crypto2.createHash)("sha256").update(data).digest("hex");
+function safeSegments(name) {
+  const segs = String(name).split("/");
+  if (segs.some((s) => !s || s === "." || s === ".." || s.includes("..") || s.includes("\\") || s.startsWith("._"))) return null;
+  return segs;
+}
+function challengeDirName(title, id, suffix) {
+  const safe = String(title || "").replace(/[\\/:*?"<>|]/g, " ").trim().slice(0, 40);
+  return safe ? `${safe}_${id}_${suffix}` : `${id}_${suffix}`;
+}
+async function getMyBinding(client) {
+  try {
+    const resp = await client.get("/api/students/me");
+    if (!resp.ok || !resp.student) return { ok: false, error: { code: "FETCH_FAILED", message: resp.error ?? "\u83B7\u53D6\u7ED1\u5B9A\u72B6\u6001\u5931\u8D25" } };
+    const gh = String(resp.student.github_username ?? "").trim();
+    return {
+      ok: true,
+      github_username: gh,
+      bound: gh !== "",
+      ...gh === "" ? { hint: "\u672A\u7ED1\u5B9A GitHub\uFF1A\u8BF7\u5148\u5230\u5B66\u751F\u7AEF\u3010\u8BBE\u7F6E \u2192 GitHub \u7ED1\u5B9A\u3011\u586B\u5199\u7528\u6237\u540D\u540E\u518D\u63D0\u4EA4\uFF08\u5E73\u53F0\u4F1A\u62D2\u6536\u672A\u7ED1\u5B9A\u63D0\u4EA4\uFF09" } : {}
+    };
+  } catch (err) {
+    return { ok: false, error: { code: "INTERNAL", message: err instanceof Error ? err.message : String(err) } };
+  }
+}
+async function getChallengeContent(client, challengeId, workdir) {
+  if (!challengeId) return { ok: false, error: { code: "INPUT_MISSING", message: "challengeId \u5FC5\u586B" } };
+  try {
+    const resp = await client.get(
+      `/api/challenges/content?challengeId=${encodeURIComponent(challengeId)}`
+    );
+    if (!resp.ok || !resp.content) return { ok: false, error: { code: "FETCH_FAILED", message: resp.error ?? "\u6311\u6218\u6B63\u6587\u83B7\u53D6\u5931\u8D25" } };
+    const content = resp.content;
+    if (workdir) {
+      let dirTitle = "";
+      try {
+        const card = await getChallenge(client, challengeId);
+        dirTitle = card.ok ? String(card.challenge?.title ?? "") : "";
+      } catch {
+      }
+      const dir = (0, import_node_path2.join)(workdir, challengeDirName(dirTitle, challengeId, "\u6B63\u6587"));
+      (0, import_node_fs2.mkdirSync)(dir, { recursive: true });
+      const files = [];
+      const write = (rel, data) => {
+        (0, import_node_fs2.writeFileSync)((0, import_node_path2.join)(dir, rel), data, "utf8");
+        files.push(rel);
+      };
+      if (content.markdown) write("CHALLENGE.md", content.markdown);
+      if (content.yaml) write("challenge.yaml", content.yaml);
+      if (content.rubric) write("rubric.json", content.rubric);
+      return { ok: true, challenge_id: resp.challenge_id ?? challengeId, title: resp.title ?? "", content, dir, files };
+    }
+    return { ok: true, challenge_id: resp.challenge_id ?? challengeId, title: resp.title ?? "", content };
+  } catch (err) {
+    return { ok: false, error: { code: "INTERNAL", message: err instanceof Error ? err.message : String(err) } };
+  }
+}
+async function listCourseMaterials(client, scope) {
+  if (!scope) return { ok: false, error: { code: "INPUT_MISSING", message: "scope \u5FC5\u586B\uFF08system-docs | prereq | reference\uFF09" } };
+  try {
+    const resp = await client.get(
+      `/api/courses/materials?scope=${encodeURIComponent(scope)}`
+    );
+    if (!resp.ok || !Array.isArray(resp.materials)) {
+      return { ok: false, error: { code: "FETCH_FAILED", message: resp.error ?? "\u8BFE\u7A0B\u8D44\u6599\u83B7\u53D6\u5931\u8D25" } };
+    }
+    return { ok: true, scope: resp.scope ?? scope, materials: resp.materials };
+  } catch (err) {
+    return { ok: false, error: { code: "INTERNAL", message: err instanceof Error ? err.message : String(err) } };
+  }
+}
+async function downloadCourseMaterials(client, input) {
+  const { scope, workdir } = input;
+  if (!scope || !workdir) return { ok: false, error: { code: "INPUT_MISSING", message: "scope \u4E0E workdir \u5FC5\u586B" } };
+  const list = await listCourseMaterials(client, scope);
+  if (!list.ok) return list;
+  const names = input.file ? [input.file] : list.materials.map((m) => m.name);
+  if (!names.length) return { ok: false, error: { code: "NO_MATERIALS", message: "\u8BE5\u7C7B\u522B\u6682\u65E0\u516C\u5171\u8D44\u6599\uFF08\u7B49\u5E73\u53F0\u62C9\u53D6\u5165\u5E93\u540E\u518D\u8BD5\uFF09" } };
+  const dir = (0, import_node_path2.join)(workdir, `\u8BFE\u7A0B\u516C\u5171\u8D44\u6599_${scope}`);
+  (0, import_node_fs2.mkdirSync)(dir, { recursive: true });
+  const downloaded = [];
+  const failed = [];
+  for (const name of names) {
+    const segs = safeSegments(name);
+    if (!segs) {
+      failed.push(name);
+      continue;
+    }
+    const data = await client.download(`/api/courses/materials?scope=${encodeURIComponent(scope)}&file=${encodeURIComponent(name)}`);
+    if (!data) {
+      failed.push(name);
+      continue;
+    }
+    const full = (0, import_node_path2.join)(dir, ...segs);
+    (0, import_node_fs2.mkdirSync)((0, import_node_path2.dirname)(full), { recursive: true });
+    (0, import_node_fs2.writeFileSync)(full, data);
+    downloaded.push(name);
+  }
+  return { ok: true, scope, dir, downloaded, failed };
+}
+async function exportChallengePack(client, input) {
+  const { challengeId, workdir } = input;
+  if (!challengeId || !workdir) return { ok: false, error: { code: "INPUT_MISSING", message: "challengeId \u4E0E workdir \u5FC5\u586B" } };
+  const [card, content, mats] = await Promise.all([
+    getChallenge(client, challengeId),
+    getChallengeContent(client, challengeId),
+    listMaterials(client, challengeId)
+  ]);
+  if (!card.ok) {
+    client.track?.("download_failure");
+    return { ok: false, error: card.error ?? { code: "NOT_FOUND", message: "\u6311\u6218\u4E0D\u5B58\u5728" } };
+  }
+  const dir = (0, import_node_path2.join)(workdir, challengeDirName(String(card.challenge?.title ?? ""), challengeId, "\u5B8C\u6574\u8D44\u6599"));
+  (0, import_node_fs2.mkdirSync)(dir, { recursive: true });
+  const files = [];
+  const add = (rel, data) => {
+    const full = (0, import_node_path2.join)(dir, ...rel.split("/"));
+    (0, import_node_fs2.mkdirSync)((0, import_node_path2.dirname)(full), { recursive: true });
+    (0, import_node_fs2.writeFileSync)(full, data);
+    const bytes = typeof data === "string" ? Buffer.byteLength(data, "utf8") : data.length;
+    files.push({ file: rel, bytes, sha256: sha256(data) });
+  };
+  add("challenge.json", JSON.stringify(card.challenge ?? {}, null, 2));
+  if (content.ok) {
+    const c = content.content;
+    if (c.markdown) add("CHALLENGE.md", c.markdown);
+    if (c.yaml) add("challenge.yaml", c.yaml);
+    if (c.rubric) add("rubric.json", c.rubric);
+  }
+  if (mats.ok) {
+    for (const material of mats.materials) {
+      const segs = safeSegments(material.name);
+      if (!segs) continue;
+      const data = await downloadMaterial(client, challengeId, material.name);
+      if (data.ok && data.data) add((0, import_node_path2.join)("materials", ...segs).replace(/\\/g, "/"), data.data);
+    }
+  }
+  client.track?.("download_success");
+  return { ok: true, dir, files };
 }
 
 // src/tools/submit-and-track.ts
@@ -16232,7 +16557,7 @@ function recordLearningDelta(episode, score) {
 }
 function persistEpisode(episode, opts) {
   try {
-    const base = opts?.dir ?? path3.join(__eduseedHomeDir(), ".eduseed", "kstar", episode.S.student_id);
+    const base = opts?.dir ?? path3.join((process.env.HOME || require("node:os").homedir()), ".eduseed", "kstar", episode.S.student_id);
     fs3.mkdirSync(base, { recursive: true });
     const file2 = path3.join(base, `${episode.episode_id}.json`);
     fs3.writeFileSync(file2, JSON.stringify(episode, null, 2), { mode: 384 });
@@ -16272,7 +16597,7 @@ var getEpisodeOutputSchema = {
 };
 function episodeDir(studentId, dir) {
   const safeId = /^[A-Za-z0-9_-]{1,64}$/.test(studentId) ? studentId : "invalid-id";
-  return dir ?? path4.join(__eduseedHomeDir(), ".eduseed", "kstar", safeId);
+  return dir ?? path4.join((process.env.HOME || require("node:os").homedir()), ".eduseed", "kstar", safeId);
 }
 function loadAllEpisodes(studentId, dir) {
   const base = episodeDir(studentId, dir);
@@ -16381,15 +16706,23 @@ var submitAndTrackOutputSchema = {
   error: external_exports.object({ code: external_exports.string(), message: external_exports.string(), field: external_exports.string().optional() }).optional()
 };
 async function submitAndTrack(client, args) {
+  let effectiveTitle = args.challengeTitle;
+  if (effectiveTitle === void 0) {
+    try {
+      const c = await getChallenge(client, args.challengeId);
+      if (c.ok && c.challenge?.title) effectiveTitle = String(c.challenge.title);
+    } catch {
+    }
+  }
   const episode = createEpisode({
     studentId: args.studentId,
     ...args.cohort !== void 0 ? { cohort: args.cohort } : {},
     challengeId: args.challengeId,
-    ...args.challengeTitle !== void 0 ? { challengeTitle: args.challengeTitle } : {},
+    ...effectiveTitle !== void 0 ? { challengeTitle: effectiveTitle } : {},
     ...args.requiredDeliverables !== void 0 ? { requiredDeliverables: args.requiredDeliverables } : {},
     ...args.workdir !== void 0 ? { workdir: args.workdir } : {},
     taskType: "submission",
-    goal: `\u63D0\u4EA4 ${args.challengeTitle ?? args.challengeId}`
+    goal: `\u63D0\u4EA4 ${effectiveTitle ?? args.challengeId}`
   });
   assignAttemptChain(loadAllEpisodes(args.studentId), episode);
   appendStep(episode, "1 validate_submission_inputs", "passed", "\u8F93\u5165\u7ED3\u6784\u6821\u9A8C\u901A\u8FC7\uFF08zod\uFF09");
@@ -16917,7 +17250,7 @@ var fs5 = __toESM(require("node:fs"), 1);
 var path5 = __toESM(require("node:path"), 1);
 function writeDeltaRToEpisode(studentId, challengeId, delta, dir) {
   const safeId = /^[A-Za-z0-9_-]{1,64}$/.test(studentId) ? studentId : "invalid-id";
-  const base = dir ?? path5.join(__eduseedHomeDir(), ".eduseed", "kstar", safeId);
+  const base = dir ?? path5.join((process.env.HOME || require("node:os").homedir()), ".eduseed", "kstar", safeId);
   let files;
   try {
     files = fs5.readdirSync(base).filter((f) => f.endsWith(".json"));
@@ -16976,7 +17309,7 @@ function recordTeacherReviewEpisode(input, opts) {
     ...input.aiScore !== void 0 ? { delta_r: { predicted: input.aiScore, actual: input.score, attribution: `\u6559\u5E08\u7EC8\u5BA1\u5224\u5B9A ${input.action}\uFF08\u4E0E AI \u5206\u5DEE ${input.score - input.aiScore}\uFF09` } } : {}
   };
   try {
-    const root = opts?.dir ?? path6.join(__eduseedHomeDir(), ".eduseed", "kstar");
+    const root = opts?.dir ?? path6.join((process.env.HOME || require("node:os").homedir()), ".eduseed", "kstar");
     const base = path6.join(root, `teacher-${input.teacherId}`);
     fs6.mkdirSync(base, { recursive: true });
     const file2 = path6.join(base, `${episode.episode_id}.json`);
@@ -16989,20 +17322,20 @@ function recordTeacherReviewEpisode(input, opts) {
 
 // src/plugin-update.ts
 var import_node_child_process = require("node:child_process");
-var import_node_fs2 = require("node:fs");
-var import_node_path2 = require("node:path");
+var import_node_fs3 = require("node:fs");
+var import_node_path3 = require("node:path");
 var import_node_os2 = require("node:os");
 var DEFAULT_CHECK_INTERVAL_MS = 6 * 3600 * 1e3;
 var DEFAULT_LOCK_TTL_MS = 10 * 60 * 1e3;
 var DEFAULT_BACKOFF_AFTER = 3;
 var DEFAULT_BACKOFF_MS = 24 * 3600 * 1e3;
 function defaultStatePath() {
-  return (0, import_node_path2.join)((0, import_node_os2.homedir)(), ".eduseed", "plugin-update-state.json");
+  return (0, import_node_path3.join)((0, import_node_os2.homedir)(), ".eduseed", "plugin-update-state.json");
 }
 function readUpdateState(statePath) {
   try {
-    if (!(0, import_node_fs2.existsSync)(statePath)) return {};
-    const d = JSON.parse((0, import_node_fs2.readFileSync)(statePath, "utf8"));
+    if (!(0, import_node_fs3.existsSync)(statePath)) return {};
+    const d = JSON.parse((0, import_node_fs3.readFileSync)(statePath, "utf8"));
     return typeof d === "object" && d !== null ? d : {};
   } catch {
     return {};
@@ -17010,8 +17343,8 @@ function readUpdateState(statePath) {
 }
 function writeUpdateState(statePath, state) {
   try {
-    (0, import_node_fs2.mkdirSync)((0, import_node_path2.join)(statePath, ".."), { recursive: true });
-    (0, import_node_fs2.writeFileSync)(statePath, JSON.stringify(state));
+    (0, import_node_fs3.mkdirSync)((0, import_node_path3.join)(statePath, ".."), { recursive: true });
+    (0, import_node_fs3.writeFileSync)(statePath, JSON.stringify(state));
   } catch {
   }
 }
@@ -17067,24 +17400,16 @@ function defaultFetchLatest(serverUrl, apiKey) {
 }
 function findCogseedPkgCli() {
   const env = process.env;
-  if (env.COGSEED_PKG && (0, import_node_fs2.existsSync)(env.COGSEED_PKG)) return env.COGSEED_PKG;
+  if (env.COGSEED_PKG && (0, import_node_fs3.existsSync)(env.COGSEED_PKG)) return env.COGSEED_PKG;
   if (env.COGSEED_PC_DIR) {
-    const p = (0, import_node_path2.join)(env.COGSEED_PC_DIR, "bin", "cogseed-pkg.cjs");
-    if ((0, import_node_fs2.existsSync)(p)) return p;
+    const p = (0, import_node_path3.join)(env.COGSEED_PC_DIR, "bin", "cogseed-pkg.cjs");
+    if ((0, import_node_fs3.existsSync)(p)) return p;
   }
-  // CogSeed local patch (2026-09-28): packaged Windows installs (NSIS,
-  // productName "CogSeed") had no candidate here, so only macOS had a fallback
-  // beyond the host-injected COGSEED_PC_DIR. Linux ships as AppImage, whose
-  // resources live in a per-run mount point and cannot be addressed statically.
   const candidates = process.platform === "darwin" ? [
     "/Applications/CogSeed.app/Contents/Resources/app.asar.unpacked/bin/cogseed-pkg.cjs",
     "/Applications/CogSeed Dev.app/Contents/Resources/app.asar.unpacked/bin/cogseed-pkg.cjs"
-  ] : process.platform === "win32" ? [
-    (0, import_node_path2.join)(env.LOCALAPPDATA ?? "", "Programs", "CogSeed", "resources", "app.asar.unpacked", "bin", "cogseed-pkg.cjs"),
-    (0, import_node_path2.join)(env.LOCALAPPDATA ?? "", "Programs", "CogSeed Dev", "resources", "app.asar.unpacked", "bin", "cogseed-pkg.cjs"),
-    (0, import_node_path2.join)(env.ProgramFiles ?? "", "CogSeed", "resources", "app.asar.unpacked", "bin", "cogseed-pkg.cjs")
   ] : [];
-  return candidates.find((p) => (0, import_node_fs2.existsSync)(p)) ?? null;
+  return candidates.find((p) => (0, import_node_fs3.existsSync)(p)) ?? null;
 }
 function defaultRunUpdater(pkgName, pkgRoot) {
   const cli = findCogseedPkgCli();
@@ -17099,7 +17424,7 @@ function defaultRunUpdater(pkgName, pkgRoot) {
       detail: r.status === 0 ? `cogseed-pkg update ok` : `cogseed-pkg update exit=${r.status}: ${(r.stderr || "").slice(-300)}`
     };
   }
-  if (pkgRoot && (0, import_node_fs2.existsSync)((0, import_node_path2.join)(pkgRoot, ".git"))) {
+  if (pkgRoot && (0, import_node_fs3.existsSync)((0, import_node_path3.join)(pkgRoot, ".git"))) {
     const r = (0, import_node_child_process.spawnSync)("git", ["-C", pkgRoot, "pull", "--ff-only"], {
       timeout: 12e4,
       windowsHide: true,
@@ -17156,6 +17481,17 @@ async function maybeSilentUpdate(opts) {
 }
 
 // src/plugin-runtime.ts
+function sanitizeDirSegment(input) {
+  const raw = String(input ?? "").normalize("NFC");
+  const parts = raw.split(/[\\/:*?"<>|\u0000-\u001f\u007f]+/).map((seg) => seg.replace(/^\.+/, "").replace(/[. ]+$/g, "").trim()).filter((seg) => seg.length > 0);
+  const joined = parts.join(" ").replace(/\s+/g, " ").trim();
+  return Array.from(joined).slice(0, 120).join("");
+}
+function challengeDirName2(title, id, suffix) {
+  const seg = sanitizeDirSegment(title);
+  const shortId = String(id ?? "").slice(-6);
+  return seg ? `\u6311\u6218_${seg}_${shortId}_${suffix}` : `\u6311\u6218_${shortId}_${suffix}`;
+}
 function parseRuntimeArgs(args) {
   const command = (args[0] ?? "help").trim();
   const rest = args.slice(1);
@@ -17200,8 +17536,75 @@ function coerceScalar(v) {
 function str(v) {
   return typeof v === "string" && v.trim() !== "" ? v.trim() : void 0;
 }
+/**
+ * 字符串或结构化值 → JSON 字符串。
+ *
+ * 🔴 为什么需要：`rubricDimensions` 在平台侧是一个 **JSON 字符串**
+ *    （challenge-workflow 的 `rubric_dimensions?: string`，由
+ *    parseRubricDimensions 解析）。模型很自然会传数组，而 `str()` 只认字符串
+ *    → 数组被静默丢弃 → 平台收到 0 维 → 预检判定"权重合计 0"。
+ */
+function strOrJson(v) {
+  const direct = str(v);
+  if (direct !== void 0) return direct;
+  if (v && typeof v === "object") {
+    try {
+      return JSON.stringify(v);
+    } catch {
+      return void 0;
+    }
+  }
+  return void 0;
+}
 function num(v) {
   return typeof v === "number" && Number.isFinite(v) ? v : void 0;
+}
+/** 字符串数组：接受数组或逗号分隔字符串，统一成去空数组。 */
+function strList(v) {
+  if (Array.isArray(v)) return v.map((x) => String(x ?? "").trim()).filter(Boolean);
+  const one = str(v);
+  if (one === void 0) return void 0;
+  return one.split(/[,，\s]+/).map((x) => x.trim()).filter(Boolean);
+}
+/**
+ * 调用平台能力工具（统一 REST 入口 /api/edu/agent/tool）。
+ *
+ * 与 MCP 的 tools/call 走同一套平台策略（权限、参数校验、限流、审计），
+ * 只是传输换成了普通 JSON；这里把两种返回形态（HTTP 错误 / 工具内失败）
+ * 收敛成技能统一的 { ok, data } / { ok:false, error } 形状。
+ */
+async function callAgentTool(client, name, args) {
+  try {
+    const resp = await client.post("/api/edu/agent/tool", { name, args: args || {} });
+    const result = resp && resp.result;
+    if (!resp || resp.ok !== true || !result) {
+      return { ok: false, error: { code: "TOOL_CALL_FAILED", message: "工具调用失败" } };
+    }
+    if (result.ok !== true) {
+      return {
+        ok: false,
+        error: {
+          code: result.code || "TOOL_ERROR",
+          message: result.message || "工具执行失败",
+          ...result.data ? { data: result.data } : {}
+        }
+      };
+    }
+    return {
+      ok: true,
+      tool: name,
+      data: result.data || {},
+      ...typeof result.summary === "string" && result.summary ? { summary: result.summary } : {}
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: {
+        code: err && err.code ? err.code : "TOOL_CALL_FAILED",
+        message: err && (err.userMessage || err.message) ? err.userMessage || err.message : "工具调用失败"
+      }
+    };
+  }
 }
 function bool(v, dft) {
   return typeof v === "boolean" ? v : dft;
@@ -17242,107 +17645,6 @@ async function dispatch(client, config2, command, p) {
       const result = await getChallenge(client, id);
       return { ...base, ...result };
     }
-        // [2026-09-14 Bug2] 挑战目录名清洗。
-    function __sanitizeDirSeg(t) {
-      const raw = String(t ?? "").normalize("NFC");
-      const parts = raw.split(/[\\/:*?"<>|\u0000-\u001f\u007f]+/).map((seg) => seg.replace(/^\.+/, "").replace(/[. ]+$/g, "").trim()).filter((seg) => seg.length > 0);
-      const joined = parts.join(" ").replace(/\s+/g, " ").trim();
-      return Array.from(joined).slice(0, 120).join("");
-    }
-    function __challengeDirName(title, id, suffix) {
-      const seg = __sanitizeDirSeg(title);
-      const shortId = String(id ?? "").slice(-6);
-      return seg ? `挑战_${seg}_${shortId}_${suffix}` : `挑战_${shortId}_${suffix}`;
-    }
-    // ---- G3 正文全文（2026-09-08）----
-    case "get-challenge-content": {
-      const id = str(p.challengeId) ?? str(p.value);
-      if (!id) return { ...base, ok: false, error: { code: "INPUT_MISSING", message: "challengeId \u5FC5\u586B" } };
-      const result = await getChallengeContent(client, id);
-      const workdir = str(p.workdir);
-      if (result.ok && workdir) {
-        try {
-          let __dirTitle = "";
-try { const __c = await getChallenge(client, id); __dirTitle = __c.ok && __c.challenge && __c.challenge.title ? __c.challenge.title : ""; } catch {}
-const dir = (0, import_node_path3.join)(workdir, __challengeDirName(__dirTitle, id, "正文"));
-          (0, import_node_fs3.mkdirSync)(dir, { recursive: true });
-          (0, import_node_fs3.writeFileSync)((0, import_node_path3.join)(dir, "CHALLENGE.md"), result.content.markdown, "utf8");
-          (0, import_node_fs3.writeFileSync)((0, import_node_path3.join)(dir, "challenge.yaml"), result.content.yaml, "utf8");
-          (0, import_node_fs3.writeFileSync)((0, import_node_path3.join)(dir, "rubric.json"), result.content.rubric, "utf8");
-          return { ...base, ...result, dir, files: ["CHALLENGE.md", "challenge.yaml", "rubric.json"] };
-        } catch (err) {
-          return { ...base, ok: false, error: { code: "WRITE_FAILED", message: err instanceof Error ? err.message : String(err) } };
-        }
-      }
-      return { ...base, ...result };
-    }
-    // ---- 一键完整资料包（2026-09-08）：任务卡 + G3 正文 + G4 材料，SHA-256 可复核 ----
-    case "export-challenge-pack": {
-      const id = str(p.challengeId) ?? str(p.value);
-      const workdir = str(p.workdir);
-      if (!id || !workdir) {
-        return { ...base, ok: false, error: { code: "INPUT_MISSING", message: "challengeId \u4E0E workdir \u5FC5\u586B" } };
-      }
-      const [card, content, mats] = await Promise.all([
-        getChallenge(client, id),
-        getChallengeContent(client, id),
-        listMaterials(client, id)
-      ]);
-      if (!card.ok) return { ...base, ...card };
-      const targetDir = (0, import_node_path3.join)(workdir, __challengeDirName(card.challenge && card.challenge.title ? card.challenge.title : "", id, "完整资料"));
-      (0, import_node_fs3.mkdirSync)(targetDir, { recursive: true });
-      const files = [];
-      const add = (rel, data) => {
-        const full = (0, import_node_path3.join)(targetDir, rel);
-        (0, import_node_fs3.mkdirSync)((0, import_node_path3.dirname)(full), { recursive: true });
-        (0, import_node_fs3.writeFileSync)(full, data);
-        files.push({ file: rel, bytes: data.length, sha256: sha256Hex(data) });
-      };
-      add("challenge.json", Buffer.from(JSON.stringify(card.challenge ?? {}, null, 2), "utf8"));
-      if (content.ok && content.content) {
-        if (content.content.markdown) add("CHALLENGE.md", Buffer.from(content.content.markdown, "utf8"));
-        if (content.content.yaml) add("challenge.yaml", Buffer.from(content.content.yaml, "utf8"));
-        if (content.content.rubric) add("rubric.json", Buffer.from(content.content.rubric, "utf8"));
-      }
-      const downloaded = [];
-      const failed = [];
-      if (mats.ok) {
-        for (const m of mats.materials) {
-          const r = await downloadMaterial(client, id, m.name);
-          if (r.ok && r.data) {
-            add((0, import_node_path3.join)("materials", m.name), r.data);
-            downloaded.push({ name: m.name, bytes: r.data.length });
-          } else {
-            failed.push(m.name);
-          }
-        }
-      }
-      const mdLines = [
-        `# ${card.challenge?.title ?? id} \u5B8C\u6574\u8D44\u6599\u5305`,
-        "",
-        `> \u6311\u6218 ID\uFF1A${id} \uFF5C \u72B6\u6001\uFF1A${card.challenge?.status ?? "?"} \uFF5C \u622A\u6B62\uFF1A${card.challenge?.deadline ?? "?"}`,
-        "",
-        "\u672C\u5305\u7531\u63D2\u4EF6\u547D\u4EE4 export-challenge-pack \u751F\u6210\uFF08\u6570\u636E\u6E90\uFF1AEduSeed \u5E73\u53F0 G3/G4 \u63A5\u53E3\uFF09\u3002",
-        "",
-        "## \u6587\u4EF6\u6E05\u5355\uFF08SHA-256 \u53EF\u590D\u6838\uFF09",
-        "",
-        "| \u6587\u4EF6 | \u5B57\u8282 | SHA-256 |",
-        "|---|---|---|",
-        ...files.map((f2) => `| ${f2.file} | ${f2.bytes} | ${f2.sha256.slice(0, 16)}\u2026 |`)
-      ];
-      add("README.md", Buffer.from(mdLines.join("\n"), "utf8"));
-      return {
-        ...base,
-        ok: true,
-        dir: targetDir,
-        files,
-        content_ok: content.ok,
-        materials_ok: mats.ok,
-        downloaded,
-        ...failed.length > 0 ? { failed } : {},
-        junk_skipped: mats.junk_skipped ?? 0
-      };
-    }
     // ---- G4 材料通道（2026-09-07）----
     case "list-challenge-materials": {
       const id = str(p.challengeId) ?? str(p.value);
@@ -17357,30 +17659,46 @@ const dir = (0, import_node_path3.join)(workdir, __challengeDirName(__dirTitle, 
       if (!id || !workdir) {
         return { ...base, ok: false, error: { code: "INPUT_MISSING", message: "challengeId \u4E0E workdir \u5FC5\u586B" } };
       }
-      let __dirTitle = "";
-try { const __c = await getChallenge(client, id); __dirTitle = __c.ok && __c.challenge && __c.challenge.title ? __c.challenge.title : ""; } catch {}
-const targetDir = (0, import_node_path3.join)(workdir, __challengeDirName(__dirTitle, id, "材料"));
+      let dirTitle = "";
+      let nameResolved = false;
+      try {
+        const card = await getChallenge(client, id);
+        if (card.ok && card.challenge?.title) {
+          dirTitle = String(card.challenge.title).trim();
+          nameResolved = true;
+        }
+      } catch {
+      }
+      const targetDir = (0, import_node_path4.join)(workdir, challengeDirName2(dirTitle, id, "\u6750\u6599"));
       try {
         const names = [];
-        let junkSkipped = 0;
         if (only) {
           names.push(only);
         } else {
           const list = await listMaterials(client, id);
           if (!list.ok) return { ...base, ...list };
           names.push(...list.materials.map((m) => m.name));
-          junkSkipped = list.junk_skipped ?? 0;
         }
         if (names.length === 0) {
           return { ...base, ok: false, error: { code: "NO_MATERIALS", message: "\u8BE5\u6311\u6218\u6682\u65E0\u6750\u6599" } };
         }
-        (0, import_node_fs3.mkdirSync)(targetDir, { recursive: true });
+        (0, import_node_fs4.mkdirSync)(targetDir, { recursive: true });
         const downloaded = [];
         const failed = [];
         for (const name of names) {
+          const safeName = sanitizeDirSegment(name) || name;
+          if (!safeName) {
+            failed.push(name);
+            continue;
+          }
+          const full = (0, import_node_path4.resolve)((0, import_node_path4.join)(targetDir, safeName));
+          if (!full.startsWith((0, import_node_path4.resolve)(targetDir) + "/") && full !== (0, import_node_path4.resolve)(targetDir)) {
+            failed.push(name);
+            continue;
+          }
           const r = await downloadMaterial(client, id, name);
           if (r.ok && r.data) {
-            (0, import_node_fs3.writeFileSync)((0, import_node_path3.join)(targetDir, name), r.data);
+            (0, import_node_fs4.writeFileSync)(full, r.data);
             downloaded.push({ name, bytes: r.data.length });
           } else {
             failed.push(name);
@@ -17394,73 +17712,9 @@ const targetDir = (0, import_node_path3.join)(workdir, __challengeDirName(__dirT
           ok: true,
           dir: targetDir,
           downloaded,
+          name_resolved: nameResolved,
           ...failed.length > 0 ? { failed } : {},
-          ...(junkSkipped > 0 ? { junk_skipped: junkSkipped } : {}),
           hint: "\u6750\u6599\u5DF2\u843D\u76D8\u5230\u672C\u5730\u5DE5\u4F5C\u533A\uFF1B\u6309\u9700\u6253\u5F00\u5177\u4F53\u6587\u4EF6\uFF0C\u4E0D\u8981\u6574\u8BFB\u5165\u4E0A\u4E0B\u6587"
-        };
-      } catch (err) {
-        return { ...base, ok: false, error: { code: "WRITE_FAILED", message: err instanceof Error ? err.message : String(err) } };
-      }
-    }
-    // ---- 课程级公共资料（P3，2026-09-08）：体系文档/先修课/群公告与参考资料 ----
-    case "list-course-materials": {
-      const scope = str(p.scope);
-      if (!scope) {
-        return { ...base, ok: false, error: { code: "INPUT_MISSING", message: "scope \u5FC5\u586B\uFF08system-docs | prereq | reference\uFF09" } };
-      }
-      const result = await listCourseMaterials(client, scope);
-      return { ...base, ...result };
-    }
-    case "download-course-materials": {
-      const scope = str(p.scope);
-      const workdir = str(p.workdir);
-      const only = str(p.file);
-      if (!scope || !workdir) {
-        return { ...base, ok: false, error: { code: "INPUT_MISSING", message: "scope \u4E0E workdir \u5FC5\u586B" } };
-      }
-      const targetDir = (0, import_node_path3.join)(workdir, `\u8BFE\u7A0B\u516C\u5171\u8D44\u6599_${scope}`);
-      try {
-        const names = [];
-        if (only) {
-          names.push(only);
-        } else {
-          const list = await listCourseMaterials(client, scope);
-          if (!list.ok) return { ...base, ...list };
-          names.push(...list.materials.map((m) => m.name));
-        }
-        if (names.length === 0) {
-          return { ...base, ok: false, error: { code: "NO_MATERIALS", message: "\u8BE5\u7C7B\u76EE\u6682\u65E0\u516C\u5171\u8D44\u6599\uFF08\u7B49\u5E73\u53F0\u62C9\u53D6\u5165\u5E93\u540E\u518D\u8BD5\uFF09" } };
-        }
-        (0, import_node_fs3.mkdirSync)(targetDir, { recursive: true });
-        const downloaded = [];
-        const failed = [];
-        for (const name of names) {
-          // 安全：相对路径逐段校验（平台已白名单，双保险防穿越）
-          const segs = name.split("/");
-          if (segs.some((s2) => !s2 || s2 === "." || s2 === ".." || s2.includes("..") || s2.includes("\\") || s2.startsWith("._"))) {
-            failed.push(name);
-            continue;
-          }
-          const r = await downloadCourseMaterial(client, scope, name);
-          if (r.ok && r.data) {
-            const full = (0, import_node_path3.join)(targetDir, ...segs);
-            (0, import_node_fs3.mkdirSync)((0, import_node_path3.dirname)(full), { recursive: true });
-            (0, import_node_fs3.writeFileSync)(full, r.data);
-            downloaded.push({ name, bytes: r.data.length });
-          } else {
-            failed.push(name);
-          }
-        }
-        if (downloaded.length === 0) {
-          return { ...base, ok: false, error: { code: "DOWNLOAD_FAILED", message: "\u516C\u5171\u8D44\u6599\u4E0B\u8F7D\u5931\u8D25" } };
-        }
-        return {
-          ...base,
-          ok: true,
-          dir: targetDir,
-          downloaded,
-          ...failed.length > 0 ? { failed } : {},
-          hint: "\u516C\u5171\u8D44\u6599\u5DF2\u843D\u76D8\u5230\u672C\u5730\u5DE5\u4F5C\u533A\uFF1B\u6309\u9700\u6253\u5F00\u5177\u4F53\u6587\u4EF6\uFF0C\u4E0D\u8981\u6574\u8BFB\u5165\u4E0A\u4E0B\u6587"
         };
       } catch (err) {
         return { ...base, ok: false, error: { code: "WRITE_FAILED", message: err instanceof Error ? err.message : String(err) } };
@@ -17488,21 +17742,6 @@ const targetDir = (0, import_node_path3.join)(workdir, __challengeDirName(__dirT
     case "get-dashboard": {
       const result = await getDashboard(client);
       return { ...base, ...result };
-    }
-    // ---- GitHub 绑定预检（2026-09-09）：平台已启用"未绑定拒收"硬门，提交前先查，避免白提交 ----
-    case "get-my-binding": {
-      const resp = await client.get("/api/students/me");
-      if (!resp.ok || !resp.student) {
-        return { ...base, ok: false, error: { code: "FETCH_FAILED", message: resp.error ?? "\u83B7\u53D6\u7ED1\u5B9A\u72B6\u6001\u5931\u8D25" } };
-      }
-      const gh = String(resp.student.github_username ?? "").trim();
-      return {
-        ...base,
-        ok: true,
-        github_username: gh,
-        bound: gh !== "",
-        ...(gh === "" ? { hint: "\u672A\u7ED1\u5B9A GitHub\uFF1A\u8BF7\u5148\u5230\u5B66\u751F\u7AEF\u3010\u8BBE\u7F6E \u2192 GitHub \u7ED1\u5B9A\u3011\u586B\u5199\u7528\u6237\u540D\u540E\u518D\u63D0\u4EA4\uFF08\u5E73\u53F0\u4F1A\u62D2\u6536\u672A\u7ED1\u5B9A\u63D0\u4EA4\uFF09" } : {})
-      };
     }
     case "health": {
       const result = await checkHealth(client);
@@ -17613,6 +17852,119 @@ const targetDir = (0, import_node_path3.join)(workdir, __challengeDirName(__dirT
       const result = await sendNotification(client, { target, text });
       return { ...base, ...result };
     }
+    // ---- 005 能力画像 / 推荐 / 领取 / 教师草稿（薄透传，云端算）----
+    case "recommend-challenges": {
+      if (config2.role !== "student") {
+        return { ...base, ok: false, error: { code: "ROLE_DENIED", message: "recommend-challenges \u4EC5\u5B66\u751F\u89D2\u8272\u53EF\u7528" } };
+      }
+      const args = {};
+      const goal = str(p.goal);
+      if (goal !== void 0) args.goal = goal;
+      args.limit = fixedRecommendationLimit(num(p.limit));
+      const result = await recommendChallenges(client, args);
+      return { ...base, ...result, ...config2.studentId ? { student_id: config2.studentId } : {} };
+    }
+    case "claim-challenge": {
+      if (config2.role !== "student") {
+        return { ...base, ok: false, error: { code: "ROLE_DENIED", message: "claim-challenge \u4EC5\u5B66\u751F\u89D2\u8272\u53EF\u7528" } };
+      }
+      const challengeId = str(p.challengeId) ?? str(p.challenge_id);
+      const args = { challengeId: challengeId ?? "" };
+      const source = str(p.source);
+      if (source !== void 0) args.source = source;
+      const rank = num(p.recommendationRank) ?? num(p.recommendation_rank);
+      if (rank !== void 0) args.recommendationRank = rank;
+      const result = await claimChallenge(client, args);
+      return { ...base, ...result };
+    }
+    case "draft-challenge": {
+      if (config2.role !== "teacher") {
+        return { ...base, ok: false, error: { code: "ROLE_DENIED", message: "draft-challenge \u4EC5\u6559\u5E08\u89D2\u8272\u53EF\u7528" } };
+      }
+      const args = {};
+      const materialText = str(p.materialText) ?? str(p.material);
+      if (materialText !== void 0) args.materialText = materialText;
+      const challengeType = str(p.challengeType);
+      if (challengeType !== void 0) args.challengeType = challengeType;
+      const title = str(p.title);
+      if (title !== void 0) args.title = title;
+      const deadline = str(p.deadline);
+      if (deadline !== void 0) args.deadline = deadline;
+      const difficulty = str(p.difficulty);
+      if (difficulty !== void 0) args.difficulty = difficulty;
+      const requirementText = str(p.requirementText) ?? str(p.requirements);
+      if (requirementText !== void 0) args.requirementText = requirementText;
+      const result = await draftChallenge(client, args);
+      return { ...base, ...result };
+    }
+    case "quality-check": {
+      if (config2.role !== "teacher") {
+        return { ...base, ok: false, error: { code: "ROLE_DENIED", message: "quality-check \u4EC5\u6559\u5E08\u89D2\u8272\u53EF\u7528" } };
+      }
+      const qcArgs = {};
+      if (typeof p.draft === "object" && p.draft !== null) qcArgs.draft = p.draft;
+      if (Array.isArray(p.rubricDimensions)) qcArgs.rubricDimensions = p.rubricDimensions;
+      if (Array.isArray(p.duplicateTitles)) qcArgs.duplicateTitles = p.duplicateTitles.map(String);
+      const result = await qualityCheck(client, qcArgs);
+      return { ...base, ...result };
+    }
+    case "publish-from-draft": {
+      if (config2.role !== "teacher") {
+        return { ...base, ok: false, error: { code: "ROLE_DENIED", message: "publish-from-draft \u4EC5\u6559\u5E08\u89D2\u8272\u53EF\u7528" } };
+      }
+      if (!str(p.title) || !str(p.deadline) || !str(p.deliverables)) {
+        return { ...base, ok: false, error: { code: "INPUT_MISSING", message: "\u7F3A\u5C11 title/deadline/deliverables" } };
+      }
+      const dims = Array.isArray(p.rubricDimensions) ? p.rubricDimensions : void 0;
+      const publishArgs = {
+        title: str(p.title),
+        deadline: str(p.deadline),
+        deliverables: str(p.deliverables)
+      };
+      const rubric = str(p.rubric);
+      if (rubric !== void 0) publishArgs.rubric = rubric;
+      if (dims !== void 0) publishArgs.rubricDimensions = dims;
+      const brief = str(p.brief);
+      if (brief !== void 0) publishArgs.brief = brief;
+      const objective = str(p.objective);
+      if (objective !== void 0) publishArgs.objective = objective;
+      const requiredDeliverables = str(p.requiredDeliverables);
+      if (requiredDeliverables !== void 0) publishArgs.requiredDeliverables = requiredDeliverables;
+      const difficulty = str(p.difficulty);
+      if (difficulty !== void 0) publishArgs.difficulty = difficulty;
+      const result = await publishFromDraft(client, publishArgs);
+      return { ...base, ...result };
+    }
+    case "get-my-binding": {
+      const result = await getMyBinding(client);
+      return { ...base, ...result };
+    }
+    case "get-challenge-content": {
+      const id = str(p.challengeId) ?? str(p.value);
+      if (!id) return { ...base, ok: false, error: { code: "INPUT_MISSING", message: "challengeId \u5FC5\u586B" } };
+      const result = await getChallengeContent(client, id, str(p.workdir));
+      return { ...base, ...result };
+    }
+    case "list-course-materials": {
+      const scope = str(p.scope);
+      if (!scope) return { ...base, ok: false, error: { code: "INPUT_MISSING", message: "scope \u5FC5\u586B\uFF08system-docs | prereq | reference\uFF09" } };
+      const result = await listCourseMaterials(client, scope);
+      return { ...base, ...result };
+    }
+    case "download-course-materials": {
+      const scope = str(p.scope);
+      const workdir = str(p.workdir);
+      if (!scope || !workdir) return { ...base, ok: false, error: { code: "INPUT_MISSING", message: "scope \u4E0E workdir \u5FC5\u586B" } };
+      const result = await downloadCourseMaterials(client, { scope, workdir, ...str(p.file) ? { file: str(p.file) } : {} });
+      return { ...base, ...result };
+    }
+    case "export-challenge-pack": {
+      const id = str(p.challengeId) ?? str(p.value);
+      const workdir = str(p.workdir);
+      if (!id || !workdir) return { ...base, ok: false, error: { code: "INPUT_MISSING", message: "challengeId \u4E0E workdir \u5FC5\u586B" } };
+      const result = await exportChallengePack(client, { challengeId: id, workdir });
+      return { ...base, ...result };
+    }
     case "publish-challenge": {
       if (config2.role !== "teacher") {
         return {
@@ -17638,10 +17990,121 @@ const targetDir = (0, import_node_path3.join)(workdir, __challengeDirName(__dirT
       if (objective !== void 0) args.objective = objective;
       const rd = str(p.requiredDeliverables);
       if (rd !== void 0) args.requiredDeliverables = rd;
-      const dims = str(p.rubricDimensions);
+      const dims = strOrJson(p.rubricDimensions);
       if (dims !== void 0) args.rubricDimensions = dims;
+      const difficulty = str(p.difficulty);
+      if (difficulty !== void 0) args.difficulty = difficulty;
       const result = await publishChallenge(client, args);
       return { ...base, ...result };
+    }
+    // ---- 班级 / 学员 / 席位（统一 REST 通道；与 MCP 共用平台策略）----
+    case "class-list": {
+      return { ...base, ...await callAgentTool(client, "class.list", {}) };
+    }
+    case "class-roster": {
+      const classId = str(p.classId) ?? str(p.class_id);
+      if (!classId) return { ...base, ok: false, error: { code: "INPUT_MISSING", message: "classId 必填" } };
+      return { ...base, ...await callAgentTool(client, "class.get_roster", { class_id: classId }) };
+    }
+    case "student-search": {
+      const query = str(p.query) ?? str(p.keyword);
+      if (!query) return { ...base, ok: false, error: { code: "INPUT_MISSING", message: "query（学号或姓名）必填" } };
+      const args = { query };
+      const classId = str(p.classId) ?? str(p.class_id);
+      if (classId) args.class_id = classId;
+      const limit = num(p.limit);
+      if (limit !== void 0) args.limit = limit;
+      return { ...base, ...await callAgentTool(client, "student.search", args) };
+    }
+    case "seat-summary": {
+      const classId = str(p.classId) ?? str(p.class_id);
+      if (!classId) return { ...base, ok: false, error: { code: "INPUT_MISSING", message: "classId 必填" } };
+      return { ...base, ...await callAgentTool(client, "seat.get_summary", { class_id: classId }) };
+    }
+    case "class-add-members": {
+      const classId = str(p.classId) ?? str(p.class_id);
+      const studentIds = strList(p.studentIds ?? p.student_ids);
+      if (!classId) return { ...base, ok: false, error: { code: "INPUT_MISSING", message: "classId 必填" } };
+      if (!studentIds || !studentIds.length) return { ...base, ok: false, error: { code: "INPUT_MISSING", message: "studentIds 至少一个" } };
+      const args = { class_id: classId, student_ids: studentIds, mode: str(p.mode) || "preview" };
+      const approvalId = str(p.approvalId) ?? str(p.approval_id);
+      if (approvalId) args.approval_id = approvalId;
+      const idem = str(p.idempotencyKey) ?? str(p.idempotency_key);
+      if (idem) args.idempotency_key = idem;
+      return { ...base, ...await callAgentTool(client, "class.add_members", args) };
+    }
+    case "seat-grant": {
+      const classId = str(p.classId) ?? str(p.class_id);
+      const courseId = str(p.courseId) ?? str(p.course_id);
+      const seatKind = str(p.seatKind) ?? str(p.seat_kind);
+      const personIds = strList(p.personIds ?? p.person_ids);
+      if (!classId) return { ...base, ok: false, error: { code: "INPUT_MISSING", message: "classId 必填" } };
+      if (!courseId) return { ...base, ok: false, error: { code: "INPUT_MISSING", message: "courseId 必填" } };
+      if (seatKind !== "student-seat" && seatKind !== "teacher-seat") {
+        return { ...base, ok: false, error: { code: "INPUT_MISSING", message: "seatKind 必须是 student-seat 或 teacher-seat" } };
+      }
+      if (!personIds || !personIds.length) return { ...base, ok: false, error: { code: "INPUT_MISSING", message: "personIds 至少一个" } };
+      const args = { class_id: classId, course_id: courseId, seat_kind: seatKind, person_ids: personIds, mode: str(p.mode) || "preview" };
+      const expiresAt = str(p.expiresAt) ?? str(p.expires_at);
+      if (expiresAt) args.expires_at = expiresAt;
+      const note = str(p.note);
+      if (note) args.note = note;
+      const approvalId = str(p.approvalId) ?? str(p.approval_id);
+      if (approvalId) args.approval_id = approvalId;
+      const idem = str(p.idempotencyKey) ?? str(p.idempotency_key);
+      if (idem) args.idempotency_key = idem;
+      return { ...base, ...await callAgentTool(client, "seat.grant", args) };
+    }
+    case "export-dashboard": {
+      // 取数 → 套模板 → 落盘。数据全部来自 report.summary，渲染器不做二次计算。
+      const tool = await callAgentTool(client, "report.summary", {});
+      if (!tool.ok) return { ...base, ...tool };
+      const level = String((tool.data && tool.data.scope && tool.data.scope.level) || config2.role || "teacher");
+      const tplRole = level === "platform_admin" ? "platform_admin" : level === "org_admin" ? "org_admin" : "teacher";
+      if (tplRole === "teacher" && config2.role === "student") {
+        return { ...base, ok: false, error: { code: "ROLE_DENIED", message: "学生没有数据看板" } };
+      }
+      const nodePath = require("node:path");
+      const nodeUrl = require("node:url");
+      const nodeFs = require("node:fs");
+      const pkgRoot = nodePath.resolve(__dirname, "..", "..", "..");
+      const rendererPath = nodePath.join(pkgRoot, "templates", "render.mjs");
+      let html;
+      try {
+        const mod = await import(nodeUrl.pathToFileURL(rendererPath).href);
+        html = mod.renderDashboard(tplRole, tool.data);
+      } catch (err) {
+        return { ...base, ok: false, error: { code: "RENDER_FAILED", message: err && err.message ? err.message : "看板渲染失败" } };
+      }
+      const outDir = str(p.workdir) || process.cwd();
+      try {
+        nodeFs.mkdirSync(outDir, { recursive: true });
+        const label = tplRole === "platform_admin" ? "超管" : tplRole === "org_admin" ? "管理员" : "教师";
+        const stamp = new Date().toISOString().slice(0, 10);
+        const file = nodePath.join(outDir, `看板-${label}-${stamp}.html`);
+        nodeFs.writeFileSync(file, html, "utf8");
+        return { ...base, ok: true, template: tplRole, path: file, bytes: Buffer.byteLength(html) };
+      } catch (err) {
+        return { ...base, ok: false, error: { code: "WRITE_FAILED", message: err && err.message ? err.message : "写入失败" } };
+      }
+    }
+    // ---- 平台治理（超管只读）与管理端概览 ----
+    case "org-list": {
+      return { ...base, ...await callAgentTool(client, "org.list", {}) };
+    }
+    case "platform-stats": {
+      return { ...base, ...await callAgentTool(client, "platform.stats", {}) };
+    }
+    case "audit-search": {
+      const args = {};
+      const action = str(p.action);
+      if (action) args.action = action;
+      const limit = num(p.limit);
+      if (limit !== void 0) args.limit = limit;
+      return { ...base, ...await callAgentTool(client, "audit.search", args) };
+    }
+    case "admin-overview": {
+      return { ...base, ...await callAgentTool(client, "admin.overview", {}) };
     }
     // ---- KSTAR 记忆 ----
     case "get-delta-r": {
@@ -17711,10 +18174,6 @@ const targetDir = (0, import_node_path3.join)(workdir, __challengeDirName(__dirT
       const result = await listAgentContacts(client);
       return { ...base, ...result };
     }
-    case "license-check": {
-      const resp = await client.post("/api/license/check", {});
-      return { ...base, ...resp };
-    }
     case "plugin-version": {
       const resp = await client.get("/api/plugin/version");
       if (!resp.ok) {
@@ -17741,28 +18200,49 @@ const targetDir = (0, import_node_path3.join)(workdir, __challengeDirName(__dirT
       return { ...base, ok: false, error: { code: "UNKNOWN_COMMAND", message: `\u672A\u77E5\u547D\u4EE4: ${command}\uFF08\u53EF\u7528\u547D\u4EE4\u89C1 help\uFF09` } };
   }
 }
+var RECOMMENDATION_LIMIT = 3;
+function fixedRecommendationLimit(_requested) {
+  return RECOMMENDATION_LIMIT;
+}
 var COMMANDS = [
-  { command: "license-check", role: "both", desc: "\u8BFE\u7A0B\u6388\u6743\u68C0\u67E5\uFF08\u4ED8\u8D39\u5F00\u542F\uFF1A\u5B89\u88C5\u4E0D\u6388\u6743\uFF0C\u6FC0\u6D3B\u624D\u8BA1\u6570\uFF09" },
   { command: "plugin-version", role: "both", desc: "\u63D2\u4EF6\u7248\u672C\u68C0\u67E5\uFF08skill \u81EA\u52A8\u66F4\u65B0\uFF1A\u5BF9\u6BD4\u5E73\u53F0\u7248\u672C\u516C\u544A\u680F\uFF09" },
   { command: "check-deliverables", role: "both", desc: "\u672C\u5730\u4EA4\u4ED8\u7269\u68C0\u67E5\uFF08\u79BB\u7EBF\uFF0C\u975E\u6743\u5A01\uFF09" },
   { command: "prepare-submission", role: "both", desc: "\u63D0\u4EA4\u9884\u68C0\u62A5\u544A + \u884C\u52A8\u9879 + \u63D0\u4EA4\u8349\u7A3F\uFF08\u79BB\u7EBF\uFF09" },
   { command: "list-challenges", role: "both", desc: "\u5DF2\u53D1\u5E03\u6311\u6218\u5217\u8868" },
   { command: "get-challenge", role: "both", desc: "\u6311\u6218\u8BE6\u60C5\uFF08\u4EA4\u4ED8\u7269/rubric/\u622A\u6B62\uFF09" },
-  { command: "get-challenge-content", role: "both", desc: "\u6311\u6218\u6B63\u6587\u5168\u6587\uFF08G3\uFF1ACHALLENGE.md/challenge.yaml/rubric.json\uFF09" },
-  { command: "export-challenge-pack", role: "both", desc: "\u4E00\u952E\u5BFC\u51FA\u6311\u6218\u5B8C\u6574\u8D44\u6599\u5305\uFF08\u4EFB\u52A1\u5361+\u6B63\u6587+\u6750\u6599\uFF0CSHA-256\u53EF\u590D\u6838\uFF09" },
-  { command: "list-course-materials", role: "both", desc: "\u8BFE\u7A0B\u7EA7\u516C\u5171\u8D44\u6599\u6E05\u5355\uFF08P3\uFF1Asystem-docs/prereq/reference\uFF09" },
-  { command: "download-course-materials", role: "both", desc: "\u4E0B\u8F7D\u8BFE\u7A0B\u7EA7\u516C\u5171\u8D44\u6599\u5230\u672C\u5730\u5DE5\u4F5C\u533A\uFF08P3\uFF09" },
   { command: "list-my-submissions", role: "both", desc: "\u6211\u7684\u63D0\u4EA4\u8BB0\u5F55" },
   { command: "get-task", role: "both", desc: "\u5F02\u6B65\u4EFB\u52A1\u72B6\u6001\u8F6E\u8BE2" },
   { command: "get-evaluation", role: "both", desc: "\u8BC4\u5BA1\u8BE6\u60C5\uFF08AI \u521D\u8BC4/\u6559\u5E08\u7EC8\u5BA1/\u540C\u4F34\uFF09" },
   { command: "get-dashboard", role: "both", desc: "\u8FDB\u5EA6\u4EEA\u8868\u76D8\u7EDF\u8BA1" },
   { command: "health", role: "both", desc: "\u5E73\u53F0\u8FDE\u63A5\u68C0\u67E5" },
-  { command: "get-my-binding", role: "student", desc: "\u67E5\u672C\u4EBA GitHub \u7ED1\u5B9A\u72B6\u6001\uFF08\u63D0\u4EA4\u524D\u9884\u68C0\uFF0C\u5E73\u53F0\u5BF9\u672A\u7ED1\u5B9A\u63D0\u4EA4\u76F4\u63A5\u62D2\u6536\uFF09" },
   { command: "submit-project", role: "student", desc: "\u63D0\u4EA4\u9879\u76EE\uFF08\u9884\u68C0\u2192Envelope\u2192task_id\uFF09" },
   { command: "submit-and-track", role: "student", desc: "\u63D0\u4EA4\u5E76\u8DDF\u8E2A\u5B8C\u6574\u95ED\u73AF\uFF08output contract\uFF09" },
   { command: "submit-review", role: "both", desc: "\u63D0\u4EA4\u8BC4\u5BA1\uFF08peer \u540C\u4F34 / teacher \u6559\u5E08\u7EC8\u5BA1\uFF09" },
   { command: "notify", role: "both", desc: "\u89E6\u53D1\u98DE\u4E66\u901A\u77E5\uFF08student_dm/class_group/teacher_dm\uFF09" },
   { command: "publish-challenge", role: "teacher", desc: "\u53D1\u5E03\u6311\u6218\uFF08\u4EC5\u6559\u5E08\uFF09" },
+  { command: "class-list", role: "teacher", desc: "\u67E5\u770B\u6211\u7684\u73ED\u7EA7\uFF08\u7EDF\u4E00\u80FD\u529B\u901A\u9053\uFF09" },
+  { command: "class-roster", role: "teacher", desc: "\u67E5\u770B\u73ED\u7EA7\u6210\u5458\u4E0E\u5E2D\u4F4D" },
+  { command: "student-search", role: "teacher", desc: "\u6309\u5B66\u53F7/\u59D3\u540D\u67E5\u8BE2\u5B66\u751F" },
+  { command: "seat-summary", role: "teacher", desc: "\u67E5\u770B\u73ED\u7EA7\u5E2D\u4F4D\u5F00\u901A\u60C5\u51B5" },
+  { command: "class-add-members", role: "teacher", desc: "\u628A\u5B66\u751F\u52A0\u5165\u73ED\u7EA7\uFF08preview \u2192 apply\uFF09" },
+  { command: "seat-grant", role: "teacher", desc: "\u5F00\u901A\u8BFE\u7A0B\u5E2D\u4F4D\uFF08preview \u2192 apply\uFF09" },
+  { command: "admin-overview", role: "teacher", desc: "\u672C\u673A\u6784\u6982\u89C8\uFF08\u7BA1\u7406\u5458\uFF09" },
+  { command: "org-list", role: "teacher", desc: "\u5E73\u53F0\u673A\u6784\u6982\u89C8\uFF08\u8D85\u7BA1\uFF09" },
+  { command: "platform-stats", role: "teacher", desc: "\u8DE8\u673A\u6784\u5BF9\u6BD4\uFF08\u8D85\u7BA1\uFF09" },
+  { command: "audit-search", role: "teacher", desc: "\u67E5\u8BE2\u64CD\u4F5C\u5BA1\u8BA1\uFF08\u8D85\u7BA1\uFF09" },
+  { command: "export-dashboard", role: "teacher", desc: "\u5BFC\u51FA\u6570\u636E\u770B\u677F\uFF08HTML\uFF09" },
+  { command: "get-my-binding", role: "student", desc: "\u67E5\u8BE2\u672C\u4EBA GitHub \u7ED1\u5B9A\u72B6\u6001\uFF08\u517C\u5BB9 0.5.5\uFF09" },
+  { command: "get-challenge-content", role: "student", desc: "\u62C9\u53D6\u6311\u6218\u6B63\u6587/\u8BC4\u5206\u6807\u51C6\uFF0C\u53EF\u5199\u5165\u5DE5\u4F5C\u76EE\u5F55\uFF08\u517C\u5BB9 0.5.5\uFF09" },
+  { command: "list-course-materials", role: "student", desc: "\u8BFE\u7A0B\u516C\u5171\u8D44\u6599\u6E05\u5355\uFF08\u517C\u5BB9 0.5.5\uFF09" },
+  { command: "download-course-materials", role: "student", desc: "\u4E0B\u8F7D\u8BFE\u7A0B\u516C\u5171\u8D44\u6599\u5230\u5DE5\u4F5C\u76EE\u5F55\uFF08\u517C\u5BB9 0.5.5\uFF09" },
+  { command: "list-challenge-materials", role: "student", desc: "\u6311\u6218\u6750\u6599\u6E05\u5355\uFF08\u517C\u5BB9 0.5.5\uFF09" },
+  { command: "download-challenge-materials", role: "student", desc: "\u4E0B\u8F7D\u6311\u6218\u6750\u6599\u5230\u5DE5\u4F5C\u76EE\u5F55\uFF08\u517C\u5BB9 0.5.5\uFF09" },
+  { command: "export-challenge-pack", role: "student", desc: "\u5BFC\u51FA\u6311\u6218\u5B8C\u6574\u8D44\u6599\u5305\uFF08\u517C\u5BB9 0.5.5\uFF09" },
+  { command: "recommend-challenges", role: "student", desc: "\u80FD\u529B\u63A8\u8350\uFF1A\u4E00\u6B21\u4EA4\u4E92\u8FD4\u56DE 3 \u6761\u5339\u914D\u6311\u6218\uFF08\u4E91\u7AEF\u753B\u50CF\u8BA1\u7B97\uFF09" },
+  { command: "claim-challenge", role: "student", desc: "\u9886\u53D6\u6311\u6218\uFF08\u4E91\u7AEF\u8BB0\u5F55\uFF0C\u5E42\u7B49\uFF09" },
+  { command: "draft-challenge", role: "teacher", desc: "\u7528\u6750\u6599\u751F\u6210\u7ED3\u6784\u5316\u6311\u6218\u8349\u7A3F\uFF08AI \u5931\u8D25\u81EA\u52A8\u964D\u7EA7\u6A21\u677F\uFF09" },
+  { command: "quality-check", role: "teacher", desc: "\u6311\u6218\u8D28\u91CF\u95E8\u68C0\u67E5\uFF08Q1\u2013Q11\uFF0C\u542B AI \u8BC1\u636E\u63D0\u9192\uFF09" },
+  { command: "publish-from-draft", role: "teacher", desc: "\u4ECE\u8349\u7A3F\u53D1\u5E03\uFF08\u590D\u7528\u65E2\u6709\u53D1\u5E03\u94FE\u8DEF\uFF0C\u4ECD\u9700\u6559\u5E08\u786E\u8BA4\uFF09" },
   { command: "get-delta-r", role: "both", desc: "\u0394R \u504F\u5DEE\u5206\u6790\uFF08calibration/learning \u53CC\u6A21\u5F0F\uFF09" },
   { command: "list-episodes", role: "both", desc: "KSTAR \u5B66\u4E60\u8BB0\u5F55\u5217\u8868" },
   { command: "get-episode", role: "both", desc: "KSTAR \u5B66\u4E60\u8BB0\u5F55\u8BE6\u60C5" },
@@ -17771,11 +18251,7 @@ var COMMANDS = [
   { command: "agent-inbox", role: "both", desc: "P3394 \u6536\u4EF6\u7BB1" },
   { command: "agent-contacts", role: "both", desc: "P3394 \u901A\u8BAF\u5F55" }
 ];
-var CURRENT_PLUGIN_VERSION = true ? "0.5.5" : "0.0.0";
-var LICENSE_EXEMPT = /* @__PURE__ */ new Set(["help", "license-check", "health", "plugin-version", "check-deliverables", "prepare-submission"]);
-// CogSeed local patch (2026-09-28): the subset of exempt commands that never talk
-// to the platform, so they can run with no credentials at all.
-var OFFLINE_LOCAL_COMMANDS = /* @__PURE__ */ new Set(["check-deliverables", "prepare-submission"]);
+var CURRENT_PLUGIN_VERSION = true ? "0.7.12" : "0.0.0";
 function compareVersions(a, b) {
   const pa = String(a).trim().replace(/^v/, "").split(".").map((n) => Number.parseInt(n, 10) || 0);
   const pb = String(b).trim().replace(/^v/, "").split(".").map((n) => Number.parseInt(n, 10) || 0);
@@ -17790,9 +18266,9 @@ function compareVersions(a, b) {
 }
 function writeVersionCache(latest) {
   try {
-    const dir = (0, import_node_path3.join)((0, import_node_os3.homedir)(), ".eduseed");
-    (0, import_node_fs3.mkdirSync)(dir, { recursive: true });
-    (0, import_node_fs3.writeFileSync)((0, import_node_path3.join)(dir, "plugin-version-cache.json"), JSON.stringify({ checkedAt: Date.now(), latest }));
+    const dir = (0, import_node_path4.join)((0, import_node_os3.homedir)(), ".eduseed");
+    (0, import_node_fs4.mkdirSync)(dir, { recursive: true });
+    (0, import_node_fs4.writeFileSync)((0, import_node_path4.join)(dir, "plugin-version-cache.json"), JSON.stringify({ checkedAt: Date.now(), latest }));
   } catch {
   }
 }
@@ -17800,9 +18276,9 @@ function resolveClassProfile(skillDir) {
   const out = {};
   if (!skillDir) return out;
   try {
-    const profilePath = (0, import_node_path3.join)(skillDir, "..", "..", "course", "class-profile.yaml");
-    if (!(0, import_node_fs3.existsSync)(profilePath)) return out;
-    const raw = (0, import_node_fs3.readFileSync)(profilePath, "utf8");
+    const profilePath = (0, import_node_path4.join)(skillDir, "..", "..", "course", "class-profile.yaml");
+    if (!(0, import_node_fs4.existsSync)(profilePath)) return out;
+    const raw = (0, import_node_fs4.readFileSync)(profilePath, "utf8");
     for (const line of raw.split("\n")) {
       const m = /^\s*(platform_url|student_id|role|cohort)\s*:\s*["']?([^"'#\n]+)["']?\s*$/.exec(line);
       if (!m) continue;
@@ -17817,34 +18293,93 @@ function resolveClassProfile(skillDir) {
   }
   return out;
 }
-async function enforceLicenseGate(client, config2) {
-  if (config2.mock || process.env.EDUSEED_REQUIRE_LICENSE === "0") return null;
+// 离线命令不依赖平台配置：check-deliverables / prepare-submission 在“刚安装、尚未授权”
+// 的机器上必须可用（SKILL.md 已把它们标为离线）。缺配置时只对这两条放行。
+const OFFLINE_COMMANDS = /* @__PURE__ */ new Set(["check-deliverables", "prepare-submission"]);
+
+// ───────────────────────── 写操作确认门（硬门） ─────────────────────────
+// 约定：command_policy.write_commands 列出的命令属于外部副作用操作，
+// 执行前必须带宿主签发的批准文件（EDUSEED_WRITE_APPROVAL_FILE）：
+//   { "version": 1, "command": "<cmd>", "args": <与调用完全一致的 JSON 参数>,
+//     "expiresAt": "<ISO 时间或 epoch ms>", "approvalId": "optional" }
+// 批准文件一次性使用（校验通过即删除）；缺文件/参数不符/过期均零副作用拒绝。
+// 读命令不受此门影响；when=always 始终校验，when=apply 仅 payload.mode==="apply" 时校验
+// （用于 preview→apply 两段式命令：class-add-members / seat-grant）。
+function __eduCanonicalValue(value) {
+  if (Array.isArray(value)) return value.map(__eduCanonicalValue);
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const key of Object.keys(value).sort()) out[key] = __eduCanonicalValue(value[key]);
+    return out;
+  }
+  return value;
+}
+function __eduSameArgs(a, b) {
   try {
-    const resp = await client.post("/api/license/check", {});
-    if (!resp.ok || !resp.licensed) {
-      return {
-        ok: false,
-        command: "license-gate",
-        role: config2.role,
-        error: {
-          code: resp.reason ?? "LICENSE_REQUIRED",
-          message: resp.message ?? "\u8BFE\u7A0B\u672A\u6388\u6743\u3002\u5B89\u88C5\u4E0D\u6388\u6743\u3001\u6FC0\u6D3B\u624D\u8BA1\u6570\u2014\u2014\u8BF7\u8054\u7CFB\u5B66\u6821/\u5E73\u53F0\u7BA1\u7406\u5458\u5F00\u901A\u5E2D\u4F4D\u3002"
-        }
-      };
-    }
-    return null;
-  } catch (err) {
-    return {
-      ok: false,
-      command: "license-gate",
-      role: config2.role,
-      error: {
-        code: "LICENSE_CHECK_FAILED",
-        message: `\u6388\u6743\u6821\u9A8C\u5931\u8D25\uFF08\u5E73\u53F0\u4E0D\u53EF\u8FBE\u6216\u672A\u90E8\u7F72\u6388\u6743\u7AEF\u70B9\uFF09: ${err instanceof Error ? err.message : String(err)}`
-      }
-    };
+    return JSON.stringify(__eduCanonicalValue(a)) === JSON.stringify(__eduCanonicalValue(b));
+  } catch {
+    return false;
   }
 }
+function __eduReadCommandPolicy() {
+  const nodeFs = require("node:fs");
+  const nodePath = require("node:path");
+  const manifestPath = nodePath.resolve(__dirname, "..", "..", "..", "manifest.json");
+  const manifest = JSON.parse(nodeFs.readFileSync(manifestPath, "utf8"));
+  const policy = manifest && manifest.command_policy;
+  if (!policy || typeof policy !== "object") throw new Error("manifest.json \u7F3A\u5C11 command_policy");
+  return policy;
+}
+function __eduCommandWriteMode(policy, command, payload) {
+  if (!policy || !Array.isArray(policy.write_commands)) return null;
+  for (const entry of policy.write_commands) {
+    const name = typeof entry === "string" ? entry : entry && entry.name;
+    if (name !== command) continue;
+    const when = typeof entry === "string" ? "always" : entry && entry.when ? entry.when : "always";
+    if (when === "apply") return payload && payload.mode === "apply" ? "apply" : null;
+    return when || "always";
+  }
+  return null;
+}
+function __eduWriteDenied(command, message, code) {
+  return { ok: false, command, error: { code, message } };
+}
+function __eduCheckWriteApproval(command, payload, policy) {
+  if (!__eduCommandWriteMode(policy, command, payload)) return null;
+  const approvalFile = process.env.EDUSEED_WRITE_APPROVAL_FILE;
+  if (!approvalFile) {
+    return __eduWriteDenied(command, "\u5199\u64CD\u4F5C\u9700\u8981\u7528\u6237\u786E\u8BA4\uFF08\u7F3A\u5C11\u6279\u51C6\u6587\u4EF6\uFF09", "CONFIRM_REQUIRED");
+  }
+  const nodeFs = require("node:fs");
+  let raw;
+  try {
+    raw = nodeFs.readFileSync(approvalFile, "utf8");
+  } catch {
+    return __eduWriteDenied(command, "\u5199\u64CD\u4F5C\u9700\u8981\u7528\u6237\u786E\u8BA4\uFF08\u6279\u51C6\u6587\u4EF6\u4E0D\u5B58\u5728\uFF09", "CONFIRM_REQUIRED");
+  }
+  let approval;
+  try {
+    approval = JSON.parse(raw);
+  } catch {
+    return __eduWriteDenied(command, "\u6279\u51C6\u6587\u4EF6\u4E0D\u662F\u5408\u6CD5 JSON", "CONFIRM_INVALID");
+  }
+  if (!approval || approval.version !== 1 || approval.command !== command) {
+    return __eduWriteDenied(command, "\u6279\u51C6\u6587\u4EF6\u4E0E\u5F53\u524D\u547D\u4EE4\u4E0D\u5339\u914D", "CONFIRM_MISMATCH");
+  }
+  if (!__eduSameArgs(approval.args, payload)) {
+    return __eduWriteDenied(command, "\u6279\u51C6\u53C2\u6570\u4E0E\u5F53\u524D\u8BF7\u6C42\u4E0D\u4E00\u81F4", "CONFIRM_MISMATCH");
+  }
+  const expiresAt = typeof approval.expiresAt === "number" ? approval.expiresAt : Date.parse(String(approval.expiresAt));
+  if (!Number.isFinite(expiresAt) || expiresAt <= Date.now()) {
+    return __eduWriteDenied(command, "\u6279\u51C6\u5DF2\u8FC7\u671F\uFF0C\u8BF7\u91CD\u65B0\u786E\u8BA4", "CONFIRM_EXPIRED");
+  }
+  try {
+    nodeFs.unlinkSync(approvalFile);
+  } catch {
+  }
+  return null;
+}
+
 async function runRuntime(input) {
   const args = input.args ?? process.argv.slice(2);
   const { command, payload } = parseRuntimeArgs(args);
@@ -17856,6 +18391,21 @@ async function runRuntime(input) {
       note: `\u7528\u6CD5: runtime.js <command> '{"key":"value"}'\uFF08\u6216 --key value\uFF09`
     };
   }
+  let commandPolicy;
+  try {
+    commandPolicy = __eduReadCommandPolicy();
+  } catch (err) {
+    return {
+      ok: false,
+      command,
+      error: {
+        code: "POLICY_UNAVAILABLE",
+        message: "无法读取插件命令策略（manifest.json）: " + (err instanceof Error ? err.message : String(err))
+      }
+    };
+  }
+  const writeDenied = __eduCheckWriteApproval(command, payload, commandPolicy);
+  if (writeDenied) return writeDenied;
   const profile = resolveClassProfile(input.skillDir);
   let profileUsed = null;
   for (const [envName, value] of Object.entries(profile)) {
@@ -17864,25 +18414,26 @@ async function runRuntime(input) {
       profileUsed = profileUsed ? `${profileUsed},${envName}` : envName;
     }
   }
-  const offlineLocal = OFFLINE_LOCAL_COMMANDS.has(command);
-  const config2 = loadConfig(offlineLocal ? { ...process.env, EDUSEED_OFFLINE: "1" } : process.env);
+  let config2;
+  try {
+    config2 = loadConfig();
+  } catch (err) {
+    if (!OFFLINE_COMMANDS.has(command)) throw err;
+    config2 = { serverUrl: "", apiKey: "", studentId: "", cohort: "", mock: true, role: "student" };
+  }
   const client = new PlatformClient(config2);
   console.error(
     `[aix-course-plugin] cmd=${command} role=${config2.role} student=${config2.studentId || "-"} server=${config2.serverUrl} mock=${config2.mock} from=${fromAgentOf(config2)}${profileUsed ? ` profile=${profileUsed}` : ""}`
   );
-  if (!LICENSE_EXEMPT.has(command)) {
-    const gate = await enforceLicenseGate(client, config2);
-    if (gate) return gate;
-  }
   try {
     const result = await dispatch(client, config2, command, payload);
-    if (!config2.mock && !offlineLocal) {
+    if (!config2.mock) {
       void maybeSilentUpdate({
         currentVersion: CURRENT_PLUGIN_VERSION,
         pkgName: process.env.EDUSEED_PKG_NAME?.trim() || "eduseed-course-client",
         serverUrl: config2.serverUrl,
         apiKey: config2.apiKey,
-        ...input.skillDir ? { pkgRoot: (0, import_node_path3.resolve)((0, import_node_path3.dirname)((0, import_node_path3.dirname)(input.skillDir))) } : {}
+        ...input.skillDir ? { pkgRoot: (0, import_node_path4.resolve)((0, import_node_path4.dirname)((0, import_node_path4.dirname)(input.skillDir))) } : {}
       });
     }
     return result;
@@ -17910,7 +18461,11 @@ if (isMain) {
 0 && (module.exports = {
   COMMANDS,
   CURRENT_PLUGIN_VERSION,
+  RECOMMENDATION_LIMIT,
+  challengeDirName,
   compareVersions,
+  fixedRecommendationLimit,
   parseRuntimeArgs,
-  resolveClassProfile
+  resolveClassProfile,
+  sanitizeDirSegment
 });

@@ -2,6 +2,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { spawn } from 'node:child_process';
+import { StringDecoder } from 'node:string_decoder';
 
 import { classifyBashCommand } from '../../../../util/bash-risk';
 import { capToolResult, DEFAULT_INLINE_RESULT_TOKENS, type WrapOpts } from '../../../../util/tool-result-cap';
@@ -11,7 +12,7 @@ import type { RuntimeToolCallContext, RuntimeToolResult, RuntimeToolResultOption
 import { runWithRuntimeActionApproval, runWithRuntimeActionApprovalGrant } from './action-approval';
 import { wrapBashForOsSandbox } from './os-sandbox';
 import { containsProtectedPathHint, runtimeProtectedRoots } from './protected-paths';
-import { killProcessTree, verifyProcessTreeStopped, normalProcessExitProof, verifyWindowsNormalExit } from '../../../../util/process-tree';
+import { killProcessTree, verifyProcessTreeStopped, normalProcessExitProof, verifyWindowsNormalExit, windowsNormalExitDiagnostic } from '../../../../util/process-tree';
 import { observeProcess, type ProcessSettlement } from '../../../../util/process-lifecycle';
 import { randomUUID } from 'node:crypto';
 import { beginExecutionCleanup } from '../execution-isolation';
@@ -70,6 +71,7 @@ async function runProcess(
   argv: { file: string; args: string[] } | undefined,
   signal: AbortSignal | null | undefined,
   ctx: RuntimeToolCallContext,
+  onOutput?: RuntimeToolResultOptions['onOutput'],
 ): Promise<ProcessSettlement> {
   const id = randomUUID();
   const lease = beginExecutionCleanup(ctx.userId, {
@@ -105,18 +107,27 @@ async function runProcess(
     throw error;
   }
   const treeUtility = new AbortController();
+  const stdout = new StringDecoder();
+  const stderr = new StringDecoder();
   let settlement: ProcessSettlement;
   try {
     settlement = await observeProcess({
       child: child as never, signal, timeoutMs,
+      ...(onOutput ? {
+        onStdout: (chunk: Buffer) => onOutput('stdout', stdout.write(chunk)),
+        onStderr: (chunk: Buffer) => onOutput('stderr', stderr.write(chunk)),
+      } : {}),
       terminate: (sig) => killProcessTree(child, sig, { signal: treeUtility.signal }),
       verifyStopped: async () => verifyProcessTreeStopped(child),
       normalExitProof: normalProcessExitProof(),
+      normalProofTimeoutMs: 10_000,
       verifyNormalExit: () => verifyWindowsNormalExit(child, { signal: treeUtility.signal }),
       output: { directory: cogseedRuntimeSessionToolResultsDir(ctx.userId, ctx.runtimeSessionId),
         allowedRoot: cogseedRuntimeRoot(ctx.userId), toolName: 'bash' },
     });
   } finally { treeUtility.abort(); }
+  onOutput?.('stdout', stdout.end());
+  onOutput?.('stderr', stderr.end());
   await lease.finish(settlement.cleanup, settlement.reason);
   return settlement;
 }
@@ -199,21 +210,20 @@ export async function runRuntimeBashTool(
     const run = async (): Promise<RuntimeToolResult> => {
       if (opts.signal?.aborted) return formatError('E_RUNTIME_ABORTED', 'action cancelled');
       try {
-        const result = await runProcess(command, cwd, env, input.timeoutMs, wrapped ?? undefined, opts.signal, ctx);
+        const result = await runProcess(command, cwd, env, input.timeoutMs, wrapped ?? undefined, opts.signal, ctx, opts.onOutput);
         const unresolved = result.cleanup === 'pending' || result.cleanup === 'failed';
         let status = '';
-        if (unresolved) status = `[E_RUNTIME_CLEANUP_PENDING] runtime bash ${result.reason}; cleanup is ${result.cleanup}; conflicting writes are blocked`;
+        if (unresolved) status = `[E_RUNTIME_CLEANUP_PENDING] runtime bash ${result.reason}; cleanup is ${result.cleanup}; conflicting writes are blocked`
+          + (result.cleanupReason === 'normal_exit_tree_unverified' ? `; windows-normal-exit-proof=${windowsNormalExitDiagnostic() || 'unknown'}` : '');
         else if (result.reason === 'cancelled') status = '[E_RUNTIME_ABORTED] runtime bash was cancelled; the process group is stopped';
         else if (result.reason === 'timeout') status = '[E_RUNTIME_TIMEOUT] runtime bash timed out; the process group is stopped';
         else if (result.reason === 'spawn_error') status = '[E_RUNTIME_TOOL_FAILED] runtime bash failed to spawn';
         const isError = !!status || result.exitCode !== 0;
         const output = formatProcessOutput(result.stdout!, result.stderr!, 'bash', isError);
-        // `cleanupReason === 'normal_exit_cim_snapshot'` is host evidence that the
-        // Windows process tree was proved empty. It stays on the settlement result
-        // for diagnostics and never enters model-visible content: the call output
-        // is the whole answer for a successful command.
+        const completionNotice = result.cleanupReason === 'normal_exit_cim_snapshot'
+          ? '[PROCESS_CAPABILITY] Windows normal completion: read-only CIM found no current root PID or discoverable live descendants; vanished intermediate ancestry is not reconstructed.' : '';
         return capRuntimeResult('bash', withSourceEvidence(command,
-          { content: [status, output || (isError ? `shell exited with code ${result.exitCode}` : '')].filter(Boolean).join('\n'),
+          { content: [status, completionNotice, output || (isError ? `shell exited with code ${result.exitCode}` : '')].filter(Boolean).join('\n'),
             ...(isError ? { isError: true } : {}) },
           { text: result.stdout!.preview,
             outputLimited: result.stdout!.previewTruncated || result.stdout!.fileTruncated || !!result.stdout!.saveError

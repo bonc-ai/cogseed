@@ -16,7 +16,7 @@ import * as fsp from 'node:fs/promises';
 import * as path from 'node:path';
 import * as crypto from 'node:crypto';
 import { createLogger } from '../logger';
-import { projectMetaFile, spaceContentDir, spaceMetaFile, userCloudRoot, userRecycleDir, userSyncRecycleDir } from '../paths';
+import { projectMetaFile, userCloudRoot, userRecycleDir, userSyncRecycleDir } from '../paths';
 import {
   cloudRelForAbs,
   conversationMessageReadFile,
@@ -1865,33 +1865,10 @@ export async function createAppRecycleBatchForCloudEntry(
   return createAppRecycleBatch(uid, [relPath], { kind });
 }
 
-/** 工作空间知识库删除前的整库归档：空间元数据（<sid>.json / origin）+ 内容目录
- *  （contexts/chats/MEMORY 等全部文件）进入同一批次，恢复时原位回拷即可让空间
- *  重新出现在列表；选中后索引 reconcile 会自动重建向量索引。 */
-export async function createAppRecycleBatchForSpace(
-  uid: string,
-  spaceId: string,
-): Promise<SyncRecycleBatch | null> {
-  if (!safeId(spaceId)) return null;
-  const rels = [
-    cloudRelForAbs(uid, spaceMetaFile(uid, spaceId)),
-    // 说明：spaces 私有的 *.origin.json（空间来源辅助信息）不归档，
-    // 元数据 json + 内容目录已覆盖恢复空间身份与全部内容所需。
-    cloudRelForAbs(uid, spaceContentDir(uid, spaceId)),
-  ];
-  // 回收站展示标签：优先用空间元数据里的名称
-  let label = spaceId;
-  try {
-    const raw = await fsp.readFile(spaceMetaFile(uid, spaceId), 'utf8');
-    const meta = JSON.parse(raw);
-    if (meta && typeof meta.name === 'string' && meta.name.trim()) label = meta.name.trim();
-  } catch { /* 元数据缺失：用 sid 作标签 */ }
-  return createAppRecycleBatch(uid, rels, { kind: 'workspace', label });
-}
-
 export async function createAppRecycleBatchForAgent(
   uid: string,
   agentId: string,
+  options: { strict?: boolean } = {},
 ): Promise<SyncRecycleBatch | null> {
   if (!safeId(agentId)) return null;
   const rels = new Set<string>([
@@ -1900,7 +1877,19 @@ export async function createAppRecycleBatchForAgent(
     `cloud/sessions/agent-${agentId}.jsonl`,
     `cloud/sessions/agent-${agentId}.tool-results`,
   ]);
-  return createAppRecycleBatch(uid, Array.from(rels), { kind: 'agent' });
+  if (options.strict) {
+    // A newly created assistant has no chat or session yet. Only archive
+    // optional roots that exist, while still failing on any copy error.
+    for (const relPath of rels) {
+      if (relPath === `cloud/agents/${agentId}`) continue;
+      try { await fsp.stat(resolveCloudRelPath(userCloudRoot(uid), relPath)); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        rels.delete(relPath);
+      }
+    }
+  }
+  return createAppRecycleBatch(uid, Array.from(rels), { kind: 'agent', strict: options.strict });
 }
 
 export async function createAppRecycleBatchForSkill(
@@ -2083,6 +2072,10 @@ export async function restoreRecycleBatch(
         error: logRecycleErrorRef(err),
       });
     }
+  }
+  if (restored.some(rel => /^cloud\/agents\/[^/]+\/agent\.json$/.test(rel))) {
+    const { refreshRestoredAgentCatalog } = await import('./agents');
+    await refreshRestoredAgentCatalog(uid);
   }
   log.info('restored recycle batch processed', {
     user_id: maskId(uid),

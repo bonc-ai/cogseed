@@ -35,54 +35,101 @@ async function loadTmpl() {
 }
 
 async function seedOntologyValue(fieldName: string, value: string) {
-  const service = await import('../../../src/main/features/cognition/ontology/service');
-  const doc = service.readOntologyDocument(UID);
-  await service.commitOntologyCommand(UID, {
-    commandId: 'seed-role-profile-field',
-    expectedRevision: doc.revision,
-    actions: [
-      {
-        intent: 'create', recordId: 'mod-personal',
-        record: { kind: 'module', name: '个人画像', description: '个人画像。', scope: { kind: 'personal' } },
-        sourceLabel: 'test',
-      },
-      {
-        intent: 'create', recordId: 'type-person',
-        record: {
-          kind: 'definition', moduleId: 'mod-personal', name: '人物', description: '人物类型。',
-          definitionKind: 'type', subjectTypes: [], objectTypes: [],
-          valueType: 'text', cardinality: 'one', cardinalityAnchor: 'subject',
+  const { editCognitionDocument } = await import('../../../src/main/features/cognition_kernel/store');
+  const now = '2026-11-01T00:00:00.000Z';
+  await editCognitionDocument(UID, (doc) => {
+    doc.ontology = {
+      schemaVersion: 1,
+      ownerId: UID,
+      revision: 1,
+      records: {
+        'mod-personal': {
+          id: 'mod-personal',
+          kind: 'module',
+          version: 1,
+          status: 'active',
+          access: 'task',
+          createdAt: now,
+          updatedAt: now,
+          source: { kind: 'user', label: 'test' },
+          name: '个人画像',
+          description: '个人画像。',
+          scope: { kind: 'personal' },
         },
-        sourceLabel: 'test',
-      },
-      {
-        intent: 'create', recordId: 'ent-user',
-        record: {
-          kind: 'entity', moduleId: 'mod-personal', typeId: 'type-person', name: '用户本人',
-          description: '用户本人。', aliases: ['本人'], identityStatus: 'confirmed',
+        'type-person': {
+          id: 'type-person',
+          kind: 'definition',
+          moduleId: 'mod-personal',
+          version: 1,
+          status: 'active',
+          access: 'task',
+          createdAt: now,
+          updatedAt: now,
+          source: { kind: 'user', label: 'test' },
+          name: '人物',
+          description: '人物类型。',
+          definitionKind: 'type',
+          subjectTypes: [],
+          objectTypes: [],
+          valueType: 'text',
+          cardinality: 'one',
+          cardinalityAnchor: 'subject',
         },
-        sourceLabel: 'test',
-      },
-      {
-        intent: 'create', recordId: 'def-role-profile-field',
-        record: {
-          kind: 'definition', moduleId: 'mod-personal', name: fieldName, description: '角色画像字段。',
-          definitionKind: 'attribute', subjectTypes: ['type-person'], objectTypes: [],
-          valueType: 'text', cardinality: 'many', cardinalityAnchor: 'subject',
+        'ent-user': {
+          id: 'ent-user',
+          kind: 'entity',
+          moduleId: 'mod-personal',
+          typeId: 'type-person',
+          version: 1,
+          status: 'active',
+          access: 'task',
+          createdAt: now,
+          updatedAt: now,
+          source: { kind: 'user', label: 'test' },
+          name: '用户本人',
+          description: '用户本人。',
+          aliases: ['本人'],
+          identityStatus: 'confirmed',
         },
-        sourceLabel: 'test',
-      },
-      {
-        intent: 'create', recordId: 'assert-role-profile-field',
-        record: {
-          kind: 'assertion', moduleId: 'mod-personal', subjectId: 'ent-user', definitionId: 'def-role-profile-field',
+        'def-role-profile-field': {
+          id: 'def-role-profile-field',
+          kind: 'definition',
+          moduleId: 'mod-personal',
+          version: 1,
+          status: 'active',
+          access: 'task',
+          createdAt: now,
+          updatedAt: now,
+          source: { kind: 'user', label: 'test' },
+          name: fieldName,
+          description: '角色画像字段。',
+          definitionKind: 'attribute',
+          subjectTypes: ['type-person'],
+          objectTypes: [],
+          valueType: 'text',
+          cardinality: 'many',
+          cardinalityAnchor: 'subject',
+        },
+        'assert-role-profile-field': {
+          id: 'assert-role-profile-field',
+          kind: 'assertion',
+          moduleId: 'mod-personal',
+          subjectId: 'ent-user',
+          definitionId: 'def-role-profile-field',
+          version: 1,
+          status: 'active',
+          access: 'task',
+          createdAt: now,
+          updatedAt: now,
+          source: { kind: 'user', label: 'test' },
           object: { kind: 'literal', valueType: 'text', value },
           validity: { from: null, until: null, precision: 'day', timezone: 'Asia/Shanghai' },
           certainty: 'confirmed',
         },
-        sourceLabel: 'test',
       },
-    ],
+      history: [],
+      receipts: {},
+    };
   });
 }
 

@@ -160,12 +160,58 @@ describe('packages › listPackagesForUi', () => {
   });
 });
 
+describe('packages › manifest projection › lifecycle', () => {
+  it('exposes removable/disableable so the UI can hide lifecycle actions', async () => {
+    const { readPackageManifest } = await loadPackages();
+    const dir = mkPkgDir('locked2');
+    fs.writeFileSync(path.join(dir, 'manifest.json'), JSON.stringify({
+      manifest_version: '1.0.0',
+      name: { zh: '内置组件' },
+      version: '1.0.0',
+      lifecycle: { removable: false, disableable: false },
+    }));
+    const manifest = readPackageManifest(TEST_UID, 'locked2');
+    expect(manifest?.lifecycle).toEqual({ removable: false, disableable: false });
+  });
+});
+
 describe('packages › runPackageCommand guards', () => {
   it('rejects unsupported commands and bad names without spawning', async () => {
     const { runPackageCommand } = await loadPackages();
     expect((await runPackageCommand(TEST_UID, 'install', 'x')).ok).toBe(false);
     expect((await runPackageCommand(TEST_UID, 'enable', '../evil')).ok).toBe(false);
     expect((await runPackageCommand(TEST_UID, 'enable', 'has/slash')).error).toBe('invalid package name');
+  });
+
+  it('rejects disable/remove for lifecycle-locked built-ins but allows internal maintenance', async () => {
+    writeRegistry({
+      version: 1,
+      packages: [{
+        name: 'locked',
+        kind: 'skill',
+        skill_roots: ['.'],
+        bin_entries: [],
+        enabled: true,
+      }],
+    });
+    const dir = mkPkgDir('locked');
+    fs.writeFileSync(
+      path.join(dir, 'manifest.json'),
+      JSON.stringify({ lifecycle: { removable: false, disableable: false } }),
+    );
+
+    const { runPackageCommand } = await loadPackages();
+    const disable = await runPackageCommand(TEST_UID, 'disable', 'locked');
+    expect(disable.ok).toBe(false);
+    expect(disable.error).toContain('不能停用');
+
+    const remove = await runPackageCommand(TEST_UID, 'remove', 'locked');
+    expect(remove.ok).toBe(false);
+    expect(remove.error).toContain('不能移除');
+
+    // The product-owned seeder must still be able to upgrade built-ins.
+    const internal = await runPackageCommand(TEST_UID, 'disable', 'locked', { internal: true });
+    expect(internal.ok).toBe(true);
   });
 
   it('routes enable and disable through cogseed-pkg and updates the registry', async () => {

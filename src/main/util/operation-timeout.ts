@@ -32,6 +32,10 @@ export async function withOperationTimeout<T>(
     timeoutMs: number;
     code: string;
     stage: string;
+    /** Invoked when the timeout wins, BEFORE rejecting. Callers hook this to
+     *  propagate cancellation into the underlying operation (worker cancel
+     *  protocol, AbortController, …) so "timed out" also means "stopping". */
+    onCancel?: () => void;
     onLateSettlement?: (operation: Promise<T>) => void;
   },
 ): Promise<T> {
@@ -40,6 +44,11 @@ export async function withOperationTimeout<T>(
   const timeout = new Promise<never>((_resolve, reject) => {
     timer = setTimeout(() => {
       timedOut = true;
+      try {
+        opts.onCancel?.();
+      } catch {
+        // A failing cancel hook must not mask the timeout rejection.
+      }
       reject(new OperationTimeoutError(opts.code, opts.stage, opts.timeoutMs));
     }, opts.timeoutMs);
     timer.unref?.();

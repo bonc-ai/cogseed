@@ -1,9 +1,12 @@
+import { isTaskReviewReason } from '../../../shared/task-review';
+import { taskLearningMetadata, type TaskLearningMetadata } from './types';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 
 import { genId12, nowIso, safeId, writeJson } from '../../storage';
-import { appendCogSeedTaskEvent, readCogSeedTaskEvents } from './event-store';
+import { CogSeedTaskEventAppendUncertainError, appendCogSeedTaskEvent, readCogSeedTaskEvents } from './event-store';
 import { fileEditLock } from '../../util/locks';
+import { getOrCreateDeviceId } from '../../util/device_identity';
 import { parseMilestones } from './milestone-evidence';
 import {
   assertCogSeedRequestId,
@@ -32,10 +35,10 @@ import {
   type CogSeedSessionRecord,
   type CogSeedTaskEventType,
   type CogSeedTaskRecord,
+  type CogSeedTaskStatus,
   type CogSeedLocalCliConfig,
   type CogSeedTaskSkillVersionPin,
 } from './types';
-import { listSkillVersions } from '../skills/version-store';
 import { ensureSkillRuntimeSnapshot } from '../skills/runtime-snapshot-service';
 import {
   hubPinIdentity, isHubManagedContent, resolveHubPinnedTree,
@@ -68,7 +71,9 @@ export {
   setCogSeedSessionDisplayName,
 } from './session-store';
 
-export interface CreateCogSeedTaskInput {
+export interface CreateCogSeedTaskInput extends TaskLearningMetadata {
+  /** Host-only new admission fence, never persisted or fingerprinted. */
+  isCurrent?: () => boolean;
   requestId: string;
   task: string;
   initialStatus?: 'created' | 'planned';
@@ -147,6 +152,8 @@ async function resolveSkillVersionPins(
   allowedSkillIds: string[] | undefined,
   requested: CogSeedTaskSkillVersionPin[] | undefined,
   preserveRequested: boolean,
+  use: Pick<CreateCogSeedTaskInput, 'agentId' | 'conversationId' | 'spaceId'>,
+  guards: Array<() => void>,
 ): Promise<CogSeedTaskSkillVersionPin[] | undefined> {
   if (!allowedSkillIds?.length && requested === undefined) return undefined;
   const allowed = new Set(allowedSkillIds || []);
@@ -182,10 +189,14 @@ async function resolveSkillVersionPins(
       return hub ? { skillId, version: hub.version, manifestHash: hub.manifestHash } : undefined;
     }
 
+    // Authored Skill pinning depends on cognition and model services that
+    // import this store. Resolve them only after the task needs a local pin.
+    const { listSkillVersions } = await import('../skills/version-store');
     const versions = await listSkillVersions(userId, skillId);
     const current = requestedPin
-      ? versions.find((record) => record.revisionId === requestedPin.revisionId
-        || (record.version === requestedPin.version && record.manifestHash === requestedPin.manifestHash))
+      ? versions.find((record) => record.version === requestedPin.version
+        && record.manifestHash === requestedPin.manifestHash
+        && (requestedPin.revisionId === undefined || record.revisionId === requestedPin.revisionId))
       : versions[0];
     if (!current?.manifestHash || !current.revisionId || !current.files
       || current.manifestHash !== (requestedPin?.manifestHash || current.manifestHash)) {
@@ -193,7 +204,15 @@ async function resolveSkillVersionPins(
       if (requestedPin) throw new Error(`skill version pin is stale: ${skillId}`);
       return undefined;
     }
+    const { assertSkillVersionUse, captureSkillUseContext } = await import('../skills/learning-source-admission');
+    const context: import('../skills/learning-source-admission').SkillVersionUseContext = use.conversationId ? await captureSkillUseContext(userId, use.conversationId, use.agentId)
+      : { ...(use.agentId ? { agentId: use.agentId } : {}) };
+    const admission = await assertSkillVersionUse(userId, skillId, current, context);
+    if (admission.kind === 'scoped' && use.spaceId && context.resolvedWorkspaceId !== use.spaceId)
+      throw new Error('skill source space differs from task scope');
+    guards.push(admission.assertCurrent);
     await ensureSkillRuntimeSnapshot(userId, skillId, current);
+    admission.assertCurrent();
     return {
       skillId,
       version: current.version,
@@ -223,6 +242,8 @@ function normalizeAbilityAssetIds(value: string[] | undefined): string[] | undef
   return ids.length ? ids : undefined;
 }
 
+import { validateDirectNativeFormWait } from './native-form-record';
+
 function validateTask(userId: string, value: unknown, expectedTaskId?: string): CogSeedTaskRecord {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('malformed CogSeed task');
   const row = value as Record<string, unknown>;
@@ -242,7 +263,25 @@ function validateTask(userId: string, value: unknown, expectedTaskId?: string): 
   if (row.parentTaskId !== undefined && (typeof row.parentTaskId !== 'string' || !row.parentTaskId.startsWith('cogseed-task-'))) throw new Error('malformed CogSeed task');
   if (row.traceId !== undefined && (typeof row.traceId !== 'string' || !row.traceId.startsWith('cogseed-task-'))) throw new Error('malformed CogSeed task trace id');
   if (row.coordinationDepth !== undefined && (!Number.isInteger(row.coordinationDepth) || Number(row.coordinationDepth) < 1)) throw new Error('malformed CogSeed task');
+  if (row.deviceId !== undefined && (typeof row.deviceId !== 'string' || !safeId(row.deviceId))) throw new Error('malformed CogSeed task device');
   if (row.kstarTaskId !== undefined && (typeof row.kstarTaskId !== 'string' || !safeId(row.kstarTaskId))) throw new Error('malformed CogSeed task');
+  if (row.reviewStatus !== undefined && row.reviewStatus !== 'waiting_confirmation' && row.reviewStatus !== 'acknowledged')
+    throw new Error('malformed task review status');
+  if (row.reviewStatus === 'acknowledged' || row.reviewVersion !== undefined || row.reviewReasons !== undefined || row.reviewReceipt !== undefined) {
+    const reasons = row.reviewReasons;
+    const receipt = row.reviewReceipt as CogSeedTaskRecord['reviewReceipt'];
+    if (!row.reviewStatus || !Array.isArray(reasons) || !reasons.length || !reasons.every(isTaskReviewReason)
+      || new Set(reasons).size !== reasons.length || !Number.isSafeInteger(row.reviewVersion)
+      || Number(row.reviewVersion) < reasons.length || Number(row.reviewVersion) > 2 * reasons.length
+      || (row.reviewStatus === 'acknowledged' && !receipt)) throw new Error('malformed task review');
+    if (receipt !== undefined) {
+      if (!receipt || typeof receipt.acknowledgedAt !== 'string' || !Number.isFinite(Date.parse(receipt.acknowledgedAt))
+        || !Number.isInteger(receipt.count) || !Number.isInteger(receipt.previousCount) || receipt.previousCount < 0
+        || receipt.previousCount >= receipt.count || receipt.count > reasons.length
+        || (receipt.count === reasons.length) !== (row.reviewStatus === 'acknowledged')) throw new Error('malformed review receipt');
+      assertCogSeedRequestId(receipt.requestId);
+    }
+  }
   if (row.kstarRequirementId !== undefined && (typeof row.kstarRequirementId !== 'string' || !safeId(row.kstarRequirementId))) throw new Error('malformed CogSeed task');
   if (row.kstarProjectionId !== undefined && (typeof row.kstarProjectionId !== 'string' || !safeId(row.kstarProjectionId))) throw new Error('malformed CogSeed task');
   if (row.kstarForecastId !== undefined && (typeof row.kstarForecastId !== 'string' || !safeId(row.kstarForecastId))) throw new Error('malformed CogSeed task');
@@ -353,6 +392,12 @@ function validateTask(userId: string, value: unknown, expectedTaskId?: string): 
     throw new Error('malformed CogSeed task');
   }
   if (row.lastResumeRequestId !== undefined) assertCogSeedRequestId(String(row.lastResumeRequestId));
+  if (row.resumeRequestIds !== undefined) {
+    if (!Array.isArray(row.resumeRequestIds) || !row.resumeRequestIds.every(id => typeof id === 'string')) {
+      throw new Error('malformed CogSeed task');
+    }
+    for (const requestId of row.resumeRequestIds) assertCogSeedRequestId(requestId);
+  }
   if (row.lastResumeRequestFingerprint !== undefined
     && (typeof row.lastResumeRequestFingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(row.lastResumeRequestFingerprint))) {
     throw new Error('malformed CogSeed task');
@@ -381,7 +426,8 @@ function validateTask(userId: string, value: unknown, expectedTaskId?: string): 
       }
     }
   }
-  return row as unknown as CogSeedTaskRecord;
+  if (row.nativeFormWait !== undefined) validateDirectNativeFormWait(row as unknown as CogSeedTaskRecord, row.nativeFormWait);
+  return {...row,...taskLearningMetadata(row)} as unknown as CogSeedTaskRecord;
 }
 
 function validateClaim(userId: string, requestId: string, value: unknown): CogSeedRequestClaim {
@@ -401,6 +447,7 @@ function validateClaim(userId: string, requestId: string, value: unknown): CogSe
 
 function createRequestFingerprint(input: CreateCogSeedTaskInput, normalizedTask: string): string {
   return cogSeedRequestFingerprint('create', {
+    ...taskLearningMetadata(input),
     initialStatus: input.initialStatus ?? 'created',
     task: normalizedTask,
     spaceId: input.spaceId,
@@ -524,6 +571,9 @@ function repairPayloadForTask(
   task: CogSeedTaskRecord,
   override: Record<string, unknown>,
 ): Record<string, unknown> {
+  if(task.status==='waiting_user' && task.nativeFormWait && !task.nativeFormWait.closedByRequestId){
+    return {nativeFormMessageId:task.nativeFormWait.messageId,...(task.lastResumeRequestId?{continuationRequestId:task.lastResumeRequestId}:{}),...override};
+  }
   if ((task.status === 'failed' || task.status === 'recoverable') && task.errorCode) {
     return { errorCode: task.errorCode, ...override };
   }
@@ -539,6 +589,7 @@ export async function ensureCogSeedTaskLifecycleArtifact(
   userId: string,
   taskId: string,
   payload: Record<string, unknown> = {},
+  authorize?:()=>Promise<void>,
 ): Promise<boolean> {
   assertCogSeedUserId(userId);
   assertCogSeedTaskId(taskId);
@@ -546,8 +597,14 @@ export async function ensureCogSeedTaskLifecycleArtifact(
   return fileEditLock(file).runExclusive(async () => {
     const task = await readCogSeedTask(userId, taskId);
     if (!task) throw new Error('CogSeed task not found');
+    if (task.status === 'queued' && task.nativeFormWait?.closedByRequestId
+      && (!authorize || payload.nativeFormMessageId !== task.nativeFormWait.messageId
+        || payload.continuationRequestId !== task.nativeFormWait.closedByRequestId)) {
+      throw new Error('native queued event requires original confirmed source');
+    }
     const expectedType = STATUS_EVENT[task.status];
     if (!expectedType) return false;
+    await authorize?.();
 
     let afterSequence = 0;
     let last: import('./types').CogSeedTaskEvent | undefined;
@@ -559,12 +616,23 @@ export async function ensureCogSeedTaskLifecycleArtifact(
       if (batch.length < 500) break;
       afterSequence = batch[batch.length - 1].sequence;
     }
-    if (last?.type === expectedType) return false;
+    if (authorize && ['completed','failed','cancelled'].includes(task.status)) {
+      // A same-type latest event alone is not proof: the event lock verifies
+      // exact task/session/refs/payload and rejects duplicate terminals.
+      await appendCogSeedTaskEvent(userId, task.taskId, task.sessionId, expectedType,
+        repairPayloadForTask(task, payload), taskEventRefs(task), authorize);
+      return last?.type !== expectedType;
+    }
+    if (last?.type === expectedType) {
+      if(task.status==='waiting_user' && task.nativeFormWait && last.payload.nativeFormMessageId!==task.nativeFormWait.messageId)throw new Error('native waiting event identity conflict');
+      return false;
+    }
 
     const lastStatus = last ? EVENT_STATUS.get(last.type) : undefined;
     if (lastStatus === 'completed' || lastStatus === 'failed' || lastStatus === 'cancelled') {
       throw new Error(`CogSeed task/event terminal state conflict: ${lastStatus} -> ${task.status}`);
     }
+    await authorize?.();
     await appendCogSeedTaskEvent(
       userId,
       task.taskId,
@@ -573,6 +641,7 @@ export async function ensureCogSeedTaskLifecycleArtifact(
       repairPayloadForTask(task, payload),
 
         taskEventRefs(task),
+        authorize,
       );
     return true;
   });
@@ -591,10 +660,14 @@ export async function readCogSeedTask(userId: string, taskId: string): Promise<C
   }
 }
 
+/** An explicit read-only decision under the existing task lock. */
+export const TASK_UNCHANGED = Symbol('task unchanged');
+
 export async function updateCogSeedTask(
   userId: string,
   taskId: string,
-  mutate: (current: CogSeedTaskRecord) => CogSeedTaskRecord | Promise<CogSeedTaskRecord>,
+  mutate: (current: CogSeedTaskRecord) => CogSeedTaskRecord | typeof TASK_UNCHANGED | Promise<CogSeedTaskRecord | typeof TASK_UNCHANGED>,
+  isCurrent?: () => boolean,
 ): Promise<CogSeedTaskRecord> {
   assertCogSeedUserId(userId);
   assertCogSeedTaskId(taskId);
@@ -603,20 +676,24 @@ export async function updateCogSeedTask(
     const current = await readCogSeedTask(userId, taskId);
     if (!current) throw new Error('CogSeed task not found');
     const next = await mutate(current);
-    const validated = validateTask(userId, next, taskId);
-    await writeJson(file, validated);
+    if (next === TASK_UNCHANGED) return current;
+    const validated = validateTask(userId, {...next,...taskLearningMetadata(current)}, taskId);
+    await writeJson(file, validated, isCurrent);
     return validated;
   });
 }
 
 /** Persist one task mutation and its lifecycle event as one recoverable local
- * operation. A normal append failure restores the prior task record while the
- * task-file lock still excludes competing transitions. */
+ * operation. Before-append failures restore the prior task under its lock.
+ * Owned uncertain/postappend failures retain terminal JSON for exact event
+ * replay; ordinary callers keep their existing rollback behavior. */
 export async function updateCogSeedTaskWithEvent(
   userId: string,
   taskId: string,
   mutate: (current: CogSeedTaskRecord) => CogSeedTaskRecord | Promise<CogSeedTaskRecord>,
   event: { type: CogSeedTaskEventType; payload: Record<string, unknown> },
+  authorize?: () => Promise<void>,
+  isCurrent?: () => boolean,
 ): Promise<CogSeedTaskRecord> {
   assertCogSeedUserId(userId);
   assertCogSeedTaskId(taskId);
@@ -626,13 +703,16 @@ export async function updateCogSeedTaskWithEvent(
     if (!current) throw new Error('CogSeed task not found');
     const next = await mutate(current);
     if (next === current) return current;
-    const validated = validateTask(userId, next, taskId);
-    await writeJson(file, validated);
+    const validated = validateTask(userId, {...next,...taskLearningMetadata(current)}, taskId);
+    await writeJson(file, validated, isCurrent);
     try {
-      await appendCogSeedTaskEvent(userId, taskId, validated.sessionId, event.type, event.payload, taskEventRefs(current));
+      await appendCogSeedTaskEvent(userId, taskId, validated.sessionId, event.type, authorize ? repairPayloadForTask(validated, event.payload) : event.payload, taskEventRefs(current), authorize);
       return validated;
     } catch (error) {
-      await writeJson(file, current);
+      // Owned attempted/durable append leaves terminal JSON as an accurate
+      // recoverable stage. Before-append failures and ordinary callers roll
+      // back as before; no owning authority is returned on either failure.
+      if (!(authorize && error instanceof CogSeedTaskEventAppendUncertainError)) await writeJson(file, current, isCurrent);
       throw error;
     }
   });
@@ -738,6 +818,27 @@ export async function convergeCogSeedTaskForRun(
 
 const TERMINALS = new Set<CogSeedTaskRecord['status']>(['completed', 'failed', 'cancelled']);
 
+export function cogSeedTaskRequestIds(task: Pick<CogSeedTaskRecord, 'requestId' | 'lastResumeRequestId' | 'resumeRequestIds'>): Set<string> {
+  const ids = new Set([task.requestId, ...(task.resumeRequestIds ?? [])]);
+  if (task.lastResumeRequestId) ids.add(task.lastResumeRequestId);
+  return ids;
+}
+
+/** Exact native receipt read. Missing claims never scan, repair or create. */
+export async function readCogSeedTaskByRequestIdStrict(userId: string, requestId: string): Promise<CogSeedTaskRecord | null> {
+  assertCogSeedUserId(userId);
+  const file = cogseedRequestClaimFile(userId, assertCogSeedRequestId(requestId));
+  return fileEditLock(file).runExclusive(async () => {
+    let raw: unknown;
+    try { raw = JSON.parse(await fs.readFile(file,'utf8')); }
+    catch(error) { if(isEnoent(error))return null;throw error; }
+    const claim=validateClaim(userId,requestId,raw), task=await readCogSeedTask(userId,claim.taskId);
+    if(!task || task.requestId!==requestId || !claim.requestFingerprint || !task.requestFingerprint
+      || claim.requestFingerprint!==task.requestFingerprint)throw new Error('CogSeed strict request claim conflict');
+    return task;
+  });
+}
+
 export async function readCogSeedTaskByRequestId(userId: string, requestId: string): Promise<CogSeedTaskRecord | null> {
   assertCogSeedUserId(userId);
   const claimFile = cogseedRequestClaimFile(userId, assertCogSeedRequestId(requestId));
@@ -762,6 +863,23 @@ export async function readCogSeedTaskByRequestId(userId: string, requestId: stri
   }
 }
 
+/** Exact observed-turn lookup. Continuations retain their original request
+ * identity, so request claims cannot index a later turn. No latest fallback. */
+export async function readCogSeedGroupChatTurnTask(userId: string, input: {
+  conversationId: string; runId: string; agentId: string; turnIds: readonly string[];
+}): Promise<CogSeedTaskRecord | null> {
+  const conversationId = assertCogSeedConversationId(input.conversationId);
+  const agentId = assertCogSeedAgentId(input.agentId);
+  if (!safeId(input.runId) || !input.turnIds.length || input.turnIds.length > 2
+    || !input.turnIds.every(safeId)) return null;
+  const turns = new Set(input.turnIds);
+  const candidates = (await listCogSeedTasks(userId)).filter(task => task.ownerId === userId
+    && task.executionKind === 'group-chat' && task.groupChatActorKind === 'agent'
+    && task.conversationId === conversationId && task.groupChatRunId === input.runId
+    && task.agentId === agentId && !!task.groupChatTurnId && turns.has(task.groupChatTurnId));
+  return candidates.length === 1 ? candidates[0] : null;
+}
+
 export async function listCogSeedTasks(userId: string): Promise<CogSeedTaskRecord[]> {
   assertCogSeedUserId(userId);
   let entries: import('node:fs').Dirent[];
@@ -774,6 +892,36 @@ export async function listCogSeedTasks(userId: string): Promise<CogSeedTaskRecor
     tasks.push(await readCogSeedTask(userId, taskId).then((task) => { if (!task) throw new Error('CogSeed task disappeared during recovery'); return task; }));
   }
   return tasks.sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
+}
+
+/** Display-only snapshot of existing source-scoped task files. A future
+ * status remains unknown in the projection and never reaches an executor. */
+export async function readCogSeedTaskProjectionRows(
+  userId: string, conversationIds: ReadonlySet<string>, proof: import('../../util/read-input-proof').ReadInputProof,
+): Promise<Array<{ task: CogSeedTaskRecord; status: CogSeedTaskStatus | 'unknown' }>> {
+  if (!conversationIds.size) return [];
+  const directory = cogseedTasksDirectory(assertCogSeedUserId(userId));
+  proof.directory(directory);
+  let files: import('node:fs').Dirent[];
+  try { files = await fs.readdir(directory, { withFileTypes: true }); }
+  catch (error) { if (isEnoent(error)) return []; throw error; }
+
+  const rows: Array<{ task: CogSeedTaskRecord; status: CogSeedTaskStatus | 'unknown' }> = [];
+  for (const entry of files) {
+    if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+    const id = entry.name.slice(0, -5);
+    if (!safeId(id) || !id.startsWith('cogseed-task-')) continue;
+    const file = cogseedTaskFile(userId, id);
+    const first = JSON.parse(await fs.readFile(file, 'utf8'));
+    if (first?.ownerId !== userId || !conversationIds.has(first.conversationId) || first.archivedAt) continue;
+    proof.file(file);
+    const raw = JSON.parse(await fs.readFile(file, 'utf8'));
+    if (raw?.ownerId !== userId || !conversationIds.has(raw.conversationId) || raw.archivedAt) continue;
+    const unknown = typeof raw.status === 'string' && !COGSEED_TASK_STATUSES.has(raw.status);
+    const task = validateTask(userId, unknown ? { ...raw, status: 'planned' } : raw, id);
+    rows.push({ task, status: unknown ? 'unknown' : task.status });
+  }
+  return rows;
 }
 
 export interface CogSeedConversationPurgeReport {
@@ -942,6 +1090,16 @@ export async function readLatestCogSeedTaskForAgent(
 
 export async function createCogSeedTask(userId: string, input: CreateCogSeedTaskInput): Promise<CreateCogSeedTaskResult> {
   assertCogSeedUserId(userId);
+  // New bound-BOT roots have an actual agent identity in the task tree too.
+  // Historical group records keep their original generic/Commander identity.
+  if (input.executionKind === 'group-chat' && input.groupChatRunId && input.conversationId && !input.parentTaskId) {
+    const run = await (await import('../group_chat/run_store')).readRun(userId, input.conversationId, input.groupChatRunId);
+    if (run?.input_snapshot.personal_bot_root) {
+      const owner = run.input_snapshot.personal_bot_owner_id!;
+      await (await import('../personal_bot_collaboration')).assertPersonalBotCollaborationAccess(userId, input.conversationId, run, [owner]);
+      input = { ...input, agentId: owner, sessionId: (await import('../group_chat/state')).buildGmemberSessionId(input.conversationId, owner), groupChatActorKind: 'agent' };
+    }
+  }
   const requestId = assertCogSeedRequestId(String(input.requestId || ''));
   const task = String(input.task || '').trim();
   if (!task) throw new Error('CogSeed task is required');
@@ -980,17 +1138,19 @@ export async function createCogSeedTask(userId: string, input: CreateCogSeedTask
     throw new Error('invalid managed worktree name');
   }
   if (spaceId && worktreeName) throw new Error('CogSeed planned task cannot combine a space and Worktree');
-  const requestFingerprint = createRequestFingerprint(input, task);
+  let requestFingerprint = createRequestFingerprint(input, task);
   const claimFile = cogseedRequestClaimFile(userId, requestId);
 
   return fileEditLock(claimFile).runExclusive(async () => {
     try {
       const claimText = await fs.readFile(claimFile, 'utf8');
       const claim = validateClaim(userId, requestId, JSON.parse(claimText));
+      let existing = await readCogSeedTask(userId, claim.taskId);
+      if(input.task_learning_deny_refs===undefined && input.task_learning_unresolved===undefined && existing)
+        requestFingerprint=createRequestFingerprint({...input,...taskLearningMetadata(existing)},task);
       if (claim.requestFingerprint && claim.requestFingerprint !== requestFingerprint) {
         throw new Error('CogSeed request ID payload conflict');
       }
-      let existing = await readCogSeedTask(userId, claim.taskId);
       if (!existing) throw new Error('CogSeed request claim references a missing task');
       if (existing.requestId !== requestId) throw new Error('CogSeed request claim references a mismatched task');
       if (claim.requestFingerprint && existing.requestFingerprint
@@ -1043,7 +1203,9 @@ export async function createCogSeedTask(userId: string, input: CreateCogSeedTask
       ? assertCogSeedConversationId(String(input.conversationId))
       : undefined;
     if (input.sessionId) {
-      const identity = resolveCogSeedSessionIdentity(input.sessionId);
+      const identity = resolveCogSeedSessionIdentity(input.sessionId,
+        requestedConversationId && requestedAgentId
+          ? { conversationId: requestedConversationId, actorId: requestedAgentId } : undefined);
       if (requestedConversationId && identity.conversationId && requestedConversationId !== identity.conversationId) {
         throw new Error('CogSeed task conversation/session mismatch');
       }
@@ -1063,11 +1225,13 @@ export async function createCogSeedTask(userId: string, input: CreateCogSeedTask
         Array.from(new Set(input.allowedSkillIds.map((item) => assertCogSeedAgentId(String(item))))),
       )
       : undefined;
+    const skillUseGuards: Array<() => void> = [];
     const skillVersionPins = await resolveSkillVersionPins(
       userId,
       allowedSkillIds,
       input.skillVersionPins,
       input.preserveSkillVersionPins === true,
+      input, skillUseGuards,
     );
     const abilityAssetIds = normalizeAbilityAssetIds(input.abilityAssetIds);
     const workingDir = typeof input.workingDir === 'string' ? input.workingDir.trim() : undefined;
@@ -1080,6 +1244,7 @@ export async function createCogSeedTask(userId: string, input: CreateCogSeedTask
       ? ((await readCogSeedTask(userId, parentTaskId))?.traceId ?? parentTaskId)
       : undefined;
     const taskRecord: CogSeedTaskRecord = {
+      ...taskLearningMetadata(input),
       schemaVersion: COGSEED_AGENT_BACKEND_SCHEMA_VERSION,
       taskId,
       traceId: parentTraceId ?? taskId,
@@ -1095,6 +1260,7 @@ export async function createCogSeedTask(userId: string, input: CreateCogSeedTask
       ...(spaceId ? { spaceId } : {}),
       ...(worktreeName ? { worktreeName } : {}),
       ...(requestedConversationId ? { conversationId: requestedConversationId } : {}),
+      deviceId: getOrCreateDeviceId(userId),
       ...(requestedAgentId ? { agentId: requestedAgentId } : {}),
       ...(input.executionKind ? { executionKind: input.executionKind } : {}),
       ...(input.executionRoute ? { executionRoute: input.executionRoute } : {}),
@@ -1143,9 +1309,15 @@ export async function createCogSeedTask(userId: string, input: CreateCogSeedTask
       updatedAt: createdAt,
     };
     const claim = requestClaimForTask(userId, taskRecord, requestFingerprint);
-    await writeJson(cogseedTaskFile(userId, taskRecord.taskId), taskRecord);
+    const admissionCurrent = () => {
+      if (input.isCurrent && !input.isCurrent()) return false;
+      for (const guard of skillUseGuards) guard();
+      return true;
+    };
+    await writeJson(cogseedTaskFile(userId, taskRecord.taskId), taskRecord, admissionCurrent);
     await repairTaskCreationArtifacts(userId, taskRecord, true);
-    await writeJson(claimFile, claim);
+    if (!admissionCurrent()) throw new Error('native admission changed');
+    await writeJson(claimFile, claim, admissionCurrent);
     return { task: taskRecord, created: true };
   });
 }
@@ -1168,11 +1340,14 @@ export async function admitPlannedCogSeedTask(
       Array.from(new Set(input.allowedSkillIds.map((item) => assertCogSeedAgentId(String(item))))),
     )
     : undefined;
+  const skillUseGuards: Array<() => void> = [];
+  const plannedSource = await readCogSeedTask(userId, taskId);
   const skillVersionPins = await resolveSkillVersionPins(
     userId,
     allowedSkillIds,
     input.skillVersionPins,
     input.preserveSkillVersionPins === true,
+    { ...input, spaceId: plannedSource?.spaceId }, skillUseGuards,
   );
   const abilityAssetIds = normalizeAbilityAssetIds(input.abilityAssetIds);
   const workingDir = typeof input.workingDir === 'string' ? input.workingDir.trim() : undefined;
@@ -1181,6 +1356,7 @@ export async function admitPlannedCogSeedTask(
   if (!runtimeWorkerId.startsWith('cogseed-worker-')) throw new Error('invalid CogSeed Runtime worker id');
 
   const admitted = await updateCogSeedTaskWithEvent(userId, taskId, (current) => {
+    for (const guard of skillUseGuards) guard();
     if (current.status !== 'planned') return current;
     if (current.archivedAt) throw new Error('CogSeed planned task is archived');
     if (current.task !== String(input.task || '').trim()
@@ -1216,7 +1392,11 @@ export async function admitPlannedCogSeedTask(
       resultDeliveryState: requestedConversationId && requestedAgentId ? 'pending' : 'not-applicable',
       updatedAt,
     };
-  }, { type: 'task.queued', payload: { source: 'planned' } });
+  }, { type: 'task.queued', payload: { source: 'planned' } }, undefined, () => {
+    if (input.isCurrent && !input.isCurrent()) return false;
+    for (const guard of skillUseGuards) guard();
+    return true;
+  });
   if (admitted.status === 'queued') {
     await setCogSeedSessionActiveTask(userId, admitted.sessionId, admitted.taskId);
   }

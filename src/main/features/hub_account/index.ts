@@ -31,7 +31,6 @@ import {
   logout,
   getHubStatus,
   currentLoginState,
-  isTerminalHubAuthCode,
   type HubStatusView,
 } from './auth-flow';
 import { readHubAccountState } from './state';
@@ -247,7 +246,6 @@ export {
   logout,
   getHubStatus,
   currentLoginState,
-  isTerminalHubAuthCode,
 };
 
 export const _test = { accountCallbackUrl, parseAccountCallback, accountSwitchRequested };

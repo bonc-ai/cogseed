@@ -10,7 +10,6 @@ import { observeProcess } from '../../../src/main/util/process-lifecycle';
 import { killProcessTree, verifyProcessTreeStopped } from '../../../src/main/util/process-tree';
 import { cogseedRuntimeRoot } from '../../../src/main/paths';
 import * as isolation from '../../../src/main/features/cogseed_runtime/kernel/execution-isolation';
-import { DIRECTORY_LINK_TYPE, DIRECTORY_LINKS_SUPPORTED } from '../../helpers/fs-capabilities';
 
 vi.mock('node:fs', async (original) => {
   const actual = await original<typeof import('node:fs')>();
@@ -148,9 +147,9 @@ describe('active lifecycle quarantine', () => {
     await expect(lease.ready).rejects.toThrow();
     await expect(isolation.cleanupConflict('u1', root)).resolves.toBeTruthy();
   });
-  it.skipIf(!DIRECTORY_LINKS_SUPPORTED)('recognizes a symlink alias as the same workspace', async () => {
+  it('recognizes a symlink alias as the same workspace', async () => {
     const real = path.join(root, 'real'); fs.mkdirSync(real);
-    const alias = path.join(root, 'alias'); fs.symlinkSync(real, alias, DIRECTORY_LINK_TYPE);
+    const alias = path.join(root, 'alias'); fs.symlinkSync(real, alias, 'dir');
     await isolation.recordCleanupPending('u1', { ...record(), workspaceRoot: real });
     await expect(isolation.cleanupConflict('u1', alias)).resolves.toBeTruthy();
   });
@@ -312,9 +311,17 @@ describe('Windows CIM lifecycle failure boundaries', () => {
     vi.useFakeTimers(); const proc = child(); proc.exitCode = 0; const terminate = vi.fn();
     const pending = observeProcess({ child: proc as never, terminate, verifyStopped: async () => false,
       normalExitProof: 'windows_cim', verifyNormalExit: async () => false, graceMs: 2, forceWaitMs: 2 });
-    proc.emit('close', 0); await vi.advanceTimersByTimeAsync(0);
+    proc.emit('close', 0); await vi.advanceTimersByTimeAsync(2);
     expect(await Promise.race([pending, Promise.resolve('not settled')])).toMatchObject({ reason: 'exit', cleanup: 'failed', cleanupReason: 'normal_exit_tree_unverified' });
     expect(terminate).not.toHaveBeenCalled(); expect(vi.getTimerCount()).toBe(0);
+  });
+  it('allows one bounded CIM re-read when the first snapshot still sees the just-exited root', async () => {
+    vi.useFakeTimers(); const proc = child(); proc.exitCode = 0; const terminate = vi.fn(); let calls = 0;
+    const pending = observeProcess({ child: proc as never, terminate, verifyStopped: async () => false,
+      normalExitProof: 'windows_cim', verifyNormalExit: async () => ++calls > 1, graceMs: 2, forceWaitMs: 100 });
+    proc.emit('close', 0); await vi.advanceTimersByTimeAsync(50);
+    expect(await Promise.race([pending, Promise.resolve('not settled')])).toMatchObject({ reason: 'exit', cleanup: 'not_needed', cleanupReason: 'normal_exit_cim_snapshot' });
+    expect(calls).toBe(2); expect(terminate).not.toHaveBeenCalled(); expect(vi.getTimerCount()).toBe(0);
   });
   it('bounds a hung normal CIM verifier without issuing a root termination', async () => {
     vi.useFakeTimers(); const proc = child(); const terminate = vi.fn();

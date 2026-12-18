@@ -4,10 +4,8 @@ import { describe, expect, it } from 'vitest';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // 2026-09-21 认知资产迁移:HTML 原型 v7 的页签结构守护(源码级契约)。
-// 2026-10-07 旧模块 personal-ontology.js 随停驻页退役删除——同名懒加载组只余
-// personal-context-review.js，手动沉淀模块已下线。
 // ─────────────────────────────────────────────────────────────────────────────
-describe('cognition-assets 页签结构(四个并列入口)', () => {
+describe('cognition-assets 页签结构(认知树灰色占位 + 五个并列入口)', () => {
   const core2 = readFileSync(resolve(__dirname, '../../src/renderer/modules/cognition-assets/core.js'), 'utf8');
   const views2 = readFileSync(resolve(__dirname, '../../src/renderer/modules/cognition-assets/views.js'), 'utf8');
   const html2 = readFileSync(resolve(__dirname, '../../src/renderer/index.html'), 'utf8');
@@ -24,31 +22,23 @@ describe('cognition-assets 页签结构(四个并列入口)', () => {
     return tabs;
   }
 
-  it('TABS 保持五个并列入口，顺序固定', () => {
+  it('TABS 保持认知树灰色占位 + 五个并列入口，顺序固定', () => {
     // 2026-11-04：本体与我的认知是并列知识层，不再设「个人本体」父级分组。
-    // 2026-11-26：认知树回到第一位，运行总控台与审批换位；总控台顶部保留现状摘要。
+    // 2026-11-06：认知树恢复为 disabled 占位页签；tree 路由仍归一到我的认知。
     const tabs = parseTabs(core2);
-    expect(tabs.map((t) => t.id)).toEqual(['tree', 'settings', 'activity', 'ontology', 'skill']);
+    expect(tabs.map((t) => t.id)).toEqual(['tree', 'activity', 'settings', 'ontology', 'skill']);
     expect(tabs.map((t) => t.titleKey)).toEqual([
-      'cognition.tab_tree', 'cognition.tab_control', 'cognition.tab_approval',
+      'cognition.tab_tree', 'cognition.tab_approval', 'cognition.tab_control',
       'cognition.tab_ontology', 'cognition.tab_skill',
     ]);
     expect(views2).not.toContain('ca-tabs-group');
     expect(views2).toContain('viewSkillHome');
-    expect(views2).toContain('overviewSummaryHtml');
-    expect(views2).toContain('viewTree');
-    expect(views2).toContain('tree-art');
-    expect(views2).not.toContain('treeFigure');
     expect(core2).toContain("'cognition.tab_skill'");
   });
 
-  it('默认路由是运行总控台，认知树是独立页签', () => {
+  it('默认路由是运行总控台，旧树深链归一到本体且详情键保留', () => {
     expect(core2).toContain("route: { name: 'settings'");
-    expect(core2).not.toContain("legacyName === 'tree'");
-    expect(views2).not.toContain("route.name === 'tree') route = Object.assign({}, route, { name: 'settings' })");
-    expect(views2).toContain("else if (route.name === 'tree') body = viewTree(route);");
-    expect(core2).toContain("if (route.name === 'tree') return ['ontology', 'summarySkills', 'captures', 'sources']");
-    expect(views2).toContain('${overviewSummaryHtml()}');
+    expect(core2).toContain("if (legacyName === 'tree') target = Object.assign({}, target, { name: 'ontology' })");
     // 深链兼容:既有详情路由键一个都不能少(资产/候选/整理/版本/KSTAR)。
     for (const key of ['assetId', 'candidateId', 'captureId', 'kstarEpisodeId']) {
       expect(core2).toContain(`${key}: ''`);
@@ -98,14 +88,12 @@ describe('cognition-assets a11y(Phase 10)', () => {
     expect(app3).toContain("event.target.closest('.ca-tab')");
   });
 
-  it('内容区重绘后焦点不落 body:详情卡内按特征找回，关闭后回列表', () => {
+  it('内容区重绘后焦点不落 body:按特征找回或回落首个可聚焦控件', () => {
     expect(app3).toContain('#ca-scroll');
     expect(app3).toMatch(/preventScroll/);
     expect(app3).toContain('data-go-asset="${CSS.escape');
-    expect(app3).toContain("first(scroll, 'button, [role=\"button\"]')");
-    expect(app3).toContain("document.querySelector('.ca-activity-modal-overlay [role=\"dialog\"]')");
-    expect(app3).toContain('hadActivityDetail');
-    expect(app3).toContain('const activityPanel = root.querySelector(');
-    expect(app3).toContain('syncActivityModal');
+    // Drawer 打开时回落范围收敛到 drawer，找不到再回全域首个可聚焦控件。
+    expect(app3).toContain("first('button, [role=\"button\"]')");
+    expect(app3).toContain('const scope = drawer || scroll');
   });
 });

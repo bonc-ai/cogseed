@@ -18,6 +18,7 @@
 
 import * as crypto from 'node:crypto';
 
+import { activeUserSignal } from '../users';
 import { createLogger } from '../../logger';
 import type { Transport } from './types';
 
@@ -81,12 +82,20 @@ export async function requestInstallConfirm(opts: {
   };
   return new Promise<boolean>((resolve) => {
     const timer = setTimeout(() => {
-      _pending.delete(requestId);
+      respond(requestId, false);
       log.warn('install confirm timed out → declined', { requestId });
-      resolve(false);
     }, RESPONSE_TIMEOUT_MS);
     if (typeof timer.unref === 'function') timer.unref();
-    _pending.set(requestId, { resolve, timer, cid: opts.cid });
+    const activation = activeUserSignal();
+    const decline = () => respond(requestId, false);
+    activation.addEventListener('abort', decline, { once: true });
+    _pending.set(requestId, {
+      timer, cid: opts.cid,
+      resolve(approved) {
+        activation.removeEventListener('abort', decline);
+        resolve(approved && !activation.aborted);
+      },
+    });
     if (!_broadcast('connectors:install-confirm', info)) {
       log.warn('no renderer broadcast — install will decline on timeout', { requestId });
     }

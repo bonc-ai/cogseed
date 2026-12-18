@@ -14,7 +14,7 @@ import { normalizeRuntimePath } from './permissions';
 import { isPathAllowed } from '../../../../util/path-sandbox';
 import { captureSkillTree } from '../../../skills/snapshot-service';
 import { verifySkillRuntimeSnapshot } from '../../../skills/runtime-snapshot-service';
-import { isHubManagedContent, resolveHubPinnedTree } from '../../../marketplace/version-store';
+import { executionPin, resolveSkillExecutionSource, SkillVersionUnavailable } from '../../../skills/execution-source';
 import { isContentDisabled } from '../../../marketplace/installed-version';
 import { recordHubContentUsage } from '../../../marketplace/usage-event';
 import type { RuntimeToolCallContext, RuntimeToolResult, RuntimeToolResultOptions } from './file-tools';
@@ -26,6 +26,7 @@ import { observeProcess, type ProcessSettlement } from '../../../../util/process
 import { randomUUID } from 'node:crypto';
 import { beginExecutionCleanup } from '../execution-isolation';
 import { formatProcessOutput } from '../../../../util/process-output';
+import { createReadInputProof } from '../../../../util/read-input-proof';
 
 function formatError(code: string, message: string): RuntimeToolResult {
   return { content: `[${code}] ${message}`, isError: true };
@@ -51,6 +52,7 @@ async function runProcess(
   wrapped: { file: string; args: string[] } | null,
   signal: AbortSignal | null | undefined,
   ctx: RuntimeToolCallContext,
+  beforeSpawn: () => Promise<RuntimeToolResult | (() => void) | undefined>,
 ): Promise<ProcessSettlement> {
   const id = randomUUID();
   const lease = beginExecutionCleanup(ctx.userId, {
@@ -64,6 +66,15 @@ async function runProcess(
   }
   let child: ReturnType<typeof spawn>;
   try {
+    // The cleanup lease may await durable I/O. Re-derive original host scope
+    // after it is ready, immediately before the one physical spawn path.
+    const denied = await beforeSpawn();
+    if (denied && typeof denied !== 'function') {
+      if (denied.content.startsWith('[E_RUNTIME_SKILL_VERSION_UNAVAILABLE]')) throw new SkillVersionUnavailable();
+      throw Object.assign(new Error(denied.content), { code: 'E_RUNTIME_SKILL_SOURCE_UNAVAILABLE' });
+    }
+    if (typeof denied === 'function') denied();
+    if (signal?.aborted) throw Object.assign(new Error('action cancelled before spawn'), { code: 'E_RUNTIME_ABORTED' });
     child = spawn(wrapped?.file ?? process.execPath, wrapped?.args ?? args, {
       cwd,
       env,
@@ -84,6 +95,7 @@ async function runProcess(
       terminate: (sig) => killProcessTree(child, sig, { signal: treeUtility.signal }),
       verifyStopped: async () => verifyProcessTreeStopped(child),
       normalExitProof: normalProcessExitProof(),
+      normalProofTimeoutMs: 10_000,
       verifyNormalExit: () => verifyWindowsNormalExit(child, { signal: treeUtility.signal }),
       output: { directory: cogseedRuntimeSessionToolResultsDir(ctx.userId, ctx.runtimeSessionId),
         allowedRoot: cogseedRuntimeRoot(ctx.userId), toolName: 'run_skill' },
@@ -121,7 +133,7 @@ export async function runRuntimeSkillTool(
     if (!(ctx.allowedSkillIds ?? []).includes(skillId)) {
       return formatError('E_RUNTIME_PERMISSION_DENIED', 'runtime skill is outside the persisted Agent allowlist');
     }
-    const pin = ctx.skillVersionPins?.find((item) => item.skillId === skillId);
+    const pin = executionPin(skillId, ctx.skillVersionPins);
     if (!pin && isContentDisabled(ctx.userId, skillId)) {
       return formatError('E_RUNTIME_SKILL_DISABLED', `Hub skill "${skillId}" is disabled for new use`);
     }
@@ -150,43 +162,25 @@ export async function runRuntimeSkillTool(
         return formatError('E_RUNTIME_SKILL_WITHHELD', `workspace skill "${skillId}" was not found in this workspace`);
       }
     }
+    let resolved: ReturnType<typeof resolveSkillExecutionSource>;
+    try {
+      resolved = resolveSkillExecutionSource(ctx.userId, skillId, pin);
+    } catch (error) {
+      if (error instanceof SkillVersionUnavailable && error.hubCopy && pin) {
+        recordHubContentUsage({
+          userId: ctx.userId, contentId: skillId, pinnedVersion: pin.version,
+          result: 'failure', reason: 'content_unavailable',
+        });
+      }
+      throw error;
+    }
+    const { source, assertCurrent } = resolved;
     if (pin) {
-      // ── 按来源分派（specs/010 FR-031/FR-032）────────────────────────────
-      // Hub 官方副本解析**不可变版本副本**；创作流 Skill 不命中本分支，
-      // 落到下方原路径（`verifySkillRuntimeSnapshot` / 清单哈希兜底），逐字不变。
-      //
-      // ⚠️ 本分支**不读停用状态、不联网、不看 current install**：停用、更新、
-      // Hub 不可达都不得改变一次已开始的使用所读的版本（FR-042、`C7`、`C8`）。
-      if (isHubManagedContent(ctx.userId, skillId)) {
-        pinnedSkillDir = resolveHubPinnedTree(
-          ctx.userId, skillId, pin.version, pin.manifestHash,
-        ) ?? undefined;
-        if (!pinnedSkillDir) {
-          // 副本缺失或身份摘要不符：**报错，绝不回退到 current install**——
-          // 那会让一次使用中途读到另一版本内容（PRD §7.8）。
-          // 这是一次**真实使用尝试**的失败结果，故采集（不满足条件时内部自行跳过）。
-          recordHubContentUsage({
-            userId: ctx.userId,
-            contentId: skillId,
-            pinnedVersion: pin.version,
-            result: 'failure',
-            reason: 'content_unavailable',
-          });
-          return formatError(
-            'E_RUNTIME_SKILL_VERSION_UNAVAILABLE',
-            `frozen skill "${skillId}" version ${pin.version} is unavailable`,
-          );
-        }
-      } else if (pin.revisionId) {
-        pinnedSkillDir = await verifySkillRuntimeSnapshot(
-          ctx.userId,
-          skillId,
-          pin.revisionId,
-          pin.manifestHash,
-        );
-        if (!pinnedSkillDir) {
-          return formatError('E_RUNTIME_SKILL_VERSION_UNAVAILABLE', `frozen skill "${skillId}" version ${pin.version} is unavailable`);
-        }
+      if (source.kind === 'hub') {
+        pinnedSkillDir = source.directory;
+      } else if (source.kind === 'snapshot') {
+        pinnedSkillDir = await verifySkillRuntimeSnapshot(ctx.userId, skillId, source.revisionId, pin.manifestHash);
+        if (!pinnedSkillDir) throw new SkillVersionUnavailable();
       } else {
         // Compatibility for task records created during the short manifest-only
         // pin window: they remain safe (never switch silently), but cannot run
@@ -256,9 +250,6 @@ export async function runRuntimeSkillTool(
         if (!pin && isContentDisabled(ctx.userId, skillId)) {
           return formatError('E_RUNTIME_SKILL_DISABLED', `Hub skill "${skillId}" is disabled for new use`);
         }
-        const denied = ctx.beforeAction ? await ctx.beforeAction('run_skill', input as Record<string, unknown>, opts.signal)
-          : formatError('E_ONTOLOGY_OPERATION_PRECONDITION_UNAVAILABLE', 'current host conditions unavailable');
-        if (denied) return denied;
         if (opts.signal?.aborted) return formatError('E_RUNTIME_ABORTED', 'action cancelled');
         const skillArgs = [runSkillPath, skillId, script, '--', ...args];
         const sandboxed = skillSandboxAvailable()
@@ -270,7 +261,23 @@ export async function runRuntimeSkillTool(
             allowAllWrites: ctx.toolPolicy.fileWrite === 'all',
           })
           : null;
-        const result = await runProcess(skillArgs, cwd, env, undefined, sandboxed, opts.signal, ctx);
+        const result = await runProcess(skillArgs, cwd, env, undefined, sandboxed, opts.signal, ctx,
+          async () => {
+            const denied = ctx.beforeAction ? await ctx.beforeAction('run_skill', input as Record<string, unknown>, opts.signal)
+              : formatError('E_ONTOLOGY_OPERATION_PRECONDITION_UNAVAILABLE', 'current host conditions unavailable');
+            if (denied) return denied;
+            if (pin && source.kind !== 'hub') {
+              // Approval and cleanup I/O may have waited since the first tree
+              // check. Observe the actual frozen tree before rereading it and
+              // retain its input proof across the final async capture.
+              const proof = createReadInputProof();
+              const tree = await captureSkillTree(pinnedSkillDir || path.join(userSkillsDir(ctx.userId), skillId), proof);
+              if (tree.manifestHash !== pin.manifestHash)
+                return formatError('E_RUNTIME_SKILL_VERSION_CHANGED', 'skill snapshot changed before execution');
+              return () => { assertCurrent(); proof.assertCurrent(); };
+            }
+            return assertCurrent;
+          });
         // ── `hub_content_used` 的采集边界（specs/010 FR-061～FR-066）──────────
         // 这里是**真实使用尝试**真正产生结果的地方：脚本已经跑过了。
         // **不是** UI 点击、不是查看详情、不是安装动作——那些都不产生事件。
@@ -292,10 +299,9 @@ export async function runRuntimeSkillTool(
         else if (result.reason === 'spawn_error') status = '[E_RUNTIME_TOOL_FAILED] runtime run_skill failed to spawn';
         const isError = !!status || result.exitCode !== 0;
         const output = formatProcessOutput(result.stdout!, result.stderr!, 'run_skill', isError);
-        // `cleanupReason === 'normal_exit_cim_snapshot'` is host evidence that the
-        // Windows process tree was proved empty. It stays on the settlement result
-        // for diagnostics and never enters model-visible content.
-        return capRuntimeResult('run_skill', { content: [status, output || (isError ? `run-skill exited with code ${result.exitCode}` : '')].filter(Boolean).join('\n'),
+        const completionNotice = result.cleanupReason === 'normal_exit_cim_snapshot'
+          ? '[PROCESS_CAPABILITY] Windows normal completion: read-only CIM found no current root PID or discoverable live descendants; vanished intermediate ancestry is not reconstructed.' : '';
+        return capRuntimeResult('run_skill', { content: [status, completionNotice, output || (isError ? `run-skill exited with code ${result.exitCode}` : '')].filter(Boolean).join('\n'),
           ...(isError ? { isError: true } : {}) }, opts);
       } catch (error) {
         return formatError((error as { code?: string }).code || 'E_RUNTIME_TOOL_FAILED', (error as Error).message);

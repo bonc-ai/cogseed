@@ -1,10 +1,6 @@
 /**
  * OpenCode CLI backend.
  *
- * Correct invocation (per multica `opencode.go`; my earlier
- * `_text.ts` template was wrong — opencode doesn't take stdin and
- * `--print` isn't a flag):
- *
  *   opencode run --format json [--model <provider/model>]
  *                [--session <id>] <prompt>
  *
@@ -47,7 +43,7 @@ registerPersistentAdapter(createOpencodeAdapter({
 const opencodeOneShotBackend: LocalBackend = {
   async run(opts: BackendRunOptions): Promise<void> {
     const args = buildOpencodeArgs(opts);
-    const child = spawnCli(opts.binPath, args, opts.cwd);
+    const child = spawnCli(opts.binPath, args, opts.cwd, undefined, undefined, undefined, opts.beforeDispatch);
     const detachAbort = bindAbort(child, opts.signal);
     const tail = new StderrTail();
     const startedAt = Date.now();

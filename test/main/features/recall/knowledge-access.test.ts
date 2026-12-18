@@ -6,7 +6,6 @@ import * as path from 'node:path';
 let root: string;
 let previous: string | undefined;
 const uid = 'knowledge-access-user';
-const now = '2026-11-10T00:00:00Z';
 
 beforeEach(() => {
   vi.resetModules();
@@ -21,38 +20,30 @@ afterEach(() => {
   fs.rmSync(root, { recursive: true, force: true });
 });
 
-function seedOwnerOnlyStore() {
-  const store = {
-    schemaVersion: 1, objects: {}, homes: [], appliedDeltas: {}, appliedOrder: [], updatedAt: now,
-    compatibility: {
-      mode: 'unified', revision: 1, migratedAt: now, pendingProjection: false,
-      records: { 'ability-assets': {}, candidates: {} }, po: { groups: [], trash: [] }, assetAliases: {},
-    },
-    ontology: {
-      schemaVersion: 1, ownerId: uid, revision: 1,
-      records: {
-        mod: { id: 'mod', kind: 'module', version: 1, status: 'active', access: 'owner_only', createdAt: now, updatedAt: now, source: { kind: 'legacy', label: 'seed' }, name: '私密', description: '', scope: { kind: 'personal' } },
-        rule: { id: 'rule', kind: 'rule', moduleId: 'mod', version: 1, status: 'active', access: 'task', createdAt: now, updatedAt: now, source: { kind: 'legacy', label: 'seed' }, name: '私密规则', requirement: 'PRIVATE_MARKER', strength: 'required', condition: null, effect: { kind: 'note' }, exception: '' },
-      },
-      history: [], receipts: {},
-    },
-  };
-  const dir = path.join(root, uid, 'cloud', 'cognition');
-  fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(path.join(dir, 'cognition-store.json'), JSON.stringify(store));
-}
-
 describe('owner_only knowledge runtime boundary', () => {
   it('blocks owner_only records from explicit and automatic task reads', async () => {
-    seedOwnerOnlyStore();
-    const { readKnowledgeRecord } = await import('../../../../src/main/features/cognition/knowledge-service');
+    const store = await import('../../../../src/main/features/cognition/ontology-md/store');
+    await store.createOntologyMd(uid, { id: 'mod', title: 'Private', access: 'owner_only' });
+    const doc = await store.mutateOntologyMd(uid, 'mod', { kind: 'upsertRule', title: 'Private rule', body: 'PRIVATE_MARKER' });
+    const { readKnowledgeRecord, listKnowledgeRecords } = await import('../../../../src/main/features/cognition/knowledge-service');
     const { evaluateAssetRuntimeEligibility } = await import('../../../../src/main/features/cognition/runtime-eligibility');
     const { filterRecallAssetsForAgentRead } = await import('../../../../src/main/features/recall/prompt-injection');
-    const row = await readKnowledgeRecord(uid, 'rule');
+    const { safeMdReadRefId } = await import('../../../../src/main/features/cognition/ontology-md/ref-id');
+    const rule = doc.parsed.rules[0];
+    const row = await readKnowledgeRecord(uid, safeMdReadRefId('rule', doc.id, rule.title, rule.anchorId));
+    expect(row.statement).toBe('PRIVATE_MARKER');
     expect(row.access).toBe('owner_only');
     const explicit = evaluateAssetRuntimeEligibility(row, { operation: 'explicit_use' });
     expect(explicit.accessAllowed).toBe(false);
     expect(explicit.reasons).toContain('owner_only');
     expect(await filterRecallAssetsForAgentRead(uid, [row], {})).toEqual([]);
+    const taskRead = () => listKnowledgeRecords(uid, { includeSkills: false,
+      taskScope: { allowedSkillIds: [], resolvedWorkspaceId: null } });
+    expect(await taskRead()).toEqual([]);
+    await store.mutateOntologyMd(uid, 'mod', { kind: 'updateMeta', access: 'task' });
+    expect(await taskRead()).toEqual([expect.objectContaining({ id: row.id, statement: 'PRIVATE_MARKER' })]);
+    await store.mutateOntologyMd(uid, 'mod', { kind: 'updateMeta', access: 'owner_only' });
+    expect(await taskRead()).toEqual([]);
+    expect(await readKnowledgeRecord(uid, row.id)).toMatchObject({ access: 'owner_only', statement: 'PRIVATE_MARKER' });
   });
 });

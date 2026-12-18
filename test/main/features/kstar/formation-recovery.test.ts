@@ -251,6 +251,7 @@ it.each(['boot', 'manual'] as const)('uses the existing %s recovery loop and iso
 
 it('routes the normal production terminal hook through the persisted marker', async () => {
   needsDrain = true;
+  (await import('../../../../src/main/features/users')).initActiveUser({ defaultLocalId: USER });
   await enable();
   const adapter = await import('../../../../src/main/features/kstar/formation-adapter');
   const capture = adapter.captureFormationForRun;

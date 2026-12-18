@@ -20,7 +20,7 @@ describe('reception shell action approval', () => {
     const pushed: any[] = [];
     approvals._setActionApprovalBroadcastForTest((_channel, payload: any) => {
       pushed.push(payload);
-      void approvals.respondActionApproval(payload.request_id, 'deny');
+      void approvals.respondActionApproval('reception-scope-user', payload.request_id, 'deny');
     });
     try {
       expect(await requestReceptionShellApproval({
@@ -49,7 +49,7 @@ describe('reception shell action approval', () => {
     const pushed: any[] = [];
     approvals._setActionApprovalBroadcastForTest((_channel, payload: any) => {
       pushed.push(payload);
-      void approvals.respondActionApproval(payload.request_id, 'deny');
+      void approvals.respondActionApproval('reception-target-user', payload.request_id, 'deny');
     });
     try {
       expect(await requestReceptionShellApproval({

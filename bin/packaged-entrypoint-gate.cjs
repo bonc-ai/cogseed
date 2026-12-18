@@ -73,6 +73,9 @@ const PACKAGED_BIN_HELPERS = Object.freeze([
   // Windows-aware CLI launch resolution, required by the Tencent Meeting adapter. It ships beside
   // the entrypoint because the adapter `require`s it at runtime, but it is not a spawn surface.
   'cli-launch.cjs',
+  // Guardrail pin verification, required by the packaged cogseed-pkg entrypoint. Ships beside it
+  // because cogseed-pkg.cjs `require`s it at runtime; it is not a spawn surface.
+  'guardrail-pin.cjs',
 ]);
 
 // Shipped in source but deliberately NOT packaged: nothing in the app can reach these yet, so

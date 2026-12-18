@@ -131,3 +131,9 @@ export function backgroundResultIsInformative(result: P3394BackgroundFinished): 
   if (result.outcome === 'completed') return !!(result.summary || (result.artifacts && result.artifacts.length));
   return !!(result.error || result.summary || result.log_tail);
 }
+
+/** Deadline/lost transport diagnosis says nothing about remote termination.
+ * It cannot become ordinary known-failure producer/continuation authority. */
+export function backgroundExecutionIsUnknown(result:P3394BackgroundFinished):boolean {
+  return result.outcome==='timeout'||result.error?.code==='p3394_execution_uncertain';
+}

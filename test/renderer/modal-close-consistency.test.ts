@@ -11,15 +11,6 @@ const backdropDismissSources = [
   read('src/renderer/modules/conversation.js'),
   read('src/renderer/modules/search.js'),
 ];
-const dialogSources = [
-  read('src/renderer/modules/library-transfer.js'),
-  read('src/renderer/modules/memory.js'),
-  read('src/renderer/modules/conversation.js'),
-  read('src/renderer/modules/chat-file-viewer.js'),
-  read('src/renderer/modules/chat-lightbox.js'),
-  read('src/renderer/modules/chat-artifact.js'),
-];
-
 describe('modal close control consistency', () => {
   it('does not dismiss the audited dialogs from a backdrop click', () => {
     for (const source of backdropDismissSources) {
@@ -43,24 +34,6 @@ describe('modal close control consistency', () => {
     expect(styleSource).toContain('.modal-close-btn:hover:not(:disabled)');
     expect(styleSource).toContain('.modal-close-btn:focus-visible');
     expect(styleSource).toContain('.modal-close-icon {');
-  });
-
-  it('uses the shared control in static and dynamically mounted dialogs', () => {
-    for (const source of dialogSources) {
-      // The shared close control is either the legacy icon span or a shared
-      // icon button; the label may be a translated variable, and some dialogs
-      // tag the control with their own class instead of modal-close-btn.
-      expect(
-        source.includes('modal-close-icon')
-          || /(?:uiIconButton|_iconButton)\(\{[^}]*icon: 'x'/.test(source),
-      ).toBe(true);
-    }
-  });
-
-  it('keeps viewer function buttons on the same small corner radius', () => {
-    expect(styleSource).toMatch(/\.chat-lightbox-add-library,\s*\.chat-lightbox-reveal\s*\{[\s\S]*?border-radius: 8px;/);
-    expect(styleSource).toMatch(/\.chat-file-viewer-md-actions \.ctx-viewer-action-icon-btn\s*\{[\s\S]*?border-radius: 8px;/);
-    expect(styleSource).toMatch(/\.chat-file-viewer-add-library,[\s\S]*?\.chat-file-viewer-reveal\s*\{[\s\S]*?border-radius: 8px;/);
   });
 
   it('uses one title, body, and action-button sizing contract', () => {

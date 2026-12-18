@@ -51,6 +51,9 @@ export interface P3394PeerRecord {
   /** Outbound dial Bearer token for this peer (per-peer credential, optional).
    *  Stored in the local registry only; never exported to manifests or audit. */
   dial_token?: string;
+  /** Routing reference only. Live identity/grants come from the user-local
+   * service store and transport proof, never registry/hello metadata. */
+  service_pin_id?: string;
   /** 最近一次观察到该节点活动的时间（hello/心跳/任意入站信封刷新）——在线状态。 */
   last_seen_at?: string;
   /** G-18：对端网关进程自报 pid（hello/manifest 数据源）——内存协调器
@@ -187,6 +190,7 @@ export class P3394PeerRegistry {
     trust_policy?: string;
     expected_identity?: string;
     dial_token?: string;
+    service_pin_id?: string;
     disabled?: boolean;
     now?: string;
   }): P3394RegistryResult<P3394PeerRecord> {
@@ -245,6 +249,7 @@ export class P3394PeerRegistry {
       ...(trustPolicy ? { trust_policy: trustPolicy } : {}),
       ...(expectedIdentity ? { expected_identity: expectedIdentity } : {}),
       ...(dialToken ? { dial_token: dialToken } : {}),
+      ...(typeof input.service_pin_id === 'string' && /^[a-f0-9]{64}$/.test(input.service_pin_id) ? { service_pin_id: input.service_pin_id } : {}),
       ...(input.disabled ? { disabled: true } : {}),
       last_seen_at: input.now ?? new Date().toISOString(),
       updated_at: input.now ?? new Date().toISOString(),
@@ -253,6 +258,21 @@ export class P3394PeerRegistry {
     for (const alias of record.aliases) this.aliasToAgent.set(alias, record.identity.agent_id);
     this.persist();
     return { ok: true, value: { ...record, aliases: [...record.aliases] } };
+  }
+
+  /** A stopped local gateway must not project a live assistant into the
+   * next account. Preserve disabled state, identity and the peer history. */
+  retireManagedEndpoints(ids: readonly string[]): void {
+    let changed = false;
+    for (const id of ids) {
+      const peer = this.peers.get(id);
+      if (!peer || peer.service_pin_id || peer.locality !== 'same_host') continue;
+      delete peer.endpoints;
+      delete peer.last_seen_at;
+      delete peer.gateway_pid;
+      changed = true;
+    }
+    if (changed) this.persist();
   }
 
   disable(agentId: string): P3394RegistryResult<P3394PeerRecord> {

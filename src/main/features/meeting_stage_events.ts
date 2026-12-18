@@ -57,6 +57,8 @@ export interface MeetingStageEvent {
   docId?: string;
   /** 触发环节的会话（用于目标判定与终态兜底关联；不用于目录命名）。 */
   conversationId?: string;
+  /** Bound on publication and retained on terminal retry. null means personal. */
+  publicationSpaceId?: string | null;
   /** 产物类别。 */
   artifactKind: MeetingArtifactKind;
   /** 已落盘成果的绝对路径。与 `sourceText` 至少一个存在；两者都在时以本字段为准。 */

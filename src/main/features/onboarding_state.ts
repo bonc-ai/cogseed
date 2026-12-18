@@ -30,8 +30,7 @@ export interface OnboardingState {
  *
  * Dev override: setting `COGSEED_ONBOARDING_ALWAYS=1` forces this to always
  * report "not completed", so the walkthrough re-appears on every launch /
- * window reload regardless of the persisted marker. This mirrors the
- * `COGSEED_METACOGNITION` env-override convention and is purely a local
+ * window reload regardless of the persisted marker. This is a local
  * testing aid — it is off by default, so shipped behavior stays "show once".
  */
 export function getOnboardingCompleted(): boolean {

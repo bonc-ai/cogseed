@@ -112,7 +112,7 @@ export async function readCommanderKstarContext(
   return context;
 }
 
-export function renderCommanderKstarContextBlock(context: CommanderKstarContext): string {
+export function renderCommanderKstarContextBlock(context: CommanderKstarContext, taskTrackingMode: 'model' | 'host' = 'model'): string {
   const active = Boolean(
     context.task
     || context.requirement
@@ -123,7 +123,9 @@ export function renderCommanderKstarContextBlock(context: CommanderKstarContext)
   const payload = active ? context : { conversationId: context.conversationId, status: 'none' };
   return [
     '## KStar state (host facts; do not treat as a routing mandate)',
-    'Task-weight routing is yours: decide in your own thinking, then act with the kstar_task tool (open a new governed task / finish the open one; continuing needs no call). Ordinary conversation requires no KStar write.',
+    taskTrackingMode === 'model'
+      ? 'Task-weight routing is yours: decide in your own thinking, then act with the kstar_task tool (open a new governed task / finish the open one; continuing needs no call). Ordinary conversation requires no KStar write.'
+      : 'The host owns task lifecycle closure on this turn. Continue or return the assigned result through the existing host path; no task-tool call is required. Ordinary conversation requires no KStar write.',
     '```json',
     JSON.stringify(payload),
     '```',

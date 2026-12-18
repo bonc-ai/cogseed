@@ -221,8 +221,15 @@ async function spaceForWorkspace(uid: string, instance: MessagingInstance): Prom
 function sameWorkspaceId(binding: MessagingBinding, spaceId: string | undefined): boolean {
   // 兼容期：旧 binding 记录的是 projectId（T4.5 空间化前），按同一空间语义比较。
   // 新记录统一写 spaceId。
-  if (spaceId) return binding.spaceId === spaceId || binding.projectId === spaceId;
+  if (spaceId) return (binding.spaceId ?? binding.projectId) === spaceId;
   return !binding.spaceId && !binding.projectId;
+}
+
+/** The conversation index is authoritative even for old or paired bindings. */
+export async function matchesWorkspace(uid: string, binding: MessagingBinding, spaceId?: string): Promise<boolean> {
+  if (!sameWorkspaceId(binding, spaceId)) return false;
+  const conversation = await chats.getConversation(uid, binding.cid);
+  return !!conversation && (conversation.space_id || undefined) === spaceId;
 }
 
 export async function getBinding(
@@ -258,11 +265,14 @@ export async function resolveOrCreateBinding(
   const key = keyForEnvelope(instance.id, envelope);
   return lockFor(uid).runExclusive(async () => {
     const data = await readBindings(uid);
-    const spaceId = await spaceForWorkspace(uid, instance);
     const existing = data.bindings[key];
+    // Revocation belongs to the channel identity. A moved or deleted conversation
+    // must not authorize a replacement or update the old conversation's title.
+    if (existing?.unboundedAt && !opts.forceNew) return refreshBinding(existing, envelope);
+    const spaceId = await spaceForWorkspace(uid, instance);
     // forceNew rotates the bound conversation (e.g. `/new`): the historical
     // cid keeps its message file, but new inbound goes to a fresh cid.
-    if (existing && !opts.forceNew && sameWorkspaceId(existing, spaceId)) {
+    if (existing && !opts.forceNew && await matchesWorkspace(uid, existing, spaceId)) {
       const refreshed = refreshBinding(existing, envelope);
       data.bindings[key] = refreshed;
       await writeBindings(uid, data);
@@ -277,7 +287,8 @@ export async function resolveOrCreateBinding(
     if (conversationScope === 'direct') {
       const oldKey = legacyBindingKey(instance.id, envelope.externalChatId);
       const legacy = data.bindings[oldKey];
-      if (legacy && legacy.conversationScope === 'legacy' && sameWorkspaceId(legacy, spaceId)) {
+      if (!opts.forceNew && legacy?.conversationScope === 'legacy'
+        && (legacy.unboundedAt || await matchesWorkspace(uid, legacy, spaceId))) {
         const migrated: MessagingBinding = {
           ...refreshBinding(legacy, envelope),
           key,
@@ -387,6 +398,8 @@ export async function pointBindingToTask(
     const data = await readBindings(uid);
     const binding = data.bindings[key];
     if (!binding || binding.cid === targetCid) return binding ? { ...binding } : null;
+    const { spaceId, projectId } = binding;
+    if (!await matchesWorkspace(uid, { ...binding, cid: targetCid }, spaceId ?? projectId)) return null;
     binding.cid = targetCid;
     delete binding.mutedAt;
     binding.updatedAt = nowIso();

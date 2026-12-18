@@ -251,7 +251,7 @@ export const invokeHandlers = {
   }),
 
   'messaging.wecom_qr.start': async (payload: Record<string, unknown>, ctx: MessagingContext) => ({
-    registration: wecomRegistration.startWecomQrRegistration(ctx.userId, wecomRegistrationDraft(payload)),
+    registration: await wecomRegistration.startWecomQrRegistration(ctx.userId, wecomRegistrationDraft(payload)),
   }),
 
   'messaging.wecom_qr.status': async (payload: Record<string, unknown>, ctx: MessagingContext) => ({
@@ -271,8 +271,11 @@ export const invokeHandlers = {
     registration: wecomRegistration.cancelWecomQrRegistration(ctx.userId, registrationFlowId(payload?.flowId)),
   }),
 
-  'messaging.wechat_qr.start': async (_payload: Record<string, unknown>, ctx: MessagingContext) => ({
-    registration: await wechatRegistration.startWechatQrRegistration(ctx.userId),
+  'messaging.wechat_qr.start': async (payload: Record<string, unknown>, ctx: MessagingContext) => ({
+    registration: await wechatRegistration.startWechatQrRegistration(ctx.userId, payload?.displayName === undefined ? undefined : {
+      displayName: text(payload.displayName, 'displayName', 120),
+      workspace: workspace(payload.workspace),
+    }),
   }),
 
   'messaging.wechat_qr.status': async (payload: Record<string, unknown>, ctx: MessagingContext) => ({
@@ -286,11 +289,11 @@ export const invokeHandlers = {
   /** Renderer answer to a `messaging:send-confirm` push (Commander proactive
    *  send flow). Shape-only validation; verdict semantics live in
    *  features/messaging/proactive-confirm.ts. */
-  'messaging.send_confirm_response': async (payload: { request_id?: unknown; approved?: unknown }) => {
+  'messaging.send_confirm_response': async (payload: { request_id?: unknown; approved?: unknown }, ctx: MessagingContext) => {
     if (typeof payload?.request_id !== 'string' || !payload.request_id) throw new Error('invalid request_id');
     if (typeof payload?.approved !== 'boolean') throw new Error('invalid approved flag');
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const proactiveConfirm = require('../features/messaging/proactive-confirm') as typeof import('../features/messaging/proactive-confirm');
-    return { handled: proactiveConfirm.respondSendConfirm(payload.request_id, payload.approved) };
+    return { handled: proactiveConfirm.respondSendConfirm(ctx.userId, payload.request_id, payload.approved) };
   },
 };

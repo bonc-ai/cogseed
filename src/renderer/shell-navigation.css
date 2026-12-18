@@ -66,6 +66,76 @@
   list-style: none;
 }
 
+/* COG-PV-033: Tasks stays in front, assistants switch below it. Module
+ * controls stay mounted (hidden) for the original ids and badge owners. */
+.assistant-shell-enabled .app-rail-items { flex: 0 0 auto; }
+.assistant-shell-enabled .app-rail-item[hidden] { display: none; }
+.assistant-shell-shortcuts {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  overflow: hidden;
+  padding-top: var(--space-4);
+}
+.assistant-shell-bots {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0 var(--space-2);
+  padding: var(--space-3) 0;
+  border-top: 1px solid var(--color-line);
+  list-style: none;
+}
+.assistant-shell-bots > li { flex: 0 0 auto; }
+.assistant-shell-context {
+  display: grid;
+  flex: 0 0 auto;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3) var(--space-3);
+  border-bottom: 1px solid var(--color-line);
+  margin-bottom: var(--space-2);
+}
+.assistant-shell-name {
+  font-size: var(--font-size-ui-sm);
+  font-weight: var(--font-weight-semibold);
+  color: var(--color-ink);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* COG-PV-033: the task action keeps the existing compact sidebar scale. */
+#new-chat-action .ui-button {
+  min-height: var(--control-height);
+  font-size: var(--font-size-ui-sm);
+  color: var(--color-accent);
+  background: var(--color-brand-soft);
+}
+#new-chat-action .ui-button:hover { background: var(--color-accent-wash); }
+#new-chat-action { padding-inline: var(--space-3); }
+.assistant-shell-enabled #personal-bot-nav[hidden] { display: none; }
+.assistant-shell-count { color: var(--color-muted); font-size: var(--font-size-meta); margin: 0 0 var(--space-2); }
+.assistant-shell-enabled:not([data-assistant-shell-catalogue="true"]) #personal-bot-shelf { display: none; }
+#assistant-shell-task-content {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  flex: 1 1 auto;
+}
+#assistant-shell-task-content[hidden], .assistant-shell-automation[hidden] { display: none; }
+.assistant-shell-automation {
+  padding: var(--space-3);
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+
 .app-rail-item {
   position: relative;
   display: flex;
@@ -228,6 +298,8 @@
   transition: background 0.13s, color 0.13s;
 }
 
+.sidebar .sidebar-nav .connections-tab.ui-button { justify-content: flex-start; }
+
 .sidebar .sidebar-nav :is(.connections-tab, .ca-tab, .kb-eco-tab, .settings-tab, .run-center-tab):hover {
   background: var(--surface-2);
   color: var(--text);
@@ -289,6 +361,17 @@ body.shell-no-sidebar .sidebar {
 }
 
 /* ── Shell controls ───────────────────────────────────────────────────── */
+/* COG-PV-033: Tasks has one list and one rail-owned open/close entry.
+ * Other modules keep their shared titlebar/header controls. */
+body.assistant-shell-enabled[data-shell-module="task"] [data-shell-action="collapse-sidebar"],
+body.assistant-shell-enabled[data-shell-module="task"] [data-shell-action="expand-sidebar"] {
+  display: none;
+}
+body.assistant-shell-enabled[data-shell-module="task"] #app-shell-tools,
+body.assistant-shell-enabled[data-shell-module="task"] .ui-page-header__shell {
+  display: none;
+}
+
 .sidebar-titlebar {
   display: flex;
   align-items: center;
@@ -359,6 +442,24 @@ body.sidebar-collapsed:not(.sidebar-peek) .sidebar > * {
   display: none;
 }
 
+/* Reserve room for the task page even when the saved sidebar width is large. */
+body[data-shell-module="task"]:not(.sidebar-compact, .sidebar-collapsed) .sidebar {
+  max-width: min(480px, calc(100vw - var(--layout-rail-width) - 320px));
+}
+
+/* On compact task pages the existing sidebar controls switch between task
+ * navigation and the current page. */
+body.sidebar-compact:not(.sidebar-collapsed) .sidebar {
+  flex: 1 1 auto;
+  width: auto;
+  min-width: 0;
+  max-width: none;
+}
+
+body.sidebar-compact:not(.sidebar-collapsed) .main-content {
+  display: none;
+}
+
 /* Collapsed + hovering the active rail entry: the sidebar floats over the
  * page as an inset rounded card instead of reflowing it
  * (sidebar-resize.js toggles .sidebar-peek). */
@@ -385,8 +486,7 @@ body.sidebar-collapsed.sidebar-peek .sidebar::before {
 }
 
 body.sidebar-collapsed.sidebar-peek .sidebar::after,
-body.sidebar-collapsed.sidebar-peek .sidebar-titlebar::after,
-body.sidebar-collapsed.sidebar-peek .sidebar-resize-handle {
+body.sidebar-collapsed.sidebar-peek .sidebar-titlebar::after {
   display: none;
 }
 
@@ -402,4 +502,531 @@ body.sidebar-collapsed.sidebar-peek .sidebar-titlebar {
 
 @media (prefers-reduced-motion: reduce) {
   body.sidebar-collapsed.sidebar-peek .sidebar { animation: none; }
+}
+
+/* The assistant timeline and its original composer are one new-chat surface. */
+#panel-new-chat.is-personal-bot-thread > .new-chat-page-header,
+#panel-new-chat.is-personal-bot-thread .new-chat-header,
+#panel-new-chat.is-personal-bot-thread .personal-bot-start-choices,
+#panel-new-chat.is-personal-bot-thread .new-chat-scenarios-wrap,
+#panel-new-chat.is-personal-bot-thread .workspace-chip[data-ws-target="new-chat"],
+.main-content:has(#panel-new-chat.is-personal-bot-thread) .new-chat-home-actions {
+  display: none;
+}
+.is-personal-bot-thread .new-chat-center {
+  justify-content: flex-end;
+  padding: var(--space-3) var(--space-4) var(--space-5);
+  overflow: hidden;
+}
+#personal-bot-thread {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-height: 0;
+  width: min(100%, var(--layout-thread-home-width));
+}
+#personal-bot-thread[hidden] {
+  display: none;
+}
+#personal-bot-thread-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+}
+#personal-bot-thread-filters.is-auto-hidden {
+  display: none;
+}
+#personal-bot-thread-scroll {
+  min-height: 0;
+  overflow: auto;
+  padding: var(--space-2);
+}
+#personal-bot-thread-log {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  margin-block: var(--space-2) var(--space-4);
+}
+#personal-bot-thread-pager {
+  text-align: center;
+}
+#personal-bot-thread-composer-status:not(:empty) {
+  width: min(100%, var(--layout-thread-home-width));
+  margin-block: var(--space-2);
+}
+.personal-bot-thread-origin {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  color: var(--text-secondary);
+  font-size: var(--font-size-ui-sm);
+}
+.personal-bot-thread-message .chat-bubble {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.personal-bot-thread-avatar-wrap {
+  position: relative;
+  display: inline-flex;
+  flex: 0 0 auto;
+  margin-inline-end: var(--space-2);
+}
+.personal-bot-thread-avatar {
+  flex: 0 0 auto;
+}
+@media (max-width: 680px) {
+  #personal-bot-thread-header .ui-page-header {
+    flex-wrap: wrap;
+    row-gap: var(--space-1);
+  }
+  .is-personal-bot-thread .new-chat-center {
+    padding-inline: var(--space-2);
+  }
+}
+
+#personal-bot-thread-header .ui-page-header__shell [data-shell-action="search"],
+#conversation-list[hidden],
+#new-chat-btn[hidden] {
+  display: none;
+}
+.personal-bot-thread-task-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+#personal-bot-origin-continuation:not([hidden]) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin: var(--space-1) auto var(--space-3);
+  width: min(100%, var(--layout-thread-home-width));
+}
+.personal-bot-thread-task .ui-resource-card {
+  padding: var(--space-3) var(--space-4);
+}
+.personal-bot-thread-task .ui-resource-card p {
+  margin-block: var(--space-2);
+  font-size: var(--font-size-ui-sm);
+  color: var(--text-secondary);
+}
+#personal-bot-thread-header [data-thread-change-space][data-thread-scoped="true"] {
+  background: var(--color-brand-soft);
+  color: var(--primary-text);
+  border-color: var(--line-default);
+}
+.personal-bot-thread-task-tags,
+.personal-bot-thread-task-actions,
+.personal-bot-thread-detail-row,
+.personal-bot-thread-inline-continue {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+.personal-bot-thread-task-tags {
+  margin-top: var(--space-2);
+}
+.personal-bot-thread-task-details {
+  margin-top: var(--space-2);
+}
+.personal-bot-thread-task-actions {
+  margin-top: var(--space-2);
+}
+.personal-bot-thread-step-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+.personal-bot-thread-step-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  font-size: var(--font-size-ui-sm);
+  color: var(--text-2);
+  padding-block: var(--space-1);
+  border-bottom: 1px solid var(--line-hairline);
+}
+.personal-bot-thread-step-list li:last-child {
+  border-bottom: 0;
+}
+.personal-bot-thread-step-title {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.personal-bot-thread-detail-row {
+  margin-top: var(--space-2);
+}
+.personal-bot-thread-detail-meta {
+  font-size: var(--font-size-meta);
+  color: var(--text-secondary);
+}
+.personal-bot-thread-inline-continue {
+  margin-bottom: var(--space-2);
+}
+.personal-bot-thread-tool-note {
+  margin: 0;
+  font-size: var(--font-size-ui-sm);
+  color: var(--text-secondary);
+}
+.personal-bot-thread-message [data-thread-open-origin] {
+  min-height: var(--control-height-sm);
+  padding-inline: var(--space-2);
+  font-size: var(--font-size-meta);
+  color: var(--text-muted);
+  opacity: 0.72;
+}
+.personal-bot-thread-message:hover [data-thread-open-origin],
+.personal-bot-thread-message [data-thread-open-origin]:focus-visible {
+  color: var(--text-2);
+  opacity: 1;
+}
+#personal-bot-thread-header .ui-page-header__title-row {
+  min-width: 0;
+}
+#personal-bot-thread-header .ui-page-header__meta {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 280px;
+}
+@media (max-width: 900px) {
+  #personal-bot-thread-header .ui-page-header__meta {
+    display: none;
+  }
+}
+
+/* ── Unified single-sidebar BOT shell (prototype-aligned) ──────────────── */
+body.bot-shell-single-sidebar .app-rail {
+  display: none;
+}
+body.bot-shell-single-sidebar .sidebar-module[data-sidebar-for="task"] {
+  overflow: visible;
+  padding-top: var(--space-2);
+}
+body.bot-shell-single-sidebar #assistant-shell-context {
+  display: none;
+}
+.bot-shell-brand {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+  white-space: nowrap;
+}
+.bot-shell-brand[hidden] {
+  display: none;
+}
+.is-macos body.bot-shell-single-sidebar .sidebar-titlebar {
+  padding-left: 74px;
+  padding-right: var(--space-2);
+}
+.bot-shell-brand-name {
+  flex: 0 0 auto;
+  font-size: var(--font-size-ui);
+  font-weight: var(--font-weight-semibold);
+  color: var(--text-heading);
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+}
+.bot-shell-brand-pill {
+  flex: 0 0 auto;
+  padding: 1px var(--space-2);
+  border-radius: var(--radius-pill);
+  background: var(--color-brand-soft);
+  color: var(--primary-text);
+  font-size: var(--font-size-meta);
+  font-weight: var(--font-weight-semibold);
+  line-height: 1.4;
+  white-space: nowrap;
+}
+#assistant-shell-task-content:has(#personal-bot-thread-sidebar.is-full-roster:not([hidden])) .sidebar-conversation-nav,
+#assistant-shell-task-content:has(#personal-bot-thread-sidebar.is-full-roster:not([hidden])) #new-chat-action {
+  display: none;
+}
+.personal-bot-thread-sidebar {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+  gap: var(--space-2);
+  padding: 0 var(--space-2) var(--space-2);
+  overflow: hidden;
+}
+.personal-bot-thread-sidebar.is-compact-roster {
+  flex: 0 1 44%;
+  border-bottom: 1px solid var(--line-hairline);
+  margin-bottom: var(--space-2);
+}
+.personal-bot-thread-sidebar[hidden] {
+  display: none;
+}
+.personal-bot-sidebar-search-wrap {
+  flex: 0 0 auto;
+  padding-inline: var(--space-1);
+}
+.personal-bot-sidebar-search.ui-input {
+  width: 100%;
+  min-height: var(--control-height-sm);
+  font-size: var(--font-size-ui-sm);
+  box-sizing: border-box;
+}
+.personal-bot-sidebar-heading {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-2) 0;
+  font-size: var(--font-size-meta);
+  font-weight: var(--font-weight-semibold);
+  color: var(--text-muted);
+}
+.personal-bot-sidebar-heading-left {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+.personal-bot-sidebar-count {
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-pill);
+  background: var(--surface-2);
+  color: var(--text-secondary);
+  font-size: var(--font-size-meta);
+}
+.personal-bot-sidebar-add.ui-icon-button {
+  width: 26px;
+  height: 26px;
+  min-width: 26px;
+}
+.personal-bot-roster {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 2px;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  border-top: 0;
+  align-items: stretch;
+  list-style: none;
+  overflow-y: auto;
+}
+.personal-bot-roster > li {
+  flex: 0 0 auto;
+}
+.personal-bot-roster-item.ui-button {
+  width: 100%;
+  height: auto;
+  min-height: 50px;
+  padding: var(--space-2);
+  justify-content: flex-start;
+  align-items: center;
+  gap: var(--space-2);
+  border: 1px solid transparent;
+  border-radius: var(--radius-control);
+  text-align: left;
+  background: transparent;
+}
+.personal-bot-roster-item.ui-button:hover {
+  background: var(--surface-2);
+}
+.personal-bot-roster-item.ui-button.is-active {
+  background: var(--surface-card);
+  border-color: var(--line-default);
+  box-shadow: var(--shadow-card);
+}
+.personal-bot-roster-avatar {
+  position: relative;
+  display: inline-flex;
+  flex: 0 0 auto;
+}
+.personal-bot-roster-dot {
+  position: absolute;
+  right: -1px;
+  bottom: -1px;
+  width: 9px;
+  height: 9px;
+  border-radius: var(--radius-pill);
+  background: var(--primary);
+  border: 2px solid var(--surface-card);
+  box-sizing: border-box;
+}
+.personal-bot-roster-dot.is-off {
+  background: var(--text-muted);
+}
+.personal-bot-roster-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1 1 auto;
+  gap: 2px;
+}
+.personal-bot-roster-name {
+  font-size: var(--font-size-ui-sm);
+  font-weight: var(--font-weight-semibold);
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.personal-bot-roster-item.is-active .personal-bot-roster-name {
+  color: var(--primary-text);
+}
+.personal-bot-roster-desc {
+  font-size: var(--font-size-meta);
+  font-weight: var(--font-weight-regular);
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.personal-bot-roster-empty {
+  padding: var(--space-3) var(--space-2);
+  font-size: var(--font-size-ui-sm);
+  color: var(--text-muted);
+  text-align: center;
+}
+.personal-bot-roster-divider {
+  height: 1px;
+  margin: var(--space-2) var(--space-2);
+  background: var(--line-hairline);
+}
+.bot-shell-footer {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: var(--space-2);
+  border-top: 1px solid var(--line-hairline);
+}
+.bot-shell-footer-btn.ui-button {
+  width: 100%;
+  justify-content: flex-start;
+  min-height: var(--control-height-sm);
+  padding-inline: var(--space-2);
+  font-size: var(--font-size-ui-sm);
+  color: var(--text-2);
+}
+.bot-shell-footer-btn.ui-button.is-active {
+  background: var(--color-accent-wash);
+  color: var(--primary-text);
+}
+.sidebar-account-slot {
+  flex: 0 0 auto;
+  padding: var(--space-1) var(--space-2) var(--space-2);
+  border-top: 1px solid var(--line-hairline);
+}
+.sidebar-account-slot .app-rail-account .hub-chip {
+  justify-content: flex-start;
+  width: 100%;
+  min-height: 44px;
+  padding: var(--space-1) var(--space-2);
+}
+.sidebar-account-slot .app-rail-account .hub-chip-meta {
+  display: flex;
+}
+.sidebar-account-slot .app-rail-account .hub-chip-dot,
+.sidebar-account-slot .app-rail-account .hub-chip-chev {
+  display: block;
+}
+.sidebar-account-slot .app-rail-account .hub-chip-menu {
+  left: 0;
+  right: 0;
+  width: auto;
+}
+
+/* ── BOT welcome card & detail drawer ──────────────────────────────────── */
+.personal-bot-welcome-card.ui-resource-card {
+  padding: var(--space-5);
+  margin: var(--space-4) auto;
+  max-width: var(--layout-thread-home-width);
+}
+.personal-bot-welcome-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+}
+.personal-bot-welcome-copy {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.personal-bot-welcome-desc {
+  margin: var(--space-1) 0 0;
+  font-size: var(--font-size-ui-sm);
+  color: var(--text-2);
+}
+.personal-bot-welcome-hint {
+  margin: var(--space-3) 0 0;
+  font-size: var(--font-size-ui-sm);
+  color: var(--text-secondary);
+}
+.personal-bot-welcome-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-top: var(--space-3);
+}
+.personal-bot-drawer-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+.personal-bot-drawer-card.ui-resource-card {
+  padding: var(--space-3) var(--space-4);
+}
+.personal-bot-drawer-card h3 {
+  margin: 0 0 var(--space-2);
+  font-size: var(--font-size-ui-sm);
+  font-weight: var(--font-weight-semibold);
+  color: var(--text-heading);
+}
+.personal-bot-drawer-card p {
+  margin: var(--space-1) 0 0;
+  font-size: var(--font-size-ui-sm);
+  color: var(--text-secondary);
+}
+.personal-bot-drawer-identity {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+}
+.personal-bot-drawer-identity-meta {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.personal-bot-drawer-task-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+.personal-bot-drawer-task-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+.personal-bot-drawer-task-btn.ui-button {
+  min-width: 0;
+  flex: 1 1 auto;
+  justify-content: flex-start;
+}
+.personal-bot-drawer-task-btn.ui-button .ui-button__label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }

@@ -56,7 +56,7 @@ function assertPlainObject(value: unknown): asserts value is Record<string, unkn
   }
 }
 
-function validateRecallRecord(
+export function validateRecallRecord(
   userId: string,
   recordId: string,
   value: unknown,
@@ -201,7 +201,7 @@ export async function updateRecallJsonRecord(
   collection: string,
   recordId: string,
   updater: RecallJsonRecordUpdater,
-  options: { signal?: AbortSignal } = {},
+  options: { signal?: AbortSignal; isCurrent?: () => boolean } = {},
 ): Promise<RecallJsonRecord> {
   const recordPath = recallJsonRecordPath(userId, collection, recordId);
   const work = () => fileEditLock(recordPath).runExclusive(async () => {
@@ -214,8 +214,8 @@ export async function updateRecallJsonRecord(
     await assertOrganizationContentWrite(userId, collection, current, next);
     const result = validateRecallRecord(userId, recordId, collection === 'ability-assets' ? withPendingAssetVersion(current, next) : next);
     options.signal?.throwIfAborted();
-    if (isManagedCognitionCollection(collection)) await persistCognitionSource(userId, collection, recordId, result, () => writeJson(recordPath, result), options);
-    else await writeJson(recordPath, result);
+    if (isManagedCognitionCollection(collection)) await persistCognitionSource(userId, collection, recordId, result, () => writeJson(recordPath, result, options.isCurrent), options);
+    else await writeJson(recordPath, result, options.isCurrent);
     return result;
   });
   const validated = await (isManagedCognitionCollection(collection) || ['stock-organization', 'asset-approvals', 'cleanup-reports', 'inspection-runs', 'old-content-plans'].includes(collection) ? withCognitionTransition(userId, work) : work());

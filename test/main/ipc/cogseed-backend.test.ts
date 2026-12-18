@@ -57,6 +57,30 @@ const cogseedService = {
   streamDashboardChanges: vi.fn(async function* () {
     yield { type: 'change', change: { schemaVersion: 1, revision: 1, changeKind: 'task', taskId: 'cogseed-task-ipc', sessionId: 'cogseed-session-ipc', occurredAt: '2026-08-05T00:00:01.000Z', domains: ['tasks', 'sessions', 'agents', 'collaboration'] } };
   }),
+  evidence: vi.fn(async () => ({
+    taskId: 'cogseed-task-ipc',
+    pages: [{ url: 'https://example.com/releases', at: '2026-08-05T00:00:00.000Z' }],
+    snapshots: [],
+    publishes: [],
+  })),
+  conversation: vi.fn(async () => ({
+    conversationId: 'gconv-task-ipc',
+    tasks: [{
+      taskId: 'cogseed-task-ipc',
+      status: 'running',
+      title: 'Do work.',
+      titleKey: 'task.title',
+      createdAt: '2026-08-05T00:00:00.000Z',
+      updatedAt: '2026-08-05T00:00:01.000Z',
+      conversationId: 'gconv-task-ipc',
+      sessionId: 'cogseed-session-ipc',
+      sourceKind: 'agent',
+      resumable: false,
+      resultDeliveryState: 'pending',
+      outputs: [],
+      actions: taskSummary().actions,
+    }],
+  })),
   board: vi.fn(async () => ({
     schemaVersion: 1,
     tasks: [{ ...taskSummary(), column: 'running', sessionTitle: 'IPC run' }],
@@ -115,6 +139,8 @@ describe('Mate Agent backend IPC channels', () => {
     await expect(call('cogseed.task.resume', { taskId: 'cogseed-task-ipc', requestId: 'req-ipc-resume', continuation: 'Continue.', uid: 'attacker' })).resolves.toMatchObject({ ok: true, taskId: 'cogseed-task-ipc', status: 'recoverable' });
     await expect(call('cogseed.task.events', { taskId: 'cogseed-task-ipc', afterSequence: 0, uid: 'attacker' })).resolves.toMatchObject({ ok: true, events: [expect.objectContaining({ eventId: 'cogseed-event-1' })] });
     await expect(call('cogseed.task.list', { uid: 'attacker' })).resolves.toMatchObject({ ok: true, schemaVersion: 1, tasks: [expect.objectContaining({ column: 'running' })] });
+    await expect(call('cogseed.task.conversation', { conversationId: 'gconv-task-ipc', uid: 'attacker' })).resolves.toMatchObject({ ok: true, conversationId: 'gconv-task-ipc', tasks: [expect.objectContaining({ taskId: 'cogseed-task-ipc' })] });
+    await expect(call('cogseed.task.evidence', { taskId: 'cogseed-task-ipc', uid: 'attacker' })).resolves.toMatchObject({ ok: true, taskId: 'cogseed-task-ipc', pages: [expect.objectContaining({ url: 'https://example.com/releases' })] });
     await expect(call('cogseed.agent.list', { uid: 'attacker' })).resolves.toMatchObject({ ok: true, schemaVersion: 1, agents: [], runtimes: [], channels: [] });
     await expect(call('cogseed.dashboard.diagnostics', { uid: 'attacker' })).resolves.toMatchObject({ ok: true, taskCount: 1, runtime: { stateMatchesProjection: true } });
     await expect(call('cogseed.worktree.list', { uid: 'attacker' })).resolves.toMatchObject({ ok: true, repository: { branch: 'develop' }, worktrees: [] });
@@ -133,6 +159,8 @@ describe('Mate Agent backend IPC channels', () => {
     expect(cogseedService.resume).toHaveBeenCalledWith(TEST_UID, expect.objectContaining({ taskId: 'cogseed-task-ipc', requestId: 'req-ipc-resume', continuation: 'Continue.', uid: 'attacker' }));
     expect(cogseedService.events).toHaveBeenCalledWith(TEST_UID, expect.objectContaining({ taskId: 'cogseed-task-ipc', uid: 'attacker' }));
     expect(cogseedService.board).toHaveBeenCalledWith(TEST_UID);
+    expect(cogseedService.conversation).toHaveBeenCalledWith(TEST_UID, expect.objectContaining({ conversationId: 'gconv-task-ipc', uid: 'attacker' }));
+    expect(cogseedService.evidence).toHaveBeenCalledWith(TEST_UID, expect.objectContaining({ taskId: 'cogseed-task-ipc', uid: 'attacker' }));
     expect(cogseedService.agents).toHaveBeenCalledWith(TEST_UID);
     expect(cogseedService.diagnostics).toHaveBeenCalledWith(TEST_UID);
     expect(cogseedService.worktrees).toHaveBeenCalledWith(TEST_UID);

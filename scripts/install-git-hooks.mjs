@@ -1,52 +1,30 @@
 #!/usr/bin/env node
-/**
- * Auto-install the repo-local git hooks directory.
- *
- * Wired into PC/package.json `prepare`, which `npm install` runs whenever
- * a contributor sets up the repo. Effect:
- *
- *   git config core.hooksPath <repo-root>/.githooks
- *
- * so the commit-msg hook (the one that enforces `Prompt audit:` on
- * prompt-facing commits) is on by default — no per-machine ceremony.
- *
- * Best-effort: silently no-ops when
- *   - cwd isn't inside a git checkout (e.g. tarball install)
- *   - the .githooks/ directory isn't present
- *   - `git` isn't on PATH
- * so a botched local setup never blocks `npm install`.
- */
+// Prepare may also run from an unpacked source archive, without Git or hooks.
+import { spawnSync } from 'node:child_process';
+import { existsSync, readdirSync } from 'node:fs';
+import { resolve } from 'node:path';
 
-import { execSync } from 'node:child_process';
-import * as fs from 'node:fs';
-import * as path from 'node:path';
-
-function tryGitTopLevel() {
-  try {
-    return execSync('git rev-parse --show-toplevel', { stdio: ['ignore', 'pipe', 'ignore'] })
-      .toString()
-      .trim();
-  } catch {
-    return null;
-  }
+function git(...args) {
+  const result = spawnSync('git', args, { encoding: 'utf8' });
+  return result.status === 0 ? result.stdout.trim() : null;
 }
 
-const repoRoot = tryGitTopLevel();
-if (!repoRoot) {
-  // Not a git checkout — npm install from a published tarball, CI install
-  // with .git stripped, etc. Silently no-op.
-  process.exit(0);
+const root = git('rev-parse', '--show-toplevel');
+if (!root || !existsSync(resolve(root, '.githooks/pre-push'))) process.exit(0);
+const current = git('config', '--get', 'core.hooksPath');
+const hooks = resolve(root, git('rev-parse', '--git-path', 'hooks'));
+if (current && resolve(root, current) !== resolve(root, '.githooks')) {
+  throw new Error('Custom core.hooksPath detected. Integrate .githooks/pre-push into the current hook chain first.');
 }
-
-const hooksDir = path.join(repoRoot, '.githooks');
-if (!fs.existsSync(hooksDir)) {
-  // No hooks vendored in this checkout — nothing to wire up.
-  process.exit(0);
+if (!current && existsSync(hooks) && readdirSync(hooks).some(name => !name.endsWith('.sample') && !name.startsWith('.'))) {
+  throw new Error('Existing Git hooks detected. Refusing to shadow them with .githooks.');
 }
-
-try {
-  execSync(`git config core.hooksPath "${hooksDir}"`, { stdio: 'ignore' });
-  console.log(`[install-git-hooks] core.hooksPath -> ${hooksDir}`);
-} catch (err) {
-  console.warn(`[install-git-hooks] skipped: ${(err && err.message) || err}`);
+// Never store an absolute path into a sibling checkout in the shared config.
+const isolated = git('config', '--bool', 'extensions.worktreeConfig') === 'true';
+if (!isolated && git('rev-parse', '--git-dir') !== git('rev-parse', '--git-common-dir')) {
+  throw new Error('Linked checkout needs extensions.worktreeConfig before installing a worktree-only hook.');
 }
+if (git('config', isolated ? '--worktree' : '--local', 'core.hooksPath', '.githooks') === null) {
+  throw new Error('Cannot install pre-push hook.');
+}
+console.log('[install-git-hooks] core.hooksPath -> .githooks');

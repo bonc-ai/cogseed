@@ -1,6 +1,7 @@
 export {
   type AgentTool,
   type ToolContext,
+  type ToolInvocationIdentity,
   type ToolProgress,
   type ToolResult,
   type ToolResultImage,

@@ -108,9 +108,15 @@ describe('ipc › skill security surface contract', () => {
   it('registers skills.trust.reverify and routes it to the deep reverify', async () => {
     const r = await call('skills.trust.reverify', { skillId: 'skill-contract' });
     expect(r).toMatchObject({ ok: true, result: { skillId: 'skill-contract', decision: 'pass' } });
-    // `force` is always forwarded: a call without it is not user-initiated, and
-    // the handler must say so explicitly rather than leaving the callee to guess.
     expect(skillReverifyMock.reverifySkillDeep).toHaveBeenCalledWith(UID, 'skill-contract', { force: false });
+  });
+
+  it('forwards an explicit force when the security page asks for a fresh re-check', async () => {
+    const r = await call('skills.trust.reverify', { skillId: 'skill-contract', force: true });
+    expect(r.ok).toBe(true);
+    expect(skillReverifyMock.reverifySkillDeep).toHaveBeenLastCalledWith(
+      UID, 'skill-contract', { force: true },
+    );
   });
 
   it('rejects an invalid skill id on skills.trust.reverify', async () => {

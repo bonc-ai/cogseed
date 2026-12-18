@@ -8,11 +8,12 @@ const uid = 'transcript-launch-user';
 let root: string;
 let previousRoot: string | undefined;
 let controller: { shutdown(): Promise<void> } | undefined;
-beforeEach(() => {
+beforeEach(async () => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'transcript-launch-'));
   previousRoot = process.env.COGSEED_WORKSPACE_ROOT;
   process.env.COGSEED_WORKSPACE_ROOT = root;
   vi.resetModules();
+  (await import('../../../../src/main/features/users')).activateUser(uid);
 });
 afterEach(async () => {
   await controller?.shutdown();

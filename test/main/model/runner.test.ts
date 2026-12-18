@@ -349,14 +349,13 @@ describe('runner › buildRunner auth gate', () => {
     });
 
     const names = built.toolDefs.map((tool) => tool.name);
-    // 合并 develop 时曾把 `...cognitionKernelTools` 的展开顶成
-    // `...meetingOntologyTools`（两套工具本应并存）：普通回合同时需要字段/本体
-    // 读取（cognition kernel）和会议记录投影（meeting ontology）。reception 回合
-    // 的负向断言在 a2a/reception-tool-* 里，这里只钉普通回合的正向接线。
+    // 已摘除旧个人模板字段和旧会议图谱默认工具；保留核心认知内核工具。
     expect(names).toEqual(expect.arrayContaining([
       'personal_fields_check', 'cognition_ontology_query',
-      'ontology_graph_read', 'ontology_projection_apply',
     ]));
+    expect(names).not.toContain('personal_ontology_fields');
+    expect(names).not.toContain('ontology_graph_read');
+    expect(names).not.toContain('ontology_projection_apply');
   });
 
 });

@@ -245,6 +245,7 @@ export type CollaborationEventType =
   | "workflow_planned"
   | "workflow_resumed"
   | "workflow_aborted"
+  | "workflow_completed"
   | "step_retried"
   | "step_skipped"
   | "step_started"

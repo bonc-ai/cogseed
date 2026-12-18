@@ -1,0 +1,148 @@
+{
+  "version": 1,
+  "origin": "User-specified original head shapes and accessories; no third-party logos or mascots used as visual references.",
+  "generation": {
+    "skill": "imagegen",
+    "script": "scripts/image_gen.py (unmodified skill CLI)",
+    "mode": "authorized CLI fallback",
+    "model_requested": "gpt-image-2",
+    "requested_size": "1024x1024",
+    "quality": "high",
+    "provider": "existing CC Switch current codex provider",
+    "note": "Provider returned 1254x1254 PNGs despite requested size. No text/BOT model calls. Six independent generation prompts and one WorkBuddy object-removal edit."
+  },
+  "packaging": {
+    "format": "WEBP",
+    "size": [
+      256,
+      256
+    ],
+    "quality": 92,
+    "method": 6,
+    "resample": "LANCZOS",
+    "crop": "none"
+  },
+  "assets": [
+    {
+      "id": "external-codex",
+      "external_cli": "codex",
+      "file": "codex.webp",
+      "source_type": "original-ai-generated",
+      "original": "output/imagegen/bot10-11/originals/codex.png",
+      "prompt": "output/imagegen/bot10-11/prompts/codex.txt",
+      "original_dimensions": [
+        1254,
+        1254
+      ],
+      "dimensions": [
+        256,
+        256
+      ],
+      "sha256": "44192be019ef868c0b0b47cf6bf7d2c62922d5d331cbee5482a6e315d82d1566",
+      "original_sha256": "fe78e6765a49dfc44cfbadc3f25d4cf0f062089886ceb22e1a68a794c43fe4ae",
+      "prompt_sha256": "9a7ab944ec822e647c9532578aabccb5748394de8e50726755d9af4f1dee40e4",
+      "bytes": 11858
+    },
+    {
+      "id": "external-claude",
+      "external_cli": "claude",
+      "file": "claude.webp",
+      "source_type": "original-ai-generated",
+      "original": "output/imagegen/bot10-11/originals/claude.png",
+      "prompt": "output/imagegen/bot10-11/prompts/claude.txt",
+      "original_dimensions": [
+        1254,
+        1254
+      ],
+      "dimensions": [
+        256,
+        256
+      ],
+      "sha256": "3597f6f4994b17cb1913cadabfddbe387e61c70e9eec90138aac0955dc9ea7b8",
+      "original_sha256": "54ad8d5f6031153c5b31ce65380c839cc5b16bf9e8d2b16ff1dbbbe63c9d5f59",
+      "prompt_sha256": "5fa8a55083005fab71db6762342b9676bf4e3d37101d3c8e807f25dbe0d4b57b",
+      "bytes": 10410
+    },
+    {
+      "id": "external-hermes",
+      "external_cli": "hermes",
+      "file": "hermes.webp",
+      "source_type": "original-ai-generated",
+      "original": "output/imagegen/bot10-11/originals/hermes.png",
+      "prompt": "output/imagegen/bot10-11/prompts/hermes.txt",
+      "original_dimensions": [
+        1254,
+        1254
+      ],
+      "dimensions": [
+        256,
+        256
+      ],
+      "sha256": "50651949f89cd14d9159da8acd77d54c1bc10473cee7e0a87896da7d4610ec54",
+      "original_sha256": "1524dd71c1999bc3c83d56a0e7d8266a81b04c8379cf3df6d8ad813f90864a76",
+      "prompt_sha256": "34e4beb09c0bb235ede0a80b295d3172bdd77f74352790fc44db2a49628fecab",
+      "bytes": 10702
+    },
+    {
+      "id": "external-workbuddy",
+      "external_cli": "workbuddy",
+      "file": "workbuddy.webp",
+      "source_type": "original-ai-generated",
+      "original": "output/imagegen/bot10-11/originals/workbuddy-v2.png",
+      "prompt": "output/imagegen/bot10-11/prompts/workbuddy.txt",
+      "edit_prompt": "output/imagegen/bot10-11/prompts/workbuddy-edit.txt",
+      "original_dimensions": [
+        1254,
+        1254
+      ],
+      "dimensions": [
+        256,
+        256
+      ],
+      "sha256": "fc876617b2b09309a5c4f2567e22d6445d5fc1227b2a2fe996ddff8f7fe71975",
+      "original_sha256": "d0af3b2429479b513f7f8b71feffec91faa81a43a01bdef4096b491c803d52e4",
+      "prompt_sha256": "e2f4b904a667757281111162aa54f2d14259cc751a447f0b8b0a3cdf096c326c",
+      "bytes": 10712
+    },
+    {
+      "id": "external-openclaw",
+      "external_cli": "openclaw",
+      "file": "openclaw.webp",
+      "source_type": "original-ai-generated",
+      "original": "output/imagegen/bot10-11/originals/openclaw.png",
+      "prompt": "output/imagegen/bot10-11/prompts/openclaw.txt",
+      "original_dimensions": [
+        1254,
+        1254
+      ],
+      "dimensions": [
+        256,
+        256
+      ],
+      "sha256": "5b25aa5250fe7d9d64ca5bbf526608af76b0ebeb7faa54a551741e910d922309",
+      "original_sha256": "6c5dcd6b2b660be10d06677121abf174504dfa496bbb4005de782670c045305b",
+      "prompt_sha256": "1b375f181d6a543f77b302f7640e17a27666ac2def8be6f2745c8d516b1238af",
+      "bytes": 12306
+    },
+    {
+      "id": "external-opencode",
+      "external_cli": "opencode",
+      "file": "opencode.webp",
+      "source_type": "original-ai-generated",
+      "original": "output/imagegen/bot10-11/originals/opencode.png",
+      "prompt": "output/imagegen/bot10-11/prompts/opencode.txt",
+      "original_dimensions": [
+        1254,
+        1254
+      ],
+      "dimensions": [
+        256,
+        256
+      ],
+      "sha256": "37fff8eb8dbfb321b9a777fcc36a3c54514a640eb2e0e3f1fb60aa75abae3b7e",
+      "original_sha256": "5969a2d9414b5f48c26d632be7ce53b8fb238bfbd57f3049d874ad718d6e05eb",
+      "prompt_sha256": "ea1b8c6d95700743f679280c895b14c8e0f9932b27178d919ea1e9e42c99c082",
+      "bytes": 7176
+    }
+  ]
+}

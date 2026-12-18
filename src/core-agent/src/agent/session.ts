@@ -34,24 +34,9 @@ type ForegroundTurn = {
 };
 
 export const ACTIVE_PROCESS_TRIGGER_TOKENS = 18_000;
-export const ACTIVE_PROCESS_TRIGGER_MAX_TOKENS = 64_000;
 export const ACTIVE_RETAIN_TOOL_STEPS = 2;
 export const ACTIVE_RETAIN_TOKEN_BUDGET = 8_000;
 export const ACTIVE_SINGLE_STEP_RAW_MAX_TOKENS = 4_000;
-
-/** Scale the active-turn checkpoint trigger with the model's usable input
- *  window (capped at 64K) so large-window models do not prematurely compact
- *  and mid-prune a handful of 5KB workspace files, while preserving the 18K
- *  floor when the window is small or unspecified. */
-export function activeProcessTriggerTokensFor(usableInputTokens?: number): number {
-  if (typeof usableInputTokens !== "number" || !Number.isFinite(usableInputTokens) || usableInputTokens <= 0) {
-    return ACTIVE_PROCESS_TRIGGER_TOKENS;
-  }
-  return Math.max(
-    ACTIVE_PROCESS_TRIGGER_TOKENS,
-    Math.min(ACTIVE_PROCESS_TRIGGER_MAX_TOKENS, Math.floor(usableInputTokens * 0.35)),
-  );
-}
 export const ACTIVE_CHECKPOINT_SUMMARY_MAX_TOKENS = 1_200;
 export const ACTIVE_CHECKPOINT_SUMMARY_HARD_MAX_TOKENS = 2_048;
 export const ACTIVE_CHECKPOINT_TEXT_MAX_CHARS = 4_000;
@@ -1078,14 +1063,13 @@ export class Session {
    *  because the retained tail kept dominating the window. */
   private lastActiveCheckpointModelViewTokensAfter: number | null = null;
 
-  getPendingActiveCheckpoint(opts?: { usableInputTokens?: number }): ActiveCheckpointCandidate | null {
+  getPendingActiveCheckpoint(): ActiveCheckpointCandidate | null {
     const state = this.turnState;
     const active = state?.activeTurn;
     if (!state || !active) return null;
 
-    const triggerTokens = activeProcessTriggerTokensFor(opts?.usableInputTokens);
     const tokensBefore = this.esticogseedActiveProcessTokens();
-    if (tokensBefore < triggerTokens) return null;
+    if (tokensBefore < ACTIVE_PROCESS_TRIGGER_TOKENS) return null;
 
     const checkpointThrough = active.checkpointThroughMessageIndex ?? active.userMessageIndex;
     const groups = this.computeActiveToolStepGroups()

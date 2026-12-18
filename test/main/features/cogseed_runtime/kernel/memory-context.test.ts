@@ -11,11 +11,6 @@ import {
   runtimeMemoryFile,
 } from '../../../../../src/main/features/cogseed_runtime/kernel/memory/store';
 import { loadRuntimeMemorySummary } from '../../../../../src/main/features/cogseed_runtime/kernel/memory/injector';
-import { buildRuntimeMemoryEntryFromResult } from '../../../../../src/main/features/cogseed_runtime/kernel/memory/extractor';
-import {
-  importRuntimeContextFile,
-  runtimeContextImportFile,
-} from '../../../../../src/main/features/cogseed_runtime/kernel/context/store';
 import { assembleRuntimeContextForPrompt } from '../../../../../src/main/features/cogseed_runtime/kernel/context/importer';
 import type { RuntimeModelAdapter, RuntimeModelRequest } from '../../../../../src/main/features/cogseed_runtime/kernel/model-adapter';
 import type { RuntimeToolResult } from '../../../../../src/main/features/cogseed_runtime/kernel/tools/file-tools';
@@ -101,45 +96,25 @@ describe('CogSeed Runtime memory and context', () => {
     expect(JSON.stringify(assembled)).not.toContain('Sibling content should not be scanned.');
   });
 
-  it('imports explicit context files into local runtime contexts and refuses transcript paths', async () => {
-    const root = path.join(paths.userLocalRoot(UID), 'import-root');
-    const source = path.join(root, 'notes.txt');
-    fs.mkdirSync(root, { recursive: true });
-    fs.writeFileSync(source, 'context notes');
-
-    const imported = await importRuntimeContextFile(UID, source, {
-      allowedRoots: [root],
-      contextId: 'ctx-explicit',
-    });
-
-    expect(imported.path).toBe(runtimeContextImportFile(UID, 'ctx-explicit', 'notes.txt'));
-    expect(imported.path.startsWith(paths.cogseedRuntimeContextsDir(UID))).toBe(true);
-    expect(fs.readFileSync(imported.path, 'utf8')).toBe('context notes');
-
+  it('rejects transcript context even when its parent is an explicit read root', async () => {
     const transcript = paths.groupChatVisibilityFile(UID, 'gconv-secret', 'agent-a');
     fs.mkdirSync(path.dirname(transcript), { recursive: true });
-    fs.writeFileSync(transcript, '{"role":"user","content":"secret"}\n');
-
-    await expect(importRuntimeContextFile(UID, transcript, {
-      allowedRoots: [paths.userRoot(UID)],
-      contextId: 'ctx-bad',
-    })).rejects.toThrow(/transcript/i);
+    fs.writeFileSync(transcript, 'private transcript');
+    await expect(assembleRuntimeContextForPrompt(request({
+      context: [{ type: 'file', path: transcript }],
+      readOnlyRoots: [paths.userRoot(UID)],
+    }))).rejects.toMatchObject({ code: 'E_RUNTIME_TRANSCRIPT_PATH' });
   });
 
-  it('sanitizes successful-result memory entries without raw transcript paths or credential-like lines', () => {
-    const entry = buildRuntimeMemoryEntryFromResult({
-      requestId: 'req-memory-context',
-      runtimeSessionId: SESSION,
-      task: 'Summarize cloud/chats/gconv-secret.jsonl',
-      finalText: 'Use concise tone. token=sk-secret should not persist. See local/sessions/anon-secret.jsonl',
-      createdAt: '2026-08-04T00:00:00',
-    });
-
+  it('redacts transcript paths and credentials in the persisted runtime memory', async () => {
+    await appendRuntimeMemoryEntry(UID, [
+      'Summarize cloud/chats/gconv-secret.jsonl',
+      'Use concise tone. token=sk-secret should not persist. See local/sessions/anon-secret.jsonl',
+    ].join('\n'));
+    const entry = fs.readFileSync(runtimeMemoryFile(UID), 'utf8');
     expect(entry).toContain('Use concise tone.');
     expect(entry).toContain('[redacted-transcript-path]');
-    expect(entry).not.toContain('gconv-secret.jsonl');
-    expect(entry).not.toContain('anon-secret.jsonl');
-    expect(entry).not.toContain('sk-secret');
+    expect(entry).not.toMatch(/gconv-secret|anon-secret|sk-secret/);
   });
 
   it('feeds runtime memory and explicit file previews into the native session runner prompt', async () => {

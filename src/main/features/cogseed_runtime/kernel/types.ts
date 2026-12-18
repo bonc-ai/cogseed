@@ -1,9 +1,10 @@
-import type { RuntimeAttachment, RuntimeContextItem, RuntimeSkillVersionPin } from '../protocol';
+import type { RuntimeAttachment, RuntimeContextItem, RuntimeSkillVersionPin, RuntimeSteerMessage } from '../protocol';
 
 export type RuntimeKernelEventType =
   | 'started'
   | 'model_delta'
   | 'tool_call'
+  | 'tool_output'
   | 'tool_result'
   | 'kstar_forecast'
   /** joint-v1 only: how the first-round machine prediction block resolved.
@@ -11,7 +12,10 @@ export type RuntimeKernelEventType =
   | 'forecast'
   | 'result'
   | 'error'
-  | 'cancelled';
+  | 'cancelled'
+  | 'steer_consumed';
+
+export type RuntimeOutputSink = (stream: 'stdout' | 'stderr', text: string) => void;
 
 export interface RuntimeToolPolicy {
   fileRead: 'none' | 'explicit_roots' | 'all';
@@ -23,6 +27,8 @@ export interface RuntimeToolPolicy {
 }
 
 export interface RuntimeKernelRequest {
+  /** Narrowing-only marker; host independently validates every action. */
+  serviceExecution?: true;
   userId: string;
   requestId: string;
   runtimeSessionId: string;
@@ -58,6 +64,9 @@ export interface RuntimeKernelEvent {
 
 export interface RuntimeKernelRunOptions {
   signal?: AbortSignal | null;
+  /** Host-injected only. This callback is never serialized or model-supplied;
+   * the worker fills it from a MessagePort/JSONL steer frame. */
+  drainSteer?: () => RuntimeSteerMessage[];
 }
 
 export interface RuntimeKernelSessionSummary {

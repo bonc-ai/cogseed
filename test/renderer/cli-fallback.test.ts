@@ -15,7 +15,10 @@ const conversationSource = readFileSync(
 const start = conversationSource.indexOf('let _cliFallbackApplied');
 const end = conversationSource.indexOf('\nasync function sendInConversation', start);
 if (start < 0 || end < 0) throw new Error('could not locate CLI-fallback source range');
-const fallbackSource = conversationSource.slice(start, end);
+const scopeStart = conversationSource.indexOf('const _slowSwitchOwners =');
+const scopeEnd = conversationSource.indexOf('function _disposeSlowSwitchCard(', scopeStart);
+if (scopeStart < 0 || scopeEnd <= scopeStart) throw new Error('missing slow switch lifecycle');
+const fallbackSource = conversationSource.slice(scopeStart, scopeEnd) + conversationSource.slice(start, end);
 const rendererZh = JSON.parse(readFileSync(
   resolve(__dirname, '../../src/renderer/locales/zh.json'),
   'utf8',
@@ -880,7 +883,7 @@ describe('external-agent slow-response switch', () => {
     sandbox._armSlowSwitch('cid-x', 'a-hermes', 'turn-1', 'Hermes');
     expect((sandbox as any)._slowTimers).toHaveLength(1);
     // 首条 delta → clear：map 中该项被清掉，后续再 arm 会重新计时。
-    sandbox._clearSlowSwitch('cid-x', 'a-hermes');
+    sandbox._clearSlowSwitch('cid-x', 'a-hermes', 'turn-1', { slowSwitchScope: sandbox._captureSlowSwitchEventScope() });
     (sandbox as any)._slowTimers = [];
     sandbox._armSlowSwitch('cid-x', 'a-hermes', 'turn-1', 'Hermes');
     expect((sandbox as any)._slowTimers).toHaveLength(1);

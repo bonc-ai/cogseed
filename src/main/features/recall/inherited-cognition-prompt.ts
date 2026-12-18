@@ -46,7 +46,8 @@ function conditions(values: string[] | undefined): string[] | undefined {
   return [...values];
 }
 
-function recordFor(item: SelectedCognition): Record<string, unknown> {
+function recordFor(item: SelectedCognition, spaceNames?: ReadonlyMap<string, string>): Record<string, unknown> {
+  const spaceId = item.content.affiliationSpaceId;
   return {
     asset_id: item.assetRef.asset_id,
     version: safePromptText(item.resolvedVersion, 40),
@@ -54,6 +55,11 @@ function recordFor(item: SelectedCognition): Record<string, unknown> {
     title: safePromptText(item.content.title, 160),
     scope: safePromptText(item.content.scope, 500),
     statement: item.content.statement,
+    // 归属随资产一同注入：模型要能看出这条认知绑定在哪个空间。
+    ...(spaceId
+      ? { affiliation_space_id: spaceId, affiliation: 'bound',
+        ...(spaceNames?.has(spaceId) ? { affiliation_space: spaceNames.get(spaceId) } : {}) }
+      : { affiliation: 'general' }),
     // 条件原样带上，由模型自己判断这次适不适用——系统不替它判定。
     ...(conditions(item.applicableWhen) ? { applicable_when: conditions(item.applicableWhen) } : {}),
     ...(conditions(item.forbiddenWhen) ? { forbidden_when: conditions(item.forbiddenWhen) } : {}),
@@ -108,6 +114,7 @@ function renderGlossaryBlock(glossary: readonly { term: string; definition: stri
 export function buildInheritedCognitionPrompt(
   selected: SelectedCognition[],
   glossary: readonly { term: string; definition: string }[] = [],
+  options: { spaceNames?: ReadonlyMap<string, string> } = {},
 ): InheritedCognitionPrompt {
   const deferred = selected.filter((item) => item.usePolicy === 'confirm');
   const injectable = selected.filter((item) => item.usePolicy !== 'confirm').slice(0, MAX_ITEMS);
@@ -126,7 +133,7 @@ export function buildInheritedCognitionPrompt(
   const included: SelectedCognition[] = [];
   for (const item of injectable) {
     const next = [...included, item];
-    const candidate = `${prefix}\n${escapePromptData(next.map(recordFor))}\n${suffix}`;
+    const candidate = `${prefix}\n${escapePromptData(next.map((item) => recordFor(item, options.spaceNames)))}\n${suffix}`;
     if (candidate.length > MAX_BLOCK_LENGTH) break;
     included.push(item);
   }
@@ -144,7 +151,7 @@ export function buildInheritedCognitionPrompt(
   const glossaryBlock = renderGlossaryBlock(glossary);
 
   return {
-    promptBlock: `${prefix}\n${escapePromptData(included.map(recordFor))}\n${suffix}${glossaryBlock}`,
+    promptBlock: `${prefix}\n${escapePromptData(included.map((item) => recordFor(item, options.spaceNames)))}\n${suffix}${glossaryBlock}`,
     injected: included,
     // 因为长度上限被挤掉的那些，语义上和 confirm 档不同，不混进 deferred：
     // 它们是「这次没地方放」，不是「需要确认」。回执侧按 truncated 记。

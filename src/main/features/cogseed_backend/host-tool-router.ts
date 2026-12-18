@@ -1,6 +1,5 @@
 import * as paths from '../../paths';
 import { capToolResult } from '../../util/tool-result-cap';
-import { t } from '../../i18n';
 import { isRuntimeHostToolName, type RuntimeHostToolCall } from '../cogseed_runtime/protocol';
 import type { RuntimeHostToolHandlerContext } from '../cogseed_runtime/worker-process';
 import { cogseedOfficeAdapter, type CogSeedHostToolResult, type CogSeedHostToolScope } from './office-adapter';
@@ -11,6 +10,7 @@ import { resolveRuntimeCapabilities } from './messaging-capability-policy';
 import { grantAutoActionApproval, recordActionApprovalExecution, requestActionApproval } from '../action_approval';
 import { isA2AReceptionRequest, shouldAutoApproveRuntimeAction } from './runtime-tool-policy';
 import { classifyBashCommand } from '../../util/bash-risk';
+import { matchingExecutionPin, resolveSkillExecutionSource, SkillVersionUnavailable } from '../skills/execution-source';
 import { isTranscriptToolName } from '../transcript-tool-contract';
 
 interface HostAdapter { run(name: any, input: Record<string, unknown>, scope: CogSeedHostToolScope, opts?: { signal?: AbortSignal | null; beforeAction?: () => Promise<void> }): Promise<CogSeedHostToolResult> }
@@ -30,6 +30,33 @@ export function createCogSeedHostToolRouter(deps: CogSeedHostToolRouterDeps = {}
       if (call.request_id !== request.request_id || call.runtime_session_id !== request.runtime_session_id) {
         return { content: '[E_RUNTIME_HOST_TOOL_SCOPE] host tool request scope mismatch', isError: true };
       }
+      // Resolve authority from the native request claim, never the worker's
+      // capabilities, policy or service marker. Missing/corrupt service scope
+      // is a refusal, not an ordinary-user fallback.
+      try {
+        const feature = await import('../a2a/service-execution-context');
+        const service = await feature.captureServiceExecutionRequest(request.user_id, request.request_id, request.runtime_session_id);
+        if (!service && request.service_execution === true)
+          return { content: '[E_SERVICE_EXECUTION_SCOPE_UNAVAILABLE] Current service scope is unavailable.', isError: true };
+        if (service) {
+          if (call.name === 'runtime_history_sources_authorize') {
+            if (Object.keys(call.input).length !== 1 || !Array.isArray(call.input.sources)) throw new Error('service_execution_history_invalid');
+            const result = await feature.authorizeServiceExecutionHistory(request.user_id, request.request_id, request.runtime_session_id,
+              call.input.sources as import('../cogseed_runtime/kernel/prompt-transcript').RuntimeHistorySourceCoordinate[]);
+            service.assertCurrent();
+            return { content: JSON.stringify(result) };
+          }
+          if (call.name !== 'ontology_operation_preflight' || typeof call.input.tool_name !== 'string'
+            || !call.input.arguments || typeof call.input.arguments !== 'object' || Array.isArray(call.input.arguments))
+            return { content: '[E_SERVICE_EXECUTION_TOOL_DENIED] Service execution permits scoped file reads only.', isError: true };
+          feature.authorizeServiceExecutionRead(service, call.input.tool_name, call.input.arguments as Record<string, unknown>);
+          if (context.signal?.aborted) throw new Error('service_execution_cancelled');
+          service.assertCurrent();
+          return { content: JSON.stringify({ allowed: true }) };
+        }
+      } catch {
+        return { content: '[E_SERVICE_EXECUTION_SCOPE_UNAVAILABLE] Current service scope is unavailable.', isError: true };
+      }
       if (!isRuntimeHostToolName(String(call.name))) {
         return { content: `[E_RUNTIME_HOST_TOOL_UNKNOWN] unknown CogSeed host tool: ${String(call.name)}`, isError: true };
       }
@@ -45,10 +72,20 @@ export function createCogSeedHostToolRouter(deps: CogSeedHostToolRouterDeps = {}
           toolResultsDir: paths.cogseedRuntimeSessionToolResultsDir(request.user_id, request.runtime_session_id),
         },
       );
-      const ontologyPreflight = async (toolName: string, input: Record<string, unknown>, finalPayload = false): Promise<CogSeedHostToolResult | undefined> => {
-        const { readCogSeedTaskByRequestId } = await import('./task-store');
+      const actionGuards: Array<() => void> = [];
+      const ontologyPreflight = async (toolName: string, input: Record<string, unknown>): Promise<CogSeedHostToolResult | undefined> => {
+        const { readCogSeedTaskByRequestId, readCogSeedTaskByRequestIdStrict } = await import('./task-store');
         const { readCogSeedSession } = await import('./session-store');
-        const task = await readCogSeedTaskByRequestId(request.user_id, request.request_id);
+        const proof = (await import('../../util/read-input-proof')).createReadInputProof();
+        const taskPaths = await import('./paths');
+        if (toolName === 'run_skill') proof.file(taskPaths.cogseedRequestClaimFile(request.user_id, request.request_id));
+        const task = await (toolName === 'run_skill' ? readCogSeedTaskByRequestIdStrict : readCogSeedTaskByRequestId)(request.user_id, request.request_id);
+        if (task && toolName === 'run_skill') {
+          proof.file(taskPaths.cogseedTaskFile(request.user_id, task.taskId));
+          proof.file(taskPaths.cogseedSessionFile(request.user_id, task.sessionId));
+          const reread = await readCogSeedTaskByRequestIdStrict(request.user_id, request.request_id);
+          if (!(await import('node:util')).isDeepStrictEqual(reread, task)) throw new Error('skill task source changed');
+        }
         const session = task ? await readCogSeedSession(request.user_id, task.sessionId) : undefined;
         if (!task || task.runtimeSessionId !== request.runtime_session_id || !session || session.ownerId !== request.user_id
           || session.lifecycleState !== 'active' || session.runtimeSessionId !== request.runtime_session_id || session.activeTaskId !== task.taskId)
@@ -56,20 +93,33 @@ export function createCogSeedHostToolRouter(deps: CogSeedHostToolRouterDeps = {}
         const { getConversation } = await import('../chats');
         const conversation = task.conversationId ? await getConversation(request.user_id, task.conversationId) : undefined;
         if (task.conversationId && !conversation) return { content: '[E_ONTOLOGY_OPERATION_PRECONDITION_UNAVAILABLE] current conversation scope unavailable', isError: true };
-        const taskContext = { ...(task.agentId ? { agentId: task.agentId } : {}), taskText: task.task,
-          ...(conversation?.project_id ? { projectId: conversation.project_id } : {}),
-          ...(conversation?.space_id || task.spaceId ? { workspaceId: conversation?.space_id || task.spaceId } : {}) };
-        const { ontologyActionCapability } = await import('../cognition/ontology/ontology-action-capabilities');
-        const capability = ontologyActionCapability(toolName, input, { finalMarkdownAdapter: finalPayload });
-        const guard = await import('../cognition/ontology/operation-guard');
-        const decision = capability.coverage === 'read_only' ? undefined
-          : capability.coverage === 'final_markdown_adapter' && typeof input.path === 'string' && typeof input.content === 'string'
-            ? await guard.checkOntologyMarkdownWrite(request.user_id, { operation: toolName as 'write_file' | 'edit_file', path: input.path, content: input.content, context: taskContext })
-            : await guard.checkOntologyUnverifiedAction(request.user_id, { operationKinds: capability.operationKinds, context: taskContext });
+        if (toolName === 'run_skill') {
+          const skillId = typeof input.skill_id === 'string' ? input.skill_id : '';
+          if (!skillId || !task.allowedSkillIds?.includes(skillId)) throw new Error('skill not admitted to task');
+          const pin = matchingExecutionPin(skillId, task.skillVersionPins, request.skill_version_pins);
+          const { source, assertCurrent } = resolveSkillExecutionSource(request.user_id, skillId, pin);
+          actionGuards.push(assertCurrent);
+          const skills = await import('../skills/learning-source-admission');
+          const sourceContext: import('../skills/learning-source-admission').SkillVersionUseContext = task.conversationId
+            ? await skills.captureSkillUseContext(request.user_id, task.conversationId, task.agentId)
+            : { ...(task.agentId ? { agentId: task.agentId } : {}) };
+          if (source.kind !== 'hub' && source.kind !== 'hub-current') {
+            const versions = await (await import('../skills/version-store')).listSkillVersions(request.user_id, skillId);
+            const version = pin ? versions.find(row => (pin.revisionId === undefined || row.revisionId === pin.revisionId)
+              && row.version === pin.version && row.manifestHash === pin.manifestHash) : versions[0];
+            if (pin && !version) throw new SkillVersionUnavailable();
+            if (version) {
+              const admission = await skills.assertSkillVersionUse(request.user_id, skillId, version,
+                { ...sourceContext, assertCurrent: () => { proof.assertCurrent(); sourceContext.assertCurrent?.(); } });
+              if (admission.kind === 'scoped' && task.spaceId && sourceContext.resolvedWorkspaceId !== task.spaceId)
+                throw new Error('skill source space changed');
+              actionGuards.push(admission.assertCurrent);
+            }
+          }
+          actionGuards.push(() => { proof.assertCurrent(); sourceContext.assertCurrent?.(); });
+        }
         if (context.signal?.aborted) return { content: '[E_ONTOLOGY_OPERATION_PRECONDITION_UNAVAILABLE] action cancelled', isError: true };
-        return decision && !decision.allowed ? { content: JSON.stringify({ code: decision.code, checks: decision.checks,
-          ...(decision.checks.some(check => check.reasonCode === 'operation_adapter_missing')
-            ? { message: t('ontology.operation.adapter_missing') } : {}) }), isError: true } : undefined;
+        return undefined;
       };
       // This bridge is internal, absent from the model's tool catalog. Owner,
       // project and current request are re-derived from persisted host records.
@@ -79,7 +129,7 @@ export function createCogSeedHostToolRouter(deps: CogSeedHostToolRouterDeps = {}
           return { content: '[E_ONTOLOGY_OPERATION_PRECONDITION_UNAVAILABLE] invalid action payload', isError: true };
         try {
           const arguments_ = call.input.arguments as Record<string, unknown>;
-          const denied = await ontologyPreflight(toolName, arguments_, true);
+          const denied = await ontologyPreflight(toolName, arguments_);
           if (denied) return denied;
           // 接访会话的写：逐次由接收方本人批准（设计 §3.6 L3）。运行时内核的写工具
           // 没有审批客户端，这一层是它唯一的闸门；普通会话的写路径完全不变。
@@ -115,8 +165,15 @@ export function createCogSeedHostToolRouter(deps: CogSeedHostToolRouterDeps = {}
             if (!decision || typeof decision === 'string') return { content: `[${decision || 'E_ACTION_APPROVAL_UNAVAILABLE'}] Receiver approval was not granted. Do not retry or work around this decision.`, isError: true };
             return { content: JSON.stringify({ allowed: true, approval_request_id: decision.requestId }) };
           }
+          for (const guard of actionGuards) guard();
           return { content: JSON.stringify({ allowed: true }) };
-        } catch { return { content: '[E_ONTOLOGY_OPERATION_PRECONDITION_UNAVAILABLE] current required conditions unavailable', isError: true }; }
+        } catch (error) {
+          if (toolName === 'run_skill' && error instanceof SkillVersionUnavailable)
+            return { content: `[${error.code}] ${error.message}`, isError: true };
+          return { content: toolName === 'run_skill'
+            ? '[E_RUNTIME_SKILL_SOURCE_UNAVAILABLE] current skill source scope unavailable'
+            : '[E_ONTOLOGY_OPERATION_PRECONDITION_UNAVAILABLE] current required conditions unavailable', isError: true };
+        }
       }
       if (call.name === 'runtime_history_sources_authorize') {
         if (context.signal?.aborted || Object.keys(call.input).length !== 1 || !Array.isArray(call.input.sources))
@@ -214,6 +271,20 @@ export function createCogSeedHostToolRouter(deps: CogSeedHostToolRouterDeps = {}
           ? { content: JSON.stringify({ ok: true }) }
           : { content: '[E_ACTION_APPROVAL_NOT_ACTIVE] approval is not active for this Runtime action', isError: true };
       }
+      if (call.name === 'edu_write') {
+        const capabilities = await resolveRuntimeCapabilities(request.user_id, request.request_id, request.runtime_session_id);
+        if (!capabilities.includes('edu.write') || !request.agent_id) {
+          return { content: '[E_RUNTIME_HOST_TOOL_FORBIDDEN] EduSeed write tool is only available to the EduSeed BOT.', isError: true };
+        }
+        const { runEduSeedWriteTool } = await import('../eduseed_bot_tools');
+        const outcome = await runEduSeedWriteTool(request.user_id, request.agent_id, call.input || {}, {
+          runtimeSessionId: request.runtime_session_id,
+          runtimeRequestId: request.request_id,
+          actor: 'EduSeed BOT',
+          signal: context.signal,
+        });
+        return { content: JSON.stringify(outcome), isError: outcome.ok === false };
+      }
       try {
         const denied = await ontologyPreflight(call.name, call.input || {});
         if (denied) return denied;
@@ -248,6 +319,9 @@ export function createCogSeedHostToolRouter(deps: CogSeedHostToolRouterDeps = {}
         return cap(await runP3394HostTool(call.input, {
           userId: request.user_id,
           sourceKey: `${request.request_id}:${call.call_id}`,
+          requestId: request.request_id,
+          runtimeSessionId: request.runtime_session_id,
+          callId: call.call_id,
           ...(request.working_dir ? { workingDir: request.working_dir } : {}),
           allowedRoots: [...(request.read_only_roots ?? []), ...(request.writable_roots ?? [])],
           signal: context.signal,
@@ -257,9 +331,9 @@ export function createCogSeedHostToolRouter(deps: CogSeedHostToolRouterDeps = {}
         const { runOntologyHostTool } = await import('./ontology-host-adapter');
         return cap(await runOntologyHostTool(call.name, call.input, scope));
       }
-      if (call.name === 'ontology_task_query') {
+      if (call.name === 'ontology_task_query' || call.name === 'search_ability_assets') {
         const { runCognitionQueryHostTool } = await import('./cognition-query-host-adapter');
-        return cap(await runCognitionQueryHostTool(call.name, call.input || {}, scope));
+        return cap(await runCognitionQueryHostTool(call.name, call.input || {}, scope, context.signal));
       }
       try {
         // Native counterpart of the core-agent `publish_outputs` contract.
@@ -363,6 +437,39 @@ export function createCogSeedHostToolRouter(deps: CogSeedHostToolRouterDeps = {}
         if (call.name === 'cogseed_skip_step') { if (typeof call.input.step_id !== 'string') return { content: '[E_MATE_CONTROL_INPUT] step_id is required', isError: true }; return cap({ content: JSON.stringify(await cogseedControlService.skipStep(request.user_id, request.request_id, call.input.step_id, typeof call.input.reason === 'string' ? call.input.reason : undefined)) }); }
         if (call.name === 'cogseed_resume_workflow') return cap({ content: JSON.stringify(await cogseedControlService.resume(request.user_id, request.request_id, typeof call.input.reason === 'string' ? call.input.reason : undefined)) });
         if (call.name === 'cogseed_workflow') return cap({ content: JSON.stringify(await cogseedControlService.workflow(request.user_id, request.request_id)) });
+        if (call.name === 'kstar_check_terminal') {
+          if (request.execution_route !== 'joint-v1') {
+            return { content: JSON.stringify({ accepted: true, retryable: false }) };
+          }
+          const expectedCount = typeof call.input?.executed_tool_calls === 'number' && Number.isFinite(call.input.executed_tool_calls)
+            ? Math.max(0, Math.trunc(call.input.executed_tool_calls))
+            : 0;
+          const { waitForObservedToolResults } = await import('./kstar-observation-barrier');
+          await waitForObservedToolResults(request.request_id, expectedCount, 3000);
+          const { readCogSeedTaskByRequestId } = await import('./task-store');
+          const task = await readCogSeedTaskByRequestId(request.user_id, request.request_id);
+          const { executionRunIdForRequest } = await import('../kstar/execution-instance-service');
+          const { evaluateRunTerminalGate } = await import('../kstar/execution-terminal-gate');
+          const gate = await evaluateRunTerminalGate({
+            userId: request.user_id,
+            requestId: request.request_id,
+            runId: executionRunIdForRequest(request.request_id),
+            ...(task?.taskId ? { taskId: task.taskId } : {}),
+            runtimeSessionId: request.runtime_session_id,
+            cancelAccepted: Boolean(context.signal?.aborted),
+            persistDecision: false,
+          });
+          const overrideCode = gate?.override?.code;
+          const retryable = overrideCode === 'kstar_acceptance_not_met' || overrideCode === 'kstar_side_effects_unresolved';
+          return {
+            content: JSON.stringify({
+              accepted: !gate?.override,
+              retryable,
+              ...(overrideCode ? { code: overrideCode } : {}),
+              ...(gate?.replanHint || gate?.override?.error ? { feedback: gate?.replanHint || gate?.override?.error } : {}),
+            }),
+          };
+        }
         if (call.name === 'cogseed_cancel') {
           if (typeof call.input.task_id !== 'string') return { content: '[E_MATE_COORDINATION_INPUT] task_id is required', isError: true };
           const child = await coordinator.cancel(request.user_id, request.request_id, call.input.task_id);

@@ -41,7 +41,6 @@ export type ToolGroup =
   | 'image'      // image generation
   | 'web'        // web access
   | 'connector'  // third-party services via MCP umbrella tools
-  | 'expense'    // reimbursement flow, scoped to the canonical expense agent
   | 'messaging'  // proactive Feishu/Lark sends (Commander-only)
   | 'p3394'      // P3394 agent-interop outbound (Commander-only)
   | 'meta';      // cross-session state
@@ -150,7 +149,7 @@ export const TOOL_CATALOG: ToolCatalogEntry[] = [
   // 个人字段读取与缺口检查；缺失字段在当前对话中补充。
   { name: 'personal_fields_check', group: 'recall', summary: 'Read which cognition slots a task type needs across three axes (personal fields / ontology facts and rules / method assets), which are bound, and which are missing (pack: weekly_report). Ask the user in the conversation for the missing ones.' },
   { name: 'transcript_corrections_query', group: 'recall', summary: 'Read confirmed conversation/ontology-scene transcript corrections and canonical names before revising a transcript; exclude uncertain identities.' },
-  { name: 'cognition_ontology_query', group: 'recall', summary: 'Read ontology facts and rules by topic, one record by recordId, or the owner-wide paged inventory; topic queries keep private-scope filtering. Query first for questions about the user\'s own prior conclusions, learning weak points or previously discussed topics; report an empty result instead of guessing.' },
+  { name: 'cognition_ontology_query', group: 'recall', summary: 'Read ontology facts and rules by topic, one record by recordId, or the owner-wide paged inventory; topic queries keep private-scope filtering.' },
   { name: 'read_cognition_status', group: 'recall', summary: 'Read the current cognition asset landscape and KSTAR pipeline state: ontology modules/record counts, cognition skills, the same pending queue as 待我处理, recent KSTAR requirements with closing calibration, and the nightly evolution subline (last run + evolution cards); pass requirementId for one end-to-end task chain. Read-only.' },
 
   // 资产管家：把既有的资产读写能力暴露给模型。
@@ -161,12 +160,12 @@ export const TOOL_CATALOG: ToolCatalogEntry[] = [
   // 主会话已在 runner 侧停挂这些旧读工具（知识正文走本体查询或 SKILL.md）；
   // 目录行保留给兼容调用与既有测试，不代表主模型仍可见。
   { name: 'create_cognition', group: 'recall', summary: 'Create user-requested durable cognition, ontology records or a joint shared rule through one complete host confirmation and the governed storage pipeline; returns actual saved IDs and receipt.' },
-  { name: 'edit_cognition', group: 'recall', summary: 'Edit one user-named existing ontology record, or batch-organize a user-authorized ontology module (dry-run diff, one confirmation, revision receipt and undo), preserving source/access boundaries and reviewed user intent in one commit. Module records follow the ontology-page lifecycle and legacy projections are read-only; mod-skills references are skill bindings, not organize targets.' },
+  { name: 'edit_cognition', group: 'recall', summary: 'Edit ONTOLOGY.md directly under explicit user instruction via the ontologyMd payload (upsert_rule, delete_rule, upsert_entity, upsert_concept, toggle_issue, edit_markdown, create_ontology, rollback with version snapshots); mode=propose returns a preview without saving.' },
   { name: 'edit_cognition_skill', group: 'recall', summary: 'Edit the package text of one user-named cognition skill (SKILL.md or references/*.md); cognition-owned self-built skills only (system skills are read-only), find/replace or full rewrite with an optional version baseline, propose returns a preview without saving.' },
   { name: 'propose_skill_tree_update', group: 'recall', summary: 'Stage a complete-tree versioned update for an existing self-built skill from a workspace staging directory; never touches live, the user confirms and promotes in the cognition skill page.' },
 
   // Conversation history
-  { name: 'chat_search',   group: 'chat', summary: 'Search prior messages for missing continuity context; project conversations default to same-project history. Personal-review questions (prior discussions, recurring confusion, weak points) are not self-contained and need this search before a general-knowledge answer.' },
+  { name: 'chat_search',   group: 'chat', summary: 'Search prior messages for missing continuity context; project conversations default to same-project history.' },
   { name: 'chat_read',     group: 'chat', summary: 'Read nearby messages from a chat_search hit, or the latest messages from a known conversation.' },
 
   // Image
@@ -183,10 +182,6 @@ export const TOOL_CATALOG: ToolCatalogEntry[] = [
   { name: 'call_connector_tool',  group: 'connector', summary: 'Invoke an action on a connector; call list_connector_tools first to learn the action name and schema.' },
   { name: 'add_custom_connector', group: 'connector', summary: 'Commander-only: add a user-described custom MCP server (requires a user confirmation dialog before install).' },
 
-  // Reimbursement (owner-scoped: configuration is private and submission is human-gated)
-  { name: 'expense_configuration_status', group: 'expense', summary: 'Read redacted reimbursement/Feishu setup readiness for the current user.' },
-  { name: 'expense_precheck_case', group: 'expense', summary: 'Bind current-chat materials to a reimbursement case and run deterministic precheck.' },
-  { name: 'expense_case_status', group: 'expense', summary: 'Read a current-conversation reimbursement case before presenting the host submit confirmation.' },
 
   // Proactive messaging (Commander-only — injected by runner.ts for gconv
   // sessions with a resolved uid + cid; the model can never reach arbitrary
@@ -195,7 +190,7 @@ export const TOOL_CATALOG: ToolCatalogEntry[] = [
   { name: 'messaging_send', group: 'messaging', summary: 'Send a text message to the configured owner (self) through one Feishu/Lark bot, after the user approves a confirmation dialog.' },
   { name: 'p3394_send', group: 'p3394', summary: 'Send a P3394 task to a registered peer Agent (e.g. hermes) and wait for its reply — agent-to-agent collaboration.' },
   { name: 'p3394_peers', group: 'p3394', summary: 'List registered P3394 peer Agents: id, name, capabilities, locality, endpoints.' },
-  { name: 'p3394_sessions', group: 'p3394', summary: 'List the P3394 sessions opened from this conversation: session id, peer, goal, last used.' },
+  { name: 'p3394_sessions', group: 'p3394', summary: 'List P3394 sessions for this assistant and workspace: session id, peer, last used.' },
 
   // Feishu companion surface (Commander-only — injected by runner.ts for
   // gconv sessions with a resolved uid; read-only status + briefing write)
@@ -209,7 +204,6 @@ export const TOOL_CATALOG: ToolCatalogEntry[] = [
   { name: 'manage_execution_plan', group: 'meta', summary: 'Manage the durable current-task objective and milestone statuses for long/tool-heavy work; session-local and independent of context summaries.' },
   { name: 'cross_session_memory', group: 'meta', summary: 'Read existing user profile, shared facts, and caller-scoped agent memory.' },
   { name: 'project_instructions', group: 'meta', summary: "Replace the project's standing goal + rules (COGSEED.md, the Project instructions block); commander-only, project sessions." },
-  { name: 'metacognition',        group: 'meta', summary: 'Read/write metacognition (COMPETENCE / LEARNING_STRATEGIES); env-flag gated.' },
 
   // NB: the commander's group-dispatch tools (dispatch_to / run_worker) and other
   // group_chat extras (auto_tasks_list / marketplace_* / skill_search) are
@@ -230,7 +224,6 @@ const GROUP_ORDER: ReadonlyArray<{ group: ToolGroup; title: string }> = [
   { group: 'image', title: 'Image' },
   { group: 'web',       title: 'Web' },
   { group: 'connector', title: 'Connectors (third-party services)' },
-  { group: 'expense', title: 'Reimbursement' },
   { group: 'p3394', title: 'P3394 peer agents' },
   { group: 'messaging', title: 'Messaging' },
   { group: 'meta',      title: 'Task / cross-session state' },
@@ -265,7 +258,7 @@ const PREAMBLE =
  *
  * `names` should be sourced from runner.ts's actual assembled
  * `allTools.map(t => t.name)` — that way runtime-conditional tools
- * (memory / metacognition / plan_* / uid-gated fileTools, ...) follow
+ * (memory / plan_* / uid-gated fileTools, ...) follow
  * the actual injection state automatically; no "listed but not
  * actually injected" drift.
  *

@@ -82,7 +82,9 @@ describe('conversation stop acknowledgement', () => {
     const h = stopHarness();
     const localAbort = vi.fn();
     h.context.localAbort = localAbort;
-    h.run("pendingConvs.get('c1').controller = { abort: localAbort }");
+    h.run(`Object.assign(pendingConvs.get('c1'), {
+      slowSwitchScope: _captureSlowSwitchEventScope(), controller: { abort: localAbort },
+    })`);
     const stopping = h.context.abortConvStream('c1');
     try {
       expect(localAbort).toHaveBeenCalledTimes(1);

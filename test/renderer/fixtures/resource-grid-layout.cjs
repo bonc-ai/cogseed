@@ -21,7 +21,7 @@ app.whenReady().then(async () => {
       ['skills-grid', 'skill-card'],
       ['skills-source-section-grid', 'skill-card'],
       ['connectors-grid', 'connector-card'],
-      ['gallery-resource-grid', 'ui-resource-card'],
+      ['', 'ui-resource-card'],
     ];
     for (const [gridClass, cardClass] of grids) {
       for (const [width, columns] of [[240,1],[575,1],[576,2],[871,2],[872,3],[1232,3],[1500,3]]) {

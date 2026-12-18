@@ -92,6 +92,10 @@ export function cogseedResultDeliveryLeaseFile(userId: string, executionId: stri
   return path.join(cogseedResultDeliveryLeasesDirectory(userId), `${executionId}.lease`);
 }
 
+export function cogseedTaskArchiveReceiptFile(userId: string, taskId: string): string {
+  return path.join(cogseedBackendLocalRoot(assertCogSeedUserId(userId)), 'archive-receipts', `${assertCogSeedTaskId(taskId)}.json`);
+}
+
 export function cogseedTasksDirectory(userId: string): string {
   return cogseedAgentTasksDir(assertCogSeedUserId(userId));
 }

@@ -15,6 +15,7 @@ let _searchActiveIdx = -1;
 let _searchLastQuery = '';
 let _searchLastError = null;
 let _searchPreviousFocus = null;
+let _searchAssistantScope = null;
 
 function _bindGlobalSearch() {
   // Shell search entries (sidebar title row + every page header's shell slot,
@@ -23,7 +24,7 @@ function _bindGlobalSearch() {
     const control = event.target && typeof event.target.closest === 'function'
       ? event.target.closest('[data-shell-action="search"]')
       : null;
-    if (control) openGlobalSearch();
+    if (control) openGlobalSearch({ tab: control.dataset.searchTab || 'all' });
   });
   // Library page-header search button reuses the same Cmd+K overlay
   // (Step 7 in the main-screen redesign — confirmed by user).
@@ -38,6 +39,9 @@ function _bindGlobalSearch() {
     input.addEventListener('input', () => _scheduleSearch(input.value));
     input.addEventListener('keydown', _onSearchKey);
   }
+  window.addEventListener('cogseed:view-changed', () => {
+    if (_searchAssistantScope && !_searchAssistantScope.isCurrent()) window.closePersonalBotThreadSearch();
+  });
   // Category tabs — re-render from the cached _searchResults on switch.
   document.querySelectorAll('.search-tab').forEach((btn) => {
     if (btn.dataset.bound) return;
@@ -87,6 +91,12 @@ const _SEARCH_VALID_TABS = new Set(['all', 'chat', 'agent', 'skill', 'context'])
 function _setSearchTab(tab) {
   if (!tab || !_SEARCH_VALID_TABS.has(tab)) return;
   _searchTab = tab;
+  const input = document.getElementById('search-input');
+  if (input) {
+    const key = tab === 'chat' ? 'search.chat_input_placeholder' : 'search.input_placeholder';
+    input.setAttribute('data-i18n-placeholder', key);
+    input.placeholder = t(key);
+  }
   document.querySelectorAll('.search-tab').forEach((b) => {
     b.classList.toggle('is-active', b.dataset.tab === tab);
     b.setAttribute('aria-selected', b.dataset.tab === tab ? 'true' : 'false');
@@ -95,10 +105,11 @@ function _setSearchTab(tab) {
   _renderSearchResults(_searchLastQuery);
 }
 
-function openGlobalSearch() {
+function openGlobalSearch(options = {}) {
   const overlay = document.getElementById('search-overlay');
   if (!overlay) return;
   _searchPreviousFocus = document.activeElement;
+  _searchAssistantScope = window.personalBotThread?.searchScope() || null;
   overlay.style.display = '';
   overlay.setAttribute('aria-hidden', 'false');
   const input = document.getElementById('search-input');
@@ -109,7 +120,7 @@ function openGlobalSearch() {
     _searchLastQuery = '';
     _searchLastError = null;
     _searchSeq++;    // invalidate any in-flight query from a previous session
-    _setSearchTab('all');           // reset to default tab each open
+    _setSearchTab(_searchAssistantScope ? 'chat' : (_SEARCH_VALID_TABS.has(options.tab) ? options.tab : 'all'));
     _setSearchTabsVisible(false);   // hide tabs while empty/history state is shown
     setTimeout(() => input.focus(), 30);
     _renderSearchEmptyState();
@@ -117,7 +128,7 @@ function openGlobalSearch() {
 }
 
 function _setSearchTabsVisible(show) {
-  document.getElementById('search-tabs')?.classList.toggle('is-hidden', !show);
+  document.getElementById('search-tabs')?.classList.toggle('is-hidden', !show || !!_searchAssistantScope);
 }
 
 function closeGlobalSearch() {
@@ -128,7 +139,8 @@ function closeGlobalSearch() {
   // Per-keystroke saves would fill history with noise.
   const input = document.getElementById('search-input');
   const q = (input?.value || '').trim();
-  if (q) _saveSearchHistoryEntry(q);
+  if (q && !_searchAssistantScope) _saveSearchHistoryEntry(q);
+  _searchAssistantScope = null;
   overlay.style.display = 'none';
   overlay.setAttribute('aria-hidden', 'true');
   if (_searchTimer) { clearTimeout(_searchTimer); _searchTimer = null; }
@@ -147,6 +159,25 @@ function closeGlobalSearch() {
     returnTarget.focus();
   }
 }
+
+// An assistant scope ended. Remove its query and already-painted results
+// immediately, in addition to invalidating callbacks through the search epoch.
+window.closePersonalBotThreadSearch = function () {
+  if (!_searchAssistantScope) return;
+  _searchPreviousFocus = null;
+  closeGlobalSearch();
+  _searchResults = [];
+  _searchVisibleResults = [];
+  _searchActiveIdx = -1;
+  _searchLastQuery = '';
+  _searchLastError = null;
+  const input = document.getElementById('search-input');
+  if (input) {
+    input.value = '';
+    input.removeAttribute('aria-activedescendant');
+  }
+  document.getElementById('search-body')?.replaceChildren();
+};
 
 function _scheduleSearch(query) {
   if (_searchTimer) clearTimeout(_searchTimer);
@@ -181,29 +212,38 @@ async function _runSearchNow(queryArg) {
   const seq = ++_searchSeq;
   if (!query) { _setSearchTabsVisible(false); _renderSearchEmptyState(); return; }
   _renderSearchLoading(query);
+  const scope = _searchAssistantScope;
   try {
-    const projectId = _activeProjectIdForSearch();
-    const res = await apiFetch('/api/search/global', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        query,
-        scope: 'all',
-        limit: _SEARCH_FETCH_LIMIT,
-        ...(projectId ? { projectId } : {}),
-      }),
-    });
-    const data = await res.json();
-    if (seq !== _searchSeq) return;     // a newer query arrived; drop this
-    if (!data.ok) { _renderSearchError(data.error); return; }
+    let data;
+    if (scope) {
+      if (!scope.isCurrent()) return;
+      data = await window.cogseed.invoke('personal_bot.thread_search', {
+        assistantId: scope.assistantId, query, ...('spaceId' in scope ? { spaceId: scope.spaceId } : {}),
+      });
+    } else {
+      const projectId = _activeProjectIdForSearch();
+      const res = await apiFetch('/api/search/global', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          query, scope: 'all', limit: _SEARCH_FETCH_LIMIT, ...(projectId ? { projectId } : {}),
+        }),
+      });
+      data = await res.json();
+    }
+    if (seq !== _searchSeq || scope && !scope.isCurrent()) return;
+    if (data?.ok === false || !Array.isArray(data?.results)) {
+      _renderSearchError(scope ? t('personal_bot.thread_history_error') : data?.error);
+      return;
+    }
     _searchLastError = null;
     _searchResults = data.results || [];
     _searchLastQuery = query;
     _setSearchTabsVisible(true);
     _renderSearchResults(query);
   } catch (e) {
-    if (seq !== _searchSeq) return;
-    _renderSearchError(e.message || String(e));
+    if (seq !== _searchSeq || scope && !scope.isCurrent()) return;
+    _renderSearchError(scope ? t('personal_bot.thread_history_error') : (e.message || String(e)));
   }
 }
 
@@ -245,7 +285,7 @@ function _renderSearchEmptyState() {
   const body = document.getElementById('search-body');
   if (!body) return;
   _searchLastError = null;
-  const history = _loadSearchHistory();
+  const history = _searchAssistantScope ? [] : _loadSearchHistory();
   const historyHtml = history.length
     ? `
       <div class="search-section-label" style="display:flex;align-items:center;justify-content:space-between">
@@ -333,6 +373,10 @@ function _renderSearchRow(r, dataIdx, query) {
   } else if (r.kind === 'chat') {
     title = r.conv_title || t('chat.new_conv_title');
     sub = `${roleLabel(r.role)} · ${formatTime(r.time || '')}`;
+    if (_searchAssistantScope) {
+      const space = r.space_id ? _searchAssistantScope.spaceName(r.space_id) : t('personal_bot.thread_unknown_space');
+      sub += ` · ${space}`;
+    }
     if (r.project_name) {
       projectChip = `<span class="search-result-project" title="${escapeHtml(r.project_name)}">${escapeHtml(r.project_name)}</span>`;
     }
@@ -468,7 +512,7 @@ function _syncSearchActiveDescendant() {
 }
 
 async function _gotoSearchResult(r) {
-  if (!r) return;
+  if (!r || _searchAssistantScope && !_searchAssistantScope.isCurrent()) return;
   closeGlobalSearch();
   if (r.kind === 'context') {
     // 空间化后项目作用域搜索结果无对应视图（项目层已删），静默忽略。

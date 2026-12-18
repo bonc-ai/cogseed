@@ -35,19 +35,15 @@ describe('standalone settings shell and sidebar UserMenu', () => {
     expect(shellCss).toContain('.sidebar .sidebar-nav .settings-back-btn');
   });
 
-  it('uses the shared UserMenu renderer in the real shell and gallery', () => {
+  it('uses the shared UserMenu renderer in the real shell', () => {
     const html = read('src/renderer/index.html');
     const account = read('src/renderer/modules/account-chip.js');
-    const gallery = read('src/renderer/component-gallery.html');
-    const galleryScript = read('src/renderer/component-gallery.js');
 
     expect(html).toContain('./modules/ui-user-menu.js');
     expect(html.indexOf('./modules/ui-user-menu.js')).toBeLessThan(html.indexOf('./modules/account-chip.js'));
     expect(account).toContain('window.uiUserMenuTrigger({');
     expect(account).toContain('window.uiUserMenuPanel({');
-    expect(gallery).toContain('id="user-menu-specimens"');
-    expect(gallery).toContain('./modules/ui-user-menu.js');
-    expect(galleryScript).toContain('function renderUserMenus()');
+
   });
 
   it('keeps the About pane changelog entry on the standalone changelog page', () => {

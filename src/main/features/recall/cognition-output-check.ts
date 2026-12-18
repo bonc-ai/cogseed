@@ -96,6 +96,8 @@ export function parseCognitionOutputChecks(raw: string, assets: OutputCheckAsset
 }
 
 function eligibleInjection(injection: InjectionReceipt, messageId: string, runtime = false): boolean {
+  // Entity lookups are read traces only. They supply no guidance to assess.
+  if (injection.assetId.startsWith('md-entity:')) return false;
   if (runtime) return injection.boundary === 'real' && injection.status === 'injected'
     && injection.channel === 'runtime' && injection.messageId === messageId;
   if (injection.status === 'dispatched') return injection.boundary === 'real' && !!injection.dispatchBinding && injection.messageId === messageId;

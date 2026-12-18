@@ -298,6 +298,34 @@ describe('P3394OutboundHub (real HTTP against a mock peer)', () => {
     await expect(hub.sendAndWait('hermes', envelope())).rejects.toThrow('p3394_reply_timeout');
   });
 
+  it('blocks sends during a workspace reservation and transfers ownership to the first waiter without a microtask gap', async () => {
+    const endpoint = await startPeer();
+    const hub = hubFor([{ identity: { agent_id: 'hermes' }, aliases: [], manifest: MANIFEST,
+      endpoints: [endpoint], updated_at: new Date().toISOString() } as never]);
+    const reservation = hub.tryReservePeerWorkspaceChange('hermes')!;
+    expect(reservation).toBeTruthy();
+    expect(hub.tryReservePeerWorkspaceChange('hermes')).toBeNull();
+    await expect(hub.sendAndWait('hermes', envelope())).rejects.toThrow('p3394_gateway_workspace_busy');
+    expect(outboxListForReplay()).toHaveLength(0);
+    try {
+      const competing = Promise.resolve().then(() => hub.tryReservePeerWorkspaceChange('hermes'));
+      const pending = reservation.sendAndWait(envelope());
+      // This must already be registered when the first queued microtask runs.
+      expect(hub.isSessionBusy('ses-out-1')).toBe(true);
+      expect(await competing).toBeNull();
+      expect(hub.tryResolveReply(replyEnvelope())).toBe(true);
+      await expect(pending).resolves.toMatchObject({ text: 'hello cogseed, reply here' });
+      const next = hub.tryReservePeerWorkspaceChange('hermes')!;
+      expect(next).toBeTruthy();
+      reservation.release();
+      expect(hub.tryReservePeerWorkspaceChange('hermes')).toBeNull();
+      next.release();
+      expect(hub.tryReservePeerWorkspaceChange('hermes')).toBeTruthy();
+    } finally {
+      await hub.close();
+    }
+  });
+
   it('reports a busy session and waits for it to drain (second-turn queueing)', async () => {
     const endpoint = await startPeer();
     const peer: P3394PeerRecord = {
@@ -312,6 +340,9 @@ describe('P3394OutboundHub (real HTTP against a mock peer)', () => {
 
     // 上一轮信封在途：同 session 视为 busy，且第二次 sendAndWait 会冲突。
     expect(hub.isSessionBusy('ses-out-1')).toBe(true);
+    expect(hub.isPeerBusy('hermes')).toBe(true);
+    expect(hub.tryReservePeerWorkspaceChange('hermes')).toBeNull();
+    expect(hub.isPeerBusy('codex')).toBe(false);
     await expect(hub.sendAndWait('hermes', envelope())).rejects.toThrow('p3394_session_conflict');
 
     // 等上一轮排空：回复到达前 waitForSessionFree 未结束，到达后立刻放行。
@@ -320,6 +351,7 @@ describe('P3394OutboundHub (real HTTP against a mock peer)', () => {
     expect(await sendPromise).toMatchObject({ text: 'hello cogseed, reply here' });
     expect(await waitPromise).toBe(true);
     expect(hub.isSessionBusy('ses-out-1')).toBe(false);
+    expect(hub.isPeerBusy('hermes')).toBe(false);
   });
 
   it('waitForSessionFree returns false when the session never drains within the cap', async () => {

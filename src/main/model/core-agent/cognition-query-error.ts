@@ -1,5 +1,5 @@
 /** Model-facing query failures. Recovery guidance never grants read or write authority. */
-import { OntologyError, validateOntologyId } from '../../features/cognition/ontology/model';
+import { OntologyError, validateOntologyId } from '../../features/cognition/ontology-primitives';
 import { createLogger } from '../../logger';
 import { logErrorRef, maskId } from '../../util/log-redact';
 import { sanitizeLogTextForUpload } from '../../util/log-sanitize';

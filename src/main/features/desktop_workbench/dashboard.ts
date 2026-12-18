@@ -1,6 +1,6 @@
 import { safeId } from '../../storage';
 import type { PersonalContextDashboard } from '../personal_context/application/types';
-import type { ReviewItemView } from '../personal_context/application';
+import type { ReviewItemView } from '../personal_context/application/management';
 import type { TouchpointIntent } from '../touchpoints/types';
 import type {
   DesktopWorkbenchProjection,

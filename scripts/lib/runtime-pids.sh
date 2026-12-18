@@ -36,6 +36,18 @@ worktree_runtime_pids() {
   local _RUNTIME_EXE_SUFFIX="node_modules/electron/dist/${3:-CogSeed}.app/Contents/MacOS/Electron"
   local own_exe="$app_dir/$_RUNTIME_EXE_SUFFIX"
   local linux_exe="$app_dir/node_modules/electron/dist/electron"
+  # node_modules may be shared by symlink. The physical executable is allowed
+  # only together with this exact source-root argv; its containing checkout is
+  # never authority to stop another application's process.
+  local resolved_exe="$own_exe" resolved_linux_exe="$linux_exe" physical_dir
+  if [ -d "${own_exe%/*}" ]; then
+    physical_dir="$(cd -P "${own_exe%/*}" && pwd -P)"
+    resolved_exe="$physical_dir/${own_exe##*/}"
+  fi
+  if [ -d "${linux_exe%/*}" ]; then
+    physical_dir="$(cd -P "${linux_exe%/*}" && pwd -P)"
+    resolved_linux_exe="$physical_dir/${linux_exe##*/}"
+  fi
   local npm_exe="$app_dir/node_modules/.bin/electron"
   local gateway="$app_dir/p3394-gateway/gateway.cjs"
   local pid command rest node_exe
@@ -47,10 +59,12 @@ worktree_runtime_pids() {
     case "$command" in
       # 主进程：`open` 启动时命令行以本 worktree 的可执行文件开头（后面跟 APP_DIR 与
       # --cogseed-runtime-variant）。前缀锚定，嵌套 worktree 的路径不会命中。
-      "$own_exe "*|"$linux_exe "*)
+      "$own_exe "*|"$linux_exe "*|"$resolved_exe "*|"$resolved_linux_exe "*)
         case "$command" in
           "$own_exe "*) command="${command#"$own_exe "}" ;;
           "$linux_exe "*) command="${command#"$linux_exe "}" ;;
+          "$resolved_exe "*) command="${command#"$resolved_exe "}" ;;
+          "$resolved_linux_exe "*) command="${command#"$resolved_linux_exe "}" ;;
         esac
         case "$command" in
           "$gateway"|"$gateway "*) if [ "$scope" != main ]; then printf '%s\n' "$pid"; fi ;;

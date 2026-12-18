@@ -50,14 +50,4 @@ export type EvolutionConfig = {
   maxSkills: number;
   /** Maximum SKILL.md content length in characters. */
   maxSkillContentLength: number;
-  /** Metacognition subsystem config. */
-  metacognition: MetacognitionConfig;
-};
-
-/** Configuration for the metacognition subsystem. */
-export type MetacognitionConfig = {
-  enabled: boolean;
-  competenceCharLimit: number;
-  // P-r1-45：strategiesCharLimit 已删——零消费（真实门在 main 侧
-  // STRATEGIES_CHAR_LIMIT=4000），schema 与手写类型同步收缩。
 };

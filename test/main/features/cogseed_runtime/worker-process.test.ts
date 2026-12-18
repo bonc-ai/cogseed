@@ -94,6 +94,65 @@ async function collect(iterable: AsyncIterable<RuntimeEventEnvelope>): Promise<R
 }
 
 describe('CogSeed Runtime worker process service', () => {
+  it('shares asynchronous worker startup between concurrent runs', async () => {
+    const service = createRuntimeWorkerService({
+      spawnWorker: async () => makeChild((msg, child) => {
+        if (msg.type === 'hello') {
+          write(child, { type: 'hello', protocol_version: COGSEED_AGENT_RUNTIME_PROTOCOL_VERSION });
+        }
+        if (msg.type === 'run') {
+          write(child, { type: 'result', request_id: msg.request_id, runtime_session_id: msg.runtime_session_id, status: 'completed' });
+        }
+      }),
+    });
+    try {
+      const results = await Promise.all([collect(service.run(request('one'))), collect(service.run(request('two')))]);
+      expect(results.map((events) => events[0]?.request_id)).toEqual(['one', 'two']);
+      expect(children).toHaveLength(1);
+      expect(children[0].sent.filter((msg: any) => msg.type === 'hello')).toHaveLength(1);
+    } finally {
+      await service.shutdown();
+    }
+  });
+
+  it('discards a child whose setup finishes after shutdown without affecting the next worker', async () => {
+    let release!: () => void;
+    let starting!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const spawned = new Promise<void>((resolve) => { starting = resolve; });
+    let spawnCount = 0;
+    const service = createRuntimeWorkerService({
+      spawnWorker: async () => {
+        if (++spawnCount === 1) {
+          starting();
+          await gate;
+          return makeChild();
+        }
+        return makeChild((msg, child) => {
+          if (msg.type === 'hello') write(child, { type: 'hello', protocol_version: COGSEED_AGENT_RUNTIME_PROTOCOL_VERSION });
+          if (msg.type === 'run') {
+            write(child, { type: 'result', request_id: msg.request_id, runtime_session_id: msg.runtime_session_id, status: 'completed' });
+          }
+        });
+      },
+    });
+    const stopped = collect(service.run(request('stopped')));
+    const rejected = expect(stopped).rejects.toThrow(/shutdown/);
+    try {
+      await spawned;
+      await service.shutdown();
+      await expect(collect(service.run(request('next')))).resolves.toMatchObject([{ status: 'completed' }]);
+      release();
+      await rejected;
+      expect(children.at(-1)?.killed).toBe(true);
+      await expect(collect(service.run(request('later')))).resolves.toMatchObject([{ status: 'completed' }]);
+      expect(spawnCount).toBe(2);
+    } finally {
+      release();
+      await service.shutdown();
+    }
+  });
+
   it('handshakes and correlates responses by request_id', async () => {
     const service = createRuntimeWorkerService({
       handshakeTimeoutMs: 500,
@@ -114,6 +173,80 @@ describe('CogSeed Runtime worker process service', () => {
     expect(events.every((e) => e.request_id === 'req-A')).toBe(true);
     expect(children[0].sent[0]).toEqual({ type: 'hello', protocol_version: COGSEED_AGENT_RUNTIME_PROTOCOL_VERSION, capabilities: ['host-call-cancel-v1'] });
     await service.shutdown();
+  });
+
+  it('retains the original host source fence through hello handshake and refuses stale inline context before a run frame', async () => {
+    // Transport seam contract only: source semantics are covered by BRT7.
+    // Existing makeChild is the external JSONL peer, not a successful source
+    // verifier. No process/model/network runs and no timing/sleep guesses.
+    let sourceCurrent = true;
+    let handshakeCompleted = false;
+    const checks: Array<{ current: boolean; afterHello: boolean }> = [];
+    const beforeDispatch = () => {
+      checks.push({ current: sourceCurrent, afterHello: handshakeCompleted });
+      if (!sourceCurrent) throw new Error('original inline source is stale');
+    };
+    // Capture/check the original host admission before async startup.
+    expect(() => beforeDispatch()).not.toThrow();
+    const baseline = createRuntimeWorkerService({
+      spawnWorker: () => makeChild((msg, child) => {
+        if (msg.type === 'hello') {
+          handshakeCompleted = true;
+          write(child, { type: 'hello', protocol_version: COGSEED_AGENT_RUNTIME_PROTOCOL_VERSION });
+        }
+        if (msg.type === 'run') write(child, { type: 'result', request_id: msg.request_id,
+          runtime_session_id: msg.runtime_session_id, status: 'completed', text: 'original peer result' });
+      }),
+    });
+    try {
+      const events = await collect(baseline.run(request('req-source-current'), { beforeDispatch } as any));
+      expect(events).toMatchObject([{ type: 'result', request_id: 'req-source-current',
+        status: 'completed', text: 'original peer result' }]);
+      const frame = children.at(-1)!.sent.find((msg: any) => msg.type === 'run') as Record<string, unknown>;
+      expect(frame, 'BASELINE: original service actually wrote one valid request').toBeTruthy();
+      expect(frame).not.toHaveProperty('beforeDispatch');
+    } finally { await baseline.shutdown(); }
+
+    handshakeCompleted = false;
+    let receivedHello!: () => void;
+    const helloReceived = new Promise<void>(resolve => { receivedHello = resolve; });
+    let releaseHello!: () => void;
+    let target: FakeChild | undefined;
+    const service = createRuntimeWorkerService({
+      spawnWorker: () => makeChild((msg, child) => {
+        target = child;
+        if (msg.type === 'hello') {
+          releaseHello = () => {
+            handshakeCompleted = true;
+            write(child, { type: 'hello', protocol_version: COGSEED_AGENT_RUNTIME_PROTOCOL_VERSION });
+          };
+          receivedHello();
+        }
+        // Complete an erroneously sent request too: a failure must report the
+        // real leaked run frame, not hang until handshake/test timeout.
+        if (msg.type === 'run') write(child, { type: 'result', request_id: msg.request_id,
+          runtime_session_id: msg.runtime_session_id, status: 'completed', text: 'stale context reached peer' });
+      }),
+    });
+    beforeDispatch(); // Same original source is valid immediately before run().
+    const requestWithInstructions = { ...request('req-source-stale'),
+      context: [{ type: 'text' as const, label: 'Authorized skill instructions', content: 'Original approved procedure' }] };
+    const outcome = collect(service.run(requestWithInstructions, { beforeDispatch } as any))
+      .then(events => ({ events, error: undefined as unknown }), error => ({ events: [], error }));
+    try {
+      await helloReceived;
+      expect(target!.sent.filter((msg: any) => msg.type === 'hello'), 'STAGE: exact original hello reached the peer').toHaveLength(1);
+      expect(target!.sent.filter((msg: any) => msg.type === 'run'), 'STAGE: run is actually waiting on this handshake').toHaveLength(0);
+      const checksBeforeRelease = checks.length;
+      sourceCurrent = false;
+      releaseHello();
+      const settled = await outcome;
+      expect({ rejected: settled.error instanceof Error && settled.error.message === 'original inline source is stale',
+        runFrames: target!.sent.filter((msg: any) => msg.type === 'run').length,
+        finalGuardObserved: checks.slice(checksBeforeRelease).some(check => check.afterHello && !check.current) },
+      'TRANSPORT_FEATURE: recheck the retained original host fence AFTER handshake and reject BEFORE writing any stale context')
+        .toEqual({ rejected: true, runFrames: 0, finalGuardObserved: true });
+    } finally { releaseHello?.(); await outcome; await service.shutdown(); }
   });
 
   it('rejects protocol version mismatch before running a task', async () => {

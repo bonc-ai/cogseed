@@ -16,11 +16,12 @@ let tmpDir: string;
 let previousWorkspaceRoot: string | undefined;
 let controllers: Array<{ shutdown(): Promise<void> }> = [];
 
-beforeEach(() => {
+beforeEach(async () => {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cogseed-kstar-gate-'));
   previousWorkspaceRoot = process.env.COGSEED_WORKSPACE_ROOT;
   process.env.COGSEED_WORKSPACE_ROOT = tmpDir;
   vi.resetModules();
+  (await import('../../../../src/main/features/users')).activateUser(USER);
   controllers = [];
 });
 
@@ -175,5 +176,36 @@ describe('acceptance-defined terminal gate', () => {
       expect(settled?.status).toBe('failed');
       expect(settled?.errorCode).toBe('kstar_side_effects_unresolved');
     });
+  });
+
+  it('returns structured failedAssertions + replanHint without persisting decision when persistDecision is false', async () => {
+    const requestId = 'req-gate-advisory-hint';
+    const base = { request_id: requestId, runtime_session_id: 'mruntime-gate' };
+    const task = await start(requestId, [
+      { type: 'event', ...base, status: 'running', metadata: { kernel_event: 'tool_call', id: 'call-1', name: 'read_file' } },
+      { type: 'event', ...base, status: 'running', metadata: { kernel_event: 'tool_result', id: 'call-1', name: 'read_file', isError: false } },
+      { type: 'result', ...base, status: 'completed', text: '先回复一下' },
+    ], { acceptance: acceptance({ id: 'a-write', selector: 'run.write_receipts', expected: { kind: 'exact', value: 1 } }) });
+
+    await eventually(async () => {
+      const settled = await readTask(task.taskId);
+      expect(settled?.status).toBe('failed');
+    });
+
+    const { evaluateRunTerminalGate } = await import('../../../../src/main/features/kstar/execution-terminal-gate');
+    const advisory = await evaluateRunTerminalGate({
+      userId: USER,
+      requestId: `${requestId}-advisory`,
+      runId: `run-${requestId}`,
+      cancelAccepted: false,
+      persistDecision: false,
+    });
+    expect(advisory?.override?.code).toBe('kstar_acceptance_not_met');
+    expect(advisory?.failedAssertions?.length).toBeGreaterThan(0);
+    expect(advisory?.replanHint).toContain('run.write_receipts');
+
+    const { readKstarJsonRecord } = await import('../../../../src/main/features/kstar/episode-store');
+    const suppressed = await readKstarJsonRecord(USER, 'execution-decisions', `decision-${requestId}-advisory`);
+    expect(suppressed).toBeNull();
   });
 });

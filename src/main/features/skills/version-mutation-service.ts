@@ -7,9 +7,14 @@ import { userLocalRoot, userSkillsDir, userMarketplaceSkillsDir } from '../../pa
 import { safeId, writeJson } from '../../storage';
 import { fileEditLock } from '../../util/locks';
 import { createLogger } from '../../logger';
-import { validateSkillDir } from '../../quality';
-import { scanSkillDir, scanVerdictBlocksInstall } from '../security/sentry-adapter';
-import { admitCustomSkill } from '../security/custom-skill-admission';
+import {
+  prepareCustomSkillAdmission,
+  writeAdmissionReceipt,
+  type CustomSkillAdmissionFacts,
+  type CustomAdmissionResult,
+} from '../security/custom-skill-admission';
+import { listMissingSkillArtifacts } from '../skill_skeleton';
+import { skillPayloadHash } from '../skill_trust';
 import * as skills from '../skills';
 import { captureSkillTree, materializeSkillTree, snapshotSkillFiles, type SkillSnapshotFile } from './snapshot-service';
 import {
@@ -21,6 +26,7 @@ import {
   type SkillVersionRecord,
   type SkillVersionSecurity,
   type SkillVersionSource,
+  normalizeSkillCandidateSourceSnapshot,
 } from './version-store';
 
 const log = createLogger('skills.version-mutation');
@@ -72,6 +78,8 @@ export interface ApplySkillTreeInput {
   files: ReadonlyArray<{ path: string; content: string; contentHash?: string }>;
   operation: 'install' | 'upgrade' | 'manual_edit' | 'rollback' | 'evolution';
   source: SkillVersionSource;
+  /** Original source/approval proof checked by the final version rename. */
+  isCurrent?: () => boolean;
   note?: string;
   expectedManifestHash?: string;
   expectedCurrentRevisionId?: string | null;
@@ -84,6 +92,42 @@ export interface ApplySkillTreeInput {
   /** Merge into the installed `_meta.json`; ignored by the tree snapshot. */
   extraMetadata?: Record<string, unknown>;
   onVersionCommitted?: (record: SkillVersionRecord) => Promise<void>;
+  /** Lock-free authored preparation from `prepareSkillTreeVersion`. When present
+   *  the commit copies that exact tree instead of staging and scanning here. */
+  prepared?: PreparedSkillTree;
+  /** Establish the caller's outer owner (cognition -> grant/source ->
+   *  candidate/proposal) before this skill owner is taken. It wraps lock and
+   *  revalidation only; it is never a grant or a permission mode. */
+  withCommitOwner?: <T>(work: () => Promise<T>) => Promise<T>;
+}
+
+/** One exclusive, disposable authored candidate produced outside every owner.
+ *  It is not a journal, a recovery store or a commit receipt. */
+export interface PreparedSkillTree {
+  readonly userId: string;
+  readonly skillId: string;
+  readonly dir: string;
+  readonly files: ReadonlyArray<SkillSnapshotFile>;
+  readonly manifestHash: string;
+  /** Complete byte/type/mode ownership of the frozen tree. */
+  readonly ownershipHash: string;
+  readonly admission: CustomSkillAdmissionFacts;
+  dispose(): Promise<void>;
+}
+
+// The exported shape is not a scan permit: only objects returned by this
+// module's real preparation have a private, immutable admission identity.
+const preparedTreeProofs = new WeakMap<PreparedSkillTree, { tree: PreparedSkillTree; authoredManifestHash: string }>();
+
+export interface PrepareSkillTreeInput {
+  userId: string;
+  skillId: string;
+  files: ReadonlyArray<{ path: string; content: string; contentHash?: string }>;
+  /** Frozen live `_meta.json` bytes read under the short baseline; absent for a
+   *  creation that has no pre-image. */
+  metadataJson?: string;
+  extraMetadata?: Record<string, unknown>;
+  escalateSkillShape?: boolean;
 }
 
 export interface ApplySkillTreeResult {
@@ -98,7 +142,7 @@ function finalSkillDir(userId: string, skillId: string): string {
 }
 
 function securityFromAdmission(
-  admission: Awaited<ReturnType<typeof admitCustomSkill>>,
+  admission: CustomAdmissionResult,
   payloadHash: string,
 ): SkillVersionSecurity {
   return {
@@ -109,30 +153,6 @@ function securityFromAdmission(
     findingCount: admission.report?.violations?.length || 0,
     scannedAt: new Date().toISOString(),
   };
-}
-
-async function copyIgnoredMetadata(fromDir: string, toDir: string): Promise<void> {
-  for (const name of ['_meta.json']) {
-    const source = path.join(fromDir, name);
-    try {
-      await fs.copyFile(source, path.join(toDir, name));
-    } catch (error) {
-      if (!(error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT')) throw error;
-    }
-  }
-}
-
-async function scanStagedTree(userId: string, skillId: string, dir: string): Promise<void> {
-  const local = validateSkillDir(dir, { enforceSkillRunner: false });
-  if (!local.ok) throw new Error('skill version failed structural validation');
-  const deep = await scanSkillDir(dir, 'community');
-  if (scanVerdictBlocksInstall(deep.outcome)) {
-    throw new Error(deep.outcome === 'unknown'
-      ? 'skill security scan unavailable'
-      : 'skill security scan rejected the version');
-  }
-  void userId;
-  void skillId;
 }
 
 /** Deleting a tree requires ownership of ALL bytes, not just versioned files.
@@ -193,6 +213,106 @@ function assertCreationMarketplaceNamespace(input: ApplySkillTreeInput): void {
 }
 
 /**
+ * Prepare the authored candidate for one version mutation with NO cognition,
+ * source, candidate, proposal or skill owner held. The real authored scan, the
+ * original skeleton completion and the post-skeleton re-validation all happen
+ * here, in an exclusive disposable copy, so no slow scanner/model work can run
+ * inside those owners. The result only becomes authoritative when the original
+ * owner re-reads it and copies it into the canonical journal stage.
+ */
+export async function prepareSkillTreeVersion(input: PrepareSkillTreeInput): Promise<PreparedSkillTree> {
+  if (!safeId(input.userId) || !safeId(input.skillId)) throw new Error('invalid skill mutation owner');
+  const target = snapshotSkillFiles(input.files);
+  const dir = path.join(userSkillsDir(input.userId), `.cogseed-prepared-${input.skillId}-${randomUUID()}`);
+  let disposed = false;
+  let prepared: PreparedSkillTree | undefined;
+  const dispose = async (): Promise<void> => {
+    if (disposed) return;
+    disposed = true;
+    if (prepared) preparedTreeProofs.delete(prepared);
+    await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+  };
+  try {
+    await fs.mkdir(dir, { recursive: true });
+    await materializeSkillTree(dir, target.files);
+    if (input.metadataJson !== undefined) {
+      let metadata: unknown;
+      try { metadata = JSON.parse(input.metadataJson); } catch { metadata = null; }
+      if (!metadata || typeof metadata !== 'object' || Array.isArray(metadata)) throw new Error('invalid skill metadata');
+      await fs.writeFile(path.join(dir, '_meta.json'), input.metadataJson, 'utf8');
+    } else {
+      await fs.rm(path.join(dir, '_meta.json'), { force: true });
+    }
+    if (input.extraMetadata && Object.keys(input.extraMetadata).length) {
+      const metaFile = path.join(dir, '_meta.json');
+      let currentMeta: Record<string, unknown> = {};
+      try {
+        const value = JSON.parse(await fs.readFile(metaFile, 'utf8'));
+        if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('invalid skill metadata');
+        currentMeta = value;
+      } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+      await fs.writeFile(metaFile, JSON.stringify({ ...currentMeta, ...input.extraMetadata }, null, 2) + '\n', 'utf8');
+    }
+    // Exactly the bytes the authored scan will judge, plus the artifacts the
+    // original skeleton completion is allowed to add.
+    const authored = await captureSkillTree(dir);
+    const authoredOwnership = skillTreeOwnershipHash(dir);
+    let admittedOwnership: string | undefined;
+    const allowedAdditions = new Set(listMissingSkillArtifacts(dir));
+    const admission = await prepareCustomSkillAdmission(input.userId, input.skillId, dir, {
+      escalateSkillShape: input.escalateSkillShape,
+      localMutationObserver: {
+        // Runs after the awaited scan and before any skeleton writes. This
+        // includes ignored metadata, hidden entries, types and modes; a list
+        // of allowed template paths alone cannot prove who authored them.
+        before: () => assertOwnedTree(dir, authoredOwnership),
+        after: () => { admittedOwnership = skillTreeOwnershipHash(dir); },
+      },
+    });
+    if (admission.outcome === 'blocked' || admission.outcome === 'unknown' || !admission.payloadHash) {
+      throw new Error(admission.outcome === 'unknown'
+        ? 'skill security scan unavailable'
+        : 'skill security scan rejected the version');
+    }
+    const frozen = await captureSkillTree(dir);
+    // Nothing but the documented skeleton completion may differ between the
+    // scanned authored tree and the frozen tree.
+    const authoredHashes = new Map(authored.files.map(file => [file.path, file.contentHash]));
+    for (const file of frozen.files) {
+      const prior = authoredHashes.get(file.path);
+      if (prior === undefined) {
+        if (!allowedAdditions.has(file.path)) throw new Error('prepared skill tree gained unexpected content');
+        continue;
+      }
+      if (prior !== file.contentHash) throw new Error('prepared skill tree changed during the authored scan');
+    }
+    for (const file of authored.files) {
+      if (!frozen.files.some(actual => actual.path === file.path && actual.contentHash === file.contentHash))
+        throw new Error('prepared skill tree lost authored content during admission');
+    }
+    // The caller's authored intent must still be the frozen content.
+    for (const file of target.files) {
+      if (!frozen.files.some(actual => actual.path === file.path && actual.contentHash === file.contentHash))
+        throw new Error('prepared skill tree no longer matches the authored content');
+    }
+    for (const path of allowedAdditions) {
+      if (!frozen.files.some(actual => actual.path === path)) throw new Error('prepared skill tree is missing a required artifact');
+    }
+    assertOwnedTree(dir, admittedOwnership);
+    const ownershipHash = admittedOwnership!;
+    if (skillPayloadHash(dir) !== admission.payloadHash) throw new Error('prepared skill admission payload changed');
+    prepared = Object.freeze({ userId: input.userId, skillId: input.skillId, dir, files: frozen.files, manifestHash: frozen.manifestHash,
+      ownershipHash, admission, dispose });
+    preparedTreeProofs.set(prepared, { authoredManifestHash: target.manifestHash,
+      tree: { ...prepared, files: structuredClone(frozen.files), admission: structuredClone(admission) } });
+    return prepared;
+  } catch (error) {
+    await dispose();
+    throw error;
+  }
+}
+
+/**
  * Install or replace a custom Skill tree as one versioned transaction. The
  * directory swap is deliberately kept here instead of in Renderer/IPC so
  * every caller gets the same hash check, security gate, rollback, and cache
@@ -202,213 +322,276 @@ export async function applySkillTreeVersion(input: ApplySkillTreeInput): Promise
   if (!safeId(input.userId) || !safeId(input.skillId)) throw new Error('invalid skill mutation owner');
   const finalDir = finalSkillDir(input.userId, input.skillId);
   const lockKey = path.join(finalDir, '.cogseed-version-lock');
-  return fileEditLock(lockKey).runExclusive(async () => {
-    if (await readMutationJournal(mutationJournalPath(input.userId, input.skillId), input.userId, input.skillId)) {
-      throw new Error('skill mutation recovery required');
-    }
-    await input.beforeMutation?.('before_swap');
-    assertCreationMarketplaceNamespace(input);
-    const target = snapshotSkillFiles(input.files);
-    const existingSkill = await skills.getCustomSkillForUser(input.userId, input.skillId);
-    const directoryExists = await fs.lstat(finalDir).then(() => true, error => {
-      if (error.code === 'ENOENT') return false; throw error;
-    });
-    if (directoryExists && (input.requireAbsent || !existingSkill)) {
-      throw new Error('skill changed; target already exists or is incomplete');
-    }
-    const current = existingSkill?.dir ? await captureSkillTree(existingSkill.dir) : undefined;
-    if (input.expectedManifestHash !== undefined
-      && current?.manifestHash !== input.expectedManifestHash) {
-      throw new Error('skill changed; generate the draft again');
-    }
-    if (input.expectedManifestHash !== undefined && !current) {
-      throw new Error('skill changed; generate the draft again');
-    }
-    if (input.expectedTreeOwnershipHash !== undefined) assertOwnedTree(finalDir, input.expectedTreeOwnershipHash);
-    const previousEnvelope = await readSkillVersionEnvelope(input.userId, input.skillId);
-    if (input.expectedCurrentRevisionId !== undefined
-      && (previousEnvelope.currentRevisionId ?? null) !== input.expectedCurrentRevisionId) {
-      throw new Error('skill version changed; refresh the history');
-    }
-
-    const parent = path.dirname(finalDir);
-    const token = randomUUID();
-    const stageDir = path.join(parent, `.cogseed-stage-${input.skillId}-${token}`);
-    const backupDir = path.join(parent, `.cogseed-backup-${input.skillId}-${token}`);
-    const hadOriginal = Boolean(existingSkill?.dir);
-    const journal: SkillMutationJournal = {
-      schemaVersion: 1,
-      userId: input.userId,
-      skillId: input.skillId,
-      phase: 'staging',
-      finalDir,
-      stageDir,
-      backupDir,
-      hadOriginal,
-      previousEnvelope,
-      nextManifestHash: target.manifestHash,
-      ...(hadOriginal ? { originalTreeHash: skillTreeOwnershipHash(finalDir) } : {}),
-      ...(input.preserveCommittedVersion ? { preserveCommittedVersion: true, publicationSource: input.source } : {}),
-    };
-    await writeMutationJournal(journal);
-    let swapped = false;
-    let backedUp = false;
-    let preserveEditedTree = false;
-    let committedRecord: SkillVersionRecord | undefined;
-    try {
-      await fs.rm(stageDir, { recursive: true, force: true });
-      await fs.mkdir(stageDir, { recursive: true });
-      await materializeSkillTree(stageDir, target.files);
-      if (existingSkill?.dir) await copyIgnoredMetadata(existingSkill.dir, stageDir);
-      if (input.extraMetadata && Object.keys(input.extraMetadata).length) {
-        const metaFile = path.join(stageDir, '_meta.json');
-        let currentMeta: Record<string, unknown> = {};
-        try {
-          const value = JSON.parse(await fs.readFile(metaFile, 'utf8'));
-          if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('invalid skill metadata');
-          currentMeta = value;
-        } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
-        await fs.writeFile(metaFile, JSON.stringify({ ...currentMeta, ...input.extraMetadata }, null, 2) + '\n', 'utf8');
-      }
-      await scanStagedTree(input.userId, input.skillId, stageDir);
-      journal.ownedTreeHash = skillTreeOwnershipHash(stageDir);
-      journal.phase = 'staged';
-      await writeMutationJournal(journal);
-
+  const withOwners = <T>(work: () => Promise<T>): Promise<T> => {
+    const locked = () => fileEditLock(lockKey).runExclusive(work);
+    return input.withCommitOwner ? input.withCommitOwner(locked) : locked();
+  };
+  const commit = (candidate: ApplySkillTreeInput, initialGuardChecked = false): Promise<ApplySkillTreeResult> => {
+    const proof = candidate.prepared && preparedTreeProofs.get(candidate.prepared);
+    if (!proof || proof.tree.userId !== candidate.userId || proof.tree.skillId !== candidate.skillId
+      || proof.authoredManifestHash !== snapshotSkillFiles(candidate.files).manifestHash)
+      throw new Error('invalid prepared skill tree owner or authored identity');
+    return withOwners(() => applySkillTreeVersionLocked({ ...candidate, prepared: proof.tree }, finalDir, initialGuardChecked));
+  };
+  if (!input.prepared) {
+    // Preserve the generic input API, but never hold even the skill owner
+    // across a scanner. Freeze the full live pre-image in a short read, then
+    // let the original engine revalidate it under the same owner order.
+    const baseline = await withOwners(async () => {
+      if (await readMutationJournal(mutationJournalPath(input.userId, input.skillId), input.userId, input.skillId))
+        throw new Error('skill mutation recovery required');
       await input.beforeMutation?.('before_swap');
       assertCreationMarketplaceNamespace(input);
-      // An external editor need not participate in the process-local mutex.
-      const live = await skills.getCustomSkillForUser(input.userId, input.skillId);
-      const actual = live?.dir ? await captureSkillTree(live.dir) : undefined;
+      const skill = await skills.getCustomSkillForUser(input.userId, input.skillId);
+      const exists = treeExists(finalDir);
+      if (exists && (input.requireAbsent || !skill)) throw new Error('skill changed; target already exists or is incomplete');
+      const snapshot = skill?.dir ? await captureSkillTree(skill.dir) : undefined;
+      const ownership = snapshot ? skillTreeOwnershipHash(finalDir) : undefined;
       const envelope = await readSkillVersionEnvelope(input.userId, input.skillId);
-      const existsNow = await fs.lstat(finalDir).then(() => true, error => {
-        if (error.code === 'ENOENT') return false; throw error;
-      });
-      if (actual?.manifestHash !== current?.manifestHash || existsNow !== directoryExists
-        || envelope.currentRevisionId !== previousEnvelope.currentRevisionId) {
-        throw new Error('skill changed during scan; generate the draft again');
-      }
-      if (hadOriginal) {
-        assertOwnedTree(finalDir, journal.originalTreeHash);
-      }
-      assertOwnedTree(stageDir, journal.ownedTreeHash);
-      // Persist the rollback identity before either rename can take effect.
-      await writeMutationJournal(journal);
-      if (hadOriginal) {
-        await fs.rename(finalDir, backupDir);
-        backedUp = true;
-      }
-      journal.phase = 'backed_up';
-      await writeMutationJournal(journal);
-      await fs.rename(stageDir, finalDir);
-      swapped = true;
-      journal.phase = 'swapped';
-      journal.nextManifestHash = target.manifestHash;
-      await writeMutationJournal(journal);
+      if (input.expectedManifestHash !== undefined && snapshot?.manifestHash !== input.expectedManifestHash)
+        throw new Error('skill changed; generate the draft again');
+      if (input.expectedTreeOwnershipHash !== undefined && ownership !== input.expectedTreeOwnershipHash)
+        throw new Error('skill edited or ownership unknown; recovery artifacts preserved');
+      if (input.expectedCurrentRevisionId !== undefined && (envelope.currentRevisionId ?? null) !== input.expectedCurrentRevisionId)
+        throw new Error('skill version changed; refresh the history');
+      const metaFile = path.join(finalDir, '_meta.json');
+      const metadataJson = exists && syncFs.existsSync(metaFile) ? syncFs.readFileSync(metaFile, 'utf8') : undefined;
+      return { exists, snapshot, ownership, revision: envelope.currentRevisionId ?? null, metadataJson };
+    });
+    const prepared = await prepareSkillTreeVersion({ userId: input.userId, skillId: input.skillId, files: input.files,
+      ...(baseline.metadataJson === undefined ? {} : { metadataJson: baseline.metadataJson }), extraMetadata: input.extraMetadata });
+    try {
+      return await commit({ ...input, prepared,
+        ...(baseline.snapshot ? { expectedManifestHash: input.expectedManifestHash ?? baseline.snapshot.manifestHash,
+          expectedTreeOwnershipHash: input.expectedTreeOwnershipHash ?? baseline.ownership } : {}),
+        expectedCurrentRevisionId: input.expectedCurrentRevisionId ?? baseline.revision,
+        beforeMutation: async phase => {
+          await input.beforeMutation?.(phase);
+          if (phase === 'before_swap' && treeExists(finalDir) !== baseline.exists) throw new Error('skill changed during scan; generate the draft again');
+        } }, true);
+    } finally { await prepared.dispose(); }
+  }
+  return commit(input);
+}
 
-      const admission = await admitCustomSkill(input.userId, input.skillId, { localMutationObserver: {
-        before: () => assertOwnedTree(finalDir, journal.ownedTreeHash),
-        after: () => { journal.ownedTreeHash = skillTreeOwnershipHash(finalDir); },
-      } });
-      await writeMutationJournal(journal);
-      if (admission.outcome === 'blocked' || admission.outcome === 'unknown' || !admission.receipt) {
-        throw new Error(admission.outcome === 'unknown'
-          ? 'skill security receipt unavailable'
-          : 'skill security admission rejected the version');
+async function applySkillTreeVersionLocked(input: ApplySkillTreeInput & { prepared: PreparedSkillTree }, finalDir: string, initialGuardChecked = false): Promise<ApplySkillTreeResult> {
+  if (await readMutationJournal(mutationJournalPath(input.userId, input.skillId), input.userId, input.skillId)) {
+    throw new Error('skill mutation recovery required');
+  }
+  if (!initialGuardChecked) await input.beforeMutation?.('before_swap');
+  assertCreationMarketplaceNamespace(input);
+  const target = snapshotSkillFiles(input.files);
+  const existingSkill = await skills.getCustomSkillForUser(input.userId, input.skillId);
+  const directoryExists = await fs.lstat(finalDir).then(() => true, error => {
+    if (error.code === 'ENOENT') return false; throw error;
+  });
+  if (directoryExists && (input.requireAbsent || !existingSkill)) {
+    throw new Error('skill changed; target already exists or is incomplete');
+  }
+  const current = existingSkill?.dir ? await captureSkillTree(existingSkill.dir) : undefined;
+  if (input.expectedManifestHash !== undefined
+    && current?.manifestHash !== input.expectedManifestHash) {
+    throw new Error('skill changed; generate the draft again');
+  }
+  if (input.expectedManifestHash !== undefined && !current) {
+    throw new Error('skill changed; generate the draft again');
+  }
+  if (input.expectedTreeOwnershipHash !== undefined) assertOwnedTree(finalDir, input.expectedTreeOwnershipHash);
+  const previousEnvelope = await readSkillVersionEnvelope(input.userId, input.skillId);
+  if (input.expectedCurrentRevisionId !== undefined
+    && (previousEnvelope.currentRevisionId ?? null) !== input.expectedCurrentRevisionId) {
+    throw new Error('skill version changed; refresh the history');
+  }
+
+  const parent = path.dirname(finalDir);
+  const token = randomUUID();
+  const stageDir = path.join(parent, `.cogseed-stage-${input.skillId}-${token}`);
+  const backupDir = path.join(parent, `.cogseed-backup-${input.skillId}-${token}`);
+  const hadOriginal = Boolean(existingSkill?.dir);
+  // The prepared tree is the real frozen target; the caller's authored files
+  // are its pre-skeleton content.
+  const committedManifestHash = input.prepared.manifestHash;
+  const journal: SkillMutationJournal = {
+    schemaVersion: 1,
+    userId: input.userId,
+    skillId: input.skillId,
+    phase: 'staging',
+    finalDir,
+    stageDir,
+    backupDir,
+    hadOriginal,
+    previousEnvelope,
+    nextManifestHash: committedManifestHash,
+    ...(hadOriginal ? { originalTreeHash: skillTreeOwnershipHash(finalDir) } : {}),
+    ...(input.preserveCommittedVersion ? { preserveCommittedVersion: true, publicationSource: input.source } : {}),
+  };
+  await writeMutationJournal(journal);
+  let swapped = false;
+  let backedUp = false;
+  let preserveEditedTree = false;
+  let committedRecord: SkillVersionRecord | undefined;
+  try {
+    await fs.rm(stageDir, { recursive: true, force: true });
+    await fs.mkdir(stageDir, { recursive: true });
+    const prepared = input.prepared;
+    if (prepared) {
+      // The prepared tree was authored and scanned outside every owner. Verify
+      // it is still that exact tree, then copy it into the canonical stage so
+      // the disposable copy never becomes the authoritative journal artifact.
+      assertOwnedTree(prepared.dir, prepared.ownershipHash);
+      const stillPrepared = await captureSkillTree(prepared.dir);
+      if (stillPrepared.manifestHash !== prepared.manifestHash) throw new Error('prepared skill tree changed before commit');
+      await fs.cp(prepared.dir, stageDir, { recursive: true, force: true });
+      const staged = await captureSkillTree(stageDir);
+      if (staged.manifestHash !== prepared.manifestHash || skillTreeOwnershipHash(stageDir) !== prepared.ownershipHash)
+        throw new Error('staged skill tree does not match the prepared tree');
+      // The caller's authored intent must still be the committed content.
+      for (const file of target.files) {
+        if (!staged.files.some(actual => actual.path === file.path && actual.contentHash === file.contentHash))
+          throw new Error('prepared skill tree no longer matches the authored content');
       }
-      await input.beforeMutation?.('after_swap');
-      assertCreationMarketplaceNamespace(input);
-      const finalSnapshot = await captureSkillTree(finalDir);
-      if (input.preserveCommittedVersion && target.files.some(file =>
-        !finalSnapshot.files.some(actual => actual.path === file.path && actual.contentHash === file.contentHash))) {
-        preserveEditedTree = true;
-        throw new Error('skill authored content changed during admission; recovery artifacts preserved');
-      }
-      assertCreationMarketplaceNamespace(input);
-      const record = await appendFullSkillVersion(input.userId, input.skillId, {
-        operation: input.operation,
-        files: finalSnapshot.files,
-        note: input.note,
-        source: input.source,
-        security: securityFromAdmission(admission, finalSnapshot.manifestHash),
-        expectedCurrentRevisionId: input.expectedCurrentRevisionId,
-        treeOwnershipHash: skillTreeOwnershipHash(finalDir),
-      });
-      committedRecord = record;
+      journal.ownedTreeHash = prepared.ownershipHash;
+    }
+    journal.phase = 'staged';
+    await writeMutationJournal(journal);
+
+    await input.beforeMutation?.('before_swap');
+    assertCreationMarketplaceNamespace(input);
+    // An external editor need not participate in the process-local mutex.
+    const live = await skills.getCustomSkillForUser(input.userId, input.skillId);
+    const actual = live?.dir ? await captureSkillTree(live.dir) : undefined;
+    const envelope = await readSkillVersionEnvelope(input.userId, input.skillId);
+    const existsNow = await fs.lstat(finalDir).then(() => true, error => {
+      if (error.code === 'ENOENT') return false; throw error;
+    });
+    if (actual?.manifestHash !== current?.manifestHash || existsNow !== directoryExists
+      || envelope.currentRevisionId !== previousEnvelope.currentRevisionId) {
+      throw new Error('skill changed during scan; generate the draft again');
+    }
+    if (hadOriginal) {
+      assertOwnedTree(finalDir, journal.originalTreeHash);
+    }
+    assertOwnedTree(stageDir, journal.ownedTreeHash);
+    // Persist the rollback identity before either rename can take effect.
+    await writeMutationJournal(journal);
+    if (hadOriginal) {
+      await fs.rename(finalDir, backupDir);
+      backedUp = true;
+    }
+    journal.phase = 'backed_up';
+    await writeMutationJournal(journal);
+    await fs.rename(stageDir, finalDir);
+    swapped = true;
+    journal.phase = 'swapped';
+    journal.nextManifestHash = committedManifestHash;
+    await writeMutationJournal(journal);
+
+    // Model-free receipt over exactly the same privately registered scan tree.
+    assertOwnedTree(finalDir, journal.ownedTreeHash);
+    if (skillPayloadHash(finalDir) !== prepared.admission.payloadHash)
+      throw new Error('swapped skill tree does not match the scanned authored content');
+    const admission: CustomAdmissionResult = { ...prepared.admission,
+      receipt: writeAdmissionReceipt(input.userId, input.skillId, prepared.admission, finalDir) };
+    await writeMutationJournal(journal);
+    if (admission.outcome === 'blocked' || admission.outcome === 'unknown' || !admission.receipt) {
+      throw new Error(admission.outcome === 'unknown'
+        ? 'skill security receipt unavailable'
+        : 'skill security admission rejected the version');
+    }
+    await input.beforeMutation?.('after_swap');
+    assertCreationMarketplaceNamespace(input);
+    const finalSnapshot = await captureSkillTree(finalDir);
+    if (input.preserveCommittedVersion && target.files.some(file =>
+      !finalSnapshot.files.some(actual => actual.path === file.path && actual.contentHash === file.contentHash))) {
+      preserveEditedTree = true;
+      throw new Error('skill authored content changed during admission; recovery artifacts preserved');
+    }
+    assertCreationMarketplaceNamespace(input);
+    assertOwnedTree(finalDir, journal.ownedTreeHash);
+    const record = await appendFullSkillVersion(input.userId, input.skillId, {
+      operation: input.operation,
+      files: finalSnapshot.files,
+      note: input.note,
+      source: input.source,
+      isCurrent: input.isCurrent,
+      security: securityFromAdmission(admission, finalSnapshot.manifestHash),
+      expectedCurrentRevisionId: input.expectedCurrentRevisionId,
+      treeOwnershipHash: journal.ownedTreeHash,
+    });
+    committedRecord = record;
+    journal.phase = 'version_committed';
+    journal.nextRevisionId = record.revisionId;
+    journal.nextManifestHash = record.manifestHash;
+    await writeMutationJournal(journal);
+    journal.phase = 'metadata_pending';
+    await writeMutationJournal(journal);
+    await input.onVersionCommitted?.(record);
+    journal.phase = 'metadata_committed';
+    await writeMutationJournal(journal);
+    await fs.rm(backupDir, { recursive: true, force: true });
+    skills.invalidateSkillCachesForEdit();
+    await removeMutationJournal(input.userId, input.skillId);
+    log.info(`skill.version.${input.operation}`, {
+      skill_id: input.skillId,
+      version: record.version,
+      file_count: record.files?.length || 0,
+      result: 'success',
+    });
+    return {
+      ok: true,
+      skillId: input.skillId,
+      record,
+      ...(current ? { previousManifestHash: current.manifestHash } : {}),
+    };
+  } catch (error) {
+    if (preserveEditedTree) throw error;
+    if (input.preserveCommittedVersion && !committedRecord && swapped) {
+      // An append can commit and lose its response. Resolve the durable
+      // source binding rather than interpreting that exception as rollback.
+      const envelope = await readSkillVersionEnvelope(input.userId, input.skillId);
+      committedRecord = envelope.records.find(record => !previousEnvelope.records.some(prior => prior.revisionId === record.revisionId)
+        && JSON.stringify(record.source) === JSON.stringify(input.source));
+    }
+    if (committedRecord && input.preserveCommittedVersion) {
+      journal.nextRevisionId = committedRecord.revisionId;
+      journal.nextManifestHash = committedRecord.manifestHash;
       journal.phase = 'version_committed';
-      journal.nextRevisionId = record.revisionId;
-      journal.nextManifestHash = record.manifestHash;
-      await writeMutationJournal(journal);
-      journal.phase = 'metadata_pending';
-      await writeMutationJournal(journal);
-      await input.onVersionCommitted?.(record);
-      journal.phase = 'metadata_committed';
-      await writeMutationJournal(journal);
-      await fs.rm(backupDir, { recursive: true, force: true });
+      await writeMutationJournal(journal).catch(() => {});
+      // Do not roll back durable bytes because a later metadata/response write
+      // failed. Retry resolves this exact version before touching candidate text.
       skills.invalidateSkillCachesForEdit();
-      await removeMutationJournal(input.userId, input.skillId);
-      log.info(`skill.version.${input.operation}`, {
-        skill_id: input.skillId,
-        version: record.version,
-        file_count: record.files?.length || 0,
-        result: 'success',
-      });
-      return {
-        ok: true,
-        skillId: input.skillId,
-        record,
-        ...(current ? { previousManifestHash: current.manifestHash } : {}),
-      };
-    } catch (error) {
-      if (preserveEditedTree) throw error;
-      if (input.preserveCommittedVersion && !committedRecord && swapped) {
-        // An append can commit and lose its response. Resolve the durable
-        // source binding rather than interpreting that exception as rollback.
-        const envelope = await readSkillVersionEnvelope(input.userId, input.skillId);
-        committedRecord = envelope.records.find(record => !previousEnvelope.records.some(prior => prior.revisionId === record.revisionId)
-          && JSON.stringify(record.source) === JSON.stringify(input.source));
-      }
-      if (committedRecord && input.preserveCommittedVersion) {
-        journal.nextRevisionId = committedRecord.revisionId;
-        journal.nextManifestHash = committedRecord.manifestHash;
-        journal.phase = 'version_committed';
-        await writeMutationJournal(journal).catch(() => {});
-        // Do not roll back durable bytes because a later metadata/response write
-        // failed. Retry resolves this exact version before touching candidate text.
-        skills.invalidateSkillCachesForEdit();
-        throw error;
-      }
-      // Every rollback path checks ownership, including authority/scan errors
-      // that happened before the success-path authored-content comparison.
-      if (swapped || backedUp) {
-        assertOwnedEnvelope(await readSkillVersionEnvelope(input.userId, input.skillId), previousEnvelope, committedRecord?.revisionId);
-        if (treeExists(finalDir)) assertOwnedTree(finalDir, journal.ownedTreeHash);
-        if (hadOriginal) {
-          if (!treeExists(backupDir)) throw new Error('skill original backup unavailable; recovery artifacts preserved');
-          assertOwnedTree(backupDir, journal.originalTreeHash);
-        }
-      }
-      let restored = true;
-      if (swapped || backedUp) {
-        try { await restoreTree(finalDir, backupDir, hadOriginal); }
-        catch { restored = false; }
-      }
-      if (restored) {
-        if (swapped) await writeJson(skillVersionsPath(input.userId, input.skillId), previousEnvelope);
-        await fs.rm(stageDir, { recursive: true, force: true });
-        await fs.rm(backupDir, { recursive: true, force: true });
-        await removeMutationJournal(input.userId, input.skillId);
-      }
-      // A failed restore retains its backup, stage and journal for recovery.
-      log.warn('skill version mutation failed', {
-        skill_id: input.skillId,
-        operation: input.operation,
-        result: 'failed',
-        error: error instanceof Error ? error.message : 'unknown',
-      });
       throw error;
     }
-  });
+    // Every rollback path checks ownership, including authority/scan errors
+    // that happened before the success-path authored-content comparison.
+    if (swapped || backedUp) {
+      assertOwnedEnvelope(await readSkillVersionEnvelope(input.userId, input.skillId), previousEnvelope, committedRecord?.revisionId);
+      if (treeExists(finalDir)) assertOwnedTree(finalDir, journal.ownedTreeHash);
+      if (hadOriginal) {
+        if (!treeExists(backupDir)) throw new Error('skill original backup unavailable; recovery artifacts preserved');
+        assertOwnedTree(backupDir, journal.originalTreeHash);
+      }
+    }
+    let restored = true;
+    if (swapped || backedUp) {
+      try { await restoreTree(finalDir, backupDir, hadOriginal); }
+      catch { restored = false; }
+    }
+    if (restored) {
+      if (swapped) await writeJson(skillVersionsPath(input.userId, input.skillId), previousEnvelope);
+      await fs.rm(stageDir, { recursive: true, force: true });
+      await fs.rm(backupDir, { recursive: true, force: true });
+      await removeMutationJournal(input.userId, input.skillId);
+    }
+    // A failed restore retains its backup, stage and journal for recovery.
+    log.warn('skill version mutation failed', {
+      skill_id: input.skillId,
+      operation: input.operation,
+      result: 'failed',
+      error: error instanceof Error ? error.message : 'unknown',
+    });
+    throw error;
+  }
 }
 
 /** A created package has no pre-image. Retire by moving the exact published
@@ -493,6 +676,7 @@ function validateMutationJournal(value: unknown, userId: string, skillId: string
   if (committedPhase ? !journal.nextRevisionId : journal.nextRevisionId !== undefined) return bad();
   if (journal.preserveCommittedVersion) {
     const source = journal.publicationSource;
+    try { if (source) normalizeSkillCandidateSourceSnapshot(source); } catch { return bad(); }
     const formation = source && source.evolutionMode === undefined && source.evolutionPhase === undefined
       && source.kind === 'skill_evolution' && /^rd_[A-Za-z0-9_-]{8,64}$/.test(source.runId || '');
     const evolution = source && ['human', 'kstar'].includes(source.evolutionMode || '')

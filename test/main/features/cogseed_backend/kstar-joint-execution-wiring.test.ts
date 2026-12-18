@@ -12,11 +12,12 @@ let tmpDir: string;
 let previousWorkspaceRoot: string | undefined;
 let controllers: Array<{ shutdown(): Promise<void> }> = [];
 
-beforeEach(() => {
+beforeEach(async () => {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cogseed-kstar-joint-'));
   previousWorkspaceRoot = process.env.COGSEED_WORKSPACE_ROOT;
   process.env.COGSEED_WORKSPACE_ROOT = tmpDir;
   vi.resetModules();
+  (await import('../../../../src/main/features/users')).activateUser(USER);
   controllers = [];
 });
 
@@ -140,10 +141,7 @@ describe('joint-v1 host wiring', () => {
     expect((await readCurrentAuthorization(USER, { source: 'kstar_formation' })).permanentWrite.allowed).toBe(false);
   });
 
-  it('ignores old stream forecasts, preserves historical reads, and records actual tool observations', async () => {
-    const { freezePrediction, readFrozenPrediction } = await import('../../../../src/main/features/kstar/prediction-store');
-    const historical = await freezePrediction(USER, { taskId: 'historical-task', requestId: 'req-historical',
-      round: 0, frozenAtSequence: 0, envelope: FORECAST });
+  it('ignores old stream forecasts and records actual tool observations', async () => {
     const runtime = runtimeFrom(jointEvents('req-joint-1'));
     const { createCogSeedRuntimeController } = await import('../../../../src/main/features/cogseed_backend/runtime-controller');
     const controller = createCogSeedRuntimeController({
@@ -195,7 +193,6 @@ describe('joint-v1 host wiring', () => {
       .resolves.toBeNull();
 
     await controller.waitForTaskTurn(USER, task.taskId);
-    await expect(readFrozenPrediction(USER, historical.record.id)).resolves.toEqual(historical.record);
     await expect(readKstarJsonRecord(USER, 'forecasts', 'fcast-req-joint-1')).resolves.toBeNull();
     await expect(readKstarJsonRecord(USER, 'forecast-evaluations', 'feval-req-joint-1')).resolves.toBeNull();
     const settledTask = await (await import('../../../../src/main/features/cogseed_backend/task-store'))
@@ -308,44 +305,262 @@ describe('joint-v1 host wiring', () => {
       }
     });
 
-  it('holds an inadmissible execution route on the legacy loop', async () => {
-    const requestId = 'req-route-hold';
-    const runtime = runtimeFrom([
-      { type: 'result', request_id: requestId, runtime_session_id: 'mruntime-hold', status: 'completed', text: 'ok' },
-    ]);
+  it('rejects explicit legacy and unknown execution routes on native worker tasks', async () => {
+    const runtime = runtimeFrom([]);
     const { createCogSeedRuntimeController } = await import('../../../../src/main/features/cogseed_backend/runtime-controller');
     const controller = createCogSeedRuntimeController({ runtime, projectTaskEvent: vi.fn(async () => undefined) } as any);
     controllers.push(controller);
 
-    const task = await controller.startCogSeedTask(USER, {
-      requestId,
+    await expect(controller.startCogSeedTask(USER, {
+      requestId: 'req-route-invalid',
       task: '普通任务',
       executionRoute: 'joint-v2' as never,
-    });
-    expect(task.executionRoute).toBe('legacy');
-    await eventually(() => expect(runtime.inputs.length).toBe(1));
-    expect(runtime.inputs[0]).toMatchObject({ execution_route: 'legacy' });
+    })).rejects.toMatchObject({ code: 'E_RUNTIME_INVALID_REQUEST' });
+
+    await expect(controller.startCogSeedTask(USER, {
+      requestId: 'req-route-legacy',
+      task: '普通任务',
+      executionRoute: 'legacy',
+    })).rejects.toMatchObject({ code: 'E_RUNTIME_INVALID_REQUEST' });
+
+    expect(runtime.inputs).toEqual([]);
+    const { readActiveInstanceRecord } = await import('../../../../src/main/features/kstar/execution-instance-store');
+    await expect(readActiveInstanceRecord(USER, 'run-req-route-legacy')).resolves.toBeNull();
   });
 
-  it('writes no execution-instance or observation records for a legacy run', async () => {
-    const requestId = 'req-legacy-1';
+  it('defaults native worker tasks to joint-v1 when executionRoute is omitted', async () => {
+    const requestId = 'req-default-joint';
     const runtime = runtimeFrom([
-      { type: 'event', request_id: requestId, runtime_session_id: 'mruntime-legacy', status: 'running', metadata: { kernel_event: 'tool_call', id: 'call-9', name: 'read_file' } },
-      { type: 'event', request_id: requestId, runtime_session_id: 'mruntime-legacy', status: 'running', metadata: { kernel_event: 'tool_result', id: 'call-9', name: 'read_file', isError: false } },
-      { type: 'result', request_id: requestId, runtime_session_id: 'mruntime-legacy', status: 'completed', text: 'done' },
+      { type: 'event', request_id: requestId, runtime_session_id: 'mruntime-default', status: 'running', metadata: { kernel_event: 'tool_call', id: 'call-def-1', name: 'read_file' } },
+      { type: 'event', request_id: requestId, runtime_session_id: 'mruntime-default', status: 'running', metadata: { kernel_event: 'tool_result', id: 'call-def-1', name: 'read_file', isError: false } },
+      { type: 'result', request_id: requestId, runtime_session_id: 'mruntime-default', status: 'completed', text: 'done' },
     ]);
     const { createCogSeedRuntimeController } = await import('../../../../src/main/features/cogseed_backend/runtime-controller');
     const controller = createCogSeedRuntimeController({ runtime, projectTaskEvent: vi.fn(async () => undefined) } as any);
     controllers.push(controller);
 
-    const task = await controller.startCogSeedTask(USER, { requestId, task: '普通任务' });
-    // The legacy pin is explicit on the record and in the runtime request; the
-    // run itself is byte-identical to the pre-existing loop.
-    expect(task.executionRoute).toBe('legacy');
+    const task = await controller.startCogSeedTask(USER, { requestId, task: '默认走统一控制环' });
+    expect(task.executionRoute).toBe('joint-v1');
     await eventually(() => expect(runtime.inputs.length).toBe(1));
-    expect(runtime.inputs[0]).toMatchObject({ execution_route: 'legacy' });
+    expect(runtime.inputs[0]).toMatchObject({ execution_route: 'joint-v1' });
 
-    const { readActiveInstanceRecord } = await import('../../../../src/main/features/kstar/execution-instance-store');
-    await expect(readActiveInstanceRecord(USER, `run-${requestId}`)).resolves.toBeNull();
+    const { readActiveExecutionInstance } = await import('../../../../src/main/features/kstar/execution-instance-store');
+    await eventually(async () => {
+      await expect(readActiveExecutionInstance(USER, `run-${requestId}`)).resolves.toMatchObject({
+        instance: expect.objectContaining({ instanceId: `inst-${requestId}`, runId: `run-${requestId}` }),
+      });
+    });
+  });
+
+  it('normalizes a pre-cutover persisted legacy native task to joint-v1 on resume', async () => {
+    const requestId = 'req-resume-legacy-1';
+    const runtime = runtimeFrom([
+      { type: 'event', request_id: `resume-${requestId}`, runtime_session_id: 'mruntime-resume-legacy', status: 'running', metadata: { kernel_event: 'tool_call', id: 'call-9', name: 'read_file' } },
+      { type: 'event', request_id: `resume-${requestId}`, runtime_session_id: 'mruntime-resume-legacy', status: 'running', metadata: { kernel_event: 'tool_result', id: 'call-9', name: 'read_file', isError: false } },
+      { type: 'result', request_id: `resume-${requestId}`, runtime_session_id: 'mruntime-resume-legacy', status: 'completed', text: 'done' },
+    ]);
+    const tasks = await import('../../../../src/main/features/cogseed_backend/task-store');
+    const { task: seeded } = await tasks.createCogSeedTask(USER, {
+      requestId,
+      task: '切换前落盘的旧任务',
+      executionKind: 'cogseed-native',
+      executionRoute: 'legacy',
+    });
+    await tasks.updateCogSeedTask(USER, seeded.taskId, (current) => ({
+      ...current,
+      status: 'recoverable',
+    }));
+
+    const { createCogSeedRuntimeController } = await import('../../../../src/main/features/cogseed_backend/runtime-controller');
+    const controller = createCogSeedRuntimeController({ runtime, projectTaskEvent: vi.fn(async () => undefined) } as any);
+    controllers.push(controller);
+
+    const resumeRequestId = `req-cont-${requestId}`;
+    const resumed = await controller.resumeCogSeedTask(USER, seeded.taskId, {
+      requestId: resumeRequestId,
+      continuation: '继续完成',
+    });
+    expect(resumed.executionRoute).toBe('joint-v1');
+    await eventually(() => expect(runtime.inputs.length).toBe(1));
+    expect(runtime.inputs[0]).toMatchObject({ execution_route: 'joint-v1' });
+
+    const { readActiveExecutionInstance } = await import('../../../../src/main/features/kstar/execution-instance-store');
+    await eventually(async () => {
+      await expect(readActiveExecutionInstance(USER, `run-${resumeRequestId}`)).resolves.toMatchObject({
+        instance: expect.objectContaining({ instanceId: `inst-${resumeRequestId}`, runId: `run-${resumeRequestId}` }),
+      });
+    });
+  });
+
+  it('normalizes parent.executionRoute=legacy to joint-v1 in createCogSeedCollaborationDispatcher.dispatchStep', async () => {
+    const tasks = await import('../../../../src/main/features/cogseed_backend/task-store');
+    const { cogseedCoordinationFile } = await import('../../../../src/main/features/cogseed_backend/paths');
+    const { writeJson } = await import('../../../../src/main/storage');
+    const { createCogSeedCollaborationDispatcher } = await import('../../../../src/main/features/cogseed_backend/collaboration-dispatcher');
+
+    const { task: parent } = await tasks.createCogSeedTask(USER, {
+      requestId: 'req-parent-legacy-dispatch',
+      task: '父任务（切换前 legacy）',
+      executionKind: 'cogseed-native',
+      executionRoute: 'legacy',
+    });
+    const coordId = `cogseed-coord-${parent.taskId.slice('cogseed-task-'.length)}`;
+    await writeJson(cogseedCoordinationFile(USER, coordId), {
+      schemaVersion: 1,
+      coordinationId: coordId,
+      ownerId: USER,
+      parentTaskId: parent.taskId,
+      status: 'active',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    });
+
+    const startTask = vi.fn(async (_uid: string, input: any) => ({
+      ...parent,
+      taskId: 'cogseed-task-child-1',
+      requestId: input.requestId,
+      executionRoute: input.executionRoute ?? 'joint-v1',
+      status: 'running' as const,
+    }));
+    const dispatcher = createCogSeedCollaborationDispatcher({
+      startTask,
+      cancelTask: vi.fn(async () => parent),
+    });
+
+    const receipt = await dispatcher.dispatchStep(
+      { ownerId: USER, domain: 'cogseed', scopeId: coordId },
+      { run_id: 'wf-1' } as any,
+      { id: 'step-1', title: '子步骤', objective: '执行子任务', resume_token: 'req-child-dispatch-1' } as any,
+    );
+    expect(startTask).toHaveBeenCalledTimes(1);
+    expect(startTask.mock.calls[0][1]).toMatchObject({
+      requestId: 'req-child-dispatch-1',
+      executionRoute: 'joint-v1',
+      parentTaskId: parent.taskId,
+    });
+    expect(receipt.status).toBe('running');
+  });
+
+  it('allows startPlannedCogSeedTask -> waiting_user -> resumeCogSeedTask, preserves legacyCutoverNeedsInitialInstance across retries, and fails closed when a joint-v1 source instance is missing', async () => {
+    const tasks = await import('../../../../src/main/features/cogseed_backend/task-store');
+    const { createCogSeedRuntimeController } = await import('../../../../src/main/features/cogseed_backend/runtime-controller');
+    const { readActiveExecutionInstance } = await import('../../../../src/main/features/kstar/execution-instance-store');
+
+    // 1. startPlannedCogSeedTask -> waiting_user -> resumeCogSeedTask
+    let turn = 0;
+    const plannedRuntime = {
+      inputs: [] as unknown[],
+      async *run(_uid: string, input: any) {
+        this.inputs.push(input);
+        turn += 1;
+        if (turn === 1) {
+          yield {
+            type: 'error',
+            request_id: input.request_id,
+            runtime_session_id: input.runtime_session_id,
+            status: 'failed',
+            error: 'need confirmation',
+            metadata: { code: 'transcript_confirmation_required' },
+          };
+          return;
+        }
+        yield { type: 'event', request_id: input.request_id, runtime_session_id: input.runtime_session_id, status: 'running', metadata: { kernel_event: 'tool_call', id: 'c1', name: 'read_file' } };
+        yield { type: 'event', request_id: input.request_id, runtime_session_id: input.runtime_session_id, status: 'running', metadata: { kernel_event: 'tool_result', id: 'c1', name: 'read_file', isError: false } };
+        yield { type: 'result', request_id: input.request_id, runtime_session_id: input.runtime_session_id, status: 'completed', text: 'planned resumed ok' };
+      },
+      async shutdown() {},
+    } as CogSeedAgentRuntimeFacade & { inputs: unknown[] };
+
+    const plannedCtrl = createCogSeedRuntimeController({ runtime: plannedRuntime, projectTaskEvent: vi.fn(async () => undefined) } as any);
+    controllers.push(plannedCtrl);
+    const { task: planned } = await tasks.createCogSeedTask(USER, {
+      requestId: 'req-planned-save-1',
+      task: '计划任务可暂停再续接',
+      initialStatus: 'planned',
+    });
+    const startedPlanned = await plannedCtrl.startPlannedCogSeedTask(USER, planned.taskId, {
+      requestId: 'req-planned-launch-1',
+      task: planned.task,
+    });
+    await eventually(async () => {
+      await expect(tasks.readCogSeedTask(USER, startedPlanned.taskId)).resolves.toMatchObject({ status: 'waiting_user' });
+    });
+    await plannedCtrl.resumeCogSeedTask(USER, startedPlanned.taskId, {
+      requestId: 'req-planned-resume-2',
+      continuation: '已确认继续执行',
+    });
+    await eventually(async () => {
+      await expect(tasks.readCogSeedTask(USER, startedPlanned.taskId)).resolves.toMatchObject({ status: 'completed' });
+    });
+
+    // 2. Pre-cutover legacy task that pauses again on 1st resume keeps legacyCutoverNeedsInitialInstance and completes on 2nd resume
+    let legTurn = 0;
+    const legacyRuntime = {
+      inputs: [] as unknown[],
+      async *run(_uid: string, input: any) {
+        this.inputs.push(input);
+        legTurn += 1;
+        if (legTurn === 1) {
+          yield {
+            type: 'error',
+            request_id: input.request_id,
+            runtime_session_id: input.runtime_session_id,
+            status: 'failed',
+            error: 'pause again',
+            metadata: { code: 'transcript_confirmation_required' },
+          };
+          return;
+        }
+        yield { type: 'event', request_id: input.request_id, runtime_session_id: input.runtime_session_id, status: 'running', metadata: { kernel_event: 'tool_call', id: 'c2', name: 'read_file' } };
+        yield { type: 'event', request_id: input.request_id, runtime_session_id: input.runtime_session_id, status: 'running', metadata: { kernel_event: 'tool_result', id: 'c2', name: 'read_file', isError: false } };
+        yield { type: 'result', request_id: input.request_id, runtime_session_id: input.runtime_session_id, status: 'completed', text: 'legacy 2nd resume ok' };
+      },
+      async shutdown() {},
+    } as CogSeedAgentRuntimeFacade & { inputs: unknown[] };
+
+    const legCtrl = createCogSeedRuntimeController({ runtime: legacyRuntime, projectTaskEvent: vi.fn(async () => undefined) } as any);
+    controllers.push(legCtrl);
+    const { task: legTask } = await tasks.createCogSeedTask(USER, {
+      requestId: 'req-leg-cutover-init',
+      task: '旧任务二次续接',
+      executionKind: 'cogseed-native',
+      executionRoute: 'legacy',
+    });
+    await tasks.updateCogSeedTask(USER, legTask.taskId, (cur) => ({ ...cur, status: 'recoverable' }));
+    await legCtrl.resumeCogSeedTask(USER, legTask.taskId, { requestId: 'req-leg-r1', continuation: '第一次续接' });
+    await eventually(async () => {
+      await expect(tasks.readCogSeedTask(USER, legTask.taskId)).resolves.toMatchObject({
+        status: 'waiting_user',
+        legacyCutoverNeedsInitialInstance: true,
+      });
+    });
+    await legCtrl.resumeCogSeedTask(USER, legTask.taskId, { requestId: 'req-leg-r2', continuation: '第二次续接' });
+    await eventually(async () => {
+      await expect(tasks.readCogSeedTask(USER, legTask.taskId)).resolves.toMatchObject({ status: 'completed' });
+    });
+    await expect(readActiveExecutionInstance(USER, 'run-req-leg-r2')).resolves.not.toBeNull();
+
+    // 3. Non-legacy joint-v1 task missing its source execution instance still fails closed on resume
+    const jointRuntime = runtimeFrom([
+      { type: 'result', request_id: 'req-joint-r1', runtime_session_id: 'mruntime-joint-missing', status: 'completed', text: 'should not run' },
+    ]);
+    const jointCtrl = createCogSeedRuntimeController({ runtime: jointRuntime, projectTaskEvent: vi.fn(async () => undefined) } as any);
+    controllers.push(jointCtrl);
+    const { task: missingJoint } = await tasks.createCogSeedTask(USER, {
+      requestId: 'req-joint-missing-src',
+      task: '缺少源实例的 joint-v1 任务',
+      executionKind: 'cogseed-native',
+      executionRoute: 'joint-v1',
+    });
+    await tasks.updateCogSeedTask(USER, missingJoint.taskId, (cur) => ({ ...cur, status: 'recoverable' }));
+    await jointCtrl.resumeCogSeedTask(USER, missingJoint.taskId, { requestId: 'req-joint-r1', continuation: '尝试越过源实例' });
+    await eventually(async () => {
+      await expect(tasks.readCogSeedTask(USER, missingJoint.taskId)).resolves.toMatchObject({
+        status: 'recoverable',
+        errorCode: expect.any(String),
+      });
+    });
+    expect(jointRuntime.inputs).toHaveLength(0);
+    await expect(readActiveExecutionInstance(USER, 'run-req-joint-r1')).resolves.toBeNull();
   });
 });

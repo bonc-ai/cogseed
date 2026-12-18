@@ -1,3 +1,4 @@
+import { activeUserSignal } from '../users';
 import { randomUUID } from 'node:crypto';
 
 import { createLogger } from '../../logger';
@@ -764,12 +765,14 @@ export async function startFeishuQrRegistrationForInstance(
 ): Promise<FeishuRegistrationStatus> {
   assertUserId(uid);
   if (!registry.isValidInstanceId(instanceId)) throw new Error('invalid messaging instance id');
+  const signal = activeUserSignal();
   const draftInstance = await registry.getInstance(uid, instanceId);
   if (!draftInstance) throw new Error('messaging draft not found');
   if (draftInstance.platform !== 'feishu_lark') throw new Error('messaging draft is not a Feishu/Lark robot');
   if (draftInstance.enabled || await registry.getInstanceWithSecret(uid, instanceId)) {
     throw new Error('messaging instance already has credentials');
   }
+  signal.throwIfAborted();
   const previous = pruneFlow(uid);
   if (previous) {
     const previousPending = isPending(previous);
@@ -790,7 +793,9 @@ export async function startFeishuQrRegistrationForInstance(
     instanceId,
   };
   flows.set(uid, flow);
-  void runRegistration(flow, draftActivation(uid, instanceId));
+  const cancel = () => cancelFlow(flow);
+  signal.addEventListener('abort', cancel, { once: true });
+  void runRegistration(flow, draftActivation(uid, instanceId)).finally(() => signal.removeEventListener('abort', cancel));
   return publicStatus(flow);
 }
 

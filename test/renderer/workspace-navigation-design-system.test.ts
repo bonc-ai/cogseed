@@ -54,15 +54,6 @@ describe('workspace navigation design-system integration', () => {
     expect(workspaceCss).not.toContain('.ws-empty {');
   });
 
-  it('uses shared buttons for workspace detail header actions', () => {
-    expect(workspaceSource).toContain("label: _t('ws.back_to_center', '返回空间中心'), icon: 'chevron-left', className: 'ws-back'");
-    expect(workspaceSource).toContain("label: _t('ws.space_settings', '空间设置'), size: 'sm'");
-    expect(workspaceSource).toContain("label: _t('ws.new_task', '新建任务'), role: 'primary', size: 'sm', icon: 'plus'");
-    expect(workspaceSource).not.toContain('<button class="ws-back"');
-    expect(workspaceSource).not.toContain('<button class="ws-secondary" data-ws="space-settings"');
-    expect(workspaceSource).not.toContain('<button class="ws-primary" data-ws="new-task"');
-  });
-
   it('uses shared form and button primitives in workspace settings', () => {
     expect(workspaceSource).toContain("id: 'ws-config-instructions'");
     expect(workspaceSource).toContain("className: 'ws-drawer-close'");

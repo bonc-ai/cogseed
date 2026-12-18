@@ -5,6 +5,9 @@
  * 逐项核对 id 和归属后才放行。验证只读，不写任何状态。
  */
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { normalizeLearningSourceOrigin, normalizeAutomaticLearningSourceContract, type AutomaticLearningSourceContractV1, type TaskLearningSourceOriginV1 } from './learning-source-origin';
+import type { RecallCaptureProvenance } from './capture-provenance';
 import { fileEditLock } from '../../util/locks';
 import { withCognitionTransition } from '../cognition_bridge';
 import { getConversation, withConversationSourceConsistency } from '../chats';
@@ -13,19 +16,18 @@ import { readKstarRequirement, readKstarTask } from '../kstar/requirement-store'
 import { readContextProjection } from './context-projection';
 import { readRecallCaptureSettings, withRecallAutoApprovalLock } from './capture-settings';
 import { cognitionSourceControlSnapshot, isCognitionSourceEnabled } from './source-control';
+import { cognitionMessageSourceId } from './source-identity';
 import { cognitionMessageSourceRef, readLocatedMessage, readLocatedSource } from './source-locator';
 import { readCognitionSourceBaselines } from './source-catalog';
 import { cognitionSourceRefKey, normalizeCognitionSourceRefsForWrite, type CognitionSourceRef } from './source-service';
 import { recallJsonRecordPath } from './paths';
 import { normalizeAbilityAssetScopePolicy } from './scope-policy';
-import { readOntologyDocument } from '../cognition/ontology/service';
 import { normalizeOntologyFormationPlan, validateOntologyFormationScope } from './ontology-formation';
-import { applyOntologyCommand } from '../cognition/ontology/commands';
-import { ontologyScopeViolations } from '../cognition/ontology/cognition-scope';
 import { safeId } from '../../storage';
 import { evolutionCardId, readEvolutionCard } from '../kstar/evolution-card';
 import { readKstarEpisode } from '../kstar/episode-store';
 import { isKstarReviewDraftEligible, isKstarReviewEvolutionReady, readKstarReview } from '../kstar/review-service';
+import type { KstarEpisodeRecord, KstarReviewRecord } from '../kstar/types';
 import type { RecallCandidateRecord, SaveRecallCandidateInput } from './candidate-service';
 
 export interface KstarFormationProvenance {
@@ -42,11 +44,16 @@ export interface KstarFormationProvenance {
   /** Explicit draft-only source grant, independent of the source revision. */
   grantEpoch?: string;
   cardFingerprint?: string;
-  /** Draft-mode evidence: the review is still pending, and promotion must
-   * confirm it before any ontology commit. Never set for skill targets. */
+  /** Draft-mode evidence: the review is still pending confirmation; all staged
+   * ontology and skill drafts wait for explicit user approval. */
   draftPendingReviewConfirmation?: true;
   /** Task-time evolution commits without a user approval step; nightly never sets it. */
   approvalMode?: 'auto';
+  /** Host-validated terminal-task draft policy; never permanent-write authority. */
+  taskOwnedDraft?: true;
+  /** Optional on legacy reads. Shape/domain binding only; original source
+   * owners remain responsible for validating task/actor/scope authority. */
+  sourceOrigin?: TaskLearningSourceOriginV1;
 }
 
 /** Stable authorization epoch for task-time automatic evolution. Revocation is
@@ -86,15 +93,24 @@ export function normalizeKstarFormationProvenance(value: unknown): KstarFormatio
   if (record.grantEpoch !== undefined && (typeof record.grantEpoch !== 'string' || !/^[a-f0-9-]{36}$/.test(record.grantEpoch)))
     throw new Error('malformed kstar provenance grant');
   if (record.draftPendingReviewConfirmation !== undefined
-    && (record.draftPendingReviewConfirmation !== true || record.target !== 'ontology'))
+    && (record.draftPendingReviewConfirmation !== true
+      || (record.target !== 'ontology' && record.target !== 'skill')))
     throw new Error('malformed kstar provenance draft');
+  if (record.taskOwnedDraft !== undefined && (record.taskOwnedDraft !== true || record.approvalMode !== undefined))
+    throw new Error('task-owned drafts cannot authorize automatic publication');
   if (record.approvalMode !== undefined && record.approvalMode !== 'auto')
     throw new Error('malformed kstar provenance approval mode');
+  const sourceOrigin = normalizeLearningSourceOrigin(record.sourceOrigin);
+  const episodeIds = [...new Set(record.episodeIds as string[])];
+  if (sourceOrigin && (sourceOrigin.kind !== 'task' || sourceOrigin.requirementId !== record.requirementId
+    || sourceOrigin.episodeIds.length !== episodeIds.length
+    || !sourceOrigin.episodeIds.every(id => episodeIds.includes(id))))
+    throw new Error('KSTAR source origin domain or requirement/episode mismatch');
   return {
     schemaVersion: 1,
     cardId: String(record.cardId),
     requirementId: String(record.requirementId),
-    episodeIds: [...new Set(record.episodeIds as string[])],
+    episodeIds,
     reviewIds: [...new Set(record.reviewIds as string[])],
     attempt: Number(record.attempt),
     target: record.target,
@@ -104,6 +120,8 @@ export function normalizeKstarFormationProvenance(value: unknown): KstarFormatio
     ...(record.cardFingerprint !== undefined ? { cardFingerprint: record.cardFingerprint as string } : {}),
     ...(record.draftPendingReviewConfirmation === true ? { draftPendingReviewConfirmation: true as const } : {}),
     ...(record.approvalMode === 'auto' ? { approvalMode: 'auto' as const } : {}),
+    ...(record.taskOwnedDraft === true ? { taskOwnedDraft: true as const } : {}),
+    ...(sourceOrigin?.kind === 'task' ? { sourceOrigin } : {}),
   };
 }
 
@@ -146,7 +164,7 @@ export async function verifyKstarFormationCandidate(
     if (!provenance.sourceRevision || !provenance.cardFingerprint
       || (provenance.draftPendingReviewConfirmation !== true && !provenance.grantEpoch))
       throw new Error('legacy KSTAR proof lacks source revision or draft grant');
-    const current = await currentFormationSource(userId, provenance, options.publication ? 'receipt_read' : 'new_write');
+    const current = await currentFormationSource(userId, provenance, options.publication ? 'publication' : 'new_write');
     if (!current.draftAuthorized) throw new Error('KSTAR explicit draft grant unavailable');
     if (current.provenance.sourceRevision !== provenance.sourceRevision) throw new Error('KSTAR source revision changed');
     if (current.provenance.grantEpoch !== provenance.grantEpoch) throw new Error('KSTAR draft grant changed');
@@ -154,6 +172,16 @@ export async function verifyKstarFormationCandidate(
     if (input.learningProvenance && (input.learningProvenance.projectionId !== current.episode.projectionId
       || input.learningProvenance.episodeId !== current.episode.id)) throw new Error('KSTAR learning projection mismatch');
     const policy = normalizeAbilityAssetScopePolicy(input.scopePolicy);
+    // Every NEW automatic KSTAR write needs actual original source, regardless
+    // of caller taskOwnedDraft/approval flags or a plausible origin shape.
+    // Historical committed/read verification stays on the separate path below.
+    const origin = current.provenance.sourceOrigin;
+    if (!origin || canonical(provenance.sourceOrigin) !== canonical(origin)
+      || canonical(policy?.agentIds) !== canonical([origin.assistantId])
+      || input.spaceId !== (origin.workspaceId || undefined)
+      || canonical(policy?.workspaceIds) !== canonical(origin.workspaceId === null ? undefined : [origin.workspaceId])
+      || canonical(policy?.projectIds) !== canonical(origin.projectId ? [origin.projectId] : undefined))
+      throw new Error('KSTAR task source origin or scope mismatch');
     if (current.workspaceId && (input.spaceId !== current.workspaceId || JSON.stringify(policy?.workspaceIds) !== JSON.stringify([current.workspaceId]))
       || current.projectId && JSON.stringify(policy?.projectIds) !== JSON.stringify([current.projectId])) throw new Error('KSTAR source scope mismatch');
     const sources = new Map(current.sourceRefs.map(ref => [cognitionSourceRefKey(ref), ref]));
@@ -218,16 +246,35 @@ export async function verifyFreshKstarFormationPlan(
 ): Promise<void> {
   if (!input.ontologyFormation) return;
   const current = await currentFormationSource(userId, provenance);
-  const doc = readOntologyDocument(userId);
   const plan = normalizeOntologyFormationPlan(userId, input.ontologyFormation.candidateId, input.ontologyFormation)!;
-  const scoped = validateOntologyFormationScope(userId, doc, plan, current.scopePolicy);
+  const scoped = validateOntologyFormationScope(userId, undefined, plan, current.scopePolicy, current.provenance.sourceOrigin);
   if (scoped?.blockedReasons.length) throw new Error('KSTAR ontology source scope or plan is blocked');
-  // Previews are caller-supplied display data. Validate the actual actions
-  // with the existing pure command reducer, without a permanent write.
-  const preview = applyOntologyCommand(doc, { commandId: plan.commandId, expectedRevision: plan.baselineRevision,
-    actions: plan.actions }, provenance.createdAt, { kind: 'candidate', recordId: plan.candidateId, label: '本体独立形成与更新' });
-  if (ontologyScopeViolations(preview.document, preview.receipt.changedIds.map(id => preview.document.records[id]), current.scopePolicy).length)
-    throw new Error('KSTAR ontology actions exceed source scope');
+  const policy = normalizeAbilityAssetScopePolicy(current.scopePolicy);
+  if (policy) {
+    const exceedsActionScope = plan.actions.some((action) => {
+      if (action.intent !== 'create') return false;
+      const rec = action.record as Record<string, unknown>;
+      if (rec.access === 'owner_only') return false;
+      if (rec.kind === 'module') {
+        const scope = rec.scope as { kind?: string; id?: string } | undefined;
+        if (policy.projectIds !== undefined && (scope?.kind !== 'project' || !scope.id || !policy.projectIds.includes(scope.id))) {
+          return true;
+        }
+        if (policy.workspaceIds !== undefined && (scope?.kind !== 'workspace' || !scope.id || !policy.workspaceIds.includes(scope.id))) {
+          return true;
+        }
+        if (policy.agentIds !== undefined && current.provenance.sourceOrigin) {
+          const origin = current.provenance.sourceOrigin;
+          if (scope?.kind === 'personal') return origin.workspaceId !== null || origin.projectId !== undefined;
+          if (scope?.kind === 'workspace') return origin.workspaceId === null || scope.id !== origin.workspaceId;
+          if (scope?.kind === 'project') return origin.projectId === undefined || scope.id !== origin.projectId;
+          return true;
+        }
+      }
+      return false;
+    });
+    if (exceedsActionScope) throw new Error('KSTAR ontology actions exceed source scope');
+  }
 }
 
 /** Canonical encoding deliberately preserves missing fields (no default fillers). */
@@ -239,6 +286,20 @@ function canonical(value: unknown): string {
 }
 const digest = (value: unknown) => createHash('sha256').update(canonical(value)).digest('hex');
 
+function reviewSourceRevisionInput(review: KstarReviewRecord, proof: KstarFormationProvenance): KstarReviewRecord {
+  const approval = review.draftApproval;
+  if (!proof.draftPendingReviewConfirmation || !approval || approval.confirmedAt !== review.confirmedAt
+    || !isKstarReviewEvolutionReady(review)) return review;
+  const { draftApproval: _approval, ...content } = review;
+  // This is the exact workflow transition made by the draft approval owner.
+  // Keep every live content and source field so edits still invalidate the proof.
+  return {
+    ...content,
+    reviewStatus: 'pending', reviewState: 'inferred', confirmedAt: approval.originalConfirmedAt,
+    inferenceMethod: approval.originalInferenceMethod, needsConfirmation: approval.originalNeedsConfirmation,
+  };
+}
+
 export function kstarFormationCaptureKey(proof: KstarFormationProvenance): string {
   if (!proof.sourceRevision || !proof.cardFingerprint) throw new Error('KSTAR source revision is required');
   return `kstar-${digest({ cardId: proof.cardId, sourceRevision: proof.sourceRevision, fingerprint: proof.cardFingerprint, target: proof.target })}`;
@@ -247,7 +308,21 @@ export function kstarFormationCaptureKey(proof: KstarFormationProvenance): strin
 /** Model transport/binding timestamps are not proposal content. Semantic arrays
  * retain order; a different action/body under the same identity is a conflict. */
 export function kstarFormationPayloadDigest(input: SaveRecallCandidateInput): string {
-  return digest({ judgment: input.judgment, value: input.value, summary: input.summary, suggestedType: input.suggestedType,
+  // Pure content binding only. The save owner verifies the original source
+  // before constructing/storing this contract; a digest grants no authority.
+  const sourceContract = input.kstarProvenance?.sourceOrigin !== undefined || input.kstarProvenance?.taskOwnedDraft === true
+    ? normalizeAutomaticLearningSourceContract({ version: 1, originRequired: true,
+      sourceOrigin: normalizeKstarFormationProvenance(input.kstarProvenance)?.sourceOrigin }) : undefined;
+  return formationCandidatePayloadDigest(input, sourceContract);
+}
+
+/** One canonical semantic payload projection for the original candidate owner.
+ * KSTAR wrapper passes no capture proof, preserving its exact historical hash.
+ * A turn owner passes its fully verified proof and contract, never a fake card. */
+export function formationCandidatePayloadDigest(input: SaveRecallCandidateInput,
+  sourceContract?: AutomaticLearningSourceContractV1, captureProvenance?: RecallCaptureProvenance): string {
+  return digest({ ...(sourceContract ? { sourceContract } : {}), ...(captureProvenance ? { captureProvenance } : {}),
+    judgment: input.judgment, value: input.value, summary: input.summary, suggestedType: input.suggestedType,
     suggestedScope: input.suggestedScope, suggestedAction: input.suggestedAction, risk: input.risk,
     uncertainty: input.uncertainty, evidenceSummary: input.evidenceSummary, applicableWhen: input.applicableWhen,
     forbiddenWhen: input.forbiddenWhen, sourceRefs: normalizeCognitionSourceRefsForWrite(input.sourceRefs),
@@ -303,9 +378,32 @@ export async function withKstarFormationSourceLocks<T>(userId: string, proof: Ks
   }));
 }
 
+/** The episode builder stores local context slots and raw group message IDs.
+ * Only the task owner can establish what they describe. Its revision already
+ * binds the episode and controls, and its canonical references go to the draft.
+ * Inspect the original fields before normalization strips unknown metadata. */
+function isVerifiedEpisodeMarker(episode: KstarEpisodeRecord, raw: CognitionSourceRef,
+  conversationId: string, verified: readonly CognitionSourceRef[]): boolean {
+  if (!raw || typeof raw.id !== 'string' || (raw.excerpt !== undefined && typeof raw.excerpt !== 'string')
+    || Object.keys(raw).some(key => !['kind', 'taxonomyVersion', 'subtype', 'id', 'excerpt'].includes(key))) return false;
+  if (episode.sessionKind === 'cogseed_runtime' && raw.kind === 'context'
+    && raw.taxonomyVersion === 1 && raw.subtype === 'context_file') {
+    const slot = /^context-(0|[1-9]\d*)$/.exec(raw.id);
+    return !!slot && episode.k.contextRefs[Number(slot[1])] === raw.id;
+  }
+  if (episode.sessionKind !== 'group_chat' || raw.kind !== 'conversation' || raw.subtype !== 'message'
+    || raw.taxonomyVersion !== 2 || /^msg-[a-f0-9]{24}$/.test(raw.id)) return false;
+  const id = cognitionMessageSourceId(conversationId, raw.id);
+  return verified.some(ref => ref.kind === 'conversation' && ref.subtype === 'message' && ref.id === id
+    && ref.locator?.conversationId === conversationId && ref.locator.messageId === raw.id);
+}
+
 /** Re-read durable identity, never the conversation's current/latest task.
- * reviewState describes usability; only the independent current grant admits drafts. */
-async function currentFormationSource(userId: string, proof: KstarFormationProvenance, mode: 'new_write' | 'receipt_read' = 'new_write') {
+ * source_brief preserves legacy source inspection, not permission to write.
+ * new_write/publication independently require actual strict owning source;
+ * review/grant/auto policy remains separate from source proof. */
+async function currentFormationSource(userId: string, proof: KstarFormationProvenance,
+  mode: 'source_brief' | 'new_write' | 'publication' | 'receipt_read' = 'source_brief') {
   const card = await readEvolutionCard(userId, proof.cardId);
   const requirement = await readKstarRequirement(userId, proof.requirementId);
   if (!card || !requirement || card.requirementId !== requirement.id || card.id !== evolutionCardId(requirement.id))
@@ -317,10 +415,11 @@ async function currentFormationSource(userId: string, proof: KstarFormationProve
   if (!proof.cardFingerprint || card.fingerprint !== proof.cardFingerprint) throw new Error('KSTAR card fingerprint changed');
   // Today the orchestrator records completion after model work. Task4 may
   // supply an explicitly started attempt through this same expected binding.
-  if (mode === 'new_write' && proof.attempt !== card.attempts.length + 1) throw new Error('KSTAR effective attempt mismatch');
+  if ((mode === 'new_write' || mode === 'source_brief') && proof.attempt !== card.attempts.length + 1) throw new Error('KSTAR effective attempt mismatch');
   if (!requirement.userMessageIds.length) throw new Error('KSTAR requirement user messages unavailable');
   const messages = [];
   const sourceRefs: CognitionSourceRef[] = [];
+  const declaredRefs: CognitionSourceRef[] = [];
   for (const id of requirement.userMessageIds) {
     const owned = await readLocatedMessage(userId, { conversationId: requirement.conversationId, messageId: id });
     if (!owned || owned.message.from !== 'user')
@@ -334,9 +433,15 @@ async function currentFormationSource(userId: string, proof: KstarFormationProve
   if (task.workspaceId !== workspaceId || conversation.space_id && conversation.space_id !== workspaceId)
     throw new Error('KSTAR source workspace mismatch');
   if (projectId && !safeId(projectId)) throw new Error('KSTAR source project invalid');
-  // Ontology module scopes cannot encode a project/workspace intersection.
-  if (projectId && workspaceId) throw new Error('KSTAR source scope cannot be represented safely');
-  const scopePolicy = workspaceId ? { workspaceIds: [workspaceId] } : projectId ? { projectIds: [projectId] } : undefined;
+  // The original candidate ACL carries the complete intersection. Ontology
+  // modules remain one anchor; their source-origin admission checks the other
+  // dimension as well rather than discarding it during source formation.
+  const originalScopePolicy = workspaceId || projectId ? {
+    ...(workspaceId ? { workspaceIds: [workspaceId] } : {}),
+    ...(projectId ? { projectIds: [projectId] } : {}),
+  } : undefined;
+  let sourceOrigin: TaskLearningSourceOriginV1 | undefined;
+  const taskOwnedSources: Array<{ episodeId: string; revision: string }> = [];
   const episodes = [], reviews = [], projections = [];
   const foundReviews = new Set<string>();
   for (const id of [...proof.episodeIds].sort()) {
@@ -354,28 +459,66 @@ async function currentFormationSource(userId: string, proof: KstarFormationProve
     if (!review || review.episodeId !== id || !proof.reviewIds.includes(review.id) || !card.reviewIds.includes(review.id)
       || (!isKstarReviewEvolutionReady(review)
         && !(proof.draftPendingReviewConfirmation === true && isKstarReviewDraftEligible(review))
-        && !(proof.approvalMode === 'auto' && isKstarReviewDraftEligible(review))))
+        && !(proof.approvalMode === 'auto' && isKstarReviewDraftEligible(review))
+        && !(proof.taskOwnedDraft === true && isKstarReviewDraftEligible(review))))
       throw new Error('KSTAR review is not currently accepted and usable');
     foundReviews.add(review.id);
     episodes.push(episode); reviews.push(review); projections.push(projection);
     sourceRefs.push({ kind: 'execution_evaluation', subtype: 'execution', taxonomyVersion: 2, id: episode.id });
     // Normalize each stored ref independently: no first-wins union may hide
     // a stale version, wrong locator, or malformed sibling in the same list.
-    for (const raw of [...episode.evidenceRefs, ...review.evidenceRefs, ...projection.sourceRefs]) {
+    // Native and group episodes resolve the same owning proof during capture,
+    // write and receipt lookup so those paths derive the same revision.
+    const needsActualSource = mode === 'new_write' || mode === 'publication'
+      || proof.taskOwnedDraft === true || proof.sourceOrigin !== undefined
+      || episode.sessionKind === 'group_chat' || episode.sessionKind === 'cogseed_runtime';
+    const ownedSource = needsActualSource
+      ? await (await import('../kstar/task-owned-review')).readTaskOwnedSource(userId, episode, { requireSourceOrigin: true }) : undefined;
+    if (ownedSource) {
+      const actual = ownedSource.sourceOrigin;
+      if (!actual || actual.taskId !== task.id || actual.requirementId !== requirement.id
+        || actual.conversationId !== requirement.conversationId || actual.workspaceId !== (workspaceId || null)
+        || actual.projectId !== projectId || actual.episodeIds.length !== 1 || actual.episodeIds[0] !== episode.id
+        || sourceOrigin && canonical({ ...sourceOrigin, episodeIds: [] }) !== canonical({ ...actual, episodeIds: [] }))
+        throw new Error('KSTAR task source origin or scope mismatch');
+      // Every episode is independently verified. Different source scopes must
+      // not collapse to the first episode's origin or a shared candidate.
+      sourceOrigin = { ...actual, episodeIds: [...proof.episodeIds].sort() };
+      taskOwnedSources.push({ episodeId: episode.id, revision: ownedSource.revision });
+      await (await import('../kstar/task-owned-review')).assertTaskOwnedWriteCurrent();
+      await (await import('./task-learning-boundary')).assertSecondaryLearningAllowed(userId, ownedSource.guardInputs);
+      (await import('../../model/core-agent/session-store')).captureSessionAccountGuard(userId)();
+    }
+    const storedRefs: CognitionSourceRef[] = [];
+    const episodeRefs = ownedSource
+      ? episode.evidenceRefs.filter(ref => !isVerifiedEpisodeMarker(episode, ref, requirement.conversationId, ownedSource.sourceRefs))
+      : episode.evidenceRefs;
+    // createInitialKstarReview copies the entire evidence array. Reuse the
+    // verified episode view only for an exact copy, before normalization.
+    const reviewRefs = ownedSource && isDeepStrictEqual(review.evidenceRefs, episode.evidenceRefs)
+      ? episodeRefs : review.evidenceRefs;
+    for (const raw of [...episodeRefs, ...reviewRefs, ...projection.sourceRefs]) {
       const normalized = normalizeCognitionSourceRefsForWrite([raw]);
       if (normalized.length !== 1) throw new Error('KSTAR malformed source evidence binding');
-      sourceRefs.push(normalized[0]);
+      // Attachment and context writers do not hold the formation source locks.
+      // Apply the hold to every declared file before narrowing to the original
+      // task's authoritative references. Committed reads bypass this path.
+      if (normalized[0].kind === 'artifact_file') throw new Error('KSTAR file evidence lacks a participating mutation owner; draft held');
+      storedRefs.push(normalized[0]);
     }
+    sourceRefs.push(...(ownedSource?.sourceRefs ?? storedRefs));
+    if (ownedSource) declaredRefs.push(...storedRefs);
   }
   if (proof.reviewIds.some(id => !foundReviews.has(id))) throw new Error('KSTAR review episode mismatch');
   const sources = [];
   const parents = new Map<string, { id: string; projectId?: string; workspaceId?: string; kind?: string }>();
   const bindings = new Map<string, string>();
-  for (const ref of sourceRefs) {
-    // Attachment unlink and context write/delete do not participate in the
-    // source owners held through candidate commit. A current read cannot fence
-    // them: hold NEW drafts until those file variants have a real owning seam.
-    // Historical/committed reads never enter currentFormationSource.
+  // An extra declaration can invalidate a draft but cannot grant the
+  // candidate another source. Preserve existing revisions for exact matches.
+  // Comparing full bindings keeps same-ID conflicts visible before deduplication.
+  const authoritative = new Set(sourceRefs.map(canonical));
+  const extraRefs = declaredRefs.filter(ref => !authoritative.has(canonical(ref)));
+  for (const ref of [...sourceRefs, ...extraRefs]) {
     if (ref.kind === 'artifact_file') throw new Error('KSTAR file evidence lacks a participating mutation owner; draft held');
     // Message identities cannot substitute for an owning locator.
     // Do not enumerate other chats to invent the missing parent at admission.
@@ -416,20 +559,24 @@ async function currentFormationSource(userId: string, proof: KstarFormationProve
     bindings.set(key, binding);
     sources.push({ ref, version, control: cognitionSourceControlSnapshot(userId, ref) });
   }
+  const scopePolicy = sourceOrigin ? { ...originalScopePolicy, agentIds: [sourceOrigin.assistantId] } : originalScopePolicy;
   const refs = normalizeCognitionSourceRefsForWrite(sourceRefs);
   const settings = await readRecallCaptureSettings(userId);
   const draftMode = proof.draftPendingReviewConfirmation === true;
   const autoMode = proof.approvalMode === 'auto';
-  if (mode === 'new_write' && !draftMode && !autoMode && (!settings.kstarDraftsEnabled || !settings.kstarDraftGrantEpoch)) throw new Error('KSTAR explicit draft grant unavailable');
-  const sourceRevision = digest({ requirement, task, episodes, reviews, projections,
+  const taskOwnedMode = proof.taskOwnedDraft === true;
+  if ((mode === 'new_write' || mode === 'source_brief') && !draftMode && !autoMode && !taskOwnedMode && (!settings.kstarDraftsEnabled || !settings.kstarDraftGrantEpoch)) throw new Error('KSTAR explicit draft grant unavailable');
+  const sourceRevision = digest({ requirement, task, episodes,
+    reviews: reviews.map(review => reviewSourceRevisionInput(review, proof)), projections,
+    ...(sourceOrigin ? { sourceOrigin, taskOwnedSources } : {}),
     conversation: { id: requirement.conversationId, projectId, workspaceId: conversation.space_id, kind: conversation.kind },
     messages: messages.map(row => row.message), parents: [...parents.values()].sort((a, b) => a.id.localeCompare(b.id)), sources });
   return { card, requirement, episode: episodes[0], review: reviews[0], workspaceId, projectId, scopePolicy, sourceRefs: refs,
-    draftAuthorized: autoMode ? settings.enabled === true
+    draftAuthorized: taskOwnedMode ? true : autoMode ? settings.enabled === true
       : draftMode ? settings.enabled === true
         : settings.kstarDraftsEnabled === true && !!settings.kstarDraftGrantEpoch,
-    provenance: { ...proof, sourceRevision,
-      grantEpoch: autoMode ? proof.grantEpoch || kstarAutoGrantEpoch(userId) : settings.kstarDraftGrantEpoch } };
+    provenance: { ...proof, sourceRevision, ...(sourceOrigin ? { sourceOrigin } : {}),
+      grantEpoch: taskOwnedMode ? kstarAutoGrantEpoch(userId + ':task-owned-draft-v1') : autoMode ? proof.grantEpoch || kstarAutoGrantEpoch(userId) : settings.kstarDraftGrantEpoch } };
 }
 
 /** Reuse the exact source/grant read under already-held source owners. This
@@ -437,15 +584,49 @@ async function currentFormationSource(userId: string, proof: KstarFormationProve
 export async function assertKstarSkillEvolutionSourceCurrent(userId: string, proof: KstarFormationProvenance): Promise<void> {
   const normalized = normalizeKstarFormationProvenance(proof);
   if (!normalized || normalized.target !== 'skill'
-    || !normalized.sourceRevision || (!normalized.grantEpoch && normalized.approvalMode !== 'auto'))
+    || !normalized.sourceRevision
+    || (!normalized.grantEpoch && normalized.approvalMode !== 'auto' && normalized.draftPendingReviewConfirmation !== true))
     throw new Error('KSTAR evolution source binding missing');
-  const current = await currentFormationSource(userId, normalized, 'receipt_read');
+  const current = await currentFormationSource(userId, normalized, 'publication');
   const expectedEpoch = normalized.grantEpoch
     || (normalized.approvalMode === 'auto' ? kstarAutoGrantEpoch(userId) : undefined);
   if (!current.draftAuthorized || current.provenance.grantEpoch !== expectedEpoch)
     throw new Error('KSTAR draft grant changed or revoked');
+  if (!current.provenance.sourceOrigin || canonical(current.provenance.sourceOrigin) !== canonical(normalized.sourceOrigin))
+    throw new Error('KSTAR task source origin mismatch');
   if (current.provenance.sourceRevision !== normalized.sourceRevision) throw new Error('KSTAR source revision changed');
   if (['blocked', 'superseded'].includes(current.card.status)) throw new Error('KSTAR evolution source is paused or blocked');
+}
+
+/** Revalidate a Markdown proposal against the original KSTAR source. The
+ * Markdown proposal owner validates its own content and target baseline. */
+export async function assertKstarOntologyEvolutionSourceCurrent(
+  userId: string,
+  proof: KstarFormationProvenance,
+  options: { acceptPendingReview?: boolean; newDraft?: boolean; automatic?: boolean; recoverCommitted?: boolean } = {},
+) {
+  const normalized = normalizeKstarFormationProvenance(proof);
+  if (!normalized || normalized.target !== 'ontology' || !normalized.sourceRevision
+    || (normalized.approvalMode === 'auto') !== (options.automatic === true)
+    || (options.automatic === true && normalized.taskOwnedDraft)
+    || (!normalized.draftPendingReviewConfirmation && !normalized.grantEpoch)) {
+    throw new Error('KSTAR Markdown source binding missing');
+  }
+  // Automatic review confirmation changes the card fingerprint. A caller
+  // that already verified the exact durable commit may reconcile it against
+  // the current card while still requiring the original source revision.
+  const card = options.automatic && options.recoverCommitted ? await readEvolutionCard(userId, normalized.cardId) : null;
+  const current = await currentFormationSource(userId, card ? { ...normalized, cardFingerprint: card.fingerprint } : normalized,
+    options.newDraft ? 'new_write' : 'publication');
+  if (!current.draftAuthorized || current.provenance.grantEpoch !== normalized.grantEpoch)
+    throw new Error('KSTAR draft grant changed or revoked');
+  if (canonical(current.provenance.sourceOrigin ?? null) !== canonical(normalized.sourceOrigin ?? null))
+    throw new Error('KSTAR task source origin mismatch');
+  if (current.provenance.sourceRevision !== normalized.sourceRevision) throw new Error('KSTAR source revision changed');
+  if (!options.acceptPendingReview && !isKstarReviewEvolutionReady(current.review))
+    throw new Error('KSTAR review requires confirmation');
+  if (['blocked', 'superseded'].includes(current.card.status)) throw new Error('KSTAR evolution source is paused or blocked');
+  return current;
 }
 
 /** Capture before externally authorized model dispatch. Caller supplies the
@@ -453,15 +634,16 @@ export async function assertKstarSkillEvolutionSourceCurrent(userId: string, pro
 export async function captureKstarFormationSource(userId: string, input: {
   cardId: string; episodeId: string; reviewId: string; target: KstarFormationProvenance['target'];
   expectedAttempt: number; expectedFingerprint?: string;
-}, options: { draftPendingReviewConfirmation?: true; approvalMode?: 'auto' } = {}) {
+}, options: { draftPendingReviewConfirmation?: true; approvalMode?: 'auto'; taskOwnedDraft?: true } = {}) {
   const card = await readEvolutionCard(userId, input.cardId);
   if (!card) throw new Error('KSTAR card unavailable');
   const proof = normalizeKstarFormationProvenance({ schemaVersion: 1, cardId: card.id, requirementId: card.requirementId,
     episodeIds: [input.episodeId], reviewIds: [input.reviewId], attempt: input.expectedAttempt, target: input.target,
     createdAt: new Date().toISOString(), cardFingerprint: input.expectedFingerprint,
     ...(options.draftPendingReviewConfirmation === true ? { draftPendingReviewConfirmation: true } : {}),
-    ...(options.approvalMode === 'auto' ? { approvalMode: 'auto' } : {}) })!;
-  return withKstarFormationSourceLocks(userId, proof, () => currentFormationSource(userId, proof));
+    ...(options.approvalMode === 'auto' ? { approvalMode: 'auto' } : {}),
+    ...(options.taskOwnedDraft === true ? { taskOwnedDraft: true } : {}) })!;
+  return withKstarFormationSourceLocks(userId, proof, () => currentFormationSource(userId, proof, 'source_brief'));
 }
 
 /** Read a receipt against the SAME current owning source snapshot as admission.
@@ -497,12 +679,15 @@ export async function readKstarFormationReceipt(userId: string, input: {
       const candidateBinding = candidate.captureReceiptBindings?.[captureKey];
       const binding = candidateBinding || receipt;
       if (!binding || binding.sourceRevision !== base.sourceRevision || !/^[a-f0-9]{64}$/.test(String(binding.payloadDigest || ''))
+        || (candidate.contentPurgedAt && !receipt)
         || receipt && (receipt.captureKey !== captureKey || receipt.candidateId !== candidate.id
           || receipt.sourceRevision !== binding.sourceRevision || receipt.payloadDigest !== binding.payloadDigest))
         return { ...base, status: 'held', reason: 'candidate_receipt_binding_invalid' };
       const policy = normalizeAbilityAssetScopePolicy(candidate.scopePolicy);
-      if (candidate.ownerId !== userId || (!candidate.contentPurgedAt && candidate.proposalTarget !== input.target) || candidate.spaceId !== current.workspaceId
-        || canonical(policy) !== canonical(normalizeAbilityAssetScopePolicy(current.scopePolicy)))
+      // Purge removes the candidate's scope and body. Its exact independent
+      // receipt can confirm suppression after re-verifying the source above.
+      if (candidate.ownerId !== userId || (!candidate.contentPurgedAt && (candidate.proposalTarget !== input.target
+        || candidate.spaceId !== current.workspaceId || canonical(policy) !== canonical(normalizeAbilityAssetScopePolicy(current.scopePolicy)))))
         return { ...base, status: 'held', reason: 'candidate_scope_mismatch' };
       return { ...base, status: 'linked', reason: candidate.contentPurgedAt ? 'candidate_receipt_suppressed' : 'candidate_receipt_verified', candidateId: candidate.id, payloadDigest: String(binding.payloadDigest) };
     });

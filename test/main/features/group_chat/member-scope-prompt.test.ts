@@ -265,3 +265,16 @@ describe('member scope › 步骤启动边界（与顺序来源无关）', () =>
     expect(start({ steps: steps([['s1', 'a', []]]), step: ['s2', 'b', ['s1']] }).ok).toBe(true);
   });
 });
+
+
+it('factual final delivery evidence rule is confined to the personal owner coordinator', () => {
+  const personal = { ...snapshot, personal_bot_owner_id: 'agent-task-2' };
+  const block = (snap: typeof personal | typeof snapshot, recipientId = 'commander', isExternal = false) => buildMemberScopeBlock({ template: TEMPLATE, msg: msg(snap), recipientId, isExternal });
+  expect(block(personal)).toContain('own execution');
+  expect(block(personal)).toContain('coordination');
+  expect(block(personal)).toContain('unknown');
+  expect(block(personal)).toContain('unverified');
+  expect(block(snapshot)).not.toContain('own execution');
+  expect(block(personal, 'agent-task-2')).not.toContain('own execution');
+  expect(block(personal, 'agent-codex-1', true)).toBe('');
+});

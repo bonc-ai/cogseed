@@ -56,46 +56,6 @@ describe('settings memory entry', () => {
     expect(source).toContain('uiSegmentedControl({');
     expect(source.match(/<(?:button|input|textarea|select)\b/gi)).toHaveLength(1);
   });
-
-  it('binds immediately when the lazy feature loads after DOMContentLoaded', async () => {
-    const card = clickable();
-    const setView = vi.fn();
-    const invoke = vi.fn(async () => ({
-      ok: true,
-      files: { user: { count: 2 }, shared: { count: 3 } },
-    }));
-    const context = vm.createContext({
-      console,
-      document: {
-        readyState: 'complete',
-        getElementById(id: string) {
-          if (id === 'memory-entry-card') return card;
-          return null;
-        },
-        querySelector() {
-          return null;
-        },
-        addEventListener() {},
-      },
-      window: { cogseed: { invoke }, addEventListener() {} },
-      setView,
-      t: (key: string, vars?: { n?: number }) => key,
-      setTimeout,
-      clearTimeout,
-    });
-
-    loadMemoryModule(context);
-    await new Promise((resolve) => setTimeout(resolve, 0));
-
-    // 记忆页退役（2026-09-20）：设置卡改跳认知资产；计数填充随页面退役移除。
-    card.click();
-    expect(setView).toHaveBeenCalledWith('recall');
-    expect(card.dataset.bound).toBe('1');
-    // 导出/导入工具经 window.MemoryTools 暴露（个人本体页复用）。
-    expect((context as any).window.MemoryTools).toBeTruthy();
-    expect(typeof (context as any).window.MemoryTools.openExport).toBe('function');
-    expect(typeof (context as any).window.MemoryTools.openImport).toBe('function');
-  });
 });
 
 // Regression: the open-source strip removed the _memTrackEvent definition

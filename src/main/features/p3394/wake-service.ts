@@ -108,7 +108,10 @@ function samePendingIntent(
   request: AgentWakeRequest,
   input: EvaluateWakeInput,
 ): boolean {
-  return request.status === "pending" && sameIntent(request, input);
+  const sourceBoundUser = (input.source === 'user_mention' && input.sourceActorId === 'user')
+    || (request.source === 'user_mention' && request.source_actor_id === 'user');
+  return request.status === "pending" && sameIntent(request, input)
+    && (!sourceBoundUser || request.source_message_id === input.sourceMessageId);
 }
 
 function canHaveQueuedWakeDispatch(source: EvaluateWakeInput["source"]): boolean {
@@ -266,6 +269,24 @@ async function expireUndispatchableWakeRequests(
   const { readRun } = await import("../group_chat/run_store");
   const doomed: Array<{ id: string; reason: string; cid: string; runId: string }> = [];
   for (const request of candidates) {
+    // Actor completion does not revoke an already-admitted user Wake whose
+    // routing notification may have been interrupted by a process restart.
+    if (request.status === 'approved' && request.source === 'user_mention' && request.source_actor_id === 'user' && request.source_message_id) {
+      const routing = await import('../group_chat/recipient-intent');
+      try {
+        if (await routing.readAdmittedWakeTask(userId, request)) continue;
+      } catch (error) {
+        if (error instanceof routing.InactiveWakeAdmissionError) {
+          doomed.push({ id: request.id, reason: `task_terminal:${error.reason}`,
+            cid: request.conversation_id, runId: String(request.dispatch_payload.run_id) });
+        } else {
+          // An unreadable/conflicting request grants nothing. Keep its facts
+          // for explicit diagnosis without poisoning unrelated approvals.
+          log.warn('wake admission unavailable during reconciliation', { requestId: request.id, conversationId: request.conversation_id });
+        }
+        continue;
+      }
+    }
     const runId = String(request.dispatch_payload.run_id || "");
     const run = await readRun(userId, request.conversation_id, runId).catch(() => null);
     if (!run) continue;

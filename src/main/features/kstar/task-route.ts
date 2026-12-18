@@ -1,25 +1,20 @@
 /**
  * Task routing for the first model round (P1: D02/D03/D04).
  *
- * Two decisions live here, and neither of them grants permission:
- *
- * 1. Whether the current run is `legacy` or `joint-v1`. The run is pinned when
- *    it starts (see `legacy-bridge.resolveRunRoute`); new/old loops never both
- *    advance the same run.
- * 2. Whether a first round is a lightweight exchange or a task. The model may
- *    propose a kind, but the host validates it against the entry point, the
- *    attachments and the tool calls that actually happened. A host validation
- *    can only *upgrade* to `task`; it never downgrades a task to light.
+ * The host decides whether a first round is a lightweight exchange or a task.
+ * The model may propose a kind, but the host validates it against the entry
+ * point, the attachments and the tool calls that actually happened. A host
+ * validation can only *upgrade* to `task`; it never downgrades a task to light.
  *
  * D02=A means the first model request goes out before any new knowledge
- * retrieval: retrieval is an in-loop tool. The legacy route keeps its current
- * pre-first-request behaviour untouched, so this module cannot silently change
- * an existing flow.
+ * retrieval: retrieval is an in-loop tool under the unified `joint-v1` route.
  *
  * Pure: no IO, no model calls.
  */
 
+import { isP3FeatureEnabled, type P3FeatureFlags } from '../cognition/p3-feature-flags';
 import type { ExecutionRoute } from './execution-contract';
+import { classifyTaskIntent, type IntentClassifierModel } from './intent-classifier';
 
 export type RouteTurnKind = 'lightweight' | 'task';
 
@@ -39,7 +34,9 @@ export type RouteReasonCode =
   | 'entry_requires_task'
   | 'attachment_requires_task'
   | 'multi_step_text_requires_task'
-  | 'invalid_proposal_requires_task';
+  | 'invalid_proposal_requires_task'
+  | 'local_intent_chitchat'
+  | 'local_intent_task';
 
 export interface RouteDecision {
   kind: RouteTurnKind;
@@ -49,12 +46,15 @@ export interface RouteDecision {
 }
 
 /** Host-visible tools whose use always means "this was a task, not a chat". */
-const TASK_INDICATING_TOOLS: ReadonlySet<string> = new Set([
-  'write_file', 'edit_file', 'bash', 'run_skill',
-  'cogseed_delegate', 'cogseed_join', 'publish_outputs',
-  'ontology_task_query', 'search_ability_assets', 'search_mate_kb', 'read_mate_kb',
+export const TASK_INDICATING_TOOLS: ReadonlySet<string> = new Set([
+  'write_file', 'edit_file', 'bash', 'run_skill', 'skill_run',
+  'cogseed_delegate', 'cogseed_join', 'dispatch_to', 'hand_off_to', 'run_worker',
+  'publish_outputs',
+  'ontology_task_query', 'cognition_ontology_query',
+  'search_ability_assets', 'search_mate_kb', 'read_mate_kb',
   'list_connector_tools', 'call_connector_tool',
-  'messaging_send', 'p3394_send', 'office_create', 'office_edit',
+  'messaging_send', 'p3394_send',
+  'office_create', 'office_edit', 'create_docx', 'create_xlsx', 'create_pptx', 'edit_office',
 ]);
 
 /** Tools that retrieve knowledge. Their presence is the in-loop query (D02=A). */
@@ -119,11 +119,15 @@ export function looksMultiStep(text: string): boolean {
  * A `task` proposal is always honoured.
  */
 export function validateRouteProposal(input: {
+  userId?: string;
   proposal?: RouteProposal | null;
   entry: RouteEntry;
   userText: string;
   attachmentKinds?: readonly string[];
   toolCalls?: readonly string[];
+  p3Flags?: Partial<P3FeatureFlags>;
+  intentModel?: IntentClassifierModel | null;
+  intentThresholds?: { highThreshold?: number; lowThreshold?: number };
 }): RouteDecision {
   const proposalKind = input.proposal?.kind;
   const upgrade = (reason: RouteReasonCode): RouteDecision => ({ kind: 'task', corrected: true, reason });
@@ -136,27 +140,56 @@ export function validateRouteProposal(input: {
   if (input.entry !== 'commander_text' && input.entry !== 'unknown') return upgrade('entry_requires_task');
   if ((input.attachmentKinds?.length ?? 0) > 0) return upgrade('attachment_requires_task');
   if (looksMultiStep(input.userText)) return upgrade('multi_step_text_requires_task');
+
+  const localRouterEnabled = isP3FeatureEnabled('localIntentRouter', input.p3Flags, { userId: input.userId });
+
   if (proposalKind === 'lightweight') {
     // A lightweight proposal is only accepted when the turn itself looks
     // lightweight. "It is probably simple" is not enough to skip retrieval.
     if (isLightweightTurnText(input.userText)) {
       return { kind: 'lightweight', corrected: false, reason: 'model_proposal_accepted' };
     }
+    if (localRouterEnabled) {
+      const classified = classifyTaskIntent(input.userText, {
+        userId: input.userId,
+        model: input.intentModel,
+        ...input.intentThresholds,
+        p3Flags: input.p3Flags,
+      });
+      if (classified.intent === 'chitchat') {
+        return { kind: 'lightweight', corrected: false, reason: 'local_intent_chitchat' };
+      }
+    }
     return upgrade('invalid_proposal_requires_task');
   }
-  return isLightweightTurnText(input.userText)
-    ? { kind: 'lightweight', corrected: false, reason: 'missing_proposal_lightweight' }
-    : { kind: 'task', corrected: false, reason: 'missing_proposal_task' };
+
+  if (isLightweightTurnText(input.userText)) {
+    return { kind: 'lightweight', corrected: false, reason: 'missing_proposal_lightweight' };
+  }
+  if (localRouterEnabled) {
+    const classified = classifyTaskIntent(input.userText, {
+      userId: input.userId,
+      model: input.intentModel,
+      ...input.intentThresholds,
+      p3Flags: input.p3Flags,
+    });
+    if (classified.intent === 'chitchat') {
+      return { kind: 'lightweight', corrected: false, reason: 'local_intent_chitchat' };
+    }
+    if (classified.intent === 'task') {
+      return { kind: 'task', corrected: false, reason: 'local_intent_task' };
+    }
+  }
+  return { kind: 'task', corrected: false, reason: 'missing_proposal_task' };
 }
 
 export type FirstRoundContextReason =
-  | 'legacy_route_prefetch'
   | 'lightweight_turn'
   | 'joint_v1_deferred_retrieval'
   | 'reuse_existing_binding';
 
 export interface FirstRoundKstarContextDecision {
-  /** Whether the legacy pre-first-request KSTAR context build still runs. */
+  /** Whether pre-first-request automatic KSTAR retrieval runs (always false post-cutover). */
   prefetch: boolean;
   /** Whether a new knowledge query should be issued before the first dispatch. */
   queryBeforeFirstDispatch: boolean;
@@ -166,19 +199,15 @@ export interface FirstRoundKstarContextDecision {
 /**
  * Decide what KSTAR context the first request gets.
  *
- * - `legacy` keeps today's behaviour exactly.
+ * - A lightweight exchange never triggers KSTAR retrieval or the learning model.
  * - `joint-v1` never blocks the first dispatch on new retrieval: a still-valid
  *   binding is reused, otherwise retrieval happens in the loop as a tool.
- * - A lightweight exchange never triggers KSTAR retrieval or the learning model.
  */
 export function decideFirstRoundKstarContext(input: {
-  executionRoute: ExecutionRoute;
+  executionRoute?: ExecutionRoute;
   turn: RouteTurnKind;
   hasValidBinding: boolean;
 }): FirstRoundKstarContextDecision {
-  if (input.executionRoute === 'legacy') {
-    return { prefetch: true, queryBeforeFirstDispatch: true, reason: 'legacy_route_prefetch' };
-  }
   if (input.turn === 'lightweight') {
     return { prefetch: false, queryBeforeFirstDispatch: false, reason: 'lightweight_turn' };
   }
@@ -189,7 +218,7 @@ export function decideFirstRoundKstarContext(input: {
 }
 
 export interface TurnRecallPrefetchDecision {
-  /** Whether the legacy pre-dispatch automatic Recall prefetch still runs. */
+  /** Whether pre-dispatch automatic Recall prefetch runs (skipped/deferred under joint-v1). */
   prefetch: boolean;
   turn: RouteTurnKind;
   executionRoute: ExecutionRoute;
@@ -199,47 +228,46 @@ export interface TurnRecallPrefetchDecision {
 /**
  * One decision for the Commander turn's pre-dispatch Recall prefetch.
  *
- * - joint-v1 defers it always (D02=A): the first dispatch goes out now and the
- *   in-loop query tools retrieve.
  * - A lightweight exchange (greeting/thanks only, no attachment, not
- *   multi-step) skips it on every route: a greeting needs no cognition, and the
- *   prefetch is the dominant pre-dispatch cost.
- * - Everything else keeps today's prefetch.
+ *   multi-step) skips retrieval altogether: a greeting needs no cognition, and
+ *   the prefetch is the dominant pre-dispatch cost.
+ * - All task turns defer automatic prefetch under `joint-v1` (D02=A): the
+ *   first dispatch goes out immediately and the in-loop query tools retrieve.
  */
 export function decideTurnRecallPrefetch(input: {
-  executionRoute: ExecutionRoute;
+  userId?: string;
+  executionRoute?: ExecutionRoute;
   entry: RouteEntry;
   userText: string;
   attachmentKinds?: readonly string[];
   proposal?: RouteProposal | null;
+  p3Flags?: Partial<P3FeatureFlags>;
+  intentModel?: IntentClassifierModel | null;
+  intentThresholds?: { highThreshold?: number; lowThreshold?: number };
 }): TurnRecallPrefetchDecision {
   const decision = validateRouteProposal({
+    ...(input.userId !== undefined ? { userId: input.userId } : {}),
     ...(input.proposal !== undefined ? { proposal: input.proposal } : {}),
     entry: input.entry,
     userText: input.userText,
     ...(input.attachmentKinds ? { attachmentKinds: input.attachmentKinds } : {}),
+    ...(input.p3Flags !== undefined ? { p3Flags: input.p3Flags } : {}),
+    ...(input.intentModel !== undefined ? { intentModel: input.intentModel } : {}),
+    ...(input.intentThresholds !== undefined ? { intentThresholds: input.intentThresholds } : {}),
   });
-  if (input.executionRoute === 'joint-v1') {
-    return {
-      prefetch: false,
-      turn: decision.kind,
-      executionRoute: input.executionRoute,
-      reason: 'joint_v1_deferred_retrieval',
-    };
-  }
   if (decision.kind === 'lightweight') {
     return {
       prefetch: false,
       turn: decision.kind,
-      executionRoute: input.executionRoute,
+      executionRoute: 'joint-v1',
       reason: decision.reason,
     };
   }
   return {
-    prefetch: true,
+    prefetch: false,
     turn: decision.kind,
-    executionRoute: input.executionRoute,
-    reason: decision.reason,
+    executionRoute: 'joint-v1',
+    reason: 'joint_v1_deferred_retrieval',
   };
 }
 

@@ -9,50 +9,10 @@
    缺了这层，#ca-root 会退化成"内容多高就多高"，#panel-recall 的 overflow:hidden
    会把超出视口的部分直接裁掉，且没有任何滚动条。 */
 #ca-root {
-  --cognition-page-top: 18px;
-  --cognition-page-inline: 28px;
-  --cognition-page-bottom: 12px;
   display: flex;
   flex-direction: column;
   flex: 1 1 auto;
   min-height: 0;
-}
-
-@media (min-width: 1600px) {
-  #ca-root {
-    --cognition-page-top: 20px;
-    --cognition-page-inline: 30px;
-  }
-}
-
-@media (max-width: 1180px) {
-  #ca-root {
-    --cognition-page-top: 17px;
-    --cognition-page-inline: 22px;
-  }
-}
-
-@media (max-width: 640px) {
-  #ca-root {
-    --cognition-page-top: 14px;
-    --cognition-page-inline: 14px;
-    --cognition-page-bottom: 10px;
-  }
-}
-
-@media (max-height: 600px) and (min-width: 641px) {
-  #ca-root {
-    --cognition-page-top: 12px;
-    --cognition-page-bottom: 8px;
-  }
-}
-
-#cognition-page-header {
-  flex: 0 0 auto;
-}
-
-#cognition-page-header:empty {
-  display: none;
 }
 
 .ca-app {
@@ -78,6 +38,9 @@
 }
 .ca-app * { box-sizing: border-box; }
 
+/* ── 页头（标题行已移除：侧栏已高亮「认知资产」，独立标题是冗余；
+     刷新按钮并入 tab 行右侧） ─────────────────────────────── */
+
 /* ── 页头 tab（紧凑横排：标题 + 一句说明，下划线选中态） ───────────── */
 .ca-tabs { display: flex; gap: 4px; margin-bottom: 14px; border-bottom: 1px solid var(--ca-line); }.ca-tab {
   display: flex; align-items: baseline; gap: 6px; padding: 7px 13px 8px;
@@ -101,19 +64,8 @@
 .ca-detail-foot .ca-episode-detail { flex: 1 1 100%; min-width: 0; }
 
 /* ── 标签片 ───────────────────────────────────────────────── */
-.ca-chip {
-  display: inline-flex; align-items: center; gap: 5px; padding: 2px 9px; border-radius: 999px;
-  font-size: var(--font-size-2); background: var(--color-ca-chip-bg); color: var(--color-ca-ink-2); white-space: nowrap;
-}
-.ca-chip.is-green { background: var(--ca-green-bg); color: var(--color-ca-green-text); }
-.ca-chip.is-amber { background: var(--ca-amber-bg); color: var(--ca-amber-ink); }
-.ca-chip.is-red { background: var(--color-ca-red-bg); color: var(--ca-red); }
-.ca-chip.is-line { border: 1px solid var(--ca-line); background: var(--color-white); }
 /* 类型单选 chip：与筛选 .chip 同语言（白底描边 → 选中绿底）。类名
    .ca-chip-opt 是 app.js cand-type 委托选择器，不能改名。 */
-.ca-app .ca-chip.ca-chip-opt { border: 1px solid var(--ca-line); background: var(--color-white); color: var(--ca-ink2); cursor: pointer; padding: 3.5px 13px; }
-.ca-app .ca-chip.ca-chip-opt:hover { border-color: var(--ca-ink2); color: var(--ca-ink); }
-.ca-app .ca-chip.ca-chip-opt.is-green { background: var(--ca-green-bg); border-color: var(--ca-green-line); color: var(--color-ca-green-text-deep); font-weight: 600; }
 /* 候选确认卡：章行 + 完整标题（可换行，至多 3 行）+
    小节标签置顶的分区版式——不再用左标签栅格把标题截成一行。
    整理任务详情卡共用同一标题位：会话标题从页头
@@ -138,44 +90,47 @@
 }
 /* 持久壳的横幅槽:无横幅时不占位(空 div 的 margin 折叠会留缝)。 */
 .ca-banner-slot:empty { display: none; }/* 个人本体挂载点:本体 section 借此撑满内容区(它自带双栏布局)。 */
-
-/* ── 认知树（插画版）────────────────────────────────────────────
-   插画按数据阶段选图（seed/sprout/sapling/young/mature）；本体牌子挂树冠两侧、
-   技能牌在冠顶，两者都是导航。字号/圆角/阴影全部走 tokens。 */
-#ca-root .tree-art {
-  position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
-  height: calc(100% - 8px); max-width: 76%;
-  object-fit: contain; pointer-events: none; user-select: none; -webkit-user-drag: none; z-index: var(--z-base);
-}
-#ca-root .tree-pills { position: absolute; inset: 0; pointer-events: none; z-index: var(--z-raised); }
-#ca-root .tree-pill {
-  position: absolute; transform: translateY(-50%); pointer-events: auto; cursor: pointer;
-  display: inline-flex; align-items: baseline; gap: 6px; white-space: nowrap;
-  background: var(--color-white-92); border: 1px solid var(--line); border-radius: var(--radius-pill);
-  padding: 6px 13px; box-shadow: var(--shadow-sm);
-  transition: border-color 150ms var(--E), box-shadow 150ms var(--E);
-}
-#ca-root .tree-pill:hover, #ca-root .tree-pill:focus-visible {
-  border-color: var(--green-line); box-shadow: var(--shadow-card-hover);
-}
-#ca-root .tree-pill:focus-visible { outline: none; }
-#ca-root .tree-pill .n { font-size: var(--font-size-caption); font-weight: 700; color: var(--green-t); }
-#ca-root .tree-pill .c { font-size: var(--font-size-1); font-weight: 600; color: var(--ink2); }
-#ca-root .tree-pill.is-left { transform: translate(-100%, -50%); }
-#ca-root .tree-pill.is-dim { border-style: dashed; }
-#ca-root .tree-pill.is-dim .n { color: var(--ink3); }
-#ca-root .tree-pill.is-skills { left: 50%; top: 12.5%; transform: translate(-50%, -50%); align-items: center; }
-#ca-root .tree-pill .dot { width: 7px; height: 7px; border-radius: var(--radius-pill); background: var(--green); }
-#ca-root .tree-soil {
-  position: absolute; left: 50%; bottom: 10px; transform: translateX(-50%);
-  text-align: center; font-size: var(--font-size-1); color: var(--ink2); pointer-events: none; z-index: var(--z-raised);
-}
-#ca-root .tree-soil .sub { color: var(--ink3); }
-#ca-root .tree-stage.is-error { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; }
-
-#ca-root .legend-hint { color: var(--ink2); }.ca-more-wrap { margin-top: 12px; border-top: 1px dashed var(--ca-line); padding-top: 10px; }
 .ca-ontology-mount { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; }
 
+/* ── 认知树（原型 v7 移植）────────────────────────────────────
+   几何全在 views.js 的 treeFigure 里（按容器实测像素画），这里只给颜色/
+   字重/描边。渐变 stop 也用类选，颜色仍走 tokens。 */
+#ca-root .trunk-hi { stop-color: var(--color-ca-trunk-hi); }
+#ca-root .trunk-mid { stop-color: var(--color-ca-trunk); }
+#ca-root .trunk-lo { stop-color: var(--color-ca-trunk-lo); }
+#ca-root .branch-hi { stop-color: var(--color-ca-branch-hi); }
+#ca-root .branch-lo { stop-color: var(--color-ca-branch-lo); }
+#ca-root .leaf-hi { stop-color: var(--color-ca-leaf-hi); }
+#ca-root .leaf-lo { stop-color: var(--color-ca-leaf-lo); }
+#ca-root .crown-1 { stop-color: var(--color-ca-crown-1); }
+#ca-root .crown-2 { stop-color: var(--color-ca-crown-2); }
+#ca-root .crown-3 { stop-color: var(--color-ca-crown-3); }
+#ca-root .orb-1 { stop-color: var(--color-ca-orb-1); }
+#ca-root .orb-2 { stop-color: var(--color-ca-orb-2); }
+#ca-root .orb-3 { stop-color: var(--color-ca-orb-3); }
+#ca-root .trunk-ridge-light { fill: none; stroke: var(--color-white-55); stroke-linecap: round; }
+#ca-root .trunk-ridge-dark { fill: none; stroke: var(--color-ca-trunk-lo); stroke-linecap: round; opacity: .3; }
+#ca-root .trunk-name { font-size: var(--font-size-5); font-weight: 800; fill: var(--color-white); letter-spacing: 0; }
+#ca-root .branch-ridge { fill: none; stroke: var(--color-white-55); stroke-linecap: round; }
+#ca-root .leaf-stem { fill: none; stroke: var(--green-line); stroke-linecap: round; }
+#ca-root .leaf-blade { stroke: var(--green-line); stroke-width: 1; }
+#ca-root .leaf-vein { fill: none; stroke: var(--green); stroke-linecap: round; opacity: .55; }
+#ca-root .leaf-pill { fill: var(--color-white-82); stroke: var(--green-l2); }
+#ca-root .leaf-pill-text { font-size: var(--font-size-1); font-weight: 650; fill: var(--ink); }
+#ca-root .branch-plate { fill: var(--color-white-82); stroke: var(--green-l2); }
+#ca-root .branch-plate-name { font-size: var(--font-size-caption); font-weight: 800; fill: var(--green-t); }
+#ca-root .branch-plate-sub { font-size: var(--font-size-1); fill: var(--ink2); }
+#ca-root .root-hairs { stroke: var(--trunk); fill: none; stroke-linecap: round; opacity: .45; }
+#ca-root .root-collar { fill: var(--trunk); opacity: .35; }
+#ca-root .soil-band { fill: var(--soil); }
+#ca-root .soil-title { font-size: var(--font-size-2); font-weight: 600; fill: var(--ink2); }
+#ca-root .soil-sub { font-size: var(--font-size-1); fill: var(--ink2); }
+#ca-root .crown-sub { font-size: var(--font-size-1); fill: var(--green-t); opacity: .72; }
+#ca-root .crown-dot { fill: var(--green); }
+#ca-root .crown-sheen { fill: var(--color-white); opacity: .35; }
+#ca-root .spot-kstar { fill: var(--blue); stroke: var(--color-white); stroke-width: 1.4; }
+#ca-root .spot-label { font-size: var(--font-size-1); font-weight: 600; fill: var(--ink); paint-order: stroke; stroke: var(--color-white); stroke-width: 3; pointer-events: none; }
+#ca-root .spot.sel .core { stroke: var(--green-d); stroke-width: 3; }.ca-more-wrap { margin-top: 12px; border-top: 1px dashed var(--ca-line); padding-top: 10px; }
 .ca-more-toggle {
   border: 0; background: none; padding: 3px 0; cursor: pointer;
   color: var(--ca-ink2); font: inherit; font-size: var(--font-size-3);
@@ -183,32 +138,14 @@
 .ca-more-toggle::after { content: ' ▾'; font-size: var(--font-size-1); }
 .ca-more-toggle.is-open::after { content: ' ▴'; }
 .ca-more-toggle:hover { color: var(--ca-ink); }
-.ca-more { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; }
 /* display:flex 会盖过 UA 的 [hidden]{display:none}（ID 级特异性）——不补这条，
    「更多操作」的危险操作面板默认就全展开。 */
-.ca-more[hidden] { display: none; }
-.ca-more-row { display: flex; align-items: center; gap: 12px; padding: 8px 10px; border: 1px solid var(--ca-line); border-radius: 8px; background: var(--color-ca-paper); }
-.ca-more-copy { flex: 1 1 auto; min-width: 0; }
-.ca-more-copy strong { display: block; font-size: var(--font-size-3); font-weight: 600; }
-.ca-more-copy span { display: block; font-size: var(--font-size-2); color: var(--ca-ink2); margin-top: 1px; }
 /
 .ca-more-toggle.is-pending { opacity: .55; pointer-events: none; }
 @keyframes ca-spin { to { transform: rotate(360deg); } }
 .ca-candidate.is-broken { border-color: var(--color-ca-amber-line); }
 
 /* ── 证明 ─────────────────────────────────────────────────── */
-.ca-proof-list { margin-top: 6px; }
-.ca-proof-row { border-top: 1px solid var(--ca-line); }
-.ca-proof-row:first-child { border-top: 0; }
-.ca-proof-event {
-  display: flex; align-items: flex-start; gap: 10px; width: 100%; text-align: left;
-  background: none; border: 0; padding: 11px 2px; cursor: pointer; font: inherit; color: inherit;
-}
-.ca-proof-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ca-green); margin-top: 6px; flex: 0 0 auto; }
-.ca-proof-body { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-.ca-proof-body strong { font-size: 13px; }
-.ca-rating { padding: 0 2px 14px 18px; }
-.ca-rating strong { font-size: var(--font-size-3); }
 
 /* ── 设置与管理 ───────────────────────────────────────────── */
 .ca-subnav { display: flex; gap: 8px; margin-bottom: 16px; flex-wrap: wrap; }
@@ -221,13 +158,6 @@
 
 /* 个人本体独立界面：点树干进入后本体独占内容区、撑满高度；
    !hidden 条件避免与既有 [hidden]{display:none} 规则打架。 */
-#panel-recall .recall-personal-ontology-section.is-standalone:not([hidden]) {
-  display: flex; flex-direction: column; flex: 1 1 auto;
-  min-height: 0; margin-bottom: 0;
-}
-#panel-recall .recall-personal-ontology-section.is-standalone .recall-personal-ontology-frame {
-  height: auto; flex: 1 1 auto; max-height: none; min-height: 0;
-}
 
 /* #ca-root 的 ID 级 display:flex 会盖过 UA 的 [hidden]{display:none}——
    独立界面模式收起认知树主体时必须显式把 hidden 落成真隐藏。 */
@@ -237,17 +167,6 @@
        .onto-page/.onto-sidebar/.onto-main 的视觉。
        本体 section 是 index.html 的常驻节点（往返两块面板都用它），所以这里
        只加 #ca-root 作用域的样式，不动它的标记与 id。────────────── */
-#ca-root .personal-onto-layout {
-  display: flex; align-items: stretch; flex: 1 1 auto; min-height: 0; height: 100%;
-  background: linear-gradient(180deg, var(--color-ca-stage-top), var(--paper) 58%, var(--color-ca-stage-bottom));
-}
-#ca-root .personal-onto-sidebar {
-  width: clamp(220px, 16vw, 268px); flex: 0 0 clamp(220px, 16vw, 268px); border-right: 1px solid var(--line); background: var(--color-white);
-  padding: 16px 14px 24px; overflow: auto;
-}
-#ca-root .personal-onto-sidebar-header { display: flex; flex-direction: column; gap: 8px; align-items: stretch; text-align: left; }
-#ca-root .personal-onto-sidebar-title { font-size: var(--font-size-5); font-weight: 700; letter-spacing: -0.2px; margin-top: 4px; text-align: left; }
-#ca-root .personal-onto-sidebar-actions { display: flex; flex-direction: column; gap: 7px; }
 #ca-root .personal-onto-nav { display: flex; flex-direction: column; gap: 7px; margin-top: 14px; }
 #ca-root .personal-onto-nav-section { display: flex; flex-direction: column; gap: 7px; }
 #ca-root .personal-onto-nav-row {
@@ -268,7 +187,6 @@
 #ca-root .personal-onto-nav-row.is-active:active { background: var(--color-brand-soft); color: var(--color-ink); }
 #ca-root .personal-onto-group-io { display: flex; flex-direction: column; gap: 7px; margin-top: 8px; padding-top: 12px; border-top: 1px solid var(--line); }
 #ca-root .personal-onto-group-io-btn { width: 100%; }
-#ca-root .personal-onto-main { flex: 1; min-width: 0; display: flex; flex-direction: column; overflow: hidden; }
 #ca-root .personal-onto-main-header {
   flex-shrink: 0; padding: 18px 24px 14px; border-bottom: 1px solid var(--line); background: var(--color-white-92);
 }
@@ -324,20 +242,11 @@
   font-size: var(--font-size-2); padding: 3.5px 13px; font-weight: 500;
 }
 #ca-root .personal-onto-filter-row { display: flex; gap: 7px; flex-wrap: wrap; margin-bottom: 12px; }
-.ca-setcard .ca-subnav { margin-bottom: 8px; }
 
 /* 夜间自动沉淀条状卡：左说明 / 中时间 / 右开关。 */
 .ca-setting-row { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; padding: 14px 16px; }
 .ca-setting-copy { flex: 1 1 240px; min-width: 0; }
-.ca-setting-time { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 8px; color: var(--ca-ink2); font-size: var(--font-size-2); }
-.ca-setting-time > span { white-space: nowrap; }
-.ca-setting-time input[type="time"] {
-  border: 1px solid var(--ca-line); border-radius: 8px; padding: 5px 8px;
-  background: var(--ca-card); color: var(--ca-ink); font-family: inherit; font-size: var(--font-size-3);
-}
 /* 版本展开详情块：嵌在版本链里，比列表行缩进一层。 */
-.ca-version-detail { margin: 2px 0 8px; }
-.ca-chip { transition: background-color .15s ease, color .15s ease; }
 
 /* 静默刷新指示条：同页 reload（操作后/4s 轮询）期间顶部 2px 进度流动，
    首载不走这里（首载有骨架）。 */
@@ -393,7 +302,6 @@
 /* 整理详情：整合卡——状态 chip + 元信息流 +
    动作按钮收进一行卡头，腾出的空间让待确认表单成为主体。 */
 .ca-capture-head { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
-.ca-capture-head > .ca-chip { flex: 0 0 auto; }
 .ca-pending-embed { margin-top: 12px; }
 .ca-pending-block + .ca-pending-block { border-top: 1px dashed var(--ca-line); margin-top: 14px; padding-top: 14px; }
 
@@ -420,11 +328,8 @@
    两档断点：
    980px —— 中等窗口：统计栅格 3→2 列、hero 统计换行；
    720px —— 窄窗口：kv 单列、工具栏纵向堆叠、行内按钮组换行、抽屉卡收紧。 */
-@media (max-width: 980px) {
-}
 @media (max-width: 720px) {
   .ca-capture-head { align-items: flex-start; }
-  .ca-setcard { padding: 12px 13px; }
   .ca-card { padding: 13px 14px; }
 }
 
@@ -433,8 +338,6 @@
 
 .ca-skel-row,
 .ca-app.is-refreshing::before { animation: none; }
-
-.ca-chip { transition: none; }
 }
 
 /* ── 认知资产面板 · 新增功能样式 ── */
@@ -443,14 +346,10 @@
 }
 
 /* 资产详情标题（h1 语义层级） */
-.ca-app .ca-asset-detail h1 {
-  font-size: var(--font-size-title);
-  font-weight: 700;
-  margin: 0;
-}
 
 /* 页面布局：通用类名限定在 #ca-root 内，视觉值复用 tokens.css。
- * 应用外壳和弹窗由共享组件承担，页面高度沿容器的 flex 链撑满。 */
+ * 应用外壳和弹窗由共享组件承担，页面高度沿容器的 flex 链撑满。
+ * 弹层与提示 按 DOM 顺序叠放，不另设局部层级。 */
 
 #ca-root {
   /* 原型 :root 变量别名：搬运过来的规则保持原样可读，换色只改这一处。 */
@@ -487,7 +386,7 @@
 }
 
 /* 原型 `*{margin:0;padding:0}` 的等价物：只清 margin（h1/p/按钮的 UA 外边距）。
-   padding 不能清——本文件还并存旧段的裸类名规则（.cap-row/.ca-chip/…），
+   padding 不能清——本文件还并存旧段的裸类名规则，
    它们特异性低于这条重置，padding 被清零后整页组件全变「贴边」。移植段组件均自带 padding，不依赖重置。 */
 #ca-root .wrap *,
 #ca-root .tree-stage *,
@@ -552,7 +451,6 @@
 #ca-root .hero .sub { font-size: var(--font-size-caption); color: var(--ink2); margin-top: 3px; }
 /* 新壳页头已给出当前页签标题：三个主工作页的 hero 只保留导语，避免重复；
    子页（经验目录等）的 hero 标题仍保留。 */
-#ca-root #ca-scroll.ca-layout-overview .ca-library-page > .hero > h1,
 #ca-root #ca-scroll.ca-layout-activity .ca-activity-page > .hero > h1,
 #ca-root #ca-scroll.ca-layout-settings .ca-settings-page > .hero > h1 { display: none; }
 #ca-root .stats { display: flex; gap: 10px; margin-top: 14px; }
@@ -621,7 +519,6 @@
 #ca-root .actions-right { margin-left: auto; display: flex; gap: 8px; }
 #ca-root .content-text { font-size: var(--font-size-3); color: var(--ink2); line-height: 1.7; white-space: pre-wrap; word-break: break-word; }
 /* 迁移条目全文折叠三行：悬浮 title 看全文。 */
-#ca-root .ca-mig-text { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; white-space: normal; cursor: default; }
 #ca-root .field { display: grid; grid-template-columns: 92px minmax(0, 1fr); gap: 12px; align-items: start; margin-bottom: 11px; }
 #ca-root .field > span { color: var(--ink2); font-size: var(--font-size-3); text-align: right; padding-top: 8px; }
 #ca-root .meta-row { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 14px; min-width: 0; }
@@ -644,7 +541,6 @@
 /* 待处理提醒行（来源异常 / 整理失败 / 治理待办）：一条卡 + 右侧处理入口。
    正文使用正常文字色；颜色只留给短状态章。标题=问题是什么，detail=补充，
    组级 hint/effect=为什么需要你、做了会怎样。 */
-#ca-root .notice-stack { margin-bottom: 16px; }
 #ca-root .notice-row {
   display: flex; align-items: center; gap: 10px; background: var(--color-white);
   border: 1px solid var(--line); border-radius: var(--rm); box-shadow: var(--s1);
@@ -652,7 +548,6 @@
 }
 #ca-root .notice-copy { flex: 1; min-width: 0; }
 #ca-root .notice-title { font-size: var(--font-size-3); color: var(--ink); font-weight: 600; }
-#ca-root .notice-detail { font-size: var(--font-size-2); color: var(--ink2); margin-top: 2px; }
 #ca-root .notice-row .sp { flex: 1; }
 /* 内联表单行（补边界 / 定级）：字段换行排在问题下方，标签走既有 .field 网格。 */
 #ca-root .inbox-governance-form { flex-wrap: wrap; align-items: flex-start; }
@@ -662,16 +557,11 @@
 #ca-root .inbox-effect-note { margin: 0; }
 #ca-root .inbox-batch-names { margin: 0; }
 #ca-root .inbox-batch-names .dbody ul { margin: 6px 0; padding-left: 18px; max-height: 160px; overflow-y: auto; }
-#ca-root .sect-note { margin: -4px 0 10px; }
 #ca-root .hero-row { display: flex; align-items: flex-start; gap: 12px; }
 #ca-root .hero-row .hero-main { flex: 1; min-width: 0; }
 #ca-root .toolbar { display: flex; align-items: center; gap: 8px; margin-bottom: 14px; }
-#ca-root .toolbar-right { margin-left: auto; display: flex; gap: 8px; }
-#ca-root .toolbar-note { margin: -10px 0 12px; }
 #ca-root .pillbox .chips { display: flex; gap: 7px; flex-wrap: wrap; }
-#ca-root .list-more { text-align: center; margin: 10px 0; }
 #ca-root .footnote { margin-top: 14px; }
-#ca-root .cap-row .tt.is-link { cursor: pointer; }
 #ca-root .warn + .toolbar { margin-top: 12px; }
 #ca-root .fold { margin-top: 14px; }
 #ca-root .fold summary .n { margin-left: 6px; font-size: var(--font-size-1); color: var(--ink2); font-weight: 500; }
@@ -686,7 +576,6 @@
 #ca-root .sect { font-size: var(--font-size-3); font-weight: 700; margin: 20px 0 9px; display: flex; align-items: center; gap: 9px; }
 #ca-root .sect-t { font-size: var(--font-size-4); font-weight: 700; }
 #ca-root .sect .n { font-size: var(--font-size-1); color: var(--ink2); font-weight: 500; }
-#ca-root .list-caption { margin: -6px 0 12px; }
 
 #ca-root .sect .sp { flex: 1; height: 1px; background: var(--line); }
 #ca-root .note { font-size: var(--font-size-2); color: var(--ink2); line-height: 1.55; }
@@ -700,70 +589,57 @@
 #ca-root .empt .s { font-size: var(--font-size-2); margin-top: 2px; }
 
 /* ── 认知树（整页）────────────────────────────────────────────
-   .tree-stage 撑满内容区；插画与页面同底色，两侧浮标是导航。 */
+   .tree-stage 在原型里是 calc(100vh - 46px)：嵌进面板后改为撑满内容区。 */
 #ca-root .tree-stage {
-  flex: 1 1 auto; min-height: 0; position: relative; overflow: hidden; background: var(--paper);
+  flex: 1 1 auto; min-height: 0; position: relative; overflow: hidden;
+  background: linear-gradient(180deg, var(--color-ca-stage-top) 0%, var(--paper) 55%, var(--color-ca-stage-bottom) 100%);
 }
-#ca-root .fl-top {
-  position: absolute; top: 14px; left: 18px; right: 18px; display: flex; align-items: center; gap: 9px; pointer-events: none; z-index: var(--z-raised);
-}
-#ca-root .fl-top > * { pointer-events: auto; }
+#ca-root .tree-stage svg { width: 100%; height: 100%; display: block; }
+#ca-root .spot { cursor: pointer; }
+#ca-root .spot .halo { transition: all 200ms var(--E); transform-origin: center; transform-box: fill-box; }
+#ca-root .spot:hover .halo { opacity: 0.55; transform: scale(1.35); }
+#ca-root .spot text { pointer-events: none; }
+#ca-root .tree-stage .leaf rect,
+#ca-root .tree-stage .leaf text { pointer-events: none; }
 #ca-root .ft {
   display: flex; align-items: center; gap: 7px; background: var(--color-white-92); border: 1px solid var(--line);
   color: var(--ink2); border-radius: var(--radius-pill); font-size: var(--font-size-caption);
-  padding: 6px 14px;
+  padding: 6px 14px; backdrop-filter: blur(6px);
 }
-#ca-root .ft-title { font-size: var(--font-size-ui-sm); font-weight: 700; color: var(--ink); }
-#ca-root .fl-bottom {
-  position: absolute; bottom: 15px; left: 18px; right: 18px; display: flex; align-items: flex-end; gap: 10px; pointer-events: none; z-index: var(--z-raised);
-}
-#ca-root .fl-bottom > * { pointer-events: auto; }
 #ca-root .legend {
   display: flex; gap: 13px; align-items: center; background: var(--color-white-92); border: 1px solid var(--line);
   border-radius: var(--radius-pill); padding: 7px 16px; font-size: var(--font-size-2); color: var(--ink2);
-  flex-wrap: wrap;
+  backdrop-filter: blur(6px); flex-wrap: wrap;
 }
 #ca-root .legend .k { display: flex; align-items: center; gap: 5px; }
 #ca-root .legend .dt { width: 8px; height: 8px; border-radius: var(--radius-pill); }
-#ca-root .tree-stage.is-loading .tree-art,
-#ca-root .tree-stage.is-loading .tree-pills,
-#ca-root .tree-stage.is-loading .tree-soil,
-#ca-root .tree-stage.is-loading .fl-top,
-#ca-root .tree-stage.is-loading .fl-bottom { visibility: hidden; }
+#ca-root .todo {
+  margin-left: auto; background: var(--color-white); border: 1px solid var(--amber-line); border-radius: var(--rl);
+  padding: 10px 15px; width: 264px; box-shadow: var(--s2); cursor: pointer; transition: all 150ms;
+}
+#ca-root .todo:hover { transform: translateY(-2px); box-shadow: var(--s3); }
+#ca-root .todo .tt { font-size: var(--font-size-2); color: var(--amber-t); font-weight: 700; display: flex; align-items: center; gap: 7px; }
+#ca-root .todo .tt .n { background: var(--amber-dot); color: var(--color-white); border-radius: var(--radius-pill); padding: 0 7px; font-size: var(--font-size-1); line-height: 16px; }
+#ca-root .todo .td { font-size: var(--font-size-caption); color: var(--ink2); margin-top: 4px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#ca-root .tree-stage.is-loading svg { visibility: hidden; }
 
-/* ── 运行总控台 · 现状摘要 ───────────────────────────────── */
-#ca-root .ov-summary { display: flex; flex-direction: column; gap: 12px; margin-bottom: 14px; }
-#ca-root .ov-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
-#ca-root .ov-stat {
-  display: flex; flex-direction: column; gap: 1px; background: var(--color-white);
-  border: 1px solid var(--line); border-radius: var(--rm); padding: 13px 16px 11px;
-  cursor: pointer; transition: border-color 150ms var(--E), box-shadow 150ms var(--E);
+/* 抽屉（树页右侧详情）：原型用 transform 移入移出，常驻 DOM */
+#ca-root .drawer {
+  position: absolute; top: 0; right: 0; bottom: 0; width: 470px; max-width: 92vw; background: var(--color-white);
+  border-left: 1px solid var(--line); box-shadow: -14px 0 40px var(--color-scrim); transform: translateX(103%);
+  transition: transform 260ms var(--E); display: flex; flex-direction: column;
 }
-#ca-root .ov-stat:hover { border-color: var(--color-ca-line-strong); box-shadow: var(--s2); }
-#ca-root .ov-stat b { font-size: var(--font-size-heading); line-height: 1.15; font-weight: 800; color: var(--color-ink); font-variant-numeric: tabular-nums; }
-#ca-root .ov-stat .lb { font-size: var(--font-size-2); font-weight: 650; color: var(--ink2); }
-#ca-root .ov-stat .sb { font-size: var(--font-size-1); color: var(--color-muted); }
-#ca-root .ov-panel { background: var(--color-white); border: 1px solid var(--line); border-radius: var(--rm); padding: 4px 16px 10px; box-shadow: var(--s1); }
-#ca-root .ov-row { display: flex; align-items: center; gap: 9px; padding: 9px 2px; border-top: 1px solid var(--color-line-subtle); cursor: pointer; border-radius: 6px; transition: background 120ms var(--E); }
-#ca-root .ov-row:hover { background: var(--color-overlay-hover); }
-#ca-root .ov-row:first-child { border-top: 0; }
-#ca-root .ov-name { flex: 1 1 auto; min-width: 0; font-size: var(--font-size-3); font-weight: 600; color: var(--color-ink); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-#ca-root .ov-time { flex: 0 0 auto; font-size: var(--font-size-1); color: var(--color-faint); font-variant-numeric: tabular-nums; }
-#ca-root .ov-feed-panel { min-width: 0; }
-#ca-root .ov-line { cursor: pointer; }
-#ca-root .ov-feed { display: flex; flex-direction: column; }
-#ca-root .ov-empty { padding: 8px 0 6px; }
-@media (max-width: 1100px) {
-  #ca-root .ov-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+#ca-root .drawer.open { transform: none; }
+#ca-root .tip {
+  /* absolute：相对 .tree-stage 定位（app.js 按画布坐标计算）。不能用 fixed——
+     .ca-scroll 的 contain:paint 会把 fixed 包含块变成滚动容器，坐标整体漂移。样式刻意低调：小字、灰底。 */
+  position: absolute; background: var(--color-ca-ink-2); color: var(--color-white); font-size: var(--font-size-1);
+  border-radius: var(--radius-2); padding: 4px 9px; pointer-events: none; opacity: 0;
+  transition: opacity var(--duration-control); max-width: 220px; line-height: 1.4;
 }
+#ca-root .tip.show { opacity: 1; }
 
 /* ── 我的认知 ─────────────────────────────────────────────── */
-#ca-root .fam-hd { display: flex; align-items: center; gap: 9px; margin: 17px 2px 8px; }
-#ca-root .fam-hd .nm { font-size: var(--font-size-caption); font-weight: 700; color: var(--ink2); }
-#ca-root .fam-hd .n { font-size: var(--font-size-1); color: var(--ink2); }
-#ca-root .fam-hd .rnm { border: none; background: none; color: var(--green-t); font-size: var(--font-size-2); padding: 0; height: auto; font-weight: 400; }
-#ca-root .fam-hd .rnm:hover { text-decoration: underline; }
-#ca-root .fam-hd .sp { flex: 1; height: 1px; background: var(--line); }
 #ca-root .row {
   display: flex; align-items: center; gap: 12px; background: var(--color-white); border: 1px solid var(--line);
   border-radius: var(--rm); padding: 11.5px 15px; margin-bottom: 7px; box-shadow: var(--s1);
@@ -850,32 +726,15 @@
 #ca-root .litxt:focus { border-color: var(--green-line); }
 #ca-root .evrow { display: flex; align-items: center; gap: 8px; font-size: var(--font-size-2); color: var(--ink2); padding: 5px 0; border-bottom: 1px solid var(--hair); }
 #ca-root .evrow:last-child { border: none; }
-#ca-root .proc-row { display: flex; gap: 10px; font-size: var(--font-size-caption); padding: 6px 2px; border-bottom: 1px solid var(--hair); align-items: baseline; }
-#ca-root .proc-row:last-child { border: none; }
-#ca-root .proc-row .when { color: var(--ink2); font-size: var(--font-size-1); width: 56px; flex-shrink: 0; }
 
 /* ── 整理 ─────────────────────────────────────────────────── */
-#ca-root .cap-row { display: flex; align-items: center; gap: 12px; background: var(--color-white); border: 1px solid var(--line); border-radius: var(--rm); padding: 12px 15px; margin-bottom: 7px; box-shadow: var(--s1); }
 /* 整行可点：系统活动条目整行即详情入口。 */
-#ca-root .cap-row.is-clickable { cursor: pointer; transition: border-color 130ms, box-shadow 130ms; }
-#ca-root .cap-row.is-clickable:hover { border-color: var(--color-ca-line-strong); box-shadow: var(--s2); }
-#ca-root .cap-row .tw { flex: 1; min-width: 0; }
-#ca-root .cap-row .tt { font-size: var(--font-size-ui-sm); font-weight: 600; cursor: pointer; }
-#ca-root .cap-row .tt:hover { color: var(--green-t); }
-#ca-root .cap-row .mm { font-size: var(--font-size-2); color: var(--ink2); margin-top: 2px; display: flex; gap: 9px; flex-wrap: wrap; }
-#ca-root .cap-row .sd { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
 #ca-root .steps { display: flex; gap: 4px; margin-top: 9px; }
 #ca-root .step { flex: 1; height: 5px; border-radius: var(--radius-pill); background: var(--line); }
 #ca-root .step.done { background: var(--green); }
 #ca-root .step.cur { background: var(--amber-dot); }
 
 /* 排序依据小节（资产详情·使用记录区）与权重卡（沉淀设置页）。 */
-#ca-root .ca-rank-rows { display: grid; gap: 4px; margin-bottom: 7px; }
-#ca-root .ca-rank-row { display: flex; align-items: baseline; gap: 10px; font-size: var(--font-size-2); }
-#ca-root .ca-rank-name { flex: 1; color: var(--ink2); }
-#ca-root .ca-rank-raw, #ca-root .ca-rank-contrib { font-variant-numeric: tabular-nums; }
-#ca-root .ca-rank-weight { color: var(--ink2); }
-#ca-root .ca-rank-warn { color: var(--ca-amber-ink); font-weight: 600; }
 /* 权重表单：固定两列——auto-fit 在宽卡下会把四个字段
    拉成一排且末格留白，窄卡下又参差换行，会导致空白或错位。 */
 #ca-root .ca-rank-w-form { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 10px; }
@@ -890,6 +749,7 @@
   #ca-root .onto-main-body { overflow: visible; }
   #ca-root .onto-nav { display: grid; grid-template-columns: repeat(3, 1fr); }
   #ca-root .onto-nav button { flex-direction: column; text-align: center; gap: 3px; }
+  #ca-root .drawer { width: 420px; }
   #ca-root .wrap { padding: 16px 14px 72px; }
 }
 @media (max-width: 800px) {
@@ -940,24 +800,7 @@
 /* ── 整理报告详情────────────────
  * 条目卡片化 + 资产链接走主题绿（原裸 <a> 浏览器蓝下划线）+ 改前/改后
  * 分段小标签（原 before → after 拼一行读不出分段）。 */
-#ca-root .ca-cleanup-item {
-  background: var(--color-white); border: 1px solid var(--line);
-  border-radius: var(--rm); padding: 12px 15px; margin-bottom: 8px;
-}
 /* 维护大卡：三行之间细分隔线。 */
-#ca-root .ca-maint-row { border-top: 1px solid var(--line); margin-top: 12px; padding-top: 12px; }
-#ca-root .ca-maint-note { margin-top: 8px; }
-#ca-root .ca-asset-link { color: var(--green-t); text-decoration: none; }
-#ca-root .ca-asset-link:hover { text-decoration: underline; }
-#ca-root .ca-diff { display: flex; align-items: baseline; gap: 8px; margin-top: 5px; }
-#ca-root .ca-diff:first-of-type { margin-top: 7px; }
-#ca-root .ca-diff-tag {
-  flex-shrink: 0; font-size: var(--font-size-2); line-height: 1;
-  padding: 3px 8px; border-radius: var(--radius-1); font-weight: 600;
-}
-#ca-root .ca-diff-tag.is-before { background: var(--color-ca-chip-bg); color: var(--color-ca-ink-2); }
-#ca-root .ca-diff-tag.is-after { background: var(--color-ca-green-bg); color: var(--green-t); }
-#ca-root .ca-diff-text { min-width: 0; }
 /* 候选卡底部行：来源（左）与动作按钮（右）同一行，
  * 整体上提贴近正文。来源过长省略号截断、悬浮看全文；无来源/无动作的卡
  * 退化为单侧行。 */
@@ -977,23 +820,16 @@
 #ca-root .cand .c1 .ca-card-warn-inline ~ .chev { margin-left: 0; }
 
 /* 导语可点数字：句中数字即锚点，chip-link 提供虚线下划线。 */
-#ca-root .ca-jump-num { font-weight: 700; }
 
 /* 去向提示：确认后回到本页的一条成功色横条。 */
-#ca-root .ca-promoted-note .notice-row { border: 1px solid var(--green-line); }
-#ca-root .ca-promoted-note .notice-title { color: var(--green-t); font-weight: 600; }
 
 /* 资产详情三段式：状态章行与「用过吗」汇总行。 */
-#ca-root .ca-detail-facts { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
 #ca-root .ca-fact { display: inline-flex; align-items: center; gap: 6px; }
 #ca-root .ca-used-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 4px; }
 
 /* 设置页尾回链：一句白话 + 去系统活动。 */
 #ca-root .ca-settings-foot { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 14px; }
 
-/* 时间流行标题截断：与 .row .tt 同款省略号——超长会话名
-   不再把 cap-row 撑成多行（.row .tt 早有，.cap-row .tt 漏了）。 */
-#ca-root .cap-row .tt { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 /* ── 认知资产主视图：页面级空间分配 ───────────────────────────────
    资产、待办、活动与设置是工作台视图，不受详情阅读栏 780px 上限约束。
@@ -1002,24 +838,12 @@
 #ca-root .ca-scroll.ca-layout-review > .wrap,
 #ca-root .ca-scroll.ca-layout-activity > .wrap,
 #ca-root .ca-scroll.ca-layout-settings > .wrap,
+#ca-root .ca-scroll.ca-layout-skill > .wrap,
 #ca-root .ca-scroll.ca-layout-detail > .wrap {
   width: 100%;
   max-width: none;
   margin: 0;
   padding: 24px clamp(20px, 2.5vw, 44px) 48px;
-}
-
-#ca-root .ca-scroll.ca-layout-skill > .wrap {
-  width: 100%;
-  max-width: none;
-  margin: 0;
-  padding: 0;
-}
-
-#ca-root .ca-skill-page {
-  width: 100%;
-  box-sizing: border-box;
-  padding: var(--cognition-page-top) var(--cognition-page-inline) var(--cognition-page-bottom);
 }
 
 /* 我的认知：目录行改成贯穿内容区的资料清单，保留类型筛选与行内信息。 */
@@ -1063,14 +887,9 @@
 }
 
 /* 关于我：保留画像侧栏与内容双栏，在大窗下增加主内容宽度和分组密度。 */
-#ca-root .ca-scroll.ca-layout-ontology #ca-ontology-mount,
-#ca-root .ca-layout-ontology .personal-onto-layout {
+#ca-root .ca-scroll.ca-layout-ontology #ca-ontology-mount {
   width: 100%;
   min-width: 0;
-}
-#ca-root .ca-layout-ontology .personal-onto-sidebar {
-  width: clamp(220px, 16vw, 268px);
-  flex: 0 0 clamp(220px, 16vw, 268px);
 }
 #ca-root .ca-layout-ontology .personal-onto-main-body {
   padding: 20px clamp(20px, 2.2vw, 36px) 32px;
@@ -1097,8 +916,7 @@
 #ca-root .ca-layout-review #ca-review-evidence > .sect {
   margin-top: 24px;
 }
-#ca-root .ca-layout-review #ca-review-decide .notice-row,
-#ca-root .ca-layout-review .fold-attention .notice-row {
+#ca-root .ca-layout-review #ca-review-decide .notice-row {
   margin: 0;
   padding: 14px 16px;
   border-right: 0;
@@ -1107,31 +925,11 @@
   box-shadow: none;
   background: transparent;
 }
-#ca-root .ca-layout-review #ca-review-decide .notice-row + .notice-row,
-#ca-root .ca-layout-review .fold-attention .notice-row + .notice-row { border-top: 0; }
+#ca-root .ca-layout-review #ca-review-decide .notice-row + .notice-row { border-top: 0; }
 
 /* 系统活动：把重复的小卡片收敛成横向事件行，长会话标题可自然换行。 */
-#ca-root .ca-layout-activity .cap-row {
-  min-width: 0;
-  margin: 0;
-  padding: 14px 16px;
-  border-right: 0;
-  border-left: 0;
-  border-radius: 0;
-  box-shadow: none;
-  background: transparent;
-}
-#ca-root .ca-layout-activity .cap-row .tt {
-  white-space: normal;
-  overflow: visible;
-  text-overflow: clip;
-  overflow-wrap: anywhere;
-}
-#ca-root .ca-layout-activity .cap-row .sd { flex-wrap: wrap; justify-content: flex-end; }
-#ca-root .ca-layout-activity .cap-row + .cap-row { border-top: 0; }
 
 /* 整理设置：配置项按全宽设置行呈现，避免窄卡中长说明和开关争空间。 */
-#ca-root .ca-layout-settings > .wrap > .card.ca-setcard,
 #ca-root .ca-layout-settings > .wrap > .card.ca-setting-row {
   min-width: 0;
   margin: 0;
@@ -1167,23 +965,7 @@
     padding: 16px 14px 32px;
   }
   #ca-root .ca-layout-overview #ca-asset-list > .row { padding: 12px 8px; }
-  #ca-root .ca-layout-activity .cap-row { align-items: flex-start; padding: 12px 8px; }
-  #ca-root .ca-layout-activity .cap-row .sd { justify-content: flex-start; }
-  #ca-root .ca-layout-settings > .wrap > .card.ca-setcard,
   #ca-root .ca-layout-settings > .wrap > .card.ca-setting-row { padding: 14px 2px; }
-  #ca-root .ca-layout-ontology .personal-onto-layout {
-    height: 100%;
-    min-height: 0;
-    flex-direction: column;
-  }
-  #ca-root .ca-layout-ontology .personal-onto-sidebar {
-    width: auto;
-    max-height: 210px;
-    flex: 0 0 210px;
-    border-right: 0;
-    border-bottom: 1px solid var(--ca-line);
-  }
-  #ca-root .ca-layout-ontology .personal-onto-main { min-height: 0; }
   #ca-root .ca-layout-ontology .personal-onto-main-body { padding: 16px 14px 28px; }
 }
 
@@ -1440,29 +1222,11 @@
 #ca-root .ca-detail-head .rowline { align-items: flex-start; }
 #ca-root .ca-detail-head .rowline > div:first-child { flex: 1 1 auto; min-width: 0; }
 #ca-root .ca-detail-head .rowline .right { flex: 0 0 auto; }
-#ca-root .ca-detail-head .ca-detail-facts { margin-top: 10px; }
-#ca-root .ca-detail-grid {
-  display: grid; grid-template-columns: minmax(0, 1fr) minmax(300px, 360px);
-  gap: 16px; align-items: start;
-}
-#ca-root .ca-detail-main,
-#ca-root .ca-detail-side { min-width: 0; display: flex; flex-direction: column; gap: 14px; }
 /* 主栏长文与编辑表单限宽保可读；卡片本身仍占满主栏。 */
-#ca-root .ca-detail-main .content-text,
-#ca-root .ca-detail-main .ca-asset-edit { max-width: var(--layout-resource-detail-width, 880px); }
 /* 侧栏卡内分区不再叠加卡片外距（卡片 padding 已提供呼吸感）。 */
-#ca-root .ca-detail-side .card > .sect-block:first-child,
-#ca-root .ca-detail-side .card > .ca-deposit:first-child { margin-top: 0; }
-#ca-root .ca-detail-side .card > .sect-block:first-child .sect,
-#ca-root .ca-detail-side .card > .ca-deposit:first-child .sect { margin-top: 0; }
 /* 危险操作区入侧栏卡：说明独占一行，按钮掉到次行右端。 */
-#ca-root .ca-detail-side .ca-more-wrap { margin-top: 0; border-top: 0; padding-top: 0; }
-#ca-root .ca-detail-side .ca-more-row { flex-wrap: wrap; }
-#ca-root .ca-detail-side .ca-more-copy { flex: 1 1 100%; }
-#ca-root .ca-detail-side .ca-more-row .btn { margin-left: auto; }
 /* 整理详情：时间线正文限宽。结果/时间线并入主体卡内分节（与
    建议详情统一为单卡文档式，不再散板双栏）：节与节之间用分隔线区隔。 */
-#ca-root .ca-detail-main .ca-tl-main { max-width: var(--layout-resource-detail-width, 880px); }
 #ca-root .ca-capture-sections { margin-top: 4px; }
 #ca-root .ca-capture-sections > .ca-capture-sec {
   min-width: 0; margin-top: 16px; padding-top: 16px;
@@ -1473,106 +1237,31 @@
 #ca-root .ca-capture-foot { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 16px; margin-top: 16px; }
 #ca-root .ca-capture-foot .ca-steps-bar { flex: 1 1 auto; min-width: 0; margin: 0; }
 /* 整理报告：列表行扁平化成通栏资料行（同列表工作台的语言）。 */
-#ca-root .ca-layout-detail .ca-page > .sect-block .row.is-flat {
-  min-height: 54px; margin: 0; padding: 13px 4px;
-  border-right: 0; border-left: 0; border-radius: 0; box-shadow: none; background: transparent;
-}
-#ca-root .ca-layout-detail .ca-page > .sect-block .row.is-flat + .row.is-flat { border-top: 0; }
-@media (max-width: 1100px) {
-  #ca-root .ca-detail-grid { grid-template-columns: minmax(0, 1fr); }
-}
 
 /* 详情重构：来历独立卡与组内去重的 ×N 计数标记。 */
-#ca-root .ca-detail-origin { margin-top: 0; }
 #ca-root .evdup { font-weight: 600; opacity: 0.75; margin-left: 3px; }
 
 /* 正式认知资产详情：所有信息区按同一阅读宽度自上而下排列。 */
 #ca-root .ca-asset-page { width: 100%; max-width: 1040px; margin: 0 auto; }
-#ca-root .ca-asset-head { margin: 0 0 18px; }
-#ca-root .ca-asset-head .ca-detail-facts { margin: 0 0 10px; }
-#ca-root .ca-asset-version-label { color: var(--ink2); font-size: var(--font-size-caption); }
-#ca-root .ca-asset-title-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; }
-#ca-root .ca-asset-head .ca-asset-title-row h1 {
-  flex: 1 1 auto; min-width: 0; font-size: var(--font-size-heading); line-height: var(--line-height-title);
-}
-#ca-root .ca-asset-head-actions { flex: 0 0 auto; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-#ca-root .ca-asset-availability {
-  display: flex; align-items: center; justify-content: space-between; gap: 18px;
-  margin-top: 18px; padding: 12px 16px; border: 1px solid var(--green-line);
-  border-radius: var(--rm); background: var(--green-bg);
-}
-#ca-root .ca-asset-availability > div { min-width: 0; }
-#ca-root .ca-asset-availability strong { display: block; color: var(--ink); font-size: var(--font-size-4); }
-#ca-root .ca-asset-availability p { margin: 4px 0 0; color: var(--ink2); font-size: var(--font-size-caption); line-height: 1.55; }
-#ca-root .ca-asset-availability .ui-switch { flex: 0 0 auto; }
-#ca-root .ca-asset-stack { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
-#ca-root .ca-asset-stack > .card { padding: 20px 22px; }
-#ca-root .ca-asset-stack > .fold { margin: 0; }
-#ca-root .ca-asset-section-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
-#ca-root .ca-asset-section-head h2 { margin: 0; color: var(--ink); font-size: var(--font-size-4); font-weight: 700; line-height: 1.4; }
-#ca-root .ca-asset-section-head .note { margin-left: auto; text-align: right; }
-#ca-root .ca-asset-detail .ca-asset-body {
-  max-width: 880px; margin: 0; color: var(--ink); font-size: var(--font-size-body-lg);
-  line-height: 1.8; white-space: pre-wrap; overflow-wrap: anywhere;
-}
-#ca-root .ca-asset-detail .ca-stale-pin-warning { margin-bottom: 18px; }
-#ca-root .ca-stale-pin-detail { margin-top: 5px; }
-#ca-root .ca-stale-pin-detail > summary { width: fit-content; color: var(--green-t); font-weight: 600; cursor: pointer; }
-#ca-root .ca-stale-pin-detail > summary:focus-visible { outline: 2px solid var(--green-line); outline-offset: 3px; }
-#ca-root .ca-stale-pin-detail .note,
-#ca-root .ca-stale-pin-list { margin-top: 8px; }
-#ca-root .ca-asset-boundaries { max-width: 880px; margin-top: 24px; padding-top: 18px; border-top: 1px solid var(--line); }
-#ca-root .ca-asset-boundaries h3 { margin: 0 0 10px; color: var(--ink); font-size: var(--font-size-4); }
-#ca-root .ca-asset-boundary { display: grid; grid-template-columns: 82px minmax(0, 1fr); gap: 12px; padding: 5px 0; }
-#ca-root .ca-asset-boundary > span { color: var(--ink2); font-size: var(--font-size-caption); }
-#ca-root .ca-asset-boundary p { margin: 0; color: var(--ink); font-size: var(--font-size-3); line-height: 1.6; overflow-wrap: anywhere; }
-#ca-root .ca-detail-origin .evgroup { margin-top: 14px; }
-#ca-root .ca-asset-usage-facts { display: grid; gap: 0; }
-#ca-root .ca-asset-usage-fact { padding: 8px 0; border-top: 1px solid var(--line); }
-#ca-root .ca-asset-usage-fact strong { color: var(--ink); font-size: var(--font-size-4); line-height: 1.5; }
-#ca-root .ca-asset-usage > .note { margin: 10px 0 0; line-height: 1.55; }
-#ca-root .ca-asset-usage .ca-asset-usage-note { padding-top: 10px; border-top: 1px solid var(--line); }
-#ca-root .ca-asset-last-use { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
-#ca-root .ca-asset-usage .footnote { margin-top: 12px; }
-#ca-root .ca-asset-usage-feedback { margin-top: 6px; }
-#ca-root .ca-asset-manage-card .ca-detail-governance { margin: 0; border: 0; border-top: 1px solid var(--line); border-radius: 0; box-shadow: none; }
-#ca-root .ca-asset-manage-card .ca-detail-governance > summary { padding: 12px 0; }
-#ca-root .ca-asset-manage-card .ca-detail-governance > .dbody { padding: 4px 0 12px; }
-#ca-root .ca-asset-manage-card .ca-more-wrap { margin-top: 0; padding-top: 12px; border-top: 1px solid var(--line); }
-#ca-root .ca-asset-stack .proc-row { min-width: 0; align-items: flex-start; }
-#ca-root .ca-asset-stack .proc-row > span:last-child { min-width: 0; overflow-wrap: anywhere; white-space: normal; }
-#ca-root .ca-asset-stack .meta-item { white-space: normal; overflow-wrap: anywhere; }
-@media (max-width: 720px) {
-  #ca-root .ca-asset-title-row { flex-direction: column; gap: 12px; }
-  #ca-root .ca-asset-head-actions { width: 100%; }
-  #ca-root .ca-asset-availability { align-items: flex-start; }
-  #ca-root .ca-asset-stack > .card { padding: 17px 18px; }
-  #ca-root .ca-asset-boundary { grid-template-columns: minmax(0, 1fr); gap: 2px; }
-}
 
 /* ── 个人本体 v2：事实 / 规则 / 分组与模板 三页 ───────── */
 
-#ca-root .po2-view,
-.recall-personal-ontology-section .po2-view {
+#ca-root .po2-view {
   display: flex;
   flex-direction: column;
   gap: 14px;
 }
-#ca-root .po2-toolbar,
-.recall-personal-ontology-section .po2-toolbar {
+#ca-root .po2-toolbar {
   display: flex;
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
 }
-#ca-root .po2-toolbar-hint,
-.recall-personal-ontology-section .po2-toolbar-hint {
+#ca-root .po2-toolbar-hint {
   font-size: 12px;
 }
 #ca-root .po2-select,
-#ca-root .po2-input,
-.recall-personal-ontology-section .po2-select,
-.recall-personal-ontology-section .po2-input {
+#ca-root .po2-input {
   border: 1px solid var(--cognition-line);
   border-radius: 8px;
   background: var(--color-surface);
@@ -1580,14 +1269,12 @@
   padding: 5px 10px;
   font-size: 13px;
 }
-#ca-root .po2-search,
-.recall-personal-ontology-section .po2-search {
+#ca-root .po2-search {
   flex: 1;
   min-width: 160px;
   max-width: 320px;
 }
-#ca-root .po2-chips,
-.recall-personal-ontology-section .po2-chips {
+#ca-root .po2-chips {
   display: flex;
   gap: 6px;
   flex-wrap: wrap;
@@ -1595,43 +1282,35 @@
 }
 #ca-root .po2-candidates,
 #ca-root .po2-group,
-#ca-root .po2-group-card,
-.recall-personal-ontology-section .po2-candidates,
-.recall-personal-ontology-section .po2-group,
-.recall-personal-ontology-section .po2-group-card {
+#ca-root .po2-group-card {
   border: 1px solid var(--cognition-line-soft);
   border-radius: 12px;
   background: var(--color-surface);
   padding: 12px 14px;
 }
-#ca-root .po2-candidates,
-.recall-personal-ontology-section .po2-candidates {
+#ca-root .po2-candidates {
   border-style: dashed;
   border-color: var(--color-warning);
   background: var(--color-warning-soft);
 }
-#ca-root .po2-candidates-title,
-.recall-personal-ontology-section .po2-candidates-title {
+#ca-root .po2-candidates-title {
   font-weight: 600;
   margin-bottom: 8px;
 }
-#ca-root .po2-candidate,
-.recall-personal-ontology-section .po2-candidate {
+#ca-root .po2-candidate {
   display: flex;
   align-items: center;
   gap: 8px;
   padding: 6px 0;
 }
-#ca-root .po2-candidate-text,
-.recall-personal-ontology-section .po2-candidate-text {
+#ca-root .po2-candidate-text {
   flex: 1;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-#ca-root .po2-candidate-preview,
-.recall-personal-ontology-section .po2-candidate-preview {
+#ca-root .po2-candidate-preview {
   border: 1px solid var(--cognition-line-soft);
   border-radius: 8px;
   padding: 8px 10px;
@@ -1641,108 +1320,89 @@
   overflow: auto;
 }
 #ca-root .po2-group-head,
-#ca-root .po2-group-card-head,
-.recall-personal-ontology-section .po2-group-head,
-.recall-personal-ontology-section .po2-group-card-head {
+#ca-root .po2-group-card-head {
   display: flex;
   align-items: center;
   gap: 8px;
   margin-bottom: 8px;
 }
-#ca-root .po2-group-title,
-.recall-personal-ontology-section .po2-group-title {
+#ca-root .po2-group-title {
   font-weight: 600;
 }
-#ca-root .po2-group-actions,
-.recall-personal-ontology-section .po2-group-actions {
+#ca-root .po2-group-actions {
   margin-left: auto;
   display: flex;
   align-items: center;
   gap: 6px;
 }
-#ca-root .po2-section-title,
-.recall-personal-ontology-section .po2-section-title {
+#ca-root .po2-section-title {
   font-size: 12px;
   font-weight: 600;
   color: var(--cognition-ink-soft);
   margin: 10px 0 4px;
 }
-#ca-root .po2-field,
-.recall-personal-ontology-section .po2-field {
+#ca-root .po2-field {
   padding: 6px 0;
   border-top: 1px dashed var(--cognition-tint);
 }
-#ca-root .po2-field:first-child,
-.recall-personal-ontology-section .po2-field:first-child {
+#ca-root .po2-field:first-child {
   border-top: none;
 }
-#ca-root .po2-field-head,
-.recall-personal-ontology-section .po2-field-head {
+#ca-root .po2-field-head {
   display: flex;
   align-items: center;
   gap: 6px;
 }
-#ca-root .po2-field-name,
-.recall-personal-ontology-section .po2-field-name {
+#ca-root .po2-field-name {
   font-weight: 500;
 }
-#ca-root .po2-field-desc,
-.recall-personal-ontology-section .po2-field-desc {
+#ca-root .po2-field-desc {
   color: var(--cognition-ink-faint);
   display: inline-flex;
 }
-#ca-root .po2-field-actions,
-.recall-personal-ontology-section .po2-field-actions {
+#ca-root .po2-field-actions {
   margin-left: auto;
   display: flex;
   align-items: center;
   gap: 4px;
 }
-#ca-root .po2-value-row,
-.recall-personal-ontology-section .po2-value-row {
+#ca-root .po2-value-row {
   display: flex;
   align-items: center;
   gap: 8px;
   padding: 4px 0 4px 10px;
 }
-#ca-root .po2-value-row.is-conflict,
-.recall-personal-ontology-section .po2-value-row.is-conflict {
+#ca-root .po2-value-row.is-conflict {
   background: var(--color-danger-soft);
   border-radius: 8px;
   padding-left: 8px;
 }
-#ca-root .po2-value-text,
-.recall-personal-ontology-section .po2-value-text {
+#ca-root .po2-value-text {
   flex: 1;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-#ca-root .po2-value-row .po2-value-text,
-.recall-personal-ontology-section .po2-value-row .po2-value-text {
+#ca-root .po2-value-row .po2-value-text {
   display: block;
 }
-#ca-root .po2-value-meta,
-.recall-personal-ontology-section .po2-value-meta {
+#ca-root .po2-value-meta {
   display: inline-flex;
   gap: 4px;
   flex-wrap: wrap;
 }
-#ca-root .po2-value-empty,
-.recall-personal-ontology-section .po2-value-empty {
+#ca-root .po2-value-empty {
   padding: 2px 0 2px 10px;
   font-size: 12px;
 }
-#ca-root .po2-entry-row,
-.recall-personal-ontology-section .po2-entry-row {
+#ca-root .po2-entry-row {
   display: flex;
   align-items: center;
   gap: 8px;
   padding: 4px 0 4px 10px;
 }
-#ca-root .po2-entry-text,
-.recall-personal-ontology-section .po2-entry-text {
+#ca-root .po2-entry-text {
   flex: 1;
   min-width: 0;
   overflow: hidden;
@@ -1750,15 +1410,12 @@
   white-space: nowrap;
 }
 #ca-root .po2-entry-actions,
-#ca-root .po2-entry-src,
-.recall-personal-ontology-section .po2-entry-actions,
-.recall-personal-ontology-section .po2-entry-src {
+#ca-root .po2-entry-src {
   display: inline-flex;
   align-items: center;
   gap: 6px;
 }
-#ca-root .po2-link-btn,
-.recall-personal-ontology-section .po2-link-btn {
+#ca-root .po2-link-btn {
   border: none;
   background: none;
   color: var(--color-brand);
@@ -1769,22 +1426,18 @@
   align-items: center;
   gap: 4px;
 }
-#ca-root .po2-link-btn:hover,
-.recall-personal-ontology-section .po2-link-btn:hover {
+#ca-root .po2-link-btn:hover {
   text-decoration: underline;
 }
-#ca-root .po2-link-btn.is-danger,
-.recall-personal-ontology-section .po2-link-btn.is-danger {
+#ca-root .po2-link-btn.is-danger {
   color: var(--color-danger);
 }
 /* 下拉菜单（details/summary 自包含） */
-#ca-root .po2-menu,
-.recall-personal-ontology-section .po2-menu {
+#ca-root .po2-menu {
   position: relative;
   display: inline-flex;
 }
-#ca-root .po2-menu-trigger,
-.recall-personal-ontology-section .po2-menu-trigger {
+#ca-root .po2-menu-trigger {
   list-style: none;
   cursor: pointer;
   display: inline-flex;
@@ -1795,17 +1448,14 @@
   border-radius: 6px;
   color: var(--cognition-ink-soft);
 }
-#ca-root .po2-menu-trigger::-webkit-details-marker,
-.recall-personal-ontology-section .po2-menu-trigger::-webkit-details-marker {
+#ca-root .po2-menu-trigger::-webkit-details-marker {
   display: none;
 }
-#ca-root .po2-menu-trigger:hover,
-.recall-personal-ontology-section .po2-menu-trigger:hover {
+#ca-root .po2-menu-trigger:hover {
   background: var(--color-brand-soft);
   color: var(--color-ink);
 }
-#ca-root .po2-menu-list,
-.recall-personal-ontology-section .po2-menu-list {
+#ca-root .po2-menu-list {
   position: absolute;
   right: 0;
   top: 30px;
@@ -1819,8 +1469,7 @@
   flex-direction: column;
   z-index: var(--z-popover);
 }
-#ca-root .po2-menu-item,
-.recall-personal-ontology-section .po2-menu-item {
+#ca-root .po2-menu-item {
   border: none;
   background: none;
   text-align: left;
@@ -1830,51 +1479,42 @@
   font-size: 13px;
   color: var(--color-ink);
 }
-#ca-root .po2-menu-item:hover,
-.recall-personal-ontology-section .po2-menu-item:hover {
+#ca-root .po2-menu-item:hover {
   background: var(--color-brand-soft);
 }
-#ca-root .po2-menu-item.is-danger,
-.recall-personal-ontology-section .po2-menu-item.is-danger {
+#ca-root .po2-menu-item.is-danger {
   color: var(--color-danger);
 }
-#ca-root .po2-menu-item.is-active,
-.recall-personal-ontology-section .po2-menu-item.is-active {
+#ca-root .po2-menu-item.is-active {
   background: var(--color-brand-soft);
   font-weight: 600;
 }
-#ca-root .po2-menu-item[disabled],
-.recall-personal-ontology-section .po2-menu-item[disabled] {
+#ca-root .po2-menu-item[disabled] {
   opacity: 0.5;
   cursor: not-allowed;
 }
-#ca-root .po2-menu-sep,
-.recall-personal-ontology-section .po2-menu-sep {
+#ca-root .po2-menu-sep {
   height: 1px;
   background: var(--cognition-tint);
   margin: 4px 2px;
 }
-#ca-root .po2-menu-title,
-.recall-personal-ontology-section .po2-menu-title {
+#ca-root .po2-menu-title {
   font-size: 11px;
   color: var(--cognition-ink-faint);
   padding: 2px 10px;
 }
 /* 规则行 */
-#ca-root .po2-rule-row,
-.recall-personal-ontology-section .po2-rule-row {
+#ca-root .po2-rule-row {
   display: flex;
   align-items: center;
   gap: 8px;
   padding: 7px 4px;
   border-top: 1px dashed var(--cognition-tint);
 }
-#ca-root .po2-rule-row:first-child,
-.recall-personal-ontology-section .po2-rule-row:first-child {
+#ca-root .po2-rule-row:first-child {
   border-top: none;
 }
-#ca-root .po2-rule-where,
-.recall-personal-ontology-section .po2-rule-where {
+#ca-root .po2-rule-where {
   flex-shrink: 0;
   max-width: 220px;
   overflow: hidden;
@@ -1883,8 +1523,7 @@
   color: var(--cognition-ink-soft);
   font-size: 12px;
 }
-#ca-root .po2-rule-text,
-.recall-personal-ontology-section .po2-rule-text {
+#ca-root .po2-rule-text {
   flex: 1;
   min-width: 0;
   overflow: hidden;
@@ -1892,197 +1531,101 @@
   white-space: nowrap;
 }
 /* 分组管理卡 */
-#ca-root .po2-group-card-body,
-.recall-personal-ontology-section .po2-group-card-body {
+#ca-root .po2-group-card-body {
   display: flex;
   flex-direction: column;
   gap: 4px;
 }
-#ca-root .po2-field-line,
-.recall-personal-ontology-section .po2-field-line {
+#ca-root .po2-field-line {
   display: flex;
   align-items: center;
   gap: 8px;
   padding: 3px 0;
 }
-#ca-root .po2-template-row,
-.recall-personal-ontology-section .po2-template-row {
+#ca-root .po2-template-row {
   display: flex;
   align-items: center;
   gap: 8px;
 }
-#ca-root .po2-template-row .personal-onto-nav-row,
-.recall-personal-ontology-section .po2-template-row .personal-onto-nav-row {
+#ca-root .po2-template-row .personal-onto-nav-row {
   flex: 1;
   text-align: left;
 }
-#ca-root .po2-deleted,
-.recall-personal-ontology-section .po2-deleted {
+#ca-root .po2-deleted {
   border: 1px dashed var(--cognition-line);
   border-radius: var(--radius-item);
   padding: 8px 12px;
 }
-#ca-root .po2-deleted-summary,
-.recall-personal-ontology-section .po2-deleted-summary {
+#ca-root .po2-deleted-summary {
   cursor: pointer;
   color: var(--cognition-ink-soft);
 }
-#ca-root .po2-deleted-row,
-.recall-personal-ontology-section .po2-deleted-row {
+#ca-root .po2-deleted-row {
   display: flex;
   align-items: center;
   gap: 8px;
   padding: 5px 0;
 }
-#ca-root .po2-deleted-title,
-.recall-personal-ontology-section .po2-deleted-title {
+#ca-root .po2-deleted-title {
   flex: 1;
 }
-#ca-root .po2-empty,
-.recall-personal-ontology-section .po2-empty {
+#ca-root .po2-empty {
   padding: 18px 0;
 }
 /* 历史 / 导入列表 */
-#ca-root .po2-history-row,
-.recall-personal-ontology-section .po2-history-row {
+#ca-root .po2-history-row {
   display: flex;
   align-items: center;
   gap: 10px;
   padding: 7px 0;
   border-top: 1px dashed var(--cognition-tint);
 }
-#ca-root .po2-history-row:first-child,
-.recall-personal-ontology-section .po2-history-row:first-child {
+#ca-root .po2-history-row:first-child {
   border-top: none;
 }
-#ca-root .po2-history-main,
-.recall-personal-ontology-section .po2-history-main {
+#ca-root .po2-history-main {
   flex: 1;
   min-width: 0;
 }
-#ca-root .po2-history-preview,
-.recall-personal-ontology-section .po2-history-preview {
+#ca-root .po2-history-preview {
   display: block;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   font-size: 12px;
 }
-#ca-root .po2-import-item,
-.recall-personal-ontology-section .po2-import-item {
+#ca-root .po2-import-item {
   display: flex;
   align-items: center;
   gap: 8px;
   padding: 5px 0;
 }
-#ca-root .po2-profile-section,
-.recall-personal-ontology-section .po2-profile-section {
+#ca-root .po2-profile-section {
   margin-bottom: 10px;
 }
-#ca-root .po2-profile-title,
-.recall-personal-ontology-section .po2-profile-title {
+#ca-root .po2-profile-title {
   font-size: 12px;
   font-weight: 600;
   color: var(--cognition-ink-soft);
   margin: 6px 0;
 }
-#ca-root .po2-checkbox,
-.recall-personal-ontology-section .po2-checkbox {
+#ca-root .po2-checkbox {
   margin-right: 6px;
 }
-#ca-root .po2-field-wrap,
-.recall-personal-ontology-section .po2-field-wrap {
+#ca-root .po2-field-wrap {
   display: flex;
   flex-direction: column;
   gap: 4px;
   margin-bottom: 10px;
 }
-#ca-root .po2-field-hint,
-.recall-personal-ontology-section .po2-field-hint {
+#ca-root .po2-field-hint {
   font-size: 12px;
 }
 
 /* ── 关系图谱（清单/图谱双呈现）────────────────────────────────────────── */
-#ca-root .personal-onto-relgraph-mode {
-  display: flex; align-items: center; gap: 10px; margin: 10px 0 4px;
-}
-#ca-root .personal-onto-relgraph {
-  display: flex; flex-direction: column; gap: 8px;
-  padding: 12px 0;
-}
-#ca-root .personal-onto-relgraph-toolbar {
-  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
-}
-#ca-root .personal-onto-relgraph-zoom {
-  display: inline-flex; gap: 6px; flex-wrap: wrap;
-}
-#ca-root .personal-onto-relgraph-meta {
-  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
-}
-#ca-root .personal-onto-relgraph-chips {
-  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
-}
-#ca-root .personal-onto-relgraph-canvas {
-  border: 1px solid var(--line);
-  border-radius: var(--radius-card);
-  background: var(--color-white-92);
-  overflow: hidden;
-  touch-action: none;
-}
-#ca-root .personal-onto-relgraph-svg {
-  display: block; width: 100%; height: 460px; cursor: grab;
-}
-#ca-root .personal-onto-relgraph-canvas:active {
-  cursor: grabbing;
-}
-#ca-root .personal-onto-relgraph-node {
-  cursor: default;
-}
-#ca-root .personal-onto-relgraph-node.is-clickable {
-  cursor: pointer;
-}
-#ca-root .personal-onto-relgraph-node.is-dragging {
-  cursor: grabbing;
-}
-#ca-root .personal-onto-relgraph-node.is-hover rect {
-  stroke-width: 2.2;
-}
-#ca-root .personal-onto-relgraph-node:not(.is-hover),
-#ca-root .personal-onto-relgraph-edge-group {
-  transition: opacity 0.12s ease;
-}
-#ca-root .personal-onto-relgraph-canvas:hover .personal-onto-relgraph-edge-group:not(.is-hover) {
-  opacity: 0.45;
-}
-#ca-root .personal-onto-relgraph-edge-label {
-  font-size: var(--font-size-1); font-weight: 600;
-  paint-order: stroke; stroke: var(--color-white); stroke-width: 3px; stroke-linejoin: round;
-}
-#ca-root .personal-onto-relgraph-node-label {
-  user-select: none;
-}
-#ca-root .personal-onto-relgraph-legend {
-  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
-  font-size: var(--font-size-caption); color: var(--ink2);
-}
-#ca-root .personal-onto-relgraph-legend-item {
-  display: inline-flex; align-items: center; gap: 5px;
-}
-#ca-root .personal-onto-relgraph-legend-item i {
-  display: inline-block; width: 10px; height: 10px; border-radius: var(--radius-pill); flex: none;
-}
-#ca-root .personal-onto-relgraph-legend-item i.is-bar {
-  width: 3px; height: 12px; border-radius: var(--radius-pill);
-}
 
 /* ── 待我处理 · 一行式条目────────────────
    本体候选行与「任务还缺哪些字段」行共用：只排布内容与间距，控件走共享原语。 */
-#ca-root .ca-review-row {
-  display: flex; align-items: center; gap: 8px;
-  padding: 6px 0; border-bottom: 1px solid var(--line);
-}
-#ca-root .ca-review-row:last-child { border-bottom: 0; }
-#ca-root .ca-review-row-text { flex: 1 1 auto; min-width: 0; color: var(--ink); }
 
 /* 维护设置在窄窗口中保留时间标签和动作的可读宽度。 */
 #ca-root .ca-layout-settings .rowline { flex-wrap: wrap; }
@@ -2090,21 +1633,8 @@
 #ca-root .ca-layout-settings .rowline > .right { flex: 0 1 auto; flex-wrap: wrap; }
 
 /* 变化列表以共享表格承载；条目进入独立详情，避免在列表堆放确认表单。 */
-.ca-activity-changes .ui-data-table td { padding-block:var(--space-2); cursor:pointer; }
-.ca-activity-changes .ui-data-table { table-layout:fixed; min-width:46rem; }
-.ca-activity-changes .ui-data-table th:first-child { width:50%; }
-.ca-activity-changes .ui-data-table th:nth-child(2) { width:15%; }
-.ca-activity-changes .ui-data-table th:nth-child(3) { width:17%; }
-.ca-activity-changes .ui-data-table th:nth-child(4) { width:10%; }
-.ca-activity-changes .ui-data-table th:nth-child(5) { width:8%; }
-.ca-activity-changes .ui-data-table td:not(:first-child) { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-.ca-activity-changes .ui-data-table td:last-child { color:var(--accent); }
 #ca-root .ca-activity-search { display:block; width:min(100%, 30rem); margin-block:var(--space-3); }
-.ca-activity-changes tr[tabindex]:focus-visible { outline:2px solid var(--accent); outline-offset:-2px; }
 /* Stable DOM hooks for library dialogs, review notices and renderer fixtures. */
 #ca-root .ca-app .ca-auto-review,
 #ca-root .ca-app .ca-formation-recheck,
-#ca-root .ca-app .ca-library-sources,
-#ca-root .ca-app .ca-library-versions,
-#ca-root .ca-app .ca-library-template-slots,
 #ca-root .ca-app .ca-review-history { display:block; }

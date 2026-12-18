@@ -38,13 +38,13 @@ function loadTerminalFormatter(): (
   detail?: string,
 ) => Record<string, unknown> {
   const durationSource = extractFunction('_activityDurationMs');
-  const labelSource = extractFunction('_activityTargetLabel');
+  const targetSource = extractFunction('_activityTargetLabel');
   const fnSource = extractFunction('_activityTerminalText');
   return vm.runInNewContext(`(() => {
     const _formatProcessDuration = () => '3s';
     const t = (key, vars = {}) => ({ key, ...vars });
     ${durationSource}
-    ${labelSource}
+    ${targetSource}
     return ${fnSource};
   })()`, {});
 }
@@ -238,7 +238,6 @@ describe('conversation activity status mapping', () => {
       _activitySummary: { toolName: 'write_file', detail: 'src/app.js', action: 'write' },
     }, 'completed')).toEqual({
       key: 'chat.activity_write_done',
-      // Read/write targets are shown by basename in the one-line summary.
       target: 'app.js',
       duration: '3s',
     });

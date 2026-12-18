@@ -34,7 +34,10 @@ import {
   userSearchDir,
 } from '../../paths';
 import { conversationMessageReadFile } from '../../util/project-layout';
+import { createReadInputProof } from '../../util/read-input-proof';
+import { safeId } from '../../storage';
 import { getActiveUserId } from '../users';
+import { captureSessionAccountGuard } from '../../model/core-agent/session-store';
 import { createLogger } from '../../logger';
 import { t } from '../../i18n';
 import {
@@ -45,7 +48,7 @@ import {
 const log = createLogger('search');
 
 import { tokenize, isCJK } from './tokenize';
-import type { Index, Doc } from './storage';
+import type { Index, Doc, FileMeta } from './storage';
 import * as indexer from './indexer';
 
 export {
@@ -60,12 +63,7 @@ export {
 const MAX_PER_KIND = 30;
 const SNIPPET_RADIUS = 60;
 
-interface ChatDisplayCatalog {
-  titles: Map<string, string>;
-  cidToPid: Map<string, string>;
-  cidToSid: Map<string, string>;
-  sidToName: Map<string, string>;
-}
+type ChatDisplayCatalog = Map<string, string>;
 
 const _chatDisplayCatalogCache = new Map<string, ChatDisplayCatalog>();
 const _chatDisplayCatalogInFlight = new Map<string, Promise<ChatDisplayCatalog>>();
@@ -87,25 +85,9 @@ async function _getChatDisplayCatalog(userId: string): Promise<ChatDisplayCatalo
   if (existing) return existing;
   const generation = _chatDisplayCatalogGeneration.get(userId) || 0;
   const run = (async () => {
-    const [chats, spaces] = await Promise.all([
-      import('../chats'),
-      import('../spaces'),
-    ]);
-    const [conversationRows, spaceRows] = await Promise.all([
-      chats.listConversationDisplayRows(userId),
-      spaces.listSpaces(userId).catch(() => []),
-    ]);
-    const catalog: ChatDisplayCatalog = {
-      titles: new Map(),
-      cidToPid: new Map(),
-      cidToSid: new Map(),
-      sidToName: new Map<string, string>((spaceRows as Array<{ space_id: string; name: string }>).map((row) => [row.space_id, row.name])),
-    };
-    for (const row of conversationRows) {
-      catalog.titles.set(row.conversation_id, row.title);
-      if (row.project_id) catalog.cidToPid.set(row.conversation_id, row.project_id);
-      if (row.space_id) catalog.cidToSid.set(row.conversation_id, row.space_id);
-    }
+    const { listSpaces } = await import('../spaces');
+    const spaceRows = await listSpaces(userId).catch(() => []);
+    const catalog: ChatDisplayCatalog = new Map(spaceRows.map((row): [string, string] => [row.space_id, row.name]));
     if ((_chatDisplayCatalogGeneration.get(userId) || 0) === generation) {
       _chatDisplayCatalogCache.set(userId, catalog);
     }
@@ -135,7 +117,22 @@ export interface SearchResult {
 
 // ── Source readers ──────────────────────────────────────────────────────
 
-interface ChatSourceMessage { id?: unknown; content?: unknown; text?: unknown }
+interface ChatSourceMessage { id?: unknown; content?: unknown; text?: unknown; deleted_at?: unknown }
+
+function _chatFileRevision(file: string, expected: FileMeta): string | null {
+  try {
+    const stat = fs.lstatSync(file);
+    if (stat.isFile() && stat.size === expected.size && stat.mtimeMs === expected.mtime) {
+      return [stat.dev, stat.ino, stat.ctimeMs].join(':');
+    }
+  } catch { /* The indexed source is unavailable. */ }
+  return null;
+}
+
+interface ChatSnippetRead {
+  rows: Map<number, ChatSourceMessage>;
+  isCurrent(): boolean;
+}
 
 // Search returns at most 30 chat hits. Read only their source records, group
 // hits by conversation, and cap the number of simultaneously-open JSONLs so a
@@ -147,11 +144,17 @@ const _chatSnippetIo = new Semaphore(4);
 async function _readJsonlMessagesAt(
   file: string,
   indexes: ReadonlySet<number>,
-): Promise<Map<number, ChatSourceMessage>> {
-  const found = new Map<number, ChatSourceMessage>();
-  if (!indexes.size) return found;
+  expected?: FileMeta,
+): Promise<ChatSnippetRead> {
+  const rows = new Map<number, ChatSourceMessage>();
   const maxIndex = Math.max(...indexes);
   return _chatSnippetIo.runExclusive(async () => {
+    const revision = expected ? _chatFileRevision(file, expected) : null;
+    const result = {
+      rows,
+      isCurrent: () => !expected || revision !== null && _chatFileRevision(file, expected) === revision,
+    };
+    if (!indexes.size || expected && !revision) return result;
     const input = fs.createReadStream(file, { encoding: 'utf8' });
     const lines = readline.createInterface({ input, crlfDelay: Infinity });
     let parsedIndex = 0;
@@ -161,8 +164,8 @@ async function _readJsonlMessagesAt(
         let msg: ChatSourceMessage;
         try { msg = JSON.parse(line) as ChatSourceMessage; }
         catch { continue; }
-        if (indexes.has(parsedIndex)) found.set(parsedIndex, msg);
-        if (parsedIndex >= maxIndex || found.size >= indexes.size) break;
+        if (indexes.has(parsedIndex)) rows.set(parsedIndex, msg);
+        if (parsedIndex >= maxIndex || rows.size >= indexes.size) break;
         parsedIndex += 1;
       }
     } catch {
@@ -171,7 +174,8 @@ async function _readJsonlMessagesAt(
       lines.close();
       input.destroy();
     }
-    return found;
+    if (!result.isCurrent()) rows.clear();
+    return result;
   });
 }
 
@@ -258,6 +262,10 @@ function _avgDocLen(idx: RuntimeIndex): number {
   return idx._avgdl;
 }
 
+function _queryCjkBigrams(tokens: string[]): string[] {
+  return tokens.filter(token => token.length === 2 && isCJK(token[0]) && isCJK(token[1]));
+}
+
 function _scoreIndex(idx: RuntimeIndex, queryTokens: string[]): Map<string, number> {
   const docCount = Object.keys(idx.docs).length;
   const scores = new Map<string, number>();
@@ -274,9 +282,7 @@ function _scoreIndex(idx: RuntimeIndex, queryTokens: string[]): Map<string, numb
   // still adjust ranking within that set. Queries that contain ONLY single
   // CJK chars (e.g. one-char `水`) fall through to the legacy unigram path
   // so short / single-char searches still work.
-  const cjkBigrams = queryTokens.filter(
-    (t) => t.length === 2 && isCJK(t[0]) && isCJK(t[1]),
-  );
+  const cjkBigrams = _queryCjkBigrams(queryTokens);
   let anchored: Set<string> | null = null;
   if (cjkBigrams.length) {
     anchored = new Set<string>();
@@ -405,14 +411,52 @@ export interface SearchChatsOptions {
   excludeCid?: string;
 }
 
+interface ChatQueryOptions extends SearchChatsOptions {
+  /** Undefined space accepts all readable sources; null selects unscoped history. */
+  personalThread?: { assistantId: string; spaceId?: string | null };
+}
+
+function _matchesCurrentChatText(text: string, queryTokens: string[]): boolean {
+  const textTokens = new Set(tokenize(text));
+  const anchors = _queryCjkBigrams(queryTokens);
+  return (anchors.length ? anchors : queryTokens).some(token => textTokens.has(token));
+}
+
 export async function searchChats(
   userId: string,
   query: string,
   options: SearchChatsOptions = {},
 ): Promise<SearchResult[]> {
+  return (await _prepareChatSearch(userId, query, options))();
+}
+
+/** Query the original chat index within this assistant's readable history. */
+export async function searchPersonalBotThreadMessages(
+  userId: string, assistantId: string, query: string, spaceId?: string | null,
+): Promise<{ results: SearchResult[]; total: number }> {
+  if (!safeId(assistantId) || spaceId !== undefined && spaceId !== null && !safeId(spaceId)) {
+    throw new Error('invalid personal history scope');
+  }
+  const results = (await _prepareChatSearch(userId, query, { personalThread: { assistantId, spaceId } }))();
+  return { results, total: results.length };
+}
+
+const _noChatHits = (): SearchResult[] => [];
+
+async function _prepareChatSearch(
+  userId: string,
+  query: string,
+  options: ChatQueryOptions = {},
+): Promise<() => SearchResult[]> {
   const q = (query || '').trim();
-  if (!q) return [];
+  if (!q) return _noChatHits;
+  let assertAccount: () => void;
+  try { assertAccount = captureSessionAccountGuard(userId); }
+  catch { return _noChatHits; }
+
   const entry = await indexer.getEntry(userChatsIndexPath(userId), 'chat');
+  try { assertAccount(); }
+  catch { return _noChatHits; }
   const tokens = tokenize(q);
   let scores = _scoreIndex(entry.idx as RuntimeIndex, tokens);
   // Serve useful old matches immediately, but do not report a definitive empty
@@ -426,63 +470,147 @@ export async function searchChats(
     }
   }
 
-  const displayCatalog = await _getChatDisplayCatalog(userId);
-
-  interface ChatCandidate extends SearchResult {
-    sourceFile: string;
-    sourceIndex: number;
-  }
-  const candidates = _topN<ChatCandidate>(scores, MAX_PER_KIND, (docId, score) => {
+  const ranked = _topN(scores, scores.size, (docId, score) => {
     const doc = entry.idx.docs[docId] as Doc & { cid?: string; msg_index?: number; role?: string; time?: string };
-    if (!doc) return null;
-    const cid = String(doc.cid);
-    const msgIndex = Number(doc.msg_index);
-    if (!cid || !Number.isInteger(msgIndex) || msgIndex < 0) return null;
-    const sid = displayCatalog.cidToSid.get(cid) || '';
-    if (options.excludeCid && cid === options.excludeCid) return null;
-    if (options.scope === 'space' && (!options.spaceId || sid !== options.spaceId)) return null;
-    // The catalog above already resolved space membership. Supplying the
-    // legacy project id avoids `conversationMessageReadFile` re-scanning
-    // every project index once per search result (physical layout still
-    // keys chats by project directory for legacy rows).
-    const pid = displayCatalog.cidToPid.get(cid) || '';
-    const file = conversationMessageReadFile(userId, cid, pid || undefined);
-    const result: ChatCandidate = {
-      kind: 'chat',
-      cid: doc.cid,
-      msg_index: doc.msg_index,
-      conv_title: displayCatalog.titles.get(cid) || t('chat.default_title'),
-      role: doc.role,
-      time: doc.time,
-      snippet: '',
-      score,
-      sourceFile: file,
-      sourceIndex: msgIndex,
-    };
-    if (sid) {
-      (result as any).space_id = sid;
-      const name = displayCatalog.sidToName.get(sid);
-      if (name) (result as any).space_name = name;
-    }
-    return result;
+    const cid = doc?.cid;
+    const msgIndex = Number(doc?.msg_index);
+    if (!cid || !safeId(cid) || !Number.isInteger(msgIndex) || msgIndex < 0 || cid === options.excludeCid) return null;
+    return { cid, msgIndex, role: doc.role, time: doc.time, score, indexedFile: entry.idx.files[doc.fileKey] };
   });
+  if (!ranked.length) return _noChatHits;
 
-  const byFile = new Map<string, Set<number>>();
-  for (const candidate of candidates) {
-    const indexes = byFile.get(candidate.sourceFile) || new Set<number>();
-    indexes.add(candidate.sourceIndex);
-    byFile.set(candidate.sourceFile, indexes);
+  const { openConversationSearchSources } = await import('../chats');
+  const sources = await openConversationSearchSources(userId).catch(() => null);
+  if (!sources) return _noChatHits;
+  const assertCurrent = () => { assertAccount(); sources.assertCurrent(); };
+  try { assertCurrent(); }
+  catch { return _noChatHits; }
+
+  interface ChatAdmission {
+    file: string;
+    title: string;
+    spaceId: string | null;
+    personal: boolean;
+    assertCurrent(): void;
   }
-  const sourceRows = new Map<string, Map<number, ChatSourceMessage>>();
-  await Promise.all(Array.from(byFile, async ([file, indexes]) => {
-    sourceRows.set(file, await _readJsonlMessagesAt(file, indexes));
-  }));
-  return candidates.map(({ sourceFile, sourceIndex, ...result }) => {
-    const msg = sourceRows.get(sourceFile)?.get(sourceIndex);
-    result.snippet = _makeSnippet(indexer.readMsgText(msg), q);
-    if (typeof msg?.id === 'string' && msg.id) result.msg_id = msg.id;
-    return result;
-  });
+  const spaceAdmissions = new Map<string, Promise<() => void>>();
+  const admit = async (cid: string): Promise<ChatAdmission | null> => {
+    const source = await sources.read(cid);
+    const row = source.conversation;
+    const spaceId = row?.space_id || null;
+    if (row?.deleted_at || options.scope === 'space' && (!options.spaceId || spaceId !== options.spaceId)) return null;
+    const assistantId = row?.personal_bot_agent_id;
+    const personalThread = options.personalThread;
+    if (personalThread && (assistantId !== personalThread.assistantId
+      || personalThread.spaceId !== undefined && spaceId !== personalThread.spaceId)) return null;
+    let assertSpace: (() => void) | undefined;
+    if (row && assistantId) {
+      if (row.kind !== 'normal') return null;
+      const key = JSON.stringify([assistantId, spaceId]);
+      let admission = spaceAdmissions.get(key);
+      if (!admission) {
+        admission = (async () => {
+          const { resolvePersonalBotAgent, validatePersonalBotSpace } = await import('../personal_bot');
+          const proof = createReadInputProof();
+          const owner = await resolvePersonalBotAgent(userId, assistantId, { proof });
+          if (owner.agent_id !== assistantId) throw new Error('search conversation owner changed');
+          await validatePersonalBotSpace(userId, spaceId, assistantId, proof, 'read');
+          proof.assertCurrent();
+          return () => proof.assertCurrent();
+        })();
+        spaceAdmissions.set(key, admission);
+      }
+      assertSpace = await admission;
+    }
+    const projectId = row ? row.project_id || null : undefined;
+    const file = conversationMessageReadFile(userId, cid, projectId);
+    return {
+      file,
+      title: row?.title || t('chat.default_title'),
+      spaceId,
+      personal: !!assistantId,
+      assertCurrent() {
+        source.assertCurrent();
+        if (assertSpace) {
+          assertSpace();
+          if (conversationMessageReadFile(userId, cid, projectId) !== file) {
+            throw new Error('search conversation message location changed');
+          }
+        }
+      },
+    };
+  };
+
+  const byCid = new Map<string, ChatAdmission | null>();
+  const candidates: Array<{
+    hit: typeof ranked[number];
+    source: ChatAdmission;
+  }> = [];
+  for (const hit of ranked) {
+    if (!byCid.has(hit.cid)) byCid.set(hit.cid, await admit(hit.cid).catch(() => null));
+    const source = byCid.get(hit.cid);
+    if (!source || source.personal && !hit.indexedFile) continue;
+    candidates.push({ hit, source });
+    if (candidates.length === MAX_PER_KIND) break;
+  }
+
+  // Recheck each source before opening snippets and again when the caller
+  // offers any results, including after searchAll's other buckets finish.
+  const byFile = new Map<string, { indexes: Set<number>; expected?: FileMeta }>();
+  try { assertCurrent(); }
+  catch { return _noChatHits; }
+  for (const { hit, source } of candidates) {
+    try { source.assertCurrent(); }
+    catch { continue; }
+    let batch = byFile.get(source.file);
+    if (!batch) {
+      batch = { indexes: new Set<number>(), expected: source.personal ? hit.indexedFile : undefined };
+      byFile.set(source.file, batch);
+    }
+    batch.indexes.add(hit.msgIndex);
+  }
+  if (!byFile.size) return _noChatHits;
+  const sourceRows = new Map<string, ChatSnippetRead>();
+  const [spaceNames] = await Promise.all([
+    _getChatDisplayCatalog(userId),
+    Promise.all(Array.from(byFile, async ([file, { indexes, expected }]) => {
+      sourceRows.set(file, await _readJsonlMessagesAt(file, indexes, expected));
+    })),
+  ]);
+  return () => {
+    try { assertCurrent(); }
+    catch { return []; }
+
+    const currentFiles = new Map<string, boolean>();
+    return candidates.flatMap(({ hit, source }): SearchResult[] => {
+      if (!byFile.get(source.file)?.indexes.has(hit.msgIndex)) return [];
+      try { source.assertCurrent(); }
+      catch { return []; }
+      const snippets = sourceRows.get(source.file);
+      if (!snippets) return [];
+      if (!currentFiles.has(source.file)) currentFiles.set(source.file, snippets.isCurrent());
+      if (!currentFiles.get(source.file)) return [];
+      const msg = snippets.rows.get(hit.msgIndex);
+      const text = indexer.readMsgText(msg);
+      // Stale postings cannot surface a personal conversation when its original
+      // record no longer exists, was deleted, or no longer matches the query.
+      if (source.personal && (!msg || msg.deleted_at || !text || !_matchesCurrentChatText(text, tokens))) return [];
+      const name = source.spaceId ? spaceNames.get(source.spaceId) : undefined;
+      return [{
+        kind: 'chat',
+        cid: hit.cid,
+        msg_index: hit.msgIndex,
+        conv_title: source.title,
+        role: hit.role,
+        time: hit.time,
+        snippet: _makeSnippet(text, q),
+        score: hit.score,
+        ...(source.spaceId ? { space_id: source.spaceId } : {}),
+        ...(name ? { space_name: name } : {}),
+        ...(typeof msg?.id === 'string' && msg.id ? { msg_id: msg.id } : {}),
+      }];
+    });
+  };
 }
 
 // ── Agent / skill body search (in-memory, no persistent index) ──────────
@@ -689,10 +817,14 @@ export async function searchAll(
     tasks.push(searchContexts(q).then((r) => { buckets.push(...r); }));
     if (projectId) tasks.push(searchSpaceContexts(userId, projectId, q).then((r) => { buckets.push(...r); }));
   }
-  if (scope === 'all' || scope === 'chat')    tasks.push(searchChats(userId, q).then((r) => { buckets.push(...r); }));
+  let chatHits = _noChatHits;
+  if (scope === 'all' || scope === 'chat') {
+    tasks.push(_prepareChatSearch(userId, q).then(finalize => { chatHits = finalize; }));
+  }
   if (scope === 'all' || scope === 'agent')   tasks.push(searchAgents(userId, q).then((r) => { buckets.push(...r); }));
   if (scope === 'all' || scope === 'skill')   tasks.push(searchSkills(userId, q).then((r) => { buckets.push(...r); }));
   await Promise.all(tasks);
+  buckets.push(...chatHits());
   buckets.sort((a, b) => b.score - a.score);
   return { results: buckets.slice(0, limit), total: buckets.length };
 }

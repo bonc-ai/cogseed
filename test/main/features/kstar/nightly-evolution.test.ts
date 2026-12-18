@@ -91,6 +91,7 @@ afterEach(async () => {
   events.setCognitionChangeBroadcaster(null);
   events.resetCognitionChangeStateForTests();
   vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   if (previous === undefined) delete process.env.COGSEED_WORKSPACE_ROOT;
   else process.env.COGSEED_WORKSPACE_ROOT = previous;
   fs.rmSync(tmp, { recursive: true, force: true });
@@ -98,30 +99,42 @@ afterEach(async () => {
   expect(extractionMock.defaultRun).not.toHaveBeenCalled();
 });
 
-async function seedRequirement(cid: string, closedAt: string) {
+async function seedRequirement(cid: string, closedAt: string, { withEpisode = true } = {}) {
   const requirements = await import('../../../../src/main/features/kstar/requirement-store');
-  const episodes = await import('../../../../src/main/features/kstar/episode-store');
-  const task = requirements.createKstarTaskRecord(UID, { conversationId: cid, title: `Nightly ${cid}` });
+  const { createConversation } = await import('../../../../src/main/features/chats');
+  const { conversationMessageFile } = await import('../../../../src/main/util/project-layout');
+  const { appendJsonlAtomic } = await import('../../../../src/main/storage');
+  const title = `Nightly ${cid}`;
+  const source = { id: `msg-${cid}`, ts: closedAt, from: 'user', to: ['commander'], text: 'Complete the nightly task.' };
+  await createConversation(UID, { conversationId: cid, title });
+  const messages = conversationMessageFile(UID, cid);
+  await appendJsonlAtomic(messages, source);
+  const task = requirements.createKstarTaskRecord(UID, { conversationId: cid, title });
   const requirement = requirements.createKstarRequirementRecord(UID, {
-    taskId: task.id, conversationId: cid, userMessageIds: [`msg-${cid}`],
-    title: `Nightly requirement ${cid}`, goalText: 'Complete the nightly task.',
+    taskId: task.id, conversationId: cid, userMessageIds: [source.id],
+    title: `Nightly requirement ${cid}`, goalText: source.text,
   });
-  const episodeId = `kse-nightly-${cid}`;
-  await episodes.writeKstarEpisode(UID, {
-    schemaVersion: 1, ownerId: UID, id: episodeId, sessionId: cid,
-    taskId: task.id, requirementId: requirement.id,
-    taskRunId: `run-${cid}`, runtimeSessionId: `grun-${cid}`,
-    k: { memoryRefs: [], contextRefs: [], abilityAssetRefs: [] }, s: {},
-    t: { userGoal: requirement.goalText, constraints: [] },
-    a: { toolCalls: [], agentActions: [] },
-    r: { status: 'completed', finalText: 'done', producedFiles: [] },
-    evidenceRefs: [],
-    createdAt: closedAt, updatedAt: closedAt,
-  } as never);
-  await requirements.replaceKstarRequirement(UID, {
-    ...requirement, status: 'closed', closedAt, updatedAt: closedAt, episodeIds: [episodeId],
+  await requirements.replaceKstarTask(UID, {
+    ...task, status: 'closed', requirementIds: [requirement.id], createdAt: closedAt, updatedAt: closedAt,
   });
-  return requirement;
+  if (withEpisode) {
+    const { writeKstarEpisode } = await import('../../../../src/main/features/kstar/episode-store');
+    const { cognitionMessageSourceRef } = await import('../../../../src/main/features/recall/source-locator');
+    const result = { id: `result-${cid}`, ts: closedAt, from: 'commander', to: ['user'], text: 'Delivered.', turn_end: true };
+    await appendJsonlAtomic(messages, result);
+    const episode = await writeKstarEpisode(UID, {
+      schemaVersion: 1, ownerId: UID, id: `kse-${cid}`, sessionId: cid, taskId: task.id, requirementId: requirement.id,
+      k: { memoryRefs: [], contextRefs: [], abilityAssetRefs: [] }, s: {},
+      t: { userGoal: source.text, constraints: [] }, a: { toolCalls: [], agentActions: [] },
+      r: { status: 'completed', producedFiles: [], finalText: result.text },
+      evidenceRefs: [cognitionMessageSourceRef(cid, source), cognitionMessageSourceRef(cid, result)],
+      createdAt: closedAt, updatedAt: closedAt,
+    });
+    requirement.episodeIds.push(episode.id);
+  }
+  return requirements.replaceKstarRequirement(UID, {
+    ...requirement, status: 'closed', closedAt, createdAt: closedAt, updatedAt: closedAt,
+  });
 }
 
 describe('KSTAR nightly evolution chain', () => {
@@ -313,6 +326,9 @@ describe('KSTAR nightly evolution chain', () => {
   });
 
   it('keeps confirmation-only waiters durable without starving the actionable batch', async () => {
+    // The second pass reads unapproved skill receipts through the active owner.
+    vi.stubEnv('CORE_AGENT_AUTH_DIR', process.env.CORE_AGENT_AUTH_DIR);
+    (await import('../../../../src/main/features/users')).activateUser(UID);
     const f = await seedKstarFormation();
     const reviews = await import('../../../../src/main/features/kstar/review-service');
     await reviews.saveKstarReviewRecord(UID, { ...f.review, needsConfirmation: true,
@@ -325,10 +341,10 @@ describe('KSTAR nightly evolution chain', () => {
     for (let pass = 0; pass < 2; pass += 1) {
       const summary = await nightly.runNightlyEvolution(UID, 'manual', { ...authorizedOptions(), limit: 1 });
       const receipt = await nightly.readNightlyRun(UID, summary.runId);
+      expect(summary).toMatchObject({ status: 'completed', processed: pass === 0 ? 1 : 0 });
       expect(receipt?.items).toEqual(expect.arrayContaining([expect.objectContaining({
         requirementId: f.requirement.id, outcome: 'skipped', reasons: ['review_not_draftable'],
       })]));
-      expect(summary.status).toBe('completed');
       expect(summary.lastRunAt).toBeUndefined();
       expect(summary.windowKey).toBeUndefined();
     }
@@ -580,22 +596,18 @@ describe('KSTAR nightly evolution chain', () => {
 
   it('records an automatic window attempt with remaining backlog and leaves manual runs unpinned', async () => {
     const now = new Date().toISOString();
+    const episodes = await import('../../../../src/main/features/kstar/episode-store');
     await seedRequirement('gconv-window-a', now);
     await seedRequirement('gconv-window-b', now);
     const nightly = await import('../../../../src/main/features/kstar/nightly-evolution');
-    const episodes = await import('../../../../src/main/features/kstar/episode-store');
-    const summary = await nightly.runNightlyEvolution(UID, 'nightly', { ...authorizedOptions(), limit: 1 });
+    await nightly.runNightlyEvolution(UID, 'nightly', { ...authorizedOptions(), limit: 1 });
     const lastRun = await episodes.readKstarJsonRecord(UID, 'evolution-nightly', 'last-run');
     expect(lastRun).toMatchObject({ attemptedWindowKey: expect.any(String), pendingRemaining: 1 });
     expect(lastRun?.windowKey).toBeUndefined();
-    const receipt = await episodes.readKstarJsonRecord(UID, 'evolution-nightly', summary.runId);
-    expect(receipt?.attemptedWindowKey).toBe(lastRun?.attemptedWindowKey);
 
-    const manualSummary = await nightly.runNightlyEvolution(UID, 'manual', authorizedOptions());
+    await nightly.runNightlyEvolution(UID, 'manual', authorizedOptions());
     const afterManual = await episodes.readKstarJsonRecord(UID, 'evolution-nightly', 'last-run');
     expect(afterManual?.attemptedWindowKey).toBeUndefined();
-    const manualReceipt = await episodes.readKstarJsonRecord(UID, 'evolution-nightly', manualSummary.runId);
-    expect(manualReceipt?.attemptedWindowKey).toBeUndefined();
   });
 
   it('does not run the scheduled tick when automatic runs are disabled', async () => {
@@ -616,21 +628,152 @@ describe('KSTAR nightly evolution chain', () => {
     expect(evaluatorMock.run).not.toHaveBeenCalled();
     expect(extractionMock.run).not.toHaveBeenCalled();
   });
+});
 
-  it('keeps the latest window attempt readable after later manual runs', async () => {
-    await seedRequirement('gconv-window-attempt', new Date().toISOString());
-    const nightly = await import('../../../../src/main/features/kstar/nightly-evolution');
-    const attempt = await nightly.runNightlyEvolution(UID, 'nightly', authorizedOptions());
-    const episodes = await import('../../../../src/main/features/kstar/episode-store');
-    const saved = await episodes.readKstarJsonRecord(UID, 'evolution-nightly', 'last-window-attempt');
-    expect(saved).toMatchObject({
-      runId: attempt.runId,
-      attemptedWindowKey: expect.any(String),
-      status: 'completed',
-    });
 
-    await nightly.runNightlyEvolution(UID, 'manual', authorizedOptions());
-    const after = await episodes.readKstarJsonRecord(UID, 'evolution-nightly', 'last-window-attempt');
-    expect(after).toMatchObject({ runId: attempt.runId });
+async function pr314ScheduledTick(nightly: typeof import('../../../../src/main/features/kstar/nightly-evolution'), optionsProvider: () => Promise<NightlyEvolutionOptions>) {
+  const boot = await import('../../../../src/main/util/boot_init');
+  const scheduled = vi.spyOn(boot, 'scheduleBootBackground');
+  boot.noteBootUserActivity(Date.now());
+  // Age the actual owner's last activity beyond its unchanged 2s admission
+  // window. Real setTimeout still schedules/runs the actual tick.
+  vi.setSystemTime(Date.now() + 2_001);
+  const handle = nightly.startKstarNightlyEvolutionLoop(UID, optionsProvider);
+  try { await scheduled.mock.results[0].value.promise; }
+  finally { handle.stop(); await nightly.stopKstarEvolution(UID); scheduled.mockRestore(); }
+}
+
+async function pr314NightlyWindow() {
+  // Only Date is fixed; the existing boot queue and its timers remain real.
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(new Date(2026, 11, 3, 3, 0));
+  const settings = await import('../../../../src/main/features/recall/capture-settings');
+  await settings.updateRecallCaptureSettings(UID, { enabled: true, nightlyStart: '02:00', nightlyEnd: '06:00' });
+  const nightly = await import('../../../../src/main/features/kstar/nightly-evolution');
+  const boot = await import('../../../../src/main/util/boot_init');
+  // Module initialization may have captured the pre-freeze wall clock. Reset
+  // this empty test owner's queue under the fixture clock before admitting work.
+  boot._resetForTests();
+  boot.noteBootUserActivity(Date.now());
+  vi.setSystemTime(Date.now() + 2_001);
+  return nightly;
+}
+
+describe('PR314 nightly', () => {
+  it('keeps a completed automatic window deduplicated after a later manual run at the actual scheduler tick', async () => {
+    try {
+      const nightly = await pr314NightlyWindow();
+      const automatic = await nightly.runNightlyEvolution(UID, 'nightly', authorizedOptions());
+      expect(automatic.status).toBe('completed');
+      await nightly.runNightlyEvolution(UID, 'manual', authorizedOptions());
+      const optionsProvider = vi.fn(async () => authorizedOptions());
+      await pr314ScheduledTick(nightly, optionsProvider);
+      expect(optionsProvider).not.toHaveBeenCalled();
+      const episodes = await import('../../../../src/main/features/kstar/episode-store');
+      expect(await episodes.readKstarJsonRecord(UID, 'evolution-nightly', 'last-window-attempt'))
+        .toMatchObject({ runId: automatic.runId, attemptedWindowKey: '2026-12-03', completeWindow: true });
+    } finally { vi.useRealTimers(); }
   });
+
+  it('does not erase a held automatic attempt or retry the same window merely because a manual run followed', async () => {
+    try {
+      const nightly = await pr314NightlyWindow();
+      const automatic = await nightly.runNightlyEvolution(UID, 'nightly', {});
+      expect(automatic.status).toBe('held');
+      await nightly.runNightlyEvolution(UID, 'manual', authorizedOptions());
+      const optionsProvider = vi.fn(async () => authorizedOptions());
+      await pr314ScheduledTick(nightly, optionsProvider);
+      expect(optionsProvider).not.toHaveBeenCalled();
+      const episodes = await import('../../../../src/main/features/kstar/episode-store');
+      expect(await episodes.readKstarJsonRecord(UID, 'evolution-nightly', 'last-window-attempt'))
+        .toMatchObject({ runId: automatic.runId, attemptedWindowKey: '2026-12-03', status: 'held', completeWindow: false });
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('retains explicit automatic backlog pacing across manual runs rather than suppressing every attempted window', async () => {
+    try {
+      const nightly = await pr314NightlyWindow();
+      const episodes = await import('../../../../src/main/features/kstar/episode-store');
+      await seedRequirement('cid-pr314-backlog-a', new Date().toISOString());
+      await seedRequirement('cid-pr314-backlog-b', new Date().toISOString());
+      const automatic = await nightly.runNightlyEvolution(UID, 'nightly', { ...authorizedOptions(), limit: 1 });
+      await nightly.runNightlyEvolution(UID, 'manual', authorizedOptions());
+      expect(await episodes.readKstarJsonRecord(UID, 'evolution-nightly', 'last-window-attempt'))
+        .toMatchObject({ runId: automatic.runId, pendingRemaining: 1, completeWindow: false });
+      const optionsProvider = vi.fn(async () => authorizedOptions());
+      await pr314ScheduledTick(nightly, optionsProvider);
+      expect(optionsProvider).toHaveBeenCalledTimes(1);
+      // The automatic attempt owner, not the later UI/manual summary, retains
+      // the pacing facts that made another scheduled pass legitimately due.
+      const attempt = await episodes.readKstarJsonRecord(UID, 'evolution-nightly', 'last-window-attempt');
+      expect(attempt).not.toBeNull();
+      // Stopping the queued continuation may leave its own cancelled receipt;
+      // in either case it must not attribute the attempt to the manual run.
+      expect(attempt?.trigger).not.toBe('manual');
+      expect(automatic.runId).toMatch(/^run-/);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('treats legacy last-window-attempt records missing pendingRemaining as zero backlog and dispatches the next window', async () => {
+    try {
+      const nightly = await pr314NightlyWindow();
+      const episodes = await import('../../../../src/main/features/kstar/episode-store');
+      await episodes.replaceKstarJsonRecord(UID, 'evolution-nightly', {
+        id: 'last-window-attempt',
+        schemaVersion: 1,
+        ownerId: UID,
+        runId: 'run-legacy-window',
+        attemptedWindowKey: '2026-12-03',
+        windowKey: '2026-12-03',
+        lastRunAt: '2026-12-02T18:11:57.739Z',
+        status: 'completed',
+        trigger: 'nightly',
+        startedAt: '2026-12-02T18:11:57.365Z',
+        finishedAt: '2026-12-02T18:11:57.739Z',
+        completeWindow: true,
+        updatedAt: '2026-12-02T18:11:57.739Z',
+      });
+      const optionsProvider = vi.fn(async () => authorizedOptions());
+      await pr314ScheduledTick(nightly, optionsProvider);
+      expect(optionsProvider).not.toHaveBeenCalled();
+
+      vi.setSystemTime(new Date(2026, 11, 4, 3, 0));
+      const boot = await import('../../../../src/main/util/boot_init');
+      boot._resetForTests();
+      await pr314ScheduledTick(nightly, optionsProvider);
+      expect(optionsProvider).toHaveBeenCalledTimes(1);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('still refuses to dispatch when last-window-attempt carries a corrupted pendingRemaining value', async () => {
+    try {
+      const nightly = await pr314NightlyWindow();
+      const episodes = await import('../../../../src/main/features/kstar/episode-store');
+      await episodes.replaceKstarJsonRecord(UID, 'evolution-nightly', {
+        id: 'last-window-attempt',
+        schemaVersion: 1,
+        ownerId: UID,
+        runId: 'run-corrupt-window',
+        attemptedWindowKey: '2026-12-02',
+        status: 'completed',
+        trigger: 'nightly',
+        completeWindow: true,
+        pendingRemaining: -1,
+        updatedAt: '2026-12-02T18:11:57.739Z',
+      });
+      const optionsProvider = vi.fn(async () => authorizedOptions());
+      await pr314ScheduledTick(nightly, optionsProvider);
+      expect(optionsProvider).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
+  });
+});
+
+
+it('PR314 noinput: nightly never sends a zero-episode requirement into the evaluator', async () => {
+  await seedRequirement('cid-pr314-empty-nightly', new Date().toISOString(), { withEpisode: false });
+  const nightly = await import('../../../../src/main/features/kstar/nightly-evolution');
+  await nightly.runNightlyEvolution(UID, 'manual', authorizedOptions());
+  expect(evaluatorMock.run).not.toHaveBeenCalled();
+  const cards = await import('../../../../src/main/features/kstar/evolution-card');
+  expect(await cards.listEvolutionCards(UID)).toEqual([]);
 });

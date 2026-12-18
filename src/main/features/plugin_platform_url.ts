@@ -51,6 +51,14 @@ export function joinApiUrl(base: string, apiPath: string): string {
 export const RELEASE_EDUSEED_BASE = 'https://cogseed-open.bonc.com.cn/edu';
 export const DEV_EDUSEED_BASE = 'http://localhost:3000/edu';
 
+/** Renderer-editable plugin settings cannot choose where Hub credentials go. */
+export function isTrustedEduSeedOAuthBase(base: string): boolean {
+  if (base === RELEASE_EDUSEED_BASE) return true;
+  if (base !== resolveEduSeedBase(undefined)) return false;
+  const url = new URL(base);
+  return url.protocol === 'https:' || ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+}
+
 /**
  * 解析平台基址。
  *

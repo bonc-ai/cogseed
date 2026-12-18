@@ -25,6 +25,7 @@ import * as crypto from 'node:crypto';
 import { URL, URLSearchParams } from 'node:url';
 import { shell } from 'electron';
 
+import { broadcastUnmatchedCallback } from './oauth-events';
 import { accountApiBase, tokenStore } from './_server_bridge';
 import { withCommonHeaders } from '../api_common';
 import { getLanguage } from '../config';
@@ -41,6 +42,8 @@ const CLIENT_NAME = 'CogSeed';
 
 interface PendingDcrFlow {
   catalogId: string;
+  attemptId?: string;
+  requireCorrelation: boolean;
   state: string;            // CSRF token — match incoming deep link
   codeVerifier: string;     // PKCE
   redirectUri: string;
@@ -52,10 +55,13 @@ interface PendingDcrFlow {
 }
 
 let _pending: PendingDcrFlow | null = null;
+// An old browser tab can still send an untagged error to the shared callback route.
+let requireCorrelationUntil = 0;
 
 function _cancelPending(reason: string): void {
   if (!_pending) return;
   const p = _pending;
+  requireCorrelationUntil = Date.now() + FLOW_TIMEOUT_MS;
   _pending = null;
   clearTimeout(p.timer);
   p.reject(new Error(reason));
@@ -254,6 +260,8 @@ function _genPkce(): { verifier: string; challenge: string } {
 export async function startMcpDcrOAuth(
   _uid: string,
   entry: CatalogEntry,
+  signal?: AbortSignal,
+  attemptId?: string,
 ): Promise<{ grant: OAuthGrant; client: DcrClientCredentials }> {
   if (!entry.transport_template || entry.transport_template.kind !== 'streamable-http') {
     throw new Error('DCR flow only supports streamable-http transports');
@@ -265,6 +273,7 @@ export async function startMcpDcrOAuth(
 
   // Discover endpoints.
   const { meta, resource } = await _discoverAuthServer(mcpUrl);
+  signal?.throwIfAborted();
   if (!meta.registration_endpoint) {
     throw new Error(`provider ${entry.id} does not advertise registration_endpoint — DCR unsupported`);
   }
@@ -282,6 +291,7 @@ export async function startMcpDcrOAuth(
   // stable callback URI.
   const redirectUri = `${accountApiBase().replace(/\/+$/, '')}/connectors/oauth/dcr-callback`;
   const registered = await _registerClient(meta.registration_endpoint, redirectUri, tokenEndpointAuthMethod);
+  signal?.throwIfAborted();
   log.info('DCR registration done', { client_id_tail: registered.client_id.slice(-6) });
 
   const registeredTokenAuthMethod = registered.token_endpoint_auth_method === 'client_secret_basic'
@@ -318,6 +328,8 @@ export async function startMcpDcrOAuth(
     timer.unref?.();
     _pending = {
       catalogId: entry.id,
+      attemptId,
+      requireCorrelation: Date.now() < requireCorrelationUntil,
       state,
       codeVerifier: pkce.verifier,
       redirectUri,
@@ -327,7 +339,12 @@ export async function startMcpDcrOAuth(
       reject,
       timer,
     };
+    const flow = _pending;
+    signal?.addEventListener('abort', () => {
+      if (_pending === flow) _cancelPending('cancelled by user');
+    }, { once: true });
     shell.openExternal(authUrl.toString()).catch((err) => {
+      if (_pending !== flow) return;
       _cancelPending(`failed to open browser: ${(err as Error).message}`);
     });
   });
@@ -341,22 +358,33 @@ export async function handleDcrCallbackUrl(rawUrl: string): Promise<void> {
     return;
   }
   const pending = _pending;
+  const unmatched = () => {
+    if (_pending === pending && pending.attemptId) broadcastUnmatchedCallback(pending.catalogId, pending.attemptId);
+  };
   let url: URL;
   try { url = new URL(rawUrl); } catch (err) {
+    if (pending.requireCorrelation) return unmatched();
     _cancelPending(`malformed DCR callback: ${(err as Error).message}`);
     return;
   }
+  const state = url.searchParams.get('oauth_state') || url.searchParams.get('state');
+  const attempt = url.searchParams.get('attempt_id');
+  if ((state && state !== pending.state) || (attempt && attempt !== pending.attemptId)) return;
+  let correlated = !!(state || attempt);
   const status = url.searchParams.get('status');
   const reason = url.searchParams.get('reason') || '';
+  const exchangeCode = url.searchParams.get('exchange_code');
+  if (pending.requireCorrelation && !correlated && (!exchangeCode || status === 'cancelled' || status === 'error')) {
+    return unmatched();
+  }
   if (status === 'cancelled') { _cancelPending('user cancelled at provider'); return; }
   if (status === 'error') { _cancelPending(`server error: ${reason || 'unknown'}`); return; }
-  const exchangeCode = url.searchParams.get('exchange_code');
   if (!exchangeCode) { _cancelPending('missing exchange_code'); return; }
 
   // Pull {oauth_code, oauth_state} from Server. Server uses the namespaced keys (not bare
   // `code`/`state`) because `json_response` spreads data flat — a bare `code` key would
   // collide with the response status `code` field. See Server `api/connectors.py` comment.
-  let payload: { code: string; state: string };
+  let providerCode: string;
   try {
     const res = await _fetchDcr('DCR exchange', `${accountApiBase()}/connectors/oauth/dcr-exchange`, {
       method: 'POST',
@@ -373,26 +401,31 @@ export async function handleDcrCallbackUrl(rawUrl: string): Promise<void> {
       oauth_code?: string;
       oauth_state?: string;
     };
+    if (_pending !== pending) return;
+    if (body.oauth_state && body.oauth_state !== pending.state) {
+      if (pending.requireCorrelation) return unmatched();
+      _cancelPending('state mismatch (CSRF guard)');
+      return;
+    }
+    correlated ||= body.oauth_state === pending.state;
     if (body.code !== 0 || !body.oauth_code || !body.oauth_state) {
       throw new Error(body.msg || 'dcr exchange response invalid');
     }
-    payload = { code: body.oauth_code, state: body.oauth_state };
+    providerCode = body.oauth_code;
   } catch (err) {
+    if (_pending !== pending) return;
+    if (pending.requireCorrelation && !correlated) return unmatched();
     _cancelPending(`dcr exchange failed: ${_fmtFetchErr('', err).message}`);
     return;
   }
 
-  // Validate state.
-  if (payload.state !== pending.state) {
-    _cancelPending('state mismatch (CSRF guard)');
-    return;
-  }
+  if (_pending !== pending) return;
 
   // Exchange code for tokens against provider's token endpoint.
   try {
     const tokenReq = _buildTokenRequest(pending.client, {
       grant_type: 'authorization_code',
-      code: payload.code,
+      code: providerCode,
       redirect_uri: pending.redirectUri,
       code_verifier: pending.codeVerifier,
       resource: pending.resource,
@@ -422,6 +455,8 @@ export async function handleDcrCallbackUrl(rawUrl: string): Promise<void> {
       scopes: tokens.scope ? tokens.scope.split(/[\s,]+/).filter(Boolean) : [],
       token_type: tokens.token_type || 'Bearer',
     };
+    if (_pending !== pending) return;
+    requireCorrelationUntil = Date.now() + FLOW_TIMEOUT_MS;
     _pending = null;
     clearTimeout(pending.timer);
     log.info('DCR grant resolved', {
@@ -431,6 +466,7 @@ export async function handleDcrCallbackUrl(rawUrl: string): Promise<void> {
     });
     pending.resolve({ grant: localGrant, client: pending.client });
   } catch (err) {
+    if (_pending !== pending) return;
     _cancelPending(`token exchange failed: ${_fmtFetchErr('', err).message}`);
   }
 }

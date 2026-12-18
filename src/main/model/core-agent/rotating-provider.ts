@@ -230,6 +230,8 @@ export interface CreateRotatingProviderConfig {
   networkRetryAttempts?: number;
   /** Host budget gate; failures abort before another provider request. */
   beforeDispatch?: () => Promise<void>;
+  /** Synchronous host source fence after all awaited candidate/budget preparation. */
+  beforeModelDispatch?: () => void;
   /** Test hook / tuning knob for network retry backoff. */
   networkRetryDelayMs?: (attempt: number) => number;
   /** Optional already-restricted output ceiling for a runtime policy. When
@@ -353,7 +355,9 @@ export function createRotatingProvider(config: CreateRotatingProviderConfig): LL
     }
 
     await config.beforeDispatch?.();
-    const iter = provider.stream(paramsFor(cand, params));
+    const request = paramsFor(cand, params);
+    config.beforeModelDispatch?.();
+    const iter = provider.stream(request);
     const iterator: AsyncIterator<StreamEvent> = (iter as AsyncIterable<StreamEvent>)[Symbol.asyncIterator]();
     const buffered: StreamEvent[] = [];
 
@@ -428,7 +432,9 @@ export function createRotatingProvider(config: CreateRotatingProviderConfig): LL
           try {
             const provider = await cand.build();
             await config.beforeDispatch?.();
-            const result = await provider.complete(paramsFor(cand, params));
+            const request = paramsFor(cand, params);
+            config.beforeModelDispatch?.();
+            const result = await provider.complete(request);
             config.onCandidateChosen?.({ profileId: cand.profileId, providerId: cand.providerId, modelId: cand.modelId });
             config.onSuccess?.(cand.profileId);
             return result;
@@ -525,15 +531,8 @@ export function createRotatingProvider(config: CreateRotatingProviderConfig): LL
             exhaustedTimeout = true;
             exhaustedNetwork = false;
             lastKeyKind = null;
-            const hasNextTimeoutCandidate = i + 1 < candidates.length;
-            log.warn(`stream: profile=${cand.profileId} no first event within ${firstEventTimeoutMs}ms — `
-              + (hasNextTimeoutCandidate
-                ? `trying next candidate (${i + 1}/${candidates.length})`
-                : `no next candidate (${candidates.length} configured)`));
-            // Only announce a fallback when another candidate will actually run;
-            // otherwise the notice promises a hand-over that never happens and the
-            // caller sees "switching to fallback model" right before the run dies.
-            if (hasNextTimeoutCandidate) yield { type: 'provider_fallback', reason: 'no_first_event_timeout', providerId: cand.providerId };
+            log.warn(`stream: profile=${cand.profileId} no first event within ${firstEventTimeoutMs}ms — trying next candidate (${i + 1}/${candidates.length})`);
+            yield { type: 'provider_fallback', reason: 'no_first_event_timeout', providerId: cand.providerId };
             continue;
           }
 
@@ -552,14 +551,8 @@ export function createRotatingProvider(config: CreateRotatingProviderConfig): LL
             lastKeyKind = kind;
             exhaustedNetwork = false;
             exhaustedTimeout = false;
-            const hasNextKeyCandidate = i + 1 < candidates.length;
-            log.warn(`stream: profile=${cand.profileId} kind=${kind} — `
-              + (hasNextKeyCandidate
-                ? `trying next candidate (${i + 1}/${candidates.length})`
-                : `no next candidate (${candidates.length} configured)`));
-            // Same rule as the timeout path: never promise a fallback that has no
-            // candidate behind it.
-            if (hasNextKeyCandidate) yield { type: 'provider_fallback', reason: 'auth', providerId: cand.providerId };
+            log.warn(`stream: profile=${cand.profileId} kind=${kind} — trying next candidate (${i + 1}/${candidates.length})`);
+            yield { type: 'provider_fallback', reason: 'auth', providerId: cand.providerId };
           } else {
             lastKeyKind = null;
             exhaustedNetwork = true;

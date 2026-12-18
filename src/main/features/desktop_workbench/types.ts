@@ -1,5 +1,5 @@
 import type { PersonalContextDashboard } from '../personal_context/application/types';
-import type { ReviewItemView } from '../personal_context/application';
+import type { ReviewItemView } from '../personal_context/application/management';
 import type { TouchpointIntent } from '../touchpoints/types';
 
 export type WorkbenchAttentionKind = 'feishu_not_connected' | 'resource_authorization_required' | 'sync_partial' | 'review_pending' | 'briefing_ready';

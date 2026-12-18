@@ -344,6 +344,44 @@ describe('features/connectors/oauth-dcr', () => {
     expect(fetchMock.mock.calls.some(([url]) => String(url) === 'https://auth.notion.example/token')).toBe(false);
   });
 
+  it('keeps the retry open across late DCR cancellation, errors, failed exchange and old state', async () => {
+    const auth = 'https://auth.notion.example';
+    const opened = (i: number) => new URL(String(electronMock.openExternal.mock.calls[i][0])).searchParams.get('state');
+    const tokenCodes: string[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith('oauth-protected-resource')) return jsonResponse({
+        authorization_servers: [auth], resource: 'https://mcp.notion.example/mcp',
+      });
+      if (url.endsWith('oauth-authorization-server')) return jsonResponse({
+        authorization_endpoint: auth + '/authorize', token_endpoint: auth + '/token', registration_endpoint: auth + '/register',
+      });
+      if (url.endsWith('/register')) return jsonResponse({ client_id: 'client-1', client_secret: 'secret-1' });
+      if (url.endsWith('/dcr-exchange')) {
+        const { exchange_code } = JSON.parse(String(init?.body));
+        if (exchange_code === 'expired') return jsonResponse({}, false, 400);
+        return jsonResponse({ code: 0, oauth_code: exchange_code, oauth_state: opened(exchange_code === 'old' ? 0 : 1) });
+      }
+      if (url.endsWith('/token')) {
+        tokenCodes.push(new URLSearchParams(String(init?.body)).get('code')!);
+        return jsonResponse({ access_token: 'new-grant' });
+      }
+      throw new Error('unexpected fixture route');
+    }));
+    const { startMcpDcrOAuth, handleDcrCallbackUrl } = await import('../../../../src/main/features/connectors/oauth-dcr');
+    const first = new AbortController();
+    const pending = startMcpDcrOAuth('uid-1', notionEntry(), first.signal);
+    await vi.waitFor(() => expect(electronMock.openExternal).toHaveBeenCalledOnce());
+    first.abort();
+    await expect(pending).rejects.toThrow(/cancelled/);
+    const retry = startMcpDcrOAuth('uid-2', notionEntry());
+    await vi.waitFor(() => expect(electronMock.openExternal).toHaveBeenCalledTimes(2));
+    const callback = (query: string) => handleDcrCallbackUrl('cogseed://connectors/oauth/dcr-callback?' + query);
+    for (const query of ['status=cancelled', 'status=error', 'exchange_code=expired', 'exchange_code=old',
+      'status=cancelled&state=' + opened(0), 'exchange_code=current']) await callback(query);
+    await expect(retry).resolves.toMatchObject({ grant: { access_token: 'new-grant' } });
+    expect(tokenCodes).toEqual(['current']);
+  });
+
   it('keeps a completed DCR grant and client credentials local', async () => {
     let openedState = '';
     const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {

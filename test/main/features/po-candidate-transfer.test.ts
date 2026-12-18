@@ -55,7 +55,7 @@ describe('旧个人本体候选仅保留历史，不再转入认知生产链', (
     expect(await (await import('../../../src/main/features/recall/asset-service')).listAbilityAssets(userId)).toEqual([]);
   });
   it('旧个人上下文审批与拒绝函数明确关闭，不走任何候选写回', async () => {
-    const application = await import('../../../src/main/features/personal_context/application');
+    const application = await import('../../../src/main/features/personal_context/application/management');
     await expect(application.approveReviewItem(userId, 'old-candidate')).rejects.toThrow('legacy_candidate_approval_retired');
     await expect(application.rejectReviewItem(userId, 'old-candidate')).rejects.toThrow('legacy_candidate_review_retired');
   });

@@ -93,6 +93,64 @@ async function waitUntil(predicate: () => boolean, timeoutMs = 3_000): Promise<v
 }
 
 describe('group_chat failed-turn smart retry', () => {
+  it('keeps legacy parent and child failures unconfirmed in Run Center and blocks all public retry entries', async () => {
+    const cid = 'retry-reconciliation';
+    const runs = await import('../../../../src/main/features/group_chat/run_store');
+    const groupChat = await import('../../../../src/main/features/group_chat');
+    const { createCogSeedIpcService } = await import('../../../../src/main/features/cogseed_backend/ipc-service');
+    const { t } = await import('../../../../src/main/i18n');
+    const run = (await runs.createRun({ uid: UID, cid, submittedText: 'Audit', personalBotOwnerId: 'owner', personalBotRoot: true,
+      memberAgentIds: ['owner', 'peer'], mentionAgentIds: ['owner', 'peer'], externalAgentIds: ['peer'] }))!;
+    const runId = run.run_id;
+    await runs.recordRunDispatch(UID, cid, runId, 'peer', 'original-turn');
+    await runs.recordRunActorTerminal(UID, cid, runId, 'peer', { terminal: 'failed', reason: 'p3394_execution_uncertain' });
+    const rows = await writeAttempt(cid, { from: 'owner', run_id: runId, failure_code: 'model_stream_error' });
+    const messageId = rows[1].id;
+    const date = '2026-12-01T00:00:00.000Z';
+    const session = { ownerId: UID, sessionId: 'cogseed-session-retry', conversationId: cid, createdAt: date, updatedAt: date } as any;
+    const tasks = ['root', 'owner', 'peer'].map(name => ({ ...session, taskId: 'cogseed-task-' + name,
+      agentId: name === 'peer' ? name : 'owner', status: 'failed', task: 'Audit', executionKind: 'group-chat',
+      groupChatRunId: runId, groupChatMessageId: messageId, requestId: 'req-' + name,
+      ...(name === 'root' ? {} : { parentTaskId: 'cogseed-task-root', groupChatTurnId: 'turn-' + name, groupChatActorKind: 'agent' }),
+    }));
+    const retryGroupChat = vi.fn(async () => ({ ok: true }));
+    const service = createCogSeedIpcService({ retryGroupChat,
+      controller: { runtimeStatus: () => ({ activeTaskCount: 0, activeTaskIds: [] }) } as any,
+      listTasks: async () => tasks, listSessions: async () => [session],
+      readTask: async (_, id) => tasks.find(task => task.taskId === id) ?? null, readSession: async () => session,
+      isConversationAvailable: async () => true, countConversationAgents: async () => 2 });
+    const board = await service.board(UID);
+    expect(board.tasks).toHaveLength(3);
+    expect(await service.diagnostics(UID)).toMatchObject({ activeTaskCount: 0, attentionTaskCount: 3,
+      statusCounts: { awaiting_reconciliation: 3 } });
+    expect(board.groups[0]).toMatchObject({ status: 'awaiting_reconciliation', progress: { failed: 0, attention: 3 } });
+    const blocked = { status: 'awaiting_reconciliation', executionState: 'awaiting_reconciliation',
+      actions: { retry: false }, resultDeliveryState: 'unknown' };
+    const error = t('cli_agent.awaiting_parent_reconciliation');
+    for (const task of board.tasks) {
+      const taskId = task.taskId;
+      expect(task).toMatchObject(blocked);
+      expect(await service.read(UID, { taskId })).toMatchObject(blocked);
+      await expect(service.action(UID, { taskId, action: 'retry', requestId: 'req-' + taskId })).rejects.toThrow(error);
+    }
+    const snapshot = await service.collaborationSnapshot(UID, { taskId: tasks[0].taskId });
+    expect(snapshot).toMatchObject({ task: blocked, actions: { retry: false }, presentation: { presentedState: 'awaiting_reconciliation' } });
+    expect(retryGroupChat).not.toHaveBeenCalled();
+    const input = { userId: UID, cid, failedMessageId: messageId, visibleText: 'Continue', requestId: 'req-retry-parent' };
+    expect(await groupChat.resolveFailedTurnRetry(input)).toEqual({ ok: false, error });
+    expect(await groupChat.retryFailedTurn(input)).toEqual({ ok: false, error });
+    expect(await groupChat.retryRun({ userId: UID, cid, runId, agentIds: ['peer'], requestId: 'req-retry-peer' })).toEqual({ ok: false, error });
+    expect((await runs.readRun(UID, cid, runId))?.actors.find(a => a.agent_id === 'peer')).toMatchObject({
+      reason: 'p3394_execution_uncertain', attempts: 1, dispatched: ['original-turn'],
+    });
+    const independent = (await runs.createRun({ uid: UID, cid, submittedText: 'Independent task',
+      memberAgentIds: ['owner'], mentionAgentIds: ['owner'] }))!;
+    tasks[0].groupChatRunId = independent.run_id;
+    expect(await service.read(UID, { taskId: tasks[0].taskId })).toMatchObject({ status: 'failed', actions: { retry: true } });
+    await service.action(UID, { taskId: tasks[0].taskId, action: 'retry', requestId: 'req-retry-independent' });
+    expect(retryGroupChat).toHaveBeenCalledTimes(1);
+  });
+
   it('builds the canonical resume instruction for certain and uncertain tool state', () => {
     expect(buildRetryResumeModelText({
       originalRequest: 'Build the site',

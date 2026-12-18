@@ -33,6 +33,7 @@ export function createRuntimeSessionRunner(deps: RuntimeSessionRunnerDeps): Runt
           maxToolRounds: deps.maxToolRounds ?? DEFAULT_RUNTIME_KERNEL_CONFIG.maxToolRounds,
         }, {
           signal: options.signal ?? null,
+          ...(options.drainSteer ? { drainSteer: options.drainSteer } : {}),
           priorRecords: retained,
           onRecord: async (role, content, tool, draft, metadata) => {
             let record: import('./session-store').NativeRuntimeTurnRecord = {

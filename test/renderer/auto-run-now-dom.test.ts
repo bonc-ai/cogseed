@@ -7,7 +7,7 @@ const require = createRequire(import.meta.url);
 
 describe('automation Run now in Chromium', () => {
   // Match the existing Electron DOM fixture limitation on Windows hosts.
-  it.skipIf(process.platform === 'win32')('uses compact cards and dropdowns across real pages with recovery and keyboard navigation', () => {
+  it.skipIf(process.platform === 'win32')('A4 routine entry and receipts / A4 routine evidence visibility / A4 routine snapshot ownership — uses compact cards and dropdowns across real pages with recovery and keyboard navigation', () => {
     const env = { ...process.env };
     delete env.ELECTRON_RUN_AS_NODE;
     const result = spawnSync(require('electron'), [resolve(__dirname, 'fixtures/auto-run-now-dom.cjs')], {

@@ -1,0 +1,285 @@
+/* ── 运行总控台：紧凑控制条 + 降噪整理历史 / 任务复盘历史 + 折叠高级诊断 ── */
+
+.cognition-control-page {
+  display: grid;
+  gap: var(--space-4);
+}
+
+.cognition-control-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-4);
+  padding: var(--space-4) var(--space-5);
+  border: 1px solid var(--bot-line);
+  border-radius: var(--radius-card, 12px);
+  background: var(--bot-surface);
+  box-shadow: var(--shadow-sm);
+}
+
+.cognition-control-main {
+  display: grid;
+  gap: var(--space-2);
+  flex: 1 1 420px;
+  min-width: 0;
+}
+
+.cognition-control-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.cognition-control-title-row h3 {
+  margin: 0;
+  font-size: var(--font-size-title, 16px);
+  color: var(--bot-ink);
+}
+
+.cognition-control-settings-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+  margin-top: var(--space-1);
+}
+
+.cognition-control-settings-row .cognition-workspace-switch {
+  height: 30px;
+  padding: 0 10px;
+  font-size: var(--font-size-2, 12px);
+}
+
+.cognition-window-inline {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.cognition-window-inline input[type="time"] {
+  height: 30px;
+  min-height: 30px;
+  padding: 0 8px;
+  border: 1px solid var(--color-line-field, var(--bot-line));
+  border-radius: var(--radius-control, 8px);
+  background: var(--bot-surface);
+  color: var(--bot-ink);
+  font: inherit;
+  font-size: var(--font-size-2, 12px);
+}
+
+.cognition-workspace.module-layout .cognition-window-inline .secondary-button {
+  height: 30px;
+  min-height: 30px;
+  padding: 0 11px;
+  font-size: var(--font-size-2, 12px);
+}
+
+.cognition-control-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex: 0 0 auto;
+}
+
+.cognition-control-alert {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-4);
+  border: 1px solid var(--color-danger-line);
+  border-radius: var(--radius-control, 8px);
+  background: var(--bot-danger-soft);
+  color: var(--bot-danger);
+  font-size: var(--font-size-2, 12px);
+}
+
+.cognition-control-subnav {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding-bottom: var(--space-2);
+  border-bottom: 1px solid var(--bot-line);
+}
+
+.cognition-control-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+
+.cognition-control-tabs .cognition-skills-subtab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.cognition-control-run-list > li.cognition-control-run-item {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--space-2);
+}
+
+.cognition-control-run-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  width: 100%;
+}
+
+.cognition-workspace.module-layout .cognition-control-run-toggle.secondary-button {
+  height: 28px;
+  min-height: 28px;
+  padding: 0 11px;
+  border-radius: var(--radius-sm);
+  font-size: var(--font-size-2, 12px);
+  font-weight: var(--font-weight-medium, 500);
+  color: var(--bot-ink-2);
+}
+
+.cognition-workspace.module-layout .cognition-control-run-toggle.secondary-button.is-open {
+  background: var(--bot-subtle);
+  color: var(--bot-ink);
+}
+
+.cognition-control-run-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.cognition-nightly-detail-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-3);
+  padding-bottom: var(--space-2);
+  border-bottom: 1px solid var(--bot-line);
+}
+
+.cognition-nightly-detail-top .cognition-workspace-facts {
+  align-items: baseline;
+  gap: 4px 14px;
+  font-size: var(--font-size-2, 12px);
+}
+
+.cognition-nightly-detail-top .cognition-workspace-facts dd {
+  margin: 0;
+  font-weight: var(--font-weight-semibold, 600);
+  font-variant-numeric: tabular-nums;
+  color: var(--bot-ink);
+}
+
+.cognition-nightly-detail-top .react-shared-field select {
+  min-width: 104px;
+}
+
+.cognition-nightly-run-detail .cognition-workspace-list > li {
+  padding-block: 10px;
+}
+
+.cognition-nightly-run-detail .cognition-workspace-list > li:first-child {
+  padding-top: 2px;
+}
+
+.cognition-control-focus-empty {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-control, 8px);
+  background: var(--bot-surface);
+  color: var(--bot-muted);
+  font-size: var(--font-size-2, 12px);
+}
+
+.cognition-control-focus-empty p {
+  margin: 0;
+}
+
+/* ── 任务复盘历史过滤条 ── */
+
+.kstar-reviews-panel {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+  margin-top: var(--space-1);
+}
+
+.kstar-reviews-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2) var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--bot-line);
+  border-radius: var(--radius-control, 8px);
+  background: var(--bot-subtle);
+}
+
+.kstar-reviews-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  flex: 1 1 auto;
+}
+
+.cognition-control-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* ── 底部默认折叠的运行观测诊断 ── */
+
+.cognition-control-diagnostics {
+  border: 1px solid var(--bot-line);
+  border-radius: var(--radius-card, 12px);
+  background: var(--bot-surface);
+  box-shadow: var(--shadow-sm);
+}
+
+.cognition-control-diagnostics > summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-5);
+  cursor: pointer;
+  font-size: var(--font-size-3, 13px);
+  font-weight: var(--font-weight-semibold, 600);
+  color: var(--bot-ink-2);
+}
+
+.cognition-control-diagnostics-body {
+  display: grid;
+  gap: var(--space-3);
+  padding: 0 var(--space-5) var(--space-5);
+  border-top: 1px solid var(--bot-line);
+}
+
+.cognition-control-diagnostics-body .cognition-obs-grid {
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+}
+
+.cognition-control-diagnostics-body .cognition-obs-kv dd {
+  white-space: nowrap;
+  flex-shrink: 0;
+}

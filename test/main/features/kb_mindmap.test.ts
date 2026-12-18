@@ -88,24 +88,22 @@ describe('kb_mindmap', () => {
     expect(res.files).toEqual(['lib/a.docx']);
   });
 
-  it('spaceId 残留时兜底查个人库（仍然锁定这一份 doc，不回退整库）', async () => {
-    // 第一次（带 spaceId）空 → 第二次（个人库）命中
-    rawCollectMock.mockReturnValueOnce([]).mockReturnValueOnce(['## lib/a.docx\n正文']);
-    const res = await kbMindmap('u1', { spaceId: 'sp1', doc: 'lib/a.docx' }, { complete: completeOk(SAMPLE) });
-    expect(res.source).toBe('generated');
-    expect(res.scope).toBe('doc');
-    expect(res.files).toEqual(['lib/a.docx']);
-    // 两次调用的作用域参数：先带 spaceId，再不带
-    expect(rawCollectMock.mock.calls[0][1]).toMatchObject({ spaceId: 'sp1', doc: 'lib/a.docx' });
-    expect(rawCollectMock.mock.calls[1][1]).toMatchObject({ spaceId: null, doc: 'lib/a.docx' });
+  it('does not read a same-named personal file when the requested space file is missing', async () => {
+    rawCollectMock.mockReturnValueOnce([]).mockReturnValueOnce(['## lib/a.docx\nDifferent personal content']);
+    const complete = completeOk(SAMPLE);
+    const res = await kbMindmap('u1', { spaceId: 'sp1', doc: 'lib/a.docx' }, { complete });
+    expect(res).toMatchObject({ source: 'degraded', reason: 'not-found', scope: 'doc', files: [] });
+    expect(rawCollectMock).toHaveBeenCalledTimes(1);
+    expect(rawCollectMock).toHaveBeenCalledWith('u1', expect.objectContaining({ spaceId: 'sp1', doc: 'lib/a.docx' }));
+    expect(complete).not.toHaveBeenCalled();
   });
 
-  it('两处都找不到才算 not-found（且不会去读整库）', async () => {
-    rawCollectMock.mockReturnValue([]);
-    const res = await kbMindmap('u1', { spaceId: 'sp1', doc: 'lib/gone.txt' }, { complete: completeOk('{}') });
-    expect(res.source).toBe('degraded');
-    expect(res.reason).toBe('not-found');
-    expect(rawCollectMock.mock.calls.every((c) => (c[1] as { doc?: string }).doc === 'lib/gone.txt')).toBe(true);
+  it('does not send a partial batch to the model if one selected file disappears', async () => {
+    rawCollectMock.mockReturnValue(['## lib/a.docx\nFirst file']);
+    const complete = completeOk(SAMPLE);
+    const res = await kbMindmap('u1', { spaceId: 'sp1', docs: ['lib/a.docx', 'lib/b.docx'] }, { complete });
+    expect(res).toMatchObject({ source: 'degraded', reason: 'not-found', scope: 'docs', files: ['lib/a.docx'] });
+    expect(complete).not.toHaveBeenCalled();
   });
 
   it('回执 scope=docs 且 files 恰好是请求的多份文件（批量脑图）', async () => {
@@ -209,6 +207,30 @@ describe('kb_mindmap', () => {
     }));
     expect(root.children[0].source).toBe('AST-Surgery.pdf');
     expect(root.children[0].children[0].source).toBeUndefined();
+  });
+
+  it('reads a model tree followed by another JSON object, including quoted braces', () => {
+    const tree = { root: { label: 'Notes about {"a": 1}', children: [{ name: 'Leaf', doc: 'a.md' }] } };
+    expect(parseMindJson(`Metadata: {"count":1}\n${JSON.stringify(tree)}\nReceipt: {"done":true}`))
+      .toEqual({ label: tree.root.label, children: [{ label: 'Leaf', source: 'a.md', children: [] }] });
+  });
+
+  it('reports prose and unrelated JSON as a generation failure', async () => {
+    rawCollectMock.mockReturnValue(['## lib/a.pdf\nx']);
+    const result = await kbMindmap('u1', { dir: 'lib' }, { complete: completeOk('Output: {"root":{"children":"invalid"}}') });
+    expect(result).toMatchObject({ source: 'degraded', reason: 'model-failed' });
+    expect(() => parseMindJson('[{"label":"not a tree"}]')).toThrow();
+  });
+
+  it('retries malformed output once with the same scoped document input', async () => {
+    rawCollectMock.mockReturnValue(['## lib/a.pdf\nx']);
+    const complete = vi.fn<Parameters<typeof kbMindmap>[2]['complete']>()
+      .mockResolvedValueOnce({ ok: true, text: '{"root":', error: '' })
+      .mockResolvedValueOnce({ ok: true, text: SAMPLE, error: '' });
+    const result = await kbMindmap('u1', { dir: 'lib' }, { complete });
+    expect(result).toMatchObject({ source: 'generated', files: ['lib/a.pdf'] });
+    expect(complete).toHaveBeenCalledTimes(2);
+    expect(complete.mock.calls[1][0].message).toBe(complete.mock.calls[0][0].message);
   });
 
   it('force regenerates instead of serving the cache', async () => {

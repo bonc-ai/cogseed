@@ -839,12 +839,18 @@ export function writeInstallReceipt(
       violationCount: violations.violationCount,
       ...(violations.topRule ? { topRule: violations.topRule } : {}),
       ...(violations.topLevel ? { topLevel: violations.topLevel } : {}),
-      // `deep` only when a deep scan actually ran. `scanner_absent` means the
-      // build ships without the deep scanner and only local red lines were
-      // applied, so recording `deep` there would put a "full scan" badge on a
-      // skill that never had one — the receipt is what the badge and the audit
-      // trail read, so this is the one place that claim must be true.
-      scanner: scan.outcome === 'scanner_absent' ? 'local' : 'deep',
+      // `deep` only when the engine actually produced the verdict, and the
+      // evidence is the version it reported: `scanner_absent` never has one,
+      // neither does any `unknown` (timeout, spawn failure, missing engine), and
+      // a `blocked` that came from local red lines alone has no engine behind it
+      // either. Recording `deep` for those put a "full scan" badge on a skill that
+      // never had one, and — because the deep re-verify path short-circuits on a
+      // `deep` receipt — made the absence permanent instead of scheduling the
+      // rescan that would upgrade it.
+      scanner: (scan.outcome === 'pass' || scan.outcome === 'restricted' || scan.outcome === 'blocked')
+        && scan.scannerVersion
+        ? 'deep'
+        : 'local',
       ...(typeof scan.score === 'number' ? { securityScore: scan.score } : {}),
       ...(scan.scannerVersion ? { scannerVersion: scan.scannerVersion } : {}),
       ...(scan.rulesetVersion ? { rulesetVersion: scan.rulesetVersion } : {}),

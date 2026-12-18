@@ -48,10 +48,11 @@ import { createBackgroundRunTools } from './background-run-tools.js';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { withSourceEvidence } from '../../util/source-evidence';
+import { createReadInputProof } from '../../util/read-input-proof';
+import { safeId } from '../../storage';
 import { spawn } from 'node:child_process';
 
 import type { AgentTool, ToolContext, ToolResult } from '#core-agent';
-import type { OntologyMarkdownWriteInput, OntologyOperationDecision } from '../../features/cognition/ontology/operation-guard';
 import {
   BASH_PROGRESS_INTERVAL_MS,
   bashTool as coreBashTool,
@@ -87,6 +88,7 @@ import {
   userMarketplaceSkillsDir,
   userSystemSkillsDir,
   userSkillsDir,
+  userLocalRoot,
 } from '../../paths';
 import { chatAttachmentDirForConversation } from '../../util/project-layout';
 import * as chatArtifacts from '../../features/chat_artifacts';
@@ -100,6 +102,7 @@ import {
   requestConfirmation as requestDeleteConfirmation,
   waitForConfirmationVisible as waitForDeleteConfirmationVisible,
 } from './delete-file-confirm';
+import { scopedWorkspaceError } from './file-tools';
 import { fileEditLock } from '../../util/locks';
 import { checkEditFreshness, recordRead } from './read-tracker';
 import { createLogger } from '../../logger';
@@ -125,6 +128,11 @@ import { runWithRuntimeActionApprovalGrant } from '../../features/cogseed_runtim
 const log = createLogger('local-tools');
 
 export interface LocalToolsOpts {
+  /** Host-only PERSONAL BOT ceiling. Replaces the inherited workspace; global
+   * all-files permission cannot widen it. Read-only roots stay deny-only here. */
+  scopedWorkspaceRoot?: string;
+  workspaceOnly?: boolean;
+  assertScopedWorkspaceCurrent?: () => void;
   /** Single authorized root for a trusted inbound A2A reception turn. When set,
    *  it replaces the union of workspace/attachment/extra roots and ignores the
    *  global local-access mode; writes still need the receiver's per-action
@@ -137,7 +145,6 @@ export interface LocalToolsOpts {
    *  由 group_chat 在接访会话里注入，普通会话不传——写路径行为保持不变。 */
   beforeWriteApproval?: (input: { toolName: 'write_file' | 'edit_file'; path: string; content: string }) => Promise<string | null>;
   beforeShellApproval?: (input: ShellApprovalInput) => Promise<ShellApprovalDecision>;
-  beforeMarkdownWrite?: (input: Pick<OntologyMarkdownWriteInput, 'operation' | 'path' | 'content'>) => Promise<OntologyOperationDecision>;
   /** Host shell platform override for deterministic wrapper integration tests.
    *  Production callers omit this and use `process.platform`. */
   hostPlatform?: NodeJS.Platform;
@@ -287,25 +294,7 @@ function errText(code: string, msg: string): string {
   return `${code}: ${msg}`;
 }
 
-async function markdownWritePreflight(opts: LocalToolsOpts, operation: 'write_file' | 'edit_file', absPath: string, content: string): Promise<ToolResult | undefined> {
-  if (!opts.beforeMarkdownWrite || !['.md', '.markdown'].includes(path.extname(absPath).toLowerCase())) return undefined;
-  try {
-    const decision = await opts.beforeMarkdownWrite({ operation, path: absPath, content });
-    if (decision.allowed) return undefined;
-    const missing = decision.checks.filter(check => check.status === 'blocked' && check.reasonCode === 'required_section_missing')
-      .flatMap(check => check.sectionName ? [check.sectionName] : []);
-    const message = missing.length ? t('ontology.operation.required_sections_missing', { sections: [...new Set(missing)].join('、') })
-      : decision.checks.some(check => check.status === 'blocked' && check.reasonCode === 'operation_adapter_missing')
-        ? t('ontology.operation.adapter_missing')
-      : t('ontology.operation.conditions_unresolved');
-    return { content: errText('E_ONTOLOGY_OPERATION_PRECONDITION', message), isError: true };
-  } catch {
-    log.warn('markdown operation preflight unavailable', { operation, user_id: maskId(opts.userId) });
-    return { content: errText('E_ONTOLOGY_OPERATION_PRECONDITION_UNAVAILABLE', t('ontology.operation.preflight_unavailable')), isError: true };
-  }
-}
-
-function markdownWriteSnapshot(absPath: string): string {
+function fileWriteSnapshot(absPath: string): string {
   try {
     const entry = fs.lstatSync(absPath, { bigint: true });
     const target = entry.isSymbolicLink() ? fs.statSync(absPath, { bigint: true }) : entry;
@@ -315,20 +304,6 @@ function markdownWriteSnapshot(absPath: string): string {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return 'absent';
     throw error;
   }
-}
-
-function markdownAccessSnapshot(opts: LocalToolsOpts, absPath: string): string {
-  return JSON.stringify({ mode: getLocalExecMode(), path: canonicalizePath(absPath),
-    roots: allowedRootsFor(opts).map(root => canonicalizePath(root)) });
-}
-
-function markdownAccessChanged(opts: LocalToolsOpts, absPath: string, expected: string): ToolResult | undefined {
-  const scopeError = guardEditPath(opts, absPath);
-  if (scopeError) return { content: scopeError, isError: true };
-  if (markdownAccessSnapshot(opts, absPath) !== expected) {
-    return { content: errText('E_STALE', 'The path or local access settings changed during the rule check; retry using the current scope.'), isError: true };
-  }
-  return undefined;
 }
 
 function permissionWaitProgress(ctx: ToolContext | undefined, operation: string): (elapsedMs: number) => void {
@@ -1261,6 +1236,7 @@ async function executeCoreBashWithOutputTracking(
   input: Record<string, unknown>,
   ctx: ToolContext,
   workingDir: string,
+  assertSkillSourceCurrent?: () => void,
 ): Promise<ToolResult> {
   const outputDir = workingDir;
   const command = String(input.command ?? '');
@@ -1304,11 +1280,13 @@ async function executeCoreBashWithOutputTracking(
       || (process.platform === 'win32' && windowsStrongSandboxAvailable()))
       && Array.isArray(ctx.state.sandboxAllowedDirs)
       && ctx.state.sandboxAllowedDirs.length > 0;
-    const denied = await opts.beforeUnverifiedAction?.('bash', input);
+    const denied = guardSkillSourceCurrent(assertSkillSourceCurrent)
+      || await opts.beforeUnverifiedAction?.('bash', input);
+    const sourceChanged = guardSkillSourceCurrent(assertSkillSourceCurrent);
     const cancelled = ctx.signal?.aborted
       ? { content: errText('E_ACTION_APPROVAL_CANCELLED', 'The shell action was cancelled before execution.'), isError: true }
       : undefined;
-    const result = denied || cancelled || (direct && !writeSandboxActive
+    const result = denied || sourceChanged || cancelled || (direct && !writeSandboxActive
       ? await executeDirectCogSeedCli(direct, input, ctx, workingDir)
       : await coreBashTool.execute(input, ctx));
 
@@ -1379,7 +1357,7 @@ function allowedRootsFor(opts: LocalToolsOpts): string[] {
   const roots: string[] = [];
   if (opts.userId) {
     try {
-      const ws = getWorkspacePath(opts.userId, opts.projectId);
+      const ws = opts.scopedWorkspaceRoot ?? getWorkspacePath(opts.userId, opts.projectId);
       if (ws) roots.push(ws);
     } catch (err) { log.warn('edit_file resolve workspace failed', { user_id: maskId(opts.userId), project_id: maskId(opts.projectId), error: logErrorRef(err) }); }
     if (opts.cid) {
@@ -1394,6 +1372,8 @@ function allowedRootsFor(opts: LocalToolsOpts): string[] {
 }
 
 function guardEditPath(opts: LocalToolsOpts, abs: string): string | null {
+  const scopedError = scopedWorkspaceError(opts);
+  if (scopedError) return scopedError;
   const protectedRoot = protectedRootForPath(opts, abs);
   if (protectedRoot) return protectedWriteError(abs, protectedRoot);
   const reception = resolveReceptionRoot(opts.receptionRoot);
@@ -1403,11 +1383,11 @@ function guardEditPath(opts: LocalToolsOpts, abs: string): string | null {
     return isPathAllowed(abs, [reception.root]) ? null : receptionScopeError(reception.root, abs);
   }
   const roots = allowedRootsFor(opts);
-  if (!roots.length && !localAccessAllowsOutsideWorkspace()) {
+  if (!roots.length && (opts.scopedWorkspaceRoot !== undefined || opts.workspaceOnly || !localAccessAllowsOutsideWorkspace())) {
     return errText('E_NO_SCOPE', 'no visible roots for this conversation');
   }
   if (roots.length && isPathAllowed(abs, roots)) return null;
-  if (!localAccessAllowsOutsideWorkspace()) {
+  if (opts.scopedWorkspaceRoot !== undefined || opts.workspaceOnly || !localAccessAllowsOutsideWorkspace()) {
     return errText(
       'E_PATH_OUT_OF_SCOPE',
       `path is outside the current workspace/attachment scope and the current access mode only allows workspace files: ${abs}`,
@@ -1435,13 +1415,7 @@ async function gateSensitiveLocalPathDetailed(
   ctx?: ToolContext,
 ): Promise<BashPathGateResult> {
   if (!localAccessRequiresSensitiveApproval()) return { error: null, approvedReasons: [] };
-  const canonical = canonicalizePath(abs);
-  const reasons = [...sensitivePathReasons(abs, access)];
-  if (canonical !== abs) {
-    for (const reason of sensitivePathReasons(canonical, access)) {
-      if (!reasons.includes(reason)) reasons.push(reason);
-    }
-  }
+  const reasons = sensitivePathReasons(abs, access);
   if (!reasons.length) return { error: null, approvedReasons: [] };
   const decision = await requestBashDecision({
     uid: opts.userId ?? '',
@@ -1474,6 +1448,8 @@ async function gateEditPath(opts: LocalToolsOpts, abs: string, ctx?: ToolContext
 }
 
 function guardDeletePath(opts: LocalToolsOpts, abs: string): string | null {
+  const scopedError = scopedWorkspaceError(opts);
+  if (scopedError) return scopedError;
   const protectedRoot = protectedRootForPath(opts, abs);
   if (protectedRoot) return protectedWriteError(abs, protectedRoot);
   const reception = resolveReceptionRoot(opts.receptionRoot);
@@ -1482,11 +1458,11 @@ function guardDeletePath(opts: LocalToolsOpts, abs: string): string | null {
     return isPathAllowed(abs, [reception.root]) ? null : receptionScopeError(reception.root, abs);
   }
   const roots = allowedRootsFor(opts);
-  if (!roots.length && !localAccessAllowsOutsideWorkspace()) {
+  if (!roots.length && (opts.scopedWorkspaceRoot !== undefined || opts.workspaceOnly || !localAccessAllowsOutsideWorkspace())) {
     return errText('E_NO_SCOPE', 'no visible roots for this conversation');
   }
   if (roots.length && isPathAllowed(abs, roots)) return null;
-  if (!localAccessAllowsOutsideWorkspace()) {
+  if (opts.scopedWorkspaceRoot !== undefined || opts.workspaceOnly || !localAccessAllowsOutsideWorkspace()) {
     return errText(
       'E_PATH_OUT_OF_SCOPE',
       `path is outside the current workspace/attachment scope and the current access mode only allows workspace files: ${abs}`,
@@ -1508,16 +1484,7 @@ function deleteRequiresUserConfirmation(opts: LocalToolsOpts, abs: string): bool
 }
 
 type BashPathToken = { type: 'word' | 'op'; value: string };
-type BashPathCandidate = {
-  raw: string;
-  abs?: string;
-  reason: string;
-  dynamic?: boolean;
-  /** Single-directory filename glob whose concrete matches must also pass
-   *  scope + sensitive checks after `abs` (the base dir) passes. */
-  globDir?: string;
-  globPattern?: string;
-};
+type BashPathCandidate = { raw: string; abs?: string; reason: string; dynamic?: boolean };
 type BashPathGateResult = { error: string | null; approvedReasons: LocalAccessRiskCategory[] };
 type BashFilesystemGuardResult = { result: ToolResult | null; approvedReasons: LocalAccessRiskCategory[] };
 
@@ -1525,7 +1492,6 @@ const BASH_PATH_SEGMENT_OPS = new Set([';', '&&', '||', '|', '|&', '&']);
 const BASH_OUTPUT_REDIR_OPS = new Set(['>', '>>', '>|', '&>', '&>>', '1>', '1>>', '2>', '2>>']);
 const BASH_FILE_INPUT_REDIR_OPS = new Set(['<']);
 const BASH_NON_FILE_INPUT_REDIR_OPS = new Set(['<<', '<<<']);
-const BASH_CONTROL_PREFIX_KEYWORDS = new Set(['do', 'then', 'else', '!']);
 const BASH_GUARD_WRAPPERS = new Set(['env', 'command', 'builtin', 'exec', 'nohup', 'time', 'nice', 'ionice', 'stdbuf', 'setsid']);
 const BASH_GUARD_PRIV_ESC = new Set(['sudo', 'doas', 'pkexec']);
 const BASH_MUTATE_ALL_OPERANDS = new Set(['rm', 'rmdir', 'unlink', 'shred', 'mkdir', 'touch', 'chmod', 'chown', 'chgrp', 'mv', 'ln']);
@@ -1699,7 +1665,7 @@ function bashPathSegments(command: string): Array<{ words: string[]; redirectTar
 
 function bashEffectiveCommand(words: string[]): { cmd: string; args: string[] } | null {
   let w = words.slice();
-  while (w.length && (BASH_ENV_ASSIGN_RE.test(w[0]) || BASH_CONTROL_PREFIX_KEYWORDS.has(w[0]))) w = w.slice(1);
+  while (w.length && BASH_ENV_ASSIGN_RE.test(w[0])) w = w.slice(1);
   if (!w.length) return null;
   let cmd = path.basename(w[0]).toLowerCase();
 
@@ -1811,228 +1777,6 @@ export function expandKnownShellPathVars(raw: string, env: Record<string, string
     value,
     dynamic: dynamic || value.includes('$') || value.includes('`') || /%[A-Za-z_][A-Za-z0-9_]*%/.test(value),
   };
-}
-
-type StaticForLoopItem = {
-  raw: string;
-  expanded: string;
-  baseDir: string;
-};
-
-function singleSegmentGlobToRegExp(pattern: string): RegExp | null {
-  if (!pattern || pattern.includes('/') || pattern.includes('\\') || pattern.includes('{') || pattern.includes('}')) {
-    return null;
-  }
-  let rx = '^';
-  for (let i = 0; i < pattern.length; i++) {
-    const ch = pattern[i];
-    if (ch === '*') rx += '.*';
-    else if (ch === '?') rx += '.';
-    else if (ch === '[') {
-      const close = pattern.indexOf(']', i + 1);
-      if (close < 0) return null;
-      const cls = pattern.slice(i + 1, close).replace(/^!/, '^');
-      rx += `[${cls}]`;
-      i = close;
-    } else {
-      rx += ch.replace(/[.+^$|()\\]/g, '\\$&');
-    }
-  }
-  rx += '$';
-  try {
-    return new RegExp(rx);
-  } catch {
-    return null;
-  }
-}
-
-function splitSingleSegmentGlob(value: string, baseDir: string): { dir: string; pattern: string } | null {
-  const globAt = value.search(/[*?\[\]{}]/);
-  if (globAt < 0) return null;
-  // Multi-level globs (`**/*.md`, `*/*.md`) or brace globs stay rejected (fail closed).
-  const tailFromGlob = value.slice(globAt);
-  if (tailFromGlob.includes('/') || tailFromGlob.includes('\\') || tailFromGlob.includes('{') || tailFromGlob.includes('}')) {
-    return null;
-  }
-  const slashIdx = Math.max(value.lastIndexOf('/'), value.lastIndexOf('\\'));
-  const dirPart = slashIdx >= 0 ? value.slice(0, slashIdx) || '/' : '.';
-  const pattern = slashIdx >= 0 ? value.slice(slashIdx + 1) : value;
-  if (!singleSegmentGlobToRegExp(pattern)) return null;
-  return { dir: path.resolve(baseDir, dirPart), pattern };
-}
-
-/**
- * Collect statically verifiable POSIX `for <var> in <items>` loop bindings.
- *
- * Only admits items with no dynamic expansion (`$(...)`, backticks, unknown
- * `$VAR`), no multi-level globs (no path separator after wildcard), and a
- * statically known working directory at the loop site. Used exclusively for
- * read-candidate resolution — write candidates remain strict.
- */
-export function collectStaticForLoopBindings(
-  command: string,
-  workingDir: string,
-  env: Record<string, string>,
-): Map<string, StaticForLoopItem[]> {
-  const out = new Map<string, StaticForLoopItem[]>();
-  const poisoned = new Set<string>();
-  let currentDir: string | null = workingDir;
-
-  for (const seg of bashPathSegments(command)) {
-    const words = seg.words;
-    if (!words.length) continue;
-
-    // Any dynamic assignment to a variable in the same command poisons it.
-    for (const w of words) {
-      const m = /^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/.exec(w);
-      if (m && (m[2].includes('$') || m[2].includes('`'))) {
-        poisoned.add(m[1]);
-        out.delete(m[1]);
-      }
-    }
-
-    if (
-      words[0] === 'for'
-      && words.length >= 4
-      && /^[A-Za-z_][A-Za-z0-9_]*$/.test(words[1])
-      && words[2] === 'in'
-    ) {
-      const varName = words[1];
-      if (poisoned.has(varName)) continue;
-      const rawItems = words.slice(3);
-      const parsed: StaticForLoopItem[] = [];
-      let allStatic = rawItems.length > 0;
-      for (const rawItem of rawItems) {
-        const trimmed = String(rawItem || '').trim();
-        if (!trimmed || trimmed.includes('$(') || trimmed.includes('`')) {
-          allStatic = false;
-          break;
-        }
-        const expanded = expandKnownShellPathVars(trimmed, env);
-        if (expanded.dynamic) {
-          allStatic = false;
-          break;
-        }
-        let val = expanded.value;
-        if (val === '~' || val.startsWith('~/')) {
-          const home = env.HOME || process.env.HOME || process.env.USERPROFILE || '';
-          if (!home) {
-            allStatic = false;
-            break;
-          }
-          val = path.join(home, val.slice(2));
-        }
-        if (!currentDir && !path.isAbsolute(val)) {
-          allStatic = false;
-          break;
-        }
-        const baseDir = currentDir ?? workingDir;
-        if (/[*?\[\]{}]/.test(val) && !splitSingleSegmentGlob(val, baseDir)) {
-          allStatic = false;
-          break;
-        }
-        parsed.push({ raw: trimmed, expanded: val, baseDir });
-      }
-      if (!allStatic || out.has(varName)) {
-        poisoned.add(varName);
-        out.delete(varName);
-      } else {
-        out.set(varName, parsed);
-      }
-      continue;
-    }
-
-    const eff = bashEffectiveCommand(words);
-    if (!eff) continue;
-    if (eff.cmd === 'cd' || eff.cmd === 'pushd') {
-      const target = bashNonFlagOperands(eff.args)[0];
-      if (!target || !currentDir || /[*?\[\]{}]/.test(target)) {
-        currentDir = null;
-      } else {
-        const resolved = resolveBashCandidate(target, currentDir, env);
-        currentDir = resolved?.abs && !resolved.dynamic ? resolved.abs : null;
-      }
-    } else if (eff.cmd === 'popd') {
-      currentDir = null;
-    }
-  }
-
-  return out;
-}
-
-function findReferencedForLoopVar(
-  raw: string,
-  bindings: Map<string, StaticForLoopItem[]>,
-): string | null {
-  if (!bindings.size || !raw.includes('$') || raw.includes('$(') || raw.includes('`')) return null;
-  let found: string | null = null;
-  const re = /\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))/g;
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(raw)) !== null) {
-    const name = m[1] || m[2];
-    if (!bindings.has(name)) continue;
-    if (found && found !== name) return null; // Multiple distinct loop vars in one operand: fail closed.
-    found = name;
-  }
-  return found;
-}
-
-function addBashReadCandidate(
-  out: BashPathCandidate[],
-  raw: string,
-  reason: string,
-  workingDir: string,
-  env: Record<string, string>,
-  forLoopBindings?: Map<string, StaticForLoopItem[]>,
-): void {
-  const loopVar = forLoopBindings ? findReferencedForLoopVar(raw, forLoopBindings) : null;
-  if (!loopVar || !forLoopBindings) {
-    addBashCandidate(out, raw, reason, workingDir, env);
-    return;
-  }
-  const items = forLoopBindings.get(loopVar) || [];
-  if (!items.length) {
-    addBashCandidate(out, raw, reason, workingDir, env);
-    return;
-  }
-  const varRe = new RegExp(`\\$(?:\\{${loopVar}\\}|${loopVar}(?![A-Za-z0-9_]))`, 'g');
-  for (const item of items) {
-    const substituted = raw.replace(varRe, () => item.expanded);
-    const expanded = expandKnownShellPathVars(substituted, env);
-    if (expanded.dynamic) {
-      out.push({ raw, reason, dynamic: true });
-      return;
-    }
-    let val = expanded.value;
-    if (val === '~' || val.startsWith('~/')) {
-      const home = env.HOME || process.env.HOME || process.env.USERPROFILE || '';
-      if (!home) {
-        out.push({ raw, reason, dynamic: true });
-        return;
-      }
-      val = path.join(home, val.slice(2));
-    }
-    if (/[*?\[\]{}]/.test(val)) {
-      const split = splitSingleSegmentGlob(val, item.baseDir);
-      if (!split) {
-        out.push({ raw, reason, dynamic: true });
-        return;
-      }
-      out.push({
-        raw: `${raw} (${item.raw})`,
-        reason,
-        abs: split.dir,
-        globDir: split.dir,
-        globPattern: split.pattern,
-      });
-    } else {
-      out.push({
-        raw: `${raw} (${item.raw})`,
-        reason,
-        abs: path.resolve(item.baseDir, val),
-      });
-    }
-  }
 }
 
 function resolveBashCandidate(raw: string, workingDir: string, env: Record<string, string>): { abs?: string; dynamic?: boolean } | null {
@@ -2230,62 +1974,39 @@ function collectBashMutationCandidates(command: string, workingDir: string, env:
   return out;
 }
 
-function collectBashReadCandidates(
-  command: string,
-  workingDir: string,
-  env: Record<string, string>,
-  forLoopBindings?: Map<string, StaticForLoopItem[]>,
-): BashPathCandidate[] {
+function collectBashReadCandidates(command: string, workingDir: string, env: Record<string, string>): BashPathCandidate[] {
   const out: BashPathCandidate[] = [];
-  let currentDir = workingDir;
-  let dirValid = true;
-  const add = (raw: string, reason: string) =>
-    addBashReadCandidate(out, raw, reason, dirValid ? currentDir : workingDir, env, forLoopBindings);
-
   for (const seg of bashPathSegments(command)) {
-    for (const target of seg.inputTargets) add(target, 'input redirection');
+    for (const target of seg.inputTargets) addBashCandidate(out, target, 'input redirection', workingDir, env);
     const eff = bashEffectiveCommand(seg.words);
     if (!eff) continue;
     const { cmd, args } = eff;
 
     if (cmd === 'find') {
-      for (const operand of findReadOperands(args)) add(operand, cmd);
+      for (const operand of findReadOperands(args)) addBashCandidate(out, operand, cmd, workingDir, env);
     } else if (BASH_READ_ALL_OPERANDS.has(cmd)) {
-      for (const operand of bashNonFlagOperands(args)) add(operand, cmd);
+      for (const operand of bashNonFlagOperands(args)) addBashCandidate(out, operand, cmd, workingDir, env);
     } else if (BASH_READ_PATTERN_FIRST_CMDS.has(cmd)) {
-      for (const operand of grepReadOperands(args)) add(operand, cmd);
+      for (const operand of grepReadOperands(args)) addBashCandidate(out, operand, cmd, workingDir, env);
     } else if (cmd === 'sed') {
-      for (const operand of sedReadOperands(args)) add(operand, 'sed read');
+      for (const operand of sedReadOperands(args)) addBashCandidate(out, operand, 'sed read', workingDir, env);
     } else if (cmd === 'awk') {
-      for (const operand of awkReadOperands(args)) add(operand, 'awk read');
+      for (const operand of awkReadOperands(args)) addBashCandidate(out, operand, 'awk read', workingDir, env);
     } else if (cmd === 'cd' || cmd === 'pushd') {
       const operand = bashNonFlagOperands(args)[0];
-      if (operand) {
-        addBashCandidate(out, operand, cmd, dirValid ? currentDir : workingDir, env);
-        if (dirValid && !/[*?\[\]{}]/.test(operand)) {
-          const resolved = resolveBashCandidate(operand, currentDir, env);
-          if (resolved?.abs && !resolved.dynamic) currentDir = resolved.abs;
-          else dirValid = false;
-        } else {
-          dirValid = false;
-        }
-      } else {
-        dirValid = false;
-      }
-    } else if (cmd === 'popd') {
-      dirValid = false;
+      if (operand) addBashCandidate(out, operand, cmd, workingDir, env);
     } else if (BASH_DEST_LAST_OPERAND.has(cmd)) {
       const operands = bashNonFlagOperands(args);
-      for (const operand of operands.slice(0, -1)) add(operand, `${cmd} source`);
+      for (const operand of operands.slice(0, -1)) addBashCandidate(out, operand, `${cmd} source`, workingDir, env);
     } else if (BASH_READ_SCRIPT_CMDS.has(cmd)) {
       const operand = bashScriptOperand(cmd, args);
-      if (operand) add(operand, `${cmd} script`);
+      if (operand) addBashCandidate(out, operand, `${cmd} script`, workingDir, env);
     } else if (cmd === 'tar') {
       const operand = tarFileOperand(args);
-      if (operand) add(operand, 'tar archive');
+      if (operand) addBashCandidate(out, operand, 'tar archive', workingDir, env);
     } else if (cmd === 'unzip') {
       const operand = bashNonFlagOperands(args)[0];
-      if (operand) add(operand, 'unzip archive');
+      if (operand) addBashCandidate(out, operand, 'unzip archive', workingDir, env);
     }
   }
   return out;
@@ -2642,9 +2363,7 @@ async function guardBashPathCandidates(
   const approvedReasons: LocalAccessRiskCategory[] = [];
   const seen = new Set<string>();
   for (const c of candidates) {
-    const key = c.abs
-      ? (c.globDir && c.globPattern ? `${c.abs}::glob:${c.globPattern}` : c.abs)
-      : `dynamic:${c.raw}`;
+    const key = c.abs || `dynamic:${c.raw}`;
     if (seen.has(key)) continue;
     seen.add(key);
     if (c.dynamic || !c.abs) {
@@ -2682,45 +2401,6 @@ async function guardBashPathCandidates(
         },
         approvedReasons,
       };
-    }
-    // For static single-directory glob candidates expanded from a `for` loop,
-    // verify every concrete matched entry AFTER the base directory itself has
-    // passed scope + sensitive checks, catching escaping or sensitive symlinks.
-    if (access === 'read' && c.globDir && c.globPattern) {
-      const matcher = singleSegmentGlobToRegExp(c.globPattern);
-      if (matcher) {
-        let entries: string[] = [];
-        try {
-          entries = fs.readdirSync(c.globDir);
-        } catch {
-          entries = [];
-        }
-        const matchDot = c.globPattern.startsWith('.');
-        for (const name of entries) {
-          if (!matchDot && name.startsWith('.')) continue;
-          if (!matcher.test(name)) continue;
-          const entryAbs = path.join(c.globDir, name);
-          const entryGated = await gateBashPathAccess(opts, entryAbs, workingDir, 'read', ctx);
-          mergeRiskReasons(approvedReasons, entryGated.approvedReasons);
-          if (entryGated.error) {
-            log.warn('bash filesystem read scope reject', {
-              user_id: maskId(opts.userId),
-              path: logPathRef(entryAbs),
-              reason: c.reason,
-            });
-            return {
-              result: {
-                content: errText(
-                  'E_BASH_READ_PATH_OUT_OF_SCOPE',
-                  `bash ${c.reason} target is not readable: ${c.raw} -> ${entryAbs}. ${entryGated.error}`,
-                ),
-                isError: true,
-              },
-              approvedReasons,
-            };
-          }
-        }
-      }
     }
   }
   return { result: null, approvedReasons };
@@ -2776,14 +2456,11 @@ async function guardBashFilesystemTargets(
       }
     } catch { /* No provable readable base: retain the ordinary refusal. */ }
   }
-  const forLoopBindings = (opts.hostPlatform ?? process.platform) !== 'win32'
-    ? collectStaticForLoopBindings(command, workingDir, env)
-    : undefined;
   const read = await guardBashPathCandidates(
     opts,
     ctx,
     workingDir,
-    collectBashReadCandidates(command, workingDir, env, forLoopBindings),
+    collectBashReadCandidates(command, workingDir, env),
     'read',
     readGuidance,
   );
@@ -2846,6 +2523,87 @@ function extractRunSkillRefs(command: string): string[] {
     if (ref) out.push(ref);
   }
   return out;
+}
+
+/** Per-command source proof, separate from the security gate's fail-open
+ * compatibility. Resolve names through the original metadata owner; actual
+ * custom/snapshot paths go through the existing exact-version/source owner.
+ * Keep the returned proof across approvals, never recapture it at dispatch. */
+async function captureBashSkillSource(
+  opts: LocalToolsOpts, command: string, ctx: ToolContext,
+): Promise<() => void> {
+  const workingDir = path.resolve(ctx.workingDir ?? '.');
+  const env = { ...bashEnvForPathResolution(ctx, workingDir),
+    ...collectLiteralShellAssignments(command) };
+  const expanded = replaceKnownShellEnvTokens(command, env);
+  const refs = extractRunSkillRefs(expanded);
+  if (!refs.length && /run-skill\.cjs/.test(expanded)) throw new Error('skill source reference unavailable');
+  const uid = opts.userId;
+  if (!uid) {
+    if (refs.length) throw new Error('skill source account unavailable');
+    return () => {};
+  }
+  const customRoot = path.resolve(userSkillsDir(uid));
+  const snapshotRoot = path.join(userLocalRoot(uid), 'skills', 'runtime-snapshots');
+  const under = (root: string, file: string) => {
+    const rel = path.relative(root, file);
+    return !!rel && rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
+  };
+  const files = new Set<string>();
+  // Reuse the original shell read-target resolver, including cwd and known
+  // env/literal assignments. Ordinary file commands do not load the catalog.
+  for (const candidate of collectBashReadCandidates(command, workingDir, env)) {
+    if (!candidate.abs) continue;
+    const file = path.resolve(candidate.abs);
+    let actual = file;
+    try { actual = fs.realpathSync(file); }
+    catch { /* Known package paths still go through the strict path-use reader. */ }
+    if (![customRoot, snapshotRoot].some(root => under(root, file) || under(root, actual))) continue;
+    files.add(fs.existsSync(file) && fs.statSync(file).isDirectory() ? path.join(file, 'SKILL.md') : file);
+  }
+  if (!refs.length && !files.size) return () => {};
+  const proof = createReadInputProof();
+  if (refs.length) {
+    proof.directory(customRoot);
+    const registry = await import('./skill-registry');
+    // Unfiltered original authoring metadata resolves ID/name references;
+    // source-filtered prompt listings must never erase a denial candidate.
+    const specs = await registry.listSkillSpecsForAgentMetadata(uid, { proof });
+    for (const ref of refs) {
+      if (/[$`]/.test(ref)) throw new Error('skill source reference unresolved');
+      if (safeId(ref)) {
+        const dir = path.join(customRoot, ref);
+        const file = path.join(dir, 'SKILL.md');
+        proof.file(file); // Retain absence too: a package may appear during approval.
+        if (fs.existsSync(dir)) files.add(file);
+      }
+      // Directory IDs take precedence over display labels in the runner.
+      const byId = specs.filter(spec => spec.id === ref);
+      for (const spec of byId.length ? byId : specs.filter(spec => spec.name === ref)) {
+        if (spec.dir) files.add(path.join(spec.dir, 'SKILL.md'));
+      }
+    }
+  }
+  const { captureSkillPackagePathUse } = await import('../../features/cogseed_backend/agent-execution-context');
+  const guards: Array<() => void> = [];
+  for (const file of files) {
+    proof.file(file);
+    const guard = await captureSkillPackagePathUse(uid, file, opts.cid, opts.agentId);
+    if (guard) guards.push(guard);
+  }
+  const assertCurrent = () => { proof.assertCurrent(); for (const guard of guards) guard(); };
+  assertCurrent();
+  return assertCurrent;
+}
+
+function skillSourceUnavailable(): ToolResult {
+  return { content: errText('E_SKILL_SOURCE_UNAVAILABLE',
+    'skill source scope or exact version is unavailable or changed; refusing execution.'), isError: true };
+}
+
+function guardSkillSourceCurrent(assertCurrent?: () => void): ToolResult | undefined {
+  try { assertCurrent?.(); return undefined; }
+  catch { return skillSourceUnavailable(); }
 }
 
 function commandMentionsSkillRoot(command: string, uid: string, skillId: string): boolean {
@@ -3327,6 +3085,9 @@ function createBashTool(opts: LocalToolsOpts): AgentTool {
         });
         return { content: unsupportedAuthErr, isError: true };
       }
+      let assertSkillSourceCurrent: () => void;
+      try { assertSkillSourceCurrent = await captureBashSkillSource(opts, command, ctx); }
+      catch { return skillSourceUnavailable(); }
       const workingDirForGuard = path.resolve(ctx.workingDir ?? '.');
       const cwdDenied = guardBashWorkingDir(opts, workingDirForGuard);
       if (cwdDenied) {
@@ -3433,8 +3194,11 @@ function createBashTool(opts: LocalToolsOpts): AgentTool {
           } as ToolResult;
         }
         return runWithShellGrant(shellApproval.grant, async () => {
-          const denied = await opts.beforeUnverifiedAction?.('bash', input);
+          const denied = guardSkillSourceCurrent(assertSkillSourceCurrent)
+            || await opts.beforeUnverifiedAction?.('bash', input);
           if (denied) return denied;
+          const sourceChanged = guardSkillSourceCurrent(assertSkillSourceCurrent);
+          if (sourceChanged) return sourceChanged;
           if (ctx.signal?.aborted) {
             return { content: errText('E_ACTION_APPROVAL_CANCELLED', 'The shell action was cancelled before execution.'), isError: true };
           }
@@ -3443,12 +3207,12 @@ function createBashTool(opts: LocalToolsOpts): AgentTool {
       }
       const workingDir = path.resolve(ctx.workingDir);
       if (fs.existsSync(workingDir)) {
-        return runWithShellGrant(shellApproval.grant, async () => finalizeBashResult(await executeCoreBashWithOutputTracking(opts, input, ctx, workingDir)), ctx);
+        return runWithShellGrant(shellApproval.grant, async () => finalizeBashResult(await executeCoreBashWithOutputTracking(opts, input, ctx, workingDir, assertSkillSourceCurrent)), ctx);
       }
       try { fs.mkdirSync(ctx.workingDir, { recursive: true }); }
       catch { /* let spawn produce the canonical error */ }
       try {
-        return await runWithShellGrant(shellApproval.grant, async () => finalizeBashResult(await executeCoreBashWithOutputTracking(opts, input, ctx, workingDir)), ctx);
+        return await runWithShellGrant(shellApproval.grant, async () => finalizeBashResult(await executeCoreBashWithOutputTracking(opts, input, ctx, workingDir, assertSkillSourceCurrent)), ctx);
       } finally {
         try {
           if (fs.readdirSync(ctx.workingDir).length === 0) {
@@ -3661,6 +3425,9 @@ function createInteractiveCliStartTool(opts: LocalToolsOpts): AgentTool {
         };
       }
       const workingDir = path.resolve(ctx.workingDir ?? '.');
+      let assertSkillSourceCurrent: () => void;
+      try { assertSkillSourceCurrent = await captureBashSkillSource(opts, command, ctx); }
+      catch { return skillSourceUnavailable(); }
       const gate = await gateInteractiveCliStart(opts, command, {
         allowNoBrowserAuth: input.allow_no_browser_auth === true,
         workingDir,
@@ -3675,8 +3442,11 @@ function createInteractiveCliStartTool(opts: LocalToolsOpts): AgentTool {
       return runWithShellGrant(shellApproval.grant, async () => {
         try { fs.mkdirSync(workingDir, { recursive: true }); }
         catch { /* spawn will report the canonical error */ }
-        const denied = await opts.beforeUnverifiedAction?.('interactive_cli_start', input);
+        const denied = guardSkillSourceCurrent(assertSkillSourceCurrent)
+          || await opts.beforeUnverifiedAction?.('interactive_cli_start', input);
         if (denied) return denied;
+        const sourceChanged = guardSkillSourceCurrent(assertSkillSourceCurrent);
+        if (sourceChanged) return sourceChanged;
         if (ctx.signal?.aborted) {
           return { content: errText('E_ACTION_APPROVAL_CANCELLED', 'The shell action was cancelled before execution.'), isError: true };
         }
@@ -3748,7 +3518,7 @@ function createInteractiveCliSendTool(opts: LocalToolsOpts): AgentTool {
       },
       required: ['session_id', 'input'],
     },
-    async execute(input) {
+    async execute(input, ctx) {
       if (!getLocalExecGranted()) return deniedResult();
       if (opts.beforeShellApproval) {
         // Starting a shell does not authorize later commands sent through stdin.
@@ -3760,8 +3530,16 @@ function createInteractiveCliSendTool(opts: LocalToolsOpts): AgentTool {
       const sessionId = String(input.session_id ?? '').trim();
       if (!sessionId) return { content: errText('E_BAD_INPUT', '`session_id` is required'), isError: true };
       try {
-        const denied = await opts.beforeUnverifiedAction?.('interactive_cli_send', input);
+        let assertSkillSourceCurrent: () => void;
+        try { assertSkillSourceCurrent = await captureBashSkillSource(opts, String(input.input ?? ''), ctx); }
+        catch { return skillSourceUnavailable(); }
+        const denied = guardSkillSourceCurrent(assertSkillSourceCurrent)
+          || await opts.beforeUnverifiedAction?.('interactive_cli_send', input);
         if (denied) return denied;
+        const sourceChanged = guardSkillSourceCurrent(assertSkillSourceCurrent);
+        if (sourceChanged) return sourceChanged;
+        if (ctx.signal?.aborted) return { content: errText('E_ACTION_APPROVAL_CANCELLED',
+          'The shell action was cancelled before execution.'), isError: true };
         const view = sendInteractiveCliInput(opts.userId ?? '', sessionId, String(input.input ?? ''), {
           addNewline: input.add_newline !== false,
           sensitive: false,
@@ -3880,26 +3658,23 @@ function createWriteFileTool(opts: LocalToolsOpts): AgentTool {
       const rewritten = finalPath !== inputAbs
         ? { ...input, path: finalPath }
         : input;
-      const checkedMarkdown = !!opts.beforeMarkdownWrite && ['.md', '.markdown'].includes(path.extname(finalPath).toLowerCase());
-      const accessSnapshot = checkedMarkdown ? markdownAccessSnapshot(opts, finalPath) : undefined;
       let writeSnapshot: string | undefined;
-      if (checkedMarkdown) {
-        try { writeSnapshot = markdownWriteSnapshot(finalPath); }
+      if (opts.scopedWorkspaceRoot !== undefined) {
+        try { writeSnapshot = fileWriteSnapshot(finalPath); }
         catch { return { content: errText('E_STALE', 'The file could not be checked before writing; read it again before retrying.'), isError: true }; }
       }
-      const preflight = await markdownWritePreflight(opts, 'write_file', finalPath, String(input.content ?? ''));
-      if (preflight) return preflight;
       let result: ToolResult;
-      if (checkedMarkdown) {
+      if (opts.scopedWorkspaceRoot !== undefined) {
         // Avoid an additional async filesystem window after the host rule
         // check; a new path is also created exclusively to protect late files.
         try {
-          const accessChanged = markdownAccessChanged(opts, finalPath, accessSnapshot!);
-          if (accessChanged) return accessChanged;
-          if (markdownWriteSnapshot(finalPath) !== writeSnapshot) {
+          const finalScopeError = guardEditPath(opts, finalPath);
+          if (finalScopeError) return { content: finalScopeError, isError: true };
+          if (fileWriteSnapshot(finalPath) !== writeSnapshot) {
             return { content: errText('E_STALE', 'The file changed during the rule check; the write was not performed.'), isError: true };
           }
           fs.mkdirSync(path.dirname(finalPath), { recursive: true });
+          ctx.beginAtomicCommit?.();
           fs.writeFileSync(finalPath, String(input.content ?? ''), { encoding: 'utf8', flag: writeSnapshot === 'absent' ? 'wx' : 'w' });
           result = { content: `File written: ${finalPath}` };
         } catch (error) {
@@ -4089,27 +3864,10 @@ function createEditFileTool(opts: LocalToolsOpts): AgentTool {
           return { content: oauthClientMismatchErr, isError: true };
         }
 
-        const checkedMarkdown = !!opts.beforeMarkdownWrite && ['.md', '.markdown'].includes(path.extname(abs).toLowerCase());
-        const accessSnapshot = checkedMarkdown ? markdownAccessSnapshot(opts, abs) : undefined;
-        const preflight = await markdownWritePreflight(opts, 'edit_file', abs, next);
-        if (preflight) return preflight;
-        // The async rule check can yield to an external editor. Our per-file
-        // mutex serializes app callers only, so verify the exact bytes again
-        // before committing the replacement.
-        if (checkedMarkdown) {
-          const accessChanged = markdownAccessChanged(opts, abs, accessSnapshot!);
-          if (accessChanged) return accessChanged;
-          let freshBody: string;
-          try { freshBody = fs.readFileSync(abs, 'utf8'); }
-          catch { return { content: errText('E_STALE', 'The file changed or disappeared during the rule check; read it again before retrying.'), isError: true }; }
-          const freshHash = editableFileHash(freshBody);
-          if (freshHash !== currentHash) {
-            recordRead(ctx, abs, undefined, freshHash);
-            return { content: `${errText('E_STALE', 'The file changed during the rule check; the edit was not written.')}\n${editRecoveryContext(freshBody, oldStr, freshHash)}`, isError: true };
-          }
-        }
-
+        const finalScopedError = opts.scopedWorkspaceRoot !== undefined ? guardEditPath(opts, abs) : null;
+        if (finalScopedError) return { content: finalScopedError, isError: true };
         try {
+          if (opts.scopedWorkspaceRoot !== undefined) ctx.beginAtomicCommit?.();
           fs.writeFileSync(abs, next, 'utf8');
         } catch (err) {
           const msg = (err as Error).message;
@@ -4147,10 +3905,8 @@ function createPublishOutputsTool(opts: LocalToolsOpts): AgentTool {
   return {
     name: 'publish_outputs',
     description:
-      'Declare the complete final deliverable list for this turn after all file generation is finished. ' +
-      'Include every file the user should see in the message footer; exclude source assets, previews, caches, logs, and other working files. ' +
-      'Use an empty paths list when this turn created only working files and has no user-facing file deliverable. ' +
-      'Only files actually written in this turn are accepted. A later call replaces the earlier declaration.',
+      'Declare the complete final list of file paths written this turn for the user. Exclude drafts, logs, caches and supporting files. ' +
+      'Use [] for no deliverables. A later call replaces the previous declaration. Correct missing fields before publishing or request review without claiming success.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -4183,6 +3939,14 @@ function createPublishOutputsTool(opts: LocalToolsOpts): AgentTool {
       if (!opts.onOutputsPublished) {
         return { content: errText('E_OUTPUT_PUBLICATION_UNAVAILABLE', 'this conversation cannot publish file outputs'), isError: true };
       }
+      if (opts.scopedWorkspaceRoot !== undefined) {
+        const scopeError = scopedWorkspaceError(opts);
+        if (scopeError) return { content: scopeError, isError: true };
+        for (const abs of normalized) {
+          const denied = guardEditPath(opts, abs);
+          if (denied) return { content: denied, isError: true };
+        }
+      }
       try {
         const accepted = await opts.onOutputsPublished(normalized);
         const acceptedSet = new Set(Array.isArray(accepted) ? accepted.map((p) => path.resolve(p)) : []);
@@ -4201,7 +3965,11 @@ function createPublishOutputsTool(opts: LocalToolsOpts): AgentTool {
         };
       } catch (err) {
         return {
-          content: errText('E_OUTPUT_PUBLICATION_FAILED', (err as Error).message || String(err)),
+          content: (err as NodeJS.ErrnoException)?.code === 'E_OUTPUT_UNVERIFIED'
+            ? errText('E_OUTPUT_UNVERIFIED', 'A declared file could not be fully validated. Check formatting or split oversized records and republish. Do not claim completion.')
+            : (err as NodeJS.ErrnoException)?.code === 'E_OUTPUT_INCOMPLETE'
+            ? errText('E_OUTPUT_INCOMPLETE', 'A declared file is empty, unreadable or contains missing values. Correct it and republish, or request review. Do not claim completion.')
+            : errText('E_OUTPUT_PUBLICATION_FAILED', (err as Error).message || String(err)),
           isError: true,
         };
       }
@@ -4497,8 +4265,9 @@ function createDeleteFileTool(opts: LocalToolsOpts): AgentTool {
       const requiresConfirmation = deleteRequiresUserConfirmation(opts, abs);
 
       // ── Step 2: token-bearing call → consume + unlink if granted.
-      if (token && requiresConfirmation) {
-        const outcome = consumeGrantedConfirmation(token, abs);
+      const owner = { userId: opts.userId ?? '', cid: opts.cid ?? '', agentId: opts.agentId ?? '' };
+      if (token) {
+        const outcome = consumeGrantedConfirmation(token, abs, owner);
         if (outcome.outcome === 'pending') {
           return {
             content: errText(
@@ -4590,8 +4359,7 @@ function createDeleteFileTool(opts: LocalToolsOpts): AgentTool {
         return { content: `Deleted ${abs}` };
       }
       const newToken = requestDeleteConfirmation(abs, {
-        display_path: rawPath,
-        cid: opts.cid,
+        ...owner,
         turn_id: opts.turnId,
       });
       const cardVisible = await waitForDeleteConfirmationVisible(newToken);
@@ -4631,6 +4399,8 @@ function createDeleteFileTool(opts: LocalToolsOpts): AgentTool {
 }
 
 /** Build the array of local-machine tools for a single runner. */
+export const SCOPED_LOCAL_TOOLS: ReadonlySet<string> = new Set(['write_file', 'edit_file', 'delete_file', 'publish_outputs']);
+
 export function createLocalTools(opts: LocalToolsOpts = {}): AgentTool[] {
   const reception = resolveReceptionRoot(opts.receptionRoot);
   const receptionActive = reception.kind !== 'absent';
@@ -4667,7 +4437,21 @@ export function createLocalTools(opts: LocalToolsOpts = {}): AgentTool[] {
   // plus an `onArtifactCreated` sink (group chat). Edit chats / ad-hoc runs
   // don't pass the sink, so the tool isn't offered there.
   if (!receptionActive && opts.cid && opts.onArtifactCreated) tools.push(createCreateArtifactTool(opts));
-  return tools;
+  if (opts.scopedWorkspaceRoot === undefined) return tools;
+  // These branches spawn arbitrary/long-lived programs or render content with
+  // unscoped resource access. cwd and shell token checks are not OS isolation.
+  // Keep legacy capabilities; this new route returns an explicit refusal.
+
+  return tools.map(tool => ({ ...tool, execute: async (input, ctx) => {
+    const before = scopedWorkspaceError(opts);
+    if (before) return { content: before, isError: true };
+    if (!SCOPED_LOCAL_TOOLS.has(tool.name)) return {
+      content: `E_PERSONAL_BOT_SCOPED_TOOL_UNSUPPORTED: ${tool.name} has no enforced scoped filesystem adapter.`, isError: true,
+    };
+    const result = await tool.execute(input, ctx);
+    const after = scopedWorkspaceError(opts);
+    return after ? { content: after, isError: true } : result;
+  } }));
 }
 
 export { createFileTools } from './file-tools';

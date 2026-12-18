@@ -27,7 +27,13 @@ let root: string, workspace: string, req: RuntimeKernelRequest;
 
 beforeEach(async () => {
   owner.live = true; owner.agentId = undefined; owner.ownerId = uid;
-  root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'f1-office-')));
+  const created = fs.mkdtempSync(path.join(os.tmpdir(), 'f1-office-'));
+  // Native realpath returns a long Windows path; strip the Win32 namespace
+  // prefix because Node's recursive rmSync adds it internally and a prefixed
+  // 8.3 short path cannot be resolved by the system.
+  root = process.platform === 'win32'
+    ? fs.realpathSync.native(created).replace(/^\\\\\?\\/, '')
+    : fs.realpathSync(created);
   workspace = path.join(root, 'workspace');
   fs.mkdirSync(workspace);
   fs.writeFileSync(path.join(workspace, 'large.docx'), 'synthetic Office input; fake CLI reads no document bytes');
@@ -45,10 +51,13 @@ beforeEach(async () => {
 });
 afterEach(() => {
   vi.restoreAllMocks();
-  // Electron's recursive rm cannot delete a junction that resolves back into the
-  // tree it is deleting (Windows reports ERROR_CANT_RESOLVE_FILENAME as an
-  // unknown error), so drop the self-referential escape link first.
-  try { fs.unlinkSync(path.join(workspace, 'escape')); } catch { /* case did not create it */ }
+  // Windows junction removal must not be left to the recursive temp-root delete.
+  // rmdir removes a junction without following its target; unlink is the POSIX
+  // symlink path (rmdir on a symlink throws ENOTDIR there).
+  for (const link of [path.join(workspace, 'link'), path.join(workspace, 'escape')]) {
+    try { fs.rmdirSync(link); } catch { /* POSIX symlink or already gone */ }
+    try { fs.unlinkSync(link); } catch { /* already gone */ }
+  }
   fs.rmSync(root, { recursive: true, force: true });
 });
 

@@ -46,6 +46,15 @@ describe('isolated mac development packaging', () => {
     expect(expectedDevAppPath('/repo', 'x64')).toBe(path.join('/repo', 'dist-dev', 'mac', 'CogSeed Dev.app'));
   });
 
+  it('packages React as the only renderer in the development bundle', () => {
+    const { build } = require('../../package.json');
+    const config = createDevBuilderConfig(build, { channel: 'packaged-dev' });
+    expect(config.files).toContain('src/renderer-next/dist/**/*');
+    expect(config.files).toContain('src/renderer/locales/*.json');
+    expect(config.files).not.toContain('src/renderer/**/*');
+    expect(config.files).not.toContain('src/renderer/index.html');
+  });
+
   it('uses a cached Electron zip and rejects a renamed source bundle', () => {
     const expectedZip = path.posix.join('/cache', 'hash', 'electron-v41.7.1-darwin-arm64.zip');
     expect(resolveLocalElectronDist({

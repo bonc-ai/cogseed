@@ -95,15 +95,14 @@ describe('workspace role picks (1 primary + up to 2 secondary)', () => {
 describe('workspace base-agent probe merge (user choice preservation)', () => {
   it('does not reset user-picked base agents when the CLI probe resolves late', () => {
     // 回归护栏：CLI 探测异步返回后，_mergeCliProbeResult 只过滤失效项；
-    // 用户已手动勾选/清空（_createAgentTouched）时不得回落首项。
+    // 未选择或用户清空时均不得自动选择第一个外接工具。
     const start = wsSource.indexOf('function _mergeCliProbeResult(cliRes)');
     expect(start).toBeGreaterThan(-1);
     const end = wsSource.indexOf('// ── state ──', start);
     const body = wsSource.slice(start, end === -1 ? start + 2000 : end);
     // 过滤失效项仍保留（卸载兜底）
     expect(body).toContain('filter((id) => validAgentIds.has(id))');
-    // 回落首项受 touched 保护
-    expect(body).toContain('if (!_createAgentTouched && !_createBaseAgents.length');
+    expect(body).not.toContain('_createBaseAgents = [_baseAgentCatalog[0].id]');
   });
 
   it('marks the selection as user-touched on toggle and clear', () => {

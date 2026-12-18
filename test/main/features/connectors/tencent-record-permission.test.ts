@@ -52,10 +52,10 @@ describe('recording access application', () => {
     for (const value of Object.values(preview).filter(Boolean)) expect(popups[0].target).toContain(value);
     expect(Date.parse(popups[0].expires_at)).toBeLessThanOrEqual(Date.now() + 60_000);
     expect(popups[0].scope).toMatch(/审批|approval/);
-    await respondActionApproval(popups[0].request_id, 'approve');
+    await respondActionApproval(uid, popups[0].request_id, 'approve');
     expect(JSON.parse((await pending as any).content[0].text)).toEqual(result);
     expect(commits()).toEqual([[['record', 'permission-apply-commit', '--meeting-id=123', '--meeting-record-id=record_abc']]]);
-    expect(await respondActionApproval(popups[0].request_id, 'approve')).toEqual({ handled: false });
+    expect(await respondActionApproval(uid, popups[0].request_id, 'approve')).toEqual({ handled: false });
     const audit = fs.readFileSync(paths.actionApprovalAuditFile(uid), 'utf8');
     expect(audit).not.toContain(preview.subject);
     expect(audit).not.toContain(preview.applicant);
@@ -71,7 +71,7 @@ describe('recording access application', () => {
       if (mode === 'abort') abort.abort();
       else {
         if (mode === 'expired') vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 61_000);
-        await respondActionApproval(popups[0].request_id, mode === 'deny' ? 'deny' : 'approve');
+        await respondActionApproval(uid, popups[0].request_id, mode === 'deny' ? 'deny' : 'approve');
       }
     }
     await rejected;

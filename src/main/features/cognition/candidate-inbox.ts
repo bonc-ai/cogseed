@@ -16,8 +16,6 @@
  * Skill 建议才需要主动确认。分级只影响呈现，不影响是否入列。
  */
 
-import type { ScanProposalView } from './scan/inbox-view';
-
 interface AssetVersionDiff { actor?: string; kinds: string[]; changes: Array<{ kind: string; before: string; after: string }>; reason?: string; fromVersion: string; toVersion: string }
 
 import { tryGetRecallCandidateCapabilities } from '../recall/candidate-capabilities';
@@ -70,10 +68,7 @@ export type CognitionInboxKind =
    */
   | 'inspection_finding'
   /** One cognition-scan adjustment proposal, approved/rejected in place. */
-  | 'scan_adjustment'
-  /** 技能演进提案：确认/晋升或拒绝都在审批里完成，技能库只留正文与版本。 */
-  | 'skill_evolution'
-  | 'evolution_blocked';
+  | 'scan_adjustment';
 
 /**
  * `confirm` = 需要用户明确点头才继续；`low_disturbance` = 列出来即可，
@@ -104,28 +99,6 @@ export type CognitionInboxAction =
   | 'merge'
   | 'approve';
 
-/** 技能演进提案的审批详情视图；正文与版本仍归技能库。 */
-export interface CognitionInboxSkillEvolution {
-  skillId: string;
-  skillName: string;
-  proposalId: string;
-  status: 'staged' | 'confirmed';
-  baseVersion?: string;
-  patchFile?: string;
-  /** 整树提案的文件数（有 files 无 patch 时）。 */
-  packageFiles?: number;
-  rationale: string;
-  evidenceRefs: readonly string[];
-  gates: ReadonlyArray<{ gate: string; ok: boolean; detail?: string }>;
-  createdAt: string;
-  updatedAt: string;
-  /** 是否仍可批准；失效提案只能关闭。 */
-  actionable: boolean;
-  inactiveReason?: 'invalid_status' | 'legacy_format' | 'invalid_identity' | 'baseline_changed' | 'staged_missing' | 'confirmation_missing';
-  /** 技能当前版本，用于说明“基于 v8，当前 v9”。 */
-  currentVersion?: string;
-}
-
 export interface CognitionInboxItem {
   /** 稳定 id：同一件事重复计算要得到同一个 id，否则前端列表会闪。 */
   id: string;
@@ -148,10 +121,6 @@ export interface CognitionInboxItem {
   findingCategory?: 'duplicate' | 'outdated' | 'conflict';
   /** 缺边界规则**当前**的条件（仅 `rule_boundary_missing` 带，供就地表单预填）。 */
   boundary?: { applicableWhen: readonly string[]; forbiddenWhen: readonly string[] };
-  /** 巡检提议的待写入内容；渲染层据此展示修改前/后与新增字段，不再读模型理由当标题。 */
-  scan?: ScanProposalView;
-  /** 技能演进提案（仅 `skill_evolution` 带）：审批详情所需的完整只读视图。 */
-  evolution?: CognitionInboxSkillEvolution;
   /** Sort stamp for scan adjustments; absent on legacy items. */
   at?: string;
 }
@@ -216,7 +185,6 @@ export interface CognitionInboxInput {
     detail?: string;
     deferred?: boolean;
   }>;
-  blockedEvolutionCards?: ReadonlyArray<{ cardId: string; title: string; detail: string }>;
 }
 
 /**
@@ -241,8 +209,6 @@ const INBOX_ACTIONS: Record<CognitionInboxKind, readonly CognitionInboxAction[]>
   cleanup_uncertain: ['reject', 'defer'],
   inspection_finding: ['reject', 'defer'],
   scan_adjustment: ['approve', 'reject'],
-  skill_evolution: ['approve', 'reject'],
-  evolution_blocked: [],
 };
 
 /**
@@ -267,16 +233,12 @@ const URGENCY: Record<CognitionInboxKind, CognitionInboxUrgency> = {
   cleanup_uncertain: 'low_disturbance',
   inspection_finding: 'low_disturbance',
   scan_adjustment: 'confirm',
-  skill_evolution: 'confirm',
-  evolution_blocked: 'confirm',
 };
 
 /** 排序权重：先要人点头的，再低打扰的；同级按 kind 稳定排序。 */
 const KIND_ORDER: CognitionInboxKind[] = [
   'classification_conflict',
-  'evolution_blocked',
   'scan_adjustment',
-  'skill_evolution',
   'rule_scope_changed',
   'source_unavailable',
   'skill_upgrade_suggested',
@@ -507,12 +469,6 @@ export function buildCognitionInbox(input: CognitionInboxInput): CognitionInboxI
     });
     if (pair) entry.actions = INSPECTION_PAIR_ACTIONS;
     items.push(entry);
-  }
-
-  for (const card of input.blockedEvolutionCards || []) {
-    items.push(item('evolution_blocked', `evolution-blocked:${card.cardId}`, card.title, {
-      detail: card.detail,
-    }));
   }
 
   return items.sort((left, right) => KIND_ORDER.indexOf(left.kind) - KIND_ORDER.indexOf(right.kind)

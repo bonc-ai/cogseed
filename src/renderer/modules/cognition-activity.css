@@ -1,10 +1,5 @@
 /* 系统活动：列表与审核详情共享高度，窄窗口使用可关闭的详情抽屉。 */
 #ca-root .ca-app .ca-activity-page{display:flex;flex-direction:column;min-height:0;height:calc(100dvh - 84px);padding-bottom:0;gap:10px;color:var(--text-primary,#25332c)}
-#ca-root .ca-app .ca-activity-page>.ca-hero{margin-bottom:0;flex:none}
-#ca-root .ca-app .ca-activity-tabs{display:flex;gap:24px;border-bottom:1px solid var(--border-color,#e2e7e3);flex:none}
-#ca-root .ca-app .ca-activity-tabs>button{border:0;border-radius:0;background:transparent;display:flex;align-items:center;gap:8px;padding:10px 2px 13px;color:var(--text-secondary,#7b847e);cursor:pointer;border-bottom:2px solid transparent;font:inherit}
-#ca-root .ca-app .ca-activity-tabs>button.is-active{color:var(--accent,#286b43);border-bottom-color:var(--accent,#286b43);font-weight:600}
-#ca-root .ca-app .ca-activity-tabs>button>.ui-button__label{font-size:inherit;border-radius:0;background:transparent;padding:0}
 #ca-root .ca-app .ca-activity-toolbar{display:flex;gap:12px;align-items:center;flex:none}
 #ca-root .ca-app .ca-activity-toolbar>.ui-input,#ca-root .ca-app .ca-activity-toolbar>input{max-width:400px;flex:1}
 #ca-root .ca-app .ca-activity-sync{margin-left:auto;font-size:12px;color:var(--text-muted,#89918c)}
@@ -31,8 +26,6 @@
 #ca-root .ca-app .ca-activity-pagination{border-top:1px solid var(--border-color,#e2e7e3);padding:10px 14px;display:flex;align-items:center;gap:10px;justify-content:space-between;font-size:10px;color:var(--text-muted,#89918c);flex-wrap:wrap}
 #ca-root .ca-app .ca-activity-pagination>div{display:flex;align-items:center;gap:10px}
 #ca-root .ca-app .ca-activity-pagination button:disabled{opacity:.4;cursor:default}
-#ca-root .ca-app .ca-activity-list-note{font-size:10px;color:var(--text-muted,#89918c);padding:0 14px 12px;margin:0;line-height:1.7}
-#ca-root .ca-app .ca-activity-list-note>span{display:block}
 #ca-root .ca-app .ca-activity-detail{display:flex;flex-direction:column}
 #ca-root .ca-app .ca-activity-detail-head{flex:none}
 #ca-root .ca-app .ca-activity-detail-body{padding:18px;overflow:auto;flex:1;min-height:0;overflow-wrap:anywhere}
@@ -47,10 +40,8 @@
 #ca-root .ca-app .ca-activity-detail .notice-row{flex-wrap:wrap;padding:12px 0}
 #ca-root .ca-app .ca-activity-detail .notice-copy{min-width:0;width:100%}
 #ca-root .ca-app .ca-activity-detail .chips{flex-wrap:wrap}
-#ca-root .ca-app .ca-activity-detail-body>.backlink,#ca-root .ca-app .ca-activity-detail-body>.ca-hero{display:none}
+#ca-root .ca-app .ca-activity-detail-body>.backlink{display:none}
 #ca-root .ca-app .ca-activity-detail-footer{padding:12px 18px;border-top:1px solid var(--border-color,#e2e7e3);display:flex;align-items:center;gap:8px;flex:none;flex-wrap:wrap}
-#ca-root .ca-app .ca-activity-detail-footer .ca-scan-impact{flex:0 0 100%;margin:0}
-#ca-root #ca-scroll:is(.ca-layout-activity,.ca-layout-overview,.ca-layout-settings) .ca-activity-detail-footer .ca-reject-end{margin-left:auto}
 #ca-root .ca-app .ca-activity-processing{padding:12px;background:var(--accent-light,#edf5ee);border-radius:6px;font-size:12px;line-height:1.7;margin-bottom:16px}
 #ca-root .ca-app .ca-activity-processing p{margin:6px 0 0;font-size:11px}
 #ca-root .ca-app .ca-activity-scrim{display:none}
@@ -79,43 +70,27 @@
 #ca-root .ca-app .ca-activity-page>.hero .sub{font-size:12px;margin:0}
 #ca-root .ca-app .ca-activity-detail .ca-candidate-detail{border:0;padding:0;margin:0;box-shadow:none;background:transparent}
 #ca-root .ca-app .ca-activity-detail .field{margin:12px 0}
-#ca-root .ca-app .ca-activity-fields-two{display:grid;grid-template-columns:1fr 1fr;gap:12px}
 #ca-root .ca-app .ca-activity-detail .details{padding:0;margin:12px 0;background:transparent;border:0}
 #ca-root .ca-app .ca-activity-toolbar .ui-input{flex:0 1 540px;max-width:540px}
-#ca-root .ca-app .ca-activity-detail-body>.hero,#ca-root .ca-app .ca-activity-detail-body>.ca-activity-toggle{display:none}
+#ca-root .ca-app .ca-activity-detail-body>.hero{display:none}
 
 /* 审核顺序：内容、使用方式、来源核对；控件沿用共享表单外观。 */
-#ca-root .ca-app .ca-review-section { padding: 12px 0; border-bottom: 1px solid var(--border); }
-#ca-root .ca-app .ca-review-section:first-of-type { padding-top: 4px; }
-#ca-root .ca-app .ca-review-section h3 { margin: 0 0 12px; font-size: 13px; font-weight: 600; color: var(--text-primary); }
-#ca-root .ca-app .ca-review-section .field { margin: 0 0 14px; }
-#ca-root .ca-app .ca-review-section .field:last-child { margin-bottom: 0; }
 #ca-root .ca-app .ca-review-content textarea { min-height: 112px; line-height: 1.7; }
-#ca-root .ca-app .ca-review-section .ca-activity-fields-two { gap: 12px; }
-#ca-root .ca-app .ca-review-section .ca-activity-fields-two .field { margin-bottom: 0; min-width: 0; }
-#ca-root .ca-app .ca-review-select { min-height: var(--control-height); padding: 0 var(--space-3); cursor: pointer; }
-#ca-root .ca-app .ca-review-help { margin: 10px 0 0; color: var(--text-secondary); }
 #ca-root .ca-app .ca-review-notice { padding: 10px 12px; margin: 0 0 12px; border-radius: var(--radius-field); background: var(--color-warning-soft); color: var(--text-body); font-size: 12px; line-height: 1.65; }
 #ca-root .ca-app .ca-review-notice strong { font-weight: 600; }
 #ca-root .ca-app .ca-review-notice p { margin: 4px 0 0; }
 #ca-root .ca-app .ca-review-evidence .tt { font-size: 12px; }
 #ca-root .ca-app .ca-review-evidence .evgroup-title { font-size: 12px; font-weight: 500; }
 #ca-root .ca-app .ca-review-evidence .evgroup-title .note { display: block; font-weight: 400; }
-#ca-root .ca-app .ca-review-extra { margin: 16px 0 8px; }
-#ca-root .ca-app .ca-review-extra summary,#ca-root .ca-app .ca-review-checks summary,#ca-root .ca-app .ca-review-permissions summary { font-size: 12px; font-weight: 500; }
+#ca-root .ca-app .ca-review-permissions summary { font-size: 12px; font-weight: 500; }
 
 
 /* 与 HTML 原型对齐：条目标题、版本目标、连续表单、证据、保存影响。 */
 #ca-root .ca-app .ca-activity-layout{grid-template-columns:minmax(0,1fr) clamp(384px,32vw,460px)}
 #ca-root .ca-app .ca-activity-detail-body{padding:var(--space-4)}
 #ca-root .ca-app .ca-activity-detail .field{margin:0 0 var(--space-4)}
-#ca-root .ca-app .ca-review-target .content-text{font-size:var(--font-size-2)}
-#ca-root .ca-app .ca-review-usage .field{margin:0;min-width:0}
-#ca-root .ca-app .ca-review-help{margin:var(--space-2) 0 var(--space-3)}
-#ca-root .ca-app .ca-review-value{margin:var(--space-3) 0 var(--space-4)}
-#ca-root .ca-app .ca-review-value[open] summary,#ca-root .ca-app .ca-review-boundaries[open] summary{margin-bottom:var(--space-3)}
 #ca-root .ca-app .ca-review-evidence,#ca-root .ca-app .ca-review-impact{margin:var(--space-4) 0}
-#ca-root .ca-app .ca-review-evidence h3,#ca-root .ca-app .ca-review-impact h3,#ca-root .ca-app .ca-review-boundaries h3{font-size:var(--font-size-2);font-weight:600;margin:0 0 var(--space-3)}
+#ca-root .ca-app .ca-review-evidence h3,#ca-root .ca-app .ca-review-impact h3{font-size:var(--font-size-2);font-weight:600;margin:0 0 var(--space-3)}
 #ca-root .ca-app .ca-review-source{margin:var(--space-3) 0}
 #ca-root .ca-app .ca-review-source-head{display:flex;align-items:center;justify-content:space-between;gap:var(--space-2);font-size:var(--font-size-2);color:var(--text-secondary)}
 #ca-root .ca-app .ca-review-source-head>span{min-width:0;overflow-wrap:anywhere}

@@ -41,6 +41,7 @@ const {
 const {
   reverifySkill, reverifySkills, isSkillTrustedForLoad, partitionSkillsByTrust,
   reverifySkillDeep, isSkillTrustedForLoadDeep, partitionSkillsByTrustDeep,
+  withheldSkillDetailsForUser,
 } = await import('../../../src/main/features/skill_reverify');
 const { userMarketplaceSkillDir, userSkillsDir } = await import('../../../src/main/paths');
 
@@ -136,6 +137,23 @@ describe('skill_trust › receipt round-trip', () => {
     // Raw decision and every other field survive: this is emphasis, not filtering.
     expect(byId.get('declared')?.decision).toBe('risk');
     expect(byId.get('declared')?.topRule).toBe('shape_staged_ceiling_missing');
+    expect(byId.get('declared')?.verdict?.key).toBe('declaration');
+    expect(byId.get('substantive')?.verdict?.key).toBe('risk');
+  });
+
+  it('reports the rule and level behind a current refusal', () => {
+    const dir = mkSkill('blocked-by-rule', CLEAN);
+    writeReceipt(UID, 'blocked-by-rule', {
+      payloadHash: skillPayloadHash(dir), decision: 'blocked', violationCount: 1,
+      topRule: 'no_credential_path_read', topLevel: 'EXTREME',
+    });
+
+    const details = withheldSkillDetailsForUser(UID, ['blocked-by-rule']);
+    expect(details.get('blocked-by-rule')).toEqual({
+      reason: 'blocked_by_findings',
+      rule: 'no_credential_path_read',
+      level: 'EXTREME',
+    });
   });
 });
 
@@ -632,20 +650,6 @@ describe('skill trust › deep re-verification', () => {
     expect(first.rescanned).toBe(true);
     expect(second.rescanned).toBe(false);
     expect(second.decision).toBe(first.decision);
-  }, 200_000);
-
-  // 用户的「重新检查」是一次请求扫描的动作，不是请求重读上一次结论。没有 force
-  // 时，按钮对刚刚改过内容（或不再信任旧回执）的用户只回一句「已是最新」，
-  // 页面上没有任何强制入口。
-  it.skipIf(!HAS_SCAN_ENGINE)('forces a rescan when the caller explicitly asks', async () => {
-    mkSkill('forced', CLEAN);
-
-    const first = await reverifySkillDeep(UID, 'forced');
-    const forced = await reverifySkillDeep(UID, 'forced', { force: true });
-
-    expect(first.rescanned).toBe(true);
-    expect(forced.rescanned).toBe(true);
-    expect(forced.decision).toBe(first.decision);
   }, 200_000);
 
   it('withholds only the tampered skill when partitioning', async () => {

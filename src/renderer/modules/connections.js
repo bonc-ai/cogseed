@@ -2,7 +2,8 @@
 //
 // Classic script. The panel embeds the original panels into their tabs:
 //   - Agent tab      ← #panel-agents（AI 团队）
-//   - MCP与工具 tab  ← connectors 网格 + 插件中心
+//   - MCP与工具 tab  ← connectors 网格
+//   - Plugins tab    ← 原插件中心（独立同级 pane）
 //   - Skills tab     ← #panel-skills（技能库）
 //   - 数据源 tab     ← #panel-contexts（资料库）
 //   - 触点 tab       ← messaging/touchpoint（自设置迁入）
@@ -14,7 +15,7 @@ function _connectionsEl(id) {
 }
 
 // 一级页面 header：统一由 uiPageHeader() 渲染（页面骨架规格 PH-01..PH-06）。
-// 能力页是五个 tab 的容器，页级没有单一主操作（操作落在各 tab 内），故只渲染
+// 能力页是六个 tab 的容器，页级没有单一主操作（操作落在各 tab 内），故只渲染
 // 当前 tab 的语义 h1 标题，不设操作（PH-05：无操作页面保持同一标题骨架）。
 function _renderConnectionsPageHeader() {
   const root = _connectionsEl('connections-page-header');
@@ -78,41 +79,27 @@ function _bindConnectionsTablist(host, selector, activate) {
   });
 }
 
-function _renderConnectionsToolsSwitcher() {
-  const host = _connectionsEl('connections-tools-switcher');
-  if (!host || typeof uiSegmentedControl !== 'function') return;
-  const items = [
-    { key: 'mcp', label: _connectionsText('connections.tools.mcp', 'MCP 连接器') },
-    { key: 'plugins', label: _connectionsText('connections.tab.plugins', '插件') },
-  ];
-  host.innerHTML = uiSegmentedControl({
-    ariaLabel: _connectionsText('connections.tab.mcp', 'MCP与工具'),
-    role: 'tablist',
-    value: _connectionsToolsLastView,
-    className: 'connections-tools-segments',
-    items: items.map((item) => ({
-      label: item.label,
-      value: item.key,
-      attrs: { 'data-connections-tools-tab': item.key },
-    })),
+function _ensureConnectionsPluginNavigation() {
+  const pluginNav = _connectionsEl('connections-plugin-nav');
+  if (pluginNav) pluginNav.outerHTML = uiButton({
+    label: _connectionsText('connections.tab.plugins', '插件'), role: 'ghost', size: 'sm',
+    className: 'connections-tab sidebar-nav-item', attrs: {
+      role: 'tab', 'aria-selected': 'false', 'data-connections-tab': 'plugins', 'data-i18n': 'connections.tab.plugins',
+    },
   });
-  const buttons = Array.from(host.querySelectorAll('[data-connections-tools-tab]'));
-  buttons.forEach((button) => {
-    button.addEventListener('click', () => activateConnectionsToolsView(button.dataset.connectionsToolsTab));
-  });
-  _syncConnectionsTabState(buttons, buttons.find((button) => button.dataset.connectionsToolsTab === _connectionsToolsLastView));
-  _bindConnectionsTablist(host, '[data-connections-tools-tab]', (button) => activateConnectionsToolsView(button.dataset.connectionsToolsTab));
 }
 
 function initConnections() {
+  _ensureConnectionsPluginNavigation();
   const tabs = document.querySelectorAll('.connections-tab');
   if (!tabs.length) return;
 
   if (!_connectionsBound) {
     _connectionsBound = true;
     window.addEventListener('i18n-change', () => {
+      const pluginLabel = document.querySelector('[data-connections-tab="plugins"] .ui-button__label');
+      if (pluginLabel) pluginLabel.textContent = _connectionsText('connections.tab.plugins', '插件');
       _renderConnectionsPageHeader();
-      _renderConnectionsToolsSwitcher();
     });
     tabs.forEach((btn) => {
       btn.addEventListener('click', () => activateConnectionsTab(btn.dataset.connectionsTab));
@@ -132,25 +119,13 @@ function initConnections() {
   const requestedTab = window.__connectionsPendingTab || '';
   window.__connectionsPendingTab = '';
   const lastTab = requestedTab || _connectionsLastTab || document.querySelector('.connections-tab.is-active')?.dataset.connectionsTab || tabs[0].dataset.connectionsTab;
-  _renderConnectionsToolsSwitcher();
   activateConnectionsTab(lastTab);
-  // 再次进入连接页：connectors 已经加载过时按节流重验一次，否则上一轮的死连接
-  // 会一直停在旧的绿灯上（见 _verifyConnectionsThrottled 的间隔说明）。
-  if (_connectionsMcpPrimed) _verifyConnectionsThrottled();
 }
 
 let _connectionsBound = false;
 let _connectionsLastTab = '';
 let _connectionsMcpPrimed = false;
 let _connectionsSkillsPrimed = false;
-let _connectionsToolsLastView = 'mcp';
-
-// connector verify 会真的去开后端连接，所以重新校验必须有最小间隔：进入连接页 /
-// 切回 MCP 视图时按节流重跑一次，但不会因为来回切 tab 把后端打爆。
-const CONNECTIONS_VERIFY_MIN_INTERVAL_MS = 60 * 1000;
-let _connectionsMcpLoadInFlight = null;
-let _connectionsMcpVerifiedAt = 0;
-let _connectionsMcpVerifyInFlight = false;
 
 function _connectionsOpenTarget(target) {
   if (target === 'touchpoints') {
@@ -174,72 +149,21 @@ function _connectionsOpenConfiguration(anchor) {
 function _primeConnectionsMcp() {
   if (typeof loadConnectors === 'function' && !_connectionsMcpPrimed) {
     _connectionsMcpPrimed = true;
-    _connectionsMcpLoadInFlight = Promise.resolve(loadConnectors())
+    Promise.resolve(loadConnectors())
+      .then(() => {
+        if (typeof verifyConnectors === 'function') return verifyConnectors();
+        return undefined;
+      })
       .catch((err) => {
         if (typeof createLogger === 'function') {
           createLogger('connections').warn('connectors load failed', {
             error: (err && err.message) || String(err),
           });
         }
-      })
-      .then(() => {
-        _connectionsMcpLoadInFlight = null;
-        _verifyConnectionsThrottled();
       });
-    return;
-  }
-  if (typeof _renderConnectorsGrid === 'function') {
+  } else if (typeof _renderConnectorsGrid === 'function') {
     _renderConnectorsGrid();
   }
-  // 已经 prime 过：这次进入连接页 / 切回 MCP 视图时按节流重验一次。
-  _verifyConnectionsThrottled();
-}
-
-/** Re-verify connectors at most once per `CONNECTIONS_VERIFY_MIN_INTERVAL_MS`.
- *
- *  `_connectionsMcpPrimed` 只管「首轮 load 跑过没有」，不是「verify 跑过没有」——
- *  一次性的 verify 会让死连接在面板里长期显示旧的绿灯。所以每次进入连接页 /
- *  切回 MCP 视图都重新验一遍，只是带上最小间隔，并合并并发调用。 */
-function _verifyConnectionsThrottled() {
-  if (typeof verifyConnectors !== 'function' || _connectionsMcpVerifyInFlight) return;
-  // 首轮 load 还在飞：它完成后会自己 verify，现在跑只会被 load 的 seq 守卫丢掉。
-  if (_connectionsMcpLoadInFlight) return;
-  const now = Date.now();
-  if (_connectionsMcpVerifiedAt && now - _connectionsMcpVerifiedAt < CONNECTIONS_VERIFY_MIN_INTERVAL_MS) return;
-  // 先记账再发起：失败的 verify 也不该在间隔内被反复重试。
-  _connectionsMcpVerifiedAt = now;
-  _connectionsMcpVerifyInFlight = true;
-  Promise.resolve(verifyConnectors())
-    .catch((err) => {
-      if (typeof createLogger === 'function') {
-        createLogger('connections').warn('connector verify failed', {
-          error: (err && err.message) || String(err),
-        });
-      }
-    })
-    .then(() => {
-      _connectionsMcpVerifyInFlight = false;
-    });
-}
-
-// 触点 tab 的唯一入口：settings 懒加载包提供 messaging/touchpoint 模块，
-// 加载完成后再初始化嵌入的触点工作台。两个调用点（tab 激活 / 深链）共用它，
-// 避免同一段逻辑在多处复制后只改到一处。
-function _primeConnectionsTouchpoints() {
-  const loader = typeof loadRendererFeature === 'function' ? loadRendererFeature : window.loadRendererFeature;
-  Promise.resolve(typeof loader === 'function' ? loader('settings') : undefined)
-    .then(() => {
-      if (typeof window.initTouchpointSettings === 'function') return window.initTouchpointSettings();
-      if (typeof initTouchpointSettings === 'function') return initTouchpointSettings();
-      return undefined;
-    })
-    .catch((err) => {
-      if (typeof createLogger === 'function') {
-        createLogger('connections').warn('touchpoints load failed', {
-          error: (err && err.message) || String(err),
-        });
-      }
-    });
 }
 
 function _primeConnectionsPlugins() {
@@ -257,30 +181,25 @@ function _primeConnectionsPlugins() {
     });
 }
 
+// Compatibility for existing tool links: both destinations are now peer tabs.
 function activateConnectionsToolsView(name) {
-  if (typeof _closeConnectorCardMenu === 'function') _closeConnectorCardMenu();
-  const target = name === 'plugins' ? 'plugins' : 'mcp';
-  _connectionsToolsLastView = target;
-  document.querySelectorAll('[data-connections-tools-view]').forEach((view) => {
-    view.hidden = view.dataset.connectionsToolsView !== target;
-  });
-  const buttons = Array.from(document.querySelectorAll('[data-connections-tools-tab]'));
-  _syncConnectionsTabState(buttons, buttons.find((button) => button.dataset.connectionsToolsTab === target));
-  if (target === 'plugins') _primeConnectionsPlugins();
-  else _primeConnectionsMcp();
+  activateConnectionsTab(name === 'plugins' ? 'plugins' : 'mcp');
+}
+
+function openPluginsCenter() {
+  window.__connectionsPendingTab = 'plugins';
+  if (typeof setView === 'function') setView('connections');
+  // setView may initialize synchronously or after loading the host bundle.
+  if (window.__connectionsPendingTab === 'plugins') activateConnectionsTab('plugins');
 }
 
 function activateConnectionsTab(name) {
-  if (typeof _closeConnectorCardMenu === 'function') _closeConnectorCardMenu();
+  _ensureConnectionsPluginNavigation();
   const tabs = Array.from(document.querySelectorAll('.connections-tab'));
   if (!tabs.length) return;
   if (name === 'models') {
     _connectionsOpenTarget('models');
     return;
-  }
-  if (name === 'plugins') {
-    _connectionsToolsLastView = 'plugins';
-    name = 'mcp';
   }
   const existing = tabs.find((btn) => btn.dataset.connectionsTab === name);
   const target = existing ? name : tabs[0].dataset.connectionsTab;
@@ -293,10 +212,8 @@ function activateConnectionsTab(name) {
   });
   _renderConnectionsPageHeader();
 
-  // The MCP pane hosts both connectors and plugins behind a secondary switch.
-  if (target === 'mcp') {
-    activateConnectionsToolsView(_connectionsToolsLastView);
-  }
+  if (target === 'mcp') _primeConnectionsMcp();
+  if (target === 'plugins') _primeConnectionsPlugins();
 
   // 技能 tab 承载技能市场与外部 Skill 库（可用资源，不是个人认知资产）。
   // 技能库的渲染函数在 skills.js，属于 `skills` 懒加载包。
@@ -327,8 +244,22 @@ function activateConnectionsTab(name) {
 
   // 触点 tab 内嵌原设置触点工作台；需要 settings bundle 里的
   // messaging/touchpoint modules，但不再跳转到 Settings › Configuration。
-  if (target === 'touchpoints') _primeConnectionsTouchpoints();
-
+  if (target === 'touchpoints') {
+    const loader = typeof loadRendererFeature === 'function' ? loadRendererFeature : window.loadRendererFeature;
+    Promise.resolve(typeof loader === 'function' ? loader('settings') : undefined)
+      .then(() => {
+        if (typeof window.initTouchpointSettings === 'function') return window.initTouchpointSettings();
+        if (typeof initTouchpointSettings === 'function') return initTouchpointSettings();
+        return undefined;
+      })
+      .catch((err) => {
+        if (typeof createLogger === 'function') {
+          createLogger('connections').warn('touchpoints load failed', {
+            error: (err && err.message) || String(err),
+          });
+        }
+      });
+  }
   // 数据源 tab 内嵌资料库。
   if (target === 'sources') {
     // 资料库（contexts）是懒加载模块：从「连接」视图进入时 boot 只初始化
@@ -347,8 +278,26 @@ function activateConnectionsTab(name) {
     }
   }
 
+  // IM 直接留在能力页，通过原设置懒加载包复用同一套授权与消息管理实现。
+  if (target === 'touchpoints') {
+    const loader = typeof loadRendererFeature === 'function' ? loadRendererFeature : window.loadRendererFeature;
+    Promise.resolve(typeof loader === 'function' ? loader('settings') : undefined)
+      .then(() => {
+        if (typeof window.initTouchpointSettings === 'function') return window.initTouchpointSettings();
+        return undefined;
+      })
+      .catch((err) => {
+        if (typeof createLogger === 'function') {
+          createLogger('connections').warn('IM settings load failed', {
+            error: (err && err.message) || String(err),
+          });
+        }
+      });
+  }
+
 }
 
 window.initConnections = initConnections;
 window.activateConnectionsTab = activateConnectionsTab;
 window.activateConnectionsToolsView = activateConnectionsToolsView;
+window.openPluginsCenter = openPluginsCenter;

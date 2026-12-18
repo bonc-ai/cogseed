@@ -99,7 +99,9 @@ export function reviewDecisionLogPath(uid: string, targetRef: string): string {
 export async function writeReviewDecision(
   uid: string,
   input: WriteReviewDecisionInput,
+  options: { isCurrent?: () => boolean } = {},
 ): Promise<ReviewDecision> {
+  if (options.isCurrent?.() === false) throw new Error('review decision source changed');
   if (!input.targetRef || typeof input.targetRef !== 'string') throw new Error('invalid review target');
   assertDecisionType(input.decisionType);
   if (!input.decision || typeof input.decision !== 'string') throw new Error('invalid review decision');
@@ -114,6 +116,7 @@ export async function writeReviewDecision(
   if (normalizedKey) {
     const existing = (await listReviewDecisions(uid, input.targetRef))
       .find((decision) => decision.idempotency_key === normalizedKey);
+    if (options.isCurrent?.() === false) throw new Error('review decision source changed');
     if (existing) return existing;
   }
   const decisionId = input.decisionId || (normalizedKey
@@ -136,7 +139,8 @@ export async function writeReviewDecision(
     outcome: 'recorded',
     timestamp: nowIso(),
   };
-  await appendJsonlAtomic<ReviewDecision>(reviewDecisionLogPath(uid, input.targetRef), record);
+  await appendJsonlAtomic<ReviewDecision>(reviewDecisionLogPath(uid, input.targetRef), record, options);
+  if (options.isCurrent?.() === false) throw new Error('review decision source changed');
   notifyCognitionWrite(uid, 'candidates', 'append', decisionId);
   log.info(`review decision actor=${input.actor || 'user'} user=${maskId(uid)} target=${maskId(input.targetRef)} type=${input.decisionType}`);
   // 夜间筛选统计：只记决策类型计数，不落任何原文——reason 是
@@ -165,8 +169,11 @@ export async function recordReviewDecisionOutcome(
   targetRef: string,
   decisionId: string,
   outcome: { assetId?: string; failureCode?: string },
+  options: { isCurrent?: () => boolean } = {},
 ): Promise<ReviewDecision> {
+  if (options.isCurrent?.() === false) throw new Error('review decision source changed');
   const current = await readReviewDecision(uid, targetRef, decisionId);
+  if (options.isCurrent?.() === false) throw new Error('review decision source changed');
   if (!current) throw new Error('review decision not found');
   if (current.asset_id) return current;
   const updated: ReviewDecision = {
@@ -176,7 +183,8 @@ export async function recordReviewDecisionOutcome(
     outcome: outcome.assetId ? 'asset_created' : 'asset_failed',
     timestamp: nowIso(),
   };
-  await appendJsonlAtomic<ReviewDecision>(reviewDecisionLogPath(uid, targetRef), updated);
+  await appendJsonlAtomic<ReviewDecision>(reviewDecisionLogPath(uid, targetRef), updated, options);
+  if (options.isCurrent?.() === false) throw new Error('review decision source changed');
   notifyCognitionWrite(uid, 'candidates', 'append', decisionId);
   return updated;
 }

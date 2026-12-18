@@ -106,10 +106,10 @@ export async function readCognitionScanProposal(userId: string, proposalId: stri
   return value;
 }
 
-export async function writeCognitionScanProposal(userId: string, proposal: CognitionProposal): Promise<void> {
+export async function writeCognitionScanProposal(userId: string, proposal: CognitionProposal, isCurrent?: () => boolean): Promise<void> {
   if (!safeId(userId) || !safeId(proposal.id)) throw new Error('invalid cognition scan proposal reference');
   assertProposal(proposal, userId, proposal.id);
-  await writeJson(cognitionScanProposalPath(userId, proposal.id), proposal);
+  await writeJson(cognitionScanProposalPath(userId, proposal.id), proposal, isCurrent);
 }
 
 export async function listCognitionScanProposals(userId: string): Promise<CognitionProposal[]> {

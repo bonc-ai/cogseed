@@ -165,6 +165,7 @@ describe('unified Agent Operations Center layout contract', () => {
     expect(html).toContain('<script src="./modules/run-center-model.js"></script>');
     expect(html).toContain('<script src="./modules/run-center-global.js"></script>');
     expect(lazy).not.toContain('chart.umd.min.js');
+    expect(fs.existsSync(path.resolve('src/renderer/vendor/chartjs/chart.umd.min.js'))).toBe(false);
     expect(lazy).toContain("{ src: './modules/run-center.js' }");
     expect(globalRunCenter).toContain("invoke('cogseed.task.list')");
     expect(globalRunCenter).toContain("root.cogseed.stream('cogseed.dashboard.watch'");

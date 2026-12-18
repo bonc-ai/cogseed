@@ -26,6 +26,27 @@ async function setupTask() {
 }
 
 describe('CogSeed task event store', () => {
+  it('reads the latest bounded window without changing ordinary replay order', async () => {
+    const task = (await setupTask()).task;
+    const paths = await import('../../../../src/main/features/cogseed_backend/paths');
+    const events = await import('../../../../src/main/features/cogseed_backend/event-store');
+    const file = paths.cogseedTaskEventsFile(USER, task.taskId);
+    const base = JSON.parse(fs.readFileSync(file, 'utf8').trim());
+    fs.writeFileSync(file, Array.from({ length: 602 }, (_, index) => JSON.stringify({
+      ...base, eventId: `cogseed-event-${index + 1}`, sequence: index + 1,
+    })).join('\n') + '\n');
+    const latest = await events.readCogSeedTaskEvents(USER, task.taskId, 0, 500, { latest: true });
+    expect(latest).toHaveLength(500);
+    expect(latest[0].sequence).toBe(103);
+    expect(latest.at(-1)?.sequence).toBe(602);
+    expect((await events.readCogSeedTaskEvents(USER, task.taskId, 0, 2)).map(row => row.sequence)).toEqual([1, 2]);
+    expect((await events.readCogSeedTaskEvents(USER, task.taskId, 600, 500, { latest: true })).map(row => row.sequence)).toEqual([601, 602]);
+    fs.appendFileSync(file, '{"interrupted":');
+    expect((await events.readCogSeedTaskEvents(USER, task.taskId, 0, 1, { latest: true }))[0].sequence).toBe(602);
+    fs.appendFileSync(file, '{malformed}\n');
+    await expect(events.readCogSeedTaskEvents(USER, task.taskId, 0, 1, { latest: true })).rejects.toThrow('malformed');
+  });
+
   it('appends monotonic events and replays only records after a sequence', async () => {
     const task = (await setupTask()).task;
     const events = await import('../../../../src/main/features/cogseed_backend/event-store');
@@ -41,6 +62,28 @@ describe('CogSeed task event store', () => {
       expect.objectContaining({ sequence: 3 }),
       expect.objectContaining({ sequence: 4 }),
     ]);
+  });
+
+  it('isolates live notifications by owner and keeps durable replay after unsubscribe', async () => {
+    const { task } = await setupTask();
+    const events = await import('../../../../src/main/features/cogseed_backend/event-store');
+    const own = vi.fn();
+    const other = vi.fn();
+    const stop = events.subscribeCogSeedDashboardChanges(USER, own);
+    const stopOther = events.subscribeCogSeedDashboardChanges('another-user', other);
+    try {
+      const append = () => events.appendCogSeedTaskEvent(USER, task.taskId, task.sessionId, 'progress', {});
+      const first = await append();
+      stop();
+      const second = await append();
+      expect(own).toHaveBeenCalledTimes(1);
+      expect(own).toHaveBeenCalledWith(expect.objectContaining({ taskId: task.taskId, eventType: 'progress' }));
+      expect(other).not.toHaveBeenCalled();
+      expect(await events.readCogSeedTaskEvents(USER, task.taskId, first.sequence, 10)).toEqual([second]);
+    } finally {
+      stop();
+      stopOther();
+    }
   });
 
   it('rejects malformed stored JSONL instead of silently omitting it', async () => {
@@ -143,6 +186,7 @@ describe('CogSeed task event store', () => {
       taskId: task.taskId,
       sessionId: task.sessionId,
       occurredAt: expect.any(String),
+      eventType: 'tool.started',
       domains: ['tasks', 'sessions', 'agents', 'collaboration'],
     }]);
     expect(JSON.stringify(received)).not.toContain('secret');

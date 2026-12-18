@@ -52,13 +52,4 @@ describe('bounded delivered source coverage', () => {
   ] as ToolResult[])('does not use failed, non-delivered, unknown or text-only claims %j', overrides => {
     expect(new FileReadProgress().observe({ ...result(), ...overrides })).toBe(false);
   });
-  it('allows deliberate re-reads after compaction resets coverage while still blocking same-epoch replay', () => {
-    const progress = new FileReadProgress();
-    expect(progress.observe(result({ charStart: 0, charEnd: 10000 }))).toBe(true);
-    expect(progress.observe(result({ charStart: 0, charEnd: 1900 }))).toBe(false);
-    progress.resetForCompaction();
-    expect(progress.observe(result({ charStart: 0, charEnd: 1900 }))).toBe(true);
-    expect(progress.observe(result({ charStart: 1900, charEnd: 3800 }))).toBe(true);
-    expect(progress.observe(result({ charStart: 0, charEnd: 1900 }))).toBe(false);
-  });
 });

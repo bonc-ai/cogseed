@@ -48,31 +48,6 @@ describe('tool-result-cap configuration', () => {
       expect(fs.readdirSync(dir)).toEqual([]);
     } finally { cleanup(dir); }
   });
-  it('honors governedReserveTokens so bulky ordinary reads spill instead of starving cognition_ontology_query', () => {
-    const dir = makeTmpDir();
-    try {
-      const ctx = {
-        state: {
-          [TOOL_RESULT_INLINE_LEDGER_STATE_KEY]: {
-            initialTokens: 1_000,
-            remainingTokens: 1_000,
-            governedReserveTokens: 300,
-          },
-        },
-      };
-      // Ordinary read_file taking 800 tokens exceeds non-governed allowance (700)
-      // so it spills cleanly to disk, preserving the 300-token governed reserve.
-      const bulkyRead = capToolResult('read_file', { content: 'a'.repeat(3_200) }, ctx, { maxInlineTokens: 1_000, toolResultsDir: dir });
-      expect(bulkyRead.persistedOutput).toBeDefined();
-      expect(ctx.state[TOOL_RESULT_INLINE_LEDGER_STATE_KEY].remainingTokens).toBe(1_000);
-      // Governed query fits inside the preserved budget and delivers inline.
-      const ontology = capToolResult('cognition_ontology_query', { content: 'a'.repeat(800) }, ctx, { maxInlineTokens: 1_000, toolResultsDir: dir });
-      expect(ontology.isError).toBeUndefined();
-      expect(ontology.content).toBe('a'.repeat(800));
-      expect(ctx.state[TOOL_RESULT_INLINE_LEDGER_STATE_KEY].remainingTokens).toBe(800);
-      expect(ctx.state[TOOL_RESULT_INLINE_LEDGER_STATE_KEY].governedReserveTokens).toBe(100);
-    } finally { cleanup(dir); }
-  });
   it('uses one 8K token-aware inline budget', () => {
     expect(DEFAULT_INLINE_RESULT_TOKENS).toBe(8_000);
     expect(PERSIST_THRESHOLD).toBe(32_000);

@@ -47,7 +47,6 @@ const RECOVERY_BY_KIND: Record<ToolFailureKind, string> = {
   invalid_args: '按报错修正参数或路径，不要重复同一调用',
   policy_denied: '请用户放开所需权限，或改用被允许的路径',
   transient: '等待既有网络重试路径处理，不要改变工具或参数',
-  stalled: '换一种能持续输出进度的写法（或拆分命令），不要原样重试同一条命令',
   unclassified: '停止重试，向用户说明失败工具与现象并询问下一步',
 };
 
@@ -74,6 +73,8 @@ export type ToolFailureDecision =
 export interface ToolFailureGuard {
   observe(observation: ToolFailureObservation): ToolFailureDecision;
   snapshot(): { sameKindStreak: number; countedFailures: number; lastProgress: string };
+  /** Full serializable policy proof, including operation windows and ontology blocks. */
+  checkpoint(): ToolFailureCheckpoint;
 }
 
 export interface ToolFailureGuardOptions {
@@ -81,6 +82,18 @@ export interface ToolFailureGuardOptions {
   maxSameKind?: number;
   /** Counted failures without a successful observation that trip the breaker. */
   maxTotal?: number;
+}
+
+export interface ToolFailureCheckpoint {
+  version: 1;
+  maxSameKind: number;
+  maxTotal: number;
+  observationIndex: number;
+  groups: Array<[string, { operation: string; attempts: number[] }]>;
+  sameKindStreak: number;
+  countedFailures: number;
+  lastProgress: string;
+  ontologyBlocks: Array<[string, string]>;
 }
 
 const DEFAULT_MAX_SAME_KIND = TOOL_FAILURE_LIMITS.maxSameKind;
@@ -109,7 +122,7 @@ function positiveInt(value: unknown, fallback: number): number {
  * Create a per-turn breaker. One instance per run: state is deliberately not
  * shared across turns so a recovered turn starts clean.
  */
-export function createToolFailureGuard(options: ToolFailureGuardOptions = {}): ToolFailureGuard {
+export function createToolFailureGuard(options: ToolFailureGuardOptions = {}, restore?: ToolFailureCheckpoint): ToolFailureGuard {
   const maxSameKind = positiveInt(options.maxSameKind, DEFAULT_MAX_SAME_KIND);
   const maxTotal = positiveInt(options.maxTotal, DEFAULT_MAX_TOTAL);
 
@@ -172,10 +185,37 @@ export function createToolFailureGuard(options: ToolFailureGuardOptions = {}): T
       return { action: 'continue' };
     },
 
+    checkpoint() {
+      return structuredClone({ version: 1 as const, maxSameKind, maxTotal, observationIndex,
+        groups: [...groups], sameKindStreak, countedFailures, lastProgress,
+        ontologyBlocks: [...(ontologyWriteBlocks.get(api) ?? [])] });
+    },
     snapshot() {
       return { sameKindStreak, countedFailures, lastProgress };
     },
   };
+  if (restore !== undefined) {
+    // Restore only exact version/options and complete closure state. A public
+    // summary snapshot is intentionally insufficient for historical policy.
+    const state = structuredClone(restore);
+    if (!state || state.version !== 1 || state.maxSameKind !== maxSameKind || state.maxTotal !== maxTotal
+      || ![state.observationIndex, state.sameKindStreak, state.countedFailures].every(n => Number.isSafeInteger(n) && n >= 0)
+      || typeof state.lastProgress !== 'string' || !Array.isArray(state.groups) || !Array.isArray(state.ontologyBlocks)
+      || new Set(state.groups.map(g => g[0])).size !== state.groups.length
+      || new Set(state.ontologyBlocks.map(g => g[0])).size !== state.ontologyBlocks.length
+      || state.groups.some(g => !Array.isArray(g) || g.length !== 2 || typeof g[0] !== 'string'
+        || typeof g[1]?.operation !== 'string' || !Array.isArray(g[1]?.attempts) || !g[1].attempts.length
+        || g[1].attempts.some((n, i, a) => !Number.isSafeInteger(n) || n <= 0 || n > state.observationIndex
+          || state.observationIndex - n >= RECOVERY_WINDOW || i > 0 && n <= a[i - 1]))
+      || state.ontologyBlocks.some(g => !Array.isArray(g) || g.length !== 2 || !COGNITION_READ_TOOLS.has(g[0]) || typeof g[1] !== 'string')
+      || Object.keys(state).sort().join() !== Object.keys(api.checkpoint()).sort().join()) {
+      throw new Error('unsupported or incomplete failure policy checkpoint');
+    }
+    observationIndex = state.observationIndex; sameKindStreak = state.sameKindStreak;
+    countedFailures = state.countedFailures; lastProgress = state.lastProgress;
+    for (const [key, value] of state.groups) groups.set(key, value);
+    ontologyWriteBlocks.set(api, new Map(state.ontologyBlocks));
+  }
   return api;
 }
 

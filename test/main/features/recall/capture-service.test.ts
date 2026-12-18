@@ -1149,6 +1149,19 @@ describe('版本化提案逐提案容错', () => {
     expect(result.emittedCount).toBe(1);
   });
 
+  it('distinguishes structural rejection from source rejection and explicit abstention', async () => {
+    const { parseRecallCaptureResult } = await captureModule();
+    const parse = (rows: unknown[]) => parseRecallCaptureResult(envelope(rows), labels);
+    const missing = { ...proposal('missing'), target: undefined };
+    const unknown = proposal('unknown', { ...validExplanation, evidence: ['m99'] });
+    expect(parse([missing])).toMatchObject({ allMalformed: true, firstDroppedReason: expect.stringContaining('target') });
+    expect(parse([unknown, missing]).allMalformed).toBe(false);
+    expect(parse([missing, proposal('valid')]).allMalformed).toBe(false);
+    expect(parse([]).allMalformed).toBe(false);
+    expect(parse([{ id: 'retired', target: 'cognition', cognition: { judgment: 'Sample', value: 'Sample',
+      summary: 'Sample', suggestedScope: 'project', suggestedAction: 'create', risk: 'low', evidence: ['m1'] } }]).allMalformed).toBe(false);
+  });
+
   it('重复提案 id 仍整批拒绝，批次层原因写进 reasonCode 而不带模型正文', async () => {
     const capture = await import('../../../../src/main/features/recall/capture-service');
     const duplicate = proposal('dup');

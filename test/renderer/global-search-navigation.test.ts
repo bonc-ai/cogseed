@@ -106,10 +106,6 @@ describe('global search conversation navigation', () => {
       currentCid: 'c1',
       document: { getElementById: () => container },
       _msTs: () => 0,
-      // The search-flash path re-runs the user-bubble clamp; that layout pass
-      // is outside this navigation contract.
-      _applyUserBubbleClamp: () => {},
-      _setUserBubbleClamped: () => {},
       _markProgrammaticStickyScroll: (el: any) => { el._programmatic = true; },
       _isProgrammaticStickyScroll: (el: any) => el._programmatic === true,
       _loadOlderConversationHistory: () => { olderLoads += 1; },

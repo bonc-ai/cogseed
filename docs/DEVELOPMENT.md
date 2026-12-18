@@ -27,7 +27,7 @@ English · [简体中文](./DEVELOPMENT.zh-CN.md)
 
 ```text
 ┌─────────────────────────────────────────────────────────┐
-│ Renderer: classic HTML / CSS / JavaScript               │
+│ Renderer · React 19 / TypeScript / Vite                │
 │ Tasks · Spaces · Automation · Assets · Connections      │
 └───────────────────────────┬─────────────────────────────┘
                             │ window.cogseed.invoke / stream
@@ -51,7 +51,7 @@ English · [简体中文](./DEVELOPMENT.zh-CN.md)
 
 | Boundary | Responsibility |
 |---|---|
-| Renderer | Classic scripts render the desktop UI and call only the exposed `window.cogseed` API. |
+| Renderer | React components render the desktop UI and call only the exposed `window.cogseed` API. |
 | Preload | Maintains the explicit contextBridge allow-list and maps invoke or stream requests to Electron IPC. |
 | IPC handlers | Validate request arguments and delegate to feature modules; business logic stays out of handlers. |
 | Feature layer | Owns conversations, workspaces, agents, skills, Recall, connectors, messaging, and other workflows. |
@@ -156,7 +156,8 @@ This checkout contains release source, tests, build tools, product resources and
 |---|---|
 | `bootstrap.cjs` | Electron entry shim, runtime identity selection, and TypeScript loader registration |
 | `src/main/` | Main process, IPC, storage, model adapters, utilities, and feature workflows |
-| `src/renderer/` | Classic HTML, CSS, JavaScript, localization, and desktop UI |
+| `src/renderer-next/` | Desktop React application, strict TypeScript, Vite configuration, dependency lockfile and generated dist |
+| `src/renderer/` | Shared styles, DOMPurify, locale tables and classic sources with test consumers |
 | `src/core-agent/` | Core Agent sessions, providers, tool orchestration, and execution loop |
 | `src/main/features/group_chat/` | Conversation bus, plan execution, worker scheduling, and abort handling |
 | `src/main/features/local_agents/` | Supported CLI detection, adapters, sessions, and centralized runner |
@@ -229,7 +230,6 @@ Before changing code, confirm that the baseline is healthy:
 ```bash
 npm run typecheck
 npm run lint
-npm run class-names:check
 npm test
 npm run readme:check
 ```
@@ -244,7 +244,6 @@ npm run readme:check
 | `run.cmd` | Launch the source application on Windows |
 | `npm run typecheck` | Run TypeScript checking without emitting files |
 | `npm run lint` | Run static checks for source, tests, and scripts |
-| `npm run class-names:check` | Verify Renderer class names have matching style rules (also a CI gate) |
 | `npm test` | Run JavaScript and resource test suites with native ABI management |
 | `npm run test:js -- <file>` | Run one JavaScript/TypeScript test file through the repository runner |
 | `npm run test:resources` | Run the Python resource tests |
@@ -294,13 +293,14 @@ those checks and the internal records they verify are not part of public exports
 ### Development Rules
 
 - Shared Renderer changes must reuse existing APIs; do not raise the raw-control baseline in `test/renderer/shared-ui-adoption-guard.test.ts` to bypass a regression.
-- Shell header actions are rendered by `uiShellHeaderTools()`, wrapped by `uiShellHeaderSlot()`; hydrate the static `[data-shell-header-slot]` placeholders instead of duplicating header markup.
+- For the classic test fixtures, shell header actions are rendered by `uiShellHeaderTools()`, wrapped by `uiShellHeaderSlot()`; hydrate the static `[data-shell-header-slot]` placeholders instead of duplicating header markup.
 - Renderer layers use the named `--z-*` tokens; keyboard shortcuts must ignore IME composition.
 - Visible strings use locale files and `t(...)`; dynamic chrome updates on `i18n-change`.
 - File tools enforce path sandboxing, and tool results use the existing result caps.
 - New npm dependencies require maintainer discussion before they are added.
 
-- Shared Renderer APIs are grouped by role; extend these seams instead of adding page-local variants:
+- The [desktop renderer](../src/renderer-next/README.md) uses typed React components and explicit imports. Keep UI state in React, pure models in TypeScript and privileged operations behind IPC. Extend the shared controls, page parts, navigation, modal, icon and avatar components before adding page-local structure.
+- The following global APIs describe the remaining classic fixture contracts only. Do not import them into React.
   - Actions and forms: `uiButton(...)`, `uiIconButton(...)`, `uiInput(...)`, `uiCheckbox(...)`, `uiSwitch(...)`, `uiTextarea(...)`, `uiSelect(...)`, `uiDateRangePicker(...)`, `uiField(...)`, and `uiForm(...)`.
   - Feedback and decisions: `uiEmptyState(...)`, `uiToast(...)`, `uiAlert(...)`, `uiConfirm(...)`, `uiConfirmDanger(...)`, `uiChoice(...)`, and `uiPrompt(...)`.
   - Navigation and shell: `uiSegmentedControl(...)` for compact filters, `uiTabs(...)` plus `hydrateUiTabs(...)` for same-object views, `uiPageHeader(...)`, `uiSidebarTools(...)`, `uiUserMenuTrigger(...)`, and `uiUserMenuPanel(...)`.
@@ -312,7 +312,7 @@ those checks and the internal records they verify are not part of public exports
   - Icons: `uiIconHtml(...)` for generated markup and `hydrateUiIcons(...)` for existing DOM placeholders.
 
 - Keep IPC handlers focused on validation and feature delegation.
-- Keep renderer code as classic scripts and register new files in `src/renderer/index.html`.
+- Build the sole desktop entry with `node scripts/build-bot-renderer.cjs`. Keep the Vite dependency checks and packaged-entry tests in sync.
 - Dynamically import `#core-agent`; static imports can break startup ordering and ESM resolution.
 - Route user-private data through the active user ID and the canonical storage helpers.
 - Register boot-time asynchronous work through `util/boot_init.ts`.

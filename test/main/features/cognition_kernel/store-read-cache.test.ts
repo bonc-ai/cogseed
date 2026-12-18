@@ -26,10 +26,24 @@ afterEach(() => {
 });
 
 async function seedOntology(uid: string, name: string) {
-  const { commitOntologyCommand } = await import('../../../../src/main/features/cognition/ontology/service');
-  await commitOntologyCommand(uid, {
-    commandId: `cache-seed-${name}`, expectedRevision: 0,
-    actions: [{ intent: 'create', recordId: `mod-${name}`, record: { kind: 'module', name, description: '', scope: { kind: 'personal' } }, sourceLabel: '缓存测试' }],
+  const { editCognitionDocument } = await import('../../../../src/main/features/cognition_kernel/store');
+  await editCognitionDocument(uid, (doc) => {
+    doc.ontology = {
+      schemaVersion: 1,
+      ownerId: uid,
+      revision: 1,
+      records: {
+        [`mod-${name}`]: {
+          id: `mod-${name}`,
+          kind: 'module',
+          name,
+          description: '',
+          scope: { kind: 'personal' },
+        },
+      },
+      history: [],
+      receipts: {},
+    };
   });
 }
 
@@ -37,18 +51,17 @@ describe('cognition store read cache', () => {
   it('same-process writes invalidate immediately and reads see the new version', async () => {
     await seedOntology(userId, 'one');
     const store = await import('../../../../src/main/features/cognition_kernel/store');
-    const service = await import('../../../../src/main/features/cognition/ontology/service');
     const first = store.loadCognitionStoreSync(userId);
-    const revisionBefore = service.readOntologyDocument(userId).revision;
-    expect(service.readOntologyDocument(userId)).toBe(service.readOntologyDocument(userId));
-    await store.applyCognitionDeltas(userId, { kind: 'ontology', command: {
-      commandId: 'cache-second', expectedRevision: 1,
-      actions: [{ intent: 'create', recordId: 'mod-2', record: { kind: 'module', name: '二号', description: '', scope: { kind: 'personal' } }, sourceLabel: '缓存测试' }],
-    } });
+    const revisionBefore = Number(first.ontology?.revision ?? 0);
+    expect(store.loadCognitionStoreSync(userId)).toBe(first);
+    await store.editCognitionDocument(userId, (doc) => {
+      doc.ontology!.revision = revisionBefore + 1;
+      doc.ontology!.records['mod-2'] = { id: 'mod-2', kind: 'module', name: '二号' };
+    });
     const after = store.loadCognitionStoreSync(userId);
     expect(after).not.toBe(first);
-    expect(service.readOntologyDocument(userId).revision).toBe(revisionBefore + 1);
-    expect(service.readOntologyDocument(userId).records['mod-2']).toBeTruthy();
+    expect(after.ontology?.revision).toBe(revisionBefore + 1);
+    expect(after.ontology?.records['mod-2']).toBeTruthy();
   });
 
   it('out-of-process rewrites (mtime/size change) invalidate the cached document', async () => {
@@ -174,24 +187,24 @@ describe('cognition store read cache', () => {
   it('still rejects an ontology that fails normalization', async () => {
     await seedOntology(userId, 'one');
     const store = await import('../../../../src/main/features/cognition_kernel/store');
-    const service = await import('../../../../src/main/features/cognition/ontology/service');
+    const { corruptRecordFor } = await import('../../../../src/main/util/corrupt-guard');
     const filePath = store.cognitionStorePath(userId);
     const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    raw.ontology = {};
+    raw.ontology = 'not-an-object';
     fs.writeFileSync(filePath, JSON.stringify(raw, null, 2));
-    expect(() => service.readOntologyDocument(userId)).toThrow(/store_corrupt|unreadable/);
+    expect(store.loadCognitionStoreSync(userId).ontology).toBeUndefined();
+    expect(corruptRecordFor(filePath)).toBeTruthy();
   });
 
   it('freezes the shared snapshot so in-place edits fail loudly', async () => {
     await seedOntology(userId, 'one');
     const store = await import('../../../../src/main/features/cognition_kernel/store');
-    const service = await import('../../../../src/main/features/cognition/ontology/service');
     const cached = store.loadCognitionStoreSync(userId);
     expect(Object.isFrozen(cached)).toBe(true);
     expect(() => { (cached as unknown as Record<string, unknown>).ontology = undefined; }).toThrow();
-    const shared = service.readOntologyDocument(userId) as unknown as Record<string, unknown>;
+    const shared = cached.ontology as unknown as Record<string, unknown>;
     expect(() => { shared.records = {}; }).toThrow();
-    expect(service.readOntologyDocument(userId).records['mod-one']).toBeTruthy();
+    expect(cached.ontology!.records['mod-one']).toBeTruthy();
   });
 
   it('serves frozen unified records while updater drafts stay mutable', async () => {

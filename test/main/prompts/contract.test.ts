@@ -470,10 +470,12 @@ describe('prompts ↔ code contract', () => {
     const agentPrompt = fs.readFileSync(path.join(PROMPTS_DIR, 'chat_agent_in_group.md'), 'utf-8');
 
     expect(agentPrompt).toMatch(/Keep forms minimal/i);
-    expect(agentPrompt).toMatch(/ask at most 2-3 focused questions per turn/i);
+    expect(agentPrompt).toMatch(/one focused question by default/i);
     expect(agentPrompt).toMatch(/prefer a plain question/i);
     expect(agentPrompt).toMatch(/multiple fields only when distinct typed values are truly required/i);
-    expect(agentPrompt).toMatch(/ask the next 2-3 focused questions/i);
+    expect(agentPrompt).toMatch(/at most three fields/i);
+    expect(agentPrompt).toMatch(/never restart intake/i);
+    expect(agentPrompt).not.toMatch(/ask the next 2-3 focused questions/i);
   });
 
   it('agent prompt checks information sufficiency before final answers', () => {
@@ -485,8 +487,8 @@ describe('prompts ↔ code contract', () => {
     expect(agentPrompt).toMatch(/do not fill gaps with generic assumptions/i);
     expect(agentPrompt).toMatch(/smallest useful missing set/i);
     expect(agentPrompt).toMatch(/<agent-input-form>/i);
-    expect(agentPrompt).toMatch(/fixed execution rule for every inbound task/i);
-    expect(agentPrompt).toMatch(/does not depend on the commander mentioning missing information/i);
+    expect(agentPrompt).toMatch(/never open a form for optional preferences/i);
+    expect(agentPrompt).toMatch(/never as evidence of facts, access or consent/i);
     expect(agentPrompt).toMatch(/Do not replace a form with a "need these details" section/i);
     expect(agentPrompt).toMatch(/quick assumption-based answer/i);
   });
@@ -574,17 +576,7 @@ describe('prompts ↔ code contract', () => {
     // Execution-plan state is injected independently by Session at every
     // model-loop tail, so the host must not maintain a second plan block.
     expect(runner).toContain('splitCommanderOrchestrationBlock');
-    // Connector advertising now follows tool visibility (`connectorCallable`),
-    // so pin each push independently and assert their relative order.
-    const blockPushes = [
-      /if \(connectorBlock && connectorCallable\) parts\.push\(connectorBlock\.trim\(\)\);/,
-      /if \(systemSkillsBlock\) parts\.push\(systemSkillsBlock\.trim\(\)\);/,
-      /if \(skillsBlock\) parts\.push\(skillsBlock\.trim\(\)\);/,
-      /if \(agentsBlock\) parts\.push\(agentsBlock\);/,
-    ];
-    for (const pattern of blockPushes) expect(runner).toMatch(pattern);
-    const blockPushIndexes = blockPushes.map((pattern) => runner.search(pattern));
-    expect(blockPushIndexes).toEqual([...blockPushIndexes].sort((a, b) => a - b));
+    expect(runner).toMatch(/if \(connectorBlock\) parts\.push\(connectorBlock\.trim\(\)\);\s+if \(systemSkillsBlock\) parts\.push\(systemSkillsBlock\.trim\(\)\);\s+if \(skillsBlock\) parts\.push\(skillsBlock\.trim\(\)\);\s+if \(agentsBlock\) parts\.push\(agentsBlock\);/);
     // User-authored project instructions are low-churn configuration and sit
     // in the stable cache prefix: after the agents block, before the
     // runtime-injection region begins.
@@ -642,12 +634,19 @@ describe('prompts › KSTAR knowledge check', () => {
   const readPrompt = (rel: string) => fs.readFileSync(path.join(PROJECT_ROOT, rel), 'utf-8');
 
   it('requires the knowledge check before forecast and an explicit none', () => {
-    const prompt = readPrompt('src/main/prompts/chat_commander.md');
+    const commander = readPrompt('src/main/prompts/chat_commander.md');
+    expect(commander).toContain('$forecast_instructions');
+    expect(commander).toContain('$task_tracking_instructions');
+    const prompt = readPrompt('src/main/prompts/chat_commander_forecast.md');
     expect(prompt).toContain('knowledge check');
     expect(prompt).toContain('basis:"read"');
     expect(prompt).toContain('basis:"checked_empty"');
     expect(prompt).toContain('basis:"not_applicable"');
-    expect(prompt).toContain('Projected titles identify candidates only');
+    expect(readPrompt('src/main/prompts/chat_commander_task_tracking.md'))
+      .toContain('Projected titles identify candidates only');
+    const bus = readPrompt('src/main/features/group_chat/bus.ts');
+    expect(bus).toContain("prompts.load('chat_commander_task_tracking'");
+    expect(bus).toContain("prompts.load('chat_commander_forecast'");
   });
 
   it('forecast tool teaches declaring read refs or none', () => {

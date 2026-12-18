@@ -195,4 +195,56 @@ describe('readMathOntology', () => {
       degradationReason: 'query_error',
     });
   });
+
+  it('derives entity types, relatedConcepts, and prerequisite edges from ONTOLOGY.md fact rows', async () => {
+    const result = await readMathOntology({
+      userId: 'u1',
+      query: '导数与驻点',
+      at: '2026-12-14',
+      maxRecords: 10,
+    }, {
+      runQuery: async () => queryResult({
+        records: [],
+        rules: [],
+        facts: [
+          {
+            match: 'matched' as const,
+            statement: '导数 · 简介 · 函数在一点的瞬时变化率',
+            validity: { from: '2026-12-14', until: null, precision: 'day', timezone: 'UTC' },
+            module: { id: 'math', name: '高等数学' },
+            citation: '[[ontology:math/md-entity:math:导数@2]]',
+            source: { recordId: 'md-entity:math:导数', version: 2, label: 'math', kind: 'user' as const },
+          },
+          {
+            match: 'matched' as const,
+            statement: '驻点 · 简介 · 一阶导数为零的点',
+            validity: { from: '2026-12-14', until: null, precision: 'day', timezone: 'UTC' },
+            module: { id: 'math', name: '高等数学' },
+            citation: '[[ontology:math/md-entity:math:驻点@2]]',
+            source: { recordId: 'md-entity:math:驻点', version: 2, label: 'math', kind: 'user' as const },
+          },
+        ],
+      }),
+    });
+
+    expect(result.records).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        recordId: 'md-entity:math:导数',
+        recordType: 'entity',
+        relatedConcepts: ['函数', '导数'],
+      }),
+      expect.objectContaining({
+        recordId: 'md-entity:math:驻点',
+        recordType: 'entity',
+        relatedConcepts: ['导数', '驻点'],
+      }),
+    ]));
+    expect(result.relations).toEqual(expect.arrayContaining([
+      {
+        fromRecordId: 'md-entity:math:导数',
+        relation: 'prerequisite',
+        toRecordId: 'md-entity:math:驻点',
+      },
+    ]));
+  });
 });

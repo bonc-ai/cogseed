@@ -31,13 +31,11 @@
       const button = root.uiIconButton({
         icon: item.icon,
         label: label(item.labelKey, item.fallback),
-        title: false,
         disabled: item.disabled === true,
         className: `app-rail-btn${isActive ? ' is-active' : ''}`,
         attrs: {
           ...(value.live ? { id: item.id } : {}),
           'data-rail-module': item.module,
-          'data-ui-tooltip': true,
           'data-i18n-aria-label': item.labelKey,
           ...(isActive ? { 'aria-current': 'page' } : {}),
         },

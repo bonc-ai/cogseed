@@ -2,6 +2,8 @@ import * as path from 'node:path';
 
 import type { AbilityAssetType } from './candidate-service';
 import type { KstarEpisodeRecord, KstarToolCall } from '../kstar/types';
+import { compareWorldModelActors, type WorldModelActorScope } from './world-model-actor-mapping';
+export type { WorldModelActorScope } from './world-model-actor-mapping';
 import type {
   AcceptanceSignalResult,
   ActionDeltaDetail,
@@ -12,7 +14,24 @@ import type {
 
 export interface WorldModelReconciliationOptions {
   selectedAssetTypes?: AbilityAssetType[];
+  /** Host-owned identities, bound to this episode's task. */
+  actorScope?: WorldModelActorScope;
 }
+
+export interface ReconciledActionDeltaDetail extends ActionDeltaDetail {
+  unknownActors: string[];
+  /** Observed calls without a terminal outcome cannot certify success. */
+  unknownTools: string[];
+  /** No plan-step execution receipts exist in the episode schema. Prose (even
+   * an exact copy) cannot certify execution or establish a missing step. */
+  unobservedPlanSteps: string[];
+}
+
+export type ReconciledWorldModel = WorldModelReconciliation & { actionDelta: ReconciledActionDeltaDetail };
+
+// Exact host bookkeeping names only. Delegation (dispatch_to), publication,
+// knowledge reads and similarly named business tools remain observable work.
+const BOOKKEEPING_TOOLS = new Set(['kstar_task', 'kstar_forecast']);
 
 function unique(values: string[]): string[] {
   return [...new Set(values.filter(Boolean))];
@@ -36,80 +55,52 @@ function isSubsequence(expected: string[], actual: string[]): boolean {
   return expected.length === 0;
 }
 
-function reconcileActions(forecast: WorldModelForecast, episode: KstarEpisodeRecord): {
-  deltaA: number | 'unknown';
-  detail: ActionDeltaDetail;
-} {
-  const predictedTools = forecast.aHat.expectedTools;
-  const predictedActors = forecast.aHat.expectedActors;
-  const actualCalls = orderedCalls(episode.a.toolCalls);
-  const actualTools = actualCalls.map((call) => call.name);
+function reconcileActions(
+  forecast: WorldModelForecast,
+  episode: KstarEpisodeRecord,
+  options: WorldModelReconciliationOptions,
+): { deltaA: number | 'unknown'; detail: ReconciledActionDeltaDetail } {
+  const predictedTools = unique(forecast.aHat.expectedTools.filter(tool => !BOOKKEEPING_TOOLS.has(tool)));
+  const allCalls = orderedCalls(episode.a.toolCalls);
+  const actualCalls = allCalls.filter(call => !BOOKKEEPING_TOOLS.has(call.name));
+  const actualTools = actualCalls.map(call => call.name);
   const agentActions = episode.a.agentActions || [];
-  const actualActors = unique([
-    ...actualCalls.map((call) => call.actor || ''),
-    ...agentActions.map((action) => action.actor || ''),
-  ]);
-  const missingTools = unique(predictedTools.filter((tool) => !actualTools.includes(tool)));
-  const unexpectedTools = unique(actualTools.filter((tool) => !predictedTools.includes(tool)));
-  const missingActors = actualActors.length
-    ? unique(predictedActors.filter((actor) => !actualActors.includes(actor)))
-    : [];
-  const unexpectedActors = actualActors.length
-    ? unique(actualActors.filter((actor) => !predictedActors.includes(actor)))
-    : [];
+  // Actor participation remains evidence even when the actor only emitted a
+  // ledger call. The control tool itself does not become a business action.
+  const actors = compareWorldModelActors(forecast.aHat.expectedActors, unique([
+    ...allCalls.map(call => call.actor || ''),
+    ...agentActions.map(action => action.actor || ''),
+  ]), episode.taskId, options.actorScope);
+  const missingTools = predictedTools.filter(tool => !actualTools.includes(tool));
+  const unexpectedTools = unique(actualTools.filter(tool => !predictedTools.includes(tool)));
   const failedActions = unique(actualCalls
-    .filter((call) => call.status === 'error' || call.status === 'cancelled')
-    .map((call) => call.name));
-  const actualActionText = agentActions.map((action) => normalized(action.action));
-  const missingPlanSteps = agentActions.length
-    ? forecast.aHat.plan.filter((step) => {
-        const expected = normalized(step);
-        if (!expected) return false;
-        return !actualActionText.some((actual) => actual === expected || actual.includes(expected) || expected.includes(actual));
-      })
-    : [];
-  const extraActions = agentActions
-    .map((action) => action.action)
-    .filter((action) => {
-      const actual = normalized(action);
-      return !forecast.aHat.plan.some((step) => {
-        const expected = normalized(step);
-        return Boolean(expected) && (actual === expected || actual.includes(expected) || expected.includes(actual));
-      });
-    });
-  const predictedToolSequence = predictedTools.filter((tool, index) => predictedTools.indexOf(tool) === index);
-  const actualRelevantSequence = actualTools.filter((tool) => predictedToolSequence.includes(tool));
-  const orderMismatch = predictedToolSequence.length > 1
-    && !isSubsequence(predictedToolSequence, actualRelevantSequence);
-  const detail: ActionDeltaDetail = {
-    missingTools,
-    unexpectedTools,
-    missingActors,
-    unexpectedActors,
-    missingPlanSteps,
-    extraActions,
-    failedActions,
-    orderMismatch,
+    .filter(call => call.status === 'error' || call.status === 'cancelled')
+    .map(call => call.name));
+  const unknownTools = unique(actualCalls
+    .filter(call => !call.status || call.status === 'unknown')
+    .map(call => call.name));
+  const actualRelevantSequence = actualTools.filter(tool => predictedTools.includes(tool));
+  const orderMismatch = predictedTools.length > 1 && !isSubsequence(predictedTools, actualRelevantSequence);
+  const detail: ReconciledActionDeltaDetail = {
+    missingTools, unexpectedTools,
+    missingActors: actors.missingActors, unexpectedActors: actors.unexpectedActors,
+    unknownActors: actors.unknownActors,
+    unknownTools,
+    missingPlanSteps: [], extraActions: [], unobservedPlanSteps: unique(forecast.aHat.plan),
+    failedActions, orderMismatch,
   };
-  if (!predictedTools.length && !forecast.aHat.plan.length && !predictedActors.length) {
-    return { deltaA: 'unknown', detail };
+  if (!allCalls.length && !agentActions.length) return { deltaA: 'unknown', detail };
+  const predictedCount = predictedTools.length + actors.comparedActorCount;
+  // Unexpected actors/tools stay visible but are not negative gaps: execution
+  // may discover a better route. Only observable failures/omissions count.
+  const gapCount = missingTools.length + actors.missingActors.length
+    + failedActions.length + (orderMismatch ? 1 : 0);
+  if (gapCount > 0) {
+    return { deltaA: Number((-Math.min(1, gapCount / Math.max(1, predictedCount))).toFixed(4)), detail };
   }
-  if (!actualCalls.length && !agentActions.length) {
-    return { deltaA: 'unknown', detail };
-  }
-  const predictedCount = Math.max(1, predictedTools.length + predictedActors.length + forecast.aHat.plan.length);
-  // P2-1: deltaA measures DEVIATION only — extra actions and unexpected
-  // actors are not penalized (they can be innovation/superior execution);
-  // they stay visible in the detail record but do not count as gaps.
-  const gapCount = missingTools.length
-    + missingActors.length
-    + missingPlanSteps.length
-    + failedActions.length
-    + (orderMismatch ? 1 : 0);
-  return {
-    deltaA: gapCount === 0 ? 0 : Number((-Math.min(1, gapCount / predictedCount)).toFixed(4)),
-    detail,
-  };
+  // Known failures survive partial coverage. A clean score, however, must not
+  // pretend an unresolved promised collaborator was verified.
+  return { deltaA: !predictedCount || actors.unknownActors.length || unknownTools.length ? 'unknown' : 0, detail };
 }
 
 function verificationChecks(value: unknown): {
@@ -208,8 +199,8 @@ export function reconcileWorldModel(
   forecast: WorldModelForecast,
   episode: KstarEpisodeRecord,
   options: WorldModelReconciliationOptions = {},
-): WorldModelReconciliation {
-  const action = reconcileActions(forecast, episode);
+): ReconciledWorldModel {
+  const action = reconcileActions(forecast, episode, options);
   const result = reconcileResults(forecast, episode);
   if (action.deltaA !== 0 && action.deltaA !== 'unknown') {
     // P1-3: an execution deviation must NOT veto the result signal. The

@@ -26,6 +26,8 @@
  * production HTTPS bridge and the connector-only `cogseed://` receiver.
  */
 import { shell } from 'electron';
+import { randomUUID } from 'node:crypto';
+import { broadcastUnmatchedCallback } from './oauth-events';
 
 import { accountApiBase, tokenStore } from './_server_bridge';
 import { withCommonHeaders } from '../api_common';
@@ -38,8 +40,6 @@ const log = createLogger('connectors:oauth');
 
 // 10 minutes — comfortably covers a slow provider consent screen + 2FA. The Server side enforces
 // its own short TTLs on state / exchange_code (see Server/biz/connectors/oauth_flow_mgr.py).
-// `local-cli-auth.ts` uses the same window: both are the same browser-login experience, and a user
-// who has to install a CLI or pick an account must not get less time than an OAuth user.
 const FLOW_TIMEOUT_MS = 10 * 60 * 1000;
 const OAUTH_HTTP_TIMEOUT_MS = 60_000;
 const REFRESH_BUFFER_MS = 5 * 60 * 1000;
@@ -49,6 +49,9 @@ const OAUTH_RETRY_BASE_DELAY_MS = 400;
 interface PendingFlow {
   kind: 'connector_oauth' | 'google_picker';
   catalogId: string;
+  providerId: string;
+  attemptId?: string;
+  requireCorrelation?: boolean;
   requiredScopes: string[];
   resolve: (result: OAuthGrant | GooglePickerResult) => void;
   reject: (err: Error) => void;
@@ -69,6 +72,10 @@ export interface GooglePickerResult {
 // At most one connector OAuth flow in flight per app instance. The protocol handler reads from
 // this to fulfill the right Promise when the deep link arrives.
 let _pending: PendingFlow | null = null;
+// A cancelled tab can still deliver its first callback, even to a different account.
+// Legacy errors don't identify a provider. Guard the whole callback route for one
+// browser authorization window, and pin that decision for the lifetime of the retry.
+let requireCorrelationUntil = 0;
 
 function _flowError(reason: string, code?: string): Error {
   const err = new Error(reason);
@@ -87,6 +94,7 @@ function _exchangeHttpCode(status: number): string {
 function _cancelPending(reason: string, code?: string): void {
   if (!_pending) return;
   const p = _pending;
+  if (p.attemptId && code !== 'browser_open_failed') requireCorrelationUntil = Date.now() + FLOW_TIMEOUT_MS;
   _pending = null;
   clearTimeout(p.timer);
   p.reject(_flowError(reason, code));
@@ -195,7 +203,7 @@ export function cancelInFlightOAuth(): boolean {
 export async function startOAuth(
   _uid: string,
   entry: CatalogEntry,
-  opts: { reauthorize?: boolean } = {},
+  opts: { reauthorize?: boolean; signal?: AbortSignal; attemptId?: string } = {},
 ): Promise<OAuthGrant> {
   if (!entry.oauth) throw new Error(`catalog entry ${entry.id} has no oauth config`);
   // Pre-empt any prior in-flight flow — the user clicking another card while one is open is a
@@ -207,6 +215,8 @@ export async function startOAuth(
   startUrl.searchParams.set('d', tokenStore.getDeviceId());
   startUrl.searchParams.set('lang', getLanguage());
   startUrl.searchParams.set('catalog_id', entry.id);
+  const attemptId = opts.attemptId ?? randomUUID();
+  startUrl.searchParams.set('attempt_id', attemptId);
   if (opts.reauthorize) {
     startUrl.searchParams.set('mode', 'reauthorize');
   }
@@ -223,13 +233,19 @@ export async function startOAuth(
     timer.unref?.();
     _pending = {
       kind: 'connector_oauth',
+      providerId, attemptId, requireCorrelation: Date.now() < requireCorrelationUntil,
       catalogId: entry.id,
       requiredScopes: Array.isArray(entry.required_oauth_scopes) ? entry.required_oauth_scopes.slice() : [],
       resolve: resolve as PendingFlow['resolve'],
       reject,
       timer,
     };
+    const flow = _pending;
+    opts.signal?.addEventListener('abort', () => {
+      if (_pending === flow) cancelInFlightOAuth();
+    }, { once: true });
     shell.openExternal(startUrl.toString()).catch((err) => {
+      if (_pending !== flow) return;
       _cancelPending(`failed to open browser: ${(err as Error).message}`, 'browser_open_failed');
     });
   });
@@ -257,13 +273,16 @@ export async function startGoogleSheetsPicker(fileIds?: string[]): Promise<Googl
     timer.unref?.();
     _pending = {
       kind: 'google_picker',
+      providerId: 'google',
       catalogId: 'gsheets',
       requiredScopes: ['https://www.googleapis.com/auth/drive.file'],
       resolve: resolve as PendingFlow['resolve'],
       reject,
       timer,
     };
+    const flow = _pending;
     shell.openExternal(startUrl.toString()).catch((err) => {
+      if (_pending !== flow) return;
       _cancelPending(`failed to open browser: ${(err as Error).message}`, 'browser_open_failed');
     });
   });
@@ -280,11 +299,23 @@ export async function handleCallbackUrl(rawUrl: string): Promise<void> {
   let url: URL;
   try { url = new URL(rawUrl); }
   catch (err) {
+    if (pending.requireCorrelation) return;
     _cancelPending(`malformed callback URL: ${(err as Error).message}`, 'malformed_callback');
     return;
   }
-  void pending;
+  // Older bridges send only an opaque exchange code. Check correlation when supplied.
+  const attempt = url.searchParams.get('attempt_id');
+  const catalog = url.searchParams.get('catalog_id');
+  if ((attempt && attempt !== pending.attemptId) || (catalog && catalog !== pending.catalogId)) return;
+  const untagged = pending.requireCorrelation && !attempt;
+  const unmatched = () => {
+    if (_pending === pending && pending.attemptId) broadcastUnmatchedCallback(pending.catalogId, pending.attemptId);
+  };
   const status = url.searchParams.get('status');
+  if (untagged && (status === 'cancelled' || status === 'error' || !url.searchParams.get('exchange_code'))) {
+    unmatched();
+    return;
+  }
   const reason = url.searchParams.get('reason') || '';
   if (status === 'cancelled') { _cancelPending('user cancelled at provider', 'user_cancelled'); return; }
   if (status === 'error') {
@@ -316,6 +347,8 @@ export async function handleCallbackUrl(rawUrl: string): Promise<void> {
       code: number;
       msg?: string;
       provider?: string;
+      attempt_id?: string;
+      catalog_id?: string;
       access_token?: string;
       refresh_token?: string;
       grant_id?: string;
@@ -326,6 +359,11 @@ export async function handleCallbackUrl(rawUrl: string): Promise<void> {
       account_label?: string;
       picked_file_ids?: string;
     };
+    if (_pending !== pending || (body.provider && body.provider !== pending.providerId)
+      || (body.attempt_id && body.attempt_id !== pending.attemptId)
+      || (body.catalog_id && body.catalog_id !== pending.catalogId)) return;
+    // A legacy deep link can still be bound by the authenticated exchange response.
+    if (untagged && body.attempt_id !== pending.attemptId) return unmatched();
     if (body.code !== 0 || !body.access_token) {
       throw _flowError(body.msg || 'invalid exchange response', 'invalid_exchange_response');
     }
@@ -370,7 +408,9 @@ export async function handleCallbackUrl(rawUrl: string): Promise<void> {
       pending.resolve(grant);
     }
   } catch (err) {
-    log.warn('connector OAuth exchange failed', { error: (err as Error).message });
+    if (_pending !== pending) return;
+    if (untagged) return unmatched();
+    log.warn('connector OAuth exchange failed', { catalog_id: pending.catalogId });
     const code = (err as { code?: unknown }).code;
     // A thrown network/timeout error carries no code of its own — still tag the stage so these do
     // not fall into the untyped bucket. The renderer's error_type derives network/timeout from the

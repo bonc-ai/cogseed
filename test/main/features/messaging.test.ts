@@ -748,6 +748,75 @@ describe('messaging IPC validation', () => {
 });
 
 describe('messaging adapter cancellation', () => {
+  it.each(['cancel', 'unbind', 'owner changed', 'consent expired', 'allowed', 'cancel reply'])(
+    'guards the interval between Feishu file upload and posting (%s)', async mode => {
+      const uid = 'user-1';
+      const controller = new AbortController();
+      const post = vi.fn(async () => ({ code: 0, data: { message_id: 'fixture' } }));
+      const upload = vi.fn();
+      vi.doMock('@larksuiteoapi/node-sdk', () => ({
+        Domain: { Feishu: 'fake', Lark: 'fake' }, AppType: { SelfBuild: 'fake' }, LoggerLevel: { error: 0, warn: 1 },
+        EventDispatcher: class { register() { return this; } },
+        Client: class { im = { v1: { file: { create: upload }, message: { create: post, reply: post } } }; },
+      }));
+      const { FeishuAdapter } = await import('../../../src/main/features/messaging/adapters');
+      const start = vi.spyOn(FeishuAdapter.prototype, 'start').mockImplementation(async (signal, callbacks) => {
+        await callbacks.onStatus({ kind: 'connected', checkedAt: new Date().toISOString() });
+        if (!signal.aborted) await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+      });
+      const manager = await import('../../../src/main/features/messaging/manager');
+      const registry = await import('../../../src/main/features/messaging/registry');
+      const ledger = await import('../../../src/main/features/messaging/ledger');
+      try {
+        const recipientId = 'ou_owner_test';
+        const secret = { appId: 'cli_1234567890abcdef', appSecret: 'offline-secret' };
+        const instance = await registry.createInstance(uid, {
+          platform: 'feishu_lark', displayName: 'Test Feishu', secret,
+          ownerExternalUserId: recipientId, ownerIdentitySource: 'manual',
+        });
+        const instanceId = instance.id;
+        const fileName = 'sample.csv';
+        const filePath = path.join(tmpDir, fileName);
+        fs.writeFileSync(filePath, 'amount\n568.00');
+        upload.mockImplementationOnce(async () => {
+          if (mode === 'cancel' || mode === 'cancel reply') controller.abort();
+          if (mode === 'unbind') await manager.unbindInstance(uid, instanceId);
+          if (mode === 'owner changed') await registry.updateInstance(uid, instanceId, { ownerExternalUserId: 'ou_other' });
+          return { file_key: 'fake' };
+        });
+        if (mode === 'cancel reply') {
+          const adapter = new FeishuAdapter(instance, secret);
+          await expect(adapter.sendFile('oc_1', filePath, fileName, controller.signal, { replyToMessageId: 'om_1' }))
+            .rejects.toMatchObject({ name: 'AbortError' });
+        } else {
+          await manager.setEnabled(uid, instanceId, true);
+          await vi.waitFor(async () => expect((await manager.listInstances(uid))[0]?.status.kind).toBe('connected'));
+          const beforeDispatch = vi.fn(async () => {});
+          const sourceKey = 'file-test';
+          const sending = manager.sendProactiveFile(uid, {
+            instanceId, recipientId, fileName, filePath, sourceKey, beforeDispatch, signal: controller.signal,
+            verifyConsent: async () => {
+              if (mode === 'consent expired') throw Object.assign(new Error('expired'), { code: 'E_MESSAGING_CONSENT_EXPIRED' });
+            },
+          });
+          if (mode === 'allowed') await expect(sending).resolves.toMatchObject({ entry: { status: 'sent' } });
+          else await expect(sending).rejects.toThrow();
+          expect(beforeDispatch).toHaveBeenCalledTimes(1);
+          const entry = await ledger.getDelivery(uid, ledger.deliveryKey(instanceId, sourceKey));
+          expect(entry?.status).toBe(mode === 'allowed' ? 'sent' : mode === 'cancel' || mode === 'unbind' ? 'cancelled' : 'failed');
+          expect(await ledger.listRecoverableDeliveries(uid, instanceId, Number.MAX_SAFE_INTEGER)).toEqual([]);
+        }
+        expect(upload).toHaveBeenCalledTimes(1);
+        expect(post).toHaveBeenCalledTimes(mode === 'allowed' ? 1 : 0);
+      } finally {
+        await manager.stopForUser(uid);
+        start.mockRestore();
+        vi.doUnmock('@larksuiteoapi/node-sdk');
+      }
+    },
+  );
+
+
   it('forwards the runtime abort signal to in-flight requests', async () => {
     const { _adapterTestHooks } = await import('../../../src/main/features/messaging/adapters');
     const fetchMock = vi.fn((_url: string, init?: RequestInit) => new Promise<never>((_resolve, reject) => {
@@ -2933,6 +3002,34 @@ describe('messaging burst merge on inbound', () => {
     });
     return { manager, groupSend };
   }
+
+  it('settles all old callers on rebind and dispatches only the new workspace batch', async () => {
+    const uid = 'user-1';
+    const { manager, groupSend } = await seededInstance(uid);
+    const instanceId = (await manager.listInstances(uid))[0].id;
+    const spaces = await import('../../../src/main/features/spaces');
+    const a = await spaces.createSpace(uid, { name: 'A' });
+    const b = await spaces.createSpace(uid, { name: 'B' });
+    if (!a.ok || !b.ok) throw new Error('missing test spaces');
+    const enqueue = (text: string) => manager.enqueueInbound(uid, {
+      platform: 'feishu_lark', instanceId, externalMessageId: text, externalChatId: 'oc_1',
+      externalUserId: uid, text, isGroup: true, mentionPresent: true, receivedAt: new Date().toISOString(),
+    });
+    await manager.updateInstance(uid, instanceId, { workspace: { type: 'space', spaceId: a.space.space_id } });
+    const pending = Promise.all([enqueue('A1'), enqueue('A2')]);
+    await manager.updateInstance(uid, instanceId, { workspace: { type: 'space', spaceId: b.space.space_id } });
+    const rejected = { accepted: false, duplicate: false, reason: 'instance_changed' };
+    expect(await pending).toEqual([rejected, rejected]);
+    expect(groupSend).not.toHaveBeenCalled();
+    const fresh = enqueue('B1');
+    await vi.advanceTimersByTimeAsync(600);
+    const result = await fresh;
+    expect(result.accepted).toBe(true);
+    expect(groupSend).toHaveBeenCalledTimes(1);
+    expect(groupSend.mock.calls[0][0]).toMatchObject({ text: 'B1' });
+    const chats = await import('../../../src/main/features/chats');
+    expect((await chats.getConversation(uid, result.cid!))?.space_id).toBe(b.space.space_id);
+  });
 
   it('merges split messages into one dispatch', async () => {
     const uid = 'user-1';

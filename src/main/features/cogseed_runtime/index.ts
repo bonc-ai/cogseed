@@ -79,6 +79,7 @@ export interface CogSeedAgentRuntimeInput {
    *  cogseed_backend/runtime-tool-policy.ts). Strictly validated by
    *  `normalizeRuntimeRunRequest`; absent means the kernel keeps deny-all. */
   tool_policy?: import('./kernel/types').RuntimeToolPolicy;
+  service_execution?: true;
   /** Host-pinned execution loop for this run. Absent => `legacy`. */
   execution_route?: 'legacy' | 'joint-v1';
   /** Optional cap on actually executed tool calls. */
@@ -97,7 +98,10 @@ export interface CogSeedAgentRuntimeOptions {
 }
 
 export interface CogSeedAgentRuntimeFacade {
-  run(uid: string, raw: CogSeedAgentRuntimeInput, opts?: { signal?: AbortSignal | null; allowedRoots?: readonly string[] }): AsyncGenerator<RuntimeEventEnvelope, void, unknown>;
+  run(uid: string, raw: CogSeedAgentRuntimeInput, opts?: { signal?: AbortSignal | null; allowedRoots?: readonly string[]; beforeDispatch?: () => void }): AsyncGenerator<RuntimeEventEnvelope, void, unknown>;
+  /** Deliver one host-validated steering frame to the live run. Optional only
+   * for legacy test facades; production always implements it. */
+  steer?(uid: string, requestId: string, messageId: string, content: string): boolean;
   shutdown(): Promise<void>;
 }
 
@@ -114,10 +118,10 @@ export function createCogSeedAgentRuntime(options: CogSeedAgentRuntimeOptions = 
   });
   const log = createLogger('cogseed-runtime');
 
-  async function* run(uid: string, raw: CogSeedAgentRuntimeInput, opts: { signal?: AbortSignal | null; allowedRoots?: readonly string[] } = {}): AsyncGenerator<RuntimeEventEnvelope, void, unknown> {
+  async function* run(uid: string, raw: CogSeedAgentRuntimeInput, opts: { signal?: AbortSignal | null; allowedRoots?: readonly string[]; beforeDispatch?: () => void } = {}): AsyncGenerator<RuntimeEventEnvelope, void, unknown> {
     // The Run Center workspace is chosen by the user and persisted on the task.
     // It is main-derived, not model input, so it may extend the default roots.
-    const allowedRoots = [...allowedRootsForUser(uid), ...(opts.allowedRoots ?? [])];
+    const allowedRoots = raw.service_execution ? [...(opts.allowedRoots ?? [])] : [...allowedRootsForUser(uid), ...(opts.allowedRoots ?? [])];
     const normalized = normalizeRuntimeRunRequest(uid, raw, { allowedRoots });
     if (normalized.ok === false) {
       const error = new Error(normalized.error) as Error & { code?: string };
@@ -125,6 +129,14 @@ export function createCogSeedAgentRuntime(options: CogSeedAgentRuntimeOptions = 
       throw error;
     }
     const request = normalized.request;
+    const service = await (await import('../a2a/service-execution-context')).captureServiceExecutionRequest(uid, request.request_id, request.runtime_session_id);
+    if (service) {
+      if (!request.service_execution || request.agent_id !== service.record.targetBotId
+        || request.working_dir !== service.grant.execution.workspaceRoot
+        || request.read_only_roots?.length !== 1 || request.read_only_roots[0] !== service.grant.execution.workspaceRoot)
+        throw new Error('service_execution_runtime_mismatch');
+      service.assertCurrent();
+    } else if (request.service_execution) throw new Error('service_execution_native_proof_required');
     const runId = `run_${genId12()}`;
     const createdAt = nowIso();
     await writeRuntimeRunMeta(uid, runId, {
@@ -137,6 +149,7 @@ export function createCogSeedAgentRuntime(options: CogSeedAgentRuntimeOptions = 
     const capturedEvents: RuntimeEventEnvelope[] = [];
     let terminalCaptured = false;
     const captureTerminal = async (): Promise<void> => {
+      if (request.service_execution) return;
       if (terminalCaptured || !capturedEvents.some((event) => event.type === 'result' || event.type === 'error')) return;
       terminalCaptured = true;
       try {
@@ -152,7 +165,13 @@ export function createCogSeedAgentRuntime(options: CogSeedAgentRuntimeOptions = 
       }
     };
     try {
-      for await (const event of worker.run(request, { signal: opts.signal || null })) {
+      service?.assertCurrent();
+      for await (const event of worker.run(request, { signal: opts.signal || null, beforeDispatch: opts.beforeDispatch })) {
+        if (service) {
+          const current = await (await import('../a2a/service-execution-context')).captureServiceExecutionRequest(uid, request.request_id, request.runtime_session_id);
+          if (!current) throw new Error('service_execution_native_proof_required');
+          current.assertCurrent();
+        }
         const projectedEvent: RuntimeEventEnvelope = {
           ...event,
           metadata: { ...(event.metadata ?? {}), runtime_run_id: runId },
@@ -214,7 +233,11 @@ export function createCogSeedAgentRuntime(options: CogSeedAgentRuntimeOptions = 
     }
   }
 
-  return { run, shutdown: () => worker.shutdown() };
+  return {
+    run,
+    steer: (uid, requestId, messageId, content) => worker.steer(uid, requestId, messageId, content),
+    shutdown: () => worker.shutdown(),
+  };
 }
 
 export const cogseedAgentRuntime = createCogSeedAgentRuntime();

@@ -60,7 +60,7 @@ describe('KSTAR SKILL evolution promotion', () => {
 });
 
 async function trustedPatch() {
-  const source = await seedKstarFormation();
+  const source = await seedKstarFormation({ formalGroupSource: true });
   const live = seedSkill();
   (await import('../../../../src/main/features/users')).activateUser(UID);
   const service = await import('../../../../src/main/features/skill_evolution/service');
@@ -123,12 +123,11 @@ describe('merged skill publication contracts', () => {
     const files = builder.buildSkillPackageFiles({ skillId: 'alpha-skill', title: 'Alpha', description: 'Verify before delivery',
       body: '## Workflow\n\nCheck the evidence before delivery.', evalCases: [{ id: 'verify', kind: 'prompt', input: 'Deliver', expected: 'Verified output' }] });
     const laterEdit = 'Later user edit during drafting.\n';
-    const staged = await service.proposeSkillTreeUpdate(UID, { skillId: 'alpha-skill', rationale: 'Complete package update', files },
-      { scan: async () => { fs.appendFileSync(path.join(live, 'SKILL.md'), laterEdit); return { blocked: false }; } });
-    expect(staged.status).toBe('staged');
-    await service.confirmSkillEvolution(UID, 'alpha-skill', staged.proposalId, { userId: UID }, { rendererAcknowledgement: acknowledgement });
-    expect(await service.promoteConfirmedSkillEvolution(UID, 'alpha-skill', staged.proposalId, acknowledgement,
-      { scan: okScan, evalModel: passingEval })).toMatchObject({ promoted: false });
+    // The complete-tree draft owner now rejects drift immediately, before
+    // publishing a staged proposal; there is no stale draft to confirm later.
+    await expect(service.proposeSkillTreeUpdate(UID, { skillId: 'alpha-skill', rationale: 'Complete package update', files },
+      { scan: async () => { fs.appendFileSync(path.join(live, 'SKILL.md'), laterEdit); return { blocked: false }; } })).rejects.toThrow('base_version_conflict');
+    expect(service.listSkillEvolutionProposals(UID)).toHaveLength(0);
     expect(fs.readFileSync(path.join(live, 'SKILL.md'), 'utf8')).toContain(laterEdit);
   });
 
@@ -139,7 +138,7 @@ describe('merged skill publication contracts', () => {
   });
 
   it('auto-confirms and promotes a task-time KSTAR proposal with a system audit', async () => {
-    const source = await seedKstarFormation();
+    const source = await seedKstarFormation({ formalGroupSource: true });
     const live = seedSkill();
     (await import('../../../../src/main/features/users')).activateUser(UID);
     const service = await import('../../../../src/main/features/skill_evolution/service');

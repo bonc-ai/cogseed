@@ -1,8 +1,5 @@
 import { defineTool, type AgentTool } from "../tools/base.js";
-import { createLogger } from "../shared/logger.js";
 import type { SkillStore } from "./skill-store.js";
-
-const log = createLogger("skill-manage");
 
 /**
  * Create the skill_manage tool that the LLM uses to create, read,
@@ -11,14 +8,14 @@ const log = createLogger("skill-manage");
  * `onCreated` fires after a successful `create` action with the new skill
  * id — CogSeed uses this to append the new skill to the current agent's
  * `skill_list` so the runtime allowlist filter can see it on the next turn.
- * The callback is fire-and-forget; exceptions are logged but don't fail
- * the tool call.
+ * The callback is awaited after the store releases its write guard, so the
+ * host metadata owner can acquire its own final admission without nesting.
  *
  * Modeled after Hermes-Agent's skill_manager_tool.py.
  */
 export function createSkillManageTool(
   store: SkillStore,
-  onCreated?: (id: string) => void,
+  onCreated?: (id: string) => void | Promise<void>,
 ): AgentTool {
   return defineTool({
     name: "skill_manage",
@@ -103,7 +100,7 @@ export function createSkillManageTool(
             if (!id) return { content: "Error: 'id' is required for read action.", isError: true };
             const skill = await store.read(id);
             if (!skill) return { content: `Skill not found: ${id}`, isError: true };
-            store.touch(id).catch(() => {});
+            await store.touch(id);
             return {
               content: [
                 `# ${skill.frontmatter.name}`,
@@ -131,8 +128,26 @@ export function createSkillManageTool(
 
             const skill = await store.create({ id, name, description, body, tags });
             if (onCreated) {
-              try { onCreated(skill.id); }
-              catch (err) { log.warn(`onCreated callback threw for skill "${skill.id}": ${(err as Error).message}`); }
+              try { await onCreated(skill.id); }
+              catch (err) {
+                const message = err instanceof Error ? err.message : String(err);
+                const code = err && typeof err === "object" && "code" in err && typeof err.code === "string"
+                  ? err.code : undefined;
+                return {
+                  isError: true,
+                  content: JSON.stringify({
+                    ok: false,
+                    status: "partial_success",
+                    message: [
+                      'Partial success: the skill file was saved, but agent metadata was not synchronized.',
+                      `Skill file created: ${skill.id}`,
+                      `Agent metadata update failed: ${message}`,
+                    ].join("\n"),
+                    skill: { id: skill.id, path: skill.path, saved: true },
+                    metadata: { ok: false, error: { ...(code ? { code } : {}), message } },
+                  }),
+                };
+              }
             }
             return {
               content: `Skill created: ${skill.id} ("${skill.frontmatter.name}")\nPath: ${skill.path}`,

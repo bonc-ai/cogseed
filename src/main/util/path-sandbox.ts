@@ -44,6 +44,30 @@ export function canonicalizePath(p: string): string {
   }
 }
 
+/**
+ * Normalize both sides of a containment comparison with the OS-native
+ * realpath. On Windows the JS realpathSync keeps an 8.3 spelling such as
+ * RUNNER~1 while fs.promises.realpath returns runneradmin; native expands
+ * both equally. Display/identity callers keep `canonicalizePath`'s existing
+ * spelling, so only the comparison boundary uses this variant.
+ */
+function canonicalizePathForContainment(p: string): string {
+  try { return fs.realpathSync.native(p); }
+  catch {
+    const resolved = path.resolve(p);
+    let existing = resolved;
+    const missing: string[] = [];
+    while (existing && existing !== path.dirname(existing)) {
+      try { existing = fs.realpathSync.native(existing); break; }
+      catch {
+        missing.unshift(path.basename(existing));
+        existing = path.dirname(existing);
+      }
+    }
+    return missing.length ? path.join(existing, ...missing) : existing;
+  }
+}
+
 /** True when `real` is a canonical system/temp root directory: binding such a
  *  path as a conversation workspace is meaningless (it scans a pile of system
  *  temp files) and can leak them into the UI. Matches $TMPDIR (macOS realpath
@@ -117,10 +141,10 @@ export function isPathAllowed(candidate: string, allowedRoots: readonly string[]
   if (!candidate || !allowedRoots.length) return false;
   if (!path.isAbsolute(candidate)) return false;
 
-  const realCand = canonicalizePath(candidate);
+  const realCand = canonicalizePathForContainment(candidate);
   for (const root of allowedRoots) {
     if (!root || !path.isAbsolute(root)) continue;
-    const realRoot = canonicalizePath(root);
+    const realRoot = canonicalizePathForContainment(root);
     if (realCand === realRoot) return true;
     if (realCand.startsWith(realRoot + path.sep)) return true;
   }

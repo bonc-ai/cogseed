@@ -1,6 +1,6 @@
 import type { Agent, AgentInterfaceContract } from '../agents';
-import * as path from 'node:path';
 import { readJsonl, safeId } from '../../storage';
+import { conversationMessageReadFile } from '../../util/project-layout';
 
 export type P3394Relationship = 'owner' | 'administrator' | 'peer' | 'client' | 'anonymous';
 export type P3394SpeechAct = 'request' | 'command' | 'query' | 'configure' | 'delegate' | 'negotiate';
@@ -387,12 +387,36 @@ export function normalizeP3394AgentMessage(input: NormalizeP3394AgentMessageInpu
   return { ok: true, message };
 }
 
-export async function listP3394ProtocolEvents(uid: string, conversationId: string): Promise<P3394ProtocolEventRecord[]> {
+const PROTOCOL_REASON_CODES = new Set([
+  'unknown_capability', 'speech_act_denied', 'semantic_block_violation', 'replay_detected', 'context_scope_violation',
+]);
+
+export async function listP3394ProtocolEvents(
+  uid: string,
+  conversationId: string,
+  options?: { spaceId?: string; view?: 'summary' },
+): Promise<P3394ProtocolEventRecord[]> {
   if (!safeId(uid)) throw new Error('invalid user id');
   if (!safeId(conversationId)) throw new Error('invalid conversation id');
-  const paths = await import('../../paths');
-  const file = path.join(paths.userChatsDir(uid), `${conversationId}.jsonl`);
-  const rows = await readJsonl<Record<string, unknown>>(file, 0);
+  const spaceId = options?.spaceId;
+  let rows: Record<string, unknown>[] = [];
+  if (spaceId !== undefined) {
+    if (!safeId(spaceId)) throw new Error('invalid space id');
+    const { getConversation, getSpaceMessagesPage } = await import('../chats');
+    const spacePage = await getSpaceMessagesPage(uid, spaceId, conversationId, 500);
+    rows = spacePage.history as unknown as Record<string, unknown>[];
+    if (!rows.length && spacePage.nextCursor === null) {
+      const conversation = await getConversation(uid, conversationId);
+      if (conversation?.space_id !== spaceId || conversation.deleted_at) return [];
+      rows = await readJsonl<Record<string, unknown>>(
+        conversationMessageReadFile(uid, conversationId, conversation.project_id), 500,
+      );
+    }
+  } else {
+    rows = await readJsonl<Record<string, unknown>>(
+      conversationMessageReadFile(uid, conversationId), options?.view === 'summary' ? 500 : 0,
+    );
+  }
   const out: P3394ProtocolEventRecord[] = [];
   for (const row of rows) {
     if (!row || typeof row !== 'object') continue;
@@ -411,9 +435,12 @@ export async function listP3394ProtocolEvents(uid: string, conversationId: strin
         agent_id: typeof row.from === 'string' ? row.from : '',
         ...(typeof row.turn_id === 'string' ? { turn_id: row.turn_id } : {}),
         index,
-        data,
+        data: options?.view === 'summary' ? {
+          ...(data.phase === 'normalized' ? { phase: 'normalized', ...(typeof data.ok === 'boolean' ? { ok: data.ok } : {}) } : {}),
+          ...(typeof data.error === 'string' && PROTOCOL_REASON_CODES.has(data.error) ? { error: data.error } : {}),
+        } : data,
       });
     }
   }
-  return out;
+  return options?.view === 'summary' ? out.slice(-50) : out;
 }

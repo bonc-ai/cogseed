@@ -12,6 +12,7 @@
 
 import * as path from 'node:path';
 
+import { isToolExecutionUnconfirmed } from '../tool-execution-contract';
 import type { NativeRuntimeSessionRecord } from '../cogseed_runtime/kernel/session-store';
 
 const DIRECT_WRITE_TOOLS: ReadonlySet<string> = new Set([
@@ -25,6 +26,7 @@ const DIRECT_WRITE_TOOLS: ReadonlySet<string> = new Set([
 export function collectRuntimeWrittenPaths(
   records: readonly NativeRuntimeSessionRecord[],
   baseDir?: string,
+  options?: { includeBrowserScreenshots?: boolean },
 ): Set<string> {
   const written = new Set<string>();
   const base = baseDir || process.cwd();
@@ -38,6 +40,18 @@ export function collectRuntimeWrittenPaths(
     const { name, input, result } = record.tool;
     if (DIRECT_WRITE_TOOLS.has(name)) {
       if (!result.isError) add(input.path);
+      continue;
+    }
+    if (name === 'browser_screenshot' && options?.includeBrowserScreenshots) {
+      // Only an explicit workspace write is publishable. The default capture
+      // belongs to the browser session and is removed when the session ends.
+      if (result.isError || isToolExecutionUnconfirmed(result.execution)
+        || typeof input.path !== 'string' || !input.path.trim()) continue;
+      const output = path.resolve(base, input.path);
+      if (path.extname(output).toLowerCase() !== '.png') continue;
+      try {
+        if (JSON.parse(result.content)?.path === output) written.add(output);
+      } catch { /* An unreadable receipt cannot prove the screenshot write. */ }
       continue;
     }
     if (name === 'transcript_glossary_scan') {

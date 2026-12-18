@@ -56,13 +56,21 @@ function existingExplicitWorkspace(state: { coding_project_dir?: string; coding_
 
 /** Existing authorization roots for a persisted conversation result. Unlike
  * getConversationWorkspacePath, this neither chooses/persists a slug nor
- * creates or migrates directories. Keep the existing default/project root so
- * older produced paths remain readable, then add the conversation's space and
- * its currently effective explicit selection. Attachments are scoped by the
+ * creates or migrates directories. Personal conversations grant only their
+ * current read-only resolved scope. Ordinary conversations retain the legacy
+ * default/project, space and explicit-selection union. Attachments are scoped by the
  * caller. A missing conversation grants no filesystem access. */
-export async function getConversationWorkspaceReadRoots(uid: string, cid: string): Promise<string[]> {
-  const conversation = await getConversation(uid, cid);
+export async function getConversationWorkspaceReadRoots(uid: string, cid: string, current?: Readonly<Conversation>): Promise<string[]> {
+  // Source-admitted callers can supply the authoritative row without invoking
+  // UI enrichment. Existing callers retain their original lookup/union.
+  const conversation = current ?? await getConversation(uid, cid);
   if (!conversation) return [];
+  if (conversation.personal_bot_agent_id) {
+    try {
+      const scoped = await resolveReceptionWorkspaceReadOnly(uid, cid, conversation);
+      return scoped ? [scoped.root] : [];
+    } catch { return []; /* Unreadable personal scope grants no fallback roots. */ }
+  }
   const roots = [getWorkspacePath(uid, conversation.project_id || undefined)];
   if (conversation.space_id) roots.push(spaceWorkspaceDir(uid, conversation.space_id));
   try {
@@ -206,16 +214,54 @@ export async function resolveReceptionWorkspaceReadOnly(
   uid: string,
   cid: string,
   current?: Readonly<Conversation>,
-): Promise<{ root: string; source: 'explicit' | 'space' | 'project' | 'default' } | null> {
+  options: { includeLogicalRoot?: boolean } = {},
+): Promise<{ root: string; source: 'explicit' | 'space' | 'project' | 'default'; logicalRoot?: string } | null> {
   const conversation = current ?? await getConversation(uid, cid);
   if (!conversation) return null;
-  const state = await readState(uid, cid);
+  const state = await readState(uid, cid, current ? conversation.project_id || null : undefined);
+  let personalSpaceProjectDir: string | undefined;
+  let personalSpaceLogicalDir: string | undefined;
+  if (conversation.personal_bot_agent_id && conversation.space_id) {
+    const { safeId } = await import('../../storage');
+    const { getSpace, normaliseSpaceProjectDir } = await import('../spaces');
+    if (!safeId(conversation.space_id)) return null;
+    const space = await getSpace(uid, conversation.space_id);
+    // A live explicit selection may override the space folder, but cannot
+    // revive a deleted space. Revalidate a configured binding; genuine absence
+    // uses this space's own implicit workspace, never another scope's root.
+    if (!space) return null;
+    if (state.coding_project_dir_explicit !== true) {
+      let configuredProjectDir: unknown = space.project_dir;
+      if (configuredProjectDir === undefined) {
+        // getSpace normalizes malformed fields to undefined. Distinguish that
+        // from actual absence before permitting an unbound implicit workspace.
+        const { readJson } = await import('../../storage');
+        const { spaceMetaFile } = await import('../../paths');
+        const stored = await readJson<Record<string, unknown>>(spaceMetaFile(uid, conversation.space_id));
+        if (!stored || typeof stored !== 'object' || Array.isArray(stored)) return null;
+        configuredProjectDir = stored.project_dir;
+      }
+      if (configuredProjectDir !== undefined) {
+        const checked = normaliseSpaceProjectDir(configuredProjectDir);
+        if (!checked.ok) return null;
+        personalSpaceProjectDir = checked.path;
+        personalSpaceLogicalDir = (configuredProjectDir as string).trim();
+      }
+    }
+  }
   // A reception must fail closed on a broken explicit selection, rather than
   // borrowing the ordinary execution resolver's missing-directory fallback.
   if (state.coding_project_dir_explicit === true) {
     const explicit = existingExplicitWorkspace(state);
-    return explicit ? { root: canonicalizePath(explicit), source: 'explicit' } : null;
+    return explicit ? {
+      root: canonicalizePath(explicit), source: 'explicit',
+      ...(options.includeLogicalRoot ? { logicalRoot: explicit } : {}),
+    } : null;
   }
+  if (personalSpaceProjectDir) return {
+    root: personalSpaceProjectDir, source: 'space',
+    ...(options.includeLogicalRoot ? { logicalRoot: personalSpaceLogicalDir } : {}),
+  };
   const projectId = conversation.project_id || undefined;
   const spaceId = conversation.space_id || undefined;
   if (spaceId) {
@@ -230,7 +276,10 @@ export async function resolveReceptionWorkspaceReadOnly(
   if (!slug) slug = implicitWorkspaceDir(cid);
   const target = path.join(root, slug);
   if (!isPathAllowed(target, [root])) return null;
-  return { root: canonicalizePath(target), source };
+  // Opt-in provenance for a retained host lease. Keep the actual selected
+  // lexical landing before realpath resolution, including an implicit slug
+  // that may itself be a symlink. Existing callers retain their result shape.
+  return { root: canonicalizePath(target), source, ...(options.includeLogicalRoot ? { logicalRoot: target } : {}) };
 }
 
 /** 空间绑定的本地项目目录：可用时返回该绝对路径，否则 null（回退空间工作区）。
@@ -263,9 +312,13 @@ export async function getConversationWorkspacePath(uid: string, cid: string): Pr
   // 进各自空间目录（spaces/<sid>/workspace/），未绑空间会话保持 userWorkSpace 根。
   let projectId: string | undefined;
   let spaceId: string | undefined;
+  let isPersonalBot = false;
+  let conversation: Conversation | undefined;
   try {
     const conv = await getConversation(uid, cid);
     if (conv) {
+      conversation = conv;
+      isPersonalBot = !!conv.personal_bot_agent_id;
       const pid = (conv as any).project_id;
       if (typeof pid === 'string' && pid) projectId = pid;
       const sid = (conv as any).space_id;
@@ -284,6 +337,17 @@ export async function getConversationWorkspacePath(uid: string, cid: string): Pr
     return getWorkspacePath(uid);
   }
 
+  // Resolve fixed personal space authority before touching any legacy
+  // fallback root, slug persistence or workspace migration. Reuse the same
+  // read-only decision as result readers rather than provisioning a fallback.
+  if (isPersonalBot && spaceId) {
+    const scoped = await resolveReceptionWorkspaceReadOnly(uid, cid, conversation);
+    if (!scoped) {
+      throw new Error('E_PERSONAL_BOT_WORKSPACE_UNAVAILABLE: choose the working folder again');
+    }
+    return scoped.root;
+  }
+
   // 空间会话 → 空间工作区根（产物按空间分开存放）
   let root: string;
   if (spaceId) {
@@ -297,17 +361,19 @@ export async function getConversationWorkspacePath(uid: string, cid: string): Pr
   // 回退到会话工作区（工具不在缺失目录跑）；系统/临时目录（旧版误绑定
   // $TMPDIR 等）同样回退，避免把系统临时文件当工作区。文件列表单独读
   // coding_project_dir 向用户如实显示「已被移动或删除」并引导重新选择。
-  try {
-    const st0 = await readState(uid, cid);
-    const explicit = existingExplicitWorkspace(st0);
-    if (explicit) return explicit;
-    if (st0.coding_project_dir_explicit === true
-      && st0.coding_project_dir
-      && path.isAbsolute(st0.coding_project_dir)) {
-      log.warn(`coding_project_dir missing or system/tmp cid=${cid} dir=${st0.coding_project_dir} — using default workspace for execution`);
+  const state = await readState(uid, cid).catch((error: unknown) => {
+    if (isPersonalBot) throw error;
+    return undefined;
+  });
+  const explicit = state && existingExplicitWorkspace(state);
+  if (explicit) return explicit;
+  if (state?.coding_project_dir_explicit === true) {
+    if (isPersonalBot) {
+      throw new Error('E_PERSONAL_BOT_WORKSPACE_UNAVAILABLE: choose the working folder again');
     }
-  } catch {
-    // state unreadable — proceed with the default workspace path below
+    if (state.coding_project_dir && path.isAbsolute(state.coding_project_dir)) {
+      log.warn(`coding_project_dir missing or system/tmp cid=${cid} dir=${state.coding_project_dir} — using default workspace for execution`);
+    }
   }
 
   // 空间绑定的本地项目目录（Codex 式工作区）：空间级默认，在用户自己的项目里

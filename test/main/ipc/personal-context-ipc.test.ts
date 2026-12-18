@@ -58,3 +58,29 @@ describe('personal context center IPC', () => {
       .rejects.toThrow('observedAt');
   });
 });
+
+it('reads the original review summary and source references only for the owning account', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { candidatesMdPath, serializeCandidatesMarkdown } = await import('../../../src/main/features/personal_ontology_candidates');
+  const file = candidatesMdPath(ctx.userId);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, serializeCandidatesMarkdown([{
+    candidate_id: 'candidate-1', kind: 'instance', confidence: 'medium',
+    memory_scope: 'user', memory_text: '私有原文', summary: '产品评审',
+    source_memory_refs: ['我的日历'],
+  }]));
+  const snapshot = fs.readFileSync(file);
+  const read = () => call('personal_context.review.list') as Promise<{ items: unknown[] }>;
+  const result = await read();
+  expect(result.items).toEqual([{
+    candidateId: 'candidate-1', summary: '产品评审', sourceRefs: ['我的日历'],
+    kind: 'instance', confidence: 'medium',
+  }]);
+  const other = await invokeHandlers['personal_context.review.list']({}, { userId: 'ipc-review-other' });
+  expect(other).toMatchObject({ items: [] });
+  for (const action of ['approve', 'reject']) {
+    await expect(call(`personal_context.review.${action}`, { candidateId: 'candidate-1' })).rejects.toThrow(/retired/);
+  }
+  expect(fs.readFileSync(file)).toEqual(snapshot);
+});

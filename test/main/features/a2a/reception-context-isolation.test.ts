@@ -1454,11 +1454,11 @@ describe('a2a reception › trusted external turn context source isolation', () 
 
   // ── 审查 F4（P2 证据）：外部 commander → dispatch_to 后代的真实 provider 请求 ─
   // 后代使用自己的本地持久 Session 有私有历史/记忆；外部接待派发它时必须换成
-  // 同一投影的内存 Session，且工具面不含 metacognition（S1 的独立门控）。
+  // 同一投影的内存 Session，且工具面不含 metacognition。
   it('keeps local history, memory and metacognition out of a dispatched descendant provider request', async () => {
     const bus = await import('../../../../src/main/features/group_chat/bus');
 
-    // 本地正对照：同一个 AGENT 的本地持久 Session + 私有记忆 + metacognition 工具。
+    // 本地正对照：同一个 AGENT 的本地持久 Session + 私有记忆。
     capturePhase = 'local';
     await bus.enqueue({
       uid: UID,
@@ -1482,8 +1482,7 @@ describe('a2a reception › trusted external turn context source isolation', () 
         ? request.body.tools.map((tool: any) => String(tool?.name || '')).filter(Boolean)
         : []
     );
-    expect(toolNames(localAgentRequest), 'positive control: the local agent must be offered metacognition')
-      .toContain('metacognition');
+    expect(toolNames(localAgentRequest)).not.toContain('metacognition');
 
     // 可信外部接待到 commander → 真实 SDK 工具回合 → dispatch_to AGENT。
     capturePhase = 'external';

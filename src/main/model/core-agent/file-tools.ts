@@ -100,6 +100,11 @@ export interface FileToolsOpts {
   /** Force file reads to stay within the explicitly resolved roots even when
    *  the global local-access mode allows arbitrary filesystem paths. */
   workspaceOnly?: boolean;
+  /** Host-only PERSONAL BOT ceiling; replaces the inherited default/project
+   * workspace. Never a renderer option, persisted scope, or reception identity. */
+  scopedWorkspaceRoot?: string;
+  /** Original account/source/root proof, retained until actual tool use. */
+  assertScopedWorkspaceCurrent?: () => void;
   /** Current conversation id. Scopes file tools to this cid's attachment
    *  dir (in addition to the user's active workspace). Omitted = no
    *  attachment scope (workspace-only). */
@@ -194,6 +199,19 @@ function resolveReceptionRoot(raw: string | undefined): ReceptionRootResolution 
   return { kind: 'root', root: canonicalizePath(trimmed) };
 }
 
+/** Shared host-only ceiling validation for original file/local tools. Missing
+ * authority is a refusal, never an allow-all or inherited-workspace fallback. */
+export function scopedWorkspaceError(opts: Pick<FileToolsOpts, 'scopedWorkspaceRoot' | 'assertScopedWorkspaceCurrent'>): string | null {
+  if (opts.scopedWorkspaceRoot === undefined) return null;
+  try {
+    if (!opts.scopedWorkspaceRoot.trim() || !path.isAbsolute(opts.scopedWorkspaceRoot)) throw new Error('invalid scoped root');
+    opts.assertScopedWorkspaceCurrent?.();
+    return null;
+  } catch {
+    return 'E_PERSONAL_BOT_WORKSPACE_UNAVAILABLE: original account, source or working folder changed; obtain fresh host admission.';
+  }
+}
+
 /** Assemble the allowed-roots list for the current (uid, cid). File-tools
  *  read side: workspace + attachment + extraRoots + readOnlyExtraRoots.
  *  A trusted reception turn is the single-root exception: only `receptionRoot`
@@ -205,7 +223,7 @@ function allowedRoots(opts: FileToolsOpts): string[] {
   if (reception.kind === 'unavailable') return [];
   const roots: string[] = [];
   try {
-    const ws = getWorkspacePath(opts.userId, opts.projectId);
+    const ws = opts.scopedWorkspaceRoot ?? getWorkspacePath(opts.userId, opts.projectId);
     if (ws) roots.push(ws);
   } catch (err) { log.warn('resolve workspace failed', { user_id: maskId(opts.userId), project_id: maskId(opts.projectId), error: logErrorRef(err) }); }
   if (opts.cid) {
@@ -234,7 +252,7 @@ function scanRoots(opts: FileToolsOpts): { roots: ScanRoot[]; error: string | nu
   if (reception.kind === 'unavailable') return { roots: [], error: reception.error };
   if (reception.kind === 'root') return { roots: [{ root: reception.root, source: 'workspace' }], error: null };
   const roots: ScanRoot[] = [];
-  try { roots.push({ root: getWorkspacePath(opts.userId, opts.projectId), source: 'workspace' }); }
+  try { roots.push({ root: opts.scopedWorkspaceRoot ?? getWorkspacePath(opts.userId, opts.projectId), source: 'workspace' }); }
   catch { /* workspace unavailable → skip */ }
   if (opts.cid) {
     roots.push({ root: chatAttachmentDirForConversation(opts.userId, opts.cid), source: 'attachment' });
@@ -281,6 +299,8 @@ function permissionWaitProgress(ctx: ToolContext | undefined, operation: string)
 }
 
 function guardPath(opts: FileToolsOpts, abs: string): string | null {
+  const scopedError = scopedWorkspaceError(opts);
+  if (scopedError) return scopedError;
   const reception = resolveReceptionRoot(opts.receptionRoot);
   if (reception.kind === 'unavailable') return reception.error;
   if (reception.kind === 'root') {
@@ -295,7 +315,7 @@ function guardPath(opts: FileToolsOpts, abs: string): string | null {
   }
   const roots = allowedRoots(opts);
   if (roots.length && isPathAllowed(abs, roots)) return null;
-  if (opts.workspaceOnly || !localAccessAllowsOutsideWorkspace()) {
+  if (opts.scopedWorkspaceRoot !== undefined || opts.workspaceOnly || !localAccessAllowsOutsideWorkspace()) {
     return errText(
       'E_PATH_OUT_OF_SCOPE',
       `path is outside the current workspace/attachment scope and the current access mode only allows workspace files: ${abs}.`,
@@ -437,6 +457,8 @@ function createReadFileTool(opts: FileToolsOpts): AgentTool {
 
       const kind = kindOf(abs);
       try {
+        const skillGuard = await (await import('../../features/cogseed_backend/agent-execution-context'))
+          .captureSkillPackagePathUse(opts.userId, abs, opts.cid, opts.agentId);
         if (kind === 'image') {
           const img = await readImageAsGrayJpeg(opts.userId, abs);
           const header = `<file path="${abs}" kind="image" bytes="${img.bytes}" compressed="${img.width}x${img.height} gray JPEG q=70"/>`;
@@ -446,6 +468,7 @@ function createReadFileTool(opts: FileToolsOpts): AgentTool {
             kind: 'image',
             bytes: img.bytes,
           });
+          skillGuard?.();
           return {
             content: `${header}\nImage loaded — the compressed grayscale JPEG follows as a user-turn image.`,
             images: [{ data: img.base64, mediaType: img.mediaType }],
@@ -457,6 +480,7 @@ function createReadFileTool(opts: FileToolsOpts): AgentTool {
           ...(typeof input.charEnd   === 'number' ? { charEnd:   input.charEnd   } : {}),
         });
 
+        skillGuard?.();
         const total = result.meta.totalChars ?? 0;
         const cs = result.range.charStart;
         const ce = result.range.charEnd;
@@ -512,6 +536,9 @@ function createReadFileTool(opts: FileToolsOpts): AgentTool {
               else reportDelivery(false);
             }
             catch (err) { log.warn('skill read delivery handoff failed', { error: logErrorRef(err) }); }
+            // A synchronous observer may replace the skill while handling the
+            // read. Revalidate only across this handoff, before recording it.
+            skillGuard?.();
           }
         }
         // Stamp the read-state baseline so a later edit_file accepts an edit
@@ -1178,7 +1205,7 @@ function createListFilesTool(opts: FileToolsOpts): AgentTool {
 }
 
 export function createFileTools(opts: FileToolsOpts): AgentTool[] {
-  return [
+  const tools = [
     createReadFileTool(opts),
     createStatFileTool(opts),
     createOcrFileTool(opts),
@@ -1186,6 +1213,16 @@ export function createFileTools(opts: FileToolsOpts): AgentTool[] {
     createGrepFilesTool(opts),
     createListFilesTool(opts),
   ];
+  if (opts.scopedWorkspaceRoot === undefined) return tools;
+  return tools.map(tool => ({ ...tool, execute: async (input, ctx) => {
+    const before = scopedWorkspaceError(opts);
+    if (before) return { content: before, isError: true };
+    const result = await tool.execute(input, ctx);
+    // Async extraction/search/approval may outlive admission. Never deliver
+    // private bytes after the original account/source/root fence is revoked.
+    const after = scopedWorkspaceError(opts);
+    return after ? { content: after, isError: true } : result;
+  } }));
 }
 
 function isInsideRoot(root: string, candidate: string): boolean {

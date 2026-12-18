@@ -6,7 +6,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { P3394HttpChannel } from '../../../../src/main/features/p3394_bridge/http-channel';
 import { P3394PeerRegistry } from '../../../../src/main/features/p3394_bridge/registry';
-import { listExternalGateways, p3394ExternalGatewayIdFor, respawnManagedGateways, runtimeModeForCli, startExternalGateway, stopAllExternalGateways, stopExternalGateway } from '../../../../src/main/features/p3394_bridge/external-gateways';
+import { managedGatewayStateFile, listExternalGateways, p3394ExternalGatewayIdFor, respawnManagedGateways, runtimeModeForCli, startExternalGateway, stopAllExternalGateways, stopExternalGateway } from '../../../../src/main/features/p3394_bridge/external-gateways';
 import { p3394StateFile } from '../../../../src/main/features/p3394_bridge/runtime-paths';
 import * as fs from 'node:fs';
 
@@ -25,7 +25,7 @@ let scratchBase: string;
 
 // 测试隔离：p3394StateFile 走变体目录；把整棵变体树指到一次性临时目录
 // （runtime-paths 现在校验变体名），否则这些测试会把真实 cogseed
-// variant 的 p3394-peers.json / p3394-external-gateways.json 清空重建
+// variant 的 p3394-peers.json / p3394-standalone-gateways.json 清空重建
 // （污染用户运行状态）。
 beforeEach(() => {
   previousVariant = process.env.COGSEED_RUNTIME_VARIANT;
@@ -55,7 +55,6 @@ describe('P3394 external-agent gateway host', () => {
     expect(p3394ExternalGatewayIdFor('hermes')).toBe('hermes');
     expect(p3394ExternalGatewayIdFor('openclaw')).toBe('openclaw');
     expect(p3394ExternalGatewayIdFor('workbuddy')).toBe('workbuddy');
-    expect(p3394ExternalGatewayIdFor('zcode')).toBe('zcode');
     expect(p3394ExternalGatewayIdFor('nonsense')).toBeNull();
   });
 
@@ -126,7 +125,7 @@ describe('P3394 external-agent gateway host', () => {
     const fixtureRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'p3394-ipc-gateway-'));
     const fixtureDir = path.join(fixtureRoot, 'p3394-gateway');
     const fixtureScript = path.join(fixtureDir, 'gateway.cjs');
-    const gatewayHome = path.join(path.dirname(p3394StateFile('p3394-external-gateways.json')), 'external-gateways', 'hermes');
+    const gatewayHome = path.join(path.dirname(managedGatewayStateFile()), 'standalone-gateways', 'hermes');
     const ipcMarker = path.join(gatewayHome, 'ipc-shutdown.json');
     const signalMarker = path.join(gatewayHome, 'signal-shutdown.txt');
     fs.mkdirSync(fixtureDir, { recursive: true });
@@ -214,7 +213,7 @@ describe('P3394 external-agent gateway host', () => {
   });
 
   it.runIf(process.platform === 'win32')('waits for every managed gateway process tree before stopAll resolves', async () => {
-    const stateFile = p3394StateFile('p3394-external-gateways.json');
+    const stateFile = managedGatewayStateFile();
     const pidFile = path.join(os.tmpdir(), `p3394-stop-all-pids-${process.pid}-${Date.now()}.txt`);
     const fixture = writeNodeCli('p3394-stop-all-tree', [
       "const fs = require('node:fs');",
@@ -253,7 +252,7 @@ describe('P3394 external-agent gateway host', () => {
     }
   });
 
-  it('executes a task through the managed gateway and returns a real response', async () => {
+  it.each(['hermes', 'dsh', 'zcode'])('preserves conversation scope through a managed %s gateway', async cli => {
     const token = 'ext-task-token';
     const registryFile = p3394StateFile('p3394-peers.json');
     try { fs.rmSync(registryFile, { force: true }); } catch { /* test isolation */ }
@@ -261,15 +260,12 @@ describe('P3394 external-agent gateway host', () => {
     const channel = new P3394HttpChannel('ext-task-bridge', { listen: { host: '127.0.0.1', port: 0 }, authToken: token });
     await channel.listen();
     const replies: unknown[] = [];
-    let replyResolve: ((value: unknown) => void) | null = null;
-    const reply = new Promise<unknown>((resolve) => { replyResolve = resolve; });
     channel.subscribe((envelope) => {
-      if (envelope.sender.agent_id === 'hermes' && envelope.performative === 'inform') {
+      if (envelope.sender.agent_id === cli && envelope.performative === 'inform') {
         // 过程帧（progress/delta，kind=event）先于终态到达，不算回复——
         // 等待条件只认终态信封，否则会把冷启动提示误当回复/错误回信。
         if (envelope.kind === 'event') return;
         replies.push(envelope);
-        replyResolve?.(envelope);
         return;
       }
       const senderId = envelope.sender.agent_id;
@@ -285,27 +281,38 @@ describe('P3394 external-agent gateway host', () => {
     const server = (channel as unknown as { server: http.Server }).server;
     const port = (server.address() as { port: number }).port;
     const echoCli = writeNodeCli('p3394-echo-cli', "process.stdout.write(process.argv.slice(2).join(' '));");
+    const providerConfig = path.join(scratchBase, 'fixture-provider.json');
+    fs.writeFileSync(providerConfig, '{}');
+    vi.stubEnv('ZCODE_BUILTIN_PROVIDER_CONFIG_FILE', providerConfig);
+    vi.stubEnv('ZCODE_PERSONAL_PROVIDER_CONFIG_FILE', providerConfig);
+    vi.stubEnv('DSH_HOME', path.join(scratchBase, 'fixture-dsh'));
     try {
-      await stopExternalGateway('hermes');
-      const started = await startExternalGateway({ cli: 'hermes', binPath: echoCli, alias: '任务 Hermes', bridgeInfo: { endpoint: `http://127.0.0.1:${port}`, token } });
+      await stopExternalGateway(cli);
+      const started = await startExternalGateway({ cli, binPath: echoCli, alias: '任务 Hermes', bridgeInfo: { endpoint: `http://127.0.0.1:${port}`, token } });
       expect(started.ok, 'start failed: ' + (started.ok === false ? started.error : '')).toBe(true);
       if (!started.ok) throw new Error(started.error);
       const dialer = new P3394HttpChannel('ext-task-dialer', { dial: { endpoints: [`http://127.0.0.1:${started.value.port}`] } });
-      await dialer.dial('hermes');
-      await dialer.send({
-        spec_version: 'p3394/1.0', message_id: 'msg-ext-task-1', session_id: 'ses-ext-task-1', task_id: 'tsk-ext-task-1', kind: 'task', performative: 'request',
-        sender: { agent_id: 'cogseed' }, recipients: [{ agent_id: 'hermes' }], payload: { parts: [{ type: 'text', text: 'hello external gateway' }] },
-        extensions: { reply_endpoint: `http://127.0.0.1:${port}`, reply_token: token }, idempotency_key: 'idem-ext-task-1',
-      } as never);
-      const response = await Promise.race([reply, new Promise((_, reject) => setTimeout(() => reject(new Error('external gateway reply timeout')), 10_000))]) as { payload: { parts: Array<{ type?: string; text?: string }> }; task_id?: string };
-      expect(replies).toHaveLength(1);
-      expect(response.task_id).toBe('tsk-ext-task-1');
-      expect(response.payload.parts[0].type).toBe('text');
-      expect(response.payload.parts[0].text).toContain('hello external gateway');
-      expect(fs.existsSync(path.join(path.dirname(registryFile), 'external-gateways', 'hermes.log'))).toBe(false);
+      await dialer.dial(cli);
+      const send = async (turn: number, session: string, text: string) => {
+        await dialer.send({
+          spec_version: 'p3394/1.0', message_id: `msg-ext-task-${turn}`, session_id: session,
+          task_id: `tsk-ext-task-${turn}`, kind: 'task', performative: 'request',
+          sender: { agent_id: 'cogseed' }, recipients: [{ agent_id: cli }], payload: { parts: [{ type: 'text', text }] },
+          extensions: { reply_endpoint: `http://127.0.0.1:${port}`, reply_token: token }, idempotency_key: `idem-ext-task-${turn}`,
+        } as never);
+        await vi.waitFor(() => expect(replies).toHaveLength(turn), { timeout: 10_000 });
+        const response = replies[turn - 1] as { payload: { parts: Array<{ text?: string }> }; task_id?: string };
+        expect(response.task_id).toBe(`tsk-ext-task-${turn}`);
+        return response.payload.parts[0].text || '';
+      };
+      expect(await send(1, 'ses-ext-task-A', 'session A private fixture')).toContain('session A private fixture');
+      expect(await send(2, 'ses-ext-task-A', 'continue with the prior turn')).toContain('session A private fixture');
+      expect(await send(3, 'ses-ext-task-B', 'session B separate fixture')).not.toContain('session A private fixture');
+      expect(fs.existsSync(path.join(path.dirname(registryFile), 'standalone-gateways', `${cli}.log`))).toBe(false);
       await dialer.close();
     } finally {
-      await stopExternalGateway('hermes');
+      vi.unstubAllEnvs();
+      await stopExternalGateway(cli);
       await channel.close();
       try { fs.rmSync(registryFile, { force: true }); } catch { /* best effort */ }
       try { fs.rmSync(echoCli, { force: true }); } catch { /* best effort */ }
@@ -576,7 +583,7 @@ describe('P3394 external-agent gateway host', () => {
     // Fake CogSeed bridge：收 hello → 注册节点（与 app-wiring 同构）。
     const token = 'respawn-token';
     const registryFile = p3394StateFile('p3394-peers.json');
-    const gatewayStateFile = p3394StateFile('p3394-external-gateways.json');
+    const gatewayStateFile = managedGatewayStateFile();
     try { fs.rmSync(registryFile, { force: true }); fs.rmSync(gatewayStateFile, { force: true }); } catch { /* test isolation */ }
     const registry = new P3394PeerRegistry({ filePath: registryFile });
     const channel = new P3394HttpChannel('respawn-bridge', { listen: { host: '127.0.0.1', port: 0 }, authToken: token });
@@ -601,7 +608,7 @@ describe('P3394 external-agent gateway host', () => {
     fs.mkdirSync(path.dirname(gatewayStateFile), { recursive: true });
     fs.writeFileSync(gatewayStateFile, JSON.stringify({
       schema_version: 1,
-      gateways: [{ cli: 'hermes', agent_id: 'hermes', alias: '重启Hermes', bin: '/bin/echo', port: 59999, pid: 1, started_at: new Date().toISOString() }],
+      gateways: [{ cli: 'hermes', agent_id: 'hermes', alias: '重启Hermes', bin: '/bin/echo', port: 59999, pid: 0, started_at: new Date().toISOString() }],
     }));
     try {
       const outcome = await respawnManagedGateways({ bridgeInfo: { endpoint: `http://127.0.0.1:${port}`, token } });
@@ -626,7 +633,7 @@ describe('P3394 external-agent gateway host', () => {
   it('S-04: concurrent starts of the same CLI share one in-flight gateway (no double spawn)', async () => {
     const token = 'dedup-token';
     const registryFile = p3394StateFile('p3394-peers.json');
-    const gatewayStateFile = p3394StateFile('p3394-external-gateways.json');
+    const gatewayStateFile = managedGatewayStateFile();
     try { fs.rmSync(registryFile, { force: true }); fs.rmSync(gatewayStateFile, { force: true }); } catch { /* isolate */ }
     const registry = new P3394PeerRegistry({ filePath: registryFile });
     const channel = new P3394HttpChannel('dedup-bridge', { listen: { host: '127.0.0.1', port: 0 }, authToken: token });
@@ -787,10 +794,6 @@ describe('G-35 任意智能体走 sscli（runtimeModeForCli）', () => {
       expect(runtimeModeForCli(cli)).toBe('sscli');
     }
     expect(runtimeModeForCli('codex')).toBeUndefined();
-  });
-  it('DeepSeek Harness 走 oneshot（sscli 垫片会把带引号的绝对路径切碎）', () => {
-    expect(runtimeModeForCli('dsh')).toBeUndefined();
-    expect(p3394ExternalGatewayIdFor('dsh')).toBe('dsh');
   });
   it('排除表 COGSEED_P3394_SSCLI_EXCLUDE 命中 → 回 oneshot', () => {
     const prev = process.env.COGSEED_P3394_SSCLI_EXCLUDE;

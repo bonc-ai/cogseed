@@ -70,28 +70,11 @@ export interface ResolveSlotOptions {
   at?: string;
 }
 
-function todayLocal(): string {
-  const now = new Date(), pad = (n: number) => String(n).padStart(2, '0');
-  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
-}
-
 function clip(text: string): string {
   return text.length > MAX_STATEMENT ? text.slice(0, MAX_STATEMENT) + '…' : text;
 }
 
-async function statementOf(doc: import('../cognition/ontology/model').OntologyDocument, assertion: import('../cognition/ontology/model').OntologyAssertion): Promise<string> {
-  const { resolveOntologyRecordForModule } = await import('../cognition/ontology/commands');
-  const subject = resolveOntologyRecordForModule(doc, assertion.moduleId, assertion.subjectId);
-  const definition = resolveOntologyRecordForModule(doc, assertion.moduleId, assertion.definitionId);
-  const object = assertion.object.kind === 'entity'
-    ? resolveOntologyRecordForModule(doc, assertion.moduleId, assertion.object.id)
-    : null;
-  const objectLabel = object && (object.kind === 'entity' || object.kind === 'definition' || object.kind === 'rule') ? object.name
-    : assertion.object.kind === 'literal' ? String(assertion.object.value) : assertion.object.id;
-  return clip(`${subject?.kind === 'entity' ? subject.name : assertion.subjectId} · ${definition?.kind === 'definition' ? definition.name : assertion.definitionId} · ${objectLabel}`);
-}
-
-/** 解析本体轴槽位（只读；同一权威读口，范围可见性与任务侧本体查询一致）。 */
+/** 解析本体轴槽位（只读；ONTOLOGY.md 真源，范围可见性与任务侧本体查询一致）。 */
 export async function resolveOntologySlots(
   uid: string,
   slots: readonly OntologySlotRef[],
@@ -100,42 +83,49 @@ export async function resolveOntologySlots(
   const bound: OntologySlotBound[] = [];
   const missing: OntologySlotMissing[] = [];
   if (!slots.length) return { bound, missing };
-  const { readOntologyView } = await import('../cognition/ontology/service');
-  const { ontologyModuleVisibleToTask, queryOntologyFacts, queryOntologyRules } = await import('../cognition/ontology/query');
-  const doc = await readOntologyView(uid);
-  const at = options.at && /^\d{4}-\d{2}-\d{2}$/.test(options.at) ? options.at : todayLocal();
-  const visibleModules = Object.values(doc.records).filter((r): r is Extract<typeof r, { kind: 'module' }> =>
-    r.kind === 'module' && r.status === 'active' && ontologyModuleVisibleToTask(r, options.context));
-  const visibleModuleIds = new Set(visibleModules.map(m => m.id));
-  const visibleEntity = (r: Extract<import('../cognition/ontology/model').OntologyRecord, { kind: 'entity' }>) => {
-    const module = doc.records[r.moduleId];
-    return module?.kind === 'module' && module.status === 'active' && visibleModuleIds.has(module.id);
+
+  const { ontologyMdVisibleToTask } = await import('../cognition/ontology-md/standing');
+  const { listOntologiesMd, readOntologyMd } = await import('../cognition/ontology-md/store');
+  const { safeMdReadRefId } = await import('../cognition/ontology-md/query');
+  const summaries = listOntologiesMd(uid, { includeArchived: false });
+  const allDocs = summaries
+    .map((s) => readOntologyMd(uid, s.id))
+    .filter((d): d is NonNullable<typeof d> => Boolean(d));
+  const visibleDocs = allDocs.filter((d) => ontologyMdVisibleToTask(d.parsed.meta, options.context));
+  const visibleSet = new Set(visibleDocs.map((d) => d.id));
+  const matchesModuleFilter = (docId: string, filterId?: string) => {
+    if (!filterId) return true;
+    const norm = filterId === 'mod-personal' ? 'personal' : filterId.replace(/^mod-/, '');
+    return docId === filterId || docId === norm;
   };
 
   for (const slot of slots) {
     const required = slot.required !== false;
     if (slot.kind === 'rule') {
       const keyword = String(slot.ruleKeyword ?? slot.slot).trim();
-      for (const module of visibleModules) {
-        if (slot.moduleId && module.id !== slot.moduleId) continue;
-        for (const hit of queryOntologyRules(doc, { moduleId: module.id, task: { at } })) {
-          if (!hit.rule.name.includes(keyword) && !hit.rule.requirement.includes(keyword)) continue;
-          bound.push({ slot: slot.slot, kind: 'rule', moduleId: hit.rule.moduleId, recordId: hit.rule.id,
-            version: hit.rule.version, statement: clip(`${hit.rule.name}：${hit.rule.requirement}`),
-            truth: 'true', match: hit.match });
+      for (const doc of visibleDocs) {
+        if (!matchesModuleFilter(doc.id, slot.moduleId)) continue;
+        const docVer = Math.max(1, Math.trunc(doc.parsed.meta.version || 1));
+        for (const rule of doc.parsed.rules) {
+          if (!rule.title.includes(keyword) && !rule.body.includes(keyword) && !rule.condition.includes(keyword)) continue;
+          bound.push({
+            slot: slot.slot,
+            kind: 'rule',
+            moduleId: doc.id,
+            recordId: safeMdReadRefId('rule', doc.id, rule.title, rule.anchorId),
+            version: docVer,
+            statement: clip(`${rule.title}：${rule.body}`),
+            truth: 'true',
+            match: rule.unconditional ? 'matched' : 'unknown',
+          });
         }
       }
-      // 没有适用规则不是缺口：如实返回空即可，不逼用户造规则。
       continue;
     }
 
-    // fact 槽位
     const relationName = String(slot.relation ?? '').trim();
-    const definitions = Object.values(doc.records).filter((r): r is Extract<typeof r, { kind: 'definition' }> =>
-      r.kind === 'definition' && r.status === 'active' && r.definitionKind !== 'type'
-      && r.name === relationName && (!slot.moduleId || r.moduleId === slot.moduleId));
-    if (!relationName || !definitions.length) {
-      missing.push({ slot: slot.slot, required, reason: 'no_value', note: relationName ? undefined : '槽位声明缺少关系名' });
+    if (!relationName) {
+      missing.push({ slot: slot.slot, required, reason: 'no_value', note: '槽位声明缺少关系名' });
       continue;
     }
     const subjectName = String(options.subjects?.[slot.slot] ?? '').trim();
@@ -143,42 +133,81 @@ export async function resolveOntologySlots(
       missing.push({ slot: slot.slot, required, reason: 'no_value', note: '需要先确定是哪个对象（主体）' });
       continue;
     }
-    const entities = subjectName
-      ? Object.values(doc.records).filter((r): r is Extract<typeof r, { kind: 'entity' }> =>
-        r.kind === 'entity' && r.status === 'active' && r.identityStatus === 'confirmed'
-        && (r.name === subjectName || r.aliases.includes(subjectName)) && visibleEntity(r))
+    const visibleScoped = visibleDocs.filter((d) => matchesModuleFilter(d.id, slot.moduleId));
+    const hiddenScoped = allDocs.filter((d) => !visibleSet.has(d.id) && matchesModuleFilter(d.id, slot.moduleId));
+    const matchedEntities = subjectName
+      ? visibleScoped.flatMap((doc) => doc.parsed.entities
+          .filter((ent) => ent.name.trim() === subjectName)
+          .map((ent) => ({ doc, ent })))
       : [];
-    if (subjectName && entities.length !== 1) {
-      missing.push({ slot: slot.slot, required, reason: 'no_value',
-        note: entities.length ? `同名对象有 ${entities.length} 个，未区分身份，不能自动合并` : `没有找到对象「${subjectName}」` });
+    if (subjectName && matchedEntities.length > 1) {
+      missing.push({
+        slot: slot.slot,
+        required,
+        reason: 'no_value',
+        note: `同名对象有 ${matchedEntities.length} 个，未区分身份，不能自动合并`,
+      });
       continue;
     }
-    const usableDefinitions = definitions.filter(d => visibleModuleIds.has(d.moduleId));
-    if (!usableDefinitions.length) {
-      missing.push({ slot: slot.slot, required, reason: 'not_authorized', note: '关系定义不在当前任务可见范围内' });
+    const hiddenHasSubject = Boolean(
+      subjectName && hiddenScoped.some((d) => d.parsed.entities.some((e) => e.name.trim() === subjectName)),
+    );
+    const hiddenHasRelation = hiddenScoped.some((d) => d.parsed.entities.some((e) => (
+      (!subjectName || e.name.trim() === subjectName)
+      && (e.relations.some((r) => r.predicate.trim() === relationName)
+        || e.facts.some((f) => f.key.trim() === relationName))
+    )));
+    if (subjectName && matchedEntities.length === 0) {
+      if (hiddenHasSubject) {
+        missing.push({ slot: slot.slot, required, reason: 'not_authorized', note: '对象不在当前任务可见范围内' });
+      } else {
+        missing.push({ slot: slot.slot, required, reason: 'no_value', note: `没有找到对象「${subjectName}」` });
+      }
       continue;
     }
+
+    const targets = matchedEntities.length
+      ? matchedEntities
+      : visibleScoped.flatMap((doc) => doc.parsed.entities.map((ent) => ({ doc, ent })));
     const hits: OntologySlotBound[] = [];
-    for (const definition of usableDefinitions) {
-      const subjectIds = entities.length ? [entities[0].id] : undefined;
-      for (const subjectId of subjectIds ?? [undefined]) {
-        try {
-          const queried = queryOntologyFacts(doc, { moduleId: definition.moduleId,
-            ...(subjectId ? { subjectId } : {}), definitionId: definition.id, at });
-          const fact = queried.matched[0] ?? queried.uncertain[0];
-          if (!fact) continue;
-          hits.push({ slot: slot.slot, kind: 'fact', moduleId: fact.moduleId, recordId: fact.id,
-            version: fact.version, statement: await statementOf(doc, fact),
-            truth: queried.matched.length ? 'true' : 'unknown' });
-        } catch { /* 模块不可用按缺值处理，不让单槽砸整次体检 */ }
+    for (const { doc, ent } of targets) {
+      const docVer = Math.max(1, Math.trunc(doc.parsed.meta.version || 1));
+      const recId = safeMdReadRefId('entity', doc.id, ent.name, ent.anchorId);
+      for (const rel of ent.relations) {
+        if (rel.predicate.trim() !== relationName) continue;
+        hits.push({
+          slot: slot.slot,
+          kind: 'fact',
+          moduleId: doc.id,
+          recordId: recId,
+          version: docVer,
+          statement: clip(`${ent.name} · ${rel.predicate} · ${rel.target}`),
+          truth: rel.status === '待核对' || rel.status === '推断' ? 'unknown' : 'true',
+        });
+      }
+      for (const fact of ent.facts) {
+        if (fact.key.trim() !== relationName) continue;
+        hits.push({
+          slot: slot.slot,
+          kind: 'fact',
+          moduleId: doc.id,
+          recordId: recId,
+          version: docVer,
+          statement: clip(`${ent.name} · ${fact.key} · ${fact.value}`),
+          truth: fact.status === '待核对' || fact.status === '推断' ? 'unknown' : 'true',
+        });
       }
     }
     if (!hits.length) {
-      missing.push({ slot: slot.slot, required, reason: 'no_value' });
+      if (hiddenHasRelation) {
+        missing.push({ slot: slot.slot, required, reason: 'not_authorized', note: '关系定义不在当前任务可见范围内' });
+      } else {
+        missing.push({ slot: slot.slot, required, reason: 'no_value' });
+      }
       continue;
     }
     hits.sort((a, b) => b.version - a.version);
-    bound.push(...hits.slice(0, 1));
+    bound.push(hits[0]);
   }
   return { bound, missing };
 }
@@ -208,7 +237,10 @@ export async function resolveAssetSlots(
   for (const slot of slots) {
     const required = slot.required !== false;
     const title = String(slot.title ?? '').trim();
-    const matches = assets.filter(a => a.type === slot.assetType && String(a.title ?? '') === title);
+    const matches = assets.filter(a => (
+      (a.type === slot.assetType || (slot.assetType === 'template' && a.type === 'skill_method'))
+      && String(a.title ?? '') === title
+    ));
     if (!matches.length) {
       missing.push({ slot: slot.slot, required, reason: 'no_value' });
       continue;

@@ -18,8 +18,8 @@ describe('随包内容身份：按安装包里有没有这个 ID 判定', () => 
     for (const id of skills) expect(isBundledSkillId(id)).toBe(true);
   });
 
-  it('报销智能体是随包的；智能体 ID 不会被当成技能，反之亦然', () => {
-    expect(isBundledAgentId('c045605cb916')).toBe(true);
+  it('下线的内置助手不再随安装包分发', () => {
+    expect(isBundledAgentId('c045605cb916')).toBe(false);
     expect(isBundledSkillId('c045605cb916')).toBe(false);
   });
 

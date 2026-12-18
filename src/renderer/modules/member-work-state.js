@@ -113,6 +113,7 @@
     const out = [];
     for (const entry of summary && Array.isArray(summary.missing) ? summary.missing : []) {
       const id = entry && typeof entry.agent_id === 'string' ? entry.agent_id : '';
+      if (entry && entry.terminal === 'blocked' && entry.reason === 'waiting_user') continue;
       if (!id || contributed.has(id) || !retryable.has(String(entry.terminal || '')) || out.includes(id)) continue;
       out.push(id);
     }

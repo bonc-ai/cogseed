@@ -11,7 +11,9 @@
  */
 import { createHash } from 'node:crypto';
 import { fileEditLock } from '../../util/locks';
-import { safeId } from '../../storage';
+import { safeId, readJson } from '../../storage';
+import { createReadInputProof } from '../../util/read-input-proof';
+import { conversationLayout, conversationMessageReadFile } from '../../util/project-layout';
 import { withConversationSourceConsistency } from '../chats';
 import { cogseedTaskFile } from '../cogseed_backend/paths';
 import { readCogSeedTask } from '../cogseed_backend/task-store';
@@ -25,6 +27,9 @@ import { kstarRecordPath } from './paths';
 import { validateKstarExecutionOrigin, type KstarExecutionOrigin } from './execution-contract';
 
 type HostScope = Pick<CogSeedTaskRecord, 'ownerId' | 'taskId' | 'requestId' | 'runtimeSessionId' | 'conversationId'>;
+type HostSourceScope = { conversationId: string; workspaceId?: string; projectId?: string; kind?: string };
+type HostOriginFacts = { origin: KstarExecutionOrigin; assistantId?: string; scope: HostSourceScope };
+
 
 function canonical(value: unknown): string {
   const sort = (v: unknown): unknown => Array.isArray(v) ? v.map(sort)
@@ -39,14 +44,16 @@ function sameHost(userId: string, expected: HostScope, task: CogSeedTaskRecord):
     && !!task.conversationId && task.conversationId === expected.conversationId;
 }
 
-export async function resolveHostExecutionOrigin(userId: string, expected: HostScope): Promise<KstarExecutionOrigin | undefined> {
+async function readHostOriginFacts(userId: string, expected: HostScope, readOnly = false): Promise<HostOriginFacts | undefined> {
   try {
     const seed = await readCogSeedTask(userId, expected.taskId);
     if (!seed || !sameHost(userId, expected, seed) || !seed.kstarTaskId || !seed.kstarRequirementId || !seed.kstarProjectionId) return undefined;
     const files = [cogseedTaskFile(userId, seed.taskId), kstarRecordPath(userId, 'tasks', seed.kstarTaskId),
       kstarRecordPath(userId, 'requirements', seed.kstarRequirementId), recallJsonRecordPath(userId, 'projections', seed.kstarProjectionId),
       ...(seed.kstarForecastId ? [recallJsonRecordPath(userId, 'world-model-forecasts', seed.kstarForecastId)] : [])].sort();
-    const read = async (): Promise<KstarExecutionOrigin | undefined> => {
+    const proof = readOnly ? createReadInputProof() : undefined;
+    for (const file of files) proof?.file(file);
+    const read = async (): Promise<HostOriginFacts | undefined> => {
       const host = await readCogSeedTask(userId, expected.taskId);
       if (!host || !sameHost(userId, expected, host) || host.kstarTaskId !== seed.kstarTaskId
         || host.kstarRequirementId !== seed.kstarRequirementId || host.kstarProjectionId !== seed.kstarProjectionId
@@ -70,7 +77,12 @@ export async function resolveHostExecutionOrigin(userId: string, expected: HostS
         forecastSource = source;
       }
       const messages = [];
-      let scope: unknown;
+      let scope: HostSourceScope | undefined;
+      const sourceLayout = conversationLayout(userId, host.conversationId!, projection.projectId || null);
+      if (proof) {
+        proof.file(sourceLayout.metaFile); proof.file(sourceLayout.indexFile);
+        proof.file(sourceLayout.messageFile); proof.file(conversationMessageReadFile(userId, host.conversationId!));
+      }
       for (const id of requirement.userMessageIds) {
         const owned = await readLocatedMessage(userId, { conversationId: host.conversationId!, messageId: id });
         // Conversation ownership comes from the user-scoped owning reader;
@@ -83,7 +95,25 @@ export async function resolveHostExecutionOrigin(userId: string, expected: HostS
           || projection.workspaceId !== workspaceId || projection.projectId !== projectId
           || (host.spaceId !== undefined && host.spaceId !== workspaceId)
           || (workspaceId && !safeId(workspaceId)) || (projectId && !safeId(projectId))) return undefined;
-        scope = { conversationId: host.conversationId, workspaceId, projectId, kind: c.kind };
+        scope = { conversationId: host.conversationId!, workspaceId, projectId, kind: c.kind };
+        if (proof) {
+          // getConversation may have a sidebar cache. A read-only source check
+          // cannot invalidate/enter its writer queue while a source owner holds
+          // that queue, so require exact raw owning rows to agree with its DTO.
+          const meta = await readJson<Record<string, unknown>>(sourceLayout.metaFile);
+          if (meta && (typeof meta !== 'object' || Array.isArray(meta))) return undefined;
+          const index = await readJson<unknown>(sourceLayout.indexFile);
+          const rows = Array.isArray(index) ? index : index && typeof index === 'object' ? (index as { items?: unknown }).items : [];
+          if (!Array.isArray(rows)) return undefined;
+          const selected = rows.filter((row): row is Record<string, unknown> => Boolean(row && typeof row === 'object'
+            && (row as Record<string, unknown>).conversation_id === host.conversationId));
+          if (selected.length > 1 || !meta && !selected.length) return undefined;
+          for (const raw of [...(meta ? [meta] : []), ...selected]) {
+            if (raw.deleted_at || raw.conversation_id && raw.conversation_id !== host.conversationId
+              || canonical({ conversationId: host.conversationId, workspaceId: raw.space_id || undefined,
+                projectId: raw.project_id || undefined, kind: raw.kind || 'normal' }) !== canonical(scope)) return undefined;
+          }
+        }
         // Identity/source semantics, excluding unrelated lifecycle clocks.
         const { ts: _ts, ...source } = owned.message;
         messages.push(source);
@@ -98,9 +128,14 @@ export async function resolveHostExecutionOrigin(userId: string, expected: HostS
         requirement: { userMessageIds: requirement.userMessageIds, title: requirement.title, goalText: requirement.goalText, rHat: requirement.rHat },
         messages, projection: projectionSource, forecast: forecastSource })).digest('hex');
       const parsed = validateKstarExecutionOrigin({ ...identity, sourceRevision });
-      return parsed.ok ? parsed.value : undefined;
+      proof?.assertCurrent();
+      return parsed.ok && scope ? { origin: parsed.value, assistantId: host.agentId, scope } : undefined;
     };
-    const locked = (i: number): Promise<KstarExecutionOrigin | undefined> => i === files.length
+    // Native source readers may already hold these non-reentrant source/chat
+    // owners. Reuse the exact semantic/digest callback with a stable read set,
+    // without reacquiring any writer owner or changing original launch locking.
+    if (readOnly) return await read();
+    const locked = (i: number): Promise<HostOriginFacts | undefined> => i === files.length
       ? withConversationSourceConsistency(userId, [seed.conversationId!], read)
       : fileEditLock(files[i]).runExclusive(() => locked(i + 1));
     return await locked(0);
@@ -108,6 +143,23 @@ export async function resolveHostExecutionOrigin(userId: string, expected: HostS
     // Missing/corrupt/foreign source is a held association, never new authority.
     return undefined;
   }
+}
+
+/** Original origin API keeps its exact shape and digest semantics. */
+export async function resolveHostExecutionOrigin(userId: string, expected: HostScope): Promise<KstarExecutionOrigin | undefined> {
+  return (await readHostOriginFacts(userId, expected))?.origin;
+}
+
+/** Read-only scope exposure for an EXACT frozen origin. Current facts are not
+ * returned on digest mismatch and never repair or replace the saved origin. */
+export async function readValidatedHostExecutionOriginFacts(userId: string, expected: HostScope, origin: unknown) {
+  const parsed = validateKstarExecutionOrigin(origin);
+  if (!parsed.ok) return undefined;
+  const current = await readHostOriginFacts(userId, expected, true);
+  return current && canonical(current.origin) === canonical(parsed.value)
+    ? { assistantId: current.assistantId, conversationId: current.scope.conversationId,
+      resolvedWorkspaceId: current.scope.workspaceId ?? null, projectId: current.scope.projectId }
+    : undefined;
 }
 
 /** Current validation never returns a replacement origin for the caller. */

@@ -164,9 +164,6 @@ const ASSET_CONTEXT_PREAMBLE_LINES = [
   TASK_GUIDANCE_CONTRACT,
 ];
 
-/** 纯组合：把指针块、本体规则指针与画像块合成单一 <asset-context>（空子区省略，全空得空串）。
- *  判断 7：知识正文不预注入——指针只是宿主确认或按适用条件匹配的选择，正文由模型
- *  思考后用环内工具（cognition_ontology_query；技能走原有 SKILL.md）读取。 */
 /** Format confirmed recall citations into tool-addressable pointer lines.
  *  Ontology records use `recordId` (never retired `aa-*` assetId) so
  *  `cognition_ontology_query` does not fail with `not_found`; skills use their
@@ -181,21 +178,31 @@ export function formatKnowledgePointerLines(
   const lines: string[] = [];
   for (const citation of citations) {
     if (lines.length >= limit) break;
-    const recordId = String(citation.recordId || '').trim();
-    if (recordId) {
-      lines.push(`- ${citation.title} (recordId: ${recordId}; v${citation.version})`);
-      continue;
-    }
     if (citation.home === 'skill' || citation.type === 'skill_method') {
       const skillRef = String(citation.homeId || citation.assetId || '').trim();
       if (skillRef) lines.push(`- ${citation.title} (skill: ${skillRef}; v${citation.version})`);
+    } else {
+      const recordId = String(citation.recordId || '').trim();
+      if (recordId) lines.push(`- ${citation.title} (recordId: ${recordId}; v${citation.version})`);
     }
   }
   return lines.join('\n');
 }
 
-export function composeAssetContextBlock(parts: { pointers?: string; rulePointers?: string; semanticRulePointers?: string; profile?: string }): string {
+/** 纯组合：把指针块、本体规则指针与画像块合成单一 <asset-context>（空子区省略，全空得空串）。
+ *  判断 7：知识正文不预注入——指针只是宿主确认或按适用条件匹配的选择，正文由模型
+ *  思考后用环内工具（cognition_ontology_query；技能走原有 SKILL.md）读取。 */
+export function composeAssetContextBlock(parts: {
+  standingOntology?: string;
+  pointers?: string;
+  rulePointers?: string;
+  semanticRulePointers?: string;
+  linkedSkills?: string;
+  rulePointerStatus?: string;
+  profile?: string;
+}): string {
   const sections: string[] = [];
+  if (parts.standingOntology) sections.push(parts.standingOntology);
   if (parts.pointers) {
     sections.push([
       '### Task-confirmed knowledge pointers',
@@ -206,15 +213,23 @@ export function composeAssetContextBlock(parts: { pointers?: string; rulePointer
   if (parts.rulePointers) {
     sections.push([
       '### Applicable stored rules (not read yet)',
-      'The host matched these ontology rules to this request from their recorded applicability. Full text is NOT included here. Read each rule with cognition_ontology_query (recordId) before relying on it (if a pointer notes "+N more in module", query by moduleId to read all rules in that module), apply it only under its applicable and forbidden conditions, and let an explicit current request take precedence. These pointers do not prove any rule was read, used, or executed.',
+      'The host matched these ontology rules to this request from their recorded applicability. Full text is NOT included here. Read each rule with cognition_ontology_query (recordId) before relying on it, apply it only under its applicable and forbidden conditions, and let an explicit current request take precedence. These pointers do not prove any rule was read, used, or executed.',
       parts.rulePointers,
     ].join('\n'));
   }
   if (parts.semanticRulePointers) {
     sections.push([
-      '### Possibly relevant stored rules (semantic candidates, not confirmed)',
-      'These ontology rules were retrieved by meaning similarity because exact wording did not match. They are candidates, NOT confirmed applicability. Read each with cognition_ontology_query (recordId), then apply it only if its recorded applicable and forbidden conditions fit the current request; an explicit current request takes precedence. Do not cite or claim a candidate was applied unless you read it and the answer actually follows it.',
+      '### Stored rule candidates (applicability unconfirmed)',
+      'Semantic similarity is advisory only. Applicability is unknown: read the complete rule with cognition_ontology_query (recordId) and check its conditions and exceptions before deciding whether it applies. These pointers do not prove reading, adoption, execution or effectiveness.',
       parts.semanticRulePointers,
+    ].join('\n'));
+  }
+  if (parts.rulePointerStatus) sections.push(parts.rulePointerStatus);
+  if (parts.linkedSkills) {
+    sections.push([
+      '### Linked cognition skills (referenced by matched ontology)',
+      'When executing this task, read the linked skill\'s `SKILL.md` before improvising steps:',
+      parts.linkedSkills,
     ].join('\n'));
   }
   if (parts.profile) {
@@ -498,6 +513,26 @@ async function noteProjectionOmission(
   await recordProjectionOmission(userId, projection, asset, reason, turnTaskRunId);
 }
 
+async function annotateAssetAffiliation(userId: string, records: Array<Record<string, unknown>>): Promise<void> {
+  const spaceIds = new Set<string>();
+  for (const record of records) {
+    if (typeof record.affiliation_space_id === 'string') spaceIds.add(record.affiliation_space_id);
+  }
+  let names = new Map<string, string>();
+  if (spaceIds.size) {
+    try {
+      const { listSpaces } = await import('../spaces');
+      names = new Map((await listSpaces(userId))
+        .filter(row => spaceIds.has(row.space_id)).map(row => [row.space_id, row.name]));
+    } catch { names = new Map(); }
+  }
+  for (const record of records) {
+    const spaceId = record.affiliation_space_id;
+    record.affiliation = typeof spaceId === 'string' ? 'bound' : 'general';
+    if (typeof spaceId === 'string' && names.has(spaceId)) record.affiliation_space = names.get(spaceId);
+  }
+}
+
 async function buildPromptContextForProjections(
   userId: string,
   projections: ProjectionForPrompt[],
@@ -525,7 +560,11 @@ async function buildPromptContextForProjections(
       }
       try {
         const confirmedVersion = projection.assetVersions?.[assetId];
-        const cached = projection.assetVersionSnapshots?.[assetId];
+        if (assetId.startsWith('md-rule:')) {
+          const { resolveVisibleMdRule } = await import('../cognition/ontology-md/record-ref');
+          const canonical = await resolveVisibleMdRule(userId, assetId, runtimeContext);
+          if (!canonical || seenAssets.has(canonical) || excludeAssetIds.has(canonical)) continue;
+        }
         // 资产已不存在时，允许继续核对已确认版本的冻结副本。
         let liveAsset: RecallAbilityAssetRecord | null = null;
         let liveError: unknown = null;
@@ -533,6 +572,11 @@ async function buildPromptContextForProjections(
           liveAsset = await readCognitionAssetRecord(userId, assetId);
         } catch (error) {
           liveError = error;
+        }
+        if (assetId.startsWith('md-rule:') && liveAsset && confirmedVersion !== cognitionAssetActiveVersion(liveAsset)) {
+          // Markdown guidance is read live. Never claim the frozen version for a revised body.
+          await noteProjectionOmission(userId, projection, liveAsset, 'version_changed', runtimeContext.taskRunId);
+          continue;
         }
         const standingRoute = matches.get(assetId)?.matchMethod === 'standing_preference';
         // A cached historical/manual projection may survive migration. A
@@ -628,6 +672,7 @@ async function buildPromptContextForProjections(
         const forbiddenWhen = guidance.forbiddenWhen;
         const promptBody = guidance.body;
         seenAssets.add(assetId);
+        if (assetId.startsWith('md-rule:') && guidance.recordId) seenAssets.add(guidance.recordId);
         const match = matches.get(assetId);
         // Manual projections keep their historical manual citation semantics;
         // automatic projections expose the per-asset route that was actually
@@ -652,6 +697,7 @@ async function buildPromptContextForProjections(
           ...(applicableWhen?.length ? { applicable_when: [...applicableWhen] } : {}),
           ...(forbiddenWhen?.length ? { forbidden_when: [...forbiddenWhen] } : {}),
           source_refs: evidenceRefs.slice(0, 20).map((ref) => ({ kind: ref.kind, id: ref.id })),
+          ...(liveAsset.affiliationSpaceId ? { affiliation_space_id: liveAsset.affiliationSpaceId } : {}),
         });
         const homeInfo = citationHomeForAsset({ home: liveAsset.home, homeKind: liveAsset.homeKind, type, title });
         citations.push({
@@ -686,6 +732,7 @@ async function buildPromptContextForProjections(
       }
     }
   }
+  await annotateAssetAffiliation(userId, records);
   const rendered = renderPromptBlock(records, undefined, budget.maxChars ?? MAX_BLOCK_LENGTH);
   const retainedIds = new Set(rendered.records.map(record => String(record.asset_id)));
   for (const record of records.filter(record => !retainedIds.has(String(record.asset_id)))) {
@@ -800,6 +847,8 @@ async function buildPromptContextForCommittedProjection(
     ...(asset.applicableWhen?.length ? { applicable_when: [...asset.applicableWhen] } : {}),
     ...(asset.forbiddenWhen?.length ? { forbidden_when: [...asset.forbiddenWhen] } : {}),
     source_refs: (liveAssets.get(asset.id)?.evidenceRefs || []).map((ref) => ({ kind: ref.kind, id: ref.id })),
+    ...(liveAssets.get(asset.id)?.affiliationSpaceId
+      ? { affiliation_space_id: liveAssets.get(asset.id)!.affiliationSpaceId } : {}),
   }));
   // 个人背景单独呈现并标记 profile_memory 通道，不携带 projection_id，
   // 不授予正式投影引用权限；使用独立预算，不挤占正式资产。
@@ -815,11 +864,14 @@ async function buildPromptContextForCommittedProjection(
     ...(asset.applicableWhen?.length ? { applicable_when: [...asset.applicableWhen] } : {}),
     ...(asset.forbiddenWhen?.length ? { forbidden_when: [...asset.forbiddenWhen] } : {}),
     source_refs: asset.evidenceRefs.map((ref) => ({ kind: ref.kind, id: ref.id })),
+    ...(asset.affiliationSpaceId ? { affiliation_space_id: asset.affiliationSpaceId } : {}),
   }));
+  await annotateAssetAffiliation(userId, records);
   // 已有授权投影正文的资产不再重复呈现个人镜像；目录保留 attached 标记，
   // 维持可用资产全集语义。
   const authorizedAssetIds = new Set(records.map((record) => record.asset_id));
   const dedupedProfileRecords = profileRecords.filter((record) => !authorizedAssetIds.has(record.asset_id));
+  await annotateAssetAffiliation(userId, dedupedProfileRecords);
   const rendered = renderPromptBlock(records.slice(0, MAX_ASSETS));
   const profileRendered = renderPromptBlock(dedupedProfileRecords, PROFILE_MEMORY_PREFIX_LINES, MAX_PROFILE_BLOCK_LENGTH);
   const bareAuthorized = renderPromptBlock(rendered.records, ['<confirmed-ability-assets>'], MAX_BLOCK_LENGTH);
@@ -948,6 +1000,7 @@ export async function buildConfirmedProjectionPromptContext(
   userId: string,
   cid: string,
   runtimeContext: AssetRuntimeContext & { taskRunId?: string } = {},
+  excludeAssetIds: ReadonlySet<string> = new Set(),
 ): Promise<{ promptBlock: string; citations: RecallPromptCitation[] }> {
   let projectionIds: string[];
   try {
@@ -969,7 +1022,7 @@ export async function buildConfirmedProjectionPromptContext(
       log.warn('read confirmed projection for prompt failed', { projectionId, error: (error as Error).message });
     }
   }
-  const context = await buildPromptContextForProjections(userId, projections, runtimeContext);
+  const context = await buildPromptContextForProjections(userId, projections, runtimeContext, excludeAssetIds);
   return { promptBlock: context.promptBlock, citations: context.citations };
 }
 
@@ -1138,6 +1191,7 @@ export async function buildDispatchedAssetsPromptBlock(
   userId: string,
   assetIds: string[],
   context: AssetRuntimeContext = {},
+  source: 'commander' | 'personal-rule' = 'commander',
 ): Promise<DispatchedAssetsPromptResult> {
   const sourcesAvailable = createAssetSourceAvailability(userId);
   const records: Array<Record<string, unknown>> = [];
@@ -1152,6 +1206,9 @@ export async function buildDispatchedAssetsPromptBlock(
       continue; // defensive: caller already validated, skip if gone
     }
     if (!asset) continue;
+    // A personal rule is never a skill grant, even if a legacy alias resolves
+    // to a skill with an otherwise eligible body.
+    if (source === 'personal-rule' && (asset.skillId || asset.home === 'skill')) continue;
     const gate = await evaluateRecallAssetRuntimeEligibility(userId, asset, context, sourcesAvailable);
     if (!gate.eligible) continue;
     // The injected body is the selected active version, not the head counter.
@@ -1169,12 +1226,18 @@ export async function buildDispatchedAssetsPromptBlock(
       ...(asset.applicableWhen?.length ? { applicable_when: [...asset.applicableWhen] } : {}),
       ...(asset.forbiddenWhen?.length ? { forbidden_when: [...asset.forbiddenWhen] } : {}),
       source_refs: asset.evidenceRefs.map((ref) => ({ kind: ref.kind, id: ref.id })),
+      ...(asset.affiliationSpaceId ? { affiliation_space_id: asset.affiliationSpaceId } : {}),
     });
     granted.push(asset.id);
     grantedAssets.push({ id: asset.id, version: contentVersion });
   }
   if (!records.length) return { promptBlock: '', assetIds: [], assets: [] };
-  const rendered = renderPromptBlock(records, [
+  await annotateAssetAffiliation(userId, records);
+  const rendered = renderPromptBlock(records, source === 'personal-rule' ? [
+    '### User-confirmed rules for this assistant',
+    '<personal-bot-rules>',
+    'Apply these rules only where relevant, respecting all conditions and exceptions. They grant no tool permissions.',
+  ] : [
     '### Commander-dispatched ability assets',
     '<commander-dispatched-assets>',
     'The Commander explicitly granted these reusable assets for THIS delegated task. Apply them only where relevant; do not claim an asset was used unless the work actually applied it.',

@@ -1,4 +1,7 @@
-import { describe, expect, it } from 'vitest';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   ontologyRecordIdForAsset,
   resolveStandingPreferenceGuidance,
@@ -166,5 +169,92 @@ describe('长期偏好本体 guidance', () => {
 
     expect(guidance.recordId).toBe('rule-preference');
     expect(guidance.body).toBe('本体规则正文');
+  });
+
+  describe('ONTOLOGY.md native guidance (readStandingPreferenceGuidance)', () => {
+    let root: string;
+    let previous: string | undefined;
+    const uid = 'standing-guidance-md-user';
+
+    beforeEach(() => {
+      root = fs.mkdtempSync(path.join(os.tmpdir(), 'cogseed-standing-guidance-'));
+      previous = process.env.COGSEED_WORKSPACE_ROOT;
+      process.env.COGSEED_WORKSPACE_ROOT = root;
+      vi.resetModules();
+    });
+
+    afterEach(() => {
+      if (previous === undefined) delete process.env.COGSEED_WORKSPACE_ROOT;
+      else process.env.COGSEED_WORKSPACE_ROOT = previous;
+      fs.rmSync(root, { recursive: true, force: true });
+    });
+
+    it('resolves md-rule, md-entity, md-concept, and md: doc refs from ONTOLOGY.md, returning missing for retired ids', async () => {
+      const { createOntologyMd, mutateOntologyMd, readOntologyMd } = await import('../../../../src/main/features/cognition/ontology-md/store');
+      const { readStandingPreferenceGuidance: readMdGuidance } = await import('../../../../src/main/features/recall/standing-preference-guidance');
+      await createOntologyMd(uid, { id: 'personal', title: '个人本体', description: '个人协作模型', scope: 'personal', access: 'task' });
+      await mutateOntologyMd(uid, 'personal', {
+        kind: 'upsertRule',
+        title: '周报风格',
+        condition: '撰写周报时',
+        body: '先列结论再列细节。',
+        exception: '口头简报除外',
+      });
+      await mutateOntologyMd(uid, 'personal', {
+        kind: 'upsertEntity',
+        name: '林工',
+        entityType: '人物',
+        summary: '负责核心引擎',
+        facts: [{ key: '语言', value: '中文', status: '当前', sources: [] }],
+      });
+      await mutateOntologyMd(uid, 'personal', {
+        kind: 'upsertConcept',
+        name: '本体',
+        description: '结构化认知文档',
+        boundary: '仅存持久知识',
+      });
+      const parsed = readOntologyMd(uid, 'personal')!.parsed;
+      const ruleRef = `md-rule:personal:${parsed.rules.find((r) => r.title === '周报风格')!.anchorId}`;
+      const entityRef = `md-entity:personal:${parsed.entities.find((e) => e.name === '林工')!.anchorId}`;
+      const conceptRef = `md-concept:personal:${parsed.concepts.find((c) => c.name === '本体')!.anchorId}`;
+
+      expect(readMdGuidance(uid, { ontologyRefs: [{ groupId: 'personal', moduleId: 'personal', recordId: ruleRef, versionPolicy: 'current', sharedBody: true }] })).toMatchObject({
+        recordId: ruleRef,
+        status: 'active',
+        source: 'ontology',
+        body: '先列结论再列细节。',
+        applicableWhen: ['撰写周报时'],
+        forbiddenWhen: ['口头简报除外'],
+      });
+
+      expect(readMdGuidance(uid, { ontologyRefs: [{ groupId: 'personal', moduleId: 'personal', recordId: entityRef, versionPolicy: 'current' }] })).toMatchObject({
+        recordId: entityRef,
+        status: 'active',
+        source: 'ontology',
+        body: expect.stringContaining('负责核心引擎'),
+      });
+
+      expect(readMdGuidance(uid, { ontologyRefs: [{ groupId: 'personal', moduleId: 'personal', recordId: conceptRef, versionPolicy: 'current' }] })).toMatchObject({
+        recordId: conceptRef,
+        status: 'active',
+        source: 'ontology',
+        body: '结构化认知文档 · 仅存持久知识',
+      });
+
+      expect(readMdGuidance(uid, { ontologyRefs: [{ groupId: 'personal', moduleId: 'personal', recordId: 'md:personal', versionPolicy: 'current' }] })).toMatchObject({
+        recordId: 'md:personal',
+        status: 'active',
+        source: 'ontology',
+        body: '个人协作模型',
+      });
+
+      // Retired 6-table recordId without md- prefix falls back to missingGuidance.
+      expect(readMdGuidance(uid, { ontologyRefs: [{ groupId: 'mod-personal', moduleId: 'mod-personal', recordId: 'rule-preference', versionPolicy: 'current' }] })).toEqual({
+        recordId: 'rule-preference',
+        status: 'missing',
+        source: 'missing',
+        body: '',
+      });
+    });
   });
 });

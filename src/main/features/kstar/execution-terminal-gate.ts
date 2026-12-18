@@ -15,7 +15,7 @@
 
 import { executionMatchesHostRequest, type Assertion } from './execution-contract';
 import { executionRunIdForRequest } from './execution-instance-service';
-import { evaluateTaskAcceptance } from './forecast-evaluator';
+import { evaluateTaskAcceptance, type AssertionEvaluation } from './forecast-evaluator';
 import { recommendTerminalDecision, type TerminalDecision } from './execution-policy';
 import { ExecutionInstanceReadError, readActiveExecutionInstance, recordExecutionDecision } from './execution-instance-store';
 import { buildObservationEvidence } from './observation-evidence';
@@ -30,6 +30,8 @@ export interface RunTerminalGateInput {
   expectedInstanceId?: string;
   runtimeSessionId?: string;
   cancelAccepted: boolean;
+  /** Set false for mid-loop advisory checks so execution-decisions ledger only records final outcomes. */
+  persistDecision?: boolean;
 }
 
 export interface RunTerminalGateResult {
@@ -39,6 +41,10 @@ export interface RunTerminalGateResult {
   acceptanceMet: boolean;
   /** Set when the host must not commit `completed` for this result. */
   override?: { code: string; error: string };
+  failedAssertions?: AssertionEvaluation[];
+  acceptanceReasonCodes?: string[];
+  unsettledIntents?: string[];
+  replanHint?: string;
 }
 
 export async function evaluateRunTerminalGate(
@@ -118,6 +124,28 @@ export async function evaluateRunTerminalGate(
     ? evaluateTaskAcceptance({ criteriaSource: 'host', acceptance, evidence })
     : null;
   const acceptanceMet = acceptanceVerdict?.accepted === true;
+  const failedAssertions = (acceptanceVerdict?.perAssertion ?? []).filter(
+    (entry) => entry.outcome !== 'met' || !entry.authoritative,
+  );
+  const acceptanceReasonCodes = acceptanceVerdict?.reasonCodes ?? [];
+  const hintParts: string[] = [];
+  if (unsettledIntents.length) {
+    hintParts.push(`Unsettled side effects (${unsettledIntents.length}): ${unsettledIntents.slice(0, 5).join(', ')}`);
+  }
+  if (failedAssertions.length) {
+    const summary = failedAssertions
+      .slice(0, 6)
+      .map((item) => `${item.selector}[${item.operator}] -> ${item.outcome} (${item.reasonCode})`)
+      .join('; ');
+    hintParts.push(`Unmet acceptance assertions: ${summary}`);
+  }
+  const replanHint = hintParts.length ? hintParts.join(' | ') : undefined;
+  const diag = {
+    ...(failedAssertions.length ? { failedAssertions } : {}),
+    ...(acceptanceReasonCodes.length ? { acceptanceReasonCodes } : {}),
+    ...(unsettledIntents.length ? { unsettledIntents } : {}),
+    ...(replanHint ? { replanHint } : {}),
+  };
   const decision = recommendTerminalDecision({
     hasActiveInstance: true,
     instanceId: instance.instanceId,
@@ -136,22 +164,24 @@ export async function evaluateRunTerminalGate(
     waitingTokenPresent: false,
   });
 
-  try {
-    await recordExecutionDecision(input.userId, {
-      requestId: input.requestId,
-      runId,
-      instanceId: instance.instanceId,
-      decision: decision.decision,
-      reasonCodes: decision.reasonCodes,
-      acceptanceDefined,
-      acceptanceMet,
-    });
-  } catch {
-    // The decision ledger is observability; a write failure must not mask the
-    // gate's own verdict.
+  if (input.persistDecision !== false) {
+    try {
+      await recordExecutionDecision(input.userId, {
+        requestId: input.requestId,
+        runId,
+        instanceId: instance.instanceId,
+        decision: decision.decision,
+        reasonCodes: decision.reasonCodes,
+        acceptanceDefined,
+        acceptanceMet,
+      });
+    } catch {
+      // The decision ledger is observability; a write failure must not mask the
+      // gate's own verdict.
+    }
   }
 
-  if (decision.decision === 'cancel') return { decision, acceptanceDefined, acceptanceMet };
+  if (decision.decision === 'cancel') return { decision, acceptanceDefined, acceptanceMet, ...diag };
   if (evidenceUnavailable || intentJournalUnreadable) {
     // Fail closed: without a readable ledger neither acceptance nor the
     // side-effect state can be proven.
@@ -159,6 +189,7 @@ export async function evaluateRunTerminalGate(
       decision,
       acceptanceDefined,
       acceptanceMet: false,
+      ...diag,
       override: {
         code: (evidenceUnavailable && acceptanceDefined)
           ? 'kstar_acceptance_evidence_unavailable'
@@ -172,6 +203,7 @@ export async function evaluateRunTerminalGate(
       decision,
       acceptanceDefined,
       acceptanceMet: false,
+      ...diag,
       override: {
         code: 'kstar_side_effects_unresolved',
         error: 'A recorded intent has no closing receipt; its side effect remains unknown.',
@@ -183,6 +215,7 @@ export async function evaluateRunTerminalGate(
       decision,
       acceptanceDefined,
       acceptanceMet,
+      ...diag,
       override: {
         code: 'kstar_side_effects_unresolved',
         error: 'A side effect has no durable receipt; the run cannot be reported completed.',
@@ -194,11 +227,12 @@ export async function evaluateRunTerminalGate(
       decision,
       acceptanceDefined,
       acceptanceMet,
+      ...diag,
       override: {
         code: 'kstar_acceptance_not_met',
         error: 'The host acceptance criteria were not met by the recorded evidence.',
       },
     };
   }
-  return { decision, acceptanceDefined, acceptanceMet };
+  return { decision, acceptanceDefined, acceptanceMet, ...diag };
 }

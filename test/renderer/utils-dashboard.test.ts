@@ -1,5 +1,5 @@
 // Pin the `:::dashboard` directive renderer behavior in
-// `src/renderer/modules/utils.js`.
+// `the React document formatter`.
 //
 // Set A — shapes the renderer MUST handle:
 //   - every component type (Stack / Grid / Card / Separator / Metric /
@@ -22,13 +22,12 @@
 // keeping every prior fixture green.
 
 import { describe, it, expect } from 'vitest';
-// eslint-disable-next-line @typescript-eslint/no-var-requires
-const utils = require('../../src/renderer/modules/utils.js');
-const { renderMarkdown, renderDashboard, _parseDashboardSpec } = utils as {
-  renderMarkdown: (md: string) => string;
-  renderDashboard: (spec: unknown) => string;
-  _parseDashboardSpec: (body: string) => unknown;
-};
+import { formatDocument as renderMarkdown } from '../../src/renderer-next/src/components/markdown';
+import { _parseDashboardSpec, renderDashboard as renderTree } from '../../src/renderer-next/src/components/dashboard';
+
+function renderDashboard(spec: unknown) {
+  return renderTree(spec, { renderMarkdownFull: renderMarkdown });
+}
 
 function fence(spec: unknown): string {
   return '```fence-placeholder```\n\n:::dashboard\n' + JSON.stringify(spec) + '\n:::\n';

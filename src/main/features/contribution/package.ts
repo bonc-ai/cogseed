@@ -30,7 +30,10 @@ export function buildPackage(
     const bytes = fs.readFileSync(full);
     const digest = createHash('sha256').update(bytes).digest('hex');
     if (bytes.length !== file.size || digest !== file.sha256) throw new Error('snapshot_drift');
-    zip.addFile(file.path, bytes);
+    const entry = zip.addFile(file.path, bytes);
+    // ZIP stores local DOS time. Use its first representable date so identical
+    // confirmed bytes have the same digest regardless of the packaging clock.
+    entry.header.time = new Date(1980, 0, 1, 0, 0, 0);
   }
   const bytes = zip.toBuffer();
   if (bytes.length > (opts.maxCompressedBytes ?? DEFAULT_PACKAGE_LIMITS.maxCompressedBytes)) throw new Error('package_too_large');

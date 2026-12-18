@@ -1,9 +1,9 @@
 import { createLogger } from '../../logger';
 import { cognitionSourceRefKeys } from '../recall/source-service';
 import * as executionRecords from '../execution-records';
-import * as p3394 from '../p3394';
 import type { ExecutionRecord } from '../execution-records';
-import type { ContextReuseReceipt } from '../p3394';
+import { listReceipts } from '../p3394/context-reuse-receipt';
+import type { ContextReuseReceipt } from '../p3394/context-reuse-receipt';
 import type { CognitionReceiptStatus, CognitionReuseReceiptView } from './types';
 
 const log = createLogger('cognition.receipts-adapter');
@@ -87,7 +87,7 @@ export async function listCognitionReuseReceipts(
   const limit = Math.min(Math.max(Number(filter.limit || 50), 1), 200);
   let receipts: ContextReuseReceipt[];
   try {
-    receipts = await p3394.listReceipts(userId);
+    receipts = await listReceipts(userId);
   } catch (error) {
     log.warn('list cognition reuse receipts failed', { error: (error as Error).message });
     return [];

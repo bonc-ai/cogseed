@@ -1,4 +1,4 @@
-// XSS hardening for the markdown link builders in `src/renderer/modules/utils.js`.
+// XSS hardening for the markdown link builders in the React document formatter.
 //
 // Two layers defend the chat renderer against stored XSS (untrusted text:
 // user input, LLM output, iOS relay commands, marketplace/skill/KB content):
@@ -15,19 +15,8 @@
 // MUST NOT become top-level links. Media protocols remain valid for src.
 
 import { afterEach, describe, it, expect, vi } from 'vitest';
-// eslint-disable-next-line @typescript-eslint/no-var-requires
-const utils = require('../../src/renderer/modules/utils.js');
-const {
-  _safeHref,
-  inlineFormat,
-  sanitizeHtml,
-  sanitizeSvgIconHtml,
-} = utils as {
-  _safeHref: (url: string) => string;
-  inlineFormat: (text: string) => string;
-  sanitizeHtml: (html: string) => string;
-  sanitizeSvgIconHtml: (svg: string) => string;
-};
+import { _safeHref, inlineFormat, sanitizeHtml } from '../../src/renderer-next/src/components/markdown';
+import { documentIcon } from '../../src/renderer-next/src/components/documentControls';
 
 afterEach(() => {
   delete (globalThis as typeof globalThis & { DOMPurify?: unknown }).DOMPurify;
@@ -124,12 +113,8 @@ describe('inlineFormat — markdown link XSS hardening', () => {
 });
 
 describe('sanitizeHtml — 净化收口的两侧语义（安全审计 2026-09-21）', () => {
-  it('Node（无 window）：无 DOM 可注入，保持透传以让 markdown 渲染逻辑可测', () => {
-    // 这条是**有意保留**的语义，不是遗漏：Node 侧没有 DOM，字符串永远到不了
-    // innerHTML，所以透传安全；而且必须透传，否则下面那些断言 markdown 产物的
-    // 测试会被整体转义掉。真正危险的是"有 window 却没有 DOMPurify"—— 见下一条。
-    const s = '<div class="markdown-body"><p>hi</p></div>';
-    expect(sanitizeHtml(s)).toBe(s);
+  it('escapes untrusted markup even without a DOM, independently of the pure formatter', () => {
+    expect(sanitizeHtml('<p>hi</p>')).toBe('&lt;p&gt;hi&lt;/p&gt;');
     expect(sanitizeHtml(null as unknown as string)).toBe('');
   });
 
@@ -150,7 +135,7 @@ describe('sanitizeHtml — 净化收口的两侧语义（安全审计 2026-09-21
 
   it('DOMPurify 在位时仍然走净化（不是一律转义）', () => {
     const sanitize = vi.fn(() => '<p>clean</p>');
-    (globalThis as typeof globalThis & { DOMPurify?: unknown }).DOMPurify = { sanitize };
+    (globalThis as typeof globalThis & { DOMPurify?: unknown }).DOMPurify = { sanitize, addHook: vi.fn() };
 
     expect(sanitizeHtml('<p onclick="x()">clean</p>')).toBe('<p>clean</p>');
     expect(sanitize).toHaveBeenCalledTimes(1);
@@ -158,27 +143,24 @@ describe('sanitizeHtml — 净化收口的两侧语义（安全审计 2026-09-21
   });
 });
 
-describe('sanitizeSvgIconHtml — connector icon hardening', () => {
-  it('drops remote SVG icons when DOMPurify is unavailable', () => {
-    expect(sanitizeSvgIconHtml('<svg onload="alert(1)"></svg>')).toBe('');
+describe('connector icons use only the bundled catalog', () => {
+  it.each([
+    '<svg onload="alert(1)"></svg>',
+    '<img src=x onerror=alert(1)>',
+    '<svg><script>alert(1)</script><path /></svg>',
+    'constructor', '__proto__', 'https://example.org/icon.svg',
+  ])('never interprets a supplied icon name as markup or a URL (%s)', value => {
+    const actual = documentIcon(value, 'ui-icon');
+    expect(actual).toBe(documentIcon('info', 'ui-icon'));
+    expect(actual).not.toContain(value);
+    expect(actual).not.toContain('<image');
+    expect(actual).not.toContain('<foreignObject');
   });
 
-  it('requires an SVG root', () => {
-    expect(sanitizeSvgIconHtml('<img src=x onerror=alert(1)>')).toBe('');
-  });
-
-  it('sanitizes SVG with the restricted icon profile', () => {
-    const sanitize = vi.fn(() => '<svg viewBox="0 0 1 1"><path d="M0 0h1v1z"></path></svg>');
-    (globalThis as typeof globalThis & { DOMPurify?: unknown }).DOMPurify = { sanitize };
-
-    const out = sanitizeSvgIconHtml('<svg onload="alert(1)"><script>alert(1)</script><path /></svg>');
-
-    expect(out).toBe('<svg viewBox="0 0 1 1"><path d="M0 0h1v1z"></path></svg>');
-    expect(sanitize).toHaveBeenCalledTimes(1);
-    const config = sanitize.mock.calls[0][1];
-    expect(config.USE_PROFILES).toEqual({ svg: true, svgFilters: true });
-    expect(config.FORBID_TAGS).toContain('script');
-    expect(config.FORBID_TAGS).toContain('foreignObject');
-    expect(config.FORBID_TAGS).toContain('image');
+  it('renders a known connector from a local resource', () => {
+    const actual = documentIcon('connector-email-163', 'ui-icon');
+    expect(actual).toContain('is-connector-email-163');
+    expect(actual).toContain('<img');
+    expect(actual).not.toContain('https://');
   });
 });

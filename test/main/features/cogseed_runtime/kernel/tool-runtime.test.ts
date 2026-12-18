@@ -1,9 +1,8 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { FILE_SYMLINKS_SUPPORTED } from '../../../../helpers/fs-capabilities';
-import { hostShell } from '../../../../helpers/host-shell';
 
 import * as paths from '../../../../../src/main/paths';
 import { DEFAULT_RUNTIME_TOOL_POLICY } from '../../../../../src/main/features/cogseed_runtime/kernel/config';
@@ -14,17 +13,8 @@ import { captureSkillTree } from '../../../../../src/main/features/skills/snapsh
 import { appendFullSkillVersion } from '../../../../../src/main/features/skills/version-store';
 import { ensureSkillRuntimeSnapshot } from '../../../../../src/main/features/skills/runtime-snapshot-service';
 
-// These cases exercise lazy workspace materialization and policy gates, not
-// process-tree settlement. On a loaded Windows runner the read-only CIM
-// normal-exit proof can miss its window and settle a successful command as
-// E_RUNTIME_CLEANUP_PENDING, which flips `isError` for a call that did run.
-// The cleanup contract keeps its own coverage in process-root-tools.
-vi.mock('../../../../../src/main/util/process-tree', async (importOriginal) => ({
-  ...await importOriginal<typeof import('../../../../../src/main/util/process-tree')>(),
-  verifyWindowsNormalExit: async () => true,
-  killProcessTree: async () => true,
-  verifyProcessTreeStopped: async () => true,
-}));
+// Windows success proof appends a read-only CIM capability notice; exercise the actual payload.
+const withoutProcessCapabilityNotice = (content: string) => content.replace(/^\[PROCESS_CAPABILITY\][^\n]*\n/, '');
 
 const UID = 'runtime-tool-user';
 const SESSION = 'mruntime-tools';
@@ -88,7 +78,7 @@ describe('CogSeed Runtime tool runtime MVP', () => {
   it('materializes a lazy writable shell workspace without creating read-only directories', async () => {
     const root = makeRoot();
     const writable = path.join(root, 'new-conversation');
-    const result = await runner(writable, undefined, { ...SHELL_POLICY, ...WRITE_POLICY, shell: SHELL_POLICY.shell }).run('bash', { command: hostShell('pwd', 'cd') });
+    const result = await runner(writable, undefined, { ...SHELL_POLICY, ...WRITE_POLICY, shell: SHELL_POLICY.shell }).run('bash', { command: 'pwd' });
     expect(result.isError).not.toBe(true);
     expect(fs.statSync(writable).isDirectory()).toBe(true);
     expect(result.content).toContain('new-conversation');
@@ -119,12 +109,12 @@ describe('CogSeed Runtime tool runtime MVP', () => {
       'browser_open', 'browser_snapshot', 'browser_click', 'browser_type', 'browser_screenshot',
       'cogseed_delegate', 'publish_outputs', 'cogseed_join', 'cogseed_tasks', 'cogseed_cancel', 'cogseed_retry_step', 'cogseed_skip_step', 'cogseed_resume_workflow', 'cogseed_workflow',
       'messaging_list_targets', 'messaging_send', 'p3394_send',
-      'ontology_graph_read', 'ontology_projection_apply', 'ontology_task_query', 'search_ability_assets', 'kstar_forecast',
+      'ontology_graph_read', 'ontology_projection_apply', 'ontology_task_query', 'search_ability_assets', 'kstar_forecast', 'edu_write',
     ]);
     expect(JSON.stringify(getRuntimeToolCatalog())).not.toMatch(/group|chat|memory/i);
   });
 
-  it('hides capability-gated messaging tools without the grant and rejects direct calls', async () => {
+  it.each(['messaging_send', 'edu_write'] as const)('hides %s without the grant and rejects direct calls', async name => {
     const root = makeRoot();
     const denied = createRuntimeToolRunner({
       userId: UID,
@@ -133,8 +123,10 @@ describe('CogSeed Runtime tool runtime MVP', () => {
       toolPolicy: DEFAULT_RUNTIME_TOOL_POLICY,
       hostToolClient: { call: async () => ({ content: 'should not be called' }) } as never,
     });
-    expect(denied.catalog.map((tool) => tool.name)).not.toContain('messaging_send');
-    const result = await denied.run('messaging_send', { target: 'self', text: 'hello' });
+    expect(denied.catalog.map((tool) => tool.name)).not.toContain(name);
+    const result = await denied.run(name, name === 'messaging_send'
+      ? { target: 'self', text: 'hello' }
+      : { command: 'submit-project', args: {} });
     expect(result.isError).toBe(true);
     expect(result.content).toContain('E_RUNTIME_UNKNOWN_TOOL');
   });
@@ -321,7 +313,7 @@ describe('CogSeed Runtime tool runtime MVP', () => {
 
     const ok = await tools.run('bash', { command: `${JSON.stringify(process.execPath)} -e "process.stdout.write('hello-runtime')"`, working_dir: root });
     expect(ok.isError).toBeFalsy();
-    expect(ok.content).toBe('hello-runtime');
+    expect(withoutProcessCapabilityNotice(ok.content)).toBe('hello-runtime');
 
     fs.writeFileSync(marker, 'keep');
     const risky = await tools.run('bash', { command: `rm -f ${JSON.stringify(marker)}`, working_dir: root });
@@ -352,7 +344,26 @@ describe('CogSeed Runtime tool runtime MVP', () => {
     });
 
     expect(result.isError).toBeFalsy();
-    expect(JSON.parse(result.content.trim())).toEqual({ ok: true, uid: UID, args: ['a', 'b'] });
+    expect(JSON.parse(withoutProcessCapabilityNotice(result.content).trim())).toEqual({ ok: true, uid: UID, args: ['a', 'b'] });
+  });
+
+  it('does not execute a current Hub install when the frozen copy is missing', async () => {
+    const root = makeRoot();
+    const skillId = 'a1b2c3d4e5f6';
+    const live = paths.userMarketplaceSkillDir(UID, skillId);
+    fs.mkdirSync(path.join(live, 'scripts'), { recursive: true });
+    fs.writeFileSync(path.join(live, 'SKILL.md'), '---\nname: Test\nversion: 2.0.0\n---\n');
+    fs.writeFileSync(path.join(live, '_install.json'), JSON.stringify({ version: '2.0.0' }));
+    const marker = path.join(root, 'unexpected-execution');
+    fs.writeFileSync(path.join(live, 'scripts', 'echo.js'),
+      `module.exports = () => require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'called');`);
+    for (const manifestHash of ['', '0'.repeat(64)]) {
+      const result = await runner(root, undefined, SKILL_POLICY, [skillId], [{
+        skillId, version: '1.0.0', manifestHash,
+      }]).run('run_skill', { skill_id: skillId, script: 'echo', cwd: root });
+      expect(result).toMatchObject({ isError: true, content: expect.stringContaining('E_RUNTIME_SKILL_VERSION_UNAVAILABLE') });
+      expect(fs.existsSync(marker)).toBe(false);
+    }
   });
 
   it('continues to run the frozen Skill snapshot after the live Skill changes', async () => {
@@ -380,7 +391,7 @@ describe('CogSeed Runtime tool runtime MVP', () => {
       skillId: 'runtime-pinned', version: version.version, revisionId: version.revisionId, manifestHash: snapshot.manifestHash,
     }]).run('run_skill', { skill_id: 'runtime-pinned', script: 'echo', cwd: root });
     expect(frozen.isError).toBeFalsy();
-    expect(JSON.parse(frozen.content.trim())).toEqual({ ok: true });
+    expect(JSON.parse(withoutProcessCapabilityNotice(frozen.content).trim())).toEqual({ ok: true });
   });
 
   it('spills oversized tool output into the local runtime tool-results store', async () => {

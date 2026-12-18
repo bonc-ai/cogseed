@@ -1,5 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+let activation: AbortController;
+vi.mock('../../../src/main/features/users', () => ({
+  activeUserSignal: () => activation.signal,
+  getActiveUserId: () => 'user-1',
+}));
+
 const manager = {
   listInstances: vi.fn(),
   sendProactive: vi.fn(),
@@ -35,6 +41,7 @@ function client(overrides: Record<string, unknown> & { id: string }) {
 describe('messaging proactive target service', () => {
   beforeEach(() => {
     vi.resetModules();
+    activation = new AbortController();
     vi.doMock('../../../src/main/features/messaging/manager', () => manager);
     vi.doMock('../../../src/main/features/messaging/registry', () => registry);
     vi.doMock('../../../src/main/features/messaging/proactive-confirm', () => confirm);
@@ -209,8 +216,23 @@ describe('messaging proactive target service', () => {
       recipientId: 'ou_self_1',
       text: 'hello',
       sourceKey: 'stable-key-1',
-      signal: null,
+      signal: activation.signal,
+      beforeDispatch: expect.any(Function),
     });
+  });
+
+  it.each(['owner', 'account', 'disabled'])('invalidates approval on a change of %s', async (change) => {
+    manager.listInstances.mockResolvedValue([client({ id: 'bot-1', ownerConfigured: true })]);
+    registry.getInstance.mockResolvedValue({ ownerExternalUserId: 'ou_self_1' });
+    confirm.requestSendConfirm.mockImplementation(async () => {
+      if (change === 'owner') registry.getInstance.mockResolvedValue({ ownerExternalUserId: 'ou_other' });
+      if (change === 'account') activation.abort();
+      if (change === 'disabled') manager.listInstances.mockResolvedValue([]);
+      return 'approved';
+    });
+    const result = await (await proactive()).sendToSelf('user-1', { target: 'self', text: 'hello' }, { cid: 'cid', sourceKey: 'key' });
+    expect(result).toEqual({ status: 'not_sent', reason: 'aborted' });
+    expect(manager.sendProactive).not.toHaveBeenCalled();
   });
 
   it('maps a failed proactive delivery to a stable error code', async () => {

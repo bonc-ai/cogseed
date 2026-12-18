@@ -85,7 +85,7 @@
     const attrs = {
       ...(value.attrs || {}),
       'aria-label': label,
-      // `title: false` opts out of the slow native tooltip (see ui-tooltip.js).
+      // `title: false` opts out of the slow native tooltip.
       title: value.title === false ? null : (value.title || label),
     };
 

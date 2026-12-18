@@ -5,13 +5,9 @@ const root=path.resolve(__dirname,'../../..');
 const temp=fs.mkdtempSync(path.join(os.tmpdir(),'hub-nickname-page-'));
 app.setPath('userData',path.join(temp,'electron'));
 const tables=Object.fromEntries(['en','zh','ja','pt'].map(lang=>[lang,JSON.parse(fs.readFileSync(path.join(root,'src/renderer/locales/'+lang+'.json'),'utf8'))]));
-const requests=[]; const rosterTrace=[]; let name='Original'; let peerName='Old peer'; let release; let boot;
+const requests=[]; let name='Original'; let peerName='Old peer'; let release; let boot;
 const chipRace=process.argv[2]==='chip-race';
 let holdMe=chipRace, enteredMe, releaseMe;
-// 生成号场景要「先发出的 snapshot 晚回来」：只在这个场景里扣住 snapshot，
-// chip-race 场景仍然扣 me（两个通道的竞争是两件事，不能共用同一个闸）。
-let holdSnapshot=false, enteredSnapshot, releaseSnapshot;
-const snapshotStarted=new Promise(r=>{enteredSnapshot=r;});
 const oldMeStarted=new Promise(r=>{if(chipRace) enteredMe=r;});
 let meReads=0;
 const ready=new Promise(r=>{boot=r;});
@@ -19,7 +15,6 @@ ipcMain.handle('cogseed.env',()=>({ok:true,platform:process.platform,isDev:true}
 ipcMain.handle('cogseed.ping',()=>({ok:true}));
 ipcMain.on('cogseed:bootI18n',event=>{event.returnValue={ok:true,lang:'en',tables};});
 ipcMain.handle('cogseed.invoke',async (event,{channel,payload})=>{
-  if(process.argv[2]==='roster' && ['log.record','groupChat.listMembers','conversations.history'].includes(channel)) rosterTrace.push({channel,payload});
   if(channel==='log.record') {if(payload?.module==='boot' && /^boot total/.test(payload.message)) boot(); return {ok:true};}
   if(channel==='prefs.getOnboarding') return {ok:true,completed:true};
   if(channel==='user.init') return {ok:true,user_id:'t6-synthetic'};
@@ -34,14 +29,8 @@ ipcMain.handle('cogseed.invoke',async (event,{channel,payload})=>{
     {kind:'agent',id:'a2a_cs_peer',name:peerName,joined_at:'original'},
     {kind:'agent',id:'a2a_cs_peer_assistant',name:peerName+' 的助理',joined_at:'assistant-original'},
     {kind:'agent',id:'local-agent',name:'Old peer',joined_at:'local-original'},
-    ...(process.argv[2]==='roster'?[{kind:'agent',id:'unselected-local',name:'Unselected local',joined_at:'unselected-original'}]:[]),
   ]};
   if(channel==='hub-account.status') return {ok:true,status:{signed_in:true,release_enabled:true,account_id:'profile-self',hub_reachable:true}};
-  if(channel==='hub-account.snapshot') {
-    if(holdSnapshot) {holdSnapshot=false;enteredSnapshot();await new Promise(r=>{releaseSnapshot=r;});}
-    return {ok:true,status:{signed_in:true,release_enabled:true,account_id:'profile-self',hub_reachable:true},session:'active',
-      me:{account:{account_id:'profile-self',community_profile:{display_name:name}}},devices:[],consents:[],errors:{}};
-  }
   if(channel==='hub-account.devices') return {ok:true,devices:[]};
   if(channel==='hub-account.consents') return {ok:true,consents:[]};
   if(channel==='hub-account.me') {
@@ -109,72 +98,6 @@ app.whenReady().then(async()=>{
     outcome.checks.push('cache reuse without another GET');
     return;
   }
-  if(process.argv[2]==='roster') {
-    await window.webContents.executeJavaScript(`(async()=>{
-      window.t6Checks=[];
-      window.t6Assert=(label,ok)=>{if(!ok) throw new Error(label);t6Checks.push(label);};
-      window.t6Wait=async(fn,label)=>{for(let i=0;i<400;i++){if(fn())return;await new Promise(r=>setTimeout(r,25));}throw new Error('T6 roster wait timeout: '+(label||'')+JSON.stringify({view:currentView,cid:currentCid,members:composerMembers.getMembers('conversation')}));};
-      await contacts.refresh();await setLang('zh');
-      conversations=[{conversation_id:'nickname-chat',title:'Nickname roster'}];
-      setView('conversation','nickname-chat');
-      await t6Wait(()=>composerMembers.getMembers('conversation').length===4,'initial roster');
-      await t6Wait(()=>document.querySelector('#chat-history [data-msg-id="old-question"]'),'history bubble');
-      window.t6History=document.querySelector('#chat-history [data-msg-id="old-question"]').textContent;
-      t6Assert('normal conversation renders old member bar',document.getElementById('chat-recipient-name').textContent==='Old peer');
-      document.getElementById('chat-recipient-chip').click();
-      await t6Wait(()=>document.querySelector('#agent-picker [data-composer-member="unselected-local"]'),'initial selection');
-      document.querySelector('#agent-picker [data-composer-member="unselected-local"]').click();
-      document.querySelector('#agent-picker [data-composer-members-done]').click();
-      t6Assert('user deselects a roster actor through the real picker',composerMembers.getMembers('conversation').length===3);
-      const input=document.getElementById('chat-input');
-      input.value='@Old peer draft';
-      input.dispatchEvent(new Event('input',{bubbles:true}));
-      composerMembers.setMentionSidecar('conversation',[{id:'cs_peer',name:'Old peer',kind:'contact',start:0,text:'@Old peer '}]);
-      syncChatRichComposerFromTextarea('chat-input');
-      window.t6Draft=input.value;
-      window.t6Tokens=JSON.stringify(composerMembers.mentionSidecarSnapshot('conversation'));
-      window.t6Members=composerMembers.getMembers('conversation');
-      window.t6NewChat=JSON.stringify(composerMembers.getMembers('new-chat'));
-    })()`);
-    peerName='New <>& peer';
-    outcome.checks=await window.webContents.executeJavaScript(`(async()=>{
-      await contacts.refresh();
-      await t6Wait(()=>_groupMembersCache.get('nickname-chat')?.[0]?.name==='New <>& peer');
-      const chip=document.getElementById('chat-recipient-chip');
-      t6Assert('visible member bar updates the existing stable actor',document.getElementById('chat-recipient-name').textContent==='New <>& peer');
-      t6Assert('visible member tooltip updates visitor and assistant, retains local name',chip.title===t('composer.members.entry_title',{names:'New <>& peer、New <>& peer 的助理、Old peer',n:3}));
-      t6Assert('member bar escapes nickname text',!document.getElementById('chat-recipient-name').children.length);
-      const members=composerMembers.getMembers('conversation');
-      t6Assert('selection identities kinds and order survive',JSON.stringify(members.map(m=>[m.kind,m.id]))===JSON.stringify(t6Members.map(m=>[m.kind,m.id])));
-      t6Assert('no contact is inserted as a local agent',members.every(m=>m.id!=='cs_peer') && members.find(m=>m.id==='local-agent').name==='Old peer');
-      const input=document.getElementById('chat-input');
-      t6Assert('rename preserves draft and structured token snapshot',input.value===t6Draft && JSON.stringify(composerMembers.mentionSidecarSnapshot('conversation'))===t6Tokens);
-      t6Assert('other composer direction unchanged',JSON.stringify(composerMembers.getMembers('new-chat'))===t6NewChat);
-      t6Assert('visible historical message unchanged',document.querySelector('#chat-history [data-msg-id="old-question"]').textContent===t6History && t6History.includes('Historical question'));
-      chip.click();
-      await t6Wait(()=>document.getElementById('agent-picker').style.display!=='none' && document.querySelector('#agent-picker [data-composer-member="a2a_cs_peer_assistant"]'),'member picker');
-      for(const [id,label] of [['a2a_cs_peer','New <>& peer'],['a2a_cs_peer_assistant','New <>& peer 的助理'],['cs_peer','New <>& peer']]) {
-        const row=document.querySelector('#agent-picker [data-composer-member="'+id+'"]');
-        t6Assert('visible member picker name '+id,!!row && row.textContent.includes(label) && !row.textContent.includes('Old peer'));
-      }
-      document.getElementById('agent-picker-search').dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
-      await t6Wait(()=>document.getElementById('agent-picker').style.display==='none','member picker cancel');
-      t6Assert('picker cancel preserves selection draft and tokens',JSON.stringify(composerMembers.getMembers('conversation'))===JSON.stringify(members) && input.value===t6Draft && JSON.stringify(composerMembers.mentionSidecarSnapshot('conversation'))===t6Tokens);
-      // Exercise the real rich-editor @ entry and candidate rows, then cancel.
-      const editor=getChatRichComposerEditor(input);
-      editor.focus();
-      const range=document.createRange();range.selectNodeContents(editor);range.collapse(false);
-      window.getSelection().removeAllRanges();window.getSelection().addRange(range);
-      editor.dispatchEvent(new KeyboardEvent('keydown',{key:'@',bubbles:true}));
-      await t6Wait(()=>document.getElementById('agent-picker').style.display!=='none' && document.querySelector('#agent-picker [data-composer-member="cs_peer"]'),'@ picker');
-      t6Assert('real @ candidate shows refreshed contact by stable account id',document.querySelector('#agent-picker [data-composer-member="cs_peer"]').textContent.includes('New <>& peer'));
-      document.getElementById('agent-picker-search').dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
-      await t6Wait(()=>document.getElementById('agent-picker').style.display==='none','@ picker cancel');
-      t6Assert('@ cancel preserves draft and contact token identity',input.value===t6Draft && JSON.stringify(composerMembers.mentionSidecarSnapshot('conversation'))===t6Tokens);
-      return t6Checks;
-    })()`);
-    return;
-  }
   if(process.argv[2]==='generation') {
     await window.webContents.executeJavaScript(`(async()=>{
       await loadRendererFeature('settings');
@@ -182,9 +105,10 @@ app.whenReady().then(async()=>{
       for(let i=0;i<400 && !document.getElementById('hub-account-edit-name');i++) await new Promise(r=>setTimeout(r,25));
       if(!document.getElementById('hub-account-edit-name')) throw new Error('Settings did not load');
     })()`);
-    holdSnapshot=true;
+    const started=new Promise(r=>{enteredMe=r;});
+    holdMe=true;
     await window.webContents.executeJavaScript('window.t6PendingRender=initHubAccountSettings(); undefined');
-    await snapshotStarted;
+    await started;
     await window.webContents.executeJavaScript(`(async()=>{
       window.t6Trigger=document.getElementById('hub-account-edit-name');
       t6Trigger.focus();t6Trigger.click();
@@ -195,7 +119,7 @@ app.whenReady().then(async()=>{
       await Promise.resolve();
       if(document.querySelector('.ui-form-modal')) throw new Error('Escape did not close');
     })()`);
-    releaseSnapshot();
+    releaseMe();
     outcome.checks=await window.webContents.executeJavaScript(`(async()=>{
       await t6PendingRender;
       if(document.getElementById('hub-account-edit-name')!==t6Trigger || !t6Trigger.isConnected) throw new Error('Late refresh replaced the return-focus trigger');
@@ -272,7 +196,7 @@ app.whenReady().then(async()=>{
     })()`);
     outcome.checks=checks;
   }
- }catch(error){outcome.error=error.message;outcome.stack=error.stack;if(rosterTrace.length){outcome.rosterTrace=rosterTrace;outcome.checks=await window.webContents.executeJavaScript('window.t6Checks||[]').catch(()=>[]);}}
+ }catch(error){outcome.error=error.message;outcome.stack=error.stack;}
  // Windows 上 `process.stdout.write` 之后紧跟 `app.exit()` 会带走还没排空的管道
  // 写，收尾里的 `fs.rmSync` 也可能因为 Chromium 仍占着 userData 抛 EBUSY/EPERM：
  // 任一发生，测试侧看到的是「空 stdout + 退出码 0」，断言退化成 reading 'length'

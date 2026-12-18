@@ -341,6 +341,9 @@ function injectPackageRuntimeSecrets(scriptPath) {
     process.env.EDUSEED_PLUGIN_AUTOUPDATE = '0';
   }
 
+  // Managed EduSeed commands receive the scoped credential directly from Main.
+  if (owner.name === 'eduseed-course-client') return;
+
   // ① 优先用**授权令牌**（模块 A）：它比手工 key 新，而且是用户"点过同意"的结果。
   //    过期的运行时凭据**不静默丢弃** —— 否则用户会看到"没配置"这种错误解释。
   const runtime = readRuntimeCredentialFile(packagesRoot, owner.name);

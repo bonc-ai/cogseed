@@ -15,6 +15,7 @@
  */
 
 import * as fs from 'node:fs';
+import { isDeepStrictEqual } from 'node:util';
 import * as path from 'node:path';
 
 import { userCloudRoot } from '../../paths';
@@ -60,7 +61,7 @@ export function parseForgetScope(raw: string): ParseForgetScopeResult {
   if (input === 'all') return { ok: true, scope: { all: true } };
 
   const provider = segments[0];
-  if (provider === 'all') return { ok: true, scope: { all: true } };
+  if (provider === 'all') return { ok: false, error: FORGET_HELP };
   if (provider !== 'feishu') {
     return { ok: false, error: `未知 provider「${provider}」（当前支持 feishu）` };
   }
@@ -99,8 +100,8 @@ export function parseForgetScope(raw: string): ParseForgetScopeResult {
     if (!dateText || !/^\d{4}-\d{2}-\d{2}$/.test(dateText)) {
       return { ok: false, error: 'since 需要日期参数，格式 YYYY-MM-DD（如 2026-07-01）' };
     }
-    const d = new Date(`${dateText}T00:00:00`);
-    if (Number.isNaN(d.getTime())) return { ok: false, error: `日期「${dateText}」非法` };
+    const d = new Date(`${dateText}T00:00:00Z`);
+    if (Number.isNaN(d.getTime()) || d.toISOString().slice(0, 10) !== dateText) return { ok: false, error: `日期「${dateText}」非法` };
     since = dateText;
     scope.since = since;
     // since 只允许出现在末尾两段（type [stableId] 之后）
@@ -154,15 +155,18 @@ export function matchCandidatesForScope(candidates: CandidateUpdate[], scope: Fo
     const refs = Array.isArray(candidate.source_memory_refs) ? candidate.source_memory_refs : [];
     if (scope.all && !scope.provider) return refs.length > 0;
     if (!scope.provider) return false;
-    if (!refs.some((ref) => ref.startsWith(`${scope.provider}:`) || ref.includes(`:${scope.provider}:`))) {
-      return false;
+    if (scope.since) {
+      const recorded = Date.parse(candidate.recorded_time || '');
+      if (!Number.isFinite(recorded) || recorded < Date.parse(`${scope.since}T00:00:00`)) return false;
     }
-    if (scope.resourceStableId && !refs.some((ref) => ref.includes(scope.resourceStableId))) return false;
-    if (scope.types) {
-      const matched = refs.some((ref) => scope.types!.some((type) => ref.includes(`:${type}:`)));
-      if (!matched) return false;
-    }
-    return true;
+    // Provider, resource type and stable id must all match the same source.
+    return refs.some(ref => {
+      if (typeof ref !== 'string') return false;
+      const resource = parseResourceKey(ref.split('/')[0]);
+      return resource?.provider === scope.provider
+        && (!scope.types || scope.types.includes(resource.type as ResourceType))
+        && (!scope.resourceStableId || resource.stableId === scope.resourceStableId);
+    });
   });
 }
 
@@ -199,14 +203,14 @@ const registryStore = new PersonalContextRegistry();
 const cursorStore = new PersonalContextCursorStore();
 
 /** 预览：只计算影响面，不落盘。确认执行必须绑定本次预览快照（草案 §4.1）。 */
-export async function previewForget(uid: string, scope: ForgetScope): Promise<ForgetPreview> {
+async function collectPreview(uid: string, scope: ForgetScope): Promise<ForgetPreview> {
   const allEntries = await registryStore.list(uid, { includeInvalid: true });
   const resources = matchRegistryEntries(allEntries, scope);
   const pending = await ontologyCandidates.listCandidates(uid);
   const candidates = matchCandidatesForScope(pending.candidate_updates, scope);
 
   const providersWithCursor = listCursorProviders(uid);
-  const cursorProviders = scope.all
+  const cursorProviders = scope.all && !scope.provider
     ? providersWithCursor
     : (scope.provider && providersWithCursor.includes(scope.provider) ? [scope.provider] : []);
 
@@ -223,6 +227,22 @@ export async function previewForget(uid: string, scope: ForgetScope): Promise<Fo
   };
 }
 
+// Local-only confirmations. A serialized or modified preview is never authority.
+const pending = new WeakMap<ForgetPreview, {
+  uid: string;
+  scope: ForgetScope;
+  snapshot: ForgetPreview;
+  expiresAt: number;
+}>();
+
+export async function previewForget(uid: string, scope: ForgetScope): Promise<ForgetPreview> {
+  const captured = structuredClone(scope);
+  const snapshot = await collectPreview(uid, captured);
+  const preview = structuredClone(snapshot);
+  pending.set(preview, { uid, scope: captured, snapshot, expiresAt: Date.now() + 600_000 });
+  return preview;
+}
+
 export interface ForgetResult {
   scopeKey: string;
   invalidatedResources: number;
@@ -232,9 +252,17 @@ export interface ForgetResult {
 
 /** 执行遗忘：注册表标记失效 + 候选驳回 + 游标重置。幂等：重复执行同 scope
  *  markInvalid/reject 均为 no-op，不会扩大影响面。 */
-export async function executeForget(uid: string, scope: ForgetScope): Promise<ForgetResult> {
-  const scopeKey = describeScope(scope);
-  const preview = await previewForget(uid, scope);
+export async function executeForget(uid: string, confirmed: ForgetPreview): Promise<ForgetResult> {
+  const saved = pending.get(confirmed);
+  if (!saved || saved.uid !== uid || Date.now() >= saved.expiresAt || !isDeepStrictEqual(confirmed, saved.snapshot)) {
+    throw new Error('Invalid or expired forget preview');
+  }
+  pending.delete(confirmed);
+  const preview = saved.snapshot;
+  const { scopeKey } = preview;
+  if (!isDeepStrictEqual(await collectPreview(uid, saved.scope), preview)) {
+    throw new Error('Forget preview changed. Preview again before confirming.');
+  }
 
   let invalidated = 0;
   for (const entry of preview.resources) {

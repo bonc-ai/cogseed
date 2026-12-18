@@ -28,6 +28,8 @@ export type ProactiveConfirmVerdict = 'approved' | 'denied' | 'timed_out' | 'no_
 
 export interface SendConfirmInfo {
   request_id: string;
+  instance_id: string;
+  expires_at: number;
   cid: string;
   instance_name: string;
   owner_label: string;
@@ -35,6 +37,9 @@ export interface SendConfirmInfo {
 }
 
 interface Pending {
+  userId: string;
+  instanceId: string;
+  expiresAt: number;
   resolve: (verdict: ProactiveConfirmVerdict) => void;
   timer: NodeJS.Timeout;
   cid: string;
@@ -71,11 +76,16 @@ function settle(requestId: string, verdict: ProactiveConfirmVerdict): void {
     pending.signal.removeEventListener('abort', pending.onAbort as EventListener);
   }
   pending.resolve(verdict);
+  if (verdict === 'aborted' || verdict === 'timed_out') {
+    _broadcast('messaging:send-confirm-closed', { request_id: requestId });
+  }
 }
 
 /** Ask the user to approve one proactive send. Never sends on its own. */
 export function requestSendConfirm(opts: {
   cid: string;
+  userId: string;
+  instanceId: string;
   instanceName: string;
   ownerLabel: string;
   text: string;
@@ -83,16 +93,18 @@ export function requestSendConfirm(opts: {
   timeoutMs?: number;
 }): Promise<ProactiveConfirmVerdict> {
   const requestId = crypto.randomBytes(8).toString('hex');
+  const timeoutMs = typeof opts.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs)
+    ? Math.max(0, opts.timeoutMs)
+    : RESPONSE_TIMEOUT_MS;
   const info: SendConfirmInfo = {
     request_id: requestId,
+    instance_id: opts.instanceId,
+    expires_at: Date.now() + timeoutMs,
     cid: opts.cid,
     instance_name: opts.instanceName,
     owner_label: opts.ownerLabel,
     text: opts.text,
   };
-  const timeoutMs = typeof opts.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs)
-    ? Math.max(0, opts.timeoutMs)
-    : RESPONSE_TIMEOUT_MS;
   return new Promise<ProactiveConfirmVerdict>((resolve) => {
     const timer = setTimeout(() => {
       log.warn('proactive send confirm timed out → declined', { requestId });
@@ -109,6 +121,9 @@ export function requestSendConfirm(opts: {
       opts.signal.addEventListener('abort', onAbort, { once: true });
     }
     _pending.set(requestId, {
+      userId: opts.userId,
+      instanceId: opts.instanceId,
+      expiresAt: info.expires_at,
       resolve,
       timer,
       cid: opts.cid,
@@ -123,8 +138,13 @@ export function requestSendConfirm(opts: {
 
 /** Renderer answer via `messaging.send_confirm_response`. Unknown ids
  * (stale dialog after timeout) return false. */
-export function respondSendConfirm(requestId: string, approved: boolean): boolean {
-  if (!_pending.has(requestId)) return false;
+export function respondSendConfirm(userId: string, requestId: string, approved: boolean): boolean {
+  const pending = _pending.get(requestId);
+  if (!pending || pending.userId !== userId) return false;
+  if (Date.now() >= pending.expiresAt) {
+    settle(requestId, 'timed_out');
+    return false;
+  }
   settle(requestId, approved ? 'approved' : 'denied');
   return true;
 }
@@ -134,5 +154,11 @@ export function cancelForCid(cid: string): void {
   for (const [id, pending] of _pending) {
     if (pending.cid !== cid) continue;
     settle(id, 'aborted');
+  }
+}
+
+export function cancelForInstance(userId: string, instanceId: string): void {
+  for (const [id, pending] of _pending) {
+    if (pending.userId === userId && pending.instanceId === instanceId) settle(id, 'aborted');
   }
 }

@@ -47,257 +47,6 @@ function invoke(channel, payload) {
   return ipcRenderer.invoke('cogseed.invoke', { channel, payload: payload || {} });
 }
 
-const EXPENSE_WORKBENCH_GESTURE_TTL_MS = 1500;
-const EXPENSE_WORKBENCH_PAGE_INSTANCE_PATTERN = /^ewpage_[A-Za-z0-9_-]{43}$/;
-const EXPENSE_WORKBENCH_OPEN_TICKET_PATTERN = /^ewopen_[A-Za-z0-9_-]{43}$/;
-const EXPENSE_WORKBENCH_CAPABILITY_PATTERN = /^ewcap_[A-Za-z0-9_-]{43}$/;
-let _expenseWorkbenchCapability = '';
-let _expenseWorkbenchPageInstance = '';
-let _expenseWorkbenchPreparedOpen = null;
-let _expenseWorkbenchGesture = null;
-let _expenseWorkbenchRequestCounter = 0;
-let _expenseWorkbenchLifecycleObserver = null;
-
-function expenseWorkbenchElementFromPath(event, predicate) {
-  const path = event && typeof event.composedPath === 'function'
-    ? event.composedPath()
-    : [event && event.target];
-  for (const node of path) {
-    if (node && typeof node.getAttribute === 'function' && predicate(node)) return node;
-  }
-  return null;
-}
-
-function captureExpenseWorkbenchGesture(event) {
-  _expenseWorkbenchGesture = null;
-  if (!event || event.isTrusted !== true || (typeof event.button === 'number' && event.button !== 0)) return;
-
-  const detailButton = expenseWorkbenchElementFromPath(event, (node) => node.id === 'agent-manage-btn');
-  if (detailButton && !detailButton.disabled && !detailButton.hidden
-      && detailButton.getAttribute('aria-hidden') !== 'true') {
-    const agentId = String(detailButton.getAttribute('data-expense-agent-id') || '');
-    if (agentId) {
-      _expenseWorkbenchGesture = { agentId, gesture: 'agent_detail', capturedAt: Date.now() };
-      return;
-    }
-  }
-
-  const useButton = expenseWorkbenchElementFromPath(
-    event,
-    (node) => typeof node.hasAttribute === 'function' && node.hasAttribute('data-agent-use'),
-  );
-  const card = useButton && typeof useButton.closest === 'function'
-    ? useButton.closest('.agent-card[data-id]')
-    : null;
-  if (useButton && card && !useButton.disabled && useButton.getAttribute('aria-disabled') !== 'true') {
-    const agentId = String(card.getAttribute('data-id') || '');
-    if (agentId) _expenseWorkbenchGesture = { agentId, gesture: 'agent_card', capturedAt: Date.now() };
-  }
-}
-
-function consumeExpenseWorkbenchGesture(agentId, gesture) {
-  const captured = _expenseWorkbenchGesture;
-  _expenseWorkbenchGesture = null;
-  if (!captured || captured.agentId !== agentId || captured.gesture !== gesture
-      || Date.now() - captured.capturedAt > EXPENSE_WORKBENCH_GESTURE_TTL_MS) {
-    throw new Error('expense workbench requires a current trusted user action');
-  }
-}
-
-function nextExpenseWorkbenchRequestNonce() {
-  _expenseWorkbenchRequestCounter += 1;
-  return `ewreq_${Date.now().toString(36)}_${_expenseWorkbenchRequestCounter.toString(36)}`;
-}
-
-function isExpenseWorkbenchSurfaceActive() {
-  if (typeof document.getElementById !== 'function') return false;
-  const panel = document.getElementById('panel-agents');
-  const detail = document.getElementById('agents-detail-view');
-  const host = document.getElementById('agent-management-surface');
-  return !!panel && !!detail && !!host
-    && panel.classList.contains('active')
-    && detail.style.display !== 'none'
-    && host.hidden === false;
-}
-
-function requireExpenseWorkbenchCapability() {
-  if (!_expenseWorkbenchCapability || !_expenseWorkbenchPageInstance
-      || !isExpenseWorkbenchSurfaceActive()) {
-    throw new Error('expense workbench management surface is not active');
-  }
-  return {
-    host_capability: _expenseWorkbenchCapability,
-    page_instance: _expenseWorkbenchPageInstance,
-  };
-}
-
-function expenseWorkbenchInvoke(channel, operationScope, payload) {
-  const capability = requireExpenseWorkbenchCapability();
-  return invoke(channel, {
-    ...(payload || {}),
-    ...capability,
-    request_nonce: nextExpenseWorkbenchRequestNonce(),
-    operation_scope: operationScope,
-  });
-}
-
-async function closeExpenseWorkbenchCapability() {
-  const capability = _expenseWorkbenchCapability;
-  const pageInstance = _expenseWorkbenchPageInstance;
-  _expenseWorkbenchCapability = '';
-  _expenseWorkbenchPageInstance = '';
-  _expenseWorkbenchPreparedOpen = null;
-  if (!capability || !pageInstance) return { ok: true, closed: true };
-  try {
-    return await invoke('expenseWorkbench.close', {
-      host_capability: capability,
-      page_instance: pageInstance,
-      request_nonce: nextExpenseWorkbenchRequestNonce(),
-      operation_scope: 'close',
-    });
-  } catch (error) {
-    throw error;
-  }
-}
-
-function bindExpenseWorkbenchLifecycle() {
-  if (_expenseWorkbenchLifecycleObserver || typeof MutationObserver !== 'function'
-      || typeof document.getElementById !== 'function') return;
-  const panel = document.getElementById('panel-agents');
-  const detail = document.getElementById('agents-detail-view');
-  const host = document.getElementById('agent-management-surface');
-  if (!panel || !detail || !host) return;
-  _expenseWorkbenchLifecycleObserver = new MutationObserver(() => {
-    if (_expenseWorkbenchCapability && !isExpenseWorkbenchSurfaceActive()) {
-      closeExpenseWorkbenchCapability().catch(() => {});
-    }
-  });
-  _expenseWorkbenchLifecycleObserver.observe(panel, { attributes: true, attributeFilter: ['class'] });
-  _expenseWorkbenchLifecycleObserver.observe(detail, { attributes: true, attributeFilter: ['style'] });
-  _expenseWorkbenchLifecycleObserver.observe(host, { attributes: true, attributeFilter: ['hidden'] });
-}
-
-const expenseWorkbench = Object.freeze({
-  prepareOpen: async (agentIdValue, gestureValue) => {
-    const agentId = String(agentIdValue || '');
-    const gesture = String(gestureValue || '');
-    if (gesture !== 'agent_card' && gesture !== 'agent_detail') {
-      throw new Error('invalid expense workbench open gesture');
-    }
-    consumeExpenseWorkbenchGesture(agentId, gesture);
-    await closeExpenseWorkbenchCapability();
-    const response = await ipcRenderer.invoke('cogseed.expenseWorkbenchHost.prepareOpen', {
-      agent_id: agentId,
-      gesture,
-    });
-    if (!response || response.ok !== true
-        || typeof response.open_ticket !== 'string'
-        || !EXPENSE_WORKBENCH_OPEN_TICKET_PATTERN.test(response.open_ticket)
-        || typeof response.page_instance !== 'string'
-        || !EXPENSE_WORKBENCH_PAGE_INSTANCE_PATTERN.test(response.page_instance)) {
-      throw new Error(response && response.error ? response.error : 'expense workbench open authorization failed');
-    }
-    _expenseWorkbenchPreparedOpen = {
-      agentId,
-      openTicket: response.open_ticket,
-      pageInstance: response.page_instance,
-    };
-    return {
-      ok: true,
-      expires_at: typeof response.expires_at === 'string' ? response.expires_at : '',
-    };
-  },
-  open: async (agentId) => {
-    const normalizedAgentId = String(agentId || '');
-    const prepared = _expenseWorkbenchPreparedOpen;
-    _expenseWorkbenchPreparedOpen = null;
-    if (!prepared || prepared.agentId !== normalizedAgentId) {
-      throw new Error('expense workbench open authorization is missing or belongs to another Agent');
-    }
-    const response = await ipcRenderer.invoke('cogseed.expenseWorkbenchHost.open', {
-      open_ticket: prepared.openTicket,
-      page_instance: prepared.pageInstance,
-    });
-    if (!response || response.ok !== true
-        || typeof response.host_capability !== 'string'
-        || !EXPENSE_WORKBENCH_CAPABILITY_PATTERN.test(response.host_capability)) {
-      throw new Error(response && response.error ? response.error : 'expense workbench could not be opened');
-    }
-    _expenseWorkbenchCapability = response.host_capability;
-    _expenseWorkbenchPageInstance = prepared.pageInstance;
-    bindExpenseWorkbenchLifecycle();
-    if (!isExpenseWorkbenchSurfaceActive()) {
-      await closeExpenseWorkbenchCapability().catch(() => {});
-      throw new Error('expense workbench page is no longer active');
-    }
-    return {
-      ok: true,
-      expires_at: typeof response.expires_at === 'string' ? response.expires_at : '',
-      management_surface: response.management_surface === 'expense_workbench'
-        ? response.management_surface
-        : 'expense_workbench',
-    };
-  },
-  status: () => expenseWorkbenchInvoke('expenseWorkbench.status', 'status', {}),
-  configure: () => expenseWorkbenchInvoke('expenseWorkbench.pickAndConfigure', 'configure', {}),
-  invoke: (operationValue, payload) => {
-    const operation = String(operationValue || '');
-    return expenseWorkbenchInvoke('expenseWorkbench.invoke', `invoke:${operation}`, {
-      operation,
-      payload: payload || {},
-    });
-  },
-  invokeExternal: (operationValue, payload) => {
-    const operation = String(operationValue || '');
-    return expenseWorkbenchInvoke('expenseWorkbench.invokeExternal', `external:${operation}`, {
-      operation,
-      payload: payload || {},
-    });
-  },
-  pickAndAddMaterials: (applicationId) => expenseWorkbenchInvoke(
-    'expenseWorkbench.pickAndAddMaterials',
-    `materials:add:${String(applicationId || '')}`,
-    { application_id: String(applicationId || '') },
-  ),
-  approveApplication: (applicationId, approvalRole, decision, expectedArtifactHash, comment) => {
-    const normalizedApplicationId = String(applicationId || '');
-    const normalizedApprovalRole = String(approvalRole || '');
-    const normalizedDecision = String(decision || '');
-    const normalizedArtifactHash = String(expectedArtifactHash || '');
-    return expenseWorkbenchInvoke(
-      'expenseWorkbench.approveApplication',
-      `approve:${normalizedApplicationId}:${normalizedApprovalRole}:${normalizedDecision}:${normalizedArtifactHash}`,
-      {
-        application_id: normalizedApplicationId,
-        approval_role: normalizedApprovalRole,
-        decision: normalizedDecision,
-        expected_artifact_hash: normalizedArtifactHash,
-        comment: String(comment || ''),
-      },
-    );
-  },
-  confirmAndSubmit: (applicationId, version, payloadHash) => expenseWorkbenchInvoke(
-    'expenseWorkbench.confirmAndSubmit',
-    `submit:${String(applicationId || '')}:${String(version)}:${String(payloadHash || '')}`,
-    {
-      application_id: String(applicationId || ''),
-      version,
-      payload_hash: String(payloadHash || ''),
-    },
-  ),
-  close: async () => {
-    try {
-      return await closeExpenseWorkbenchCapability();
-    } catch (_) {
-      return { ok: true, closed: true };
-    }
-  },
-});
-
-window.addEventListener('click', captureExpenseWorkbenchGesture, true);
-window.addEventListener('DOMContentLoaded', bindExpenseWorkbenchLifecycle, { once: true });
-if (document.readyState !== 'loading') bindExpenseWorkbenchLifecycle();
-
 /**
  * Resolve genuine DOM File objects to OS paths inside preload and immediately
  * hand them to main. Raw paths are never exposed to renderer JavaScript, and
@@ -334,7 +83,7 @@ function importLocalFiles(scope, files, opts) {
  * main snapshots it into the conversation's attachment pool so the model can
  * read files from it on demand.
  */
-function importDroppedAttachments(cid, files) {
+function importDroppedAttachments(cid, files, binding) {
   const list = Array.isArray(files) ? files : Array.from(files || []);
   const entries = [];
   for (const file of list.slice(0, 50)) {
@@ -347,6 +96,10 @@ function importDroppedAttachments(cid, files) {
     } catch (_) { /* synthetic/non-local File — nothing to import */ }
   }
   if (!entries.length) return Promise.resolve({ ok: false, error: 'no local paths' });
+  if (binding) return invoke('personal_bot.thread_draft_import', {
+    ...binding,
+    entries: entries.map(({ path, name }) => ({ sourcePath: path, name })),
+  });
   return invoke('conversations.attachments.importDropped', { cid, entries });
 }
 
@@ -374,7 +127,7 @@ const PUSH_EVENT_CHANNELS = new Set();
 // 实测 `transcript_glossary.confirmation_required` 漏登记，卡片订阅直接抛
 // "push channel not allowed"，用户永远看不到那张待确认卡片，而主进程侧工具
 // 还在等回执——表现为"模型说请看卡片，但什么都没有"。
-const PUSH_EVENT_PREFIXES = ['marketplace:', 'conversations:', 'connectors:', 'client-config:', 'delete_file.', 'contacts:', 'a2a:', 'transcript_glossary.', 'p3394.bridge.', 'execution:', 'bridge:', 'bash:', 'action-approval:', 'interactive-cli:', 'messaging:', 'personal-context:', 'hub-account:', 'local-agents:', 'updates:', 'workspace-import:', 'cognition:', 'packages:'];
+const PUSH_EVENT_PREFIXES = ['marketplace:', 'conversations:', 'connectors:', 'client-config:', 'delete_file.', 'contacts:', 'a2a:', 'transcript_glossary.', 'p3394.bridge.', 'execution:', 'bridge:', 'bash:', 'action-approval:', 'chat-interaction:', 'interactive-cli:', 'messaging:', 'hub-account:', 'local-agents:', 'updates:', 'workspace-import:', 'cognition:', 'packages:'];
 function isAllowedPushChannel(channel) {
   if (typeof channel !== 'string') return false;
   return PUSH_EVENT_CHANNELS.has(channel) || PUSH_EVENT_PREFIXES.some((p) => channel.startsWith(p));
@@ -484,7 +237,6 @@ const cogseedApi = {
   getLocales: () => invoke('config.getLocales'),
   recycleBin,
   quality,
-  expenseWorkbench,
   invoke,
   stream,
   onPushEvent,
@@ -645,15 +397,40 @@ if (_isPackagedSttSmoke) {
 // A successful ping proves the preload bridge and main IPC handler both ran;
 // DOMContentLoaded proves the packaged renderer was read and initialized.
 if (process.argv.includes('--cogseed-packaged-launch-smoke')) {
-  runAfterDomReady(() => {
-    ipcRenderer.invoke('cogseed.ping')
-      .then((ping) => ipcRenderer.invoke('cogseed.packagedLaunchSmokeReady', {
+  const waitForReactScreen = () => new Promise((resolve) => {
+    const finish = (screen) => {
+      observer.disconnect();
+      clearTimeout(timer);
+      resolve(screen);
+    };
+    const check = () => {
+      const state = document.querySelector('[data-assistant-directory-state]')?.getAttribute('data-assistant-directory-state');
+      if (state === 'ready') finish('assistant-directory');
+      if (state === 'error') finish(null);
+      if (document.querySelector('[data-bot-login="welcome"] #bot-legal-consent')
+        && document.querySelector('[data-bot-login-action="continue"]:disabled')) finish('local-onboarding');
+    };
+    const observer = new MutationObserver(check);
+    const timer = setTimeout(() => finish(null), 20_000);
+    observer.observe(document.body, {
+      childList: true, subtree: true, attributes: true, attributeFilter: ['data-assistant-directory-state', 'data-bot-login'],
+    });
+    check();
+  });
+  runAfterDomReady(async () => {
+    try {
+      const ping = await ipcRenderer.invoke('cogseed.ping');
+      const screen = await waitForReactScreen();
+      const localRead = screen === 'local-onboarding' ? await cogseedApi.invoke('spaces.list') : null;
+      await ipcRenderer.invoke('cogseed.packagedLaunchSmokeReady', {
         preloadLoaded: true,
         ping: ping && ping.pong,
         rendererReadyState: document.readyState,
-      }))
-      .catch((error) => {
-        console.error('[packaged-launch-smoke] preload/renderer readiness failed', error);
+        assistantDirectoryReady: screen === 'assistant-directory',
+        localOnboardingVerified: localRead?.ok === true && Array.isArray(localRead.spaces),
       });
+    } catch (error) {
+      console.error('[packaged-launch-smoke] preload/renderer readiness failed', error);
+    }
   });
 }

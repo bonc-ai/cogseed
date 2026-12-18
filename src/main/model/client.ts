@@ -90,11 +90,12 @@ export interface ChatAttachmentMetadata {
  * 渲染层不再有独立教学卡。 */
 export interface CognitionSaveReceipt {
   target: 'asset' | 'candidate' | 'ontology';
-    moduleId?: string;
-    version?: number;
+  moduleId?: string;
+  version?: number;
   id: string;
   summary: string;
   outcome: 'created' | 'already-confirmed' | 'pending-review' | 'merged' | 'fused-update-pending' | 'taught-pending-review' | 'ontology-saved' | 'ontology-pending';
+  mdRollback?: { ontologyId: string; targetVersion: number; appliedVersion: number };
 }
 
 export interface ChatResolvedRuntime {
@@ -129,7 +130,30 @@ export interface ChatExecutionLifecycle {
   }): void | Promise<unknown>;
 }
 
+/** Raw SDK post-policy projection, before its generator can commit results. */
+export interface CanonicalToolResultReceipt {
+  invocation: Readonly<Required<import('#core-agent').ToolInvocationIdentity>>;
+  result: import('#core-agent').RetainedToolResult['result'];
+}
+
 export interface ChatOptions {
+  /** Host-only retained source fence at each actual model dispatch. */
+  beforeModelDispatch?: () => void;
+  /** Generic HOST-authorized live operation deadline; never inferred from raw tool/model data. */
+  toolProgressLease?: (callId:string,data:unknown)=>number|null;
+  /** Optional generic whole-cluster policy proof; feature host owns durable storage. */
+  completionPolicy?: import('./core-agent/completion-policy').CompletionPolicyCallbacks;
+  /** Feature-host prevalidation, uncached INITIAL load under the existing sessionLock. */
+  requiredActiveTurnId?: number;
+  /** Revalidate feature-owned evidence under the existing sessionLock, before any default load. */
+  validateRetainedToolResults?: () => Promise<void>;
+  /** Strict initial-load HOST proof, awaited after constructor initialization.
+   * Return a synchronous fence; it runs immediately before persistent construction. */
+  authorizeInitialLoad?: () => Promise<() => void>;
+  retainedToolResults?: readonly import('#core-agent').RetainedToolResult[];
+  /** Awaited durability barrier. Failure terminates this stream before SDK commitment. */
+  onCanonicalToolResult?: (receipt: CanonicalToolResultReceipt) => Promise<void>;
+
   userId: string;
   message: string;
   sessionId?: string;
@@ -228,9 +252,9 @@ export interface ChatOptions {
    * Currently used by group_chat commander to surface `plan_set` and
    * agent-management tools alongside the builtin set. */
   extraTools?: AgentTool[];
-  /** Agent id bound to the conversation. Used to scope metacognition
-   * (COMPETENCE.md / LEARNING_STRATEGIES.md) to the specific agent.
-   * Empty/undefined = default scope ("_default"). */
+  /** Host hint; SDK runner must revalidate the actual bound gmember root. */
+  rootCognition?: { runId: string; turnId: string };
+  /** Agent id bound to the conversation for agent-specific memory and skills. */
   agentId?: string;
   /** Conversation id. Propagated into the file-tools factory so
    *  read_file / search_files / grep_files scope to this conv's attachment
@@ -335,6 +359,10 @@ export interface ChatOptions {
    *  any skill root, or a successful bash path invocation. Bus
    *  buffers one `skill_invoked` signal per (system, skill_id) at turn-end. */
   onSkillInvoked?: (skill_id: string, system: SkillSystem, trigger: SkillInvokeTrigger, evidence?: SkillBodyReadEvidence) => void;
+  /** Non-blocking host hook invoked immediately before a permitted tool runs. */
+  onBeforeToolExecute?: (call: { name: string; input: Record<string, unknown> }) => Promise<void> | void;
+  /** Optional cognition harness tool observation listener. */
+  onCognitionToolObservation?: (obs: import('../features/cognition/harness/tool-wrapper').CognitionToolObservation) => void;
   /** Prompt-cache TTL policy. Undefined lets pi-ai pick its default
    * (`"short"` = Anthropic 5m / OpenAI in-memory). `"long"` opts into
    * extended retention (Anthropic 1h with 2x write premium / OpenAI 24h).

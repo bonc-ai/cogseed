@@ -7,8 +7,11 @@
  * inbound pipeline and are matched by session id (see tryResolveReply).
  */
 
+import { isDeepStrictEqual } from 'node:util';
+import { logErrorRef } from '../../util/log-redact';
 import { createLogger } from '../../logger';
-import { P3394HttpChannel } from './http-channel';
+import { P3394HttpChannel, type P3394HttpDialConfig } from './http-channel';
+import { publicServiceAgentId, isPublicServiceAgentId, serviceDigest, type ServicePeerPin } from './service-identity';
 import { P3394A2AChannel } from './a2a-channel';
 import { P3394ModelRuntimeAdapter } from './model-runtime-adapter';
 import type { P3394ChannelAdapter } from './channel-adapter';
@@ -17,9 +20,25 @@ import {
   outboxBackgroundResultDelivered,
   outboxBackgroundResultStatus,
   outboxListForReplay,
+  outboxListRecords,
+  outboxFindHostExecution,
+  outboxFindBackgroundOrigin,
+  outboxMarkUncertain,
+  outboxMarkCancelled,
+  validateHostExecutionBinding,
+  validateDelegationDeliveryBinding,
+  validateServiceExecutionBinding,
+  type P3394ServiceExecutionBinding,
+  type P3394DelegationDeliveryBinding,
+  type P3394HostExecutionBinding,
+  type P3394ReplyConversation,
   outboxMarkBackgroundResultDelivered,
   outboxMarkBackgroundResultIsolated,
   outboxMarkCompleted,
+  outboxRecordForegroundTerminal,
+  foregroundReplyMatches,
+  serviceReplyMatches,
+  outboxRecordServiceTerminal,
   outboxMarkFailed,
   outboxMarkIsolated,
   outboxMarkSent,
@@ -30,7 +49,9 @@ import {
   outboxReplayDecision,
 } from './outbound-outbox';
 import {
+  backgroundExecutionIsUnknown,
   P3394_BACKGROUND_JOB_DEADLINE_MS,
+  backgroundJobId,
   parseBackgroundAccepted,
   parseBackgroundFinished,
   type P3394BackgroundAccepted,
@@ -38,6 +59,9 @@ import {
 } from './background-jobs';
 import {
   backgroundTimeoutResult,
+  backgroundOutboundWire,
+  loadBackgroundJobs,
+  type P3394BackgroundOutboundWire,
   getBackgroundJob,
   listUndeliveredBackgroundJobs,
   patchBackgroundJob,
@@ -66,6 +90,19 @@ export interface P3394BackgroundResultInput {
   envelope?: P3394Envelope;
 }
 
+/** This is a LOCAL consumer receipt, not remote/model-declared proof.
+ * B2 must return it only after original settlement and recoverable continuation.
+ * B1 checks its exact identity; it does not implement that lifecycle. */
+export interface P3394OwnedBackgroundDeliveryReceipt {
+  status: 'delivered';
+  job_id: string;
+  hostBinding: P3394HostExecutionBinding;
+  outboundWire: P3394BackgroundOutboundWire;
+  result: P3394BackgroundFinished;
+  resultWire: { message_id: string; idempotency_key: string };
+}
+export type P3394OwnedBackgroundConsumer = (userId: string, input: P3394BackgroundResultInput) => Promise<P3394OwnedBackgroundDeliveryReceipt>;
+
 export interface P3394OutboundStreamEvent {
   text: string;
   /** 'delta' → 正文增量（可见气泡）；'progress' → process rail 过程日志（工具调用等）。 */
@@ -90,6 +127,17 @@ interface PendingReply {
   outboundEnvelope: P3394Envelope;
   onStream?: (event: P3394OutboundStreamEvent) => void;
   lastStreamSequence?: number;
+  hostBinding?: P3394HostExecutionBinding;
+  replyConversation?: P3394ReplyConversation;
+  terminalBackground?: P3394OutboundWaitOptions['terminalBackground'];
+  serviceDelivery?: boolean;
+  serviceBinding?: P3394ServiceExecutionBinding;
+  accepted?: Promise<void>;
+  ownerUid?: string;
+  accountGuard?:()=>void;
+  wireAttempted?: () => boolean;
+  cleanup?: () => void;
+  expire?: () => void;
 }
 
 export interface P3394OutboundHubDeps {
@@ -100,6 +148,8 @@ export interface P3394OutboundHubDeps {
   /** Active uid. Background jobs are user-scoped machine-private state; without
    *  it the hub can still resolve phase 1 but cannot persist/replay the job. */
   userId?: () => string;
+  /** Owning app supplies its actual current-account generation fence. */
+  captureAccountGuard?: (uid:string)=>()=>void;
   /** Independent ceiling for a promoted job (default 60 min). */
   backgroundJobDeadlineMs?: number;
   /** Delivery attempts before a phase-2 result is isolated (default 3). */
@@ -107,6 +157,12 @@ export interface P3394OutboundHubDeps {
   /** Sink for a phase-2 result into the originating conversation. Returns
    *  `discarded` when that conversation no longer exists (drop, no retry). */
   deliverBackgroundResult?: (input: P3394BackgroundResultInput) => Promise<'delivered' | 'discarded'> | 'delivered' | 'discarded';
+  /** Optional authoritative original-execution consumer; no legacy fallback. */
+  deliverOwnedBackgroundResult?: P3394OwnedBackgroundConsumer;
+  /** Native local deadline diagnosis, not execution-completion authority. */
+  retainBackgroundUncertainty?: (uid:string,job:P3394BackgroundJobRecord)=>Promise<void>;
+  /** Activated HOST rechecks business permission even for transport replay. */
+  revalidateDeliveredBackground?: boolean;
   now?: () => number;
   /** Retry backoff for a failed conversation delivery (test seam). */
   backgroundRetryDelayMs?: (attempt: number) => number;
@@ -116,10 +172,64 @@ export interface P3394OutboundHubDeps {
   conversationIdFor?: (sessionId: string) => string | undefined;
 }
 
+export interface P3394DelegationDeliveryOptions {
+  delegationBinding: P3394DelegationDeliveryBinding;
+  /** Host-only synchronous fence, never accepted from envelope fields. */
+  authorize: () => void;
+}
+
+/** Native-only per-call signer. No model/wire/Renderer object can supply functions. */
+export interface P3394ServiceDeliveryOptions {
+  uid: string;
+  pin: ServicePeerPin;
+  serviceBinding: P3394ServiceExecutionBinding;
+  dial: P3394HttpDialConfig;
+  authorize(): Promise<void>;
+}
+
+export interface P3394OutboundWaitOptions {
+  serviceDelivery?: P3394ServiceDeliveryOptions;
+  /** Host acknowledgement at the actual wire attempt, after all admission. */
+  onDispatched?: () => void;
+  /** LOCAL original policy-backed caller only; phase one is progress. */
+  terminalBackground?: (accepted: P3394BackgroundAccepted, text: string) => Promise<void>;
+  authorizeBeforeSend?: () => Promise<()=>void>;
+  /** Original-execution Stop authority; it may outlive active task lifecycle. */
+  authorizeCancellation?: () => Promise<()=>void>;
+  signal?: AbortSignal;
+  hostBinding?: P3394HostExecutionBinding;
+  replyConversation?: P3394ReplyConversation;
+}
+
+type DeliveryPhase = 'pre_send' | 'uncertain';
+function deliveryError(message: string, deliveryPhase: DeliveryPhase, extra: Record<string, unknown> = {}): Error {
+  return Object.assign(new Error(message), { deliveryPhase }, extra);
+}
+
+function cancelEnvelopeFor(original: P3394Envelope): P3394Envelope {
+  const { reply_to: _replyTo, ...base } = original;
+  return { ...base, message_id: `${original.message_id}:cancel`, idempotency_key: `${original.idempotency_key}:cancel`,
+    kind: 'control', performative: 'cancel',
+    payload: { parts: [{ type: 'control', data: { task_id: original.task_id, message_id: original.message_id } }] } };
+}
+
+function replyOwns(envelope: P3394Envelope, original: P3394Envelope, peer: string): boolean {
+  return envelope.sender.agent_id === peer && envelope.session_id === original.session_id
+    && envelope.task_id === original.task_id
+    && envelope.recipients.some(recipient => recipient.agent_id === original.sender.agent_id);
+}
+
+/** Exclusive rebind admission, transferable to the first outbound waiter. */
+export interface P3394PeerWorkspaceChange {
+  release(): void;
+  sendAndWait(envelope: P3394Envelope, onStream?: (event: P3394OutboundStreamEvent) => void, options?: P3394OutboundWaitOptions): Promise<P3394OutboundReply>;
+}
+
 export class P3394OutboundHub {
   private readonly listPeers: () => P3394PeerRecord[];
   private readonly replyTimeoutMs: number;
   private readonly userId?: () => string;
+  private readonly captureAccountGuard?: P3394OutboundHubDeps['captureAccountGuard'];
   private readonly deliverBackgroundResultToConversation?: P3394OutboundHubDeps['deliverBackgroundResult'];
   private readonly backgroundJobDeadlineMs: number;
   private readonly isolateAfterAttempts: number;
@@ -128,8 +238,13 @@ export class P3394OutboundHub {
   private readonly conversationIdFor?: (sessionId: string) => string | undefined;
   private readonly channels = new Map<string, { signature: string; channel: P3394ChannelAdapter }>();
   private readonly pending = new Map<string, PendingReply>();
+  private readonly workspaceChanges = new Set<string>();
   private readonly backgroundTimers = new Map<string, NodeJS.Timeout>();
   private readonly backgroundRetryTimers = new Map<string, NodeJS.Timeout>();
+  private ownedBackgroundConsumer?: P3394OwnedBackgroundConsumer;
+  private readonly revalidateDeliveredBackground: boolean;
+  private readonly retainBackgroundUncertainty?:P3394OutboundHubDeps['retainBackgroundUncertainty'];
+  private readonly ownedBackgroundDeliveries = new Map<string, Promise<void>>();
   private readonly backgroundDeliveries = new Map<string, Promise<void>>();
 
   constructor(deps: P3394OutboundHubDeps) {
@@ -139,23 +254,21 @@ export class P3394OutboundHub {
     // inside this window instead of racing the hub into a timeout.
     this.replyTimeoutMs = deps.replyTimeoutMs ?? 12 * 60 * 1000;
     this.userId = deps.userId;
+    this.captureAccountGuard=deps.captureAccountGuard;
     this.deliverBackgroundResultToConversation = deps.deliverBackgroundResult;
     this.backgroundJobDeadlineMs = deps.backgroundJobDeadlineMs ?? P3394_BACKGROUND_JOB_DEADLINE_MS;
     this.isolateAfterAttempts = Math.max(1, Math.floor(deps.isolateAfterAttempts ?? 3));
     this.now = deps.now ?? (() => Date.now());
     this.backgroundRetryDelayMs = deps.backgroundRetryDelayMs ?? ((attempt) => Math.min(30_000, 1000 * Math.max(1, attempt)));
     this.conversationIdFor = deps.conversationIdFor;
+    this.ownedBackgroundConsumer = deps.deliverOwnedBackgroundResult;
+    this.revalidateDeliveredBackground = deps.revalidateDeliveredBackground === true;
+    this.retainBackgroundUncertainty=deps.retainBackgroundUncertainty;
   }
 
   private refreshReplyTimeout(sessionId: string, waiter: PendingReply): void {
     clearTimeout(waiter.timer);
-    waiter.timer = setTimeout(() => {
-      if (this.pending.get(sessionId) !== waiter) return;
-      this.pending.delete(sessionId);
-      // sent but no longer producing activity: keep it replayable rather than
-      // marking a potentially still-running peer execution as delivery-failed.
-      waiter.reject(new Error('p3394_reply_timeout'));
-    }, this.replyTimeoutMs);
+    waiter.timer = setTimeout(() => waiter.expire?.(), this.replyTimeoutMs);
   }
 
   /** Builds the right outbound binding for a peer (guide §12 reduced-profile
@@ -204,57 +317,258 @@ export class P3394OutboundHub {
     return channel;
   }
 
+  /** Service signers belong to ONE call. Never cache them by target peer. */
+  private serviceChannelFor(peer: P3394PeerRecord, envelope: P3394Envelope, input?: P3394ServiceDeliveryOptions, onDispatched?: () => void) {
+    const declared = !!peer.service_pin_id || isPublicServiceAgentId(peer.identity.agent_id)
+      || isPublicServiceAgentId(envelope.sender.agent_id) || envelope.recipients.some(r => isPublicServiceAgentId(r.agent_id));
+    if (!declared && !input) return null;
+    if (!input || !input.uid || typeof input.authorize !== 'function' || !input.dial?.signServiceEnvelope)
+      throw deliveryError('p3394_service_host_admission_required', 'pre_send');
+    if (!validateServiceExecutionBinding(input.serviceBinding) || input.serviceBinding.uid !== input.uid) throw deliveryError('p3394_service_native_binding_required', 'pre_send');
+    const binding = structuredClone(input.serviceBinding);
+    const pin = structuredClone(input.pin);
+    const digest = serviceDigest(envelope);
+    const account = this.captureAccountGuard?.(input.uid);
+    const signer = input.dial.signServiceEnvelope;
+    const check = () => {
+      account?.();
+      const current = this.listPeers().find(row => row.identity.agent_id === peer.identity.agent_id && !row.disabled);
+      if (!isDeepStrictEqual(input.serviceBinding, binding) || this.userId?.() !== input.uid || !current || current.service_pin_id !== pin.id
+        || current.identity.agent_id !== publicServiceAgentId(pin) || !current.endpoints?.includes(pin.endpoint)
+        || !isDeepStrictEqual(input.pin, pin) || !isDeepStrictEqual(input.dial.expected_service_identity, pin)
+        || input.dial.expected_identity !== pin.applicationId || input.dial.endpoints.length !== 1 || input.dial.endpoints[0] !== pin.endpoint
+        || input.dial.tls?.rejectUnauthorized === false || !input.dial.bearerToken
+        || !isPublicServiceAgentId(envelope.sender.agent_id) || envelope.recipients.length !== 1
+        || envelope.recipients[0].agent_id !== peer.identity.agent_id || serviceDigest(envelope) !== digest)
+        throw deliveryError('p3394_service_binding_changed', 'pre_send');
+    };
+    const authorize = async () => { check(); await input.authorize(); check(); };
+    check();
+    const channel = new P3394HttpChannel('cogseed-service-outbound', { ...(onDispatched ? { onDispatched } : {}), dial: {
+      ...input.dial, endpoints: [pin.endpoint], expected_service_identity: pin,
+      signServiceEnvelope: async (wire, endpoint) => {
+        await authorize();
+        if (endpoint !== pin.endpoint || serviceDigest(wire) !== digest) throw new Error('p3394_service_wire_changed');
+        const proof = await signer(wire, endpoint);
+        await authorize();
+        if (proof.envelopeDigest !== digest || proof.audience !== endpoint
+          || publicServiceAgentId(proof.identity) !== envelope.sender.agent_id
+          || publicServiceAgentId(proof.target) !== publicServiceAgentId(pin)) throw new Error('p3394_service_proof_changed');
+        return proof;
+      },
+    } });
+    const negotiate = async () => {
+      const result = await channel.negotiate();
+      if (result.ok === false) throw deliveryError(result.error.message, 'pre_send', { recoveryAllowed: false });
+      if (result.peer_agent_id !== pin.applicationId) throw deliveryError('p3394_service_application_changed', 'pre_send');
+      await authorize();
+    };
+    const submitted = (deliveryOnly: boolean): boolean => {
+      check();
+      const prior = outboxListRecords().find(row => row.message_id === envelope.message_id);
+      if (!prior) return false;
+      if (prior.peer !== peer.identity.agent_id || !isDeepStrictEqual(prior.envelope, envelope) || !isDeepStrictEqual(prior.serviceBinding,binding))
+        throw deliveryError('p3394_service_wire_conflict', 'pre_send', { recoveryAllowed: false });
+      if (deliveryOnly && prior.status === 'completed') return true;
+      if (prior.status !== 'failed') throw deliveryError('p3394_service_execution_uncertain', 'uncertain', { recoveryAllowed: false });
+      return false; // Only a known pre-wire failure permits the exact original wire.
+    };
+    return { channel, authorize, negotiate, submitted };
+  }
+
+  /** Legacy dial deliberately tolerates failed HTTP negotiation. Bound host
+   * executions must inspect the existing negotiation result BEFORE wire send. */
+  private async dialBoundChannel(channel: P3394ChannelAdapter, agentId: string): Promise<void> {
+    if (!(channel instanceof P3394HttpChannel)) { await channel.dial(agentId); return; }
+    const result = await channel.negotiate();
+    if (result.ok === false) {
+      throw deliveryError(result.error.message, 'pre_send', { recoveryAllowed:
+        !['p3394_identity_mismatch', 'identity_changed_across_endpoints'].includes(result.error.message) });
+    }
+    if (result.peer_agent_id !== agentId) throw deliveryError('p3394_host_binding_peer', 'pre_send', { recoveryAllowed: false });
+  }
+
   /** Sends an envelope to a registered peer and waits for its reply.
    *  Transactional outbox（指南 §12）：信封先落盘（submitted），送达后 sent，
    *  收到回复 completed，投递失败 failed——重启后 submitted/sent 可重放。 */
+  /** Validated local lookup seam for Stop/settlement after restart (F3b).
+   * Caller authorization remains local; remote ids are correlation only. */
+  findHostExecution(binding: P3394HostExecutionBinding) {
+    if (!validateHostExecutionBinding(binding) || !this.userId || this.userId() !== binding.uid) {
+      throw deliveryError('p3394_host_binding_account', 'pre_send');
+    }
+    return outboxFindHostExecution(binding);
+  }
+
   async sendAndWait(
     agentId: string,
     envelope: P3394Envelope,
     onStream?: (event: P3394OutboundStreamEvent) => void,
+    options: P3394OutboundWaitOptions = {},
   ): Promise<P3394OutboundReply> {
-    const peer = this.listPeers().find((candidate) => candidate.identity.agent_id === agentId && !candidate.disabled);
-    if (!peer) throw new Error('p3394_peer_not_registered');
-    if (this.pending.has(envelope.session_id)) {
-      throw new Error('p3394_session_conflict');
-    }
-    outboxRecordSubmitted(envelope, agentId);
-    const channel = this.channelFor(peer);
-    const reply = new Promise<P3394OutboundReply>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.pending.delete(envelope.session_id);
-        // sent 但未收到回复：保持 sent（可重放），不标 failed。
-        reject(new Error('p3394_reply_timeout'));
-      }, this.replyTimeoutMs);
-      this.pending.set(envelope.session_id, {
-        resolve,
-        reject,
-        timer,
-        outboundMessageId: envelope.message_id,
-        agentId,
-        outboundEnvelope: envelope,
-        ...(onStream ? { onStream } : {}),
-      });
-    });
-    try {
-      await channel.dial(agentId);
-      await new P3394OutboundClient(channel).send(envelope);
-      // A fast phase-1 ack can settle the waiter before the send receipt is
-      // observed. Do not re-open the outbox record with a later `sent` event:
-      // that would put an already-acknowledged request back in the replay set.
-      if (this.pending.has(envelope.session_id)) outboxMarkSent(envelope.message_id);
-      else outboxMarkCompleted(envelope.message_id);
-    } catch (error) {
-      // Delivery failed: drop the waiter so it cannot leak past this call.
-      const waiter = this.pending.get(envelope.session_id);
-      if (waiter) {
-        clearTimeout(waiter.timer);
-        this.pending.delete(envelope.session_id);
+    const { signal, hostBinding, replyConversation } = options;
+    if (hostBinding && options.serviceDelivery && hostBinding.uid !== options.serviceDelivery.uid) throw deliveryError('p3394_service_binding_changed', 'pre_send');
+    const ownerUid = hostBinding?.uid ?? replyConversation?.uid ?? options.serviceDelivery?.uid;
+    if (replyConversation && this.userId?.() !== replyConversation.uid) throw deliveryError('p3394_host_binding_account', 'pre_send');
+    const accountGuard=ownerUid?this.captureAccountGuard?.(ownerUid):undefined;
+    accountGuard?.();
+    if (signal?.aborted) throw deliveryError('p3394_aborted', 'pre_send', { aborted: true });
+    if (this.workspaceChanges.has(agentId)) throw deliveryError('p3394_gateway_workspace_busy', 'pre_send');
+    const peer = this.listPeers().find(candidate => candidate.identity.agent_id === agentId && !candidate.disabled);
+    if (!peer) throw deliveryError('p3394_peer_not_registered', 'pre_send');
+    if (this.pending.has(envelope.session_id)) throw deliveryError('p3394_session_conflict', 'pre_send');
+    if (hostBinding !== undefined) {
+      const existing = this.findHostExecution(hostBinding);
+      if (envelope.recipients.length !== 1 || envelope.recipients[0].agent_id !== agentId || !envelope.task_id
+        || (existing && existing.peer !== agentId)) throw deliveryError('p3394_host_binding_peer', 'pre_send');
+      if (existing) {
+        // Only a durable known-pre-send failure permits another send. A submitted
+        // snapshot may have lost its Stop receipt; require reconciliation.
+        if (existing.status !== 'failed') throw deliveryError('p3394_execution_uncertain', 'uncertain');
+        envelope = existing.envelope; // One immutable wire envelope across known pre-send attempts.
       }
-      outboxMarkFailed(envelope.message_id, error instanceof Error ? error.message : String(error));
-      throw error;
     }
-    log.info('P3394 outbound send', { peer: agentId, session_id: envelope.session_id, message_id: envelope.message_id });
-    return reply;
+    const service = this.serviceChannelFor(peer, envelope, options.serviceDelivery, options.onDispatched);
+    if (service) {
+      try { await service.authorize(); }
+      catch (error) { await service.channel.close(); throw error; }
+      if (this.pending.has(envelope.session_id)) { await service.channel.close(); throw deliveryError('p3394_session_conflict', 'pre_send'); }
+    }
+    const channel = service?.channel ?? this.channelFor(peer);
+    try { service?.submitted(false); outboxRecordSubmitted(envelope, agentId, hostBinding, undefined, undefined, options.serviceDelivery?.serviceBinding, replyConversation); }
+    catch (error) { if (service) await service.channel.close(); throw error; }
+    let wireAttempted = false;
+    let sendReceipt: Promise<unknown> = Promise.resolve();
+    let waiter!: PendingReply;
+    const reply = new Promise<P3394OutboundReply>((resolve, reject) => {
+      const cleanup = () => {
+        clearTimeout(waiter.timer);
+        signal?.removeEventListener('abort', abort);
+        if (this.pending.get(envelope.session_id) === waiter) this.pending.delete(envelope.session_id);
+      };
+      const abort = () => {
+        if (this.pending.get(envelope.session_id) !== waiter) return;
+        cleanup();
+        if (!wireAttempted) {
+          try { outboxMarkCancelled(envelope.message_id, true); }
+          catch {
+            // The submitted binding remains non-resendable after reload. We
+            // know no wire send occurred, but cannot claim a durable Stop.
+            reject(deliveryError('p3394_cancel_persistence_failed', 'pre_send', { aborted: true }));
+            return;
+          }
+          reject(deliveryError('p3394_aborted', 'pre_send', { aborted: true }));
+          return;
+        }
+        // Stop locally first. Cancellation is a separate control exchange, not
+        // a successful original result. Wait for admission receipt/failure so
+        // the control cannot overtake the original POST at the gateway.
+        let stopDurable = true;
+        try { outboxMarkCancelled(envelope.message_id); } catch { stopDurable = false; }
+        void sendReceipt.catch(() => {}).then(async () => {
+          try {
+            const cancelCurrent = await options.authorizeCancellation?.();
+            const authorizeCancel = () => { accountGuard?.(); cancelCurrent?.(); };
+            authorizeCancel();
+            if ((hostBinding || replyConversation) && this.userId?.() !== ownerUid) throw new Error('p3394_host_binding_account');
+            await this.sendOnceWithOwner(agentId, cancelEnvelopeFor(envelope), envelope.message_id,
+              { peer: agentId, envelope, ...(hostBinding ? { hostBinding } : {}), ownerUid: waiter.ownerUid, authorize: authorizeCancel, reauthorize: async () => {
+                const fresh = await options.authorizeCancellation?.();
+                return () => { accountGuard?.(); fresh?.(); };
+              } });
+            reject(deliveryError(stopDurable ? 'p3394_aborted' : 'p3394_cancel_persistence_failed', 'uncertain', { aborted: true, cancelDelivery: 'delivered' }));
+          } catch {
+            reject(deliveryError('p3394_cancel_delivery_failed', 'uncertain', { aborted: true, cancelDelivery: 'failed' }));
+          }
+        });
+      };
+      waiter = { resolve, reject, timer: undefined as unknown as NodeJS.Timeout, outboundMessageId: envelope.message_id,
+        agentId, outboundEnvelope: envelope, hostBinding, replyConversation, ...(service ? {serviceDelivery:true,serviceBinding:options.serviceDelivery!.serviceBinding} : {}), terminalBackground:options.terminalBackground, ownerUid: ownerUid ?? this.userId?.(), accountGuard,onStream, cleanup, wireAttempted: () => wireAttempted,
+        expire: () => {
+          if (this.pending.get(envelope.session_id) !== waiter) return;
+          cleanup();
+          try { if ((hostBinding || replyConversation || service) && wireAttempted) outboxMarkUncertain(envelope.message_id); } catch { /* bound record remains excluded from replay */ }
+          reject(deliveryError((hostBinding || replyConversation || service) && wireAttempted ? 'p3394_execution_uncertain' : 'p3394_reply_timeout',
+            wireAttempted ? 'uncertain' : 'pre_send'));
+        } };
+      this.pending.set(envelope.session_id, waiter);
+      this.refreshReplyTimeout(envelope.session_id, waiter);
+      signal?.addEventListener('abort', abort, { once: true });
+    });
+    // Return the waiter immediately, including while manifest negotiation is
+    // pending. The shared channel belongs to other turns; never close it on Stop.
+    void (async () => {
+      try {
+        if (service) await service.negotiate();
+        else if (hostBinding) await this.dialBoundChannel(channel, agentId);
+        else await channel.dial(agentId);
+        accountGuard?.();
+        if ((hostBinding || replyConversation) && this.userId?.() !== ownerUid) {
+          throw deliveryError('p3394_host_binding_account', 'pre_send', { recoveryAllowed: false });
+        }
+        if (signal?.aborted || this.pending.get(envelope.session_id) !== waiter) return;
+        const beforeSend=await options.authorizeBeforeSend?.();
+        if (service) await service.authorize();
+        accountGuard?.();beforeSend?.();
+        // Authorization may outlive Stop/expiry and a replacement on this same
+        // session. Only the original still-live waiter may write or attempt wire.
+        if (signal?.aborted || this.pending.get(envelope.session_id) !== waiter) return;
+        if (hostBinding || replyConversation || service) outboxMarkUncertain(envelope.message_id); // persist BEFORE wire attempt
+        wireAttempted = true;
+        if (!service) options.onDispatched?.();
+        sendReceipt = new P3394OutboundClient(channel).send(envelope);
+        await sendReceipt;
+        // A fast reply or Stop already owns its terminal status. Never reopen it.
+        if (this.pending.get(envelope.session_id) === waiter && !waiter.accepted) outboxMarkSent(envelope.message_id);
+      } catch (error) {
+        if (this.pending.get(envelope.session_id) !== waiter) return;
+        waiter.cleanup?.();
+        const message = error instanceof Error ? error.message : String(error);
+        let report = message;
+        let recoveryAllowed = !wireAttempted && (error as { recoveryAllowed?: boolean }).recoveryAllowed !== false;
+        try {
+          if ((!hostBinding && !replyConversation && !service) || !wireAttempted) outboxMarkFailed(envelope.message_id, message);
+        } catch (storageError) {
+          // The write-ahead failure must reject the owned waiter even when the
+          // failure receipt itself cannot be written. No wire attempt occurred.
+          report = storageError instanceof Error ? storageError.message : String(storageError);
+          recoveryAllowed = false;
+        }
+        waiter.reject(deliveryError((hostBinding || replyConversation || service) && wireAttempted ? 'p3394_execution_uncertain' : report,
+          wireAttempted ? 'uncertain' : 'pre_send', { recoveryAllowed }));
+      }
+    })();
+    return service ? reply.finally(() => service.channel.close()) : reply;
+  }
+
+  /** Same hub/channel/outbox control path, usable by F3b with a trusted binding.
+   * Delivery receipt confirms transport only; it does NOT prove remote kill. */
+  async cancelHostExecution(binding: P3394HostExecutionBinding): Promise<void> {
+    const record = this.findHostExecution(binding);
+    if (!record || !record.envelope.task_id || record.envelope.recipients.length !== 1
+      || record.envelope.recipients[0].agent_id !== record.peer) throw new Error('p3394_host_binding_missing');
+    if (record.status === 'submitted' || record.status === 'failed' || record.status === 'completed' || record.error === 'p3394_aborted_before_send') {
+      throw new Error('p3394_host_binding_not_cancellable');
+    }
+    outboxMarkCancelled(record.message_id);
+    await this.sendOnce(record.peer, cancelEnvelopeFor(record.envelope), record.message_id);
+  }
+
+  /** Exact LOCAL background association, including phase1's completed outbox
+   * marker. User Stop owns this call; delivery does not verify remote kill. */
+  async cancelPersistedBackground(binding:P3394HostExecutionBinding,jobId:string,authorize:()=>void):Promise<void> {
+    const account=this.captureAccountGuard?.(binding.uid);account?.();authorize();
+    const job=getBackgroundJob(binding.uid,jobId);
+    if(!job||job.hostBindingError||!job.outboundWire||!isDeepStrictEqual(job.hostBinding,binding)
+      ||job.state!=='pending'&&!(job.result&&backgroundExecutionIsUnknown(job.result)))throw new Error('p3394_background_cancel_owner');
+    const record=outboxFindBackgroundOrigin({session_id:job.session_id,task_id:job.task_id} as P3394Envelope,job.outboundWire.message_id);
+    if(!record||record.peer!==job.peer||!isDeepStrictEqual(record.hostBinding,binding)
+      ||!isDeepStrictEqual(backgroundOutboundWire(record.envelope),job.outboundWire)
+      ||!['completed','sent','uncertain','cancelled'].includes(record.status))throw new Error('p3394_background_cancel_wire');
+    const fence=()=>{account?.();authorize();const current=getBackgroundJob(binding.uid,jobId);
+      if(!isDeepStrictEqual(current,job))throw new Error('p3394_background_cancel_changed');};
+    fence();outboxMarkCancelled(record.message_id);
+    await this.sendOnceWithOwner(record.peer,cancelEnvelopeFor(record.envelope),record.message_id,{...record,authorize:fence});
   }
 
   /**
@@ -272,15 +586,69 @@ export class P3394OutboundHub {
    * it on every restart. sendOnce completes the outbox record as soon as the
    * delivery receipt is observed, so nothing lingers and nothing replays.
    */
-  async sendOnce(agentId: string, envelope: P3394Envelope): Promise<void> {
+  async sendOnce(agentId: string, envelope: P3394Envelope, cancelFor?: string, delegation?: P3394DelegationDeliveryOptions, serviceDelivery?: P3394ServiceDeliveryOptions): Promise<void> {
+    return this.sendOnceWithOwner(agentId, envelope, cancelFor, undefined, delegation, serviceDelivery);
+  }
+
+  /** Same delivery-only path. A live Stop already owns a validated local
+   * snapshot; unrelated ledger corruption cannot revoke that ownership. */
+  private async sendOnceWithOwner(
+    agentId: string, envelope: P3394Envelope, cancelFor?: string,
+    liveOwner?: { peer: string; envelope: P3394Envelope; hostBinding?: P3394HostExecutionBinding; ownerUid?: string;authorize?:()=>void;reauthorize?:()=>Promise<()=>void> },
+    delegation?: P3394DelegationDeliveryOptions,
+    serviceDelivery?: P3394ServiceDeliveryOptions,
+  ): Promise<void> {
+    if (delegation && serviceDelivery && delegation.delegationBinding.uid !== serviceDelivery.uid) throw new Error('p3394_service_binding_changed');
+    if (delegation && (!validateDelegationDeliveryBinding(delegation.delegationBinding) || typeof delegation.authorize !== 'function'
+      || cancelFor || liveOwner)) throw new Error('p3394_delegation_binding_invalid');
+    const account = delegation ? this.captureAccountGuard?.(delegation.delegationBinding.uid) : undefined;
+    const checkDelegation = () => {
+      if (!delegation) return;
+      account?.(); delegation.authorize();
+      if (this.userId?.() !== delegation.delegationBinding.uid) throw new Error('p3394_delegation_account');
+    };
+    checkDelegation();
+    if (delegation && outboxListRecords().some(record => record.delegationBinding?.uid === delegation.delegationBinding.uid
+      && record.delegationBinding.parentTaskId === delegation.delegationBinding.parentTaskId)) throw new Error('p3394_delegation_already_submitted');
     const peer = this.listPeers().find((candidate) => candidate.identity.agent_id === agentId && !candidate.disabled);
     if (!peer) throw new Error('p3394_peer_not_registered');
+    const service = this.serviceChannelFor(peer, envelope, serviceDelivery);
+    if (service) {
+      try { await service.authorize(); }
+      catch (error) { await service.channel.close(); throw error; }
+    }
     // Same transactional outbox discipline as sendAndWait: persist the
     // envelope before the wire write so a crash before delivery can replay it.
-    outboxRecordSubmitted(envelope, agentId);
+    const owner = liveOwner ?? (cancelFor ? outboxListRecords().find(record => record.message_id === cancelFor && record.hostBinding) : undefined);
+    let currentCancelAuthorization = liveOwner?.authorize;
+    const checkCancelOwner = () => {
+      checkDelegation();
+      currentCancelAuthorization?.();
+      if (!owner) return;
+      const ownerUid = owner.hostBinding?.uid ?? liveOwner?.ownerUid;
+      if ((owner.hostBinding && !validateHostExecutionBinding(owner.hostBinding))
+        || (ownerUid !== undefined && ownerUid !== this.userId?.())
+        || owner.envelope.message_id !== cancelFor || owner.peer !== agentId
+        || JSON.stringify(envelope) !== JSON.stringify(cancelEnvelopeFor(owner.envelope))) throw new Error('p3394_host_binding_cancel');
+    };
+    checkCancelOwner();
+    let wireAttempted = false;
+    let submitted = false;
     try {
-      const channel = this.channelFor(peer);
-      await channel.dial(agentId);
+      if (service?.submitted(true)) return;
+      outboxRecordSubmitted(envelope, agentId, undefined, cancelFor, delegation?.delegationBinding, serviceDelivery?.serviceBinding);
+      submitted = true;
+      const channel = service?.channel ?? this.channelFor(peer);
+      if (service) await service.negotiate();
+      else if (owner?.hostBinding || delegation) await this.dialBoundChannel(channel, agentId);
+      else await channel.dial(agentId);
+      // Local Stop lifecycle may settle during negotiation. Re-read the same
+      // original binding after the await; do not reuse a now-stale file proof.
+      if (liveOwner?.reauthorize) currentCancelAuthorization = await liveOwner.reauthorize();
+      if (service) await service.authorize();
+      checkCancelOwner();
+      if (delegation || service) outboxMarkUncertain(envelope.message_id);
+      wireAttempted = true;
       await new P3394OutboundClient(channel).send(envelope);
       outboxMarkSent(envelope.message_id);
       // Delivery receipt IS the terminal confirmation for this envelope (no
@@ -289,9 +657,13 @@ export class P3394OutboundHub {
     } catch (error) {
       // Delivery failed: fail-closed. The record stays submitted/sent-in-progress
       // (outboxMarkFailed) so recovery can retry; the caller sees the error.
+      if (service) {
+        if (submitted && !wireAttempted) outboxMarkFailed(envelope.message_id, 'p3394_service_pre_send_failed');
+        throw deliveryError(error instanceof Error ? error.message : 'p3394_service_send_failed', wireAttempted || (error as {deliveryPhase?:string})?.deliveryPhase === 'uncertain' ? 'uncertain' : 'pre_send', { recoveryAllowed: false });
+      }
       outboxMarkFailed(envelope.message_id, error instanceof Error ? error.message : String(error));
       throw error;
-    }
+    } finally { if (service) await service.channel.close(); }
     log.info('P3394 outbound sendOnce (delivery receipt)', { peer: agentId, session_id: envelope.session_id, message_id: envelope.message_id });
   }
 
@@ -304,12 +676,33 @@ export class P3394OutboundHub {
   private acceptBackground(waiter: PendingReply, accepted: P3394BackgroundAccepted): void {
     const uid = this.backgroundUid();
     if (!uid) {
+      if (waiter.hostBinding || waiter.replyConversation) throw new Error('p3394_host_binding_account');
       log.warn('P3394 background accepted without an active user; job not persisted', { job_id: accepted.job_id });
       return;
     }
     try {
+      if (waiter.replyConversation && (uid !== waiter.replyConversation.uid
+        || accepted.job_id !== backgroundJobId(waiter.agentId, waiter.outboundEnvelope.task_id || ''))) {
+        throw new Error('p3394_background_owner_conflict');
+      }
+      if (waiter.hostBinding) {
+        if (uid !== waiter.hostBinding.uid || accepted.job_id !== backgroundJobId(waiter.agentId, waiter.outboundEnvelope.task_id || '')) {
+          throw new Error('p3394_background_owner_conflict');
+        }
+        const origin = outboxFindBackgroundOrigin(waiter.outboundEnvelope, waiter.outboundMessageId);
+        if (!origin || origin.peer !== waiter.agentId || !isDeepStrictEqual(origin.hostBinding, waiter.hostBinding)
+          || !isDeepStrictEqual(origin.envelope, waiter.outboundEnvelope)) throw new Error('p3394_background_origin_conflict');
+      }
       const existing = getBackgroundJob(uid, accepted.job_id);
       if (existing) {
+        if (waiter.hostBinding && (existing.hostBindingError || !isDeepStrictEqual(existing.hostBinding, waiter.hostBinding)
+          || !isDeepStrictEqual(existing.outboundWire, backgroundOutboundWire(waiter.outboundEnvelope)))) {
+          throw new Error('p3394_background_owner_conflict');
+        }
+        if (waiter.replyConversation && (existing.peer !== waiter.agentId || existing.conversation_id !== waiter.replyConversation.cid
+          || existing.session_id !== waiter.outboundEnvelope.session_id || existing.task_id !== waiter.outboundEnvelope.task_id)) {
+          throw new Error('p3394_background_owner_conflict');
+        }
         // Gateway retried phase 1 (at-least-once): keep the original deadline
         // and watchdog instead of extending it on every duplicate.
         if (existing.state === 'pending') this.armBackgroundWatchdog(existing);
@@ -317,8 +710,10 @@ export class P3394OutboundHub {
       }
       const acceptedAt = new Date(this.now()).toISOString();
       const ext = waiter.outboundEnvelope.extensions ?? {};
-      let conversationId: string | undefined;
-      try { conversationId = this.conversationIdFor?.(waiter.outboundEnvelope.session_id) || undefined; } catch { /* optional */ }
+      let conversationId = waiter.replyConversation?.cid;
+      if (!conversationId) {
+        try { conversationId = this.conversationIdFor?.(waiter.outboundEnvelope.session_id) || undefined; } catch { /* legacy fallback */ }
+      }
       const job: P3394BackgroundJobRecord = {
         job_id: accepted.job_id,
         peer: waiter.agentId,
@@ -329,7 +724,9 @@ export class P3394OutboundHub {
         accepted_at: acceptedAt,
         updated_at: acceptedAt,
         session_id: waiter.outboundEnvelope.session_id,
-        ...(conversationId ? { conversation_id: conversationId } : {}),
+        ...(waiter.hostBinding ? { hostBinding: structuredClone(waiter.hostBinding),
+          outboundWire: backgroundOutboundWire(waiter.outboundEnvelope), conversation_id: waiter.hostBinding.cid }
+          : conversationId ? { conversation_id: conversationId } : {}),
         ...(typeof waiter.outboundEnvelope.task_id === 'string' ? { task_id: waiter.outboundEnvelope.task_id } : {}),
         ...(accepted.eta_seconds ? { eta_seconds: accepted.eta_seconds } : {}),
       };
@@ -341,6 +738,7 @@ export class P3394OutboundHub {
         deadline: saved.deadline,
       });
     } catch (error) {
+      if (waiter.hostBinding || waiter.replyConversation) throw error;
       // Persistence failure must not turn an accepted task into a rejected
       // turn; it only loses replay (the live phase-2 path can still deliver).
       log.warn('P3394 background job could not be recorded', {
@@ -361,9 +759,11 @@ export class P3394OutboundHub {
 
   private armBackgroundWatchdog(job: P3394BackgroundJobRecord): void {
     this.clearBackgroundTimer(job.job_id);
+    const uid = this.backgroundUid();
+    if (!uid) return;
     const deadline = Date.parse(job.deadline);
     const delay = Number.isFinite(deadline) ? Math.max(0, deadline - this.now()) : 0;
-    const timer = setTimeout(() => { this.onBackgroundDeadline(job.job_id); }, delay);
+    const timer = setTimeout(() => { this.onBackgroundDeadline(uid, job.job_id); }, delay);
     timer.unref?.();
     this.backgroundTimers.set(job.job_id, timer);
   }
@@ -382,16 +782,174 @@ export class P3394OutboundHub {
     this.backgroundRetryTimers.delete(jobId);
   }
 
-  private onBackgroundDeadline(jobId: string): void {
+  private onBackgroundDeadline(uid: string, jobId: string): void {
     this.backgroundTimers.delete(jobId);
-    const uid = this.backgroundUid();
-    if (!uid) return;
+    if (this.backgroundUid() !== uid) return;
     const job = getBackgroundJob(uid, jobId);
     if (!job || job.state !== 'pending') return;
     const result = backgroundTimeoutResult(jobId);
     const updated = patchBackgroundJob(uid, jobId, { state: 'timeout', result }) ?? job;
+    if (job.hostBinding || job.hostBindingError) {
+      if(job.hostBinding&&!job.hostBindingError)void this.diagnoseBackgroundUncertainty(uid,updated);
+      return; // Local ceiling is NOT remote terminal authority.
+    }
     log.warn('P3394 background job timed out locally', { job_id: jobId, peer: job.peer });
     void this.startBackgroundDelivery(updated, result);
+  }
+
+  private diagnoseBackgroundUncertainty(uid:string,job:P3394BackgroundJobRecord):Promise<void> {
+    const active=this.backgroundDeliveries.get(job.job_id);if(active)return active;
+    const account=this.captureAccountGuard?.(uid);account?.();
+    const run=(async()=>{try{account?.();await this.retainBackgroundUncertainty?.(uid,job);account?.();}
+      catch(error){log.warn('original background deadline remains unknown',{job_id:job.job_id,error:logErrorRef(error)});}
+    })().finally(()=>this.backgroundDeliveries.delete(job.job_id));
+    this.backgroundDeliveries.set(job.job_id,run);return run;
+  }
+
+  /** Admission replay cannot hide an earlier failed bound phase-1 write.
+   * This is read-only: no synthetic waiter or automatic resend/reconciliation. */
+  reconsultBackgroundAcceptance(envelope: P3394Envelope): void {
+    const accepted = parseBackgroundAccepted(envelope.extensions?.background);
+    if (!accepted) throw new Error('p3394_background_acceptance_invalid');
+    const origin = outboxFindBackgroundOrigin(envelope);
+    if (!origin?.hostBinding) return; // Generic/unbound replay stays no-execution.
+    const uid = this.backgroundUid();
+    if (!uid || origin.hostBinding.uid !== uid || !replyOwns(envelope, origin.envelope, origin.peer)
+      || envelope.reply_to !== origin.message_id || envelope.recipients.length !== 1) throw new Error('p3394_background_origin_conflict');
+    const job = getBackgroundJob(uid, accepted.job_id);
+    if (!job || job.hostBindingError || origin.status !== 'completed'
+      || !isDeepStrictEqual(job.hostBinding, origin.hostBinding)
+      || !isDeepStrictEqual(job.outboundWire, backgroundOutboundWire(origin.envelope))) throw new Error('p3394_background_acceptance_uncertain');
+  }
+
+  /** Local registration seam for B2; never exposed through UMF/model tools. */
+  setOwnedBackgroundConsumer(consumer: P3394OwnedBackgroundConsumer): void {
+    if (this.ownedBackgroundConsumer || this.ownedBackgroundDeliveries.size) throw new Error('p3394_owned_background_consumer_installed');
+    this.ownedBackgroundConsumer = consumer;
+  }
+
+  /** Actual terminal transport boundary. Strict ownership is resolved before
+   * missing-job adoption or legacy outbox markers can confer any authority. */
+  async deliverBackgroundResultAwaited(envelope: P3394Envelope): Promise<void> {
+    const result = parseBackgroundFinished(envelope.extensions?.background);
+    if (envelope.extensions?.forward_to !== undefined) throw new Error('p3394_background_forward_invalid');
+    if (!result) throw new Error('p3394_background_result_invalid');
+    for (const proof of [envelope.extensions, envelope.extensions?.background]) {
+      if (proof && typeof proof === 'object' && ['hostBinding', 'hostBindingError', 'outboundWire', 'resultWire'].some(key =>
+        Object.prototype.hasOwnProperty.call(proof, key))) throw new Error('p3394_background_remote_proof');
+    }
+    const uid = this.backgroundUid();
+    if (!uid) throw new Error('p3394_host_binding_account');
+    let job = getBackgroundJob(uid, result.job_id);
+    if (job?.hostBindingError) throw new Error('p3394_host_binding_invalid');
+    const origin = outboxFindBackgroundOrigin(envelope, job?.outboundWire?.message_id);
+    if (origin?.hostBinding && origin.hostBinding.uid !== uid) throw new Error('p3394_host_binding_account');
+    if (job?.hostBinding || origin?.hostBinding) {
+      this.captureAccountGuard?.(uid)();
+      if (!origin?.hostBinding || origin.hostBinding.uid !== uid
+        || !replyOwns(envelope, origin.envelope, origin.peer) || envelope.reply_to !== origin.message_id
+        || envelope.recipients.length !== 1 || origin.envelope.recipients.length !== 1
+        || result.job_id !== backgroundJobId(origin.peer, origin.envelope.task_id || '')
+        || !['sent', 'uncertain', 'completed'].includes(origin.status)) throw new Error('p3394_background_origin_conflict');
+      const wire = backgroundOutboundWire(origin.envelope);
+      if (job && (!isDeepStrictEqual(job.hostBinding, origin.hostBinding) || job.peer !== origin.peer
+        || job.session_id !== wire.session_id || job.task_id !== wire.task_id
+        || !isDeepStrictEqual(job.outboundWire, wire))) throw new Error('p3394_background_owner_conflict');
+      // Only independently verified LOCAL current-account outbox proof may
+      // reconstruct a missing row. Quarantine/declared invalid never gets here.
+      if (!job) {
+        if (loadBackgroundJobs(uid).some(other => other.outboundWire?.message_id === origin.message_id)) throw new Error('p3394_background_job_conflict');
+        const now = new Date(this.now()).toISOString();
+        job = putBackgroundJob(uid, { job_id: result.job_id, peer: origin.peer, reply_endpoint: '', reply_token: '',
+          deadline: now, state: 'pending', accepted_at: now, updated_at: now, session_id: wire.session_id, task_id: wire.task_id,
+          conversation_id: origin.hostBinding.cid, hostBinding: structuredClone(origin.hostBinding), outboundWire: wire });
+      }
+      const terminalWire = { message_id: envelope.message_id, idempotency_key: envelope.idempotency_key };
+      if (job.state === 'timeout' || job.state === 'isolated' || job.state === 'discarded'
+        // Gateway restart/retry generates a new transport message_id with the
+        // same stable phase/job idempotency key. The first retained wire stays
+        // authoritative for settlement/readback; only its nonce may differ.
+        || (job.result && (!isDeepStrictEqual(job.result, result)
+          || !job.resultWire || job.resultWire.idempotency_key !== terminalWire.idempotency_key))) {
+        throw new Error('p3394_background_result_conflict');
+      }
+      if (!job.result) {
+        job = patchBackgroundJob(uid, job.job_id, { state: 'finished', result, resultWire: terminalWire })!;
+        this.clearBackgroundTimer(job.job_id);
+      }
+      // The first terminal is durable BEFORE the original caller resumes.
+      // Release before consumer awaits the bus's own normal terminal receipt.
+      const waiter=this.pending.get(job.session_id);
+      if(waiter?.terminalBackground && isDeepStrictEqual(waiter.hostBinding,job.hostBinding)
+        && waiter.outboundMessageId===job.outboundWire?.message_id && waiter.agentId===job.peer) {
+        await waiter.accepted;
+        waiter.accountGuard?.();
+        if(this.pending.get(job.session_id)!==waiter)throw new Error('p3394_original_waiter_retired');
+        waiter.cleanup?.();clearTimeout(waiter.timer);
+        const text=result.outcome==='completed' ? result.summary||'' : '[p3394_gateway_error] '+(result.error?.message||result.summary||result.outcome);
+        if(backgroundExecutionIsUnknown(result)) waiter.reject(deliveryError(result.error?.message||'p3394_background_execution_unknown','uncertain',{recoveryAllowed:false}));
+        else waiter.resolve({text,envelope});
+      }
+      await this.startOwnedBackgroundDelivery(uid, job, envelope);
+      return;
+    }
+    if (origin?.replyConversation) {
+      const replyConversation = origin.replyConversation;
+      this.captureAccountGuard?.(uid)();
+      if (replyConversation.uid !== uid || envelope.reply_to !== origin.message_id
+        || !replyOwns(envelope, origin.envelope, origin.peer) || envelope.recipients.length !== 1
+        || result.job_id !== backgroundJobId(origin.peer, origin.envelope.task_id || '')
+        || !['sent', 'uncertain', 'completed'].includes(origin.status)
+        || job && (job.peer !== origin.peer || job.session_id !== origin.envelope.session_id
+          || job.task_id !== origin.envelope.task_id || job.conversation_id !== replyConversation.cid)) {
+        throw new Error('p3394_background_origin_conflict');
+      }
+    }
+    this.deliverBackgroundResultLegacy(envelope, origin?.replyConversation?.cid);
+  }
+
+  private ownedReceipt(job: P3394BackgroundJobRecord): P3394OwnedBackgroundDeliveryReceipt {
+    if (!job.hostBinding || !job.outboundWire || !job.result || !job.resultWire) throw new Error('p3394_background_receipt_missing');
+    return { status: 'delivered', job_id: job.job_id, hostBinding: job.hostBinding,
+      outboundWire: job.outboundWire, result: job.result, resultWire: job.resultWire };
+  }
+
+  private startOwnedBackgroundDelivery(uid: string, job: P3394BackgroundJobRecord, envelope?: P3394Envelope): Promise<void> {
+    const accountGuard = this.captureAccountGuard?.(uid);
+    accountGuard?.();
+    const key = JSON.stringify([uid, job.job_id]);
+    const existing = this.ownedBackgroundDeliveries.get(key);
+    // A joining callback has its own account-generation boundary too.
+    if (existing) return existing.then(() => { accountGuard?.(); });
+    const run = (async () => {
+      const expected = this.ownedReceipt(job);
+      const assertCurrent = () => {
+        accountGuard?.();
+        if (this.backgroundUid() !== uid) throw new Error('p3394_host_binding_account');
+        const current = getBackgroundJob(uid, job.job_id);
+        if (!current || current.hostBindingError || !isDeepStrictEqual(this.ownedReceipt(current), expected)
+          || !['finished', 'delivered'].includes(current.state)) throw new Error('p3394_background_owner_conflict');
+        const origin = outboxFindBackgroundOrigin(envelope ?? { session_id: job.session_id, task_id: job.task_id } as P3394Envelope, job.outboundWire!.message_id);
+        if (!origin || origin.peer !== job.peer || !isDeepStrictEqual(origin.hostBinding, job.hostBinding)
+          || !isDeepStrictEqual(backgroundOutboundWire(origin.envelope), job.outboundWire)
+          || !['sent', 'uncertain', 'completed'].includes(origin.status)) throw new Error('p3394_background_origin_conflict');
+        return current;
+      };
+      if (assertCurrent().state !== 'delivered' || this.revalidateDeliveredBackground) {
+        if (!this.ownedBackgroundConsumer) throw new Error('p3394_owned_background_consumer_missing');
+        const receipt = await this.ownedBackgroundConsumer(uid, structuredClone({ job, result: job.result!, ...(envelope ? { envelope } : {}) }));
+        if (!isDeepStrictEqual(receipt, expected)) throw new Error('p3394_owned_background_receipt_conflict');
+        assertCurrent(); // account/Stop/conflicting disk write while sink awaited
+        patchBackgroundJob(uid, job.job_id, { state: 'delivered', delivered_at: new Date(this.now()).toISOString(), last_error: undefined });
+      }
+      // A local legacy/global job-id marker alone is never owned authority.
+      // If this append failed after the job write, retry only the marker.
+      outboxMarkBackgroundResultDelivered(job.job_id);
+    })().finally(() => { this.ownedBackgroundDeliveries.delete(key); });
+    // Preserve rejection for HTTP/flush callers, also safe for sync legacy users.
+    void run.catch(() => {});
+    this.ownedBackgroundDeliveries.set(key, run);
+    return run;
   }
 
   /** Phase 2 (`background.finished`). Returns true when the envelope was a
@@ -403,6 +961,12 @@ export class P3394OutboundHub {
    *  this returns, and the actual sink write runs through
    *  `startBackgroundDelivery` so a crash cannot lose the result. */
   deliverBackgroundResult(envelope: P3394Envelope): boolean {
+    if (!parseBackgroundFinished(envelope.extensions?.background)) return false;
+    void this.deliverBackgroundResultAwaited(envelope).catch(() => {});
+    return true;
+  }
+
+  private deliverBackgroundResultLegacy(envelope: P3394Envelope, conversationId?: string): boolean {
     const result = parseBackgroundFinished(envelope.extensions?.background);
     if (!result) return false;
     const uid = this.backgroundUid();
@@ -425,6 +989,7 @@ export class P3394OutboundHub {
         accepted_at: now,
         updated_at: now,
         session_id: envelope.session_id,
+        ...(conversationId ? { conversation_id: conversationId } : {}),
         ...(typeof envelope.task_id === 'string' ? { task_id: envelope.task_id } : {}),
         result,
       });
@@ -469,7 +1034,7 @@ export class P3394OutboundHub {
 
   /** Await every in-flight background delivery (tests / graceful shutdown). */
   async flushBackgroundDeliveries(): Promise<void> {
-    await Promise.all([...this.backgroundDeliveries.values()]);
+    await Promise.all([...this.backgroundDeliveries.values(), ...this.ownedBackgroundDeliveries.values()]);
   }
 
   private markBackgroundDelivered(uid: string, jobId: string): void {
@@ -486,6 +1051,12 @@ export class P3394OutboundHub {
   private async deliverBackgroundJob(job: P3394BackgroundJobRecord, result: P3394BackgroundFinished): Promise<void> {
     const uid = this.backgroundUid();
     if (!uid) return;
+    if (job.hostBindingError) throw new Error('p3394_host_binding_invalid');
+    if (job.hostBinding) {
+      if (job.state === 'timeout') return;
+      await this.startOwnedBackgroundDelivery(uid, job);
+      return;
+    }
     // Terminal dedupe (job_id is the idempotency key): a duplicate phase 2 or
     // a restart replay after success must never enter the conversation twice.
     if (outboxBackgroundResultDelivered(job.job_id)) {
@@ -568,7 +1139,8 @@ export class P3394OutboundHub {
             const updated = patchBackgroundJob(uid, job.job_id, { state: 'timeout', result });
             if (updated) {
               outcome.timedOut += 1;
-              await this.startBackgroundDelivery(updated, result);
+              if(updated.hostBinding&&!updated.hostBindingError)await this.diagnoseBackgroundUncertainty(uid,updated);
+              else await this.startBackgroundDelivery(updated, result);
             }
           } else {
             this.armBackgroundWatchdog(job);
@@ -636,7 +1208,7 @@ export class P3394OutboundHub {
   }
 
   /** Whether a reply waiter is currently registered for this outbound session.
-   *  A stable session (per scope+peer+goal) has at most one in-flight envelope;
+   *  A stable session (per scope and peer) has at most one in-flight envelope;
    *  while it awaits its reply, a second sendAndWait on the same session throws
    *  `p3394_session_conflict`. Callers that want to append another message to a
    *  busy session can wait for it to drain instead of failing instantly. */
@@ -644,10 +1216,44 @@ export class P3394OutboundHub {
     return this.pending.has(sessionId);
   }
 
+  /** Workspace rebinding must not stop another foreground or background
+   * execution on the shared managed gateway. This is observation only. */
+  isPeerBusy(agentId: string): boolean {
+    if ([...this.pending.values()].some(waiter => waiter.agentId === agentId)) return true;
+    const uid = this.backgroundUid();
+    if (uid && outboxListRecords().some(record => record.hostBinding?.uid === uid && record.peer === agentId
+      && ['uncertain', 'sent', 'cancelled'].includes(record.status) && record.error !== 'p3394_aborted_before_send')) return true;
+    return !!uid && listUndeliveredBackgroundJobs(uid).some(job => job.peer === agentId && job.state === 'pending');
+  }
+
+  /** Synchronous admission shared with outbound sends. Holding it across the
+   * owning manager's async rebind prevents a new job entering the old process. */
+  tryReservePeerWorkspaceChange(agentId: string): P3394PeerWorkspaceChange | null {
+    if (this.workspaceChanges.has(agentId) || this.isPeerBusy(agentId)) return null;
+    this.workspaceChanges.add(agentId);
+    let held = true;
+    const release = () => {
+      if (!held) return;
+      held = false;
+      this.workspaceChanges.delete(agentId);
+    };
+    return {
+      release,
+      sendAndWait: (envelope, onStream, options) => {
+        if (!held) return Promise.reject(new Error('p3394_gateway_workspace_busy'));
+        // No await or caller callback between release and send admission:
+        // sendAndWait installs pending synchronously before its first await.
+        // The waiter (then any accepted background job) owns busy protection.
+        release();
+        return this.sendAndWait(agentId, envelope, onStream, options);
+      },
+    };
+  }
+
   /** Bounded wait until the session's in-flight waiter drains (i.e. its reply
    *  matched or its timeout released it). Resolves true when free, false on
    *  timeout or abort. Used by the conversation turn path so a second message
-   *  to the same (conversation, agent, goal) session waits for the previous
+   *  to the same workspace and peer waits for the previous
    *  turn to settle instead of failing with p3394_session_conflict. */
   async waitForSessionFree(sessionId: string, timeoutMs: number = this.replyTimeoutMs, signal?: AbortSignal): Promise<boolean> {
     const deadline = Date.now() + timeoutMs;
@@ -661,7 +1267,48 @@ export class P3394OutboundHub {
     return true;
   }
 
-  /** Inbound-pipeline hook: resolves the waiting call when the reply arrives. */
+  /** Only orphan/late traffic needs the durable lookup. Corruption quarantines
+   * replay, not independently validated live ownership. Explicit new requests
+   * still pass to normal admission; orphan replies/ACKs must never do so. */
+  private consumeUnmatchedReply(envelope: P3394Envelope): boolean {
+    try {
+      const records = outboxListRecords();
+      const local = records.filter(record => record.replyConversation || record.hostBinding?.uid === this.userId?.() && record.hostBinding);
+      for (const record of local) {
+        if (!replyOwns(envelope, record.envelope, record.peer)) continue;
+        if (envelope.reply_to === `${record.message_id}:cancel` && records.some(control =>
+          control.cancelFor === record.message_id && control.message_id === envelope.reply_to
+          && control.peer === record.peer && replyOwns(envelope, control.envelope, control.peer))) return true;
+        if (envelope.reply_to === record.message_id
+          && this.pending.get(envelope.session_id)?.outboundMessageId !== record.message_id) return true;
+      }
+    } catch {
+      // No trustworthy durable match can be established. Consume reply/control
+      // traffic rather than throwing after executor admission/dedupe or turning
+      // it into a new task. This is NOT permission to settle an active waiter.
+      return envelope.performative !== 'request';
+    }
+    return false;
+  }
+
+  /** Exact old-call retention also runs when this session has a NEW waiter. */
+  private retainServiceReply(envelope: P3394Envelope): boolean {
+    if (isPublicServiceAgentId(envelope.sender.agent_id) && envelope.reply_to) {
+        const uid = this.userId?.();
+        const account = uid ? this.captureAccountGuard?.(uid) : undefined;
+        account?.();
+        const original = outboxListRecords().find(row=>row.message_id===envelope.reply_to && row.serviceBinding?.uid===uid
+          && row.serviceBinding.direction==='request' && serviceReplyMatches(envelope,row.envelope,row.peer));
+        if (original?.serviceBinding) {
+          account?.();
+          outboxRecordServiceTerminal(original.serviceBinding,original.envelope,original.peer,envelope);
+          return true;
+        }
+      }
+    return false;
+  }
+
+  /** Inbound-pipeline hook: live ownership is checked without reading a ledger. */
   tryResolveReply(envelope: P3394Envelope): boolean {
     const waiter = this.pending.get(envelope.session_id);
     // Phase 2 is a terminal notification with no waiter. It is consumed by
@@ -671,17 +1318,61 @@ export class P3394OutboundHub {
     const accepted = parseBackgroundAccepted(envelope.extensions?.background);
     const finished = parseBackgroundFinished(envelope.extensions?.background);
     if (finished) return true;
+    if (waiter) {
+      try{waiter.accountGuard?.();}catch{
+        waiter.cleanup?.();clearTimeout(waiter.timer);this.pending.delete(envelope.session_id);
+        const error=deliveryError('p3394_foreground_account_uncertain','uncertain',{recoveryAllowed:false});waiter.reject(error);throw error;
+      }
+      const ownerUid = waiter.hostBinding?.uid ?? waiter.ownerUid;
+      if ((ownerUid !== undefined && ownerUid !== this.userId?.())
+        || !replyOwns(envelope, waiter.outboundEnvelope, waiter.agentId)
+        || (waiter.hostBinding || waiter.replyConversation || waiter.serviceDelivery ? envelope.reply_to !== waiter.outboundMessageId
+          : !!envelope.reply_to && envelope.reply_to !== waiter.outboundMessageId)) {
+        if (accepted && waiter.replyConversation && this.consumeUnmatchedReply(envelope)) return true;
+        if (accepted && (waiter.hostBinding || waiter.replyConversation)) throw new Error('p3394_background_origin_conflict');
+        if (this.retainServiceReply(envelope)) return true;
+        return this.consumeUnmatchedReply(envelope);
+      }
+    }
     if (accepted) {
+      if (waiter?.serviceDelivery) {
+        waiter.cleanup?.(); outboxMarkUncertain(waiter.outboundMessageId);
+        waiter.reject(deliveryError('p3394_service_execution_uncertain', 'uncertain', { recoveryAllowed: false }));
+        return true;
+      }
       if (!waiter) {
+        this.reconsultBackgroundAcceptance(envelope);
         log.info('P3394 duplicate background accepted ignored', { job_id: accepted.job_id, session_id: envelope.session_id });
         return true;
       }
       if (typeof envelope.reply_to === 'string' && envelope.reply_to && waiter.outboundMessageId !== envelope.reply_to) {
         return false;
       }
+      try {
+        this.acceptBackground(waiter, accepted);
+        // Resolve ONLY after both bound durability steps succeed. A remote
+        // acceptance has already happened; failure is uncertain, never pre-send.
+        outboxMarkCompleted(waiter.outboundMessageId);
+      } catch (error) {
+        waiter.cleanup?.();
+        const uncertain = deliveryError('p3394_background_acceptance_uncertain', 'uncertain', { recoveryAllowed: false });
+        waiter.reject(uncertain);
+        throw uncertain;
+      }
+      if (waiter.terminalBackground) {
+        const text=envelopeText(envelope);
+        waiter.accepted ??= waiter.terminalBackground(accepted,text);
+        void waiter.accepted.catch(error=>{waiter.cleanup?.();waiter.reject(error);});
+        // Use the already declared job ceiling; no new model/global deadline.
+        clearTimeout(waiter.timer);
+        const job=getBackgroundJob(waiter.hostBinding!.uid,accepted.job_id)!;
+        waiter.timer=setTimeout(()=>waiter.expire?.(),Math.max(1,Date.parse(job.deadline)-this.now()));
+        try{waiter.onStream?.({kind:'progress',text,envelope});}catch{/* UI observer is not authority */}
+        return true;
+      }
+      waiter.cleanup?.();
       clearTimeout(waiter.timer);
       this.pending.delete(envelope.session_id);
-      this.acceptBackground(waiter, accepted);
       const text = envelopeText(envelope);
       log.info('P3394 outbound background accepted', {
         session_id: envelope.session_id,
@@ -689,12 +1380,12 @@ export class P3394OutboundHub {
         job_id: accepted.job_id,
       });
       waiter.resolve({ text, envelope, kind: 'background', background: accepted });
-      // Phase 1 is the terminal acknowledgement for this outbound envelope:
-      // the original request is done. The result is tracked as a separate job.
-      outboxMarkCompleted(waiter.outboundMessageId);
       return true;
     }
-    if (!waiter) return false;
+    if (!waiter) {
+      if (this.retainServiceReply(envelope)) return true;
+      return this.consumeUnmatchedReply(envelope);
+    }
     // 匹配粒度细化（S-03/S-04）：入站若带 reply_to，必须回指向本 waiter 期待
     // 的出站消息才算"回复"；否则它是同 session 上的新 task/另一条消息，不应
     // 被当回复消费（否则会被 executor 短路吞掉、不进 UI）。Older gateways
@@ -704,7 +1395,7 @@ export class P3394OutboundHub {
     }
     const streamEvent = p3394EnvelopeStreamEvent(envelope);
     if (streamEvent) {
-      if (streamEvent.sourceMessageId && streamEvent.sourceMessageId !== waiter.outboundMessageId) return false;
+      if (streamEvent.sourceMessageId && streamEvent.sourceMessageId !== waiter.outboundMessageId) return this.consumeUnmatchedReply(envelope);
       if (
         streamEvent.sequence !== undefined
         && waiter.lastStreamSequence !== undefined
@@ -729,28 +1420,59 @@ export class P3394OutboundHub {
       // the terminal message arrives, and never feed them to the executor.
       return true;
     }
+    // Control/ACK/rich frames are not foreground terminal proof. Keep ordinary
+    // unbound behavior; an owned call needs the exact plaintext reply boundary.
+    if ((waiter.hostBinding || waiter.serviceDelivery) && (envelope.kind==='control' || envelope.payload.metadata?.stream_event!==undefined || ['accept','negotiate','cancel'].includes(envelope.performative))) return true;
+    if (waiter.serviceDelivery) {
+      if (!serviceReplyMatches(envelope,waiter.outboundEnvelope,waiter.agentId)) return true;
+      waiter.accountGuard?.();
+      if (!waiter.serviceBinding || waiter.serviceBinding.uid !== this.userId?.()) throw new Error('p3394_service_terminal_account');
+      outboxRecordServiceTerminal(waiter.serviceBinding,waiter.outboundEnvelope,waiter.agentId,envelope);
+    }
+    const text = envelopeText(envelope);
+    if (waiter.hostBinding) {
+      try {
+        if (this.userId?.()!==waiter.hostBinding.uid) throw new Error('p3394_host_binding_account');
+        if (foregroundReplyMatches(envelope,waiter.outboundEnvelope,waiter.agentId)) {
+          outboxRecordForegroundTerminal(waiter.hostBinding,waiter.outboundEnvelope,waiter.agentId,envelope,text);
+        } else outboxMarkCompleted(waiter.outboundMessageId); // rich legacy result: no terminal proof
+      } catch (cause) {
+        waiter.cleanup?.(); clearTimeout(waiter.timer); this.pending.delete(envelope.session_id);
+        const uncertain=deliveryError('p3394_foreground_retention_uncertain','uncertain',{recoveryAllowed:false,cause});
+        waiter.reject(uncertain); throw uncertain;
+      }
+    }
+    waiter.cleanup?.();
     clearTimeout(waiter.timer);
     this.pending.delete(envelope.session_id);
-    const text = envelopeText(envelope);
     log.info('P3394 outbound reply matched', { session_id: envelope.session_id, from: envelope.sender.agent_id });
     waiter.resolve({ text, envelope });
-    // 回复到达：该出站信封在 outbox 里完成闭环。
-    outboxMarkCompleted(waiter.outboundMessageId);
+    if (!waiter.hostBinding && !waiter.serviceDelivery) outboxMarkCompleted(waiter.outboundMessageId);
     return true;
+  }
+
+  /** A managed process that exited cannot finish an in-flight foreground
+   * exchange. Use the existing uncertainty path without retrying its wire. */
+  disconnectManagedPeer(peerId: string): void {
+    for (const waiter of this.pending.values()) {
+      if (waiter.agentId === peerId && !waiter.serviceDelivery && !waiter.accepted) waiter.expire?.();
+    }
   }
 
   /** Best-effort cleanup on app quit. */
   async close(): Promise<void> {
     for (const waiter of this.pending.values()) {
+      waiter.cleanup?.();
       clearTimeout(waiter.timer);
-      waiter.reject(new Error('p3394_bridge_closing'));
+      waiter.reject(waiter.hostBinding || waiter.serviceDelivery ? deliveryError('p3394_bridge_closing', waiter.wireAttempted?.() ? 'uncertain' : 'pre_send')
+        : new Error('p3394_bridge_closing'));
     }
     this.pending.clear();
     for (const timer of this.backgroundTimers.values()) clearTimeout(timer);
     this.backgroundTimers.clear();
     for (const timer of this.backgroundRetryTimers.values()) clearTimeout(timer);
     this.backgroundRetryTimers.clear();
-    await Promise.allSettled([...this.backgroundDeliveries.values()]);
+    await Promise.allSettled([...this.backgroundDeliveries.values(), ...this.ownedBackgroundDeliveries.values()]);
     this.backgroundDeliveries.clear();
     await Promise.all([...this.channels.values()].map((entry) => entry.channel.close().catch(() => {})));
     this.channels.clear();

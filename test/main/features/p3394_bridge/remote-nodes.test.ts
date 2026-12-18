@@ -61,6 +61,9 @@ describe('p3394 remote nodes store', () => {
     // 改 endpoint 撞已有节点 → duplicate_endpoint 拒绝
     const dup = updateRemoteNode(a.node.id, { endpoint: 'http://192.0.2.8:8444' });
     expect(dup).toMatchObject({ ok: false, error: { reason: 'duplicate_endpoint' } });
+    expect(updateRemoteNode(a.node.id, { endpoint: 'https://another.example', token: ' ' }))
+      .toMatchObject({ ok: false, error: { reason: 'invalid_token' } });
+    expect(listRemoteNodes().nodes.find(n => n.id === a.node.id)?.endpoint).toBe(a.node.endpoint);
     // 改 endpoint + 换 token：成功且 token 更新
     const moved = updateRemoteNode(a.node.id, { endpoint: 'http://192.0.2.7:8444', token: 'tok-new' });
     expect(moved).toMatchObject({ ok: true });
@@ -68,6 +71,12 @@ describe('p3394 remote nodes store', () => {
     expect(afterMove?.endpoint).toBe('http://192.0.2.7:8444');
     expect(afterMove?.tokenPreview).not.toBe(a.node.tokenPreview);
     // 不存在的 id
+    const replacement = addRemoteNode({ endpoint: a.node.endpoint, token: 'fresh' });
+    expect(replacement.ok).toBe(true);
+    if (!replacement.ok) throw new Error('new node not persisted');
+    expect(replacement.node.id).not.toBe(a.node.id);
+    expect(listRemoteNodes().nodes.find(n => n.id === a.node.id)).toEqual(afterMove);
+    removeRemoteNode(replacement.node.id);
     expect(updateRemoteNode('nope', { label: 'x' })).toMatchObject({ ok: false, error: { reason: 'not_found' } });
     removeRemoteNode(a.node.id); removeRemoteNode(b.node.id);
   });

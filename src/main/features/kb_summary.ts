@@ -253,6 +253,11 @@ function resolveDocPath(files: Array<{ rel_path: string }>, doc: string): string
   return sameBase.length === 1 ? sameBase[0].rel_path : null;
 }
 
+function scopedReadyFiles(userId: string, spaceId: string | null, dir: string | null) {
+  const files = spaceId ? spaceLibrary.listFiles(userId, spaceId) : kbVector.listFiles(userId);
+  return files.filter(f => f.status === 'ready' && (!dir || f.rel_path === dir || f.rel_path.startsWith(`${dir}/`)));
+}
+
 /**
  * 收集当前库 ready 文档的要点（kb_summary / kb_mindmap / kb_quiz 共用同源）。
  *
@@ -279,7 +284,7 @@ export function collectReadyDocs(
     const seen = new Set<string>();
     const out: Array<{ rel_path: string }> = [];
     for (const wanted of requestedDocs || []) {
-      const hit = resolveDocPath(all as never, wanted);
+      const hit = resolveDocPath(all, wanted);
       if (hit && !seen.has(hit)) {
         seen.add(hit);
         out.push(all.find((f) => f.rel_path === hit)!);
@@ -287,26 +292,14 @@ export function collectReadyDocs(
     }
     return out;
   };
+  const all = scopedReadyFiles(userId, spaceId, dir);
   let ready;
-  if (isSpace) {
-    const all = spaceLibrary.listFiles(userId, spaceId).filter((f) => f.status === 'ready');
-    if (requestedDocs) ready = requestedReady(all);
-    else ready = doc
-      ? all.filter((f) => f.rel_path === resolveDocPath(all, doc)).slice(0, 1)
-      : all.slice(0, FILES_CAP);
-    if ((doc || requestedDocs) && !ready.length) opts?.onMiss?.({ reason: 'not-found', candidates: all.length });
-  } else {
-    const all = kbVector.listFiles(userId).filter((f) => f.status === 'ready');
-    const scoped = doc || requestedDocs ? all : all.filter((f) => !dir || f.rel_path === dir || f.rel_path.startsWith(`${dir}/`));
-    if (requestedDocs) ready = requestedReady(scoped);
-    else if (doc) {
-      const hit = resolveDocPath(scoped, doc);
-      ready = hit ? scoped.filter((f) => f.rel_path === hit).slice(0, 1) : [];
-      if (!ready.length) opts?.onMiss?.({ reason: 'not-found', candidates: scoped.length });
-    } else {
-      ready = scoped.slice(0, FILES_CAP);
-    }
-  }
+  if (requestedDocs) ready = requestedReady(all);
+  else if (doc) {
+    const hit = resolveDocPath(all, doc);
+    ready = hit ? all.filter(f => f.rel_path === hit).slice(0, 1) : [];
+  } else ready = all.slice(0, FILES_CAP);
+  if ((doc || requestedDocs) && !ready.length) opts?.onMiss?.({ reason: 'not-found', candidates: all.length });
   // 总预算按文件数摊分：文件多时单文件少给，保证整轮 prompt 不超 TOTAL_CHAR_CAP。
   const perFile = ready.length
     ? Math.max(CHUNK_CHAR_CAP, Math.min(DOC_CHAR_CAP, Math.floor(TOTAL_CHAR_CAP / ready.length)))
@@ -338,8 +331,7 @@ export async function kbSummarize(
 ): Promise<KbSummaryResult> {
   const dir = opts?.dir || null;
   const spaceId = opts?.spaceId || null;
-  const isSpace = !!spaceId;
-  const inFlightKey = `${userId}\u0000${spaceId || 'lib'}\u0000${dir || ''}`;
+  const inFlightKey = JSON.stringify([userId, spaceId, dir]);
   const existing = inFlight.get(inFlightKey);
   if (existing) return existing; // 同一库已在解析中，复用结果
 
@@ -360,25 +352,14 @@ async function kbSummarizeInner(
 ): Promise<KbSummaryResult> {
   const dir = opts?.dir || null;
   const spaceId = opts?.spaceId || null;
-  const isSpace = !!spaceId;
-  let ready;
-  if (isSpace) {
-    ready = spaceLibrary
-      .listFiles(userId, spaceId)
-      .filter((f) => f.status === 'ready')
-      .slice(0, FILES_CAP);
-  } else {
-    ready = kbVector
-      .listFiles(userId)
-      .filter((f) => f.status === 'ready')
-      .filter((f) => !dir || f.rel_path === dir || f.rel_path.startsWith(`${dir}/`))
-      .slice(0, FILES_CAP);
-  }
+  const ready = scopedReadyFiles(userId, spaceId, dir).slice(0, FILES_CAP);
   const fp = fingerprint(
     ready.map((f) => ({ path: f.rel_path, mtime: f.mtime || 0, chunks: f.chunks || 0 })),
   );
 
-  const hit = cache.get(fp);
+  // Identical paths, sizes and modification times can occur in different libraries.
+  const cacheKey = `${inFlightKey}\u0000${fp}`;
+  const hit = cache.get(cacheKey);
   if (hit) return { ...hit, source: 'cached' };
 
   if (!ready.length) {
@@ -411,6 +392,7 @@ async function kbSummarizeInner(
     );
     if (!res.ok) throw new Error(res.error || 'model failed');
     const parsed = parseSummaryJson(res.text);
+    if (!parsed.oneLiner.trim() && !parsed.docs.length) throw new Error('empty summary');
     const result: KbSummaryResult = {
       docs: parsed.docs,
       oneLiner: parsed.oneLiner || '（未生成总结）',
@@ -418,7 +400,7 @@ async function kbSummarizeInner(
       source: 'generated',
       fingerprint: fp,
     };
-    cache.set(fp, result);
+    cache.set(cacheKey, result);
     if (cache.size > CACHE_MAX) {
       const first = cache.keys().next().value;
       if (first) cache.delete(first);

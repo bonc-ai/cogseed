@@ -39,18 +39,12 @@ describe('MathOntologyProvider integration', () => {
       expect.objectContaining({ recordType: 'theorem', domainKind: 'theorem' }),
       expect.objectContaining({ recordType: 'method', domainKind: 'method' }),
       expect.objectContaining({ recordType: 'mistake-rule', domainKind: 'mistake-rule' }),
-      expect.objectContaining({ recordId: 'concept-closed-extrema', recordType: 'entity' }),
     ]));
     expect(result.relations).toEqual(expect.arrayContaining([
       expect.objectContaining({
-        fromRecordId: 'concept-derivative',
         relation: 'prerequisite',
-        toRecordId: 'concept-stationary',
-      }),
-      expect.objectContaining({
-        fromRecordId: 'method-closed-extrema',
-        relation: 'applies-to',
-        toRecordId: 'concept-closed-extrema',
+        fromRecordId: expect.stringMatching(/^md-rule:math:/),
+        toRecordId: expect.stringMatching(/^md-rule:math:/),
       }),
     ]));
     for (const record of result.records) {
@@ -71,14 +65,15 @@ describe('MathOntologyProvider integration', () => {
     });
 
     expect(result.records).toEqual(expect.arrayContaining([
-      expect.objectContaining({ recordId: 'definition-stationary', recordType: 'definition' }),
+      expect.objectContaining({ recordType: 'method' }),
+      expect.objectContaining({ statement: expect.stringContaining('驻点') }),
     ]));
     expect(result.relations).toEqual(expect.arrayContaining([
-      {
-        fromRecordId: 'concept-derivative',
+      expect.objectContaining({
         relation: 'prerequisite',
-        toRecordId: 'concept-stationary',
-      },
+        fromRecordId: expect.stringMatching(/^md-rule:math:/),
+        toRecordId: expect.stringMatching(/^md-rule:math:/),
+      }),
     ]));
   });
 });

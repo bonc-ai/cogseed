@@ -116,25 +116,9 @@ describe('open-source shared foundation polish', () => {
     expect(rule(rendererCss, '#settings-data-root-path')).toContain('text-overflow: ellipsis;');
   });
 
-  it('shows the shared foundations and shell chrome in the production component gallery', () => {
-    const gallery = read('src/renderer/component-gallery.html');
-    const galleryScript = read('src/renderer/component-gallery.js');
-    for (const id of ['page-header', 'tabs', 'resource-cards', 'settings-sections', 'empty-states']) {
-      expect(gallery).toContain(`id="${id}"`);
-    }
-    expect(gallery).toContain('id="window-chrome"');
-    expect(gallery).toContain('18 / 18 已定义');
-    expect(galleryScript).toContain('function renderSidebarTools()');
-    expect(galleryScript).toContain('function renderTabs()');
-    expect(galleryScript).toContain('function renderResourceCards()');
-    expect(galleryScript).toContain('function renderSettingsSections()');
-    expect(galleryScript).toContain('event.isComposing || event.keyCode === 229');
-  });
-
   it('integrates retrieval and selection components without changing their business seams', () => {
     const settings = read('src/renderer/modules/settings.js');
     const search = read('src/renderer/modules/search.js');
-    const gallery = read('src/renderer/component-gallery.js');
 
     const providerMount = settings.slice(
       settings.indexOf('_settingsState.pickerProviderSel = _aiSelectMount'),
@@ -155,7 +139,6 @@ describe('open-source shared foundation polish', () => {
     expect(search).toContain("apiFetch('/api/search/global'");
     expect(search).toContain("setView('conversation', r.cid");
     expect(index).toContain('class="form-input ui-control ui-input ui-date-control" type="date" id="auto-date-input"');
-    expect(gallery).toContain("['loading', '搜索中']");
-    expect(gallery).toContain("['keyboard', '键盘 / IME']");
+
   });
 });

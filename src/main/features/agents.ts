@@ -16,6 +16,7 @@
  */
 
 import * as crypto from 'node:crypto';
+import type { ReadInputProof } from '../util/read-input-proof';
 import * as fs from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import * as path from 'node:path';
@@ -26,13 +27,15 @@ import {
   userAgentsDir, userSkillsDir, userAgentChatDir, userSessionFile, WS_ROOT,
   agentDir, agentDefinitionFile, agentRuntimeStatsFile,
   userMarketplaceAgentsDir, userMarketplaceAgentDir, userMarketplaceSkillsDir,
-  userAgentRuntimeConfigFile, userMemoryDir, userAgentCatalogCacheFile,
+  userAgentRuntimeConfigFile, userMemoryDir, userAgentCatalogCacheFile, userComponentEnabledFile,
 } from '../paths';
 import { currentAppVersion } from './marketplace';
 import { isBundledAgentId } from './builtin_bundled';
 import { chatAttachmentDirForConversation } from '../util/project-layout';
 import { evictSession } from '../model/core-agent/session-store';
 import { getActiveUserId } from './users';
+import { fileEditLock } from '../util/locks';
+import { withAssistantLifecycleAdmission, assertAssistantLifecycleAvailable } from './assistant_lifecycle/admission';
 import { createLogger } from '../logger';
 import { t, buildLanguageDirective, descriptionLang } from '../i18n';
 import { getLanguage, getUiLanguage } from './config';
@@ -94,8 +97,10 @@ import { refreshMarketplaceContentStatus } from './marketplace/content-status-re
 import { NAME_DISPLAY_MAX_UNITS, nameDisplayWidth } from '../util/name-limit';
 import {
   getAgentDispatchPolicy,
+  inspectAgentEnabledOverrides,
   isAgentChatDispatchable,
   normalizeAgentInteractionMode,
+  RETIRED_BUILTIN_AGENT_ID,
   type AgentInteractionMode,
 } from './agent-dispatch-policy';
 export {
@@ -119,14 +124,6 @@ export interface AgentInputOption {
 }
 
 export type AgentInputUiLanguage = 'zh' | 'en' | 'ja' | 'pt';
-
-/** Host-owned detail surfaces that an Agent definition may expose. */
-export type AgentManagementSurface = 'expense_workbench';
-export const AGENT_MANAGEMENT_SURFACES: ReadonlySet<string> = new Set(['expense_workbench']);
-
-/** Canonical role of the single reimbursement entry exposed by this build. */
-export type ReimbursementEntryRole = 'canonical';
-export const REIMBURSEMENT_ENTRY_ROLES: ReadonlySet<string> = new Set(['canonical']);
 
 /** Declarative schema for an agent's user-facing input parameters.
  * Populated by the agent-edit LLM (or commander quick-create) via the
@@ -282,10 +279,6 @@ export interface Agent {
    *  optionally persisted so runtime callers have one stable governance shape
    *  for in-process agents and external CLI expert agents. */
   interface_contract?: AgentInterfaceContract;
-  /** Optional host-owned management surface. */
-  management_surface?: AgentManagementSurface;
-  /** Declares the canonical reimbursement management entry. */
-  reimbursement_entry_role?: ReimbursementEntryRole;
   /** Management-only Agents cannot be launched as ordinary chat workers. */
   interaction_mode?: AgentInteractionMode;
   /** Marketplace category code. Empty string only for legacy/manual specs.
@@ -378,8 +371,6 @@ export interface AgentRaw {
   interactive?: unknown;
   runtime?: unknown;
   interface_contract?: unknown;
-  management_surface?: unknown;
-  reimbursement_entry_role?: unknown;
   interaction_mode?: unknown;
   category?: unknown;
   status?: unknown;
@@ -483,13 +474,20 @@ export interface AgentInterfaceContract {
 import * as avatars from './avatars';
 import { createProcessCollector } from './chat_events/process-persist';
 
-function _applyMarketplaceInstallMeta(agent: Agent, dir: string): void {
+function _applyMarketplaceInstallMeta(agent: Agent, dir: string, strict = false): void {
   if (isBundledAgentId(agent.agent_id)) agent.bundled = true;
   try {
     const metaFile = path.join(dir, '_install.json');
     if (!fs.existsSync(metaFile)) return;
     const meta = JSON.parse(fs.readFileSync(metaFile, 'utf8'));
-    if (!meta || typeof meta !== 'object') return;
+    if (!meta || typeof meta !== 'object') {
+      if (strict) throw new Error('invalid marketplace agent install metadata');
+      return;
+    }
+    if (strict && (Array.isArray(meta)
+      || ['status', 'state'].some(key => meta[key] !== undefined && typeof meta[key] !== 'string'))) {
+      throw new Error('invalid marketplace agent install state');
+    }
     agent.version = normalizeInstallVersion(meta.version);
     if (typeof meta.published_at === 'number') agent.marketplace_published_at = meta.published_at;
     if (typeof meta.updated_at === 'number') agent.marketplace_updated_at = meta.updated_at;
@@ -503,6 +501,7 @@ function _applyMarketplaceInstallMeta(agent: Agent, dir: string): void {
       agent.author_tier = meta.create_uid.trim() === '0' ? 'official' : 'community';
     }
   } catch (err) {
+    if (strict) throw err;
     log.warn(`marketplace agent install metadata unreadable dir=${dir}: ${(err as Error).message}`);
   }
 }
@@ -573,21 +572,51 @@ function assertAgentNameAllowed(name: string): void {
   const key = _agentNameKey(name);
   if (!key) return; // empty handled elsewhere (defaults to t('agent.default_name'))
   if (/\s/.test(String(name))) assertAgentNameCharsetValid(name);
+  assertAgentNameNotReserved(name, key);
+  assertAgentNameCharsetValid(name);
+}
+
+function assertAgentNameNotReserved(name: string, key = _agentNameKey(name)): void {
   if (RESERVED_AGENT_NAMES.has(key)) {
     const err: any = new Error(`agent name "${name}" is reserved`);
     err.code = 'E_AGENT_NAME_RESERVED';
     throw err;
   }
-  assertAgentNameCharsetValid(name);
 }
 
-// Agent names must round-trip through the @-mention regex used by the
-// router (`router.ts::TOKEN_CLASS = [A-Za-z0-9_一-鿿-]`) — slashes,
-// backslashes, dots, parens, control chars etc. either truncate the
-// match (e.g. `@Agent/SkillSomeName` only matches `Agent`) or escape the
-// alternation arm at the regex stage. We additionally cap length. Any
-// whitespace is rejected because UIs render names raw — stray whitespace
-// looks like a typo nobody can see to fix.
+function throwAgentNameTooLong(): never {
+  throw Object.assign(new Error(`agent name longer than ${NAME_DISPLAY_MAX_UNITS} display units`), {
+    code: 'E_AGENT_NAME_TOO_LONG',
+  });
+}
+
+function assertAgentNameDisplayWidth(name: string): void {
+  if (nameDisplayWidth(name) > NAME_DISPLAY_MAX_UNITS) throwAgentNameTooLong();
+}
+
+// Bound raw input as well as grapheme width so combining sequences stay small.
+const PERSONAL_ASSISTANT_NAME_MAX_LENGTH = NAME_DISPLAY_MAX_UNITS * 4;
+const NON_DISPLAY_NAME_CHAR = /[^\p{L}\p{M}\p{N}\p{P}\p{Zs}]|\p{Default_Ignorable_Code_Point}/u;
+// Keep path separators, mention markers and HTML/Markdown delimiters out,
+// including compatibility forms such as the fullwidth slash.
+const DISPLAY_NAME_DELIMITER = /[/\\@&"'*[\]]/u;
+
+function normalizePersonalAssistantName(raw: string): string {
+  if (raw.length > PERSONAL_ASSISTANT_NAME_MAX_LENGTH) throwAgentNameTooLong();
+  const name = raw.trim();
+  if (!/[\p{L}\p{N}]/u.test(name) || NON_DISPLAY_NAME_CHAR.test(raw)
+      || DISPLAY_NAME_DELIMITER.test(raw.normalize('NFKC'))) {
+    throw Object.assign(new Error('invalid personal assistant display name'), {
+      code: 'E_AGENT_NAME_INVALID',
+    });
+  }
+  assertAgentNameNotReserved(name);
+  assertAgentNameDisplayWidth(name);
+  return name;
+}
+
+// Management and authoring retain the historical @-token naming contract.
+// Personal assistant display names use the router's known-name matching.
 const NAME_TOKEN_RE = /^[A-Za-z0-9_一-鿿-]+$/;
 function assertAgentNameCharsetValid(name: string): void {
   if (name == null) return;
@@ -598,11 +627,7 @@ function assertAgentNameCharsetValid(name: string): void {
     err.code = 'E_AGENT_NAME_INVALID';
     throw err;
   }
-  if (nameDisplayWidth(trimmed) > NAME_DISPLAY_MAX_UNITS) {
-    const err: any = new Error(`agent name longer than ${NAME_DISPLAY_MAX_UNITS} display units`);
-    err.code = 'E_AGENT_NAME_TOO_LONG';
-    throw err;
-  }
+  assertAgentNameDisplayWidth(trimmed);
   if (!NAME_TOKEN_RE.test(trimmed)) {
     // Surface the offending literal + the specific bad chars so a streamed
     // error feeds the LLM enough signal to self-correct on the next turn,
@@ -672,12 +697,59 @@ async function assertAgentNameUniqueForUser(
   }
 }
 
+/** One selectable external identity per CLI, regardless of name/model. Read raw
+ * sources (not display caches); caller holds the per-user catalog write lock. */
+async function assertExternalCliUniqueForUser(
+  userId: string, runtime: unknown, excludeAgentId?: string,
+): Promise<void> {
+  const rt = _normalizeRuntime(runtime);
+  if (!rt || rt.kind !== 'p3394-gateway') return;
+  for (const root of [userMarketplaceAgentsDir(userId), userAgentsDir(userId)]) {
+    let entries: fs.Dirent[];
+    try { entries = await fsp.readdir(root, { withFileTypes: true }); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+      throw error;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.name.startsWith('.')) continue;
+      const file = path.join(root, entry.name, 'agent.json');
+      let raw: AgentRaw;
+      try { raw = await readJson<AgentRaw>(file, { strict: true }); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue;
+        // An unreadable spec must not silently permit a duplicate binding.
+        throw error;
+      }
+      if (raw.agent_id === excludeAgentId) continue;
+      const existing = _normalizeRuntime(raw.runtime);
+      if (existing?.kind === 'p3394-gateway' && existing.cli === rt.cli) {
+        throw Object.assign(new Error('external CLI is already connected'), {
+          code: 'E_AGENT_CLI_TAKEN', cli: rt.cli, agent_id: raw.agent_id,
+        });
+      }
+    }
+  }
+}
+
 /**
  * Normalize + validate a candidate `AgentInput[]`. Drop malformed entries
  * with a warn log rather than throw — we don't want one bad field to make
  * an entire agent unreadable. Returns a cleaned array (possibly empty).
  */
 export function validateAgentInputs(raw: unknown): AgentInput[] {
+  return normalizeAgentInputs(raw, false);
+}
+
+/** Runtime forms keep safe case-sensitive submission keys and never drop a
+ * requested field silently. Permanent Agent definitions retain their schema. */
+export function validateRuntimeFormInputs(raw: unknown): AgentInput[] {
+  if (!Array.isArray(raw) || !raw.length || raw.length > 32) return [];
+  const fields = normalizeAgentInputs(raw, true);
+  return fields.length === raw.length ? fields : [];
+}
+
+function normalizeAgentInputs(raw: unknown, runtimeForm: boolean): AgentInput[] {
   if (!Array.isArray(raw)) return [];
   const seen = new Set<string>();
   const out: AgentInput[] = [];
@@ -685,7 +757,11 @@ export function validateAgentInputs(raw: unknown): AgentInput[] {
     if (!entry || typeof entry !== 'object') continue;
     const e = entry as Record<string, unknown>;
     const id = typeof e.id === 'string' ? e.id.trim() : '';
-    if (!INPUT_ID_RE.test(id) || seen.has(id)) { log.warn(`input dropped: bad id ${JSON.stringify(e.id)}`); continue; }
+    const validId = runtimeForm
+      ? typeof e.id === 'string' && e.id === id && /^[A-Za-z_][A-Za-z0-9_]{0,31}$/.test(id)
+        && !['__proto__', 'prototype', 'constructor'].includes(id)
+      : INPUT_ID_RE.test(id);
+    if (!validId || seen.has(id)) { log.warn(`input dropped: bad id ${JSON.stringify(e.id)}`); continue; }
     const type = e.type as AgentInputType;
     if (!ALLOWED_INPUT_TYPES.includes(type)) { log.warn(`input ${id} dropped: bad type ${JSON.stringify(e.type)}`); continue; }
     const label = typeof e.label === 'string' ? e.label : id;
@@ -711,6 +787,9 @@ export function validateAgentInputs(raw: unknown): AgentInput[] {
     const fileMultiple = type === 'file' && e.multiple === true;
     if (type === 'text' || type === 'textarea') {
       def = typeof e.default === 'string' ? e.default : '';
+    } else if (type === 'number' && runtimeForm && (e.default === undefined || e.default === '')) {
+      // An unknown runtime amount is unanswered, not an invented zero.
+      def = '';
     } else if (type === 'number') {
       // Allow JS numeric default OR a string that parses to a finite number
       // (LLMs frequently emit `"3"` instead of `3` because of how they
@@ -1036,7 +1115,7 @@ function normalizeAgentCreatorBinding(value: unknown): AgentCreatorBinding | nul
 }
 
 export function normalizeAgent(raw: AgentRaw | null | undefined, source: AgentSourceInput): Agent | null {
-  if (!raw || typeof raw !== 'object' || !raw.agent_id) return null;
+  if (!raw || typeof raw !== 'object' || !raw.agent_id || raw.agent_id === RETIRED_BUILTIN_AGENT_ID) return null;
   // Migrate legacy single-`description` into the matching language slot.
   // Same Chinese-character heuristic as the skill loader; explicit > legacy.
   const legacyDesc = typeof raw.description === 'string' ? raw.description.trim() : '';
@@ -1107,6 +1186,7 @@ export function normalizeAgent(raw: AgentRaw | null | undefined, source: AgentSo
   }
   const rt = _normalizeRuntime(raw.runtime);
   if (rt) agent.runtime = rt;
+  agent.icon = avatars.assistantAvatarIcon(raw.icon, agent.agent_id, rt);
   // output_format: enum-coerce + legacy alias canonicalization. Missing /
   // unknown collapses to "no field set" (downstream reads default to 'auto').
   const outputFormat = _canonicalOutputFormat(raw.output_format);
@@ -1122,18 +1202,7 @@ export function normalizeAgent(raw: AgentRaw | null | undefined, source: AgentSo
     agent.default_thinking = raw.default_thinking;
   }
   agent.interface_contract = normalizeAgentInterfaceContract(raw.interface_contract, rt, outputFormat);
-  if (typeof raw.management_surface === 'string' && AGENT_MANAGEMENT_SURFACES.has(raw.management_surface)) {
-    agent.management_surface = raw.management_surface as AgentManagementSurface;
-  } else if (raw.management_surface !== undefined && raw.management_surface !== null) {
-    log.warn('ignoring unknown agent management surface');
-  }
-  if (typeof raw.reimbursement_entry_role === 'string'
-      && REIMBURSEMENT_ENTRY_ROLES.has(raw.reimbursement_entry_role)) {
-    agent.reimbursement_entry_role = raw.reimbursement_entry_role as ReimbursementEntryRole;
-  } else if (raw.reimbursement_entry_role !== undefined && raw.reimbursement_entry_role !== null) {
-    log.warn('ignoring unknown reimbursement entry role');
-  }
-  const interactionMode = normalizeAgentInteractionMode(raw.interaction_mode, raw.agent_id);
+  const interactionMode = normalizeAgentInteractionMode(raw.interaction_mode);
   if (interactionMode) agent.interaction_mode = interactionMode;
   const creatorBinding = normalizeAgentCreatorBinding(raw.creator_binding);
   if (creatorBinding) agent.creator_binding = creatorBinding;
@@ -1437,7 +1506,12 @@ function _readPersistedAgentCatalog(userId: string, stamp: string): Agent[] | nu
       // invalidate because their files are parseable and carry a new stamp.
       if (!_hasMalformedAgentSource(userId)) return null;
     }
-    return raw.data as Agent[];
+    // Display policy can change in a local build without changing appVersion
+    // or source files. Reproject icons on cache reads, retaining the established
+    // last-known-good snapshot contract and every non-visual field.
+    return (raw.data as Agent[]).filter(agent => agent.agent_id !== RETIRED_BUILTIN_AGENT_ID).map(agent => ({ ...agent,
+      icon: avatars.assistantAvatarIcon(agent.icon, agent.agent_id, agent.runtime),
+    }));
   } catch {
     return null;
   }
@@ -1521,17 +1595,32 @@ export function clearAgentListCacheForUser(userId: string): void {
   if (safeId(userId)) _invalidateAgentListCacheForUser(userId, { markDirty: false });
 }
 
+// Installed only by the desktop bridge. Keep catalog and lifecycle locks
+// outside transport startup, including when a peer projects its own agent.
+let gatewayCatalogChanged: ((userId: string, created?: boolean) => Promise<void>) | undefined;
+export function setGatewayCatalogListener(listener: typeof gatewayCatalogChanged): void {
+  gatewayCatalogChanged = listener;
+}
+
+/** Restores bypass ordinary create/update hooks and must be dispatchable
+ * as soon as the restore receipt reaches the renderer. */
+export async function refreshRestoredAgentCatalog(userId: string): Promise<void> {
+  invalidateAgentListCacheForUser(userId);
+  await gatewayCatalogChanged?.(userId);
+}
+
 /** Toggle the active user's enabled override for an agent. Wrapping the
  *  raw setter so the IPC handler stays one-line and the per-uid resolution
  *  happens here. The disk-spec cache doesn't need invalidating (enabled is
  *  overlaid outside it), but we no-op'd that explicitly to avoid surprise. */
-export function setAgentEnabledForActiveUser(agentId: string, enabled: boolean): void {
-  setAgentEnabled(getActiveUserId(), agentId, enabled);
+export async function setAgentEnabledForActiveUser(agentId: string, enabled: boolean): Promise<void> {
+  await setAgentEnabledForUser(getActiveUserId(), agentId, enabled);
 }
 
-export function setAgentEnabledForUser(userId: string, agentId: string, enabled: boolean): void {
+export async function setAgentEnabledForUser(userId: string, agentId: string, enabled: boolean): Promise<void> {
   if (!safeId(userId) || !safeId(agentId)) return;
-  setAgentEnabled(userId, agentId, enabled);
+  await setAgentEnabled(userId, agentId, enabled);
+  await gatewayCatalogChanged?.(userId);
 }
 
 function _agentDirStamp(userId = getActiveUserId()): string {
@@ -1612,27 +1701,39 @@ function _enrichAgentSpecs(uid: string, specs: Agent[]): Promise<Agent[]> {
  * 一次性迁移为 p3394-gateway。原始内容备份为 `agent.json.pre-gateway.bak`
  * （不覆盖已有备份，可手工回滚）；迁移失败时仅内存升级，不阻塞列表。
  */
-async function _migrateLegacyCliRuntime(file: string, raw: AgentRaw): Promise<AgentRaw> {
+async function _migrateLegacyCliRuntime(userId: string, file: string, raw: AgentRaw): Promise<AgentRaw> {
   const rt = raw.runtime as { kind?: string } | null | undefined;
   if (!rt || typeof rt !== 'object' || rt.kind !== 'cli') return raw;
-  const backup = `${file}.pre-gateway.bak`;
-  const upgraded: AgentRaw = {
-    ...raw,
-    runtime: { ...rt, kind: 'p3394-gateway' },
-    updated_at: new Date().toISOString(),
-  };
-  try {
-    if (!fs.existsSync(backup)) await fsp.copyFile(file, backup);
-    await fsp.writeFile(file, JSON.stringify(upgraded, null, 2) + '\n', 'utf8');
-    log.info('migrated legacy cli runtime to p3394-gateway', { file });
-    return upgraded;
-  } catch (err) {
-    log.warn('legacy cli runtime migration failed; in-memory upgrade only', {
-      file,
-      error: (err as Error).message,
-    });
-    return upgraded;
-  }
+  return fileEditLock(userAgentsDir(userId)).runExclusive(async () => {
+    // A list may have captured this snapshot before an edit completed. Never
+    // restore its stale runtime over the current binding during migration.
+    let current: AgentRaw;
+    try { current = await readJson<AgentRaw>(file, { strict: true }); }
+    catch (error) {
+      log.warn('legacy cli runtime reread failed; retaining memory snapshot', { error: (error as Error).message });
+      return raw;
+    }
+    const currentRuntime = current.runtime as { kind?: string } | null | undefined;
+    if (!currentRuntime || currentRuntime.kind !== 'cli') return current;
+    const backup = `${file}.pre-gateway.bak`;
+    const upgraded: AgentRaw = {
+      ...current,
+      runtime: { ...currentRuntime, kind: 'p3394-gateway' },
+      updated_at: new Date().toISOString(),
+    };
+    try {
+      if (!fs.existsSync(backup)) await fsp.copyFile(file, backup);
+      await fsp.writeFile(file, JSON.stringify(upgraded, null, 2) + '\n', 'utf8');
+      log.info('migrated legacy cli runtime to p3394-gateway', { file });
+      return upgraded;
+    } catch (err) {
+      log.warn('legacy cli runtime migration failed; in-memory upgrade only', {
+        file,
+        error: (err as Error).message,
+      });
+      return upgraded;
+    }
+  });
 }
 
 async function _listAgentSpecs(userId = getActiveUserId()): Promise<Agent[]> {  const stamp = _agentDirStamp(userId);
@@ -1653,11 +1754,12 @@ async function _listAgentSpecs(userId = getActiveUserId()): Promise<Agent[]> {  
           .filter((e) => e.isDirectory() && !e.name.startsWith('.'))
           .sort((a, b) => a.name.localeCompare(b.name));
         for (const e of entries) {
+          if (e.name === RETIRED_BUILTIN_AGENT_ID) continue;
           const full = path.join(dir, e.name, 'agent.json');
           if (!fs.existsSync(full)) continue;
           let data: AgentRaw;
           try { data = await readJson<AgentRaw>(full); } catch { continue; }
-          data = await _migrateLegacyCliRuntime(full, data);
+          data = await _migrateLegacyCliRuntime(userId, full, data);
           const norm = normalizeAgent(data, source);
           if (!norm) continue;
           if (isMarketplaceSource(source)) {
@@ -1684,10 +1786,154 @@ async function _listAgentSpecs(userId = getActiveUserId()): Promise<Agent[]> {  
   return specs;
 }
 
+/** Proof-only snapshot: raw reads + existing pure normalization/metadata.
+ * Never use the ordinary loader here: its directory-mtime cache may predate
+ * an in-place edit, and a cache miss may migrate legacy files or persist a
+ * catalog. No enrichment/private-memory reads or normal cache mutation. */
+async function _readAgentSpecsForProof(userId: string, proof: ReadInputProof, agentId?: string): Promise<Agent[]> {
+  const specs: Agent[] = []; const seen = new Set<string>();
+  const sources: Array<[AgentSource,string]> = [['marketplace',userMarketplaceAgentsDir(userId)],['custom',userAgentsDir(userId)]];
+  for (const [source,dir] of sources) {
+    // A sealed lookup for one native owner observes both precedence paths,
+    // including absence, without making unrelated catalog entries authority.
+    if (!agentId) proof.directory(dir);
+    if (!agentId && !fs.existsSync(dir)) continue;
+    const entries=agentId ? [{name:agentId}] : (await fsp.readdir(dir,{withFileTypes:true})).filter(e=>e.isDirectory()&&!e.name.startsWith('.')).sort((a,b)=>a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      const file=path.join(dir,entry.name,'agent.json');proof.file(file);
+      if (!fs.existsSync(file)) continue;
+      let raw: AgentRaw;try {raw=await readJson<AgentRaw>(file);} catch {continue;}
+      const agent=normalizeAgent(raw,source);
+      if (!agent || seen.has(agent.agent_id)) continue;
+      if (isMarketplaceSource(source)) {proof.file(path.join(dir,entry.name,'_install.json'));_applyMarketplaceInstallMeta(agent,path.join(dir,entry.name));}
+      seen.add(agent.agent_id);specs.push(agent);
+    }
+  }
+  proof.assertCurrent();return specs;
+}
+
+export interface AgentAvailabilitySpec {
+  /** Pure-normalized catalog entry, including the per-user enable override. */
+  agent: Agent;
+  /** Raw `agent.json` carried a `creator_binding` key, even when the display
+   * normalizer dropped a malformed value. Dispatch policy decides from the raw
+   * field, so availability must too. */
+  raw_creator_binding: boolean;
+  /** The per-user enable file is either readable or not verifiable. A corrupt
+   * file must not silently re-enable a stopped assistant. */
+  enable_state: 'known' | 'unverifiable';
+}
+
+/**
+ * Read-only availability snapshot for the collaboration picker.
+ *
+ * Same raw files and pure normalization as `_readAgentSpecsForProof`, but
+ * without a sealed proof requirement: it never migrates legacy `cli` runtimes,
+ * never persists the catalog cache and never mutates the list caches. An
+ * availability query is a UI read; it must not rewrite `agent.json`.
+ * Optional IDs constrain original directory names before normalization. Proof
+ * reads also require matching raw identities and valid present install state;
+ * they observe inputs before reading and never use a migrating/cache loader.
+ */
+export async function listAgentAvailabilitySpecsForUser(
+  userId: string,
+  options: { agentIds?: ReadonlySet<string>; proof?: ReadInputProof } = {},
+): Promise<AgentAvailabilitySpec[]> {
+  if (!safeId(userId)) return [];
+  const rows: Array<{ agent: Agent; raw_creator_binding: boolean }> = [];
+  const seen = new Set<string>();
+  const sources: Array<[AgentSource, string]> = [
+    ['marketplace', userMarketplaceAgentsDir(userId)],
+    ['custom', userAgentsDir(userId)],
+  ];
+  for (const [source, dir] of sources) {
+    options.proof?.directory(dir);
+    let entries: fs.Dirent[];
+    try { entries = await fsp.readdir(dir, { withFileTypes: true }); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue; throw error; }
+    for (const entry of entries.filter(e => e.isDirectory() && !e.name.startsWith('.')).sort((a, b) => a.name.localeCompare(b.name))) {
+      // A constrained ownership read selects original directory identities
+      // before normalization; aliases cannot manufacture a missing owner.
+      if (options.agentIds && !options.agentIds.has(entry.name)) continue;
+      const definition = path.join(dir, entry.name, 'agent.json');
+      options.proof?.file(definition);
+      let raw: AgentRaw;
+      try { raw = await readJson<AgentRaw>(definition, { strict: !!options.proof }); }
+      catch (error) { if (options.agentIds) throw error; continue; }
+      if ((options.proof || options.agentIds) && (!raw || raw.agent_id !== entry.name)) {
+        if (options.agentIds) throw new Error('invalid original agent directory identity');
+        continue;
+      }
+      const agent = normalizeAgent(raw, source);
+      if (!agent || seen.has(agent.agent_id)) continue;
+      if (isMarketplaceSource(source)) {
+        options.proof?.file(path.join(dir, entry.name, '_install.json'));
+        _applyMarketplaceInstallMeta(agent, path.join(dir, entry.name), !!options.proof);
+      }
+      seen.add(agent.agent_id);
+      rows.push({ agent, raw_creator_binding: Object.prototype.hasOwnProperty.call(raw, 'creator_binding') });
+    }
+  }
+  // Same stable external identity selection as the dispatch/selectable catalog:
+  // one winner per gateway CLI (marketplace first, then created_at, then id).
+  const selected = new Set(selectStableAgentSpecs(rows.map((row) => row.agent)).map((agent) => agent.agent_id));
+  options.proof?.file(userComponentEnabledFile(userId));
+  const enable = await inspectAgentEnabledOverrides(userId);
+  const disabled = enable.state === 'ok'
+    ? new Set(Object.entries(enable.overrides).filter(([, value]) => value === false).map(([id]) => id))
+    : new Set<string>();
+  const result = rows.filter((row) => selected.has(row.agent.agent_id)).map((row) => {
+    if (enable.state === 'ok') {
+      row.agent.enabled = _effectiveEnabled(row.agent, disabled);
+      if (_hubDisabled(row.agent)) row.agent.hub_disabled = true;
+    }
+    return {
+      agent: row.agent,
+      raw_creator_binding: row.raw_creator_binding,
+      enable_state: enable.state === 'ok' ? 'known' as const : 'unverifiable' as const,
+    };
+  });
+  options.proof?.assertCurrent();
+  return result;
+}
+
 /** The chat-first renderer needs identities for mentions, actor labels and
  * avatars — not workflows, profiles, memory entries or skill metadata. Keep
  * that startup IPC payload intentionally small; the full list remains the
  * Agents-tab contract. */
+const selectableCatalogs = new WeakMap<Agent[], Agent[]>();
+
+/** Non-destructive compatibility projection. Raw specs remain addressable by
+ * ID for historical conversations. Disabled state never picks a different
+ * duplicate (otherwise disabling a member could reveal another enabled one).
+ * Marketplace source precedence is retained; within a source the oldest stable
+ * identity wins. Cache the array by raw snapshot to preserve enrichment TTLs. */
+export function selectStableAgentSpecs(specs: Agent[]): Agent[] {
+  const byCli = new Map<string, Agent>();
+  const ordered = [...specs].sort((a, b) =>
+    Number(b.source === 'marketplace') - Number(a.source === 'marketplace')
+    || (a.created_at || '\uffff').localeCompare(b.created_at || '\uffff')
+    || a.agent_id.localeCompare(b.agent_id));
+  for (const agent of ordered) {
+    if (agent.runtime?.kind === 'p3394-gateway' && !byCli.has(agent.runtime.cli)) {
+      byCli.set(agent.runtime.cli, agent);
+    }
+  }
+  const selected = specs.filter(agent => agent.runtime?.kind !== 'p3394-gateway'
+    || byCli.get(agent.runtime.cli) === agent);
+  return selected;
+}
+const _selectAgentSpecs = selectStableAgentSpecs;
+async function _listSelectableAgentSpecs(userId: string, proof?: ReadInputProof, proofAgentId?: string): Promise<Agent[]> {
+  if (proof) return _selectAgentSpecs(await _readAgentSpecsForProof(userId,proof,proofAgentId));
+  const specs = await _listAgentSpecs(userId);
+  const cached = selectableCatalogs.get(specs);
+  if (cached) return cached;
+  const selected = _selectAgentSpecs(specs);
+  selectableCatalogs.set(specs, selected);
+  return selected;
+}
+
 export type AgentSummary = Pick<
   Agent,
   'agent_id' | 'name' | 'source' | 'icon' | 'color' | 'category' | 'runtime' | 'interaction_mode'
@@ -1748,7 +1994,7 @@ export async function listReceptionAgentsReadOnly(userId: string): Promise<Pick<
 
 export async function listAgentSummariesForUser(userId: string): Promise<AgentSummary[]> {
   if (!safeId(userId)) return [];
-  const specs = await _listAgentSpecs(userId);
+  const specs = await _listSelectableAgentSpecs(userId);
   const { agents: disabledAgentIds } = readDisabledSets(userId);
   return specs.map((agent) => ({
     agent_id: agent.agent_id,
@@ -1769,7 +2015,7 @@ export async function listAgentSummaries(): Promise<AgentSummary[]> {
 
 export async function listAgentSearchListingsForUser(userId: string): Promise<AgentSearchListing[]> {
   if (!safeId(userId)) return [];
-  const specs = await _listAgentSpecs(userId);
+  const specs = await _listSelectableAgentSpecs(userId);
   const { agents: disabledAgentIds } = readDisabledSets(userId);
   return specs.map((agent) => ({
     agent_id: agent.agent_id,
@@ -1793,7 +2039,7 @@ export async function listAgentSearchListings(): Promise<AgentSearchListing[]> {
  */
 export async function listAgentDispatchSpecsForUser(userId: string): Promise<Agent[]> {
   if (!safeId(userId)) return [];
-  const specs = await _listAgentSpecs(userId);
+  const specs = await _listSelectableAgentSpecs(userId);
   const { agents: disabledAgentIds } = readDisabledSets(userId);
   return specs.map((agent) => ({
     ...agent,
@@ -1809,19 +2055,34 @@ export async function listAgentDispatchSpecs(): Promise<Agent[]> {
   return listAgentDispatchSpecsForUser(getActiveUserId());
 }
 
-export async function listAgentsForUser(userId: string): Promise<Agent[]> {
+/** proofAgentId is an opt-in single-owner proof read, not a catalog filter
+ * for ordinary callers. Selected dependency/enable/source policy stays exact. */
+export async function listAgentsForUser(userId: string, proof?: ReadInputProof, proofAgentId?: string): Promise<Agent[]> {
+  if (proofAgentId !== undefined && (!proof || !safeId(proofAgentId))) throw new Error('scoped agent proof requires a valid identity');
+  if (proof) proof.file(userComponentEnabledFile(userId));
+  if (proof && !proofAgentId) {
+    for (const dir of [userMarketplaceAgentsDir(userId), userAgentsDir(userId)]) {
+      proof.directory(dir);
+      if (!fs.existsSync(dir)) continue;
+      for (const entry of fs.readdirSync(dir,{withFileTypes:true}).filter(e=>e.isDirectory()&&!e.name.startsWith('.'))) {
+        proof.file(path.join(dir,entry.name,'agent.json'));
+        proof.file(path.join(dir,entry.name,'_install.json'));
+      }
+    }
+  }
   if (!safeId(userId)) return [];
-  const specs = await _listAgentSpecs(userId);
+  const specs = await _listSelectableAgentSpecs(userId, proof, proofAgentId);
   // Overlay per-user enabled overrides outside the cache so toggles take
   // effect immediately without busting the disk-spec cache. Cheap — one
   // small JSON file read per call.
   const { agents: disabledAgentIds, skills: disabledSkillIds } = readDisabledSets(userId);
-  const enriched = await _enrichAgentSpecs(userId, specs);
+  const enriched = proof ? specs : await _enrichAgentSpecs(userId, specs);
   const uid = userId;
   const updateFailures = readAgentUpdateFailures(uid);
   // skill_list 里可能是 id，也可能是旧写法的技能名（运行时两种都认）：停用判定按同一规则解析成 id。
   // 只在有停用技能时才取技能清单，常见情况不多一次读盘。
-  const refSpecs = disabledSkillIds.size ? await _skillSpecsForDisplay(uid) : [];
+  const refSpecs = disabledSkillIds.size && (!proofAgentId || specs.some(agent=>agent.skill_list?.length))
+    ? await _skillSpecsForDisplay(uid,proof) : [];
   const disabledIdOf = (ref: string): string => {
     if (disabledSkillIds.has(ref)) return ref;
     if (!refSpecs.length) return '';
@@ -1836,7 +2097,7 @@ export async function listAgentsForUser(userId: string): Promise<Agent[]> {
     // reference the user's own skills and are not governed by Hub status, but a skill the user turned
     // off still blocks them (S4 FR-027). Derived fresh each listing so either change shows up at once.
     ...(agent.source === 'marketplace' && agent.skill_list?.length
-      ? { dependency_state: readAgentDependencyState(uid, agent.agent_id, agent.skill_list, _appVersionForDeps(), disabledIdOf) }
+      ? { dependency_state: readAgentDependencyState(uid, agent.agent_id, agent.skill_list, _appVersionForDeps(), disabledIdOf, proof) }
       : agent.skill_list?.length && disabledSkillIds.size
         ? ((state) => (state.status === 'ready' ? {} : { dependency_state: state }))(
           withUserDisabledDependencies({ status: 'ready', ids: [] }, agent.skill_list, new Set(), disabledIdOf))
@@ -1863,9 +2124,9 @@ export async function listAgents(): Promise<Agent[]> {
 
 /** Count AI 团队 agents whose P3394 runtime binds a local CLI. Optional
  *  `excludeAgentId` excludes one agent (the one being deleted). Used to
- *  decide whether a shared gateway process may be stopped:同 CLI 允许多个
- * 外接 agent 共享同一个受管网关，删除/停用其中一个时，只有该 CLI 不再
- *  被任何剩余 agent 引用才允许停进程（否则删一个连累另一个）。 */
+ *  decide whether a shared gateway process may be stopped. Legacy duplicate
+ *  definitions remain valid historical references, so only zero remaining
+ *  stored references permits stopping the gateway. New duplicates are refused. */
 export async function countP3394GatewayAgentsByCli(
   cli: string | null | undefined,
   options: { excludeAgentId?: string } = {},
@@ -1879,7 +2140,9 @@ export async function countP3394GatewayAgentsByCliForUser(
   options: { excludeAgentId?: string } = {},
 ): Promise<number> {
   if (!cli) return 0;
-  const all = await listAgentsForUser(userId);
+  // Include historical duplicates: hiding one from selection is not removing
+  // its stored reference, and must not terminate another conversation's gateway.
+  const all = await _listAgentSpecs(userId);
   let count = 0;
   for (const agent of all) {
     if (options.excludeAgentId && agent.agent_id === options.excludeAgentId) continue;
@@ -1922,20 +2185,24 @@ export async function getAgentRuntimeSpecForUser(
 async function _readAgentSpec(
   userId: string,
   agentId: string | null | undefined,
+  proof?: ReadInputProof,
 ): Promise<Agent | null> {
-  if (!agentId || !safeId(agentId)) return null;
+  if (!agentId || !safeId(agentId) || agentId === RETIRED_BUILTIN_AGENT_ID) return null;
   for (const source of ['marketplace', 'custom'] as AgentSource[]) {
     const f = isMarketplaceSource(source)
       ? path.join(userMarketplaceAgentDir(userId, agentId), 'agent.json')
       : agentDefinitionFile(userId, agentId);
+    proof?.file(f);
     if (!fs.existsSync(f)) continue;
     try {
       const data = await readJson<AgentRaw>(f);
       const norm = normalizeAgent(data, source);
       if (norm) {
         if (isMarketplaceSource(source)) {
+          proof?.file(path.join(path.dirname(f),'_install.json'));
           _applyMarketplaceInstallMeta(norm, path.dirname(f));
         }
+        proof?.file(userComponentEnabledFile(userId));
         const { agents: disabledAgentIds } = readDisabledSets(userId);
         norm.enabled = _effectiveEnabled(norm, disabledAgentIds);
         return norm;
@@ -1954,18 +2221,19 @@ async function _readAgentSpec(
 export async function getAgentForChatDispatch(
   userId: string,
   agentId: string | null | undefined,
+  proof?: ReadInputProof,
 ): Promise<Agent | null> {
   // Refresh before the admission checks and full runtime-spec load. Otherwise
   // an Agent restored on Hub remains locally blocked and never reaches the
   // refresh that would clear its stale disabled state.
   // Custom/local ids return from the helper without network I/O.
   if (agentId) await refreshMarketplaceContentStatus(userId, 'agent', agentId);
-  const initialPolicy = await getAgentDispatchPolicy(userId, agentId);
+  const initialPolicy = await getAgentDispatchPolicy(userId, agentId, proof);
   if (!isAgentChatDispatchable(initialPolicy)) return null;
-  const agent = await _readAgentSpec(userId, agentId);
+  const agent = await _readAgentSpec(userId, agentId, proof);
   if (!isAgentChatDispatchable(agent)) return null;
-  const runtimeAgent = _withDisplaySkillRefs(agent, await _skillSpecsForDisplay(userId));
-  const currentPolicy = await getAgentDispatchPolicy(userId, agentId);
+  const runtimeAgent = proof ? agent : _withDisplaySkillRefs(agent, await _skillSpecsForDisplay(userId));
+  const currentPolicy = await getAgentDispatchPolicy(userId, agentId, proof);
   return isAgentChatDispatchable(currentPolicy) ? runtimeAgent : null;
 }
 
@@ -2034,9 +2302,10 @@ function resolveBilingualDescription(
   };
 }
 
-async function _skillSpecsForDisplay(userId = getActiveUserId()): Promise<SkillAllowlistRef[]> {
-  try { return await listSkillSpecsForAgentMetadata(userId); }
+async function _skillSpecsForDisplay(userId = getActiveUserId(), proof?: ReadInputProof): Promise<SkillAllowlistRef[]> {
+  try { return await (proof ? listSkillSpecsForAgentMetadata(userId,{proof}) : listSkillSpecsForAgentMetadata(userId)); }
   catch (err) {
+    if (proof) throw err;
     log.warn(`skill display-name map unavailable: ${(err as Error).message}`);
     return [];
   }
@@ -2088,15 +2357,15 @@ function _agentMemoryNotSupportedForExternalResult() {
   return _agentMemoryUnsupportedResult('agent memory is not supported for external CLI agents');
 }
 
-async function _resolveAgentMemoryTarget(agentId: string): Promise<{
+async function _resolveAgentMemoryTarget(userId: string, agentId: string): Promise<{
   source: AgentSource;
   file: string;
   data: AgentRaw;
 } | null> {
   for (const source of ['marketplace', 'custom'] as AgentSource[]) {
     const file = isMarketplaceSource(source)
-      ? _platformAgentSpecFile(agentId)
-      : customAgentFile(agentId);
+      ? path.join(userMarketplaceAgentDir(userId, agentId), 'agent.json')
+      : customAgentFileForUser(userId, agentId);
     if (!fs.existsSync(file)) continue;
     try {
       const data = await readJson<AgentRaw>(file);
@@ -2135,16 +2404,70 @@ function bumpAgentSpecRevision(data: AgentRaw): void {
  */
 export async function createCustomAgentForUser(
   userId: string,
-  { name = '', description = '', description_zh, description_en, workflow = '', icon, color, interactive, profile, knowhow, standards, inputs, skill_list, runtime, category, output_format, default_model, creator_binding }: CreateAgentOptions = {},
+  options: CreateAgentOptions = {},
+): Promise<Agent | null> {
+  const created = await createAgentForUser(userId, options, (name) => {
+    assertAgentNameAllowed(name);
+    return String(name || '').trim();
+  });
+  if (isP3394GatewayAgent(created)) await gatewayCatalogChanged?.(userId, true);
+  return created;
+}
+
+export interface CreatePersonalAssistantOptions {
+  name: unknown;
+  description?: unknown;
+  icon?: unknown;
+  color?: unknown;
+  instructions?: unknown;
+}
+
+export async function createPersonalAssistantForUser(
+  userId: string,
+  { name, description, icon, color, instructions }: CreatePersonalAssistantOptions,
+  reservedId?: string,
+): Promise<Agent | null> {
+  if (instructions !== undefined && (typeof instructions !== 'string' || instructions.length > 8000)) {
+    throw Object.assign(new Error('invalid personal assistant instructions'), {
+      code: 'E_ASSISTANT_INSTRUCTIONS_INVALID',
+    });
+  }
+  return createAgentForUser(userId, {
+    name: typeof name === 'string' ? name : '',
+    description: typeof description === 'string' ? description : '',
+    workflow: typeof instructions === 'string' ? instructions : '',
+    category: DEFAULT_MARKETPLACE_CATEGORY_CODE,
+    ...(avatars.isKnownIcon(icon) ? { icon } : {}),
+    ...(avatars.isKnownColor(color) ? { color } : {}),
+  }, normalizePersonalAssistantName, reservedId);
+}
+
+async function createAgentForUser(
+  userId: string, options: CreateAgentOptions, normalizeName: (name: string) => string, reservedId?: string,
 ): Promise<Agent | null> {
   if (!safeId(userId)) throw new Error('invalid user id');
-  assertAgentNameAllowed(name);
-  await assertAgentNameUniqueForUser(userId, String(name || '').trim());
+  return fileEditLock(userAgentsDir(userId)).runExclusive(() =>
+    createAgentUnderCatalogLock(userId, options, normalizeName, reservedId));
+}
+
+async function createAgentUnderCatalogLock(
+  userId: string,
+  { name = '', description = '', description_zh, description_en, workflow = '', icon, color, interactive, profile, knowhow, standards, inputs, skill_list, runtime, category, output_format, default_model, creator_binding }: CreateAgentOptions,
+  normalizeName: (name: string) => string,
+  reservedId?: string,
+): Promise<Agent | null> {
+  if (!safeId(userId)) throw new Error('invalid user id');
+  const displayName = normalizeName(name);
+  await assertExternalCliUniqueForUser(userId, runtime);
+  await assertAgentNameUniqueForUser(userId, displayName);
   fs.mkdirSync(userAgentsDir(userId), { recursive: true });
-  let agentId: string;
-  do { agentId = genAgentId(); }
-  while (fs.existsSync(path.join(userMarketplaceAgentDir(userId, agentId), 'agent.json'))
-      || fs.existsSync(customAgentFileForUser(userId, agentId)));
+  const occupied = (id: string) => fs.existsSync(path.join(userMarketplaceAgentDir(userId, id), 'agent.json'))
+    || fs.existsSync(customAgentFileForUser(userId, id));
+  if (reservedId !== undefined && (!isValidAgentId(reservedId) || occupied(reservedId))) {
+    throw new Error('reserved assistant id is unavailable');
+  }
+  let agentId = reservedId ?? genAgentId();
+  while (occupied(agentId)) agentId = genAgentId();
   // mkdir <aid>/ first so writeJson on agent.json has a parent.
   fs.mkdirSync(agentDir(userId, agentId), { recursive: true });
   const desc = resolveBilingualDescription(description, description_zh, description_en);
@@ -2153,7 +2476,7 @@ export async function createCustomAgentForUser(
   if (creator_binding !== undefined && !creatorBinding) throw new Error('creator_agent_provenance_invalid');
   const data: AgentRaw = {
     agent_id: agentId,
-    name: String(name || '').trim() || t('agent.default_name'),
+    name: displayName || t('agent.default_name'),
     description_zh: desc.description_zh,
     description_en: desc.description_en,
     workflow: normalizedWorkflow,
@@ -2229,6 +2552,8 @@ export async function createCustomAgentForUser(
     throw new Error(_validationErrorMessage(report));
   }
 
+  const portrait = avatars.assistantAvatarIcon(data.icon, agentId, _normalizeRuntime(data.runtime));
+  if (portrait) data.icon = portrait;
   await writeJson(customAgentFileForUser(userId, agentId), data);
   _invalidateAgentListCacheForUser(userId);
   log.info(`created id=${agentId} name=${data.name}`);
@@ -2340,6 +2665,18 @@ export interface UpdateAgentFields {
  * read-only — returns null if the target is builtin or missing.
  */
 export async function updateCustomAgentForUser(
+  userId: string, agentId: string, updates: UpdateAgentFields,
+): Promise<Agent | null> {
+  if (!safeId(userId) || !safeId(agentId)) return null;
+  // Lifecycle first, then the existing agent-directory single-step lock.
+  const updated = await withAssistantLifecycleAdmission(userId, agentId, () =>
+    fileEditLock(userAgentsDir(userId)).runExclusive(() =>
+      updateCustomAgentUnderCatalogLock(userId, agentId, updates)));
+  if (updated && Object.hasOwn(updates, 'runtime')) await gatewayCatalogChanged?.(userId);
+  return updated;
+}
+
+async function updateCustomAgentUnderCatalogLock(
   userId: string,
   agentId: string,
   updates: UpdateAgentFields,
@@ -2348,8 +2685,20 @@ export async function updateCustomAgentForUser(
   const f = customAgentFileForUser(userId, agentId);
   if (!fs.existsSync(f)) return null;
   const data = await readJson<AgentRaw>(f);
+  const oldRuntime = _normalizeRuntime(data.runtime);
   const oldName = typeof (data as any).name === 'string' ? (data as any).name : '';
+  // A full save can echo the stored display name, including names that
+  // were accepted by the personal assistant creator.
+  if (oldName && updates?.name === oldName) {
+    updates = { ...updates };
+    delete updates.name;
+  }
   await _applyAgentUpdates(data, agentId, updates, userId);
+  const nextRuntime = _normalizeRuntime(data.runtime);
+  if (nextRuntime?.kind === 'p3394-gateway'
+      && (oldRuntime?.kind !== 'p3394-gateway' || oldRuntime.cli !== nextRuntime.cli)) {
+    await assertExternalCliUniqueForUser(userId, nextRuntime, agentId);
+  }
 
   // Quality gate (same policy as createCustomAgent): EXTREME blocks the
   // write so the on-disk spec doesn't regress; MEDIUM persists but writes
@@ -2478,9 +2827,23 @@ async function _applyAgentUpdates(
   }
   if (Object.prototype.hasOwnProperty.call(updates || {}, 'name')) {
     const incomingName = typeof updates.name === 'string' ? updates.name : '';
-    assertAgentNameAllowed(incomingName);
-    const trimmed = incomingName.trim();
-    if (trimmed) await assertAgentNameUniqueForUser(userId, trimmed, agentId);
+    // A native personal assistant was created under the display-name rule
+    // (spaces, broader scripts). Editing it must use the same rule; every
+    // other identifier keeps the historical @-token contract.
+    const currentRuntime = _normalizeRuntime((data as any).runtime);
+    const personalAssistant = (data as any).agent_id !== 'commander'
+      && (data as any).interaction_mode !== 'management_only'
+      && (data as any).source !== 'marketplace'
+      && (!currentRuntime || currentRuntime.kind === 'in_process');
+    if (personalAssistant) {
+      const normalized = normalizePersonalAssistantName(incomingName);
+      (updates as any).name = normalized;
+      await assertAgentNameUniqueForUser(userId, normalized, agentId);
+    } else {
+      assertAgentNameAllowed(incomingName);
+      const trimmed = incomingName.trim();
+      if (trimmed) await assertAgentNameUniqueForUser(userId, trimmed, agentId);
+    }
   }
   // CLI-backed agents have no authored workflow / skill_list — the
   // edit prompt forbids the LLM from emitting those tags, but if it
@@ -2764,66 +3127,113 @@ export async function _applyAgentUpdatesAndInvalidate(
 }
 
 /**
- * Append a single learned skill id to the agent's skill_list metadata. Skips
- * the unknown-id filter `updateCustomAgent` does — System B (self-evolution
- * `SkillStore`) skills live in a different directory from System A
- * (`SkillLoader`) and would be dropped.
- *
- * No-op when:
- *   - agent missing / is builtin
- *   - agent.skill_list is undefined (no explicit dependency list to extend)
- *   - skillId is already in the list
+ * Append a learned System B skill without System A's unknown-id filter.
+ * Only a valid absent skill_list or an already-listed skill is a no-op.
+ * Missing/unreadable/corrupt metadata and invalid creator provenance must
+ * reject so the caller reports the saved skill as partial success.
+ * assertCurrent is the host's original captured account fence, not a lifecycle
+ * bypass. It is repeated under both locks and by storage at atomic commit.
  */
-export async function appendAgentSkill(userId: string, agentId: string, skillId: string): Promise<boolean> {
+export async function appendAgentSkill(
+  userId: string, agentId: string, skillId: string, assertCurrent?: () => void,
+): Promise<boolean> {
   if (!safeId(userId) || !agentId || !safeId(agentId) || !safeId(skillId)) return false;
+  assertCurrent?.();
+  return withAssistantLifecycleAdmission(userId, agentId, () =>
+    fileEditLock(userAgentsDir(userId)).runExclusive(() =>
+      appendAgentSkillUnderCatalogLock(userId, agentId, skillId, assertCurrent)));
+}
+
+function agentSkillMetadataFailure(reason: string): Error {
+  return Object.assign(new Error(`agent skill metadata update failed: ${reason}`), {
+    code: 'E_AGENT_SKILL_METADATA_UPDATE_FAILED',
+  });
+}
+
+async function appendAgentSkillUnderCatalogLock(
+  userId: string, agentId: string, skillId: string, assertCurrent?: () => void,
+): Promise<boolean> {
+  assertCurrent?.();
   const f = customAgentFileForUser(userId, agentId);
-  if (!fs.existsSync(f)) return false;
-  const data = await readJson<AgentRaw>(f);
-  if (!Array.isArray(data.skill_list)) return false;
-  if (data.skill_list.includes(skillId)) return false;
+  let data: AgentRaw;
+  try { data = JSON.parse(await fsp.readFile(f, 'utf8')); }
+  catch (error) {
+    throw agentSkillMetadataFailure((error as NodeJS.ErrnoException).code === 'ENOENT'
+      ? 'agent missing' : error instanceof SyntaxError ? 'agent metadata corrupt' : 'agent metadata unreadable');
+  }
+  assertCurrent?.();
+  if (!data || typeof data !== 'object' || Array.isArray(data) || data.agent_id !== agentId) {
+    throw agentSkillMetadataFailure('agent metadata identity invalid');
+  }
+  let skillList: string[] | undefined;
+  if (data.skill_list !== undefined) {
+    if (!Array.isArray(data.skill_list)
+        || data.skill_list.some(value => typeof value !== 'string' || (!safeId(value) && parseBuiltinRef(value) === null))) {
+      throw agentSkillMetadataFailure('explicit skill_list invalid');
+    }
+    skillList = data.skill_list;
+  }
   if (Object.prototype.hasOwnProperty.call(data, 'creator_binding')) {
     const provenance = normalizeAgentCreatorBinding(data.creator_binding);
-    if (!provenance) return false;
+    if (!provenance) throw agentSkillMetadataFailure('creator_agent_binding_invalid');
     let binding: StoredCreatorAgentBinding | null;
     try { binding = await readCreatorAgentBinding(userId, provenance.presetId, provenance.version); }
-    catch { return false; }
+    catch { throw agentSkillMetadataFailure('creator_agent_binding_invalid'); }
     if (!binding || binding.agentId !== agentId || binding.manifestDigest !== provenance.manifestDigest
         || binding.materializationRevision !== provenance.materializationRevision
-        || !binding.policy.skillIds.includes(skillId)) return false;
+        || !binding.policy.skillIds.includes(skillId)) throw agentSkillMetadataFailure('creator_agent_binding_required');
     let manifest;
     try { manifest = await readCreatorPresetVersion(userId, provenance.presetId, provenance.version); }
-    catch { return false; }
+    catch { throw agentSkillMetadataFailure('creator_agent_binding_required'); }
     if (!manifest || creatorManifestDigest(manifest) !== provenance.manifestDigest
-        || !creatorBindingPolicyMatchesManifest(binding.policy, manifest)) return false;
+        || !creatorBindingPolicyMatchesManifest(binding.policy, manifest)) {
+      throw agentSkillMetadataFailure('creator_agent_binding_required');
+    }
   }
-  data.skill_list = [...data.skill_list, skillId];
+  assertCurrent?.();
+  if (skillList === undefined || skillList.includes(skillId)) return false;
+  data.skill_list = [...skillList, skillId];
   bumpAgentSpecRevision(data);
   data.updated_at = nowIso();
-  await writeJson(f, data);
+  await writeJson(f, data, assertCurrent ? () => { assertCurrent(); return true; } : undefined);
   _invalidateAgentListCacheForUser(userId);
   log.info(`appended skill "${skillId}" to agent ${agentId}.skill_list`);
   return true;
 }
 
 export async function addCustomAgentMemory(agentId: string, content: string) {
+  const userId = getActiveUserId();
   if (!agentId || !safeId(agentId)) return { ok: false, error: 'invalid agent_id', entries: [], usage: { current: 0, limit: 0 } };
-  const target = await _resolveAgentMemoryTarget(agentId);
+  return withAssistantLifecycleAdmission(userId, agentId, () =>
+    fileEditLock(userAgentsDir(userId)).runExclusive(() => addCustomAgentMemoryAdmitted(userId, agentId, content)));
+}
+
+async function addCustomAgentMemoryAdmitted(userId: string, agentId: string, content: string) {
+  if (!agentId || !safeId(agentId)) return { ok: false, error: 'invalid agent_id', entries: [], usage: { current: 0, limit: 0 } };
+  const target = await _resolveAgentMemoryTarget(userId, agentId);
   if (!target) return { ok: false, error: 'agent not found or read-only', entries: [], usage: { current: 0, limit: 0 } };
   if (_normalizeRuntime(target.data.runtime)?.kind === 'p3394-gateway') return _agentMemoryNotSupportedForExternalResult();
-  const res = addAgentEntry(getActiveUserId(), agentId, content);
-  if (res.ok) _invalidateAgentListCache();
+  const res = addAgentEntry(userId, agentId, content);
+  if (res.ok) _invalidateAgentListCacheForUser(userId);
   return res;
 }
 
 export async function removeCustomAgentMemory(agentId: string, oldText: string) {
+  const userId = getActiveUserId();
   if (!agentId || !safeId(agentId)) return { ok: false, error: 'invalid agent_id', entries: [], usage: { current: 0, limit: 0 } };
-  const target = await _resolveAgentMemoryTarget(agentId);
+  return withAssistantLifecycleAdmission(userId, agentId, () =>
+    fileEditLock(userAgentsDir(userId)).runExclusive(() => removeCustomAgentMemoryAdmitted(userId, agentId, oldText)));
+}
+
+async function removeCustomAgentMemoryAdmitted(userId: string, agentId: string, oldText: string) {
+  if (!agentId || !safeId(agentId)) return { ok: false, error: 'invalid agent_id', entries: [], usage: { current: 0, limit: 0 } };
+  const target = await _resolveAgentMemoryTarget(userId, agentId);
   if (!target) return { ok: false, error: 'agent not found or read-only', entries: [], usage: { current: 0, limit: 0 } };
   if (_normalizeRuntime(target.data.runtime)?.kind === 'p3394-gateway') return _agentMemoryNotSupportedForExternalResult();
 
-  const fileRes = removeAgentEntry(getActiveUserId(), agentId, oldText);
+  const fileRes = removeAgentEntry(userId, agentId, oldText);
   if (fileRes.ok) {
-    _invalidateAgentListCache();
+    _invalidateAgentListCacheForUser(userId);
     return fileRes;
   }
   if (target.source !== 'custom') return fileRes;
@@ -2849,17 +3259,24 @@ export async function removeCustomAgentMemory(agentId: string, oldText: string) 
   bumpAgentSpecRevision(data);
   data.updated_at = nowIso();
   await writeJson(target.file, data);
-  _invalidateAgentListCache();
-  return listAgentEntries(getActiveUserId(), agentId);
+  _invalidateAgentListCacheForUser(userId);
+  return listAgentEntries(userId, agentId);
 }
 
 export async function updateCustomAgentMemory(agentId: string, oldText: string, content: string) {
+  const userId = getActiveUserId();
   if (!agentId || !safeId(agentId)) return { ok: false, error: 'invalid agent_id', entries: [], usage: { current: 0, limit: 0 } };
-  const target = await _resolveAgentMemoryTarget(agentId);
+  return withAssistantLifecycleAdmission(userId, agentId, () =>
+    fileEditLock(userAgentsDir(userId)).runExclusive(() => updateCustomAgentMemoryAdmitted(userId, agentId, oldText, content)));
+}
+
+async function updateCustomAgentMemoryAdmitted(userId: string, agentId: string, oldText: string, content: string) {
+  if (!agentId || !safeId(agentId)) return { ok: false, error: 'invalid agent_id', entries: [], usage: { current: 0, limit: 0 } };
+  const target = await _resolveAgentMemoryTarget(userId, agentId);
   if (!target) return { ok: false, error: 'agent not found or read-only', entries: [], usage: { current: 0, limit: 0 } };
   if (_normalizeRuntime(target.data.runtime)?.kind === 'p3394-gateway') return _agentMemoryNotSupportedForExternalResult();
-  const res = replaceAgentEntry(getActiveUserId(), agentId, oldText, content);
-  if (res.ok) _invalidateAgentListCache();
+  const res = replaceAgentEntry(userId, agentId, oldText, content);
+  if (res.ok) _invalidateAgentListCacheForUser(userId);
   return res;
 }
 
@@ -2869,15 +3286,18 @@ export async function recordAgentRuntimeStats(
   result: { duration_ms?: unknown; durationMs?: unknown; success?: unknown; aborted?: unknown; errored?: unknown; status?: unknown } = {},
 ): Promise<{ ok: boolean; error?: string; stats?: AgentRuntimeStats }> {
   if (!agentId || !safeId(agentId)) return { ok: false, error: 'invalid agent_id' };
-  const agent = await getAgentForUser(userId, agentId);
-  if (!agent) return { ok: false, error: 'agent not found' };
+  return withAssistantLifecycleAdmission(userId, agentId, () =>
+    fileEditLock(agentRuntimeStatsFile(userId, agentId)).runExclusive(async () => {
+      const agent = await getAgentForUser(userId, agentId);
+      if (!agent) return { ok: false as const, error: 'agent not found' };
 
-  const raw = await readJson(agentRuntimeStatsFile(userId, agentId));
-  const device = getCurrentDevice();
-  const statsFile = recordAgentRuntimeStatsForDevice(raw, device.id || device.name, result, nowIso());
-  await writeJson(agentRuntimeStatsFile(userId, agentId), statsFile);
-  _invalidateAgentListCacheForUser(userId);
-  return { ok: true, stats: normalizeAgentRuntimeStats(statsFile) };
+      const raw = await readJson(agentRuntimeStatsFile(userId, agentId));
+      const device = getCurrentDevice();
+      const statsFile = recordAgentRuntimeStatsForDevice(raw, device.id || device.name, result, nowIso());
+      await writeJson(agentRuntimeStatsFile(userId, agentId), statsFile);
+      _invalidateAgentListCacheForUser(userId);
+      return { ok: true as const, stats: normalizeAgentRuntimeStats(statsFile) };
+    }));
 }
 
 export async function deleteCustomAgentForUser(userId: string, agentId: string): Promise<boolean> {
@@ -2887,8 +3307,7 @@ export async function deleteCustomAgentForUser(userId: string, agentId: string):
   const dir = agentDir(userId, agentId);
   if (!fs.existsSync(dir)) return false;
   // Wipe the whole `agents/<aid>/` directory in one shot — agent.json,
-  // meta/, and skills/ all live inside it, so we no longer need separate
-  // cascades for metacognition.purgeAgent / SkillStore.delete.
+  // legacy meta/, and skills/ all live inside the user-deleted agent.
   try { await fsp.rm(dir, { recursive: true, force: true }); }
   catch (err) { log.warn(`rm failed ${dir}: ${(err as Error).message}`); return false; }
   _invalidateAgentListCacheForUser(userId);
@@ -2909,6 +3328,7 @@ export async function deleteCustomAgentForUser(userId: string, agentId: string):
   }
   try { _deleteAgentRuntimeConfigEntry(userId, agentId); }
   catch (err) { log.warn(`runtime config cleanup user=${userId} agent=${agentId}: ${(err as Error).message}`); }
+  if (isP3394GatewayAgent(existing)) await gatewayCatalogChanged?.(userId);
   log.info(`deleted user=${userId} id=${agentId}`);
   return true;
 }
@@ -3143,7 +3563,6 @@ export function extractAgentFieldBlocks(
 
 function agentChatDir(userId: string, agentId: string): string {
   const d = userAgentChatDir(userId, agentId);
-  fs.mkdirSync(d, { recursive: true });
   return d;
 }
 
@@ -3169,7 +3588,9 @@ async function loadAgentChatMeta(userId: string, agentId: string): Promise<Agent
 }
 
 async function saveAgentChatMeta(userId: string, agentId: string, meta: AgentChatMeta): Promise<void> {
-  await writeJson(agentChatMetaPath(userId, agentId), meta);
+  await withAssistantLifecycleAdmission(userId, agentId, () =>
+    fileEditLock(userAgentChatDir(userId, agentId)).runExclusive(() =>
+      writeJson(agentChatMetaPath(userId, agentId), meta)));
 }
 
 export async function getAgentChatMessages(userId: string, agentId: string, limit = 500): Promise<any[]> {
@@ -3178,11 +3599,17 @@ export async function getAgentChatMessages(userId: string, agentId: string, limi
 }
 
 async function _appendAgentChatMessage(userId: string, agentId: string, record: any): Promise<void> {
-  const file = agentChatMsgsPath(userId, agentId);
-  await appendJsonlAtomic(file, record);
+  await withAssistantLifecycleAdmission(userId, agentId, () =>
+    fileEditLock(userAgentChatDir(userId, agentId)).runExclusive(() =>
+      appendJsonlAtomic(agentChatMsgsPath(userId, agentId), record)));
 }
 
 export async function clearAgentChat(userId: string, agentId: string): Promise<boolean> {
+  return withAssistantLifecycleAdmission(userId, agentId, () =>
+    fileEditLock(userAgentChatDir(userId, agentId)).runExclusive(() => clearAgentChatAdmitted(userId, agentId)));
+}
+
+async function clearAgentChatAdmitted(userId: string, agentId: string): Promise<boolean> {
   if (!isAgentChatDispatchable(await getAgentDispatchPolicy(userId, agentId))) return false;
   const agent = await getAgentForUser(userId, agentId);
   // Custom agents always allow clearing; built-in chat dirs only exist when
@@ -3417,6 +3844,9 @@ export async function sendToAgentEditChat(
   if (agent.source !== 'custom' && !false) {
     return { ok: false, error: t('errors.builtin_agent_not_editable') };
   }
+  // A late edit chat must not even append a user edit message after the Agent
+  // entered deletion; the final definition write is separately locked.
+  await assertAssistantLifecycleAvailable(userId, agentId);
 
   const meta = await loadAgentChatMeta(userId, agentId);
   const sessionId = meta.session_id || defaultAgentEditSessionId(agentId);

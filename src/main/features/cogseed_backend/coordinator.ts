@@ -1,18 +1,19 @@
-import * as fs from 'node:fs/promises';
-
 import { genId12, nowIso, writeJson } from '../../storage';
 import { createLogger } from '../../logger';
 import { logErrorRef } from '../../util/log-redact';
 import { fileEditLock } from '../../util/locks';
-import { assertCogSeedCoordinationId, assertCogSeedTaskId, assertCogSeedUserId, cogseedCoordinationFile } from './paths';
+import { assertCogSeedTaskId, assertCogSeedUserId, cogseedCoordinationFile } from './paths';
 import { createCogSeedTask, readCogSeedTask, readCogSeedTaskByRequestId } from './task-store';
-import type { CogSeedCoordinationRecord, CogSeedTaskRecord } from './types';
+import type { CogSeedTaskRecord } from './types';
 import { CHILD_RESULT_CONTRACT, parseChildResult, type CogSeedChildStructuredResult } from './child-result';
 import type { StartCogSeedTaskInput } from './runtime-controller';
 import type { NativeRuntimeTurnRecord } from '../cogseed_runtime/kernel/session-store';
 import { createCollaborationEngine } from '../collaboration_control/engine';
 import { createCogSeedCollaborationStore } from './collaboration-store-adapter';
 import { createCogSeedCollaborationDispatcher } from './collaboration-dispatcher';
+import { readCogSeedCoordination } from './coordination-store';
+
+export { readCogSeedCoordination };
 
 const log = createLogger('cogseed-backend:coordinator');
 const MAX_CHILDREN = 4;
@@ -160,19 +161,6 @@ async function readChildOutcome(userId: string, task: CogSeedTaskRecord): Promis
   }
 }
 
-export async function readCogSeedCoordination(userId: string, id: string): Promise<CogSeedCoordinationRecord | null> {
-  try {
-    const value = JSON.parse(await fs.readFile(cogseedCoordinationFile(userId, id), 'utf8')) as CogSeedCoordinationRecord;
-    if (value.ownerId !== userId || value.coordinationId !== id) throw new Error('malformed CogSeed coordination');
-    assertCogSeedCoordinationId(value.coordinationId); assertCogSeedTaskId(value.parentTaskId);
-    return value;
-  } catch (error) {
-    if (isMissing(error)) return null;
-    if (error instanceof SyntaxError) throw new Error('malformed CogSeed coordination');
-    throw error;
-  }
-}
-
 export function createCogSeedCoordinator(deps: CogSeedCoordinatorDeps = {}): CogSeedCoordinator {
   const startTask = deps.startTask ?? (async (userId, input) => {
     const task = await createCogSeedTask(userId, {
@@ -180,6 +168,7 @@ export function createCogSeedCoordinator(deps: CogSeedCoordinatorDeps = {}): Cog
       ...(input.profileId ? { profileId: input.profileId } : {}),
       ...(input.coordinationId ? { coordinationId: input.coordinationId } : {}),
       ...(input.parentTaskId ? { parentTaskId: input.parentTaskId } : {}),
+      ...(input.conversationId ? { conversationId: input.conversationId } : {}),
       ...(input.coordinationDepth !== undefined ? { coordinationDepth: input.coordinationDepth } : {}),
     });
     return task.task;

@@ -300,4 +300,21 @@ describe('syncOntology 组合动作', () => {
     expect((await listCandidates(uid)).candidate_updates).toEqual([]);
     expect(loadGlossary(uid).entries[0].ontologyRef).toEqual({ groupId: 'g_team', fieldId: '产品名' });
   });
+
+  it('collectCanonicalNames 原生读取 ONTOLOGY.md 个人任务可见实体并隔离 owner_only / 非个人域', async () => {
+    const { createOntologyMd, mutateOntologyMd } = await import('../../../src/main/features/cognition/ontology-md/store');
+    await createOntologyMd(uid, { id: 'personal', title: '个人本体', scope: 'personal', access: 'task' });
+    await mutateOntologyMd(uid, 'personal', { kind: 'upsertEntity', name: 'CogSeed引擎', entityType: '系统' });
+    await createOntologyMd(uid, { id: 'secret', title: '私密本体', scope: 'personal', access: 'owner_only' });
+    await mutateOntologyMd(uid, 'secret', { kind: 'upsertEntity', name: '私密代号', entityType: '项目' });
+    await createOntologyMd(uid, { id: 'proj', title: '某项目', scope: 'project', scopeId: 'p1', access: 'task' });
+    await mutateOntologyMd(uid, 'proj', { kind: 'upsertEntity', name: '项目专有名', entityType: '项目' });
+
+    const names = collectCanonicalNames(uid);
+    expect(names.some((n) => (
+      n.name === 'CogSeed引擎' && /^md-entity:personal:e_[a-f0-9]+$/.test(String(n.ontologyRef?.fieldId || ''))
+    ))).toBe(true);
+    expect(names.some((n) => n.name === '私密代号')).toBe(false);
+    expect(names.some((n) => n.name === '项目专有名')).toBe(false);
+  });
 });

@@ -11,3 +11,15 @@ export function sha256OfFile(absPath: string): string | undefined {
     return undefined;
   }
 }
+
+/** Bounded memory verification for large staged attachments and published files. */
+export async function streamFileSha256(file: string): Promise<string> {
+  const hash = crypto.createHash('sha256');
+  const input = await fs.promises.open(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+  try {
+    for await (const chunk of input.createReadStream()) hash.update(chunk);
+  } finally {
+    await input.close();
+  }
+  return hash.digest('hex');
+}

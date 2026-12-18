@@ -2,16 +2,17 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { syncBuiltinESMExports } from 'node:module';
 import { seedKstarFormation, UID } from '../../../helpers/kstar-formation-fixture';
 
-const scanner = vi.hoisted(() => ({ hook: undefined as undefined | (() => Promise<void> | void), calls: 0 }));
+const scanner = vi.hoisted(() => ({ hook: undefined as undefined | ((dir: string) => Promise<void> | void), calls: 0 }));
 vi.mock('../../../../src/main/features/kb_embed', () => ({
   embedQuery: async () => { throw new Error('unexpected embedQuery in publication test'); },
   embedTexts: async () => { throw new Error('unexpected embedTexts in publication test'); },
   closeEmbedder: vi.fn(),
 }));
 vi.mock('../../../../src/main/features/security/sentry-adapter', () => ({
-  scanSkillDir: vi.fn(async () => { scanner.calls++; const hook = scanner.hook; scanner.hook = undefined; await hook?.(); return { outcome: 'pass' }; }),
+  scanSkillDir: vi.fn(async (dir: string) => { scanner.calls++; const hook = scanner.hook; scanner.hook = undefined; await hook?.(dir); return { outcome: 'pass' }; }),
   scanVerdictBlocksInstall: (outcome: string) => outcome !== 'pass',
 }));
 vi.mock('../../../../src/main/logger', () => ({ createLogger: () => ({ info: vi.fn(), warn: vi.fn(), debug: vi.fn(), error: vi.fn() }) }));
@@ -23,10 +24,10 @@ beforeEach(() => { vi.resetModules(); scanner.hook = undefined; scanner.calls = 
   previous = process.env.COGSEED_WORKSPACE_ROOT; root = fs.mkdtempSync(path.join(os.tmpdir(), 'task4a-'));
   process.env.COGSEED_WORKSPACE_ROOT = root;
 });
-afterEach(() => { vi.restoreAllMocks(); if (previous === undefined) delete process.env.COGSEED_WORKSPACE_ROOT;
+afterEach(() => { vi.restoreAllMocks(); syncBuiltinESMExports(); if (previous === undefined) delete process.env.COGSEED_WORKSPACE_ROOT;
   else process.env.COGSEED_WORKSPACE_ROOT = previous; fs.rmSync(root, { recursive: true, force: true }); });
 async function fixture(kstar = false) {
-  const source = kstar ? await seedKstarFormation() : undefined;
+  const source = kstar ? await seedKstarFormation({ formalGroupSource: true }) : undefined;
   (await import('../../../../src/main/features/users')).activateUser(UID);
   const dir = path.join(root, UID, 'cloud', 'skills', skillId); fs.mkdirSync(path.join(dir, 'references'), { recursive: true });
   fs.mkdirSync(path.join(dir, 'evals')); const file = path.join(dir, 'SKILL.md');
@@ -159,18 +160,30 @@ it('freezes a stable KSTAR source/proposal/target before drafting, independent o
   expect(repeated.id).toBe(f.service.readSkillEvolutionProposal(UID, skillId, f.proposal.proposalId)!.preparedId);
   expect(repeated.baseline.files.find(file => file.path === 'SKILL.md')!.content).toBe(f.original);
 });
-it('preserves externally edited live bytes and recovery artifacts when authority is lost after swap', async () => {
-  const f = await fixture(true); await f.confirm(); scanner.hook = () => { scanner.hook = async () => {
-    fs.writeFileSync(f.file, f.original + 'Edit during admission.\n');
-    await (await import('../../../../src/main/features/recall/source-control')).pauseCognitionSource(UID, f.source!.source);
-  }; };
+// The authored admission scan now runs outside every owner, before the swap.
+// A racing external edit or a racing source revoke therefore refuses the commit
+// before any journal/backup exists, and the live bytes stay untouched. Post-swap
+// recovery artifacts remain covered by the journal/response-loss cases below.
+it('refuses an external live edit racing the authored admission scan and preserves the live bytes', async () => {
+  const f = await fixture(true); await f.confirm();
+  scanner.hook = () => { fs.writeFileSync(f.file, f.original + 'Edit during admission.\n'); };
   expect(await f.promoteKstar()).toMatchObject({ promoted: false });
   expect(fs.readFileSync(f.file, 'utf8')).toBe(f.original + 'Edit during admission.\n');
   const mutation = await import('../../../../src/main/features/skills/version-mutation-service');
-  const journalFile = mutation.skillMutationJournalFile(UID, skillId);
-  const journal = JSON.parse(fs.readFileSync(journalFile, 'utf8')); expect(fs.existsSync(journal.backupDir)).toBe(true);
-  await expect(mutation.recoverSkillVersionMutations(UID, skillId)).rejects.toThrow(/edited|ownership/);
-  expect(fs.existsSync(journalFile)).toBe(true); expect(fs.readFileSync(f.file, 'utf8')).toBe(f.original + 'Edit during admission.\n');
+  expect(fs.existsSync(mutation.skillMutationJournalFile(UID, skillId)), 'no swap means no recovery artifacts').toBe(false);
+  expect((await f.versions.listSkillVersions(UID, skillId)).length, 'only the frozen baseline version').toBe(1);
+  expect(fs.readdirSync(path.join(root, UID, 'cloud', 'skills')).filter(name => name.startsWith('.cogseed-'))).toEqual([]);
+});
+it('refuses a source revoke landing inside the authored admission scan', async () => {
+  const f = await fixture(true); await f.confirm();
+  scanner.hook = async () => {
+    await (await import('../../../../src/main/features/recall/source-control')).pauseCognitionSource(UID, f.source!.source);
+  };
+  expect(await f.promoteKstar()).toMatchObject({ promoted: false });
+  expect(fs.readFileSync(f.file, 'utf8')).toBe(f.original);
+  const mutation = await import('../../../../src/main/features/skills/version-mutation-service');
+  expect(fs.existsSync(mutation.skillMutationJournalFile(UID, skillId))).toBe(false);
+  expect((await f.versions.listSkillVersions(UID, skillId)).length).toBe(1);
 });
 it('refuses rollback when a later revision has identical content or ignored metadata was edited', async () => {
   const f = await fixture(true); await f.confirm(); expect((await f.promoteKstar()).promoted).toBe(true);
@@ -436,9 +449,20 @@ it.each(['live', 'proposal', 'confirmation', 'confirmed'] as const)('REVIEW P2 r
 
 it.each(['create', 'update'] as const)('REVIEW P2 %s package retries ignore only source capture time and preserve confirmation', async mode => {
   const f = await fixture(true);
-  const { captureKstarFormationSource } = await import('../../../../src/main/features/recall/kstar-formation-provenance');
+  const { captureKstarFormationSource, kstarFormationCaptureKey } = await import('../../../../src/main/features/recall/kstar-formation-provenance');
   const captured = await captureKstarFormationSource(UID, { cardId: f.source!.card.id, episodeId: f.source!.episode.id,
     reviewId: f.source!.review.id, target: 'skill', expectedAttempt: 1, expectedFingerprint: f.source!.card.fingerprint });
+  if (mode === 'create') {
+    const candidates = await import('../../../../src/main/features/recall/candidate-service');
+    await candidates.saveRecallCandidate(UID, {
+      rawStatement: true, proposalTarget: 'skill', judgment: f.source!.review.lesson!, value: f.source!.review.lesson!,
+      summary: 'Complete reusable verification workflow', contentCategory: 'method', suggestedType: 'skill_method',
+      suggestedAction: 'create', suggestedScope: 'report', risk: 'low', sourceRefs: captured.sourceRefs,
+      evidenceRefs: captured.sourceRefs, kstarProvenance: captured.provenance,
+      captureKey: kstarFormationCaptureKey(captured.provenance), scopePolicy: captured.scopePolicy,
+      learningProvenance: { episodeId: f.source!.episode.id, projectionId: f.source!.episode.projectionId!, ruleRefs: [], attribution: f.source!.review.attribution },
+    });
+  }
   const builder = await import('../../../../src/main/features/skills/package-builder');
   const targetSkillId = mode === 'create' ? 'new-package' : skillId;
   const input = { skillId: targetSkillId, rationale: 'Complete reusable verification workflow',
@@ -465,6 +489,120 @@ it.each(['create', 'update'] as const)('REVIEW P2 %s package retries ignore only
     { ...retry.source, provenance: { ...retry.source.provenance, attempt: captured.provenance.attempt + 1 } },
   ];
   for (const source of changedSources) await expect(propose(UID, { ...input, preparedId: proposal.preparedId, source }, { scan }))
-    .rejects.toThrow('package source mismatch');
+    .rejects.toThrow(/package source mismatch|KSTAR source revision changed|KSTAR draft grant changed or revoked|skill original candidate receipt unavailable or mismatched|skill original candidate full source contract unavailable/);
   expect(scan).not.toHaveBeenCalled(); expect(files.map(file => fs.readFileSync(file))).toEqual(before);
+});
+
+// M1 acceptance repairs: preserve real owners/storage; replace only scanner/model.
+it.each(['metadata', 'mode', 'skeleton', 'hidden'] as const)('M1 refuses %s drift during authored admission', async drift => {
+  if (drift === 'mode' && process.platform === 'win32') return; // Windows chmod cannot change read permissions
+  const f = await fixture();
+  const mutation = await import('../../../../src/main/features/skills/version-mutation-service');
+  scanner.hook = dir => {
+    if (drift === 'metadata') fs.writeFileSync(path.join(dir, '_meta.json'), JSON.stringify({ userNote: 'changed during scan' }));
+    if (drift === 'mode') fs.chmodSync(path.join(dir, 'SKILL.md'), 0o777);
+    if (drift === 'skeleton') { fs.mkdirSync(path.join(dir, 'references'), { recursive: true }); fs.writeFileSync(path.join(dir, 'references/input-contract.md'), '# Not generated by the skeleton\n'); }
+    if (drift === 'hidden') fs.writeFileSync(path.join(dir, '.unscanned'), 'extra unscanned bytes');
+  };
+  await expect((async () => {
+    const prepared = await mutation.prepareSkillTreeVersion({ userId: UID, skillId: 'admission-target', files: [{ path: 'SKILL.md', content: f.original }], metadataJson: '{}' });
+    await prepared.dispose();
+  })()).rejects.toThrow(/changed|ownership|authored/);
+  expect(fs.readFileSync(f.file, 'utf8')).toBe(f.original);
+});
+it('M1 generic mutation releases its skill and outer owners during the authored scan', async () => {
+  const f = await fixture();
+  const mutation = await import('../../../../src/main/features/skills/version-mutation-service');
+  const locks = await import('../../../../src/main/util/locks');
+  const bridge = await import('../../../../src/main/features/cognition_bridge');
+  const paths = await import('../../../../src/main/paths');
+  const scans = scanner.calls;
+  scanner.hook = () => {
+    expect(locks.fileEditLock(path.join(f.dir, '.cogseed-version-lock')).isLocked()).toBe(false);
+    expect(locks.fileEditLock(path.join(paths.userCognitionDir(UID), 'cognition-transition')).isLocked()).toBe(false);
+  };
+  const applied = await mutation.applySkillTreeVersion({ userId: UID, skillId, files: [{ path: 'SKILL.md', content: f.original + 'Manual change.\n' }], operation: 'manual_edit', source: { kind: 'manual_edit' }, withCommitOwner: work => bridge.withCognitionTransition(UID, work) });
+  expect(applied.record.operation).toBe('manual_edit');
+  expect(scanner.calls).toBe(scans + 1);
+});
+it.each(['pause', 'revoke', 'missing_requirement'] as const)('M1 recovers committed promotion after %s without scanning or a new version', async change => {
+  const f = await fixture(true); await f.confirm();
+  const bindings = await import('../../../../src/main/features/recall/skill-binding-service');
+  vi.spyOn(bindings, 'refreshBindingsForSkill').mockRejectedValueOnce(new Error('M1 lost metadata response'));
+  expect(await f.promoteKstar()).toMatchObject({ promoted: false });
+  const committed = (await f.versions.listSkillVersions(UID, skillId))[0];
+  const scans = scanner.calls, evals = f.evalModel.mock.calls.length;
+  if (change === 'pause') await (await import('../../../../src/main/features/recall/source-control')).pauseCognitionSource(UID, f.source!.source);
+  else if (change === 'revoke') await (await import('../../../../src/main/features/recall/capture-settings')).updateRecallCaptureSettings(UID, { kstarDraftsEnabled: false });
+  else fs.rmSync((await import('../../../../src/main/features/kstar/paths')).kstarRecordPath(UID, 'requirements', f.source!.requirement.id));
+  expect(await f.promoteKstar()).toMatchObject({ promoted: true, revisionId: committed.revisionId });
+  expect(scanner.calls).toBe(scans); expect(f.evalModel).toHaveBeenCalledTimes(evals);
+  expect(await f.versions.listSkillVersions(UID, skillId)).toHaveLength(2);
+});
+it('M1 refuses a new rollback after grant revocation during its authored scan', async () => {
+  const f = await fixture(true); await f.confirm(); expect((await f.promoteKstar()).promoted).toBe(true);
+  const before = fs.readFileSync(f.file);
+  scanner.hook = async () => { await (await import('../../../../src/main/features/recall/capture-settings')).updateRecallCaptureSettings(UID, { kstarDraftsEnabled: false }); };
+  expect(await f.service.rollbackSkillEvolutionForKstar(UID, skillId, f.proposal.proposalId, 'regression')).toMatchObject({ rolledBack: false });
+  expect(fs.readFileSync(f.file)).toEqual(before); expect(await f.versions.listSkillVersions(UID, skillId)).toHaveLength(2);
+});
+
+it('M1 rejects caller-constructed preparation without a real scan identity', async () => {
+  const f = await fixture();
+  const mutation = await import('../../../../src/main/features/skills/version-mutation-service');
+  const tree = await mutation.prepareSkillTreeVersion({ userId: UID, skillId: 'forged-preparation', files: [{ path: 'SKILL.md', content: f.original }] });
+  try {
+    await expect(mutation.applySkillTreeVersion({ userId: UID, skillId: 'forged-preparation', files: [{ path: 'SKILL.md', content: f.original }], operation: 'install', source: { kind: 'manual_edit' }, prepared: { ...tree } })).rejects.toThrow(/prepared/);
+    // Public JSON facts are not the private scan result. Changing their outcome
+    // cannot affect the admission facts used by the original commit engine.
+    tree.admission.outcome = 'blocked';
+    const result = await mutation.applySkillTreeVersion({ userId: UID, skillId: 'forged-preparation', files: [{ path: 'SKILL.md', content: f.original }], operation: 'install', source: { kind: 'manual_edit' }, prepared: tree });
+    expect(result.record.security?.outcome).toBe('pass');
+  } finally { await tree.dispose(); }
+});
+it('M1 preserves an externally edited swapped tree and its recovery artifacts before version append', async () => {
+  const f = await fixture(true); await f.confirm();
+  const realRename = fs.promises.rename; let hit = 0;
+  vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
+    await realRename(from, to);
+    if (String(from).includes('.cogseed-stage-') && String(to) === f.dir) {
+      hit++; fs.writeFileSync(f.file, f.original + 'External edit after swap.\n');
+      await (await import('../../../../src/main/features/recall/source-control')).pauseCognitionSource(UID, f.source!.source);
+    }
+  });
+  syncBuiltinESMExports();
+  expect(await f.promoteKstar()).toMatchObject({ promoted: false }); expect(hit).toBe(1);
+  const mutation = await import('../../../../src/main/features/skills/version-mutation-service');
+  const file = mutation.skillMutationJournalFile(UID, skillId), journal = JSON.parse(fs.readFileSync(file, 'utf8'));
+  expect(fs.existsSync(journal.backupDir)).toBe(true);
+  await expect(mutation.recoverSkillVersionMutations(UID, skillId)).rejects.toThrow(/edited|ownership/);
+  expect(fs.existsSync(file)).toBe(true); expect(fs.readFileSync(f.file, 'utf8')).toContain('External edit after swap.');
+  expect(await f.versions.listSkillVersions(UID, skillId)).toHaveLength(1);
+});
+
+it.each([
+  ['promotion','pause'], ['promotion','revoke'], ['promotion','missing_requirement'],
+  ['rollback','pause'], ['rollback','revoke'], ['rollback','missing_requirement'],
+] as const)('M1 %s reconciliation restores actual receipts after %s without source admission', async (phase,change) => {
+    const f = await fixture(true); await f.confirm();
+    const bindings = await import('../../../../src/main/features/recall/skill-binding-service');
+    if (phase === 'promotion') {
+      vi.spyOn(bindings, 'refreshBindingsForSkill').mockRejectedValueOnce(new Error('lost reconciliation metadata'));
+      expect(await f.promoteKstar()).toMatchObject({ promoted: false });
+    } else {
+      expect((await f.promoteKstar()).promoted).toBe(true);
+      vi.spyOn(bindings, 'refreshBindingsForSkill').mockRejectedValueOnce(new Error('lost rollback metadata'));
+      expect(await f.service.rollbackSkillEvolutionForKstar(UID, skillId, f.proposal.proposalId, 'regression')).toMatchObject({ rolledBack: false });
+    }
+    const records = await f.versions.listSkillVersions(UID, skillId), latest = records[0];
+    const promotion = records.find(row => row.operation === 'evolution')!;
+    const scans = scanner.calls;
+    if (change === 'pause') await (await import('../../../../src/main/features/recall/source-control')).pauseCognitionSource(UID, f.source!.source);
+    else if (change === 'revoke') await (await import('../../../../src/main/features/recall/capture-settings')).updateRecallCaptureSettings(UID, { kstarDraftsEnabled: false });
+    else fs.rmSync((await import('../../../../src/main/features/kstar/paths')).kstarRecordPath(UID, 'requirements', f.source!.requirement.id));
+    if (phase === 'promotion') expect(await f.service.reconcileSkillEvolutionForKstar(UID, skillId, f.proposal.proposalId,
+      { cardId: f.source!.card.id, reviewIds: [f.source!.review.id] })).toMatchObject({ promoted: true, revisionId: latest.revisionId });
+    else expect(await f.service.reconcileSkillEvolutionRollbackForKstar(UID, skillId, f.proposal.proposalId,
+      { promotedRevisionId: promotion.revisionId, reason: 'recover' })).toMatchObject({ rolledBack: true, version: latest.version });
+    expect(scanner.calls).toBe(scans); expect(await f.versions.listSkillVersions(UID, skillId)).toHaveLength(records.length);
 });

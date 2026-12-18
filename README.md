@@ -49,7 +49,7 @@ Cognitive asset reuse in action: see how confirmed experience is brought into a 
 
 You should not have to explain how to write code for this project, which rules must be respected, or how you prefer to collaborate every time you work with an agent.
 
-After a task finishes or a past session is imported, CogSeed extracts preferences, constraints, and effective approaches worth keeping and presents them as candidate experience for your review. Once you confirm them, they become cognitive assets for reuse in later related tasks.
+After a task finishes, CogSeed extracts preferences, constraints, and effective approaches worth keeping and presents them as candidate experience for your review. Once you confirm them, they become cognitive assets for reuse in later related tasks.
 
 **CogSeed does not silently turn conversations into long-term memory.** Candidates need your confirmation. Each asset retains its source, version, and scope, and you can edit, pause, or revoke it at any time.
 
@@ -79,7 +79,7 @@ Complete a task
 Open an asset's details to review its source, versions, and usage records, and manage its scope and usage status.
 
 <p align="center">
-  <img src="./assets/cogseed-session-continuity.png" width="800" alt="After importing a past session, review the continuation snapshot and proposed plan, then select Continue with this">
+  <img src="./assets/cogseed-session-continuity.png" width="800" alt="Continuation snapshot and proposed plan for a session imported in an earlier version">
 </p>
 
 ---
@@ -98,12 +98,12 @@ For model selection and key requirements when extracting candidate experience, s
 
 ### Already using Claude Code, Codex, or another agent?
 
-Prerequisites: install and log in to your agent on this machine (see [Support and data boundaries](#-support-and-data-boundaries)), and have a past session you can continue.
+This desktop source build retains previously saved conversations and automatic data migration. Manual import of external agent history is unavailable.
 
-1. Download and launch CogSeed from the [Releases page](https://github.com/bonc-ai/cogseed/releases), then follow the guide to detect local agents.
-2. Under "Where should we continue?", select a recommended recent task, or choose another session to find the one you want to continue. You authorize access before CogSeed reads its content.
-3. Review the task goal, progress, and workspace information to be imported. CogSeed reads the original agent's session without writing back to it.
-4. Click "Continue with this" to have the agent pick up from the existing progress. You can add new requirements in the conversation.
+1. Install a supported agent locally, sign in and launch CogSeed.
+2. Open an existing CogSeed conversation or start a task in your workspace.
+3. Select the local agent and describe your progress and next steps.
+4. Confirm the scope and provide any additional materials in the conversation.
 5. When the task finishes, give your assessment in the "Task result check" card. If candidates are generated, open **Cognition Assets → To Review**, check their content, sources, and scope, then confirm what to keep.
 6. Create a new related task in the same project or applicable scope. Open **Carried context** in the task information to inspect the included context and its sources. Then open the asset's details under **Cognition Assets**, check whether **Usage** links to this task, and compare the output against the constraint.
 
@@ -124,15 +124,16 @@ If no candidate appears, first check that the model or agent used for extraction
 
 ### Local agents
 
-| Agent | CogSeed version | Import past sessions | Continue execution |
-|---|---|---|---|
-| Claude Code | v1.2.0 | ✅ | ✅ |
-| Codex | v1.2.0 | ✅ | ✅ |
-| OpenCode | v1.2.0 | ✅ | ✅ |
-| WorkBuddy | v1.2.0 | ✅ | ✅ |
-| DeepSeek Harness | v1.4.0 | ❌ | ✅ |
+| Agent | Local execution |
+|---|---|
+| Claude Code | ✅ |
+| Codex | ✅ |
+| OpenCode | ✅ |
+| WorkBuddy | ✅ |
 
-Install and log in to local agents on your machine. Compatibility depends on the combination of CogSeed and CLI versions. When reporting import or execution issues, include both versions and your operating system.
+Install and log in to local agents on your machine. Compatibility depends on the combination of CogSeed and CLI versions. When reporting execution issues, include both versions and your operating system.
+
+Speech input remains available. Text-to-speech, the old personal context panel and automatic reflection are disabled. Existing self-assessment and learning strategy files stay in place and are no longer exposed to the model.
 
 More agent adapters are being added. Suggest an agent you would like to connect in [Issues](https://github.com/bonc-ai/cogseed/issues).
 
@@ -142,7 +143,7 @@ More agent adapters are being added. Suggest an agent you would like to connect 
 |---|---|---|
 | Continue a local agent's task | No extra key; uses the agent's existing login | The corresponding agent and its model service |
 | Built-in model execution for the Commander and Task Agent | Configure an available model in **Models & Quota**; your own API access requires a key (BYOK) | The configured model provider |
-| Import past sessions and extract candidate experience after tasks | Uses the configured model; without one, it can use an available local CLI agent with no extra key. Valid login and available quota are still required | The configured model provider, or the local agent performing extraction and its model service |
+| Extract candidate experience after tasks | Uses the configured model; without one, it can use an available local CLI agent with no extra key. Valid login and available quota are still required | The configured model provider, or the local agent performing extraction and its model service |
 | Other model entry points, such as generating a cognitive draft from a message | Configure an available model as required by the entry point | The model service actually called |
 | MCP connectors and external services | Depends on the service | The third-party service you connect |
 
@@ -163,12 +164,12 @@ More agent adapters are being added. Suggest an agent you would like to connect 
 
 ### Capabilities and requirements
 
-This guide applies to **v1.2.0**. Installers and release history are available on the [Releases page](https://github.com/bonc-ai/cogseed/releases).
+This guide applies to the current desktop source build. Installers and release history are available on the [Releases page](https://github.com/bonc-ai/cogseed/releases).
 
 | Capability | Requirements and scope |
 |---|---|
 | Capture and reuse cognitive assets | Extraction requires an available model or agent; confirmed assets are reused according to task needs, scope, and enabled status |
-| Import and continue local agent sessions | Requires an installed and authenticated supported CLI; import reads the original session and continuation runs in CogSeed |
+| Local agent execution | Install and sign in to a supported CLI to continue saved CogSeed tasks |
 | Commander multi-agent collaboration | Configure the relevant model or execution agent; work is assigned according to task needs |
 | Skills / MCP connectors / knowledge base | Install Skills, configure and authorize connector services, and import knowledge files |
 | P3394 Gateway interoperability | Configure both endpoints, network access, and authentication; see the Gateway documentation for connection methods and implementation scope |
@@ -209,7 +210,7 @@ Later tasks: Recall retrieves relevant assets for supported agents;
 
 ### Task continuity: switch agents and keep working
 
-CogSeed saves task goals, workspace, completed progress, known constraints, and execution evidence. It also supports importing past sessions from supported agents:
+CogSeed saves task goals, workspace, completed progress, known constraints, and execution evidence. A second agent can then continue the task in the same workspace.
 
 ```text
 Today       Codex finishes code analysis
@@ -262,18 +263,20 @@ Skill and MCP extensions do not require forking the main repository. Fork it for
 
 ### Run from source
 
-These commands run the source code for the v1.2.0 release.
+Use Node.js 24.x and npm 11.11.0 to run the CogSeed BOT desktop app from source.
 
 ```bash
-git clone --branch v1.2.0 https://github.com/bonc-ai/cogseed.git
-cd cogseed
+git clone --branch develop https://github.com/bonc-ai/cogseed-bot-internal.git
+cd cogseed-bot-internal
 npm ci
 ./run.sh        # macOS / Linux
 ```
 
-On Windows, use `run.cmd`. See the [Development Guide](./docs/DEVELOPMENT.md) for requirements (Node.js 24.x and npm 11.11.0), development commands, and packaging instructions, including its engineering boundaries.
+On Windows, run `run.cmd` in Command Prompt after `npm ci`. The launcher builds the React frontend before opening Electron. The first install downloads Electron and model assets. To check the frontend build separately, run `node scripts/build-bot-renderer.cjs` from the repository root. See the [Development Guide](./docs/DEVELOPMENT.md) for platform prerequisites and packaging.
 
-Developer contract: the renderer reaches main only through the allow-listed
+The [React renderer guide](./src/renderer-next/README.md) describes the build, module ownership and desktop verification.
+
+The renderer reaches Main only through the allow-listed
 `window.cogseed` bridge, development launchers keep source-build state under an
 isolated `.cogseed` root, and validated application deep links use the
 `cogseed://` protocol. Run `npm test` before submitting a source change; the
@@ -282,9 +285,7 @@ verification commands.
 
 ### Contributing
 
-To contribute, follow the [Contribution Guide](./CONTRIBUTING.md) and create a development branch from the latest public `main`.
-
-Submit pull requests to the public `main` and sign off your commits under the DCO. See the [Contribution Guide](./CONTRIBUTING.md) for the workflow, Git identity requirements, and review rules. If the Chinese and English contribution guides differ, the English version takes precedence.
+For this private BOT repository, create a development branch from the latest `develop` and open a pull request against `develop`. Sign off on commits with DCO. See the [Contribution Guide](./CONTRIBUTING.md) for source conventions.
 
 ---
 
@@ -297,7 +298,7 @@ This repository's open-source build does not integrate multi-device content sync
 Candidates are not promoted automatically. You confirm each one, and can inspect its sources, edit it, pause it, or revoke it.
 
 **Do I need my own API key?**
-Not always. Local agents use their CLI login. Session import and candidate extraction after tasks can also use an available local CLI when no model is configured. For built-in model execution or other entry points requiring a model, configure an available model first. If you use your own API access, enter and test its key in **Models & Quota**. See [Built-in capabilities and keys](#built-in-capabilities-and-keys).
+Not always. Local agents use their CLI login. Candidate extraction after tasks can also use an available local CLI when no model is configured. For built-in model execution or other entry points requiring a model, configure an available model first. If you use your own API access, enter and test its key in **Models & Quota**. See [Built-in capabilities and keys](#built-in-capabilities-and-keys).
 
 **Can I use CogSeed without Claude Code or Codex installed?**
 Yes. CogSeed includes a built-in Task Agent. Configure a model key to use multi-agent collaboration without those CLIs.

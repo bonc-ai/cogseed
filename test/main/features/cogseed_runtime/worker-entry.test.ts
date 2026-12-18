@@ -51,7 +51,7 @@ describe('cogseed-runtime-worker.cjs', () => {
     expect(await nextLine()).toEqual({
       type: 'hello',
       protocol_version: COGSEED_AGENT_RUNTIME_PROTOCOL_VERSION,
-      capabilities: ['run', 'cancel', 'health', 'shutdown', 'cogseed-host-tools-v1', 'host-call-cancel-v1'],
+      capabilities: ['run', 'cancel', 'steer-v1', 'health', 'shutdown', 'cogseed-host-tools-v1', 'host-call-cancel-v1'],
     });
 
     const req: RuntimeRunRequest = {

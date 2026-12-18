@@ -147,6 +147,8 @@ export function skillEvolutionPage(locale = 'en') {
     // Exercise the real Connections tab callback; recovery is never a provider stub.
     tab: (name: string) => context.activateConnectionsTab(name),
     list: (i = calls.filter(c => c.channel === 'skills.evolution.list').length - 1) => calls.filter(c => c.channel === 'skills.evolution.list')[i],
+    action: () => calls.filter(c => c.channel !== 'skills.evolution.list').at(-1),
+    button: (act = 'confirm') => panel.querySelector(`[data-evolution-act="${act}"]`),
     retry: () => panel.querySelector('[data-evolution-retry]'),
     language: async (lang: string) => { locale = lang; for (const fn of events['i18n-change'] || []) fn({}); await Promise.resolve(); },
     event: (name: string, detail: any) => { for (const fn of events[name] || []) fn({ detail }); },

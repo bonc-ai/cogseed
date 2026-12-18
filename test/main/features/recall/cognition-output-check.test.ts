@@ -57,6 +57,33 @@ async function supplied(overrides: Record<string, unknown> = {}, finalText = out
 const input = { cid: 'cid-a', taskRunId: 'turn-a', messageId: 'message-a', taskText: task };
 
 describe('model-assisted cognition compliance observations', () => {
+  it('keeps md-entity reads out of guidance checks, grants and adoption', async () => {
+    const { recordInjectionReceipt, listInjectionReceipts } = await import('../../../../src/main/features/recall/injection-receipt');
+    const { recordRecallUsage } = await import('../../../../src/main/features/recall/usage-service');
+    const { checkPersistedCognitionOutput } = await import('../../../../src/main/features/recall/cognition-output-check');
+    const { listAssetUsageReceipts } = await import('../../../../src/main/features/recall/asset-usage-receipt');
+    const ref = { assetId: 'md-entity:project:出勤:联系人', assetVersion: '2', taskRunId: 'turn-a', boundary: 'real' } as const;
+    const read = { ...ref, channel: 'agent_read', status: 'injected' } as const;
+    await supplied({ ...read, projectionId: undefined, messageId: undefined });
+    expect(await checkPersistedCognitionOutput('user-a', input)).toBeUndefined();
+    expect(runModel).not.toHaveBeenCalled();
+    expect(await listAssetUsageReceipts('user-a')).toEqual([]);
+    for (const override of [
+      { channel: undefined }, { channel: 'projection' }, { channel: 'profile_memory' }, { channel: 'runtime' },
+      { channel: 'catalog_hint' }, { projectionId: 'project-a' }, { status: 'dispatched' }, { boundary: 'degraded' },
+      { assetId: 'md-entity:doc' }, { assetId: 'md-entity:doc: ' }, { assetId: 'md-entity:doc:../unsafe' },
+      { assetId: 'md-concept:doc:label' },
+    ] as const) {
+      await expect(recordInjectionReceipt('user-a', { ...read, ...override })).rejects.toThrow('invalid injection receipt');
+    }
+    for (const override of [{ outcome: 'applied' }, { projectionId: 'proj-a' }, { assetId: 'md-entity:doc' }]) {
+      await expect(recordRecallUsage('user-a', { ...ref, outcome: 'agent_read', ...override })).rejects.toThrow('invalid entity read');
+    }
+    await recordInjectionReceipt('user-a', { ...read, assetId: 'md-rule:doc:规则', channel: 'projection', projectionId: 'proj-a' });
+    expect(await listInjectionReceipts('user-a')).toEqual([expect.objectContaining(read),
+      expect.objectContaining({ assetId: 'md-rule:doc:规则', projectionId: 'proj-a' })]);
+  });
+
   it('can independently establish actual use after a literal agent quote failed without repairing that quote', async () => {
     await supplied();
     const { finalizeAssetUsageClaims } = await import('../../../../src/main/features/recall/asset-usage-claim');

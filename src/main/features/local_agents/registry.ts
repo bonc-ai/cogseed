@@ -229,6 +229,7 @@ export function localCliSearchDirs(
     // <app>/Contents/Resources/runtime/cli/bin/dsh and only links it into
     // /usr/local/bin when the user enables the command-line install, so a
     // GUI-launched app must probe the bundle itself.
+    dirs.push(pathApi.join(home, '.hermes', 'node', 'bin'));
     dirs.push('/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin');
     dirs.push(pathApi.join(home, 'Applications', '*.app', 'Contents', 'Resources', 'runtime', 'cli', 'bin'));
     dirs.push('/Applications/*.app/Contents/Resources/runtime/cli/bin');
@@ -461,6 +462,13 @@ export type LocalCliEntry = {
  */
 const CACHE_TTL_MS = 5 * 60_000;
 let cache: { at: number; entries: LocalCliEntry[] } | null = null;
+
+/** Pure cache peek: no probe, no spawn, no TTL refresh. A cold cache is
+ *  `null` so display queries can report `unknown` instead of spawning every
+ *  CLI just to answer an availability question. */
+export function readCachedDetection(): LocalCliEntry[] | null {
+  return cache ? cache.entries : null;
+}
 
 /**
  * Detect all known CLIs (parallel). Returns one entry per type, including

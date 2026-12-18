@@ -1,0 +1,989 @@
+/* ── 本体（ONTOLOGY.md）工作区：左吸顶索引卡 + 右精装阅读纸面 ── */
+
+.cognition-ontology {
+  display: grid;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.cognition-ontology-list .text-button,
+.cognition-ontology-actions .text-button,
+.cognition-ontology-actions .primary-button,
+.cognition-ontology-version-actions .text-button,
+.cognition-ontology-version-actions .secondary-button {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.cognition-ontology-layout,
+.cognition-workspace .cognition-ontology-layout.recall-kstar-layout {
+  display: grid;
+  grid-template-columns: minmax(270px, 310px) minmax(0, 1fr);
+  gap: var(--space-4);
+  align-items: stretch;
+  min-height: calc(100vh - 140px);
+}
+
+/* ── 左侧索引卡（全高贯通 + 内部滚动） ── */
+
+.cognition-ontology-list,
+.cognition-workspace .cognition-ontology-list.recall-kstar-list {
+  position: sticky;
+  top: 60px;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  height: calc(100vh - 140px);
+  min-height: 440px;
+  min-width: 0;
+  padding: var(--space-4);
+  border: 1px solid var(--bot-line);
+  border-radius: var(--radius-card, 12px);
+  background: var(--bot-surface);
+  box-shadow: var(--shadow-sm);
+  overflow-y: auto;
+}
+
+.cognition-ontology-list-tools {
+  display: grid;
+  align-content: start;
+  gap: var(--space-2);
+  flex: 0 0 auto;
+}
+
+.cognition-ontology-list-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.cognition-ontology-list-bar .react-shared-field {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.cognition-ontology-list-bar .cognition-workspace-search {
+  width: 100%;
+  height: 32px;
+  min-height: 32px;
+  padding: 0 10px;
+  margin: 0;
+  font-size: var(--font-size-2, 12px);
+}
+
+.cognition-ontology-list-bar .icon-button {
+  flex: 0 0 auto;
+}
+
+.cognition-ontology-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+/* 状态分段开关（全部 / 已停用） */
+.cognition-ontology-segmented {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  padding: 3px;
+  border: 1px solid var(--bot-line);
+  border-radius: var(--radius-control, 8px);
+  background: var(--bot-subtle);
+}
+
+.cognition-ontology-segmented .text-button {
+  align-self: stretch;
+  justify-content: center;
+  width: 100%;
+  height: auto;
+  min-height: 0;
+  padding: 5px 8px;
+  border-radius: var(--radius-1, 6px);
+  color: var(--bot-muted);
+  font-size: var(--font-size-2, 12px);
+  font-weight: var(--font-weight-medium, 500);
+  transition: background-color .14s ease, color .14s ease, box-shadow .14s ease;
+}
+
+.cognition-ontology-segmented .text-button:hover {
+  color: var(--bot-ink);
+}
+
+.cognition-ontology-segmented .text-button[aria-pressed="true"] {
+  background: var(--bot-surface);
+  color: var(--bot-ink);
+  font-weight: var(--font-weight-semibold, 600);
+  box-shadow: var(--shadow-sm);
+}
+
+/* 范围筛选胶囊（全范围 / 个人 / 工作空间 / 项目） */
+.cognition-ontology-scope-pills {
+  gap: 6px;
+}
+
+.cognition-ontology-scope-pills .text-button {
+  height: auto;
+  min-height: 0;
+  padding: 3px 10px;
+  border: 1px solid var(--bot-line);
+  border-radius: var(--radius-pill, 999px);
+  background: var(--bot-subtle);
+  color: var(--bot-muted);
+  font-size: var(--font-size-1, 11px);
+  font-weight: var(--font-weight-medium, 500);
+  transition: border-color .14s ease, background-color .14s ease, color .14s ease;
+}
+
+.cognition-ontology-scope-pills .text-button:hover {
+  border-color: color-mix(in srgb, var(--color-accent) 40%, var(--bot-line));
+  color: var(--bot-ink);
+}
+
+.cognition-ontology-scope-pills .text-button[aria-pressed="true"] {
+  border-color: color-mix(in srgb, var(--color-accent) 45%, var(--bot-line));
+  background: var(--bot-brand-soft);
+  color: var(--color-accent);
+  font-weight: var(--font-weight-semibold, 600);
+}
+
+.cognition-ontology .react-shared-button,
+.cognition-workspace.module-layout .cognition-ontology .react-shared-button {
+  display: contents;
+}
+
+/* 统一本体列表卡片：严格左对齐 */
+.cognition-ontology-card-btn {
+  flex: 0 0 auto;
+  display: grid;
+  align-content: start;
+  justify-items: start;
+  gap: 5px;
+  width: 100%;
+  min-width: 0;
+  padding: var(--space-3);
+  border: 1px solid var(--bot-line);
+  border-radius: var(--radius-control, 8px);
+  background: var(--bot-subtle);
+  color: var(--bot-ink);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color .15s ease, background-color .15s ease, box-shadow .15s ease;
+}
+
+.cognition-ontology-card-btn:hover {
+  border-color: color-mix(in srgb, var(--color-accent) 45%, var(--bot-line));
+  background: var(--bot-surface);
+}
+
+.cognition-ontology-card-btn.is-selected {
+  border-color: var(--color-accent);
+  background: color-mix(in srgb, var(--bot-brand-soft) 55%, var(--bot-surface));
+  box-shadow: inset 3px 0 0 var(--color-accent);
+}
+
+.cognition-ontology-card-title {
+  font-size: var(--font-size-3, 13px);
+  font-weight: var(--font-weight-semibold, 600);
+  color: var(--bot-ink);
+  overflow-wrap: anywhere;
+}
+
+.cognition-ontology-card-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  color: var(--bot-muted);
+  font-size: var(--font-size-1, 11px);
+  line-height: 1.4;
+}
+
+/* ── 右侧文档详情纸面 ── */
+
+.cognition-ontology-detail.recall-kstar-detail,
+.cognition-workspace .cognition-ontology-detail.recall-kstar-detail {
+  min-width: 0;
+  min-height: calc(100vh - 140px);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+  padding: var(--space-5) var(--space-6);
+  border: 1px solid var(--bot-line);
+  border-radius: var(--radius-card, 12px);
+  background: var(--bot-surface);
+  box-shadow: var(--shadow-sm);
+}
+
+.cognition-ontology-unified-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding-bottom: var(--space-4);
+  border-bottom: 1px solid var(--bot-line);
+}
+
+.cognition-ontology-head-main {
+  display: grid;
+  gap: var(--space-2);
+  flex: 1 1 320px;
+  min-width: 0;
+}
+
+.cognition-ontology-head-main h3 {
+  margin: 0;
+  font-size: var(--font-size-heading, 22px);
+  letter-spacing: var(--tracking-title, -0.01em);
+  color: var(--bot-ink);
+  overflow-wrap: anywhere;
+}
+
+.cognition-ontology-head-desc {
+  margin: 0;
+  color: var(--bot-muted);
+  font-size: var(--font-size-3, 13px);
+  line-height: 1.6;
+}
+
+.cognition-ontology-crumb {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.cognition-ontology-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  flex: 0 0 auto;
+}
+
+.cognition-ontology-actions .primary-button,
+.cognition-ontology-actions .text-button,
+.cognition-ontology-more-wrap > summary.text-button {
+  align-self: center;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 32px;
+  min-height: 32px;
+  padding: 0 12px;
+  margin: 0;
+  border-radius: var(--radius-control, 8px);
+  font-size: var(--font-size-2, 12px);
+  line-height: 1;
+}
+
+.cognition-ontology-actions .text-button,
+.cognition-ontology-more-wrap > summary.text-button {
+  border: 1px solid var(--bot-line);
+  background: var(--bot-subtle);
+  color: var(--bot-ink-2);
+  font-weight: var(--font-weight-medium, 500);
+  transition: border-color .14s ease, background-color .14s ease, color .14s ease;
+}
+
+.cognition-ontology-actions .text-button:hover:enabled,
+.cognition-ontology-more-wrap > summary.text-button:hover {
+  border-color: color-mix(in srgb, var(--color-accent) 45%, var(--bot-line));
+  background: var(--bot-surface);
+  color: var(--bot-ink);
+}
+
+.cognition-ontology-view-switch {
+  display: inline-flex;
+  align-items: center;
+  height: 32px;
+  padding: 2px;
+  border: 1px solid var(--bot-line);
+  border-radius: var(--radius-control, 8px);
+  background: var(--bot-subtle);
+}
+
+.cognition-ontology-view-switch .text-button {
+  height: 26px;
+  min-height: 0;
+  padding: 0 11px;
+  border: 0;
+  border-radius: var(--radius-1, 6px);
+  background: transparent;
+  color: var(--bot-muted);
+  font-size: var(--font-size-2, 12px);
+  font-weight: var(--font-weight-medium, 500);
+}
+
+.cognition-ontology-view-switch .text-button:hover:enabled {
+  border-color: transparent;
+  background: transparent;
+  color: var(--bot-ink);
+}
+
+.cognition-ontology-view-switch .text-button.is-active {
+  background: var(--bot-surface);
+  color: var(--bot-ink);
+  font-weight: var(--font-weight-semibold, 600);
+  box-shadow: var(--shadow-sm);
+}
+
+.cognition-ontology-doc-shell {
+  display: grid;
+  gap: var(--space-4);
+  min-width: 0;
+}
+
+.cognition-ontology-doc-shell.is-graph {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.cognition-ontology-more-wrap {
+  position: relative;
+}
+
+.cognition-ontology-more-wrap > summary {
+  list-style: none;
+  cursor: pointer;
+}
+
+.cognition-ontology-more-wrap > summary::-webkit-details-marker {
+  display: none;
+}
+
+.cognition-ontology-more-menu {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 6px);
+  z-index: var(--z-sticky);
+  min-width: 168px;
+  display: grid;
+  gap: 2px;
+  padding: 6px;
+  border: 1px solid var(--bot-line);
+  border-radius: var(--radius-control, 8px);
+  background: var(--bot-surface);
+  box-shadow: var(--shadow-card-hover);
+}
+
+.cognition-ontology-more-item {
+  width: 100%;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: var(--radius-1, 6px);
+  background: transparent;
+  color: var(--bot-ink);
+  font: inherit;
+  font-size: var(--font-size-2, 12px);
+  text-align: left;
+  cursor: pointer;
+}
+
+.cognition-ontology-more-item:hover {
+  background: var(--bot-subtle);
+}
+
+.cognition-ontology-more-item.is-danger {
+  color: var(--bot-danger);
+}
+
+.cognition-ontology-more-item.is-danger:hover {
+  background: var(--bot-danger-soft);
+}
+
+.cognition-ontology-more-sep {
+  height: 1px;
+  margin: 4px 2px;
+  background: var(--bot-line);
+}
+
+.cognition-ontology-dirty {
+  padding: 2px 9px;
+  border: 1px solid color-mix(in srgb, var(--color-warning) 35%, var(--bot-line));
+  border-radius: var(--radius-pill, 999px);
+  background: var(--color-warning-soft);
+  color: var(--color-warning-text);
+  font-size: var(--font-size-1, 11px);
+  font-weight: var(--font-weight-medium, 500);
+}
+
+.cognition-ontology-notice {
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--bot-line);
+  border-radius: var(--radius-control, 8px);
+  color: var(--bot-ink);
+  background: var(--bot-surface);
+}
+
+.cognition-ontology-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-3);
+  border: 1px solid var(--bot-line);
+  border-radius: var(--radius-control, 8px);
+  background: var(--bot-subtle);
+}
+
+.cognition-ontology-banner > div {
+  display: grid;
+  gap: var(--space-1);
+  flex: 1 1 260px;
+}
+
+.cognition-ontology-banner p {
+  margin: 0;
+  color: var(--bot-muted);
+}
+
+.cognition-ontology-banner.is-warn {
+  border-color: color-mix(in srgb, var(--color-warning) 40%, var(--bot-line));
+  background: color-mix(in srgb, var(--color-warning-soft) 65%, var(--bot-surface));
+}
+
+.cognition-ontology-banner.is-warn strong {
+  color: var(--color-warning-text);
+}
+
+.cognition-ontology-legacy {
+  display: grid;
+  gap: var(--space-3);
+}
+
+.cognition-ontology-paper {
+  min-width: 0;
+  max-width: 860px;
+  display: grid;
+  gap: var(--space-4);
+}
+
+.cognition-ontology-inner-empty {
+  display: grid;
+  justify-items: start;
+  gap: var(--space-2);
+  padding-block: var(--space-4);
+}
+
+.cognition-ontology-inner-empty h3,
+.cognition-ontology-inner-empty p {
+  margin: 0;
+}
+
+/* ── Markdown 阅读排版精修 ── */
+
+.cognition-ontmd-prose {
+  min-width: 0;
+  color: var(--bot-ink);
+  font-size: var(--font-size-4, 14px);
+  line-height: 1.75;
+  overflow-wrap: anywhere;
+}
+
+.cognition-ontmd-prose > :first-child {
+  margin-top: 0;
+}
+
+.cognition-ontmd-prose h2,
+.cognition-ontmd-prose h3,
+.cognition-ontmd-prose h4 {
+  margin: var(--space-5) 0 var(--space-2);
+  color: var(--bot-ink);
+  scroll-margin-block: 80px;
+  transition: background-color 160ms ease;
+}
+
+.cognition-ontmd-prose h2 {
+  padding-top: var(--space-4);
+  border-top: 1px solid var(--bot-line);
+  font-size: var(--font-size-5, 16px);
+  font-weight: var(--font-weight-semibold, 600);
+}
+
+.cognition-ontmd-prose > h2:first-child {
+  padding-top: 0;
+  border-top: 0;
+}
+
+.cognition-ontmd-prose h3 {
+  font-size: var(--font-size-4, 14px);
+  font-weight: var(--font-weight-semibold, 600);
+}
+
+.cognition-ontmd-prose h4 {
+  font-size: var(--font-size-3, 13px);
+}
+
+.cognition-ontmd-prose h2.is-flash,
+.cognition-ontmd-prose h3.is-flash,
+.cognition-ontmd-prose h4.is-flash,
+.cognition-ontmd-prose li.is-flash,
+.cognition-ontmd-prose tr.is-flash {
+  background: color-mix(in srgb, var(--bot-brand-soft) 75%, var(--bot-subtle));
+  border-radius: var(--radius-control, 8px);
+}
+
+.cognition-ontmd-prose p {
+  margin: 0 0 var(--space-3);
+  white-space: pre-wrap;
+}
+
+.cognition-ontmd-prose blockquote {
+  margin: 0 0 var(--space-4);
+  padding: 8px 12px;
+  border-left: 3px solid var(--color-accent);
+  border-radius: 0 var(--radius-control, 8px) var(--radius-control, 8px) 0;
+  background: var(--bot-subtle);
+  color: var(--bot-ink-2);
+  font-size: var(--font-size-3, 13px);
+}
+
+.cognition-ontmd-prose blockquote p {
+  margin: 0;
+  white-space: pre-wrap;
+}
+
+.cognition-ontmd-prose ul,
+.cognition-ontmd-prose ol {
+  margin: 0 0 var(--space-3);
+  padding-left: var(--space-5);
+}
+
+.cognition-ontmd-prose li {
+  margin-block: 4px;
+  padding: 2px 4px;
+  border-radius: var(--radius-control, 8px);
+  white-space: normal;
+}
+
+.cognition-ontmd-prose li > ul,
+.cognition-ontmd-prose li > ol {
+  margin: 4px 0 2px;
+}
+
+.cognition-ontmd-prose code {
+  padding: 1px 5px;
+  border: 1px solid var(--bot-line);
+  border-radius: var(--radius-xs, 4px);
+  background: var(--bot-subtle);
+  font-family: var(--font-mono, monospace);
+  font-size: 0.88em;
+}
+
+.cognition-ontmd-prose pre {
+  margin: 0 0 var(--space-3);
+  padding: var(--space-3);
+  overflow: auto;
+  border: 1px solid var(--bot-line);
+  border-radius: var(--radius-control, 8px);
+  background: var(--bot-subtle);
+}
+
+.cognition-ontmd-prose pre code {
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.cognition-ontmd-prose table {
+  width: 100%;
+  margin: 0 0 var(--space-3);
+  border-collapse: collapse;
+  font-size: var(--font-size-3, 13px);
+}
+
+.cognition-ontmd-prose table th,
+.cognition-ontmd-prose table td {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--bot-line);
+  text-align: start;
+  vertical-align: top;
+}
+
+.cognition-ontmd-prose table th {
+  color: var(--bot-muted);
+  font-weight: var(--font-weight-semibold, 600);
+}
+
+.cognition-ontmd-prose hr {
+  margin: var(--space-4) 0;
+  border: 0;
+  border-top: 1px solid var(--bot-line);
+}
+
+.cognition-ontmd-wikilink,
+.cognition-ontmd-cite {
+  display: inline;
+  height: auto;
+  min-height: 0;
+  line-height: inherit;
+  white-space: normal;
+  vertical-align: baseline;
+  padding: 0 4px;
+  border: 0;
+  background: transparent;
+  color: var(--color-accent);
+  font: inherit;
+  cursor: pointer;
+}
+
+.cognition-ontmd-wikilink {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.cognition-ontmd-wikilink.is-skill {
+  color: var(--bot-muted);
+}
+
+.cognition-ontmd-wikilink.is-ontology {
+  color: var(--bot-ink);
+}
+
+.cognition-ontmd-cite {
+  margin-inline: 2px;
+  padding: 1px 6px;
+  border: 1px solid var(--bot-line);
+  border-radius: var(--radius-pill, 999px);
+  background: var(--bot-subtle);
+  color: var(--bot-muted);
+  font-family: var(--font-mono, monospace);
+  font-size: 0.78em;
+  text-decoration: none;
+  vertical-align: baseline;
+}
+
+.cognition-ontmd-wikilink:hover,
+.cognition-ontmd-cite:hover {
+  background: var(--bot-brand-soft);
+  color: var(--color-accent);
+}
+
+/* ── 编辑器 / 版本历史 / 图谱 ── */
+
+.cognition-ontology-edit-modes {
+  display: inline-flex;
+  padding: 2px;
+  border: 1px solid var(--bot-line);
+  border-radius: var(--radius-control, 8px);
+  background: var(--bot-subtle);
+}
+
+.cognition-ontology-edit-modes .text-button {
+  border: 0;
+  border-radius: var(--radius-1, 6px);
+  background: transparent;
+}
+
+.cognition-ontology-edit-modes .text-button.is-active {
+  background: var(--bot-surface);
+  color: var(--bot-ink);
+  box-shadow: var(--shadow-sm);
+}
+
+.cognition-ontology-editor {
+  display: grid;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.cognition-ontology-editor-panes {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.cognition-ontology-editor.is-split .cognition-ontology-editor-panes {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+}
+
+.cognition-ontology-editor-preview {
+  min-width: 0;
+  max-height: 540px;
+  overflow: auto;
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--bot-line);
+  border-radius: var(--radius-control, 8px);
+  background: var(--bot-surface);
+}
+
+.cognition-ontology-editor textarea {
+  width: 100%;
+  min-height: 440px;
+  padding: var(--space-3);
+  border: 1px solid var(--color-line-field, var(--bot-line));
+  border-radius: var(--radius-control, 8px);
+  background: var(--bot-subtle);
+  color: var(--bot-ink);
+  font-family: var(--font-mono, monospace);
+  font-size: var(--font-size-2, 12px);
+  line-height: 1.65;
+  resize: vertical;
+}
+
+@container (max-width: 900px) {
+  .cognition-ontology-editor.is-split .cognition-ontology-editor-panes {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.cognition-ontology-editor-foot {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: var(--space-2);
+  color: var(--bot-muted);
+  font-size: var(--font-size-1, 11px);
+}
+
+.cognition-ontology-editor-foot code {
+  color: var(--bot-ink);
+}
+
+.cognition-ontology-save-error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.cognition-ontology-save-error-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.cognition-ontology-versions {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.cognition-ontology-versions h3 {
+  margin: 0;
+}
+
+.cognition-ontology-version-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.cognition-ontology-version-preview {
+  max-height: 260px;
+  margin: var(--space-2) 0 0;
+  padding: var(--space-3);
+  overflow: auto;
+  border: 1px solid var(--bot-line);
+  border-radius: var(--radius-control, 8px);
+  background: var(--bot-subtle);
+  font-family: var(--font-mono, monospace);
+  font-size: var(--font-size-1, 11px);
+  white-space: pre-wrap;
+}
+
+.cognition-ontology-form {
+  display: grid;
+  gap: var(--space-3);
+}
+
+.cognition-ontology-form label {
+  display: grid;
+  gap: var(--space-1);
+  color: var(--bot-muted);
+}
+
+.cognition-ontology-form input,
+.cognition-ontology-form textarea,
+.cognition-ontology-form select {
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid var(--color-line-field, var(--bot-line));
+  border-radius: var(--radius-control, 8px);
+  background: var(--bot-surface);
+  color: var(--bot-ink);
+  font: inherit;
+}
+
+.cognition-ontology-field-hint {
+  font-size: var(--font-size-1, 11px);
+  color: var(--bot-muted);
+  line-height: 1.45;
+  font-weight: var(--font-weight-regular, 400);
+}
+
+@container (max-width: 720px) {
+  .cognition-ontology-layout,
+  .cognition-workspace .cognition-ontology-layout.recall-kstar-layout {
+    grid-template-columns: minmax(0, 1fr);
+    min-height: 0;
+  }
+
+  .cognition-ontology-list,
+  .cognition-workspace .cognition-ontology-list.recall-kstar-list {
+    position: static;
+    height: auto;
+    min-height: 0;
+  }
+
+  .cognition-ontology-detail.recall-kstar-detail,
+  .cognition-workspace .cognition-ontology-detail.recall-kstar-detail {
+    min-height: 0;
+  }
+
+  .cognition-ontology-layout[data-ontology-md-has-selection="true"] .cognition-ontology-list,
+  .cognition-ontology-layout[data-ontology-md-has-selection="false"] .cognition-ontology-detail {
+    display: none;
+  }
+}
+
+.cognition-ontology-relationships {
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--bot-line);
+}
+
+.cognition-ontology-relationships summary {
+  cursor: pointer;
+  color: var(--bot-ink-2);
+  font-size: var(--font-size-3, 13px);
+  font-weight: var(--font-weight-medium, 500);
+}
+
+.cognition-ontology-relationships-bar {
+  margin-top: var(--space-2);
+}
+
+.cognition-ontology-relationships-bar .text-button {
+  height: auto;
+  min-height: 0;
+  padding: 4px 10px;
+  border: 1px solid var(--bot-line);
+  border-radius: var(--radius-control, 8px);
+  background: var(--bot-subtle);
+  color: var(--color-accent);
+  font-size: var(--font-size-2, 12px);
+}
+
+.cognition-ontology-relationships-bar .text-button:hover {
+  border-color: var(--color-accent);
+  background: var(--bot-brand-soft);
+}
+
+.cognition-ontology-relationship-list {
+  padding-inline-start: var(--space-4);
+}
+
+.cognition-ontology-relationship-list li > * + * {
+  margin-inline-start: var(--space-2);
+}
+
+.cognition-ontology-relationship-list span {
+  color: var(--bot-muted);
+}
+
+.cognition-ontology-volume-pill {
+  padding: 2px 9px;
+  border: 1px solid color-mix(in srgb, var(--color-warning) 35%, var(--bot-line));
+  border-radius: var(--radius-pill, 999px);
+  background: var(--color-warning-soft);
+  color: var(--color-warning-text);
+  font-size: var(--font-size-1, 11px);
+  font-weight: var(--font-weight-medium, 500);
+}
+
+.cognition-ontmd-anchor { display: inline-block; width: 0; height: 0; overflow: hidden; }
+.cognition-ontmd-search-hl { background: var(--bot-brand-soft); color: var(--bot-ink); border-radius: var(--radius-mark); padding: 0 2px; }
+.cognition-ontmd-prose .is-flash,
+.cognition-ontology-head-main h3.is-flash {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+  border-radius: var(--radius-control, 8px);
+}
+
+.cognition-ontology-search-hits { display: grid; gap: 6px; margin-bottom: var(--space-2); }
+.cognition-ontology-search-hit {
+  display: grid; gap: 3px; width: 100%; padding: 8px 10px;
+  border: 1px solid var(--bot-line); border-radius: var(--radius-control, 8px);
+  background: var(--bot-subtle); color: var(--bot-ink); text-align: left;
+}
+.cognition-ontology-search-hit:hover { border-color: var(--color-accent); background: var(--bot-surface); }
+.cognition-ontology-search-hit-head { display: flex; justify-content: space-between; gap: 8px; font-size: var(--font-size-1, 11px); color: var(--bot-muted); }
+.cognition-ontology-search-hit strong { font-size: var(--font-size-2, 12px); color: var(--bot-ink); }
+.cognition-ontology-search-hit p { margin: 0; font-size: var(--font-size-1, 11px); color: var(--bot-ink-2); line-height: 1.45; overflow-wrap: anywhere; }
+
+/* ── 结构对照 (TAR) 卡片 ── */
+
+.cognition-ontology-tar { display: grid; gap: var(--space-4); }
+.cognition-ontology-tar-group {
+  padding: var(--space-4);
+  border: 1px solid var(--bot-line);
+  border-radius: var(--radius-card, 12px);
+  background: var(--bot-subtle);
+}
+.cognition-ontology-tar-group h4 {
+  margin: 0 0 var(--space-3);
+  font-size: var(--font-size-4, 14px);
+  font-weight: var(--font-weight-semibold, 600);
+  color: var(--bot-ink);
+}
+.cognition-ontology-tar-list { display: grid; gap: var(--space-2); margin: 0; padding: 0; list-style: none; }
+.cognition-ontology-tar-item {
+  padding: var(--space-3);
+  border: 1px solid var(--bot-line);
+  border-radius: var(--radius-control, 8px);
+  background: var(--bot-surface);
+  display: grid;
+  gap: 6px;
+  font-size: var(--font-size-3, 13px);
+  line-height: 1.55;
+}
+.cognition-ontology-tar-item strong { color: var(--bot-ink); }
+.cognition-ontology-tar-item p { margin: 0; color: var(--bot-ink-2); }
+.cognition-ontology-tar-item ul {
+  margin: 2px 0 0;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 4px;
+  color: var(--bot-ink-2);
+  font-size: var(--font-size-2, 12px);
+}
+.cognition-ontology-tar-item ul li {
+  padding-left: 12px;
+  border-left: 2px solid var(--bot-line);
+}
+
+.cognition-ontology-diff-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-2); margin-top: var(--space-2); }
+.cognition-ontology-diff-modes { display: flex; flex-wrap: wrap; gap: 4px; }
+.cognition-ontology-diff-tab { height: auto; min-height: 26px; padding: 3px 9px; border: 1px solid var(--bot-line); border-radius: var(--radius-1, 6px); font-size: var(--font-size-1, 11px); }
+.cognition-ontology-diff-tab.is-active { border-color: var(--color-accent); background: var(--bot-brand-soft); color: var(--color-accent); }
+.cognition-ontology-diff-summary { display: flex; gap: 8px; margin-top: 6px; font-family: var(--font-mono, monospace); font-size: var(--font-size-1); }
+.cognition-ontology-diff-stat.is-add { color: var(--color-success); }
+.cognition-ontology-diff-stat.is-del { color: var(--bot-danger); }
+.cognition-ontology-diff-box {
+  max-height: 300px; overflow: auto; margin-top: 6px; border: 1px solid var(--bot-line);
+  border-radius: var(--radius-control, 8px); background: var(--bot-surface);
+  font-family: var(--font-mono, monospace); font-size: var(--font-size-1); line-height: 1.5;
+}
+.cognition-ontology-diff-row { display: grid; grid-template-columns: 36px 36px 16px minmax(0, 1fr); gap: 6px; padding: 1px 8px; }
+.cognition-ontology-diff-row.is-add { background: color-mix(in srgb, var(--color-success) 12%, transparent); }
+.cognition-ontology-diff-row.is-del { background: color-mix(in srgb, var(--bot-danger) 12%, transparent); }
+.cognition-ontology-diff-row.is-sep { color: var(--bot-muted); background: var(--bot-subtle); }
+.cognition-ontology-diff-ln { color: var(--bot-muted); text-align: right; user-select: none; }
+.cognition-ontology-diff-txt { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+.cognition-ontology-backlinks { margin-top: var(--space-3); padding-top: var(--space-3); border-top: 1px solid var(--bot-line); display: grid; gap: 6px; }
+.cognition-ontology-backlinks h4 { margin: 0; font-size: var(--font-size-2, 12px); color: var(--bot-muted); }
+.cognition-ontology-backlink-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: var(--font-size-2, 12px); }
+.cognition-ontology-backlink-row .text-button { height: auto; min-height: 24px; padding: 2px 6px; }

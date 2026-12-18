@@ -7,13 +7,14 @@
 
   const MODULE_BY_VIEW = {
     'new-chat': 'task',
+    'personal-bots': 'task',
     conversation: 'task',
     contacts: 'contacts',
     workspace: 'workspace',
     spaces: 'workspace',
     kb: 'kb',
     recall: 'recall',
-    auto: 'auto',
+    auto: 'task',
     connections: 'connections',
     connectors: 'connections',
     agents: 'connections',

@@ -71,24 +71,15 @@
       ${inner || ''}
     </div>`;
 
-  const pageIntro = (hint, right) => `
+  /* 页头 + 右侧操作（原型整理页：标题、说明、右侧「沉淀设置」入口）。 */
+  const heroRow = (title, hint, right) => `
     <div class="hero hero-row">
       <div class="hero-main">
+        <h1>${esc(title)}</h1>
         ${hint ? `<div class="sub">${esc(hint)}</div>` : ''}
       </div>
       ${right || ''}
     </div>`;
-
-  function renderPageHeader(activeTab) {
-    const host = document.getElementById('cognition-page-header');
-    if (!host) return;
-    const tab = NS.TABS.find(item => item.id === activeTab);
-    if (!tab) return;
-    const html = window.uiPageHeader({ title: T(tab.titleKey, tab.title) });
-    if (host.innerHTML === html) return;
-    host.innerHTML = html;
-    if (typeof window.hydrateUiIcons === 'function') window.hydrateUiIcons(host);
-  }
 
   /** 共享图标（icons.js）取用：缺席时用等义字符兜底（icons.js 由全局
    *  加载，认知资产模块晚于它；防御性兜底保证任何加载顺序下可用）。 */
@@ -531,124 +522,244 @@
     });
   }
 
-function overviewEntryTitle(recs, record) {
-    if (record.kind === 'rule') return String(record.name || record.id);
-    const subject = recs[record.subjectId];
-    const definition = recs[record.definitionId];
-    const left = subject ? String(subject.name || subject.id) : String(record.subjectId || '');
-    const right = definition ? String(definition.name || definition.id) : String(record.definitionId || '');
-    return [left, right].filter(Boolean).join(' · ') || String(record.id);
+  /* ────────────────────────── 认知树 v4（光斑有机版） ────────────────────────── */
+  /* 垂直轴 = 处理梯度：土壤（来源与整理）→ 根（待确认候选）→ 干（本体总览）
+     → 枝（四类资产）→ 冠（已验证）。层级语义：
+     枝端光斑 = 大方向分类；叶片 = 细分方向（家族组名 → 标题冒号前主题 →
+     标题，同方向合并计数）；单条资产不渲染成光斑——树上没有资产级节点，
+     树冠/根部各只有一个聚合光斑。视觉走 Organic Biophilic：贝塞尔枝、
+     径向渐变光斑、锥形树干；SVG viewBox 自适应，无需手动 resize 重绘。 */
+
+  /** 叶片方向派生 + 同方向合并计数。返回 [[方向名, n], ...]（按量降序）。
+   *  取名口径与原型一致：优先族名，其次标题冒号/箭头前的头段。
+   *  族名表示**同源血缘**，不是主题分类；主题分类见资产的 `tags`。 */
+  function branchDirections(assets) {
+    const map = new Map();
+    for (const a of assets) {
+      const title = String(a.title || '').trim();
+      if (!title) continue;
+      const family = String(a.familyName || '').trim();
+      const colonAt = Math.min(...[title.indexOf(':'), title.indexOf('：'), title.indexOf('→')].filter((i) => i > 0).concat([title.length]));
+      const theme = family || (colonAt < title.length ? title.slice(0, colonAt).trim() : '') || title;
+      const key = theme.slice(0, 14);
+      if (!key) continue;
+      map.set(key, (map.get(key) || 0) + 1);
+    }
+    return [...map.entries()].sort((x, y) => y[1] - x[1]);
   }
 
-  function overviewModel() {
-    const recs = (S.ontologySnapshot && S.ontologySnapshot.records) || {};
-    const modules = Object.values(recs)
-      .filter((record) => record && record.kind === 'module' && (!record.status || record.status === 'active'))
-      .map((module) => {
-        const counts = { definition: 0, entity: 0, assertion: 0, rule: 0, reference: 0 };
-        const entries = [];
-        for (const record of Object.values(recs)) {
-          if (!record || record.kind === 'module' || record.moduleId !== module.id) continue;
-          if (record.kind === 'definition' || record.kind === 'entity' || record.kind === 'reference') {
-            counts[record.kind] += 1;
-            continue;
+  /** 四主枝：技能与方法 / 事实与知识 / 规则与偏好 / 模板与范例。
+   *  side/len/y 是原型 v7 的几何参数：两条上枝（y=.32）分列左右，两条下枝（y=.72）更短。 */
+  const TREE_BRANCHES = [
+    /* y = 枝端高度系数（占干顶以下可用地面的比例，越大越高）。下枝组
+       0.32 → 0.44：原值末梢扫到近土面、下垂像柳树，抬高后接近真实树形。 */
+    { id: 'skill_method', key: 'cognition.tree_branch_skill_method', fallback: '技能与方法', side: -1, len: 400, y: 0.44 },
+    { id: 'fact', key: 'cognition.tree_branch_fact', fallback: '事实与知识', side: 1, len: 360, y: 0.44 },
+    { id: 'rule', key: 'cognition.tree_branch_rule', fallback: '规则与偏好', side: -1, len: 286, y: 0.72 },
+    { id: 'template', key: 'cognition.tree_branch_template', fallback: '模板与范例', side: 1, len: 304, y: 0.72 },
+  ];
+
+  /* ── 认知树图示（原型 v7 drawTree 的移植）─────────────────────────────
+     原型按容器实测像素画图（viewBox 自适应），所以这里同样产出「以当前
+     视口尺寸为坐标」的 SVG：宽高由 treeViewport() 量出，容器 resize 后
+     重画一次。视觉层次：土壤 → 根芽 → 枝上大方向 → 树冠已验证，
+     枝端光斑=分类、叶片=细分方向。 */
+
+  /** 容器像素尺寸：原型读 svg.clientWidth/clientHeight，画完一帧后就有了
+   *  真值；首帧（容器里还没有 svg）退回 1240×760，app.js 量到不一致会重画一次。 */
+  let treeSize = { W: 1240, H: 760 };
+  function treeViewport() {
+    const el = typeof document !== 'undefined' ? document.getElementById('ca-tree-svg') : null;
+    if (el && el.clientWidth) treeSize = { W: el.clientWidth, H: el.clientHeight };
+    return treeSize;
+  }
+
+  /** 单个光斑（原型 spotSvg）：halo 双层 + 实心核 + 可选 KSTAR 点 + 可选标签。 */
+  function spotSvg(o) {
+    const kstar = o.kstar
+      ? `<circle class="spot-kstar" cx="${(o.x + o.r * 0.72).toFixed(1)}" cy="${(o.y - o.r * 0.72).toFixed(1)}" r="4"/>`
+      : '';
+    const hasLabel = o.tx !== undefined && o.ty !== undefined;
+    const labelText = o.title.length > 16 ? `${o.title.slice(0, 15)}…` : o.title;
+    return `<g class="spot${o.sel ? ' sel' : ''}" ${roleBtn(`data-act="${esc(o.act)}"${o.id ? ` data-id="${esc(o.id)}"` : ''} data-title="${esc(o.title)}" data-sub="${esc(o.sub || '')}" aria-label="${esc(o.aria || o.title)}"`)}>
+      ${o.glow ? `<circle class="halo" cx="${o.x.toFixed(1)}" cy="${o.y.toFixed(1)}" r="${(o.r * 2.1).toFixed(1)}" fill="${o.color}" opacity=".24" filter="url(#ca-tree-glow)"/>` : ''}
+      <circle class="halo" cx="${o.x.toFixed(1)}" cy="${o.y.toFixed(1)}" r="${(o.r + 5).toFixed(1)}" fill="${o.color}" opacity=".12"/>
+      <circle class="core" cx="${o.x.toFixed(1)}" cy="${o.y.toFixed(1)}" r="${o.r}" fill="${o.color}" stroke="var(--color-white)" stroke-width="1.8"/>
+      ${kstar}
+      ${hasLabel ? `<text ${o.labelId ? `id="${esc(o.labelId)}" ` : ''}x="${o.tx.toFixed(1)}" y="${o.ty.toFixed(1)}" text-anchor="middle" class="spot-label">${esc(labelText)}</text>` : ''}
+    </g>`;
+  }
+
+  function treeFigure(info, directions) {
+    const { W, H } = treeViewport();
+    const cx = W / 2;
+    const groundY = H - 148;
+    /* 树冠覆盖干顶约 62px，窗口变高时保持连接；clamp 防止矮窗口的树冠越界。 */
+    const trunkTop = groundY - 392;
+    const crownCy = Math.max(96, trunkTop - 56);
+    const pending = Number(info.pending || 0);
+    const validated = Number(info.validated || 0);
+    const catCount = (id) => Number((info.counts || {})[id] || 0);
+
+    /* defs：树干/枝条/叶片/树冠/光斑五套渐变 + 柔光滤镜（与原型同名同色）。 */
+    let g = `<defs>
+      <filter id="ca-tree-glow" x="-80%" y="-80%" width="260%" height="260%">
+        <feGaussianBlur stdDeviation="6" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+      </filter>
+      <linearGradient id="ca-trunk-grad" x1="0" x2="1">
+        <stop offset="0" class="trunk-hi"/><stop offset=".48" class="trunk-mid"/><stop offset="1" class="trunk-lo"/>
+      </linearGradient>
+      <linearGradient id="ca-branch-grad" x1="0" x2="1">
+        <stop offset="0" class="branch-hi"/><stop offset="1" class="branch-lo"/>
+      </linearGradient>
+      <linearGradient id="ca-leaf-grad" x1="0" y1="0" x2="1" y2="0">
+        <stop offset="0" class="leaf-hi"/><stop offset="1" class="leaf-lo"/>
+      </linearGradient>
+      <radialGradient id="ca-crown-grad" gradientUnits="userSpaceOnUse" cx="${cx}" cy="${crownCy - 90}" r="${330}">
+        <stop offset="0" class="crown-1"/><stop offset=".55" class="crown-2"/><stop offset="1" class="crown-3"/>
+      </radialGradient>
+      <radialGradient id="ca-orb-grad" cx=".36" cy=".3" r=".78">
+        <stop offset="0" class="orb-1"/><stop offset=".58" class="orb-2"/><stop offset="1" class="orb-3"/>
+      </radialGradient>
+    </defs>`;
+
+    /* 树冠：八圆聚成一顶有轮廓的冠（userSpaceOnUse 渐变让它读成一个
+       连续形体，而不是三个椭圆的叠影），左上一道高光；中央白底药丸
+       承载「有真实任务使用记录的资产数」（与枝牌同一视觉语言），整冠可点=已验证资产，
+       落点「我的认知」默认按最近真实使用排。 */
+    const crownTitle = validated
+      ? T('cognition.tree_crown_validated', '有带入或读取记录 {n} 条', { n: String(validated) })
+      : T('cognition.tree_crown_empty', '暂无带入或读取记录');
+    const pillY = crownCy - 20;
+    g += `<g class="spot" ${roleBtn(`data-act="open-overview" data-title="${esc(crownTitle)}" data-sub="${esc(T('cognition.tree_crown_sub', '点开查看资产列表及带入或读取记录'))}" aria-label="${esc(crownTitle)}"`)}>
+      <circle cx="${cx}" cy="${crownCy}" r="118" fill="url(#ca-crown-grad)"/>
+      <circle cx="${cx - 150}" cy="${crownCy + 30}" r="80" fill="url(#ca-crown-grad)"/>
+      <circle cx="${cx + 150}" cy="${crownCy + 30}" r="80" fill="url(#ca-crown-grad)"/>
+      <circle cx="${cx - 72}" cy="${crownCy - 72}" r="76" fill="url(#ca-crown-grad)"/>
+      <circle cx="${cx + 72}" cy="${crownCy - 72}" r="76" fill="url(#ca-crown-grad)"/>
+      <circle cx="${cx}" cy="${crownCy - 96}" r="66" fill="url(#ca-crown-grad)"/>
+      <circle cx="${cx - 205}" cy="${crownCy + 58}" r="52" fill="url(#ca-crown-grad)"/>
+      <circle cx="${cx + 205}" cy="${crownCy + 58}" r="52" fill="url(#ca-crown-grad)"/>
+      <ellipse cx="${cx - 60}" cy="${crownCy - 92}" rx="92" ry="34" class="crown-sheen"/>
+      <rect x="${cx - 85}" y="${pillY}" width="170" height="40" rx="20" class="branch-plate"/>
+      <circle cx="${cx - 55}" cy="${pillY + 20}" r="5" class="crown-dot"/>
+      <text x="${cx + 8}" y="${pillY + 26}" text-anchor="middle" class="branch-plate-name">${esc(crownTitle)}</text>
+      <text x="${cx}" y="${pillY + 66}" text-anchor="middle" class="crown-sub">${esc(T('cognition.tree_crown_sub', '点开查看资产列表及带入或读取记录'))}</text>
+    </g>`;
+
+    /* 树干：有机锥形 + 竖排「本体」（点开进入多领域本体总览）。 */
+    const ontologyTreeLabel = Array.from(T('cognition.ontology_tree_label', '本体'))
+      .map((letter, index) => `<tspan x="${cx + 1}"${index ? ' dy="35"' : ''}>${esc(letter)}</tspan>`)
+      .join('');
+    g += `<path d="M ${cx - 22} ${groundY - 20} C ${cx - 25} ${groundY - 152}, ${cx - 12} ${groundY - 248}, ${cx - 9} ${trunkTop} L ${cx + 9} ${trunkTop} C ${cx + 14} ${groundY - 244}, ${cx + 25} ${groundY - 146}, ${cx + 22} ${groundY - 20} Z" fill="url(#ca-trunk-grad)"/>
+      <path d="M ${cx - 8} ${groundY - 35} C ${cx - 10} ${groundY - 160}, ${cx - 4} ${groundY - 258}, ${cx - 3} ${trunkTop + 20}" class="trunk-ridge-light" stroke-width="4"/>
+      <path d="M ${cx + 10} ${groundY - 70} C ${cx + 12} ${groundY - 160}, ${cx + 7} ${groundY - 265}, ${cx + 6} ${trunkTop + 60}" class="trunk-ridge-dark" stroke-width="2.5"/>
+      <g class="spot" ${roleBtn(`data-act="open-ontology" data-title="${esc(T('cognition.ontology_entry_title', '本体'))}" data-sub="${esc(T('cognition.ontology_entry_hint', '浏览个人与事项本体、分类以及它们之间的关系'))}" aria-label="${esc(T('cognition.ontology_entry_title', '本体'))}"`)}>
+        <text x="${cx + 1}" y="${groundY - 310}" text-anchor="middle" class="trunk-name">${ontologyTreeLabel}</text>
+      </g>`;
+    /* 树干光斑：竖排名下方一颗绿核，给「可点」一个看得见的落点（光斑走
+       spotSvg 统一形态；点击落点与树干同是 open-ontology）。 */
+    g += spotSvg({
+      kind: 'trunk', x: cx + 1, y: groundY - 190, r: 9, color: 'url(#ca-orb-grad)', glow: true, act: 'open-ontology',
+      title: T('cognition.ontology_entry_title', '本体'),
+      sub: T('cognition.ontology_entry_hint', '浏览个人与事项本体、分类以及它们之间的关系'),
+      aria: T('cognition.ontology_entry_title', '本体'),
+    });
+
+    /* 大方向枝：一根枝一个光斑；叶片（药丸）承载下一层细分方向。
+       枝长在窄窗按可用半宽收敛（原型按固定长度画，只在整窗宽度下成立；
+       收敛后桌面宽度下与原值一致，窄窗才变短，枝牌不会顶出画布）。 */
+    const maxLen = Math.max(200, W / 2 - 96);
+    for (const branch of TREE_BRANCHES) {
+      const len = Math.min(branch.len, maxLen);
+      const end = { x: cx + branch.side * len, y: groundY - branch.y * (groundY - 190) };
+      const originY = end.y + 96;
+      const x0 = cx + branch.side * 17;
+      const c1x = cx + branch.side * 124;
+      const c1y = originY + 10;
+      const c2x = end.x - branch.side * 104;
+      const c2y = end.y + 26;
+      const branchPath = `M ${x0} ${originY} C ${c1x} ${c1y}, ${c2x} ${c2y}, ${end.x} ${end.y}`;
+      g += `<path d="${branchPath}" stroke="url(#ca-branch-grad)" stroke-width="10" fill="none" stroke-linecap="round" opacity=".92"/>
+        <path d="${branchPath}" class="branch-ridge" stroke-width="2.5" transform="translate(0,-2.2)"/>`;
+      const label = T(branch.key, branch.fallback);
+      const dirs = directions[branch.id] || [];
+      const ts = dirs.length === 1 ? [0.66] : dirs.length === 2 ? [0.48, 0.8] : [0.4, 0.66, 0.9];
+      dirs.slice(0, 3).forEach((dir, i) => {
+        const t = ts[i] || 0.7;
+        const mt = 1 - t;
+        const px = mt * mt * mt * x0 + 3 * mt * mt * t * c1x + 3 * mt * t * t * c2x + t * t * t * end.x;
+        const py = mt * mt * mt * originY + 3 * mt * mt * t * c1y + 3 * mt * t * t * c2y + t * t * t * end.y;
+        const upper = i % 2 === 0;
+        const stemX = px + branch.side * (26 + (i % 2) * 5);
+        const stemY = py + (upper ? -20 : 18);
+        const stemPath = `M ${px.toFixed(1)} ${py.toFixed(1)} Q ${((px + stemX) / 2 + branch.side * 3).toFixed(1)} ${((py + stemY) / 2).toFixed(1)} ${stemX.toFixed(1)} ${stemY.toFixed(1)}`;
+        const angle = branch.side === -1 ? (upper ? 204 : 158) : (upper ? -22 : 22);
+        const text = dir[1] > 1 ? `${dir[0]} ×${dir[1]}` : dir[0];
+        /* 药丸宽度按字宽估算（中文 11px、英文 6px），超宽截断到能放下的
+           字数——原型的数据集标签短，不会溢出；真实数据里标题头段可以很
+           长，不截会顶出药丸外。 */
+        const textLen = (value) => [...value].reduce((n, ch) => n + (/[\u4e00-\u9fa5]/.test(ch) ? 11 : 6), 0);
+        const pillW = Math.max(82, Math.min(156, textLen(text) + 24));
+        const fitted = (() => {
+          if (textLen(text) <= pillW - 16) return text;
+          let out = '';
+          for (const ch of text) {
+            if (textLen(`${out}${ch}…`) > pillW - 16) break;
+            out += ch;
           }
-          if (record.kind !== 'assertion' && record.kind !== 'rule') continue;
-          if (record.status && record.status !== 'active' && record.status !== 'paused') continue;
-          counts[record.kind] += 1;
-          entries.push({
-            id: String(record.id),
-            kind: record.kind,
-            title: overviewEntryTitle(recs, record),
-            version: Number(record.version || 1),
-            at: String(record.updatedAt || record.createdAt || ''),
-          });
-        }
-        entries.sort((a, b) => (b.at || '').localeCompare(a.at || '') || a.title.localeCompare(b.title, 'zh-Hans-CN'));
-        return { id: String(module.id), name: String(module.name || module.id), counts, entries };
+          return `${out}…`;
+        })();
+        const pillX = stemX + branch.side * 16 - pillW / 2;
+        let pillY = upper ? stemY - 48 : stemY + 20;
+        /* 枝牌（end.x±84，end.y-73..-30）被叶药丸压住时翻到枝下方——
+           t=0.9 的上侧叶正好撞牌。 */
+        const hitsPlate = !(pillX + pillW < end.x - 84 || pillX > end.x + 84
+          || pillY + 24 < end.y - 73 || pillY > end.y - 30);
+        if (hitsPlate) pillY = stemY + 20;
+        g += `<g class="leaf" role="img" aria-label="${esc(T('cognition.tree_leaf_aria', '{label}，细分方向 {n} 条', { label: dir[0], n: String(dir[1]) }))}">
+          <path d="${stemPath}" class="leaf-stem" stroke-width="2"/>
+          <g transform="translate(${stemX.toFixed(1)} ${stemY.toFixed(1)}) rotate(${angle})">
+            <path d="M0 0 C13,-14 34,-14 45,0 C34,14 13,14 0,0 Z" fill="url(#ca-leaf-grad)" class="leaf-blade"/>
+            <path d="M3 0 H39" class="leaf-vein" stroke-width="1"/>
+          </g>
+          <rect x="${pillX.toFixed(1)}" y="${pillY.toFixed(1)}" width="${pillW.toFixed(1)}" height="24" rx="12" class="leaf-pill"/>
+          <text x="${(pillX + pillW / 2).toFixed(1)}" y="${(pillY + 16).toFixed(1)}" text-anchor="middle" class="leaf-pill-text">${esc(fitted)}</text>
+        </g>`;
       });
-    const skills = Array.isArray(S.summarySkills && S.summarySkills.items)
-      ? S.summarySkills.items.filter((item) => item && item.home === 'skill').map((item) => ({
-        id: String(item.id),
-        title: String(item.title || item.id),
-        source: String(item.source || ''),
-        status: String(item.status || ''),
-        used: Number((item.usage && item.usage.tasks) || 0),
-        current: item.versionSummary && item.versionSummary.current ? String(item.versionSummary.current) : '',
-        versions: Number((item.versionSummary && item.versionSummary.count) || 0),
-        at: String((item.versionSummary && item.versionSummary.lastAt) || ''),
-      }))
-      : [];
-    modules.sort((a, b) => (b.entries.length - a.entries.length) || a.name.localeCompare(b.name, 'zh-Hans-CN'));
-    const ontologyTotal = modules.reduce((n, module) => n + module.entries.length, 0);
-    const recent = modules
-      .flatMap((module) => module.entries
-        .filter((entry) => entry.at)
-        .map((entry) => ({ ...entry, moduleId: module.id })))
-      .sort((a, b) => b.at.localeCompare(a.at))
-      .slice(0, 4);
-    const sourceCount = S.sources.reduce((n, group) => n + (Array.isArray(group.items) ? group.items.length : 0), 0);
-    const captureCount = Array.isArray(S.captures) ? S.captures.length : 0;
-    return {
-      modules,
-      skills,
-      recent,
-      ontologyTotal,
-      skillTotal: skills.length,
-      usedSkillTasks: skills.reduce((n, skill) => n + skill.used, 0),
-      sourceCount,
-      captureCount,
-    };
-  }
+      const count = catCount(branch.id);
+      g += `<rect x="${end.x - 84}" y="${end.y - 73}" width="168" height="43" rx="12" class="branch-plate"/>
+        <text x="${end.x}" y="${end.y - 55}" text-anchor="middle" class="branch-plate-name">${esc(label)} · ${count}</text>
+        <text x="${end.x}" y="${end.y - 39}" text-anchor="middle" class="branch-plate-sub">${esc(T('cognition.tree_branch_dirs', '{n} 个细分方向', { n: String(dirs.length) }))}</text>`;
+      g += spotSvg({
+        kind: 'branch', id: branch.id, x: end.x, y: end.y, r: 12, color: 'url(#ca-orb-grad)', glow: true,
+        sel: String(S.route.category || '') === branch.id,
+        act: 'filter-cat',
+        title: `${label} · ${count}`,
+        sub: T('cognition.tree_branch_hint', '{label} · {n} 条；点击进入该分类的资产明细', { label, n: String(count) }),
+        aria: T('cognition.tree_branch_aria', '{label}：{n} 条资产，点开分类明细', { label, n: String(count) }),
+      });
+    }
 
-  /* ────────────────────────── 认知树（插画版） ────────────────────────── */
-  /* 树 = 本体、树冠 = 认知技能、土壤 = 历史对话原料；数据量决定插画阶段：
-     种子（0 条）→ 发芽（1–9）→ 幼苗（10–49）→ 小树（50–299）→ 成树（300+）。
-     本体牌子挂在树冠两侧、技能牌在冠顶，两者都是导航，不在树页就地展开。 */
+    /* 根：根须图案 + 唯一一个光斑（点开=待确认候选清单）。 */
+    g += `<g class="root-hairs" stroke-width="5">
+      <path d="M ${cx - 5} ${groundY - 36} C ${cx - 42} ${groundY - 26}, ${cx - 78} ${groundY - 20}, ${cx - 118} ${groundY - 6}"/>
+      <path d="M ${cx - 5} ${groundY - 30} C ${cx - 30} ${groundY - 16}, ${cx - 52} ${groundY - 10}, ${cx - 74} ${groundY + 2}"/>
+      <path d="M ${cx + 5} ${groundY - 36} C ${cx + 42} ${groundY - 26}, ${cx + 78} ${groundY - 20}, ${cx + 118} ${groundY - 6}"/>
+      <path d="M ${cx + 5} ${groundY - 30} C ${cx + 30} ${groundY - 16}, ${cx + 52} ${groundY - 10}, ${cx + 74} ${groundY + 2}"/>
+      <path d="M ${cx} ${groundY - 24} C ${cx - 4} ${groundY - 12}, ${cx + 4} ${groundY - 6}, ${cx} ${groundY + 4}"/></g>
+      <rect x="${cx - 7}" y="${groundY - 40}" width="14" height="42" class="root-collar"/>
+      ${spotSvg({ kind: 'root', x: cx, y: groundY - 52, r: 12, color: 'var(--amber-dot)', glow: true, act: 'go-review', title: pending ? T('cognition.tree_root_pending', '{n} 条新芽等你确认', { n: String(pending) }) : T('cognition.tree_root_empty', '暂无待确认'), sub: T('cognition.tree_root_go', '点开去拍板'), labelId: 'ca-root-n', tx: cx, ty: groundY - 72 })}
+      <rect x="${cx - 7}" y="${groundY - 24}" width="14" height="26" class="root-collar"/>`;
 
-  function treeStageOf(records) {
-    if (records < 1) return 'seed';
-    if (records < 10) return 'sprout';
-    if (records < 50) return 'sapling';
-    if (records < 300) return 'young';
-    return 'mature';
-  }
+    /* 土壤：会话与采集记录的来源层。 */
+    g += `<g class="spot" ${roleBtn(`data-act="go-review" data-title="${esc(T('cognition.tree_soil_title', '认知生长：整理过程与结果都在这里'))}" data-sub="${esc(T('cognition.tree_soil_hint', '会话与记录在这里生根'))}" aria-label="${esc(T('cognition.tree_soil_label', '土壤 · 记录 {s} · 整理 {c}', { s: String(Number(info.sources || 0)), c: String(Number(info.captures || 0)) }))}"`)}>
+      <rect x="${cx - 330}" y="${groundY + 2}" width="660" height="58" rx="12" class="soil-band"/>
+      <text x="${cx}" y="${groundY + 27}" text-anchor="middle" class="soil-title">${esc(T('cognition.tree_soil_label', '土壤 · 记录 {s} · 整理 {c}', { s: String(Number(info.sources || 0)), c: String(Number(info.captures || 0)) }))}</text>
+      <text x="${cx}" y="${groundY + 46}" text-anchor="middle" class="soil-sub">${esc(T('cognition.tree_soil_hint', '会话与记录在这里生根'))}</text>
+    </g>`;
 
-  /** 本体模块与其启用记录数：definition/entity/assertion/rule 的 active 记录，
-   *  与本体目录卡片同口径；技能指针容器（系统模块）不画成本体。 */
-  function treeModuleRows() {
-    const recs = (S.ontologySnapshot && S.ontologySnapshot.records) || {};
-    const systemIds = new Set(Array.isArray(S.ontologySystemModuleIds) ? S.ontologySystemModuleIds : []);
-    return Object.values(recs)
-      .filter((record) => record && record.kind === 'module'
-        && (!record.status || record.status === 'active') && !systemIds.has(record.id))
-      .map((module) => {
-        let records = 0;
-        for (const record of Object.values(recs)) {
-          if (!record || record.kind === 'module' || record.moduleId !== module.id) continue;
-          if (record.status !== 'active') continue;
-          if (record.kind === 'definition' || record.kind === 'entity' || record.kind === 'assertion' || record.kind === 'rule') records += 1;
-        }
-        return { id: String(module.id), name: String(module.name || module.id), records };
-      })
-      .sort((a, b) => (b.records - a.records) || a.name.localeCompare(b.name, 'zh-Hans-CN'));
-  }
-
-  function treeClipName(name) {
-    const chars = Array.from(name);
-    return chars.length <= 16 ? name : `${chars.slice(0, 15).join('')}…`;
-  }
-
-  /** 本体牌子：挂在树冠两侧，点开进入该本体模块。 */
-  function treeModulePill(row, side, top, single) {
-    const hint = T('cognition.tree_module_hint', '{name} · {n} 条记录；点击进入这个本体', { name: row.name, n: String(row.records) });
-    const aria = T('cognition.tree_module_aria', '{name}，{n} 条记录，点开进入这个本体', { name: row.name, n: String(row.records) });
-    const left = side < 0 ? (single ? 42 : 37) : 63;
-    const dim = row.records === 0;
-    return `<div class="tree-pill${side < 0 ? ' is-left' : ''}${dim ? ' is-dim' : ''}" style="top:${top.toFixed(2)}%;left:${left}%"
-      ${roleBtn(`data-act="tree-record" data-module="${esc(row.id)}" aria-label="${esc(aria)}"`)} title="${esc(hint)}">
-      <span class="n">${esc(treeClipName(row.name))}</span><span class="c">· ${row.records} 条</span>
-    </div>`;
+    return `<svg id="ca-tree-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet" role="img" aria-label="${esc(T('cognition.tree_panel_title', '我的认知树'))}">${g}</svg>`;
   }
 
   /* ────────────────────────── 资产详情 ────────────────────────── */
@@ -982,7 +1093,7 @@ function overviewEntryTitle(recs, record) {
     const options = S.assetScopeOptions || {};
     const names = (items, idField) => new Map((Array.isArray(items) ? items : []).filter(item => item && item[idField]).map(item => [String(item[idField]), String(item.name || item.displayName || item[idField])]));
     const agentNames = names(options.agents, 'agent_id'), spaceNames = names(options.spaces, 'space_id');
-    if (!agentNames.has('commander')) agentNames.set('commander', T('cognition.asset_scope_main_agent', '主助手'));
+    if (!agentNames.has('commander')) agentNames.set('commander', T('cognition.asset_scope_main_agent', '普通聊天执行者（Commander，兼容）'));
     const dimensions = [
       ['agentIds', T('cognition.asset_scope_visible_agents', '可使用的智能体'), agentNames],
       ['workspaceIds', T('cognition.asset_scope_visible_spaces', '可使用的工作空间'), spaceNames],
@@ -1012,115 +1123,6 @@ function overviewEntryTitle(recs, record) {
 
   /** 存量治理：同义资产归并面板——同类型的其他条目可选为
    *  归并目标，本条版本链并入它（本条归档、较新内容为在用）。 */
-function overviewSummaryHtml() {
-    const model = overviewModel();
-    const pending = Number(NS.stats().pending || 0);
-    const statCard = (value, label, sub, act) => `<div class="ov-stat" ${roleBtn()} data-act="${act}">
-      <b>${esc(String(value))}</b><span class="lb">${esc(label)}</span><span class="sb">${esc(sub)}</span>
-    </div>`;
-    const stats = [
-      statCard(model.ontologyTotal, T('cognition.ov_stat_ontology', '本体'), T('cognition.ov_stat_ontology_sub', '{k} 个领域', { k: String(model.modules.length) }), 'tree-core'),
-      statCard(model.skillTotal, T('cognition.ov_stat_skill', '认知技能'), T('cognition.ov_stat_skill_sub', '累计用过 {u} 次', { u: String(model.usedSkillTasks) }), 'go-skill-home'),
-      statCard(pending, T('cognition.ov_stat_pending', '待确认'), pending ? T('cognition.ov_stat_pending_go', '去审批处理') : T('cognition.ov_stat_pending_none', '没有要处理的'), 'go-review'),
-      statCard(model.sourceCount, T('cognition.ov_stat_sources', '来源记录'), T('cognition.ov_stat_sources_sub', '整理 {c} 份', { c: String(model.captureCount) }), 'go-review'),
-    ].join('');
-    const feed = [];
-    for (const entry of model.recent.slice(0, 3)) {
-      feed.push({
-        at: entry.at,
-        html: `<div class="ov-row ov-line" ${roleBtn()} data-act="tree-record" data-module="${esc(entry.moduleId)}" data-record="${esc(entry.id)}" data-version="${entry.version}">
-          ${chip(T('cognition.ov_feed_record_tag', '本体'), 'green')}
-          <span class="ov-name">${esc(entry.title)}</span>
-          <span class="ov-time">${esc(fmtDate(entry.at))}</span>
-        </div>`,
-      });
-    }
-    for (const skill of model.skills.slice(0, 2)) {
-      if (!skill.at) continue;
-      feed.push({
-        at: skill.at,
-        html: `<div class="ov-row ov-line" ${roleBtn()} data-act="tree-skill" data-id="${esc(skill.id)}">
-          ${chip(T('cognition.ov_feed_skill_tag', '技能'), 'line')}
-          <span class="ov-name">${esc(skill.title)}${skill.current ? ` v${esc(skill.current)}` : ''}</span>
-          <span class="ov-time">${esc(fmtDate(skill.at))}</span>
-        </div>`,
-      });
-    }
-    feed.sort((a, b) => String(b.at).localeCompare(String(a.at)));
-    const feedRows = feed.slice(0, 5).map((item) => item.html).join('');
-    return `<div class="ov-summary">
-      <div class="ov-stats">${stats}</div>
-      <div class="ov-panel ov-feed-panel">
-        ${sectionHead(T('cognition.ov_feed', '最近变化'), '')}
-        ${feedRows ? `<div class="ov-feed">${feedRows}</div>` : `<div class="ov-empty">${empty(T('cognition.ov_feed_empty', '最近没有新的变化'), '')}</div>`}
-      </div>
-    </div>`;
-  }
-
-  /* ────────────────────────── 视图:认知树(独立页) ────────────────────────── */
-  /* 整屏插画 + 树冠两侧的本体牌子 + 冠顶技能牌；数字与运行总控台同源（本体快照、
-   * 来源与整理），树页不另立口径。 */
-
-  function viewTree() {
-    if (S.ontologyError) {
-      return `<div class="tree-stage is-error">${empty(
-        T('cognition.tree_load_failed', '认知树暂时画不出来'),
-        T('cognition.tree_load_failed_hint', '本体数据没有读到，这不代表你还没有本体。'),
-        btn(T('common.retry', '重试'), 'refresh', { primary: true }),
-      )}</div>`;
-    }
-    const modules = treeModuleRows();
-    const total = modules.reduce((n, row) => n + row.records, 0);
-    const skills = Array.isArray(S.summarySkills && S.summarySkills.items)
-      ? S.summarySkills.items.filter((item) => item && item.home === 'skill').length : 0;
-    const stage = treeStageOf(total);
-    const sourceCount = S.sources.reduce((n, group) => n + (Array.isArray(group.items) ? group.items.length : 0), 0);
-    const captureCount = Array.isArray(S.captures) ? S.captures.length : 0;
-
-    const left = [];
-    const right = [];
-    modules.forEach((row, index) => (index % 2 ? right : left).push(row));
-    const single = modules.length === 1;
-    const rowTop = (i, k) => (k <= 1 ? 40 : 31 + (27 * i) / (k - 1));
-    const pills = [
-      ...left.map((row, i) => treeModulePill(row, -1, rowTop(i, left.length), single)),
-      ...right.map((row, i) => treeModulePill(row, 1, rowTop(i, right.length), single)),
-    ].join('');
-    const skillTitle = T('cognition.tree_skills_title', '认知技能 · {n}', { n: String(skills) });
-    const skillHint = T('cognition.tree_skill_hint', '认知技能 {n} 个，点开进入认知技能页', { n: String(skills) });
-    const skillPill = skills
-      ? `<div class="tree-pill is-skills" ${roleBtn(`data-act="go-skill-home" aria-label="${esc(skillHint)}"`)} title="${esc(skillHint)}">
-        <span class="dot"></span><span class="n">${esc(skillTitle)}</span>
-      </div>`
-      : '';
-    const hint = stage === 'seed'
-      ? T('cognition.tree_hint_seed', '0 条本体记录。历史对话先沉在土里——整理出第一段本体，种子就会破壳。')
-      : T('cognition.tree_hint_growing', '当前 {m} 个本体、{r} 条记录、{s} 个认知技能。', {
-        m: String(modules.length), r: String(total), s: String(skills),
-      });
-
-    return `
-      <div class="tree-stage${S.ontologySnapshot ? '' : ' is-loading'}">
-        <div class="fl-top">
-          <div class="ft ft-title">${esc(T('cognition.tree_panel_title', '我的认知树'))}</div>
-          <div class="ft">${esc(hint)}</div>
-        </div>
-        <img class="tree-art" src="../resources/tree/${stage}.png" alt="" draggable="false">
-        <div class="tree-pills">${pills}${skillPill}</div>
-        <div class="tree-soil">
-          <div>${esc(T('cognition.tree_soil_label', '土壤 · 记录 {s} · 整理 {c}', { s: String(sourceCount), c: String(captureCount) }))}</div>
-          <div class="sub">${esc(T('cognition.tree_soil_hint', '历史对话等原料在这里生根'))}</div>
-        </div>
-        <div class="fl-bottom">
-          <div class="legend">
-            <span class="k"><span class="dt" style="background:var(--color-ca-trunk)"></span>${esc(T('cognition.tree_legend_body', '树 = 认知本体'))}</span>
-            <span class="k"><span class="dt" style="background:var(--color-ca-crown-3)"></span>${esc(T('cognition.tree_legend_crown', '树冠 = 认知技能'))}</span>
-            <span class="k"><span class="dt" style="background:var(--soil)"></span>${esc(T('cognition.tree_legend_soil', '土壤只作说明'))}</span>
-          </div>
-        </div>
-      </div>`;
-  }
-
   /* ────────────────────────── 视图:本体工作台 ────────────────────────── */
   /* 新工作台以独立 classic script 懒加载到这个挂载点；旧 personal-ontology 页
    * 已退役（深链在 boot.js 归一化为 recall），本体工作台是唯一入口。 */
@@ -1136,6 +1138,8 @@ function overviewSummaryHtml() {
     const items = Array.isArray(state.items) ? state.items : [];
     const loading = !state.loaded && !state.error;
     const selectedId = String(route.skillId || '');
+    const narrow = typeof window.matchMedia === 'function'
+      && window.matchMedia('(max-width: 1100px), (max-height: 500px)').matches;
     const statusLabel = (status) => status === 'active'
       ? T('cognition.skill_status_active', '启用')
       : status === 'paused' ? T('cognition.skill_status_paused', '已停用') : String(status || '');
@@ -1146,30 +1150,30 @@ function overviewSummaryHtml() {
     const versionLabel = (item) => item.version
       ? `v${item.version}`
       : T('cognition.skill_version_unrecorded', '未记录');
+    const pointerLabel = (item) => {
+      const reference = item.reference;
+      if (!reference?.id) return T('cognition.skill_reference_missing', '未登记');
+      if (reference.versionPolicy === 'pinned' && reference.targetVersion) {
+        return T('cognition.skill_pointer_pinned', '固定引用 v{version}', { version: String(reference.targetVersion) });
+      }
+      if (reference.versionPolicy === 'current') return T('cognition.skill_pointer_follow', '跟随当前版本');
+      return T('cognition.skill_pointer_registered', '已登记');
+    };
+    const pointerRecord = (item) => String(item.reference?.id || '');
     const statusTag = (status) => status && status !== 'active'
       ? chip(statusLabel(status), status === 'paused' ? 'amber' : 'line') : '';
-    const versionOperationLabel = (operation) => {
-      if (operation === 'install') return T('cognition.skill_version_op_install', '创建');
-      if (operation === 'evolution') return T('cognition.skill_version_op_evolution', '晋升');
-      if (operation === 'manual_edit') return T('cognition.skill_version_op_manual_edit', '手工修改');
-      if (operation === 'rollback') return T('cognition.skill_version_op_rollback', '回退');
-      if (operation === 'migration') return T('cognition.skill_version_op_migration', '补记基线');
-      return operation || T('cognition.skill_version_op_unknown', '版本变更');
-    };
+    const nameLine = (item) => item.title && item.title !== item.id ? `${item.title} · ${item.id}` : String(item.id || '');
     const proposals = Array.isArray(S.skillEvolution?.items) ? S.skillEvolution.items : [];
+    const usageReport = S.skillUsage?.report || null;
     const proposalsFor = (skillId) => proposals.filter((row) => String(row.skillId) === String(skillId));
-    const proposalActionable = (proposal) => proposal?.actionability?.actionable !== false;
     const evolutionLabel = (proposal) => {
       const status = String(proposal?.status || '');
-      if ((status === 'staged' || status === 'confirmed') && !proposalActionable(proposal)) {
-        return T('cognition.evolution_inactive', '已失效');
-      }
       if (status === 'promoted') {
         return `${T('cognition.skill_evolution_promoted', '晋升')}${proposal.promotedVersion ? ` v${proposal.promotedVersion}` : ''}`;
       }
       if (status === 'rolled_back') return T('cognition.skill_evolution_rolled_back', '已回退');
       if (status === 'confirmed') return T('cognition.skill_evolution_confirmed', '已确认');
-      if (status === 'staged') return T('cognition.skill_evolution_staged', '待审批');
+      if (status === 'staged') return T('cognition.skill_evolution_staged', '待确认');
       if (status === 'rejected') return T('cognition.skill_evolution_rejected', '已拒绝');
       return status || T('cognition.skill_evolution_none', '无');
     };
@@ -1181,99 +1185,86 @@ function overviewSummaryHtml() {
       if (status === 'unavailable') return T('cognition.skill_evolution_eval_unavailable', '未跑用例');
       return '';
     };
-    const cards = items.map((item) => {
-      const title = item.displayTitle || item.title || item.id;
-      const source = sourceLabel(item.source);
-      const latestProposal = proposalsFor(item.id)[0];
-      const pending = String(latestProposal?.status || '') === 'staged' && proposalActionable(latestProposal);
-      const inactiveProposal = latestProposal
-        && (latestProposal.status === 'staged' || latestProposal.status === 'confirmed')
-        && !proposalActionable(latestProposal);
-      const marks = [
-        source ? chip(source, 'line') : '',
-        item.forkedFrom ? chip(T('cognition.skill_fork_tag', '派生'), 'line') : '',
-        item.upstreamPending ? chip(T('cognition.skill_upstream_chip', '上游待整合 v{from}→{to}', { from: String(item.upstreamPending.fromVersion), to: String(item.upstreamPending.toVersion) }), 'amber') : '',
-      ].filter(Boolean).join('');
-      const avatar = esc(Array.from(String(title).trim())[0] || '?');
-      const evolutionShort = latestProposal ? evolutionLabel(latestProposal) : T('cognition.skill_evolution_none', '无');
-      const meta = [
-        marks,
-        chip(`${T('cognition.skill_home_version', '当前版本')} ${versionLabel(item)}`, 'line'),
-        chip(`${T('cognition.skill_last_change', '最近演进')} ${evolutionShort}`, pending ? 'amber' : 'line'),
-      ].filter(Boolean).join('');
-      const bodyHtml = `<div class="ca-skill-card-head"><span class="ca-skill-avatar">${avatar}</span><div class="ca-skill-card-title"><h3>${esc(title)}</h3><p>${esc(item.id)}</p></div><div class="ca-skill-card-badges">${statusTag(item.status)}${pending ? chip(T('cognition.skill_evolution_staged', '待审批'), 'amber') : inactiveProposal ? chip(T('cognition.evolution_inactive', '已失效'), 'line') : ''}</div></div><p class="ca-skill-card-desc">${esc(String(item.description || '').slice(0, 220))}</p><div class="ca-skill-card-footer"><div class="ca-skill-card-meta">${meta}</div><span class="ca-skill-card-open">${esc(T('cognition.skill_card_open', '查看详情'))}${uiIcon('arrow-right')}</span></div>`;
-      return window.uiCard({
-        tag: 'article',
-        className: `ca-skill-card${pending ? ' has-pending' : ''}${String(item.id) === selectedId ? ' is-selected' : ''}`,
-        attrs: {
-          role: 'button', tabindex: '0', 'data-act': 'open-skill', 'data-id': String(item.id),
-          'aria-pressed': String(item.id) === selectedId ? 'true' : 'false',
-          'aria-label': T('cognition.skill_card_open_label', '查看 {name} 的认知详情', { name: String(title) }),
-        },
-        bodyHtml,
+    const latestEvolutionText = (skillId) => {
+      const proposal = proposalsFor(skillId)[0];
+      return proposal
+        ? `${fmtDate(proposal.updatedAt || proposal.createdAt)} · ${evolutionLabel(proposal)}`
+        : T('cognition.skill_evolution_none', '无');
+    };
+    const usageText = (skillId) => {
+      const rows = Array.isArray(usageReport?.rows)
+        ? usageReport.rows.filter((row) => String(row.skill_id) === String(skillId))
+        : [];
+      const invoked = rows.reduce((total, row) => total + (Number(row.invoked) || 0), 0);
+      const ineffective = rows.reduce((total, row) => total + (Number(row.ineffective) || 0), 0);
+      if (!invoked) return T('cognition.skill_usage_empty', '还没用过');
+      return T('cognition.skill_usage_line', '最近 7 天：调用 {invoked} 次，出错 {ineffective} 次。', {
+        invoked: String(invoked), ineffective: String(ineffective),
       });
+    };
+    const rows = items.map((item) => {
+      const title = item.displayTitle || item.title || item.id;
+      return `<tr role="button" tabindex="0" data-act="open-skill" data-id="${esc(item.id)}" class="${String(item.id) === selectedId ? 'is-selected' : ''}" aria-pressed="${String(item.id) === selectedId}"><td><div class="ca-skill-name"><strong>${esc(title)}</strong>${statusTag(item.status)}</div><p class="note">${esc(nameLine(item))}</p><p>${esc(String(item.description || '').slice(0, 220))}</p></td><td>${esc(versionLabel(item))}</td><td class="note">${esc(latestEvolutionText(item.id))}</td><td class="note">${esc(pointerLabel(item))}<span class="ca-row-chevron" aria-hidden="true">›</span></td></tr>`;
     }).join('');
-    const cardGrid = cards
-      ? window.uiResourceGrid({ className: 'ca-skill-grid', bodyHtml: cards })
+    const table = rows
+      ? `<table class="ca-library-table ca-skill-table"><thead><tr><th>${esc(T('cognition.skill_home_name', '技能包'))}</th><th>${esc(T('cognition.skill_home_version', '当前版本'))}</th><th>${esc(T('cognition.skill_last_change', '最近演进'))}</th><th>${esc(T('cognition.skill_home_pointer', '本体登记'))}</th></tr></thead><tbody>${rows}</tbody></table>`
       : empty(T('cognition.skill_home_empty', '还没有纳入认知的技能'), T('cognition.skill_home_empty_hint', '技能由技能库创建；这里只呈现已纳入认知的技能，正文留在技能目录。'));
     const selected = items.find((item) => String(item.id) === selectedId);
     const selectedSource = selected ? sourceLabel(selected.source) : '';
-    const selectedProposals = selected ? proposalsFor(selected.id).slice(0, 20) : [];
-    const selectedStaged = selectedProposals.filter((proposal) => proposal.status === 'staged');
-    const selectedPending = selectedStaged.filter(proposalActionable).length > 0;
-    const selectedVersion = selected?.versionSummary;
-    const selectedUsage = selected?.usage;
-    const versionMeta = selectedVersion?.count
-      ? T('cognition.skill_version_meta', '最近变更 {date}，共 {count} 个版本', {
-        date: fmtDate(selectedVersion.lastAt), count: String(selectedVersion.count),
-      })
+    const drawer = Boolean(selected && narrow);
+    const selectedVersionHint = selected && !selected.version
+      && selected.reference?.versionPolicy === 'pinned' && selected.reference?.targetVersion
+      ? T('cognition.skill_version_pinned_hint', '技能库未记录当前版本；本体固定引用 v{version}。', { version: String(selected.reference.targetVersion) })
       : '';
-    const versionValue = selected?.version
-      ? `v${selected.version}${versionMeta ? `（${versionMeta}）` : ''}`
-      : T('cognition.skill_version_none', '未建立版本记录');
-    const usageLine = selectedUsage?.tasks
-      ? T('cognition.skill_usage_line', '任务使用 {tasks} 次，最近一次 {date}。', {
-        tasks: String(selectedUsage.tasks), date: fmtDate(selectedUsage.lastUsedAt),
-      })
-      : T('cognition.skill_usage_empty', '还没有任务使用过。');
-    const usageSuccess = selectedUsage?.succeededTasks
-      ? T('cognition.skill_usage_success', '其中 {succeeded} 次任务成功。', { succeeded: String(selectedUsage.succeededTasks) })
-      : '';
-    const proposalStateLabel = (proposal) => {
-      const status = String(proposal?.status || '');
-      if (status === 'promoted') return T('cognition.skill_evolution_promoted', '晋升');
-      if (status === 'rolled_back') return T('cognition.skill_evolution_rolled_back', '已回退');
-      if (status === 'confirmed') return T('cognition.skill_evolution_confirmed', '已确认');
-      if (status === 'staged') return T('cognition.skill_evolution_staged', '待审批');
-      if (status === 'rejected') return T('cognition.skill_evolution_rejected', '已拒绝');
-      return evolutionLabel(proposal);
-    };
-    const versionRows = (selectedVersion?.versions || []).map((version) => {
-      const proposal = version.proposalId
-        ? proposals.find((row) => String(row.id) === String(version.proposalId))
-        : proposals.find((row) => String(row.skillId) === String(selected.id)
-          && row.promotedVersion && String(row.promotedVersion) === String(version.version));
-      const stageLabel = proposal ? proposalStateLabel(proposal) : versionOperationLabel(version.operation);
-      const rationale = proposal?.rationale ? String(proposal.rationale).slice(0, 180) : '';
-      const canRollback = proposal?.status === 'promoted' && Boolean(proposal.baseRevisionId);
-      return `<div class="ca-skill-version-row"><div class="ca-skill-version-main"><div class="ca-skill-version-head"><strong>v${esc(version.version)}</strong><span>${esc(fmtDate(version.at))} · ${esc(stageLabel)}</span></div>${rationale ? `<p>${esc(rationale)}</p>` : ''}</div>${canRollback ? btn(T('cognition.skill_rollback', '退回上一版'), 'skill-evolution-rollback', { id: selected.id, small: true, danger: true, data: { proposal: proposal.id } }) : ''}</div>`;
-    }).join('');
-    const stagedRows = selectedStaged.slice(0, 3).map((proposal) => {
+    const selectedProposals = selected ? proposalsFor(selected.id).slice(0, 10) : [];
+    const selectedEvolutionRows = selectedProposals.map((proposal) => {
+      const canRollback = proposal.status === 'promoted' && Boolean(proposal.baseRevisionId);
       const evalText = evalLabel(proposal);
-      const actionable = proposalActionable(proposal);
-      const inactiveText = actionable ? '' : T('cognition.skill_inactive_hint', '基于旧版本或旧格式，已无法晋升；可在审批页关闭。');
-      return `<div class="ca-skill-pending"><div class="ca-skill-pending-head"><strong>${esc(actionable ? T('cognition.skill_evolution_staged', '待审批') : T('cognition.evolution_inactive', '已失效'))}</strong><span>${esc(fmtDate(proposal.updatedAt || proposal.createdAt))}</span></div>${inactiveText ? `<p class="note">${esc(inactiveText)}</p>` : ''}${proposal.rationale ? `<p>${esc(String(proposal.rationale).slice(0, 220))}</p>` : ''}${evalText ? `<p class="note">${esc(evalText)}</p>` : ''}</div>`;
+      return `<div class="row"><div class="tw"><strong>${esc(evolutionLabel(proposal))}</strong><div class="mm">${esc(fmtDate(proposal.updatedAt || proposal.createdAt))}${proposal.rationale ? ` · ${esc(String(proposal.rationale).slice(0, 220))}` : ''}</div>${evalText ? `<div class="mm">${esc(evalText)}</div>` : ''}</div>${canRollback ? btn(T('cognition.skill_rollback', '退回上一版'), 'skill-evolution-rollback', { id: selected.id, small: true, danger: true, data: { proposal: proposal.id } }) : ''}</div>`;
     }).join('');
-    const factRow = (label, value) => `<div class="ca-detail-kv-row"><span class="ca-detail-kv-label">${esc(label)}</span><div class="ca-detail-kv-value">${esc(value)}</div></div>`;
+    const selectedUsage = selected ? usageText(selected.id) : '';
     const skillDetail = selected
-      ? `<div class="ui-modal-overlay ca-skill-modal-overlay"><div class="ca-skill-modal-scrim" data-act="close-skill" aria-hidden="true"></div><aside class="ui-modal ca-detail-card ca-skill-modal ca-skill-detail" role="dialog" aria-modal="true" aria-labelledby="ca-skill-modal-title" tabindex="-1"><header class="ca-detail-head ca-skill-modal-head"><div class="ca-skill-detail-heading"><span class="ca-skill-avatar ca-skill-avatar-large">${esc(Array.from(String(selected.displayTitle || selected.title || selected.id).trim())[0] || '?')}</span><div class="ca-skill-modal-heading"><h2 id="ca-skill-modal-title">${esc(selected.displayTitle || selected.title || selected.id)}</h2><p class="note">${esc(String(selected.id))}</p><div class="ca-skill-modal-tags">${chip(statusLabel(selected.status), selected.status === 'paused' ? 'amber' : 'line')}${selectedSource ? chip(selectedSource, 'line') : ''}</div></div></div>${btn(T('common.close', '关闭'), 'close-skill', { small: true })}</header><div class="ca-detail-body">${selected.description ? `<p>${esc(String(selected.description))}</p>` : ''}<div class="ca-detail-kv">${factRow(T('cognition.skill_home_version', '当前版本'), versionValue)}${selected.includedAt ? factRow(T('cognition.skill_included_at', '纳入认知'), fmtDate(selected.includedAt)) : ''}</div>${selected.forkedFrom ? `<p class="note">${esc(T('cognition.skill_forked_note', '派生副本：派生自 {name}（v{version}）；原件在技能库继续接收上游更新，两份并存。', { name: selected.forkedFrom.originalName || selected.forkedFrom.contentId, version: String(selected.forkedFrom.version) }))}</p>` : ''}${selected.upstreamPending ? `<p class="note">${esc(T('cognition.skill_upstream_note', '上游更新待整合 v{from}→{to}；去「审批」查看整合提案，整合不覆盖副本、保留你独有的改动。', { from: String(selected.upstreamPending.fromVersion), to: String(selected.upstreamPending.toVersion) }))}</p>` : ''}<section class="ca-detail-section"><h3 class="ca-detail-section-title">${esc(T('cognition.skill_usage_title', '用得怎么样'))}</h3><p>${esc(usageLine)}</p>${usageSuccess ? `<p class="note">${esc(usageSuccess)}</p>` : ''}</section><section class="ca-detail-section"><h3 class="ca-detail-section-title">${esc(T('cognition.skill_evolution_title', '演进记录'))}</h3>${stagedRows}${versionRows || `<p>${esc(T('cognition.skill_version_none', '还没有版本记录'))}</p>`}${selectedVersion?.count > 5 ? `<p class="note">${esc(T('cognition.skill_version_more', '只显示最近 5 个版本；完整版本在技能库查看。'))}</p>` : ''}</section><p class="note">${esc(T('cognition.skill_home_edit_hint', '正文和版本回退在「技能库」管理；待审批的演进提案在「审批」处理。'))}</p></div><footer class="ca-detail-footer ca-skill-detail-footer">${selectedStaged.length ? btn(T('cognition.skill_go_approval', '去审批'), 'go-review', { small: true, primary: selectedPending }) : ''}${btn(T('cognition.skill_manage_library', '去技能库管理'), 'skill-cognition-manage', { id: selected.id, small: true })}</footer></aside></div>`
+      ? `<aside class="ca-detail-card ca-skill-detail${drawer ? ' is-drawer-open' : ''}" role="${drawer ? 'dialog' : 'complementary'}"${drawer ? ' aria-modal="true"' : ''} aria-label="${esc(selected.displayTitle || selected.title || selected.id)}"><header class="ca-detail-head"><div><h2>${esc(selected.displayTitle || selected.title || selected.id)}</h2><p class="note">${esc(nameLine(selected))}</p><p class="note">${esc(String(selected.description || ''))}</p></div>${btn(T('common.close', '关闭'), 'close-skill', { small: true })}</header>
+        <p class="note">${esc(T('cognition.skill_home_pointer', '本体登记'))}：${esc(pointerLabel(selected))}</p>
+        ${pointerRecord(selected) ? `<p class="note">${esc(T('cognition.skill_ontology_record', '本体记录'))}：${esc(pointerRecord(selected))}</p>` : ''}
+        <p class="note">${esc(T('cognition.skill_home_version', '当前版本'))}：${esc(versionLabel(selected))} · ${esc(T('cognition.skill_home_status', '状态'))}：${esc(statusLabel(selected.status))}</p>
+        ${selectedSource ? `<p class="note">${esc(T('cognition.skill_inclusion_source', '纳入方式'))}：${esc(selectedSource)}</p>` : ''}
+        ${selectedVersionHint ? `<p class="note">${esc(selectedVersionHint)}</p>` : ''}
+        <div class="ca-skill-detail-actions">${btn(T('cognition.skill_manage_library', '去技能库管理'), 'skill-cognition-manage', { id: selected.id, small: true })}</div>
+        <section class="ca-detail-section"><h3 class="ca-detail-section-title">${esc(T('cognition.skill_usage_title', '用得怎么样'))}</h3><p class="note">${esc(selectedUsage)}</p></section>
+        <section class="ca-detail-section"><h3 class="ca-detail-section-title">${esc(T('cognition.skill_evolution_title', '演进记录'))}</h3>${selectedEvolutionRows || `<p class="note">${esc(T('cognition.skill_evolution_empty', '还没有演进记录'))}</p>`}</section>
+        <p class="note">${esc(T('cognition.skill_home_edit_hint', '正文与安装在「技能库」管理；这里只看归属、本体登记、演进和使用情况。'))}</p></aside>`
       : '';
-    const approvalShortcut = `<div class="ca-skill-approval-shortcut"><span>${esc(T('cognition.skill_approval_hint', '待处理事项请到审批页'))}</span>${btn(T('cognition.skill_go_approval', '去审批'), 'go-review', { small: true, className: 'o', icon: 'arrow-right' })}</div>`;
-    return `<div class="ca-skill-page">${pageIntro(T('cognition.skill_home_intro_shared', '认知技能只管理「哪些技能属于你的知识」：正文、安装和执行在「技能库」；这里汇总归属、当前版本和最近演进。'))}${approvalShortcut}${loading
+    const drawerScrim = drawer
+      ? window.uiButton({ label: T('common.close', '关闭'), role: 'ghost', className: 'ca-library-scrim', attrs: { 'data-act': 'close-skill', 'aria-hidden': 'true' } })
+      : '';
+    const candidates = Array.isArray(S.skillCandidates?.items) ? S.skillCandidates.items : [];
+    const candidateRows = candidates.map((skill) => {
+      const name = skill.name || skill.id;
+      return `<div class="row"><div class="tw"><strong>${esc(name)}</strong>${name !== skill.id ? `<div class="mm">${esc(skill.id)}</div>` : ''}<div class="mm">${esc(String(skill.description_zh || skill.description_en || ''))}</div></div>${btn(T('cognition.skill_mark', '纳入认知技能'), 'skill-cognition-mark', { id: skill.id, small: true })}</div>`;
+    }).join('');
+    const candidateSection = candidates.length
+      ? `<section class="ca-library-list ca-skill-section">${sectionHead(T('cognition.skill_candidates_title', '技能库中未纳入的自建技能'), String(candidates.length))}<p class="note">${esc(T('cognition.skill_candidates_hint', '纳入只建立归属标记与本体登记，不复制技能正文。'))}</p><div class="ca-skill-candidates">${candidateRows}</div></section>`
+      : '';
+    const installedIds = new Set(items.map((item) => String(item.id)));
+    const createProposals = proposals.filter((proposal) => proposal.mode === 'create' && !installedIds.has(String(proposal.skillId)));
+    const createRows = createProposals.map((proposal) => {
+      const status = String(proposal.status || '');
+      const action = status === 'staged'
+        ? btn(T('cognition.skill_evolution_confirm', '确认创建'), 'skill-evolution-confirm', { id: proposal.skillId, small: true, primary: true, data: { proposal: proposal.id } })
+        : status === 'confirmed'
+          ? btn(T('cognition.skill_evolution_promote', '晋升'), 'skill-evolution-promote', { id: proposal.skillId, small: true, primary: true, data: { proposal: proposal.id } })
+          : '';
+      return `<div class="row"><div class="tw"><strong>${esc(proposal.title || proposal.skillId)}</strong><div class="mm">${esc(String(proposal.skillId || ''))} · ${esc(evolutionLabel(proposal))}</div><div class="mm">${esc(String(proposal.rationale || '').slice(0, 240))}</div>${proposal.eval?.status ? `<div class="mm">${esc(evalLabel(proposal))}</div>` : ''}</div>${action}</div>`;
+    }).join('');
+    const createSection = createProposals.length
+      ? `<section class="ca-library-list ca-skill-section">${sectionHead(T('cognition.skill_creation_title', '待创建技能'), String(createProposals.length))}<p class="note">${esc(T('cognition.skill_creation_hint', 'KSTAR 从成功任务里提炼的完整技能包；确认后才安装。'))}</p><div class="ca-skill-candidates">${createRows}</div></section>`
+      : '';
+    return `<div>${heroRow(T('cognition.tab_skill', '认知技能'), T('cognition.skill_home_intro_shared', '认知技能只管理「哪些技能属于你的知识」：正文、安装和执行在「技能库」；这里汇总归属、当前版本、最近演进和本体登记。'), btn(T('cognition.skill_new', '新建认知技能'), 'skill-cognition-new', { small: true, primary: true }))}${loading
       ? `<div class="ca-loading"><div class="ca-skel-row"></div><div class="ca-skel-row"></div></div>`
       : state.error
         ? `<div class="ca-banner" role="alert">${esc(state.error)}</div>`
-        : `<div class="ca-skill-layout"><div class="ca-skill-main"><section class="ca-skill-section">${sectionHead(T('cognition.skill_home_list', '已纳入的技能包'), String(items.length))}${cardGrid}</section></div>${skillDetail}</div>`}</div>`;
+        : `<div class="ca-library-layout ca-skill-layout"><div class="ca-skill-main"><section class="ca-library-list">${sectionHead(T('cognition.skill_home_list', '已纳入的技能包'), String(items.length))}${table}</section>${createSection}${candidateSection}</div>${drawerScrim}${skillDetail}</div>`}</div>`;
   }
 
   function ontologyDirectorySection(activity = false) {
@@ -1522,7 +1513,6 @@ function overviewSummaryHtml() {
       model_not_configured: T('cognition.nightly_reason_model', '未配置模型'),
       already_applied: T('cognition.nightly_reason_applied', '此前已应用'),
       already_no_change: T('cognition.nightly_reason_no_change', '此前已判定无需修改'),
-      already_evaluated: T('cognition.nightly_reason_already_evaluated', '此前已评估过，无新变化'),
       retry_exhausted: T('cognition.nightly_reason_retry', '已达重试上限，停止自动重试'),
       no_episode: T('cognition.nightly_reason_no_episode', '没有可复盘的记录'),
       superseded: T('cognition.nightly_reason_superseded', '已被更新的演进取代'),
@@ -1573,14 +1563,6 @@ function overviewSummaryHtml() {
       background_model_allowance_missing: T('cognition.nightly_reason_no_allowance', '后台模型额度未授权'),
       background_learning_disabled: T('cognition.nightly_reason_learning_off', '后台学习已关闭'),
       capture_model_failure_hold: T('cognition.nightly_reason_model_hold', '模型连续失败，夜间暂停'),
-      model_failure_held: T('cognition.nightly_reason_model_hold', '模型连续失败，夜间暂停'),
-      outside_nightly_window: T('cognition.nightly_reason_outside_window', '不在夜间运行窗口内'),
-      disabled: T('cognition.nightly_reason_disabled', '自动运行已关闭'),
-      settings_unavailable: T('cognition.nightly_reason_settings_unavailable', '整理设置暂时读不到'),
-      stopped_for_window: T('cognition.nightly_reason_stopped_window', '本轮已按设置停止'),
-      sweep_in_flight: T('cognition.nightly_reason_sweep_in_flight', '另一轮整理正在运行'),
-      cancelled: T('cognition.nightly_reason_cancelled', '本轮已取消'),
-      extraction_not_run: T('cognition.nightly_reason_extraction_not_run', '会话整理未运行'),
       observation_regression: T('cognition.nightly_reason_observation_regression', '观察期变差，已自动回滚'),
     };
     const reasonText = (code) => reasonLabels[code]
@@ -1676,7 +1658,7 @@ function overviewSummaryHtml() {
       }
       return `${reasons ? `<ul class="ca-nightly-reasons">${reasons}</ul>` : ''}${targets.length ? `<div class="actions">${targets.join(' ')}</div>` : ''}`;
     };
-    const toAccordionItem = (item) => {
+    const accordionItems = filtered.map((item) => {
       const stage = itemStage(item);
       const tone = outcomeTones[item.outcome] || 'neutral';
       return {
@@ -1686,31 +1668,7 @@ function overviewSummaryHtml() {
         open: item.outcome === 'blocked' || item.outcome === 'failed',
         bodyHtml: itemBody(item),
       };
-    };
-    const quietSkip = (item) => item.outcome === 'skipped'
-      && !(Array.isArray(item.targets) && item.targets.length)
-      && !(Array.isArray(item.candidateIds) && item.candidateIds.length)
-      && !item.findingKey;
-    const groupedSkips = filtered.filter(quietSkip);
-    const skipReasonCounts = new Map();
-    for (const item of groupedSkips) {
-      const text = (item.reasons || []).map(reasonText).filter(Boolean)[0]
-        || T('cognition.nightly_outcome_skipped', '跳过');
-      skipReasonCounts.set(text, (skipReasonCounts.get(text) || 0) + 1);
-    }
-    const skipSummary = [...skipReasonCounts.entries()].sort((a, b) => b[1] - a[1])
-      .map(([text, count]) => `${text} ${count}`).join(' · ');
-    const skipGroupItem = groupedSkips.length ? {
-      title: T('cognition.nightly_skipped_group', '跳过 {n} 项', { n: String(groupedSkips.length) }),
-      tone: 'neutral',
-      statusHtml: skipSummary
-        ? `<span class="ca-nightly-skip-summary">${esc(skipSummary)}</span>`
-        : window.uiStatusPill({ label: T('cognition.nightly_outcome_skipped', '跳过'), tone: 'neutral' }),
-      open: false,
-      bodyHtml: `<div class="ca-nightly-skip-list">${groupedSkips.map((item) => `<div class="ca-nightly-skip-row"><span class="ca-nightly-skip-title">${esc(item.title || item.requirementId)}</span><span class="ca-nightly-stage">${esc(stageLabels[itemStage(item)] || '')}</span><span class="ca-nightly-skip-reason">${esc((item.reasons || []).map(reasonText).filter(Boolean)[0] || '')}</span></div>`).join('')}</div>`,
-    } : null;
-    const accordionItems = filtered.filter((item) => !quietSkip(item)).map(toAccordionItem);
-    if (skipGroupItem) accordionItems.push(skipGroupItem);
+    });
 
     const statusPill = window.uiStatusPill({
       label: running ? T('cognition.nightly_running', '运行中') : !known ? T('cognition.settings_policy_unknown', '状态未知')
@@ -1784,13 +1742,6 @@ function overviewSummaryHtml() {
       partial: T('cognition.nightly_banner_partial', '本轮有失败项；检查原因后可再次运行。'),
     };
     const banner = bannerState ? `<div class="ca-run-banner is-warn" role="status"><strong>${esc(windowLabels[bannerState] || '')}</strong><span>${esc(bannerNotes[bannerState])}</span></div>` : '';
-    const runReason = runDetail
-      ? String(runDetail.reason || (runDetail.sweep?.ran === false ? runDetail.sweep?.reason : '') || '')
-      : '';
-    const runReasonHtml = runReason
-      ? `<p class="note" role="status">${esc(T('cognition.nightly_run_reason_line', '本轮说明：{reason}', { reason: reasonText(runReason) }))}</p>${runReason === 'model_failure_held'
-        ? `<p class="note">${esc(T('cognition.nightly_run_retry_hint', '点“立即运行”会重试失败的会话，并解除连续失败暂停。'))}</p>` : ''}`
-      : '';
     const footer = hasReviewableItems ? `<div class="actions">${window.uiButton({
       label: T('cognition.nightly_view_results', '查看本轮结果'), role: 'primary', size: 'sm',
       attrs: { 'data-act': 'go-run-review', ...(runDetail?.runId ? { 'data-id': runDetail.runId } : {}) },
@@ -1809,9 +1760,9 @@ function overviewSummaryHtml() {
           ? `<p class="note" role="status">${esc(T('cognition.nightly_legacy_no_items', '这轮运行来自旧版本，只有汇总计数，没有逐条明细。下次运行起会记录每条结果。'))}</p>`
           : `<p class="note">${esc(T('cognition.nightly_no_tasks', '本轮没有需要处理的任务。'))}</p>`);
       const accordion = filtered.length ? window.uiAccordion({
-        items: accordionItems, className: 'ca-nightly-items', defaultOpen: [], attrs: { 'aria-label': T('cognition.nightly_items', '本轮明细') },
+        items: accordionItems, className: 'ca-nightly-items', attrs: { 'aria-label': T('cognition.nightly_items', '本轮明细') },
       }) : itemNotice;
-      recentBody = `${banner}${runReasonHtml}${metricsHtml}${pendingBeforeLine}<div class="ca-run-toolbar">${filterControl}${historySelect}</div>${accordion}${footer}`;
+      recentBody = `${banner}${metricsHtml}${pendingBeforeLine}<div class="ca-run-toolbar">${filterControl}${historySelect}</div>${accordion}${footer}`;
     }
     const recentPill = window.uiStatusPill({
       label: runDetail ? runStateLabel(runDetail) : T('cognition.nightly_never', '尚无运行记录'),
@@ -1826,7 +1777,6 @@ function overviewSummaryHtml() {
       bodyHtml: recentBody,
     });
     return `<section class="ca-settings-page"><div class="ca-settings-shell">
-      ${overviewSummaryHtml()}
       <div class="ca-settings-cards" aria-label="${esc(T('cognition.nightly_page_label', '运行总控台'))}">
         ${NS.assetSettings.settingCard({
           id: 'ca-settings-organize',
@@ -2132,6 +2082,7 @@ function overviewSummaryHtml() {
    *  滚动位置（此前每次重画都弹回顶部——长列表里 4 秒一跳）；切换页面由
    *  router.go 归零，这里不恢复。 */
   let lastRenderKey = '';
+  let treeSettlePass = 0;
   function routeKey(route) {
     return [route.name, route.assetId, route.objectId, route.candidateId, route.moduleId, route.recordId, route.recordVersion, route.captureId, route.inboxId, route.poCandidateId, route.activityView, route.activityPage, route.activityFilter, route.category, route.captureBucket, route.activityDone].join('|');
   }
@@ -2144,7 +2095,7 @@ function overviewSummaryHtml() {
     // 旧深链统一到当前页面入口：router.go 已在
     // 入栈前归一，这里兜住直接写 store 的路径（持久化恢复/测试装配）。只归一
     // 渲染视角、不回写 store。
-    if (route.name === 'overview') route = Object.assign({}, route, { name: 'ontology' });
+    if (route.name === 'tree' || route.name === 'overview') route = Object.assign({}, route, { name: 'ontology' });
     else if (route.name === 'organize' || route.name === 'review') route = Object.assign({}, route, { name: 'activity' });
     else if (route.name === 'organize-settings') route = Object.assign({}, route, { name: 'settings' });
     if (route.category === 'kstar') route = Object.assign({}, route, { category: '' });
@@ -2160,15 +2111,13 @@ function overviewSummaryHtml() {
       ? disclosureSelectors.filter((selector) => previousScroll.querySelector(selector)?.open)
       : [];
     lastRenderKey = key;
-    // 五个顶级入口：认知树 / 运行总控台 / 审批 / 本体 / SKILL。
+    // 五个顶级入口：认知树（灰）/ 审批 / 运行总控台 / 本体 / SKILL。
     // interactive-tour 靠 data-cognition-page-link="assets"/"captures" 定位 tab；
     // activity 承接候选详情与 captureId 深链；
     // overview 详情深链保留，但不再作为顶级页签。
     const activeTab = route.name === 'activity' || route.captureId || route.candidateId ? 'activity'
       : route.name === 'settings' ? 'settings'
-        : route.name === 'skill' ? 'skill'
-          : route.name === 'tree' ? 'tree' : 'ontology';
-    renderPageHeader(activeTab);
+        : route.name === 'skill' ? 'skill' : 'ontology';
     // 详情子界面（资产/整理详情）也走整页版式；候选详情
     // 复用旧 review 工作台的全宽态（候选卡类名同一套，layout 类名仅为宽度）。
     const isDetailRoute = Boolean(route.assetId || route.candidateId
@@ -2199,7 +2148,6 @@ function overviewSummaryHtml() {
       body = `<div class="ca-loading"><div class="ca-skel-row"></div><div class="ca-skel-row"></div><div class="ca-skel-row"></div></div>`;
     } else if (route.name === 'ontology') body = viewOntology(route);
     else if (route.name === 'skill') body = viewSkillHome(route);
-    else if (route.name === 'tree') body = viewTree(route);
     else if (route.name === 'activity') body = route.captureId ? viewCaptureDetail(route) : NS.viewActivity(route);
     else if (route.name === 'settings') body = viewOrganizeSettingsPage();
     else body = viewOntology(route);
@@ -2293,6 +2241,17 @@ function overviewSummaryHtml() {
       NS.activityController?.restoreRenderState(scrollRoot, activityRenderState);
     }
     if (route.name === 'overview') {
+    }
+    // 树的出图尺寸按容器实测像素定（见 treeViewport）：首帧容器里还没有
+    // svg，只知占位尺寸；挂载后量真值，不一致就重画一次收敛（最多两跳，
+    // 防抖动循环）。横幅出现/消失改变内容区高度时也靠这一步跟上。
+    if (route.name === 'tree' && treeSettlePass < 2 && typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => {
+        const svg = document.getElementById('ca-tree-svg');
+        if (!svg || !svg.clientWidth) return;
+        const [w, h] = String(svg.getAttribute('viewBox') || '').split(/\s+/).slice(2).map(Number);
+        if (w && h && (Math.abs(w - svg.clientWidth) > 1 || Math.abs(h - svg.clientHeight) > 1)) { treeSettlePass += 1; render(); } else treeSettlePass = 0;
+      });
     }
     // 进入本体路由：mount 点已在 body 里，交给 core 的挂载编排（加载特性组、
     // 移 section、渲染本体）。异步执行，不阻塞本轮渲染。

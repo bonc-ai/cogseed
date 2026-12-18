@@ -37,7 +37,11 @@ export async function decideWakeRequest(userId: string, input: DecideWakeRequest
       // routing semantic and defaults to true for product agents.
       void target;
     }
-    const { request } = await approveWakeRequest(userId, input.requestId, input.assetConfirmationSnapshot ? { assetConfirmationSnapshot: input.assetConfirmationSnapshot } : {});
+    const routing = await import('../group_chat/recipient-intent');
+    const alreadyAdmitted = routing.isSourceBoundUserWake(existing)
+      && ['approved', 'executed'].includes(existing.status) && await routing.readAdmittedWakeTask(userId, existing);
+    const { request } = alreadyAdmitted ? { request: existing }
+      : await approveWakeRequest(userId, input.requestId, input.assetConfirmationSnapshot ? { assetConfirmationSnapshot: input.assetConfirmationSnapshot } : {});
     try {
       await (deps.dispatcher ?? await defaultDispatcher(request)).dispatch(userId, request, { targetInteractive });
       if (targetInteractive && request.source === 'hand_off_to') {
@@ -56,7 +60,18 @@ export async function decideWakeRequest(userId: string, input: DecideWakeRequest
         });
       }
     } catch (error) {
-      await resetWakeApproval(userId, request.id, `Wake dispatch failed: ${(error as Error).message}`);
+      // Once queued is durable, failure here is only interrupted routing sync.
+      // Keep the original approval for an explicit receipt-only retry.
+      let admitted = false;
+      try {
+        admitted = routing.isSourceBoundUserWake(request) && !!await routing.readAdmittedWakeTask(userId, request);
+      } catch {
+        // Unknown or revoked admission is not proof that nothing was queued.
+        // Preserve the approval and original failure; reconciliation owns any
+        // proven terminal cleanup. Never reset to pending and launch again.
+        throw error;
+      }
+      if (!admitted) await resetWakeApproval(userId, request.id, `Wake dispatch failed: ${(error as Error).message}`);
       throw error;
     }
     return { ok: true, request: await markWakeRequestExecuted(userId, input.requestId), dispatched: true };

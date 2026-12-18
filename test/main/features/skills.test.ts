@@ -853,6 +853,18 @@ describe('skills › listSkills', () => {
     expect(list[0].description_en).toBe('mx');
   });
 
+  it('falls back to marketplace after the custom override is deleted', async () => {
+    writeCustomSkill('dup', 'name: "Custom Dup"\ndescription: "cx"');
+    const builtinDir = path.join(builtinSkillsDir(), 'dup');
+    fs.mkdirSync(builtinDir, { recursive: true });
+    fs.writeFileSync(path.join(builtinDir, 'SKILL.md'),
+      '---\nname: "Builtin Dup"\ndescription: "bx"\n---\n');
+    const s = await loadSkills();
+    expect((await s.listSkills()).find((x) => x.id === 'dup')?.source).toBe('custom');
+    fs.rmSync(path.join(customSkillsDir(), 'dup'), { recursive: true, force: true });
+    expect((await s.listSkills()).find((x) => x.id === 'dup')?.source).toBe('marketplace');
+  });
+
   it('refreshes the list when SKILL.md appears inside an existing empty directory', async () => {
     const dir = path.join(customSkillsDir(), 'late-skill');
     fs.mkdirSync(dir, { recursive: true });
@@ -868,7 +880,7 @@ describe('skills › listSkills', () => {
     expect(list[0].name).toBe('Late Skill');
   });
 
-  it('marketplace wins when custom has same id', async () => {
+  it('custom wins when it has the same id as marketplace', async () => {
     writeCustomSkill('dup', 'name: "Custom Dup"\ndescription: "cx"');
     const builtinDir = path.join(builtinSkillsDir(), 'dup');
     fs.mkdirSync(builtinDir, { recursive: true });
@@ -878,8 +890,8 @@ describe('skills › listSkills', () => {
     const list = await s.listSkills();
     const dup = list.filter((x) => x.id === 'dup');
     expect(dup).toHaveLength(1);
-    expect(dup[0].source).toBe('marketplace');
-    expect(dup[0].description_en).toBe('bx');
+    expect(dup[0].source).toBe('custom');
+    expect(dup[0].description_en).toBe('cx');
   });
 
   // The load gate strips a tampered skill from every listing the MODEL sees.
@@ -916,6 +928,7 @@ describe('skills › listSkills', () => {
       expect(found).toBeDefined();
       expect(found?.security?.status).toBe('withheld');
       expect(found?.security?.reason).toBe('payload_changed');
+      expect(found?.security?.verdict).toMatchObject({ key: 'paused', loadable: false });
     });
 
     // `enabled` is a user preference they can toggle back; withheld is held by
@@ -940,6 +953,7 @@ describe('skills › listSkills', () => {
       const s = await loadSkills();
       const found = (await s.listSkills()).find((x) => x.id === 'clean');
       expect(found?.security?.status).toBe('verified');
+      expect(found?.security?.verdict).toMatchObject({ key: 'pass', loadable: true });
       // Scan metadata comes along so the UI can say WHEN it was checked.
       expect(found?.security?.scannedAt).toBeTruthy();
       expect(found?.security?.validatorVersion).toBeTruthy();

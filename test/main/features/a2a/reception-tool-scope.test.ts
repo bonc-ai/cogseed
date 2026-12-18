@@ -1038,7 +1038,7 @@ async function installReceptionApprovalResponder(
   actionApproval._setActionApprovalBroadcastForTest((channel: string, payload: any) => {
     if (channel === 'action-approval:request') {
       requests.push(payload);
-      void actionApproval.respondActionApproval(payload.request_id, decide(payload));
+      void actionApproval.respondActionApproval(UID, payload.request_id, decide(payload));
     }
     return true;
   });

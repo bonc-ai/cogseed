@@ -4,14 +4,18 @@
  * The CogSeed agent itself collaborates through this adapter: p3394_send
  * builds a P3394 envelope, delivers it to a registered peer's endpoint via
  * the outbound hub, and waits for the peer's reply — which comes back through
- * the inbound bridge and is matched by session id. The host router already
- * verified the Commander p3394.interop capability before dispatching here.
+ * the inbound bridge and is matched against the original wire tuple. Native
+ * host calls revalidate persisted identity and p3394.interop before sending.
  */
 
 import { createLogger } from '../../logger';
 import { genId12 } from '../../storage';
-import { getP3394BridgeInfo, getP3394OutboundHub, resolveP3394Peer } from '../p3394_bridge/app-wiring';
-import { sessionForGoal } from '../p3394_bridge/session-store';
+import { getP3394BridgeInfo, getP3394BridgeHandle, getP3394OutboundHub, resolveP3394Peer } from '../p3394_bridge/app-wiring';
+import { isDeepStrictEqual } from 'node:util';
+import { fileEditLock } from '../../util/locks';
+import { foregroundReplyMatches, outboxListRecords } from '../p3394_bridge/outbound-outbox';
+import { sessionFor } from '../p3394_bridge/session-store';
+import { captureP3394WorkspaceScope } from '../p3394_bridge/workspace-scope';
 import { filesToResourceParts } from '../p3394_bridge/artifact-parts';
 import { normalizePeerParam } from '../p3394_bridge/mention-resolver';
 import type { P3394Envelope, P3394PayloadPart } from '../p3394_bridge/envelope';
@@ -20,8 +24,14 @@ const log = createLogger('p3394-host-adapter');
 
 export interface P3394HostToolContext {
   userId: string;
-  /** Stable per-(request, call) key so a replayed host call never sends twice. */
+  /** Legacy context field. Native calls derive their source key exclusively
+   * from the host protocol requestId/callId below. */
   sourceKey: string;
+  /** Host protocol identity only; never copied from tool input. Missing parks
+   * legacy/unbound direct callers before any external side effect. */
+  requestId?: string;
+  runtimeSessionId?: string;
+  callId?: string;
   /** Workspace roots the caller may attach files from (path-sandbox gate). */
   allowedRoots?: string[];
   /** Current validated Runtime working directory. */
@@ -36,8 +46,8 @@ export interface P3394HostToolContext {
  *
  *  Session id is STABLE per (scope, peer): multi-turn collaboration with the
  *  same peer in the same conversation keeps one P3394 session (guide §5.2).
- *  `scopeKey` = conversation id on the conversation path, user id on the
- *  host-tool path. */
+ *  Native Runtime hosts use an internal user+conversation scope. Other callers
+ *  retain their existing scope contract; wire sessions are opaque random ids. */
 /** Outbound reference snapshot carried in payload.metadata.references —
  *  the structured quote slot of the envelope (Tutti-style "@" reachability
  *  over P3394). Local structure on purpose (not imported from group_chat)
@@ -72,23 +82,21 @@ export function buildP3394OutboundEnvelope(
   peer: string,
   message: string,
   sourceKey: string,
-  opts: { scopeKey?: string; parts?: P3394PayloadPart[]; goal?: string; workingDir?: string; executionPrefs?: { reasoningEffort?: 'off' | 'low' | 'high'; model?: string }; references?: P3394OutboundReference[] } = {},
+  opts: { scopeKey?: string; sessionId?: string; parts?: P3394PayloadPart[]; workingDir?: string; executionPrefs?: { reasoningEffort?: 'off' | 'low' | 'high'; model?: string }; references?: P3394OutboundReference[] } = {},
 ): P3394Envelope {
   // @alias 便利写法（§7.2）：peer 参数允许 "@hermes"，剥前缀后由注册表
   // 按 alias/agent_id 解析；解析与身份验证仍在协商链（fail-closed）。
   peer = normalizePeerParam(peer);
-  // Goal 自动隔离（指南 §5.3）：同 (scope, peer) 同 Goal 复用会话，不同 Goal 开新会话。
-  const sessionId = sessionForGoal(opts.scopeKey ?? peer, peer, opts.goal);
+  const sessionId = opts.sessionId ?? sessionFor(opts.scopeKey ?? peer, peer);
   // 约定（S-04 关联 id 脱敏前提）：P3394 的 message/session/task id 一律由
   // 无信息量随机值生成（genId12 / 前缀拼接），**禁止把任何 secret/token 编进
   // 这些 id**——审计/KSTAR 会"先掩码后还原"关联 id，id 内含秘密会绕过脱敏。
   const messageId = `msg-${genId12()}`;
   const bridgeInfo = getP3394BridgeInfo();
-  // metadata 自由区聚合：goal（话题）+ references（结构化引用快照，T1——
+  // references（结构化引用快照，T1——
   // 正文文本里 llmPayload 已含 <referenced-messages> 人类可读版，这里是
   // 给对端网关程序化消费的对称槽位）。
   const metadata: Record<string, unknown> = {
-    ...(opts.goal && opts.goal.trim() ? { goal: opts.goal.trim().slice(0, 200) } : {}),
     ...(opts.references && opts.references.length ? { references: toOutboundReferences(opts.references) } : {}),
   };
   return {
@@ -138,7 +146,6 @@ export async function runP3394HostTool(
 ): Promise<{ content: string; isError?: boolean }> {
   const peer = typeof input.peer === 'string' ? input.peer.trim() : '';
   const message = typeof input.message === 'string' ? input.message.trim() : '';
-  const goal = typeof input.goal === 'string' ? input.goal.trim().slice(0, 200) : '';
   if (!peer || !message) {
     return { content: JSON.stringify({ status: 'error', code: 'E_P3394_INVALID_INPUT', message: 'peer and message are required' }), isError: true };
   }
@@ -153,34 +160,90 @@ export async function runP3394HostTool(
     return { content: JSON.stringify({ status: 'error', code: 'E_P3394_SEND_FAILED', message: resolved.error }), isError: true };
   }
 
-  const filePaths = Array.isArray(input.files)
-    ? input.files.filter((value): value is string => typeof value === 'string' && value.trim().length > 0)
-    : [];
-  let parts: P3394PayloadPart[] = [];
-  if (filePaths.length) {
-    if (!context.allowedRoots || context.allowedRoots.length === 0) {
-      return { content: JSON.stringify({ status: 'error', code: 'E_P3394_ATTACHMENT', message: 'no workspace roots available for file attachments' }), isError: true };
-    }
-    const built = filesToResourceParts(filePaths.map((filePath) => ({ path: filePath })), context.allowedRoots);
-    if (built.ok === false) {
-      return { content: JSON.stringify({ status: 'error', code: 'E_P3394_ATTACHMENT', message: built.error }), isError: true };
-    }
-    parts = built.parts;
-  }
-
-  const envelope: P3394Envelope = buildP3394OutboundEnvelope(resolved.agent_id, message, context.sourceKey, {
-    scopeKey: context.userId,
-    ...(parts.length ? { parts } : {}),
-    ...(goal ? { goal } : {}),
-    ...(context.workingDir ? { workingDir: context.workingDir } : {}),
-  });
-
+  const parked = () => ({ content: JSON.stringify({ status: 'awaiting_reconciliation',
+    code: 'E_P3394_EXECUTION_UNCONFIRMED', peer: resolved.agent_id, completed: false,
+    message: 'Remote execution is not confirmed. Do not resend; native asynchronous recovery requires reconciliation.' }), isError: true });
   try {
-    const reply = await hub.sendAndWait(resolved.agent_id, envelope);
-    return { content: JSON.stringify({ status: 'ok', peer: resolved.agent_id, reply: reply.text.slice(0, 24_000) }) };
+    if (!context.requestId || !context.runtimeSessionId || !context.callId) throw new Error('p3394_host_identity_required');
+    const { captureRuntimeP3394Binding } = await import('./p3394-host-trusted-binding');
+    const trusted = await captureRuntimeP3394Binding(context.userId, {
+      requestId: context.requestId, runtimeSessionId: context.runtimeSessionId, callId: context.callId,
+    });
+    const filePaths = Array.isArray(input.files)
+      ? input.files.filter((value): value is string => typeof value === 'string' && value.trim().length > 0) : [];
+    let parts: P3394PayloadPart[] = [];
+    if (filePaths.length) {
+      if (!context.allowedRoots?.length) {
+        return { content: JSON.stringify({ status: 'error', code: 'E_P3394_ATTACHMENT', message: 'no workspace roots available for file attachments' }), isError: true };
+      }
+      const built = filesToResourceParts(filePaths.map(filePath => ({ path: filePath })), context.allowedRoots);
+      if (built.ok === false) return { content: JSON.stringify({ status: 'error', code: 'E_P3394_ATTACHMENT', message: built.error }), isError: true };
+      parts = built.parts;
+    }
+    return await fileEditLock(trusted.lockKey).runExclusive(async () => {
+      const check = await trusted.authorize(); check();
+      // The same request/call may not bind to another actor/cid/execution after
+      // restart. Reuse the outbox itself as the index, not a second call ledger.
+      if (outboxListRecords().some(record => record.hostBinding?.uid === context.userId
+        && record.envelope.idempotency_key === `${trusted.sourceKey}:${record.message_id}`
+        && !isDeepStrictEqual(record.hostBinding, trusted.binding))) throw new Error('p3394_host_call_rebound');
+      const prior = hub.findHostExecution(trusted.binding);
+      const workspace = await captureP3394WorkspaceScope(context.userId, trusted.binding.cid);
+      const candidate = buildP3394OutboundEnvelope(resolved.agent_id, message, trusted.sourceKey, {
+        scopeKey: workspace?.key ?? trusted.scopeKey,
+        ...(prior ? { sessionId: prior.envelope.session_id } : {}),
+        ...(parts.length ? { parts } : {}),
+        ...(context.workingDir ? { workingDir: context.workingDir } : {}),
+      });
+      workspace?.assertCurrent();
+      if (prior && (prior.peer !== resolved.agent_id
+        || prior.envelope.idempotency_key !== `${trusted.sourceKey}:${prior.message_id}`
+        || !isDeepStrictEqual(prior.envelope.payload.parts, candidate.payload.parts)
+        || prior.envelope.extensions?.working_dir !== candidate.extensions?.working_dir)) {
+        throw new Error('p3394_host_call_conflict');
+      }
+      const success = (text: string) => ({ content: JSON.stringify({ status: 'ok', peer: resolved.agent_id, reply: text.slice(0, 24_000) }) });
+      if (prior?.foreground) {
+        if (context.signal?.aborted) return parked();
+        (await trusted.authorize())();
+        return success(prior.foreground.text);
+      }
+      // completed without foreground includes background acceptance, ACK and
+      // rich legacy replies, none of which authorizes native task completion.
+      if (prior && prior.status !== 'failed') return parked();
+      if (context.signal?.aborted) return parked();
+      const envelope = prior?.envelope ?? candidate;
+      const handle = getP3394BridgeHandle();
+      if (!handle || !workspace && !handle.bindSessionCid) throw new Error('p3394_host_conversation_binding_unavailable');
+      const assertBridge = () => {
+        if (getP3394OutboundHub() !== hub || handle.ownerUserId && handle.ownerUserId !== context.userId)
+          throw new Error('p3394_host_bridge_changed');
+        handle.assertCurrentAccount?.();
+        workspace?.assertCurrent();
+      };
+      assertBridge();
+      if (!workspace) await handle.bindSessionCid!(envelope.session_id, trusted.binding.cid);
+      assertBridge();
+      const reply = await hub.sendAndWait(resolved.agent_id, envelope, undefined, {
+        hostBinding: trusted.binding,
+        authorizeCancellation: trusted.authorizeCancellation,
+        ...(context.signal ? { signal: context.signal } : {}),
+        authorizeBeforeSend: async () => {
+          const current = await trusted.authorize();
+          return () => { current(); assertBridge(); };
+        },
+      });
+      (await trusted.authorize())(); assertBridge();
+      if (context.signal?.aborted || reply.kind === 'background' || reply.background
+        || !foregroundReplyMatches(reply.envelope, envelope, resolved.agent_id)) return parked();
+      const retained = hub.findHostExecution(trusted.binding);
+      if (!retained?.foreground || !isDeepStrictEqual(retained.foreground.envelope, reply.envelope)) return parked();
+      return success(retained.foreground.text);
+    });
   } catch (error) {
-    const messageText = error instanceof Error ? error.message : String(error);
-    log.warn('P3394 outbound send failed', { peer, error: messageText });
-    return { content: JSON.stringify({ status: 'error', code: 'E_P3394_SEND_FAILED', message: messageText }), isError: true };
+    // Scope/storage errors can contain private paths; expose coarse outcomes.
+    if ((error as { deliveryPhase?: string })?.deliveryPhase === 'uncertain') return parked();
+    log.warn('P3394 Runtime host interop refused', { peer: resolved.agent_id });
+    return { content: JSON.stringify({ status: 'error', code: 'E_P3394_HOST_SCOPE_OR_SEND_FAILED', completed: false }), isError: true };
   }
 }

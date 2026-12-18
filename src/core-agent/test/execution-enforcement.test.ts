@@ -461,3 +461,25 @@ describe("normalized tool completion policy boundaries", () => {
     expect(persistedResults(h.session)).toHaveLength(1);
   });
 });
+
+it.each([
+  ['Need your decision. <agent-result status="waiting_input" />', true],
+  ["等待确认。\n<agent-result status='waiting_input'/>\n", true],
+  ['Example: `<agent-result status="waiting_input" />`', false],
+  ['<agent-result status="waiting_input" /> is a protocol example.', false],
+  ['<agent-result status="waiting_input_extra" />', false],
+  ['<agent-result status="success" />', false],
+] as const)('honors only a terminal input wait while a plan remains pending: %s', async (text, waits) => {
+  const session = new Session();
+  session.beginUserTurn([{ type: 'text', text: 'Review the draft' }]);
+  session.updateExecutionPlan({ steps: [{ step: 'Obtain approval', status: 'pending' }] });
+  session.addAssistantMessage([{ type: 'text', text: 'Draft ready' }]);
+  session.completeActiveTurn();
+  const h = harness([{ ...terminal(), content: [{ type: 'text', text }] }, terminal()], { session });
+  const { result } = await h.run();
+  expect(h.requests).toHaveLength(waits ? 1 : 2);
+  if (waits) expect(result.text).toBe(text);
+  else expect(JSON.stringify(h.requests[1].messages)).toContain('premature completion');
+  expect(session.getExecutionPlan()?.steps[0].status).toBe('pending');
+  expect(h.executed).toEqual([]);
+});

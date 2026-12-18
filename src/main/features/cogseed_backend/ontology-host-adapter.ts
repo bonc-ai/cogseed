@@ -2,8 +2,7 @@
  * CogSeed Runtime host-tool adapter for the meeting ontology tools.
  *
  * Thin bridge: the Worker never reads the graph; the host resolves the
- * request's readable/writable roots and delegates to the shared feature that
- * the in-process core-agent tools use as well.
+ * request's readable/writable roots and delegates to the meeting projection feature.
  */
 
 import { runMeetingOntologyTool, type MeetingOntologyToolName } from '../meeting_ontology_projection';

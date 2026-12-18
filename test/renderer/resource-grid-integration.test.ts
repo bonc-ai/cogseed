@@ -6,21 +6,7 @@ const rendererRoot = resolve(__dirname, '../../src/renderer');
 const read = (file: string) => readFileSync(resolve(rendererRoot, file), 'utf8');
 
 describe('shared resource grid integration', () => {
-  it('uses the shared grid in the gallery and every requested real page', () => {
-    expect(read('component-gallery.html')).toContain('class="gallery-resource-grid ui-resource-grid"');
-    const gallery = read('component-gallery.js');
-    for (const action of ['继续工作', '使用模板', '使用智能体', '使用技能', '连接账户']) {
-      expect(gallery).toContain(`action: '${action}'`);
-    }
-    expect(gallery).toContain("layout: 'compact-row'");
-    expect(gallery).toContain('uiDropdownMenu({ trigger');
-    expect(gallery).not.toContain("action: '查看记录'");
-    expect(gallery).toContain("title: '社区贡献'");
-    expect(gallery).toContain("status: { label: '待审核', tone: 'attention' }");
-    for (const action of ['提交新版本', '撤回投稿', '撤回申请历史']) {
-      expect(gallery).toContain(`label: '${action}'`);
-    }
-
+  it('uses the shared grid in every requested real page', () => {
     const index = read('index.html');
     expect(index).toContain('class="agents-grid ui-resource-grid"');
     expect(index).toContain('class="skills-grid ui-resource-grid"');
@@ -37,7 +23,7 @@ describe('shared resource grid integration', () => {
 
   it('keeps the responsive layout contract in shared production CSS', () => {
     const css = read('ui-components.css');
-    const galleryCss = read('component-gallery.css');
+
     const rule = css.slice(css.indexOf('.ui-resource-grid {'), css.indexOf('.ui-resource-card {'));
     expect(rule).toContain('repeat(auto-fill');
     expect(rule).toContain('var(--card-width-min)');
@@ -48,6 +34,6 @@ describe('shared resource grid integration', () => {
     expect(rule).toContain('max-width: none');
     expect(css).toMatch(/\.ui-resource-card--standard\s*{[^}]*display:\s*flex;[^}]*flex-direction:\s*column;[^}]*padding:\s*var\(--space-4\);/s);
     expect(css).toContain('.ui-resource-card__actions');
-    expect(galleryCss).not.toMatch(/\.gallery-resource-grid \.ui-resource-card\s*{[^}]*padding:/s);
+
   });
 });

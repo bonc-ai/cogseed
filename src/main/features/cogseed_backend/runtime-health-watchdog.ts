@@ -1,6 +1,6 @@
 import { createLogger } from '../../logger';
 import { logErrorRef } from '../../util/log-redact';
-import { isCogSeedTaskActiveStatus } from './lifecycle';
+import { isCogSeedTaskActiveStatus } from './task-status';
 import type { CogSeedTaskRecord } from './types';
 
 const log = createLogger('cogseed-backend:runtime-health-watchdog');

@@ -2,7 +2,7 @@
  * 资产目录推荐排序的**唯一处**（specs/012 US-202，data-model §5；反漂移 II2）。
  *
  * catalog-engine 对提示词与工具目录只排序一次，按 turnId 留同一份快照。
- * 显式 query 检索只看本次查询的匹配分，使用 catalog-relevance 的同一召回通道。
+ * 显式检索的匹配分由调用方提供。离线检索评估不参与线上排序。
  *
  * 硬口径（specs/012 统筹台已钉死，不重议）：
  * - 因子闭集 `relevance|adoption|scene|maturity`——**没有 `tags`**。标签只

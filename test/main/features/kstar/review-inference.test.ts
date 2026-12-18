@@ -227,7 +227,7 @@ describe('KSTAR review inference', () => {
 
     expect(runModel).toHaveBeenCalledTimes(1);
     const message = JSON.parse(runModel.mock.calls[0][0].message);
-    expect(message.delta).toMatchObject({ deltaA: expect.any(Number) });
+    expect(message.delta).toMatchObject({ deltaA: 'unknown' });
     expect(message.forecast.predictedResult.acceptanceSignals).toEqual(['tests pass']);
     expect(result).toMatchObject({
       reviewState: 'inferred',
@@ -318,7 +318,7 @@ describe('KSTAR review inference', () => {
     });
 
     expect(result.inferenceMethod).toBe('deterministic');
-    expect(result.review).toMatchObject({ deltaR: 0, deltaA: 0, outcome: 'met_expected' });
+    expect(result.review).toMatchObject({ deltaR: 0, deltaA: 'unknown', outcome: 'met_expected', confidence: 0.5 });
   });
 
   it('classifies failed terminal status deterministically and never needs model self-judgment', async () => {
@@ -429,69 +429,26 @@ describe('KSTAR review inference', () => {
     expect(runModel.mock.calls[0][0].systemPrompt).toContain('Known cognition-reuse turns are a subset of the aggregate');
   });
 
-  it('marks a committed forecast without a closing calibration as missing', async () => {
+});
+
+
+describe('PR314 calibration review context', () => {
+  it.each([false, true])('distinguishes missing and recorded checks in the real forecast review input (recorded=%s)', async recorded => {
     const inference = await import('../../../../src/main/features/kstar/review-inference');
-    const runModel = vi.fn(async () => JSON.stringify({
-      outcome: 'unclear',
-      attribution: 'unclear',
-      deltaR: 'unknown',
-      deltaA: 'unknown',
-      reason: 'The executor recorded no closing calibration.',
-      confidence: 0.5,
-      needsConfirmation: false,
+    const runModel = vi.fn(async (_input: { systemPrompt: string; message: string }) => JSON.stringify({
+      outcome: 'unclear', attribution: 'unclear', deltaR: 'unknown', deltaA: 'unknown',
+      reason: 'Keep the acceptance coverage unverified.', confidence: 0.4, needsConfirmation: false,
     }));
-    const forecast = {
-      aHat: { plan: ['Apply rule'], expectedTools: ['read_file'], expectedActors: ['commander'] },
-      rHat: { summary: 'Rule applied', acceptanceSignals: ['rule applied'], predictedFiles: [] },
-      predictedRisks: [],
-    };
-    await inference.inferKstarReview('user-a', episode({
-      r: {
-        status: 'completed',
-        finalText: 'Applied the rule.',
-        producedFiles: ['rule.ts'],
-        verification: { source: 'host_close', status: 'unknown', evidence: ['rule file rewritten'], producedFiles: ['rule.ts'] },
-      },
-    }), { forecast, runModel });
-
+    const current = episode({ r: { ...episode().r, verification: { source: 'host_close', status: 'unknown',
+      ...(recorded ? { forecastCheck: { verdict: 'unknown', items: [{ signal: 'tests pass', verdict: 'unknown' }] } } : {}) } } });
+    await inference.inferKstarReview('user-a', current, { runModel,
+      forecast: { aHat: { plan: [], expectedTools: ['read_file'], expectedActors: [] },
+        rHat: { summary: 'Login fixed', acceptanceSignals: ['tests pass'], predictedFiles: ['auth.ts'] },
+        predictedRisks: [], selectedCandidateId: 'cand-calibration' } });
+    expect(runModel).toHaveBeenCalledOnce();
     const message = JSON.parse(runModel.mock.calls[0][0].message);
-    expect(message.closingCalibration).toBe('missing');
-    expect(runModel.mock.calls[0][0].systemPrompt).toContain('an absent check is not success');
+    expect(message.closingCalibration).toBe(recorded ? 'recorded' : 'missing');
+    expect(message.evidenceRefIds).toEqual(current.evidenceRefs.map(ref => `${ref.kind}:${ref.id}`));
+    expect(runModel.mock.calls[0][0].systemPrompt).toContain('closingCalibration');
   });
-
-  it('marks a committed forecast with a closing calibration as recorded', async () => {
-    const inference = await import('../../../../src/main/features/kstar/review-inference');
-    const runModel = vi.fn(async () => JSON.stringify({
-      outcome: 'unclear',
-      attribution: 'unclear',
-      deltaR: 'unknown',
-      deltaA: 'unknown',
-      reason: 'Calibration recorded.',
-      confidence: 0.5,
-      needsConfirmation: false,
-    }));
-    const forecast = {
-      aHat: { plan: ['Apply rule'], expectedTools: ['read_file'], expectedActors: ['commander'] },
-      rHat: { summary: 'Rule applied', acceptanceSignals: ['rule applied'], predictedFiles: [] },
-      predictedRisks: [],
-    };
-    await inference.inferKstarReview('user-a', episode({
-      r: {
-        status: 'completed',
-        finalText: 'Applied the rule.',
-        producedFiles: ['rule.ts'],
-        verification: {
-          source: 'host_close',
-          status: 'unknown',
-          evidence: ['rule file rewritten'],
-          producedFiles: ['rule.ts'],
-          forecastCheck: { verdict: 'met', items: [{ signal: 'rule applied', verdict: 'met' }] },
-        },
-      },
-    }), { forecast, runModel });
-
-    const message = JSON.parse(runModel.mock.calls[0][0].message);
-    expect(message.closingCalibration).toBe('recorded');
-  });
-
 });

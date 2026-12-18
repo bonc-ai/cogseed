@@ -152,6 +152,9 @@ function cloneConversationMetadata(source: Conversation, newCid: string, project
     title: copyTitle(source.title),
     ...(projectId ? { projectId } : {}),
     ...(source.origin_auto_task_id ? { originAutoTaskId: source.origin_auto_task_id } : {}),
+    // 复制出来的会话仍属于同一个个人 Bot：工作台按归属聚合历史，副本丢归属
+    // 会变成一份"谁也认领不了"的会话。
+    ...(source.personal_bot_agent_id ? { personalBotAgentId: source.personal_bot_agent_id } : {}),
   };
 }
 

@@ -138,16 +138,16 @@ describe('conversation session stats line', () => {
     expect(htmlSource.match(/id="chat-session-stats"/g)?.length).toBe(1);
     const statsIdx = htmlSource.indexOf('id="chat-session-stats"');
     const convWrapperIdx = htmlSource.indexOf('class="chat-input-wrapper"');
-    // The stats line sits after the composer (send button) and before the
-    // wrapper's next sibling (the terminal panel).
+    // The stats row is the final child of the composer wrapper.
     const sendIdx = htmlSource.indexOf('id="chat-send-btn"');
-    const terminalIdx = htmlSource.indexOf('id="terminal-panel"');
+    const wrapperEnd = htmlSource.indexOf('</div>', htmlSource.indexOf('</div>', statsIdx) + 6);
+    expect(htmlSource.slice(statsIdx, wrapperEnd)).toMatch(/^id="chat-session-stats"[^>]*><\/div>\s*$/);
     expect(convWrapperIdx).toBeGreaterThan(-1);
     expect(sendIdx).toBeGreaterThan(-1);
-    expect(terminalIdx).toBeGreaterThan(-1);
+    expect(wrapperEnd).toBeGreaterThan(-1);
     expect(statsIdx).toBeGreaterThan(convWrapperIdx);
     expect(statsIdx).toBeGreaterThan(sendIdx);
-    expect(statsIdx).toBeLessThan(terminalIdx);
+    expect(statsIdx).toBeLessThan(wrapperEnd);
   });
 
   it('stays hidden when no assistant message carries metrics', () => {
@@ -286,9 +286,9 @@ describe('conversation session stats line', () => {
     // appendChatMessage tail (covers live + history hydration rows); the
     // intervening comment lines are part of the wiring, so allow a bounded
     // gap instead of whitespace-only.
-    expect(source).toMatch(/_mountMsgMeta\(msgDiv, message\.metrics,[^\n]*\);[\s\S]{0,200}?_refreshSessionStats\(\);/);
+    expect(source).toMatch(/_mountMsgMeta\(msgDiv, message\.metrics\);[\s\S]{0,200}?_refreshSessionStats\(\);/);
     // _mountMsgMeta tail (covers the streaming finalize path).
-    expect(source).toMatch(/meta\.title = line \? line\.titleLines\.join\('\\n'\) : '';[\s\S]{0,200}?_refreshSessionStats\(\);/);
+    expect(source).toMatch(/meta\.title = line\.titleLines\.join\('\\n'\);[\s\S]{0,200}?_refreshSessionStats\(\);/);
     // loadConversationHistory: refresh after the off-DOM fragment lands
     // (the empty-history branch merges through the same point).
     expect(source).toMatch(/container\.appendChild\(historyFragment\);[\s\S]{0,300}?_refreshSessionStats\(\);/);

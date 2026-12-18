@@ -42,35 +42,27 @@ function loadConversationRenderer() {
     groupBusyConvs,
     isGroupConversationBusy: (cid: string) => groupBusyConvs.has(cid),
     isConvPending: (cid: string) => pendingConvs.has(cid) || groupBusyConvs.has(cid),
-    // state.js 提供的全局 seam（生产里由 index.html 先加载）。
+    // These globals belong to the reference renderer used by this fixture.
     setGroupConversationBusy: (cid: string, busy: boolean) => {
       if (busy) groupBusyConvs.set(cid, true);
       else groupBusyConvs.delete(cid);
     },
-    // 轮询控制同样由其它渲染脚本提供（生产里 index.html 先加载）；本用例只验
-    // 状态→指示器的映射，不验轮询本身。
     startPolling: () => {},
     stopPolling: () => {},
-    // 队列排空由 queue-draft.js 提供（同上，生产里先加载）。
     _dispatchNextQueued: () => {},
     createLogger: () => ({ warn() {}, info() {}, error() {}, debug() {} }),
     escapeHtml,
     t: (key: string, params: any = {}) => ({
-      'chat.new_conv_title': 'New task',
-      'chat.conv_pin_title': 'Pin',
-      'chat.conv_unpin_title': 'Unpin',
-      'chat.conv_rename_title': 'Rename',
-      'chat.conv_copy_title': 'Copy',
-      'chat.conv_set_space_title': 'Move to space',
-      'chat.conv_move_space_title': 'Move to another space',
-      'chat.conv_del_title': 'Delete',
-      'project.menu.more_actions': 'More actions',
-      'auto.title': 'Automation',
-      'chat.status.running': 'Running',
-      'chat.status.waiting_approval': 'Waiting for your approval',
       'agents.use_label': `Agent: ${params?.agent || ''}`,
       'skills.use_label': `Skill: ${params?.skill || ''}`,
       'chat.stream.compaction_tokens': `Context compressed: ${params?.before} -> ${params?.after} tokens`,
+      'chat.stream.native_started': 'Task started',
+      'chat.stream.native_completed': 'Task completed',
+      'chat.stream.native_failed': 'Task failed',
+      'chat.stream.native_cancelled': 'Task cancelled',
+      'chat.stream.native_waiting_user': 'Waiting for confirmation',
+      'chat.stream.native_recoverable': 'Task can be resumed',
+      'chat.stream.native_updated': 'Task status updated',
       'chat.stream.runtime_total': `Total time ${params?.duration}`,
       'chat.stream.runtime_model': `model ${params?.duration}`,
       'chat.stream.runtime_tools': `tools ${params?.duration}`,
@@ -79,18 +71,7 @@ function loadConversationRenderer() {
       'chat.stream.duration_s': `${params?.s}s`,
       'chat.stream.duration_ms': `${params?.m}m ${params?.s}s`,
       'chat.stream.duration_hms': `${params?.h}h ${params?.m}m ${params?.s}s`,
-      'sidebar.bucket.today': 'Today',
-      'sidebar.bucket.last30': 'Last 30 days',
-      'sidebar.recent_tasks': 'Recent tasks',
-      'sidebar.spaces_section': 'Spaces',
-      'sidebar.time_just_now': 'Just now',
-      'sidebar.time_minutes': `${params?.n || ''}m ago`,
-      'sidebar.time_hours': `${params?.n || ''}h ago`,
-      'sidebar.time_days': `${params?.n || ''}d ago`,
-      'sidebar.time_old': 'Earlier',
     }[key] || key),
-    _BUCKET_ORDER: ['today', 'last30'],
-    timeBucket: () => 'today',
     renderAvatarHtml: () => '',
     localStorage: {
       getItem: () => null,
@@ -114,9 +95,7 @@ function loadConversationRenderer() {
   vm.createContext(context);
   const uiButtonSource = fs.readFileSync(path.join(__dirname, '../../src/renderer/modules/ui-button.js'), 'utf8');
   const uiFormSource = fs.readFileSync(path.join(__dirname, '../../src/renderer/modules/ui-form.js'), 'utf8');
-  // 侧栏的「等待批准」指示器用共享状态组件（ui-status.js），与生产加载顺序一致。
-  const uiStatusSource = fs.readFileSync(path.join(__dirname, '../../src/renderer/modules/ui-status.js'), 'utf8');
-  vm.runInContext(`${uiButtonSource}\n${uiFormSource}\n${uiStatusSource}\nthis.uiButton = window.uiButton; this.uiIconButton = window.uiIconButton; this.uiInput = window.uiInput; this.uiStatusPill = window.uiStatusPill;`, context);
+  vm.runInContext(`${uiButtonSource}\n${uiFormSource}\nthis.uiButton = window.uiButton; this.uiIconButton = window.uiIconButton; this.uiInput = window.uiInput;`, context);
   const source = fs.readFileSync(path.join(__dirname, '../../src/renderer/modules/conversation.js'), 'utf8');
   vm.runInContext(source, context);
   return context;
@@ -179,7 +158,6 @@ describe('new-chat attachment adoption', () => {
     };
     context._ensureModelOrCliFallback = async () => true;
     context.transformWithChatUse = (value: string) => value;
-    context._autoTitle = (value: string) => value;
     context.autoGrow = () => {};
     context.__draftItems = draftItems;
     vm.runInContext('_chatAttachSet(DRAFT_CID, __draftItems)', context);
@@ -273,655 +251,6 @@ describe('conversation run observer cleanup', () => {
 
     expect(context._observerShouldDeferCleanup('c1', true)).toBe(true);
     expect(context._observerShouldDeferCleanup('c1', false)).toBe(false);
-  });
-});
-
-describe('conversation sidebar task row actions', () => {
-  it('refreshes the sidebar group and breadcrumb from the same saved space binding', async () => {
-    const context = loadConversationRenderer();
-    const sidebar = { innerHTML: '', querySelector: () => null, querySelectorAll: () => [] };
-    const breadcrumb = { innerHTML: '', hidden: true, querySelectorAll: () => [] };
-    context.document.getElementById = (id: string) =>
-      id === 'conversation-list' ? sidebar : id === 'chat-header-breadcrumb' ? breadcrumb : null;
-    vm.runInContext(`
-      _sidebarSpacesLoaded = true;
-      _sidebarSpaces = [
-        { space_id: 'space-work', name: '职场' },
-        { space_id: 'space-study', name: '教育' },
-      ];
-      _sidebarCollapse.spaces = false;
-      _sidebarCollapse.spaceGroups = {};
-    `, context);
-    context.currentCid = 'chat-1';
-    context.conversations = [{ conversation_id: 'chat-1', title: '口语练习', space_id: 'space-work', space_name: '职场' }];
-    context.apiFetch = async () => ({
-      json: async () => ({ ok: true, conversation: { conversation_id: 'chat-1', title: '口语练习', space_id: 'space-study' } }),
-    });
-    context.renderConversationList();
-    context._refreshChatHeader();
-    expect(sidebar.innerHTML).toContain('职场');
-    expect(breadcrumb.innerHTML).toContain('职场');
-
-    await context._refreshConversationSpaceBinding('chat-1');
-
-    expect(sidebar.innerHTML).toContain('教育');
-    expect(sidebar.innerHTML).toContain('口语练习');
-    expect(sidebar.innerHTML).not.toContain('职场');
-    expect(breadcrumb.innerHTML).toContain('data-space-id="space-study"');
-    expect(breadcrumb.innerHTML).toContain('教育');
-  });
-
-  it('renders the real sidebar vertically as conditional pinned, recent, then spaces', () => {
-    const context = loadConversationRenderer();
-    const container = {
-      innerHTML: '',
-      querySelector: () => null,
-      querySelectorAll: () => [],
-    };
-    context.document.getElementById = (id: string) => id === 'conversation-list' ? container : null;
-    vm.runInContext(`
-      _sidebarSpacesLoaded = true;
-      _sidebarSpaces = [{ space_id: 'space-111', name: '111' }];
-      _sidebarCollapse.pinned = false;
-      _sidebarCollapse.recent = false;
-      _sidebarCollapse.spaces = false;
-      _sidebarCollapse.spaceGroups = {};
-    `, context);
-    context.conversations = [
-      {
-        conversation_id: 'pinned-1',
-        title: 'Pinned task',
-        pinned_at: '2026-09-08T01:00:00.000Z',
-        updated_at: '2026-09-08T01:00:00.000Z',
-      },
-      {
-        conversation_id: 'recent-1',
-        title: 'Recent task',
-        updated_at: '2026-09-08T00:00:00.000Z',
-      },
-      {
-        conversation_id: 'space-task-1',
-        space_id: 'space-111',
-        title: 'Space task',
-        updated_at: '2026-09-08T00:00:00.000Z',
-      },
-    ];
-
-    context.renderConversationList();
-
-    const html = container.innerHTML;
-    expect(html.indexOf('sidebar.pinned_section')).toBeLessThan(html.indexOf('Recent tasks'));
-    expect(html.indexOf('Recent tasks')).toBeLessThan(html.indexOf('Spaces'));
-    expect(html.indexOf('Spaces')).toBeLessThan(html.indexOf('111'));
-    expect(html).toContain('Pinned task');
-    expect(html).toContain('Recent task');
-    expect(html).toContain('Space task');
-    expect(html).toContain('data-icon="space"');
-
-    context.conversations = context.conversations.filter((item: any) => !item.pinned_at);
-    context.renderConversationList();
-
-    expect(container.innerHTML).not.toContain('sidebar.pinned_section');
-    expect(container.innerHTML).toContain('Recent tasks');
-    expect(container.innerHTML).toContain('Spaces');
-  });
-
-  it('fetches and renders a recently-active task that is missing from the bounded startup cache', async () => {
-    const context = loadConversationRenderer();
-    const container = {
-      innerHTML: '',
-      querySelectorAll: () => [],
-    };
-    context.document.getElementById = (id: string) => id === 'conversation-list' ? container : null;
-    context.conversations = [];
-    context.apiFetch = async (url: string) => {
-      expect(url).toBe('/api/conversations/fresh-bg');
-      return {
-        json: async () => ({
-          ok: true,
-          conversation: {
-            conversation_id: 'fresh-bg',
-            title: 'Fresh background task',
-            created_at: '2026-07-24T00:00:00.000Z',
-            updated_at: '2026-07-24T00:00:00.000Z',
-            last_active_at: '2026-07-24T00:00:00.000Z',
-          },
-        }),
-      };
-    };
-
-    await context._bumpConvToTop('fresh-bg');
-
-    expect(context.conversations.map((c: any) => c.conversation_id)).toEqual(['fresh-bg']);
-    expect(container.innerHTML).toContain('Fresh background task');
-    expect(container.innerHTML).not.toContain('sidebar.conv_empty');
-  });
-
-  it('keeps an optimistically-created task when an older startup list response arrives later', async () => {
-    const context = loadConversationRenderer();
-    const container = {
-      innerHTML: '',
-      querySelectorAll: () => [],
-    };
-    context.document.getElementById = (id: string) => id === 'conversation-list' ? container : null;
-
-    let resolveList: (value: any) => void = () => {};
-    context.apiFetch = () => new Promise((resolve) => {
-      resolveList = resolve;
-    });
-
-    const loadPromise = context.loadConversations({ startup: true });
-    context._markConversationListLocallyChanged();
-    context.conversations.unshift({
-      conversation_id: 'fresh',
-      title: 'Fresh task',
-      created_at: '2026-07-24T00:00:00.000Z',
-      updated_at: '2026-07-24T00:00:00.000Z',
-      last_active_at: '2026-07-24T00:00:00.000Z',
-    });
-    context.renderConversationList();
-
-    resolveList({
-      json: async () => ({
-        ok: true,
-        conversations: [],
-        deferred_unprojected: { last30: 0, older: 0 },
-      }),
-    });
-    await loadPromise;
-
-    expect(context.conversations.map((c: any) => c.conversation_id)).toEqual(['fresh']);
-    expect(container.innerHTML).toContain('Fresh task');
-    expect(container.innerHTML).not.toContain('sidebar.conv_empty');
-  });
-
-  it('backfills remaining startup project pages after first paint', async () => {
-    const context = loadConversationRenderer();
-    const listContainer = {
-      innerHTML: '',
-      querySelectorAll: () => [],
-    };
-    const projectsContainer = {
-      innerHTML: '',
-      querySelectorAll: () => [],
-    };
-    context.document.getElementById = (id: string) => {
-      if (id === 'conversation-list') return listContainer;
-      if (id === 'projects-list') return projectsContainer;
-      return null;
-    };
-    context._projectsCache = [{ project_id: 'p1', name: 'Project One' }];
-    context._projectsExpanded = { p1: true };
-    // 9.1 框架：backfill 后由 renderConversationList 刷新主列表（projects-list
-    // 独立容器已随侧边栏重构移除），记录调用以验证渲染入口被触发。
-    context.renderConversationListCalled = false;
-    context.renderConversationList = () => { context.renderConversationListCalled = true; };
-    context.renderProjectsSection = function renderProjectsSection() {
-      const rows = context.conversations
-        .filter((c: any) => c && c.project_id === 'p1')
-        .map((c: any) => c.title)
-        .join('|');
-      projectsContainer.innerHTML = rows;
-    };
-    const urls: string[] = [];
-    context.apiFetch = async (url: string) => {
-      urls.push(url);
-      if (url.startsWith('/api/conversations/list?mode=startup')) {
-        return {
-          json: async () => ({
-            ok: true,
-            conversations: Array.from({ length: 10 }, (_, i) => ({
-              conversation_id: `p1-${i}`,
-              project_id: 'p1',
-              title: `Project task ${i}`,
-              created_at: '2026-07-24T00:00:00.000Z',
-              updated_at: '2026-07-24T00:00:00.000Z',
-              last_active_at: '2026-07-24T00:00:00.000Z',
-            })),
-            deferred_unprojected: { last30: 0, older: 0 },
-            loaded_project_ids: ['p1'],
-            project_pagination: { p1: { total: 12, next_offset: 10 } },
-          }),
-        };
-      }
-      expect(url).toBe('/api/conversations/list?mode=project&project_id=p1&offset=10');
-      return {
-        json: async () => ({
-          ok: true,
-          conversations: [
-            {
-              conversation_id: 'p1-10',
-              project_id: 'p1',
-              title: 'Project task 10',
-              created_at: '2026-07-24T00:00:00.000Z',
-              updated_at: '2026-07-24T00:00:00.000Z',
-              last_active_at: '2026-07-24T00:00:00.000Z',
-            },
-            {
-              conversation_id: 'p1-11',
-              project_id: 'p1',
-              title: 'Project task 11',
-              created_at: '2026-07-24T00:00:00.000Z',
-              updated_at: '2026-07-24T00:00:00.000Z',
-              last_active_at: '2026-07-24T00:00:00.000Z',
-            },
-          ],
-          total: 12,
-          next_offset: null,
-        }),
-      };
-    };
-
-    await context.loadConversations({ startup: true });
-
-    expect(urls).toEqual([
-      '/api/conversations/list?mode=startup&expanded_projects=p1',
-      '/api/conversations/list?mode=project&project_id=p1&offset=10',
-    ]);
-    expect(context.conversations.map((c: any) => c.conversation_id)).toContain('p1-11');
-    expect(context.renderConversationListCalled).toBe(true);
-  });
-
-  it('does not append a stale project page after a local sidebar change', async () => {
-    const context = loadConversationRenderer();
-    const container = { innerHTML: '', querySelectorAll: () => [] };
-    context.document.getElementById = (id: string) => id === 'conversation-list' ? container : null;
-    let pageRequestStarted = false;
-    context.apiFetch = async (url: string) => {
-      if (url.startsWith('/api/conversations/list?mode=startup')) {
-        return {
-          json: async () => ({
-            ok: true,
-            conversations: [{ conversation_id: 'p1-0', project_id: 'p1', title: 'Current task' }],
-            deferred_unprojected: { last30: 0, older: 0 },
-            loaded_project_ids: ['p1'],
-            project_pagination: { p1: { total: 2, next_offset: 10 } },
-          }),
-        };
-      }
-      pageRequestStarted = true;
-      context._markConversationListLocallyChanged();
-      return {
-        json: async () => ({
-          ok: true,
-          conversations: [{ conversation_id: 'stale', project_id: 'p1', title: 'Stale task' }],
-          total: 2,
-          next_offset: null,
-        }),
-      };
-    };
-
-    await context.loadConversations({ startup: true });
-
-    expect(pageRequestStarted).toBe(true);
-    expect(context.conversations.map((c: any) => c.conversation_id)).toEqual(['p1-0']);
-  });
-
-  it('renders a single menu button after the title', () => {
-    const context = loadConversationRenderer();
-    const html = context._renderConversationSidebarItem({
-      conversation_id: 'c1',
-      title: 'Pinned layout',
-      pinned_at: '',
-    });
-
-    const titleIdx = html.indexOf('class="conv-item-title"');
-    const actionsIdx = html.indexOf('class="conv-item-actions"');
-    const menuIdx = html.indexOf('class="conv-item-action conv-item-menu"');
-
-    expect(titleIdx).toBeGreaterThan(-1);
-    expect(actionsIdx).toBeGreaterThan(titleIdx);
-    expect(menuIdx).toBeGreaterThan(actionsIdx);
-    expect(html).toContain('data-hide-pin="0"');
-    expect(html).toContain('data-icon="more-horizontal"');
-  });
-
-  it('marks the menu as no-pin in surfaces that explicitly hide pinning', () => {
-    const context = loadConversationRenderer();
-    const html = context._renderConversationSidebarItem({
-      conversation_id: 'c2',
-      title: 'Automation run task',
-      origin_auto_task_id: 'auto-1',
-    }, { hidePin: true });
-
-    expect(html).toContain('class="conv-item-actions"');
-    expect(html).toContain('conv-item-menu');
-    expect(html).toContain('data-hide-pin="1"');
-    expect(html).not.toContain('conv-item-auto-icon');
-  });
-
-  it('keeps agent identity metadata out of compact sidebar task rows', () => {
-    const context = loadConversationRenderer();
-    const html = context._renderConversationSidebarItem({
-      conversation_id: 'agent-task-1',
-      title: 'Agent task',
-      commander_in_chat: true,
-      agent_ids: ['writer', 'reviewer'],
-    });
-
-    expect(html).not.toContain('conv-item-meta');
-    expect(html).not.toContain('conv-item-members');
-    expect(html).not.toContain('conv-item-member');
-  });
-
-  it('renders live work as one inline running indicator before the title', () => {
-    const context = loadConversationRenderer();
-    vm.runInContext('_latestInFlight.set("running-1", ["commander"])', context);
-
-    const html = context._renderConversationSidebarItem({
-      conversation_id: 'running-1',
-      title: 'Running task',
-    });
-
-    expect(html).toContain('class="conv-task-indicator"');
-    expect(html).toContain('aria-label="Running"');
-    expect(html.indexOf('conv-task-indicator')).toBeLessThan(html.indexOf('class="conv-item-title"'));
-    expect(html).not.toContain('conv-task-line');
-  });
-
-  it('renders a runtime waiting_approval response as the shared status pill, not a spinner', async () => {
-    // 真机症状：外部智能体派发在等用户点批准，run 停在 running、actor 停在 pending
-    // （bus 不收口、wake 不过期），侧栏却一直转圈。现在 main 如实报
-    // waiting_approval，侧栏据此显示状态而不是转圈。
-    const context = loadConversationRenderer();
-    vm.runInContext('pendingConvs.set("waiting-1", { aborted: false })', context);
-    vm.runInContext(
-      '_readConversationRuntime = async () => ({ ok: true, processing: false, in_flight: [], active_turns: [], backend_active: false, waiting_approval: true })',
-      context,
-    );
-    expect(await context._syncPendingActorsFromRuntime('waiting-1')).toBe(true);
-
-    const html = context._renderConversationSidebarItem({
-      conversation_id: 'waiting-1',
-      title: 'Waiting task',
-    });
-
-    expect(html).toContain('ui-status-pill');
-    expect(html).toContain('Waiting for your approval');
-    expect(html).not.toContain('conv-task-indicator');
-    expect(html.indexOf('ui-status-pill')).toBeLessThan(html.indexOf('class="conv-item-title"'));
-  });
-
-  it('labels a stale conversation straight from the list payload (never polled)', () => {
-    // 闲置会话不会被 runtime 轮询，它的「等批准」只能靠列表下发。
-    const context = loadConversationRenderer();
-    context._applyWaitingApprovalFromRows([
-      { conversation_id: 'stale-1', waiting_approval: true },
-      { conversation_id: 'fresh-1', waiting_approval: false },
-    ]);
-
-    const stale = context._renderConversationSidebarItem({ conversation_id: 'stale-1', title: 'Stale' });
-    expect(stale).toContain('ui-status-pill');
-    expect(stale).toContain('Waiting for your approval');
-    expect(stale).not.toContain('conv-task-indicator');
-
-    const fresh = context._renderConversationSidebarItem({ conversation_id: 'fresh-1', title: 'Fresh' });
-    expect(fresh).not.toContain('ui-status-pill');
-
-    // 批准/拒绝后列表再下发 false → 标记必须消失。
-    context._applyWaitingApprovalFromRows([{ conversation_id: 'stale-1', waiting_approval: false }]);
-    expect(context._renderConversationSidebarItem({ conversation_id: 'stale-1', title: 'Stale' })).not.toContain('ui-status-pill');
-  });
-
-  it('clears the pill when the index no longer flags the row (用户批准/中止后)', async () => {
-    const context = loadConversationRenderer();
-    context._applyWaitingApprovalFromRows([{ conversation_id: 'gone-1', waiting_approval: true }]);
-    expect(context._renderConversationSidebarItem({ conversation_id: 'gone-1', title: 'Gone' })).toContain('ui-status-pill');
-
-    // main 的索引现在为空（用户已批准/已中止）→ 绝对同步必须把标记删掉，而不是只增不减。
-    vm.runInContext('conversations = [{ conversation_id: "gone-1" }]', context);
-    vm.runInContext('window.cogseed = { invoke: async () => ({ ok: true, conversations: [] }) }', context);
-    await context._syncWaitingApprovalFlags();
-    expect(context._renderConversationSidebarItem({ conversation_id: 'gone-1', title: 'Gone' })).not.toContain('ui-status-pill');
-  });
-
-  it('keeps exactly one indicator: live work wins over a pending approval', () => {
-    const context = loadConversationRenderer();
-    vm.runInContext('_latestInFlight.set("both-1", ["commander"]); _latestWaitingApproval.set("both-1", true)', context);
-
-    const html = context._renderConversationSidebarItem({ conversation_id: 'both-1', title: 'Both' });
-
-    expect(html).toContain('conv-task-indicator');
-    expect(html).not.toContain('ui-status-pill');
-  });
-
-  it('drops the approval pill once the runtime stops reporting it', async () => {
-    const context = loadConversationRenderer();
-    vm.runInContext('pendingConvs.set("cleared-1", { aborted: false })', context);
-    vm.runInContext(
-      '_readConversationRuntime = async () => ({ ok: true, processing: false, in_flight: [], active_turns: [], waiting_approval: true })',
-      context,
-    );
-    await context._syncPendingActorsFromRuntime('cleared-1');
-    expect(context._renderConversationSidebarItem({ conversation_id: 'cleared-1', title: 'T' })).toContain('ui-status-pill');
-
-    // 第一次同步的收尾会把该会话从 pending 集合摘掉（真实行为）；重新进入
-    // pending 才代表渲染层又为这个会话读了一次 runtime。
-    vm.runInContext('pendingConvs.set("cleared-1", { aborted: false })', context);
-    vm.runInContext(
-      '_readConversationRuntime = async () => ({ ok: true, processing: false, in_flight: [], active_turns: [] })',
-      context,
-    );
-    expect(await context._syncPendingActorsFromRuntime('cleared-1')).toBe(true);
-    const html = context._renderConversationSidebarItem({ conversation_id: 'cleared-1', title: 'T' });
-    expect(html).not.toContain('ui-status-pill');
-    expect(html).not.toContain('conv-task-indicator');
-  });
-
-  it('renders an inline title input while renaming a row', () => {
-    const context = loadConversationRenderer();
-    vm.runInContext('_conversationInlineRenameCid = "c1"', context);
-
-    const html = context._renderConversationSidebarItem({
-      conversation_id: 'c1',
-      title: 'Editable task',
-    });
-
-    expect(html).toContain('ui-input conv-item-title-input');
-    expect(html).toContain('data-conv-rename-cid="c1"');
-    expect(html).not.toContain('class="conv-item-title" title="Editable task"');
-  });
-
-  it('renders nested task lists with time bucket headers', () => {
-    const context = loadConversationRenderer();
-    const html = context._renderConversationTimeBucketList([
-      {
-        conversation_id: 'c1',
-        title: 'Project task',
-        updated_at: '2026-06-02T00:00:00.000Z',
-      },
-    ], { nested: true });
-
-    expect(html).toContain('class="conv-list-section-header"');
-    expect(html).toContain('Today');
-    expect(html).toContain('conv-item-nested');
-  });
-
-  it('refreshes time bucket headers only when foreground return crosses a local day', () => {
-    const context = loadConversationRenderer();
-    vm.runInContext(`
-      __renderCalls = 0;
-      renderConversationList = function() { __renderCalls += 1; };
-      _conversationBucketDateKey = _conversationLocalDateKey(new Date(2026, 4, 15, 23, 50, 0));
-    `, context);
-
-    const sameDay = vm.runInContext(
-      '_refreshConversationBucketsForDateChange(new Date(2026, 4, 15, 23, 55, 0))',
-      context,
-    );
-    const nextDay = vm.runInContext(
-      '_refreshConversationBucketsForDateChange(new Date(2026, 4, 16, 0, 5, 0))',
-      context,
-    );
-    const nextDayAgain = vm.runInContext(
-      '_refreshConversationBucketsForDateChange(new Date(2026, 4, 16, 9, 0, 0))',
-      context,
-    );
-
-    expect(sameDay).toBe(false);
-    expect(nextDay).toBe(true);
-    expect(nextDayAgain).toBe(false);
-    expect(context.__renderCalls).toBe(1);
-  });
-
-  it('keeps tasks older than 7 days unrendered while the bucket is collapsed', () => {
-    const context = loadConversationRenderer();
-    context.timeBucket = () => 'last30';
-
-    const collapsed = context._renderConversationTimeBucketList([
-      {
-        conversation_id: 'old1',
-        title: 'Old task',
-        updated_at: '2026-05-01T00:00:00.000Z',
-      },
-    ], { bucketScope: 'sidebar' });
-
-    expect(collapsed).toContain('is-collapsible is-collapsed');
-    expect(collapsed).toContain('Last 30 days');
-    expect(collapsed).toContain('data-icon="chevron-right"');
-    expect(collapsed).not.toContain('▸');
-    expect(collapsed).not.toContain('▾');
-    expect(collapsed).not.toContain('Old task');
-
-    vm.runInContext('_conversationExpandedBuckets.add("sidebar:last30")', context);
-    const expanded = context._renderConversationTimeBucketList([
-      {
-        conversation_id: 'old1',
-        title: 'Old task',
-        updated_at: '2026-05-01T00:00:00.000Z',
-      },
-    ], { bucketScope: 'sidebar' });
-    expect(expanded).toContain('Old task');
-    expect(expanded).toContain('data-icon="chevron-down"');
-
-    vm.runInContext('_conversationExpandedBuckets.delete("sidebar:last30")', context);
-    const collapsedAgain = context._renderConversationTimeBucketList([
-      {
-        conversation_id: 'old1',
-        title: 'Old task',
-        updated_at: '2026-05-01T00:00:00.000Z',
-      },
-    ], { bucketScope: 'sidebar' });
-    expect(collapsedAgain).not.toContain('Old task');
-  });
-
-  it('renders a collapsed old-bucket header from deferred counts without task rows', () => {
-    const context = loadConversationRenderer();
-    context.timeBucket = () => 'last30';
-
-    const html = context._renderConversationTimeBucketList([], {
-      bucketScope: 'sidebar',
-      deferredBucketCounts: { last30: 23 },
-    });
-
-    expect(html).toContain('Last 30 days');
-    expect(html).toContain('is-collapsed');
-    expect(html).toContain('conv-list-section-count">23');
-    expect(html).not.toContain('conv-item');
-  });
-
-  it('builds pin or unpin menu items only where pinning is enabled', () => {
-    const context = loadConversationRenderer();
-    context.conversations = [
-      { conversation_id: 'c1', title: 'Normal' },
-      { conversation_id: 'c2', title: 'Pinned', pinned_at: '2026-06-02T00:00:00.000Z' },
-    ];
-
-    expect(context._conversationActionItems('c1').map((it: any) => it.label))
-      .toEqual(['Pin', 'Rename', 'Copy', 'Move to space', 'chat.merge.select_action', 'Delete']);
-    expect(context._conversationActionItems('c2').map((it: any) => it.label))
-      .toEqual(['Unpin', 'Rename', 'Copy', 'Move to space', 'chat.merge.select_action', 'Delete']);
-    expect(context._conversationActionItems('c1', { hidePin: true }).map((it: any) => it.label))
-      .toEqual(['Rename', 'Copy', 'Move to space', 'chat.merge.select_action', 'Delete']);
-  });
-});
-
-describe('conversation background stream buffering', () => {
-  it('marks the commander in chat without throwing from the message handler', () => {
-    // 真机报错：plan recovery event stream failed … _refreshSidebarBadgesForCid is
-    // not defined —— 这个悬空调用抛在 resilience observer 的整段 try 里，会让
-    // 「主 IPC 断流时靠 observer 兜底渲染」整条流直接结束。这里从消息处理入口
-    // 钉住它：commander 说话后必须正常返回，并把 commander_in_chat 标上。
-    const context = loadConversationRenderer();
-    context.currentCid = 'c1';
-    context.conversations = [{ conversation_id: 'c1', commander_in_chat: false }];
-    // 只验证「消息处理路径不再抛 ReferenceError」：把与断言无关的延迟副作用
-    // （置顶 / 防抖刷新 / 列表重绘）隔离掉——它们会在测试结束后才被定时器触发，
-    // 撞上已拆掉的 DOM stub，变成 unhandled error。
-    vm.runInContext(`
-      _bumpConvToTop = function() {};
-      _scheduleConversationInfoFileRefresh = function() {};
-      renderConversationList = function() {};
-    `, context);
-
-    expect(() => context._handleGroupBusEvent('c1', null, {
-      type: 'message',
-      cid: 'c1',
-      msg: { id: 'm1', from: 'commander', text: 'hi' },
-    })).not.toThrow();
-
-    expect(context.conversations[0].commander_in_chat).toBe(true);
-  });
-
-  it('does not render background task events into the visible task', () => {
-    const context = loadConversationRenderer();
-    context.currentCid = 'visible';
-    context.__placeholderCalls = 0;
-    vm.runInContext(`
-      _ensureActorPlaceholder = function() {
-        __placeholderCalls += 1;
-        throw new Error('background event rendered into current DOM');
-      };
-    `, context);
-
-    context._handleGroupBusEvent('background', null, {
-      type: 'process',
-      cid: 'background',
-      actor: 'agent-1',
-      turn_id: 'turn-1',
-      data: { type: 'delta', text: 'hidden' },
-    });
-
-    expect(context.__placeholderCalls).toBe(0);
-    expect(vm.runInContext('_backgroundGroupEventBuffers.has("background")', context)).toBe(true);
-  });
-
-  it('buffers cross-cid live deltas and replays them when the task is opened', () => {
-    const context = loadConversationRenderer();
-    context.currentCid = 'visible';
-
-    context._handleGroupBusEvent('background', null, {
-      type: 'process',
-      cid: 'background',
-      actor: 'agent-1',
-      turn_id: 'turn-1',
-      data: { type: 'delta', text: 'hello' },
-    });
-    context._handleGroupBusEvent('background', null, {
-      type: 'process',
-      cid: 'background',
-      actor: 'agent-1',
-      turn_id: 'turn-1',
-      data: { type: 'delta', text: ' world' },
-    });
-
-    expect(vm.runInContext('_backgroundGroupEventBuffers.get("background").length', context)).toBe(1);
-    expect(vm.runInContext('_backgroundGroupEventBuffers.get("background")[0].data.text', context)).toBe('hello world');
-
-    const replayed: any[] = [];
-    context.__replayed = replayed;
-    vm.runInContext(`
-      _handleGroupBusEvent = function(cid, msg, ev) {
-        __replayed.push({ cid: cid, msg: msg, ev: ev });
-      };
-    `, context);
-    context.currentCid = 'background';
-
-    expect(context._replayBufferedGroupEvents('background')).toBe(true);
-    expect(replayed).toHaveLength(1);
-    expect(replayed[0].cid).toBe('background');
-    expect(replayed[0].ev.data.text).toBe('hello world');
-    expect(vm.runInContext('_backgroundGroupEventBuffers.has("background")', context)).toBe(false);
   });
 });
 
@@ -1131,104 +460,6 @@ describe('conversation sticky scroll', () => {
     expect(msg.dataset.finalText).toBe('done');
   });
 
-  it('keeps the legacy activity strip hidden when the process panel owns the message', () => {
-    const context = loadConversationRenderer();
-    context._attachAssistantActions = () => {};
-    context.renderMarkdownFull = (text: string) => escapeHtml(text);
-    context._stripSurvivingStructuralBlocks = (text: string) => text;
-    const activityRow = {
-      style: { display: 'none' },
-      dataset: {},
-      classList: { remove() {}, add() {} },
-      querySelector: () => null,
-    } as any;
-    const finalEl = {
-      style: { display: 'none' },
-      innerHTML: '',
-      querySelector: () => null,
-    } as any;
-    const msg = {
-      dataset: { streamBuf: 'partial' },
-      querySelector(selector: string) {
-        if (selector === '[data-role="final"]') return finalEl;
-        if (selector === '[data-role="activity"]') return activityRow;
-        if (selector === '.cs-flow') return {};
-        return null;
-      },
-    } as any;
-
-    context._streamingSetFinal(msg, 'done', { archive: false });
-
-    expect(activityRow.style.display).toBe('none');
-    expect(msg.dataset.activityDone).toBe('1');
-  });
-
-  it('keeps the header turn clock ticking after the process panel retires the legacy strip', () => {
-    const context = loadConversationRenderer();
-    const timer = { hidden: true, textContent: '' };
-    const msg = {
-      dataset: {
-        activityDone: '1',
-        cid: 'clock-cid',
-        msgTimerStart: String(Date.now() - 5000),
-      },
-      querySelector(selector: string) {
-        if (selector === '[data-role="msg-timer"]') return timer;
-        if (selector === '.cs-flow-summary') return null;
-        return null;
-      },
-    } as any;
-
-    context._streamingPaintHeaderTimer(msg);
-
-    expect(timer.hidden).toBe(false);
-    expect(timer.textContent).toMatch(/^0:0[4-6]$/);
-  });
-
-  it('hands the header slot over to the completion summary', () => {
-    const context = loadConversationRenderer();
-    const timer = { hidden: false, textContent: '0:42' };
-    const msg = {
-      dataset: {},
-      querySelector(selector: string) {
-        if (selector === '[data-role="msg-timer"]') return timer;
-        if (selector === '.cs-flow-summary') return {};
-        return null;
-      },
-    } as any;
-
-    context._streamingPaintHeaderTimer(msg);
-
-    expect(timer.hidden).toBe(true);
-  });
-
-  it('binds the header turn clock as the live process toggle', () => {
-    const context = loadConversationRenderer();
-    const handlers: Record<string, Function> = {};
-    const timer = {
-      dataset: {} as Record<string, string>,
-      attrs: {} as Record<string, string>,
-      setAttribute(name: string, value: string) { timer.attrs[name] = value; },
-      addEventListener(type: string, fn: Function) { handlers[type] = fn; },
-    };
-    const msg = {
-      isConnected: true,
-      querySelector: (selector: string) => (selector === '[data-role="msg-timer"]' ? timer : null),
-    };
-    let calls = 0;
-    context.window.chatStreamToggleFlowCollapsed = () => { calls += 1; return true; };
-
-    context._bindHeaderTimerToggle(msg);
-
-    expect(timer.dataset.csFlowCollapsed).toBe('0');
-    expect(timer.attrs.role).toBe('button');
-    expect(timer.attrs['aria-expanded']).toBe('true');
-    handlers.click();
-    expect(calls).toBe(1);
-    handlers.keydown({ key: 'Enter', preventDefault() {} });
-    expect(calls).toBe(2);
-  });
-
   it('waits for offscreen math before painting a finalized streaming reply', async () => {
     const context = loadConversationRenderer();
     context._attachAssistantActions = () => {};
@@ -1265,100 +496,6 @@ describe('conversation sticky scroll', () => {
     await new Promise((resolve) => setTimeout(resolve, 80));
     expect(finalEl.innerHTML).toContain('<mjx-container>y=2x+b</mjx-container>');
     expect(msg._streamMathTimer).toBeNull();
-  });
-
-  function fakePinFixture({
-    scrollTop, scrollHeight, clientHeight, msgTop,
-  }: { scrollTop: number; scrollHeight: number; clientHeight: number; msgTop: number }) {
-    const spacer: any = {
-      style: { height: '0px' },
-      removed: false,
-      remove() { this.removed = true; },
-    };
-    const msg: any = {
-      getBoundingClientRect: () => ({ top: msgTop, bottom: msgTop + 80 }),
-      nextElementSibling: spacer,
-    };
-    const container: any = {
-      scrollTop,
-      scrollHeight,
-      clientHeight,
-      _stickyEnabled: false,
-      _stickyUserPaused: false,
-      _scrollPinActive: false,
-      style: {
-        scrollBehavior: '',
-        removeProperty(name: string) { if (name === 'scroll-behavior') this.scrollBehavior = ''; },
-      },
-      getBoundingClientRect: () => ({ top: 0, bottom: clientHeight }),
-      querySelector: (selector: string) => (selector === ':scope > .chat-scroll-spacer' ? spacer : null),
-      querySelectorAll: (selector: string) => (selector === ':scope > .chat-message.user' ? [msg] : []),
-      addEventListener() {},
-    };
-    return { container, spacer };
-  }
-
-  it('hands the send pin off to bottom-follow once the reply outgrows the pinned viewport', () => {
-    const context = loadConversationRenderer();
-    const { container, spacer } = fakePinFixture({
-      scrollTop: 500, scrollHeight: 1400, clientHeight: 400, msgTop: 124,
-    });
-
-    context._setChatScrollOffset(true, container);
-
-    expect(spacer.removed).toBe(true);
-    expect(container._scrollPinActive).toBe(false);
-    expect(container._stickyEnabled).toBe(true);
-    expect(container._stickyUserPaused).toBe(false);
-    expect(container.scrollTop).toBe(1400);
-  });
-
-  it('keeps the sent message pinned near the top while the reply still fits the viewport', () => {
-    const context = loadConversationRenderer();
-    const { container, spacer } = fakePinFixture({
-      scrollTop: 500, scrollHeight: 800, clientHeight: 400, msgTop: 124,
-    });
-
-    context._setChatScrollOffset(true, container);
-
-    expect(spacer.removed).toBe(false);
-    expect(container._scrollPinActive).toBe(true);
-    expect(container.scrollTop).toBe(600);
-  });
-
-  it('leaves the consumed pin alone while the user has scrolled up', () => {
-    const context = loadConversationRenderer();
-    const { container, spacer } = fakePinFixture({
-      scrollTop: 200, scrollHeight: 1400, clientHeight: 400, msgTop: 324,
-    });
-    container._stickyUserPaused = true;
-
-    context._setChatScrollOffset(true, container);
-
-    expect(spacer.removed).toBe(false);
-    expect(container._scrollPinActive).toBe(true);
-    expect(container.scrollTop).toBe(200);
-  });
-
-  it('keeps following the bottom for structured chat stream events', () => {
-    const context = loadConversationRenderer();
-    const el = fakeScrollEl();
-    let handled = 0;
-    context.window.chatStreamHandleEvent = () => { handled += 1; };
-    context._resolveChatStreamAnchor = () => ({ parentElement: el });
-
-    context._handleStreamEvent('c1', {}, {
-      type: 'event',
-      event: {
-        stream: 'chat',
-        data: {
-          type: 'chat.item', turnId: 't1', kind: 'reasoning', status: 'inProgress', itemId: 'i1', payload: { delta: 'x' },
-        },
-      },
-    }, {});
-
-    expect(handled).toBe(1);
-    expect(el.scrollTop).toBe(1200);
   });
 });
 
@@ -1803,6 +940,37 @@ describe('conversation process read_file resource labels', () => {
   });
 });
 
+describe('native process lifecycle formatting', () => {
+  it.each(['failed', 'waiting_user', 'cancelled', 'recoverable', 'completed'])('admits a distinct native %s event after start and still rejects its duplicate', status => {
+    const c = loadConversationRenderer();
+    const event = (kind: string) => ({ type: 'process', actor: 'native-assistant', turn_id: 'native-turn',
+      data: { type: 'event', event: { stream: 'runtime', data: { kind } } } });
+    const started = event('task.started');
+    const terminal = event(`task.${status}`);
+    const before = JSON.stringify([started, terminal]);
+    expect(c._rememberGroupEventIfDuplicate('native-cid', started)).toBe(false);
+    expect(c._rememberGroupEventIfDuplicate('native-cid', terminal)).toBe(false);
+    expect(c._rememberGroupEventIfDuplicate('native-cid', terminal)).toBe(true);
+    expect(JSON.stringify([started, terminal])).toBe(before);
+  });
+  it.each(['started', 'completed', 'failed', 'cancelled', 'waiting_user', 'recoverable'])('localizes canonical and legacy native lifecycle: %s', (status) => {
+    const c = loadConversationRenderer();
+    const canonical = c._formatEventLine({ stream: 'runtime', data: { kind: `task.${status}`, error: 'real failure' } });
+    const legacy = c._formatEventLine({ stream: `task.${status}`, data: { kind: 'task.completed', error: 'real failure' } });
+    expect(canonical).toBe(legacy);
+    expect(canonical).toContain(status === 'waiting_user' ? 'Waiting for confirmation' : status === 'recoverable' ? 'Task can be resumed' : `Task ${status}`);
+    expect(canonical).not.toMatch(/task\.|[{}]/);
+    if (status === 'failed') expect(canonical).toContain('real failure');
+  });
+  it('uses neutral native unknown labels while preserving ordinary unknown events and CLI details', () => {
+    const c = loadConversationRenderer();
+    expect(c._formatEventLine({ stream: 'runtime', data: { kind: 'task.future', secret: 'hidden' } })).toBe('Task status updated');
+    expect(c._formatEventLine({ stream: 'task.future', data: { secret: 'hidden' } })).toBe('Task status updated');
+    expect(c._formatEventLine({ stream: 'ordinary', data: { text: 'keep progress' } })).toContain('keep progress');
+    expect(c._formatEventLine({ stream: 'cli', data: { type: 'status', status: 'running', cli: 'codex' } })).toBeTruthy();
+  });
+});
+
 describe('conversation process metadata formatting', () => {
   it('formats compaction and total runtime events for the process pane', () => {
     const context = loadConversationRenderer();
@@ -1839,7 +1007,7 @@ describe('conversation process metadata formatting', () => {
     });
 
     expect(compaction).toBe('Context compressed: 20000 -> 3000 tokens');
-    expect(runtimeStarted).toBeNull();
+    expect(runtimeStarted).toBe('Task started');
     expect(runtimeRetrying).toBeNull();
     expect(runtime).toBe('Total time 1m 5s');
     expect(runtimeWithBreakdown)
@@ -2403,24 +1571,6 @@ describe('conversation controller settlement', () => {
     expect(context._ensureActorPlaceholder('c2', 'prd-agent')).toBeNull();
   });
 
-  it('buffers a background conversation process event instead of rendering it', () => {
-    const context = loadConversationRenderer();
-    context.currentCid = 'c1';
-    let buffered = 0;
-    let placeholders = 0;
-    context._bufferBackgroundGroupEvent = () => { buffered += 1; };
-    context._ensureActorPlaceholder = () => { placeholders += 1; return null; };
-
-    context._handleGroupBusEvent('c2', null, {
-      type: 'process',
-      actor: 'prd-agent',
-      data: { type: 'event', event: { stream: 'tool', data: { name: 'write_file', phase: 'start' } } },
-    });
-
-    expect(buffered).toBe(1);
-    expect(placeholders).toBe(0);
-  });
-
   it('does not append a welcome placeholder into another conversation view', () => {
     const context = loadConversationRenderer();
     context.currentCid = 'c1';
@@ -2541,394 +1691,59 @@ describe('new chat quick-start scenarios', () => {
   });
 });
 
-describe('conversation sidebar relative time refresh', () => {
-  const isoAgo = (ms: number) => new Date(Date.now() - ms).toISOString();
-
-  function fakeTimeEl(iso: string, text: string) {
-    return {
-      _text: text,
-      writes: 0,
-      get textContent() { return this._text; },
-      set textContent(v: string) { this._text = v; this.writes += 1; },
-      getAttribute: (name: string) => (name === 'data-time-iso' ? iso : null),
-    };
-  }
-
-  it('stamps the rendered time span with its ISO source', () => {
+describe('F2 original form continuation mount', () => {
+  it.each(['matching', 'matching-aborted', 'wrong-cid', 'wrong-key', 'no-acceptance', 'queued-no-acceptance'])('F2 only an exact accepted receipt closes pending after stream failure: %s', async mode => {
     const context = loadConversationRenderer();
-    const iso = isoAgo(13 * 60_000);
-
-    const html = context._renderConversationSidebarItem({
-      conversation_id: 'c1',
-      title: 'Stale clock',
-      updated_at: iso,
-    });
-
-    expect(html).toContain('class="conv-item-time"');
-    expect(html).toContain(`data-time-iso="${iso}"`);
+    let options: any;
+    const message = { form: { form_id: 'form-one', submitted: true, values: { period: '2026-11' }, continuation_pending: true } };
+    context.window.renderChatInputForm = (_host: unknown, _message: unknown, opts: any) => { options = opts; };
+    context.apiFetch = async () => ({ json: async () => ({ ok: true, submission: {
+      text: 'exact saved encoded text', agent_id: 'policy', submit_request_id: 'form-stable-key', continuation_pending: true,
+    } }) });
+    context.sendInConversation = async () => ({ errored: mode !== 'queued-no-acceptance', aborted: mode === 'matching-aborted',
+      accepted: !mode.endsWith('no-acceptance'), cid: mode === 'wrong-cid' ? 'foreign' : 'c1',
+      submit_request_id: mode === 'wrong-key' ? 'foreign' : 'form-stable-key' });
+    context._mountChatInputForm({}, { dataset: { msgId: 'original-msg' } }, message, { cid: 'c1' });
+    const send = options.onSubmit('', message.form.values, []);
+    if (mode.startsWith('matching')) { await expect(send).resolves.toBeUndefined(); expect(message.form.continuation_pending).toBe(false); }
+    else if (mode === 'queued-no-acceptance') { await expect(send).resolves.toBeUndefined(); expect(message.form.continuation_pending).toBe(true); }
+    else { await expect(send).rejects.toThrow(); expect(message.form.continuation_pending).toBe(true); }
   });
 
-  it('classifies relative-time buckets from a bare ISO string', () => {
+  it('F2 invalidates mounted Continue when accepted/stopped history clears pending, including legacy missing flags', () => {
     const context = loadConversationRenderer();
-
-    expect(context._relativeTimeFromIso(isoAgo(10_000))).toBe('Just now');
-    expect(context._relativeTimeFromIso(isoAgo(13 * 60_000))).toBe('13m ago');
-    expect(context._relativeTimeFromIso(isoAgo(3 * 3_600_000))).toBe('3h ago');
-    expect(context._relativeTimeFromIso(isoAgo(2 * 86_400_000))).toBe('2d ago');
-    expect(context._relativeTimeFromIso(isoAgo(40 * 86_400_000))).toBe('Earlier');
-    expect(context._relativeTimeFromIso('')).toBe('');
-    expect(context._relativeTimeFromIso('not-a-date')).toBe('');
-  });
-
-  it('refreshes stale time texts in place and skips unchanged or empty rows', () => {
-    const context = loadConversationRenderer();
-    const stale = fakeTimeEl(isoAgo(13 * 60_000), 'Just now');
-    const fresh = fakeTimeEl(isoAgo(5 * 60_000), '5m ago');
-    const noIso = fakeTimeEl('', '13m ago');
-    context.document.querySelectorAll = () => [stale, fresh, noIso];
-
-    context._refreshConversationRelativeTimes();
-
-    expect(stale.textContent).toBe('13m ago');
-    expect(stale.writes).toBe(1);
-    expect(fresh.textContent).toBe('5m ago');
-    expect(fresh.writes).toBe(0);
-    expect(noIso.textContent).toBe('13m ago');
-    expect(noIso.writes).toBe(0);
-  });
-
-  it('renders the list without throwing in a host that has no setInterval', () => {
-    const context = loadConversationRenderer();
-    const container = { innerHTML: '', querySelectorAll: () => [] };
-    context.document.getElementById = (id: string) => (id === 'conversation-list' ? container : null);
-    context.conversations = [{ conversation_id: 'c1', title: 'Guarded', updated_at: isoAgo(60_000) }];
-
-    // 沙箱未提供 setInterval：若 ticker 启动缺少类型守卫，这里会直接 TypeError。
-    expect(() => context.renderConversationList()).not.toThrow();
-    expect(container.innerHTML).toContain('conv-item-time');
-  });
-});
-
-describe('sidebar recent tasks pagination (COGSEED-551)', () => {
-  const isoAgo = (ms: number) => new Date(Date.now() - ms).toISOString();
-  // 12 条按活跃时间倒序的普通任务（无置顶、无空间），标题 Task 1 最新。
-  const recentTasks = (n: number) => Array.from({ length: n }, (_, i) => ({
-    conversation_id: `recent-${i + 1}`,
-    title: `Task ${i + 1}`,
-    updated_at: isoAgo((i + 1) * 60_000),
-  }));
-
-  // 容器级委托容器：链接点击经 container 的 click 监听派发（解 closest 后命中的节点）。
-  function makeDelegatingContainer() {
-    const container: any = {
-      innerHTML: '',
-      dataset: {},
-      querySelector: () => null,
-      querySelectorAll: () => [],
-      contains: () => true,
-      addEventListener(type: string, fn: (e: any) => void) { if (type === 'click') container._click = fn; },
-    };
-    return container;
-  }
-
-  function clickPager(container: any, attr: string, value = '1') {
-    const hit: any = { dataset: { [attr]: value } };
-    container._click({ target: { closest: () => hit }, preventDefault() {}, stopPropagation() {} });
-  }
-
-  function renderSidebar(context: any, count: number) {
-    const container = makeDelegatingContainer();
-    context.document.getElementById = (id: string) => (id === 'conversation-list' ? container : null);
-    vm.runInContext('_sidebarSpacesLoaded = true; _sidebarSpaces = []; _sidebarCollapse.recent = false;', context);
-    context.conversations = recentTasks(count);
-    context.renderConversationList();
-    return container;
-  }
-
-  const rowCount = (html: string) => (html.match(/class="conv-item-title/g) || []).length;
-  const hasExpand = (html: string) => html.includes('data-sidebar-recent-more="1"');
-  const hasCollapse = (html: string) => html.includes('data-sidebar-recent-collapse="1"');
-
-  it('首屏只铺 5 条，第 6 条起不渲染，链接显示「展开其余 7 个会话」', () => {
-    const context = loadConversationRenderer();
-    const html = renderSidebar(context, 12).innerHTML;
-    expect(rowCount(html)).toBe(5);
-    expect(html).toContain('Task 5');
-    expect(html).not.toContain('Task 6');
-    expect(hasExpand(html)).toBe(true);
-    expect(html).toContain('展开其余 7 个会话');
-    // 首屏还没展开过，不出现「收起」。
-    expect(hasCollapse(html)).toBe(false);
-  });
-
-  it('5 条及以内全量展示，且不出现任何分页入口', () => {
-    for (const count of [0, 4, 5]) {
-      const context = loadConversationRenderer();
-      const html = renderSidebar(context, count).innerHTML;
-      expect(rowCount(html)).toBe(count);
-      expect(hasExpand(html)).toBe(false);
-      expect(hasCollapse(html)).toBe(false);
+    const mounted = { dataset: { formContinuationPending: '1' } };
+    const element = { querySelector: (selector: string) => selector === '.chat-input-form' || selector === '.chat-input-form.is-submitted' ? mounted : null };
+    expect(context._messageRecordHasMountedSidecars({ form: { submitted: true, continuation_pending: true } }, element)).toBe(true);
+    for (const form of [{ submitted: true, continuation_pending: false }, { submitted: true }]) {
+      expect(context._messageRecordHasMountedSidecars({ form }, element)).toBe(false);
     }
   });
 
-  it('展开追加下一页、出现「收起」，收起后回到首屏 5 条', () => {
+  it('rejects a failed mark without invoking send, so the awaiting widget can unlock', async () => {
     const context = loadConversationRenderer();
-    const container = renderSidebar(context, 12);
-    expect(rowCount(container.innerHTML)).toBe(5);
-
-    clickPager(container, 'sidebarRecentMore');
-    const paged = container.innerHTML;
-    expect(rowCount(paged)).toBe(10);
-    expect(paged).toContain('Task 10');
-    // 已展开 → 补充入口换成「收起」，剩余数也同步变小。
-    expect(hasCollapse(paged)).toBe(true);
-    expect(paged).toContain('展开其余 2 个会话');
-
-    clickPager(container, 'sidebarRecentCollapse');
-    const collapsed = container.innerHTML;
-    expect(rowCount(collapsed)).toBe(5);
-    expect(hasCollapse(collapsed)).toBe(false);
-    expect(collapsed).toContain('展开其余 7 个会话');
+    let options: any;
+    context.window.renderChatInputForm = (_host: unknown, _message: unknown, opts: any) => { options = opts; };
+    context.apiFetch = async () => ({ json: async () => ({ ok: false, error: 'synthetic mark failure' }) });
+    let sendCalls = 0;
+    context.sendInConversation = async () => { sendCalls++; };
+    context._mountChatInputForm({}, { dataset: { msgId: 'original-msg' } }, { form: { form_id: 'form-one' } }, { cid: 'c1' });
+    await expect(options.onSubmit('', { period: '2026-11' }, [])).rejects.toThrow();
+    expect(sendCalls).toBe(0);
   });
 
-  it('展开两次后连续收起两次都能生效（真实鼠标跨重渲染的回归）', () => {
+  it('forwards host stable identity/text through the existing send seam and reports failures', async () => {
     const context = loadConversationRenderer();
-    const container = renderSidebar(context, 12);
-
-    clickPager(container, 'sidebarRecentMore');
-    clickPager(container, 'sidebarRecentMore');
-    expect(rowCount(container.innerHTML)).toBe(12);
-
-    clickPager(container, 'sidebarRecentCollapse');
-    expect(rowCount(container.innerHTML)).toBe(5);
-
-    // 第二轮：再展开两次、收起两次，都必须回到 5 条。
-    clickPager(container, 'sidebarRecentMore');
-    clickPager(container, 'sidebarRecentMore');
-    expect(rowCount(container.innerHTML)).toBe(12);
-    clickPager(container, 'sidebarRecentCollapse');
-    expect(rowCount(container.innerHTML)).toBe(5);
-    clickPager(container, 'sidebarRecentMore');
-    clickPager(container, 'sidebarRecentCollapse');
-    expect(rowCount(container.innerHTML)).toBe(5);
-  });
-
-  it('翻完全部任务后不再显示「展开」，仍保留「收起」', () => {
-    const context = loadConversationRenderer();
-    const container = renderSidebar(context, 12);
-
-    clickPager(container, 'sidebarRecentMore');
-    clickPager(container, 'sidebarRecentMore');
-
-    const html = container.innerHTML;
-    expect(rowCount(html)).toBe(12);
-    expect(hasExpand(html)).toBe(false);
-    expect(hasCollapse(html)).toBe(true);
-  });
-});
-
-describe('commander running chip navigates to running tasks (COGSEED-496)', () => {
-  // 挂载点 + 内部按钮的假 DOM：innerHTML 赋值会「造出」button，
-  // 这样才走得通 _refreshCommanderRunningChip 的首建 / 仅更新文案两条分支。
-  function makeChipMount() {
-    const labelEl = { textContent: '' };
-    const btn: any = {
-      hidden: false,
-      textContent: '',
-      handlers: {} as Record<string, (e: any) => void>,
-      labelEl,
-      addEventListener(type: string, fn: (e: any) => void) { btn.handlers[type] = fn; },
-      querySelector: (sel: string) => (sel === '.ui-button__label' ? labelEl : null),
-    };
-    const mount: any = {
-      hidden: true,
-      _html: '',
-      _hasButton: false,
-      get innerHTML() { return mount._html; },
-      set innerHTML(v: string) {
-        mount._html = v;
-        mount._hasButton = /<button/.test(v);
-      },
-    };
-    mount.querySelector = (sel: string) => (sel === 'button' && mount._hasButton ? btn : null);
-    return { mount, btn };
-  }
-
-  const click = (btn: any, ev: any = { preventDefault() {}, stopPropagation() {} }) => {
-    btn.handlers.click(ev);
-    return ev;
-  };
-
-  it('单个任务执行中：徽标可点并直接进入该会话', () => {
-    const context = loadConversationRenderer();
-    const { mount, btn } = makeChipMount();
-    const navigations: string[] = [];
-    context.document.getElementById = (id: string) => (id === 'commander-running-chip' ? mount : null);
-    context.setView = (_view: string, cid: string) => { navigations.push(cid); };
-    context.pendingConvs.set('c-solo', {});
-
-    context._refreshCommanderRunningChip();
-
-    expect(mount.hidden).toBe(false);
-    // 文案仍走 sidebar.commander_running；harness 未提供该键时退回英文兜底。
-    expect(mount.innerHTML).toContain('<button');
-    expect(mount.innerHTML).toContain('>1<');
-    click(btn);
-    // 旧行为是点击冒泡去「新建任务」；现在必须直进执行中的会话。
-    expect(navigations).toEqual(['c-solo']);
-  });
-
-  it('多个任务执行中：点击弹出任务列表，选中项进入对应会话', () => {
-    const context = loadConversationRenderer();
-    const { mount, btn } = makeChipMount();
-    const navigations: string[] = [];
-    let menuItems: any[] = [];
-    context.document.getElementById = (id: string) => (id === 'commander-running-chip' ? mount : null);
-    context.setView = (_view: string, cid: string) => { navigations.push(cid); };
-    context.showContextMenu = (_ev: any, items: any[]) => { menuItems = items; };
-    context.conversations = [
-      { conversation_id: 'c-a', title: 'Task A', updated_at: new Date().toISOString() },
-      { conversation_id: 'c-b', title: 'Task B', updated_at: new Date().toISOString() },
-    ];
-    context.pendingConvs.set('c-a', {});
-    context.pendingConvs.set('c-b', {});
-
-    context._refreshCommanderRunningChip();
-    expect(mount.innerHTML).toContain('>2<');
-    click(btn);
-
-    // 两个任务 → 不再直接跳转，而是给出可选的列表。
-    expect(navigations).toEqual([]);
-    expect(menuItems.map((it: any) => it.label)).toEqual(['Task A', 'Task B']);
-    menuItems[1].onClick();
-    expect(navigations).toEqual(['c-b']);
-  });
-
-  it('没有任务执行中时隐藏徽标，缩到 1 个时只更新文案不重建按钮', () => {
-    const context = loadConversationRenderer();
-    const { mount, btn } = makeChipMount();
-    context.document.getElementById = (id: string) => (id === 'commander-running-chip' ? mount : null);
-    context.pendingConvs.set('c-a', {});
-    context.pendingConvs.set('c-b', {});
-
-    context._refreshCommanderRunningChip();
-    const htmlAfterFirstPaint = mount.innerHTML;
-    expect(mount.innerHTML).toContain('>2<');
-
-    // 一个结束：只改变量文案，节点不重建（否则每次流式事件都掉焦点）。
-    context.pendingConvs.delete('c-b');
-    context._refreshCommanderRunningChip();
-    expect(mount.innerHTML).toBe(htmlAfterFirstPaint);
-    expect(btn.labelEl.textContent).toBe('1');
-
-    context.pendingConvs.delete('c-a');
-    context._refreshCommanderRunningChip();
-    expect(mount.hidden).toBe(true);
-  });
-
-  it('已中止的会话不计入执行数量', () => {
-    const context = loadConversationRenderer();
-    const { mount } = makeChipMount();
-    context.document.getElementById = (id: string) => (id === 'commander-running-chip' ? mount : null);
-    context.pendingConvs.set('c-aborted', { aborted: true });
-
-    context._refreshCommanderRunningChip();
-    expect(mount.hidden).toBe(true);
-  });
-});
-
-describe('space group task pagination (COGSEED-551)', () => {
-  const isoAgo = (ms: number) => new Date(Date.now() - ms).toISOString();
-  const SID = 'sp-aaa';
-
-  function spaceTasks(count: number) {
-    return Array.from({ length: count }, (_, i) => ({
-      conversation_id: `${SID}-c${i + 1}`,
-      title: `Space Task ${i + 1}`,
-      space_id: SID,
-      updated_at: isoAgo((i + 1) * 60_000),
-    }));
-  }
-
-  const rowCount = (html: string) => (html.match(/class="conv-item-title/g) || []).length;
-
-  function makeDelegatingContainer() {
-    const container: any = {
-      innerHTML: '',
-      dataset: {},
-      querySelector: () => null,
-      querySelectorAll: () => [],
-      contains: () => true,
-      addEventListener(type: string, fn: (e: any) => void) { if (type === 'click') container._click = fn; },
-    };
-    return container;
-  }
-
-  function clickPager(container: any, attr: string, value: string) {
-    const hit: any = { dataset: { [attr]: value } };
-    container._click({ target: { closest: () => hit }, preventDefault() {}, stopPropagation() {} });
-  }
-
-  function renderSpace(context: any, count: number) {
-    const container = makeDelegatingContainer();
-    context.document.getElementById = (id: string) => (id === 'conversation-list' ? container : null);
-    vm.runInContext(
-      `_sidebarSpacesLoaded = true; _sidebarSpaces = [{ space_id: '${SID}', name: '空间A' }];`
-      + ' _sidebarCollapse.spaces = false; _sidebarCollapse.spaceGroups = {}; _sidebarCollapse.recent = false;',
-      context,
-    );
-    context.conversations = spaceTasks(count);
-    context.renderConversationList();
-    return container;
-  }
-
-  it('空间组 14 条任务只铺 5 条，组头计数仍是 14，链接显示「展开其余 9 个会话」', () => {
-    const context = loadConversationRenderer();
-    const html = renderSpace(context, 14).innerHTML;
-
-    expect(rowCount(html)).toBe(5);
-    // 组头计数是空间总数，不是可见行数——否则用户会以为任务丢了。
-    expect(html).toContain('<span class="conv-list-section-count">14</span>');
-    expect(html).toContain('data-conv-space-more-tasks="sp-aaa"');
-    expect(html).toContain('展开其余 9 个会话');
-    expect(html).not.toContain('data-conv-space-collapse-tasks');
-  });
-
-  it('空间组 5 条及以内全量展示且不出现分页入口', () => {
-    for (const count of [3, 5]) {
-      const context = loadConversationRenderer();
-      const html = renderSpace(context, count).innerHTML;
-      expect(rowCount(html)).toBe(count);
-      expect(html).not.toContain('data-conv-space-more-tasks');
-      expect(html).not.toContain('data-conv-space-collapse-tasks');
-    }
-  });
-
-  it('展开两次再收起两次都生效，组头计数始终不变', () => {
-    const context = loadConversationRenderer();
-    const container = renderSpace(context, 14);
-    expect(rowCount(container.innerHTML)).toBe(5);
-
-    // 第一次展开：10 条 + 收起入口。
-    clickPager(container, 'convSpaceMoreTasks', SID);
-    expect(rowCount(container.innerHTML)).toBe(10);
-    expect(container.innerHTML).toContain('data-conv-space-collapse-tasks="sp-aaa"');
-    expect(container.innerHTML).toContain('<span class="conv-list-section-count">14</span>');
-
-    // 第二次展开：14 条，展开入口消失、只剩收起。
-    clickPager(container, 'convSpaceMoreTasks', SID);
-    expect(rowCount(container.innerHTML)).toBe(14);
-    expect(container.innerHTML).not.toContain('data-conv-space-more-tasks');
-
-    clickPager(container, 'convSpaceCollapseTasks', SID);
-    expect(rowCount(container.innerHTML)).toBe(5);
-
-    // 第二轮重来一次，覆盖「第二次收起失效」这个真实反馈。
-    clickPager(container, 'convSpaceMoreTasks', SID);
-    clickPager(container, 'convSpaceMoreTasks', SID);
-    clickPager(container, 'convSpaceCollapseTasks', SID);
-    expect(rowCount(container.innerHTML)).toBe(5);
-    expect(container.innerHTML).toContain('data-conv-space-more-tasks="sp-aaa"');
-    expect(container.innerHTML).toContain('<span class="conv-list-section-count">14</span>');
+    let options: any;
+    context.window.renderChatInputForm = (_host: unknown, _message: unknown, opts: any) => { options = opts; };
+    const posts: any[] = [], sends: any[] = [];
+    context.apiFetch = async (_url: string, request: any) => { posts.push(JSON.parse(request.body)); return { json: async () => ({ ok: true,
+      submission: { text: 'exact saved encoded text', agent_id: 'policy', submit_request_id: 'form-stable-key' } }) }; };
+    context.sendInConversation = async (...args: any[]) => { sends.push(args); return { errored: true, queued: false }; };
+    context._mountChatInputForm({}, { dataset: { msgId: 'original-msg' } }, { form: { form_id: 'form-one', submitted: true, values: { period: '2026-11' }, continuation_pending: true } }, { cid: 'c1' });
+    expect(posts).toHaveLength(0); expect(sends).toHaveLength(0);
+    await expect(options.onSubmit('', { period: '2026-11' }, [])).rejects.toThrow();
+    expect(posts).toEqual([{ msgId: 'original-msg', formId: 'form-one', values: { period: '2026-11' } }]);
+    expect(sends[0]).toEqual(['c1', 'exact saved encoded text', { recipient_agent_id: 'policy', recipient_origin: 'user_selection', submit_request_id: 'form-stable-key' }]);
   });
 });

@@ -198,8 +198,13 @@ html, body {
   border: 1px solid var(--ed-line);
   border-radius: 12px;
   padding: 16px;
+  /* 卡片在 iframe 内固定高度时，主体滚动、操作栏吸底，避免“看全部/换一批”被截断。 */
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100vh - 24px);
 }
-.ed-confirm-head { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; }
+.ed-confirm-head { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; flex: 0 0 auto; }
+.ed-confirm-body-main { min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
 .ed-confirm-head .ed-logo { width: 34px; height: 34px; font-size: 18px; }
 .ed-confirm-head h1 { margin: 0; font-size: 15px; font-weight: 650; }
 .ed-confirm-head p { margin: 1px 0 0; font-size: 12px; color: var(--ed-text-2); }
@@ -216,7 +221,14 @@ html, body {
   display: flex;
   justify-content: flex-end;
   gap: 8px;
-  margin-top: 14px;
+  flex: 0 0 auto;
+  position: sticky;
+  bottom: 0;
+  margin-top: 12px;
+  padding-top: 10px;
+  background: var(--ed-card);
+  border-top: 1px solid var(--ed-line);
+  z-index: 2;
 }
 .ed-confirm-actions .ed-btn { min-width: 88px; }
 

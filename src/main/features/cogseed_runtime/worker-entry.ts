@@ -1,6 +1,7 @@
+import { on } from 'node:events';
 import { format } from 'node:util';
 
-import { runRuntimeWorker } from './worker';
+import { runRuntimeWorker, type RuntimeWorkerTransport } from './worker';
 
 /**
  * The parent reads this process's stdout as a JSONL protocol stream. A stray
@@ -21,7 +22,40 @@ function divertConsoleToStderr(): void {
 
 divertConsoleToStderr();
 
-runRuntimeWorker().catch((err) => {
-  process.stderr.write(`[cogseed-runtime-worker] ${(err as Error).message || String(err)}\n`);
-  process.exitCode = 1;
-});
+function start(transport?: RuntimeWorkerTransport): void {
+  void runRuntimeWorker(undefined, transport).then(
+    () => {
+      // Electron keeps the Utility Process parent channel alive after the
+      // Runtime port closes. The dedicated worker has released its requests.
+      if (transport) process.exit(0);
+    },
+    (err) => {
+      process.stderr.write(`[cogseed-runtime-worker] ${(err as Error).message || String(err)}\n`);
+      if (transport) process.exit(1);
+      process.exitCode = 1;
+    },
+  );
+}
+
+const parent = process.parentPort;
+if (parent) {
+  parent.once('message', ({ data, ports }) => {
+    const port = ports[0];
+    if (data?.type !== 'connect-runtime' || ports.length !== 1 || !port) {
+      for (const unexpected of ports) unexpected.close();
+      process.stderr.write('[cogseed-runtime-worker] invalid Runtime port bootstrap\n');
+      process.exit(1);
+    }
+    const frames = on(port, 'message', { close: ['close'] });
+    port.start();
+    start({
+      messages: (async function* () {
+        for await (const [event] of frames) yield event.data;
+      })(),
+      postMessage: value => port.postMessage(value),
+      close: () => port.close(),
+    });
+  });
+} else {
+  start();
+}

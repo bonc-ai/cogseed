@@ -42,23 +42,8 @@ describe('composeAssetContextBlock', () => {
     expect(block.match(/<asset-context>/g)).toHaveLength(1);
   });
 
-  it('renders semantic rule candidates as a separate unconfirmed subsection', () => {
-    const block = composeAssetContextBlock({
-      rulePointers: '- 工作量统计口径 (recordId: workload-rule; module: workload-metrics-module)',
-      semanticRulePointers: '- 收口规则 (recordId: semantic-rule; module: semantic-module)',
-    });
-    expect(block.match(/<asset-context>/g)).toHaveLength(1);
-    expect(block).toContain('### Applicable stored rules (not read yet)');
-    expect(block).toContain('### Possibly relevant stored rules (semantic candidates, not confirmed)');
-    expect(block).toContain('NOT confirmed applicability');
-    expect(block).toContain('recordId: semantic-rule');
-    const rules = block.indexOf('### Applicable stored rules (not read yet)');
-    const semantic = block.indexOf('### Possibly relevant stored rules (semantic candidates, not confirmed)');
-    expect(semantic).toBeGreaterThan(rules);
-  });
-
   it('returns an empty string when every part is empty', () => {
     expect(composeAssetContextBlock({})).toBe('');
-    expect(composeAssetContextBlock({ pointers: '', rulePointers: '', semanticRulePointers: '', profile: '' })).toBe('');
+    expect(composeAssetContextBlock({ pointers: '', rulePointers: '', profile: '' })).toBe('');
   });
 });

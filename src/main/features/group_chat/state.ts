@@ -171,6 +171,8 @@ export interface StateFile {
    *  single source of truth for "who the user is talking to", mirrored to the
    *  renderer for free since `state_changed` carries the whole StateFile. */
   active_recipient?: string;
+  /** Latest first-persisted user routing choice; never an execution grant. */
+  latest_user_recipient_intent?: { messageId: string; targetId?: string };
   /** Lightweight suspended-orchestration state. This is deliberately NOT the
    *  old plan DAG: it records only the interactive hand-off that is currently
    *  blocking a larger commander-owned task, plus the instruction needed to
@@ -178,23 +180,6 @@ export interface StateFile {
    *  the next no-@ user message"; this answers "what commander task should be
    *  resumed when that interaction completes." */
   orchestration_ledger?: OrchestrationLedger;
-  /** Pending user-message dispatch blocked on a Recall projection preview.
-   *  The user message is persisted and the card is shown, but the Commander
-   *  turn is not enqueued until the projection is confirmed. Cleared on
-   *  confirm / reject / defer / a fresh user message. */
-  pending_projection_dispatch?: {
-    projectionId: string;
-    requirementId: string;
-    taskRunId: string;
-    userMessageId: string;
-    userMessageText: string;
-    status: 'waiting_confirmation' | 'forecasting' | 'world_model_failed' | 'ready_to_dispatch';
-    forecastId?: string;
-    errorCode?: string;
-    errorMessage?: string;
-    createdAt: string;
-    updatedAt: string;
-  };
   /** System-created sync-conflict resolution metadata. A commander turn may
    *  close only these records, and only by emitting a matching XML result. */
   sync_conflict_resolution?: {
@@ -731,35 +716,12 @@ export async function readState(
           && data.active_recipient !== COMMANDER_ID
           ? { active_recipient: data.active_recipient }
           : {}),
+        ...(data.latest_user_recipient_intent && safeId(data.latest_user_recipient_intent.messageId)
+          && (data.latest_user_recipient_intent.targetId === undefined
+            || safeId(data.latest_user_recipient_intent.targetId) && !RESERVED_IDS.has(data.latest_user_recipient_intent.targetId))
+          ? { latest_user_recipient_intent: { messageId: data.latest_user_recipient_intent.messageId,
+            ...(data.latest_user_recipient_intent.targetId ? { targetId: data.latest_user_recipient_intent.targetId } : {}) } } : {}),
         ...(orchestrationLedger ? { orchestration_ledger: orchestrationLedger } : {}),
-        ...(data.pending_projection_dispatch
-          && typeof data.pending_projection_dispatch?.projectionId === 'string'
-          && safeId(data.pending_projection_dispatch.projectionId)
-          && typeof data.pending_projection_dispatch?.requirementId === 'string'
-          && safeId(data.pending_projection_dispatch.requirementId)
-          && typeof data.pending_projection_dispatch?.taskRunId === 'string'
-          && safeId(data.pending_projection_dispatch.taskRunId)
-          && typeof data.pending_projection_dispatch?.userMessageId === 'string'
-          && safeId(data.pending_projection_dispatch.userMessageId)
-          && typeof data.pending_projection_dispatch?.userMessageText === 'string'
-          && data.pending_projection_dispatch.userMessageText
-          && ['waiting_confirmation', 'forecasting', 'world_model_failed', 'ready_to_dispatch'].includes(data.pending_projection_dispatch.status)
-          ? {
-              pending_projection_dispatch: {
-                projectionId: data.pending_projection_dispatch.projectionId,
-                requirementId: data.pending_projection_dispatch.requirementId,
-                taskRunId: data.pending_projection_dispatch.taskRunId,
-                userMessageId: data.pending_projection_dispatch.userMessageId,
-                userMessageText: data.pending_projection_dispatch.userMessageText,
-                status: data.pending_projection_dispatch.status,
-                ...(typeof data.pending_projection_dispatch.forecastId === 'string' && safeId(data.pending_projection_dispatch.forecastId) ? { forecastId: data.pending_projection_dispatch.forecastId } : {}),
-                ...(typeof data.pending_projection_dispatch.errorCode === 'string' ? { errorCode: data.pending_projection_dispatch.errorCode } : {}),
-                ...(typeof data.pending_projection_dispatch.errorMessage === 'string' ? { errorMessage: data.pending_projection_dispatch.errorMessage } : {}),
-                createdAt: typeof data.pending_projection_dispatch.createdAt === 'string' ? data.pending_projection_dispatch.createdAt : nowIso(),
-                updatedAt: typeof data.pending_projection_dispatch.updatedAt === 'string' ? data.pending_projection_dispatch.updatedAt : nowIso(),
-              },
-            }
-          : {}),
         ...(Array.isArray(data.sync_conflict_resolution?.conflicts)
           ? {
               sync_conflict_resolution: {
@@ -813,14 +775,15 @@ function _logSkippedRemovedWrite(
   });
 }
 
-async function writeStateRaw(uid: string, cid: string, s: StateFile): Promise<void> {
+async function writeStateRaw(uid: string, cid: string, s: StateFile, isCurrent?: () => boolean): Promise<void> {
+  if (isCurrent && !isCurrent()) throw new Error('routing authority changed');
   if (_conversationRemoved(uid, cid)) {
     _logSkippedRemovedWrite(uid, cid, 'state', 'state_write_conversation_removed');
     return;
   }
   ensureGroupDir(uid, cid);
   try {
-    await writeJson(conversationLayout(uid, cid).stateFile, s);
+    await writeJson(conversationLayout(uid, cid).stateFile, s, isCurrent);
   } catch (err) {
     // Deletion can purge the directory between the mkdir above and the atomic
     // tmp-file open. The destination is gone, so this is the owner leaving, not
@@ -967,6 +930,7 @@ export async function setStatus(uid: string, cid: string, status: GroupStatus): 
     const s = await readState(uid, cid);
     const current = s.status;
     s.status = status;
+    if (status === 'aborted') delete s.latest_user_recipient_intent;
     s.last_active_at = nowIso();
     if (status !== 'running') s.in_flight = [];
     await _writeStatusTransition(uid, cid, current, status, s);
@@ -990,6 +954,7 @@ export async function transitionStatus(
     const next = decide(cur);
     if (next === null || next === cur) return { changed: false, state: s };
     s.status = next;
+    if (next === 'aborted') delete s.latest_user_recipient_intent;
     s.last_active_at = nowIso();
     if (next !== 'running') s.in_flight = [];
     await _writeStatusTransition(uid, cid, cur, next, s);
@@ -1005,11 +970,65 @@ export async function setActiveRecipient(uid: string, cid: string, recipientId: 
   return _stateLock(uid, cid).runExclusive(async () => {
     const s = await readState(uid, cid);
     const next = _normalizeActiveRecipient(recipientId);
+    delete s.latest_user_recipient_intent;
     if (next) s.active_recipient = next;
     else delete s.active_recipient;
     s.last_active_at = nowIso();
     await writeStateRaw(uid, cid, s);
     return s;
+  });
+}
+
+/** Serialize the first user append with floor owners. A failed append writes no
+ * intent; a duplicate cannot promote an old choice. No execution is queued here. */
+export async function recordUserRecipientIntent<T>(
+  uid: string, cid: string, intent: NonNullable<StateFile['latest_user_recipient_intent']>,
+  append: () => Promise<T | null>, nextFloor?: string, isCurrent?: () => boolean,
+): Promise<{ duplicate: T | null; previousFloor?: string }> {
+  if (!safeId(intent.messageId) || intent.targetId !== undefined && (!safeId(intent.targetId) || RESERVED_IDS.has(intent.targetId))) {
+    throw new Error('invalid recipient intent');
+  }
+  return _stateLock(uid, cid).runExclusive(async () => {
+    if (isCurrent && !isCurrent()) throw new Error('routing authority changed');
+    const state = await readState(uid, cid);
+    const duplicate = await append();
+    if (duplicate) return { duplicate };
+    const previousFloor = state.active_recipient;
+    if (nextFloor !== undefined) {
+      const next = _normalizeActiveRecipient(nextFloor);
+      if (next) state.active_recipient = next;
+      else delete state.active_recipient;
+    }
+    state.latest_user_recipient_intent = { ...intent };
+    await writeStateRaw(uid, cid, state, isCurrent);
+    return { duplicate: null, previousFloor };
+  });
+}
+
+/** Routing-only CAS after exact durable Wake admission. Authorization is
+ * rechecked under the owner lock and by writeJson at its final rename. */
+export async function commitWakeRecipientIntent(
+  uid: string, cid: string, intent: { messageId: string; targetId: string }, isCurrent: () => boolean,
+): Promise<boolean> {
+  return _stateLock(uid, cid).runExclusive(async () => {
+    if (!isCurrent()) throw new Error('routing authority changed');
+    const state = await readState(uid, cid);
+    const matches = (value: StateFile) => value.status !== 'aborted'
+      && value.latest_user_recipient_intent?.messageId === intent.messageId
+      && value.latest_user_recipient_intent?.targetId === intent.targetId;
+    if (!matches(state)) return false;
+    const guarded = () => {
+      if (!isCurrent() || _conversationRemoved(uid, cid)) return false;
+      // Other owner writes (including deletion and handback) may cross processes.
+      try { return matches(JSON.parse(fs.readFileSync(conversationLayout(uid, cid).stateFile, 'utf8'))); }
+      catch { return false; }
+    };
+    if (state.active_recipient !== intent.targetId) {
+      state.active_recipient = intent.targetId;
+      state.last_active_at = nowIso();
+      await writeStateRaw(uid, cid, state, guarded);
+    } else if (!guarded()) throw new Error('routing authority changed');
+    return true; // A repeat can repair an interrupted notification, never execution.
   });
 }
 
@@ -1051,6 +1070,7 @@ export async function commitHandoffState(
         ...(nextLedger ? { ledger_id: nextLedger.id } : {}),
       },
     };
+    delete state.latest_user_recipient_intent;
     if (nextRecipient) state.active_recipient = nextRecipient;
     else delete state.active_recipient;
     if (nextLedger) state.orchestration_ledger = nextLedger;
@@ -1097,6 +1117,7 @@ export async function rollbackHandoffState(
       state.orchestration_ledger?.id === token.committed.ledger_id
     );
     if (floorMatches) {
+      delete state.latest_user_recipient_intent;
       if (token.prior.active_recipient) {
         state.active_recipient = token.prior.active_recipient;
       } else {
@@ -1163,6 +1184,7 @@ export async function resetConversationRoutingState(uid: string, cid: string): P
     s.status = 'idle';
     s.in_flight = [];
     delete s.active_recipient;
+    delete s.latest_user_recipient_intent;
     delete s.orchestration_ledger;
     s.last_active_at = nowIso();
     await _writeStatusTransition(uid, cid, previousStatus, 'idle', s);
@@ -1179,6 +1201,7 @@ export async function abortConversationRoutingState(uid: string, cid: string): P
     s.status = 'aborted';
     s.in_flight = [];
     delete s.active_recipient;
+    delete s.latest_user_recipient_intent;
     delete s.orchestration_ledger;
     s.last_active_at = nowIso();
     await _writeStatusTransition(uid, cid, previousStatus, 'aborted', s);
@@ -1353,7 +1376,7 @@ export async function replaceWorkspaceDir(
  *  doesn't accidentally inherit a stale `true`. */
 export async function setCodingProjectDir(
   uid: string, cid: string, dir: string,
-  opts: { explicit: boolean },
+  opts: { explicit: boolean; isCurrent?: () => boolean },
 ): Promise<StateFile> {
   return _stateLock(uid, cid).runExclusive(async () => {
     const s = await readState(uid, cid);
@@ -1367,31 +1390,7 @@ export async function setCodingProjectDir(
       delete s.coding_project_dir_explicit;
     }
     s.last_active_at = nowIso();
-    await writeStateRaw(uid, cid, s);
-    return s;
-  });
-}
-
-export async function setPendingProjectionDispatch(
-  uid: string,
-  cid: string,
-  pending: NonNullable<StateFile['pending_projection_dispatch']>,
-): Promise<StateFile> {
-  return _stateLock(uid, cid).runExclusive(async () => {
-    const s = await readState(uid, cid);
-    s.pending_projection_dispatch = pending;
-    await writeStateRaw(uid, cid, s);
-    return s;
-  });
-}
-
-export async function clearPendingProjectionDispatch(uid: string, cid: string): Promise<StateFile> {
-  return _stateLock(uid, cid).runExclusive(async () => {
-    const s = await readState(uid, cid);
-    if (s.pending_projection_dispatch) {
-      delete s.pending_projection_dispatch;
-      await writeStateRaw(uid, cid, s);
-    }
+    await writeStateRaw(uid, cid, s, opts.isCurrent);
     return s;
   });
 }

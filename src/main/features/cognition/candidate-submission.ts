@@ -15,6 +15,8 @@ export interface CandidateAdmission {
 export interface SubmitCognitionCandidateOptions {
   /** Cancellation is checked again by the candidate storage owner. */
   signal?: AbortSignal;
+  /** Original operation invalidation fence, never an authorization grant. */
+  isCurrent?: () => boolean;
   /** Legacy caller hints, retained for source compatibility only; never admission authority. */
   kstarAdmission?: Omit<KstarAdmissionContext, 'entry'>;
   /** 调用方已在交互中拿到用户确认（例如创建卡片的单次授权）。
@@ -50,6 +52,7 @@ export async function submitCognitionCandidate(
   options: SubmitCognitionCandidateOptions = {},
 ): Promise<RecallCandidateRecord> {
   options.signal?.throwIfAborted();
+  if (options.isCurrent?.() === false) throw new Error('candidate source operation changed');
   assertProductionCandidateTarget(userId, input.proposalTarget);
   let candidateInput = input;
   if (isKstarCognitionSource(input)) {
@@ -78,5 +81,5 @@ export async function submitCognitionCandidate(
   return saveRecallCandidate(userId, {
     ...candidateInput,
     crystallizationGate: { level: gate.level, reason: gate.reason, domain: admission.domain, decidedAt: new Date().toISOString() },
-  }, { signal: options.signal });
+  }, { signal: options.signal, isCurrent: options.isCurrent });
 }

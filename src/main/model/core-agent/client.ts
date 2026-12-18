@@ -32,9 +32,9 @@ const log = createLogger('model');
 import { genConversationId } from '../../storage';
 import type { ChatOptions, ChatResolvedRuntime, ChatResult, StreamEvent } from '../client';
 
-import { buildRunner, type ToolDefSnapshot } from './runner';
+import type { ToolDefSnapshot } from './runner';
 import { mapCoreAgentEvents } from './event-mapper';
-import { getSession as _getCachedSession } from './session-store';
+import { getSession as _getCachedSession, captureSessionAccountGuard } from './session-store';
 import { app } from 'electron';
 import * as fs from 'node:fs';
 import * as paths from '../../paths';
@@ -1100,7 +1100,63 @@ export function modelTurnContextForLog(input: {
  * Stream chat using core-agent. Yields the same events as the openclaw
  * client so existing consumers don't care which backend is live.
  */
+/** Bind raw end events to actual SDK execute contexts, never to model text or
+ * event ids alone. This stays generic; features own all business validation. */
+export function createPostPolicyObserver(
+  sessionId: string,
+  callback: NonNullable<ChatOptions['onCanonicalToolResult']>,
+  policy?: import('./completion-policy').CompletionPolicyBoundary,
+) {
+  const calls = new Map<string, import('../client').CanonicalToolResultReceipt['invocation']>();
+  const key = (id: string, name: string) => JSON.stringify([id, name]);
+  return {
+    wrapTools(tools: readonly AgentTool[]): AgentTool[] {
+      return tools.map(tool => ({ ...tool, async execute(input, ctx) {
+        const invocation = ctx.invocation;
+        if (invocation?.sessionId === sessionId && invocation.toolName === tool.name
+          && invocation.toolUseId && Number.isSafeInteger(invocation.turnId) && invocation.turnId! > 0) {
+          const k = key(invocation.toolUseId, invocation.toolName);
+          if (calls.has(k)) throw new Error('ambiguous live tool invocation');
+          calls.set(k, Object.freeze({ ...invocation }) as Required<typeof invocation>);
+        }
+        return tool.execute(input, ctx);
+      } }));
+    },
+    async *events(events: AsyncIterable<import('#core-agent').AgentRunEvent>) {
+      for await (const event of events) {
+        const policyReceipt = policy ? await policy.observe(event) : undefined;
+        if (policyReceipt) { await callback(policyReceipt); yield event; continue; }
+        if (event.type === 'tool_end') {
+          const k = key(event.id, event.name);
+          const invocation = calls.get(k);
+          if (invocation) {
+            calls.delete(k);
+            await callback({ invocation, result: structuredClone({ content: event.result,
+              ...(event.isError !== undefined ? { isError: event.isError } : {}),
+              ...(event.execution !== undefined ? { execution: event.execution } : {}),
+            }) });
+          }
+        }
+        yield event;
+      }
+    },
+  };
+}
+
 export async function* streamChatWithModel(opts: ChatOptions): AsyncGenerator<StreamEvent, void, unknown> {
+  // Snapshot before the first await; callers cannot change the strict batch
+  // or callback while waiting on the session lock.
+  opts = { ...opts, ...(opts.completionPolicy ? { completionPolicy: { ...opts.completionPolicy } } : {}), ...(opts.retainedToolResults !== undefined
+    ? { retainedToolResults: structuredClone(opts.retainedToolResults) } : {}) };
+  const strictAccountGuard = opts.retainedToolResults !== undefined ? captureSessionAccountGuard(opts.userId) : undefined;
+  // Abort can finish the outer consumer while policy durability is still
+  // pending. Protect its cached cluster before any callback can settle/fail.
+  let preserveUncommittedSession = opts.retainedToolResults !== undefined || opts.completionPolicy !== undefined;
+  let canonicalObserver = opts.onCanonicalToolResult
+    ? createPostPolicyObserver(opts.sessionId || '', async receipt => {
+      try { await opts.onCanonicalToolResult!(receipt); }
+      catch (error) { preserveUncommittedSession = true; throw error; }
+    }) : undefined;
   const runStartedAt = Date.now();
   const liveRunTimings = createLiveRunTimings(runStartedAt);
   const {
@@ -1150,6 +1206,8 @@ export async function* streamChatWithModel(opts: ChatOptions): AsyncGenerator<St
     executionLifecycle,
     onSkillAdvertised,
     onSkillInvoked,
+    onBeforeToolExecute,
+    onCognitionToolObservation,
     cacheRetention,
     thinkingLevel,
     supportedReasoningLevels,
@@ -1296,6 +1354,8 @@ export async function* streamChatWithModel(opts: ChatOptions): AsyncGenerator<St
   // next text delta arrives. `idleHitWindow` records which window actually fired
   // for the surfaced error text.
   let toolDepth = 0;
+  const openToolIds=new Set<string>();
+  const leasedToolProgress=new Map<string,unknown>();
   const assemblingToolCallIds = new Set<string>();
   let modelTextStreamActive = false;
   let idleHitWindow = idleTimeout;
@@ -1316,7 +1376,13 @@ export async function* streamChatWithModel(opts: ChatOptions): AsyncGenerator<St
     if (idleTimer) clearTimeout(idleTimer);
     const assemblingToolCall = assemblingToolCallIds.size > 0;
     const inToolPhase = toolDepth > 0 || assemblingToolCall;
-    const window = !inToolPhase && modelTextStreamActive ? streamIdleTimeout : idleTimeout;
+    let window = !inToolPhase && modelTextStreamActive ? streamIdleTimeout : idleTimeout;
+    if(toolDepth>0&&openToolIds.size&&opts.toolProgressLease) {
+      const deadlines=[...openToolIds].map(id=>opts.toolProgressLease!(id,leasedToolProgress.get(id)));
+      const now=Date.now();
+      if(deadlines.every(d=>typeof d==='number'&&Number.isFinite(d)&&d>now&&d-now<=60*60*1000))
+        window=Math.max(window,(Math.min(...deadlines as number[])-now)/1000);
+    }
     const phase: NonNullable<StreamEvent['failurePhase']> = toolDepth > 0
       ? 'tool'
       : (assemblingToolCall ? 'tool_input' : (modelTextStreamActive ? 'model_text' : 'provider_wait'));
@@ -1423,8 +1489,18 @@ export async function* streamChatWithModel(opts: ChatOptions): AsyncGenerator<St
         receptionHistory = [];
       }
     }
+    // The tool graph reaches IPC and P3394, both of which own Runtime entrypoints.
+    // Load it only for a model turn, before revalidating the account and receipts.
+    const { buildRunner } = await import('./runner');
+    strictAccountGuard?.();
+    await opts.validateRetainedToolResults?.();
+    strictAccountGuard?.();
     const built = await buildRunner({
+      ...(opts.beforeModelDispatch ? { beforeModelDispatch: opts.beforeModelDispatch } : {}),
+      ...(opts.completionPolicy ? { completionPolicy: opts.completionPolicy } : {}),
       sessionId,
+      ...(opts.retainedToolResults !== undefined ? { retainedToolResults: opts.retainedToolResults } : {}),
+      ...(opts.authorizeInitialLoad ? { authorizeInitialLoad: opts.authorizeInitialLoad } : {}),
       systemPrompt,
       userId,
       ...(modelOverride ? { modelOverride } : {}),
@@ -1445,6 +1521,7 @@ export async function* streamChatWithModel(opts: ChatOptions): AsyncGenerator<St
       ...(receptionScope ? { receptionHistory } : {}),
       providerFirstEventTimeoutMs: Math.max(1, streamIdleTimeout * 1000),
       ...(cid ? { cid } : {}),
+      ...(opts.rootCognition ? { rootCognition: opts.rootCognition } : {}),
       ...(opts.permissionMode ? { permissionMode: opts.permissionMode } : {}),
       ...(opts.beforeWriteApproval ? { beforeWriteApproval: opts.beforeWriteApproval } : {}),
       ...(opts.beforeShellApproval ? { beforeShellApproval: opts.beforeShellApproval } : {}),
@@ -1463,7 +1540,7 @@ export async function* streamChatWithModel(opts: ChatOptions): AsyncGenerator<St
       ...(skillList !== undefined ? { skillList } : {}),
       ...(forceOpenSkillRefs && forceOpenSkillRefs.length ? { forceOpenSkillRefs } : {}),
       ...(projectAllowedSkillIds !== undefined ? { projectAllowedSkillIds } : {}),
-      ...(extraTools && extraTools.length ? { extraTools } : {}),
+      ...(extraTools && extraTools.length ? { extraTools: canonicalObserver ? canonicalObserver.wrapTools(extraTools) : extraTools } : {}),
       ...(extraRoots && extraRoots.length ? { extraRoots } : {}),
       ...(readOnlyExtraRoots && readOnlyExtraRoots.length ? { readOnlyExtraRoots } : {}),
       ...(fileReadOnlyExtraRoots && fileReadOnlyExtraRoots.length ? { fileReadOnlyExtraRoots } : {}),
@@ -1482,6 +1559,8 @@ export async function* streamChatWithModel(opts: ChatOptions): AsyncGenerator<St
       } : {}),
       ...(onSkillAdvertised ? { onSkillAdvertised } : {}),
       ...(onSkillInvoked ? { onSkillInvoked } : {}),
+      ...(onBeforeToolExecute ? { onBeforeToolExecute } : {}),
+      ...(onCognitionToolObservation ? { onCognitionToolObservation } : {}),
       onNativeSearchInjected: (info) => {
         recorder.record({
           type: 'progress',
@@ -1624,6 +1703,18 @@ export async function* streamChatWithModel(opts: ChatOptions): AsyncGenerator<St
       })
       : undefined);
     transitionLiveRunTimings(liveRunTimings, 'provider');
+    strictAccountGuard?.();
+    await opts.validateRetainedToolResults?.();
+    strictAccountGuard?.();
+    if (opts.requiredActiveTurnId !== undefined) {
+      const session = await _getCachedSession(sessionId);
+      if (session.getSerializedContextState()?.activeTurn?.id !== opts.requiredActiveTurnId) {
+        throw new Error('original SDK active turn unavailable');
+      }
+    }
+    // A policy stream owns exact canonical completion, including after abort;
+    // default orphan repair must never race its unresolved durable callbacks.
+    preserveUncommittedSession = opts.completionPolicy !== undefined;
     // R-09 mitigation (host side): run the session's tool-protocol repair
     // *before* the provider sees the session, not only in the post-turn finally.
     // A chain left broken by a previous turn (orphan tool_use, unmatched
@@ -1669,7 +1760,7 @@ export async function* streamChatWithModel(opts: ChatOptions): AsyncGenerator<St
       ...(drainSteer ? { drainSteer } : {}),
     });
 
-    // Wrap raw events to capture the AgentRunResult for post-run reflection.
+    // Wrap raw events to capture the AgentRunResult for termination reporting and telemetry.
     async function* captureResult(events: AsyncIterable<import('#core-agent').AgentRunEvent>) {
       for await (const ev of events) {
         const liveNow = Date.now();
@@ -1753,7 +1844,11 @@ export async function* streamChatWithModel(opts: ChatOptions): AsyncGenerator<St
           modelTextStreamActive = false;
           assemblingToolCallIds.clear();
           toolDepth += 1;
+          if(ev.id)openToolIds.add(ev.id);
+        } else if(ev.type==='tool_progress') {
+          if(ev.id&&openToolIds.has(ev.id)&&opts.toolProgressLease?.(ev.id,ev.data))leasedToolProgress.set(ev.id,ev.data);
         } else if (ev.type === 'tool_end') {
+          openToolIds.delete(ev.id);leasedToolProgress.delete(ev.id);
           modelTextStreamActive = false;
           assemblingToolCallIds.delete(ev.id || 'stream_tool');
           toolDepth = Math.max(0, toolDepth - 1);
@@ -1779,7 +1874,14 @@ export async function* streamChatWithModel(opts: ChatOptions): AsyncGenerator<St
     // pre-header stall) or between events mid-stream. The provider line below
     // makes that answer retrievable from the log alone.
     let firstStreamEventAt: number | null = null;
-    const mappedEvents = mapCoreAgentEvents(captureResult(rawEvents), { userId, skillDisplayNameById, agentDisplayNameById });
+    if (built.completionPolicy) canonicalObserver = createPostPolicyObserver(sessionId, async receipt => {
+      try { await opts.onCanonicalToolResult?.(receipt); }
+      catch (error) { preserveUncommittedSession = true; throw error; }
+    }, { async observe(event) {
+      try { return await built.completionPolicy!.observe(event); }
+      catch (error) { preserveUncommittedSession = true; throw error; }
+    } });
+    const mappedEvents = mapCoreAgentEvents(captureResult(canonicalObserver ? canonicalObserver.events(rawEvents) : rawEvents), { userId, skillDisplayNameById, agentDisplayNameById });
     for await (const ev of stopStreamOnAbort(mappedEvents, controller.signal, turnTag)) {
       // The raw-event wrapper owns phase tracking. Reset here too because
       // mapped UI events can be synthesized from accumulated raw state.
@@ -1847,11 +1949,6 @@ export async function* streamChatWithModel(opts: ChatOptions): AsyncGenerator<St
       has_error: !!errText,
       diagnostics: summarizeModelRunForLog(diagnostics),
     });
-
-    // Metacognitive reflection is no longer triggered per-turn — it now
-    // runs from the background orchestrator on a 12h cycle. See
-    // `features/reflection-orchestrator.ts`. Keeping `agentRunResult`
-    // captured above for the recorder/archive payload.
 
     if (externalAbort || directSessionAbort) {
       // mapCoreAgentEvents may have already yielded 'error: empty response'
@@ -1935,7 +2032,7 @@ export async function* streamChatWithModel(opts: ChatOptions): AsyncGenerator<St
     // persistent turn is safe. Reception and ephemeral runs have no cached local
     // session to heal: its in-memory transcript is discarded with the turn, so
     // the local session file is left untouched.
-    if (!receptionScope && !ephemeralSession) {
+    if (!receptionScope && !ephemeralSession && !preserveUncommittedSession) {
       try {
         const cached = await _getCachedSession(sessionId);
         if (cached && typeof (cached as { healAndPersist?: () => boolean }).healAndPersist === 'function') {

@@ -17,6 +17,7 @@ import type { TouchpointActionKind } from '../touchpoints/types';
 import * as registry from './registry';
 import * as bindings from './bindings';
 import * as ledger from './ledger';
+import { cancelForInstance } from './proactive-confirm';
 import { evaluateInboundPolicy, stripBotMention } from './policy';
 import { registerChannelBridgeNode, unregisterChannelBridgeNode } from './channel-bridge';
 import { channelPeerAlias, ensureChannelPeer } from '../p3394_bridge/channel-peer-map';
@@ -313,7 +314,6 @@ export async function sendProactive(
   const recipientId = typeof input.recipientId === 'string' ? input.recipientId.trim() : '';
   if (!recipientId || recipientId.length > 512) throw new Error('proactive recipient required');
   const key = ledger.deliveryKey(input.instanceId, sourceKey);
-  if (input.beforeDispatch) runtime.setDeliveryPreflight(key, input.beforeDispatch);
   const begun = await ledger.beginDelivery(uid, {
     key,
     instanceId: input.instanceId,
@@ -327,6 +327,7 @@ export async function sendProactive(
     idempotencyKey: `proactive-${ledger.textHash(sourceKey).slice(0, 24)}`,
   });
   if (!begun.duplicate) {
+    if (input.beforeDispatch) runtime.setDeliveryPreflight(key, input.beforeDispatch, input.signal);
     if (!isCurrentRuntime(uid, runtime) || runtime.controller.signal.aborted) {
       await ledger.finishDelivery(uid, key, {
         status: 'cancelled',
@@ -367,6 +368,7 @@ export async function sendProactiveFile(
     sourceKey: string;
     signal?: AbortSignal | null;
     beforeDispatch?: () => Promise<void>;
+    verifyConsent?: () => Promise<void>;
   },
 ): Promise<{ entry: DeliveryLedgerEntry }> {
   assertUserId(uid);
@@ -387,20 +389,34 @@ export async function sendProactiveFile(
   if (!recipientId || recipientId.length > 512) throw new Error('proactive recipient required');
   const text = `[文件] ${fileName}`;
   const key = ledger.deliveryKey(input.instanceId, sourceKey);
-  if (input.beforeDispatch) runtime.setDeliveryPreflight(key, input.beforeDispatch);
   const begun = await ledger.beginDelivery(uid, {
     key,
     instanceId: input.instanceId,
     recipientId,
     recipientIdType: 'open_id',
     sourceMessageId: sourceKey,
-    ...(input.beforeDispatch ? { requiresOperationPreflight: true } : {}),
+    requiresOperationPreflight: true,
     textHash: ledger.textHash(text),
     text,
     file: { path: filePath, name: fileName },
     idempotencyKey: `proactive-${ledger.textHash(sourceKey).slice(0, 24)}`,
   });
   if (!begun.duplicate) {
+    const verifyTarget = async () => {
+      const current = await registry.getInstance(uid, input.instanceId);
+      if (!isCurrentRuntime(uid, runtime) || !current?.enabled || current.ownerExternalUserId !== recipientId
+        || liveStatuses.get(uid)?.get(input.instanceId)?.kind !== 'connected') {
+        throw Object.assign(new Error('messaging file target changed'), { code: 'E_MESSAGING_CONSENT_EXPIRED' });
+      }
+    };
+    runtime.setDeliveryPreflight(key, async () => {
+      await input.beforeDispatch?.();
+      await verifyTarget();
+    }, input.signal, async () => {
+      // Recheck consent without repeating the host operation hook.
+      await input.verifyConsent?.();
+      await verifyTarget();
+    });
     if (!isCurrentRuntime(uid, runtime) || runtime.controller.signal.aborted) {
       await ledger.finishDelivery(uid, key, {
         status: 'cancelled',
@@ -429,8 +445,10 @@ export async function sendProactiveFile(
 const CHAT_LOCKS_MAX = 1000;
 const chatLocks = new Map<string, Mutex>();
 
-/** Per-user burst mergers; synthetic envelopes bypass them entirely. */
-const burstMergers = new Map<string, BurstMerger<{ envelope: InboundEnvelope; resolve: (result: MessagingInboundResult) => void }>>();
+// The instance id survives a rebind. The RuntimeInstance does not: old and
+// new envelopes can never share a batch, even across an A → B → A change.
+type QueuedInbound = { envelope: InboundEnvelope; resolve: (result: MessagingInboundResult) => void };
+const burstMergers = new WeakMap<RuntimeInstance, BurstMerger<QueuedInbound>>();
 
 function chatLockKey(uid: string, instanceId: string, externalChatId: string): string {
   return `${uid}:${instanceId}:${externalChatId}`;
@@ -466,13 +484,15 @@ function getChatLock(uid: string, instanceId: string, externalChatId: string): M
   return lock;
 }
 
-async function handleInbound(uid: string, envelope: InboundEnvelope): Promise<MessagingInboundResult> {
+async function handleInbound(uid: string, envelope: InboundEnvelope, origin?: RuntimeInstance): Promise<MessagingInboundResult> {
   assertUserId(uid);
   const loaded = await registry.getInstanceWithSecret(uid, envelope.instanceId);
   if (!loaded || loaded.instance.platform !== envelope.platform) {
     return { accepted: false, duplicate: false, reason: 'instance_not_found' };
   }
   const instance = loaded.instance;
+  const stale = () => origin && (!isCurrentRuntime(uid, origin) || !sameWorkspace(origin.instance.workspace, instance.workspace));
+  if (stale()) return { accepted: false, duplicate: false, reason: 'instance_changed' };
   if (!instance.enabled) return { accepted: false, duplicate: false, reason: 'instance_disabled' };
   const key = ledger.inboundKey(instance.id, envelope.externalMessageId);
   // Idempotency reservation happens outside the per-chat lock: the ledger is
@@ -490,7 +510,13 @@ async function handleInbound(uid: string, envelope: InboundEnvelope): Promise<Me
   }
   try {
     const lock = getChatLock(uid, instance.id, envelope.externalChatId);
-    return await lock.runExclusive(() => handleInboundLocked(uid, envelope, instance, key, stagedImages));
+    return await lock.runExclusive(async () => {
+      if (stale()) {
+        await ledger.completeInbound(uid, key, { status: 'rejected', reason: 'instance_changed' });
+        return { accepted: false, duplicate: false, reason: 'instance_changed' };
+      }
+      return handleInboundLocked(uid, envelope, instance, key, stagedImages, origin);
+    });
   } finally {
     // 拒绝/异常路径（导入未发生）也要清 tmp——导入段自身逐文件清理，
     // 这里兜底未触达的残留。
@@ -500,13 +526,13 @@ async function handleInbound(uid: string, envelope: InboundEnvelope): Promise<Me
   }
 }
 
-function mergerFor(uid: string): BurstMerger<{ envelope: InboundEnvelope; resolve: (result: MessagingInboundResult) => void }> {
-  let merger = burstMergers.get(uid);
+function mergerFor(uid: string, origin: RuntimeInstance): BurstMerger<QueuedInbound> {
+  let merger = burstMergers.get(origin);
   if (!merger) {
     merger = createBurstMerger(FEISHU_BURST_DEFAULTS, (batch) => {
-      void flushBurstBatch(uid, batch);
+      void flushBurstBatch(uid, origin, batch);
     });
-    burstMergers.set(uid, merger);
+    burstMergers.set(origin, merger);
   }
   return merger;
 }
@@ -516,7 +542,11 @@ function mergerFor(uid: string): BurstMerger<{ envelope: InboundEnvelope; resolv
  * carrying the first message id. Every enqueued promise settles: the first
  * caller resolves with the merged dispatch result, trailing callers resolve
  * as merged duplicates (or all fail when the dispatch errors). */
-async function flushBurstBatch(uid: string, batch: BurstBatch<{ envelope: InboundEnvelope; resolve: (result: MessagingInboundResult) => void }>): Promise<void> {
+async function flushBurstBatch(uid: string, origin: RuntimeInstance, batch: BurstBatch<QueuedInbound>): Promise<void> {
+  if (!isCurrentRuntime(uid, origin)) {
+    for (const item of batch.payloads) item.resolve({ accepted: false, duplicate: false, reason: 'instance_changed' });
+    return;
+  }
   const first = batch.payloads[0].envelope;
   const firstResolve = batch.payloads[0].resolve;
   // Keys this batch marked as consumed. 'duplicate' is a terminal mark; if
@@ -557,7 +587,7 @@ async function flushBurstBatch(uid: string, batch: BurstBatch<{ envelope: Inboun
       ...(lastTokenRef !== undefined ? { contextTokenRef: lastTokenRef } : {}),
       ...(batchImageKeys ? { imageKeys: batchImageKeys } : {}),
     };
-    const result = await handleInbound(uid, envelope);
+    const result = await handleInbound(uid, envelope, origin);
     firstResolve(result);
     for (const item of batch.payloads.slice(1)) {
       item.resolve({ accepted: false, duplicate: true, reason: 'merged' });
@@ -596,10 +626,15 @@ export async function enqueueInbound(uid: string, envelope: InboundEnvelope): Pr
   if (!envelope.instanceId || !envelope.externalMessageId || !envelope.externalChatId || !envelope.externalUserId || !envelope.text) {
     throw new Error('inbound envelope missing required fields');
   }
-  if (envelope.synthetic) return handleInbound(uid, envelope);
+  const origin = runtimes.get(uid)?.get(envelope.instanceId);
+  if (!origin || !isCurrentRuntime(uid, origin)) return { accepted: false, duplicate: false, reason: 'instance_not_found' };
+  // Never merge commands into another message or allow a second sender
+  // to inherit the first sender's policy decision in a group.
+  const text = stripBotMention(envelope.text, envelope.botMentionTokens);
+  if (envelope.synthetic || matchInboundCommand(text) || isNewSessionCommand(text)) return handleInbound(uid, envelope, origin);
   return new Promise<MessagingInboundResult>((resolve) => {
-    const merger = mergerFor(uid);
-    merger.push(`${envelope.instanceId}\u0000${envelope.externalChatId}`, {
+    const merger = mergerFor(uid, origin);
+    merger.push(JSON.stringify([envelope.instanceId, envelope.externalChatId, envelope.externalUserId, envelope.mentionPresent]), {
       id: envelope.externalMessageId,
       text: envelope.text,
       payload: { envelope, resolve },
@@ -731,6 +766,7 @@ async function handleInboundLocked(
   instance: MessagingInstance,
   key: string,
   stagedImages: InboundImageStaged[],
+  origin?: RuntimeInstance,
 ): Promise<MessagingInboundResult> {
   log.info('messaging inbound envelope received', {
     instanceId: envelope.instanceId,
@@ -765,7 +801,7 @@ async function handleInboundLocked(
     await completeLedger({ status: 'rejected', reason: decision.reason || 'policy_rejected' });
     return { accepted: false, duplicate: false, reason: decision.reason };
   }
-  const text = stripBotMention(envelope.text).slice(0, 12_000);
+  const text = stripBotMention(envelope.text, envelope.botMentionTokens).slice(0, 12_000);
   if (!text) {
     await completeLedger({ status: 'rejected', reason: 'empty_message' });
     return { accepted: false, duplicate: false, reason: 'empty_message' };
@@ -844,9 +880,7 @@ async function handleInboundLocked(
     }
     return { accepted: false, duplicate: false, reason: 'binding_unbound' };
   }
-  // Personal-context slash commands（/权限 /遗忘）：consumed by registered
-  // handlers; the reply goes through the same ledger-backed delivery as the
-  // session-reset confirmation and never consumes an agent turn.
+  // Reserved commands and registered handlers reply through the delivery ledger.
   const inboundCommand = matchInboundCommand(text);
   if (inboundCommand) {
     const outcome = await dispatchInboundCommand({ uid, instance, envelope, command: inboundCommand });
@@ -909,6 +943,12 @@ async function handleInboundLocked(
     // G-17 附件导入（PR209 M4 复核返工）：锁内、策略/解绑检查之后、且
     // binding.cid 为轮换后最新值——导入目标会话与派发会话恒一致。
     const attachmentNames = await importInboundImagesFromTmp(uid, binding.cid, stagedImages);
+    const current = await registry.getInstance(uid, instance.id);
+    if ((origin && !isCurrentRuntime(uid, origin)) || !current?.enabled || !sameWorkspace(instance.workspace, current.workspace)
+      || (runtime && !isCurrentRuntime(uid, runtime))) {
+      await completeLedger({ status: 'rejected', reason: 'instance_changed' });
+      return { accepted: false, duplicate: false, reason: 'instance_changed' };
+    }
     const result = await groupChat.send({
       userId: uid,
       cid: binding.cid,
@@ -1137,6 +1177,7 @@ async function startRuntime(uid: string, instanceId: string): Promise<void> {
     clearLiveStatus(uid, instanceId);
     return;
   }
+  await assertWorkspaceAvailable(uid, loaded.instance.workspace);
   // An enabled bot without an owner re-opens its binding window on startup,
   // so a legacy configuration can claim its owner by sending the first
   // direct message without touching the settings UI.
@@ -1189,6 +1230,7 @@ async function startRuntime(uid: string, instanceId: string): Promise<void> {
       await runtime.statusWrite;
       if (runtimes.get(uid)?.get(instanceId) === runtime) {
         runtimes.get(uid)?.delete(instanceId);
+        burstMergers.get(runtime)?.flush();
         if (!runtimes.get(uid)?.size) runtimes.delete(uid);
         clearLiveStatus(uid, instanceId);
       }
@@ -1197,7 +1239,9 @@ async function startRuntime(uid: string, instanceId: string): Promise<void> {
   try {
     const existingBindings = await bindings.listBindings(uid);
     for (const binding of existingBindings) {
-      if (binding.instanceId === instanceId) await runtime.attachBindingListener(binding);
+      if (binding.instanceId === instanceId && await bindings.matchesWorkspace(uid, binding, loaded.instance.workspace.spaceId)) {
+        await runtime.attachBindingListener(binding);
+      }
     }
     // Resume deliveries that were interrupted by a previous process restart.
     await runtime.recoverDeliveries();
@@ -1218,6 +1262,8 @@ async function startRuntime(uid: string, instanceId: string): Promise<void> {
 }
 
 async function stopRuntime(uid: string, instanceId: string): Promise<void> {
+  cancelForInstance(uid, instanceId);
+  ownerBindingWindows.delete(ownerBindingKey(uid, instanceId));
   const map = runtimes.get(uid);
   const runtime = map?.get(instanceId);
   if (!runtime) {
@@ -1225,6 +1271,9 @@ async function stopRuntime(uid: string, instanceId: string): Promise<void> {
     return;
   }
   runtime.active = false;
+  // Settle all adapter waiters before stop() can wait for them. A raw
+  // dispose() would clear timers while leaving every promise unresolved.
+  burstMergers.get(runtime)?.flush();
   map?.delete(instanceId);
   if (!map?.size) runtimes.delete(uid);
   unregisterChannelBridgeNode(instanceId);
@@ -1272,7 +1321,7 @@ function sameWorkspace(left: WorkspaceScope, right: WorkspaceScope): boolean {
 }
 
 async function assertWorkspaceAvailable(uid: string, workspace: WorkspaceScope | undefined): Promise<void> {
-  if (!workspace || workspace.type === 'default') return;
+  if (!workspace || workspace.type === 'default' || workspace.type === 'all') return;
   if (!workspace.spaceId || !safeId(workspace.spaceId) || !await spaces.spaceExists(uid, workspace.spaceId)) {
     throw new Error('messaging workspace space not found');
   }
@@ -1326,15 +1375,18 @@ export async function updateInstance(
   return withLifecycle(uid, instanceId, async () => {
     const current = await registry.getInstance(uid, instanceId);
     if (!current) throw new Error('messaging instance not found');
-    await assertWorkspaceAvailable(uid, input.workspace);
     const nextEnabled = typeof input.enabled === 'boolean' ? input.enabled : current.enabled;
+    await assertWorkspaceAvailable(uid, input.workspace ?? (nextEnabled ? current.workspace : undefined));
     const existingCredentials = await registry.getInstanceWithSecret(uid, instanceId);
     const willHaveCredentials = !input.clearSecret && (input.secret !== undefined || !!existingCredentials);
     if (nextEnabled && !willHaveCredentials) {
       throw new Error('messaging credentials required before enabling');
     }
     const workspaceChanged = !!input.workspace && !sameWorkspace(current.workspace, input.workspace);
-    if (workspaceChanged) await bindings.removeBindingsForInstance(uid, instanceId);
+    if (workspaceChanged) {
+      await ledger.cancelRecoverableDeliveriesForInstance(uid, instanceId, 'messaging workspace changed');
+      await bindings.removeBindingsForInstance(uid, instanceId);
+    }
 
     const updated = await registry.updateInstance(uid, instanceId, input);
     // A Feishu bot that just got credentials or was just enabled, without an
@@ -1372,10 +1424,13 @@ export async function unbindInstance(uid: string, instanceId: string): Promise<M
     const current = await registry.getInstance(uid, instanceId);
     if (!current) throw new Error('messaging instance not found');
     await ledger.cancelRecoverableDeliveriesForInstance(uid, instanceId, 'messaging instance unbound');
-    const client = await registry.updateInstance(uid, instanceId, { enabled: false, clearSecret: true });
+    const client = await registry.updateInstance(uid, instanceId, {
+      enabled: false, clearSecret: true, ...(current.platform === 'feishu_lark' ? { clearOwner: true } : {}),
+    });
     try {
       await stopRuntime(uid, instanceId);
     } finally {
+      await bindings.removeBindingsForInstance(uid, instanceId);
       await registry.updateStatus(uid, instanceId, {
         kind: 'disconnected',
         checkedAt: new Date().toISOString(),

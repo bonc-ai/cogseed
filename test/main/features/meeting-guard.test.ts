@@ -197,11 +197,10 @@ function detectFamilyNameInMeetingLine(
  * 分类（`OntologyCategory` / `CategorySpec` / 查询入参 schema），和 012 资产管家
  * 的 tags/category/familyName **资产分类轴**是两套不同结构：前者是实体所属的
  * 本体分类节点，后者是资产的可检索标签。⑤ 只禁止会议侧写资产分类，不把本体分类
- * 误报成违规；`tags` / `familyName` 在这两个文件里仍按全会议线口径零容忍。
+ * 误报成违规；`tags` / `familyName` 在该文件里仍按全会议线口径零容忍。
  */
 function isOntologyCategoryModule(file: string): boolean {
-  return file === 'src/main/features/meeting_ontology_projection.ts'
-    || file === 'src/main/model/core-agent/meeting-ontology-tools.ts';
+  return file === 'src/main/features/meeting_ontology_projection.ts';
 }
 
 /**

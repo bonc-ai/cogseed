@@ -94,7 +94,7 @@ async function readLedger(userId: string, day: string): Promise<IntakeLedger | n
 }
 async function syncLedger(userId: string, day: string): Promise<void> {
   const file = ledgerFile(userId, day);
-  // Windows rejects fsync on a read-only handle (EPERM), so open for write.
+  // Windows rejects fsync on a read-only file handle (EPERM).
   const handle = await fs.open(file, 'r+');
   try { await handle.sync(); } finally { await handle.close(); }
   // Windows cannot open/sync directories with this API. POSIX also syncs the

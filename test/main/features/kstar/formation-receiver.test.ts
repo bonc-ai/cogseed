@@ -3,11 +3,24 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
-const syncFault = vi.hoisted(() => ({ enabled: false, calls: 0 }));
+const syncFault = vi.hoisted(() => ({
+  enabled: false, calls: 0, windowsReadonlyFor: '', fileSyncs: [] as Array<{ file: string; mode: unknown }>,
+}));
 vi.mock('node:fs/promises', async importOriginal => {
   const actual = await importOriginal<typeof import('node:fs/promises')>();
   return { ...actual, open: async (...args: Parameters<typeof actual.open>) => {
     const handle = await actual.open(...args);
+    // Model only Windows' read-only-file fsync restriction. The persisted
+    // bytes, file handle, successful fsync and all production owners stay real.
+    if (syncFault.windowsReadonlyFor && String(args[0]).includes(syncFault.windowsReadonlyFor)
+      && String(args[0]).endsWith('.json')) {
+      const sync = handle.sync.bind(handle);
+      handle.sync = async () => {
+        syncFault.fileSyncs.push({ file: String(args[0]), mode: args[1] });
+        if (args[1] === 'r') throw Object.assign(new Error('Windows fsync requires a writable file handle'), { code: 'EPERM' });
+        await sync();
+      };
+    }
     if (syncFault.enabled && String(args[0]).includes('formation-intake') && String(args[0]).endsWith('.json')) {
       handle.sync = async () => { syncFault.calls++; throw new Error('sync unavailable'); };
     }
@@ -23,6 +36,7 @@ const uid = 'receiver-user';
 beforeEach(async () => {
   syncFault.enabled = false;
   syncFault.calls = 0;
+  syncFault.windowsReadonlyFor = ''; syncFault.fileSyncs = [];
   vi.resetModules();
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'formation-receiver-'));
   vi.stubEnv('COGSEED_WORKSPACE_ROOT', root);
@@ -205,4 +219,31 @@ it('serializes setting revocation with an in-flight publication and rejects all 
   await settings.updateRecallCaptureSettings(uid, { kstarDraftsEnabled: false });
   expect((await formation.submitFormationDraft(uid, second.input, second.deps)).status).toBe('held');
   expect(await receiver.readProductionFormationDrafts(uid)).toHaveLength(1);
+});
+
+
+it('Windows durability: persists formation intent before acknowledgement despite read-only fsync rejection', async () => {
+  syncFault.windowsReadonlyFor = 'formation-submissions';
+  const store = await import('../../../../src/main/features/kstar/formation-submission-store');
+  const binding = { referenceId: 'fref:windows-intent', idempotencyKey: 'fref:windows-intent', referenceHash: 'a'.repeat(64) };
+  await expect(store.writeFormationSubmission(uid, { ...binding, phase: 'prepared' })).resolves.toBeUndefined();
+  expect(syncFault.fileSyncs).toHaveLength(1);
+  expect(await store.readFormationSubmission(uid, binding.referenceId)).toMatchObject({ ...binding, phase: 'prepared' });
+});
+
+it('Windows durability: acknowledges and recovers the same intake receipt without duplicate quota after file sync', async () => {
+  const { deps, input } = await setup('windows-intake');
+  syncFault.windowsReadonlyFor = 'formation-intake';
+  const accepted = await formation.submitFormationDraft(uid, input, deps);
+  expect(accepted).toMatchObject({ status: 'draft', reasons: ['draft_enqueued'] });
+  const drafts = await receiver.readProductionFormationDrafts(uid);
+  expect(drafts).toHaveLength(1);
+  expect(drafts[0].receipt.draftId).toBe(accepted.draftId);
+  const syncedBeforeRecovery = syncFault.fileSyncs.length;
+  // Recovery must repeat the durable sync barrier before returning its stored
+  // receipt, rather than replaying a publication or treating a sync as optional.
+  expect(await deps.findDraftByIdempotencyKey!(input.referenceId)).toEqual(drafts[0].receipt);
+  expect(syncFault.fileSyncs.length).toBeGreaterThan(syncedBeforeRecovery);
+  expect(await receiver.readProductionFormationDrafts(uid)).toHaveLength(1);
+  expect((await deps.readDispatchState!(uid, input.referenceId))?.used).toBe(1);
 });

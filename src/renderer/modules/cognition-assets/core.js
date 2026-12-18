@@ -210,10 +210,8 @@
     assetsError: '',
     assetCapabilities: null,
     ontologySnapshot: null,
-    /** 系统结构模块 id（技能指针容器）：本体目录不列，认知树也不画成本体。 */
-    ontologySystemModuleIds: [],
     skillHome: null,
-    summarySkills: null,
+    skillCandidates: null,
     ontologyError: '',
     candidates: [],
     /** Unified suggestion read model: candidates and approvals. */
@@ -464,7 +462,6 @@
         if (isStaleBlockRead('ontology', gen)) return;
         if (!snapshot.ontology?.records) throw new Error(T('ontologyWorkspace.loadFailed', '本体暂时无法加载'));
         store.ontologySnapshot = snapshot.ontology;
-        store.ontologySystemModuleIds = Array.isArray(snapshot.systemModuleIds) ? snapshot.systemModuleIds : [];
         store.ontologyError = '';      } catch (error) {
         if (isStaleBlockRead('ontology', gen)) return;
         store.ontologyError = String(error?.message || error);
@@ -486,18 +483,6 @@
       } catch (error) {
         if (isStaleBlockRead('candidates', gen)) return;
         store.candidatesError = String((error && error.message) || error || 'load_failed');
-      }
-    },
-    async summarySkills() {
-      const gen = beginBlockRead('summarySkills');
-      try {
-        const response = await api.soft('cognition.twoHomes.read', { home: 'skill' }, {});
-        if (isStaleBlockRead('summarySkills', gen)) return;
-        const payload = response && response.ok && response.result ? response.result : response;
-        store.summarySkills = { items: Array.isArray(payload && payload.items) ? payload.items : [] };
-      } catch (error) {
-        if (isStaleBlockRead('summarySkills', gen)) return;
-        store.summarySkills = { items: [] };
       }
     },
     async captures() {
@@ -544,9 +529,7 @@
   function routeBlocks() {
     const route = store.route || {};
     if (route.name === 'ontology') return ['ontology', 'assets'];
-    if (route.name === 'settings') return ['nightly', 'ontology', 'summarySkills', 'candidates', 'captures', 'sources', 'inbox'];
-    // 认知树一屏读齐五层：资产（枝）、候选（根）、整理（土）、来源（土）、收件箱（根口径）。
-    if (route.name === 'tree') return ['ontology', 'summarySkills', 'captures', 'sources'];
+    if (route.name === 'settings') return ['nightly'];
     // 统一收件箱只在会展示它的页面读取：认知生长，或已打开资产详情的我的认知。
     if (route.name === 'overview') return ['assets', ...(route.assetId ? ['inbox'] : [])];
     return ['assets', 'candidates', 'captures', 'nightly', 'inbox'];
@@ -1017,12 +1000,13 @@
 
   /* ────────────────────────── 路由 ────────────────────────── */
 
-  // 五个并列入口：认知树、运行总控台（settings）、审批（activity）、本体、SKILL。
+  // 认知树以灰色占位页签保留（disabled，后续再做）；四个并列入口：
+  // 审批（activity）、运行总控台（settings）、本体、SKILL。
   // 本体页直接复用现有 cognition-ontology 工作台，不在外壳里重画。
   const TABS = [
-    { id: 'tree', titleKey: 'cognition.tab_tree', title: '认知树' },
-    { id: 'settings', titleKey: 'cognition.tab_control', title: '运行总控台' },
+    { id: 'tree', titleKey: 'cognition.tab_tree', title: '认知树', disabled: true },
     { id: 'activity', titleKey: 'cognition.tab_approval', title: '审批' },
+    { id: 'settings', titleKey: 'cognition.tab_control', title: '运行总控台' },
     { id: 'ontology', titleKey: 'cognition.tab_ontology', title: '本体' },
     { id: 'skill', titleKey: 'cognition.tab_skill', title: 'SKILL' },
   ];
@@ -1033,12 +1017,13 @@
     go(next, options) {
       const opts = options || {};
       const current = store.route;
-      // 旧路由名归一：organize→认知生长、organize-settings→设置；
+      // 旧路由名归一：tree 回到本体；organize→认知生长、organize-settings→设置；
       // review（已下线的独立待我处理页）→认知生长·需要关注。
       // 在入栈/落 store 前归一，app.js 的 onChange 钩子读到的恒为新名。
       let target = next || {};
       const legacyName = String(target.name || '');
-      if (legacyName === 'organize') target = Object.assign({}, target, { name: 'activity' });
+      if (legacyName === 'tree') target = Object.assign({}, target, { name: 'ontology' });
+      else if (legacyName === 'organize') target = Object.assign({}, target, { name: 'activity' });
       else if (legacyName === 'organize-settings') target = Object.assign({}, target, { name: 'settings' });
       else if (legacyName === 'review') target = Object.assign({}, target, { name: 'activity' });
       target = Object.assign({}, target);
@@ -1077,6 +1062,19 @@
   };
   NS.router = router;
 
+  // SKILL 跳转是内容区外的页面级入口；在 document 上直达路由，避免被
+  // 持久壳重绘或窗口拖拽区吞掉点击。路由幂等，重复触发同一目标不会重复入栈。
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('click', (event) => {
+      const el = event.target && event.target.closest
+        ? event.target.closest('[data-act="open-skill"], [data-act="close-skill"]')
+        : null;
+      if (!el) return;
+      if (el.dataset.act === 'open-skill') router.go({ name: 'skill', skillId: el.dataset.id || '' });
+      else router.go({ name: 'skill', skillId: '' });
+    });
+  }
+
   /* ────────────────────────── 错误文案（自 skills-bindings.js 迁入） ────────────────────────── */
   /* 后端抛的 message 是内部契约语言（`no successful transfer proof for task
    * run`、`recall candidate is terminal` 等），不能原样给用户看：按 result.code
@@ -1085,12 +1083,6 @@
    * promotion.ts::PromotionBlockReason。 */
 
   const RECALL_CANDIDATE_ERROR_TEXTS = {
-    shared_body_requires_cognition: ['cognition.candidate_error_shared_body',
-      '这条规则的正文和一份认知内容共用一份，不能单独修改；请到对应的认知内容里一起改。'],
-    proposal_not_pending: ['cognition.candidate_error_proposal_resolved',
-      '这条建议已经处理过了，请刷新列表查看最新状态。'],
-    proposal_missing: ['cognition.candidate_error_proposal_missing',
-      '这条建议已经不存在了，请刷新列表。'],
     recall_content_purged: ['cognition.content_purged_note',
       '关联资产的内容已清除。此记录保留处理状态，不能编辑、确认或恢复内容。'],
     recall_candidate_terminal: ['cognition.candidate_error_terminal',
@@ -1193,9 +1185,6 @@
     if (code === 'unsupported_action') {
       return T('cognition.inbox_error_action_unsupported', '这个操作不适用于这条待办，请刷新后查看最新状态。');
     }
-    if (code === 'invalid_patch') {
-      return T('cognition.inbox_error_invalid_patch', '这条提案的修改内容与目标记录的格式不匹配，无法应用。请拒绝这条提案后重新扫描（或等下一轮巡检）再确认。');
-    }
     if (code === 'version_conflict') {
       return T('cognition.inbox_error_version_conflict', '这条资产刚被别的改动更新过（版本冲突），请重试。');
     }
@@ -1206,12 +1195,6 @@
       // 冲突选边后半程——另一边已出局，保留侧没过晋升
       // 闸门。主进程 message 已是人话（含原因与去向），这里只保证兜底文案。
       return (result && result.error) || T('cognition.inbox_error_gate_rejected', '选边已生效，但保留的这一条还需要你到「待我处理」的候选详情里完成确认。');
-    }
-    if (code === 'evolution_action_failed') {
-      return T('cognition.inbox_error_evolution_failed', '这次审批没有完成，提案仍保留在审批清单里，请重试。');
-    }
-    if (code === 'evolution_inactive') {
-      return T('cognition.inbox_error_evolution_inactive', '这条提案已失效，不能再晋升；请关闭它。');
     }
     if (code === 'promotion_blocked') {
       const reasons = Array.isArray(result && result.promotionReasons) ? result.promotionReasons : [];
@@ -1772,6 +1755,7 @@
   window.openCognitionApprovalById = function openCognitionApprovalById(proposalId) {
     if (!/^[A-Za-z0-9_-]{1,64}$/.test(proposalId || '')) return false;
     showRecallPanel();
+    NS.activityController?.openLinkedDetail();
     router.go({ name: 'activity', approvalId: String(proposalId) });
     void NS.reload();
     return true;

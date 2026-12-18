@@ -1,11 +1,12 @@
 import { summaryCoversQuote, summaryCoversUserQuote, type CaptureContextSummary } from './capture-context-summary';
 
 /** Value decision after context summarization. Evidence must be literal new
- * source text; ordinary-chat turn captures may also cite assistant explanations. */
+ * user-authored text by default. The verified turn owner can also retain literal
+ * assistant proposals with their source role; extraction never grants evidence. */
 export interface CaptureValueJudgment {
   eligible: boolean;
   reason: string;
-  evidence: Array<{ messageId: string; sourceId: string; quote: string }>;
+  evidence: Array<{ messageId: string; sourceId: string; quote: string; role?: 'user' | 'assistant' }>;
   judgedAt: string;
   /** Set by the host, never by the model, to bind the decision to its summary. */
   summaryDigest?: string;
@@ -29,7 +30,6 @@ const VALUE_CONTRACT_ERRORS = new Set([
   'invalid value evidence',
   'unsupported capture value evidence',
   'positive value judgment requires user evidence',
-  'positive value judgment requires supplied evidence',
 ]);
 const VALUE_REPAIR_INSTRUCTION = 'The previous output was not valid for this contract. Return only one JSON object '
   + '{"eligible":boolean,"reason":"short explanation","evidence":[...]}. Each evidence entry is one object with '
@@ -65,24 +65,21 @@ export function parseCaptureValueJudgment(
     if (!item || typeof item !== 'object' || Array.isArray(item)) throw new Error('invalid value evidence');
     const value = item as Record<string, unknown>;
     const message = messages.find(message => message.id === value.messageId
-      && (message.role === 'user' || options.allowAssistantEvidence === true && message.role === 'assistant')
-      && message.discovery !== false);
-    const covered = summary && message
-      ? (options.allowAssistantEvidence === true
-        ? summaryCoversQuote(summary, message.id, String(value.quote || ''))
-        : summaryCoversUserQuote(summary, message.id, String(value.quote || '')))
-      : true;
+      && (message.role === 'user' || options.allowAssistantEvidence && message.role === 'assistant') && message.discovery !== false);
     if (!message || typeof value.quote !== 'string' || !value.quote.trim()
       || value.quote.length > 1_000 || !message.text.includes(value.quote)
-      || !covered) {
+      || (summary && !(options.allowAssistantEvidence
+        ? summaryCoversQuote(summary, message.id, value.quote, message.role as 'user' | 'assistant')
+        : summaryCoversUserQuote(summary, message.id, value.quote)))
+      || message.role === 'assistant' && (!summary || !summary.topics.some(topic => topic.attribution === 'assistant_proposal'
+        && topic.evidence.some(ref => ref.messageId === message.id && ref.role === 'assistant' && ref.quote.includes(value.quote as string))))) {
       throw new Error('unsupported capture value evidence');
     }
-    return { messageId: message.id, sourceId: message.sourceId, quote: value.quote };
+    // Model-authored role/sourceId annotations are untrusted data. Preserve
+    // authorship and identity from the actual source selected above.
+    return { messageId: message.id, sourceId: message.sourceId, quote: value.quote,
+      ...(options.allowAssistantEvidence ? { role: message.role as 'user' | 'assistant' } : {}) };
   });
-  if (result.eligible && !evidence.length) {
-    throw new Error(options.allowAssistantEvidence === true
-      ? 'positive value judgment requires supplied evidence'
-      : 'positive value judgment requires user evidence');
-  }
+  if (result.eligible && !evidence.length) throw new Error('positive value judgment requires user evidence');
   return { eligible: result.eligible, reason: result.reason.trim(), evidence, judgedAt: new Date().toISOString() };
 }

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
+import type { ReadInputProof } from '../../util/read-input-proof';
 
 export interface SkillSnapshotFile {
   path: string;
@@ -118,10 +119,11 @@ function ignoredEntry(name: string): boolean {
     || name.includes('.bak-');
 }
 
-export async function captureSkillTree(skillDir: string): Promise<SkillTreeSnapshot> {
+export async function captureSkillTree(skillDir: string, readProof?: ReadInputProof): Promise<SkillTreeSnapshot> {
   const root = path.resolve(skillDir);
   const files: Array<{ path: string; content: string }> = [];
   const walk = async (dir: string, relBase = ''): Promise<void> => {
+    readProof?.directory(dir);
     const entries = (await fs.readdir(dir, { withFileTypes: true }))
       .sort((a, b) => codepointCompare(a.name, b.name));
     for (const entry of entries) {
@@ -132,6 +134,7 @@ export async function captureSkillTree(skillDir: string): Promise<SkillTreeSnaps
       if (entry.isDirectory()) {
         await walk(abs, rel);
       } else if (entry.isFile()) {
+        readProof?.file(abs);
         const buffer = await fs.readFile(abs);
         if (buffer.includes(0)) throw new Error(`binary skill snapshot file is not supported: ${rel}`);
         files.push({ path: rel, content: buffer.toString('utf8') });
@@ -139,6 +142,7 @@ export async function captureSkillTree(skillDir: string): Promise<SkillTreeSnaps
     }
   };
   await walk(root);
+  readProof?.assertCurrent();
   return snapshotSkillFiles(files);
 }
 

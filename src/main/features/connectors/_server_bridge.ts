@@ -30,7 +30,7 @@ export function accountApiBase(): string {
 }
 
 const DEVICE_FILE = 'device.json';
-let _cachedDeviceId: string | null = null;
+const deviceIds = new Map<string, string>();
 
 function _activeOrFallbackUid(): string {
   try {
@@ -56,16 +56,18 @@ function _writeDeviceId(file: string, id: string): void {
 
 export const tokenStore = {
   getDeviceId(): string {
-    if (_cachedDeviceId) return _cachedDeviceId;
-    const file = path.join(userLocalConfigDir(_activeOrFallbackUid()), DEVICE_FILE);
+    const uid = _activeOrFallbackUid();
+    const cached = deviceIds.get(uid);
+    if (cached) return cached;
+    const file = path.join(userLocalConfigDir(uid), DEVICE_FILE);
     const existing = _readDeviceId(file);
     if (existing) {
-      _cachedDeviceId = existing;
+      deviceIds.set(uid, existing);
       return existing;
     }
     const fresh = crypto.randomUUID();
     _writeDeviceId(file, fresh);
-    _cachedDeviceId = fresh;
+    deviceIds.set(uid, fresh);
     return fresh;
   },
 

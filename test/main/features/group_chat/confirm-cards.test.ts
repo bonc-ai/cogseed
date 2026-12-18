@@ -123,3 +123,67 @@ describe('sendConfirmAndMark', () => {
     expect(rewriteJsonlLine).toHaveBeenCalledWith('/tmp/test-e2econfirm01.jsonl', 0, expect.any(Function));
   });
 });
+
+describe('sendConfirmAndMark › old confirmation receipt', () => {
+  it('rejects a different decision while the original confirmation is in flight', async () => {
+    let finish!: (result: { ok: boolean }) => void;
+    mocks.send.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const request = { userId: 'u1', cid: 'e2econfirm01', artifactId: ART, op: 'submit-project' };
+    const original = sendConfirmAndMark({ ...request, payload: { project: 'p1' } });
+    const different = sendConfirmAndMark({ ...request, payload: { project: 'p2' } });
+    await vi.waitFor(() => expect(mocks.send).toHaveBeenCalledTimes(1));
+    finish({ ok: true });
+    await expect(original).resolves.toMatchObject({ ok: true });
+    await expect(different).resolves.toMatchObject({ ok: false, code: 'CONFLICT' });
+  });
+
+  it('retries the same durable submit if marking the card fails after acceptance', async () => {
+    const request = { userId: 'u1', cid: 'e2econfirm01', artifactId: ART, op: 'submit-project' };
+    mocks.send.mockResolvedValueOnce({ ok: true }).mockResolvedValueOnce({ ok: true });
+    vi.mocked(rewriteJsonlLine).mockResolvedValueOnce({ ok: false, error: 'disk unavailable' });
+    await expect(sendConfirmAndMark({ ...request, payload: { a: 1, b: 2 } })).resolves.toMatchObject({ ok: false });
+    await expect(sendConfirmAndMark({ ...request, payload: { b: 2, a: 1 } })).resolves.toMatchObject({ ok: true });
+    const [first, second] = mocks.send.mock.calls.map(([submission]) => submission);
+    expect(first.submit_request_id).toMatch(/^artifact_confirm_[a-f0-9]+$/);
+    expect(second).toEqual(first);
+  });
+
+  it('重复同一 op/payload 只读已有 receipt，不再发送', async () => {
+    mocks.send.mockResolvedValueOnce({ ok: true });
+    const first = await sendConfirmAndMark({
+      userId: 'u1', cid: 'e2econfirm01', artifactId: ART, op: 'submit-project',
+      payload: { project: 'p1', identity: 'S-1' },
+    });
+    expect(first.ok).toBe(true);
+    const art = (rowsFixture[0].artifacts as Array<Record<string, unknown>>)[0];
+    expect(art.confirm_payload_hash).toMatch(/^[a-f0-9]{64}$/);
+    mocks.send.mockClear();
+    const repeated = await sendConfirmAndMark({
+      userId: 'u1', cid: 'e2econfirm01', artifactId: ART, op: 'submit-project',
+      payload: { identity: 'S-1', project: 'p1' },
+    });
+    expect(repeated).toMatchObject({
+      ok: false, code: 'ALREADY_CONFIRMED', confirm_state: 'confirmed',
+      confirmed_at: '2026-09-14T00:00:00.000Z',
+    });
+    expect(mocks.send).not.toHaveBeenCalled();
+  });
+
+  it('重复确认改变了 op 或 payload → CONFLICT，不复用旧确认', async () => {
+    mocks.send.mockResolvedValueOnce({ ok: true });
+    await sendConfirmAndMark({
+      userId: 'u1', cid: 'e2econfirm01', artifactId: ART, op: 'submit-project',
+      payload: { project: 'p1' },
+    });
+    mocks.send.mockClear();
+    await expect(sendConfirmAndMark({
+      userId: 'u1', cid: 'e2econfirm01', artifactId: ART, op: 'submit-project',
+      payload: { project: 'p2' },
+    })).resolves.toMatchObject({ ok: false, code: 'CONFLICT' });
+    await expect(sendConfirmAndMark({
+      userId: 'u1', cid: 'e2econfirm01', artifactId: ART, op: 'publish-challenge',
+      payload: { project: 'p1' },
+    })).resolves.toMatchObject({ ok: false, code: 'CONFLICT' });
+    expect(mocks.send).not.toHaveBeenCalled();
+  });
+});

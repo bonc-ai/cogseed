@@ -345,6 +345,7 @@
   // space's controls with the previous space's tasks, artifacts or assets.
   function _selectSpace(spaceId, invalidate = false) {
     if (_detailSpaceId === spaceId && !invalidate) return;
+    _cancelSpaceConversationRequest();
     _detailSpaceId = spaceId;
     _detailRevision++;
     _detailLoadedFor = null;
@@ -741,13 +742,9 @@
       return x.name < y.name ? -1 : x.name > y.name ? 1 : 0;
     });
     // 已选值不在候选里（如装了新 CLI 或选了被卸载的）→ 过滤掉；
-    // 空选且用户未手动选过 → 回落首项。用户手动改过选择时（含清空）
-    // 尊重用户意图，探测合并/后续刷新不再重置。
+    // 探测只提供候选；外接工具必须明确选择，不自动授权首项。
     const validAgentIds = new Set(_baseAgentCatalog.map((a) => a.id));
     _createBaseAgents = (_createBaseAgents || []).filter((id) => validAgentIds.has(id));
-    if (!_createAgentTouched && !_createBaseAgents.length && _baseAgentCatalog.length) {
-      _createBaseAgents = [_baseAgentCatalog[0].id];
-    }
   }
 
   // ── state ─────────────────────────────────────────────────────────────────
@@ -830,6 +827,7 @@
 
   function leaveWorkspace() {
     if (!_workspaceActive) return;
+    _cancelSpaceConversationRequest();
     _workspaceActive = false;
     _entryRevision++;
     _entryLoading = false;
@@ -869,6 +867,7 @@
   }
 
   function _go(view, opts) {
+    _cancelSpaceConversationRequest();
     _entryRevision++;
     _entryLoading = false;
     _view = view;
@@ -1408,7 +1407,7 @@
         action: { label: _t('ws.back_to_center', '返回空间中心'), role: 'secondary', attrs: { 'data-ws': 'back-to-center' } },
       })}</div>`;
     }
-    const tabMeta = { tasks: { label: _t('ws.tab_tasks', '任务'), count: _sessions.length },
+    const tabMeta = { tasks: { label: _t('ws.tab_tasks', '会话'), count: _sessions.length },
       artifacts: { label: _t('ws.tab_artifacts', '产物'), count: _artifacts.length },
       assets: { label: _t('ws.tab_assets', '资产'), count: _assets.length } };
 
@@ -1425,7 +1424,7 @@
             </div>
             <div class="ws-space-head-actions">
               ${window.uiButton({ label: _t('ws.space_settings', '空间设置'), size: 'sm', attrs: { 'data-ws': 'space-settings' } })}
-              ${window.uiButton({ label: _t('ws.new_task', '新建任务'), role: 'primary', size: 'sm', icon: 'plus', attrs: { 'data-ws': 'new-task' } })}
+              ${window.uiButton({ label: _t('ws.new_task', '新建会话'), role: 'primary', size: 'sm', icon: 'plus', attrs: { 'data-ws': 'new-task' } })}
             </div>
           </div>
           <nav class="ws-space-tabs" role="tablist" aria-orientation="horizontal" aria-label="${escapeHtml(_spaceDisplayName(sp))}">
@@ -1487,7 +1486,7 @@
   function _renderTasksPane() {
     const list = _sessions.length
       ? `
-    <div class="ws-toolbar"><span>${escapeHtml(_t('ws.tasks_summary', '{count} 个任务 · 按最近更新时间排序', { count: _sessions.length }))}</span></div>
+    <div class="ws-toolbar"><span>${escapeHtml(_t('ws.tasks_summary', '{count} 个会话 · 按最近更新时间排序', { count: _sessions.length }))}</span></div>
     <div class="ws-session-list">
       ${_sessions.map((s) => `
         <div class="ws-session-row">
@@ -1499,34 +1498,168 @@
           ${window.uiButton({ label: _t('ws.task_unbind_btn', '移出空间'), role: 'ghost', size: 'sm', className: 'ws-task-remove', attrs: { 'data-ws': 'task-more', 'data-cid': s.id } })}
         </div>`).join('')}
     </div>`
-      : window.uiEmptyState({ kind: 'actionable', title: _t('ws.tasks_empty', '该空间暂无任务。'), hint: _t('ws.tasks_empty_hint', '点右上角「新建任务」在标准对话框里开始第一项任务。'), action: { label: _t('ws.new_task', '新建任务'), attrs: { 'data-ws': 'new-task' } } });
+      : window.uiEmptyState({ kind: 'actionable', title: _t('ws.tasks_empty', '该空间暂无会话。'), hint: _t('ws.tasks_empty_hint', '新建会话并选择负责助手，即可在此空间开始工作。'), action: { label: _t('ws.new_task', '新建会话'), attrs: { 'data-ws': 'new-task' } } });
     return list;
   }
 
-  /** 开新任务 = 右上角「新建任务」：在当前空间建一个新会话并跳到标准会话对话框
-   *  （与主对话同一个 composer：+ 附件 / To / 工作空间 / @ 引用产物资产 / 发送）。 */
-  async function _startNewTask(spaceId) {
-    if (!spaceId) return;
+  // Every space entry (including artifact reuse) creates an explicitly bound
+  // assistant conversation. Membership is not ownership; never infer an owner
+  // from CLI tool selections or fall back to the reserved Commander identity.
+  let _spaceConversationRequest = null;
+  function _cancelSpaceConversationRequest() {
+    const request = _spaceConversationRequest;
+    _spaceConversationRequest = null;
+    request?.cancel?.();
+  }
+  async function _startNewTask(spaceId, reference = null) {
+    if (!spaceId || _spaceConversationRequest) return;
     const revision = _entryRevision;
-    const res = await _invoke('conversations.create', { spaceId });
-    if (res.error || !res.conversation) {
-      _stub(_t('ws.task_create_failed', '新建任务失败：{reason}', { reason: res.error || _t('ws.unknown_error', '未知错误') }));
-      return;
+    const trigger = document.activeElement;
+    const account = typeof currentUserId === 'undefined' ? null : currentUserId;
+    const selectedId = window.getPersonalBotShellContext?.().selected?.agent_id;
+    const request = { cancel: null };
+    _spaceConversationRequest = request;
+    const sameAccount = () => account === (typeof currentUserId === 'undefined' ? null : currentUserId);
+    const current = () => _spaceConversationRequest === request && _workspaceActive
+      && revision === _entryRevision && _detailSpaceId === spaceId
+      && sameAccount();
+    const read = async (channel, payload) => {
+      const result = await _invoke(channel, payload);
+      if (result.error || result.ok === false) throw new Error(result.error || _t('ws.unknown_error', '未知错误'));
+      return result;
+    };
+    const create = async (agentId, admit = false) => {
+      if (!current()) return null;
+      // Re-read current scope at confirmation; the chooser is only advisory.
+      const { scope } = await read('spaces.scope.resolve', { spaceId });
+      if (!current()) return null;
+      if (scope && !scope.agents.includes(agentId)) {
+        if (!admit) return { needsAdmission: true, agentId };
+        await read('spaces.resources.add', { spaceId, kind: 'agent', id: agentId });
+        if (!current()) return null;
+        _invalidateSpaceData();
+      }
+      const result = await read('personal_bot.open', { agentId, mode: 'new', spaceId });
+      if (!result.conversation_id) throw new Error(_t('ws.owner_create_failed', '未能创建助手会话，请重试。'));
+      const cid = result.conversation_id;
+      if (!sameAccount()) return cid;
+      // Accepted reference work belongs to the returned original conversation,
+      // even when navigation changes while creation is in flight.
+      if (reference) {
+        const added = await _invoke('conversations.taskRefs.add', { cid, reference });
+        if (!sameAccount()) return cid;
+        if (added.error) window.uiToast?.(_t('ws.art_ref_failed', '引用失败：{reason}', { reason: added.error }), { variant: 'warning' });
+      }
+      _invalidateSpaceData();
+      if (typeof conversations !== 'undefined' && Array.isArray(conversations)
+        && !conversations.some(row => row.conversation_id === cid)) {
+        conversations.unshift({ conversation_id: cid, space_id: spaceId, personal_bot_agent_id: agentId,
+          agent_id: agentId, title: _t('ws.new_conversation_title', '新对话'), last_active_at: new Date().toISOString() });
+      }
+      if (typeof renderConversationList === 'function') renderConversationList();
+      // A -> B -> A may have already loaded A without this accepted creation.
+      // Refresh its own list without taking navigation back from the user.
+      if (!current()) {
+        if (_workspaceActive && _view === 'space' && _detailSpaceId === spaceId) {
+          _detailLoadedFor = null;
+          void _loadSpaceDetail(spaceId);
+        }
+        return cid;
+      }
+      _artDrawerId = null;
+      _revokeArtPreviewBlob();
+      _detailLoadedFor = null;
+      return cid;
+    };
+    let bots = [];
+    try {
+      document.querySelectorAll('[data-ws="new-task"]').forEach(button => { button.disabled = true; button.setAttribute('aria-busy', 'true'); });
+      const [catalog, scopeResult] = await Promise.all([
+        read('personal_bot.list_bots'), read('spaces.scope.resolve', { spaceId }),
+      ]);
+      if (!current()) return;
+      bots = (catalog.bots || []).filter(bot => bot.enabled && bot.agent_id !== 'commander');
+      const inherited = bots.find(bot => bot.agent_id === selectedId);
+      let cid = null;
+      if (inherited && (!scopeResult.scope || scopeResult.scope.agents.includes(inherited.agent_id))) {
+        cid = await create(inherited.agent_id);
+      }
+      if (typeof cid !== 'string' && current()) {
+        let admissionId = cid?.needsAdmission ? cid.agentId : '';
+        const title = _t('ws.owner_choose_title', '选择负责的助手');
+        let closed = false;
+        let submitting = false;
+        const ownerForm = value => window.uiForm({ ariaLabel: _t('ws.owner_choose_title', '选择负责的助手'), fields: [
+            window.uiField({ id: 'ws-conversation-owner', label: _t('ws.owner_choose_title', '选择负责的助手'), required: true, showRequirement: false,
+              hint: admissionId ? _t('ws.owner_admit_message', '将「{name}」加入此空间可用助手，并由它负责新会话的协调与交付？现有资源保留。', { name: bots.find(bot => bot.agent_id === admissionId)?.name || admissionId }) : _t('ws.owner_choose_hint', '此助手负责本会话的执行、协作安排与最终交付。空间可以有不同助手的会话。'),
+              control: { kind: 'select', native: true, className: 'form-input ui-control', value,
+                options: [{ value: '', label: _t('ws.owner_placeholder', '请选择助手') }, ...bots.map(bot => ({ value: bot.agent_id, label: bot.name }))] } }),
+            !bots.length ? window.uiEmptyState({ kind: 'actionable', title: _t('ws.owner_empty', '暂无可用助手，请先添加或启用助手。'),
+              action: { label: _t('ws.owner_manage', '管理助手'), attrs: { 'data-ws-owner-manage': '' } } }) : '',
+          ] });
+        // The shared modal captures this live trigger for focus return. Loading
+        // must not leave it disabled when the chooser opens.
+        document.querySelectorAll('[data-ws="new-task"]').forEach(button => { button.disabled = false; button.removeAttribute('aria-busy'); });
+        trigger?.focus?.();
+        const modal = window.uiFormModal({
+          title, size: 'sm', closeLabel: _t('ws.close', '关闭'), cancelLabel: _t('ws.cancel', '取消'),
+          submitLabel: _t('ws.new_task', '新建会话'), busyLabel: _t('ws.owner_creating', '正在新建…'),
+          initialFocus: '#ws-conversation-owner',
+          bodyHtml: ownerForm(inherited?.agent_id || ''),
+          async onSubmit(event) {
+            if (closed || submitting) return;
+            if (!current()) { modal.close(null); return; }
+            const agentId = event.currentTarget.querySelector('#ws-conversation-owner')?.value;
+            if (!bots.some(bot => bot.agent_id === agentId)) { modal.setFeedback(_t('ws.owner_placeholder', '请选择助手')); return; }
+            submitting = true;
+            modal.setBusy(true);
+            modal.setFeedback('');
+            try {
+              const created = await create(agentId, admissionId === agentId);
+              if (!closed && current() && created?.needsAdmission) {
+                admissionId = agentId;
+                refresh(agentId);
+              } else if (!closed && typeof created === 'string') modal.close(created);
+            } catch (error) {
+              if (!closed && current()) modal.setFeedback(_t('ws.task_create_failed', '新建会话失败：{reason}', { reason: error.message }));
+            } finally { submitting = false; if (!closed) modal.setBusy(false); }
+          },
+        });
+        const bind = () => {
+          modal.dialog.querySelector('#ws-conversation-owner')?.addEventListener('change', () => {
+            admissionId = '';
+            refresh();
+          });
+          modal.dialog.querySelector('[data-ws-owner-manage]')?.addEventListener('click', () => {
+            if (!current()) { modal.close(null); return; }
+            modal.close(null);
+            window.openPersonalAssistantCreator?.();
+          });
+        };
+        const refresh = (value = modal.dialog.querySelector('#ws-conversation-owner')?.value || '') => {
+          if (closed) return;
+          modal.update({ title: _t('ws.owner_choose_title', '选择负责的助手'),
+            closeLabel: _t('ws.close', '关闭'), cancelLabel: _t('ws.cancel', '取消'),
+            submitLabel: admissionId ? _t('ws.owner_admit_confirm', '加入并新建会话') : _t('ws.new_task', '新建会话'),
+            busyLabel: _t('ws.owner_creating', '正在新建…'), bodyHtml: ownerForm(value) });
+          bind();
+        };
+        bind();
+        request.cancel = () => modal.close(null);
+        request.refresh = refresh;
+        modal.then(() => { closed = true; });
+        const receipt = await modal;
+        cid = typeof receipt?.value === 'string' ? receipt.value : null;
+      }
+      if (cid && current() && typeof setView === 'function') setView('conversation', cid, { skipLoad: true });
+    } catch (error) {
+      if (current()) window.uiToast?.(_t('ws.task_create_failed', '新建会话失败：{reason}', { reason: error.message }), { variant: 'error' });
+    } finally {
+      if (_spaceConversationRequest === request) _spaceConversationRequest = null;
+      if (_workspaceActive && revision === _entryRevision) {
+        document.querySelectorAll('[data-ws="new-task"]').forEach(button => { button.disabled = false; button.removeAttribute('aria-busy'); });
+      }
     }
-    const cid = res.conversation.conversation_id;
-    _invalidateSpaceData();
-    // 新任务同步进侧栏 conversations 缓存（否则空间组/最近区缺这条，直到下次刷新）
-    if (typeof conversations !== 'undefined' && Array.isArray(conversations)
-      && !conversations.some((c) => c && c.conversation_id === cid)) {
-      const conv = { ...res.conversation, last_active_at: new Date().toISOString() };
-      if (res.conversation.space_id) conversations.unshift(conv);
-    }
-    if (typeof renderConversationList === 'function') renderConversationList();
-    // Completion belongs to the initiating navigation, not a later space or
-    // another page. Do not wait for unrelated detail reads to open the task.
-    if (!_workspaceActive || revision !== _entryRevision || _detailSpaceId !== spaceId) return;
-    _detailLoadedFor = null;
-    if (typeof setView === 'function') setView('conversation', cid, { skipLoad: true });
   }
 
   /** 任务行「移出空间」= 解绑会话（conversations.setSpace 传空 spaceId）。 */
@@ -2470,13 +2603,6 @@
   /** 引用到新任务：在当前空间建新任务 + 带上产物引用，随后进入新任务继续工作。 */
   async function _referenceArtifactToNewTask(a) {
     if (!a || !_detailSpaceId) return;
-    const res = await _invoke('conversations.create', { spaceId: _detailSpaceId });
-    if (res.error || !res.conversation) {
-      if (typeof uiToast === 'function') uiToast(_t('ws.art_ref_failed', '引用失败：{reason}', { reason: res.error || _t('ws.unknown_error', '未知错误') }), { variant: 'error' });
-      return;
-    }
-    const cid = res.conversation.conversation_id;
-    _invalidateSpaceData();
     const reference = {
       kind: 'artifact',
       name: a.name,
@@ -2484,25 +2610,9 @@
       ...(a.source ? { source_cid: a.source, source_title: a.sourceTitle || a.source } : {}),
       ...(a.time ? { source_ts: new Date(a.time * 1000).toISOString() } : {}),
     };
-    const addRes = await _invoke('conversations.taskRefs.add', { cid, reference });
-    // 同步侧栏缓存（与 _startNewTask 同范式）
-    if (typeof conversations !== 'undefined' && Array.isArray(conversations)
-      && !conversations.some((c) => c && c.conversation_id === cid)) {
-      const conv = { ...res.conversation, last_active_at: new Date().toISOString() };
-      if (res.conversation.space_id) conversations.unshift(conv);
-    }
-    if (typeof renderConversationList === 'function') renderConversationList();
-    _artDrawerId = null;
-    _revokeArtPreviewBlob();
-    _detailLoadedFor = null;
-    _loadSpaceDetail(_detailSpaceId);
-    if (addRes.error) {
-      // 引用失败但任务已建：仍进入任务，提示用户可手动 @ 引用
-      if (typeof uiToast === 'function') uiToast(_t('ws.art_ref_failed', '引用失败：{reason}', { reason: addRes.error }), { variant: 'warning', timeoutMs: 5000 });
-    } else if (typeof uiToast === 'function') {
-      uiToast(_t('ws.art_ref_done', '已引用到新任务'), { variant: 'success' });
-    }
-    if (typeof setView === 'function') setView('conversation', cid, { skipLoad: true });
+    // Avoid competing drawer and modal focus/keyboard controllers.
+    _closeArtifactDrawer();
+    await _startNewTask(_detailSpaceId, reference);
   }
 
   /** 删除产物（破坏性操作品牌化确认；web artifact 删除整个产物目录）。
@@ -2603,9 +2713,9 @@
 
   function _renderConfigDrawer(sp) {
     const cap = {
-      role: { label: _t('ws.kind_role', '角色'), icon: 'users' },
-      task: { label: _t('ws.kind_task_agent', 'Task Agent'), icon: 'terminal' },
-      skill: { label: _t('ws.kind_skill', 'Skill'), icon: 'sparkles' },
+      role: { label: _t('ws.kind_role', '角色模板'), icon: 'users' },
+      task: { label: _t('ws.kind_task_agent', '可用助手'), icon: 'terminal' },
+      skill: { label: _t('ws.kind_skill', '可用技能'), icon: 'sparkles' },
     };
     // 角色 = 主/副模板名（主在前，副在后）；task/skill = 模板 bundle ∪ extra（与后端 resolveSpaceResources 并集语义一致）
     const tmpls = [sp.primary_template_id || sp.template_id, ...(sp.secondary_template_ids || [])]
@@ -2632,8 +2742,8 @@
           ${window.uiTextarea({ id: 'ws-config-instructions', value: instructionsValue, placeholder: _t('ws.instruction_ph', '填写空间的背景、目标、工作方式、输出要求等'), attrs: { 'data-ws': 'config-instructions', maxlength: '4000', 'aria-label': _t('ws.default_goal', '默认目标/指令') } })}
           <div class="ws-config-actions">${window.uiButton({ label: _t('ws.save', '保存'), role: 'primary', size: 'sm', attrs: { 'data-ws': 'save-instructions' } })}<span class="ws-config-hint">${_t('ws.config_footer', '配置更新后，从下一次交互开始生效。')}</span></div>
         </section>
-        <section><label>${_t('ws.current_agent', '当前对话 Agent')}</label>
-          <div class="ws-agent-row"><span>CX</span><div><strong>${_baseAgentNames(sp).length ? escapeHtml(_baseAgentNames(sp).join('、')) : escapeHtml(_t('ws.not_set', '未设置'))}</strong><small>${_t('ws.current_agent_hint', '承接空间内任务')}</small></div>
+        <section><label>${_t('ws.current_agent', '可用外接工具')}</label>
+          <div class="ws-agent-row"><span>CX</span><div><strong>${_baseAgentNames(sp).length ? escapeHtml(_baseAgentNames(sp).join('、')) : escapeHtml(_t('ws.not_set', '未设置'))}</strong><small>${_t('ws.current_agent_hint', '供会话负责人按需调用')}</small></div>
             ${window.uiButton({ label: _t('ws.adjust', '调整'), size: 'sm', className: 'ws-ability-edit', attrs: { 'data-ws': 'edit-base-agent' } })}
           </div>
         </section>
@@ -2703,9 +2813,9 @@
   function _renderCreateModal() {
     const tpl = _templates.find((t) => t.templateId === _createTemplate) || null;
     const cap = {
-      role: { label: _t('ws.kind_role', '角色'), picked: _resolveCatalog('role', _abilityPicks.role) },
-      task: { label: _t('ws.kind_task_agent', 'Task Agent'), picked: _resolveCatalog('task', _abilityPicksWithBundle('task')) },
-      skill: { label: _t('ws.kind_skill', 'Skill'), picked: _resolveCatalog('skill', _abilityPicksWithBundle('skill')) },
+      role: { label: _t('ws.kind_role', '角色模板'), picked: _resolveCatalog('role', _abilityPicks.role) },
+      task: { label: _t('ws.kind_task_agent', '可用助手'), picked: _resolveCatalog('task', _abilityPicksWithBundle('task')) },
+      skill: { label: _t('ws.kind_skill', '可用技能'), picked: _resolveCatalog('skill', _abilityPicksWithBundle('skill')) },
     };
     // 基础 Agent 已选即 _createBaseAgents（cli type 列表），由 _baseAgentToolRow 直接渲染工具卡
     return `
@@ -2733,11 +2843,10 @@
               <small class="ws-project-dir-hint">${escapeHtml(_t('ws.project_dir_optional_hint', '不选择时，将使用 CogSeed 为该空间创建的内部工作目录。'))}</small>
             </label>
             <div class="ws-tool-strip">
-              <div class="ws-tool-strip-head"><strong>${_t('ws.collaborating_agents', '可协作 AI 工具 Agent')}</strong><small>${_t('ws.collaborating_agents_hint', '任务中可通过 @ 明确调用')}</small></div>
+              <div class="ws-tool-strip-head"><strong>${_t('ws.collaborating_agents', '可用外接工具')}</strong><small>${_t('ws.collaborating_agents_hint', '供助手按需协作使用，不决定会话负责人')}</small></div>
               ${_baseAgentToolRow(_createBaseAgents, {
                 catalog: _baseAgentCatalog,
                 toggleAction: 'toggle-create-tool',
-                fixed: [{ id: 'cogseed', name: 'CogSeed', letter: 'CS' }],
                 emptyText: _baseAgentProbeError
                   ? escapeHtml(_t('ws.probe_failed', '探测失败：{reason}', { reason: _baseAgentProbeError }))
                   : escapeHtml(_t('ws.no_local_agent', '未检测到本机 Agent')),
@@ -2749,7 +2858,7 @@
           </div>
           <div class="ws-dialog-capabilities">
             <div class="ws-cap-heading">
-              <div><h3>${_t('ws.ability_config', '能力配置')}</h3><p>${tpl || _createHub ? _t('ws.template_synced_hint', '空间模板已同步预置指令与推荐能力，可按需调整。') : _t('ws.custom_ability_hint', '角色、Task Agent 与 Skill 均为可选，可按需添加。')}</p></div>
+              <div><h3>${_t('ws.ability_config', '能力配置')}</h3><p>${tpl || _createHub ? _t('ws.template_synced_hint', '空间模板已同步预置指令与推荐能力，可按需调整。') : _t('ws.custom_ability_hint', '以下配置限定空间的可用资源；每段会话由明确选择的助手负责。')}</p></div>
             </div>
             <div class="ws-cap-list">
               ${Object.keys(cap).map((k) => `
@@ -2766,7 +2875,7 @@
           `}
         </div>
         <footer class="ui-modal__footer ws-dialog-foot">
-          <small>${_t('ws.create_footer', '创建后将自动进入空间的第一个新任务。')}</small>
+          <small>${_t('ws.create_footer', '创建后进入空间；新建会话时明确负责的助手。')}</small>
           <div>
             ${window.uiButton({ label: _t('ws.cancel', '取消'), attrs: { 'data-ws': 'close-create' } })}
             ${window.uiButton({ label: _t('ws.create_space', '创建空间'), role: 'primary', disabled: !_configurationReady(), attrs: { 'data-ws': 'confirm-create' } })}
@@ -2785,7 +2894,7 @@
     <div class="ui-modal-overlay ws-scrim ws-ability-scrim" data-ws="close-create-agent">
       <section class="ui-modal ws-ability-dialog" role="dialog" aria-modal="true" data-ws="noop">
         <header class="ui-modal__header ws-ability-head">
-          <div><h2>${_t('ws.pick_base_agent', '选择基础 Agent')}</h2><p>${_t('ws.pick_base_agent_hint', '可多选：所有被选中的 Agent 都会承接空间内任务。')}</p></div>
+          <div><h2>${_t('ws.pick_base_agent', '选择基础 Agent')}</h2><p>${_t('ws.pick_base_agent_hint', '可多选，供主助手按需协作；不会自动成为会话负责人。')}</p></div>
           ${window.uiIconButton({ label: _t('ws.close', '关闭'), icon: 'x', attrs: { 'data-ws': 'close-create-agent' } })}
         </header>
         <div class="ui-modal__body ws-ability-main ws-ability-main-solo">
@@ -2796,7 +2905,7 @@
                 return `
                 <button class="ws-option-card ${selected ? 'selected' : ''}" data-ws="toggle-create-agent" data-id="${escapeHtml(o.id)}">
                   <span class="ws-check">${selected ? '✓' : ''}</span>
-                  <div><strong>${escapeHtml(o.name || o.id)}</strong><p>${_t('ws.current_agent_hint', '承接空间内任务')}</p></div>
+                  <div><strong>${escapeHtml(o.name || o.id)}</strong><p>${_t('ws.current_agent_hint', '供会话负责人按需调用')}</p></div>
                 </button>`;
               }).join('') : window.uiEmptyState({ kind: 'quiet', title: _t('ws.no_local_agent', '未检测到本机 Agent') })}
             </div>
@@ -2813,7 +2922,7 @@
   // ── 弹窗：能力选择 ────────────────────────────────────────────────────────
 
   function _renderAbilityModal() {
-    const kindLabels = { role: _t('ws.kind_role', '角色'), task: _t('ws.kind_task_agent', 'Task Agent'), skill: _t('ws.kind_skill', 'Skill') };
+    const kindLabels = { role: _t('ws.kind_role', '角色模板'), task: _t('ws.kind_task_agent', '可用助手'), skill: _t('ws.kind_skill', '可用技能') };
     const kind = _abilityKind;
     const list = _abilityCatalog(kind) || [];
     // 模板 bundle 内置项：全部已选角色（主+副）模板的 bundle 并集，固定开启、不可移除
@@ -2829,7 +2938,7 @@
     <div class="ui-modal-overlay ws-scrim ws-ability-scrim" data-ws="close-ability">
       <section class="ui-modal ws-ability-dialog" role="dialog" aria-modal="true" data-ws="noop">
         <header class="ui-modal__header ws-ability-head">
-          <div><h2>${_t('ws.choose_ability', '选择空间能力')}</h2><p>${_t('ws.choose_ability_hint', '角色决定工作视角，Task Agent 与 Skill 提供专项执行能力。')}</p></div>
+          <div><h2>${_t('ws.choose_ability', '选择空间能力')}</h2><p>${_t('ws.choose_ability_hint', '角色模板提供工作背景，助手与技能属于可用资源；不替代会话负责人。')}</p></div>
           ${window.uiIconButton({ label: _t('ws.close', '关闭'), icon: 'x', attrs: { 'data-ws': 'close-ability' } })}
         </header>
         <div class="ui-modal__body ws-ability-main">
@@ -2907,7 +3016,7 @@
     const bundleIds = new Set(tmpls.flatMap((t) => (t.bundle
       ? (kind === 'task' ? t.bundle.agentIds : t.bundle.skillIds) : [])));
     const picked = _editAbilityPicks || [];
-    const kindLabel = kind === 'task' ? 'Task Agent' : 'Skill';
+    const kindLabel = kind === 'task' ? _t('ws.kind_task_agent', '可用助手') : _t('ws.kind_skill', '可用技能');
     const body = kind === 'skill'
       ? _renderEditSkillPicker(list, picked, bundleIds)
       : `<div class="ws-ability-pane"><div class="ws-option-grid">
@@ -3026,7 +3135,7 @@
     <div class="ui-modal-overlay ws-scrim ws-ability-scrim" data-ws="close-base-agent">
       <section class="ui-modal ws-ability-dialog" role="dialog" aria-modal="true" data-ws="noop">
         <header class="ui-modal__header ws-ability-head">
-          <div><h2>${_t('ws.pick_base_agent', '选择当前对话 Agent')}</h2><p>${_t('ws.pick_base_agent_hint', '可多选：所有被选中的 Agent 都会承接空间内任务。')}</p></div>
+          <div><h2>${_t('ws.pick_base_agent', '选择可用外接工具')}</h2><p>${_t('ws.pick_base_agent_hint', '可多选，供主助手按需协作；不会自动成为会话负责人。')}</p></div>
           ${window.uiIconButton({ label: _t('ws.close', '关闭'), icon: 'x', attrs: { 'data-ws': 'close-base-agent' } })}
         </header>
         <div class="ui-modal__body ws-ability-main ws-ability-main-solo">
@@ -3037,7 +3146,7 @@
                 return `
                 <button class="ws-option-card ${selected ? 'selected' : ''}" data-ws="toggle-base-agent" data-id="${escapeHtml(o.id)}">
                   <span class="ws-check">${selected ? '✓' : ''}</span>
-                  <div><strong>${escapeHtml(o.name || o.id)}</strong><p>${_t('ws.current_agent_hint', '承接空间内任务')}</p></div>
+                  <div><strong>${escapeHtml(o.name || o.id)}</strong><p>${_t('ws.current_agent_hint', '供会话负责人按需调用')}</p></div>
                 </button>`;
               }).join('') : window.uiEmptyState({ kind: 'quiet', title: _t('ws.no_local_agent', '未检测到本机 Agent') })}
             </div>
@@ -3924,5 +4033,5 @@
   window.leaveWorkspace = leaveWorkspace;
   window.openWorkspaceCreate = openWorkspaceCreate;
   window.openWorkspaceSpace = openWorkspaceSpace;
-  window.addEventListener('i18n-change', () => { void _refreshForLanguageChange(); });
+  window.addEventListener('i18n-change', () => { _spaceConversationRequest?.refresh?.(); void _refreshForLanguageChange(); });
 })();

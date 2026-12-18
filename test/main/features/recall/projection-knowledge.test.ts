@@ -22,19 +22,17 @@ afterEach(() => {
 
 let assetSeq = 0;
 async function createAsset(input: { judgment: string; summary: string }) {
-  const service = await import('../../../../src/main/features/cognition/ontology/service');
+  const { userSkillsDir } = await import('../../../../src/main/paths');
   const { readKnowledgeRecord } = await import('../../../../src/main/features/cognition/knowledge-service');
-  const doc = service.readOntologyDocument('user-a');
-  const moduleId = 'mod-projection';
-  const recordId = `rule-projection-${++assetSeq}`;
-  const actions: Array<Record<string, unknown>> = [];
-  if (!doc.records[moduleId]) actions.push({ intent: 'create', recordId: moduleId, sourceLabel: 'test',
-    record: { kind: 'module', name: '投影测试', description: '', scope: { kind: 'personal' } } });
-  actions.push({ intent: 'create', recordId, sourceLabel: 'test',
-    record: { kind: 'rule', moduleId, name: input.summary, requirement: input.judgment,
-      strength: 'required', condition: null, effect: { kind: 'note' }, exception: '' } });
-  await service.commitOntologyCommand('user-a', { commandId: `projection-fixture-${assetSeq}`, expectedRevision: doc.revision, actions });
-  return { asset: await readKnowledgeRecord('user-a', recordId) };
+  const skillId = `proj-skill-${++assetSeq}`;
+  const skillDir = path.join(userSkillsDir('user-a'), skillId);
+  fs.mkdirSync(skillDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(skillDir, 'SKILL.md'),
+    `---\nname: "${input.summary}"\ndescription: "${input.summary}"\nversion: 1\n---\n\n${input.judgment}\n`,
+  );
+  fs.writeFileSync(path.join(skillDir, '_meta.json'), JSON.stringify({ cognition_owned: true, cognition_source: 'manual' }));
+  return { asset: await readKnowledgeRecord('user-a', `skill-${skillId}`) };
 }
 
 describe('committed projection knowledge', () => {

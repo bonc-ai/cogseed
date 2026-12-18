@@ -38,7 +38,7 @@ export interface CogSeedLocalCliExecutionInput {
 }
 
 export interface CogSeedLocalCliExecutionAdapter {
-  run(input: CogSeedLocalCliExecutionInput, opts?: { signal?: AbortSignal | null }): AsyncIterable<RuntimeEventEnvelope>;
+  run(input: CogSeedLocalCliExecutionInput, opts?: { signal?: AbortSignal | null; beforeDispatch?: () => void }): AsyncIterable<RuntimeEventEnvelope>;
   probeProcess?(input: Pick<CogSeedLocalCliExecutionInput, 'taskId' | 'executionId'>): Promise<CogSeedExecutionProcessHealth>;
 }
 
@@ -247,6 +247,7 @@ export function createCogSeedLocalCliExecutionAdapter(
           prompt,
           cwd,
           signal,
+          ...(opts.beforeDispatch ? { beforeDispatch: opts.beforeDispatch } : {}),
           // Decision 1B opt-in: a long local-CLI turn is handed to the background
           // instead of being killed at the deadline. Opt-in via env so the default
           // behaviour stays unchanged until the feature is signed off.
@@ -302,7 +303,7 @@ export const cogseedLocalCliExecutionAdapter = createCogSeedLocalCliExecutionAda
  */
 async function* runViaP3394Gateway(
   input: CogSeedLocalCliExecutionInput,
-  opts: { signal?: AbortSignal | null } = {},
+  opts: { signal?: AbortSignal | null; beforeDispatch?: () => void } = {},
 ): AsyncIterable<RuntimeEventEnvelope> {
   const base = { request_id: input.requestId, runtime_session_id: input.runtimeSessionId };
   const prompt = promptFromInput(input);
@@ -326,6 +327,7 @@ async function* runViaP3394Gateway(
       prompt,
       ...(input.workingDir ? { workingDir: input.workingDir } : {}),
       signal: opts.signal ?? undefined,
+      ...(opts.beforeDispatch ? { beforeDispatch: opts.beforeDispatch } : {}),
       onProcess: (data) => {
         const typed = data as { type?: string; text?: string };
         if (typed.type === 'delta' && typeof typed.text === 'string' && typed.text) {

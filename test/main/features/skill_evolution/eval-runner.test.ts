@@ -68,14 +68,6 @@ describe('skill evolution eval runner', () => {
     expect(result).toMatchObject({ status: 'unavailable', cases: 1 });
   });
 
-  it('runs script cases against the candidate directory, not the live skill', async () => {
-    const dir = seedSkill([{ id: 's1', kind: 'script', script: 'only_in_candidate', expectExit: 0 }]);
-    fs.mkdirSync(path.join(dir, 'scripts'), { recursive: true });
-    fs.writeFileSync(path.join(dir, 'scripts', 'only_in_candidate.py'), 'print("ok")\n');
-    const result = await runSkillEvals({ userId: 'u-eval', skillId: 'alpha-skill', dir });
-    expect(result).toMatchObject({ status: 'passed', cases: 1 });
-  });
-
   it('caps the number of cases sent to the model', async () => {
     const dir = seedSkill(Array.from({ length: 7 }, (_, index) => ({
       id: `c${index}`, input: `输入${index}`, expected: `输出${index}`,

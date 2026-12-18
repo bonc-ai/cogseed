@@ -198,11 +198,12 @@ export async function resolveProxyRouteForUrl(
  * value: one child may call domains with different PAC rules, and proxy
  * settings may change while it is alive.
  *
- * Custom third-party children without a known target can inherit explicit env
- * proxy settings, but system PAC cannot be evaluated for an unknown URL.
+ * App-owned children whose URLs are known only at request time can opt into
+ * the same shared bridge without resolving a startup target. Unmanaged
+ * children without a known target inherit only explicit env proxy settings.
  */
 export async function buildChildProxyEnvironment(
-  targetUrl?: string,
+  target?: string | { systemProxy: 'per-request' },
   bridgeOverride?: () => Promise<{ url: string; token: string }>,
   resolveProxyOverride?: (url: string) => Promise<string>,
 ): Promise<ChildProxyEnvironment> {
@@ -219,19 +220,26 @@ export async function buildChildProxyEnvironment(
       NODE_USE_ENV_PROXY: '1',
     };
   }
-  if (!targetUrl || process.env.COGSEED_NO_AUTO_PROXY === '1') return {};
+  const targetUrl = typeof target === 'string' ? target : undefined;
+  const perRequest = typeof target !== 'string' && target?.systemProxy === 'per-request';
+  if (process.env.COGSEED_NO_AUTO_PROXY === '1') {
+    return perRequest ? { COGSEED_PROXY_MODE: 'direct' } : {};
+  }
+  if (!targetUrl && !perRequest) return {};
 
   try {
-    const route = await resolveProxyRouteForUrl(targetUrl, resolveProxyOverride);
-    if (route.kind === 'direct') return { COGSEED_PROXY_MODE: 'direct' };
-    if (route.kind === 'unsupported') {
-      log.warn('child proxy route could not be resolved', {
-        target: (() => { try { return new URL(targetUrl).origin; } catch { return 'invalid'; } })(),
-      });
-      return {
-        COGSEED_PROXY_MODE: 'unsupported',
-        COGSEED_PROXY_UNSUPPORTED: 'route_resolution_failed',
-      };
+    if (targetUrl) {
+      const route = await resolveProxyRouteForUrl(targetUrl, resolveProxyOverride);
+      if (route.kind === 'direct') return { COGSEED_PROXY_MODE: 'direct' };
+      if (route.kind === 'unsupported') {
+        log.warn('child proxy route could not be resolved', {
+          target: (() => { try { return new URL(targetUrl).origin; } catch { return 'invalid'; } })(),
+        });
+        return {
+          COGSEED_PROXY_MODE: 'unsupported',
+          COGSEED_PROXY_UNSUPPORTED: 'route_resolution_failed',
+        };
+      }
     }
     const bridge = bridgeOverride ? await bridgeOverride() : await ensureChildFetchBridge();
     return {
@@ -241,7 +249,9 @@ export async function buildChildProxyEnvironment(
     };
   } catch (err) {
     log.warn('child fetch bridge setup failed', {
-      target: (() => { try { return new URL(targetUrl).origin; } catch { return 'invalid'; } })(),
+      ...(targetUrl ? {
+        target: (() => { try { return new URL(targetUrl).origin; } catch { return 'invalid'; } })(),
+      } : {}),
       error: logErrorSummary(err),
     });
     return { COGSEED_PROXY_MODE: 'unsupported', COGSEED_PROXY_UNSUPPORTED: 'bridge_setup_failed' };
@@ -277,7 +287,8 @@ async function electronSystemFetch(): Promise<FetchLike> {
 /**
  * Start the loopback fetch bridge used by app-owned Node children. The random
  * token prevents unrelated local processes from turning it into an open
- * proxy. Request and response bodies stay streamed in both directions.
+ * proxy. The bridge pipes both bodies; Electron may buffer the upload before
+ * sending it to the destination.
  */
 export async function startChildFetchBridge(
   systemFetchOverride?: FetchLike,

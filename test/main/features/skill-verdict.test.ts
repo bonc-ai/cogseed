@@ -103,51 +103,35 @@ describe('skill verdict › security notability', () => {
 });
 
 describe('skill verdict › resolved verdict', () => {
-  const now = Date.parse('2026-11-19T12:00:00Z');
+  const now = 1_700_000_000_000;
 
-  it('refuses a blocked receipt and carries the rule that produced it', () => {
-    const verdict = securityVerdictOf({
-      decision: 'blocked', topRule: 'no_hardcoded_cloud_or_model_key', topLevel: 'EXTREME',
-    }, now);
-    expect(verdict).toMatchObject({
-      key: 'blocked',
-      loadable: false,
-      rule: 'no_hardcoded_cloud_or_model_key',
-      level: 'EXTREME',
+  it('reads a current refusal as blocked and not loadable', () => {
+    expect(securityVerdictOf({
+      decision: 'blocked', topRule: 'no_credential_path_read', topLevel: 'EXTREME',
+    }, now)).toEqual({
+      key: 'blocked', rule: 'no_credential_path_read', level: 'EXTREME', loadable: false,
     });
   });
 
-  it('keeps a waived refusal refused, and reports the deadline', () => {
-    const expiresAt = now + 7 * 86400_000;
-    const verdict = securityVerdictOf({
-      decision: 'blocked',
-      topRule: 'no_hardcoded_cloud_or_model_key',
-      topLevel: 'EXTREME',
-      userOverride: { outcome: 'blocked', at: now - 1000, expiresAt, reason: 'false positive' },
-    }, now);
-    expect(verdict.key).toBe('blocked_overridden');
-    // The load gate admits it while the waiver runs; the verdict is still a block.
-    expect(verdict.loadable).toBe(true);
-    expect(verdict.overrideUntil).toBe(expiresAt);
-    expect(verdict.overrideReason).toBe('false positive');
-  });
-
-  it('drops a waiver the moment it expires instead of carrying it forward', () => {
-    const verdict = securityVerdictOf({
-      decision: 'blocked',
-      userOverride: { outcome: 'blocked', at: now - 10 * 86400_000, expiresAt: now - 1 },
-    }, now);
-    expect(verdict.key).toBe('blocked');
-    expect(verdict.loadable).toBe(false);
-    expect(verdict.overrideUntil).toBeUndefined();
-  });
-
-  it('treats an install-time waiver without an expiry as still in force', () => {
-    const verdict = securityVerdictOf({
-      decision: 'blocked', userOverride: { outcome: 'blocked', at: now - 86400_000 },
-    }, now);
-    expect(verdict.key).toBe('blocked_overridden');
-    expect(verdict.overrideUntil).toBeUndefined();
+  it('keeps a dated waiver visible and only loadable while it is in force', () => {
+    const receipt = {
+      decision: 'blocked', topRule: 'no_credential_path_read', topLevel: 'EXTREME' as const,
+      userOverride: {
+        outcome: 'do_not_install', at: now - 1000, expiresAt: now + 1000, reason: 'fixture',
+      },
+    };
+    expect(securityVerdictOf(receipt, now)).toEqual({
+      key: 'blocked_overridden',
+      rule: 'no_credential_path_read',
+      level: 'EXTREME',
+      overrideUntil: now + 1000,
+      overrideAt: now - 1000,
+      overrideReason: 'fixture',
+      loadable: true,
+    });
+    expect(securityVerdictOf(receipt, now + 1000)).toEqual({
+      key: 'blocked', rule: 'no_credential_path_read', level: 'EXTREME', loadable: false,
+    });
   });
 
   it('separates a substantive risk from declaration hygiene', () => {
@@ -165,16 +149,12 @@ describe('skill verdict › resolved verdict', () => {
   });
 
   it('never reads an unknown decision as a pass', () => {
-    // A future decision spelling must land on "unchecked" (no claim) rather than
-    // silently becoming the healthiest state on the page.
     expect(securityVerdictOf({ decision: 'quarantined' }, now).key).toBe('unchecked');
   });
 
   it('drops an unreadable level instead of passing it through', () => {
-    const verdict = securityVerdictOf({
-      decision: 'blocked', topRule: 'no_credential_path_read', topLevel: 'SEVERE',
-    }, now);
-    expect(verdict.level).toBeUndefined();
-    expect(verdict.rule).toBe('no_credential_path_read');
+    expect(securityVerdictOf({
+      decision: 'blocked', topRule: 'no_credential_path_read', topLevel: 'CRITICAL',
+    }, now)).toEqual({ key: 'blocked', rule: 'no_credential_path_read', loadable: false });
   });
 });

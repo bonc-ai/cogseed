@@ -1,6 +1,4 @@
 import { describe, it, expect } from 'vitest';
-// 渲染层经典 script 走 CJS 测试桥；主进程 TS 直接 import（先例：
-// auto-title-parity.test.ts）。本测试的核心职责之一是把两份能力表钉死——
 // 经典 script 无 import 能力只能复制，一致性靠测试守住（漂移即红）。
 const cliExecControl = require('../../src/renderer/modules/cli-exec-control.js') as {
   CLI_EXEC_CONTROL: Record<string, { model: boolean; effort: boolean }>;

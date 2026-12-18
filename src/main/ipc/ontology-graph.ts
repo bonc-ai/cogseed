@@ -1,5 +1,5 @@
 import * as ontologyGraph from '../features/ontology_graph';
-import { OntologyError } from '../features/cognition/ontology/model';
+import { OntologyError } from '../features/cognition/ontology-primitives';
 
 type IpcContext = { userId: string };
 function rejectLegacyGraphWrite(): never {

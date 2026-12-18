@@ -1,3 +1,4 @@
+import { sha256Hex } from '../../../../src/main/features/p3394_bridge/peer-output-parts';
 import { describe, expect, it } from 'vitest';
 import {
   P3394_ENVELOPE_LIMITS,
@@ -119,6 +120,16 @@ describe('P3394 envelope validation', () => {
     if (unsupportedPart.ok) throw new Error('expected validation failure');
     expect(unsupportedPart.error.reason).toBe('invalid_payload_part');
     expect(unsupportedPart.error.field).toBe('payload.parts[0].type');
+  });
+
+  it('keeps the ordinary URI ceiling while admitting verified inline reply files', () => {
+    const bytes = Buffer.from('audit,568.00\n'.repeat(32));
+    const part = { type: 'resource' as const, uri: 'data:text/csv;base64,' + bytes.toString('base64'), name: 'audit.csv', digest: sha256Hex(bytes) };
+    const envelope = validEnvelope({ performative: 'response', payload: { parts: [part] } });
+    expect(validateP3394Envelope(envelope).ok).toBe(true);
+    expect(validateP3394Envelope({ ...envelope, reply_to: undefined }).ok).toBe(false);
+    expect(validateP3394Envelope({ ...envelope, performative: 'request' }).ok).toBe(false);
+    expect(validateP3394Envelope({ ...envelope, payload: { parts: [{ ...part, digest: '0'.repeat(64) }] } }).ok).toBe(false);
   });
 
   it('rejects oversized text, data, and metadata by bounded constants', () => {

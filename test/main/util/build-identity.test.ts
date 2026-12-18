@@ -27,7 +27,7 @@ describe('build identity', () => {
       commit: 'abcdef123456',
       dirty: true,
       builtAt: '2026-07-30T10:00:00.000Z',
-      hubApiBase: '',
+      hubApiBase: '', guardrailScanner: 'unknown',
     });
     expect(formatBuildIdentityLabel('2026.7.21', identity)).toBe('v2026.7.21 · dev · abcdef1-dirty');
   });
@@ -44,10 +44,10 @@ describe('build identity', () => {
 
   it('degrades malformed or missing metadata to unknown without throwing', () => {
     expect(resolveBuildIdentity({ env: {}, packagedInfoPath: '/bad', readFile: () => '{bad' })).toEqual({
-      channel: 'unknown', commit: '', dirty: null, builtAt: '', hubApiBase: '',
+      channel: 'unknown', commit: '', dirty: null, builtAt: '', hubApiBase: '', guardrailScanner: 'unknown',
     });
     expect(resolveBuildIdentity({ env: {}, packagedInfoPath: '/missing', readFile: () => { throw new Error('missing'); } })).toEqual({
-      channel: 'unknown', commit: '', dirty: null, builtAt: '', hubApiBase: '',
+      channel: 'unknown', commit: '', dirty: null, builtAt: '', hubApiBase: '', guardrailScanner: 'unknown',
     });
   });
 

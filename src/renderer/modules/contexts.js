@@ -473,7 +473,7 @@ function _renderCtxNodes(nodes, depth = 0) {
     return `
       <div class="ctx-tree-wrap" data-path="${escapeHtml(n.path)}" data-type="file" draggable="true">
         <div class="skill-tree-node skill-tree-file${active}${selected}" data-ext="${escapeHtml(ext)}" style="padding-left:${indent}px" title="${escapeHtml(n.path)}">
-          <span class="skill-tree-caret skill-tree-caret-empty"></span>
+          <span class="skill-tree-caret"></span>
           <span class="skill-tree-icon icon-file" data-ext="${escapeHtml(ext)}">${_ctxFileIconHtml(n.name)}</span>
           ${labelHtml}
           ${chip}
@@ -1020,21 +1020,31 @@ async function _openCtxTransfer(paths, entryPoint) {
   });
 }
 
-// Open a fresh GLOBAL commander conversation with this KB file attached as a
-// reference, then navigate there so the user can ask about it. Main creates the
-// conversation + imports the file (path resolution is server-side); we just
-// surface it in the sidebar and open it (mirrors project-detail::_runProjectAgent).
+// Attach to the selected assistant's prepared draft. Files still go through
+// the canonical attachment handshake; no conversation/model run is created.
 async function askCommanderAboutCtxFile(relPath) {
   if (!relPath) return;
   if (typeof ensureModelConfigured === 'function' && !ensureModelConfigured()) return;
   try {
-    // Attach the file to the commander draft pool and go to the chat home; the
-    // user then types their question (no new conversation is created here).
+    const selected = window.getPersonalBotShellContext?.().selected;
+    const binding = typeof currentCid === 'string' ? window.getPersonalBotConversationBinding?.(currentCid) : null;
+    const defaultContext = !selected?.agent_id ? window.getPersonalBotResourceContext?.() : null;
+    if (defaultContext?.agentId === 'commander' && window.prepareTaskConversation?.('commander', defaultContext.spaceId || null) !== true) {
+      throw new Error('default assistant draft unavailable');
+    }
+    if (selected?.agent_id) {
+      const resourceContext = window.getPersonalBotResourceContext?.();
+      const spaceId = binding?.agentId === selected.agent_id ? binding.spaceId || null
+        : resourceContext?.agentId === selected.agent_id ? resourceContext.spaceId || null : null;
+      if (selected.enabled === false || window.openPersonalBotMainThread?.(selected, spaceId) !== true) {
+        throw new Error('assistant draft unavailable');
+      }
+    }
     await window.attachKbFileToDraft(
       'contexts.attachToDraft',
       { relPath },
       window.COMMANDER_DRAFT_CID,
-      () => { if (typeof setView === 'function') setView('new-chat'); },
+      selected?.agent_id || defaultContext?.agentId === 'commander' ? undefined : () => { if (typeof setView === 'function') setView('new-chat'); },
     );
   } catch (_) {
     if (typeof uiAlert === 'function') await uiAlert(t('contexts.ask_commander_failed'));

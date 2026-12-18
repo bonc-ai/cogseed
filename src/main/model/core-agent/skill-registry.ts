@@ -9,7 +9,7 @@
  * resolution, advertise signals, and every session kind):
  *   1. <uid>/local/marketplace/skills/    (builtin/platform-installed; per-machine copy reconciled
  *                                          from the cloud-synced installs.json manifest)
- *   2. <uid>/cloud/skills/                (user-custom; platform/builtin override same id)
+ *   2. <uid>/cloud/skills/                (user-custom; custom overrides platform/builtin same id)
  *
  * OPEN tier (separate loader; group-chat task + agent-edit authoring sessions,
  * per `includeOpenSources`):
@@ -39,6 +39,8 @@
  */
 
 import * as fs from 'node:fs';
+import type { ReadInputProof } from '../../util/read-input-proof';
+import type { SkillVersionUseContext } from '../../features/skills/learning-source-admission';
 import * as path from 'node:path';
 
 import {
@@ -47,11 +49,14 @@ import {
   userMarketplaceAgentSkillsDir,
   userMarketplaceSkillsDir,
   userPackageDir,
+  userPackagesRegistryFile,
+  userPackageSkillsDir,
   userSkillsDir,
   userSystemSkillsDir,
   globalSkillRoots,
 } from '../../paths';
 import { isContentDisabled } from '../../features/marketplace/installed-version';
+import { marketplaceContentTreeFiles } from '../../util/marketplace-tree-hash';
 import { enabledPackageSkillRoots, packageSkillRoots, readPackagesRegistry } from '../../features/packages';
 import { companionSkillsRootIfPopulated, companionPackageForDir } from '../../features/package_skills';
 import { getActiveUserId } from '../../features/users';
@@ -356,14 +361,14 @@ type SkillSpec = ReturnType<SkillLoaderInstance['list']>[number];
 
 function agentPrivateSkillRoots(uid: string, agentId: string): string[] {
   if (!agentId) return [];
-  // NOTE: self-evolved skills (`agentEvolvedSkillsDir`, cloud/agents/<id>/skills)
-  // are deliberately NOT here. core-agent's evolution SkillStore.buildIndex()
-  // injects them into the system prompt itself, so rendering them here too would
-  // double-inject. This path is only the CogSeed-side prompt block (marketplace
-  // agent skills + author-published private_skills).
+  // Option A single-track host consolidation: System B prompt injection is
+  // disabled in CogSeed host runs (`evolution: { enabled: false }`), so
+  // `agentEvolvedSkillsDir` (`cloud/agents/<id>/skills`) is surfaced here
+  // alongside marketplace agent skills and `private_skills` without duplication.
   return [
     userMarketplaceAgentSkillsDir(uid, agentId),
     agentPrivateSkillsDir(uid, agentId),
+    agentEvolvedSkillsDir(uid, agentId),
   ].map((root) => path.resolve(root));
 }
 
@@ -557,8 +562,9 @@ async function getLoaderForUser(uid: string): Promise<SkillLoaderInstance> {
   const existing = _loaderPromises.get(uid);
   if (existing) return existing;
   const promise = import('#core-agent').then((core) => new core.SkillLoader({
-    // builtin/platform listed first → product/platform override same-id custom skills.
-    dirs: [userMarketplaceSkillsDir(uid), userSkillsDir(uid)],
+    // Custom cloud skills are the explicit user override; platform/builtin is
+    // the fallback when the custom skill is absent.
+    dirs: [userSkillsDir(uid), userMarketplaceSkillsDir(uid)],
   }));
   _loaderPromises.set(uid, promise);
   promise.catch(() => {
@@ -603,10 +609,13 @@ function packageMetaForSkillDir(uid: string, skillDir: string): PackageSkillMeta
   return {};
 }
 
-function _computeOpenTierDirs(uid: string): OpenTierDirs {
+function _computeOpenTierDirs(uid: string, proof?: ReadInputProof): OpenTierDirs {
   let external: string[] = [];
-  try { external = enabledPackageSkillRoots(uid); }
-  catch { /* registry unreadable → no external roots this turn */ }
+  try { external = enabledPackageSkillRoots(uid, proof); }
+  catch (error) {
+    if (proof) throw error;
+    /* registry unreadable → no external roots this turn */
+  }
   // CLI-package companion skills are treated as an extra external root: same
   // inlining/read-scope/dedupe path as package skills. The parent dir is one
   // root (each child = one skill, id == package name); per-package enable +
@@ -748,6 +757,8 @@ export async function searchOpenTierSkills(
 }
 
 export interface SystemPromptBlockOptions {
+  /** Host-derived logical context; missing context withholds new scoped skills. */
+  skillUseContext?: SkillVersionUseContext;
   /** Explicit user scope for queued/runtime turns. */
   userId?: string;
   /**
@@ -922,28 +933,123 @@ export async function drainTrustRefreshForTest(): Promise<void> {
   while (_trustRefreshInFlight) await _trustRefreshInFlight;
 }
 
-function _marketplaceStamp(uid: string): string {
-  const dir = userMarketplaceSkillsDir(uid);
+/**
+ * Generation key for the trust-verdict cache: the bytes it vouches for.
+ *
+ * WHY NOT A DIRECTORY MTIME
+ * The previous key was the marketplace root's mtime plus one mtime per skill
+ * directory. Both are wrong for the same reason: writing an EXISTING file in
+ * place changes neither. Renaming, creating or deleting an entry does, so the
+ * key moved only for structural churn — and the edit that matters most
+ * (rewriting `SKILL.md`, swapping a script) is not structural. A skill edited
+ * after its verdict was cached therefore stayed trusted for the lifetime of the
+ * process, on the prompt path and in the bash guard alike.
+ *
+ * WHY CUSTOM SKILLS WERE MISSING
+ * The key covered `userMarketplaceSkillsDir` only, while the specs it filters
+ * include `userSkillsDir` (custom). `features/skills.ts::_skillRootStamp` already
+ * keys its list cache on both roots; this cache filtered both and keyed one, so
+ * an edited custom skill was never re-verified at all. Custom skills are the
+ * ones the app itself edits, which makes that the reachable half of the gap.
+ *
+ * The file list comes from the same walk the receipt hash uses
+ * (`marketplaceContentTreeFiles`), so the key moves exactly when the payload
+ * hash can move — no more, and no less. Each entry contributes size and mtime
+ * to catch the ordinary edit without reading bytes on every call.
+ *
+ * Residual, stated because it is real: a same-size rewrite that also restores
+ * the mtime leaves this key unchanged. That is deliberate tampering rather than
+ * an edit, and it still fails the receipt hash comparison on the next scan — the
+ * synchronous tier re-runs only when this key moves, so such a file is trusted
+ * until the process restarts or the tree changes structurally. Detecting it
+ * would mean hashing on every call, which is the cost this cache exists to avoid.
+ */
+function _skillsTrustStamp(uid: string): string {
+  const parts: string[] = [];
+  // Three roots, not two. Package skills are third-party trees that the load
+  // gate can now resolve; leaving them out of the key would cache their first
+  // verdict forever — the same gap these roots had before the key covered files
+  // instead of directory mtimes.
+  const roots = [userSkillsDir(uid), userMarketplaceSkillsDir(uid)];
   try {
-    const top = fs.statSync(dir).mtimeMs;
-    // Include per-skill mtimes: editing a file inside a skill does not change
-    // the parent directory's mtime, and that edit is exactly what this guards.
-    let acc = `${top}`;
-    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
-      if (!e.isDirectory() || e.name.startsWith('.')) continue;
-      try { acc += `|${e.name}:${fs.statSync(path.join(dir, e.name)).mtimeMs}`; }
-      catch { acc += `|${e.name}:0`; }
+    roots.push(...packageSkillRoots(uid));
+  } catch { /* registry unreadable: no package root to walk */ }
+  for (const root of roots) {
+    let files: string[] = [];
+    try {
+      files = marketplaceContentTreeFiles(root);
+    } catch {
+      parts.push(`${root}:unreadable`);
+      continue;
     }
-    return acc;
-  } catch {
-    return '';
+    parts.push(`${root}:${files.length}`);
+    for (const rel of files) {
+      try {
+        const stat = fs.statSync(path.join(root, rel));
+        parts.push(`${rel}:${stat.size}:${stat.mtimeMs}`);
+      } catch {
+        parts.push(`${rel}:0:0`);
+      }
+    }
   }
+  return parts.join('|');
 }
 
+/** Source admission is separate from scanner trust and its fail-open cache.
+ * Only the exact custom root consumes this ledger; equal IDs from platform,
+ * private or external roots cannot borrow (or inherit) its source rights. */
+async function _withholdUnadmittedSourceSpecs<T extends { id: string }>(uid: string, specs: T[],
+  context: SkillVersionUseContext = {}, finalGuards: Array<() => void> = []): Promise<T[]> {
+  const kept: T[] = [];
+  for (const spec of specs) {
+    try {
+      let identity = spec as { id: string; dir?: string; source?: string };
+      if (!identity.dir) identity = (await getLoaderForUser(uid)).list().find(row => row.id === spec.id) || identity;
+      const customDir = path.join(userSkillsDir(uid), spec.id);
+      if (identity.dir ? path.resolve(identity.dir) !== path.resolve(customDir) : !fs.existsSync(customDir)) {
+        kept.push(spec); continue;
+      }
+      const versions = await import('../../features/skills/version-store');
+      const ledger = versions.skillVersionsPath(uid, spec.id);
+      const evolutionRoot = path.join((await import('../../paths')).userLocalRoot(uid), 'skill-evolution', spec.id);
+      if (!fs.existsSync(ledger)) {
+        if (fs.existsSync(evolutionRoot) && fs.readdirSync(evolutionRoot, { withFileTypes: true })
+          .some(entry => entry.isDirectory() && fs.existsSync(path.join(evolutionRoot, entry.name, 'promotion.json'))))
+          throw new Error('published skill version ledger unavailable');
+        kept.push(spec); continue; // Original unversioned manual custom content.
+      }
+      // Existing read-envelope compatibility is lenient for old management
+      // callers; a malformed PRESENT use ledger cannot establish legacy here.
+      const raw = JSON.parse(fs.readFileSync(ledger, 'utf8'));
+      const envelope = await versions.readSkillVersionEnvelope(uid, spec.id);
+      const record = envelope.records.find(row => row.revisionId === envelope.currentRevisionId) || envelope.records[0];
+      if (!record) {
+        if (raw && Array.isArray(raw.records) && raw.records.length === 0 && !envelope.retirement) kept.push(spec);
+        else throw new Error('skill exact current version unavailable');
+        continue;
+      }
+      const { assertSkillVersionUse } = await import('../../features/skills/learning-source-admission');
+      const admission = await assertSkillVersionUse(uid, spec.id, record, context);
+      if (admission.kind === 'scoped') {
+        // A loader mtime verdict does not prove the immutable live body/version.
+        const live = await (await import('../../features/skills/snapshot-service')).captureSkillTree(customDir);
+        if (live.manifestHash !== record.manifestHash) throw new Error('skill live body differs from exact admitted version');
+      }
+      admission.assertCurrent(); finalGuards.push(admission.assertCurrent); kept.push(spec);
+    } catch {
+      // Missing/malformed/current-source denial withholds this exact root only.
+      // Never put this under the trust catch that returns every input spec.
+    }
+  }
+  return kept;
+}
+
+/** Scanner/security trust only. A missing host scope is not a security
+ * verdict; source privacy is enforced separately by exposed consumers. */
 async function _withholdUntrustedSpecsForUser<T extends { id: string }>(uid: string, specs: T[]): Promise<T[]> {
   if (!uid) return specs;
 
-  const stamp = _marketplaceStamp(uid);
+  const stamp = _skillsTrustStamp(uid);
   if (!_trustFilterCache || _trustFilterCache.uid !== uid || _trustFilterCache.stamp !== stamp) {
     _trustFilterCache = { uid, stamp, verdicts: new Map() };
   }
@@ -973,6 +1079,18 @@ async function _withholdUntrustedSpecsForUser<T extends { id: string }>(uid: str
   return specs.filter((s) => verdicts.get(s.id) !== false);
 }
 
+/** Exposure requires BOTH current source admission and scanner trust. Keep
+ * source denial outside the existing security cache/fail-open catch. */
+async function _withholdUnadmittedSpecsForUser<T extends { id: string }>(uid: string, specs: T[],
+  context: SkillVersionUseContext = {}, finalGuards: Array<() => void> = []): Promise<T[]> {
+  const sourceGuards: Array<() => void> = [];
+  const admitted = await _withholdUnadmittedSourceSpecs(uid, specs, context, sourceGuards);
+  const trusted = await _withholdUntrustedSpecsForUser(uid, admitted);
+  for (const guard of sourceGuards) guard();
+  finalGuards.push(...sourceGuards);
+  return trusted;
+}
+
 async function _withholdUntrustedSpecs<T extends { id: string }>(specs: T[]): Promise<T[]> {
   let uid: string;
   try { uid = getActiveUserId(); } catch { return specs; }
@@ -992,7 +1110,9 @@ export async function blockedSkillIds(skillIds: readonly string[]): Promise<Set<
   catch { return new Set(); }
 }
 
-/** User-scoped trust gate for queued/runtime callers. */
+/** User-scoped scanner/security gate only. An empty blocked set does not
+ * authorize source scope, body access, or execution; those host consumers must
+ * run their own current source/context admission before the final action. */
 export async function blockedSkillIdsForUser(uid: string, skillIds: readonly string[]): Promise<Set<string>> {
   if (!skillIds.length) return new Set();
   const probe = skillIds.map((id) => ({ id }));
@@ -1026,6 +1146,8 @@ export function blockedSkillDetailsForUser(
  */
 export async function getSystemPromptBlock(opts: SystemPromptBlockOptions = {}): Promise<string> {
   const uid = opts.userId || getActiveUserId();
+  const sourceGuards: Array<() => void> = [];
+  const sourceContext = { ...opts.skillUseContext, agentId: opts.agentId };
   const loader = await getLoaderForUser(uid);
   const discoveredSpecs = loader.list();
   let specs: typeof discoveredSpecs;
@@ -1047,7 +1169,7 @@ export async function getSystemPromptBlock(opts: SystemPromptBlockOptions = {}):
   let allowlisted = false;
   let rawAllow: string[] = [];
   if (opts.allowlist === undefined) {
-    specs = await _withholdUntrustedSpecsForUser(uid, discoveredSpecs);
+    specs = await _withholdUnadmittedSpecsForUser(uid, discoveredSpecs, sourceContext, sourceGuards);
     rendered = filterDisabled(specs);
   } else {
     allowlisted = true;
@@ -1057,7 +1179,7 @@ export async function getSystemPromptBlock(opts: SystemPromptBlockOptions = {}):
       rendered = [];
     } else {
       const trustCandidates = _skillTrustCandidatesForRefs(discoveredSpecs, rawAllow);
-      specs = await _withholdUntrustedSpecsForUser(uid, trustCandidates);
+      specs = await _withholdUnadmittedSpecsForUser(uid, trustCandidates, sourceContext, sourceGuards);
       const { ids } = resolveSkillAllowlistRefs(specs, rawAllow);
       const allow = new Set([...ids, ...rawAllow]);
       rendered = filterDisabled(specs.filter((s) => allow.has(s.id)));
@@ -1133,7 +1255,10 @@ export async function getSystemPromptBlock(opts: SystemPromptBlockOptions = {}):
           const meta = packageMetaForSkillDir(uid, s.dir);
           return !!meta.package_name && meta.package_enabled !== false;
         });
-        rendered = [...rendered, ...externalSpecs];
+        // Package skills carry their own bytes from a git checkout, so they go
+        // through the same gate as the trusted tiers. The install-time scan is a
+        // moment; this is what makes it a property.
+        rendered = [...rendered, ...await _withholdUntrustedSpecsForUser(uid, externalSpecs)];
       }
     }
   }
@@ -1176,7 +1301,7 @@ export async function getSystemPromptBlock(opts: SystemPromptBlockOptions = {}):
           addPromptRoot(globalIdx === 0 ? 'global' : `global${globalIdx + 1}`, root);
         }
       }
-      rendered = [...rendered, ...forcedSpecs];
+      rendered = [...rendered, ...await _withholdUntrustedSpecsForUser(uid, forcedSpecs)];
     }
   }
 
@@ -1202,6 +1327,9 @@ export async function getSystemPromptBlock(opts: SystemPromptBlockOptions = {}):
     rendered = orderSkillsByRefs(rendered, [...rawAllow, ...forcedOpenRefs]);
   }
 
+  const block = await renderSkillLines(rendered, rootEntries, uid);
+  for (const guard of sourceGuards) guard();
+
   // Advertise signal stays trusted-only (`A.custom` / `A.platform`); external
   // entries are rendered but not advertised — their invocation is still
   // attributed downstream via `onSkillInvoked` (B tier).
@@ -1222,7 +1350,6 @@ export async function getSystemPromptBlock(opts: SystemPromptBlockOptions = {}):
     }
   }
 
-  const block = await renderSkillLines(rendered, rootEntries, uid);
   // Task/authoring hint that GLOBAL-folder skills exist behind `skill_search`
   // (external packages are inlined above). Constant (no count) so global-folder
   // changes don't churn the cache prefix. Skipped under an allowlist — pinned
@@ -1303,7 +1430,8 @@ export async function listSkillsForBridge(uid: string): Promise<BridgeSkillRow[]
   // Trust-withheld before anything else: the CLI agent is as much a consumer of
   // this listing as the in-process prompt is, so a tampered skill must not
   // reach it either.
-  let specs: SkillSpec[] = await _withholdUntrustedSpecsForUser(uid, loader.list().filter((s) => !s.ownerAgent));
+  const sourceGuards: Array<() => void> = [];
+  let specs: SkillSpec[] = await _withholdUnadmittedSpecsForUser(uid, loader.list().filter((s) => !s.ownerAgent), {}, sourceGuards);
   const rankByRoot = new Map<string, number>();
   const openDirs = _computeOpenTierDirs(uid);
   const openLoader = await getOpenLoader(openDirs);
@@ -1313,17 +1441,21 @@ export async function listSkillsForBridge(uid: string): Promise<BridgeSkillRow[]
     const trustedIds = new Set(specs.map((s) => s.id));
     // External packages only — a spec sourced from a global root is dropped
     // here so the CLI never sees it twice (native + bridge).
-    specs = [...specs, ...openLoader.list().filter((s) => {
+    const openSpecs = openLoader.list().filter((s) => {
       if (!externalSet.has(path.resolve(s.source))) return false;
       if (trustedIds.has(s.id)) return false;
       const meta = packageMetaForSkillDir(uid, s.dir);
       return !!meta.package_name && meta.package_enabled !== false;
-    })];
+    });
+    // The CLI actor reads this listing, so a package skill withholds here for the
+    // same reason it withholds from the prompt.
+    specs = [...specs, ...await _withholdUntrustedSpecsForUser(uid, openSpecs)];
   }
   specs = dedupeSkillsByDisplayName(specs, (s) => {
     const openRank = s.source ? rankByRoot.get(path.resolve(s.source)) : undefined;
     return openRank !== undefined ? openRank : skillSourceRank(s, uid);
   });
+  for (const guard of sourceGuards) guard();
   return specs.map((s) => {
     const openRank = rankByRoot.get(path.resolve(s.source));
     const source = openRank === SOURCE_DEDUPE_RANK.external ? 'external' : skillSourceLabelForSpec(s, uid);
@@ -1476,7 +1608,8 @@ export async function listSkillSpecsForUser(
   opts: { forAgentId?: string } = {},
 ): Promise<SkillSpec[]> {
   const loader = await getLoaderForUser(uid);
-  let specs = await _withholdUntrustedSpecsForUser(uid, loader.list());
+  const sourceGuards: Array<() => void> = [];
+  let specs = await _withholdUnadmittedSpecsForUser(uid, loader.list(), {}, sourceGuards);
   if (opts.forAgentId === undefined) return specs;
   const forAgentId = opts.forAgentId.trim();
   specs = specs.filter((s) => !s.ownerAgent || s.ownerAgent === forAgentId);
@@ -1488,6 +1621,7 @@ export async function listSkillSpecsForUser(
     for (const s of next) knownIds.add(s.id);
     specs = [...specs, ...next];
   }
+  for (const guard of sourceGuards) guard();
   return specs;
 }
 
@@ -1512,11 +1646,28 @@ export async function listSkillSpecsForUser(
  * listed in the spec, which is what makes recovery possible once it verifies
  * again.
  */
+/** Local proof reads cannot reuse the directory-mtime SkillLoader cache.
+ * A one-call loader uses the existing read-only parser and source ordering;
+ * it never invalidates/populates the ordinary loader maps or writes files. */
+async function freshMetadataLoader(dirs: string[], proof: ReadInputProof): Promise<SkillLoaderInstance> {
+  for (const dir of dirs) {
+    proof.directory(dir);
+    if (!fs.existsSync(dir)) continue;
+    for (const entry of fs.readdirSync(dir,{withFileTypes:true})) {
+      if (entry.name.startsWith('.') || !(entry.isDirectory()||entry.isSymbolicLink())) continue;
+      proof.file(path.join(dir,entry.name,'SKILL.md'));
+      proof.file(path.join(dir,entry.name,'_meta.json'));
+    }
+  }
+  const core=await import('#core-agent');
+  return new core.SkillLoader({dirs});
+}
 export async function listSkillSpecsForAgentMetadata(
   uid: string,
-  opts: { forAgentId?: string } = {},
+  opts: { forAgentId?: string; proof?: ReadInputProof } = {},
 ): Promise<SkillAllowlistRef[]> {
-  const loader = await getLoaderForUser(uid);
+  if (opts.proof && opts.forAgentId!==undefined) throw new Error('metadata proof is limited to the shared authoring catalog');
+  const loader = opts.proof ? await freshMetadataLoader([userSkillsDir(uid),userMarketplaceSkillsDir(uid)],opts.proof) : await getLoaderForUser(uid);
   const forAgentId = opts.forAgentId === undefined ? null : opts.forAgentId.trim();
   let specs: SkillAllowlistRef[] = loader.list();
   if (forAgentId !== null) {
@@ -1530,9 +1681,11 @@ export async function listSkillSpecsForAgentMetadata(
       specs = [...specs, ...next];
     }
   }
-  const dirs = _computeOpenTierDirs(uid);
-  if (!dirs.external.length) return specs;
-  const openLoader = await getOpenLoader(dirs);
+  opts.proof?.file(userPackagesRegistryFile(uid));
+  opts.proof?.directory(userPackageSkillsDir(uid));
+  const dirs = _computeOpenTierDirs(uid, opts.proof);
+  if (!dirs.external.length) {opts.proof?.assertCurrent();return specs;}
+  const openLoader = opts.proof ? await freshMetadataLoader(dirs.external,opts.proof) : await getOpenLoader(dirs);
   if (!openLoader) return specs;
   const externalSet = new Set(dirs.external.map((d) => path.resolve(d)));
   const trustedIds = new Set(specs.map((s) => s.id));
@@ -1544,5 +1697,5 @@ export async function listSkillSpecsForAgentMetadata(
     return !!meta.package_name && meta.package_enabled !== false;
   });
   specs = [...specs, ...externalSpecs];
-  return specs;
+  opts.proof?.assertCurrent();return specs;
 }

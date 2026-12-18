@@ -4,8 +4,19 @@ import { createLogger } from "../shared/logger.js";
 
 const log = createLogger("tool-definitions");
 
+/** Runner-owned identity of one actual provider invocation. Anonymous sessions
+ * and untracked helper turns deliberately omit their unavailable identity. */
+export type ToolInvocationIdentity = Readonly<{
+  toolUseId: string;
+  toolName: string;
+  sessionId?: string;
+  turnId?: number;
+}>;
+
 /** Context passed to a tool when it executes. */
 export type ToolContext = {
+  /** Immutable, per-invocation provider/session identity; never sourced from state. */
+  readonly invocation?: ToolInvocationIdentity;
   workingDir?: string;
   signal?: AbortSignal;
   /** Host-only synchronous acknowledgement at the actual dispatch boundary,

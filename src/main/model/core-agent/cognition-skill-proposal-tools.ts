@@ -11,20 +11,26 @@ import { canonicalizePath, isPathAllowed } from '../../util/path-sandbox';
 import { getWorkspacePath } from '../../features/user_workspace';
 import { chatAttachmentDirForConversation } from '../../util/project-layout';
 import { captureSkillTree } from '../../features/skills/snapshot-service';
-import { proposeSkillTreeUpdate } from '../../features/skill_evolution/service';
+import { proposeSkillTreeUpdateFromTask } from '../../features/skill_evolution/service';
 import { createLogger } from '../../logger';
 
 const log = createLogger('core-agent.skill-proposal-tools');
 
 export interface CognitionSkillProposalToolsOptions {
   userId: string;
+  turnId?:string;
+  sourceMessageId?:string;
+  sourceMessageFromUser?:boolean;
+  taskText?:string;
   cid?: string;
   projectId?: string;
+  workspaceDir?: string;
   extraRoots?: readonly string[];
 }
 
 function allowedRoots(opts: CognitionSkillProposalToolsOptions): string[] {
   const roots: string[] = [];
+  if (opts.workspaceDir) roots.push(opts.workspaceDir);
   try {
     const workspace = getWorkspacePath(opts.userId, opts.projectId);
     if (workspace) roots.push(workspace);
@@ -53,6 +59,9 @@ export function createCognitionSkillProposalTools(opts: CognitionSkillProposalTo
     },
     async execute(input: Record<string, unknown>, _context?: ToolContext): Promise<ToolResult> {
       try {
+        if (opts.sourceMessageFromUser !== true) {
+          throw new Error('propose_skill_tree_update requires a direct user turn');
+        }
         const skillId = String(input.skillId || '');
         const rationale = String(input.rationale || '').trim();
         if (!safeId(skillId) || !rationale) throw new Error('invalid skillId or rationale');
@@ -66,7 +75,7 @@ export function createCognitionSkillProposalTools(opts: CognitionSkillProposalTo
         const evidenceRefs = Array.isArray(input.evidenceRefs)
           ? input.evidenceRefs.map((row) => String(row)).filter(Boolean).slice(0, 32)
           : [];
-        const result = await proposeSkillTreeUpdate(opts.userId, {
+        const result = await proposeSkillTreeUpdateFromTask(opts.userId,opts, {
           skillId,
           rationale,
           ...(evidenceRefs.length ? { evidenceRefs } : {}),

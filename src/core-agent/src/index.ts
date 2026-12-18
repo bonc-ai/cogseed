@@ -6,6 +6,7 @@
 export { loadConfig, createConfig, CoreAgentConfigSchema } from "./config/index.js";
 export type { CoreAgentConfig, AgentConfig, MemoryConfig, ProviderConfig, ModelConfig, EvolutionConfig } from "./config/index.js";
 
+export { isToolExecutionUnconfirmed, normalizeToolExecutionUnconfirmed } from "./shared/tool-execution.js";
 export type { ToolExecutionUnconfirmed } from "./shared/tool-execution.js";
 
 // Shared types & utilities
@@ -42,7 +43,7 @@ export { ProviderRegistry } from "./providers/index.js";
 export { AgentRunner } from "./agent/index.js";
 export { Session } from "./agent/index.js";
 export { PersistentSession } from "./agent/index.js";
-export type { ToolProtocolRepairReport } from "./agent/index.js";
+export type { ToolProtocolRepairReport, RetainedToolResult, RetainedToolResultReconciliationReceipt } from "./agent/index.js";
 export type {
   CompletedWorkEntry,
   CompletedWorkInput,
@@ -58,7 +59,7 @@ export type {
 export type { AgentRunParams, AgentRunResult, AgentRunMeta, AgentRunTimings, AgentRunEvent } from "./agent/index.js";
 
 // Tools
-export type { AgentTool, ToolContext, ToolResult, ToolResultImage, FileReadEvidence } from "./tools/index.js";
+export type { AgentTool, ToolContext, ToolInvocationIdentity, ToolResult, ToolResultImage, FileReadEvidence } from "./tools/index.js";
 export { defineTool, toToolDefinition, getBuiltinTools, createExecutionPlanTool, runBuiltinWebSearch, WEB_SEARCH_DEFAULT_COUNT, WEB_SEARCH_MAX_COUNT } from "./tools/index.js";
 
 // Sandbox
@@ -111,8 +112,7 @@ export {
 // Evolution (self-improvement)
 export { SkillStore, createSkillManageTool } from "./evolution/index.js";
 export type { Skill, SkillSummary, SkillFrontmatter } from "./evolution/index.js";
-export { detectUserCorrection, buildReviewPrompt } from "./evolution/index.js";
-export type { MetacognitionConfig } from "./evolution/index.js";
+export { detectUserCorrection } from "./evolution/index.js";
 
 // CLI
 export { CLI } from "./cli/index.js";

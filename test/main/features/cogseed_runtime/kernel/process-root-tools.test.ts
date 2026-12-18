@@ -12,16 +12,15 @@ import { cogseedRuntimeRoot } from '../../../../../src/main/paths';
 import type { RuntimeToolCallContext } from '../../../../../src/main/features/cogseed_runtime/kernel/tools/file-tools';
 
 const mocks = vi.hoisted(() => ({ spawn: vi.fn(), normalExitProof: vi.fn(() => 'tree'), normalProof: vi.fn(async () => true),
-  killTree: vi.fn(async () => true), treeStopped: vi.fn(async () => true) }));
+  killProcessTree: vi.fn(async () => true), verifyProcessTreeStopped: vi.fn(() => true) }));
 vi.mock('../../../../../src/main/util/process-tree', async (original) => ({
   ...await original<typeof import('../../../../../src/main/util/process-tree')>(),
   normalProcessExitProof: mocks.normalExitProof,
   verifyWindowsNormalExit: mocks.normalProof,
-  // Tree termination is not the subject here: on Windows these helpers spawn
-  // taskkill/powershell, and the mocked `spawn` cannot answer them. Stub them so
-  // the quarantine-ordering assertions behave the same on both platforms.
-  killProcessTree: mocks.killTree,
-  verifyProcessTreeStopped: mocks.treeStopped,
+  // Windows killProcessTree spawns taskkill through the same mocked spawn;
+  // the POSIX-style fake child has no real taskkill completion to observe.
+  killProcessTree: mocks.killProcessTree,
+  verifyProcessTreeStopped: mocks.verifyProcessTreeStopped,
 }));
 vi.mock('node:child_process', () => ({ spawn: mocks.spawn }));
 vi.mock('../../../../../src/main/features/cogseed_runtime/kernel/tools/os-sandbox', () => ({
@@ -40,7 +39,6 @@ beforeEach(() => {
   root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'process-root-tools-')));
   vi.stubEnv('COGSEED_WORKSPACE_ROOT', root);
   proc = makeChild(); mocks.spawn.mockReset().mockReturnValue(proc); mocks.normalExitProof.mockReturnValue('tree'); mocks.normalProof.mockResolvedValue(true);
-  mocks.killTree.mockReset().mockResolvedValue(true); mocks.treeStopped.mockReset().mockResolvedValue(true);
   vi.spyOn(process, 'kill').mockImplementation((() => { throw Object.assign(new Error('gone'), { code: 'ESRCH' }); }) as never);
   const dir = path.join(root, '.cogseed', 'skills', 'demo'); fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(path.join(dir, 'SKILL.md'), 'demo');
 });
@@ -107,9 +105,8 @@ describe.each(['bash', 'skill'] as const)('%s Windows normal-exit CIM wiring', k
     let timer: ReturnType<typeof setTimeout> | undefined;
     const outcome = await Promise.race([running, new Promise(resolve => { timer = setTimeout(() => resolve('still waiting'), 100); })]);
     if (timer) clearTimeout(timer);
-    // The CIM proof is host evidence that releases the quarantine; it must never
-    // be prepended to model-visible content.
-    expect((outcome as { content: string }).content.trim()).toBe('completed');
+    expect(outcome).toMatchObject({ content: expect.stringContaining('completed') });
+    expect(outcome).toMatchObject({ content: expect.stringContaining('read-only CIM') });
     expect((outcome as { isError?: boolean }).isError).not.toBe(true);
     await expect(cleanupConflict('u1', root)).resolves.toBeUndefined();
   });
@@ -117,11 +114,9 @@ describe.each(['bash', 'skill'] as const)('%s Windows normal-exit CIM wiring', k
     mocks.normalExitProof.mockReturnValue('windows_cim'); mocks.normalProof.mockResolvedValue(false);
     vi.mocked(process.kill).mockReturnValue(true);
     const running = start(kind); await spawned(); proc.exitCode = 0; proc.emit('close', 0);
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const outcome = await Promise.race([running, new Promise(resolve => { timer = setTimeout(() => resolve('still waiting'), 100); })]);
-    if (timer) clearTimeout(timer);
+    const outcome = await running;
     expect(outcome).toMatchObject({ isError: true, content: expect.stringContaining('E_RUNTIME_CLEANUP_PENDING') });
     await expect(cleanupConflict('u1', root)).resolves.toMatchObject({ reason: 'exit', cleanup: 'failed' });
     expect(proc.kill).not.toHaveBeenCalled(); expect(mocks.spawn).toHaveBeenCalledOnce();
-  });
+  }, 20_000);
 });

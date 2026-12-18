@@ -2,13 +2,13 @@
  *  The shared ontology query remains the admission boundary; this provider only
  *  expands a math query and maps admitted rows into typed context records. */
 
-import { runOntologyTaskQuery } from '../../cognition/ontology/task-query';
+import { runOntologyTaskQuery } from '../../cognition/ontology-md/task-query';
 import type {
   OntologyQueryFactRow,
   OntologyQueryRuleRow,
   OntologyTaskQueryRequest,
   OntologyTaskQueryResult,
-} from '../../cognition/ontology/task-query';
+} from '../../cognition/ontology-md/task-query';
 import type {
   OntologyContextPacket,
   OntologyContextRecordType,
@@ -100,15 +100,22 @@ function ownRecord(
 
 function factRecord(row: OntologyQueryFactRow): OntologyContextPacket['records'][number] {
   const kind = row.domainKind ?? domainKind(`${row.source.label} ${row.statement}`);
+  const concepts = conceptsIn(row.statement);
+  const fallbackType: OntologyContextRecordType = row.source.recordId.startsWith('md-entity:')
+    ? 'entity'
+    : row.source.recordId.startsWith('md-concept:')
+      ? 'definition'
+      : 'fact';
   return {
     recordId: row.source.recordId,
     moduleId: row.module.id,
-    recordType: recordType(kind, 'fact'),
+    recordType: recordType(kind, fallbackType),
     statement: bounded(row.statement),
     version: row.source.version,
     citation: row.citation,
     confidence: confidenceForMatch(row.match),
     domainKind: kind,
+    ...(concepts.length ? { relatedConcepts: concepts } : {}),
   };
 }
 
@@ -164,7 +171,7 @@ function deriveRelations(records: OntologyContextPacket['records']): NonNullable
   for (const [fromConcept, toConcept, relation] of MATH_RELATIONS) {
     const exact = (concept: string) => conceptsByRecord.find(row => (
       row.record.recordType === 'entity'
-      && row.record.statement.startsWith(`${concept}：`)
+      && (row.record.statement.startsWith(`${concept}：`) || row.record.statement.startsWith(`${concept} · `))
       && row.concepts.has(concept)
     ));
     const from = exact(fromConcept) ?? conceptsByRecord.find(row => row.concepts.has(fromConcept));
@@ -173,7 +180,7 @@ function deriveRelations(records: OntologyContextPacket['records']): NonNullable
   }
   const closedInterval = conceptsByRecord.find(row => (
     row.record.recordType === 'entity'
-    && row.record.statement.startsWith('闭区间最值：')
+    && (row.record.statement.startsWith('闭区间最值：') || row.record.statement.startsWith('闭区间最值 · '))
   ))?.record.recordId;
   if (closedInterval) {
     for (const method of records.filter(record => record.domainKind === 'method').slice(0, 4)) {

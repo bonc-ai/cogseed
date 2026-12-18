@@ -15,6 +15,8 @@
  */
 import { dispatchWithUnconfirmedOutcome, ToolExecutionUnconfirmedError } from '../tool-execution-contract';
 import * as crypto from 'node:crypto';
+import { activeUserSignal } from '../users';
+import { cancelTencentSurveyAuth } from './tencent-survey-auth';
 import { isEmailConnector } from './catalog-email';
 import { refreshEmail, removeEmail, callEmail, shutdownEmail } from './email-auth';
 import { connectTencentSurvey, refreshTencentSurvey, removeTencentSurvey, callTencentSurvey, shutdownTencentSurvey } from './tencent-survey';
@@ -40,6 +42,7 @@ import type { CatalogEntry, ConnectorInstance, OAuthGrant, ToolSchema, Transport
 
 const log = createLogger('connectors:manager');
 
+const connectionKey = (uid: string, id: string) => JSON.stringify([uid, id]);
 const _conns = new Map<string, McpConnection>();
 const _verifyLocks = new Map<string, Promise<number>>();
 const _onDemandConnectLocks = new Map<string, Promise<McpConnection>>();
@@ -58,6 +61,28 @@ let _bootedFor: string | null = null;
  *  jam the slot. */
 const _refreshLocks = new Map<string, Promise<OAuthGrant>>();
 
+// Instance ids are reused after disconnect. A timestamp alone cannot distinguish
+// two bindings created in the same millisecond. Revoke all pending work on replacement.
+const bindings = new Map<string, symbol>();
+function invalidateBinding(uid: string, id: string) {
+  const key = connectionKey(uid, id);
+  bindings.set(key, Symbol());
+  _onDemandConnectLocks.delete(key);
+  _refreshLocks.delete(key);
+  _refreshLocks.delete(connectionKey(uid, id + ':force'));
+}
+
+function bindingGuard(uid: string, id: string) {
+  const key = connectionKey(uid, id);
+  const generation = bindings.get(key);
+  const activation = activeUserSignal();
+  const current = () => !activation.aborted && bindings.get(key) === generation;
+  return {
+    current,
+    check() { if (!current()) throw new Error('connector binding changed'); },
+  };
+}
+
 export interface OAuthConnectStart {
   attempt_id: string;
 }
@@ -66,11 +91,6 @@ const REFRESH_BUFFER_MS = 5 * 60 * 1000;
 const CONNECT_RETRY_DELAY_MS = 500;
 const BOOTSTRAP_CONNECT_CONCURRENCY = 3;
 const VERIFY_TTL_MS = 5 * 60 * 1000;
-/** A row left in `connecting` is only picked up by `verifyUsableConnectors` once its staged
- *  timestamp is older than this. Below it a connect may genuinely still be in flight and a
- *  verification pass would race it; above it, nothing can still be running (the longest bounded
- *  wait in either authorization flow is ten minutes), so the row is abandoned and needs repair. */
-const CONNECTING_ABANDONED_AFTER_MS = 10 * 60 * 1000;
 const RETRY_BACKOFF_BASE_MS = 30 * 1000;
 const RETRY_BACKOFF_MAX_MS = 30 * 60 * 1000;
 
@@ -256,28 +276,6 @@ function _lastVerifiedAt(inst: ConnectorInstance): number | undefined {
   return undefined;
 }
 
-/** When the row was last staged. Used only to tell an in-flight `connecting` from an abandoned
- *  one; `status` carries no timestamp of its own, so the row's own timestamps are the evidence. */
-function _stagedAt(inst: ConnectorInstance): number | undefined {
-  for (const raw of [inst.updated_at, inst.created_at]) {
-    if (!raw) continue;
-    const at = Date.parse(raw);
-    if (Number.isFinite(at)) return at;
-  }
-  return undefined;
-}
-
-/** `connecting` is not a usable status, so `tools-adapter` hides such a row from the model and
- *  nothing routes to it — which also means nothing ever repairs it. A row is left there when the
- *  process dies between staging the instance and writing a terminal status. Only rows old enough
- *  that no bounded connect can still be running are repairable without racing a live attempt. */
-function _isAbandonedConnecting(inst: ConnectorInstance, now: number): boolean {
-  if (inst.status?.kind !== 'connecting') return false;
-  const stagedAt = _stagedAt(inst);
-  if (stagedAt === undefined) return false;
-  return now - stagedAt >= CONNECTING_ABANDONED_AFTER_MS;
-}
-
 function _consecutiveFailures(inst: ConnectorInstance): number {
   return inst.status?.kind === 'degraded' ? (inst.status.failures || 0) : 0;
 }
@@ -351,12 +349,7 @@ function _normalizeTransientStatusForList(inst: ConnectorInstance): ConnectorIns
 }
 
 async function _removeStoredInstance(uid: string, id: string, reason: string): Promise<void> {
-  const conn = _conns.get(id);
-  if (conn) {
-    try { await conn.close(); } catch { /* swallow */ }
-    _conns.delete(id);
-  }
-  const removed = await registry.remove(uid, id);
+  const removed = await removeInstance(uid, id);
   if (removed) log.info('removed connector instance', { id, reason });
 }
 
@@ -386,13 +379,15 @@ function _dropMissingScopeInstanceSoon(uid: string, inst: ConnectorInstance, rea
 }
 
 async function _markAuthorizationError(uid: string, id: string, message: string, reason: string): Promise<void> {
-  const conn = _conns.get(id);
+  const guard = bindingGuard(uid, id);
+  const conn = _conns.get(connectionKey(uid, id));
   if (conn) {
+    _conns.delete(connectionKey(uid, id));
     try { await conn.close(); } catch { /* swallow */ }
-    _conns.delete(id);
+    guard.check();
   }
   const at = _now();
-  const updated = await registry.update(uid, id, (cur) => ({
+  const updated = await registry.update(uid, id, (cur) => !guard.current() ? cur : ({
     ...cur,
     auth_error: {
       code: _connectorErrorCode(message) || 'connector_reconnect_required',
@@ -432,14 +427,8 @@ async function _refreshGrantIfStale(
   instId: string,
   opts: { force?: boolean } = {},
 ): Promise<OAuthGrant> {
-  // Keyed by instance alone — `force` must NOT split the lock. With `<id>` and `<id>:force` the
-  // 401-recovery refresh (below, `{force:true}`) and an ordinary stale-grant refresh (any
-  // `_resolveTransport` call) could be in flight at the same time, both POSTing the same rotating
-  // refresh_token (GitHub App `ghr_*`, DCR). The first rotates it, the second gets
-  // `bad_refresh_token` → `status:error` → the user re-authorizes a connector whose grant the app
-  // itself just invalidated. `force` only means "bypass the freshness check below"; it is still
-  // forwarded to the token endpoint, but it no longer picks a different slot.
-  const lockKey = instId;
+  const guard = bindingGuard(uid, instId);
+  const lockKey = connectionKey(uid, opts.force ? `${instId}:force` : instId);
   const existing = _refreshLocks.get(lockKey);
   if (existing) {
     log.info('refresh dedupe hit', { id: instId });
@@ -448,6 +437,7 @@ async function _refreshGrantIfStale(
   let p: Promise<OAuthGrant>;
   p = Promise.resolve().then(async () => {
     try {
+      guard.check();
       const inst = registry.load(uid).connections[instId];
       if (!inst) throw new Error('instance not found');
       if (!inst.oauth_grant) throw new Error('no oauth_grant');
@@ -456,6 +446,7 @@ async function _refreshGrantIfStale(
         err.code = 'missing_required_scopes';
         throw err;
       }
+      guard.check();
       const storedProblem = _storedAuthorizationProblem(inst);
       if (storedProblem) {
         await _markAuthorizationError(uid, inst.id, storedProblem.message, `refresh_${storedProblem.reason}`);
@@ -495,6 +486,7 @@ async function _refreshGrantIfStale(
           next = await refreshIfStale(uid, entry, inst.oauth_grant, opts);
         }
       } catch (err) {
+        guard.check();
         if (!_isTransientConnectorFailure(err) && _isGoogleAuthFailure(entry, err)) {
           await _markAuthorizationError(uid, inst.id, (err as Error).message, 'google_auth_refresh_failed');
         } else if (!_isTransientConnectorFailure(err) && _isDcrAuthFailure(entry, err)) {
@@ -507,6 +499,7 @@ async function _refreshGrantIfStale(
         });
         throw err;
       }
+      guard.check();
       const missingAfterRefresh = _missingRequiredScopes(entry, next);
       if (missingAfterRefresh.length) {
         log.warn('refreshed connector grant missing required scopes; treating as uninstalled', {
@@ -533,6 +526,8 @@ async function _refreshGrantIfStale(
       if (next !== inst.oauth_grant) {
         try {
           await registry.update(uid, instId, (cur) => {
+            guard.check();
+            if (cur.created_at !== inst.created_at) throw new Error('connector binding changed');
             return {
               ...cur,
               oauth_grant: next,
@@ -629,15 +624,17 @@ async function _patchStatus(
   patch: (cur: ConnectorInstance) => ConnectorInstance,
   statusPatches?: StatusPatchCollector,
 ): Promise<ConnectorInstance> {
+  const guard = bindingGuard(uid, inst.id);
+  const applyPatch = (cur: ConnectorInstance) => guard.current() && cur.created_at === inst.created_at ? patch(cur) : cur;
   if (statusPatches) {
     const pending = statusPatches.get(inst.id) || [];
     let current = inst;
     for (const apply of pending) current = apply(current);
-    pending.push(patch);
+    pending.push(applyPatch);
     statusPatches.set(inst.id, pending);
     return patch(current);
   }
-  const updated = await registry.update(uid, inst.id, patch);
+  const updated = await registry.update(uid, inst.id, applyPatch);
   return updated ?? inst;
 }
 
@@ -648,10 +645,12 @@ async function _connectAndCacheTools(
 ): Promise<ConnectorInstance> {
   if (isEmailConnector(inst.id)) return refreshEmail(uid, inst.id);
   if (inst.id === 'tencent-survey') return refreshTencentSurvey(uid);
+  const guard = bindingGuard(uid, inst.id);
   const entry = findCatalogEntry(inst.id);
   let transport: Transport;
   try {
     const resolved = await _resolveTransport(uid, inst);
+    guard.check();
     if (!resolved) {
       if (_isUnknownCatalogInstance(inst)) {
         log.warn('skipping synced connector unsupported by this app version', { id: inst.id });
@@ -669,9 +668,11 @@ async function _connectAndCacheTools(
     if (_isMissingRequiredScopesError(err) || (entry && !_isTransientConnectorFailure(err) && _isGoogleAuthFailure(entry, err))) {
       return inst;
     }
+    guard.check();
     const degraded = await _markDegradedOnTransientFailure(
       uid, inst, err, 'resolve_transport', statusPatches,
     );
+    guard.check();
     if (degraded) return degraded;
     return _patchStatus(uid, inst, (cur) => ({
       ...cur,
@@ -679,42 +680,50 @@ async function _connectAndCacheTools(
       updated_at: _nowIso(),
     }), statusPatches);
   }
-  const conn = new McpConnection(inst.id, transport);
+  // Initial discovery, transient retries and forced-token retries all publish through
+  // this seam. Only the candidate owns its close until both persistence and cache commit.
+  async function probe(next: Transport): Promise<ConnectorInstance> {
+    guard.check();
+    const candidate = new McpConnection(inst.id, next);
+    try {
+      await candidate.connect();
+      guard.check();
+      const tools = await candidate.listTools();
+      guard.check();
+      const updated = await _patchStatus(uid, inst, cur => ({
+        ...cur,
+        transport: next,
+        tools_cache: tools,
+        tools_cached_at: _now(),
+        auth_error: undefined,
+        status: { kind: 'connected', since: _now() },
+        updated_at: _nowIso(),
+      }), statusPatches);
+      guard.check();
+      if (registry.load(uid).connections[inst.id]?.created_at !== inst.created_at) throw new Error('connector binding changed');
+      const key = connectionKey(uid, inst.id);
+      const prior = _conns.get(key);
+      _conns.set(key, candidate);
+      void prior?.close().catch(() => {});
+      return updated;
+    } catch (error) {
+      await candidate.close().catch(() => {});
+      throw error;
+    }
+  }
   try {
-    await conn.connect();
-    const tools = await conn.listTools();
-    _conns.set(inst.id, conn);
-    return _patchStatus(uid, inst, (cur) => ({
-      ...cur,
-      transport,
-      tools_cache: tools,
-      tools_cached_at: _now(),
-      auth_error: undefined,
-      status: { kind: 'connected', since: _now() },
-      updated_at: _nowIso(),
-    }), statusPatches);
+    return await probe(transport);
   } catch (err) {
+    guard.check();
     log.warn('connect+list failed', { id: inst.id, error: (err as Error).message });
-    try { await conn.close(); } catch { /* swallow */ }
     let statusErr = err;
     if (_isTransientConnectorFailure(statusErr)) {
       log.info('connect+list hit transient network failure; retrying once', { id: inst.id });
       await _sleep(CONNECT_RETRY_DELAY_MS);
       try {
-        const retryConn = new McpConnection(inst.id, transport);
-        await retryConn.connect();
-        const tools = await retryConn.listTools();
-        _conns.set(inst.id, retryConn);
-        return _patchStatus(uid, inst, (cur) => ({
-          ...cur,
-          transport,
-          tools_cache: tools,
-          tools_cached_at: _now(),
-          auth_error: undefined,
-          status: { kind: 'connected', since: _now() },
-          updated_at: _nowIso(),
-        }), statusPatches);
+        return await probe(transport);
       } catch (retryErr) {
+        guard.check();
         statusErr = retryErr;
         log.warn('connect+list transient retry failed', { id: inst.id, error: (retryErr as Error).message });
       }
@@ -723,21 +732,9 @@ async function _connectAndCacheTools(
       log.info('MCP endpoint rejected OAuth token; forcing grant refresh and retrying', { id: inst.id });
       try {
         const grant = await _refreshGrantIfStale(uid, entry!, inst.id, { force: true });
-        const retryTransport = applyTemplate(entry!, grant);
-        const retryConn = new McpConnection(inst.id, retryTransport);
-        await retryConn.connect();
-        const tools = await retryConn.listTools();
-        _conns.set(inst.id, retryConn);
-        return _patchStatus(uid, inst, (cur) => ({
-          ...cur,
-          transport: retryTransport,
-          tools_cache: tools,
-          tools_cached_at: _now(),
-          auth_error: undefined,
-          status: { kind: 'connected', since: _now() },
-          updated_at: _nowIso(),
-        }), statusPatches);
+        return await probe(applyTemplate(entry!, grant));
       } catch (retryErr) {
+        guard.check();
         statusErr = retryErr;
         log.warn('forced OAuth refresh retry failed', { id: inst.id, error: (retryErr as Error).message });
       }
@@ -745,6 +742,7 @@ async function _connectAndCacheTools(
     const degraded = await _markDegradedOnTransientFailure(
       uid, inst, statusErr, 'connect_list', statusPatches,
     );
+    guard.check();
     if (degraded) return degraded;
     return _patchStatus(uid, inst, (cur) => ({
       ...cur,
@@ -775,11 +773,8 @@ export async function verifyUsableConnectors(uid: string, reason = 'manual'): Pr
   const run = (async () => {
     const now = Date.now();
     const due = listInstances(uid).filter((inst) => {
-      if (!isConnectorRuntimeEnabled(uid, inst.id)) return false;
-      if (_conns.get(inst.id)?.isConnected || _isInRetryCooldown(inst)) return false;
-      // Abandoned `connecting` rows are repairable; live ones are left to the attempt in flight.
-      if (_isAbandonedConnecting(inst, now)) return true;
-      if (!isConnectorUsable(inst.status)) return false;
+      if (!isConnectorUsable(inst.status) || !isConnectorRuntimeEnabled(uid, inst.id)) return false;
+      if (_conns.get(connectionKey(uid, inst.id))?.isConnected || _isInRetryCooldown(inst)) return false;
       return now - (_lastVerifiedAt(inst) || 0) >= VERIFY_TTL_MS;
     });
     if (!due.length) return 0;
@@ -1004,13 +999,14 @@ async function _installInteractiveCredential(
   uid: string,
   entry: CatalogEntry,
   token: string,
+  attempt?: ConnectAttempt,
 ): Promise<ConnectorInstance> {
   const transport = applyTemplate(entry, { access_token: token });
   log.info('interactive credential stored; spawning MCP client', {
     catalog_id: entry.id,
     credential_chars: token.length,
   });
-  return _provisionMemberInstance(uid, entry, null, undefined, transport);
+  return _provisionMemberInstance(uid, entry, null, undefined, transport, attempt);
 }
 
 /** Bring a catalog connector up and install it for this user.
@@ -1019,7 +1015,8 @@ async function _installInteractiveCredential(
  *  Dispatches on `entry.auth_mode`: `server_bridge` and `mcp_dcr` obtain a grant through the
  *  corresponding OAuth flow; `local_cli` skips that entirely because its `bin/` adapter owns the
  *  credential (see the `// ── Auth ──` section in `types.ts`). */
-export async function connectViaOAuth(uid: string, catalogId: string): Promise<ConnectorInstance> {
+export async function connectViaOAuth(uid: string, catalogId: string, attempt?: ConnectAttempt): Promise<ConnectorInstance> {
+  const signal = attempt?.controller.signal;
   if (!uid) throw new Error('uid required');
   const entry = findCatalogEntry(catalogId);
   if (!entry) throw new Error('unknown catalog id');
@@ -1027,7 +1024,7 @@ export async function connectViaOAuth(uid: string, catalogId: string): Promise<C
   if (entry.auth_mode === 'credentials') throw new Error('email_use_credentials_form');
   if (catalogId === 'tencent-survey') return connectTencentSurvey(uid);
   if (entry.auth_mode === 'local_mcp') {
-    return _provisionMemberInstance(uid, entry, null, undefined, resolveAppleMcpTransport(entry.id));
+    return _provisionMemberInstance(uid, entry, null, undefined, resolveAppleMcpTransport(entry.id), attempt);
   }
 
   // `local_cli`: no grant is created, requested, stored or refreshed. Returning here keeps the
@@ -1042,9 +1039,10 @@ export async function connectViaOAuth(uid: string, catalogId: string): Promise<C
     // missing authorization step. This awaits the user finishing in the browser (or cancelling, or
     // the 5-minute deadline), so callers must already treat a connect as long-running — which
     // `beginOAuthConnect` does for every mode.
-    await ensureLocalCliAuthorized(uid, entry);
+    await ensureLocalCliAuthorized(uid, entry, signal);
+    signal?.throwIfAborted();
     log.info('connectViaOAuth: local_cli authorized; spawning MCP adapter', { catalog_id: catalogId });
-    return _provisionMemberInstance(uid, entry, null, undefined);
+    return _provisionMemberInstance(uid, entry, null, undefined, undefined, attempt);
   }
 
   // `interactive_token` splits by how the credential is obtained. With `browser_poll` the provider
@@ -1058,9 +1056,11 @@ export async function connectViaOAuth(uid: string, catalogId: string): Promise<C
         throw new Error(`'${catalogId}' is missing its interactive authorization endpoints`);
       }
       const token = await authorizeBrowserPoll(entry.interactive_auth, {
+        isCancelled: () => !!signal?.aborted,
         onConsentUrl: (url) => broadcastAuthorizationUrl({ catalog_id: catalogId, url }),
       });
-      return _installInteractiveCredential(uid, entry, token);
+      signal?.throwIfAborted();
+      return _installInteractiveCredential(uid, entry, token, attempt);
     }
     throw new Error(`'${catalogId}' requires a user-supplied credential; call connectInteractiveToken`);
   }
@@ -1070,10 +1070,11 @@ export async function connectViaOAuth(uid: string, catalogId: string): Promise<C
   let dcrClient: ConnectorInstance['dcr_client'];
   if (entry.auth_mode === 'mcp_dcr') {
     try {
-      const result = await startMcpDcrOAuth(uid, entry);
+      const result = await startMcpDcrOAuth(uid, entry, signal, attempt?.id);
       grant = result.grant;
       dcrClient = result.client;
     } catch (err) {
+      signal?.throwIfAborted();
       if (_isMissingRequiredScopesError(err)) {
         await _removeInstancesForCatalog(uid, entry, 'missing_required_scopes_oauth');
       } else if (_isGoogleAuthFailure(entry, err)) {
@@ -1090,8 +1091,9 @@ export async function connectViaOAuth(uid: string, catalogId: string): Promise<C
     const existing = registry.load(uid).connections[catalogId] || null;
     const reauthorize = _isGitHubEntry(entry) && (!!existing || registry.shouldReauthorize(uid, catalogId));
     try {
-      grant = await startOAuth(uid, entry, { reauthorize });
+      grant = await startOAuth(uid, entry, { reauthorize, ...(attempt && { signal, attemptId: attempt.id }) });
     } catch (err) {
+      signal?.throwIfAborted();
       if (_isMissingRequiredScopesError(err)) {
         await _removeInstancesForCatalog(uid, entry, 'missing_required_scopes_oauth');
       } else if (_isGoogleAuthFailure(entry, err)) {
@@ -1101,6 +1103,7 @@ export async function connectViaOAuth(uid: string, catalogId: string): Promise<C
     }
   }
 
+  signal?.throwIfAborted();
   // Bundle entry: one OAuth flow (the Server returns a grant with union scopes) → provision N
   // member instances, each with its own transport and a deep-cloned grant. The bundle entry
   // itself has `transport_template: null` and never becomes an instance — see CatalogEntry's
@@ -1120,7 +1123,7 @@ export async function connectViaOAuth(uid: string, catalogId: string): Promise<C
       // per user — acceptable); the alternative is a shared refresh lock keyed by `refresh_token`
       // which is a bigger lifecycle change.
       const memberGrant: OAuthGrant = JSON.parse(JSON.stringify(grant));
-      const member = await _provisionMemberInstance(uid, memberEntry, memberGrant, dcrClient);
+      const member = await _provisionMemberInstance(uid, memberEntry, memberGrant, dcrClient, undefined, attempt);
       if (!firstMember) firstMember = member;
     }
     if (!firstMember) throw new Error('bundle produced no member instances');
@@ -1131,7 +1134,7 @@ export async function connectViaOAuth(uid: string, catalogId: string): Promise<C
     throw new Error(`'${catalogId}' is not installable yet (${entry.unavailable_reason || 'unavailable'})`);
   }
   log.info('connectViaOAuth: OAuth done; spawning MCP server', { catalog_id: catalogId });
-  return _provisionMemberInstance(uid, entry, grant, dcrClient);
+  return _provisionMemberInstance(uid, entry, grant, dcrClient, undefined, attempt);
 }
 
 function _oauthConnectErrorCode(err: unknown): string {
@@ -1146,46 +1149,59 @@ function _oauthConnectErrorCode(err: unknown): string {
   return 'oauth_failed';
 }
 
+// Browser and CLI protocols have one foreground authorization slot. Ownership survives
+// the callback through the MCP probe, including account changes and a retry on the same card.
+interface ConnectAttempt {
+  id: string;
+  uid: string;
+  catalogId: string;
+  controller: AbortController;
+}
+let authorizing: ConnectAttempt | undefined;
+
+function abortAttempt(attempt: ConnectAttempt, code: 'user_cancelled' | 'superseded') {
+  if (attempt !== authorizing) return;
+  authorizing = undefined;
+  attempt.controller.abort(Object.assign(new Error(code), { code }));
+  if (attempt.catalogId === 'tencent-survey') cancelTencentSurveyAuth(attempt.uid);
+}
+
+export function cancelOAuthConnect(uid: string, catalogId: string, attemptId: string): boolean {
+  if (!authorizing || authorizing.uid !== uid || authorizing.catalogId !== catalogId || authorizing.id !== attemptId) return false;
+  abortAttempt(authorizing, 'user_cancelled');
+  return true;
+}
+
 /** Start OAuth without holding renderer IPC open while the user is in the browser. */
 export function beginOAuthConnect(uid: string, catalogId: string): OAuthConnectStart {
   if (!uid) throw new Error('uid required');
   const entry = findCatalogEntry(catalogId);
   if (!entry) throw new Error('unknown catalog id');
   assertConnectorRuntimeEnabled(uid, catalogId);
-
-  const attemptId = crypto.randomUUID();
+  if (authorizing) abortAttempt(authorizing, 'superseded');
+  const attempt = { uid, catalogId, id: crypto.randomUUID(), controller: new AbortController() };
+  authorizing = attempt;
+  const activation = activeUserSignal();
+  const onSwitch = () => abortAttempt(attempt, 'superseded');
+  activation.addEventListener('abort', onSwitch, { once: true });
   const startedAt = Date.now();
-  void connectViaOAuth(uid, catalogId).then((instance) => {
-    const failureMessage = instance.status.kind === 'error'
-      ? (instance.status.message || 'connector transport error')
-      : '';
-    broadcastOAuthConnectOutcome({
-      attempt_id: attemptId,
-      catalog_id: catalogId,
-      result: failureMessage ? 'failure' : 'success',
-      duration_ms: Math.max(0, Date.now() - startedAt),
-      ...(failureMessage ? { code: 'mcp_connect_failed', error: failureMessage } : {}),
-    });
-  }).catch((err) => {
-    const code = _oauthConnectErrorCode(err);
-    // A timeout must be broadcast like any other failure. The renderer keys its pending connect
-    // cards by `attempt_id` and only `connectors:oauth-result` removes one — it keeps no timeout
-    // of its own. Returning early here left the card spinning forever, with no alert and no
-    // telemetry event, which is the opposite of what a timeout needs to report.
-    if (code === 'flow_timeout') {
-      log.info('connector authorization expired without callback', { catalog_id: catalogId });
-    }
+  const finish = (code?: string) => {
+    activation.removeEventListener('abort', onSwitch);
+    if (authorizing === attempt) authorizing = undefined;
+    if (activation.aborted) return;
     const cancelled = code === 'user_cancelled' || code === 'superseded';
     broadcastOAuthConnectOutcome({
-      attempt_id: attemptId,
-      catalog_id: catalogId,
-      result: cancelled ? 'cancelled' : 'failure',
+      attempt_id: attempt.id, catalog_id: catalogId,
+      result: cancelled ? 'cancelled' : code ? 'failure' : 'success',
       duration_ms: Math.max(0, Date.now() - startedAt),
-      code,
-      error: String((err as Error | null)?.message || err || 'connector authorization failed'),
+      ...(code ? { code } : {}),
     });
-  });
-  return { attempt_id: attemptId };
+  };
+  void connectViaOAuth(uid, catalogId, attempt).then(instance => {
+    attempt.controller.signal.throwIfAborted();
+    finish(instance.status.kind === 'connected' ? undefined : 'mcp_connect_failed');
+  }).catch(error => finish(_oauthConnectErrorCode(attempt.controller.signal.reason ?? error)));
+  return { attempt_id: attempt.id };
 }
 
 /** Provision (or replace) a single instance for a non-bundle catalog entry. Pulled out of
@@ -1200,18 +1216,21 @@ async function _provisionMemberInstance(
    *  (`interactive_token`). When present it is stored verbatim, so the credential rides inside the
    *  instance's encrypted `secrets_enc` blob instead of being derivable from a grant. */
   transportOverride?: Transport,
+  attempt?: ConnectAttempt,
 ): Promise<ConnectorInstance> {
+  const signal = attempt?.controller.signal;
+  signal?.throwIfAborted();
   const baseTransport = transportOverride ?? applyTemplate(entry, grant);
   const transport = entry.id === 'tencent-meeting' ? scopeTencentMeetingTransport(uid, baseTransport) : scopeManagedCliTransport(uid, entry.id, baseTransport);
 
   // Tear down any prior live connection for the same id before re-using the slot.
-  const prior = _conns.get(entry.id);
-  if (prior) {
-    try { await prior.close(); } catch { /* swallow */ }
-    _conns.delete(entry.id);
+  const prior = _conns.get(connectionKey(uid, entry.id));
+  if (prior && !attempt) {
+    _conns.delete(connectionKey(uid, entry.id));
+    void prior.close().catch(() => {});
   }
 
-  const previous = entry.auth_mode === 'local_mcp' ? registry.load(uid).connections[entry.id] : undefined;
+  const previous = registry.load(uid).connections[entry.id];
   const draft: ConnectorInstance = {
     id: entry.id,
     display_name: entry.display_name,
@@ -1227,6 +1246,32 @@ async function _provisionMemberInstance(
     created_at: _nowIso(),
     updated_at: _nowIso(),
   };
+  if (signal) {
+    // Keep the previous connection intact until the candidate has passed discovery.
+    // A late completion cannot replace a retry, resurrect an unlinked row or publish tools.
+    const candidate = new McpConnection(entry.id, transport);
+    try {
+      await candidate.connect();
+      signal.throwIfAborted();
+      draft.tools_cache = await candidate.listTools({ signal });
+      signal.throwIfAborted();
+      draft.tools_cached_at = _now();
+      draft.status = { kind: 'connected', since: _now() };
+      invalidateBinding(uid, entry.id);
+      const guard = bindingGuard(uid, entry.id);
+      await registry.upsert(uid, draft, signal);
+      guard.check();
+    } catch (error) {
+      await candidate.close().catch(() => {});
+      throw error;
+    }
+    const key = connectionKey(uid, entry.id);
+    const replaced = _conns.get(key);
+    _conns.set(key, candidate);
+    void replaced?.close().catch(() => {});
+    if (_isGitHubEntry(entry)) await registry.setReauthorizeHint(uid, entry.id, true);
+    return draft;
+  }
   // Diagnostic: capture which RT just got issued by the provider so a later refresh failure
   // can be matched against this exchange (the `_refreshGrantIfStale` logs print the same
   // _tokPrefix fingerprint — `bad_refresh_token` mid-day means the on-disk RT no longer matches
@@ -1244,7 +1289,10 @@ async function _provisionMemberInstance(
     expires_at_ms: grant ? grant.expires_at : null,
     has_dcr_client: !!dcrClient,
   });
+  invalidateBinding(uid, draft.id);
+  const guard = bindingGuard(uid, draft.id);
   await registry.upsert(uid, draft);
+  guard.check();
   if (_isGitHubEntry(entry)) {
     await registry.setReauthorizeHint(uid, entry.id, true);
   }
@@ -1287,20 +1335,25 @@ export async function addCustomInstance(uid: string, input: CustomConnectorInput
     updated_at: _nowIso(),
   };
   log.info('custom connector add', { id, kind: transport.kind });
+  invalidateBinding(uid, draft.id);
+  const guard = bindingGuard(uid, draft.id);
   await registry.upsert(uid, draft);
+  guard.check();
   return _connectAndCacheTools(uid, draft);
 }
 
 export async function removeInstance(uid: string, id: string): Promise<boolean> {
   if (!uid) return false;
+  if (authorizing?.uid === uid && authorizing.catalogId === id) abortAttempt(authorizing, 'user_cancelled');
   if (isEmailConnector(id)) return removeEmail(uid, id);
   if (id === 'tencent-survey') return removeTencentSurvey(uid);
-  const conn = _conns.get(id);
-  if (conn) {
-    try { await conn.close(); } catch { /* swallow */ }
-    _conns.delete(id);
-  }
-  return registry.remove(uid, id);
+  const key = connectionKey(uid, id);
+  const conn = _conns.get(key);
+  _conns.delete(key);
+  invalidateBinding(uid, id);
+  const removed = await registry.remove(uid, id);
+  await conn?.close().catch(() => {});
+  return removed;
 }
 
 export async function refreshTools(uid: string, id: string): Promise<ToolSchema[]> {
@@ -1312,10 +1365,12 @@ export async function refreshTools(uid: string, id: string): Promise<ToolSchema[
   if (!inst) throw new Error('instance not found');
   // Force refresh-token check by tearing the live conn down and reconnecting through
   // _connectAndCacheTools (which re-resolves transport with a fresh access_token).
-  const prior = _conns.get(id);
+  const guard = bindingGuard(uid, id);
+  const prior = _conns.get(connectionKey(uid, id));
   if (prior) {
+    _conns.delete(connectionKey(uid, id));
     try { await prior.close(); } catch { /* swallow */ }
-    _conns.delete(id);
+    guard.check();
   }
   const updated = await _connectAndCacheTools(uid, inst);
   return updated.tools_cache;
@@ -1352,10 +1407,10 @@ export async function authorizeGoogleSheetsFiles(uid: string, fileIds?: string[]
     oauth_grant: nextGrant,
     updated_at: _nowIso(),
   }));
-  const conn = _conns.get('gsheets');
+  const conn = _conns.get(connectionKey(uid, 'gsheets'));
   if (conn) {
     try { await conn.close(); } catch { /* swallow */ }
-    _conns.delete('gsheets');
+    _conns.delete(connectionKey(uid, 'gsheets'));
   }
   return picked.pickedFileIds;
 }
@@ -1375,7 +1430,8 @@ export async function callTool(
   if (id === 'tencent-meeting' && isTencentMeetingInternal(name)) throw new Error('Host-only meeting action');
   const inst = getInstance(uid, id);
   if (!inst) throw new Error('instance not found');
-  const liveConn = _conns.get(id);
+  const guard = bindingGuard(uid, id);
+  const liveConn = _conns.get(connectionKey(uid, id));
   const grantForCooldown = inst.oauth_grant;
   const grantStaleForCooldown = !!(grantForCooldown?.expires_at
     && grantForCooldown.expires_at - Date.now() <= REFRESH_BUFFER_MS);
@@ -1392,14 +1448,15 @@ export async function callTool(
   // with the fresh one. Same `REFRESH_BUFFER_MS` window the refresh path uses.
   const grant = inst.oauth_grant;
   const stale = !!(grant && grant.expires_at && grant.expires_at - Date.now() <= REFRESH_BUFFER_MS);
-  let conn = _conns.get(id);
+  let conn = _conns.get(connectionKey(uid, id));
   if (stale && conn) {
     log.info('connector state stale; tearing down only this instance before reconnect', {
       id,
       stale_grant: stale,
     });
+    _conns.delete(connectionKey(uid, id));
     try { await conn.close(); } catch { /* swallow */ }
-    _conns.delete(id);
+    guard.check();
     conn = undefined;
   }
   if (!conn || !conn.isConnected) {
@@ -1408,21 +1465,21 @@ export async function callTool(
     // from weakening first-call recovery, refreshes the target's schemas, and
     // persists a real failure for the Connectors UI. Coalesce concurrent model
     // calls so only one stdio child/socket is created for this instance.
-    let pending = _onDemandConnectLocks.get(id);
+    let pending = _onDemandConnectLocks.get(connectionKey(uid, id));
     if (!pending) {
       pending = (async () => {
-        const current = _conns.get(id);
+        const current = _conns.get(connectionKey(uid, id));
         if (current?.isConnected) return current;
         const updated = await _connectAndCacheTools(uid, inst!);
-        const connected = _conns.get(id);
+        const connected = _conns.get(connectionKey(uid, id));
         if (!connected?.isConnected) {
           throw new Error(_connectFailureMessage(id, updated));
         }
         return connected;
       })();
-      _onDemandConnectLocks.set(id, pending);
+      _onDemandConnectLocks.set(connectionKey(uid, id), pending);
       void pending.finally(() => {
-        if (_onDemandConnectLocks.get(id) === pending) _onDemandConnectLocks.delete(id);
+        if (_onDemandConnectLocks.get(connectionKey(uid, id)) === pending) _onDemandConnectLocks.delete(connectionKey(uid, id));
       }).catch(() => {});
     }
     conn = await _waitForConnectorOrAbort(pending, opts.signal);
@@ -1431,7 +1488,8 @@ export async function callTool(
   try {
     await opts.beforeDispatch?.();
     if (opts.signal?.aborted) throw _connectorCancelledError(opts.signal.reason);
-    if (!conn.isConnected) throw new Error('connector not connected');
+    if (!guard.current() || !conn.isConnected || _conns.get(connectionKey(uid, id)) !== conn
+      || registry.load(uid).connections[id]?.created_at !== inst.created_at) throw new Error('connector not connected');
     const result = id === 'tencent-meeting' && isTencentMeetingWrite(name)
       ? await callApprovedTencentMeetingChange(uid, conn, name, args, opts.signal, opts.beforeDispatch, opts.onDispatched)
       : await dispatchWithUnconfirmedOutcome(() => opts.signal
@@ -1444,16 +1502,19 @@ export async function callTool(
     });
     return result;
   } catch (err) {
+    if (!guard.current()) throw err;
     const cancelled = opts.signal?.aborted || (err as Error)?.name === 'AbortError';
     const transient = !cancelled && _isTransientConnectorFailure(err);
     const entry = findCatalogEntry(id);
     const hardAuth = !cancelled && !!entry
       && (_isGoogleAuthFailure(entry, err) || _isDcrAuthFailure(entry, err));
     if (cancelled || transient || hardAuth) {
-      const current = _conns.get(id);
+      const current = _conns.get(connectionKey(uid, id));
       if (current === conn) {
-        _conns.delete(id);
+        _conns.delete(connectionKey(uid, id));
         try { await current.close(); } catch { /* close already logs */ }
+        // Closing the failed transport may outlive an unlink and a new authorization.
+        if (!guard.current()) throw err;
       }
     }
     if (transient) {
@@ -1522,6 +1583,7 @@ function _connectFailureMessage(id: string, updated: ConnectorInstance): string 
 }
 
 export async function shutdownAll(): Promise<void> {
+  if (authorizing) abortAttempt(authorizing, 'user_cancelled');
   await shutdownTencentSurvey();
   await shutdownEmail();
   const all = Array.from(_conns.values());

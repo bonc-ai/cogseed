@@ -43,7 +43,7 @@ describe('local_agents/launch_confirm', () => {
       expect(pushed[0].agent_id).toBe('a1');
       expect(pushed[0].cli).toBe('claude');
       expect(pushed[0].cid).toBe('c1');
-      expect(lc.respond(pushed[0].request_id, true, false)).toBe(true);
+      expect(lc.respond(TEST_UID, pushed[0].request_id, true, false)).toBe(true);
       await expect(p).resolves.toBe(true);
     } finally {
       lc._setBroadcastForTest(null);
@@ -58,7 +58,7 @@ describe('local_agents/launch_confirm', () => {
       const p = lc.requestLaunchConfirm({
         uid: TEST_UID, cid: 'c1', agentId: 'a1', agentName: 'Claude', cli: 'claude',
       });
-      lc.respond(pushed[0].request_id, true, false);
+      lc.respond(TEST_UID, pushed[0].request_id, true, false);
       await expect(p).resolves.toBe(true);
       // same conversation: silent
       await expect(lc.requestLaunchConfirm({
@@ -70,7 +70,7 @@ describe('local_agents/launch_confirm', () => {
         uid: TEST_UID, cid: 'c2', agentId: 'a1', agentName: 'Claude', cli: 'claude',
       });
       expect(pushed).toHaveLength(2);
-      lc.respond(pushed[1].request_id, false, false);
+      lc.respond(TEST_UID, pushed[1].request_id, false, false);
       await expect(p2).resolves.toBe(false);
     } finally {
       lc._setBroadcastForTest(null);
@@ -85,7 +85,7 @@ describe('local_agents/launch_confirm', () => {
       const p = lc.requestLaunchConfirm({
         uid: TEST_UID, cid: 'c3', agentId: 'a2', agentName: 'Codex', cli: 'codex',
       });
-      lc.respond(pushed[0].request_id, true, false);
+      lc.respond(TEST_UID, pushed[0].request_id, true, false);
       await expect(p).resolves.toBe(true);
       // reload module → fresh in-memory state; same cid still grants
       const reloaded = await load();
@@ -103,15 +103,39 @@ describe('local_agents/launch_confirm', () => {
     const lc = await load();
     lc._setBroadcastForTest(() => {});
     try {
-      expect(lc.respond('nope', true, false)).toBe(false);
+      expect(lc.respond(TEST_UID, 'nope', true, false)).toBe(false);
       const p = lc.requestLaunchConfirm({
         uid: TEST_UID, cid: 'c9', agentId: 'a3', agentName: 'X', cli: 'hermes',
       });
-      lc.cancelForCid('c9');
+      lc.cancelForCid(TEST_UID, 'c9');
       await expect(p).resolves.toBe(false);
     } finally {
       lc._setBroadcastForTest(null);
     }
+  });
+
+  it('rejects an aborted or expired launch even before the timer callback and ignores global scope', async () => {
+    const lc = await load();
+    const pushed: { request_id: string; expires_at: string }[] = [];
+    lc._setBroadcastForTest((_, data) => pushed.push(data as typeof pushed[number]));
+    const opts = { uid: TEST_UID, cid: 'thread', agentId: 'agent', agentName: 'Assistant', cli: 'fixture' };
+    try {
+      const controller = new AbortController();
+      const interrupted = lc.requestLaunchConfirm({ ...opts, signal: controller.signal });
+      controller.abort();
+      await expect(interrupted).resolves.toBe(false);
+      expect(lc.respond(TEST_UID, pushed[0].request_id, true, true)).toBe(false);
+      const expired = lc.requestLaunchConfirm(opts);
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.parse(pushed[1].expires_at));
+      try {
+        expect(lc.respond(TEST_UID, pushed[1].request_id, true, true)).toBe(false);
+        await expect(expired).resolves.toBe(false);
+      } finally { clock.mockRestore(); }
+      const fresh = lc.requestLaunchConfirm(opts);
+      expect(lc.respond(TEST_UID, pushed[2].request_id, true, true)).toBe(true);
+      await expect(fresh).resolves.toBe(true);
+      expect(lc.hasSessionAllow(TEST_UID, 'different', opts.agentId, opts.cli)).toBe(false);
+    } finally { lc._setBroadcastForTest(null); }
   });
 
   it('deny is not remembered — the next launch in the same conversation still asks', async () => {
@@ -122,13 +146,13 @@ describe('local_agents/launch_confirm', () => {
       const p = lc.requestLaunchConfirm({
         uid: TEST_UID, cid: 'c1', agentId: 'a4', agentName: 'X', cli: 'opencode',
       });
-      lc.respond(pushed[0].request_id, false, false);
+      lc.respond(TEST_UID, pushed[0].request_id, false, false);
       await expect(p).resolves.toBe(false);
       const p2 = lc.requestLaunchConfirm({
         uid: TEST_UID, cid: 'c1', agentId: 'a4', agentName: 'X', cli: 'opencode',
       });
       expect(pushed).toHaveLength(2); // asked again
-      lc.respond(pushed[1].request_id, true, false);
+      lc.respond(TEST_UID, pushed[1].request_id, true, false);
       await expect(p2).resolves.toBe(true);
     } finally {
       lc._setBroadcastForTest(null);

@@ -39,6 +39,7 @@ vi.mock('../../../src/main/logger', () => ({
 
 vi.mock('../../../src/main/features/users', () => ({
   getActiveUserId: () => 'user-1',
+  getActiveUserGeneration: () => 1,
   getOrCreateSelfUser: async () => ({ user_id: 'user-1' }),
 }));
 

@@ -1,0 +1,443 @@
+/*
+ * 教育 BOT 面板样式。
+ *
+ * 布局：单列 shell（不受 .module-layout 的 182px 侧栏网格影响）→
+ *       页头 / 胶囊页签 / 内容卡片 / 设置卡片。
+ * 令牌：复用 renderer/tokens.css 的 --space-* / --radius-* / --bot-*。
+ */
+
+.eduseed-bot.module-layout {
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  padding: 34px 40px 56px;
+  overflow: auto;
+}
+
+.eduseed-shell {
+  display: grid;
+  gap: 18px;
+  inline-size: 100%;
+  max-inline-size: 1040px;
+  margin-inline: auto;
+  min-width: 0;
+}
+
+/* The app renders shared buttons through ui-components in a CSS layer while
+   its global button reset is unlayered. Restore the intended page font and
+   control sizes here so this board matches the plugin page, not 16px fallbacks. */
+.eduseed-bot .ui-button {
+  font-family: inherit;
+  font-size: var(--font-size-ui);
+  font-weight: var(--font-weight-regular);
+  line-height: 1;
+}
+.eduseed-bot .ui-button--sm { font-size: var(--font-size-3); }
+.eduseed-bot .ui-button--primary { font-weight: var(--font-weight-medium); }
+
+/* ── 页头 ─────────────────────────────────────────────── */
+.eduseed-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 18px;
+  flex-wrap: wrap;
+  padding-bottom: 18px;
+  border-bottom: 1px solid var(--bot-line);
+}
+
+.eduseed-heading { min-width: 0; }
+.eduseed-heading h2 {
+  margin: 0;
+  font-size: var(--font-size-heading);
+  font-weight: 600;
+  letter-spacing: -0.03em;
+  color: var(--bot-ink);
+}
+.eduseed-subtitle { max-width: 720px; }
+
+.eduseed-meta {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  margin-top: 8px;
+  font-size: var(--font-size-2);
+  color: var(--bot-muted);
+}
+
+.eduseed-meta-id {
+  font-variant-numeric: tabular-nums;
+  color: var(--bot-muted);
+}
+
+.eduseed-header-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex: none;
+}
+
+/* ── 状态胶囊 ─────────────────────────────────────────── */
+.eduseed-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border: 1px solid var(--bot-line);
+  border-radius: var(--radius-pill);
+  background: var(--bot-subtle);
+  color: var(--bot-muted);
+  font-size: var(--font-size-1);
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.eduseed-chip.is-brand {
+  border-color: transparent;
+  background: var(--bot-brand-soft);
+  color: var(--bot-brand);
+  font-weight: 600;
+}
+
+/* ── 页签（胶囊分段）────────────────────────────────────── */
+.ui-tabs.eduseed-tabs {
+  display: inline-flex;
+  gap: 4px;
+  inline-size: max-content;
+  max-inline-size: 100%;
+  padding: 4px;
+  border: 1px solid var(--bot-line);
+  border-radius: var(--radius-pill);
+  background: var(--bot-subtle);
+  overflow-x: auto;
+}
+
+.ui-tabs.eduseed-tabs .ui-tab {
+  flex: 0 0 auto;
+  padding: 6px 14px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--bot-muted);
+  font-size: var(--font-size-3);
+  font-weight: 550;
+  line-height: 20px;
+}
+
+.ui-tabs.eduseed-tabs .ui-tab:hover {
+  color: var(--bot-ink);
+  background: transparent;
+}
+
+.ui-tabs.eduseed-tabs .ui-tab.is-active,
+.ui-tabs.eduseed-tabs .ui-tab[aria-selected="true"] {
+  background: var(--bot-surface);
+  color: var(--bot-ink);
+  box-shadow: 0 1px 2px var(--color-edu-shadow);
+}
+
+.ui-tabs.eduseed-tabs .ui-tab.is-active::after,
+.ui-tabs.eduseed-tabs .ui-tab[aria-selected="true"]::after {
+  display: none;
+}
+
+/* ── 卡片 ─────────────────────────────────────────────── */
+.eduseed-card {
+  padding: var(--space-4);
+  border: 1px solid var(--bot-line);
+  border-radius: var(--radius-card);
+  background: var(--bot-surface);
+  box-shadow: var(--shadow-card);
+  min-width: 0;
+}
+
+.eduseed-state {
+  display: grid;
+  gap: var(--space-3);
+  justify-items: start;
+}
+
+.eduseed-state p {
+  margin: 0;
+  color: var(--bot-muted);
+  line-height: 1.6;
+}
+
+.eduseed-body {
+  display: grid;
+  gap: var(--space-4);
+  min-block-size: 220px;
+  padding: 20px 22px;
+  align-content: start;
+}
+
+.eduseed-board-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  min-width: 0;
+  padding-bottom: 14px;
+  border-bottom: 1px solid var(--bot-line);
+}
+
+.eduseed-board-icon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  inline-size: 36px;
+  block-size: 36px;
+  border-radius: var(--radius-item);
+  background: var(--color-info-soft);
+  color: var(--color-info);
+}
+
+.eduseed-board-icon .ui-icon { display: block; inline-size: 18px; block-size: 18px; }
+
+.eduseed-board-copy { display: grid; gap: 4px; min-width: 0; flex: 1; }
+
+.eduseed-board-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.eduseed-board-title-row h3 {
+  flex: 1 1 auto;
+  margin: 0;
+  font-size: var(--font-size-body);
+  font-weight: 600;
+  line-height: 1.4;
+  letter-spacing: -0.01em;
+  color: var(--bot-ink);
+}
+
+.eduseed-board-copy p {
+  margin: 0;
+  color: var(--bot-muted);
+  font-size: var(--font-size-2);
+  line-height: 1.5;
+}
+
+.eduseed-alert {
+  margin: 0;
+}
+
+.eduseed-loading,
+.eduseed-empty {
+  display: grid;
+  place-items: center;
+  padding: 32px 12px;
+  margin: 0;
+  color: var(--bot-muted);
+  font-size: var(--font-size-3);
+}
+
+/* ── 列表行 ───────────────────────────────────────────── */
+.eduseed-rows {
+  display: grid;
+  gap: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.eduseed-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 0;
+  border-bottom: 1px solid var(--bot-line);
+}
+
+.eduseed-row:last-child {
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+
+.eduseed-row-main {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.eduseed-row-main strong {
+  font-size: var(--font-size-4);
+  font-weight: 600;
+  color: var(--bot-ink);
+  overflow-wrap: anywhere;
+}
+
+.eduseed-row-meta {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+  color: var(--bot-muted);
+  font-size: var(--font-size-2);
+}
+
+.eduseed-row-meta code {
+  font-size: var(--font-size-1);
+  padding: 1px 6px;
+  border-radius: var(--radius-sm);
+  background: var(--bot-subtle);
+  color: var(--bot-muted);
+}
+
+.eduseed-row-meta .ui-status-pill {
+  min-height: 22px;
+  padding: 0 8px;
+  font-size: var(--font-size-1);
+}
+
+.eduseed-row-date {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--bot-muted);
+  font-size: var(--font-size-2);
+}
+
+.eduseed-row-date .ui-icon { display: block; inline-size: 13px; block-size: 13px; }
+
+.eduseed-row .react-shared-button { flex: none; }
+.eduseed-row .ui-button--ghost { color: var(--color-accent); }
+
+/* ── 详情 ─────────────────────────────────────────────── */
+.eduseed-detail {
+  display: grid;
+  gap: var(--space-3);
+}
+
+.eduseed-detail-top { display: flex; align-items: center; margin-top: -4px; }
+
+.eduseed-detail-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.eduseed-detail-head h3 {
+  margin: 0;
+  font-size: var(--font-size-dialog-title);
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--bot-ink);
+}
+
+.eduseed-section {
+  display: grid;
+  gap: 6px;
+  padding-top: 12px;
+  border-top: 1px solid var(--bot-line);
+}
+
+.eduseed-section h4 {
+  margin: 0;
+  font-size: var(--font-size-2);
+  font-weight: 600;
+  color: var(--bot-muted);
+}
+
+.eduseed-section p {
+  margin: 0;
+  font-size: var(--font-size-3);
+  line-height: 1.65;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.eduseed-score {
+  font-size: var(--font-size-heading);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--bot-brand);
+}
+
+.eduseed-task {
+  margin: 0;
+  padding: var(--space-3);
+  border-radius: var(--radius-sm);
+  background: var(--bot-subtle);
+  font-size: var(--font-size-3);
+}
+
+/* ── 统计卡片 ─────────────────────────────────────────── */
+.eduseed-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: var(--space-3);
+  margin: 0;
+}
+
+.eduseed-stat {
+  display: grid;
+  gap: 4px;
+  padding: 14px;
+  border: 1px solid var(--bot-line);
+  border-radius: var(--radius-3);
+  background: var(--bot-subtle);
+}
+
+.eduseed-stat dt {
+  margin: 0;
+  font-size: var(--font-size-2);
+  color: var(--bot-muted);
+}
+
+.eduseed-stat dd {
+  margin: 0;
+  font-size: var(--font-size-6);
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  color: var(--bot-ink);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+/* ── 设置 ─────────────────────────────────────────────── */
+.eduseed-settings {
+  padding: var(--space-3) var(--space-4);
+}
+
+.eduseed-settings summary {
+  cursor: pointer;
+  font-size: var(--font-size-3);
+  font-weight: 600;
+  color: var(--bot-muted);
+}
+
+.eduseed-settings[open] summary {
+  margin-bottom: var(--space-3);
+}
+
+.eduseed-settings-body {
+  display: grid;
+  gap: var(--space-3);
+  justify-items: start;
+}
+
+.eduseed-hint {
+  margin: 0;
+  font-size: var(--font-size-2);
+  line-height: 1.6;
+  color: var(--bot-muted);
+}
+
+/* ── 窄屏 ─────────────────────────────────────────────── */
+@media (max-width: 880px) {
+  .eduseed-bot.module-layout { padding: 26px 24px 44px; }
+}
+
+@media (max-width: 720px) {
+  .eduseed-bot.module-layout { padding: 22px 18px 40px; }
+  .eduseed-header { padding-bottom: 16px; }
+  .eduseed-body { padding: 18px; }
+  .eduseed-row {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: var(--space-2);
+  }
+}

@@ -1,17 +1,27 @@
 import { describe, expect, it } from 'vitest';
-import { normalizeCognitionEditToolInput } from '../../../../src/main/model/core-agent/cognition-edit-tools';
+import { createCognitionEditTools } from '../../../../src/main/model/core-agent/cognition-edit-tools';
 
-describe('cognition_edit tool input adapter', () => {
-  it('maps the advertised organizeActions field to the service actions field', () => {
-    const actions = [{ intent: 'archive', recordId: 'rule-a', expectedVersion: 1 }];
-    expect(normalizeCognitionEditToolInput({ operation: 'organize', moduleId: 'module-a', organizeActions: actions }))
-      .toEqual({ operation: 'organize', moduleId: 'module-a', actions });
+describe('edit_cognition tool contract', () => {
+  it('exposes only the ONTOLOGY.md schema fields without legacy 6-table params', () => {
+    const [tool] = createCognitionEditTools({ userId: 'u1' });
+    const schema = tool.inputSchema as {
+      properties?: Record<string, unknown>;
+      required?: string[];
+      additionalProperties?: boolean;
+    };
+    expect(Object.keys(schema.properties || {}).sort()).toEqual(['mode', 'ontologyMd', 'reason']);
+    expect(schema.required).toEqual(['ontologyMd', 'reason']);
+    expect(schema.additionalProperties).toBe(false);
   });
 
-  it('keeps other operations and an explicit actions field untouched', () => {
-    expect(normalizeCognitionEditToolInput({ operation: 'undo', commandId: 'organize-1' }))
-      .toEqual({ operation: 'undo', commandId: 'organize-1' });
-    const explicit = { operation: 'organize', actions: [] };
-    expect(normalizeCognitionEditToolInput(explicit)).toBe(explicit);
+  it('rejects calls that omit ontologyMd (e.g. retired legacy 6-table params)', async () => {
+    const [tool] = createCognitionEditTools({ userId: 'u1' });
+    const result = await tool.execute({
+      operation: 'organize',
+      moduleId: 'mod-personal',
+      reason: 'legacy cleanup',
+    });
+    expect(result.isError).toBe(true);
+    expect(String(result.content)).toContain('ontologyMd');
   });
 });

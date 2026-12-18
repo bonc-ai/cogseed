@@ -17,13 +17,18 @@ async function fixture() {
   const { conversationMessageFile } = await import('../../../../src/main/util/project-layout');
   const capture = await store.readRecallJsonRecord('alice', 'captures', candidate.captureProvenance!.captureId);
   const file = conversationMessageFile('alice', String(capture!.conversationId));
-  const [original] = await storage.readJsonl<any>(file);
+  const [original, terminal] = await storage.readJsonl<any>(file);
   const limit = { id: 'unquoted-constraint', ts: original.ts, from: 'user', to: ['commander'], text: '此表达偏好仅用于技术讨论；个人沟通需要完整上下文。' };
-  const messages = [limit, original];
+  const messages = [limit, original, terminal];
   const oldSummary = capture!.contextSummary as any;
+  const sourceChars = messages.reduce((sum, message) => sum + message.text.length, 0);
   const contextSummary = { ...oldSummary,
-    sourceDigest: summary.captureContextSourceDigest(messages.map(message => ({ id: message.id, role: 'user', text: message.text, discovery: message.id === original.id }))),
-    coverage: { ...oldSummary.coverage, messageCount: 2, sourceChars: limit.text.length + original.text.length, segmentCount: 2, processedSegmentIds: ['m0:0', 'm1:0'] },
+    sourceDigest: summary.captureContextSourceDigest(messages.map(message => ({
+      id: message.id, role: message.from === 'user' ? 'user' : 'assistant', text: message.text,
+      discovery: candidate.captureProvenance!.messageIds.includes(message.id),
+    }))),
+    coverage: { ...oldSummary.coverage, messageCount: messages.length, sourceChars, segmentCount: messages.length,
+      processedSegmentIds: messages.map((_, index) => `m${index}:0`) },
     topics: [...oldSummary.topics, { title: '表达偏好的限制', content: limit.text, conditions: [limit.text], unresolved: [], attribution: 'user_requirement', evidence: [{ messageId: limit.id, quote: limit.text, role: 'user', start: 0, end: limit.text.length }] }],
   };
   const valueJudgment = { ...candidate.captureProvenance!.valueJudgment, summaryDigest: provenance.captureSummaryDecisionDigest(contextSummary) };
@@ -49,7 +54,11 @@ describe('promotion source integrity covers all frozen context', () => {
     if (kind === 'context_role') messages[0].from = 'commander';
     if (kind === 'context_internal') messages[0].system_kind = 'internal';
     fs.writeFileSync(f.file, messages.map(message => JSON.stringify(message)).join('\n') + '\n');
-    await expect(f.provenance.verifyCaptureProvenanceForPromotion('alice', f.current)).rejects.toBeInstanceOf(f.provenance.CaptureFormationSourceUnavailableError);
+    if (kind === 'evidence_body') {
+      await expect(f.provenance.verifyCaptureProvenanceForPromotion('alice', f.current)).rejects.toThrow('source_submit_unverifiable');
+    } else {
+      await expect(f.provenance.verifyCaptureProvenanceForPromotion('alice', f.current)).rejects.toBeInstanceOf(f.provenance.CaptureFormationSourceUnavailableError);
+    }
   });
   it('rejects a frozen context message whose source is paused', async () => {
     const f = await fixture();

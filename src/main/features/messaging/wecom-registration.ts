@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { createLogger } from '../../logger';
 import { safeId } from '../../storage';
 import { logErrorSummary } from '../../util/log-redact';
+import { activeUserSignal } from '../users';
 import * as manager from './manager';
 import type {
   MessagingInstanceClient,
@@ -60,6 +61,7 @@ interface WecomRegistrationFlow {
   instance?: MessagingInstanceClient;
   finishedAt?: number;
   activation?: Promise<WecomRegistrationStatus>;
+  account: AbortSignal;
 }
 
 const currentFlows = new Map<string, WecomRegistrationFlow>();
@@ -129,7 +131,12 @@ function finish(flow: WecomRegistrationFlow, state: WecomRegistrationState, erro
 }
 
 function expireIfNeeded(flow: WecomRegistrationFlow): boolean {
-  if (!isCurrent(flow) || !isPending(flow) || Date.now() < flow.expiresAt) return false;
+  if (!isCurrent(flow) || !isPending(flow)) return false;
+  if (flow.account.aborted) {
+    finish(flow, 'cancelled');
+    return true;
+  }
+  if (Date.now() < flow.expiresAt) return false;
   finish(flow, 'expired', 'expired');
   return true;
 }
@@ -224,6 +231,7 @@ export async function startWecomQrRegistration(
     authUrl: buildAuthUrl(),
     state: 'awaiting_scan',
     expiresAt,
+    account: activeUserSignal(),
   };
   currentFlows.set(uid, flow);
   return publicStatus(flow);

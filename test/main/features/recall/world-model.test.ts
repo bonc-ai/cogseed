@@ -109,15 +109,15 @@ describe('recall world-model reconciliation', () => {
     expect(result.attribution).toBe('execution_gap');
   });
 
-  it('returns clean deltaR when predicted and realized interventions match', () => {
+  it('keeps clean deltaR while legacy actor evidence remains unknown', () => {
     const result = reconcileWorldModel(forecast, episode());
-    expect(result.deltaA).toBe(0);
+    expect(result.deltaA).toBe('unknown');
     expect(result.deltaR).toBe(0);
   });
 
   it('marks deltaR polluted when tools match but predicted files are missing (honest unclear attribution)', () => {
     const result = reconcileWorldModel(forecast, episode({ r: { status: 'completed', finalText: 'done', producedFiles: [], verification: { passed: true } } }));
-    expect(result.deltaA).toBe(0);
+    expect(result.deltaA).toBe('unknown');
     expect(result.deltaR).toBeLessThan(0);
     // P1-4: deterministic fallback never guesses the cause.
     expect(result.attribution).toBe('unclear');

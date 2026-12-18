@@ -31,18 +31,14 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import * as crypto from 'node:crypto';
+import { permissionQueue } from './permission_queue';
 
 import { userLocalConfigDir } from '../../paths';
 import { createLogger } from '../../logger';
-import { logErrorRef, maskId } from '../../util/log-redact';
+import { maskId } from '../../util/log-redact';
 
 const log = createLogger('local-agents:launch-confirm');
 
-// Human-in-the-loop confirmation window. A launch is still denied if
-// unanswered, but 2 minutes was too easy to hit when the user stepped away
-// during a long-running agent task.
-const RESPONSE_TIMEOUT_MS = 10 * 60 * 1000;
 
 interface StoreFile {
   version: 1;
@@ -100,114 +96,23 @@ export function recordSessionAllow(uid: string, cid: string, agentId: string, cl
 
 export interface LaunchConfirmRequestInfo {
   request_id: string;
+  expires_at: string;
   agent_id: string;
   agent_name: string;
   cli: string;
   cid: string;
 }
 
-interface Pending {
-  info: LaunchConfirmRequestInfo;
-  uid: string;
-  resolve: (allowed: boolean) => void;
-  timer: NodeJS.Timeout;
-}
+// The legacy wire flag 'always' cannot widen launch consent beyond this conversation.
+const queue = permissionQueue<LaunchConfirmRequestInfo>('local-agents:launch-confirm', (uid, info) => {
+  recordSessionAllow(uid, info.cid, info.agent_id, info.cli);
+});
+export const { respond, cancelForCid, _setBroadcastForTest } = queue;
 
-const _pending = new Map<string, Pending>();
-
-/** Lazy ipc lookup — same pattern `connectors/registry.ts` uses for
- *  `connectors:changed`; avoids a static feature→ipc import cycle and
- *  degrades cleanly in tests / the open-source build without the IPC bridge. */
-function _broadcast(channel: string, payload: unknown): boolean {
-  if (_broadcastOverride) {
-    _broadcastOverride(channel, payload);
-    return true;
-  }
-  try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports, global-require
-    const ipc = require('../../ipc') as { broadcastToRenderer?: (channel: string, payload: unknown) => void };
-    if (!ipc.broadcastToRenderer) return false;
-    ipc.broadcastToRenderer(channel, payload);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-/** Test seam: capture the `local-agents:launch-confirm` push without loading
- *  the electron-backed ipc module. Pass null to restore the default. */
-let _broadcastOverride: ((channel: string, payload: unknown) => void) | null = null;
-export function _setBroadcastForTest(fn: ((channel: string, payload: unknown) => void) | null): void {
-  _broadcastOverride = fn;
-}
-
-/**
- * Gate one external-agent launch. Resolves true (allowed) / false.
- * Never throws — a broken push channel degrades to deny-after-timeout.
- *
- * Per-conversation semantics: the same (cid, agent, cli) is asked at most
- * once — after an allow, later turns in this conversation launch silently;
- * a NEW conversation always asks again.
- */
 export async function requestLaunchConfirm(opts: {
-  uid: string;
-  cid: string;
-  agentId: string;
-  agentName: string;
-  cli: string;
+  uid: string; cid: string; agentId: string; agentName: string; cli: string; signal?: AbortSignal;
 }): Promise<boolean> {
-  if (hasSessionAllow(opts.uid, opts.cid, opts.agentId, opts.cli)) return true;
-
-  const requestId = crypto.randomBytes(8).toString('hex');
-  const info: LaunchConfirmRequestInfo = {
-    request_id: requestId,
-    agent_id: opts.agentId,
-    agent_name: opts.agentName,
-    cli: opts.cli,
-    cid: opts.cid,
-  };
-
-  return new Promise<boolean>((resolve) => {
-    const timer = setTimeout(() => {
-      _pending.delete(requestId);
-      log.warn('launch confirm timed out → deny', {
-        request_id: maskId(requestId),
-        agent_id: maskId(opts.agentId),
-        cli: opts.cli,
-      });
-      resolve(false);
-    }, RESPONSE_TIMEOUT_MS);
-    if (typeof timer.unref === 'function') timer.unref();
-    _pending.set(requestId, { info, uid: opts.uid, resolve, timer });
-    if (!_broadcast('local-agents:launch-confirm', info)) {
-      log.warn('no renderer broadcast available — launch will deny on timeout', { request_id: maskId(requestId) });
-    }
-  });
-}
-
-/** Renderer answer (via `local-agents.launch_confirm_response`). Unknown ids
- *  are ignored (stale dialog after timeout). `always` is accepted for IPC
- *  backward-compat but ignored: consent is per-conversation, never global.
- */
-export function respond(requestId: string, allow: boolean, always: boolean): boolean {
-  const pending = _pending.get(requestId);
-  if (!pending) return false;
-  _pending.delete(requestId);
-  clearTimeout(pending.timer);
-  if (allow) {
-    try { recordSessionAllow(pending.uid, pending.info.cid, pending.info.agent_id, pending.info.cli); }
-    catch (err) { log.warn('launch allow persist failed', { error: logErrorRef(err) }); }
-  }
-  pending.resolve(allow);
-  return true;
-}
-
-/** Abandon every pending request for a conversation (run ended / aborted). */
-export function cancelForCid(cid: string): void {
-  for (const [id, pending] of _pending) {
-    if (pending.info.cid !== cid) continue;
-    _pending.delete(id);
-    clearTimeout(pending.timer);
-    pending.resolve(false);
-  }
+  return queue.ask(opts.uid, {
+    agent_id: opts.agentId, agent_name: opts.agentName, cli: opts.cli, cid: opts.cid,
+  }, () => hasSessionAllow(opts.uid, opts.cid, opts.agentId, opts.cli), opts.signal);
 }

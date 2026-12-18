@@ -17,6 +17,7 @@
 import { afterEach, beforeEach, describe, it, expect, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { setTimeout as ioDeadline } from 'node:timers/promises';
 import {
   autoTaskAttachmentsDir,
   autoTaskDir,
@@ -49,6 +50,8 @@ import {
   uploadAttachment,
   _buildSeedTextForTest,
   _onTimerFireForTest,
+  reconcilePersonalBotRoutineRuns,
+  replayMissedRoutineRun,
   _setMarkRanFailureForTest,
   type AutoTask,
   type Schedule,
@@ -69,6 +72,9 @@ vi.mock('../../../src/main/features/template_refs', () => ({
   }),
 }));
 
+const a3Power = vi.hoisted(()=>({listeners:new Set<()=>void>()}));
+vi.mock('electron',()=>({powerMonitor:{on:(_event:string,fn:()=>void)=>{a3Power.listeners.add(fn);},removeListener:(_event:string,fn:()=>void)=>{a3Power.listeners.delete(fn);}},app:{getVersion:()=> '1.5.0'}}));
+
 const autoRuntime = vi.hoisted(() => ({
   createConversation: vi.fn(),
   deleteConversation: vi.fn(),
@@ -85,9 +91,12 @@ vi.mock('../../../src/main/features/chats', () => ({
 
 vi.mock('../../../src/main/features/group_chat', () => ({
   send: autoRuntime.send,
+  _readSubmitClaimStrict: async () => null,
 }));
 
 vi.mock('../../../src/main/features/agents', () => ({
+  listAgentsForUser: async ()=>[{agent_id:'a3-owner',source:'custom',name:'A3 owner',enabled:true}],
+  isCliAgent:()=>false,isP3394GatewayAgent:()=>false,
   getAgentForChatDispatch: autoRuntime.getAgentForChatDispatch,
   getAgentDispatchPolicy: autoRuntime.getAgentDispatchPolicy,
   isAgentChatDispatchable: autoRuntime.isAgentChatDispatchable,
@@ -149,7 +158,7 @@ beforeEach(() => {
   autoRuntime.createConversation.mockResolvedValue({ conversation_id: 'cid_auto' });
   autoRuntime.deleteConversation.mockResolvedValue(true);
   autoRuntime.send.mockResolvedValue({ ok: true });
-  autoRuntime.getAgentForChatDispatch.mockImplementation(async (_uid: string, agentId: string) => ({ agent_id: agentId, enabled: true }));
+  autoRuntime.getAgentForChatDispatch.mockImplementation(async (_uid: string, agentId: string) => ({ agent_id: agentId, enabled: true, source:'custom', name:'A3 owner' }));
   autoRuntime.getAgentDispatchPolicy.mockImplementation(async (_uid: string, agentId: string) => (
     autoRuntime.getAgentForChatDispatch(_uid, agentId)
   ));
@@ -1516,4 +1525,508 @@ describe('auto_tasks › 模板任务执行前复查（S5 / US3）', () => {
     expect(typeof saved.last_run_at).toBe('string');
     vi.useRealTimers();
   });
+});
+
+describe('auto_tasks › personal Bot routine admission and recovery', () => {
+  const recipient = { kind: 'agent' as const, id: 'a3-owner', name: 'A3 owner' };
+  const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const at = new Date(2026, 4, 18, 10).toISOString();
+  const schedule = { type: 'weekly' as const, weekday: 1, hour: 10, minute: 0 };
+  const draft = { recipient, content: 'personal bot routine', schedule };
+  const personal = { agentId: recipient.id, timezone, missed_run_policy: 'run_once' as const };
+
+  beforeEach(async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 4, 18, 9));
+    (await import('../../../src/main/features/users')).activateUser(TEST_UID);
+  });
+
+  async function enabledRoutine(policy: 'run_once' | 'skip' = 'run_once') {
+    const made = await createTask(TEST_UID, {
+      ...draft, personal_bot: { ...personal, background_confirmed: true, missed_run_policy: policy },
+    });
+    if (!made.ok) throw new Error(made.error);
+    expect(made.task.enabled).toBe(false);
+    const enabled = await setTaskEnabled(TEST_UID, made.task.id, true);
+    if (!enabled.ok) throw new Error(enabled.error);
+    return enabled.task;
+  }
+
+  it('keeps a personal Bot routine config only when it is valid', async () => {
+    for (const invalid of [{ timezone: 'Mars/Olympus' }, { agentId: '../escape' }]) {
+      expect(await createTask(TEST_UID, { ...draft, personal_bot: { ...personal, ...invalid } }))
+        .toEqual({ ok: false, error: 'invalid_personal_bot' });
+    }
+    expect(await createTask(TEST_UID, { ...draft, personal_bot: { ...personal, agentId: 'wrong-owner' } }))
+      .toEqual({ ok: false, error: 'routine_scope_unavailable' });
+
+    const created = await createTask(TEST_UID, { ...draft, personal_bot: personal });
+    if (!created.ok) throw new Error(created.error);
+    const { personalBotRoutineConfigFingerprint } = await import('../../../src/main/features/personal_bot_routine_dispatch');
+    expect(created.task.enabled).toBe(false);
+    expect((await getTask(TEST_UID, created.task.id))?.personal_bot).toEqual({
+      ...personal, control: { generation: 1, configFingerprint: personalBotRoutineConfigFingerprint(created.task) },
+    });
+
+    const plain = await createTask(TEST_UID, { content: 'plain automation', schedule });
+    if (!plain.ok) throw new Error(plain.error);
+    expect((await getTask(TEST_UID, plain.task.id))?.personal_bot).toBeUndefined();
+  });
+
+  it('lets a personal Bot routine fire, then refuses the same trigger point again', async () => {
+    vi.useFakeTimers();
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    const at = '2026-05-20T10:00:00.000Z';
+    vi.setSystemTime(new Date('2026-05-20T09:00:00.000Z'));
+    (await import('../../../src/main/features/users')).activateUser(TEST_UID);
+    const ledger = await import('../../../src/main/features/personal_bot_routine_runs');
+    const dispatcher = await import('../../../src/main/features/personal_bot_routine_dispatch');
+    const auto = await import('../../../src/main/features/auto_tasks');
+    const dispatches: Array<import('../../../src/main/features/personal_bot_routine_runs').RoutineRunV2> = [];
+    vi.spyOn(dispatcher, 'dispatchPersonalBotRoutineRun').mockImplementation(async (uid, id, key) => {
+      const row = await ledger.readRoutineRunV2(uid, id, key);
+      if (!row) throw new Error('missing real reservation');
+      dispatches.push(row);
+      return { ok: false, runKey: key, error: 'synthetic effect refused; no admission proof' };
+    });
+    try {
+      const created = await createTask(TEST_UID, {
+        id: 'at_ab000009',
+        content: 'personal bot weekly routine',
+        recipient: { kind: 'agent', id: 'a3-owner', name: 'A3 owner' },
+        schedule: { type: 'one_time' as const, at },
+        personal_bot: { agentId: 'a3-owner', timezone: tz, background_confirmed: true },
+      } as any);
+      expect(created.ok).toBe(true);
+      expect(created.ok && created.task.enabled).toBe(false);
+      expect((await setTaskEnabled(TEST_UID, 'at_ab000009', true)).ok).toBe(true);
+      auto.startScheduler();
+      await auto.rescheduleAllForActiveUser();
+
+      vi.setSystemTime(new Date(at));
+      await _onTimerFireForTest(TEST_UID, 'at_ab000009');
+      expect(dispatches).toHaveLength(1);
+      expect(dispatches[0]).toMatchObject({
+        schemaVersion: 2,
+        source: 'normal_schedule',
+        phase: 'reserved',
+        trigger: { kind: 'time', plannedAtUtc: at },
+      });
+
+      // Occupying the same trigger point out-of-band must stop any second reservation
+      // and a repeat timer fire must never dispatch again.
+      const rerun = await ledger.reserveRoutineRun(TEST_UID, {
+        routineId: 'at_ab000009', plannedAtUtc: at, source: 'normal_schedule',
+      });
+      expect(rerun).toMatchObject({ ok: false, reason: 'already_reserved' });
+      await _onTimerFireForTest(TEST_UID, 'at_ab000009');
+      expect(dispatches).toHaveLength(1);
+      const runs = await ledger.listRoutineRuns(TEST_UID, 'at_ab000009');
+      expect(runs).toHaveLength(1);
+      expect(runs[0]).toMatchObject({ status: 'reserved', plannedAtUtc: at });
+    } finally {
+      stopScheduler();
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    }
+  });
+
+  it('parks a routine dispatch it cannot prove, and never re-dispatches it', async () => {
+    const task = await enabledRoutine();
+    const { generation, configFingerprint } = task.personal_bot!.control!;
+    const ledger = await import('../../../src/main/features/personal_bot_routine_runs');
+    const trigger = { kind: 'time' as const, plannedAtUtc: at };
+    const runKey = ledger.routineTriggerKey(trigger);
+    vi.setSystemTime(new Date(at));
+    const reserved = await ledger.reserveRoutineRunV2(TEST_UID, {
+      schemaVersion: 2, routineId: task.id, trigger, runKey, generation, configFingerprint,
+      source: 'normal_schedule', phase: 'reserved', recordedAt: at,
+    });
+    if (!reserved.ok) throw new Error(reserved.reason);
+    // The process lost the conversation creation acknowledgement before it
+    // could bind a receipt. Recovery must only inspect the original identity.
+    await ledger.transitionRoutineRunV2(TEST_UID, task.id, runKey, reserved.run.revision, { phase: 'creating_conversation' });
+    expect(await reconcilePersonalBotRoutineRuns(TEST_UID))
+      .toMatchObject({ checked: 1, awaiting: 1, resolved: 0, completed: 0 });
+    const parked = await ledger.readRoutineRunV2(TEST_UID, task.id, runKey);
+    expect(parked).toMatchObject({
+      phase: 'awaiting_reconciliation', intendedConversationId: reserved.run.intendedConversationId,
+      submitRequestId: reserved.run.submitRequestId, reason: 'exact_receipt_unavailable',
+    });
+    const auto = await import('../../../src/main/features/auto_tasks');
+    auto.startScheduler();
+    await auto.rescheduleAllForActiveUser();
+    expect((await getTask(TEST_UID, task.id))?.personal_bot?.control?.handledThroughUtc).toBe(at);
+    expect(await ledger.readRoutineRunV2(TEST_UID, task.id, runKey)).toEqual(parked);
+    expect(autoRuntime.createConversation).not.toHaveBeenCalled();
+    expect(autoRuntime.send).not.toHaveBeenCalled();
+  });
+
+  it('replays one missed trigger point and refuses the second attempt', async () => {
+    vi.useFakeTimers();
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    const missed = new Date(2026, 4, 18, 10, 0).toISOString();
+    vi.setSystemTime(new Date(2026, 4, 18, 9, 0));
+    (await import('../../../src/main/features/users')).activateUser(TEST_UID);
+    const ledger = await import('../../../src/main/features/personal_bot_routine_runs');
+    const dispatcher = await import('../../../src/main/features/personal_bot_routine_dispatch');
+    const dispatches: Array<import('../../../src/main/features/personal_bot_routine_runs').RoutineRunV2> = [];
+    vi.spyOn(dispatcher, 'dispatchPersonalBotRoutineRun').mockImplementation(async (uid, id, key) => {
+      const row = await ledger.readRoutineRunV2(uid, id, key);
+      if (!row) throw new Error('missing real reservation');
+      dispatches.push(row);
+      return { ok: true, runKey: key, cid: row.intendedConversationId };
+    });
+    try {
+      const created = await createTask(TEST_UID, {
+        id: 'at_ab000011',
+        content: 'personal bot weekly routine',
+        recipient: { kind: 'agent', id: 'a3-owner', name: 'A3 owner' },
+        schedule: { type: 'weekly' as const, weekday: 1, hour: 10, minute: 0 },
+        personal_bot: { agentId: 'a3-owner', timezone: tz, missed_run_policy: 'run_once' },
+      } as any);
+      expect(created.ok).toBe(true);
+      expect((await setTaskEnabled(TEST_UID, 'at_ab000011', true)).ok).toBe(true);
+
+      vi.setSystemTime(new Date(2026, 4, 18, 11, 0));
+      const first = await replayMissedRoutineRun(TEST_UID, 'at_ab000011', missed);
+      expect(first.ok).toBe(true);
+      expect(dispatches).toHaveLength(1);
+      expect(dispatches[0]).toMatchObject({
+        schemaVersion: 2,
+        source: 'manual_replay',
+        phase: 'reserved',
+        trigger: { kind: 'time', plannedAtUtc: missed },
+      });
+
+      const key = ledger.routineTriggerKey({ kind: 'time', plannedAtUtc: missed });
+      expect(await ledger.readRoutineRunV2(TEST_UID, 'at_ab000011', key))
+        .toMatchObject({ schemaVersion: 2, phase: 'reserved', source: 'manual_replay' });
+
+      const second = await replayMissedRoutineRun(TEST_UID, 'at_ab000011', missed);
+      expect(second).toMatchObject({ ok: false, error: 'already_dispatched' });
+      expect(dispatches).toHaveLength(1);
+    } finally {
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    }
+  });
+
+  it('refuses a replay when the routine policy is skip or the routine is paused', async () => {
+    const skip = await enabledRoutine('skip');
+    const paused = await enabledRoutine();
+    expect(await setTaskEnabled(TEST_UID, paused.id, false)).toMatchObject({ ok: true, task: { enabled: false } });
+    vi.setSystemTime(new Date(2026, 4, 18, 11));
+    expect(await replayMissedRoutineRun(TEST_UID, skip.id, at))
+      .toMatchObject({ ok: false, error: 'missed_policy_skip' });
+    expect(await replayMissedRoutineRun(TEST_UID, paused.id, at))
+      .toMatchObject({ ok: false, error: 'disabled' });
+    expect(autoRuntime.send).not.toHaveBeenCalled();
+    expect((await (await import('../../../src/main/features/personal_bot_routine_runs')).readRoutineLedger(TEST_UID)).runs)
+      .toEqual([]);
+  });
+});
+
+
+describe('A3 routine control and missed policy',()=>{
+ const monday=()=>new Date(2026,10,23,8,0),thursday=()=>new Date(2026,10,26,10,0);
+ let dispatches:Array<import('../../../src/main/features/personal_bot_routine_runs').RoutineRunV2>;
+ beforeEach(async()=>{
+  vi.useFakeTimers();vi.setSystemTime(monday());(await import('../../../src/main/features/users')).activateUser(TEST_UID);dispatches=[];
+  const dispatcher=await import('../../../src/main/features/personal_bot_routine_dispatch');
+  vi.spyOn(dispatcher,'dispatchPersonalBotRoutineRun').mockImplementation(async(uid,id,key)=>{
+   const row=await (await import('../../../src/main/features/personal_bot_routine_runs')).readRoutineRunV2(uid,id,key);if(!row)throw new Error('missing real reservation');dispatches.push(row);
+   return {ok:false,runKey:key,error:'synthetic effect refused; no admission proof'};
+  });
+ });
+ afterEach(()=>{vi.restoreAllMocks();});
+ async function make(policy:'skip'|'run_once'|'ask'='skip',schedule:Schedule={type:'daily',hour:9,minute:0}){
+  const r=await createTask(TEST_UID,{enabled:true,content:'A3 actual control',recipient:{kind:'agent',id:'a3-owner',name:'A3 owner'},schedule,personal_bot:{agentId:'a3-owner',timezone:Intl.DateTimeFormat().resolvedOptions().timeZone,missed_run_policy:policy,background_confirmed:true}});if(!r.ok)throw new Error(r.error);return r.task;
+ }
+ const wake=async()=>{const a=await import('../../../src/main/features/auto_tasks');a.startScheduler();await a.rescheduleAllForActiveUser();};
+ const rows=async(id:string)=>(await (await import('../../../src/main/features/personal_bot_routine_runs')).readRoutineLedger(TEST_UID)).runs.filter(r=>r.routineId===id);
+ it('creates paused unforgeable control, preserves metadata and advances only execution generations',async()=>{
+  const t=await make();expect(t.enabled).toBe(false);expect(t.personal_bot!.control?.generation).toBe(1);
+  let r=await setTaskEnabled(TEST_UID,t.id,true);expect(r.ok).toBe(true);if(!r.ok)return;expect(r.task.personal_bot!.control?.generation).toBe(2);
+  const same=await setTaskEnabled(TEST_UID,t.id,true);expect(same.ok&&same.task.personal_bot!.control).toEqual(r.task.personal_bot!.control);
+  const metadata=await updateTask(TEST_UID,t.id,{title:'metadata'});expect(metadata.ok&&metadata.task.personal_bot!.control).toEqual(r.task.personal_bot!.control);
+  const edit=await updateTask(TEST_UID,t.id,{content:'changed execution'});expect(edit.ok&&edit.task.personal_bot!.control?.generation).toBe(3);
+  await setTaskEnabled(TEST_UID,t.id,false);r=await setTaskEnabled(TEST_UID,t.id,true);expect(r.ok&&r.task.personal_bot!.control?.generation).toBe(4);
+  const removed=await updateTask(TEST_UID,t.id,{personal_bot:null});expect(removed.ok&&removed.task.enabled).toBe(false);expect(removed.ok&&removed.task.personal_bot).toBeUndefined();
+ });
+ it('adopts legacy only by explicit enable and rejects unknown grants without discarding them',async()=>{
+  const t=await make(),file=autoTaskConfigFile(TEST_UID,t.id),legacy={...t,enabled:true,personal_bot:{...t.personal_bot}};delete legacy.personal_bot.control;fs.writeFileSync(file,JSON.stringify(legacy));const before=fs.readFileSync(file);
+  await wake();expect(fs.readFileSync(file).equals(before)).toBe(true);expect(dispatches).toEqual([]);
+  const adopted=await setTaskEnabled(TEST_UID,t.id,true);expect(adopted.ok&&adopted.task.personal_bot!.control?.generation).toBe(1);
+  const current=(await getTask(TEST_UID,t.id))!;current.personal_bot!.grant_refs=['unknown-grant'];fs.writeFileSync(file,JSON.stringify(current));const grantBytes=fs.readFileSync(file);
+  expect(await setTaskEnabled(TEST_UID,t.id,true)).toMatchObject({ok:false,error:'routine_grants_unsupported'});expect(await updateTask(TEST_UID,t.id,{content:'new execution'})).toMatchObject({ok:false,error:'routine_grants_unsupported'});expect(fs.readFileSync(file).equals(grantBytes)).toBe(true);
+ });
+ it.each(['skip','run_once','ask'] as const)('classifies latest missed %s once with durable cursor and compact older range',async policy=>{
+  const t=await make(policy);await setTaskEnabled(TEST_UID,t.id,true);await wake();vi.setSystemTime(thursday());await (await import('../../../src/main/features/auto_tasks')).rescheduleAllForActiveUser();
+  const at=new Date(2026,10,26,9,0).toISOString(),list=await rows(t.id);expect(list).toHaveLength(1);expect(list[0]).toMatchObject({schemaVersion:2,trigger:{kind:'time',plannedAtUtc:at},source:'resume_catchup',phase:policy==='ask'?'waiting_decision':policy==='skip'?'skipped':'reserved'});
+  expect(dispatches.map(r=>r.trigger)).toEqual(policy==='run_once'?[{kind:'time',plannedAtUtc:at}]:[]);
+  const task=(await getTask(TEST_UID,t.id))!;expect(task.personal_bot!.control?.handledThroughUtc).toBe(at);expect(task.personal_bot!.control?.olderSkippedRange).toMatchObject({beforeUtc:at});expect(task.last_run_at).toBeUndefined();
+  await (await import('../../../src/main/features/auto_tasks')).rescheduleAllForActiveUser();expect(await rows(t.id)).toHaveLength(1);expect(dispatches).toHaveLength(policy==='run_once'?1:0);
+ });
+ it('retains one-time ask enabled but disarmed and confirms same waiting key equal to cursor once',async()=>{
+  const at=new Date(2026,10,23,9).toISOString(),t=await make('ask',{type:'one_time',at});await setTaskEnabled(TEST_UID,t.id,true);await wake();vi.setSystemTime(new Date(2026,10,23,10));await (await import('../../../src/main/features/auto_tasks')).rescheduleAllForActiveUser();
+  const row=(await rows(t.id))[0];expect(row,JSON.stringify({task:await getTask(TEST_UID,t.id),rows:await rows(t.id)})).toMatchObject({phase:'waiting_decision'});expect((await getTask(TEST_UID,t.id))!.enabled).toBe(true);await vi.advanceTimersByTimeAsync(86400000);expect(dispatches).toEqual([]);expect(await rows(t.id)).toHaveLength(1);
+  const results=await Promise.all([replayMissedRoutineRun(TEST_UID,t.id,at),replayMissedRoutineRun(TEST_UID,t.id,at)]);expect(dispatches).toHaveLength(1);expect(results.some(r=>!r.ok&&r.error==='already_dispatched')).toBe(true);expect((await rows(t.id))[0]).toMatchObject({runKey:'["time","'+at+'"]',decisionConfirmation:{kind:'ask_once'}});
+ });
+ it('uses caller trial identity without time cursor consumption and rejects arbitrary replay',async()=>{
+  const t=await make('run_once'),a=await import('../../../src/main/features/auto_tasks');
+  expect(await a.runTaskNow(TEST_UID,t.id)).toMatchObject({ok:false,error:'trial_request_id_required'});
+  await a.runTaskNow(TEST_UID,t.id,{requestId:'trial-stable'});await a.runTaskNow(TEST_UID,t.id,{requestId:'trial-stable'});expect(dispatches).toHaveLength(1);expect((await rows(t.id))[0]).toMatchObject({trigger:{kind:'trial',requestId:'trial-stable'}});expect((await getTask(TEST_UID,t.id))!.personal_bot!.control?.handledThroughUtc).toBeUndefined();
+  await setTaskEnabled(TEST_UID,t.id,true);expect(await replayMissedRoutineRun(TEST_UID,t.id,new Date(2026,10,24,9).toISOString())).toMatchObject({ok:false,error:'invalid_replay_point'});
+ });
+ it('uses exact captured normal timer boundary, no last_run/one-time consumption from ok/cid only',async()=>{
+  const at=new Date(2026,10,23,9).toISOString(),t=await make('run_once',{type:'one_time',at});await setTaskEnabled(TEST_UID,t.id,true);await wake();vi.setSystemTime(new Date(at));await _onTimerFireForTest(TEST_UID,t.id);
+  expect(dispatches).toHaveLength(1);expect(dispatches[0]).toMatchObject({source:'normal_schedule',trigger:{kind:'time',plannedAtUtc:at}});const current=(await getTask(TEST_UID,t.id))!;expect(current.last_run_at).toBeUndefined();expect(current.enabled).toBe(true);
+ });
+ it('coalesces start/resume work, detaches listener at stop and fences account callbacks',async()=>{
+  const t=await make('run_once');await setTaskEnabled(TEST_UID,t.id,true);const a=await import('../../../src/main/features/auto_tasks');a.startScheduler();a.startScheduler();await a.rescheduleAllForActiveUser();expect(a3Power.listeners.size).toBe(1);
+  vi.setSystemTime(thursday());await Promise.all([a.rescheduleAllForActiveUser(),a.rescheduleAllForActiveUser()]);expect(dispatches).toHaveLength(1);
+  a.stopScheduler();expect(a3Power.listeners.size).toBe(0);await vi.advanceTimersByTimeAsync(86400000);await a.rescheduleAllForActiveUser();expect(dispatches).toHaveLength(1);
+ });
+ it('preserves ledger-before-cursor uncertainty and never dispatches after a lost reserve acknowledgement',async()=>{
+  const t=await make('run_once');await setTaskEnabled(TEST_UID,t.id,true);await wake();vi.setSystemTime(thursday());
+  const l=await import('../../../src/main/features/personal_bot_routine_runs'),reserve=l.reserveRoutineRunV2;let hit=false;
+  const spy=vi.spyOn(l,'reserveRoutineRunV2').mockImplementation(async(...args)=>{const result=await reserve(...args);if(result.ok&&!hit){hit=true;throw new Error('after durable reservation, before cursor');}return result;});
+  await expect((await import('../../../src/main/features/auto_tasks')).rescheduleAllForActiveUser()).rejects.toThrow('after durable');spy.mockRestore();
+  expect(hit).toBe(true);expect(await rows(t.id)).toHaveLength(1);expect((await getTask(TEST_UID,t.id))?.personal_bot?.control?.handledThroughUtc).toBeUndefined();expect(dispatches).toEqual([]);
+  await (await import('../../../src/main/features/auto_tasks')).rescheduleAllForActiveUser();expect((await getTask(TEST_UID,t.id))?.personal_bot?.control?.handledThroughUtc).toBe(new Date(2026,10,26,9).toISOString());expect(dispatches).toEqual([]);expect(await rows(t.id)).toHaveLength(1);
+ });
+ it('refuses a late cursor and dispatch when generation edits after actual ledger persistence',async()=>{
+  const t=await make('run_once');await setTaskEnabled(TEST_UID,t.id,true);await wake();vi.setSystemTime(thursday());
+  const l=await import('../../../src/main/features/personal_bot_routine_runs'),reserve=l.reserveRoutineRunV2;let hit=false;
+  vi.spyOn(l,'reserveRoutineRunV2').mockImplementation(async(...args)=>{const result=await reserve(...args);if(result.ok&&!hit){hit=true;expect((await updateTask(TEST_UID,t.id,{content:'new generation'})).ok).toBe(true);}return result;});
+  await (await import('../../../src/main/features/auto_tasks')).rescheduleAllForActiveUser();expect(hit).toBe(true);const task=(await getTask(TEST_UID,t.id))!;expect(task.personal_bot?.control?.generation).toBe(3);expect(task.personal_bot?.control?.handledThroughUtc).toBeUndefined();expect(dispatches).toEqual([]);
+ });
+ it('rejects wrong device, timezone and inaccessible scope without mutating original control',async()=>{
+  const t=await make('ask');await setTaskEnabled(TEST_UID,t.id,true);await wake();vi.setSystemTime(thursday());await (await import('../../../src/main/features/auto_tasks')).rescheduleAllForActiveUser();
+  const file=autoTaskConfigFile(TEST_UID,t.id),bytes=fs.readFileSync(file),saved=JSON.parse(bytes.toString());
+  for(const patch of [{device_id:'other-machine'},{personal_bot:{...saved.personal_bot,timezone:'Pacific/Honolulu'}}]){
+   fs.writeFileSync(file,JSON.stringify({...saved,...patch}));const before=fs.readFileSync(file);expect((await runTaskNow(TEST_UID,t.id,{requestId:'blocked-trial'})).ok).toBe(false);expect((await replayMissedRoutineRun(TEST_UID,t.id,new Date(2026,10,26,9).toISOString())).ok).toBe(false);expect(fs.readFileSync(file).equals(before)).toBe(true);
+  }fs.writeFileSync(file,bytes);
+  expect((await updateTask(TEST_UID,t.id,{personal_bot:{...saved.personal_bot,space_id:'missing-space'}})).ok).toBe(false);expect(fs.readFileSync(file).equals(bytes)).toBe(true);expect(dispatches).toEqual([]);
+ });
+ it('does not autoplay legacy metadata, accept injected control or revive stale ask after edit/disable',async()=>{
+  const t=await make('ask'),file=autoTaskConfigFile(TEST_UID,t.id),legacy={...t,enabled:true,personal_bot:{...t.personal_bot}};delete legacy.personal_bot.control;fs.writeFileSync(file,JSON.stringify(legacy));
+  const metadata=await updateTask(TEST_UID,t.id,{title:'legacy metadata'});expect(metadata.ok&&metadata.task.personal_bot?.control).toBeUndefined();
+  await setTaskEnabled(TEST_UID,t.id,true);await wake();vi.setSystemTime(thursday());await (await import('../../../src/main/features/auto_tasks')).rescheduleAllForActiveUser();const waiting=(await rows(t.id))[0];
+  await setTaskEnabled(TEST_UID,t.id,false);expect((await replayMissedRoutineRun(TEST_UID,t.id,new Date(2026,10,26,9).toISOString())).ok).toBe(false);
+  await setTaskEnabled(TEST_UID,t.id,true);expect((await replayMissedRoutineRun(TEST_UID,t.id,new Date(2026,10,26,9).toISOString())).ok).toBe(false);expect((await rows(t.id))[0]).toEqual(waiting);expect(dispatches).toEqual([]);
+  const created=await createTask(TEST_UID,{content:'draft injection',recipient:{kind:'agent',id:'a3-owner',name:'Owner'},schedule:{type:'daily',hour:9,minute:0},personal_bot:{agentId:'a3-owner',timezone:Intl.DateTimeFormat().resolvedOptions().timeZone,control:{generation:999,configFingerprint:'f'.repeat(64)}} as unknown as import('../../../src/main/features/auto_tasks').TaskDraft});expect(created.ok&&created.task.personal_bot?.control?.generation).toBe(1);
+ });
+ it('keeps ordinary schedule execution on its original route',async()=>{
+  const ordinary=await createTask(TEST_UID,{content:'ordinary',schedule:{type:'one_time',at:new Date(2026,10,23,9).toISOString()}});
+  if(!ordinary.ok)throw new Error(ordinary.error);expect(ordinary.task.enabled).toBe(true);vi.setSystemTime(new Date(2026,10,23,9));await _onTimerFireForTest(TEST_UID,ordinary.task.id);expect(autoRuntime.createConversation).toHaveBeenCalledTimes(1);expect(autoRuntime.send).toHaveBeenCalledTimes(1);expect((await getTask(TEST_UID,ordinary.task.id))?.enabled).toBe(false);expect(dispatches).toEqual([]);
+ });
+
+ it('rejects old captured callbacks after stop/account change and preserves trial/time disjoint keys',async()=>{
+  const t=await make('run_once');await setTaskEnabled(TEST_UID,t.id,true);const timers=vi.spyOn(globalThis,'setTimeout');await wake();
+  const registered=timers.mock.calls.filter(c=>c[1]===3600000).at(-1);expect(registered).toBeTruthy();const callback=registered![0] as ()=>Promise<void>;
+  const a=await import('../../../src/main/features/auto_tasks');a.stopScheduler();await wake();vi.setSystemTime(new Date(2026,10,23,9));
+  await callback();expect(dispatches).toEqual([]);await runTaskNow(TEST_UID,t.id,{requestId:'trial-at-time'});expect(dispatches).toHaveLength(1);expect((await getTask(TEST_UID,t.id))?.personal_bot?.control?.handledThroughUtc).toBeUndefined();
+  await _onTimerFireForTest(TEST_UID,t.id);expect(dispatches.map(r=>r.trigger.kind)).toEqual(['trial','time']);
+  (await import('../../../src/main/features/users')).activateUser('different-synthetic-account');vi.setSystemTime(thursday());await callback();expect(dispatches).toHaveLength(2);
+ });
+ it('classifies the latest missed point rather than an ancient capped timer target',async()=>{
+  const t=await make('ask');await setTaskEnabled(TEST_UID,t.id,true);await wake();vi.setSystemTime(thursday());await _onTimerFireForTest(TEST_UID,t.id);
+  expect(dispatches).toEqual([]);expect(await rows(t.id)).toMatchObject([{source:'resume_catchup',phase:'waiting_decision',trigger:{kind:'time',plannedAtUtc:new Date(2026,10,26,9).toISOString()}}]);
+ });
+ it('fences an execution edit while asynchronous scope lookup is pending',async()=>{
+  const t=await make('run_once');await setTaskEnabled(TEST_UID,t.id,true);await wake();vi.setSystemTime(thursday());
+  const d=await import('../../../src/main/features/personal_bot_routine_dispatch'),validate=d.validatePersonalBotRoutineTask;let entered!:()=>void,release!:()=>void,once=false;
+  const reached=new Promise<void>(r=>entered=r),held=new Promise<void>(r=>release=r);
+  vi.spyOn(d,'validatePersonalBotRoutineTask').mockImplementation(async(...args)=>{const current=await validate(...args);if(!once){once=true;entered();await held;}return current;});
+  const waking=(await import('../../../src/main/features/auto_tasks')).rescheduleAllForActiveUser();await reached;expect((await updateTask(TEST_UID,t.id,{content:'edited during lookup'})).ok).toBe(true);release();await waking;expect(dispatches).toEqual([]);expect((await getTask(TEST_UID,t.id))?.personal_bot?.control?.handledThroughUtc).toBeUndefined();
+ });
+ it('advances generation on host device/timezone rebind and rejects corrupt control without repair',async()=>{
+  const t=await make(),file=autoTaskConfigFile(TEST_UID,t.id);await setTaskEnabled(TEST_UID,t.id,true);const task=(await getTask(TEST_UID,t.id))!;
+  fs.writeFileSync(file,JSON.stringify({...task,device_id:'previous-machine',personal_bot:{...task.personal_bot,timezone:'Pacific/Honolulu'}}));
+  const rebound=await updateTask(TEST_UID,t.id,{run_on_current_device:true,personal_bot:{...task.personal_bot!,timezone:Intl.DateTimeFormat().resolvedOptions().timeZone}});expect(rebound.ok&&rebound.task.personal_bot?.control?.generation).toBe(3);
+  const valid=(await getTask(TEST_UID,t.id))!;fs.writeFileSync(file,JSON.stringify({...valid,personal_bot:{...valid.personal_bot,control:{...valid.personal_bot!.control,generation:'corrupt'}}}));const bytes=fs.readFileSync(file);
+  expect((await setTaskEnabled(TEST_UID,t.id,true)).ok).toBe(false);expect(fs.readFileSync(file).equals(bytes)).toBe(true);
+ });
+
+ it('requires caller trial intent if ordinary task becomes personal between run-now reads',async()=>{
+  const created=await createTask(TEST_UID,{content:'ordinary before conversion',schedule:{type:'daily',hour:9,minute:0}});if(!created.ok)throw new Error(created.error);
+  const storage=await import('../../../src/main/storage'),read=storage.readJson;let changed=false;
+  vi.spyOn(storage,'readJson').mockImplementation(async(...args)=>{
+   const value=await read(...args);
+   if(!changed&&String(args[0])===autoTaskConfigFile(TEST_UID,created.task.id)){
+    changed=true;const converted=await updateTask(TEST_UID,created.task.id,{enabled:true,recipient:{kind:'agent',id:'a3-owner',name:'Owner'},personal_bot:{agentId:'a3-owner',timezone:Intl.DateTimeFormat().resolvedOptions().timeZone}});expect(converted.ok).toBe(true);
+   }return value;
+  });
+  expect(await runTaskNow(TEST_UID,created.task.id)).toMatchObject({ok:false,error:'trial_request_id_required'});expect(changed).toBe(true);expect(dispatches).toEqual([]);expect(await rows(created.task.id)).toEqual([]);
+ });
+
+ it('keeps ordinary timers live while personal receipt reconciliation is pending',async()=>{
+  const t=await make('ask');await setTaskEnabled(TEST_UID,t.id,true);await runTaskNow(TEST_UID,t.id,{requestId:'ordinary-order-trial'});
+  const ordinary=await createTask(TEST_UID,{content:'ordinary during personal lookup',schedule:{type:'one_time',at:new Date(2026,10,23,9).toISOString()}});expect(ordinary.ok).toBe(true);
+  const d=await import('../../../src/main/features/personal_bot_routine_dispatch'),reconcile=d.reconcilePersonalBotRoutineRun;let entered!:()=>void,release!:()=>void,once=false;
+  const reached=new Promise<void>(r=>entered=r),held=new Promise<void>(r=>release=r);
+  vi.spyOn(d,'reconcilePersonalBotRoutineRun').mockImplementation(async(...args)=>{if(!once){once=true;entered();await held;}return reconcile(...args);});
+  let sent!:()=>void;const delivered=new Promise<void>(r=>sent=r);
+  const unsubscribe=subscribeFires(event=>{if(ordinary.ok&&event.task_id===ordinary.task.id&&event.type==='conv_created')sent();});
+  const a=await import('../../../src/main/features/auto_tasks');a.startScheduler();const waking=a.rescheduleAllForActiveUser();await reached;
+  try{await vi.advanceTimersByTimeAsync(3600000);await delivered;expect(autoRuntime.send).toHaveBeenCalledTimes(1);}finally{unsubscribe();release();await waking;}
+ });
+
+ describe('A3 SPEC revision',()=>{
+  it('rejects rollback replay discovery and hides candidate behind durable handled cursor',async()=>{
+   const t=await make('run_once');await setTaskEnabled(TEST_UID,t.id,true);await wake();vi.setSystemTime(thursday());
+   const a=await import('../../../src/main/features/auto_tasks');await a.rescheduleAllForActiveUser();
+   const file=autoTaskConfigFile(TEST_UID,t.id),before=fs.readFileSync(file),existing=await rows(t.id);expect(existing).toHaveLength(1);expect(dispatches).toHaveLength(1);
+   vi.setSystemTime(new Date(2026,10,25,10));const at=new Date(2026,10,25,9).toISOString();
+   const candidate=await a.personalBotReplayCandidate(TEST_UID,t.id),result=await a.replayMissedRoutineRun(TEST_UID,t.id,at);
+   expect({candidate,result,rows:await rows(t.id),attempts:dispatches.length,unchangedConfig:fs.readFileSync(file).equals(before)}).toMatchObject({candidate:null,result:{ok:false,error:'invalid_replay_point'},rows:existing,attempts:1,unchangedConfig:true});
+   expect(await rows(t.id)).toHaveLength(1);
+  });
+  it('rechecks fresh cursor after ledger lock wait without holding the config queue',async()=>{
+   const t=await make('run_once');await setTaskEnabled(TEST_UID,t.id,true);await wake();
+   const a=await import('../../../src/main/features/auto_tasks'),l=await import('../../../src/main/features/personal_bot_routine_runs'),reserve=l.reserveRoutineRunV2;
+   let persisted!:()=>void,releaseCursor!:()=>void,manualReached!:()=>void;
+   const durable=new Promise<void>(r=>persisted=r),cursorHeld=new Promise<void>(r=>releaseCursor=r),manual=new Promise<void>(r=>manualReached=r);
+   vi.spyOn(l,'reserveRoutineRunV2').mockImplementation(async(...args)=>{
+    if(args[1].source==='manual_replay')manualReached();
+    const result=await reserve(...args);if(result.ok&&args[1].source==='resume_catchup'){persisted();await cursorHeld;}return result;
+   });
+   vi.setSystemTime(thursday());const waking=a.rescheduleAllForActiveUser();await durable;
+   const locks=await import('../../../src/main/util/locks'),file=(await import('../../../src/main/paths')).userPersonalBotRoutineRunsFile(TEST_UID);
+   let lockEntered!:()=>void,releaseLedger!:()=>void;const entered=new Promise<void>(r=>lockEntered=r),held=new Promise<void>(r=>releaseLedger=r);
+   const lock=locks.fileEditLock(file).runExclusive(async()=>{lockEntered();await held;});await entered;
+   vi.setSystemTime(new Date(2026,10,25,10));const replay=a.replayMissedRoutineRun(TEST_UID,t.id,new Date(2026,10,25,9).toISOString());
+   try{await manual;releaseCursor();await waking;expect((await getTask(TEST_UID,t.id))?.personal_bot?.control?.handledThroughUtc).toBe(new Date(2026,10,26,9).toISOString());}
+   finally{releaseCursor();releaseLedger();await lock;}
+   expect(await replay).toMatchObject({ok:false,error:'invalid_replay_point'});expect(await rows(t.id)).toHaveLength(1);expect(dispatches).toHaveLength(1);
+  });
+  const corruptControls:Array<[string,(control:NonNullable<AutoTask['personal_bot']>['control'])=>unknown]>=[
+   ['null',()=>null],['false',()=>false],['zero',()=>0],['empty',()=>''],['array',()=>[]],
+   ['fingerprint array',c=>({...c,configFingerprint:['a'.repeat(64)]})],['fingerprint number',c=>({...c,configFingerprint:123})],
+   ['generation string',c=>({...c,generation:'1'})],['range null',c=>({...c,olderSkippedRange:null})],
+   ['range false',c=>({...c,olderSkippedRange:false})],['range zero',c=>({...c,olderSkippedRange:0})],['range empty',c=>({...c,olderSkippedRange:''})],
+   ['range array',c=>({...c,olderSkippedRange:[]})],['range missing bound',c=>({...c,olderSkippedRange:{afterUtc:'2026-11-20T00:00:00.000Z'}})],
+   ['noncanonical UTC',c=>({...c,handledThroughUtc:'2026-11-20T00:00:00Z'})],
+  ];
+  it.each(corruptControls)('refuses present corrupt control %s without repair or byte changes',async(_name,corrupt)=>{
+   const t=await make(),file=autoTaskConfigFile(TEST_UID,t.id);fs.writeFileSync(file,JSON.stringify({...t,personal_bot:{...t.personal_bot,control:corrupt(t.personal_bot!.control)}}));const bytes=fs.readFileSync(file);
+   const enable=await setTaskEnabled(TEST_UID,t.id,true),afterEnable=fs.readFileSync(file),edit=await updateTask(TEST_UID,t.id,{title:'metadata must not repair'});
+   expect({enable:enable.ok,edit:edit.ok,enableBytes:afterEnable.equals(bytes),editBytes:fs.readFileSync(file).equals(bytes),attempts:dispatches.length}).toEqual({enable:false,edit:false,enableBytes:true,editBytes:true,attempts:0});
+  });
+  it('still adopts truly absent legacy control only on explicit enable',async()=>{
+   const t=await make(),file=autoTaskConfigFile(TEST_UID,t.id),legacy={...t,personal_bot:{...t.personal_bot}};delete legacy.personal_bot.control;fs.writeFileSync(file,JSON.stringify(legacy));
+   const metadata=await updateTask(TEST_UID,t.id,{title:'legacy remains absent'});expect(metadata.ok&&metadata.task.personal_bot?.control).toBeUndefined();
+   const enabled=await setTaskEnabled(TEST_UID,t.id,true);expect(enabled.ok&&enabled.task.personal_bot?.control?.generation).toBe(1);expect(dispatches).toEqual([]);
+  });
+ });
+
+ describe('A3 pending refresh revision',()=>{
+  const otherUid='auto-pending-other';
+  const releases:Array<()=>void>=[],pending:Array<Promise<unknown>>=[];
+  function gate(){let enter!:()=>void,release!:()=>void;const entered=new Promise<void>(r=>enter=r),held=new Promise<void>(r=>release=r);releases.push(release);return {enter,release,entered,held};}
+  async function observed(promise:Promise<unknown>):Promise<boolean>{const controller=new AbortController();try{return await Promise.race([promise.then(()=>true),ioDeadline(1000,false,{signal:controller.signal})]);}finally{controller.abort();}}
+  function track(promise:Promise<void>){const state={done:false,promise:promise.then(()=>{state.done=true;})};pending.push(state.promise);return state;}
+  async function archived(uid:string,hour:number){
+   const a=await import('../../../src/main/features/auto_tasks'),recycle=await import('../../../src/main/features/recycle_bin');
+   const made=await a.createTask(uid,{content:'actual restored ordinary '+hour,schedule:{type:'one_time',at:new Date(2026,10,23,hour).toISOString()}});if(!made.ok)throw new Error(made.error);
+   const batch=await recycle.createAppRecycleBatchForAutoTask(uid,made.task.id);if(!batch)throw new Error('actual archive missing');expect((await a.deleteTask(uid,made.task.id)).ok).toBe(true);expect(await a.getTask(uid,made.task.id)).toBeNull();
+   return {task:made.task,restore:async()=>{const result=await recycle.restoreRecycleBatch(uid,batch.id);expect(result.failed_paths).toEqual([]);expect(result.restored_paths).toContain('cloud/auto_tasks/'+made.task.id+'/config.json');}};
+  }
+  async function personal(uid=TEST_UID){
+   const a=await import('../../../src/main/features/auto_tasks');
+   const made=await a.createTask(uid,{content:'paused personal read boundary',recipient:{kind:'agent',id:'a3-owner',name:'A3 owner'},schedule:{type:'daily',hour:11,minute:0},personal_bot:{agentId:'a3-owner',timezone:Intl.DateTimeFormat().resolvedOptions().timeZone}});if(!made.ok)throw new Error(made.error);
+   await a.runTaskNow(uid,made.task.id,{requestId:'pending-refresh-proof'});return made.task;
+  }
+  afterEach(async()=>{const a=await import('../../../src/main/features/auto_tasks');a.stopScheduler();for(const release of releases.splice(0))release();await Promise.allSettled(pending.splice(0));fs.rmSync(userRoot(otherUid),{recursive:true,force:true});vi.restoreAllMocks();});
+  it('refreshes a real restored enabled ordinary task before its caller resolves',async()=>{
+   const a=await import('../../../src/main/features/auto_tasks');await personal();const ordinary=await archived(TEST_UID,9),first=gate(),trailing=gate();
+   const d=await import('../../../src/main/features/personal_bot_routine_dispatch'),reconcile=d.reconcilePersonalBotRoutineRun;let passes=0;
+   vi.spyOn(d,'reconcilePersonalBotRoutineRun').mockImplementation(async(...args)=>{const g=[first,trailing][passes++];if(g){g.enter();await g.held;}return reconcile(...args);});
+   a.startScheduler();expect(await observed(first.entered)).toBe(true);await ordinary.restore();const refresh=track(a.rescheduleAllForActiveUser());first.release();
+   expect(await observed(trailing.entered)).toBe(true);expect(refresh.done).toBe(false);
+   let done!:()=>void;const fired=new Promise<void>(r=>done=r),unsubscribe=a.subscribeFires(e=>{if(e.task_id===ordinary.task.id&&e.type==='conv_created')done();});
+   try{await vi.advanceTimersByTimeAsync(3600000);expect(await observed(fired)).toBe(true);await ioDeadline(0);expect(refresh.done).toBe(false);}finally{unsubscribe();trailing.release();}
+   expect(await observed(refresh.promise)).toBe(true);
+   expect(autoRuntime.send).toHaveBeenCalledTimes(1);expect(autoRuntime.send.mock.calls[0][0].userId).toBe(TEST_UID);expect((await a.getTask(TEST_UID,ordinary.task.id))?.enabled).toBe(false);
+  });
+  it('retains a second materialization request during its trailing pass and awaits both',async()=>{
+   const a=await import('../../../src/main/features/auto_tasks');await personal();const one=await archived(TEST_UID,9),two=await archived(TEST_UID,10),gates=[gate(),gate(),gate()];
+   const d=await import('../../../src/main/features/personal_bot_routine_dispatch'),reconcile=d.reconcilePersonalBotRoutineRun;let passes=0,active=0,max=0;
+   vi.spyOn(d,'reconcilePersonalBotRoutineRun').mockImplementation(async(...args)=>{active++;max=Math.max(max,active);const g=gates[passes++];try{if(g){g.enter();await g.held;}return await reconcile(...args);}finally{active--;}});
+   a.startScheduler();expect(await observed(gates[0].entered)).toBe(true);await one.restore();const first=track(a.rescheduleAllForActiveUser());gates[0].release();expect(await observed(gates[1].entered)).toBe(true);
+   await two.restore();const second=track(a.rescheduleAllForActiveUser());expect(first.done||second.done).toBe(false);gates[1].release();expect(await observed(gates[2].entered)).toBe(true);expect(first.done||second.done).toBe(false);
+   gates[2].release();expect(await observed(Promise.all([first.promise,second.promise]))).toBe(true);expect(passes).toBe(3);expect(max).toBe(1);
+   const ids=new Set<string>();let done!:()=>void;const fired=new Promise<void>(r=>done=r),unsubscribe=a.subscribeFires(e=>{if(e.type==='conv_created'&&[one.task.id,two.task.id].includes(e.task_id)){ids.add(e.task_id);if(ids.size===2)done();}});
+   try{await vi.advanceTimersByTimeAsync(7200000);expect(await observed(fired)).toBe(true);await ioDeadline(0);}finally{unsubscribe();}expect(autoRuntime.send).toHaveBeenCalledTimes(2);
+   for(const restored of [one,two])expect((await a.getTask(TEST_UID,restored.task.id))?.enabled).toBe(false);
+  });
+  it('does not let an old account owner clear the new owner and cancels stopped trailing work',async()=>{
+   const a=await import('../../../src/main/features/auto_tasks'),users=await import('../../../src/main/features/users');await personal();
+   users.activateUser(otherUid);await personal(otherUid);const ordinary=await archived(otherUid,9);users.activateUser(TEST_UID);
+   const old=gate(),fresh=gate(),trailing=gate(),d=await import('../../../src/main/features/personal_bot_routine_dispatch'),reconcile=d.reconcilePersonalBotRoutineRun;let oldReads=0,newReads=0,active=0,max=0;
+   vi.spyOn(d,'reconcilePersonalBotRoutineRun').mockImplementation(async(...args)=>{if(args[0]===TEST_UID){oldReads++;old.enter();await old.held;return reconcile(...args);}active++;max=Math.max(max,active);const g=[fresh,trailing][newReads++];try{if(g){g.enter();await g.held;}return await reconcile(...args);}finally{active--;}});
+   a.startScheduler();expect(await observed(old.entered)).toBe(true);const oldWait=track(a.rescheduleAllForActiveUser());users.activateUser(otherUid);const freshWait=track(a.rescheduleAllForActiveUser());expect(await observed(fresh.entered)).toBe(true);
+   old.release();expect(await observed(oldWait.promise)).toBe(true);expect(freshWait.done).toBe(false);await ordinary.restore();const again=track(a.rescheduleAllForActiveUser());fresh.release();expect(await observed(trailing.entered)).toBe(true);expect(freshWait.done||again.done).toBe(false);
+   const stopWait=track(a.rescheduleAllForActiveUser());a.stopScheduler();trailing.release();expect(await observed(Promise.all([freshWait.promise,again.promise,stopWait.promise]))).toBe(true);await vi.advanceTimersByTimeAsync(3600000);await ioDeadline(0);
+   expect(oldReads).toBe(1);expect(newReads).toBe(2);expect(max).toBe(1);expect(autoRuntime.send).not.toHaveBeenCalled();
+  });
+ });
+
+});
+
+
+describe('A3 listener lifecycle revision',()=>{
+ const otherUid='auto-listener-other';
+ let currentAuto:typeof import('../../../src/main/features/auto_tasks')|undefined;
+ const releases:Array<()=>void>=[];
+ function defaultElectron(){return {powerMonitor:{on:(_event:string,fn:()=>void)=>a3Power.listeners.add(fn),removeListener:(_event:string,fn:()=>void)=>a3Power.listeners.delete(fn)},app:{getVersion:()=> '1.5.0'}};}
+ function delayElectron(){
+  const listeners=new Set<()=>void>();
+  const powerMonitor={on:vi.fn((_event:string,fn:()=>void)=>{listeners.add(fn);}),removeListener:vi.fn((_event:string,fn:()=>void)=>{listeners.delete(fn);})};
+  let enter!:()=>void,release!:()=>void,loaded!:()=>void;const entered=new Promise<void>(r=>enter=r),held=new Promise<void>(r=>release=r),settled=new Promise<void>(r=>loaded=r);
+  releases.push(release);
+  vi.doMock('electron',async()=>{enter();await held;loaded();return {powerMonitor,app:{getVersion:()=> '1.5.0'}};});
+  return {listeners,powerMonitor,entered,release,settled};
+ }
+ beforeEach(async()=>{
+  vi.useFakeTimers();vi.setSystemTime(new Date(2026,10,23,8));
+  vi.doMock('electron',defaultElectron);vi.resetModules();currentAuto=await import('../../../src/main/features/auto_tasks');
+  (await import('../../../src/main/features/users')).activateUser(TEST_UID);
+  fs.rmSync(userRoot(otherUid),{recursive:true,force:true});
+ });
+ afterEach(async()=>{
+  currentAuto?.stopScheduler();for(const release of releases.splice(0))release();
+  await vi.dynamicImportSettled();vi.doMock('electron',defaultElectron);vi.restoreAllMocks();
+  fs.rmSync(userRoot(otherUid),{recursive:true,force:true});currentAuto=undefined;
+ });
+ it('attaches one resume listener after account wake changes while its module import is held',async()=>{
+  const a=currentAuto!,held=delayElectron();a.startScheduler();await held.entered;
+  const users=await import('../../../src/main/features/users');users.activateUser(otherUid);
+  const made=await a.createTask(otherUid,{content:'current account ordinary timer',schedule:{type:'one_time',at:new Date(2026,10,23,9).toISOString()}});if(!made.ok)throw new Error(made.error);
+  await a.rescheduleAllForActiveUser();held.release();await held.settled;await vi.dynamicImportSettled();
+  expect(held.listeners.size).toBe(1);expect(held.powerMonitor.on).toHaveBeenCalledTimes(1);
+  let resolve!:()=>void;const delivered=new Promise<void>(r=>resolve=r);const unsubscribe=a.subscribeFires(e=>{if(e.task_id===made.task.id&&e.type==='conv_created')resolve();});
+  try{
+   vi.setSystemTime(new Date(2026,10,23,9));for(const listener of held.listeners)listener();await a.rescheduleAllForActiveUser();await vi.advanceTimersByTimeAsync(0);await delivered;
+   expect(autoRuntime.send).toHaveBeenCalledTimes(1);expect(autoRuntime.send.mock.calls[0][0].userId).toBe(otherUid);
+  }finally{unsubscribe();}
+  a.stopScheduler();expect(held.listeners.size).toBe(0);expect(held.powerMonitor.removeListener).toHaveBeenCalledTimes(1);
+  expect(held.powerMonitor.removeListener.mock.calls[0][1]).toBe(held.powerMonitor.on.mock.calls[0][1]);
+ });
+ it('does not duplicate the listener when stop and restart share a pending module import',async()=>{
+  const a=currentAuto!,held=delayElectron();a.startScheduler();await held.entered;
+  a.stopScheduler();a.startScheduler();held.release();await held.settled;await vi.dynamicImportSettled();a.startScheduler();
+  expect(held.listeners.size).toBe(1);expect(held.powerMonitor.on).toHaveBeenCalledTimes(1);
+  a.stopScheduler();expect(held.listeners.size).toBe(0);expect(held.powerMonitor.removeListener).toHaveBeenCalledTimes(1);
+  expect(held.powerMonitor.removeListener.mock.calls[0][1]).toBe(held.powerMonitor.on.mock.calls[0][1]);
+ });
+ it('does not attach a stopped pending start and attaches the next start exactly once',async()=>{
+  const a=currentAuto!,held=delayElectron();a.startScheduler();await held.entered;a.stopScheduler();
+  held.release();await held.settled;await vi.dynamicImportSettled();expect(held.listeners.size).toBe(0);expect(held.powerMonitor.on).not.toHaveBeenCalled();
+  a.startScheduler();await vi.dynamicImportSettled();expect(held.listeners.size).toBe(1);expect(held.powerMonitor.on).toHaveBeenCalledTimes(1);
+  a.stopScheduler();expect(held.listeners.size).toBe(0);expect(held.powerMonitor.removeListener).toHaveBeenCalledTimes(1);
+ });
+
 });

@@ -6,6 +6,7 @@
  * `custom-` 实例不参与匹配。不新增实例字段，不让用户选账号，任务里也不存实例 id 或凭据。
  */
 import { isConnectorRuntimeEnabled } from './availability';
+import { isConnectorEnabled } from '../component_enabled';
 import { getInstance } from './manager';
 import { isConnectorUsable, type ConnectorInstance } from './types';
 import type { ConnectorReadiness, ConnectorState } from '../template_types';
@@ -25,6 +26,6 @@ export function connectorReadyForType(uid: string, connectorType: string): Conne
   let instance: ConnectorInstance | null = null;
   try { instance = getInstance(uid, connectorType); } catch { instance = null; }
   let runtimeEnabled = false;
-  try { runtimeEnabled = isConnectorRuntimeEnabled(uid, connectorType); } catch { runtimeEnabled = false; }
+  try { runtimeEnabled = isConnectorRuntimeEnabled(uid, connectorType) && isConnectorEnabled(uid, connectorType); } catch { runtimeEnabled = false; }
   return { connector_type: connectorType, state: connectorStateOf(connectorType, instance, runtimeEnabled) };
 }

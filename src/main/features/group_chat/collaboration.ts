@@ -1,4 +1,6 @@
 import * as path from "node:path";
+import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import * as fsp from "node:fs/promises";
 import { Mutex } from "async-mutex";
 import { conversationLayout } from "../../util/project-layout";
@@ -98,16 +100,42 @@ async function appendCollaborationEvent(
   uid: string,
   cid: string,
   event: Omit<CollaborationEvent, "version" | "id" | "cid" | "created_at">,
+  authorize?: () => Promise<void>,
+  isCurrent?: () => boolean,
 ): Promise<CollaborationEvent> {
+  const original = JSON.parse(JSON.stringify(event)) as typeof event;
   const record: CollaborationEvent = {
     version: 1,
-    id: `wevt-${genId12()}`,
+    id: authorize ? `wevt-${createHash('sha256').update(JSON.stringify([uid,cid,event.type,event.run_id,event.context_id,event.step_id,event.gate_id,event.payload?.attempt])).digest('hex').slice(0,32)}` : `wevt-${genId12()}`,
     cid,
     created_at: nowIso(),
     ...event,
   };
-  await appendJsonlAtomic(collaborationPaths(uid, cid).eventsFile, record);
-  return record;
+  const findExisting = authorize ? (rows: readonly unknown[]): number | undefined => {
+    const matches: number[] = [];
+    rows.forEach((value,index) => {
+      if (!value || typeof value !== 'object') throw new Error('original workflow audit malformed');
+      const row = value as CollaborationEvent;
+      if (row.id === record.id || row.type === event.type && (
+        event.step_id !== undefined && row.step_id === event.step_id || row.run_id === event.run_id && !row.step_id
+        || event.gate_id && row.gate_id === event.gate_id)) {
+        // Current deterministic IDs must reach strict content/duplicate checks
+        // below, even when a corrupted payload claims to be an older attempt.
+        // Only a DIFFERENT ID can qualify as earlier-attempt history.
+        if (row.id !== record.id && event.type === 'step_attempt_finished' && row.step_id === event.step_id
+          && Number.isInteger(row.payload?.attempt) && Number(row.payload.attempt) > 0
+          && Number(row.payload.attempt) < Number(event.payload?.attempt)) return;
+        matches.push(index);
+      }
+    });
+    if (!matches.length) return undefined;
+    const index = matches[0], row = rows[index] as CollaborationEvent;
+    if (matches.length !== 1 || !safeId(row.id) || typeof row.created_at !== 'string' || !row.created_at
+      || !isDeepStrictEqual(row,{version:1,id:row.id,cid,created_at:row.created_at,...original})) throw new Error('original workflow audit identity/content conflict');
+    return index;
+  } : undefined;
+  const appended = await appendJsonlAtomic(collaborationPaths(uid, cid).eventsFile, record, {authorize,findExisting,isCurrent});
+  return appended.record;
 }
 
 export async function readCollaborationEvents(
@@ -443,6 +471,30 @@ async function readActiveWorkflowRunUnlocked(
   return readWorkflowRun(uid, cid, active.run_id);
 }
 
+/**
+ * Receipt checks can already hold the run record lock. A native form holds
+ * the conversation lock while writing that record, so never acquire it here.
+ * Bracket one atomic run read with the active pointer and derive both views
+ * from the same bytes. A switched workflow cannot authorize a receipt.
+ */
+export async function readReceiptWorkflowSnapshot(
+  uid: string,
+  cid: string,
+  runId: string,
+): Promise<{ workflow: WorkflowRun; rawWorkflow: unknown }> {
+  const paths = collaborationPaths(uid, cid);
+  const active = await readJson<unknown>(paths.activeFile, { strict: true });
+  if (!validActiveFile(active) || active.run_id !== runId)
+    throw new Error("original active workflow changed");
+  const rawWorkflow = await readJson<unknown>(paths.runFile(runId), { strict: true });
+  const current = await readJson<unknown>(paths.activeFile, { strict: true });
+  const workflow = normalizeWorkflowRun(rawWorkflow);
+  if (!isDeepStrictEqual(active, current) || !workflow || workflow.cid !== cid
+    || workflow.id !== runId || workflow.context_id !== active.context_id)
+    throw new Error("original active workflow changed");
+  return { workflow, rawWorkflow };
+}
+
 export async function readActiveWorkflowRun(
   uid: string,
   cid: string,
@@ -600,8 +652,9 @@ async function writeRun(
   uid: string,
   cid: string,
   run: WorkflowRun,
+  isCurrent?: () => boolean,
 ): Promise<WorkflowRun> {
-  await writeJson(collaborationPaths(uid, cid).runFile(run.id), run);
+  await writeJson(collaborationPaths(uid, cid).runFile(run.id), run, isCurrent);
   return run;
 }
 
@@ -609,6 +662,7 @@ async function writeContext(
   uid: string,
   cid: string,
   context: SharedTaskContext,
+  isCurrent?: () => boolean,
 ): Promise<SharedTaskContext> {
   const previousRevision =
     Number.isSafeInteger(context.revision) && context.revision >= 0
@@ -619,6 +673,7 @@ async function writeContext(
     await writeJson(
       collaborationPaths(uid, cid).contextFile(context.id),
       context,
+      isCurrent,
     );
     return context;
   } catch (err) {
@@ -1018,6 +1073,8 @@ async function appendWorkflowAttemptFinishedEventIfMissing(
   contextId: string,
   step: WorkflowStep,
   attempt: WorkflowAttempt,
+  authorize?: () => Promise<void>,
+  isCurrent?: () => boolean,
 ): Promise<void> {
   const existing = workflowAttemptEvent(
     await readCollaborationEvents(uid, cid, 0),
@@ -1026,7 +1083,7 @@ async function appendWorkflowAttemptFinishedEventIfMissing(
     step.id,
     attempt.attempt,
   );
-  if (existing) {
+  if (existing && !authorize) {
     if (
       existing.actor_id !== attempt.actor_id ||
       existing.payload?.status !== attempt.status ||
@@ -1036,7 +1093,7 @@ async function appendWorkflowAttemptFinishedEventIfMissing(
     }
     return;
   }
-  await beforeWorkflowAttemptAuditAppendForTest("step_attempt_finished");
+  if (!existing) await beforeWorkflowAttemptAuditAppendForTest("step_attempt_finished");
   await appendCollaborationEvent(uid, cid, {
     type: "step_attempt_finished",
     run_id: run.id,
@@ -1050,7 +1107,7 @@ async function appendWorkflowAttemptFinishedEventIfMissing(
         ? { failure_code: attempt.failure_code }
         : {}),
     },
-  });
+  }, authorize, isCurrent);
 }
 
 export type BeginWorkflowStepAttemptInput =
@@ -1150,6 +1207,8 @@ async function finishWorkflowStepAttemptUnlocked(
   cid: string,
   stepId: string,
   input: FinishWorkflowStepAttemptInput,
+  authorize?:()=>Promise<void>,
+  isCurrent?: () => boolean,
 ): Promise<WorkflowStep> {
   if (!safeId(stepId)) throw new Error("invalid workflow step id");
   const status = normalizeWorkflowAttemptStatus(input.status);
@@ -1170,6 +1229,7 @@ async function finishWorkflowStepAttemptUnlocked(
     if (latest.status !== status || latest.failure_code !== failureCode) {
       throw new Error(`workflow step attempt already finished as ${latest.status}`);
     }
+    await authorize?.();
     await appendWorkflowAttemptFinishedEventIfMissing(
       uid,
       cid,
@@ -1177,6 +1237,8 @@ async function finishWorkflowStepAttemptUnlocked(
       active.context.id,
       step,
       latest,
+      authorize,
+      isCurrent,
     );
     return step;
   }
@@ -1186,7 +1248,9 @@ async function finishWorkflowStepAttemptUnlocked(
   if (failureCode) latest.failure_code = failureCode;
   else delete latest.failure_code;
   active.run.updated_at = now;
-  await writeRun(uid, cid, active.run);
+  await authorize?.();
+  await writeRun(uid, cid, active.run, isCurrent);
+  await authorize?.();
   await appendWorkflowAttemptFinishedEventIfMissing(
     uid,
     cid,
@@ -1194,6 +1258,8 @@ async function finishWorkflowStepAttemptUnlocked(
     active.context.id,
     step,
     latest,
+    authorize,
+    isCurrent,
   );
   return step;
 }
@@ -3183,6 +3249,107 @@ export interface ActiveCollaborationState {
   snapshot: CollaborationSnapshot;
 }
 
+/** A nested result is not root delivery. Only an unambiguous, single-Run
+ * workflow can converge from the owning Run's durable final-delivery receipt.
+ * Used by both live bus settlement and reopen/read recovery; never executes work. */
+async function reconcileCompletedRootWorkflowUnlocked(
+  uid: string,
+  cid: string,
+  active: { run: WorkflowRun; context: SharedTaskContext },
+  expectedRunId?: string,
+  projectIdHint?: string | null,
+): Promise<void> {
+  const { run, context } = active;
+  if (!['running', 'completed'].includes(run.status) || !run.steps.length
+    || run.cid !== cid || context.cid !== cid || context.run_id !== run.id
+    || context.gates.some(gate => gate.run_id !== run.id || gate.status !== 'passed')
+    || context.conflicts.some(isActiveConflict)) return;
+  const runId = run.steps[0].group_chat_run_id;
+  if (!runId || expectedRunId && expectedRunId !== runId
+    || run.steps.some(step => step.run_id !== run.id || step.group_chat_run_id !== runId
+      || step.status !== 'completed' || step.attempts?.length && step.attempts.at(-1)?.status !== 'completed'
+      || !step.gate_result_id || context.gates.filter(gate => gate.id === step.gate_result_id
+        && gate.step_id === step.id).length !== 1)) return;
+  if (run.status === 'completed' && run.phase === 'completed' && context.phase === 'completed'
+    && (await readCollaborationEvents(uid, cid, 0)).some(event => event.type === 'workflow_completed'
+      && event.run_id === run.id && event.context_id === context.id && event.payload?.group_chat_run_id === runId)) return;
+
+  const { captureSessionAccountGuard } = await import('../../model/core-agent/session-store');
+  const account = captureSessionAccountGuard(uid);
+  const { createReadInputProof } = await import('../../util/read-input-proof');
+  const proof = createReadInputProof();
+  const paths = collaborationPaths(uid, cid, projectIdHint);
+  const { readRun, runFileOf, hasRunExecutionUncertainty } = await import('./run_store');
+  proof.file(paths.activeFile);
+  proof.file(runFileOf(uid, cid, runId, projectIdHint));
+  const ownerRun = await readRun(uid, cid, runId, projectIdHint);
+  const ownerId = ownerRun?.input_snapshot.personal_bot_owner_id;
+  if (!ownerRun || ownerRun.cid !== cid || ownerRun.run_id !== runId || ownerRun.status !== 'completed'
+    || !ownerRun.input_snapshot.personal_bot_root || !ownerId || !ownerRun.owner_final_delivery_step_id
+    || ownerRun.interruption_reason || hasRunExecutionUncertainty(ownerRun)
+    || !ownerRun.actors.length || ownerRun.actors.some(actor => actor.terminal !== 'done')
+    || ownerRun.execution_ledger?.continuations.some(claim => claim.state === 'owed')
+    || ownerRun.execution_ledger?.executions.some(execution => execution.nativeForm
+      ? !execution.nativeForm.receipt : !execution.settlement)) return;
+
+  const { capturePersonalBotCollaborationAccess } = await import('../personal_bot_collaboration');
+  const access = await capturePersonalBotCollaborationAccess(uid, cid, ownerRun, [ownerId]);
+  const { listCogSeedTasks, readCogSeedTask } = await import('../cogseed_backend/task-store');
+  const { cogseedTaskFile, cogseedTasksDirectory } = await import('../cogseed_backend/paths');
+  proof.directory(cogseedTasksDirectory(uid));
+  const scopedTasks = (await listCogSeedTasks(uid)).filter(task => task.ownerId === uid
+    && task.conversationId === cid && task.groupChatRunId === runId && !task.archivedAt);
+  const roots = scopedTasks.filter(task => task.executionKind === 'group-chat' && !task.parentTaskId);
+  if (roots.length !== 1 || roots[0].status !== 'completed'
+    || scopedTasks.some(task => !['completed', 'failed', 'cancelled'].includes(task.status))) return;
+  for (const task of scopedTasks) {
+    proof.file(cogseedTaskFile(uid, task.taskId));
+    if (!isDeepStrictEqual(task, await readCogSeedTask(uid, task.taskId))) return;
+  }
+  const messageFile = conversationLayout(uid, cid, projectIdHint).messageFile;
+  proof.file(messageFile);
+  const messages = await readJsonl<import('./visibility').GroupMessage>(messageFile, 0);
+  const deliveries = messages.filter(message => message.id === ownerRun.owner_final_delivery_step_id);
+  const delivery = deliveries[0];
+  const owner = ownerRun.actors.find(actor => actor.agent_id === ownerId);
+  if (deliveries.length !== 1 || delivery.run_id !== runId || delivery.from !== ownerId
+    || !delivery.to.includes('user') || !delivery.turn_end || !delivery.turn_id
+    || !owner?.dispatched.includes(delivery.turn_id) || delivery.deleted_at || delivery.form
+    || delivery.failure_kind || delivery.failure_code
+    || delivery.terminal_status && delivery.terminal_status !== 'completed') return;
+  if (await (await import('./form-continuation')).hasPendingFormContinuation(uid, cid, runId)) return;
+  const protection = await (await import('../p3394_bridge/background-recovery')).readOriginalBackgroundProtection(uid, cid, runId);
+  if (protection.taskIds.length || protection.actorIds.length || protection.claimIds.length) return;
+  const isCurrent = () => { account(); access(); proof.assertCurrent(); protection.isCurrent(); return true; };
+  isCurrent();
+  const now = nowIso();
+  // Context first: a failed second write leaves a retryable running aggregate.
+  // A read retry repairs either partial generation without touching steps.
+  if (context.phase !== 'completed') {
+    context.phase = 'completed'; context.updated_at = now;
+    context.revision += 1;
+    await writeJson(paths.contextFile(context.id), context, isCurrent);
+  }
+  if (run.status !== 'completed' || run.phase !== 'completed') {
+    run.status = 'completed'; run.phase = 'completed'; run.updated_at = now;
+    await writeJson(paths.runFile(run.id), run, isCurrent);
+  }
+  // Deterministic audit identity + exact existing-record comparison repair
+  // before/after-append failures, including already completed document pairs.
+  await appendCollaborationEvent(uid, cid, {
+    type: 'workflow_completed', run_id: run.id, context_id: context.id, actor_id: ownerId,
+    summary: 'Root final delivery completed.',
+    payload: { group_chat_run_id: runId, root_task_id: roots[0].taskId, delivery_message_id: delivery.id },
+  }, async () => { isCurrent(); }, isCurrent);
+}
+
+export async function reconcileCompletedRootWorkflow(uid: string, cid: string, runId?: string): Promise<void> {
+  await conversationLock(uid, cid).runExclusive(async () => {
+    const active = await readActiveWorkflowStateUnlocked(uid, cid);
+    if (active) await reconcileCompletedRootWorkflowUnlocked(uid, cid, active, runId);
+  });
+}
+
 async function readActiveCollaborationStateUnlocked(
   uid: string,
   cid: string,
@@ -3190,6 +3357,7 @@ async function readActiveCollaborationStateUnlocked(
 ): Promise<ActiveCollaborationState | null> {
   const active = await readActiveWorkflowStateUnlocked(uid, cid, projectIdHint);
   if (!active) return null;
+  await reconcileCompletedRootWorkflowUnlocked(uid, cid, active, undefined, projectIdHint);
   return {
     ...active,
     snapshot: await buildCollaborationSnapshotUnlocked(
@@ -3458,7 +3626,7 @@ function nestedStepResultStatus(input: {
   return String(input.error || "").trim() ? "failed" : "completed";
 }
 
-function nestedStepResultSummary(input: {
+export function nestedStepResultSummary(input: {
   result?: string;
   error?: string;
   aborted?: boolean;
@@ -3714,10 +3882,12 @@ async function appendNestedCompletionEventsIfMissing(
   step: WorkflowStep,
   gate: GateResult,
   input: { aborted?: boolean },
+  authorize?: () => Promise<void>,
+  isCurrent?: () => boolean,
 ): Promise<void> {
   const events = await readCollaborationEvents(uid, cid, 0);
   if (
-    !events.some(
+    authorize || !events.some(
       (event) => event.type === "gate_recorded" && event.gate_id === gate.id,
     )
   ) {
@@ -3734,10 +3904,10 @@ async function appendNestedCompletionEventsIfMissing(
         checks_count: gate.checks.length,
         nested: true,
       },
-    });
+    }, authorize, isCurrent);
   }
   if (
-    !events.some(
+    authorize || !events.some(
       (event) => event.type === "step_completed" && event.step_id === step.id,
     )
   ) {
@@ -3753,7 +3923,7 @@ async function appendNestedCompletionEventsIfMissing(
         nested: true,
         aborted: input.aborted === true,
       },
-    });
+    }, authorize, isCurrent);
   }
 }
 
@@ -3762,6 +3932,8 @@ async function finishNestedDispatchStepUnlocked(
   cid: string,
   stepId: string,
   input: { result?: string; error?: string; aborted?: boolean },
+  authorize?:()=>Promise<void>,
+  isCurrent?: () => boolean,
 ): Promise<WorkflowStep> {
   if (!safeId(stepId)) throw new Error("invalid workflow step id");
   const active = await readActiveWorkflowStateUnlocked(uid, cid);
@@ -3831,9 +4003,12 @@ async function finishNestedDispatchStepUnlocked(
 
   // Each retry rewrites both documents and then repairs append-only events.
   // A partial prior attempt therefore converges instead of early-returning.
-  await writeRun(uid, cid, run);
-  await writeContext(uid, cid, context);
-  await appendNestedCompletionEventsIfMissing(uid, cid, run, step, gate, input);
+  await authorize?.();
+  await writeRun(uid, cid, run, isCurrent);
+  await authorize?.();
+  await writeContext(uid, cid, context, isCurrent);
+  await authorize?.();
+  await appendNestedCompletionEventsIfMissing(uid, cid, run, step, gate, input, authorize, isCurrent);
   return step;
 }
 
@@ -4312,3 +4487,66 @@ export const __collaborationInternals = {
   validRun,
   validContext,
 };
+
+/** Passive original settlement owns the SAME conversation workflow lock as
+ * retry/start/finish. No caller idle override, no latest-at-read-then-finish. */
+export async function settleOriginalExternalWorkflow<T>(uid: string,cid: string,owner: {workflowRunId:string;workflowStepId:string;workflowAttempt:number;actorId:string;runId:string},
+  input: {result?:string;error?:string}, authorize:()=>Promise<void>, project:()=>Promise<T>): Promise<T> {
+  return conversationLock(uid,cid).runExclusive(async()=>{
+    const check=async()=>{
+      await authorize();
+      const active=await readActiveWorkflowStateUnlocked(uid,cid);
+      const raw=await readJson<WorkflowRun>(collaborationPaths(uid,cid).runFile(owner.workflowRunId),{strict:true});
+      const steps=raw.steps?.filter(s=>s.id===owner.workflowStepId);const latest=steps?.[0]?.attempts?.at(-1);
+      if(active?.run.id!==owner.workflowRunId || steps?.length!==1 || steps[0].group_chat_run_id!==owner.runId
+        || !steps[0].attempts?.every((a,i)=>a.attempt===i+1 && (a.status!=='running'||i===steps[0].attempts!.length-1))
+        || latest?.attempt!==owner.workflowAttempt || latest.actor_id!==owner.actorId
+        || !['running',input.error?'failed':'completed'].includes(latest.status)) throw new Error('original workflow attempt superseded');
+      await authorize();
+    };
+    await check();const result=await project();await check();
+    await finishNestedDispatchStepUnlocked(uid,cid,owner.workflowStepId,input,authorize);await check();
+    await finishWorkflowStepAttemptUnlocked(uid,cid,owner.workflowStepId,{status:input.error?'failed':'completed',...(input.error?{failure_code:'runtime_failed' as const}:{})},authorize);
+    await check();return result;
+  });
+}
+
+/** Native form lifecycle stays on the original conversation lock/attempt.
+ * The caller proves the original form and rechecks its synchronous fence at
+ * every durable boundary. No generic owner proof is relaxed. */
+export async function withNativeFormWorkflow<T>(uid: string, cid: string,
+  owner: import('./execution-receipts').ExecutionOwner,
+  result: {text: string; status: 'completed' | 'failed'} | undefined,
+  authorize: () => Promise<() => void>, project: () => Promise<T>): Promise<T> {
+  return conversationLock(uid,cid).runExclusive(async () => {
+    let fence: (()=>void) | undefined;
+    const check=async()=>{
+      fence=await authorize(); fence();
+      const active=await readActiveWorkflowStateUnlocked(uid,cid);
+      const raw=await readJson<WorkflowRun>(collaborationPaths(uid,cid).runFile(owner.workflowRunId),{strict:true});
+      const steps=raw.steps.filter(s=>s.id===owner.workflowStepId), step=steps[0], latest=step?.attempts?.at(-1);
+      if(active?.run.id!==owner.workflowRunId || steps.length!==1 || step.group_chat_run_id!==owner.runId
+        || step.actor_id!==owner.actorId || latest?.actor_id!==owner.actorId || latest.attempt!==owner.workflowAttempt
+        || !step.attempts?.every((a,i)=>a.attempt===i+1&&(a.status!=='running'||i===step.attempts!.length-1))
+        || !['running',...(result?[result.status]:[])].includes(latest.status)
+        || !['running','blocked',...(result?[result.status]:[])].includes(step.status)) throw new Error('original native form workflow superseded');
+      fence(); return active;
+    };
+    const current=()=>{if(!fence)throw new Error('native form fence missing');fence();return true;};
+    let active=await check();
+    if(!result){
+      const step=active.run.steps.find(s=>s.id===owner.workflowStepId)!;
+      step.status='blocked';delete step.completed_at;delete step.result_summary;
+      active.run.updated_at=nowIso();current();await writeRun(uid,cid,active.run,current);
+    }else{
+      // The generic helper encodes failure through non-empty error text.
+      // Preserve the host's explicit failed status for an empty raw body;
+      // normalize only the adapter signal, never the durable source message.
+      await finishNestedDispatchStepUnlocked(uid,cid,owner.workflowStepId,
+        result.status==='failed'?{error:nestedStepResultSummary({error:result.text})}:{result:result.text},async()=>{await check();},current);
+      await finishWorkflowStepAttemptUnlocked(uid,cid,owner.workflowStepId,
+        {status:result.status,...(result.status==='failed'?{failure_code:'runtime_failed' as const}:{})},async()=>{await check();},current);
+    }
+    await check();const value=await project();await check();return value;
+  });
+}

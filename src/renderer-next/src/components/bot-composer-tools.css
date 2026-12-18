@@ -1,0 +1,48 @@
+.bot-model-picker {
+  display: inline-flex;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+  align-items: center;
+}
+
+.bot-model-select {
+  position: relative;
+  display: inline-flex;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.bot-model-field { display: flex; min-width: 0; }
+.bot-model-select > .app-icon {
+  position: absolute;
+  inset-inline-end: var(--space-2);
+  top: 50%;
+  transform: translateY(-50%);
+  pointer-events: none;
+  color: var(--text-muted);
+}
+.bot-model-select > .app-icon .ui-icon { width: 12px; height: 12px; }
+
+.bot-model-select select {
+  appearance: none;
+  field-sizing: content;
+  max-width: 220px;
+  min-width: 0;
+  height: var(--control-height-sm);
+  padding: 0 calc(var(--space-5) + var(--space-1)) 0 var(--space-2);
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  font: var(--font-size-ui-sm) var(--font-sans);
+  text-overflow: ellipsis;
+}
+.bot-model-select select:focus-visible { outline: none; }
+.bot-model-select select:hover:not(:disabled) {
+  background: var(--color-overlay-hover);
+  border-color: var(--line-strong);
+}
+@container bot-composer (max-width: 600px) {
+  .bot-model-select select { max-width: 128px; }
+}

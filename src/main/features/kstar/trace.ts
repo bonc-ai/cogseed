@@ -1,3 +1,5 @@
+import { cidFromProjectSessionId } from '../../util/project-layout';
+import type { KstarEpisodeRecord } from './types';
 import { nowIso, safeId } from '../../storage';
 import { listAssetUsageReceipts, type AssetUsageReceipt } from '../recall/asset-usage-receipt';
 import { listInjectionReceipts, type InjectionReceipt } from '../recall/injection-receipt';
@@ -46,6 +48,18 @@ function candidateStatus(value: unknown): TraceStatus {
   if (value === 'deferred' || value === 'paused') return 'degraded';
   if (value === 'ignored' || value === 'expired' || value === 'superseded') return 'skipped';
   return 'degraded';
+}
+
+export async function resolveKstarEpisodeTraceRef(
+  userId: string,
+  episode: KstarEpisodeRecord,
+): Promise<{ taskId: string } | { conversationId: string } | undefined> {
+  if (episode.ownerId !== userId) throw new Error('kstar episode owner mismatch');
+  if (episode.taskId && safeId(episode.taskId) && await readKstarTask(userId, episode.taskId)) {
+    return { taskId: episode.taskId };
+  }
+  const conversationId = cidFromProjectSessionId(userId, episode.sessionId || '');
+  return conversationId ? { conversationId } : undefined;
 }
 
 export async function readKstarTrace(
@@ -182,7 +196,15 @@ export async function readKstarTrace(
         nodes.push(node('review', { status: review ? status((review as Record<string, unknown>).reviewState, 'ok') : 'not_started', at: String((review as Record<string, unknown> | undefined)?.updatedAt || ''), primaryId: review ? String(review.id) : undefined, parentId: episodeId, source: 'kstar', summary: bounded((review as Record<string, unknown> | undefined)?.lesson || (review as Record<string, unknown> | undefined)?.reason) }));
         const extraction = await readKstarJsonRecord(userId, 'extraction-runs', `ksx-${episodeId}`);
         const extractionRecord = extraction as Record<string, unknown> | null;
-        nodes.push(node('extraction', { status: extraction ? status(extractionRecord?.status) : 'not_started', at: String(extractionRecord?.updatedAt || ''), primaryId: extraction ? String(extraction.id) : undefined, parentId: episodeId, source: 'kstar', ...(extractionRecord && typeof extractionRecord.error === 'string' ? { degradedReason: bounded(extractionRecord.error) } : {}) }));
+        const draft = await readKstarJsonRecord(userId, 'task-review-drafts', `draft-${episodeId}`);
+        const taskDraft = draft && review && draft.episodeId === episodeId && draft.reviewId === review.id
+          && draft.requirementId === requirement.id && draft.taskId === requirement.taskId && draft.writeLimit === 'draft_only'
+          && ['skipped', 'awaiting_confirmation', 'held', 'failed'].includes(String(draft.status))
+          && Date.parse(String(draft.updatedAt)) >= Date.parse(String(review.updatedAt)) ? draft : null;
+        const draftSettled = taskDraft?.status === 'skipped' || taskDraft?.status === 'awaiting_confirmation';
+        const extractionStatus = taskDraft ? draftSettled ? 'ok' : taskDraft.status === 'failed' ? 'failed' : 'degraded'
+          : extraction ? status(extractionRecord?.status) : 'not_started';
+        nodes.push(node('extraction', { status: extractionStatus, at: String(taskDraft?.updatedAt || extractionRecord?.updatedAt || ''), primaryId: extraction ? String(extraction.id) : taskDraft ? String(taskDraft.id) : undefined, parentId: episodeId, source: 'kstar', ...(extractionRecord && typeof extractionRecord.error === 'string' ? { degradedReason: bounded(extractionRecord.error) } : {}) }));
         const precipitationIds = [
           ...(Array.isArray(extractionRecord?.candidateIds) ? extractionRecord.candidateIds : []),
           ...(Array.isArray(extractionRecord?.createdAssetIds) ? extractionRecord.createdAssetIds : []),
@@ -190,8 +212,8 @@ export async function readKstarTrace(
           ...(Array.isArray(extractionRecord?.updateCandidateIds) ? extractionRecord.updateCandidateIds : []),
         ].filter((value): value is string => typeof value === 'string' && safeId(value));
         nodes.push(node('precipitation', {
-          status: extraction ? status(extractionRecord?.status) : 'not_started',
-          at: String(extractionRecord?.completedAt || extractionRecord?.updatedAt || ''),
+          status: taskDraft?.status === 'skipped' ? 'skipped' : taskDraft?.status === 'awaiting_confirmation' ? 'pending' : extractionStatus,
+          at: String(taskDraft?.updatedAt || extractionRecord?.completedAt || extractionRecord?.updatedAt || ''),
           primaryId: extraction ? String(extraction.id) : undefined,
           parentId: episodeId, source: 'recall',
           ...(precipitationIds.length ? { summary: bounded(`result ids: ${[...new Set(precipitationIds)].join(', ')}`) } : {}),
@@ -200,8 +222,11 @@ export async function readKstarTrace(
         const candidateIds = [
           ...(Array.isArray(extractionRecord?.candidateIds) ? extractionRecord.candidateIds : []),
           ...(Array.isArray(extractionRecord?.updateCandidateIds) ? extractionRecord.updateCandidateIds : []),
+          ...(taskDraft?.status === 'awaiting_confirmation' ? [taskDraft.candidateId] : []),
         ].filter((value): value is string => typeof value === 'string' && safeId(value));
-        if (!extraction) {
+        if (taskDraft?.status === 'skipped' && !candidateIds.length) {
+          nodes.push(node('candidate', { status: 'skipped', parentId: String(taskDraft.id), source: 'recall', summary: bounded(taskDraft.reason) }));
+        } else if (!extraction && !candidateIds.length) {
           nodes.push(node('candidate', { status: 'not_started', parentId: episodeId, source: 'recall', degradedReason: 'candidate extraction not persisted' }));
         } else if (!candidateIds.length) {
           nodes.push(node('candidate', { status: 'skipped', parentId: String(extraction.id), source: 'recall', summary: 'no candidate produced' }));
@@ -211,14 +236,13 @@ export async function readKstarTrace(
             nodes.push(node('candidate', {
               status: candidate ? candidateStatus((candidate as Record<string, unknown>).status) : 'degraded',
               at: String((candidate as Record<string, unknown> | undefined)?.updatedAt || (candidate as Record<string, unknown> | undefined)?.createdAt || ''),
-              primaryId: candidateId, parentId: String(extraction.id), source: 'recall',
+              primaryId: candidateId, parentId: String(extraction?.id || taskDraft?.id), source: 'recall',
               ...(candidate ? {} : { degradedReason: 'candidate result not persisted' }),
             }));
           }
         }
-        const closureComplete = Boolean(review && extraction)
-          && extractionRecord?.status !== 'failed'
-          && extractionRecord?.status !== 'degraded';
+        const closureComplete = Boolean(review && (extraction || taskDraft))
+          && extractionStatus !== 'failed' && extractionStatus !== 'degraded';
         nodes.push(node('closure', {
           status: closureComplete ? 'ok' : 'degraded',
           at: String(extractionRecord?.updatedAt || (review as Record<string, unknown> | undefined)?.updatedAt || episode.updatedAt || ''),

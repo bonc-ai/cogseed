@@ -5,7 +5,8 @@ import { nowIso, safeId } from '../../storage';
 import { logErrorSummary } from '../../util/log-redact';
 import * as manager from './manager';
 import { createWechatInstance, deleteInstance, disableOtherWechatPersonalInstances, isTrustedIlinkBaseUrl, isTrustedIlinkScanUrl } from './registry';
-import type { MessagingInstanceClient } from './types';
+import { activeUserSignal } from '../users';
+import type { MessagingInstanceClient, WorkspaceScope } from './types';
 import { clearWechatInstanceState } from './wechat-state-store';
 
 const log = createLogger('messaging:wechat-registration');
@@ -46,6 +47,8 @@ export interface WechatRegistrationStatus {
 }
 
 interface WechatRegistrationFlow {
+  draft?: { displayName: string; workspace?: WorkspaceScope };
+  detach?: () => void;
   uid: string;
   flowId: string;
   state: WechatRegistrationState;
@@ -95,6 +98,9 @@ function publicStatus(flow: WechatRegistrationFlow): WechatRegistrationStatus {
 }
 
 function finish(flow: WechatRegistrationFlow, state: WechatRegistrationState, errorCode?: string): void {
+  flow.detach?.();
+  flow.qrUrl = undefined;
+  flow.qrCode = undefined;
   flow.state = state;
   flow.updatedAt = nowIso();
   flow.finishedAt = Date.now();
@@ -178,6 +184,8 @@ async function pollQrStatus(flow: WechatRegistrationFlow): Promise<void> {
 }
 
 async function refreshQrCode(flow: WechatRegistrationFlow): Promise<void> {
+  flow.qrUrl = undefined;
+  flow.qrCode = undefined;
   try {
     const response = await fetch(`${flow.baseUrl.replace(/\/+$/, '')}/ilink/bot/get_bot_qrcode?bot_type=3`, {
       method: 'GET',
@@ -203,6 +211,8 @@ async function refreshQrCode(flow: WechatRegistrationFlow): Promise<void> {
     }
     flow.updatedAt = nowIso();
   } catch (error) {
+    if (isCancelled(flow)) return;
+    finish(flow, 'failed', 'qr_unavailable');
     log.warn('wechat qr refresh failed', { flowId: flow.flowId, error: logErrorSummary(error) });
   }
 }
@@ -233,7 +243,8 @@ async function completeConfirmed(
   let instance: MessagingInstanceClient;
   try {
     instance = await createWechatInstance(flow.uid, {
-      displayName: '个人微信',
+      displayName: flow.draft?.displayName || '个人微信',
+      workspace: flow.draft?.workspace,
       ilinkBotToken: botToken,
       ilinkBaseUrl: baseUrl,
       ilinkBotId: botId,
@@ -286,7 +297,7 @@ async function completeConfirmed(
   finish(flow, 'completed');
 }
 
-export async function startWechatQrRegistration(uid: string): Promise<WechatRegistrationStatus> {
+export async function startWechatQrRegistration(uid: string, draft?: WechatRegistrationFlow['draft']): Promise<WechatRegistrationStatus> {
   assertUserId(uid);
   pruneFinishedFlows();
   const flow: WechatRegistrationFlow = {
@@ -298,9 +309,14 @@ export async function startWechatQrRegistration(uid: string): Promise<WechatRegi
     qrRefreshCount: 0,
     updatedAt: nowIso(),
   };
+  flow.draft = draft;
+  const signal = activeUserSignal();
+  const cancel = () => cancelWechatQrRegistration(uid, flow.flowId);
+  signal.addEventListener('abort', cancel, { once: true });
+  flow.detach = () => signal.removeEventListener('abort', cancel);
   flows.set(flow.flowId, flow);
   await refreshQrCode(flow);
-  if (flow.state === 'failed') return publicStatus(flow);
+  if (isCancelled(flow) || flow.state === 'failed') return publicStatus(flow);
   flow.state = 'awaiting_scan';
   flow.updatedAt = nowIso();
   void pollQrStatus(flow);
@@ -320,6 +336,7 @@ export function cancelWechatQrRegistration(uid: string, flowId: string): WechatR
   pruneFinishedFlows();
   const flow = flows.get(flowId);
   if (!flow || flow.uid !== uid) throw new Error('wechat registration flow not found');
+  if (flow.finishedAt) return publicStatus(flow);
   finish(flow, 'cancelled');
   flow.controller.abort();
   return publicStatus(flow);

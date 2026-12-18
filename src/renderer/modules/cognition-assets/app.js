@@ -14,78 +14,23 @@
   const { store: S, router, actions: A, T } = NS;
 
   let booted = false;
-  let skillFocusReturnId = '';
-  let skillModalController = null;
-  let activityModalController = null;
   const currentRun = () => S.route.name === 'activity' && S.route.activityRunId
     ? { activityRunId: S.route.activityRunId } : {};
 
-  function closeSkillDetail() {
-    skillFocusReturnId = String(S.route.skillId || '');
-    router.go({ name: 'skill', skillId: '' }, { replace: true });
-  }
+  const skillCandidateFilter = (skill) => skill
+    && skill.source === 'custom'
+    && skill.cognitionOwned !== true
+    && skill.category !== 'external'
+    && !skill.ownerAgent;
 
-  /** 详情卡复用共享弹层生命周期：ESC、焦点陷阱、背景滚动锁与焦点回归。 */
-  function syncSkillModal() {
-    const overlay = document.querySelector('.ca-skill-modal-overlay');
-    const dialog = overlay ? overlay.querySelector('[role="dialog"]') : null;
-    if (!overlay || !dialog) {
-      if (skillModalController) {
-        skillModalController.close('render', { restoreFocus: false });
-        skillModalController = null;
-      }
-      return;
-    }
-    if (skillModalController && skillModalController.overlay === overlay) return;
-    if (skillModalController) {
-      skillModalController.close('render', { restoreFocus: false });
-      skillModalController = null;
-    }
-    if (typeof window.uiModalController !== 'function') return;
-    skillModalController = window.uiModalController({
-      overlay,
-      dialog,
-      initialFocus: '[data-act="close-skill"]',
-      onRequestClose: () => closeSkillDetail(),
-    });
-    skillModalController.open(document.activeElement);
-  }
-
-  /** 审批详情卡同样走共享弹层生命周期；Escape 由审批控制器先做未保存草稿拦截，
-   *  这里只托管焦点陷阱与背景滚动锁。 */
-  function syncActivityModal() {
-    const overlay = document.querySelector('.ca-activity-modal-overlay');
-    const dialog = overlay ? overlay.querySelector('[role="dialog"]') : null;
-    const reopening = !!activityModalController;
-    if (!overlay || !dialog) {
-      if (activityModalController) {
-        activityModalController.close('render', { restoreFocus: false });
-        activityModalController = null;
-      }
-      return;
-    }
-    if (activityModalController && activityModalController.overlay === overlay) return;
-    if (activityModalController) {
-      activityModalController.close('render', { restoreFocus: false });
-      activityModalController = null;
-    }
-    if (typeof window.uiModalController !== 'function') return;
-    activityModalController = window.uiModalController({
-      overlay,
-      dialog,
-      dismissible: false,
-      focusOnOpen: !reopening,
-      initialFocus: '[data-act="activity-close"], [data-act="activity-expand-close"]',
-    });
-    activityModalController.open(document.activeElement);
-  }
-
-  /** 认知技能页一次取齐两块：归属与版本摘要、演进提案。
-   *  演进是次要数据，失败时降级为空，不阻塞归属列表。 */
+  /** 认知技能页一次取齐四块：归属、技能列表、演进、使用。
+   *  演进与使用是次要数据，失败时降级为空，不阻塞归属列表。 */
   async function loadSkillHomeState() {
-    const [homeResponse, evolutionResponse] = await Promise.all([
+    const [homeResponse, listResponse, evolutionResponse, usageResponse] = await Promise.all([
       window.cogseed.invoke('cognition.twoHomes.read', { home: 'skill' }).catch((error) => ({ error })),
+      window.cogseed.invoke('skills.list').catch(() => ({ skills: [] })),
       window.cogseed.invoke('skills.evolution.list', {}).catch(() => ({ proposals: [] })),
+      window.cogseed.invoke('cognition.skillUsage', {}).catch(() => ({ report: null })),
     ]);
     if (homeResponse?.error) {
       S.skillHome = { loaded: true, loading: false, items: [], error: String(homeResponse.error?.message || homeResponse.error) };
@@ -93,10 +38,13 @@
       const payload = homeResponse && homeResponse.ok && homeResponse.result ? homeResponse.result : homeResponse;
       S.skillHome = { ...(payload || {}), loaded: true, loading: false };
     }
+    const all = Array.isArray(listResponse?.skills) ? listResponse.skills : [];
+    S.skillCandidates = { items: all.filter(skillCandidateFilter), loaded: true, loading: false };
     S.skillEvolution = {
       items: Array.isArray(evolutionResponse?.proposals) ? evolutionResponse.proposals : [],
       loaded: true, loading: false,
     };
+    S.skillUsage = { report: usageResponse?.report || null, loaded: true, loading: false };
   }
 
   /** 写操作集合：点击后按钮进入 pending（禁用+变淡），完成或重画后还原。 */
@@ -110,7 +58,8 @@
 
 
     'nightly-toggle', 'nightly-run-now', 'nightly-run-stop', 'nightly-model-remove', 'nightly-model-up', 'nightly-model-down', 'nightly-model-reset', 'nightly-window-save', 'nightly-window-reset',
-    'skill-evolution-rollback',
+    // 认知技能归属：只改标记与本体指针，不新建技能存储。
+    'skill-cognition-mark', 'skill-evolution-rollback', 'skill-evolution-confirm', 'skill-evolution-promote',
 
     // 「记一条」保存：走 recall.candidates.save 产生候选。
   ]);
@@ -181,10 +130,21 @@
     };
     const reloadSkillHomeState = async () => {
       S.skillHome = { ...(S.skillHome || {}), loaded: false, loading: true };
+      S.skillCandidates = { ...(S.skillCandidates || {}), loaded: false, loading: true };
       S.skillEvolution = { ...(S.skillEvolution || {}), loaded: false, loading: true };
+      S.skillUsage = { ...(S.skillUsage || {}), loaded: false, loading: true };
       NS.render();
       await fetchSkillHomeState();
     };
+    // 技能详情在窄屏从右侧栏变成抽屉；跨过断点时重画一次。媒体查询状态
+    // 可能在 change 回调之后才更新，延后一拍再读。
+    if (typeof window.matchMedia === 'function') {
+      const skillMedia = window.matchMedia('(max-width: 1100px), (max-height: 500px)');
+      skillMedia.addEventListener?.('change', () => {
+        if (S.route.name !== 'skill') return;
+        setTimeout(() => { if (S.route.name === 'skill') NS.render(); }, 60);
+      });
+    }
     // 技能库是懒加载特性：从认知技能页跳过去前先确保 skills.js 已装载。
     const openSkillLibrary = (skillId) => {
       if (!skillId) return;
@@ -196,6 +156,20 @@
       void window.loadRendererFeature('skills').then(() => {
         if (typeof window.openSkillLibraryById === 'function') window.openSkillLibraryById(skillId);
       });
+    };
+    const openCognitionSkillCreate = () => {
+      const showCreate = () => {
+        // 创建弹窗属于连接页的 DOM；先切到技能库，否则弹窗挂在隐藏容器里。
+        if (typeof setView === 'function') setView('skills');
+        if (typeof window.openSkillModalForCognition === 'function') window.openSkillModalForCognition();
+        else if (typeof window.openSkillModal === 'function') window.openSkillModal();
+      };
+      if (typeof window.openSkillModalForCognition === 'function' || typeof window.openSkillModal === 'function') {
+        showCreate();
+        return;
+      }
+      if (typeof window.loadRendererFeature !== 'function') return;
+      void window.loadRendererFeature('skills').then(showCreate);
     };
     root.addEventListener('click', async (event) => {
       const openMore = root.querySelector && root.querySelector('.ca-more-wrap [data-asset-more]');
@@ -258,11 +232,62 @@
             break;
           // 旧个人本体候选先转入 Recall 共同审核；不再直写 USER.md / MEMORY.md。
           case 'tab': router.go({ name: id }); break;
-          case 'open-skill': router.go({ name: 'skill', skillId: id }, { replace: true }); break;
-          case 'close-skill': closeSkillDetail(); break;
+          case 'open-skill': router.go({ name: 'skill', skillId: id }); break;
+          case 'close-skill': router.go({ name: 'skill', skillId: '' }); break;
+          case 'skill-cognition-mark': {
+            if (!id) break;
+            const response = await window.cogseed.invoke('cognition.skills.mark', { skillId: id, source: 'manual' });
+            if (!response || response.ok !== true) throw new Error(T('cognition.skill_mark_failed', '纳入认知技能失败'));
+            NS.toast(T('cognition.skill_mark_done', '已纳入认知技能'));
+            await reloadSkillHomeState();
+            break;
+          }
           case 'skill-cognition-manage':
             openSkillLibrary(id);
             break;
+          case 'skill-cognition-new':
+            openCognitionSkillCreate();
+            break;
+          case 'skill-evolution-confirm': {
+            if (!id || !el.dataset.proposal) break;
+            const confirmed = await uiConfirm({
+              message: T('cognition.skill_evolution_confirm_message', '确认创建这个技能包？确认后仍需晋升才安装。'),
+              okLabel: T('cognition.skill_evolution_confirm', '确认创建'),
+              cancelLabel: T('common.cancel', '取消'),
+            });
+            if (!confirmed) break;
+            const response = await window.cogseed.invoke('skills.evolution.confirm', {
+              skillId: id, proposalId: el.dataset.proposal, acknowledgedAt: new Date().toISOString(),
+            });
+            if (!response?.result?.confirmed) {
+              throw new Error(T('cognition.skill_evolution_confirm_failed', '确认失败：{reason}', {
+                reason: response?.result?.reason || '',
+              }));
+            }
+            NS.toast(T('cognition.skill_evolution_confirmed', '已确认'));
+            await reloadSkillHomeState();
+            break;
+          }
+          case 'skill-evolution-promote': {
+            if (!id || !el.dataset.proposal) break;
+            const confirmed = await uiConfirm({
+              message: T('cognition.skill_evolution_promote_message', '把已确认的技能包安装到本机？会生成版本记录。'),
+              okLabel: T('cognition.skill_evolution_promote', '晋升'),
+              cancelLabel: T('common.cancel', '取消'),
+            });
+            if (!confirmed) break;
+            const response = await window.cogseed.invoke('skills.evolution.promote', {
+              skillId: id, proposalId: el.dataset.proposal, acknowledgedAt: new Date().toISOString(),
+            });
+            if (!response?.result?.promoted) {
+              throw new Error(T('cognition.skill_evolution_promote_failed', '晋升失败：{reason}', {
+                reason: response?.result?.reason || '',
+              }));
+            }
+            NS.toast(T('cognition.skill_evolution_promoted_toast', '已安装'));
+            await reloadSkillHomeState();
+            break;
+          }
           case 'skill-evolution-rollback': {
             if (!id || !el.dataset.proposal) break;
             const confirmed = await uiConfirm({
@@ -384,10 +409,6 @@
           case 'activity-page': router.go({ name: 'activity', ...currentRun(), activityView: S.route.activityView, activityQuery: S.route.activityQuery, activityPage: id }, { replace: true }); break;
           case 'open-candidate': router.go({ name: 'activity', ...currentRun(), candidateId: id }); break;
           case 'open-ontology': await NS.openPersonalOntology({ moduleId: el.dataset.moduleId || '', recordId: el.dataset.recordId || '', recordVersion: el.dataset.recordVersion || '' }); break;
-          case 'tree-core': router.go({ name: 'ontology' }); break;
-          case 'tree-record': router.go({ name: 'ontology', moduleId: el.dataset.module || '', recordId: el.dataset.record || '', recordVersion: el.dataset.version || '' }); break;
-          case 'tree-skill': router.go({ name: 'skill', skillId: id }); break;
-          case 'go-skill-home': router.go({ name: 'skill' }); break;
           case 'open-asset': router.go({ name: 'ontology', objectId: id }); break;
           case 'open-overview': router.go({ name: 'overview' }); break;
           case 'cand-adopt-with-form': await A.adoptCandidate(id, readCandidateForm(el) || undefined); break;
@@ -448,6 +469,30 @@
       if (overflowTarget) {
         NS.assetSettings.selectOverflowTarget(String(overflowTarget.dataset.overflowKey || ''), String(overflowTarget.value || ''));
       }
+    });
+    // 鼠标进出示一条跟随光标的黑底提示——树上节点密度高，常显标签会糊。
+    const treeTip = () => document.getElementById('ca-tree-tip');
+    root.addEventListener('mouseover', (event) => {
+      const spot = event.target.closest && event.target.closest('.spot[data-title]');
+      const tip = treeTip();
+      if (!tip) return;
+      if (!spot) { tip.classList.remove('show'); return; }
+      const sub = spot.dataset.sub || '';
+      tip.textContent = spot.dataset.title + (sub ? ` — ${sub}` : '');
+      tip.classList.add('show');
+    /* 坐标相对树画布；.ca-scroll 有 contain:paint，不能使用 fixed 视口坐标。 */
+      const stage = tip.closest('.tree-stage');
+      if (!stage) return;
+      const stageRect = stage.getBoundingClientRect();
+      const rect = tip.getBoundingClientRect();
+      tip.style.left = `${Math.min(event.clientX - stageRect.left + 14, stageRect.width - rect.width - 12)}px`;
+      tip.style.top = `${Math.max(8, event.clientY - stageRect.top - 40)}px`;
+    });
+    root.addEventListener('mouseout', (event) => {
+      const spot = event.target.closest && event.target.closest('.spot[data-title]');
+      if (!spot) return;
+      const tip = treeTip();
+      if (tip) tip.classList.remove('show');
     });
     // div[role=button] 控件（行、chip 单选、tab、折叠头）不含原生 button 的
     // 键盘激活，Enter/Space 在委托层统一转成 click，保持键盘可达。
@@ -545,13 +590,6 @@
     const root = document.getElementById('ca-root');
     if (!root) return;
     booted = true;
-    const renderCognition = NS.render;
-    NS.render = function renderWithDetailModals(...args) {
-      const result = renderCognition.apply(this, args);
-      syncSkillModal();
-      syncActivityModal();
-      return result;
-    };
     bindEvents(root);
     bindSidebarTabs(document.getElementById('sidebar-recall-nav'));
     // 焦点保持：内容区整体重绘后键盘焦点会
@@ -565,8 +603,7 @@
       const render = () => {
         scheduledRender = 0;
         const active = document.activeElement;
-        const hadActivityDetail = !!root.querySelector('.ca-activity-detail');
-        const activeInPanel = !!(active && active.closest && active.closest('.ca-activity-detail'));
+        const hadActivityDrawer = !!root.querySelector('.ca-activity-detail.is-drawer-open');
         const inScroll = active && active.closest && active.closest('#ca-scroll');
         const signature = inScroll ? {
           domId: active.id || '',
@@ -576,63 +613,6 @@
           dataKey: active.dataset ? active.dataset.key || (active.closest('[data-key]') && active.closest('[data-key]').dataset.key) || '' : '',
         } : null;
         NS.render();
-        if (document.querySelector('.ca-skill-modal-overlay')) return;
-        const focusable = (scope, el) => !!el && !el.disabled && el.getAttribute('aria-disabled') !== 'true'
-          && !el.closest('[hidden], [inert]') && el.getClientRects().length > 0;
-        const first = (scope, selector) => Array.from(scope.querySelectorAll(selector)).find(el => focusable(scope, el));
-        const activityDialog = document.querySelector('.ca-activity-modal-overlay [role="dialog"]');
-        if (activityDialog) {
-          let next = null;
-          if (signature) {
-            if (signature.domId) next = activityDialog.querySelector(`#${CSS.escape(signature.domId)}`);
-            if (!next && signature.dataKey) {
-              const group = activityDialog.querySelector(`[data-key="${CSS.escape(signature.dataKey)}"]`);
-              if (group) next = group.querySelector('button');
-            }
-            if (!next && signature.act) {
-              const candidates = Array.from(activityDialog.querySelectorAll(`[data-act="${CSS.escape(signature.act)}"]`)).filter(el => focusable(activityDialog, el));
-              next = candidates.find((el) => !signature.id || (el.dataset && el.dataset.id === signature.id)) || candidates[0];
-            }
-          }
-          if (!focusable(activityDialog, next)) next = activityDialog.querySelector('[data-act="activity-close"]') || activityDialog;
-          if (next && typeof next.focus === 'function') next.focus({ preventScroll: true });
-          return;
-        }
-        const activityPanel = root.querySelector('.ca-activity-detail');
-        if (activityPanel) {
-          // 宽屏切换条目时焦点留在列表；只有原本在详情里的焦点才需要找回。
-          if (!hadActivityDetail || !activeInPanel) return;
-          let next = null;
-          if (signature) {
-            if (signature.domId) next = activityPanel.querySelector(`#${CSS.escape(signature.domId)}`);
-            if (!next && signature.dataKey) {
-              const group = activityPanel.querySelector(`[data-key="${CSS.escape(signature.dataKey)}"]`);
-              if (group) next = group.querySelector('button');
-            }
-            if (!next && signature.act) {
-              const candidates = Array.from(activityPanel.querySelectorAll(`[data-act="${CSS.escape(signature.act)}"]`)).filter(el => focusable(activityPanel, el));
-              next = candidates.find((el) => !signature.id || (el.dataset && el.dataset.id === signature.id)) || candidates[0];
-            }
-          }
-          if (!focusable(activityPanel, next)) next = activityPanel.querySelector('[data-act="activity-close"]') || activityPanel;
-          if (next && typeof next.focus === 'function') next.focus({ preventScroll: true });
-          return;
-        }
-        if (hadActivityDetail) {
-          const scroll = document.getElementById('ca-scroll');
-          const target = scroll ? (first(scroll, '[data-act="activity-select"][aria-pressed="true"]')
-            || first(scroll, '[data-act="activity-select"]')
-            || first(scroll, 'button, [role="button"]')) : null;
-          target?.focus({ preventScroll: true });
-          return;
-        }
-        if (S.route.name !== 'skill') skillFocusReturnId = '';
-        if (S.route.name === 'skill' && !S.route.skillId && skillFocusReturnId) {
-          const target = root.querySelector(`[data-act="open-skill"][data-id="${CSS.escape(skillFocusReturnId)}"]`);
-          target?.focus({ preventScroll: true });
-          skillFocusReturnId = '';
-          return;
-        }
         // Rendering resolves the default selection on first entry and filtering.
         if (panelVisible() && S.route.name === 'activity' && !S.route.captureId) {
           const id = S.route.candidateId || S.activityDetailTarget?.candidateId;
@@ -640,30 +620,54 @@
         }
         const scroll = document.getElementById('ca-scroll');
         if (!scroll) return;
+        const drawer = scroll.querySelector('.ca-activity-detail.is-drawer-open');
+        const scope = drawer || scroll;
+        const focusable = el => !!el && !el.disabled && el.getAttribute('aria-disabled') !== 'true'
+          && !el.closest('[hidden], [inert]') && el.getClientRects().length > 0;
+        const first = selector => Array.from(scope.querySelectorAll(selector)).find(focusable);
+        // A native focused button may blur as soon as a decision disables it,
+        // before this render captures its signature. Keep modal focus legal
+        // across that await and after the saved action disappears from the DOM.
         if (!signature) {
-          if (!panelVisible()) return;
-          const fallback = first(scroll, '[data-act="activity-select"][aria-pressed="true"]')
-            || first(scroll, '[data-act="activity-select"]')
-            || first(scroll, 'button, [role="button"]');
+          if (!panelVisible() || (!drawer && !hadActivityDrawer)) return;
+          if (drawer?.contains(document.activeElement)) return;
+          const fallback = drawer ? first('[data-act="activity-close"], button:not(:disabled)')
+            : first('[data-act="activity-select"][aria-pressed="true"]') || first('[data-act="activity-select"]') || first('button, [role="button"]');
           fallback?.focus({ preventScroll: true });
           return;
         }
         let next = null;
-        if (signature.domId) next = scroll.querySelector(`#${CSS.escape(signature.domId)}`);
+        if (signature.domId) next = scope.querySelector(`#${CSS.escape(signature.domId)}`);
         if (!next && signature.dataKey) {
-          const group = scroll.querySelector(`[data-key="${CSS.escape(signature.dataKey)}"]`);
+          const group = scope.querySelector(`[data-key="${CSS.escape(signature.dataKey)}"]`);
           if (group) next = group.querySelector('button');
         }
-        if (!next && signature.goAsset) next = scroll.querySelector(`[data-go-asset="${CSS.escape(signature.goAsset)}"]`);
+        if (!next && signature.goAsset) next = scope.querySelector(`[data-go-asset="${CSS.escape(signature.goAsset)}"]`);
         if (!next && signature.act) {
-          const candidates = Array.from(scroll.querySelectorAll(`[data-act="${CSS.escape(signature.act)}"]`)).filter(el => focusable(scroll, el));
+          const candidates = Array.from(scope.querySelectorAll(`[data-act="${CSS.escape(signature.act)}"]`)).filter(focusable);
           next = candidates.find((el) => !signature.id || (el.dataset && el.dataset.id === signature.id)) || candidates[0];
         }
-        if (!focusable(scroll, next)) next = first(scroll, 'button, [role="button"]');
+        if (!focusable(next)) next = drawer ? first('[data-act="activity-close"], button:not(:disabled)')
+          : hadActivityDrawer ? first('[data-act="activity-select"][aria-pressed="true"]') || first('[data-act="activity-select"]') || first('button, [role="button"]')
+            : first('button, [role="button"]');
         if (next && typeof next.focus === 'function') next.focus({ preventScroll: true });
       };
       if (typeof requestAnimationFrame === 'function') scheduledRender = requestAnimationFrame(render);
       else { scheduledRender = 1; Promise.resolve().then(render); }
+    });
+    // 认知树按容器实测像素作画（原型 drawTree 同款）：宽度变了必须重画，
+    // 否则 viewBox 与容器对不上，树会被拉伸。rAF 合帧 + 抖动守卫避免拖拽
+    // 窗口时每像素一次全量重绘。
+    let treeResizeFrame = 0;
+    let lastTreeWidth = 0;
+    window.addEventListener('resize', () => {
+      if (S.route.name !== 'tree') return;
+      const svg = document.getElementById('ca-tree-svg');
+      const width = svg ? svg.clientWidth : 0;
+      if (!width || width === lastTreeWidth) return;
+      lastTreeWidth = width;
+      if (treeResizeFrame) cancelAnimationFrame(treeResizeFrame);
+      treeResizeFrame = requestAnimationFrame(() => { treeResizeFrame = 0; NS.render(); });
     });
     NS.render();
     // 订阅主进程认知变更广播（唯一刷新入口，重写）：可见性判定
@@ -683,24 +687,6 @@
         boot();
         // 面板回到前台：补拉隐藏期间挂起的区块（cognition:changed 中枢记账）。
         void NS.flushPendingRefresh();
-      } else if (skillModalController || activityModalController) {
-        // 面板被其他模块盖住时不能让详情弹层继续锁滚动、抢焦点。
-        if (skillModalController) {
-          skillModalController.close('panel-hidden', { restoreFocus: false });
-          skillModalController = null;
-          skillFocusReturnId = '';
-          if (S.route.name === 'skill' && S.route.skillId) {
-            router.go({ name: 'skill', skillId: '' }, { replace: true });
-          }
-        }
-        if (activityModalController) {
-          activityModalController.close('panel-hidden', { restoreFocus: false });
-          activityModalController = null;
-          if (S.route.name === 'activity' && (S.route.candidateId || S.route.approvalId || S.route.inboxId || S.route.poCandidateId)) {
-            router.go({ name: 'activity', candidateId: '', approvalId: '', inboxId: '', poCandidateId: '' }, { replace: true });
-          }
-        }
-        NS.render();
       }
     });
     observer.observe(panel, { attributes: true, attributeFilter: ['class', 'hidden'], childList: true, subtree: false });
@@ -731,10 +717,13 @@
   let skillRouteActive = false;
   NS.onChange(() => {
     if (!panelVisible()) return;
+    // 每次重新进入 SKILL 页都重读归属与候选，避免创建/纳入后返回仍看旧列表。
     const onSkillRoute = S.route.name === 'skill';
     if (onSkillRoute && !skillRouteActive) {
       S.skillHome = { ...(S.skillHome || {}), loaded: false };
+      S.skillCandidates = { ...(S.skillCandidates || {}), loaded: false };
       S.skillEvolution = { ...(S.skillEvolution || {}), loaded: false };
+      S.skillUsage = { ...(S.skillUsage || {}), loaded: false };
     }
     skillRouteActive = onSkillRoute;
     if (S.route.name === 'settings') {
@@ -758,10 +747,12 @@
       void NS.loadAssetEvidence(approval.assetId);
     }
     if (S.route.name === 'skill'
-      && (!S.skillHome?.loaded || !S.skillEvolution?.loaded)
+      && (!S.skillHome?.loaded || !S.skillEvolution?.loaded || !S.skillUsage?.loaded)
       && !S.skillHome?.loading) {
       S.skillHome = { ...(S.skillHome || {}), loading: true };
+      S.skillCandidates = { ...(S.skillCandidates || {}), loading: true };
       S.skillEvolution = { ...(S.skillEvolution || {}), loading: true };
+      S.skillUsage = { ...(S.skillUsage || {}), loading: true };
       void loadSkillHomeState().finally(() => NS.render());
     }
     // 候选详情的 kse 证据 chip 也读取真实目标摘要，不能只覆盖资产详情。

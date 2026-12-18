@@ -17,7 +17,7 @@ import { p3394ObjectStoreResolve, p3394ObjectsRoot } from '../p3394_bridge/objec
 import type { P3394ChannelDescriptor } from '../p3394_bridge/channel-adapter';
 import type { P3394Envelope } from '../p3394_bridge/envelope';
 import { buildFeishuChannelDescriptor, FEISHU_CHANNEL_CAPABILITIES } from '../p3394_bridge/feishu-channel-adapter';
-import type { MessagingInstance } from './types';
+import type { MessagingInstance, MessagingInstanceInternal } from './types';
 
 export const CHANNEL_BRIDGE_NODE_KIND = 'channel_bridge' as const;
 
@@ -185,8 +185,9 @@ export async function deliverToChannelBridge(
   ownerResolver: (uid: string, instanceId: string) => Promise<{ recipientId: string } | null>,
   options?: {
     allowedSenders?: string[];
-    /** 文件投递通道（生产环境传 manager.sendProactiveFile 的包装）。
-     *  未提供时信封里的文件 part 被忽略（向后兼容）。 */
+    /** A requested file may not be silently skipped for an interactive send. */
+    requireAllFiles?: boolean;
+    /** 未提供时信封里的文件 part 被忽略（向后兼容）。 */
     sendFile?: (uid: string, input: { instanceId: string; recipientId: string; path: string; name?: string; sourceKey: string }) => Promise<unknown>;
   },
 ): Promise<{ ok: true; receipt: P3394Envelope } | { ok: false; error: string }> {
@@ -235,18 +236,21 @@ export async function deliverToChannelBridge(
   if (options?.sendFile) {
     const fileParts = (envelope.payload?.parts || [])
       .filter((part) => part.type === 'resource' || part.type === 'artifact' || part.type === 'image')
-      .slice(0, CHANNEL_BRIDGE_FILE_PARTS_MAX)
-      .map((part) => materializeFilePart(part))
-      .filter((f): f is { path: string; name: string } => f !== null);
-    for (let i = 0; i < fileParts.length; i += 1) {
-      const file = fileParts[i];
+      .slice(0, CHANNEL_BRIDGE_FILE_PARTS_MAX);
+    let index = 0;
+    for (const part of fileParts) {
+      const file = materializeFilePart(part);
+      if (!file) {
+        if (options.requireAllFiles) return { ok: false, error: 'p3394_channel_bridge_file_unavailable' };
+        continue;
+      }
       try {
         await options.sendFile(uid, {
           instanceId,
           recipientId: owner.recipientId,
           path: file.path,
           name: file.name,
-          sourceKey: `p3394:${envelope.message_id}:file:${i}`,
+          sourceKey: `p3394:${envelope.message_id}:file:${index++}`,
         });
         deliveredFiles += 1;
       } catch (error) {
@@ -269,16 +273,67 @@ export async function deliverToChannelBridge(
   return { ok: true, receipt };
 }
 
-// ── 系统触达统一信封入口（触达与对话同路）───────────────────────
-// touchpoints / 个人简报 / sendToSelf 等系统侧主动通知，不再直调
-// sendProactive，而是构造 P3394 信封经 deliverToChannelBridge 投递——
-// 与智能体触达同一条路（护栏 + 回执 + 台账运单号）。sendProactive 退为
-// 底层物理传输（台账/重试/幂等能力保留，只被本路径与 agent 分流调用）。
-// 系统身份（cogseed:<uid>）不走白名单（白名单管智能体，不管用户自配置
-// 的系统通知），但仍受实例级限流保护（防系统 bug 刷屏）。
-
-
-
+/** Commander requests use the same per-message owner approval as direct
+ * messaging tools. The bridge still owns sender admission and file decoding.
+ * Scheduled notifications do not enter this interactive path. */
+export async function deliverConfirmedChannelBridge(
+  uid: string,
+  agentId: string,
+  envelope: P3394Envelope,
+  context: { cid: string; signal?: AbortSignal | null; assertCurrent: () => void; turnId?: string },
+): ReturnType<typeof deliverToChannelBridge> {
+  const { getInstance } = await import('./registry');
+  const { sendToSelf, sendFileToSelf } = await import('./proactive');
+  const instanceId = instanceIdFromChannelBridgeAgentId(agentId);
+  if (!instanceId) return { ok: false, error: 'p3394_not_a_channel_bridge' };
+  const original = await getInstance(uid, instanceId);
+  const recipientId = original?.ownerExternalUserId;
+  if (!original || !recipientId) return { ok: false, error: 'p3394_channel_bridge_no_owner' };
+  const destination = (instance: MessagingInstanceInternal) => JSON.stringify([
+    instance.id, instance.platform, instance.feishuTenantBrand, instance.displayName, instance.ownerExternalUserId,
+    instance.ownerExternalUserName, instance.workspace?.type, instance.workspace?.spaceId,
+  ]);
+  const pinned = destination(original);
+  const isTargetCurrent = (instance: MessagingInstanceInternal): boolean => {
+    try { context.assertCurrent(); } catch { return false; }
+    const allowed = instance.policy?.channelBridgeSenderAllowlist;
+    return !context.signal?.aborted && instance.enabled && destination(instance) === pinned
+      && (!allowed || allowed.includes(envelope.sender.agent_id));
+  };
+  // The protocol message id changes on SDK replay. Keep a per-turn ledger
+  // identity that includes the destination and file content digests.
+  const digest = crypto.createHash('sha256').update(JSON.stringify([
+    context.cid, context.turnId || envelope.message_id, pinned,
+    envelope.payload.parts.map(part => [part.type, part.text, part.name, part.digest]),
+  ])).digest('hex');
+  const options = { cid: context.cid, signal: context.signal, isTargetCurrent };
+  const requireSent = (result: import('./proactive').ProactiveSendResult) => {
+    if (result.status === 'sent' && result.instance_id === instanceId) return;
+    const reason = result.status === 'not_sent' ? result.reason : result.status === 'error' ? result.code : 'target_changed';
+    throw new Error(`p3394_channel_bridge_not_sent:${reason}`);
+  };
+  let textSent = false;
+  let filesSent = 0;
+  const delivered = await deliverToChannelBridge(uid, agentId, envelope, async (_, input) => {
+    requireSent(await sendToSelf(uid, { instance_id: instanceId, target: 'self', text: input.text },
+      { ...options, sourceKey: `p3394:${digest}` }));
+    textSent = true;
+  }, async () => ({ recipientId }), {
+    allowedSenders: original.policy?.channelBridgeSenderAllowlist,
+    requireAllFiles: true,
+    sendFile: async (_, file) => {
+      // A text-only adapter's filename fallback is not a file receipt.
+      if (original.platform !== 'feishu_lark') throw new Error('file_unsupported');
+      requireSent(await sendFileToSelf(uid, { instance_id: instanceId, file_path: file.path, file_name: file.name },
+        { ...options, sourceKey: `p3394:${digest}:file:${filesSent}` }));
+      filesSent += 1;
+    },
+  });
+  if (delivered.ok === false && textSent) {
+    return { ok: false, error: `${delivered.error} (text sent, ${filesSent} file(s) sent, stopped)` };
+  }
+  return delivered;
+}
 
 // ── 限流（进程内滑动窗口）──────────────────────────────────────────────
 

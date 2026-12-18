@@ -1,10 +1,6 @@
 // Canonical regexes + thresholds for the heuristic conversation auto-title
 // ladder. Defined here so `src/main/features/chats.ts` (backend persistence
-// path) can import them directly. The renderer mirrors these in
-// `src/renderer/modules/auto-title.js` because §8 forbids cross-layer
-// imports from renderer to main; the parity is asserted in
-// `test/renderer/auto-title-parity.test.ts`, so adding a filler word to one
-// side without updating the other fails the test loudly.
+// path). The desktop consumes the title supplied by Main.
 //
 // Filler regex notes:
 //   - Both ZH and EN lists are ordered LONGEST-FIRST so the alternation

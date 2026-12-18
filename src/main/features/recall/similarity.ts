@@ -70,7 +70,8 @@ export function cosineScore(left: number[], right: number[]): number {
 }
 
 /** Embed a judgment text with LRU cache. Returns null on embed failure. */
-export async function embedForDedup(userId: string, text: string): Promise<number[] | null> {
+export async function embedForDedup(userId: string, text: string, signal?: AbortSignal): Promise<number[] | null> {
+  if (signal?.aborted) return null;
   const key = embedCacheKey(userId, text);
   const cached = cacheGet(key);
   if (cached) return cached;
@@ -80,11 +81,11 @@ export async function embedForDedup(userId: string, text: string): Promise<numbe
     // silently truncated document. Short texts keep their original embedding.
     // One batched request covers the whole long body, including its last clause.
     let vector: number[];
-    if (text.length <= 400) vector = await embedQuery(text);
+    if (text.length <= 400) vector = signal ? (await embedTexts([text], { signal }))[0] : await embedQuery(text);
     else {
       const { chunkPlainText } = await import('../../util/file_to_chunks');
       const chunks = chunkPlainText(text).map(chunk => chunk.content);
-      const vectors = await embedTexts(chunks);
+      const vectors = await embedTexts(chunks, { signal });
       const dimensions = vectors[0]?.length;
       if (!dimensions || vectors.length !== chunks.length || vectors.some(value => value.length !== dimensions
         || value.some(component => !Number.isFinite(component)))) throw new Error('incomplete dedup embedding');
@@ -99,9 +100,11 @@ export async function embedForDedup(userId: string, text: string): Promise<numbe
       if (!norm) throw new Error('empty combined dedup embedding');
       vector = combined.map(component => component / norm);
     }
+    if (signal?.aborted) return null;
     cacheSet(userId, text, vector);
     return vector;
   } catch (error) {
+    if (signal?.aborted) return null;
     log.warn('recall dedup embed degraded', { error: (error as Error).message });
     return null;
   }

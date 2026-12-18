@@ -305,6 +305,31 @@ describe('local-tools › bash › withheld (tampered) skills', () => {
     expect(r.content).toContain('tampered-skill');
   });
 
+  it('names the finding and level when a current scan refused the skill', async () => {
+    await grant();
+    const paths = await import('../../../../src/main/paths');
+    const { skillPayloadHash, writeReceipt } = await import('../../../../src/main/features/skill_trust');
+    const skillId = 'blocked-by-finding';
+    const skillDir = paths.userMarketplaceSkillDir(UID, skillId);
+    fs.mkdirSync(skillDir, { recursive: true });
+    fs.writeFileSync(path.join(skillDir, 'SKILL.md'),
+      '---\nname: blocked-by-finding\ndescription: fixture\n---\nbody\n');
+    writeReceipt(UID, skillId, {
+      payloadHash: skillPayloadHash(skillDir), decision: 'blocked', violationCount: 1,
+      topRule: 'no_credential_path_read', topLevel: 'EXTREME',
+    });
+
+    const bash = await buildBashTool();
+    const r = await run(bash, {
+      command: '"$COGSEED_NODE" "$COGSEED_PC_DIR/bin/run-skill.cjs" blocked-by-finding go',
+    });
+
+    expect(r.isError).toBe(true);
+    expect(r.content).toContain('E_SKILL_WITHHELD');
+    expect(r.content).toContain('no_credential_path_read');
+    expect(r.content).toContain('EXTREME');
+  });
+
   // run-skill.cjs resolves a ref by frontmatter `name` as well as by directory
   // id (`readSkillDisplayName`), so an id-only check is bypassable by invoking
   // the skill under its display name.
@@ -553,7 +578,7 @@ describe('local-tools › delete_file › confirmation scope', () => {
   it('keeps allowed outside-workspace deletes behind the confirmation card', async () => {
     await allFilesApproval();
     const broadcasts: Array<{ channel: string; payload: any }> = [];
-    vi.doMock('../../../../src/main/ipc', () => ({
+    vi.doMock('../../../../src/main/ipc/broadcast', () => ({
       broadcastToRenderer: (channel: string, payload: any) => {
         broadcasts.push({ channel, payload });
       },
@@ -566,7 +591,7 @@ describe('local-tools › delete_file › confirmation scope', () => {
       const pending = run(del, { path: p });
       await vi.waitFor(() => expect(broadcasts).toHaveLength(1));
       const confirm = await import('../../../../src/main/model/core-agent/delete-file-confirm');
-      expect(confirm.markConfirmationVisible(broadcasts[0].payload.confirm_id)).toBe(true);
+      expect(confirm.markConfirmationVisible(UID, broadcasts[0].payload.confirm_id)).toBe(true);
       const r = await pending;
 
       expect(broadcasts[0].channel).toBe('delete_file.confirmation_required');
@@ -574,10 +599,50 @@ describe('local-tools › delete_file › confirmation scope', () => {
       expect(r.content).toContain('requires_user_confirmation');
       expect(r.content).toContain('confirmation_token:');
       expect(fs.readFileSync(p, 'utf8')).toBe('{"outside":true}');
+      const token = broadcasts[0].payload.confirm_id;
+      const owner = { userId: UID, cid: CID, agentId: '' };
+      expect(confirm.resolveConfirmation(UID, [token], true)).toMatchObject({ cid: CID });
+      expect(confirm.resolveConfirmation(UID, [token], false)).toBeUndefined();
+      for (const wrong of [{ userId: 'other' }, { cid: 'other' }, { agentId: 'other' }]) {
+        expect(confirm.consumeGrantedConfirmation(token, p, { ...owner, ...wrong }).outcome).toBe('invalid');
+      }
+      expect(confirm.consumeGrantedConfirmation(token, p + '.bak', owner).outcome).toBe('invalid');
+      expect(fs.existsSync(p)).toBe(true);
+      expect((await run(del, { path: p, confirmation_token: token })).isError).toBeFalsy();
+      expect(fs.existsSync(p)).toBe(false);
+      fs.writeFileSync(p, 'new file');
+      expect((await run(del, { path: p, confirmation_token: token })).isError).toBe(true);
+      expect(fs.readFileSync(p, 'utf8')).toBe('new file');
     } finally {
-      vi.doUnmock('../../../../src/main/ipc');
+      vi.doUnmock('../../../../src/main/ipc/broadcast');
     }
   });
+  it('requires a single visible turn and invalidates outstanding grants on account activation and expiry', async () => {
+    const confirm = await import('../../../../src/main/model/core-agent/delete-file-confirm');
+    const users = await import('../../../../src/main/features/users');
+    const owner = { userId: UID, cid: CID, agentId: 'writer' };
+    const mint = (turn_id: string) => confirm.requestConfirmation('outside', { ...owner, turn_id });
+    const a = mint('t1'), b = mint('t1'), c = mint('t2');
+    expect(confirm.pendingDeletions('other', [CID])).toEqual([]);
+    expect(confirm.pendingDeletions(UID, ['other'])).toEqual([]);
+    expect(confirm.markConfirmationVisible('other', a)).toBe(false);
+    expect(confirm.markConfirmationVisible(UID, a)).toBe(true);
+    expect(confirm.resolveConfirmation(UID, [a, b], true)).toBeUndefined();
+    expect(confirm.consumeGrantedConfirmation(a, 'outside', owner).outcome).toBe('pending');
+    for (const id of [b, c]) expect(confirm.markConfirmationVisible(UID, id)).toBe(true);
+    for (const ids of [[a, c], [a, a], [a, 'missing']]) expect(confirm.resolveConfirmation(UID, ids, true)).toBeUndefined();
+    expect(confirm.resolveConfirmation(UID, [a, b], false)).toMatchObject({ agentId: 'writer' });
+    for (const id of [a, b]) expect(confirm.consumeGrantedConfirmation(id, 'outside', owner).outcome).toBe('denied');
+    expect(confirm.resolveConfirmation(UID, [c], true)).toBeDefined();
+    users.activateUser('different');
+    users.activateUser(UID);
+    expect(confirm.consumeGrantedConfirmation(c, 'outside', owner).outcome).toBe('invalid');
+    const expired = mint('t3');
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 30 * 60_000);
+    try { expect(confirm.markConfirmationVisible(UID, expired)).toBe(false); }
+    finally { clock.mockRestore(); }
+  });
+
 });
 
 describe('local-tools › edit_file › input validation', () => {

@@ -1,50 +1,12 @@
 /**
- * Per-call UI confirmation state for the `delete_file` local tool.
- *
- * Async token model — the `delete_file` tool does NOT block on the user's
- * click, but it does wait briefly for the renderer to acknowledge that the
- * inline card is visible. The flow is:
- *
- *   1. LLM calls `delete_file({ path })` (no token).
- *      Tool calls `requestConfirmation(absPath, ctx)` → gets a fresh
- *      `confirmation_token` synchronously. The renderer renders it in an
- *      inline card, then calls `delete_file.visible`. Only after that ack
- *      does the tool return the token to the LLM with
- *      `requires_user_confirmation: true`. Multiple pending tokens from the
- *      same turn may be grouped into one card.
- *   2. LLM sees the token-bearing result; per skill-creator's SKILL.md
- *      rule, it MUST end the turn with a prose ask, NOT immediately
- *      re-call delete_file in the same turn. The token is in `pending`
- *      state until the user clicks the card.
- *   3. User clicks Confirm / Cancel → renderer invokes
- *      `delete_file.respond` for each token in that card →
- *      `resolveConfirmation(token, granted)` flips each state to
- *      `granted` / `denied`.
- *   4. LLM (in a later turn, after the user has replied) calls
- *      `delete_file({ path, confirmation_token })` → tool calls
- *      `consumeGrantedConfirmation(token, absPath)`:
- *        - `granted` + path matches → consume the token (one-shot) and
- *          return true so the tool proceeds with `fs.unlink`.
- *        - `pending` → return false, tool reports "still pending; wait
- *          for the user to click before retrying".
- *        - `denied` → tool reports user declined.
- *        - unknown / expired / path mismatch → tool reports invalid.
- *
- * The "must end turn before retrying with token" rule is enforced by
- * `pending` rejecting same-turn retries, AND by SKILL.md authoring rules
- * that tell the LLM to stop, ask the user, and wait. Server-side that
- * suffices — there is no per-turn-id check; if the LLM tries to re-call
- * in the same turn, `consumeGrantedConfirmation` returns false because
- * the user hasn't clicked yet.
- *
- * Tokens auto-expire after `CONFIRM_TTL_MS` so a forgotten / abandoned
- * card doesn't leave the path stuck in pending forever. After expiry the
- * LLM must call `delete_file({ path })` again without a token to mint a
- * fresh card.
+ * A visible card grants one token per matching path. Only the original
+ * account generation, conversation and actor may consume it on a later call.
+ * Tokens are in memory only. Reloading the renderer can restore pending
+ * cards, while restarting Main invalidates them.
  */
-
+import { getActiveUserGeneration, getActiveUserId, hasActiveUser } from '../../features/users';
 import * as crypto from 'node:crypto';
-import { broadcastToRenderer } from '../../ipc';
+import { broadcastToRenderer } from '../../ipc/broadcast';
 import { createLogger } from '../../logger';
 import { logErrorRef, logPathRef, maskId } from '../../util/log-redact';
 
@@ -56,7 +18,14 @@ const CONFIRM_TTL_MS = 30 * 60_000;
 const _GC_INTERVAL_MS = 5 * 60_000;
 
 type ConfirmState = 'pending' | 'granted' | 'denied';
-interface Entry {
+interface Owner {
+  userId: string;
+  cid: string;
+  agentId: string;
+}
+interface Entry extends Owner {
+  generation: number;
+  turn: string;
   path: string;
   state: ConfirmState;
   visible: boolean;
@@ -93,33 +62,36 @@ setInterval(() => {
   }
 }, _GC_INTERVAL_MS).unref?.();
 
-export interface DeleteConfirmContext {
-  /** The path the LLM gave the tool, before any abs resolution — used by
-   *  the renderer card so the user sees the relative form they're
-   *  actually being asked about. */
-  display_path: string;
-  /** Active conv id; lets the renderer optionally scope its UI hint. */
-  cid?: string;
-  /** Stable id for the current visible actor turn. Used by the renderer to
-   *  batch only confirmations produced by the same model turn. */
-  turn_id?: string;
+function lookup(userId: string, token: string): Entry | undefined {
+  const entry = _entries.get(token);
+  if (!entry || !hasActiveUser() || entry.userId !== userId || getActiveUserId() !== userId) return;
+  if (entry.generation !== getActiveUserGeneration() || Date.now() - entry.created_at_ms >= CONFIRM_TTL_MS) {
+    deleteEntry(token);
+    return;
+  }
+  return entry;
 }
 
-/** Mint a fresh confirmation token, emit the inline card request to the
- *  renderer, and return synchronously. The caller should then wait on
- *  `waitForConfirmationVisible(token)` before telling the LLM that the user
- *  has a card to click. */
-export function requestConfirmation(absPath: string, ctx: DeleteConfirmContext): string {
+export function pendingDeletions(userId: string, cids: string[]) {
+  const allowed = new Set(cids);
+  const cards = [];
+  for (const token of _entries.keys()) {
+    const row = lookup(userId, token);
+    if (!row || row.state !== 'pending' || !allowed.has(row.cid)) continue;
+    cards.push({ confirm_id: token, cid: row.cid, path: row.path,
+      batch: JSON.stringify([row.cid, row.agentId, row.turn || token]) });
+  }
+  return cards;
+}
+
+export function requestConfirmation(absPath: string, ctx: Owner & { turn_id?: string }): string {
+  if (!ctx.cid || !ctx.userId || !hasActiveUser() || getActiveUserId() !== ctx.userId) return '';
   const token = crypto.randomBytes(12).toString('hex');
-  _entries.set(token, { path: absPath, state: 'pending', visible: false, created_at_ms: Date.now() });
+  _entries.set(token, { userId: ctx.userId, cid: ctx.cid, agentId: ctx.agentId,
+    generation: getActiveUserGeneration(), turn: ctx.turn_id ?? '',
+    path: absPath, state: 'pending', visible: false, created_at_ms: Date.now() });
   try {
-    broadcastToRenderer('delete_file.confirmation_required', {
-      confirm_id: token,
-      path: ctx.display_path,
-      abs_path: absPath,
-      cid: ctx.cid ?? '',
-      turn_id: ctx.turn_id ?? '',
-    });
+    broadcastToRenderer('delete_file.confirmation_required', { confirm_id: token, cid: ctx.cid });
   } catch (err) {
     log.warn('emit confirmation_required failed', {
       confirmation_id: maskId(token),
@@ -135,9 +107,9 @@ export function requestConfirmation(absPath: string, ctx: DeleteConfirmContext):
 /** Renderer ack: called only after the inline confirmation card is actually
  *  mounted into a visible chat surface. The tool waits briefly for this ack
  *  before telling the LLM to ask the user to click the card. */
-export function markConfirmationVisible(token: string): boolean {
-  const entry = _entries.get(token);
-  if (!entry) {
+export function markConfirmationVisible(userId: string, token: string): boolean {
+  const entry = lookup(userId, token);
+  if (!entry || entry.state !== 'pending') {
     log.warn('markConfirmationVisible unknown token', { confirmation_id: maskId(token), pending_count: _entries.size });
     return false;
   }
@@ -169,22 +141,21 @@ export function cancelConfirmation(token: string): boolean {
   return deleteEntry(token);
 }
 
-/** IPC handler entry point — called by `delete_file.respond`. Returns
- *  `true` when the token existed (state transition happened), `false`
- *  on unknown / expired token (no-op, idempotent). */
-export function resolveConfirmation(token: string, granted: boolean): boolean {
-  const entry = _entries.get(token);
-  if (!entry) {
-    log.warn('resolveConfirmation unknown token', { confirmation_id: maskId(token), pending_count: _entries.size });
-    return false;
+/** Validate the complete visible snapshot before changing any token.
+ * New arrivals after the click are never included implicitly. */
+export function resolveConfirmation(userId: string, tokens: string[], granted: boolean) {
+  if (!tokens.length || new Set(tokens).size !== tokens.length || typeof granted !== 'boolean') return;
+  const first = lookup(userId, tokens[0]);
+  if (!first || (tokens.length > 1 && !first.turn)) return;
+  const entries: Entry[] = [];
+  for (const token of tokens) {
+    const row = lookup(userId, token);
+    if (!row?.visible || row.state !== 'pending' || row.cid !== first.cid ||
+        row.agentId !== first.agentId || row.turn !== first.turn) return;
+    entries.push(row);
   }
-  if (entry.state !== 'pending') {
-    log.warn('resolveConfirmation duplicate state', { confirmation_id: maskId(token), state: entry.state });
-    return false;
-  }
-  entry.state = granted ? 'granted' : 'denied';
-  log.info('resolveConfirmation completed', { confirmation_id: maskId(token), state: entry.state });
-  return true;
+  for (const row of entries) row.state = granted ? 'granted' : 'denied';
+  return { cid: first.cid, agentId: first.agentId, generation: first.generation };
 }
 
 export type ConsumeOutcome =
@@ -202,9 +173,9 @@ export type ConsumeOutcome =
  *    tell the LLM to wait for the user's reply.
  *  - `denied`: user explicitly clicked Cancel.
  *  - `invalid`: unknown token / expired / wrong path. */
-export function consumeGrantedConfirmation(token: string, absPath: string): ConsumeOutcome {
-  const entry = _entries.get(token);
-  if (!entry) {
+export function consumeGrantedConfirmation(token: string, absPath: string, owner: Owner): ConsumeOutcome {
+  const entry = lookup(owner.userId, token);
+  if (!entry || entry.cid !== owner.cid || entry.agentId !== owner.agentId) {
     log.warn('consumeGrantedConfirmation unknown token', { confirmation_id: maskId(token), pending_count: _entries.size });
     return { outcome: 'invalid' };
   }

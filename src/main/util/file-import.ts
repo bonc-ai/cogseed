@@ -1,3 +1,4 @@
+import { streamFileSha256 } from './sha256';
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as fsp from 'node:fs/promises';
@@ -88,15 +89,42 @@ export async function copyLocalFileAtomic(
   source: string,
   target: string,
   expected?: Pick<LocalImportSource, 'bytes' | 'mtimeMs'>,
+  options?: { beforePublish?: () => void; exclusive?: boolean },
 ): Promise<void> {
+  return withStagedCopy(source, target, expected, async (temp) => {
+    options?.beforePublish?.();
+    if (options?.exclusive) {
+      // Publish the completed file without replacing a new occupant at target.
+      await fsp.link(temp, target);
+      return;
+    }
+    try {
+      await fsp.rename(temp, target);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== 'EEXIST' && code !== 'EPERM') throw err;
+      options?.beforePublish?.();
+      await fsp.rm(target, { force: true });
+      await fsp.rename(temp, target);
+    }
+  });
+}
+
+async function withStagedCopy<T>(
+  source: string | Buffer,
+  target: string,
+  expected: Pick<LocalImportSource, 'bytes' | 'mtimeMs'> | undefined,
+  publish: (temp: string) => Promise<T>,
+): Promise<T> {
   await fsp.mkdir(path.dirname(target), { recursive: true });
   const temp = path.join(
     path.dirname(target),
     `.cogseed-import-${process.pid}-${crypto.randomBytes(6).toString('hex')}.tmp`,
   );
   try {
-    await fsp.copyFile(source, temp);
-    if (expected) {
+    if (typeof source === 'string') await fsp.copyFile(source, temp);
+    else await fsp.writeFile(temp, source, { flag: 'wx' });
+    if (expected && typeof source === 'string') {
       const [sourceAfter, tempAfter] = await Promise.all([fsp.stat(source), fsp.stat(temp)]);
       if (
         !sourceAfter.isFile()
@@ -109,15 +137,104 @@ export async function copyLocalFileAtomic(
         });
       }
     }
-    try {
-      await fsp.rename(temp, target);
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code !== 'EEXIST' && code !== 'EPERM') throw err;
-      await fsp.rm(target, { force: true });
-      await fsp.rename(temp, target);
-    }
+    return await publish(temp);
   } finally {
     await fsp.rm(temp, { force: true }).catch(() => {});
   }
+}
+
+/** Compare the exact staged bytes without materialising two Office/PDF files in Main. */
+async function sameFileBytes(staged: string, existing: string): Promise<boolean> {
+  const file = await fsp.open(existing, 'r');
+  try {
+    const buffer = Buffer.allocUnsafe(64 * 1024);
+    for await (const chunk of fs.createReadStream(staged, { highWaterMark: buffer.length })) {
+      const bytes = chunk as Buffer;
+      let offset = 0;
+      while (offset < bytes.length) {
+        const { bytesRead } = await file.read(buffer, offset, bytes.length - offset);
+        if (!bytesRead) return false;
+        offset += bytesRead;
+      }
+      if (!bytes.equals(buffer.subarray(0, bytes.length))) return false;
+    }
+    return (await file.read(buffer, 0, 1)).bytesRead === 0;
+  } finally {
+    await file.close();
+  }
+}
+
+/** Archive-only policy. Library owners validate both the requested and final
+ * relative paths. Compare every version, even beyond a gap or a restart.
+ * Publish the very same staged inode under the import lock, never replacing
+ * a concurrent writer's file or deleting it on an uncertain outcome. */
+export async function copyVersionedLocalFile(
+  sourceAbs: string | Buffer,
+  relative: string,
+  options: {
+    lock: string;
+    root: string;
+    maxBytes: number;
+    resolve: (relative: string) => string;
+    assertCurrent: () => void;
+    onPublished: (rel: string) => void;
+    validate?: (staged: string) => Promise<void>;
+    /** Advance an explicit _vNNN suffix instead of appending a second one. */
+    numberedRevision?: boolean;
+    expectedSha256?: string;
+  },
+): Promise<{ path: string; skipped: boolean }> {
+  const target = options.resolve(relative);
+  const source = typeof sourceAbs === 'string'
+    ? await inspectLocalImportSource(sourceAbs, options.maxBytes, { skipHash: true }) : undefined;
+  const size = Buffer.isBuffer(sourceAbs) ? sourceAbs.length : source!.bytes;
+  if (size > options.maxBytes) throw new Error('archive file exceeds size limit');
+  return withLocalImportLock(options.lock, async () => {
+    try {
+      await assertLocalImportTarget(options.root, target);
+    } catch (error) {
+      // This check runs before staging or linking. A failure here is a
+      // definitive rejection, unlike a lost acknowledgement after publish.
+      if (options.expectedSha256) throw Object.assign(new Error('archive target unavailable'), { code: 'E_ARCHIVE_TARGET' });
+      throw error;
+    }
+    options.assertCurrent();
+    return withStagedCopy(sourceAbs, target, source, async (temp) => {
+      if (options.expectedSha256 && await streamFileSha256(temp) !== options.expectedSha256) {
+        throw new Error('archive source changed');
+      }
+      await options.validate?.(temp);
+      const { dir, name, ext } = path.posix.parse(relative);
+      const parent = path.dirname(target);
+      const names = new Set(await fsp.readdir(parent));
+      const suffixMatch = options.numberedRevision && /_v(\d{1,3})$/.exec(name);
+      const stem = suffixMatch ? name.slice(0, suffixMatch.index) : name;
+      const first = suffixMatch ? Number(suffixMatch[1]) : 1;
+      const version = (n: number) => n === first ? name + ext : stem + '_v' + String(n).padStart(3, '0') + ext;
+      for (const entry of names) {
+        if (!entry.startsWith(stem) || !entry.endsWith(ext)) continue;
+        const suffix = entry.slice(stem.length, -ext.length);
+        if (suffixMatch && entry !== name + ext && !(/^_v\d{3,}$/.test(suffix) && Number(suffix.slice(2)) > first)) continue;
+        // Include timestamp copies made by the original space uploader.
+        if (entry !== name + ext && suffix && !/^(_v\d{3,}|-\d{8}-\d{6}(-\d+)?)$/.test(suffix)) continue;
+        const existing = path.join(parent, entry);
+        const stat = await fsp.lstat(existing);
+        if (!stat.isFile()) throw new Error('invalid archive destination');
+        if (stat.size === size && await sameFileBytes(temp, existing)) {
+          options.assertCurrent();
+          return { path: path.posix.join(dir, entry), skipped: true };
+        }
+      }
+      let index = first;
+      while (names.has(version(index))) index++;
+      const rel = path.posix.join(dir, version(index));
+      const destination = options.resolve(rel);
+      await assertLocalImportTarget(options.root, destination);
+      options.assertCurrent();
+      // No await between the account/scope check and exclusive publication.
+      fs.linkSync(temp, destination);
+      options.onPublished(rel);
+      return { path: rel, skipped: false };
+    });
+  });
 }

@@ -54,7 +54,9 @@ export async function readHumanInstructionSource(userId: string, cid: string, me
     { kind: 'conversation', subtype: 'message', id: cognitionMessageSourceId(cid, messageId) }]);
   for (const ref of refs) if (!await isCognitionSourceEnabled(userId, ref)) throw new Error(t('cognition.create.source_unavailable'));
   const rows = (await readJsonl<GroupMessage>(conversationMessageReadFile(userId, cid), 0)).filter(row => row.id === messageId);
-  if (rows.length !== 1 || rows[0].from !== 'user' || rows[0].deleted_at || typeof rows[0].text !== 'string' || !rows[0].text.trim())
+  if (rows.length !== 1 || rows[0].from !== 'user' || rows[0].deleted_at
+    || (rows[0] as { origin_auto_task_id?: unknown }).origin_auto_task_id
+    || typeof rows[0].text !== 'string' || !rows[0].text.trim())
     throw new Error(t('cognition.create.source_unavailable'));
   return rows[0];
 }

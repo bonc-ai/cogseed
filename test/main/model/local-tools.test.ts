@@ -187,6 +187,17 @@ describe('local-tools › identity', () => {
 });
 
 describe('local-tools › publish_outputs', () => {
+  it('preserves the separate validation limit error without exposing the original exception', async () => {
+    const { lt } = await loadModules();
+    const publish = lt.createLocalTools({ onOutputsPublished: () => {
+      throw Object.assign(new Error('private file path'), { code: 'E_OUTPUT_UNVERIFIED' });
+    } }).find(t => t.name === 'publish_outputs')!;
+    const res = await publish.execute({ paths: ['large.json'] }, makeCtx());
+    expect(res.isError).toBe(true);
+    expect(res.content).toContain('E_OUTPUT_UNVERIFIED');
+    expect(res.content).not.toContain('private file path');
+  });
+
   it('accepts an explicit empty final-deliverable list', async () => {
     const { lt } = await loadModules();
     const onOutputsPublished = vi.fn(async (paths: string[]) => paths);
@@ -577,52 +588,6 @@ describe('local-tools › bash filesystem mutation scope', () => {
     }
   });
 
-  it.skipIf(process.platform === 'win32')('allows statically verifiable POSIX for-loop reads while rejecting dynamic or mutating loops', async () => {
-    const { lt, perm } = await loadModules();
-    perm.grantLocalExec();
-    await setTmpWorkspace();
-    const docs = path.join(tmpDir, 'loop-docs');
-    fs.mkdirSync(docs, { recursive: true });
-    fs.writeFileSync(path.join(docs, 'a.md'), 'ALPHA-LINE-1\nALPHA-LINE-2\nALPHA-LINE-3\nALPHA-LINE-4\n');
-    fs.writeFileSync(path.join(docs, 'b.md'), 'BETA-LINE-1\nBETA-LINE-2\n');
-    const bash = lt.createLocalTools({ userId: 'u1', cid: 'c1' }).find((t) => t.name === 'bash')!;
-
-    // Single-line `do head -n 3 "$f"` and explicit glob prefix both succeed.
-    const r1 = await bash.execute({ command: 'for f in *.md; do head -n 3 "$f"; done', timeoutMs: 5000 }, { workingDir: docs, state: {} } as any);
-    expect(r1.isError, r1.content).toBeFalsy();
-    expect(r1.content).toContain('ALPHA-LINE-1');
-    expect(r1.content).toContain('BETA-LINE-1');
-    expect(r1.content).not.toContain('ALPHA-LINE-4');
-
-    const r2 = await bash.execute({ command: 'for f in loop-docs/*.md; do cat "$f"; done', timeoutMs: 5000 }, makeCtx());
-    expect(r2.isError, r2.content).toBeFalsy();
-    expect(r2.content).toContain('ALPHA-LINE-4');
-    expect(r2.content).toContain('BETA-LINE-2');
-
-    const r3 = await bash.execute({ command: 'for f in a.md b.md; do cat "$f"; done', timeoutMs: 5000 }, { workingDir: docs, state: {} } as any);
-    expect(r3.isError, r3.content).toBeFalsy();
-    expect(r3.content).toContain('ALPHA-LINE-1');
-    expect(r3.content).toContain('BETA-LINE-1');
-
-    // Dynamic `in` lists, multi-level globs, and mutating loops stay rejected.
-    for (const command of [
-      'for f in $(ls *.md); do cat "$f"; done',
-      'for f in "$UNKNOWN_DIR"/*.md; do cat "$f"; done',
-      'for f in **/*.md; do cat "$f"; done',
-      'for f in *.md; do rm "$f"; done',
-    ]) {
-      const res = await bash.execute({ command, timeoutMs: 5000 }, { workingDir: docs, state: {} } as any);
-      expect(res.isError, command).toBe(true);
-      expect(res.content, command).toContain('E_BASH_DYNAMIC_PATH_UNSUPPORTED');
-    }
-
-    // Out-of-scope literal inside `for ...; do cat "$f"` is caught even with `do` prefix.
-    perm.setLocalExecMode('workspace_approval');
-    const escaped = await bash.execute({ command: 'for f in /etc/hosts; do cat "$f"; done', timeoutMs: 5000 }, { workingDir: docs, state: {} } as any);
-    expect(escaped.isError).toBe(true);
-    expect(escaped.content).toContain('E_BASH_READ_PATH_OUT_OF_SCOPE');
-  });
-
   it('tells the model how to rewrite a dynamic read target instead of only refusing', async () => {
     const { lt, perm } = await loadModules();
     perm.grantLocalExec();
@@ -846,6 +811,17 @@ describe('local-tools › CogSeed CLI direct execution', () => {
     };
   }
 
+  it('refuses a direct run-skill command without a bound account', async () => {
+    const { lt, perm } = await loadModules();
+    perm.grantLocalExec();
+    const pcDir = writeFakePcScript('run-skill.cjs', "process.stdout.write('unexpected dispatch');");
+    const bash = lt.createLocalTools({}).find(t => t.name === 'bash')!;
+    const result = await bash.execute({
+      command: '"$COGSEED_NODE" "$COGSEED_PC_DIR/bin/run-skill.cjs" calculator eval -- 1+1',
+    }, makeCogSeedCtx(pcDir));
+    expect(result).toMatchObject({ isError: true, content: expect.stringContaining('E_SKILL_SOURCE_UNAVAILABLE') });
+  });
+
   it('runs the standard run-skill.cjs command without requiring shell expansion', async () => {
     const { lt, perm } = await loadModules();
     perm.grantLocalExec();
@@ -853,7 +829,7 @@ describe('local-tools › CogSeed CLI direct execution', () => {
       'run-skill.cjs',
       "process.stdout.write(JSON.stringify({ argv: process.argv.slice(2), out: process.env.COGSEED_OUTPUT_DIR }));",
     );
-    const bash = lt.createLocalTools({}).find((t) => t.name === 'bash')!;
+    const bash = lt.createLocalTools({ userId: 'u1' }).find((t) => t.name === 'bash')!;
 
     const res = await bash.execute({
       command: '"$COGSEED_NODE" "$COGSEED_PC_DIR/bin/run-skill.cjs" calculator eval -- 1+1',
@@ -875,7 +851,7 @@ describe('local-tools › CogSeed CLI direct execution', () => {
       'run-skill.cjs',
       "process.stdout.write('x'.repeat(2 * 1024 * 1024)); process.stdout.write('\\nDONE\\n');",
     );
-    const bash = lt.createLocalTools({}).find((t) => t.name === 'bash')!;
+    const bash = lt.createLocalTools({ userId: 'u1' }).find((t) => t.name === 'bash')!;
 
     const res = await bash.execute({
       command: '"$COGSEED_NODE" "$COGSEED_PC_DIR/bin/run-skill.cjs" calculator eval -- 1+1',
@@ -894,7 +870,7 @@ describe('local-tools › CogSeed CLI direct execution', () => {
       'run-skill.cjs',
       "process.stdout.write(JSON.stringify({ argv: process.argv.slice(2) }));",
     );
-    const bash = lt.createLocalTools({}).find((t) => t.name === 'bash')!;
+    const bash = lt.createLocalTools({ userId: 'u1' }).find((t) => t.name === 'bash')!;
 
     const res = await bash.execute({
       command: '& "$env:COGSEED_NODE" "$env:COGSEED_PC_DIR/bin/run-skill.cjs" calculator eval -- 1+1',
@@ -913,7 +889,7 @@ describe('local-tools › CogSeed CLI direct execution', () => {
       'run-skill.cjs',
       `process.stdout.write('x'.repeat(${outputBytes}));`,
     );
-    const bash = lt.createLocalTools({}).find((t) => t.name === 'bash')!;
+    const bash = lt.createLocalTools({ userId: 'u1' }).find((t) => t.name === 'bash')!;
     const context = makeCogSeedCtx(pcDir);
     context.state.toolResultSpoolDir = path.join(tmpDir, 'tool-results');
 
@@ -936,7 +912,7 @@ describe('local-tools › CogSeed CLI direct execution', () => {
       'cogseed-pkg.cjs',
       "let body=''; process.stdin.on('data', d => body += d); process.stdin.on('end', () => process.stdout.write(JSON.stringify({ argv: process.argv.slice(2), body })));",
     );
-    const bash = lt.createLocalTools({}).find((t) => t.name === 'bash')!;
+    const bash = lt.createLocalTools({ userId: 'u1' }).find((t) => t.name === 'bash')!;
     const body = "---\nname: Demo\n---\n\n# Demo";
 
     const res = await bash.execute({
@@ -957,7 +933,7 @@ describe('local-tools › CogSeed CLI direct execution', () => {
       'run-skill.cjs',
       "process.stdout.write(JSON.stringify({ argv: process.argv.slice(2) }));",
     );
-    const bash = lt.createLocalTools({}).find((t) => t.name === 'bash')!;
+    const bash = lt.createLocalTools({ userId: 'u1' }).find((t) => t.name === 'bash')!;
     const outPath = path.join(tmpDir, 'run-skill-output.json');
     const errPath = path.join(tmpDir, 'run-skill-stderr.txt');
 
@@ -988,7 +964,7 @@ describe('local-tools › CogSeed CLI direct execution', () => {
         "console.log('parent done');",
       ].join(''),
     );
-    const bash = lt.createLocalTools({}).find((t) => t.name === 'bash')!;
+    const bash = lt.createLocalTools({ userId: 'u1' }).find((t) => t.name === 'bash')!;
 
     const started = Date.now();
     const res = await bash.execute({

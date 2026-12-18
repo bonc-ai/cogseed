@@ -66,7 +66,7 @@ describe('desktop connector permission boundary', () => {
     const pending = runDesktopConnectorTool(request.user_id, 'desktop_connector_call_tool', { ...input, connector_id: 'native-connector' }, { ...request, agent_id: undefined });
     await vi.waitFor(() => expect(popups).toHaveLength(1));
     expect(nativeCall).not.toHaveBeenCalled();
-    await respondActionApproval(popups[0].request_id, 'deny');
+    await respondActionApproval(request.user_id, popups[0].request_id, 'deny');
     expect(await pending).toMatchObject({ isError: true, content: expect.stringContaining('E_ACTION_APPROVAL_DENIED') });
     expect(nativeCall).not.toHaveBeenCalled();
   });
@@ -77,7 +77,7 @@ describe('desktop connector permission boundary', () => {
     const pending = runDesktopConnectorTool(request.user_id, 'desktop_connector_call_tool', { ...input, tool_name: 'get_and_delete_recording' }, request);
     await vi.waitFor(() => expect(popups).toHaveLength(1));
     expect(desktopCall).not.toHaveBeenCalled();
-    await respondActionApproval(popups[0].request_id, 'deny');
+    await respondActionApproval(request.user_id, popups[0].request_id, 'deny');
     expect(await pending).toMatchObject({ isError: true, content: expect.stringContaining('E_ACTION_APPROVAL_DENIED') });
     expect(desktopCall).not.toHaveBeenCalled();
   });

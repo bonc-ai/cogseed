@@ -45,6 +45,16 @@ function baseInstance(transport: any): any {
 }
 
 describe('ipc/connectors renderer DTO', () => {
+  it('exposes the React connector routes and rejects unscoped cancellation', async () => {
+    const { invokeHandlers } = await import('../../../src/main/ipc/connectors');
+    expect(Object.keys(invokeHandlers).sort()).toEqual([
+      'add_custom', 'cancel_oauth', 'cancel_runtime', 'catalog', 'connect_email', 'connect_interactive_token',
+      'install_confirm_response', 'list', 'prepare_runtime', 'refresh', 'remove', 'set_enabled', 'start_oauth',
+    ].map(name => 'connectors.' + name));
+    await expect(invokeHandlers['connectors.cancel_oauth']({ catalog_id: 'github' }, { userId: 'u-ipc' }))
+      .rejects.toThrow('invalid connector attempt');
+  });
+
   it('accepts OAuth start without waiting for the browser callback', async () => {
     const beginOAuthConnect = vi.fn(() => ({ attempt_id: 'attempt-1' }));
     vi.doMock('../../../src/main/features/connectors', () => ({ beginOAuthConnect }));

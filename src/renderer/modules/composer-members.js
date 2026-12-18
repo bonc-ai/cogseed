@@ -118,7 +118,7 @@
     if (internal.length) {
       groups.push({
         id: INTERNAL_SOURCE,
-        name: tr('composer.model.source_internal', 'CogSeed / Task Agent'),
+        name: tr('composer.model.source_internal', '内置运行底座（原 CogSeed / Task Agent）'),
         external: false,
         members: internal.map(memberKeyOf),
       });
@@ -289,6 +289,35 @@
     return '';
   }
 
+  // Display projection only. The host's binding (or explicitly prepared new
+  // assistant draft) owns identity; resource candidates never choose a root.
+  function primaryAssistant(target) {
+    const tg = target || 'conversation';
+    if (tg === 'new-chat') {
+      const bot = window.getNewTaskAssistant?.();
+      return bot?.agent_id ? { id: bot.agent_id, name: bot.name || bot.agent_id } : window.getDefaultAssistantForTarget?.(tg) || null;
+    }
+    if (tg !== 'conversation' || !currentCidSafe()) return null;
+    const binding = window.getPersonalBotConversationBinding?.(currentCidSafe());
+    if (binding?.agentId) return { id: binding.agentId, name: binding.bot?.name || binding.agentId };
+    // A stored personal binding remains ownership while its host details load.
+    // Never flash the old default receiver during that asynchronous gap.
+    const row = typeof conversations === 'undefined' ? null : conversations.find(item => item.conversation_id === currentCidSafe());
+    if (row?.personal_bot_agent_id) {
+      const id = row.personal_bot_agent_id;
+      const bot = candidateAgentList().find(agent => agent.agent_id === id);
+      return { id, name: bot?.name || id };
+    }
+    return window.getDefaultAssistantForTarget?.(tg) || null;
+  }
+
+  function displayedMembers(target) {
+    const owner = primaryAssistant(target);
+    const members = rawMembers(target);
+    if (!owner) return effectiveMembers(members);
+    return [{ kind: owner.kind || 'agent', ...owner }, ...members.filter(member => member.id !== owner.id && (owner.kind === 'commander' || member.kind !== 'commander'))];
+  }
+
   function targetKeyOf(target) {
     const tg = target || 'conversation';
     if (tg === 'new-chat') return 'new-chat';
@@ -351,6 +380,204 @@
       }
     } catch (_) { /* ignore */ }
     return '';
+  }
+
+  // ─── 协作可用性（P1-A）：Main 只读宿主事实投影 ───────────────────────────
+  // Renderer 只做翻译与受控导航；selectable 不是授权，发送/排队/恢复仍由
+  // 原 Main owner 复核。读取中/失败时已配置候选一律视为「未核实」，不能新增
+  // 选择；固定 owner 与已选失效成员的移除不受影响。
+  // 缓存按「账号代次 + 目标 + 会话 + 空间 + 草稿 owner」隔离：切换会话、空间、
+  // 账号或草稿 owner 后，旧响应既不能提交也不能被读取。auto/project 没有本包
+  // 可信的上下文接缝，不查询也不写 conversation/new-chat 缓存。
+  const _availabilityByScope = new Map();
+  const _availabilitySeq = new Map();
+  let _availabilityGeneration = 0;
+  let _availabilityAccount = '';
+  const REASON_FALLBACKS = {
+    disabled: '已停用，当前不能参与协作',
+    connection_unready: '尚未连接或连接未就绪',
+    permission_denied: '当前操作尚未获得所需授权',
+    outside_space: '当前空间未包含该助手',
+    deleted: '原助手已删除，历史记录保留',
+    unknown: '暂时无法核实可用性',
+    loading: '正在读取可用性…',
+  };
+  function availabilityAccount() {
+    const uid = typeof currentUserId === 'string' ? currentUserId : '';
+    if (uid !== _availabilityAccount) {
+      _availabilityAccount = uid;
+      _availabilityGeneration += 1;
+      _availabilityByScope.clear();
+    }
+    return uid;
+  }
+  function availabilityScope(target) {
+    const uid = availabilityAccount();
+    if (!uid) return null;
+    const tg = target || 'conversation';
+    if (tg === 'conversation') {
+      const cid = currentCidSafe();
+      if (!cid) return null;
+      // The authoritative conversation record wins: "move to space" updates
+      // the conversations array (unbinding deletes space_id), while the
+      // personal-bot workbench binding is a cached projection. A present
+      // record without a space is an unbind, never a fallback to the old one.
+      let spaceId = '';
+      let ownerAgentId = '';
+      let fromRecord = false;
+      try {
+        const list = typeof conversations !== 'undefined' && Array.isArray(conversations) ? conversations : null;
+        const row = list ? list.find((item) => item && item.conversation_id === cid) : null;
+        if (row) {
+          fromRecord = true;
+          spaceId = typeof row.space_id === 'string' ? row.space_id : '';
+          ownerAgentId = typeof row.personal_bot_agent_id === 'string' ? row.personal_bot_agent_id : '';
+        }
+      } catch (_) { /* 旧环境无该全局 */ }
+      if (!fromRecord) {
+        const binding = typeof root.getPersonalBotConversationBinding === 'function'
+          ? root.getPersonalBotConversationBinding(cid) : null;
+        spaceId = String(binding && binding.spaceId ? binding.spaceId : '');
+        ownerAgentId = String(binding && binding.agentId ? binding.agentId : '');
+      }
+      return { key: `${_availabilityGeneration}|conversation|${cid}|${spaceId}|${ownerAgentId}`, target: tg, cid, spaceId, ownerAgentId };
+    }
+    if (tg === 'new-chat') {
+      const spaceId = typeof root.getNewChatSpaceId === 'function' ? String(root.getNewChatSpaceId() || '') : '';
+      const ownerAgentId = String(root.getNewTaskAssistant?.()?.agent_id || '');
+      return { key: `${_availabilityGeneration}|new-chat|${spaceId}|${ownerAgentId}`, target: tg, cid: '', spaceId, ownerAgentId };
+    }
+    // auto/project: no trusted context in this package. Keep the original path
+    // and never write a conversation/new-chat range.
+    return null;
+  }
+  // Account lifecycle (hub login/logout/switch) invalidates every cached range
+  // and in-flight reply. Subscribed through the same push API the account chip
+  // uses; the renderer never chooses a recovery/authorization mode.
+  function availabilityContextChanged() {
+    _availabilityGeneration += 1;
+    _availabilityByScope.clear();
+    _availabilitySeq.clear();
+    try { root.dispatchEvent(new CustomEvent('composer-availability-changed', { detail: { target: '' } })); } catch (_) { /* 非 DOM 环境 */ }
+  }
+  try {
+    const onPush = root.cogseed && root.cogseed.onPushEvent;
+    if (typeof onPush === 'function') {
+      onPush('hub-account:state-changed', availabilityContextChanged);
+      onPush('hub-account:login-result', availabilityContextChanged);
+    }
+  } catch (_) { /* 推送不可用时保留代次比较 */ }
+  function availabilityEntry(target) {
+    const scope = availabilityScope(target);
+    return scope ? (_availabilityByScope.get(scope.key) || null) : null;
+  }
+  function availabilityInfo(target, key) {
+    const entry = availabilityEntry(target);
+    if (!entry || !entry.byAgentId) return null;
+    return entry.byAgentId.get(String(key)) || null;
+  }
+  function availabilityState(target) {
+    const entry = availabilityEntry(target);
+    return entry ? entry.state : 'idle';
+  }
+  function reasonText(info) {
+    if (!info || !info.primaryReason) return '';
+    const key = String(info.primaryReason);
+    const base = tr(`composer.members.reason.${key}`, REASON_FALLBACKS[key] || REASON_FALLBACKS.unknown);
+    const others = Array.isArray(info.reasons)
+      ? info.reasons.filter((reason) => reason && reason !== key)
+      : [];
+    return others.length
+      ? `${base} · ${tr('composer.members.reason_more', '另有 {n} 项限制', { n: others.length })}`
+      : base;
+  }
+  /** A ready host result that omits a configured agent means the host cannot
+   *  currently verify it (deleted/unreadable catalog entry): it stays an
+   *  unverified row, never an offerable one. */
+  function readyMissingInfo(target) {
+    if (availabilityState(target) !== 'ready') return null;
+    return { primaryReason: 'unknown', reasons: ['unknown'], action: 'retry', selectable: false };
+  }
+  /** Row state for a configured candidate that the host has not verified yet. */
+  function unverifiedInfo(target) {
+    const state = availabilityState(target);
+    // `idle` = no entry for this scope yet. With a bridge that means the host
+    // fact for a supported scope is not read yet (scope switch/unbind) and must
+    // not open the range; without any bridge (VM harness) the legacy path is
+    // preserved. `loading`/`error` are read gaps and cannot be selected either.
+    if (state === 'idle') {
+      // No verified fact for this scope (scope switch/unbind/account cycle).
+      // Only conversation/new-chat are supported scopes: with the canonical
+      // bridge they must not offer anything until their read lands. auto and
+      // project never get an availability scope (their own governing rules
+      // still apply), and the bridge-less VM harness stays on the legacy path.
+      const tg = target || 'conversation';
+      const supported = tg === 'conversation' || tg === 'new-chat';
+      const bridge = root.cogseed && typeof root.cogseed.invoke === 'function';
+      return bridge && supported
+        ? { primaryReason: 'loading', reasons: ['loading'], action: '', selectable: false }
+        : null;
+    }
+    if (state === 'error') return { primaryReason: 'unknown', reasons: ['unknown'], action: 'retry', selectable: false };
+    if (state !== 'ready') return { primaryReason: 'loading', reasons: ['loading'], action: '', selectable: false };
+    return null;
+  }
+  function notifyAvailability(target) {
+    try {
+      // Same key the picker owner compares against (`targetKeyOf`), so a repaint
+      // only happens for the range that actually finished reading.
+      root.dispatchEvent(new CustomEvent('composer-availability-changed', { detail: { target: targetKeyOf(target) } }));
+    } catch (_) { /* 非 DOM 环境 */ }
+  }
+  async function refreshAvailability(target) {
+    const bridge = root.cogseed;
+    if (!bridge || typeof bridge.invoke !== 'function') return;
+    const scope = availabilityScope(target);
+    if (!scope) return;
+    const generation = _availabilityGeneration;
+    const seq = (_availabilitySeq.get(scope.key) || 0) + 1;
+    _availabilitySeq.set(scope.key, seq);
+    const current = () => generation === _availabilityGeneration
+      && _availabilitySeq.get(scope.key) === seq
+      && availabilityScope(target)?.key === scope.key;
+    // A pending read is not a fact: drop the old map so no stale selectable
+    // entry can be used while the fresh context is loading.
+    _availabilityByScope.set(scope.key, { state: 'loading', byAgentId: new Map() });
+    notifyAvailability(target);
+    let next;
+    try {
+      const payload = scope.target === 'conversation'
+        ? { conversationId: scope.cid }
+        : {
+          ...(scope.spaceId ? { spaceId: scope.spaceId } : {}),
+          ...(scope.ownerAgentId ? { ownerAgentId: scope.ownerAgentId } : {}),
+        };
+      const result = await bridge.invoke('personal_bot.collaboration_availability', payload);
+      if (!current()) return;
+      // Canonical error envelopes resolve with `{ok:false}`; malformed success
+      // shapes must not be treated as "this person does not exist".
+      if (!result || result.ok === false || !Array.isArray(result.candidates)) throw new Error('availability read failed');
+      const byAgentId = new Map();
+      for (const row of result.candidates) {
+        if (!row || typeof row !== 'object' || typeof row.agentId !== 'string' || !row.agentId
+          || typeof row.selectable !== 'boolean' || !Array.isArray(row.reasons)) {
+          throw new Error('malformed availability');
+        }
+        byAgentId.set(row.agentId, row);
+      }
+      next = {
+        state: 'ready',
+        byAgentId,
+        ownerAgentId: typeof result.ownerAgentId === 'string' ? result.ownerAgentId : '',
+        spaceId: result.spaceId === undefined ? null : result.spaceId,
+      };
+    } catch (_) {
+      if (!current()) return;
+      next = { state: 'error', byAgentId: new Map() };
+    }
+    if (!current()) return;
+    _availabilityByScope.set(scope.key, next);
+    notifyAvailability(target);
   }
 
   function agentIndex() {
@@ -444,13 +671,15 @@
         !historyUsed.has(index)
         && token.id === candidate.id
         && token.name === candidate.name
-        && token.text === candidate.text
         && token.start === candidate.start
-        && token.end === candidate.end
+        && candidate.text.startsWith(token.text)
+        && /^\s*$/.test(candidate.text.slice(token.text.length))
       ));
       if (historyIndex < 0) continue;
       historyUsed.add(historyIndex);
-      authorized.push({ ...candidate, kind: history[historyIndex].kind });
+      // Undo may restore extra surrounding whitespace. Authorize only the
+      // historical atom at its exact original range, never that extra suffix.
+      authorized.push({ ...history[historyIndex] });
     }
     return setMentionSidecar(target, authorized);
   }
@@ -889,6 +1118,7 @@
 
   function memberRows(target, mode) {
     const members = rawMembers(target);
+    const owner = primaryAssistant(target);
     // 「本条点名」模式勾选的是草稿里已有的标记，不改变会话成员（FR-002）。
     const checked = mode === 'mentions'
       ? new Set(mentionIdsForTarget(target, (composerTextarea(target) || {}).value))
@@ -897,7 +1127,13 @@
 
     // 勾选态＝真实已选（原型 list() 同语义）：名单为空时 CogSeed 也不勾选——
     // "默认接收"由入口的 aria-label 说明，列表只反映真实选择。
-    rows.push({
+    if (owner) rows.push({
+      key: owner.id, kind: owner.kind || 'agent', group: 'owner', name: owner.name,
+      description: tr('composer.members.primary_hint', '负责本会话的协调、执行与最终交付'),
+      checked: mode === 'mentions' ? checked.has(owner.id) : true,
+      fixed: mode !== 'mentions',
+    });
+    else rows.push({
       key: COMMANDER_ID,
       kind: 'commander',
       group: '',
@@ -906,17 +1142,28 @@
       checked: checked.has(COMMANDER_ID),
     });
 
+    const memberIds = new Set(members
+      .filter((member) => member.kind === 'agent')
+      .map((member) => memberKeyOf(member)));
     for (const agent of candidateAgentList()) {
       if (!agent || !agent.agent_id) continue;
       const key = String(agent.agent_id);
+      if (key === owner?.id) continue;
       const external = isExternalAgentRecord(agent);
+      const info = availabilityInfo(target, key) || readyMissingInfo(target) || unverifiedInfo(target);
+      const blocked = !!(info && info.selectable === false);
+      const reason = blocked ? reasonText(info) : '';
+      // 已选成员即使不可用也保留可勾选行，否则用户无法移除（任务书 §3.2）。
+      const removable = blocked && mode === 'members' && memberIds.has(key);
       rows.push({
         key,
         kind: 'agent',
         group: external ? 'external' : 'task',
         name: String(agent.name || key),
-        description: describeAgent(agent, external),
-        checked: checked.has(key),
+        description: reason || describeAgent(agent, external),
+        checked: blocked ? removable : checked.has(key),
+        ...(blocked && removable ? { retained: true, action: info.action || '', reasons: info.reasons || [] } : {}),
+        ...(blocked && !removable ? { unavailable: true, action: info.action || '', reasons: info.reasons || [] } : {}),
       });
     }
 
@@ -948,18 +1195,52 @@
       const key = memberKeyOf(member);
       if (member.kind !== 'agent' || !key || listed.has(key)) continue;
       const agent = index.get(key) || null;
+      const retainedInfo = availabilityInfo(target, key);
+      const verified = retainedInfo || (availabilityState(target) === 'ready'
+        ? { primaryReason: 'unknown', reasons: ['unknown'], action: 'retry', selectable: false }
+        : unverifiedInfo(target));
+      const blocked = !!(verified && verified.selectable === false);
+      const retainedReason = verified && verified.primaryReason ? reasonText(verified) : '';
+      // Members mode keeps the removability contract; body mentions mode must
+      // not turn a stopped/missing/unverified member into a new mention.
+      const mentionBlocked = mode === 'mentions' && blocked;
       rows.push({
         key,
         kind: 'agent',
         group: agent ? (isExternalAgentRecord(agent) ? 'external' : 'task') : 'task',
         name: String(member.name || (agent && agent.name) || key),
-        description: agent
+        description: retainedReason || (agent
           ? describeAgent(agent, isExternalAgentRecord(agent))
-          : tr('composer.members.retained_hint', '已选成员，仍可取消'),
+          : tr('composer.members.retained_hint', '已选成员，仍可取消')),
         checked: true,
-        retained: true,
+        ...(mentionBlocked
+          ? { unavailable: true, action: verified.action || '', reasons: verified.reasons || [] }
+          : { retained: true, ...(verified && verified.action ? { action: verified.action } : {}), ...(verified && verified.reasons ? { reasons: verified.reasons } : {}) }),
       });
       listed.add(key);
+    }
+
+    // Main 投影里存在、但既有可执行目录过滤掉的条目（典型：已停用）：按宿主
+    // 原因显示，而不是静默消失。仍保留下方 out-of-scope 回退，供读取失败时
+    // 沿用原空间提示。
+    const availability = availabilityEntry(target);
+    if (availability && availability.state === 'ready') {
+      for (const [key, info] of availability.byAgentId) {
+        if (!info || listed.has(key) || key === owner?.id) continue;
+        const record = index.get(key) || null;
+        const external = info.kind === 'external';
+        const blocked = info.selectable === false;
+        rows.push({
+          key,
+          kind: 'agent',
+          group: external ? 'external' : 'task',
+          name: String((record && record.name) || info.name || key),
+          description: blocked ? reasonText(info) : describeAgent(record || {}, external),
+          checked: false,
+          ...(blocked ? { unavailable: true, action: info.action || '', reasons: info.reasons || [] } : {}),
+        });
+        listed.add(key);
+      }
     }
 
     // 空间作用域排除的内部 Task Agent：显示原因，而不是静默消失（PRD AC-04）。
@@ -988,11 +1269,11 @@
       return tr('composer.members.external_hint', '本机 {cli} 命令行', { cli });
     }
     const desc = (typeof pickDesc === 'function') ? pickDesc(agent, (typeof getLang === 'function' ? getLang() : 'zh')) : '';
-    return String(desc || '').trim() || tr('composer.members.task_hint', 'CogSeed 内部成员');
+    return String(desc || '').trim() || tr('composer.members.task_hint', '可协作的本机助手');
   }
 
   /** 分组顺序与原型一致：CogSeed → 外接 Agent → Task Agent（组内保持原序）。 */
-  const GROUP_RANK = { '': 0, external: 1, task: 2, contact: 3 };
+  const GROUP_RANK = { '': 0, owner: 0, external: 1, task: 2, contact: 3 };
   function orderRowsByGroup(rows) {
     return rows
       .map((row, index) => ({ row, index }))
@@ -1011,10 +1292,14 @@
    *  行本身只是 agents.js 绑定的点击目标，因此用 div 承载、由 uiCheckbox
    *  提供勾选状态与可访问名（tabindex=-1：焦点仍由选择器输入框统一托管，
    *  Enter 走 .active 行的既有键盘路径）。 */
-  function createMemberRow(row, mode) {
+  function createMemberRow(row, mode, target) {
     const item = document.createElement('div');
     item.className = `skill-picker-item composer-member-row${row.checked ? ' is-checked' : ''}${row.unavailable ? ' is-unavailable' : ''}`;
-    if (row.unavailable) {
+    if (row.fixed) {
+      item.dataset.composerMemberFixed = row.key;
+      item.setAttribute('aria-disabled', 'true');
+      item.title = row.description || '';
+    } else if (row.unavailable) {
       // 不可选行不进 [data-composer-member]：点击绑定与键盘 roving 都按该属性
       // 选取，因此这里天然不会被选中，只负责说明原因。
       item.dataset.composerMemberUnavailable = row.key;
@@ -1025,7 +1310,9 @@
       item.dataset.memberKind = row.kind;
       item.dataset.memberName = row.name;
     }
-    const rowLabel = mode === 'mentions'
+    const rowLabel = row.fixed
+      ? tr('composer.members.primary_aria', '主助手 {name}，负责协调与交付', { name: row.name })
+      : mode === 'mentions'
       ? tr('composer.members.mention_aria', '点名 {name}', { name: row.name })
       : tr('composer.members.member_aria', '选择会话成员 {name}', { name: row.name });
 
@@ -1041,6 +1328,7 @@
         id: `composer-member-${String(row.key).replace(/[^A-Za-z0-9_-]/g, '-')}`,
         label: rowLabel,
         checked: !!row.checked,
+        disabled: !!row.fixed,
         attrs: { 'data-composer-member-check': row.key, tabindex: '-1' },
       });
     }
@@ -1058,14 +1346,42 @@
       desc.textContent = row.description;
       body.appendChild(desc);
     }
+    // P1-A：受控导航入口。只在宿主给出 action 时出现；它不授予选择/执行，
+    // 只打开原管理/连接/空间入口，且保留当前会话、空间与草稿。
+    if (row.action && typeof root.uiButton === 'function') {
+      const actionId = String(row.action);
+      const manage = document.createElement('span');
+      manage.className = 'composer-member-manage';
+      manage.innerHTML = root.uiButton({
+        label: actionId === 'retry'
+          ? tr('composer.members.retry_availability', '重新读取')
+          : tr('composer.members.manage', '去管理'),
+        role: 'ghost',
+        size: 'sm',
+        attrs: { 'data-composer-member-manage': actionId, 'data-composer-member-manage-id': String(row.key) },
+      });
+      const button = manage.querySelector('[data-composer-member-manage]');
+      if (button) {
+        button.addEventListener('click', (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          if (actionId === 'retry') { void refreshAvailability(target); return; }
+          if (typeof root.openAssistantAvailabilityTarget === 'function') {
+            void root.openAssistantAvailabilityTarget(actionId, String(row.key));
+          }
+        });
+      }
+      body.appendChild(manage);
+    }
     item.appendChild(body);
     return item;
   }
 
   const GROUP_LABELS = {
+    owner: () => tr('composer.members.group_owner', '当前主助手'),
     cogseed: () => tr('composer.members.group_cogseed', 'CogSeed'),
-    external: () => tr('composer.members.group_external', '外接 Agent'),
-    task: () => tr('composer.members.group_task', 'Task Agent'),
+    external: () => tr('composer.members.group_external', '外接智能体'),
+    task: () => tr('composer.members.group_task', '助手'),
     contact: () => tr('composer.members.group_contact', '联系人'),
   };
 
@@ -1086,6 +1402,27 @@
       hint.textContent = scopeHint;
       fragment.appendChild(hint);
     }
+    // 可用性读取失败要显式说明并可重试，不能静默退回到「像是没有这个人」。
+    if (availabilityState(target) === 'error' && !filter) {
+      const hint = document.createElement('div');
+      hint.className = 'skill-picker-empty-hint composer-availability-hint';
+      hint.textContent = tr('composer.members.availability_failed', '暂时无法读取协作可用性');
+      if (typeof root.uiButton === 'function') {
+        const retry = document.createElement('span');
+        retry.className = 'composer-availability-retry';
+        retry.innerHTML = root.uiButton({
+          label: tr('composer.members.retry_availability', '重新读取'),
+          role: 'ghost', size: 'sm', attrs: { 'data-composer-availability-retry': '1' },
+        });
+        retry.querySelector('[data-composer-availability-retry]')?.addEventListener('click', (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          void refreshAvailability(target);
+        });
+        hint.appendChild(retry);
+      }
+      fragment.appendChild(hint);
+    }
     let group = '';
     for (const row of rows) {
       // 原型：group 为空的行（CogSeed）不出标题，只给外接 / Task Agent 分组。
@@ -1093,10 +1430,12 @@
         group = row.group;
         const label = document.createElement('div');
         label.className = 'skill-picker-group-label';
-        label.textContent = GROUP_LABELS[group] ? GROUP_LABELS[group]() : group;
+        label.textContent = group === 'task' && primaryAssistant(target)
+          ? tr('composer.members.group_collaborators', '可协作助手')
+          : GROUP_LABELS[group] ? GROUP_LABELS[group]() : group;
         fragment.appendChild(label);
       }
-      fragment.appendChild(createMemberRow(row, mode));
+      fragment.appendChild(createMemberRow(row, mode, target));
     }
     return fragment;
   }
@@ -1137,7 +1476,7 @@
     if (count) {
       count.textContent = mode === 'mentions'
         ? tr('composer.members.mention_count', '本条点名 {n} 个', { n: mentionCountInDraft(target) })
-        : tr('composer.members.count', '会话成员 {n} 个', { n: effectiveMembers(rawMembers(target)).length });
+        : tr('composer.members.count', '会话成员 {n} 个', { n: displayedMembers(target).length });
     }
   }
 
@@ -1194,6 +1533,10 @@
     orderRowsByGroup,
     updatePickerChrome,
     memberRows: (target, mode) => memberRows(target, mode),
+    availabilityState,
+    refreshAvailability,
+    availabilityFor: (target) => availabilityEntry(target),
+    reasonTextFor: reasonText,
     inputIdOf,
     targetKeyOf,
     currentCidSafe,

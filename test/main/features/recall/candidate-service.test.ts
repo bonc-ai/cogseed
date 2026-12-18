@@ -84,18 +84,14 @@ describe('Recall candidate governance', () => {
       summary: 'Concise decisions',
       suggestedType: 'rule' as const,
       suggestedScope: 'product',
-      sourceRefs: [
-        { kind: 'memory' as const, id: 'mem-a' },
-        { kind: 'memory' as const, id: 'mem-a' },
-        { kind: 'execution' as const, id: 'exec-a', degraded: true, reason: 'archived' },
-      ],
+      sourceRefs: [],
     };
 
     const first = await createNightlyCandidateFixture('user-a', input);
     const duplicate = await createNightlyCandidateFixture('user-a', input);
     expect(duplicate.id).toBe(first.id);
-    expect(first.sourceRefs).toHaveLength(4);
-    expect(first.sourceRefs).toEqual(expect.arrayContaining([expect.objectContaining({ id: 'mem-a' }), expect.objectContaining({ id: 'exec-a' })]));
+    expect(first.sourceRefs).toHaveLength(3);
+    expect(first.sourceRefs.every(ref => ref.kind === 'conversation')).toBe(true);
     expect(first.status).toBe('pending_review');
 
     const edited = await candidates.updateRecallCandidate('user-a', first.id, {
@@ -124,18 +120,14 @@ describe('Recall candidate governance', () => {
       applicableWhen: ['正式评审与架构决策时'],
       forbiddenWhen: ['内部快速对齐'],
       suggestedScope: 'project',
-      sourceRefs: [{
-        kind: 'artifact_file',
-        subtype: 'context_file',
-        id: 'ctx-a',
-        title: 'C:\\private\\context.md',
-        excerpt: 'private context body',
-      }],
+      sourceRefs: [],
     });
 
-    expect(candidate.sourceRefs[0]).toMatchObject({ kind: 'artifact_file', subtype: 'context_file', id: 'ctx-a' });
-    expect(candidate.sourceRefs[0]).not.toHaveProperty('title');
-    expect(candidate.sourceRefs[0]).not.toHaveProperty('excerpt');
+    for (const ref of candidate.sourceRefs) {
+      expect(ref).not.toHaveProperty('title');
+      expect(ref).not.toHaveProperty('excerpt');
+    }
+    expect(JSON.stringify(candidate.sourceRefs)).not.toContain('private context body');
   });
 
   it('uses the capture key as the retry idempotency boundary', async () => {
@@ -146,16 +138,26 @@ describe('Recall candidate governance', () => {
       applicableWhen: ['正式评审与架构决策时'],
       forbiddenWhen: ['内部快速对齐'],
       suggestedScope: 'project',
-      sourceRefs: [{ kind: 'message', id: 'msg-a' }],
+      sourceRefs: [],
       captureKey: 'capture-rcap-a-0',
     });
-    const retried = await createNightlyCandidateFixture('user-a', {
+    await expect(createNightlyCandidateFixture('user-a', {
       judgment: 'A retry returned slightly different wording.',
       suggestedType: 'rule',
       applicableWhen: ['正式评审与架构决策时'],
       forbiddenWhen: ['内部快速对齐'],
       suggestedScope: 'project',
-      sourceRefs: [{ kind: 'message', id: 'msg-a' }],
+      sourceRefs: [],
+      captureKey: 'capture-rcap-a-0',
+    })).rejects.toThrow(/contract conflict/);
+
+    const retried = await createNightlyCandidateFixture('user-a', {
+      judgment: 'Keep the original extracted decision.',
+      suggestedType: 'rule',
+      applicableWhen: ['正式评审与架构决策时'],
+      forbiddenWhen: ['内部快速对齐'],
+      suggestedScope: 'project',
+      sourceRefs: [],
       captureKey: 'capture-rcap-a-0',
     });
 
@@ -232,10 +234,11 @@ describe('Recall candidate governance', () => {
 
   it('rejects retired KSTAR producer fields even alongside genuine nightly formation', async () => {
     const candidates = await service();
-    const input = await prepareNightlyCandidateInput('user-a', {
+    const prepared = await prepareNightlyCandidateInput('user-a', {
       judgment: 'Verify the acceptance criteria before finalizing.', summary: 'Acceptance criteria habit',
-      suggestedType: 'rule', suggestedScope: 'project', sourceRefs: [{ kind: 'execution', id: 'kse-a' }],
+      suggestedType: 'rule', suggestedScope: 'project', sourceRefs: [],
     });
+    const input = { ...prepared, evidenceRefs: [...(prepared.evidenceRefs || []), { kind: 'execution' as const, id: 'kse-a' }] };
     await expect(candidates.saveRecallCandidate('user-a', { ...input, manual: true }))
       .rejects.toThrow(/KSTAR source requires its single owning formation proof/);
     await expect(candidates.saveRecallCandidate('user-a', { ...input, learningProvenance: {
@@ -369,18 +372,16 @@ describe('Recall candidate governance', () => {
     expect(await candidates.readRecallCandidate('user-a', systemHeld.id)).toMatchObject({ status: 'deferred' });
   });
 
-  it('merges exact duplicate evidence within the same nightly capture', async () => {
+  it('merges exact duplicate evidence within the same capture', async () => {
     const input = await prepareNightlyCandidateInput('user-a', {
       judgment: 'Verify source freshness before using a fact.', value: 'Avoid stale decisions.',
       suggestedType: 'rule', suggestedScope: 'project', suggestedAction: 'create',
-      sourceRefs: [{ kind: 'conversation', id: 'conv-a' }],
+      sourceRefs: [],
     });
     const first = await createNightlyCandidateFixture('user-a', input);
-    const extra = { kind: 'execution_evaluation' as const, id: 'run-a' };
-    const second = await createNightlyCandidateFixture('user-a', { ...input,
-      sourceRefs: [...input.sourceRefs, extra], evidenceRefs: [...input.evidenceRefs!, extra] });
+    const second = await createNightlyCandidateFixture('user-a', { ...input });
     expect(second.id).toBe(first.id);
-    expect(second.evidenceRefs).toEqual(expect.arrayContaining([expect.objectContaining({ id: 'conv-a' }), expect.objectContaining({ id: 'run-a' })]));
+    expect(second.evidenceRefs).toEqual(first.evidenceRefs);
     expect(second.captureProvenance).toEqual(first.captureProvenance);
   });
 

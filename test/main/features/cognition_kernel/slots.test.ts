@@ -15,23 +15,39 @@ beforeEach(() => { root = fs.mkdtempSync(path.join(os.tmpdir(), 'cogseed-slots-'
 afterEach(() => { vi.restoreAllMocks(); if (previousRoot === undefined) delete process.env.COGSEED_WORKSPACE_ROOT; else process.env.COGSEED_WORKSPACE_ROOT = previousRoot; fs.rmSync(root, { recursive: true, force: true }); });
 
 async function seedOntology() {
-  const { commitOntologyCommand } = await import('../../../../src/main/features/cognition/ontology/service');
-  const create = (recordId: string, record: Record<string, unknown>) => ({ intent: 'create', recordId, record, sourceLabel: '用户确认' });
-  return commitOntologyCommand(userId, { commandId: 'slots-seed', expectedRevision: 0, actions: [
-    create('project-module', { kind: 'module', name: '项目协作', description: '', scope: { kind: 'project', id: 'project-a' } }),
-    create('project-type', { kind: 'definition', moduleId: 'project-module', name: '项目', description: '', definitionKind: 'type', subjectTypes: [], objectTypes: [], valueType: 'entity', cardinality: 'many', cardinalityAnchor: 'subject' }),
-    create('person-type', { kind: 'definition', moduleId: 'project-module', name: '人物', description: '', definitionKind: 'type', subjectTypes: [], objectTypes: [], valueType: 'entity', cardinality: 'many', cardinalityAnchor: 'subject' }),
-    create('recipient-definition', { kind: 'definition', moduleId: 'project-module', name: '接收周报', description: '', definitionKind: 'relation', subjectTypes: ['project-type'], objectTypes: ['person-type'], valueType: 'entity', cardinality: 'many', cardinalityAnchor: 'subject' }),
-    create('owner-definition', { kind: 'definition', moduleId: 'project-module', name: '负责', description: '', definitionKind: 'relation', subjectTypes: ['project-type'], objectTypes: ['person-type'], valueType: 'entity', cardinality: 'one', cardinalityAnchor: 'subject' }),
-    create('project-object', { kind: 'entity', moduleId: 'project-module', typeId: 'project-type', name: '项目甲', description: '', aliases: [], identityStatus: 'confirmed' }),
-    create('wang-person', { kind: 'entity', moduleId: 'project-module', typeId: 'person-type', name: '王芳', description: '研发部', aliases: [], identityStatus: 'confirmed' }),
-    create('li-dev', { kind: 'entity', moduleId: 'project-module', typeId: 'person-type', name: '李明', description: '研发部', aliases: ['研发部李明'], identityStatus: 'confirmed' }),
-    create('li-sales', { kind: 'entity', moduleId: 'project-module', typeId: 'person-type', name: '李明', description: '销售部', aliases: [], identityStatus: 'confirmed' }),
-    create('wang-recipient', { kind: 'assertion', moduleId: 'project-module', subjectId: 'project-object', definitionId: 'recipient-definition', object: { kind: 'entity', id: 'wang-person' },
-      validity: { from: '2026-09-01', until: null, precision: 'day', timezone: 'Asia/Shanghai' } }),
-    create('weekly-rule', { kind: 'rule', moduleId: 'project-module', name: '周报包含进展和风险', requirement: '周报应包含本周进展及风险', strength: 'required',
-      condition: null, effect: { kind: 'note' }, exception: '' }),
-  ] });
+  const { createOntologyMd, mutateOntologyMd } = await import('../../../../src/main/features/cognition/ontology-md/store');
+  await createOntologyMd(userId, { id: 'project-module', title: '项目协作', scope: 'project', scopeId: 'project-a', access: 'task' });
+  await mutateOntologyMd(userId, 'project-module', {
+    kind: 'upsertEntity',
+    name: '项目甲',
+    entityType: '项目',
+    relations: [{ predicate: '接收周报', target: '王芳', targetKind: 'entity', status: '当前', sources: [] }],
+    facts: [],
+  });
+  await mutateOntologyMd(userId, 'project-module', {
+    kind: 'upsertEntity',
+    name: '王芳',
+    entityType: '人物',
+    summary: '研发部',
+  });
+  await mutateOntologyMd(userId, 'project-module', {
+    kind: 'upsertEntity',
+    name: '李明',
+    entityType: '人物',
+    summary: '研发部',
+  });
+  await mutateOntologyMd(userId, 'project-module', {
+    kind: 'upsertRule',
+    title: '周报包含进展和风险',
+    body: '周报应包含本周进展及风险',
+  });
+  await createOntologyMd(userId, { id: 'project-dup-module', title: '协作补充', scope: 'project', scopeId: 'project-a', access: 'task' });
+  await mutateOntologyMd(userId, 'project-dup-module', {
+    kind: 'upsertEntity',
+    name: '李明',
+    entityType: '人物',
+    summary: '销售部',
+  });
 }
 
 const projectContext = { projectId: 'project-a' };
@@ -46,10 +62,16 @@ describe('resolveOntologySlots（本体轴只读解析）', () => {
     ], { context: projectContext, subjects: { '周报-固定接收人': '项目甲' } });
     expect(result.missing).toEqual([]);
     const fact = result.bound.find(hit => hit.kind === 'fact');
-    expect(fact).toMatchObject({ slot: '周报-固定接收人', moduleId: 'project-module', recordId: 'wang-recipient', version: 1, truth: 'true' });
+    expect(fact).toMatchObject({
+      slot: '周报-固定接收人',
+      moduleId: 'project-module',
+      recordId: expect.stringMatching(/^md-entity:project-module:/),
+      truth: 'true',
+    });
+    expect(fact?.version).toBeGreaterThanOrEqual(2);
     expect(fact?.statement).toContain('王芳');
     const rule = result.bound.find(hit => hit.kind === 'rule');
-    expect(rule).toMatchObject({ recordId: 'weekly-rule' });
+    expect(rule).toMatchObject({ recordId: expect.stringMatching(/^md-rule:project-module:/) });
   });
 
   it('主体未绑定／找不到主体→no_value；同名两个李明→拒绝并列说明；范围外→not_authorized', async () => {
@@ -67,7 +89,7 @@ describe('resolveOntologySlots（本体轴只读解析）', () => {
     expect(ambiguous.missing[0]?.note).toContain('同名对象有 2 个');
 
     const outOfScope = await resolveOntologySlots(userId, [{ slot: 's', kind: 'fact', relation: '接收周报', subjectRequired: true }], { context: { projectId: 'project-other' }, subjects: { s: '项目甲' } });
-    expect(outOfScope.missing[0]).toMatchObject({ reason: 'no_value' });
+    expect(outOfScope.missing[0]).toMatchObject({ reason: 'not_authorized' });
     expect(outOfScope.bound).toEqual([]);
   });
 
@@ -80,19 +102,26 @@ describe('resolveOntologySlots（本体轴只读解析）', () => {
   });
 });
 
+async function seedWeeklyTemplateSkill() {
+  const { userSkillsDir } = await import('../../../../src/main/paths');
+  const { writeJson } = await import('../../../../src/main/storage');
+  const skillDir = path.join(userSkillsDir(userId), 'weekly-template');
+  fs.mkdirSync(skillDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(skillDir, 'SKILL.md'),
+    '---\nname: 周报模板\ndescription: 周报模板\nversion: 3\n---\n\n进展/风险/下周计划\n',
+    'utf8',
+  );
+  await writeJson(path.join(skillDir, '_meta.json'), { cognition_owned: true, cognition_source: 'manual' });
+}
+
 describe('resolveAssetSlots（方法资产轴只读解析）', () => {
   it('按类型+标题绑定资产；没有该资产如实 no_value', async () => {
     await seedOntology();
-    const { writeRecallJsonRecord } = await import('../../../../src/main/features/recall/store');
-    const now = new Date().toISOString();
-    await writeRecallJsonRecord(userId, 'ability-assets', 'asset-template-1', {
-      schemaVersion: 1, ownerId: userId, id: 'asset-template-1', candidateId: 'cand-1', type: 'template', title: '周报模板',
-      statement: '进展/风险/下周计划', evidenceRefs: [], origin: 'manual', status: 'active', lifecycleStatus: 'user_confirmed_unverified',
-      maturity: 'seed', scope: 'global', version: '3', activeVersion: '3', createdAt: now, updatedAt: now,
-    });
+    await seedWeeklyTemplateSkill();
     const { resolveAssetSlots } = await import('../../../../src/main/features/cognition_kernel');
     const bound = await resolveAssetSlots(userId, [{ slot: '周报-内容模板', assetType: 'template', title: '周报模板', required: false }]);
-    expect(bound.bound[0]).toMatchObject({ slot: '周报-内容模板', assetId: 'asset-template-1', version: '3' });
+    expect(bound.bound[0]).toMatchObject({ slot: '周报-内容模板', assetId: 'skill-weekly-template', version: '1' });
     const missing = await resolveAssetSlots(userId, [{ slot: '周报-内容模板', assetType: 'template', title: '不存在的模板', required: false }]);
     expect(missing.missing[0]).toMatchObject({ slot: '周报-内容模板', reason: 'no_value', required: false });
   });
@@ -101,13 +130,7 @@ describe('resolveAssetSlots（方法资产轴只读解析）', () => {
 describe('checkTaskFields 三轴体检与回执', () => {
   it('三轴合并：本体轴缺口进 gaps，资产缺失不进 gaps；回执覆盖三轴；filled 事件闭环可读', async () => {
     await seedOntology();
-    const { writeRecallJsonRecord } = await import('../../../../src/main/features/recall/store');
-    const now = new Date().toISOString();
-    await writeRecallJsonRecord(userId, 'ability-assets', 'asset-template-1', {
-      schemaVersion: 1, ownerId: userId, id: 'asset-template-1', candidateId: 'cand-1', type: 'template', title: '周报模板',
-      statement: '进展/风险/下周计划', evidenceRefs: [], origin: 'manual', status: 'active', lifecycleStatus: 'user_confirmed_unverified',
-      maturity: 'seed', scope: 'global', version: '3', activeVersion: '3', createdAt: now, updatedAt: now,
-    });
+    await seedWeeklyTemplateSkill();
     const kernel = await import('../../../../src/main/features/cognition_kernel');
     const check = await kernel.checkTaskFields(userId, kernel.TASK_FIELD_PACKS.weekly_report, projectContext, { '周报-固定接收人': '项目甲' });
     expect(check.ontology?.bound.map(hit => hit.slot)).toContain('周报-固定接收人');
@@ -120,8 +143,11 @@ describe('checkTaskFields 三轴体检与回执', () => {
     const axes = new Set(receipt!.bound.map(ref => ref.axis));
     expect(axes).toEqual(new Set(['ontology', 'asset']));
     const stored = await kernel.listCognitionBoundReceipts(userId, 'turn-77');
-    expect(stored[0].bound.find(ref => ref.axis === 'ontology')).toMatchObject({ moduleId: 'project-module', sourceId: 'wang-recipient', version: '1' });
-    expect(stored[0].bound.find(ref => ref.axis === 'asset')).toMatchObject({ source: 'recall_asset', sourceId: 'asset-template-1' });
+    expect(stored[0].bound.find(ref => ref.axis === 'ontology')).toMatchObject({
+      moduleId: 'project-module',
+      sourceId: expect.stringMatching(/^md-entity:project-module:/),
+    });
+    expect(stored[0].bound.find(ref => ref.axis === 'asset')).toMatchObject({ source: 'recall_asset', sourceId: 'skill-weekly-template' });
 
     // Previously saved filled events remain readable without a production writer.
     const { appendRecallJsonlRecord } = await import('../../../../src/main/features/recall/store');
@@ -141,5 +167,76 @@ describe('checkTaskFields 三轴体检与回执', () => {
     const listed = await listCognitionBoundReceipts(userId, 'turn-p0');
     expect(listed[0].missing.map(ref => ref.axis)).toEqual(['personal']);
     expect(listed[0].bound).toEqual([]);
+  });
+});
+
+describe('resolveOntologySlots ONTOLOGY.md 原生解析', () => {
+  it('resolves rule and fact slots from active ONTOLOGY.md and enforces project scope & duplicate disambiguation', async () => {
+    const { createOntologyMd, mutateOntologyMd } = await import('../../../../src/main/features/cognition/ontology-md/store');
+    await createOntologyMd(userId, {
+      id: 'proj-md',
+      title: '项目协作本体',
+      scope: 'project',
+      scopeId: 'project-a',
+      access: 'task',
+    });
+    await mutateOntologyMd(userId, 'proj-md', {
+      kind: 'upsertEntity',
+      name: '项目甲',
+      entityType: '项目',
+      relations: [{ predicate: '接收周报', target: '王芳', targetKind: 'entity', status: '当前', sources: [] }],
+      facts: [],
+    });
+    await mutateOntologyMd(userId, 'proj-md', {
+      kind: 'upsertRule',
+      title: '周报包含进展和风险',
+      body: '周报应包含本周进展及风险',
+    });
+    await createOntologyMd(userId, {
+      id: 'dup-md',
+      title: '重复命名测试',
+      scope: 'personal',
+      access: 'task',
+    });
+    await mutateOntologyMd(userId, 'dup-md', {
+      kind: 'upsertEntity',
+      name: '李明',
+      entityType: '人物',
+      summary: '研发部',
+    });
+    await mutateOntologyMd(userId, 'proj-md', {
+      kind: 'upsertEntity',
+      name: '李明',
+      entityType: '人物',
+      summary: '销售部',
+    });
+
+    const { resolveOntologySlots } = await import('../../../../src/main/features/cognition_kernel');
+    const ok = await resolveOntologySlots(userId, [
+      { slot: '周报-固定接收人', kind: 'fact', relation: '接收周报', subjectRequired: true },
+      { slot: '周报-适用要求', kind: 'rule', ruleKeyword: '周报', required: false },
+    ], { context: projectContext, subjects: { '周报-固定接收人': '项目甲' } });
+    expect(ok.missing).toEqual([]);
+    expect(ok.bound.find((b) => b.kind === 'fact')).toMatchObject({
+      moduleId: 'proj-md',
+      recordId: expect.stringMatching(/^md-entity:proj-md:/),
+      truth: 'true',
+    });
+    expect(ok.bound.find((b) => b.kind === 'rule')).toMatchObject({
+      moduleId: 'proj-md',
+      recordId: expect.stringMatching(/^md-rule:proj-md:/),
+    });
+
+    const outOfScope = await resolveOntologySlots(userId, [
+      { slot: 's', kind: 'fact', relation: '接收周报', subjectRequired: true },
+    ], { context: { projectId: 'project-other' }, subjects: { s: '项目甲' } });
+    expect(outOfScope.bound).toEqual([]);
+    expect(outOfScope.missing[0]).toMatchObject({ reason: 'not_authorized' });
+
+    const ambiguous = await resolveOntologySlots(userId, [
+      { slot: 's', kind: 'fact', relation: '接收周报', subjectRequired: true },
+    ], { context: projectContext, subjects: { s: '李明' } });
+    expect(ambiguous.bound).toEqual([]);
+    expect(ambiguous.missing[0]?.note).toContain('同名对象有 2 个');
   });
 });

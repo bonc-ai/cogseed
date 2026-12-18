@@ -97,6 +97,8 @@ describe('forget › parseForgetScope', () => {
 
   it('拒绝空参数、未知 provider/类型、非法 id 与多余段', async () => {
     const { parseForgetScope } = await loadForget();
+    expect(parseForgetScope('all:calendar').ok).toBe(false);
+    expect(parseForgetScope('feishu:since:2026-02-30').ok).toBe(false);
     expect(parseForgetScope('').ok).toBe(false);
     expect(parseForgetScope('   ').ok).toBe(false);
     expect(parseForgetScope('wechat:calendar').ok).toBe(false);
@@ -182,7 +184,7 @@ describe('forget › preview/execute', () => {
     const store = new registry.PersonalContextRegistry();
     expect((await store.list(UID, { types: ['calendar'], includeInvalid: true })).filter((e) => e.invalidatedAt)).toHaveLength(0);
 
-    const result = await forget.executeForget(UID, scope);
+    const result = await forget.executeForget(UID, preview);
     expect(result).toEqual({
       scopeKey: 'feishu:calendar',
       invalidatedResources: 2,
@@ -210,9 +212,47 @@ describe('forget › preview/execute', () => {
     expect(cursor?.eventIdempotency).toEqual([]);
 
     // 幂等：再次执行同 scope 不扩大影响面
-    const again = await forget.executeForget(UID, scope);
+    await expect(forget.executeForget(UID, preview)).rejects.toThrow(/expired/);
+    const again = await forget.executeForget(UID, await forget.previewForget(UID, scope));
     expect(again.invalidatedResources).toBe(0);
     expect(again.rejectedCandidates).toBe(0);
+  });
+
+  it('rejects cross-owner, modified and stale confirmations before any writes', async () => {
+    const forget = await loadForget();
+    const entry = (id: string) => ({
+      key: buildResourceKey('feishu', 't1', 'calendar', id), type: 'calendar',
+      title: id, observedAt: '2026-08-01T00:00:00Z',
+    });
+    await seedRegistry([entry('cal_a')]);
+    const expired = await forget.previewForget(UID, { all: true });
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 601_000);
+    try {
+      await expect(forget.executeForget(UID, expired)).rejects.toThrow(/expired/);
+    } finally {
+      clock.mockRestore();
+    }
+    const before = await forget.previewForget(UID, { all: true });
+    await expect(forget.executeForget('other', before)).rejects.toThrow(/Invalid/);
+    const tampered = await forget.previewForget(UID, { all: true });
+    tampered.resources.length = 0;
+    await expect(forget.executeForget(UID, tampered)).rejects.toThrow(/Invalid/);
+    await seedRegistry([entry('cal_b')]);
+    await expect(forget.executeForget(UID, before)).rejects.toThrow(/changed/);
+    const { PersonalContextRegistry } = await loadRegistry();
+    expect(await new PersonalContextRegistry().list(UID)).toHaveLength(2);
+  });
+
+  it('requires an exact id and type on one reference, with a known date for since', async () => {
+    const { matchCandidatesForScope } = await loadForget();
+    const candidates = [
+      { source_memory_refs: ['feishu:t1:calendar:cal_ab'] },
+      { source_memory_refs: ['feishu:t1:calendar:cal_b', 'feishu:t1:document:cal_a'] },
+      { source_memory_refs: ['feishu:t1:calendar:cal_a/event-1'] },
+    ] as Parameters<typeof matchCandidatesForScope>[0];
+    const scope = { all: false, provider: 'feishu', resourceStableId: 'cal_a', types: ['calendar' as const] };
+    expect(matchCandidatesForScope(candidates, scope)).toEqual([candidates[2]]);
+    expect(matchCandidatesForScope(candidates, { ...scope, since: '2026-01-01' })).toEqual([]);
   });
 
   it('all 范围影响全部 provider 资源与候选', async () => {
@@ -230,7 +270,7 @@ describe('forget › preview/execute', () => {
     expect(preview.counts.resources).toBe(2);
     expect(preview.counts.candidates).toBe(2);
 
-    const result = await forget.executeForget(UID, { all: true });
+    const result = await forget.executeForget(UID, preview);
     expect(result.invalidatedResources).toBe(2);
     expect(result.rejectedCandidates).toBe(2);
   });

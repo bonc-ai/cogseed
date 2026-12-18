@@ -15,13 +15,28 @@ const TEST_UID = 'kbidx';
 
 // Mocks are module-scoped — they apply to every dynamic import below.
 vi.mock('../../../src/main/features/kb_embed', () => ({
-  embedTexts: async (texts: string[]) => {
+  embedTexts: async (texts: string[], opts?: { signal?: AbortSignal; requestTimeoutMs?: number }) => {
     // Sentinel makes extraction fail — simpler than re-mocking per-test.
     if (texts.some((t) => t.includes('__FAIL_EMBED__'))) {
       throw new Error('mocked embed failure');
     }
     if (texts.some((t) => t.includes('__HANG_EMBED__'))) {
       await new Promise(() => {});
+    }
+    if (texts.some((t) => t.includes('__CANCEL_EMBED__'))) {
+      // 挂起直到业务超时联动 abort → 以取消态拒绝。验证：(a) 超时真的
+      // 传导了 abort；(b) 取消态的迟到结算不再触发恢复重入队。
+      const signal = opts?.signal;
+      const cancelled = () => {
+        const err = new Error('embed cancelled');
+        (err as Error & { code?: string }).code = 'E_EMBED_CANCELLED';
+        return err;
+      };
+      if (!signal) throw new Error('embedTexts must receive an abort signal');
+      if (signal.aborted) throw cancelled();
+      await new Promise<void>((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(cancelled()), { once: true });
+      });
     }
     // Deterministic 512-dim vectors keyed by text hash — enough for
     // "same input → same vector" without actually running ONNX.
@@ -201,6 +216,32 @@ describe('kb_indexer › enqueue + processJob', () => {
       expect(kb.getFileByPath(TEST_UID, 'after.md')?.status).toBe('ready');
       const reconcile = await idx.reconcile(TEST_UID);
       expect(reconcile.enqueuedUpsert).toBe(0);
+    } finally {
+      delete process.env.COGSEED_LIBRARY_EMBED_TIMEOUT_MS;
+    }
+  });
+
+  it('embed 超时联动 abort：真实取消、迟到结算不触发恢复重入队', async () => {
+    process.env.COGSEED_LIBRARY_EMBED_TIMEOUT_MS = '1000';
+    try {
+      writeCtx('cancel.md', '__CANCEL_EMBED__');
+      writeCtx('after.md', 'this file must still become searchable');
+      const idx = await import('../../../src/main/features/kb_indexer');
+      const kb = await import('../../../src/main/features/kb_vector');
+      idx.enqueue(TEST_UID, 'cancel.md');
+      idx.enqueue(TEST_UID, 'after.md');
+      await idx.drain(TEST_UID);
+
+      // 取消使迟到 promise 快速 reject（cancel.md 的 activePath 已释放），
+      // 因此 reconcile 会把 failed 文件当普通失败重新入队（attempt=1，
+      // 无 late_recovery）——enqueuedUpsert=1 正是"取消已结算"的证据；
+      // 旧实现（挂死不取消）此处为 0 且 activePath 永久泄漏。
+      const row = kb.getFileByPath(TEST_UID, 'cancel.md');
+      expect(row?.status).toBe('failed');
+      expect(row?.error).toMatch(/timed out/i);
+      expect(kb.getFileByPath(TEST_UID, 'after.md')?.status).toBe('ready');
+      const reconcile = await idx.reconcile(TEST_UID);
+      expect(reconcile.enqueuedUpsert).toBe(1);
     } finally {
       delete process.env.COGSEED_LIBRARY_EMBED_TIMEOUT_MS;
     }

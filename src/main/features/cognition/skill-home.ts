@@ -1,12 +1,15 @@
 /**
  * SKILL 家的本体侧记录：只存 reference（技能 id/版本 + 何时用一句），不存正文。
- * 正文随技能包留磁盘目录；本模块由 skills.ts 清单读/变更入口与结晶服务共用。
+ * 正文随技能包留磁盘目录；指针登记表独立持久化在 `cognition/skill-references.json`，
+ * 读取时对旧 `cognition-store.json` 保留只读兜底，不再向旧库回写。
  */
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { randomBytes } from 'node:crypto';
 
 import { safeId } from '../../storage';
-import { userSkillsDir } from '../../paths';
+import { userSkillReferencesFile, userSkillsDir } from '../../paths';
+import { fileEditLock } from '../../util/locks';
 import {
   parseSkillFrontmatter,
   readSkillCognitionMetaForUser,
@@ -14,8 +17,51 @@ import {
   type SkillCognitionSource,
 } from '../skills';
 import { isSkillEnabled } from '../component_enabled';
-import { editCognitionDocument, loadCognitionStoreSync } from '../cognition_kernel/store';
-import { emptyOntologyDocument, type OntologyRecord, type OntologyStatus } from './ontology/model';
+import { loadCognitionStoreSync } from '../cognition_kernel/store';
+
+export type SkillReferenceStatus = 'active' | 'paused' | 'archived';
+
+export interface SkillReferenceSourceRef {
+  kind: 'asset' | 'candidate' | 'legacy';
+  id: string;
+}
+
+export interface SkillsModuleRecord {
+  id: string;
+  kind: 'module';
+  version: number;
+  status: SkillReferenceStatus;
+  access: 'task' | 'owner_only';
+  createdAt: string | null;
+  updatedAt: string | null;
+  source: { kind: 'legacy' | 'user' | 'candidate'; label: string; refs?: SkillReferenceSourceRef[] };
+  name: string;
+  description: string;
+  scope: { kind: 'personal' | 'project' | 'workspace'; id?: string };
+  scopeNote?: string;
+}
+
+export interface SkillReferenceRecord {
+  id: string;
+  kind: 'reference';
+  version: number;
+  status: SkillReferenceStatus;
+  access: 'task' | 'owner_only';
+  createdAt: string | null;
+  updatedAt: string | null;
+  source: { kind: 'legacy' | 'user' | 'candidate'; label: string; refs?: SkillReferenceSourceRef[] };
+  moduleId: string;
+  targetModuleId: string;
+  targetRecordId?: string;
+  versionPolicy: 'current' | 'pinned';
+  targetVersion?: number;
+  description?: string;
+  affiliationSpaceId?: string;
+}
+
+type SkillReferenceStoreRecord = SkillsModuleRecord | SkillReferenceRecord;
+
+const SKILL_REFERENCES_SCHEMA_VERSION = 1;
 
 export const SKILLS_MODULE_ID = 'mod-skills';
 export const SKILL_REFERENCE_PREFIX = 'ref-skill-';
@@ -28,16 +74,18 @@ export interface SkillReferenceInput {
   assetVersion?: number;
   /** 何时用一句；缺省从技能包 SKILL.md frontmatter 读取。 */
   description?: string;
+  /** 归属：缺省=不改动（更新时保留既有绑定）；null=显式通用（清除绑定）；
+   *  string=绑定该空间（确认时选择）。 */
+  affiliationSpaceId?: string | null;
 }
 
 export type SkillReferenceOutcome = 'created' | 'updated' | 'unchanged' | 'conflict';
-type SkillReferenceStatus = 'active' | 'paused' | 'archived';
 
 export function skillReferenceId(skillId: string): string {
   return `${SKILL_REFERENCE_PREFIX}${skillId}`;
 }
 
-function skillsModuleRecord(at: string): OntologyRecord {
+function skillsModuleRecord(at: string): SkillsModuleRecord {
   return {
     id: SKILLS_MODULE_ID,
     kind: 'module',
@@ -51,10 +99,10 @@ function skillsModuleRecord(at: string): OntologyRecord {
     description: 'SKILL 正文的描述与指针；正文随技能包留磁盘目录。',
     scope: { kind: 'personal' },
     scopeNote: '系统结构模块，不承载用户知识正文。',
-  } as OntologyRecord;
+  };
 }
 
-function skillReferenceRecord(input: SkillReferenceInput, at: string, version: number): OntologyRecord {
+function skillReferenceRecord(input: SkillReferenceInput, at: string, version: number): SkillReferenceRecord {
   const pinned = Number.isSafeInteger(input.assetVersion) && (input.assetVersion as number) > 0;
   return {
     id: skillReferenceId(input.skillId),
@@ -75,7 +123,8 @@ function skillReferenceRecord(input: SkillReferenceInput, at: string, version: n
     versionPolicy: pinned ? 'pinned' : 'current',
     ...(pinned ? { targetVersion: input.assetVersion } : {}),
     ...(input.description ? { description: input.description } : {}),
-  } as OntologyRecord;
+    ...(input.affiliationSpaceId ? { affiliationSpaceId: input.affiliationSpaceId } : {}),
+  };
 }
 
 /** 何时用一句：技能包 frontmatter 的 description（zh 优先），失败不阻断指针写入。 */
@@ -90,9 +139,85 @@ function readSkillDescription(userId: string, skillId: string): string | undefin
   }
 }
 
-function readSkillReferenceRecord(userId: string, skillId: string): OntologyRecord | undefined {
-  const doc = loadCognitionStoreSync(userId);
-  return doc.ontology?.records[skillReferenceId(skillId)];
+interface SkillReferencesStoreDocument {
+  schemaVersion: number;
+  updatedAt: string;
+  records: Record<string, SkillReferenceStoreRecord>;
+}
+
+function emptySkillReferencesDocument(): SkillReferencesStoreDocument {
+  return {
+    schemaVersion: SKILL_REFERENCES_SCHEMA_VERSION,
+    updatedAt: '',
+    records: {},
+  };
+}
+
+function extractLegacySkillReferences(userId: string): SkillReferencesStoreDocument {
+  const legacy = loadCognitionStoreSync(userId);
+  const records: Record<string, SkillReferenceStoreRecord> = {};
+  for (const [id, record] of Object.entries((legacy.ontology?.records ?? {}) as Record<string, unknown>)) {
+    if (!record || typeof record !== 'object') continue;
+    if (id === SKILLS_MODULE_ID || id.startsWith(SKILL_REFERENCE_PREFIX)) {
+      records[id] = record as SkillReferenceStoreRecord;
+    }
+  }
+  return {
+    schemaVersion: SKILL_REFERENCES_SCHEMA_VERSION,
+    updatedAt: legacy.updatedAt ?? '',
+    records,
+  };
+}
+
+function loadSkillReferencesDocumentSync(userId: string): SkillReferencesStoreDocument {
+  if (!safeId(userId)) return emptySkillReferencesDocument();
+  const filePath = userSkillReferencesFile(userId);
+  if (!fs.existsSync(filePath)) {
+    return extractLegacySkillReferences(userId);
+  }
+  try {
+    const raw = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Partial<SkillReferencesStoreDocument> | null;
+    const rawRecords = raw && typeof raw === 'object' && raw.records && typeof raw.records === 'object'
+      ? raw.records
+      : {};
+    return {
+      schemaVersion: Number(raw?.schemaVersion) || SKILL_REFERENCES_SCHEMA_VERSION,
+      updatedAt: typeof raw?.updatedAt === 'string' ? raw.updatedAt : '',
+      records: { ...rawRecords },
+    };
+  } catch {
+    return emptySkillReferencesDocument();
+  }
+}
+
+function writeSkillReferencesAtomic(filePath: string, doc: SkillReferencesStoreDocument): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const tmp = `${filePath}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+  fs.writeFileSync(tmp, `${JSON.stringify(doc, null, 2)}\n`, 'utf8');
+  fs.renameSync(tmp, filePath);
+}
+
+async function editSkillReferences(
+  userId: string,
+  mutator: (doc: SkillReferencesStoreDocument) => boolean | void,
+): Promise<void> {
+  const filePath = userSkillReferencesFile(userId);
+  await fileEditLock(filePath).runExclusive(async () => {
+    const current = loadSkillReferencesDocumentSync(userId);
+    const next: SkillReferencesStoreDocument = {
+      schemaVersion: SKILL_REFERENCES_SCHEMA_VERSION,
+      updatedAt: current.updatedAt,
+      records: { ...current.records },
+    };
+    const changed = mutator(next);
+    if (changed === false) return;
+    writeSkillReferencesAtomic(filePath, next);
+  });
+}
+
+function readSkillReferenceRecord(userId: string, skillId: string): SkillReferenceStoreRecord | undefined {
+  const doc = loadSkillReferencesDocumentSync(userId);
+  return doc.records[skillReferenceId(skillId)];
 }
 
 export async function upsertSkillReference(userId: string, input: SkillReferenceInput): Promise<SkillReferenceOutcome> {
@@ -101,11 +226,10 @@ export async function upsertSkillReference(userId: string, input: SkillReference
   const recordInput: SkillReferenceInput = { ...input, ...(description ? { description } : {}) };
   const at = new Date().toISOString();
   let outcome: SkillReferenceOutcome = 'unchanged';
-  await editCognitionDocument(userId, (doc) => {
-    const ontology = doc.ontology ?? emptyOntologyDocument(userId);
-    if (!ontology.records[SKILLS_MODULE_ID]) ontology.records[SKILLS_MODULE_ID] = skillsModuleRecord(at);
+  await editSkillReferences(userId, (doc) => {
+    if (!doc.records[SKILLS_MODULE_ID]) doc.records[SKILLS_MODULE_ID] = skillsModuleRecord(at);
     const id = skillReferenceId(input.skillId);
-    const existing = ontology.records[id];
+    const existing = doc.records[id];
     if (existing) {
       if (existing.kind !== 'reference' || existing.source.kind !== 'legacy') {
         outcome = 'conflict';
@@ -116,31 +240,32 @@ export async function upsertSkillReference(userId: string, input: SkillReference
         ...recordInput,
         ...(input.assetId === undefined && existing.source.refs?.[0]?.id ? { assetId: existing.source.refs[0].id } : {}),
         ...(input.assetVersion === undefined && existing.targetVersion ? { assetVersion: existing.targetVersion } : {}),
+        ...(input.affiliationSpaceId === undefined && existing.affiliationSpaceId ? { affiliationSpaceId: existing.affiliationSpaceId } : {}),
       };
       const same = existing.targetRecordId === input.skillId
         && existing.targetVersion === mergedInput.assetVersion
         && (existing.source.refs?.[0]?.id ?? undefined) === mergedInput.assetId
-        && (existing.description ?? undefined) === (description ?? undefined);
+        && (existing.description ?? undefined) === (description ?? undefined)
+        && (existing.affiliationSpaceId ?? undefined) === (mergedInput.affiliationSpaceId ?? undefined);
       if (same) { outcome = 'unchanged'; return false; }
-      ontology.records[id] = skillReferenceRecord(mergedInput, at, existing.version + 1);
+      doc.records[id] = skillReferenceRecord(mergedInput, at, existing.version + 1);
       outcome = 'updated';
     } else {
-      ontology.records[id] = skillReferenceRecord(recordInput, at, 1);
+      doc.records[id] = skillReferenceRecord(recordInput, at, 1);
       outcome = 'created';
     }
-    doc.ontology = ontology;
     doc.updatedAt = at;
     return;
   });
   return outcome;
 }
 
-type SkillReferenceRow = { skillId: string; record: Extract<OntologyRecord, { kind: 'reference' }> };
+type SkillReferenceRow = { skillId: string; record: SkillReferenceRecord };
 
-function skillReferenceRows(userId: string, statuses: readonly OntologyStatus[]): SkillReferenceRow[] {
-  const doc = loadCognitionStoreSync(userId);
-  return Object.values(doc.ontology?.records ?? {})
-    .filter((record): record is Extract<OntologyRecord, { kind: 'reference' }> => record.kind === 'reference'
+function skillReferenceRows(userId: string, statuses: readonly SkillReferenceStatus[]): SkillReferenceRow[] {
+  const doc = loadSkillReferencesDocumentSync(userId);
+  return Object.values(doc.records)
+    .filter((record): record is SkillReferenceRecord => record.kind === 'reference'
       && statuses.includes(record.status)
       && record.moduleId === SKILLS_MODULE_ID
       && Boolean(record.targetRecordId))
@@ -166,12 +291,11 @@ async function setSkillReferenceStatus(
 ): Promise<boolean> {
   const id = skillReferenceId(skillId);
   let changed = false;
-  await editCognitionDocument(userId, (doc) => {
-    const ontology = doc.ontology;
-    const record = ontology?.records[id];
+  await editSkillReferences(userId, (doc) => {
+    const record = doc.records[id];
     if (!record || record.kind !== 'reference' || record.status === nextStatus) return false;
     const at = new Date().toISOString();
-    ontology!.records[id] = {
+    doc.records[id] = {
       ...record,
       status: nextStatus,
       version: record.version + 1,
@@ -258,8 +382,8 @@ export async function reconcileSkillReferencesForUser(userId: string): Promise<n
   }
 
   // 技能包已删除/被同步移除时，指针归档；保留记录作为历史。
-  const doc = loadCognitionStoreSync(userId);
-  for (const record of Object.values(doc.ontology?.records ?? {})) {
+  const doc = loadSkillReferencesDocumentSync(userId);
+  for (const record of Object.values(doc.records)) {
     if (record.kind !== 'reference' || !record.id.startsWith(SKILL_REFERENCE_PREFIX) || !record.targetRecordId) continue;
     if (record.status === 'archived' || present.has(record.targetRecordId)) continue;
     if (await setSkillReferenceStatus(userId, record.targetRecordId, 'archived')) changed += 1;

@@ -18,6 +18,7 @@ function run(label, script, args = []) {
 
 function main() {
   console.log(`[dev-deps] preparing built-in dependencies for ${process.platform}-${process.arch}`);
+  run('BOT renderer', 'scripts/build-bot-renderer.cjs');
   run('notification permission addon', 'scripts/build-notification-permission-addon.cjs', [
     '--platform', process.platform,
     '--arch', process.arch,

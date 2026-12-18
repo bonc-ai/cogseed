@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => ({
+  confirm: vi.fn(),
   manager: {
     listInstances: vi.fn(),
     sendProactive: vi.fn(),
@@ -11,6 +12,10 @@ const mocks = vi.hoisted(() => ({
   },
 }));
 
+vi.mock('../../../../src/main/features/users', () => ({
+  getActiveUserId: () => 'user-1', activeUserSignal: () => new AbortController().signal,
+}));
+vi.mock('../../../../src/main/features/messaging/proactive-confirm', () => ({ requestSendConfirm: mocks.confirm }));
 vi.mock('../../../../src/main/features/messaging/manager', () => mocks.manager);
 vi.mock('../../../../src/main/features/messaging/registry', () => mocks.registry);
 
@@ -21,6 +26,8 @@ function connectedFeishuInstance(overrides: Record<string, unknown> = {}) {
   return {
     id: 'feishu-1',
     platform: 'feishu_lark',
+    displayName: 'Test bot',
+    ownerConfigured: true,
     enabled: true,
     status: { kind: 'connected', checkedAt: '2026-08-10T13:00:00.000Z' },
     ownerExternalUserId: 'ou_owner',
@@ -30,6 +37,7 @@ function connectedFeishuInstance(overrides: Record<string, unknown> = {}) {
 
 describe('touchpoint test approval card delivery', () => {
   beforeEach(() => {
+    mocks.confirm.mockReset().mockResolvedValue('approved');
     mocks.manager.listInstances.mockReset();
     mocks.manager.sendProactive.mockReset();
     mocks.manager.getLiveInstanceStatus.mockReset();
@@ -71,6 +79,17 @@ describe('touchpoint test approval card delivery', () => {
     });
     expect(intent?.actionContract?.input?.label).toBeTruthy();
     expect(intent?.actionContract?.allowedActions).toContain('approve');
+  });
+
+  it('cannot dispatch a test card without consent to the rendered message', async () => {
+    mocks.manager.listInstances.mockResolvedValue([connectedFeishuInstance()]);
+    mocks.confirm.mockResolvedValue('denied');
+    const result = await testApprovalCardDelivery('user-1');
+    expect(result.ok).toBe(false);
+    expect(mocks.confirm).toHaveBeenCalledWith(expect.objectContaining({
+      instanceId: 'feishu-1', text: expect.stringContaining('这是一张测试卡片'),
+    }));
+    expect(mocks.manager.sendProactive).not.toHaveBeenCalled();
   });
 
   it('prefers a connected instance over a disconnected one', async () => {

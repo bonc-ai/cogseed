@@ -49,7 +49,7 @@ const log = createLogger('local-agents:workbuddy');
 export const workbuddyBackend: LocalBackend = {
   async run(opts: BackendRunOptions): Promise<void> {
     const args = buildWorkbuddyArgs(opts);
-    const child = spawnCli(opts.binPath, args, opts.cwd, undefined, opts.providerEnv);
+    const child = spawnCli(opts.binPath, args, opts.cwd, undefined, opts.providerEnv, undefined, opts.beforeDispatch);
     const detachAbort = bindAbort(child, opts.signal);
     const tail = new StderrTail();
     const startedAt = Date.now();

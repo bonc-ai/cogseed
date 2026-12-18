@@ -228,6 +228,7 @@ export class PersistentRuntimeManager {
 
   private async sendTurn(win: PersistentWindow, opts: BackendRunOptions): Promise<PersistentTurnResult> {
     const sendOpts: PersistentSendOpts = {
+      ...(opts.beforeDispatch ? { beforeDispatch: opts.beforeDispatch } : {}),
       prompt: opts.prompt,
       cwd: opts.cwd,
       ...(opts.model ? { model: opts.model } : {}),

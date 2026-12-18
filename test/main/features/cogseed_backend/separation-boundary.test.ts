@@ -59,9 +59,6 @@ describe('CogSeed complete backend separation boundary', () => {
       }
     }
     expect(imports).toEqual([
-      // agent-execution-context 只读注册表判断端类型（isDispatchableCliType），
-      // 不派发、不持有 spawn 能力。
-      'agent-execution-context.ts:../local_agents/registry',
       'local-cli-execution-adapter.ts:../local_agents/backends/base',
       'local-cli-execution-adapter.ts:../local_agents/runner',
       'local-cli-execution-adapter.ts:../local_agents/sessions',

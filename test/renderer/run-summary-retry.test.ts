@@ -118,3 +118,29 @@ describe('conversation run summary integration (FR-018/019)', () => {
     expect(handler).toContain('revisionOf.length > 0');
   });
 });
+
+
+describe('原等待总结保留原确认入口', () => {
+  const workState = require('../../src/renderer/modules/member-work-state.js');
+  function renderSummary(summary: any) {
+    return vm.runInNewContext(`(${functionSource('_renderRunSummaryHtml', '_hydrateRunSummary')})`, {
+      window: { memberWorkState: workState }, escapeHtml: (v: any) => String(v),
+      _groupActorLabel: (v: string) => v, t: (v: string) => v,
+      _runSummaryReasonLabel: (v: string) => v, uiButton: () => '<button data-run-summary-retry="run">retry</button>',
+    })(summary, 'run');
+  }
+  it('仅等待输入时不用失败样式或重试按钮', () => {
+    const html = renderSummary({ missing: [{agent_id:'form',terminal:'blocked',reason:'waiting_user'}] });
+    expect(html).toContain('chat.stream_waiting_input');
+    expect(html).toContain('waiting_user');
+    expect(html).not.toContain('is-missing');
+    expect(html).not.toContain('data-run-summary-retry');
+  });
+  it('混合等待与失败保留失败重试与各自原因', () => {
+    const html = renderSummary({ missing: [{agent_id:'form',terminal:'blocked',reason:'waiting_user'},
+      {agent_id:'failed',terminal:'failed',reason:'runtime'}] });
+    expect(html).toContain('chat.stream_waiting_input');
+    expect(html).toContain('is-missing');
+    expect(html).toContain('data-run-summary-retry');
+  });
+});

@@ -54,6 +54,9 @@ export const EMBED_MAX_CHARS = 400;
 export const EMBED_OVERLAP = 50;
 const EXTRACT_TIMEOUT_MS = envTimeoutMs('COGSEED_LIBRARY_EXTRACT_TIMEOUT_MS', 5 * 60 * 1000);
 const EMBED_TIMEOUT_MS = envTimeoutMs('COGSEED_LIBRARY_EMBED_TIMEOUT_MS', 5 * 60 * 1000);
+/** 桥接层请求超时 = 业务超时 + 余量：保证业务超时先赢 race 并触发协议级
+ *  cancel，而不是桥接层先 kill worker（那会失去协作取消机会）。 */
+const EMBED_REQUEST_TIMEOUT_MARGIN_MS = 30_000;
 
 type LibraryVectorizeBatch = Record<string, never>;
 interface LibraryVectorizeSummary {
@@ -405,11 +408,18 @@ async function embedAndUpsert(
   let currentStage: 'embed' | 'persist' = 'embed';
   try {
     emit({ userId: uid, relPath: ex.relPath, status: 'processing', kind: ex.kind, stage: 'embed' });
-    const operation = kbEmbed.embedTexts(ex.chunks.map((c) => c.content));
+    // 业务超时先赢 race → onCancel abort → 桥接层发协议 cancel →
+    // worker 在批次边界协作中止。迟到结算若为取消态则不再触发恢复重入队。
+    const controller = new AbortController();
+    const operation = kbEmbed.embedTexts(ex.chunks.map((c) => c.content), {
+      signal: controller.signal,
+      requestTimeoutMs: EMBED_TIMEOUT_MS + EMBED_REQUEST_TIMEOUT_MARGIN_MS,
+    });
     const vectors = await withOperationTimeout(operation, {
       timeoutMs: EMBED_TIMEOUT_MS,
       code: 'E_LIBRARY_EMBED_TIMEOUT',
       stage: 'embed',
+      onCancel: () => controller.abort(),
       onLateSettlement: (late) => scheduleLateRecovery(uid, ex.job, ex.sha1, late, 'embed'),
     });
     currentStage = 'persist';
@@ -497,11 +507,14 @@ function scheduleLateRecovery<T>(
     });
     enqueue(uid, job.relPath, 'upsert', { reason: 'late_recovery', attempt: job.attempt + 1 });
   }).catch((err) => {
-    log.info('timed-out library operation eventually failed', {
+    const cancelled = operationErrorCode(err, '') === 'E_EMBED_CANCELLED';
+    log.info(cancelled
+      ? 'timed-out library operation cancelled; no recovery'
+      : 'timed-out library operation eventually failed', {
       user_id: maskId(uid),
       path: logPathRef(job.relPath),
       stage,
-      error: logErrorSummary(err),
+      ...(cancelled ? { outcome: 'cancelled' } : { error: logErrorSummary(err) }),
     });
   }).finally(() => {
     releaseActivePath(queue, job.relPath);
