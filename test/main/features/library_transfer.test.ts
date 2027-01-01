@@ -5,9 +5,21 @@ const state = vi.hoisted(() => ({
   failDelete: '' as string,
 }));
 
+vi.mock('../../../src/main/features/users', () => ({
+  getActiveUserId: () => 'u1',
+  getActiveUserGeneration: () => 1,
+}));
+
+vi.mock('../../../src/main/features/recycle_bin', () => ({
+  createAppRecycleBatchForCloudEntry: async (uid: string, path: string, kind: string, options?: unknown) => {
+    state.calls.push({ op: 'recycle-global', args: [uid, path, kind, options] });
+    return { id: path };
+  },
+}));
+
 vi.mock('../../../src/main/features/contexts', () => ({
-  resolveContextEntryAbsPath: (rel: string) => `/global/${rel}`,
-  copyContextEntryFromPath: (source: string, target: string) => {
+  resolveContextEntryAbsPathForUser: (uid: string, rel: string) => `/global/${uid}/${rel}`,
+  copyContextEntryFromPathForUser: async (uid: string, source: string, target: string) => {
     state.calls.push({ op: 'copy-global', args: [source, target] });
     if (target.includes('conflict')) return { ok: false, error: 'target_exists' };
     return { ok: true, path: target, fileCount: 1, bytes: 10 };
@@ -18,13 +30,13 @@ vi.mock('../../../src/main/features/contexts', () => ({
       ? { ok: false, error: 'delete_failed' }
       : { ok: true, deletedPaths: [rel] };
   },
-  renameContextEntry: (source: string, target: string) => {
-    state.calls.push({ op: 'move-global', args: [source, target] });
+  renameContextEntryForUser: (uid: string, source: string, target: string) => {
+    state.calls.push({ op: 'move-global', args: [uid, source, target] });
     return { ok: true, src: source, dst: target };
   },
 }));
 
-vi.mock('../../../src/main/features/recall/source-removal', () => ({
+vi.mock('../../../src/main/features/cognition/source-removal', () => ({
   recordRemovedContextFiles: async (userId: string, paths: string[]) => {
     state.calls.push({ op: 'record-removed-contexts', args: [userId, paths] });
     return { removedSourceIds: paths, failedSourceIds: [] };
@@ -112,7 +124,7 @@ describe('library_transfer', () => {
     });
 
     expect(result).toMatchObject({ ok: true, succeeded: 1, failed: 0 });
-    expect(state.calls).toEqual([{ op: 'copy-global', args: ['/global/note.md', 'archive/note.md'] }]);
+    expect(state.calls).toEqual([{ op: 'copy-global', args: ['/global/u1/note.md', 'archive/note.md'] }]);
   });
 
   it('reports unsupported destinations per item while allowing the rest of a batch', async () => {
@@ -173,7 +185,7 @@ describe('library_transfer', () => {
       failed: 1,
       results: [{ error: 'source_delete_failed' }],
     });
-    expect(state.calls.map((row) => row.op)).toEqual(['copy-space', 'delete-global', 'delete-space']);
+    expect(state.calls.map((row) => row.op)).toEqual(['copy-space', 'recycle-global', 'delete-global', 'delete-space']);
   });
 
   it('records a global source removal only after a cross-Library move succeeds', async () => {
@@ -186,7 +198,8 @@ describe('library_transfer', () => {
 
     expect(result).toMatchObject({ ok: true, succeeded: 1, failed: 0 });
     expect(state.calls).toEqual([
-      { op: 'copy-space', args: ['p1', '/global/note.md', 'note.md'] },
+      { op: 'copy-space', args: ['p1', '/global/u1/note.md', 'note.md'] },
+      { op: 'recycle-global', args: ['u1', 'cloud/contexts/note.md', 'context', { strict: true, targetPath: 'cloud/contexts/note.md' }] },
       { op: 'delete-global', args: ['u1', 'note.md'] },
       { op: 'record-removed-contexts', args: ['u1', ['note.md']] },
     ]);

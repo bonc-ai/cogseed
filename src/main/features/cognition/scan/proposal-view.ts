@@ -17,10 +17,40 @@ export interface CognitionScanProposalInboxView {
   targetRecordKind?: string;
   patch?: Array<{ key: string; value: string; structured?: boolean; before?: string }>;
   skillPatch?: { file: string; find?: string; replace?: string; content?: string };
+  skillPatches?: Array<{
+    file: string;
+    action: 'modify' | 'create';
+    find?: string;
+    replace?: string;
+    content?: string;
+    before?: string;
+    after?: string;
+    addedLines?: number;
+    removedLines?: number;
+  }>;
+  skillVerification?: {
+    allPassed: boolean;
+    gates: Array<{ gate: string; ok: boolean; detail: string }>;
+    evalSummary?: {
+      total: number;
+      passed: number;
+      scriptCases: number;
+      baselineReproduced?: boolean;
+      caseResults?: Array<{ id: string; script: string; ok: boolean; exitCode: number; detail?: string }>;
+    };
+    plainExplanation?: string;
+    verifiedAt?: string;
+  };
+  skillForkSource?: {
+    sourceKind: 'marketplace' | 'system';
+    sourceTitle: string;
+    sourceVersion: string;
+  };
   createRecord?: {
     kind?: string;
     name?: string;
     description?: string;
+    body?: string;
     requirement?: string;
     value?: string;
   };
@@ -34,11 +64,33 @@ export interface CognitionScanProposalInboxView {
     turns: number | null;
     text: string;
   }>;
+  sourceBotId?: string;
+  sourceSpaceId?: string;
+  sourceEnvelopeId?: string;
+  sourceTriggerKind?: 'interactive' | 'routine' | 'delegated';
+  evidenceGrade?: 'hard' | 'soft';
+  status?: CognitionProposal['status'];
+  resolvedAt?: string;
+  resolution?: {
+    decision: 'approve' | 'reject';
+    actor: 'user' | 'system';
+    at: string;
+    ontologyRevision?: number;
+    skillVersion?: string;
+    reason?: string;
+  };
 }
 
 const text = (value: unknown, limit: number): string => (
   typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean'
     ? String(value).replace(/\s+/g, ' ').trim().slice(0, limit)
+    : ''
+);
+
+/** Preserves newlines and indentation for code / Markdown diff previews. */
+const codeText = (value: unknown, limit: number): string => (
+  typeof value === 'string'
+    ? value.replace(/\r\n/g, '\n').slice(0, limit)
     : ''
 );
 
@@ -71,6 +123,7 @@ export function projectCognitionScanProposal(proposal: CognitionProposal, markdo
     kind: text(record.kind, 40),
     name: text(record.name, 200),
     description: text(record.description, 500),
+    ...(record.body !== undefined ? { body: codeText(record.body, 8_000) } : {}),
     requirement: text(record.requirement, 1_000),
     value: text(record.value, 500),
   } : null;
@@ -121,9 +174,62 @@ export function projectCognitionScanProposal(proposal: CognitionProposal, markdo
     ...(proposal.skillPatch ? {
       skillPatch: {
         file: proposal.skillPatch.file,
-        find: text(proposal.skillPatch.find, 500),
-        replace: text(proposal.skillPatch.replace, 1_000),
-        content: text(proposal.skillPatch.content, 1_000),
+        find: codeText(proposal.skillPatch.find, 1_500),
+        replace: codeText(proposal.skillPatch.replace, 2_500),
+        content: codeText(proposal.skillPatch.content, 2_500),
+      },
+    } : {}),
+    ...(proposal.skillPatches?.length ? {
+      skillPatches: proposal.skillPatches.slice(0, 4).map((p) => {
+        const diff = proposal.skillVerification?.diffs?.find((d) => d.file === p.file);
+        return {
+          file: p.file,
+          action: diff?.action ?? (p.content !== undefined && !p.find ? 'create' : 'modify'),
+          ...(p.find !== undefined ? { find: codeText(p.find, 3_000) } : {}),
+          ...(p.replace !== undefined ? { replace: codeText(p.replace, 4_000) } : {}),
+          ...(p.content !== undefined ? { content: codeText(p.content, 4_000) } : {}),
+          ...(diff?.before !== undefined ? { before: codeText(diff.before, 5_000) } : {}),
+          ...(diff?.after !== undefined ? { after: codeText(diff.after, 5_000) } : {}),
+          ...(diff ? { addedLines: diff.addedLines, removedLines: diff.removedLines } : {}),
+        };
+      }),
+    } : {}),
+    ...(proposal.skillVerification ? {
+      skillVerification: {
+        allPassed: Boolean(proposal.skillVerification.allPassed),
+        gates: proposal.skillVerification.gates.slice(0, 8).map((g) => ({
+          gate: text(g.gate, 40),
+          ok: Boolean(g.ok),
+          detail: text(g.detail, 240),
+        })),
+        ...(proposal.skillVerification.evalSummary ? {
+          evalSummary: {
+            total: proposal.skillVerification.evalSummary.total,
+            passed: proposal.skillVerification.evalSummary.passed,
+            scriptCases: proposal.skillVerification.evalSummary.scriptCases,
+            ...(proposal.skillVerification.evalSummary.baselineReproduced ? { baselineReproduced: true } : {}),
+            ...(proposal.skillVerification.evalSummary.caseResults?.length ? {
+              caseResults: proposal.skillVerification.evalSummary.caseResults.slice(0, 12).map((c) => ({
+                id: text(c.id, 60),
+                script: text(c.script, 80),
+                ok: Boolean(c.ok),
+                exitCode: c.exitCode,
+                ...(c.detail ? { detail: text(c.detail, 200) } : {}),
+              })),
+            } : {}),
+          },
+        } : {}),
+        ...(proposal.skillVerification.plainExplanation
+          ? { plainExplanation: text(proposal.skillVerification.plainExplanation, 800) }
+          : {}),
+        ...(proposal.skillVerification.verifiedAt ? { verifiedAt: proposal.skillVerification.verifiedAt } : {}),
+      },
+    } : {}),
+    ...(proposal.skillForkSource ? {
+      skillForkSource: {
+        sourceKind: proposal.skillForkSource.sourceKind,
+        sourceTitle: text(proposal.skillForkSource.sourceTitle, 120),
+        sourceVersion: text(proposal.skillForkSource.sourceVersion, 60),
       },
     } : {}),
     ...(createRecord ? { createRecord } : {}),
@@ -135,5 +241,22 @@ export function projectCognitionScanProposal(proposal: CognitionProposal, markdo
     },
     ...(proposal.evidenceLabels?.length ? { evidenceLabels: proposal.evidenceLabels.slice(0, 20) } : {}),
     ...(safeEvidenceItems.length ? { evidenceItems: safeEvidenceItems } : {}),
+    ...(proposal.sourceBotId ? { sourceBotId: proposal.sourceBotId } : {}),
+    ...(proposal.sourceSpaceId ? { sourceSpaceId: proposal.sourceSpaceId } : {}),
+    ...(proposal.sourceEnvelopeId ? { sourceEnvelopeId: proposal.sourceEnvelopeId } : {}),
+    ...(proposal.sourceTriggerKind ? { sourceTriggerKind: proposal.sourceTriggerKind } : {}),
+    ...(proposal.evidenceGrade ? { evidenceGrade: proposal.evidenceGrade } : {}),
+    ...(proposal.status ? { status: proposal.status } : {}),
+    ...(proposal.resolvedAt ? { resolvedAt: proposal.resolvedAt } : {}),
+    ...(proposal.resolution ? {
+      resolution: {
+        decision: proposal.resolution.decision,
+        actor: proposal.resolution.actor,
+        at: proposal.resolution.at,
+        ...(proposal.resolution.ontologyRevision !== undefined ? { ontologyRevision: proposal.resolution.ontologyRevision } : {}),
+        ...(proposal.resolution.skillVersion ? { skillVersion: text(proposal.resolution.skillVersion, 40) } : {}),
+        ...(proposal.resolution.reason ? { reason: text(proposal.resolution.reason, 200) } : {}),
+      },
+    } : {}),
   };
 }

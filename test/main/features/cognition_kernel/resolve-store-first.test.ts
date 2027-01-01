@@ -34,10 +34,10 @@ const fixtures = vi.hoisted(() => {
 vi.mock('../../../../src/main/features/po/store', () => ({
   loadPoDocSync: () => fixtures.doc,
 }));
-vi.mock('../../../../src/main/features/recall/asset-service', () => ({
+vi.mock('../../../../src/main/features/cognition/asset-service', () => ({
   listAbilityAssets: async () => [],
 }));
-vi.mock('../../../../src/main/features/recall/prompt-injection', () => ({
+vi.mock('../../../../src/main/features/cognition/asset-read-filter', () => ({
   filterRecallAssetsForAgentRead: async () => [],
 }));
 vi.mock('../../../../src/main/features/cognition_kernel/store', () => ({

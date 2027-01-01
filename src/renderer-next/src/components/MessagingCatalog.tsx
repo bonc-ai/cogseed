@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { im, type Instance, type Routing } from '../api/messaging';
 import { listSpaces, type SpaceItem } from '../api/spaces';
 import type { useI18n } from '../i18n';
+import { StatusPill } from './SharedPageParts';
 import { ContactsDialog } from './ContactsDialog';
 import { Button, Field } from './SharedFormControls';
 import { MessagingEditor, platformTitle, type Editor } from './MessagingEditor';
@@ -28,6 +29,14 @@ function Routes({ t, items, config, onSaved }: {
   const testTarget = eligible('task_approval').find(item => item.id === (config.routes.task_approval || config.defaultInstanceId));
   const changed = JSON.stringify(config) !== JSON.stringify(draft);
 
+  // A test sends through saved routes only. Explain exactly which prerequisite is missing.
+  const testHint = changed ? 'messaging.routing.test_save_first'
+    : !testTarget ? 'messaging.routing.test_target'
+    : !online(testTarget) ? 'messaging.routing.test_offline'
+    : !testTarget.ownerConfigured ? 'messaging.routing.test_owner' : undefined;
+  const saveDisabled = !changed || invalid || incomplete;
+  const showSavedHint = feedback?.key === 'messaging.routing.saved' && !invalid && !incomplete;
+
   async function submit(action: 'save' | 'test') {
     setBusy(action);
     setFeedback(undefined);
@@ -44,7 +53,7 @@ function Routes({ t, items, config, onSaved }: {
     } finally { setBusy(undefined); }
   }
 
-  return <section className="im-content">
+  return <section className="connection-section">
     <h3>{t('messaging.routing.title')}</h3>
     <small>{t('messaging.routing.subtitle')}</small>
     <div className="im-routes">{scenes.map(scene => {
@@ -64,16 +73,24 @@ function Routes({ t, items, config, onSaved }: {
           }} />
       </label>;
     })}</div>
-    {invalid && <span role="alert">{t('messaging.routing.invalid_warning')}</span>}
-    {incomplete && <span role="alert">{t('messaging.routing.feishu_scene_required')}</span>}
     <div className="im-actions">
-      <Button role="primary" label={t('messaging.routing.save')} attrs={{ 'data-im-routes': true }} loading={busy === 'save'}
-        disabled={!!busy || !changed || invalid || incomplete} onClick={() => void submit('save')} />
-      <Button label={t('touchpoint_settings.delivery.test_approval_card')} attrs={{ 'data-im-test': true }}
-        loading={busy === 'test'} disabled={!!busy || changed || !testTarget || !online(testTarget) || !testTarget.ownerConfigured}
-        onClick={() => void submit('test')} />
+      <Button role="primary" label={t('messaging.routing.save')}
+        attrs={{ 'data-im-routes': true, 'aria-describedby': !busy && saveDisabled ? 'im-save-hint' : undefined }}
+        loading={busy === 'save'} disabled={!!busy || saveDisabled} onClick={() => void submit('save')} />
+      <Button label={t('touchpoint_settings.delivery.test_approval_card')}
+        attrs={{ 'data-im-test': true, 'aria-describedby': !busy && testHint ? 'im-test-hint' : undefined }}
+        loading={busy === 'test'} disabled={!!busy || !!testHint} onClick={() => void submit('test')} />
     </div>
-    {feedback && <span role={feedback.error ? 'alert' : 'status'}>{t(feedback.key)}</span>}
+    {!busy && (saveDisabled || testHint) && <small className="im-routing-hints" aria-live="polite">
+      {saveDisabled && <span id="im-save-hint" role={invalid || incomplete ? 'alert' : undefined}>
+        {invalid && t('messaging.routing.invalid_warning')}
+        {invalid && incomplete && ' '}
+        {incomplete && t('messaging.routing.feishu_scene_required')}
+        {!invalid && !incomplete && t(showSavedHint ? 'messaging.routing.saved' : 'messaging.routing.unchanged')}
+      </span>}
+      {testHint && <span id="im-test-hint">{t(testHint)}</span>}
+    </small>}
+    {feedback && feedback.key !== 'messaging.routing.saved' && <span role={feedback.error ? 'alert' : 'status'}>{t(feedback.key)}</span>}
   </section>;
 }
 
@@ -147,13 +164,13 @@ export function MessagingCatalog({ t, accountGeneration }: { t: T; accountGenera
     {error && !removal && <p role="alert">{t(error)}</p>}
     {!catalog && !error && <p role="status">{t('touchpoint_settings.template.loading')}</p>}
     {catalog && <>
-      <section className="im-content">
+      <section className="connection-section">
         <h3>{t('messaging.catalog_title')}</h3>
         <div className="im-actions">{catalog.map(item => <Button key={item.platform}
           attrs={{ 'data-im-add': item.platform }} label={platformTitle(t, item.platform)}
           disabled={!!busy || !item.available} onClick={() => setEditor(item)} />)}</div>
       </section>
-      <section className="im-content">
+      <section className="connection-section">
         <h3>{t('messaging.instances')}</h3>
         {!items.length && <small>{t('messaging.no_instances')}</small>}
         {items.map(item => {
@@ -167,7 +184,8 @@ export function MessagingCatalog({ t, accountGeneration }: { t: T; accountGenera
           return <article className="plugin-detail im-content" data-im-item={item.id} key={item.id}>
             <div className="plugin-detail-head">
               <strong>{item.displayName} · {item.id}</strong>
-              <span className={'plugin-status' + (online(item) ? ' is-enabled' : '')}>{t('messaging.status.' + state)}</span>
+              <StatusPill tone={online(item) ? 'success' : state === 'error' || state === 'unbound' ? 'attention' : 'neutral'}
+                label={t('messaging.status.' + state)} />
             </div>
             <small>{platformTitle(t, item.platform)} · {missing ? t('messaging.missingSpace') :
               space?.name ?? t(workspace.type === 'default' ? 'messaging.workspace_default' : 'messaging.unscoped')}

@@ -56,11 +56,13 @@ function readPainterStyle(editor: HTMLElement, node: Text): Painter['style'] {
   };
 }
 
-export function KnowledgeBaseNotes({ t, accountGeneration, spaces, active }: {
+export function KnowledgeBaseNotes({ t, accountGeneration, spaces, active, spaceId, createRequest = 0 }: {
   t: T;
   accountGeneration: { current: number };
   spaces: SpaceItem[];
   active: boolean;
+  spaceId?: string;
+  createRequest?: number;
 }) {
   const [notes, setNotes] = useState<KbNode[]>([]);
   const [directories, setDirectories] = useState<KbNode[]>([]);
@@ -79,6 +81,11 @@ export function KnowledgeBaseNotes({ t, accountGeneration, spaces, active }: {
   const [generating, setGenerating] = useState(false);
   const [formatRevision, setFormatRevision] = useState(0);
   const [painter, setPainter] = useState<Painter | null>(null);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [insertOpen, setInsertOpen] = useState(false);
+  const [tableOpen, setTableOpen] = useState(false);
+  const moreTrigger = useRef<HTMLButtonElement>(null);
+  const insertTrigger = useRef<HTMLButtonElement>(null);
   const mounted = useRef(false);
   const listRequest = useRef(0);
   const noteRequest = useRef(0);
@@ -95,7 +102,7 @@ export function KnowledgeBaseNotes({ t, accountGeneration, spaces, active }: {
     const current = () => mounted.current && generation === accountGeneration.current && listRequest.current === request;
     if (!background) setListState('loading');
     try {
-      const result = await readNotes();
+      const result = await readNotes(spaceId || undefined);
       if (!current()) return;
       setNotes(result.notes);
       setDirectories(result.directories);
@@ -105,7 +112,7 @@ export function KnowledgeBaseNotes({ t, accountGeneration, spaces, active }: {
       setListState('error');
       setListError(errorText(cause));
     }
-  }, [accountGeneration]);
+  }, [accountGeneration, spaceId]);
 
   useEffect(() => {
     mounted.current = true;
@@ -121,6 +128,11 @@ export function KnowledgeBaseNotes({ t, accountGeneration, spaces, active }: {
   // Refresh the archive targets and note list on return without replacing the open draft.
   useEffect(() => { if (active) void loadList(); }, [active, loadList]);
 
+  useEffect(() => {
+    if (!active || !createRequest) return;
+    openDialog({ kind: 'create' });
+  }, [active, createRequest]);
+
   const openNote = async (entry: KbNode) => {
     const request = ++noteRequest.current;
     const generation = accountGeneration.current;
@@ -131,9 +143,11 @@ export function KnowledgeBaseNotes({ t, accountGeneration, spaces, active }: {
     selection.current = null;
     setPainter(null);
     initialEditor.current = true;
+    setInsertOpen(false);
+    setTableOpen(false);
     setNote({ entry, state: 'loading' });
     try {
-      const content = await readNote(entry.path);
+      const content = await readNote(entry.path, spaceId || undefined);
       if (current()) setNote({ entry, state: 'ready', content });
     } catch (cause) {
       if (current()) setNote({ entry, state: 'error', error: errorText(cause) });
@@ -181,7 +195,7 @@ export function KnowledgeBaseNotes({ t, accountGeneration, spaces, active }: {
     const body = editor.current?.innerHTML;
     if (!note || body === undefined) return;
     void write(async current => {
-      await saveNote(note.entry.path, noteMarkup(body));
+      await saveNote(note.entry.path, noteMarkup(body), spaceId || undefined);
       if (!current()) return;
       setDirty(false);
       setNotice(t('kb.notes.saved', '已保存'));
@@ -292,7 +306,7 @@ export function KnowledgeBaseNotes({ t, accountGeneration, spaces, active }: {
           failed = true;
           setError(event.text || t('kb.notes.generated_failed', '生成失败'));
         }
-      });
+      }, spaceId || undefined);
       stream.current = handle;
       void handle.promise.then(() => {
         if (!current() || failed) return;
@@ -345,6 +359,26 @@ export function KnowledgeBaseNotes({ t, accountGeneration, spaces, active }: {
     picker.click();
   };
 
+  const insertRecordingNotes = () => {
+    const blockquote = document.createElement('blockquote');
+    const paragraph = document.createElement('p');
+    paragraph.textContent = t('kb.notes.insert_audio', '录音纪要');
+    blockquote.append(paragraph);
+    format('insertHTML', blockquote.innerHTML);
+  };
+
+  const closeInsertMenu = () => {
+    setInsertOpen(false);
+    setTableOpen(false);
+  };
+
+  const insertTable = (size: number) => {
+    if (!size) return;
+    const row = '<tr>' + '<td><br></td>'.repeat(size) + '</tr>';
+    closeInsertMenu();
+    selectFormat('insertHTML', `<table><tbody>${row.repeat(size)}</tbody></table><p><br></p>`);
+  };
+
   const selectFormat = (command: string, value: string) => {
     if (value) format(command, value);
     setFormatRevision(revision => revision + 1);
@@ -353,7 +387,7 @@ export function KnowledgeBaseNotes({ t, accountGeneration, spaces, active }: {
   const addAttachments = () => {
     rememberSelection();
     void write(async current => {
-      const result = await pickAndImportKbFiles('notes/attachments');
+      const result = await pickAndImportKbFiles('notes/attachments', spaceId || undefined);
       if (!current()) return;
       const wrapper = document.createElement('div');
       for (const item of result.files ?? []) {
@@ -397,7 +431,7 @@ export function KnowledgeBaseNotes({ t, accountGeneration, spaces, active }: {
       const name = `${title}.md`;
       const path = `notes/${name}`;
       void write(async current => {
-        await createNote(path, `# ${title}\n`);
+        await createNote(path, `# ${title}\n`, spaceId || undefined);
         if (!current()) return;
         setDialog(null);
         setFilter('all');
@@ -423,12 +457,12 @@ export function KnowledgeBaseNotes({ t, accountGeneration, spaces, active }: {
       const body = editor.current?.innerHTML;
       if (dialog.kind === 'archive' && (!selectedDestination || body === undefined)) return;
       void write(async current => {
-        if (dialog.kind === 'delete') await deleteNote(path);
+        if (dialog.kind === 'delete') await deleteNote(path, spaceId || undefined);
         else if (selectedDestination && body !== undefined) {
-          if (dirty) await saveNote(path, noteMarkup(body));
+          if (dirty) await saveNote(path, noteMarkup(body), spaceId || undefined);
           if (!current()) return;
           setDirty(false);
-          await archiveNote(path, selectedDestination.target);
+          await archiveNote(path, selectedDestination.target, spaceId || undefined);
         }
         if (!current()) return;
         setNote(null);
@@ -451,19 +485,176 @@ export function KnowledgeBaseNotes({ t, accountGeneration, spaces, active }: {
   const disabled = busy || generating;
   const enabled = note?.state === 'ready' && !disabled;
   const archiveLabel = t('kb.notes.to_lib_label', '添加到知识库');
+  const editorToolbar = <div className="kb-notes-editor-tools" onPointerDown={rememberSelection} onKeyDown={event => {
+    if (event.key === 'Escape' && painter && !event.nativeEvent.isComposing) exitPainter();
+  }}>
+    <div className="kb-notes-format" data-kb-notes-editor-toolbar>
+      <div className="kb-notes-group" data-kb-notes-history>
+        <SharedButton role="ghost" icon="undo" label={t('kb.notes.undo', '撤回')} disabled={!enabled} onClick={() => format('undo')} />
+        <SharedButton role="ghost" icon="redo" label={t('kb.notes.redo', '重做')} disabled={!enabled} onClick={() => format('redo')} />
+      </div>
+      <div className="kb-notes-insert-host" onBlur={event => {
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) closeInsertMenu();
+      }} onKeyDown={event => {
+        if (event.key !== 'Escape' || !insertOpen || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+        event.preventDefault();
+        event.stopPropagation();
+        closeInsertMenu();
+        requestAnimationFrame(() => insertTrigger.current?.focus());
+      }}>
+        <SharedButton role="ghost" iconEnd="chevron-down" buttonRef={insertTrigger}
+          label={t('kb.notes.insert', '插入')} attrs={{
+            'data-kb-note-insert': true, 'aria-haspopup': 'menu', 'aria-expanded': String(insertOpen),
+          }} disabled={!enabled} onClick={() => setInsertOpen(open => !open)} />
+        <div className="kb-notes-insert-menu" role="menu" aria-label={t('kb.notes.insert', '插入')}
+          data-kb-notes-insert data-kb-notes-insert-menu hidden={!insertOpen}>
+          <SharedButton role="ghost" icon="layout-grid" label={t('kb.notes.insert_table', '表格')}
+            attrs={{
+              'data-kb-note-insert-table': true, role: 'menuitem',
+              'aria-haspopup': 'true', 'aria-expanded': String(tableOpen),
+            }} disabled={!enabled} onClick={() => setTableOpen(open => !open)} />
+          <div className="kb-notes-insert-submenu" role="group"
+            aria-label={t('kb.notes.insert_table_title', '插入表格')} data-kb-notes-table-menu hidden={!tableOpen}>
+            {[2, 3, 4, 5].map(size => <SharedButton key={size} role="ghost"
+              label={`${size} × ${size}`} attrs={{
+                'data-kb-note-insert-table-size': size, role: 'menuitem',
+              }} disabled={!enabled} onClick={() => insertTable(size)} />)}
+          </div>
+          <SharedButton role="ghost" icon="link" label={t('kb.notes.insert_link', '链接')}
+            attrs={{ 'data-kb-note-insert-link': true, role: 'menuitem' }} disabled={!enabled}
+            onClick={() => {
+              closeInsertMenu();
+              openDialog({ kind: 'link' });
+              setField(selection.current?.toString() ?? '');
+              setLinkUrl('https://');
+            }} />
+          <SharedButton role="ghost" icon="image" label={t('kb.notes.insert_image', '图片')}
+            attrs={{ 'data-kb-note-insert-image': true, role: 'menuitem' }} disabled={!enabled}
+            onClick={() => { closeInsertMenu(); insertImage(); }} />
+          <SharedButton role="ghost" label={t('kb.notes.insert_hr', '分割线')}
+            attrs={{ 'data-kb-note-insert-hr': true, role: 'menuitem' }} disabled={!enabled}
+            onClick={() => { closeInsertMenu(); format('insertHorizontalRule'); }} />
+          <SharedButton role="ghost" icon="quote" label={t('kb.notes.insert_quote', '引用')}
+            attrs={{ 'data-kb-note-insert-quote': true, role: 'menuitem' }} disabled={!enabled}
+            onClick={() => { closeInsertMenu(); format('formatBlock', 'blockquote'); }} />
+          <div className="kb-notes-insert-separator" role="presentation" />
+          <SharedButton role="ghost" icon="mic" label={t('kb.notes.insert_audio', '录音纪要')}
+            attrs={{ 'data-kb-note-insert-audio': true, role: 'menuitem' }} disabled={!enabled}
+            onClick={() => { closeInsertMenu(); insertRecordingNotes(); }} />
+          <SharedButton role="ghost" icon="paperclip" label={t('kb.notes.insert_attach', '附件')}
+            attrs={{ 'data-kb-note-insert-attach': true, 'data-kb-note-attach': true, role: 'menuitem' }}
+            disabled={!enabled} onClick={() => { closeInsertMenu(); addAttachments(); }} />
+        </div>
+      </div>
+      <div className="kb-notes-group" data-kb-notes-inline>
+        <SharedButton role="ghost" label={t('kb.notes.bold', '加粗')} disabled={!enabled} onClick={() => format('bold')} />
+        <SharedButton role="ghost" label={t('kb.notes.italic', '斜体')} disabled={!enabled} onClick={() => format('italic')} />
+        <SharedButton role="ghost" label={t('kb.notes.underline', '下划线')} disabled={!enabled} onClick={() => format('underline')} />
+        <SharedButton role="ghost" label={t('kb.notes.strike', '删除线')} disabled={!enabled} onClick={() => format('strikeThrough')} />
+      </div>
+      <div className="kb-notes-group" data-kb-notes-color>
+        <SharedField id="kb-note-background" kind="select" value="" disabled={!enabled}
+          ariaLabel={t('kb.notes.color_background', '背景颜色')} key={`background-${formatRevision}`}
+          onChange={value => {
+            if (value) format('hiliteColor', value);
+            setFormatRevision(revision => revision + 1);
+          }}
+          options={[
+            { value: '', label: t('kb.notes.color_background', '背景颜色') },
+            { value: 'transparent', label: t('kb.notes.color_none', '无颜色') },
+            { value: '#fff3bf', label: '#fff3bf' }, { value: '#d3f9d8', label: '#d3f9d8' },
+            { value: '#d0ebff', label: '#d0ebff' }, { value: '#ffe3e3', label: '#ffe3e3' },
+            { value: '#f3f0ff', label: '#f3f0ff' },
+          ]} />
+        <SharedField id="kb-note-text-color" kind="select" value="" disabled={!enabled}
+          ariaLabel={t('kb.notes.color_text', '文字颜色')} key={`text-color-${formatRevision}`}
+          onChange={value => {
+            if (value) format('foreColor', value);
+            setFormatRevision(revision => revision + 1);
+          }}
+          options={[
+            { value: '', label: t('kb.notes.color_text', '文字颜色') },
+            { value: 'inherit', label: t('kb.notes.color_default', '默认颜色') },
+            { value: '#c92a2a', label: '#c92a2a' }, { value: '#e8590c', label: '#e8590c' },
+            { value: '#2b8a3e', label: '#2b8a3e' }, { value: '#1971c2', label: '#1971c2' },
+            { value: '#6741d9', label: '#6741d9' },
+          ]} />
+      </div>
+      <div className="kb-notes-group" data-kb-notes-style>
+        <SharedField id="kb-note-style" kind="select" value="" disabled={!enabled}
+          ariaLabel={t('kb.notes.style', '样式')} onChange={value => selectFormat('formatBlock', value)}
+          key={`style-${formatRevision}`} options={[
+            { value: '', label: t('kb.notes.style', '样式') },
+            { value: 'h1', label: t('kb.notes.style_h1', '标题') },
+            { value: 'h2', label: t('kb.notes.style_h2', '标题 1') },
+            { value: 'h3', label: t('kb.notes.style_h3', '标题 2') },
+            { value: 'p', label: t('kb.notes.style_p', '正文') },
+          ]} />
+      </div>
+      <div className="kb-notes-group" data-kb-notes-align>
+        <SharedField id="kb-note-align" kind="select" value="" disabled={!enabled}
+          ariaLabel={t('kb.notes.align', '对齐')} key={`align-${formatRevision}`}
+          onChange={value => {
+            if (value) format(value);
+            setFormatRevision(revision => revision + 1);
+          }}
+          options={[
+            { value: '', label: t('kb.notes.align', '对齐') },
+            { value: 'justifyLeft', label: t('kb.notes.align_left', '左对齐') },
+            { value: 'justifyCenter', label: t('kb.notes.align_center', '居中') },
+            { value: 'justifyRight', label: t('kb.notes.align_right', '右对齐') },
+            { value: 'justifyFull', label: t('kb.notes.align_justify', '两端对齐') },
+          ]} />
+      </div>
+      <div className="kb-notes-group" data-kb-notes-list>
+        <SharedButton role="ghost" icon="list" label={t('kb.notes.list', '列表')} disabled={!enabled} onClick={() => format('insertUnorderedList')} />
+      </div>
+      <div className="kb-notes-group" data-kb-notes-paint>
+        <SharedButton role="ghost" icon="brush" pressed={Boolean(painter)}
+          label={t('kb.notes.painter_label', '格式刷')} disabled={!enabled}
+          attrs={{ 'data-kb-note-painter': true,
+            title: t('kb.notes.painter', '格式刷，双击连续使用') }}
+          onClick={event => { if (event.detail < 2) paint(); }}
+          onDoubleClick={() => paint(true)} />
+        <SharedButton role="ghost" label={t('kb.notes.more_clear', '清除格式')} disabled={!enabled} onClick={() => format('removeFormat')} />
+        {painter && <SharedButton role="ghost" label={t('kb.notes.painter_exit', '退出格式刷')}
+          disabled={!enabled} onClick={exitPainter} />}
+      </div>
+      <div className="kb-notes-toolbar-right" data-kb-notes-actions>
+        <SharedButton role="secondary" icon="book-open" label={archiveLabel} attrs={{ 'data-kb-note-archive': true }}
+          disabled={!enabled} onClick={() => openDialog({ kind: 'archive' })} />
+        <SharedButton role="secondary" icon="sparkles" label={t('kb.notes.ai_label', 'AI帮写')} attrs={{ 'data-kb-note-ai': true }}
+          disabled={!enabled} onClick={startDraft} />
+        <SharedButton role="primary" label={t('kb.notes.save', '保存')} attrs={{ 'data-kb-note-save': true }}
+          disabled={!enabled || !dirty} onClick={save} />
+        <div className="kb-notes-more-host" onBlur={event => {
+          if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setMoreOpen(false);
+        }} onKeyDown={event => {
+          if (event.key !== 'Escape' || !moreOpen || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+          event.preventDefault();
+          event.stopPropagation();
+          setMoreOpen(false);
+          requestAnimationFrame(() => moreTrigger.current?.focus());
+        }}>
+          <SharedButton role="ghost" iconOnly icon="more-horizontal" buttonRef={moreTrigger}
+            label={t('kb.notes.more', '更多')} attrs={{
+              'data-kb-note-more': true, 'aria-haspopup': 'menu', 'aria-expanded': String(moreOpen),
+            }} disabled={!enabled} onClick={() => setMoreOpen(open => !open)} />
+          <div className="kb-notes-more-menu" role="menu" aria-label={t('kb.notes.more', '更多')}
+            data-kb-note-more-menu hidden={!moreOpen}>
+            <SharedButton role="ghost" label={t('kb.notes.more_del', '删除笔记')} attrs={{ 'data-kb-note-delete': true }}
+              disabled={!enabled} onClick={() => { setMoreOpen(false); openDialog({ kind: 'delete' }); }} />
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>;
   const dialogTitle = dialog?.kind === 'create' ? t('kb.notes.create', '新建笔记')
     : dialog?.kind === 'delete' ? t('kb.notes.more_del', '删除笔记')
       : dialog?.kind === 'archive' ? t('kb.notes.pick_library_title', '选择要添加的知识库')
         : dialog?.kind === 'link' ? t('kb.notes.link_title', '插入链接')
           : t('chat.md_drawer.close_confirm', '放弃未保存的修改？');
-  const formatEntries = [
-    ['undo', t('kb.notes.undo', '撤回')], ['redo', t('kb.notes.redo', '重做')],
-    ['bold', t('kb.notes.bold', '加粗')], ['italic', t('kb.notes.italic', '斜体')],
-    ['underline', t('kb.notes.underline', '下划线')], ['strikeThrough', t('kb.notes.strike', '删除线')],
-    ['insertUnorderedList', t('kb.notes.list', '列表')], ['removeFormat', t('kb.notes.more_clear', '清除格式')],
-  ];
-
-  return <section className="kb-notes" data-kb-notes>
+  return <section data-kb-notes>
     <div className="kb-notes-toolbar">
       <SharedButton role="primary" icon="plus" label={t('kb.notes.create', '新建笔记')} attrs={{ 'data-kb-note-create': true }}
         disabled={disabled} onClick={() => chooseNote('create')} />
@@ -472,16 +663,6 @@ export function KnowledgeBaseNotes({ t, accountGeneration, spaces, active }: {
           { value: 'all', label: t('kb.notes.filter_all', '全部') },
           { value: '30d', label: t('kb.notes.filter_30d', '过去30天') },
         ]} />
-      {note?.state === 'ready' && <>
-        <SharedButton role="secondary" label={t('kb.notes.save', '保存')} attrs={{ 'data-kb-note-save': true }}
-          disabled={!enabled || !dirty} onClick={save} />
-        <SharedButton role="secondary" icon="book-open" label={archiveLabel} attrs={{ 'data-kb-note-archive': true }}
-          disabled={!enabled} onClick={() => openDialog({ kind: 'archive' })} />
-        <SharedButton role="secondary" icon="sparkles" label={t('kb.notes.ai_label', 'AI帮写')} attrs={{ 'data-kb-note-ai': true }}
-          disabled={!enabled} onClick={startDraft} />
-        <SharedButton role="ghost" label={t('kb.notes.more_del', '删除笔记')} attrs={{ 'data-kb-note-delete': true }}
-          disabled={!enabled} onClick={() => openDialog({ kind: 'delete' })} />
-      </>}
     </div>
     {notice && <p role="status" className="kb-action-notice">{notice}</p>}
     {error && <p role="alert" className="plugin-install-error">{error}</p>}
@@ -496,7 +677,7 @@ export function KnowledgeBaseNotes({ t, accountGeneration, spaces, active }: {
     </p>}
 
     <div className="kb-notes-grid">
-      <section aria-label={t('kb.notes.title', '笔记')}>
+      <section className="kb-notes-list-column" data-kb-notes-list aria-label={t('kb.notes.title', '笔记')}>
         {listState === 'loading' && <p role="status" className="state-row">{t('common.loading', '加载中…')}</p>}
         {listState === 'error' && <div role="alert" className="state-card plugin-error">
           <p>{listError}</p>
@@ -514,8 +695,12 @@ export function KnowledgeBaseNotes({ t, accountGeneration, spaces, active }: {
         </ul>}
       </section>
 
-      <section>
-        {!note && <SharedEmptyState icon="file-text" title={t('kb.notes.placeholder', '选择左侧笔记，或点击 ＋ 新建。')} />}
+      <section data-kb-notes-editor-pane>
+        {note?.state !== 'ready' && editorToolbar}
+        {!note && <div className="kb-notes-placeholder" data-kb-notes-editor-placeholder>
+          <SharedEmptyState icon="file-text" title={t('kb.notes.placeholder', '选择左侧笔记，或点击 ＋ 新建。')} />
+          <p>{t('kb.notes.placeholder', '选择左侧笔记，或点击 ＋ 新建。')}</p>
+        </div>}
         {note?.state === 'loading' && <p role="status" className="state-row">{t('common.loading', '加载中…')}</p>}
         {note?.state === 'error' && <div role="alert" className="state-card plugin-error">
           <p>{t('kb.notes.open_failed', '打开失败：')}{note.error}</p>
@@ -524,62 +709,7 @@ export function KnowledgeBaseNotes({ t, accountGeneration, spaces, active }: {
         {note?.state === 'ready' && <>
           <h2 className="kb-notes-heading" id="kb-note-heading">{activeName}</h2>
           {dirty && <p className="section-empty">{t('kb.workbench.mm_unsaved', '未保存')}</p>}
-          <div className="kb-notes-format" onPointerDown={rememberSelection} onKeyDown={event => {
-            if (event.key === 'Escape' && painter && !event.nativeEvent.isComposing) exitPainter();
-          }}>
-            {formatEntries.map(([command, label]) => <SharedButton key={command} role="ghost" label={label}
-              disabled={!enabled} onClick={() => format(command)} />)}
-            <SharedButton role="ghost" icon="brush" pressed={Boolean(painter)}
-              label={t('kb.notes.painter_label', '格式刷')} disabled={!enabled}
-              attrs={{ 'data-kb-note-painter': true,
-                title: t('kb.notes.painter', '格式刷，双击连续使用') }}
-              onClick={event => { if (event.detail < 2) paint(); }}
-              onDoubleClick={() => paint(true)} />
-            {painter && <SharedButton role="ghost" label={t('kb.notes.painter_exit', '退出格式刷')}
-              disabled={!enabled} onClick={exitPainter} />}
-            <SharedField id="kb-note-style" kind="select" value="" disabled={!enabled}
-              ariaLabel={t('kb.notes.style', '样式')} onChange={value => selectFormat('formatBlock', value)}
-              key={`style-${formatRevision}`} options={[
-                { value: '', label: t('kb.notes.style', '样式') },
-                { value: 'h1', label: t('kb.notes.style_h1', '标题') },
-                { value: 'h2', label: t('kb.notes.style_h2', '标题 1') },
-                { value: 'h3', label: t('kb.notes.style_h3', '标题 2') },
-                { value: 'p', label: t('kb.notes.style_p', '正文') },
-              ]} />
-            <SharedField id="kb-note-align" kind="select" value="" disabled={!enabled}
-              ariaLabel={t('kb.notes.align', '对齐')} key={`align-${formatRevision}`}
-              onChange={value => {
-                if (value) format(value);
-                setFormatRevision(revision => revision + 1);
-              }}
-              options={[
-                { value: '', label: t('kb.notes.align', '对齐') },
-                { value: 'justifyLeft', label: t('kb.notes.align_left', '左对齐') },
-                { value: 'justifyCenter', label: t('kb.notes.align_center', '居中') },
-                { value: 'justifyRight', label: t('kb.notes.align_right', '右对齐') },
-                { value: 'justifyFull', label: t('kb.notes.align_justify', '两端对齐') },
-              ]} />
-            <SharedButton role="ghost" icon="link" label={t('kb.notes.insert_link', '链接')} disabled={!enabled}
-              onClick={() => {
-                openDialog({ kind: 'link' });
-                setField(selection.current?.toString() ?? '');
-                setLinkUrl('https://');
-              }} />
-            <SharedButton role="ghost" label={t('kb.notes.insert_hr', '分割线')} disabled={!enabled} onClick={() => format('insertHorizontalRule')} />
-            <SharedButton role="ghost" label={t('kb.notes.insert_quote', '引用')} disabled={!enabled} onClick={() => format('formatBlock', 'blockquote')} />
-            <SharedField id="kb-note-table-size" kind="select" value="" disabled={!enabled}
-              ariaLabel={t('kb.notes.insert_table_title', '插入表格')} key={`table-${formatRevision}`}
-              onChange={value => {
-                const size = Number(value);
-                if (!size) return;
-                const row = '<tr>' + '<td><br></td>'.repeat(size) + '</tr>';
-                selectFormat('insertHTML', `<table><tbody>${row.repeat(size)}</tbody></table><p><br></p>`);
-              }}
-              options={[{ value: '', label: t('kb.notes.insert_table_title', '插入表格') },
-                ...[2, 3, 4, 5].map(size => ({ value: String(size), label: `${size} × ${size}` }))]} />
-            <SharedButton role="ghost" icon="image" label={t('kb.notes.insert_image', '图片')} disabled={!enabled} onClick={insertImage} />
-            <SharedButton role="ghost" icon="paperclip" label={t('kb.notes.insert_attach_file', '上传附件')} attrs={{ 'data-kb-note-attach': true }} disabled={!enabled} onClick={addAttachments} />
-          </div>
+          {editorToolbar}
           <div className="kb-notes-editor markdown-body" ref={editor} role="textbox" aria-multiline="true" aria-labelledby="kb-note-heading"
             data-kb-note-editor contentEditable={enabled} suppressContentEditableWarning tabIndex={0}
             onInput={() => { setDirty(true); rememberSelection(); }} onKeyUp={rememberSelection} onMouseUp={rememberSelection}
@@ -618,7 +748,7 @@ export function KnowledgeBaseNotes({ t, accountGeneration, spaces, active }: {
       </section>
     </div>
 
-    {dialog && <ContactsDialog key={dialog.kind} title={dialogTitle} alert={dialog.kind === 'delete' || dialog.kind === 'discard'}
+    {dialog && <ContactsDialog key={dialog.kind} title={dialogTitle} alert={dialog.kind === 'delete' || dialog.kind === 'discard' || dialog.kind === 'archive'}
       description={dialog.kind === 'delete' ? t('kb.notes.delete_confirm', '删除笔记「{name}」？', { name: activeName }) : undefined}
       initialFocus={dialog.kind === 'create' || dialog.kind === 'link' ? '#kb-note-title'
         : dialog.kind === 'archive' && destinations.length ? '#kb-note-destination' : '[data-kb-note-cancel]'}

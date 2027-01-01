@@ -19,6 +19,7 @@ const MAX_VISIBLE_CONTEXT_CHARS = 12_000;
 export interface StartCogSeedInteractiveFollowupInput extends TaskLearningMetadata {
   /** Host routine intent; ordinary continuations keep their owner routing. */
   requireFreshRoot?: boolean;
+  browserTask?: boolean;
   /** Host-confirmed source only; never renderer task selection. */
   exactTaskId?: string;
   nativeFormMessageId?: string;
@@ -58,7 +59,16 @@ export async function startCogSeedInteractiveFollowup(
   const task = String(input.task || '').trim();
   if (!task) throw new Error('CogSeed follow-up task is required');
   const session = await getOrCreateCogSeedAgentSession(userId, conversationId, agentId);
-  const parent = input.exactTaskId ? await (await import('./task-store')).readCogSeedTask(userId,input.exactTaskId) : await readLatestCogSeedTaskForAgent(userId, conversationId, agentId);
+  let parent = input.exactTaskId ? await (await import('./task-store')).readCogSeedTask(userId,input.exactTaskId) : await readLatestCogSeedTaskForAgent(userId, conversationId, agentId);
+  let browserSpace: string | undefined;
+  if (input.browserTask) {
+    if (input.exactTaskId || input.requireFreshRoot || !input.isCurrent ||
+      (parent && !['completed', 'cancelled', 'failed'].includes(parent.status))) throw new Error('browser task requires an idle assistant');
+    const binding = await (await import('../personal_bot')).getPersonalBotBinding(userId, conversationId);
+    if (!binding?.availability.canSend || binding.agentId !== agentId) throw new Error('browser task binding changed');
+    browserSpace = binding.spaceId ?? undefined;
+    parent = null;
+  }
   if(input.exactTaskId && (!parent || parent.ownerId!==userId || parent.conversationId!==conversationId || parent.agentId!==agentId || parent.groupChatRunId!==input.groupChatRunId))throw new Error('native form exact task mismatch');
   if(input.requireFreshRoot && parent)throw new Error('routine_fresh_root_conflict');
   // Owner principle: the executor that produced the asking turn continues it.
@@ -75,6 +85,8 @@ export async function startCogSeedInteractiveFollowup(
   const workingDir = input.workingDir || parent?.workingDir
     || await (await import('../group_chat/conv_workspace')).getConversationWorkspacePath(userId, conversationId);
   const context: unknown[] = [...buildCogSeedAgentRuntimeContext(executionContext)];
+  if (input.browserTask) context.push({ type: 'text', label: 'Browser request',
+    content: 'Use the isolated browser to open the requested public page. Pause for human verification. Never request passwords or verification codes in chat.' });
   const visibleContext = String(input.visibleContext || '').trim();
   if (visibleContext) {
     context.push({
@@ -118,6 +130,7 @@ export async function startCogSeedInteractiveFollowup(
     kind?: string; cli?: string; model?: string;
     custom_args?: string[]; cli_provider_id?: string;
   };
+  if (input.browserTask && rt.kind && rt.kind !== 'in_process') throw new Error('browser task requires a native assistant');
   const isLocalCli = rt.kind === 'cli' || rt.kind === 'p3394-gateway';
   current();
   return controller.startCogSeedTask(userId, {
@@ -131,6 +144,7 @@ export async function startCogSeedInteractiveFollowup(
     conversationId,
     agentId,
     sessionId: session.sessionId,
+    ...(browserSpace ? { spaceId: browserSpace } : {}),
     ...(input.groupChatRunId ? { groupChatRunId: input.groupChatRunId } : {}),
     ...(parent ? { parentTaskId: parent.taskId } : {}),
     executionKind: isLocalCli ? 'local-cli' : 'cogseed-native',

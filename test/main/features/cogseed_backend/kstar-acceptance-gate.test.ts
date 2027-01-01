@@ -127,7 +127,7 @@ describe('acceptance-defined terminal gate', () => {
       const settled = await readTask(task.taskId);
       expect(settled?.status).toBe('completed');
     });
-    const { readKstarJsonRecord } = await import('../../../../src/main/features/kstar/episode-store');
+    const { readKstarJsonRecord } = await import('../../../../src/main/features/kstar/record-store');
     const decision = await readKstarJsonRecord(USER, 'execution-decisions', `decision-${requestId}`);
     expect(decision).toMatchObject({ decision: 'complete', acceptanceDefined: true, acceptanceMet: true });
     const evaluation = await readKstarJsonRecord(USER, 'forecast-evaluations', `feval-${requestId}`);
@@ -144,7 +144,7 @@ describe('acceptance-defined terminal gate', () => {
       expect(settled?.status).toBe('failed');
       expect(settled?.errorCode).toBe('kstar_acceptance_not_met');
     });
-    const { readKstarJsonRecord } = await import('../../../../src/main/features/kstar/episode-store');
+    const { readKstarJsonRecord } = await import('../../../../src/main/features/kstar/record-store');
     const decision = await readKstarJsonRecord(USER, 'execution-decisions', `decision-${requestId}`);
     expect(decision).toMatchObject({ acceptanceDefined: true, acceptanceMet: false });
     // Untrusted old forecast metadata cannot replace failed host acceptance.
@@ -159,7 +159,7 @@ describe('acceptance-defined terminal gate', () => {
       const settled = await readTask(task.taskId);
       expect(settled?.status).toBe('completed');
     });
-    const { readKstarJsonRecord } = await import('../../../../src/main/features/kstar/episode-store');
+    const { readKstarJsonRecord } = await import('../../../../src/main/features/kstar/record-store');
     const decision = await readKstarJsonRecord(USER, 'execution-decisions', `decision-${requestId}`);
     expect(decision).toMatchObject({ acceptanceDefined: false, acceptanceMet: false });
   });
@@ -204,7 +204,7 @@ describe('acceptance-defined terminal gate', () => {
     expect(advisory?.failedAssertions?.length).toBeGreaterThan(0);
     expect(advisory?.replanHint).toContain('run.write_receipts');
 
-    const { readKstarJsonRecord } = await import('../../../../src/main/features/kstar/episode-store');
+    const { readKstarJsonRecord } = await import('../../../../src/main/features/kstar/record-store');
     const suppressed = await readKstarJsonRecord(USER, 'execution-decisions', `decision-${requestId}-advisory`);
     expect(suppressed).toBeNull();
   });

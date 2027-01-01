@@ -76,3 +76,16 @@
 .bot-detail-items small {
   flex-basis: 100%;
 }
+
+.bot-detail-identity { display: flex; align-items: flex-start; gap: 10px; margin: 2px 0 12px; }
+.bot-detail-identity-copy { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.bot-detail-identity-copy > strong { color: var(--bot-ink); font-size: var(--font-size-3); line-height: 1.35; }
+.bot-detail-identity .thread-subtitle { max-width: none; margin: 0; font-size: var(--font-size-2); }
+.bot-detail-scope { display: flex; align-items: center; flex-wrap: wrap; gap: 5px 8px; margin: 0 0 var(--space-2); padding: 7px 9px; border: 1px solid var(--bot-line); border-radius: var(--radius-card); background: var(--bot-surface); }
+.bot-detail-scope-label { color: var(--bot-muted); font-size: var(--font-size-1); }
+.bot-detail-scope-name { min-width: 0; flex: 1 1 auto; overflow: hidden; color: var(--bot-ink); font-size: var(--font-size-2); font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.bot-detail-scope-action { flex: none; margin-inline-start: auto; }
+.bot-detail-scope-action .ui-button { color: var(--color-accent); font-size: var(--font-size-1); padding: 3px 5px; }
+.thread-inspector-delete { margin-block-start: var(--space-5); padding-block: var(--space-3) 0; }
+.thread-inspector-delete [data-assistant-delete].ui-button { border-color: transparent; background: transparent; color: var(--bot-danger); padding: 2px 0; font-weight: var(--font-weight-regular); }
+.thread-inspector-delete [data-assistant-delete] .ui-button__icon { display: none; }

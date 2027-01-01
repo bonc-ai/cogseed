@@ -12,7 +12,7 @@ import { createHash } from 'node:crypto';
 import { fileEditLock } from '../../util/locks';
 import { readCogSeedTask } from '../cogseed_backend/task-store';
 import { listActionSnapshots, type KstarActionSnapshot } from './action-snapshot';
-import { readKstarJsonRecord, writeKstarJsonRecord } from './episode-store';
+import { readKstarJsonRecord, writeKstarJsonRecord } from './record-store';
 import { activeInstanceRecordId, readActiveExecutionInstance, ACTIVE_INSTANCE_COLLECTION } from './execution-instance-store';
 import { executionRunIdForRequest } from './execution-instance-service';
 import { kstarRecordPath } from './paths';

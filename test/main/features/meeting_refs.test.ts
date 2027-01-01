@@ -14,7 +14,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 
 import { readKnowledgeRecord } from '../../../src/main/features/cognition/knowledge-service';
-import type { RecallAbilityAssetRecord } from '../../../src/main/features/recall/candidate-service';
+import type { RecallAbilityAssetRecord } from '../../../src/main/features/cognition/asset-types';
 import type { CorrectionCandidate } from '../../../src/main/features/transcript_auto_correct';
 import {
   MAX_MEETING_ASSET_REFS,

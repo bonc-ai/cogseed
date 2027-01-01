@@ -1,3 +1,5 @@
+import { createLogger } from '../../logger';
+import { logErrorSummary } from '../../util/log-redact';
 import { nowIso } from '../../storage';
 import { assertCogSeedTaskId, assertCogSeedUserId } from './paths';
 import {
@@ -10,38 +12,14 @@ import {
 import type { CogSeedTaskRecord, CogSeedTaskStatus } from './types';
 export { isCogSeedTaskActiveStatus, isCogSeedTaskExecutingStatus } from './task-status';
 
-const TRANSITIONS: Readonly<Record<CogSeedTaskStatus, readonly CogSeedTaskStatus[]>> = {
-  planned: ['queued', 'cancelled'],
-  created: ['queued', 'cancelled', 'recoverable'],
-  queued: ['running', 'cancelled', 'recoverable'],
-  running: ['waiting_user', 'completed', 'failed', 'cancelled', 'recoverable', 'background'],
-  // Decision 1B: a promoted run keeps going outside the turn. It may finish, fail,
-  // be cancelled or be recovered — it can never go back to running.
-  background: ['completed', 'failed', 'cancelled', 'recoverable'],
-  waiting_user: ['queued', 'cancelled', 'recoverable'],
-  completed: [],
-  failed: ['queued'],
-  cancelled: [],
-  recoverable: ['queued', 'cancelled'],
-};
+import { STATUS_EVENT, canArchiveTask, canTransitionTask, isFinalTaskStatus } from './task-status';
 
-function eventType(status: CogSeedTaskStatus): 'task.queued' | 'task.started' | 'task.waiting_user' | 'task.completed' | 'task.failed' | 'task.cancelled' | 'task.recoverable' {
-  if (status === 'queued') return 'task.queued';
-  if (status === 'running') return 'task.started';
-  if (status === 'waiting_user') return 'task.waiting_user';
-  if (status === 'completed') return 'task.completed';
-  if (status === 'cancelled') return 'task.cancelled';
-  if (status === 'recoverable') return 'task.recoverable';
-  return 'task.failed';
-}
-
-function isTerminal(status: CogSeedTaskStatus): boolean {
-  return status === 'completed' || status === 'cancelled';
-}
+const log = createLogger('cogseed-backend:lifecycle');
 
 export async function archiveCogSeedTask(userId: string, taskId: string): Promise<CogSeedTaskRecord> {
   assertCogSeedUserId(userId);
   assertCogSeedTaskId(taskId);
+  const { cogseedBrowserManager } = await import('./browser-manager');
   return updateCogSeedTaskWithEvent(userId, taskId, (task) => {
     if (task.archivedAt) return task;
     if (task.status !== 'planned' && task.status !== 'failed' && task.status !== 'completed') {
@@ -50,9 +28,52 @@ export async function archiveCogSeedTask(userId: string, taskId: string): Promis
     if (task.resultDeliveryState === 'pending' || task.resultDeliveryState === 'pending-recovery') {
       throw new Error('CogSeed task result must be recovered before archiving');
     }
+    if (!canArchiveTask(task, 'single', cogseedBrowserManager.hasOwned(task))) {
+      throw new Error('Resolve the pending review, browser or confirmation before archiving');
+    }
     const archivedAt = nowIso();
     return { ...task, archivedAt, updatedAt: archivedAt };
   }, { type: 'task.archived', payload: {} });
+}
+
+export async function archiveCogSeedTasksBatch(
+  userId: string,
+  taskIds: string[],
+): Promise<{ archivedCount: number; skippedCount: number; archivedIds: string[]; failedIds?: string[] }> {
+  assertCogSeedUserId(userId);
+  if (!Array.isArray(taskIds) || taskIds.length > 500) throw new Error('Invalid CogSeed taskIds (max 500)');
+  const uniqueIds = [...new Set(taskIds)];
+  for (const id of uniqueIds) assertCogSeedTaskId(id);
+
+  const { cogseedBrowserManager } = await import('./browser-manager');
+  const archivedIds: string[] = [];
+  const failedIds: string[] = [];
+  for (const taskId of uniqueIds) {
+    try {
+      const task = await readCogSeedTask(userId, taskId);
+      if (!task || !canArchiveTask(task, 'batch', cogseedBrowserManager.hasOwned(task))) continue;
+      let changed = false;
+      await updateCogSeedTaskWithEvent(userId, taskId, (current) => {
+        if (!canArchiveTask(current, 'batch', cogseedBrowserManager.hasOwned(current))) return current;
+        const now = nowIso();
+        changed = true;
+        return { ...current, archivedAt: now, updatedAt: now };
+      }, { type: 'task.archived', payload: {} });
+      // A failed append rolls the task back. Count only committed changes.
+      if (changed) archivedIds.push(taskId);
+    } catch (error) {
+      const reason = error instanceof Error && error.message.startsWith('malformed CogSeed event')
+        ? 'malformed-event' : 'archive-failed';
+      log.warn('Batch archive item failed', { taskId, reason, error: logErrorSummary(error) });
+      failedIds.push(taskId);
+    }
+  }
+  return {
+    archivedCount: archivedIds.length,
+    skippedCount: uniqueIds.length - archivedIds.length - failedIds.length,
+    archivedIds,
+    ...(failedIds.length ? { failedIds } : {}),
+  };
 }
 
 function safeErrorCode(value: unknown): string | undefined {
@@ -72,7 +93,7 @@ export async function transitionCogSeedTask(
   const errorCode = safeErrorCode(payload.errorCode);
   return updateCogSeedTaskWithEvent(userId, taskId, (task) => {
     if (task.status === nextStatus) return task;
-    if (isTerminal(task.status) || !TRANSITIONS[task.status].includes(nextStatus)) {
+    if (!canTransitionTask(task.status, nextStatus)) {
       throw new Error(`invalid CogSeed task transition ${task.status} -> ${nextStatus}`);
     }
     const next: CogSeedTaskRecord = {
@@ -80,7 +101,7 @@ export async function transitionCogSeedTask(
       status: nextStatus,
       updatedAt: nowIso(),
       ...(nextStatus === 'running' ? { executionStartedAt: nowIso() } : {}),
-      ...(isTerminal(nextStatus) ? { terminalAt: nowIso() } : {}),
+      ...(isFinalTaskStatus(nextStatus) ? { terminalAt: nowIso() } : {}),
       ...(nextStatus === 'completed' && task.executionRoute === 'joint-v1'
         ? { formationCapture: { requestId: task.lastResumeRequestId ?? task.requestId, status: 'pending' as const, reasons: [] } } : {}),
     };
@@ -90,9 +111,10 @@ export async function transitionCogSeedTask(
       next.nativeFormWait={...task.nativeFormWait,closedByRequestId:task.lastResumeRequestId};
     }
     delete next.errorCode;
-    if (errorCode && (nextStatus === 'failed' || nextStatus === 'recoverable')) next.errorCode = errorCode;
+    if (errorCode && (nextStatus === 'failed' || nextStatus === 'recoverable'
+      || (nextStatus === 'waiting_user' && errorCode === 'browser_verification_required'))) next.errorCode = errorCode;
     return next;
-  }, { type: eventType(nextStatus), payload }, isCurrent ? async () => {
+  }, { type: STATUS_EVENT[nextStatus], payload }, isCurrent ? async () => {
     if (!isCurrent()) throw new Error('native admission changed');
   } : undefined, isCurrent);
 }

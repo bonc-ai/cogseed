@@ -1,0 +1,14 @@
+.contacts-dialog:has([data-skill-files]) { width: min(860px, calc(100vw - 32px)); max-width: 860px; }
+.skill-files-layout { display: grid; grid-template-columns: minmax(140px, 200px) minmax(0, 1fr); gap: var(--space-3); align-items: start; }
+.skill-files-list { display: flex; flex-direction: column; gap: var(--space-1); min-width: 0; }
+.skill-files-list .ui-button { justify-content: flex-start; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.skill-files-content { display: flex; flex-direction: column; gap: var(--space-1); min-width: 0; }
+.skill-files-content textarea { min-height: 320px; font-family: var(--font-mono); }
+.contacts-dialog:has([data-skill-versions]) { width: min(700px, calc(100vw - 32px)); max-width: 700px; }
+.skill-versions-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--space-2); }
+.skill-versions-list > li { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); border-bottom: 1px solid var(--bot-line); padding-bottom: var(--space-2); }
+.skill-version-main { display: flex; flex-direction: column; gap: var(--space-1); min-width: 0; }
+.skill-version-main small { color: var(--bot-muted); font-size: var(--font-size-1); }
+.skill-version-actions { display: flex; flex-wrap: wrap; gap: var(--space-2); align-items: center; justify-content: flex-end; }
+.skill-version-diff, .skill-version-preview { border: 1px solid var(--bot-line); border-radius: var(--radius-2); padding: var(--space-3); margin-top: var(--space-3); }
+.skill-version-diff ul { padding-left: var(--space-4); margin: var(--space-2) 0 0; }

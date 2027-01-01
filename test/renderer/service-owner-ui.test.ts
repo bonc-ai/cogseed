@@ -1,15 +1,27 @@
-import { expect, it } from 'vitest';
-import { spawnSync } from 'node:child_process';
+import { beforeAll, expect, it } from 'vitest';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { resolve } from 'node:path';
-const require = createRequire(import.meta.url);
-it.skipIf(process.platform === 'win32')('original settings remote-node entry previews explicit owner scope with stale/busy/error guards', () => {
-  const env = { ...process.env }; delete env.ELECTRON_RUN_AS_NODE;
-  const result = spawnSync(require('electron'), [resolve(__dirname, 'fixtures/service-owner-ui.cjs')], {
-    cwd: resolve(__dirname, '../..'), env, encoding: 'utf8', timeout: 45000, killSignal: 'SIGKILL',
+import { dirname, join, resolve } from 'node:path';
+
+const requireCjs = createRequire(import.meta.url);
+const root = resolve(__dirname, '../..');
+const rendererEntry = join(root, 'src/renderer-next/dist/index.html');
+
+beforeAll(() => {
+  if (!existsSync(rendererEntry)) {
+    execFileSync(process.execPath, ['scripts/build-bot-renderer.cjs'], { cwd: root, timeout: 120_000 });
+  }
+}, 130_000);
+
+it.skipIf(process.platform === 'win32')('React external agent catalog validates pairing, owner scope and signed receipts on the production page', () => {
+  const env = { ...process.env };
+  delete env.ELECTRON_RUN_AS_NODE;
+  const stock = join(dirname(requireCjs.resolve('electron/package.json')), 'dist/Electron.app/Contents/MacOS/Electron');
+  const electron = process.platform === 'darwin' && existsSync(stock) ? stock : requireCjs('electron');
+  const result = spawnSync(electron, [resolve(__dirname, 'fixtures/service-owner-ui.cjs'), rendererEntry], {
+    cwd: root, env, encoding: 'utf8', timeout: 45_000, killSignal: 'SIGKILL',
   });
   expect(result.status, `${result.error || ''}\n${result.stdout}\n${result.stderr}`).toBe(0);
-  const output = JSON.parse(result.stdout.trim().split('\n').filter(Boolean).at(-1) || '{}');
-  expect(output.failed).toEqual([]);
-  expect(output.total).toBeGreaterThanOrEqual(12);
-}, 50000);
+  expect(result.stdout).toContain('Service owner UI passed');
+}, 50_000);

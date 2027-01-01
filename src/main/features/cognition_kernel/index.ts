@@ -81,9 +81,6 @@ export type {
   SlotAxis,
 } from './slots';
 
-export { INBOX_LIMIT, buildMergedInbox, readMergedInbox } from './inbox';
-export type { InboxItem, MergedInbox } from './inbox';
-
 // 统一认知库：对象模型、存储内核、Delta 落地器与家注册表。
 export {
   APPLIED_DELTA_INDEX_MAX,

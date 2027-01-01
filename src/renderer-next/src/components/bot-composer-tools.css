@@ -8,41 +8,30 @@
 
 .bot-model-select {
   position: relative;
-  display: inline-flex;
-  min-width: 0;
-  max-width: 100%;
+  max-width: min(220px, 100%);
 }
 
-.bot-model-field { display: flex; min-width: 0; }
-.bot-model-select > .app-icon {
-  position: absolute;
-  inset-inline-end: var(--space-2);
-  top: 50%;
-  transform: translateY(-50%);
-  pointer-events: none;
-  color: var(--text-muted);
-}
-.bot-model-select > .app-icon .ui-icon { width: 12px; height: 12px; }
-
-.bot-model-select select {
-  appearance: none;
-  field-sizing: content;
-  max-width: 220px;
+.bot-model-field {
   min-width: 0;
-  height: var(--control-height-sm);
-  padding: 0 calc(var(--space-5) + var(--space-1)) 0 var(--space-2);
-  border: 1px solid transparent;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--text-secondary);
-  font: var(--font-size-ui-sm) var(--font-sans);
+  overflow: hidden;
+  white-space: nowrap;
   text-overflow: ellipsis;
 }
-.bot-model-select select:focus-visible { outline: none; }
-.bot-model-select select:hover:not(:disabled) {
-  background: var(--color-overlay-hover);
-  border-color: var(--line-strong);
+
+.bot-model-select > .app-icon { flex: none; }
+.bot-model-select:has(select:disabled) {
+  color: var(--text-tertiary);
+  background: transparent;
 }
+.bot-model-select select:disabled { cursor: default; }
 @container bot-composer (max-width: 600px) {
-  .bot-model-select select { max-width: 128px; }
+  .bot-model-select { max-width: 148px; }
+}
+
+.bot-model-context { color: var(--bot-muted); font-size: var(--font-size-1); white-space: nowrap; }
+.bot-model-custom { display: inline-flex; align-items: center; gap: 4px; min-width: 0; }
+.bot-model-custom input { width: 136px; min-width: 0; height: 28px; box-sizing: border-box; padding: 3px 6px; font-size: var(--font-size-1); }
+@container bot-composer (max-width: 600px) {
+  .bot-model-custom input { width: 106px; }
+  .bot-model-context { display: none; }
 }

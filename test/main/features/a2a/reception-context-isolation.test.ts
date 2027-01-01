@@ -102,10 +102,9 @@ const ALL_LOCAL_MARKERS = [
   LOCAL_PRIVATE_REPLY_LATE,
 ] as const;
 const MEMORY_ENTRY_TEXT = `Synthetic local-only memory marker ${LOCAL_PRIVATE_MEMORY} for the S1 context isolation red test.`;
-// 宿主私有背景块的合成标记：orchestration ledger / shared task context / KStar。
+// 宿主私有背景块的合成标记：orchestration ledger / shared task context。
 const ORCH_PRIVATE_MARKER = 'S1PRIVATEORCHPLAN5C1A';
 const SHARED_PRIVATE_MARKER = 'S1PRIVATESHAREDTASK6D2B';
-const KSTAR_PRIVATE_MARKER = 'S1PRIVATEKSTARGOAL7E3C';
 
 type CapturePhase = 'local' | 'external';
 
@@ -537,8 +536,7 @@ async function enqueueExternalQuestion(
 /**
  * 种入宿主私有背景块（合成标记）：
  *  - orchestration ledger → `chat_commander.md` 的 `$orchestration_state`；
- *  - active collaboration → `$shared_task_context_block`（commander 与 agent 共用）；
- *  - KStar conversation task/requirement → commander 的 KStar state 块。
+ *  - active collaboration → `$shared_task_context_block`（commander 与 agent 共用）。
  * 只作为正对照/隔离对照的探针，不含真实用户内容。
  */
 async function seedOrchestrationLedger(): Promise<void> {
@@ -557,7 +555,6 @@ async function seedOrchestrationLedger(): Promise<void> {
 async function seedPrivateHostState(options: {
   orchestration?: boolean;
   shared?: boolean;
-  kstar?: boolean;
 } = {}): Promise<void> {
   if (options.orchestration !== false) await seedOrchestrationLedger();
   if (options.shared !== false) {
@@ -566,28 +563,6 @@ async function seedPrivateHostState(options: {
       objective: `本地私有协作目标 ${SHARED_PRIVATE_MARKER}`,
       kind: 'custom',
       created_by: 'commander',
-    });
-  }
-  if (options.kstar !== false) {
-    const store = await import('../../../../src/main/features/kstar/requirement-store');
-    const task = store.createKstarTaskRecord(UID, { conversationId: CID, title: 'S1 private task' });
-    const requirement = store.createKstarRequirementRecord(UID, {
-      taskId: task.id,
-      conversationId: CID,
-      userMessageIds: [],
-      title: 'S1 private requirement',
-      goalText: `本地私有目标文本 ${KSTAR_PRIVATE_MARKER}`,
-    });
-    await store.replaceKstarTask(UID, {
-      ...task,
-      requirementIds: [requirement.id],
-      currentRequirementId: requirement.id,
-    });
-    await store.replaceKstarRequirement(UID, requirement);
-    await store.replaceConversationTaskState(UID, {
-      ...store.createInitialConversationTaskState(UID, CID),
-      currentTaskId: task.id,
-      currentRequirementId: requirement.id,
     });
   }
 }
@@ -1093,9 +1068,9 @@ describe('a2a reception › trusted external turn context source isolation', () 
   }, 120_000);
 
   // ── 收口轮：commander 接待的宿主私有计划块 ──────────────────────────────
-  // 本地 commander 正对照必须仍带 orchestration / shared task context / KStar
-  // 三块；可信外部接待到 commander 时三块都必须消失（不是“全关掉”假绿）。
-  it('keeps host-private plan/shared/KStar blocks out of a trusted commander reception but not out of a local commander turn', async () => {
+  // 本地 commander 正对照必须仍带 orchestration / shared task context
+  // 两块；可信外部接待到 commander 时两块都必须消失（不是“全关掉”假绿）。
+  it('keeps host-private plan and shared task context blocks out of a trusted commander reception but not out of a local commander turn', async () => {
     await seedPrivateHostState();
     const groupState = await import('../../../../src/main/features/group_chat/state');
     const seededState = await groupState.readState(UID, CID);
@@ -1104,7 +1079,7 @@ describe('a2a reception › trusted external turn context source isolation', () 
       'fixture: the orchestration ledger must be readable after seeding',
     ).toContain(ORCH_PRIVATE_MARKER);
     const bus = await import('../../../../src/main/features/group_chat/bus');
-    const markers = [ORCH_PRIVATE_MARKER, SHARED_PRIVATE_MARKER, KSTAR_PRIVATE_MARKER];
+    const markers = [ORCH_PRIVATE_MARKER, SHARED_PRIVATE_MARKER];
 
     // 正对照：普通本地用户→commander 回合。
     capturePhase = 'local';
@@ -1120,7 +1095,7 @@ describe('a2a reception › trusted external turn context source isolation', () 
     const localRequests = providerRequests.filter((request) => request.phase === 'local');
     const localSystem = localRequests.map(systemText).join('\n---\n');
     // orchestration ledger 按设计被 runner 从 system 剥到本回合 user message
-    // （turnEphemeral）；shared/KStar 也在请求尾部，正对照必须检查整个请求体。
+    // （turnEphemeral）；shared 也在请求尾部，正对照必须检查整个请求体。
     const localRequestText = localRequests.map(requestText).join('\n---\n');
     const localDiagnostics = `local provider requests=${localRequests.map(describeRequest).join(',') || '<none>'}`;
     expect(localRequests.length, `positive control: no local commander provider request — ${localDiagnostics}`)
@@ -1130,7 +1105,6 @@ describe('a2a reception › trusted external turn context source isolation', () 
         .toContain(marker);
     }
     expect(localSystem).not.toContain(SHARED_PRIVATE_MARKER);
-    expect(localSystem).not.toContain(KSTAR_PRIVATE_MARKER);
 
     // 本地 user 回合会把 interrupted ledger 收尾清掉；外部回合前重新种入同一
     // 份私有计划，确保“外部不含 orchestration 标记”是接待门控的结果，而不是
@@ -1142,7 +1116,7 @@ describe('a2a reception › trusted external turn context source isolation', () 
       'fixture: the orchestration ledger must be present again before the external turn',
     ).toContain(ORCH_PRIVATE_MARKER);
 
-    // 可信外部接待到 commander：同一份宿主状态，三块都不得注入。
+    // 可信外部接待到 commander：同一份宿主状态，两块都不得注入。
     capturePhase = 'external';
     await enqueueExternalQuestion(bus, `公开问题：${EXTERNAL_Q1}`, { forceTo: ['commander'] });
     await waitForQuiescent(CID);
@@ -1158,11 +1132,9 @@ describe('a2a reception › trusted external turn context source isolation', () 
       expect(externalRequestText, `trusted commander reception leaked ${marker} — ${externalDiagnostics}`)
         .not.toContain(marker);
     }
-    // system 面单独复核 shared/KStar（orchestration 走 user message，见上）。
+    // system 面单独复核 shared（orchestration 走 user message，见上）。
     expect(externalSystem, `trusted commander reception leaked ${SHARED_PRIVATE_MARKER} in system — ${externalDiagnostics}`)
       .not.toContain(SHARED_PRIVATE_MARKER);
-    expect(externalSystem, `trusted commander reception leaked ${KSTAR_PRIVATE_MARKER} in system — ${externalDiagnostics}`)
-      .not.toContain(KSTAR_PRIVATE_MARKER);
     // 不是空 system：接待回合仍有 commander 基础提示词；且带着本轮对端问题。
     expect(externalSystem.length, 'the reception system prompt must not be empty').toBeGreaterThan(0);
     expect(
@@ -1176,9 +1148,9 @@ describe('a2a reception › trusted external turn context source isolation', () 
   }, 120_000);
 
   // agent 接待共用 shared task context 块：本地 agent 正对照必须保留，外部 agent
-  // 接待必须剔除（commander-only 的 orchestration/KStar 不适用于 agent）。
+  // 接待必须剔除（commander-only 的 orchestration 不适用于 agent）。
   it('keeps the shared task context out of a trusted agent reception but not out of a local agent turn', async () => {
-    await seedPrivateHostState({ orchestration: false, kstar: false });
+    await seedPrivateHostState({ orchestration: false });
     const bus = await import('../../../../src/main/features/group_chat/bus');
 
     capturePhase = 'local';

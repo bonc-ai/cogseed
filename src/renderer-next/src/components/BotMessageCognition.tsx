@@ -1,9 +1,12 @@
-import { assistantProse } from './assistantProse';
+import { RecallCardDismiss, useRecallCardVisible } from './RecallDisplayPreference';
+import { AssistantReply } from './AssistantReply';
+import type { ReplyOutputs } from './ThreadOutputLink';
 import { useEffect, useRef, useState } from 'react';
 import { z } from 'zod';
 import { readCognitionDestination, readOntologyMd, rollbackOntologyMd, type CognitionDestination } from '../api/cognitionOntology';
+import { confirmBotKstarEnvelope, readBotKstarEnvelope } from '../api/kstar';
 import type { useI18n } from '../i18n';
-import { SharedButton } from './SharedFormControls';
+import { SharedButton, SharedField } from './SharedFormControls';
 
 type Labels = ReturnType<typeof useI18n>['t'];
 type Account = { current: number };
@@ -230,10 +233,142 @@ function OntologyUndo({ hint, t, account }: { hint: Rollback; t: Labels; account
   </>;
 }
 
-export function BotMessageCognition({ message, text, t, account, onOpen, readOnly }: {
+const kstarInlineConfirmSchema = z.object({
+  envelopeId: z.string(),
+  botId: z.string().optional(),
+  title: z.string().optional(),
+  verdict: z.enum(['met', 'partial', 'not_met', 'unknown']).optional(),
+  status: z.enum(['pending', 'met', 'missed', 'skipped']).default('pending'),
+});
+
+function BotInlineKstarConfirmBar({ confirm, conversationId, messageId, t, account, readOnly }: {
+  confirm: z.output<typeof kstarInlineConfirmSchema>;
+  conversationId?: string;
+  messageId?: string;
+  t: Labels;
+  account: Account;
+  readOnly: boolean;
+}) {
+  const [status, setStatus] = useState<'pending' | 'met' | 'missed' | 'skipped'>(confirm.status);
+  const [expandingNote, setExpandingNote] = useState(false);
+  const [note, setNote] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const mounted = useRef(false);
+
+  useEffect(() => {
+    mounted.current = true;
+    let cancelled = false;
+    const gen = account.current;
+    setStatus(confirm.status);
+    // Reconcile against authoritative envelope JSON so reloads / reviews-panel
+    // confirmations never revert the inline chat bar back to 'pending'.
+    if (confirm.status === 'pending') {
+      void readBotKstarEnvelope({ envelopeId: confirm.envelopeId }).then(envelope => {
+        if (cancelled || !mounted.current || account.current !== gen) return;
+        const liveStatus = envelope?.userConfirmation?.status;
+        if (liveStatus && liveStatus !== 'pending') setStatus(liveStatus);
+      }).catch(() => undefined);
+    }
+    return () => { cancelled = true; mounted.current = false; };
+  }, [account, confirm.envelopeId, confirm.status]);
+
+  const submit = async (verdict: 'met' | 'missed' | 'skipped', feedbackNote?: string) => {
+    if (busy || readOnly) return;
+    const gen = account.current;
+    setBusy(true);
+    setError('');
+    try {
+      await confirmBotKstarEnvelope({
+        envelopeId: confirm.envelopeId,
+        verdict,
+        ...(feedbackNote?.trim() ? { note: feedbackNote.trim() } : {}),
+        ...(conversationId ? { conversationId } : {}),
+        ...(messageId ? { messageId } : {}),
+      });
+      if (!mounted.current || account.current !== gen) return;
+      setStatus(verdict);
+      setExpandingNote(false);
+      setNote('');
+    } catch (cause) {
+      if (mounted.current && account.current === gen) {
+        setError(cause instanceof Error ? cause.message : String(cause));
+      }
+    } finally {
+      if (mounted.current && account.current === gen) setBusy(false);
+    }
+  };
+
+  if (status !== 'pending') {
+    const receiptText = status === 'met'
+      ? t('chat.kstar_inline.confirmed_met', '已确认符合预期')
+      : status === 'missed'
+        ? t('chat.kstar_inline.confirmed_missed', '已记录偏差 · 后台将生成改进提案供审批')
+        : t('chat.kstar_inline.confirmed_skipped', '已跳过本次确认');
+    return (
+      <div className="thread-kstar-confirm is-settled" data-thread-kstar-confirm={confirm.envelopeId} data-status={status}>
+        <span className="thread-kstar-confirm-label">{receiptText}</span>
+      </div>
+    );
+  }
+
+  if (readOnly) return null;
+
+  return (
+    <div className="thread-kstar-confirm" data-thread-kstar-confirm={confirm.envelopeId} data-status={status}>
+      <div className="thread-kstar-confirm-row">
+        <span className="thread-kstar-confirm-label">
+          {t('chat.kstar_inline.prompt', '本次任务结果符合预期吗？')}
+        </span>
+        <div className="thread-kstar-confirm-actions">
+          <SharedButton role="ghost" size="sm" className="text-button" label={t('chat.kstar_inline.met', '已达预期')}
+            disabled={busy} loading={busy} attrs={{ 'data-kstar-confirm-action': 'met' }}
+            onClick={() => void submit('met')} />
+          <SharedButton role="ghost" size="sm" className="text-button" label={t('chat.kstar_inline.missed', '有偏差')}
+            disabled={busy} pressed={expandingNote} attrs={{ 'data-kstar-confirm-action': 'missed' }}
+            onClick={() => setExpandingNote(prev => !prev)} />
+          <SharedButton role="ghost" size="sm" className="text-button" label={t('chat.kstar_inline.skip', '跳过')}
+            disabled={busy} attrs={{ 'data-kstar-confirm-action': 'skipped' }}
+            onClick={() => void submit('skipped')} />
+        </div>
+      </div>
+      {expandingNote && (
+        <div className="thread-kstar-confirm-note">
+          <SharedField
+            id={`kstar-note-${confirm.envelopeId}`}
+            type="text"
+            value={note}
+            onChange={setNote}
+            disabled={busy}
+            placeholder={t('chat.kstar_inline.note_placeholder', '简述哪里不符预期或希望下次怎么做（提交后生成待审批提案）…')}
+            ariaLabel={t('chat.kstar_inline.note_aria', '偏差说明')}
+            onKeyDown={event => {
+              if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+              if (event.key === 'Enter') {
+                event.preventDefault();
+                void submit('missed', note);
+              }
+            }}
+          />
+          <SharedButton role="primary" size="sm" label={t('chat.kstar_inline.submit', '提交')}
+            disabled={busy} loading={busy} attrs={{ 'data-kstar-confirm-submit': confirm.envelopeId }}
+            onClick={() => void submit('missed', note)} />
+          <SharedButton role="ghost" size="sm" label={t('common.cancel', '取消')}
+            disabled={busy} onClick={() => setExpandingNote(false)} />
+        </div>
+      )}
+      {error && <span className="thread-kstar-confirm-error" role="alert">{error}</span>}
+    </div>
+  );
+}
+
+export function BotMessageCognition({ message, text, conversationId: propConversationId, t, account, onOpen, readOnly, summaryRequest, outputs }: {
+  summaryRequest?: string;
+  outputs?: ReplyOutputs;
   readOnly: boolean;
   message: Record<string, unknown>;
   text: string;
+  conversationId?: string;
   t: Labels;
   account: Account;
   onOpen: (destination: CognitionDestination) => void;
@@ -257,12 +392,17 @@ export function BotMessageCognition({ message, text, t, account, onOpen, readOnl
 
   const rawCitations = Array.isArray(message.recall_citations) ? message.recall_citations : [];
   const receipts = Array.isArray(message.cognition_save_receipts) ? message.cognition_save_receipts : [];
+  const inlineConfirmParsed = kstarInlineConfirmSchema.safeParse(message.kstar_envelope_confirm);
+  const inlineConfirm = inlineConfirmParsed.success ? inlineConfirmParsed.data : null;
+  const messageId = typeof message.id === 'string' ? message.id : undefined;
+  const conversationId = propConversationId || (typeof message.cid === 'string' ? message.cid : undefined);
+  const showRecall = useRecallCardVisible(conversationId);
   const parsedCitations = rawCitations.flatMap(row => {
     const parsed = citation.safeParse(row);
     return parsed.success ? [parsed.data] : [];
   });
 
-  const { bodyText, citedRefs } = extractOntologyCitationsForDisplay(assistantProse(text));
+  const { bodyText, citedRefs } = extractOntologyCitationsForDisplay(text);
   const titleMap = new Map<string, string>();
   for (const item of parsedCitations) {
     const label = String(item.home_title || item.title || '').trim();
@@ -272,31 +412,35 @@ export function BotMessageCognition({ message, text, t, account, onOpen, readOnl
     }
   }
 
-  const parts: Array<string | ReturnType<typeof citationButton>> = [];
   function citationButton(id: string, label: string, version?: number, key = id) {
     return <SharedButton key={key} role="ghost" className="text-button thread-ontology-citation" label={label}
       attrs={{ 'data-thread-ontology-citation': id, title: label }} onClick={() => void open(id, version)} />;
   }
-  for (const segment of splitCodeSegments(bodyText)) {
-    if (segment.code || !segment.text.includes('[[ontology:')) {
-      parts.push(segment.text);
-      continue;
+  function renderText(value: string) {
+    if (!value.includes('[[ontology:')) return value;
+    const parts: Array<string | ReturnType<typeof citationButton>> = [];
+    for (const segment of splitCodeSegments(value)) {
+      if (segment.code || !segment.text.includes('[[ontology:')) {
+        parts.push(segment.text);
+        continue;
+      }
+      let offset = 0;
+      for (const marker of segment.text.matchAll(new RegExp(ONTOLOGY_MARKER_RE.source, 'g'))) {
+        const [match, moduleId, recordId, rawVersion] = marker;
+        const ref = mdRef.exec(recordId);
+        if (!ref || (ref[1] ?? ref[2]) !== moduleId) continue;
+        const label = titleMap.get(recordId) || fallbackOntologyTitle(recordId, t);
+        const ver = Number(rawVersion);
+        const markerIndex = marker.index ?? 0;
+        parts.push(
+          segment.text.slice(offset, markerIndex),
+          citationButton(recordId, `${label} · v${ver}`, ver, String(segment.offset + markerIndex)),
+        );
+        offset = markerIndex + match.length;
+      }
+      parts.push(segment.text.slice(offset));
     }
-    let offset = 0;
-    for (const marker of segment.text.matchAll(new RegExp(ONTOLOGY_MARKER_RE.source, 'g'))) {
-      const [match, moduleId, recordId, rawVersion] = marker;
-      const ref = mdRef.exec(recordId);
-      if (!ref || (ref[1] ?? ref[2]) !== moduleId) continue;
-      const label = titleMap.get(recordId) || fallbackOntologyTitle(recordId, t);
-      const ver = Number(rawVersion);
-      const markerIndex = marker.index ?? 0;
-      parts.push(
-        segment.text.slice(offset, markerIndex),
-        citationButton(recordId, `${label} · v${ver}`, ver, String(segment.offset + markerIndex)),
-      );
-      offset = markerIndex + match.length;
-    }
-    parts.push(segment.text.slice(offset));
+    return parts;
   }
 
   // Merge inline citations and backend recall_citations into one unified card, sorted by stage priority.
@@ -375,8 +519,8 @@ export function BotMessageCognition({ message, text, t, account, onOpen, readOnl
   ].filter(Boolean).join(' · ');
 
   return <>
-    {text && <p className="message-body">{parts}</p>}
-    {recallItems.length > 0 && <details className="thread-recall-card" data-thread-recall-card>
+    {(text || outputs) && <AssistantReply text={bodyText} t={t} summaryRequest={summaryRequest} outputs={outputs} renderText={renderText} />}
+    {showRecall && recallItems.length > 0 && <div className="recall-card-wrap"><details className="thread-recall-card" data-thread-recall-card>
       <summary className="thread-recall-summary">
         <span className="thread-recall-title">{t('chat.recall.memory_card_title', '本次关联的知识')}</span>
         {summaryParts && <span className="thread-recall-counts">{summaryParts}</span>}
@@ -390,7 +534,7 @@ export function BotMessageCognition({ message, text, t, account, onOpen, readOnl
           {item.stageLabel && <span className={`thread-recall-stage is-${item.stage}`}>{item.stageLabel}</span>}
         </div>)}
       </div>
-    </details>}
+    </details><RecallCardDismiss t={t} cid={conversationId} /></div>}
     {receipts.map((row, index) => {
       const parsed = saveReceipt.safeParse(row);
       if (parsed.success && mdRef.test(parsed.data.id)) {
@@ -421,6 +565,16 @@ export function BotMessageCognition({ message, text, t, account, onOpen, readOnl
         </span>
       </div>;
     })}
+    {inlineConfirm && (
+      <BotInlineKstarConfirmBar
+        confirm={inlineConfirm}
+        conversationId={conversationId}
+        messageId={messageId}
+        t={t}
+        account={account}
+        readOnly={readOnly}
+      />
+    )}
     {error && <p className="message-body" role="alert">{t('chat.cognition_save.link_unavailable')}</p>}
   </>;
 }

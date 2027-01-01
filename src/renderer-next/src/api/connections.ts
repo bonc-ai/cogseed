@@ -64,6 +64,8 @@ const skillSchema = z.object({
   bundled: z.boolean().optional(),
   readOnly: z.boolean().optional(),
   version: z.string().optional(),
+  marketplace_published_at: z.number().optional(),
+  marketplace_updated_at: z.number().optional(),
   status: z.string().optional(),
   category: z.string().optional(),
   ownerAgent: z.string().optional(),
@@ -161,3 +163,194 @@ export type ConnectorInstall = z.output<typeof connectorInstall>;
 export const answerConnectorInstall = (request_id: string, approved: boolean) => invokeContract({
   channel: 'connectors.install_confirm_response', result: z.object({ handled: z.boolean() }),
 }, { request_id, approved });
+
+/** Read-only skills from external packages and the global skill folders. They are shown
+ *  under "My skills → local" and never offered contribution or marketplace actions. */
+export const openSkillSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  description: z.string().optional(),
+  source: z.string().optional(),
+  enabled: z.boolean().optional(),
+  package_name: z.string().optional(),
+  package_kind: z.string().optional(),
+  package_enabled: z.boolean().optional(),
+}).passthrough();
+export type OpenSkill = z.output<typeof openSkillSchema>;
+
+export async function listOpenSkills() {
+  return (await invokeContract({
+    channel: 'skills.listOpen',
+    result: z.object({ ok: z.boolean().optional(), skills: z.array(openSkillSchema) }).passthrough(),
+  }, {})).skills;
+}
+
+export async function getGlobalSkillRootsEnabled(): Promise<boolean> {
+  return (await invokeContract({
+    channel: 'skills.getGlobalRootsEnabled',
+    result: z.object({ enabled: z.boolean() }).passthrough(),
+  }, {})).enabled;
+}
+
+export async function setGlobalSkillRootsEnabled(enabled: boolean): Promise<boolean> {
+  return (await invokeContract({
+    channel: 'skills.setGlobalRootsEnabled',
+    result: z.object({ ok: z.literal(true), enabled: z.boolean() }).passthrough(),
+  }, { enabled })).enabled;
+}
+
+export async function createCustomSkill(input: { name: string; description?: string; category?: string }) {
+  return (await invokeContract({
+    channel: 'skills.create',
+    result: z.object({ skill: z.object({ id: z.string() }).passthrough() }).passthrough(),
+  }, input)).skill;
+}
+
+const importedSkillResult = z.object({ skill: z.object({ id: z.string() }).passthrough() }).passthrough();
+
+export async function createSkillFromUrl(input: { name?: string; description?: string; url: string }) {
+  return (await invokeContract({ channel: 'skills.createFromUrl', result: importedSkillResult }, input)).skill;
+}
+
+export async function createSkillFromDir(input: { name?: string; description?: string; srcDir: string }) {
+  return (await invokeContract({ channel: 'skills.createFromDir', result: importedSkillResult }, input)).skill;
+}
+
+export async function updateCustomSkill(id: string, updates: { name?: string; description?: string; category?: string }) {
+  return (await invokeContract({
+    channel: 'skills.update',
+    result: z.object({ skill: z.object({ id: z.string() }).passthrough() }).passthrough(),
+  }, { id, updates })).skill;
+}
+
+export async function pickSkillImportDir(): Promise<{ cancelled: boolean; path?: string }> {
+  const result = await invokeContract({
+    channel: 'skills.pickImportDir',
+    result: z.object({ cancelled: z.boolean(), path: z.string().optional() }).passthrough(),
+  }, {});
+  return { cancelled: result.cancelled, ...(result.path ? { path: result.path } : {}) };
+}
+
+export async function removeSkillPackage(name: string): Promise<{ ok?: boolean; error?: string; stdout?: string }> {
+  return await invokeContract({
+    channel: 'packages.action',
+    acceptFailure: true,
+    result: z.object({ ok: z.boolean().optional(), error: z.string().optional(), stdout: z.string().optional() }).passthrough(),
+  }, { command: 'remove', name });
+}
+
+export type SkillTreeNode = {
+  name: string;
+  path: string;
+  type: string;
+  ext?: string;
+  children?: SkillTreeNode[];
+};
+
+const skillTreeResultSchema = z.object({
+  ok: z.boolean().optional(),
+  tree: z.array(z.unknown()).optional(),
+  error: z.string().optional(),
+}).passthrough();
+
+export async function readCustomSkillTree(id: string): Promise<{
+  ok?: boolean; tree: SkillTreeNode[]; error?: string;
+}> {
+  const result = await invokeContract({
+    channel: 'skills.tree', result: skillTreeResultSchema,
+  }, { source: 'custom', id });
+  return {
+    ...result,
+    tree: (result.tree ?? []) as SkillTreeNode[],
+  };
+}
+
+const skillFileResultSchema = z.object({
+  ok: z.boolean().optional(),
+  content: z.string().optional(),
+  ext: z.string().optional(),
+  path: z.string().optional(),
+  error: z.string().optional(),
+}).passthrough();
+
+export async function readCustomSkillFile(id: string, file: string) {
+  return await invokeContract({
+    channel: 'skills.read', result: skillFileResultSchema,
+  }, { source: 'custom', id, file });
+}
+
+export async function writeCustomSkillFile(id: string, file: string, content: string): Promise<{ written: boolean }> {
+  return await invokeContract({
+    channel: 'skills.writeFile', result: z.object({ written: z.boolean() }).passthrough(),
+  }, { id, file, content });
+}
+
+const skillVersionEntrySchema = z.object({
+  version: z.string(), revisionId: z.string().optional(), at: z.string(), note: z.string().optional(),
+  operation: z.string().optional(), manifestHash: z.string().optional(), rollbackScope: z.string().optional(),
+  restoredFromVersion: z.string().optional(), canRollback: z.boolean(),
+}).passthrough();
+
+const skillVersionSummarySchema = z.object({
+  skillId: z.string(), version: z.string().optional(),
+  currentRevisionId: z.string().optional(), currentManifestHash: z.string().optional(),
+  baselineStatus: z.string().optional(), versions: z.array(skillVersionEntrySchema),
+}).passthrough();
+
+export type SkillVersionSummary = z.output<typeof skillVersionSummarySchema>;
+export type SkillVersionEntry = z.output<typeof skillVersionEntrySchema>;
+
+export async function readSkillVersionSummary(skillId: string): Promise<SkillVersionSummary> {
+  return (await invokeContract({
+    channel: 'skills.versions.summary',
+    result: z.object({ ok: z.boolean().optional(), summary: skillVersionSummarySchema }).passthrough(),
+  }, { skillId })).summary;
+}
+
+const skillDiffLineSchema = z.object({ type: z.string(), text: z.string() }).passthrough();
+const skillFileDiffSchema = z.object({
+  path: z.string(), status: z.string(), lines: z.array(skillDiffLineSchema).optional(),
+  truncated: z.boolean().optional(),
+}).passthrough();
+const skillTreeDiffSchema = z.object({
+  added: z.number(), modified: z.number(), deleted: z.number(), unchanged: z.number(),
+  files: z.array(skillFileDiffSchema),
+}).passthrough();
+
+export type SkillTreeDiff = z.output<typeof skillTreeDiffSchema>;
+
+const skillRollbackPreviewSchema = z.object({
+  skillId: z.string(), currentVersion: z.string().optional(), currentRevisionId: z.string().optional(),
+  currentManifestHash: z.string().optional(), targetVersion: z.string(),
+  targetRevisionId: z.string().optional(), targetManifestHash: z.string().optional(),
+  nextVersion: z.string().optional(), rollbackScope: z.string(), diff: skillTreeDiffSchema.optional(),
+}).passthrough();
+
+export type SkillRollbackPreview = z.output<typeof skillRollbackPreviewSchema>;
+
+export async function readSkillVersionDiff(skillId: string, fromVersion: string, toVersion: string): Promise<SkillTreeDiff> {
+  return (await invokeContract({
+    channel: 'skills.versions.diff',
+    result: z.object({ ok: z.boolean().optional(), diff: skillTreeDiffSchema }).passthrough(),
+  }, { skillId, fromVersion, toVersion })).diff;
+}
+
+export async function previewSkillRollback(skillId: string, version: string): Promise<SkillRollbackPreview> {
+  return (await invokeContract({
+    channel: 'skills.versions.rollback.preview',
+    result: z.object({ ok: z.boolean().optional(), preview: skillRollbackPreviewSchema }).passthrough(),
+  }, { skillId, version })).preview;
+}
+
+export async function rollbackSkillVersion(skillId: string, version: string, expected: {
+  manifestHash?: string; revisionId?: string;
+}): Promise<unknown> {
+  return (await invokeContract({
+    channel: 'skills.versions.rollback',
+    result: z.object({ ok: z.boolean().optional(), result: z.unknown().optional() }).passthrough(),
+  }, {
+    skillId, version,
+    ...(expected.manifestHash ? { expectedManifestHash: expected.manifestHash } : {}),
+    ...(expected.revisionId ? { expectedRevisionId: expected.revisionId } : {}),
+  })).result;
+}

@@ -148,9 +148,11 @@ app.whenReady().then(async () => {
       assert.deepEqual(nav, []);
       assert.equal(await run(`Boolean(${query('.assistant-sidebar #auto-btn')})`), false);
       await run(`${query('#bot-account-menu-trigger')}.click()`);
-      await until('Account menu opens without the two retired shortcuts', () =>
+      await until('Account menu opens with the module destinations', () =>
         run(`Boolean(document.querySelector('.bot-account-panel:not([hidden]) [data-chip-action="workspace"]')
-          && !document.querySelector('.bot-account-panel:not([hidden]) :is([data-chip-action="task"], [data-chip-action="auto"])'))`));
+          && document.querySelector('.bot-account-panel:not([hidden]) [data-chip-action="settings"]')
+          && !document.querySelector('[data-bot-nav]')
+          && !document.querySelector('.bot-account-panel :is([data-chip-action="task"], [data-chip-action="auto"], [data-chip-action="groups"])'))`));
       await run(`${query('#bot-account-menu-trigger')}.click()`);
     }
     assert.equal(await run(`Boolean(${query(`[data-assistant-shell-id="${externalId}"]`)})`), false);
@@ -196,10 +198,8 @@ app.whenReady().then(async () => {
         const empty = menu.querySelector('[data-composer-recipient-empty]');
         return menu.getBoundingClientRect().width === 250 && getComputedStyle(empty).fontSize === '12px';
       })()`));
-      assert.equal(await run(`${query('[data-composer-target-space]')}.value`), 'all');
-      assert.equal(await run(`${query('.composer-space-name')}.textContent`), '全部历史');
-      const target = query('[data-composer-send-target="default"]');
-      assert.equal(await run(`${target}.innerText`), '本次发送到「默认空间」');
+      assert.ok(await run(`!${query('[data-composer-target-space]')} && !${query('.composer-space-name')}`));
+      assert.doesNotMatch(await run(`${query('.composer-card')}.innerText`), /本次发送到/);
       await capture('composer-default');
       await run(`(() => {
         const option = ${menu}.querySelector('button');
@@ -260,11 +260,14 @@ app.whenReady().then(async () => {
       await run(`${firstRow}.click()`);
       await waitFrame();
       assert.equal(await run('document.activeElement.id'), 'assistant-thread-title');
-      assert.ok(await run(`document.body.textContent.includes(${JSON.stringify(text)})`));
+      await until('Reopening the assistant restores its own history', () =>
+        run(`${query('[data-thread-message-id="source-message"]')}?.textContent.includes(${JSON.stringify(text)})`));
       assert.equal(await run(`${draft}.value`), '保留的草稿');
-      await run(`${query('#bot-account-menu-trigger')}.click()`);
-      await run(`${query('[data-chip-action="kb"]')}.click()`);
+      await run(`${back}.click()`);
+      await openBotModule(run, 'kb');
       await openBotModule(run, 'task', 'fixture-default');
+      await until('Returning from knowledge base restores the visible composer', () =>
+        run(`Boolean(${draft}?.getClientRects().length)`));
       assert.equal(await run(`${draft}.value`), '保留的草稿');
       assert.ok(await run('document.documentElement.scrollWidth === innerWidth'));
     }
@@ -276,18 +279,19 @@ app.whenReady().then(async () => {
         const controls = [...document.querySelectorAll('.composer-card .composer-chip, .composer-card .composer-tool-button, .composer-card .bot-model-select')];
         const rectangle = element => {
           const { left, right, top, bottom, width, height } = element.getBoundingClientRect();
-          return { left, right, top, bottom, width, height, className: element.className };
+          return { left, right, top, bottom, width, height, send: element.hasAttribute('data-composer-send'), className: element.className };
         };
         return { card: rectangle(document.querySelector('.composer-card')), controls: controls.map(rectangle) };
       })()`);
       if (process.env.COGSEED_DUAL_EVIDENCE_DIR) fs.writeFileSync(path.join(process.env.COGSEED_DUAL_EVIDENCE_DIR, mode + '-controls.json'), JSON.stringify(measured, null, 2));
       await capture('composer-narrow');
       const { card, controls } = measured;
-      assert.equal(controls.length, 6);
+      assert.equal(controls.length, 6, 'the default-only composer exposes the add-workspace entry without a space switcher');
+      assert.equal(controls.filter(control => control.send).length, 1);
       for (const [index, bounds] of controls.entries()) {
         assert.ok(bounds.width > 0 && bounds.left >= card.left && bounds.right <= card.right
           && bounds.top >= card.top && bounds.bottom <= card.bottom, JSON.stringify(bounds));
-        assert.equal(bounds.height, bounds.className.includes('composer-send') ? 32 : 28, bounds.className);
+        assert.equal(bounds.height, bounds.send ? 32 : 28, bounds.className);
         for (const other of controls.slice(0, index)) {
           assert.ok(bounds.left >= other.right || bounds.right <= other.left
             || bounds.top >= other.bottom || bounds.bottom <= other.top, JSON.stringify([bounds, other]));

@@ -1,10 +1,32 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
-import { modelSettings, type DesktopModelAuthorization, type DesktopModelEntry } from '../api/desktopSettings';
-import { Icon } from './Icon';
+import { modelSettings, testModelConnection, type DesktopModelAuthorization, type DesktopModelEntry } from '../api/desktopSettings';
+import { Button, SharedField } from './SharedFormControls';
 import {
   SettingsActionError, SettingsConfirm, SettingsLoadState, SettingsRow, SettingsSection,
   useSettingsAction, useSettingsLoad, type SettingsTranslate,
 } from './DesktopSettingsControls';
+
+function ModelConnectionTest({ entry, t, disabled }: { entry: DesktopModelEntry; t: SettingsTranslate; disabled: boolean }) {
+  const [result, setResult] = useState<Awaited<ReturnType<typeof testModelConnection>>>();
+  const [testing, setTesting] = useState(false);
+  const status = result?.status;
+  const message = result?.status === 'ok' ? t('settings.entries.conn_ok', undefined,
+    { ms: result.durationMs == null ? '' : `${result.durationMs} ms` })
+    : status === 'auth' ? t('settings.model_authorization.error_auth_failed')
+      : status ? t(`rendererNext.modelTest.${status}`) : '';
+  return <>
+    <Button role="secondary" size="sm" label={t(testing ? 'settings.entries.testing' : 'settings.entries.test')}
+      loading={testing} disabled={disabled} attrs={{ 'data-model-test': '' }} onClick={async () => {
+        setTesting(true);
+        setResult(undefined);
+        try { setResult(await testModelConnection(entry)); }
+        catch { setResult({ status: 'failed' }); }
+        finally { setTesting(false); }
+      }} />
+    {message && <span role="status" data-model-test-result={status}
+      className={status === 'ok' ? 'desktop-settings-badge' : 'desktop-settings-error'}>{message}</span>}
+  </>;
+}
 
 export function BotSettingsConfiguration({ t, onNavigate }: {
   t: SettingsTranslate;
@@ -23,6 +45,7 @@ export function BotSettingsConfiguration({ t, onNavigate }: {
   const requestId = useRef<string>(undefined);
   const provider = providers.value?.find(option => option.id === providerId);
   const manualModel = provider?.manualModel === true;
+  const defaultEntry = entries.value?.find(item => item.modelAvailable !== false);
 
   useEffect(() => {
     let current = true;
@@ -70,37 +93,45 @@ export function BotSettingsConfiguration({ t, onNavigate }: {
 
   return <>
     <SettingsSection title={t('settings.add_auth_title')} description={t('settings.add_auth_sub')}>
-      {providers.value ? <form className="desktop-settings-form" onSubmit={grant}>
-        <label>
+      {providers.value ? <form id="model-authorization-form" className="desktop-settings-form" onSubmit={grant}>
+        <label htmlFor="model-provider">
           {t('settings.provider')}
-          <select value={providerId} disabled={action.busy} required onChange={event => changeProvider(event.target.value)}>
-            <option value="" disabled>{t('settings.provider')}</option>
-            {providers.value.map(choice => <option key={choice.id} value={choice.id}>{choice.label}</option>)}
-          </select>
+          <SharedField kind="select" id="model-provider" ariaLabel={t('settings.provider')} value={providerId}
+            disabled={action.busy} required
+            options={[
+              { value: '', label: t('settings.provider'), disabled: true },
+              ...providers.value.map(choice => ({ value: choice.id, label: choice.label })),
+            ]}
+            onChange={changeProvider} />
         </label>
-        <label>
+        <label htmlFor={manualModel ? 'model-id' : 'model-choice'}>
           {t('settings.model')}
-          {manualModel ? <input value={model} disabled={action.busy} required maxLength={200} onChange={event => {
+          {manualModel ? <SharedField id="model-id" ariaLabel={t('settings.model')} value={model} disabled={action.busy}
+            required attrs={{ maxlength: 200 }} onChange={value => {
             requestId.current = undefined;
-            setModel(event.target.value);
-          }} /> : <select value={model} required disabled={!modelState.value?.length || action.busy} onChange={event => {
+            setModel(value);
+          }} /> : <SharedField kind="select" id="model-choice" ariaLabel={t('settings.model')} value={model}
+            required disabled={!modelState.value?.length || action.busy}
+            options={[
+              { value: '', label: t('settings.model'), disabled: true },
+              ...(modelState.value || []).map(choice => ({ value: choice.id, label: choice.name })),
+            ]}
+            onChange={value => {
             requestId.current = undefined;
-            setModel(event.target.value);
-          }}>
-            <option value="" disabled>{t('settings.model')}</option>
-            {modelState.value?.map(choice => <option key={choice.id} value={choice.id}>{choice.name}</option>)}
-          </select>}
+            setModel(value);
+          }} />}
         </label>
-        <label>
+        <label htmlFor="model-api-key">
           {t('settings.search.api_key', 'API Key')}
-          <input value={apiKey} type="password" autoComplete="off" spellCheck={false} required maxLength={20000}
-            disabled={!provider || action.busy} onChange={event => {
+          <SharedField id="model-api-key" type="password" ariaLabel={t('settings.search.api_key', 'API Key')}
+            value={apiKey} required attrs={{ autocomplete: 'off', maxlength: 20000 }}
+            disabled={!provider || action.busy} onChange={value => {
               requestId.current = undefined;
-              setApiKey(event.target.value);
+              setApiKey(value);
             }} />
         </label>
-        <button type="submit" className="primary-button"
-          disabled={!provider || !model.trim() || !apiKey.trim() || action.busy}>{t('settings.add_account')}</button>
+        <Button role="primary" size="sm" submitForm="model-authorization-form" label={t('settings.add_account')}
+          disabled={!provider || !model.trim() || !apiKey.trim() || action.busy} />
         {provider && !manualModel && !modelState.value && <SettingsLoadState t={t} failed={modelState.failed === true}
           reload={() => setRetryModels(value => value + 1)} />}
         {modelState.value?.length === 0 && <p className="desktop-settings-status">{t('settings.model_authorization.model_list_empty')}</p>}
@@ -110,7 +141,7 @@ export function BotSettingsConfiguration({ t, onNavigate }: {
     <SettingsSection title={t('settings.configured_title')}>
       {!entries.value ? <SettingsLoadState t={t} failed={entries.failed} reload={entries.reload} />
         : entries.value.length === 0 ? <p className="desktop-settings-status">{t('settings.entries.empty')}</p>
-          : entries.value.map((entry, index) => {
+          : entries.value.map(entry => {
             const details = entry.modelAvailable === false ? t('settings.entries.model_unavailable')
               : entry.oauthExpired ? t('settings.entries.oauth_expired') : entry.profileMasked;
             const authorization = authorizations.value?.find(item =>
@@ -118,26 +149,26 @@ export function BotSettingsConfiguration({ t, onNavigate }: {
             return <SettingsRow key={entry.entryId}
               title={`${entry.providerLabel} · ${entry.modelName || entry.model}`}
               description={[entry.profileLabel, details].filter(Boolean).join(' · ')}>
-              {index === 0 && <span className="desktop-settings-badge">{t('settings.entries.default_tag')}</span>}
-              {index > 0 && entry.modelAvailable !== false && !entry.oauthExpired && <button type="button"
-                className="text-button" disabled={action.busy} onClick={() => makeDefault(entry.entryId)}>
-                {t('settings.model_authorization.make_default')}
-              </button>}
-              <button type="button" className="text-button desktop-settings-danger" disabled={action.busy}
-                onClick={() => setRemove(authorization || entry)}>{t('common.remove')}</button>
+              {entry === defaultEntry && <span className="desktop-settings-badge">{t('settings.entries.default_tag')}</span>}
+              {entry !== defaultEntry && entry.modelAvailable !== false && !entry.oauthExpired && <Button size="sm"
+                role="secondary" label={t('settings.model_authorization.make_default')} disabled={action.busy}
+                onClick={() => makeDefault(entry.entryId)} />}
+              {entry.modelAvailable !== false && <ModelConnectionTest entry={entry} t={t} disabled={action.busy} />}
+              <Button size="sm" role="danger" className="desktop-settings-danger" label={t('common.remove')}
+                disabled={action.busy} onClick={() => setRemove(authorization || entry)} />
             </SettingsRow>;
           })}
     </SettingsSection>
     {authorizations.value?.some(item => item.unbound) && <SettingsSection title={t('settings.model_authorization.unbound_title')}>
       {authorizations.value.filter(item => item.unbound).map(item =>
         <SettingsRow key={item.authorizationId} title={item.label} description={item.masked}>
-          <button type="button" className="text-button desktop-settings-danger" disabled={action.busy}
-            onClick={() => setRemove(item)}>{t('settings.model_authorization.remove_authorization')}</button>
+          <Button size="sm" role="danger" className="desktop-settings-danger"
+            label={t('settings.model_authorization.remove_authorization')} disabled={action.busy}
+            onClick={() => setRemove(item)} />
         </SettingsRow>)}
     </SettingsSection>}
-    {onNavigate && <button type="button" className="text-button desktop-settings-link" onClick={() => onNavigate('connections')}>
-      {t('settings.usage.open_connections')} <Icon name="chevron-right" />
-    </button>}
+    {onNavigate && <Button size="sm" role="ghost" className="desktop-settings-link"
+      label={t('settings.usage.open_connections')} iconEnd="chevron-right" onClick={() => onNavigate('connections')} />}
     {action.failed && <SettingsActionError t={t} />}
     {remove && <SettingsConfirm t={t} title={t('authorizationId' in remove
       ? 'settings.model_authorization.remove_authorization' : 'settings.model_authorization.remove_model')}

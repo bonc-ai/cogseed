@@ -9,7 +9,7 @@
 import type { AgentTool } from '#core-agent';
 import { KSTAR_FORECAST_PARAMETERS, parseKstarForecastEnvelope } from '../cogseed_runtime/kernel/kstar-forecast';
 import { appendActionSnapshots } from '../kstar/action-snapshot';
-import { groupRunSessionId } from '../kstar/episode-builder';
+import { groupRunSessionId } from '../kstar/paths';
 
 export interface KstarForecastToolInput {
   uid: string;
@@ -23,6 +23,8 @@ export interface KstarForecastToolInput {
   skillVersionPins?: Array<{ skillId: string; version: string }>;
   /** 任务引用（KSTAR 任务 id），供归因顺着查知识读取回执。 */
   traceId?: string;
+  /** Optional BOT KSTAR harness hook: opens envelope and freezes R_hat in one step. */
+  onForecastRecorded?: (info: { summary: string; acceptanceSignals: string[]; plannedAssets: string[] }) => void | Promise<void>;
 }
 
 export function buildKstarForecastTool(input: KstarForecastToolInput): AgentTool {
@@ -45,17 +47,7 @@ export function buildKstarForecastTool(input: KstarForecastToolInput): AgentTool
         };
       }
       try {
-        // 预测工具在开任务前就挂好，静态 traceId 是旧的；执行时再读当前
-        // 任务，才能把同一回合的预测和收口用的任务 id 接上。
-        let taskRef = input.traceId;
-        if (input.cid) {
-          try {
-            const { readKstarTaskLifecycle } = await import('../kstar/lifecycle-adapter');
-            taskRef = (await readKstarTaskLifecycle(input.uid, input.cid)).task?.id || taskRef;
-          } catch {
-            // 任务读不到时保留旧引用，不阻断预测落盘。
-          }
-        }
+        const taskRef = input.traceId;
         await appendActionSnapshots(input.uid, {
           runtimeSessionId: groupRunSessionId(input.runId),
           // 同一轮里 Commander 与各代理各自冻结预期：requestId 带执行体，
@@ -66,6 +58,19 @@ export function buildKstarForecastTool(input: KstarForecastToolInput): AgentTool
           ...(taskRef ? { traceId: taskRef } : {}),
         }, parsed.envelope);
         const signals = [...new Set(parsed.envelope.actions.flatMap(action => action.acceptanceSignals || []))].filter(Boolean);
+        const summary = parsed.envelope.actions
+          .map((action) => action.expectedResult || action.action)
+          .filter(Boolean)
+          .join('; ')
+          .slice(0, 1_500);
+        const plannedAssets = parsed.envelope.knowledge?.basis === 'read' && Array.isArray(parsed.envelope.knowledge.refs)
+          ? parsed.envelope.knowledge.refs
+            .map((ref) => (typeof ref === 'string' ? ref : ref?.id || '').trim())
+            .filter(Boolean)
+          : [];
+        if (input.onForecastRecorded) {
+          await Promise.resolve(input.onForecastRecorded({ summary, acceptanceSignals: signals, plannedAssets })).catch(() => undefined);
+        }
         const signalList = signals.length
           ? ` Frozen acceptance signals (report verdicts in this order at finish): ${signals.map((signal, index) => `${index + 1}) ${signal}`).join('; ')}.`
           : '';

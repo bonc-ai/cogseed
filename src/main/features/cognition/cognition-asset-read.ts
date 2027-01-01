@@ -8,7 +8,7 @@ import {
   readKnowledgeRecord,
   readKnowledgeVersion,
 } from './knowledge-service';
-import type { RecallAbilityAssetRecord } from '../recall/candidate-service';
+import type { RecallAbilityAssetRecord } from './asset-types';
 
 export type CognitionAssetVersionSnapshotRecord = Pick<
   RecallAbilityAssetRecord,

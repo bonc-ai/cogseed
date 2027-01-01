@@ -39,15 +39,6 @@ const streamProbe = vi.hoisted(() => ({
 // no reply" and emits a "(no reply)" message. Good enough for the
 // integration assertions here — we're testing routing / persistence /
 // state, not actual model output.
-// The blocking projection gate calls the real KSTAR routing, which would
-// create an empty Recall projection for every fresh conversation and gate the
-// Commander dispatch. Most routing tests below exercise the pre-gate behavior,
-// so mock context-projection to return no projection; the gating behavior has
-// dedicated tests in kstar-preview-trigger.test.ts.
-vi.mock('../../../../src/main/features/recall/context-projection', () => ({
-  previewContextProjection: vi.fn(async () => { throw new Error('no projection in routing tests'); }),
-}));
-
 vi.mock('../../../../src/main/model/client', () => ({
   async *streamChatWithModel(_opts: any) {
     streamProbe.turnPolicies.push({ maxToolCalls: _opts.maxToolCalls, toolDenylist: _opts.toolDenylist, suppressExecutionPlanInstructions: _opts.suppressExecutionPlanInstructions });
@@ -215,10 +206,17 @@ vi.mock('../../../../src/main/model/client', () => ({
     }
     if (String(_opts?.message || '').includes('PERSONAL_ROOT_SCOPE_PRODUCER_TEST')) {
       const tool = (Array.isArray(_opts?.extraTools) ? _opts.extraTools : [])
-        .find((candidate: any) => candidate.name === 'kstar_task');
-      if (!tool) throw new Error('missing real personal-root kstar_task producer tool');
-      const result = await tool.execute({ action: 'open', goal: 'Track the synthetic scope producer task.' },
-        { signal: new AbortController().signal });
+        .find((candidate: any) => candidate.name === 'kstar_forecast');
+      if (!tool) throw new Error('missing real personal-root kstar_forecast producer tool');
+      const result = await tool.execute({
+        schemaVersion: 1,
+        actions: [{
+          action: 'Track the synthetic scope producer task.',
+          expectedResult: 'A scoped KSTAR envelope is persisted for this personal-bot run.',
+          acceptanceSignals: ['Scoped envelope carries conversationId and spaceId'],
+        }],
+        knowledge: { basis: 'not_applicable', refs: [] },
+      }, { signal: new AbortController().signal });
       streamProbe.dispatchResults.push(String(result?.content || ''));
       yield { type: 'final', text: 'Synthetic tracked task remains open for scope inspection.' };
       yield { type: 'done' };
@@ -348,47 +346,24 @@ vi.mock('../../../../src/main/features/local_agents/launch_confirm', () => ({
   requestLaunchConfirm: vi.fn(async () => true),
 }));
 
-// P-r1-91 回归（画像通道落账 bus 侧容错）：两个可探单点——
-//  ① buildRecallTurnPromptContext：携带 PROFILE_MEMORY_LEDGER_TEST 标记的回合
-//     注入一条画像记忆条目（真实实现走不到画像分支：本文件 mock 掉了
-//     context-projection），其余回合原样透传真实实现；
-//  ② recordProfileMemoryInjection：按开关拒绝，模拟收据流一条坏记录/瞬时
-//     IO 错（其余导出保持真实实现）。
 const profileLedgerProbe = vi.hoisted(() => ({ calls: 0, failNext: false }));
 const ontologyReadReceiptProbe = vi.hoisted(() => ({ calls: [] as any[][] }));
-vi.mock('../../../../src/main/features/recall/prompt-injection', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../../../src/main/features/recall/prompt-injection')>();
+vi.mock('../../../../src/main/features/cognition/pinned-context', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../../src/main/features/cognition/pinned-context')>();
   return {
     ...actual,
-    buildRecallTurnPromptContext: async (uid: string, input: any) => {
-      if (String(input?.taskText || '').includes('TASK_ONTOLOGY_TEST')) {
+    resolveConversationPinnedContext: async (uid: string, cid: string, runtimeContext?: any, excludeAssetIds?: ReadonlySet<string>) => {
+      if (cid === 'cidbus-task-ontology') {
         return {
           promptBlock: '<asset-context>AUTHORIZED_ASSET_MARKER</asset-context>',
+          pointerLines: '- 测试资产 (aa-asset-task-ontology v1)',
           citations: [{
-            assetId: 'aa-asset-task-ontology', title: '测试资产', type: 'rule', version: '1',
-            scope: 'general', projectionId: 'projection-task-ontology', matchMethod: 'manual',
+            assetId: 'aa-asset-task-ontology', title: '测试资产', type: 'rule' as const, version: '1',
+            scope: 'general', projectionId: 'projection-task-ontology', matchMethod: 'manual' as const, home: 'ontology' as const,
           }],
-          profileMemoryEntries: [{ id: 'aa-profile-ontology-probe', source: 'USER.md', version: '1' }],
-          authorizedAssetsBlock: 'AUTHORIZED_ASSET_MARKER',
-          profileAssetsBlock: '',
         };
       }
-      try {
-        const result = await actual.buildRecallTurnPromptContext(uid, input);
-        if (!String(input?.taskText || '').includes('PROFILE_MEMORY_LEDGER_TEST')) return result;
-        return {
-          ...result,
-          promptBlock: result.promptBlock || '<asset-context>profile ledger probe</asset-context>',
-          profileMemoryEntries: [{ id: 'aa-profile-ledger-probe', source: 'USER.md', version: '1' }],
-        };
-      } catch {
-        if (!String(input?.taskText || '').includes('PROFILE_MEMORY_LEDGER_TEST')) throw new Error('no projection in routing tests');
-        return {
-          promptBlock: '<asset-context>profile ledger probe</asset-context>',
-          citations: [],
-          profileMemoryEntries: [{ id: 'aa-profile-ledger-probe', source: 'USER.md', version: '1' }],
-        } as any;
-      }
+      return actual.resolveConversationPinnedContext(uid, cid, runtimeContext, excludeAssetIds);
     },
   };
 });
@@ -402,8 +377,8 @@ vi.mock('../../../../src/main/features/cognition/ontology-shared/query-receipt',
     },
   };
 });
-vi.mock('../../../../src/main/features/recall/injection-receipt', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../../../src/main/features/recall/injection-receipt')>();
+vi.mock('../../../../src/main/features/cognition/injection-receipt', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../../src/main/features/cognition/injection-receipt')>();
   return {
     ...actual,
     recordProfileMemoryInjection: async (..._args: unknown[]) => {
@@ -516,7 +491,7 @@ afterEach(async () => {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
-async function waitForQuiescent(uid: string, cid: string, timeoutMs = 2000) {
+async function waitForQuiescent(uid: string, cid: string, timeoutMs = process.platform === 'win32' ? 30_000 : 2_000) {
   cidsToDrop.add(cid);
   const bus = await import('../../../../src/main/features/group_chat/bus');
   const start = Date.now();
@@ -1208,28 +1183,17 @@ describe('group_chat bus › enqueue routing + persistence', () => {
     ]));
   });
 
-  it('P-r1-91: profile-memory ledger failure does not fail the persisted turn (bus-side tolerance)', async () => {
-    const bus = await import('../../../../src/main/features/group_chat/bus');
-    const paths = await import('../../../../src/main/paths');
+  it('P-r1-91: profile-memory ledger failure does not fail turn settlement (turn-recall tolerance)', async () => {
+    const { settleVisibleRecall } = await import('../../../../src/main/features/group_chat/turn-recall');
     profileLedgerProbe.failNext = true;
-    await bus.enqueue({
-      uid: TEST_UID, cid: TEST_CID, fromActorId: 'user',
-      text: 'PROFILE_MEMORY_LEDGER_TEST 普通问题',
-    });
-    await waitForQuiescent(TEST_UID, TEST_CID);
-
-    // 画像落账确实被调用且确实失败（模拟收据流坏记录/瞬时 IO 错）。
+    await expect(settleVisibleRecall(TEST_UID, {
+      taskRunId: 'turn-profile-tolerance',
+      messageId: 'msg-profile-tolerance',
+      citations: [],
+      profile: [{ id: 'aa-profile-ledger-probe', source: 'USER.md', version: '1' }],
+    })).resolves.toBeUndefined();
+    // 画像落账确实被调用且确实失败（模拟收据流坏记录/瞬时 IO 错），但不会抛出中断回合收尾。
     expect(profileLedgerProbe.calls).toBe(1);
-    // 已持久化的回合不被误标失败：commander 运行统计仍是 success/零 error。
-    const stats = JSON.parse(fs.readFileSync(paths.commanderRuntimeStatsFile(TEST_UID), 'utf-8'));
-    expect(stats.attempts).toBe(1);
-    expect(stats.successes).toBe(1);
-    expect(stats.failures).toBe(0);
-    expect(stats.errors).toBe(0);
-    // 回合正常收尾：commander 回复真实落盘。
-    const mainFile = path.join(paths.userChatsDir(TEST_UID), `${TEST_CID}.jsonl`);
-    const lines = fs.readFileSync(mainFile, 'utf-8').trim().split('\n').map((line) => JSON.parse(line));
-    expect(findCommanderReply(lines)).toBeTruthy();
   });
 
   it('retires authorized full text and the task ontology block from pre-injection (judgment 7)', async () => {
@@ -1456,6 +1420,7 @@ describe('group_chat bus › enqueue routing + persistence', () => {
       permissionMode: 'all_files_approval',
       artifactIds: [],
     });
+    expect(record?.resultMessage).toMatchObject({ id: expect.any(String) });
     expect(record?.executionId).toMatch(/^turn-/);
     const events = await records.readEvents(TEST_UID, record!.executionId);
     expect(events.map((event) => event.type)).toEqual(expect.arrayContaining([
@@ -1886,6 +1851,21 @@ describe('group_chat bus › enqueue routing + persistence', () => {
     expect(digestOnly).not.toContain('现在开始实现需求A');
   });
 
+  it('keeps direct gateway commands free of reply instructions', async () => {
+    const paths = await import('../../../../src/main/paths');
+    const file = path.join(paths.agentDir(TEST_UID, AGENT_ID), 'agent.json');
+    const spec = JSON.parse(fs.readFileSync(file, 'utf8'));
+    spec.runtime = { kind: 'cli', cli: 'codex' };
+    fs.writeFileSync(file, JSON.stringify(spec));
+    const bus = await import('../../../../src/main/features/group_chat/bus');
+    const cid = 'cid-gateway-command';
+    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user', text: `@${AGENT_NAME} /status` });
+    await waitForQuiescent(TEST_UID, cid);
+    expect(gatewayTurnMock.calls).toHaveLength(1);
+    expect(gatewayTurnMock.calls[0].prompt).toContain('/status');
+    expect(gatewayTurnMock.calls[0].prompt).not.toContain('## Ordinary reply structure');
+  });
+
   it('keeps the routing envelope but withholds the host digest from a commander-dispatched external gateway turn', async () => {
     const bus = await import('../../../../src/main/features/group_chat/bus');
     const paths = await import('../../../../src/main/paths');
@@ -1942,6 +1922,7 @@ describe('group_chat bus › enqueue routing + persistence', () => {
     expect(String(call.prompt)).not.toContain('先和指挥官讨论网关上下文注入的背景细节');
     expect(String(call.prompt)).toContain('<msg from="commander"');
     expect(String(call.prompt)).toContain('执行网关上下文注入的验证任务');
+    expect(String(call.prompt)).not.toContain('## Ordinary reply structure');
     // T1 引用信封化仅对内部收件人生效：references 携带被引用消息的正文与
     // 发言者，属于跨成员上下文，外部网关边界必须剥离（Task 8 外部投影白名单）。
     // 内部透传由 "persists structured references and injects them as inert model
@@ -2757,6 +2738,8 @@ describe('group_chat bus › enqueue routing + persistence', () => {
 
     const bus = await import('../../../../src/main/features/group_chat/bus');
     const state = await import('../../../../src/main/features/group_chat/state');
+    const binding = await import('../../../../src/main/features/cognition/execution-result-content');
+    const bind = vi.spyOn(binding, 'bindExecutionResultMessage');
     const cid = 'cid-coding-dir';
     await bus.enqueue({
       uid: TEST_UID, cid, fromActorId: 'user',
@@ -2765,8 +2748,13 @@ describe('group_chat bus › enqueue routing + persistence', () => {
     await waitForQuiescent(TEST_UID, cid);
 
     expect(gatewayTurnMock.calls).toHaveLength(1);
+    const cliBindings = bind.mock.calls.filter(([, , conversation, message]) =>
+      conversation === cid && message.from === AGENT_ID);
+    bind.mockRestore();
+    expect(cliBindings).toHaveLength(0);
     expect(gatewayTurnMock.calls[0].workingDir).toBe(projectDir);
     expect(gatewayTurnMock.calls[0].prompt).toContain('看一下这个项目');
+    expect(gatewayTurnMock.calls[0].prompt.split('## Ordinary reply structure')).toHaveLength(2);
     expect(gatewayTurnMock.calls[0].prompt).not.toContain('## Conversation so far');
     const st = await state.readState(TEST_UID, cid);
     expect(st.coding_project_dir).toBe(projectDir);
@@ -3064,6 +3052,36 @@ describe('group_chat bus › enqueue routing + persistence', () => {
     const rows = fs.readFileSync(mainFile, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
     const formMsg = rows.find((row: any) => row?.form?.agent_id === AGENT_ID);
     expect(formMsg?.form?.fields?.map((f: any) => f.id)).toEqual(['project_dir']);
+
+    const chat = await import('../../../../src/main/features/group_chat');
+    const submit = (dir: string) => chat.markFormSubmittedAndDispatch({
+      userId: TEST_UID, cid, msgId: formMsg.id, formId: formMsg.form.form_id, values: { project_dir: dir },
+    });
+    // An invalid choice must leave the form actionable. A valid choice must
+    // persist through runtime normalization and reach the next gateway turn.
+    expect((await submit(projectDir)).ok).toBe(false);
+    expect((await submit(path.parse(projectDir).root)).ok).toBe(false);
+    expect((await state.readState(TEST_UID, cid)).coding_project_dir).toBeUndefined();
+    const replacement = fs.realpathSync(fs.mkdtempSync(path.join(tmpDir, 'replacement-')));
+    const accepted = await submit(replacement);
+    expect(accepted.ok, accepted.error).toBe(true);
+    expect(await state.readState(TEST_UID, cid)).toMatchObject({
+      coding_project_dir: replacement, coding_project_dir_explicit: true,
+    });
+    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user',
+      text: accepted.submission!.text, forceTo: [AGENT_ID] });
+    await waitForQuiescent(TEST_UID, cid);
+    expect(gatewayTurnMock.calls).toHaveLength(1);
+    expect(gatewayTurnMock.calls[0].workingDir).toBe(replacement);
+
+    fs.rmdirSync(replacement);
+    await bus.enqueue({ uid: TEST_UID, cid, fromActorId: 'user',
+      text: '继续处理', forceTo: [AGENT_ID] });
+    await waitForQuiescent(TEST_UID, cid);
+    expect(fs.existsSync(replacement)).toBe(false);
+    expect(gatewayTurnMock.calls).toHaveLength(1);
+    const renewed = fs.readFileSync(mainFile, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    expect(renewed.filter(row => row.form?.agent_id === AGENT_ID && !row.form.submitted)).toHaveLength(1);
   });
 
   it('does not replay prior visible history when a CLI session resumes', async () => {
@@ -3432,7 +3450,7 @@ describe('ordinary terminal host source scope', () => {
 
 
 describe('personal-root host scope producer', () => {
-  it('carries the actual scoped Run source into durable KSTAR task and requirement', async () => {
+  it('carries the actual scoped Run source into durable KSTAR envelope', async () => {
     const spaces = await import('../../../../src/main/features/spaces');
     const personal = await import('../../../../src/main/features/personal_bot');
     const chats = await import('../../../../src/main/features/chats');
@@ -3445,7 +3463,7 @@ describe('personal-root host scope producer', () => {
     cidsToDrop.add(cid);
     expect(await chats.getConversation(TEST_UID, cid)).toMatchObject({ personal_bot_agent_id: AGENT_ID, space_id: workspaceId });
     // Real facade owns the Run, frozen root, source message and bus enqueue.
-    // The model stub only calls the mounted real kstar_task; it supplies no scope.
+    // The model stub only calls the mounted real kstar_forecast; it supplies no scope.
     const sent = await facade.send({ userId: TEST_UID, cid, text: 'PERSONAL_ROOT_SCOPE_PRODUCER_TEST',
       submit_request_id: 'req-personal-root-scope-producer' });
     expect(sent.ok).toBe(true);
@@ -3453,16 +3471,21 @@ describe('personal-root host scope producer', () => {
     expect(sent.msg?.member_snapshot).toMatchObject({ personal_bot_owner_id: AGENT_ID, personal_bot_root: true });
     await waitForQuiescent(TEST_UID, cid);
     expect(streamProbe.dispatchResults).toHaveLength(1);
-    const openedReceipt = JSON.parse(streamProbe.dispatchResults[0]);
-    expect(openedReceipt).toMatchObject({ ok: true, action: 'open' });
+    expect(streamProbe.dispatchResults[0]).toContain('Forecast recorded');
     const { readRun } = await import('../../../../src/main/features/group_chat/run_store');
     const run = await readRun(TEST_UID, cid, sent.msg!.run_id!);
     expect(run).toMatchObject({ cid, input_snapshot: { personal_bot_owner_id: AGENT_ID, personal_bot_root: true } });
-    const lifecycle = await (await import('../../../../src/main/features/kstar/lifecycle-adapter')).readKstarTaskLifecycle(TEST_UID, cid);
-    expect(lifecycle.task).toMatchObject({ id: openedReceipt.task_id, conversationId: cid, workspaceId });
-    expect(lifecycle.requirement).toMatchObject({ id: openedReceipt.requirement_id, taskId: lifecycle.task!.id,
-      conversationId: cid, workspaceId, userMessageIds: [sent.msg!.id] });
-    expect(lifecycle.task?.requirementIds).toContain(lifecycle.requirement!.id);
+    const { listBotKstarEnvelopes } = await import('../../../../src/main/features/kstar/envelope-store');
+    const envelopes = await listBotKstarEnvelopes(TEST_UID, { conversationId: cid });
+    expect(envelopes).toHaveLength(1);
+    expect(envelopes[0]).toMatchObject({
+      conversationId: cid,
+      spaceId: workspaceId,
+      botId: AGENT_ID,
+      rootRunId: run!.run_id,
+      sourceMessageId: sent.msg!.id,
+      openSource: 'forecast_tool',
+    });
     const messages = await chats.getMessages(TEST_UID, cid);
     expect(messages.find(row => row.id === sent.msg!.id)).toMatchObject({ from: 'user', to: [AGENT_ID], run_id: run!.run_id });
     expect(messages.some(row => row.from === 'commander')).toBe(false);

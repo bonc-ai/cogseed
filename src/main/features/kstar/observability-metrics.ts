@@ -1,9 +1,9 @@
 /**
- * Pure read-only KSTAR & Harness observability metrics aggregator (P2c).
+ * Pure read-only KSTAR & Harness observability metrics aggregator (single rail).
  *
- * Reads ONLY existing persisted ledgers, receipts, traces, and ONTOLOGY.md version
- * histories. Never creates a third knowledge base and never writes to ONTOLOGY.md,
- * SKILL.md, or any disk store.
+ * Reads ONLY live single-rail ledgers: BotTaskKstarEnvelope, RunTrace,
+ * CognitionProposal, ONTOLOGY.md version histories, OntologyObservation,
+ * SkillEvolutionProposal, usage receipts, and write diagnostics.
  */
 import { nowIso, safeId } from '../../storage';
 import { listOntologiesMd, readOntologyMd } from '../cognition/ontology-md/store';
@@ -16,14 +16,12 @@ import {
 import { listOntologyUsageReceipts } from '../cognition/ontology-shared/usage-receipt';
 import { listCognitionScanProposals } from '../cognition/scan/store';
 import { readSkillTaskUsage } from '../cognition/skill-task-usage';
-import { listRecallJsonlRecords } from '../recall/store';
-import { listKstarEpisodes, listKstarJsonRecords } from './episode-store';
-import { listEvolutionCards } from './evolution-card';
-import { listKstarRequirements } from './requirement-store';
-import { readKstarReview } from './review-service';
+import { readCognitionWriteDiagnosticCounts } from '../cognition/write-diagnostics';
+import { listRecallJsonlRecords } from '../cognition/store';
+import { listSkillEvolutionProposals } from '../skill_evolution/service';
+import { listBotKstarEnvelopes } from './envelope-store';
+import { listOntologyObservations } from './evolution-ontology-observation';
 import { listRunTraces } from './run-trace-store';
-import { collectTaskSkillUsage } from './skill-usage';
-import type { KstarEpisodeRecord, KstarReviewRecord } from './types';
 
 export interface KstarObservabilitySummary {
   asOf: string;
@@ -43,8 +41,8 @@ export interface KstarObservabilitySummary {
       byActor: { user: number; system: number; migration: number };
       rollbackCount: number;
       proposalOutcomes: { applied: number; superseded: number; rejected: number; pending: number };
-      directWriteConflicts: null;
-      gateBlocks: null;
+      directWriteConflicts: number;
+      gateBlocks: number;
       sampleCount: number;
     };
     skills: {
@@ -102,6 +100,7 @@ export interface KstarObservabilitySummary {
     userRejectedCount: number;
     episodeCount: number;
     requirementCount: number;
+    envelopeCount: number;
     durationP95Ms: number | null;
     durationSampleCount: number;
     tokenCost: null;
@@ -123,8 +122,8 @@ function incrementCount(map: Record<string, number>, key: string | undefined): v
 
 async function readAllQueryReceipts(
   userId: string,
-  episodes: readonly KstarEpisodeRecord[],
   runTraceTurnIds: readonly string[],
+  envelopeRunIds: readonly string[],
 ): Promise<{ readReceipts: OntologyQueryReadReceipt[]; emptyResults: OntologyQueryEmptyReceipt[] }> {
   const [rawReads, rawEmpties] = await Promise.all([
     listRecallJsonlRecords(userId, 'ontology-query-receipts', 'events', 0, { skipMalformedLines: true }).catch(() => []),
@@ -158,14 +157,8 @@ async function readAllQueryReceipts(
     }
   }
 
-  // Fallback for unit-test mocks or callers that stub `query-receipt.ts` without backing JSONL files.
   if (readById.size === 0 || emptyById.size === 0) {
-    const candidateRunIds = new Set<string>(runTraceTurnIds);
-    for (const ep of episodes.slice(0, 50)) {
-      if (ep.taskRunId) candidateRunIds.add(ep.taskRunId);
-      if (ep.taskId) candidateRunIds.add(ep.taskId);
-    }
-    const runIds = [...candidateRunIds].filter((id) => safeId(id)).slice(0, 50);
+    const runIds = [...new Set([...runTraceTurnIds, ...envelopeRunIds])].filter((id) => safeId(id)).slice(0, 50);
     if (runIds.length > 0) {
       await Promise.all(runIds.map(async (runId) => {
         if (readById.size === 0) {
@@ -190,40 +183,75 @@ export async function collectKstarObservabilitySummary(userId: string): Promise<
   if (!safeId(userId)) throw new Error('invalid observability user');
 
   const [
-    episodes,
-    rawReviews,
-    requirements,
+    envelopes,
     usageReceipts,
     skillTaskUsageMap,
     proposals,
-    cards,
+    observations,
     runTraces,
   ] = await Promise.all([
-    listKstarEpisodes(userId).catch(() => []),
-    listKstarJsonRecords(userId, 'reviews').catch(() => []),
-    listKstarRequirements(userId).catch(() => []),
+    listBotKstarEnvelopes(userId, { limit: 500 }).catch(() => []),
     listOntologyUsageReceipts(userId).catch(() => []),
     readSkillTaskUsage(userId).catch(() => ({})),
     listCognitionScanProposals(userId).catch(() => []),
-    listEvolutionCards(userId).catch(() => []),
+    listOntologyObservations(userId).catch(() => []),
     listRunTraces(userId, { days: 30, limit: 1_000 }).catch(() => []),
   ]);
 
-  const runTraceTurnIds = runTraces
-    .map((t) => (typeof t.turnId === 'string' ? t.turnId : ''))
-    .filter((id) => Boolean(id));
+  let skillEvoProposals: ReturnType<typeof listSkillEvolutionProposals> = [];
+  try {
+    skillEvoProposals = listSkillEvolutionProposals(userId, { limit: 200 });
+  } catch {
+    skillEvoProposals = [];
+  }
 
-  const { readReceipts, emptyResults } = await readAllQueryReceipts(userId, episodes, runTraceTurnIds);
+  const writeDiagnostics = readCognitionWriteDiagnosticCounts(userId);
+  const runTraceTurnIds = runTraces
+    .filter((t) => t.kind === 'turn' && typeof t.turnId === 'string' && t.turnId)
+    .map((t) => t.turnId!);
+  const traceTurnIdSet = new Set(runTraceTurnIds);
+  const userReactionTurnIdSet = new Set(
+    runTraces
+      .filter((t) => t.kind === 'user_reaction' && typeof t.turnId === 'string' && t.turnId)
+      .map((t) => t.turnId!),
+  );
+  const envelopeRunIds = envelopes
+    .flatMap((env) => [env.rootRunId, env.cogseedTaskId, env.legacyTaskId])
+    .filter((id): id is string => typeof id === 'string' && Boolean(id));
+
+  const { readReceipts, emptyResults } = await readAllQueryReceipts(userId, runTraceTurnIds, envelopeRunIds);
 
   // ── 1. Retrieval ──
-  const standingExposureCount = runTraces.filter(
-    (t) => t.kind === 'turn' && Array.isArray(t.ontologyStandingIds) && t.ontologyStandingIds.length > 0,
-  ).length;
-  const readReceiptCount = readReceipts.length;
-  const readRecordCount = readReceipts.reduce(
+  const standingTraceIds = new Set<string>();
+  let standingExposureCount = 0;
+  for (const t of runTraces) {
+    if (t.kind === 'turn' && Array.isArray(t.ontologyStandingIds) && t.ontologyStandingIds.length > 0) {
+      standingExposureCount += 1;
+      if (typeof t.turnId === 'string' && t.turnId) standingTraceIds.add(t.turnId);
+    }
+  }
+  const readReceiptRunIds = new Set<string>();
+  for (const r of readReceipts) {
+    if (typeof r.taskRunId === 'string' && r.taskRunId) readReceiptRunIds.add(r.taskRunId);
+    if (typeof r.executionId === 'string' && r.executionId) readReceiptRunIds.add(r.executionId);
+  }
+  let readReceiptCount = readReceipts.length;
+  let readRecordCount = readReceipts.reduce(
     (sum, receipt) => sum + (Array.isArray(receipt.recordRefs) ? receipt.recordRefs.length : 0),
     0,
   );
+  for (const env of envelopes) {
+    const keys = [env.id, env.rootRunId, env.cogseedTaskId, ...(env.turnIds || [])].filter((k): k is string => Boolean(k));
+    if (env.knowledge.l1RuleIds.length > 0 && !keys.some((k) => standingTraceIds.has(k))) {
+      standingExposureCount += 1;
+      for (const k of keys) standingTraceIds.add(k);
+    }
+    if (env.knowledge.l2ReadRefs.length > 0 && !keys.some((k) => readReceiptRunIds.has(k))) {
+      readReceiptCount += 1;
+      readRecordCount += env.knowledge.l2ReadRefs.length;
+      for (const k of keys) readReceiptRunIds.add(k);
+    }
+  }
   const usageReceiptCount = usageReceipts.length;
   const emptyResultCount = emptyResults.length;
   const adoptionRate = readRecordCount > 0 ? usageReceiptCount / readRecordCount : null;
@@ -262,7 +290,7 @@ export async function collectKstarObservabilitySummary(userId: string): Promise<
   const ontProposalOutcomes = { applied: 0, superseded: 0, rejected: 0, pending: 0 };
   const skillProposalOutcomes = { applied: 0, superseded: 0, rejected: 0, pending: 0 };
   for (const p of proposals) {
-    const isSkill = Boolean(p.skillPatch || p.target?.kind === 'skill' || p.createRecord?.kind === 'skill');
+    const isSkill = Boolean(p.skillPatch || p.skillPatches?.length || p.target?.kind === 'skill' || p.createRecord?.kind === 'skill');
     const bucket = isSkill ? skillProposalOutcomes : ontProposalOutcomes;
     if (p.status === 'applied') bucket.applied += 1;
     else if (p.status === 'superseded') bucket.superseded += 1;
@@ -278,60 +306,44 @@ export async function collectKstarObservabilitySummary(userId: string): Promise<
     rolledBack: 0,
     skipped: 0,
   };
+  let skillRolledBack = 0;
+  for (const sp of skillEvoProposals) {
+    if (sp.status === 'promoted') skillEvoTargets.applied += 1;
+    else if (sp.status === 'staged' || sp.status === 'confirmed') skillEvoTargets.awaitingConfirmation += 1;
+    else if (sp.status === 'rejected') skillEvoTargets.rejected += 1;
+    else if (sp.status === 'rolled_back') {
+      skillEvoTargets.rolledBack += 1;
+      skillRolledBack += 1;
+    }
+  }
+
   let observedTotal = 0;
   let watching = 0;
   let healthy = 0;
   let rolledBack = 0;
   let rollbackBlocked = 0;
-  let skillRolledBack = 0;
-
-  for (const card of cards) {
-    for (const target of card.targets) {
-      if (target.kind === 'skill') {
-        if (target.status === 'applied') skillEvoTargets.applied += 1;
-        else if (target.status === 'awaiting_confirmation') skillEvoTargets.awaitingConfirmation += 1;
-        else if (target.status === 'rejected') skillEvoTargets.rejected += 1;
-        else if (target.status === 'failed') skillEvoTargets.failed += 1;
-        else if (target.status === 'rolled_back') {
-          skillEvoTargets.rolledBack += 1;
-          skillRolledBack += 1;
-        } else if (target.status === 'skipped') {
-          skillEvoTargets.skipped += 1;
-        }
-      } else if (target.kind === 'ontology' && target.observation) {
-        observedTotal += 1;
-        if (target.observation.status === 'watching') watching += 1;
-        else if (target.observation.status === 'healthy') healthy += 1;
-        else if (target.observation.status === 'rolled_back') rolledBack += 1;
-        else if (target.observation.status === 'rollback_blocked') rollbackBlocked += 1;
-      }
-    }
+  for (const obs of observations) {
+    observedTotal += 1;
+    if (obs.status === 'watching') watching += 1;
+    else if (obs.status === 'healthy') healthy += 1;
+    else if (obs.status === 'rolled_back') rolledBack += 1;
+    else if (obs.status === 'rollback_blocked') rollbackBlocked += 1;
   }
 
-  // Merge recall skill usage + episode skill signals (when recall usage has no entry for a skill).
   const skillUsageRows = { ...skillTaskUsageMap };
   const skillSignalTasks = new Map<string, number>();
   for (const [skillId, stats] of Object.entries(skillUsageRows)) {
     skillSignalTasks.set(skillId, stats.tasks);
   }
-  if (episodes.length > 0 && Object.keys(skillUsageRows).length === 0) {
-    const recentEpisodes = episodes.slice(0, 50);
-    const usages = await Promise.all(
-      recentEpisodes.map((ep) => collectTaskSkillUsage(userId, ep).catch(() => undefined)),
-    );
-    for (const usage of usages) {
-      if (!usage) continue;
-      for (const [skillId, entry] of Object.entries(usage)) {
-        const invokedTurns = typeof (entry as { invokedTurns?: unknown } | undefined)?.invokedTurns === 'number'
-          ? (entry as { invokedTurns: number }).invokedTurns
-          : 0;
-        skillSignalTasks.set(skillId, (skillSignalTasks.get(skillId) ?? 0) + (invokedTurns > 0 ? 1 : 1));
-      }
+  for (const env of envelopes) {
+    const seenInEnv = new Set<string>();
+    for (const inv of env.knowledge.invokedSkills) {
+      if (!inv.skillId || seenInEnv.has(inv.skillId) || skillUsageRows[inv.skillId]) continue;
+      seenInEnv.add(inv.skillId);
+      skillSignalTasks.set(inv.skillId, (skillSignalTasks.get(inv.skillId) ?? 0) + 1);
     }
   }
-  const skillTotalTasks = Object.keys(skillUsageRows).length > 0
-    ? Object.values(skillUsageRows).reduce((sum, s) => sum + s.tasks, 0)
-    : [...skillSignalTasks.values()].reduce((sum, n) => sum + n, 0);
+  const skillTotalTasks = [...skillSignalTasks.values()].reduce((sum, n) => sum + n, 0);
   const skillSucceededTasks = Object.values(skillUsageRows).reduce((sum, s) => sum + s.succeededTasks, 0);
 
   // ── 3. Evolution Approval & Reviews ──
@@ -342,39 +354,25 @@ export async function collectKstarObservabilitySummary(userId: string): Promise<
   const propLabeledCount = propApplied + propRejected;
   const propApprovalRate = propLabeledCount > 0 ? propApplied / propLabeledCount : null;
 
-  const reviews: KstarReviewRecord[] = [];
-  for (const raw of rawReviews) {
-    const epId = typeof raw.episodeId === 'string'
-      ? raw.episodeId
-      : typeof raw.id === 'string' && raw.id.startsWith('ksr-') ? raw.id.slice(4) : '';
-    if (epId) {
-      const validated = await readKstarReview(userId, epId).catch(() => null);
-      if (validated) {
-        reviews.push(validated);
-        continue;
-      }
-    }
-    if (typeof raw.outcome === 'string' && typeof raw.attribution === 'string') {
-      reviews.push(raw as unknown as KstarReviewRecord);
-    }
-  }
-
   let revConfirmed = 0;
   let revPending = 0;
-  let revRejected = 0;
+  const revRejected = 0;
   let revSkipped = 0;
   const byOutcome: Record<string, number> = {};
   const byAttribution: Record<string, number> = {};
-  for (const r of reviews) {
-    incrementCount(byOutcome, r.outcome);
-    incrementCount(byAttribution, r.attribution);
-    if (r.reviewStatus === 'confirmed' || (!r.reviewStatus && r.reviewState === 'confirmed')) {
+  let envelopeReviewCount = 0;
+
+  for (const env of envelopes) {
+    if (!env.review && !env.userConfirmation) continue;
+    envelopeReviewCount += 1;
+    if (env.review?.outcome) incrementCount(byOutcome, env.review.outcome);
+    if (env.review?.attribution) incrementCount(byAttribution, env.review.attribution);
+    const confirmStatus = env.userConfirmation?.status;
+    if (confirmStatus === 'met' || confirmStatus === 'missed') {
       revConfirmed += 1;
-    } else if (r.reviewStatus === 'rejected') {
-      revRejected += 1;
-    } else if (r.reviewStatus === 'skipped' || (!r.reviewStatus && r.reviewState === 'unknown')) {
+    } else if (confirmStatus === 'skipped' || (!confirmStatus && env.review?.status === 'skipped')) {
       revSkipped += 1;
-    } else {
+    } else if (confirmStatus === 'pending') {
       revPending += 1;
     }
   }
@@ -426,15 +424,29 @@ export async function collectKstarObservabilitySummary(userId: string): Promise<
     }
   }
 
-  for (const ep of episodes) {
-    const d = ep.r?.durationMs;
-    if (typeof d === 'number' && Number.isFinite(d) && d >= 0) {
-      durationSamples.push(d);
+  for (const env of envelopes) {
+    const keys = [env.id, env.rootRunId, env.cogseedTaskId, ...(env.turnIds || [])].filter((k): k is string => Boolean(k));
+    const inTraces = keys.some((k) => traceTurnIdSet.has(k));
+    if (!inTraces) {
+      turnCount += 1;
+      if (env.evidence.finalStatus === 'failed') failedTurns += 1;
+      else if (env.evidence.finalStatus === 'cancelled') cancelledTurns += 1;
+      const calls = env.evidence.toolCalls ?? [];
+      toolCallTotal += calls.length;
+      toolFailureCount += calls.filter((c) => c.status === 'error').length;
+      const d = env.evidence.durationMs;
+      if (typeof d === 'number' && Number.isFinite(d) && d >= 0) {
+        durationSamples.push(d);
+      }
+    }
+    const inReactionTraces = keys.some((k) => userReactionTurnIdSet.has(k));
+    if (!inReactionTraces) {
+      if (env.userConfirmation?.status === 'met') userAcceptedCount += 1;
+      else if (env.userConfirmation?.status === 'missed') userRejectedCount += 1;
     }
   }
 
   const durationP95Ms = computeP95(durationSamples);
-
   const ontProposalTotal = ontProposalOutcomes.applied + ontProposalOutcomes.superseded
     + ontProposalOutcomes.rejected + ontProposalOutcomes.pending;
   const skillTargetTotal = skillEvoTargets.applied + skillEvoTargets.awaitingConfirmation
@@ -460,9 +472,9 @@ export async function collectKstarObservabilitySummary(userId: string): Promise<
         byActor,
         rollbackCount,
         proposalOutcomes: ontProposalOutcomes,
-        directWriteConflicts: null,
-        gateBlocks: null,
-        sampleCount: totalVersions + ontProposalTotal,
+        directWriteConflicts: writeDiagnostics.directWriteConflicts,
+        gateBlocks: writeDiagnostics.gateBlocks,
+        sampleCount: totalVersions + ontProposalTotal + writeDiagnostics.directWriteConflicts + writeDiagnostics.gateBlocks,
       },
       skills: {
         evolutionTargets: skillEvoTargets,
@@ -486,7 +498,7 @@ export async function collectKstarObservabilitySummary(userId: string): Promise<
         labeledApprovalCount: propLabeledCount,
       },
       reviews: {
-        total: reviews.length,
+        total: envelopeReviewCount,
         confirmed: revConfirmed,
         pending: revPending,
         rejected: revRejected,
@@ -514,12 +526,13 @@ export async function collectKstarObservabilitySummary(userId: string): Promise<
       toolRetryCount,
       userAcceptedCount,
       userRejectedCount,
-      episodeCount: episodes.length,
-      requirementCount: requirements.length,
+      episodeCount: 0,
+      requirementCount: 0,
+      envelopeCount: envelopes.length,
       durationP95Ms,
       durationSampleCount: durationSamples.length,
       tokenCost: null,
-      sampleCount: turnCount + episodes.length,
+      sampleCount: turnCount,
     },
   };
 }

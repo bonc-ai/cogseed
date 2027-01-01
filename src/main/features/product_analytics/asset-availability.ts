@@ -6,7 +6,7 @@
  * 否则"读不到"会被读成"用户还没有资产"，北极星的护栏就失效了。
  */
 import { createLogger } from '../../logger';
-import { listAbilityAssets } from '../recall/asset-service';
+import { listAbilityAssets } from '../cognition/asset-service';
 import { listOntologiesMd } from '../cognition/ontology-md/store';
 import type { AvailabilityState } from './types';
 

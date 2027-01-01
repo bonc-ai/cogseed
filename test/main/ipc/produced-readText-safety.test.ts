@@ -19,6 +19,7 @@ vi.mock('electron', () => ({
   },
   BrowserWindow: { getAllWindows: () => [], getFocusedWindow: () => null },
   shell: { showItemInFolder: vi.fn(), openPath: vi.fn(async () => '') },
+  clipboard: { writeText: vi.fn() },
   systemPreferences: {
     getMediaAccessStatus: () => 'granted', askForMediaAccess: async () => true,
   },
@@ -138,6 +139,23 @@ it('lists registered assistant outputs and rechecks the workspace before file ac
     ok: true, preview: { kind: 'text', text: 'Verified total: 1000.00' },
   });
   const { dialog, shell } = await import('electron');
+  const sourceId = 'message:produced-review';
+  const { clipboard } = await import('electron');
+  const act = (action: string, args = {}) => request('personal_bot.artifact_action', { ...target, sourceId, action, ...args });
+  expect(await act('browser', { path: 'story.html' })).toMatchObject({ ok: false });
+  expect(await act('copyPath', { sourceId: 'message:other' })).toMatchObject({ ok: false });
+  expect(clipboard.writeText).not.toHaveBeenCalled();
+  expect(await act('copyPath', { path: outside })).toMatchObject({ ok: true, copied: true });
+  expect(clipboard.writeText).toHaveBeenLastCalledWith(report);
+  expect(await act('copyContent', { path: outside })).toMatchObject({ ok: true, copied: true });
+  expect(clipboard.writeText).toHaveBeenLastCalledWith('Verified total: 1000.00');
+  expect(await act('matchesSource', { source: 'different' })).toMatchObject({ matches: false });
+  expect(await act('matchesSource', { source: 'Verified total: 1000.00\r\n' })).toMatchObject({ matches: true });
+  expect(await request('personal_bot.artifact_action', { ...target, sourceId: 'message:other', action: 'reveal' })).toMatchObject({ ok: false });
+  expect(shell.showItemInFolder).not.toHaveBeenCalledWith(report);
+  expect(await request('personal_bot.artifact_action', { ...target, sourceId, action: 'reveal', path: outside })).toMatchObject({ ok: true, opened: true });
+  expect(shell.showItemInFolder).toHaveBeenCalledWith(report);
+  expect(shell.showItemInFolder).not.toHaveBeenCalledWith(outside);
   expect(await request('personal_bot.artifact_action', { ...target, action: 'open' })).toMatchObject({ ok: true, opened: true });
   expect(shell.openPath).toHaveBeenCalledWith(report);
   const saved = path.join(unrelatedDir, 'user-chosen-download.md');
@@ -152,6 +170,50 @@ it('lists registered assistant outputs and rechecks the workspace before file ac
   expect(await request('personal_bot.artifact_action', { ...target, action: 'download' })).toMatchObject({ ok: false });
   expect(fs.existsSync(saved + '.revoked')).toBe(false);
   expect(await request('personal_bot.artifact_action', { ...target, action: 'preview' })).toMatchObject({ ok: false });
+  expect(await request('personal_bot.artifact_action', { ...target, sourceId, action: 'reveal' })).toMatchObject({ ok: false });
+  for (const action of ['copyPath', 'copyContent', 'matchesSource']) expect(await act(action)).toMatchObject({ ok: false });
+  expect(clipboard.writeText).toHaveBeenCalledTimes(2);
+});
+
+it('binds older timeline links to the exact message and distinguishes repeated file names beyond the detail limit', async () => {
+  const { cid, spaceId } = await makePersonalConversation();
+  const root = await (await import('../../../src/main/features/group_chat/conv_workspace')).getConversationWorkspacePath(UID, cid);
+  const { conversationLayout } = await import('../../../src/main/util/project-layout');
+  const { appendJsonlAtomic } = await import('../../../src/main/storage');
+  const { readPersonalBotThreadPage } = await import('../../../src/main/features/personal_bot_thread');
+  const service = await import('../../../src/main/features/personal_bot_artifacts');
+  const history = conversationLayout(UID, cid).messageFile;
+  const files = ['first', 'second'].map(folder => path.join(root, folder, 'story.html'));
+  for (const file of files) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, '<html>Example</html>');
+  }
+  await appendJsonlAtomic(history, { id: 'older', from: ASSISTANT, ts: '2026-12-10T00:00:00Z', produced: [...files, files[0]] });
+  const recent = Array.from({ length: 101 }, (_, index) => path.join(root, `new-${index}.md`));
+  for (const file of recent) fs.writeFileSync(file, 'new');
+  await appendJsonlAtomic(history, { id: 'newer', from: ASSISTANT, ts: '2026-12-11T00:00:00Z', produced: recent });
+  const page = await readPersonalBotThreadPage(UID, { assistantId: ASSISTANT, filter: { kind: 'current-space', spaceId } });
+  const original = page.items.find(item => item.origin.messageId === 'older')!;
+  expect(original.outputs).toHaveLength(2);
+  expect(JSON.stringify(original.outputs)).not.toContain(root);
+  for (const [index, row] of original.outputs!.entries()) {
+    expect(row).toMatchObject({ name: 'story.html', kind: 'file', previewable: true });
+    const target = { assistantId: ASSISTANT, spaceId, cid, id: row.id, sourceId: original.origin.sourceId };
+    expect((await service.resolvePersonalBotArtifact(UID, target)).output.path).toBe(files[index]);
+    const compare = (source: string) => invoke({ sender: trustedIpcSender() }, { channel: 'personal_bot.artifact_action',
+      payload: { ...target, action: 'matchesSource', source } });
+    const pageText = '<html>\n  <p>"Hello"</p>\n</html>\n';
+    fs.writeFileSync(files[index], pageText);
+    expect(await compare('<html>\n<p>“Hello”</p>\n</html>')).toMatchObject({ matches: true });
+    expect(await compare(pageText.replace('Hello', 'Goodbye'))).toMatchObject({ matches: false });
+    for (const tag of ['script', 'pre', 'textarea']) {
+      fs.writeFileSync(files[index], `<html><${tag}>\n  value\n</${tag}></html>`);
+      expect(await compare(`<html><${tag}>\nvalue\n</${tag}></html>`)).toMatchObject({ matches: false });
+    }
+    await expect(service.resolvePersonalBotArtifact(UID, { ...target, sourceId: 'message:newer' })).rejects.toThrow();
+    fs.unlinkSync(files[index]);
+    await expect(service.resolvePersonalBotArtifact(UID, target)).rejects.toThrow();
+  }
 });
 
 it('revalidates a recorded preview on every read and never accepts a local path from its URL', async () => {
@@ -204,6 +266,11 @@ it('exports a recorded web output with its dependent assets intact', async () =>
   const list = await request<{ artifacts: Array<{ id: string; cid: string; name: string; kind: string }> }>('personal_bot.artifacts_list', scope);
   expect(list.artifacts).toEqual([expect.objectContaining({ cid, name: 'Expense summary', kind: 'web' })]);
   const target = { ...scope, cid, id: list.artifacts[0].id };
+  for (const action of ['copyPath', 'copyContent', 'reveal']) {
+    expect(await request('personal_bot.artifact_action', { ...target, action })).toMatchObject({ ok: false });
+  }
+  expect(await request('personal_bot.artifact_action', { ...target, action: 'matchesSource',
+    source: '<link rel="stylesheet" href="assets/report.css"><p>Expense summary</p>' })).toMatchObject({ matches: true });
   expect(await request('personal_bot.artifact_action', { ...target, action: 'preview' })).toMatchObject({ ok: true, preview: {
     kind: 'frame', url: `chat-app://cid/${cid}/${packageEntry.artifactId}/index.html`,
   } });

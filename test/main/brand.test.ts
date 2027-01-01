@@ -1,6 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+
+vi.mock('electron', () => ({ app: { isPackaged: true } }));
 
 const root = path.join(__dirname, '../..');
 const readJson = (rel: string) => JSON.parse(fs.readFileSync(path.join(root, rel), 'utf8'));
@@ -36,10 +38,28 @@ describe('CogSeed brand contract', () => {
     expect(read('src/main/install-data-root.cjs')).toContain("'.cogseed'");
   });
 
-  it('uses the shared App ID for system notification settings', () => {
-    const source = read('src/main/features/notification_permissions.ts');
-    expect(source).toContain("import { APP_BRAND } from '../brand';");
-    expect(source).toContain('return APP_BRAND.appId;');
+  it('targets the registered identity for both packaged and source notification settings', async () => {
+    const { app } = await import('electron');
+    const { systemNotificationSettingsUrl, windowsNotificationPermissionProbe } = await import('../../src/main/features/notification_permissions');
+    const { appId } = readJson('src/resources/brand.json');
+    const runtime = app as { isPackaged: boolean };
+    try {
+      for (const [packaged, variant, expected] of [
+        [true, 'main', appId],
+        [false, 'cogseed', `${appId}.source.cogseed`],
+        [false, 'expense', `${appId}.source.expense`],
+      ] as const) {
+        runtime.isPackaged = packaged;
+        vi.stubEnv('COGSEED_RUNTIME_VARIANT', variant);
+        expect(systemNotificationSettingsUrl('darwin')).toBe(
+          `x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=${expected}`,
+        );
+        expect(windowsNotificationPermissionProbe().args[4]).toContain(`CreateToastNotifier('${expected}')`);
+      }
+    } finally {
+      runtime.isPackaged = true;
+      vi.unstubAllEnvs();
+    }
   });
 
   it('exposes CogSeed in public product surfaces', () => {
@@ -59,7 +79,6 @@ describe('CogSeed brand contract', () => {
   it('exposes exactly one renderer bridge', () => {
     const preload = read('src/main/preload.js');
     expect(preload.match(/exposeInMainWorld\('cogseed'/g)).toHaveLength(1);
-    expect(read('src/renderer/modules/ipc-shim.js')).toContain('window.cogseed');
-    expect(read('src/renderer/modules/artifact-security.js')).toContain('CogSeedArtifactSecurity');
+    expect(read('src/renderer-next/src/api/bridge.ts')).toContain('window.cogseed');
   });
 });

@@ -101,52 +101,29 @@ describe('read_cognition_status', () => {
   });
 
 
-  it('reads KSTAR requirements with closing calibration and the nightly evolution subline', async () => {
-    const requirements = await import('../../../../src/main/features/kstar/requirement-store');
-    const base = requirements.createKstarRequirementRecord(uid, {
-      taskId: 'kst-status-task', conversationId: 'status-chat', userMessageIds: ['msg-status-1'],
-      title: '整理交付规范', goalText: '把交付规范整理进本体', rHat: {
-        summary: '规范可查', acceptanceSignals: ['规则可查'], source: 'user_message', confidence: 0.8,
-      },
+  it('reads single-rail BOT envelopes and nightly observation/run records', async () => {
+    const { saveOntologyObservation } = await import('../../../../src/main/features/kstar/evolution-ontology-observation');
+    const { replaceKstarJsonRecord } = await import('../../../../src/main/features/kstar/record-store');
+    await saveOntologyObservation(uid, {
+      schemaVersion: 1,
+      ownerId: uid,
+      id: 'obs-status-1',
+      ontologyId: 'personal',
+      sourceRef: 'ksr-status',
+      baselineRevision: 3,
+      appliedRevision: 4,
+      recordIds: ['status-rule'],
+      recordVersions: { 'status-rule': 4 },
+      status: 'watching',
+      since: at,
+      until: '2026-11-19T08:00:00.000Z',
+      createdAt: at,
+      updatedAt: at,
     });
-    await requirements.replaceKstarRequirement(uid, {
-      ...base, status: 'closed', closedAt: at, updatedAt: at,
-      completionEvidence: {
-        finalStatus: 'completed', producedFiles: [], acceptanceEvidence: ['用户确认'],
-        evidenceItems: [{ kind: 'reply_excerpt', text: '已整理好交付规范' }],
-        forecastCheck: { verdict: 'met', items: [{ signal: '规则可查', verdict: 'met', evidence: 'reply_excerpt:已整理好交付规范' }] },
-      },
-      prmReview: {
-        expectedResult: '规范可查', actualResult: '已入库', scores: { accuracy: 0.9, completeness: 0.8, usefulness: 0.8, clarity: 0.9 },
-        weightedScore: 0.86, deltaR: 0.1, deltaA: 0.1, outcome: 'met_expected', attribution: 'model',
-        reason: '规则已写入并可在盘点中读到', confidence: 0.8, evidenceRefs: [],
-      },
-    });
-    const { evolutionCardId, replaceEvolutionCard } = await import('../../../../src/main/features/kstar/evolution-card');
-    const target = {
-      kind: 'ontology', candidateId: 'candidate-1', commandId: 'cmd-1', baselineRevision: 3,
-      appliedRevision: 4, recordIds: ['status-rule'], box: 'content', autoApply: true, status: 'applied',
-    };
-    await replaceEvolutionCard(uid, {
-      schemaVersion: 1, ownerId: uid, id: evolutionCardId(base.id), requirementId: base.id,
-      taskId: 'kst-status-task', conversationId: 'status-chat', status: 'applied', riskClass: 'content',
-      reviewIds: ['ksr-status'], evidence: { episodeIds: ['kse-status'], forecastId: 'forecast-status' },
-      targets: [target],
-      attempts: [{
-        attempt: 1, trigger: 'nightly_catchup', at, fingerprint: 'fingerprint-1',
-        reviewIds: ['ksr-status'], episodeIds: ['kse-status'], outcome: 'applied',
-        reasons: ['复盘发现可沉淀的交付规则'], targets: [target],
-      }],
-      createdAt: at, updatedAt: at,
-    });
-    const { replaceKstarJsonRecord } = await import('../../../../src/main/features/kstar/episode-store');
     await replaceKstarJsonRecord(uid, 'evolution-nightly', {
       schemaVersion: 1, ownerId: uid, id: 'run-status-1', runId: 'run-status-1', trigger: 'nightly',
       windowKey: '2026-11-12:night', startedAt: at, finishedAt: at,
-      items: [{
-        requirementId: base.id, title: '整理交付规范', outcome: 'applied', reasons: ['applied'],
-        targets: [{ kind: 'ontology', status: 'applied', candidateId: 'candidate-1' }], at,
-      }],
+      items: [],
       counts: { scanned: 1, evaluated: 1, awaiting: 0, skipped: 0, blocked: 0, failed: 0, declined: 0 },
     });
     await replaceKstarJsonRecord(uid, 'evolution-nightly', {
@@ -157,75 +134,101 @@ describe('read_cognition_status', () => {
 
     const tool = await buildTool();
     const result = JSON.parse((await tool.execute({ sections: ['kstar', 'nightly'], limit: 10 })).content);
-    expect(result.sections.kstar.items).toEqual([
-      expect.objectContaining({
-        id: base.id, status: 'closed', title: '整理交付规范',
-        review: expect.objectContaining({ outcome: 'met_expected' }),
-        completion: expect.objectContaining({ forecastCheck: expect.objectContaining({ verdict: 'met' }) }),
-      }),
-    ]);
-    expect(result.sections.nightly.lastRun).toMatchObject({ scanned: 2, evaluated: 1, skipped: 1, failed: 0 });
-    expect(result.sections.nightly.lastRun).toMatchObject({
-      runId: 'run-status-1',
-      items: [expect.objectContaining({
-        requirementId: base.id, outcome: 'applied',
-        targets: [expect.objectContaining({ kind: 'ontology', candidateId: 'candidate-1' })],
-      })],
-    });
-    expect(result.sections.nightly.cards).toEqual([
-      expect.objectContaining({
-        requirementId: base.id, status: 'applied', riskClass: 'content',
-        lastAttempt: expect.objectContaining({ trigger: 'nightly_catchup', outcome: 'applied' }),
-        targets: [expect.objectContaining({ kind: 'ontology', status: 'applied', recordIds: ['status-rule'] })],
-      }),
+    expect(result.sections.nightly.lastRun).toMatchObject({ scanned: 2, evaluated: 1, skipped: 1, failed: 0, runId: 'run-status-1' });
+    expect(result.sections.nightly.observations).toEqual([
+      expect.objectContaining({ id: 'obs-status-1', ontologyId: 'personal', status: 'watching', appliedRevision: 4 }),
     ]);
   });
 
-  it('returns one requirement end to end, including its evolution card', async () => {
-    const requirements = await import('../../../../src/main/features/kstar/requirement-store');
-    const base = requirements.createKstarRequirementRecord(uid, {
-      taskId: 'kst-detail-task', conversationId: 'detail-chat', userMessageIds: ['msg-detail-1'],
-      title: '补交付说明', goalText: '给交付说明补上回执证据', rHat: {
-        summary: '说明补齐', acceptanceSignals: ['说明包含回执'], source: 'user_message', confidence: 0.7,
+  it('exposes BOT KSTAR envelopes and supports single-envelope lookup via taskId', async () => {
+    const { openOrGetBotKstarEnvelope, updateBotKstarEnvelope } = await import('../../../../src/main/features/kstar/envelope-store');
+    await openOrGetBotKstarEnvelope(uid, {
+      id: 'task-env-status-1',
+      cogseedTaskId: 'task-env-status-1',
+      rootRunId: 'run-env-status-1',
+      botId: 'bot-ops',
+      spaceId: 'space-main',
+      conversationId: 'chat-env-1',
+      engineTrack: 'cogseed-native',
+      triggerKind: 'routine',
+      learningPolicy: 'allowed',
+      openSource: 'before_turn_auto',
+      title: '每日构建巡检',
+      goalText: '检查夜间构建结果并输出摘要',
+      knowledge: {
+        ontologyDocIds: ['personal'],
+        l1RuleIds: ['md-rule:personal:abc123'],
+        skillCatalogIds: ['build-check'],
       },
     });
-    await requirements.replaceKstarRequirement(uid, {
-      ...base, status: 'waiting_review', updatedAt: at,
-      completionEvidence: {
-        finalStatus: 'waiting_confirmation', producedFiles: [], acceptanceEvidence: [],
-        evidenceItems: [{ kind: 'artifact', text: 'cloud/artifacts/delivery.md 已生成' }],
-        forecastCheck: { verdict: 'unknown', items: [{ signal: '说明包含回执', verdict: 'unknown' }] },
-        closeReason: '回执尚未确认',
+    await updateBotKstarEnvelope(uid, 'task-env-status-1', (cur) => ({
+      ...cur,
+      phase: 'closed',
+      closedAt: at,
+      forecast: {
+        summary: '完成夜间构建检查并输出失败清单',
+        acceptanceSignals: ['生成检查摘要'],
+        frozenAt: at,
+        source: 'model_forecast',
       },
-    });
-    const { evolutionCardId, replaceEvolutionCard } = await import('../../../../src/main/features/kstar/evolution-card');
-    await replaceEvolutionCard(uid, {
-      schemaVersion: 1, ownerId: uid, id: evolutionCardId(base.id), requirementId: base.id,
-      status: 'awaiting_confirmation', riskClass: 'structural', reviewIds: [], evidence: { episodeIds: [] },
-      targets: [{
-        kind: 'skill', skillId: 'delivery-writer', proposalId: 'proposal-1',
-        status: 'awaiting_confirmation',
-      }],
-      attempts: [{
-        attempt: 1, trigger: 'nightly_catchup', at, fingerprint: 'fingerprint-2',
-        reviewIds: [], episodeIds: [], outcome: 'awaiting_confirmation', reasons: ['需要确认技能改动'],
-        targets: [{
-          kind: 'skill', skillId: 'delivery-writer', proposalId: 'proposal-1',
-          status: 'awaiting_confirmation',
-        }],
-      }],
-      createdAt: at, updatedAt: at,
-    });
+      evidence: {
+        ...cur.evidence,
+        finalStatus: 'completed',
+        durationMs: 1200,
+        toolCalls: [{ name: 'bash', status: 'ok', substantive: true, at }],
+      },
+      terminalVerdict: { verdict: 'met', reasons: ['tool_ok'], checkedAt: at, replanCount: 0 },
+      userConfirmation: { status: 'pending' },
+      review: { status: 'completed', outcome: 'met_expected', attribution: 'unclear', reason: '产出达标', updatedAt: at },
+    }));
+
     const tool = await buildTool();
-    const result = JSON.parse((await tool.execute({ sections: ['kstar'], requirementId: base.id })).content);
-    const detail = result.sections.kstar.detail;
-    expect(detail).toMatchObject({
-      id: base.id, goalText: '给交付说明补上回执证据',
-      completion: expect.objectContaining({ finalStatus: 'waiting_confirmation', forecastCheck: expect.objectContaining({ verdict: 'unknown' }) }),
-      evolution: expect.objectContaining({ status: 'awaiting_confirmation', riskClass: 'structural' }),
+    const res = JSON.parse((await tool.execute({ sections: ['kstar'], taskId: 'task-env-status-1' })).content);
+    expect(res.sections.kstar.envelopes.counts).toMatchObject({ total: 1, pendingConfirm: 1, closed: 1 });
+    expect(res.sections.kstar.envelopes.items[0]).toMatchObject({
+      id: 'task-env-status-1',
+      botId: 'bot-ops',
+      triggerKind: 'routine',
+      terminalVerdict: 'met',
+      userConfirmation: 'pending',
     });
-    expect(detail.completion.evidenceItems).toEqual([{ kind: 'artifact', text: 'cloud/artifacts/delivery.md 已生成' }]);
-    expect(detail.evolution.targets).toEqual([expect.objectContaining({ kind: 'skill', skillId: 'delivery-writer', status: 'awaiting_confirmation' })]);
+    expect(res.sections.kstar.envelopeDetail).toMatchObject({
+      id: 'task-env-status-1',
+      learningPolicy: 'allowed',
+      evidence: expect.objectContaining({ finalStatus: 'completed', toolCallCount: 1, failedToolCount: 0, durationMs: 1200 }),
+    });
+
+    // Conversation scope must prevent taskId lookup from leaking an envelope from another conversation.
+    const crossConv = JSON.parse((await tool.execute({
+      sections: ['kstar'],
+      conversationId: 'chat-other',
+      taskId: 'task-env-status-1',
+    })).content);
+    expect(crossConv.sections.kstar.envelopeDetail).toBeNull();
+    expect(crossConv.sections.kstar.envelopes.counts.total).toBe(0);
+
+    // Total envelope counts must not be artificially capped at 50 when more than 50 envelopes exist.
+    for (let i = 0; i < 51; i += 1) {
+      await openOrGetBotKstarEnvelope(uid, {
+        id: `task-env-bulk-${i}`,
+        cogseedTaskId: `task-env-bulk-${i}`,
+        botId: 'bot-ops',
+        conversationId: 'chat-env-1',
+        engineTrack: 'cogseed-native',
+        triggerKind: 'routine',
+        learningPolicy: 'allowed',
+        title: `批量任务 ${i}`,
+        goalText: `批量任务 ${i}`,
+      });
+    }
+    const bulkRes = JSON.parse((await tool.execute({
+      sections: ['kstar'],
+      conversationId: 'chat-env-1',
+      limit: 5,
+    })).content);
+    expect(bulkRes.sections.kstar.envelopes.counts.total).toBe(52);
+    expect(bulkRes.sections.kstar.envelopes.items).toHaveLength(5);
+    expect(bulkRes.sections.kstar.envelopes.truncated).toBe(true);
   });
 
   it('rejects unknown sections and out-of-range limits', async () => {

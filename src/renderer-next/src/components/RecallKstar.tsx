@@ -1,16 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { CognitionDestination } from '../api/cognitionOntology';
 import {
-  buildGrowthQueue, isSkillEvolutionPending, readCognitionGrowthCandidates, readCognitionInbox,
-  readSkillEvolutionProposals,
+  isSkillEvolutionPending, readCognitionInbox, readSkillEvolutionProposals,
 } from '../api/cognitionWorkspace';
-import { listKstarEpisodes } from '../api/kstar';
+import { listBotKstarEnvelopes, listPendingBotKstarEnvelopes } from '../api/kstar';
 import type { useI18n } from '../i18n';
 import type { GrowthTab } from './CognitionGrowth';
 import { CognitionOntology } from './CognitionOntology';
 import { CognitionTree } from './CognitionTree';
 import { CognitionApproval, CognitionNightly, CognitionSkills } from './CognitionWorkspaceViews';
-import { NavigationTabs } from './NavigationTabs';
+import { RecallDisplaySettings } from './RecallDisplayPreference';
+import { SharedModuleHeader, SharedTabs } from './SharedPageParts';
 import './cognition-workspace.css';
 
 type T = ReturnType<typeof useI18n>['t'];
@@ -58,17 +58,15 @@ export function RecallKstar({ t, accountGeneration, destination }: ViewProps & {
     const req = ++countToken.current;
     const generation = accountGeneration.current;
     try {
-      const [candidates, inbox, evolution, episodes] = await Promise.all([
-        readCognitionGrowthCandidates().catch(() => []),
+      const [inbox, evolution, envelopes] = await Promise.all([
         readCognitionInbox().catch(() => []),
         readSkillEvolutionProposals().catch(() => []),
-        listKstarEpisodes(50).then(res => res.episodes).catch(() => []),
+        listBotKstarEnvelopes({ limit: 80 }).catch(() => []),
       ]);
       if (!mounted.current || req !== countToken.current || generation !== accountGeneration.current) return;
-      const queue = buildGrowthQueue(candidates, inbox);
       const pendingEvo = evolution.filter(isSkillEvolutionPending).length;
-      const pendingReviews = episodes.filter(ep => ep.canConfirm === true).length;
-      setPendingCount(queue.attention.length + queue.inboxRows.length + pendingEvo + pendingReviews);
+      const pendingReviews = listPendingBotKstarEnvelopes(envelopes).length;
+      setPendingCount(inbox.length + pendingEvo + pendingReviews);
     } catch {
       // Keep the last readable badge count on transient read failure.
     }
@@ -140,9 +138,14 @@ export function RecallKstar({ t, accountGeneration, destination }: ViewProps & {
     attrs: { id: `cognition-tab-${id}`, 'aria-controls': `cognition-panel-${id}`, 'data-cognition-tab': id },
   })), [pendingCount, t]);
 
+  const title = t('sidebar.recall', '认知资产');
   return (
     <section className="module-layout cognition-workspace" data-cognition-workspace>
-      <NavigationTabs label={t('sidebar.recall', '认知资产')} orientation="horizontal" value={tab} items={items} onChange={openTab} />
+      <SharedModuleHeader
+        title={title}
+        tabs={<SharedTabs label={title} value={tab} items={items} onChange={openTab} className="cognition-tabs" />}
+      />
+      <RecallDisplaySettings t={t} />
       {cognitionTabs.map(({ id }) => (
         <div
           key={id}
@@ -182,6 +185,7 @@ export function RecallKstar({ t, accountGeneration, destination }: ViewProps & {
                   initialVersion={ontologyVersion}
                   onBack={openControlReviews}
                   onOpenSkill={openSkill}
+                  onOpenApproval={openApproval}
                 />
               )}
               {id === 'skill' && (
@@ -200,6 +204,7 @@ export function RecallKstar({ t, accountGeneration, destination }: ViewProps & {
                   openSkill={openSkill}
                   initialSubTab={controlSubTab}
                   subTabSeq={controlSeq}
+                  pendingCount={pendingCount}
                   onPendingCountChange={setPendingCount}
                   onOpenReviews={openControlReviews}
                 />

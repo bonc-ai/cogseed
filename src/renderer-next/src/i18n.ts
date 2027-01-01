@@ -50,8 +50,9 @@ export function useI18n() {
 
   const t = useCallback((key: string, fallback?: string, vars?: Record<string, string | number>): string => {
     const tables = boot()?.tables ?? {};
-    const table = tables[lang] ?? additionalTables[lang] ?? tables[initialLang()] ?? tables.en ?? {};
-    let raw = table[key] ?? (fallback !== undefined ? fallback : key);
+    const table = tables[lang] ?? additionalTables[lang] ?? {};
+    const english = tables.en?.[key] ?? additionalTables.en?.[key];
+    let raw = table[key] ?? (lang === 'zh' ? fallback ?? english : english ?? fallback) ?? key;
     if (vars) raw = raw.replace(/\{(\w+)\}/g, (match, name: string) => vars[name] != null ? String(vars[name]) : match);
     return raw;
   }, [lang]);

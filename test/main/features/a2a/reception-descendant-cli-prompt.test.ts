@@ -13,8 +13,8 @@
  * private block — this is the red state for the same assertions.
  *
  * Reachability note (recorded in s1-implementation.md §10): the live external
- * agent path in this tree is the P3394 gateway; `_runCliAgentTurn` currently has
- * no call sites, so this gate is defence-in-depth for the retained builder.
+ * agent path in this tree is the P3394 gateway. This test covers only
+ * the retained prompt contract, not production gateway dispatch.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';

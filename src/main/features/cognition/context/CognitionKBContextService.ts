@@ -14,7 +14,7 @@ import {
   readKstarExperience,
   type KstarExperienceResult,
 } from '../../kb_agent/kstar/experience-provider';
-import { listAbilityAssets } from '../../recall/asset-service';
+import { listAbilityAssets } from '../asset-service';
 import { retrieveLocalMathGraph } from '../../kb_agent/graph/math-graph-local-provider';
 import type { MathCandidateGraph } from '../../kb_agent/graph/math-graph-types';
 import { recordCognitionContextTrace, type RecordCognitionContextTraceInput } from './receipts';

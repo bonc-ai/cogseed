@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 CogSeed contributors
 // SPDX-License-Identifier: MIT
 
+import { isAttemptTerminal } from './task-status';
+import { taskStatusFromTurn } from '../group_chat/turn-terminal';
 import { createLogger } from '../../logger';
 import { createHash } from 'node:crypto';
 import { nowIso, safeId } from '../../storage';
@@ -17,11 +19,10 @@ import {
   ensureCogSeedTaskLifecycleArtifact,
   type CreateCogSeedTaskInput,
 } from './task-store';
-import type { CogSeedTaskEventType, CogSeedTaskRecord, CogSeedTaskStatus } from './types';
+import type { CogSeedTaskEventType, CogSeedTaskRecord } from './types';
 import type { WorkflowRun } from '../collaboration_control/types';
 
 const log = createLogger('cogseed-backend:group-chat-bridge');
-const TERMINAL = new Set<CogSeedTaskStatus>(['completed', 'cancelled']);
 
 /** Exact observed wait selected by a host-authorized form continuation. */
 export interface GroupChatFormTaskOwner {
@@ -156,11 +157,6 @@ export function safeToolEventsFromGroupChatProcess(process: unknown): SafeToolEv
     if (result.length >= 100) break;
   }
   return result;
-}
-
-function targetStatus(status: GroupChatTaskFinishInput['status']): CogSeedTaskStatus {
-  if (status === 'waiting_input') return 'waiting_user';
-  return status;
 }
 
 export function createGroupChatTaskBridge(deps: GroupChatTaskBridgeDeps = {}): GroupChatTaskBridge {
@@ -335,22 +331,45 @@ export function createGroupChatTaskBridge(deps: GroupChatTaskBridgeDeps = {}): G
     async finishTask(input) {
       try {
         let task = await readTask(input.userId, input.taskId);
-        if (!task || TERMINAL.has(task.status)) return task;
-        const messageId = safeCorrelationId(input.messageId);
+        if (!task || isAttemptTerminal(task.status)) return task;
+        let messageId = safeCorrelationId(input.messageId);
+        // Root task terminal publication can race the host's direct message
+        // binding. The actor child is the exact owner of that reply, so use it
+        // only when there is one unambiguous child for this run. This keeps the
+        // parent and child projection tied to the same durable message.
+        if (!messageId && !task.parentTaskId && task.groupChatRunId) {
+          // Legacy direct delivery has its own root-file fence. Do not copy a
+          // child reply id into that root while the direct callback is still
+          // proving the original snapshot. The callback accepts the root's
+          // status transition, while the child task already owns the reply
+          // id. Other group-chat runs retain the race-proof fallback.
+          const run = task.conversationId
+            ? await (await import('../group_chat/run_store')).readRun(input.userId, task.conversationId, task.groupChatRunId)
+            : null;
+          if (!run?.input_snapshot?.direct_delivery) {
+            const children = (await listCogSeedTasks(input.userId)).filter(candidate => (
+              candidate.parentTaskId === task!.taskId
+              && candidate.groupChatRunId === task!.groupChatRunId
+              && !candidate.archivedAt && !!candidate.groupChatMessageId
+            ));
+            if (children.length === 1) messageId = children[0].groupChatMessageId;
+          }
+        }
         const errorCode = safeErrorCode(input.errorCode);
         if (messageId || errorCode) {
-          task = await updateTask(input.userId, input.taskId, (current) => ({
+          task = await updateTask(input.userId, input.taskId, (current) => isAttemptTerminal(current.status) ? current : ({
             ...current,
             ...(messageId ? { groupChatMessageId: messageId } : {}),
             ...(errorCode ? { errorCode } : {}),
             updatedAt: nowIso(),
           }));
         }
+        if (isAttemptTerminal(task.status)) return task;
         for (const event of safeToolEventsFromGroupChatProcess(input.process)) {
           await appendEvent(input.userId, task.taskId, task.sessionId, event.type, event.payload, taskEventRefs(task));
         }
-        const nextStatus = targetStatus(input.status);
-        if (task.status === nextStatus || TERMINAL.has(task.status)) return task;
+        const nextStatus = taskStatusFromTurn(input.status);
+        if (task.status === nextStatus) return task;
         return transitionTask(input.userId, task.taskId, nextStatus, {
           source: 'group-chat',
           ...(errorCode ? { errorCode } : {}),

@@ -103,7 +103,7 @@ describe('MEMORY.md 独立共享事实迁入本体', () => {
     expect(after).toContain('共享事实一：周五发布。');
     expect(after).toContain('共享事实二：评审需两人。');
 
-    const profile = await import('../../../../src/main/features/recall/profile-block');
+    const profile = await import('../../../../src/main/features/cognition/profile-block');
     expect(await profile.loadAssetProfileEntries(uid)).toEqual([]);
   });
 

@@ -208,3 +208,11 @@ describe('group_chat plan interaction prompt hints', () => {
     expect(hint).toMatch(/form fields are the questions/i);
   });
 });
+
+it.each(['text', 'markdown_only', 'auto', 'dashboard', 'artifact', 'allow_artifacts'])(
+  'keeps forwarded text constraints across %s preferences', format => {
+    const hint = _buildOutputFormatHintForTest(format);
+    expect(hint).toContain('one ready-to-send version unless the user requests alternatives');
+    expect(hint).toContain('measured from the final text');
+  },
+);

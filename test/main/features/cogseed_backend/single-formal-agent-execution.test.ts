@@ -25,7 +25,11 @@ describe('single formal Agent execution boundary', () => {
   });
 
   it('keeps the environment bypass out of Group Chat production routing and preserves only anonymous worker execution', () => {
-    const bus = fs.readFileSync(path.resolve(process.cwd(), 'src/main/features/group_chat/bus.ts'), 'utf8');
+    const busDir = path.resolve(process.cwd(), 'src/main/features/group_chat');
+    const bus = fs.readdirSync(busDir)
+      .filter((name) => name === 'bus.ts' || /^bus-.+\.ts$/.test(name))
+      .map((name) => fs.readFileSync(path.join(busDir, name), 'utf8'))
+      .join('\n');
     expect(bus).not.toContain('process.env.COGSEED_P3394_WAKE_GATE');
     expect(bus).toContain('allowLegacyGroupChatFormalAgentExecutorForTest()');
     expect(bus).toContain('const workerActor: Actor = {');

@@ -7,12 +7,12 @@
  * backend when no API-key model is configured.
  *
  * Detection is FILE-BASED and READ-ONLY — we never probe the CLI's own auth
- * endpoints, never read tokens into memory beyond a boolean existence check.
+ * endpoints, never return or log credential values. Only mode and presence leave this module.
  *
  *   claude    → ~/.claude/.credentials.json (OAuth session file)
  *               OR ~/.claude/settings.json with an API key / env-injected
  *               key (raw-key config — counted as "configured", mode 'api')
- *   codex     → ~/.codex/auth.json            (OAuth session file)
+ *   codex     → ~/.codex/auth.json            (API key or OAuth session)
  *   opencode  → ~/.local/share/opencode/auth.json ({ "<provider>": {type,key} })
  *   workbuddy → ~/.workbuddy/app/sessions.json (app-managed sign-in record)
  *
@@ -21,7 +21,7 @@
  * JSON with no auth marker) — so `detectCliAuth` reports the honest
  * "unknown / not signed in" default rather than guessing.
  *
- * A file's presence means the user signed in through the official flow; an
+ * Where the same file serves multiple login modes, use its shape. An
  * `api`-typed opencode entry means a raw key was configured. Absence of the
  * file is "not signed in" — a CLI can still exist on disk without any
  * credential, and we must never pretend otherwise.
@@ -106,6 +106,27 @@ function workbuddyLoggedIn(home: string): boolean {
   }
 }
 
+/** Codex persists both modes at the same path. Never infer a working
+ * OAuth session from a stale, incomplete or API-only profile. */
+function codexAuthState(home: string): CliAuthState {
+  const unavailable: CliAuthState = { loggedIn: false, mode: 'unknown' };
+  const present = (value: unknown) => typeof value === 'string' && value.trim().length > 0;
+  try {
+    const profile = JSON.parse(fs.readFileSync(codexAuthFile(home), 'utf8')) as {
+      auth_mode?: unknown; OPENAI_API_KEY?: unknown; access_token?: unknown;
+      tokens?: { access_token?: unknown };
+    };
+    const api = present(profile.OPENAI_API_KEY);
+    const oauth = present(profile.tokens?.access_token) || present(profile.access_token);
+    if (profile.auth_mode === 'apikey') return api ? { loggedIn: true, mode: 'api' } : unavailable;
+    if (profile.auth_mode === 'chatgpt') return oauth ? { loggedIn: true, mode: 'oauth' } : unavailable;
+    if (profile.auth_mode != null || api === oauth) return unavailable;
+    return { loggedIn: true, mode: api ? 'api' : 'oauth' };
+  } catch {
+    return unavailable;
+  }
+}
+
 /** Read opencode auth.json and decide api vs oauth from the first entry. */
 function opencodeAuthMode(home: string): 'oauth' | 'api' | 'unknown' {
   try {
@@ -131,9 +152,7 @@ export function detectCliAuth(type: string, home = os.homedir()): CliAuthState {
       if (claudeApiKeyConfigured(home)) return { loggedIn: true, mode: 'api' };
       return { loggedIn: false, mode: 'unknown' };
     case 'codex':
-      return fs.existsSync(codexAuthFile(home))
-        ? { loggedIn: true, mode: 'oauth' }
-        : { loggedIn: false, mode: 'unknown' };
+      return codexAuthState(home);
     case 'opencode':
       if (!fs.existsSync(opencodeAuthFile(home))) {
         return { loggedIn: false, mode: 'unknown' };

@@ -12,6 +12,16 @@ const pcRoot = path.resolve(__dirname, '..');
 const builtinRoot = path.join(pcRoot, 'resources', 'builtin');
 const manifestFile = path.join(builtinRoot, BUILTIN_MANIFEST_NAME);
 const manifest = createBuiltinManifest(builtinRoot, { allowIgnoredJunk: true });
+// Do not bless a malformed skill contract by updating its checksum.
+for (const { path: relative } of manifest.files) {
+  if (path.basename(relative) !== 'schemas.json') continue;
+  try {
+    const schema = JSON.parse(fs.readFileSync(path.join(builtinRoot, relative), 'utf8'));
+    if (!schema || typeof schema !== 'object' || Array.isArray(schema)) throw new Error('expected an object');
+  } catch {
+    throw new Error('Invalid built-in skill schema: ' + relative);
+  }
+}
 const serialized = `${JSON.stringify(manifest, null, 2)}\n`;
 
 if (process.argv.includes('--check')) {

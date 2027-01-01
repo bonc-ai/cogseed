@@ -5,10 +5,10 @@
  * 绝不能拿陈旧的兼容文件反向覆盖主档。
  */
 import * as fs from 'node:fs';
-import { pendingAssetVersions } from './recall/asset-version-journal';
+import { pendingAssetVersions } from './cognition/asset-version-journal';
 import * as path from 'node:path';
 import { userCognitionDir, userCloudRoot } from '../paths';
-import { assetVersionLedgerPath } from './recall/paths';
+import { assetVersionLedgerPath } from './cognition/paths';
 import { nowIso, safeId } from '../storage';
 import { candidatesMdPath, parseCandidatesMarkdown } from './personal_ontology_candidates';
 import { corruptRecordFor } from '../util/corrupt-guard';

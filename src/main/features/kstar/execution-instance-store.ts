@@ -18,7 +18,7 @@
 import { createLogger } from '../../logger';
 import { fileEditLock } from '../../util/locks';
 import { isOpaqueIdentity, validateExecutionInstance, type ExecutionInstance } from './execution-contract';
-import { readKstarJsonRecord, replaceKstarJsonRecord, writeKstarJsonRecord } from './episode-store';
+import { readKstarJsonRecord, replaceKstarJsonRecord, writeKstarJsonRecord } from './record-store';
 import { kstarRecordPath } from './paths';
 import { KSTAR_SCHEMA_VERSION, type KstarJsonRecord } from './types';
 

@@ -28,6 +28,12 @@ desktop('reads schedules and receipts, creates a paused plan and isolates late r
   expect(report.passes.length).toBeGreaterThan(6);
 }, 70_000);
 
+desktop('prefills Hub task templates and gates fill-ins and one-time dates', () => {
+  const report = JSON.parse(launch('', 'template').trim().split('\n').filter(Boolean).pop()!);
+  expect(report.failed).toEqual([]);
+  expect(report.passes.length).toBeGreaterThan(6);
+}, 70_000);
+
 desktop('dispatches trial and catchup from one plan and never dispatches either twice after restart', () => {
   const profile = mkdtempSync(join(tmpdir(), 'cogseed-routine-restart-'));
   try {

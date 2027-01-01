@@ -15,7 +15,7 @@
  */
 
 import type { AgentTool, HistoryResource } from '#core-agent';
-import type { OntologyAnswerEvidenceBundle } from '../features/recall/ontology-answer-validation';
+import type { OntologyAnswerEvidenceBundle } from '../features/cognition/ontology-answer-validation';
 import type { SkillInvokeTrigger, SkillSystem } from '../features/expert_signals/types';
 import type { SkillBodyReadEvidence } from '../features/expert_signals';
 
@@ -284,7 +284,7 @@ export interface ChatOptions {
    * this chain on 2026-09-28 (四病整改 7.0 修7): the runner emits
    * candidate+taught-pending-review here instead of a separate callback. */
   onCognitionSaveReceipt?: (receipt: CognitionSaveReceipt) => void | Promise<void>;
-  onAssetUsageClaim?: (claim: import('../features/recall/asset-usage-claim').AssetUsageClaim) => void | Promise<void>;
+  onAssetUsageClaim?: (claim: import('../features/cognition/asset-usage-claim').AssetUsageClaim) => void | Promise<void>;
   suppliedAbilityAssets?: Array<{ assetId: string; assetVersion: string }>;
   /** Immutable execution/context ceiling for a trusted inbound A2A reception
    *  turn, frozen by the host from the conversation marker + the validated
@@ -318,6 +318,8 @@ export interface ChatOptions {
    *  `<agent>` / `<skill>` containers remain the only sanctioned mutation
    *  channels. */
   readOnlyExtraRoots?: readonly string[];
+  /** Host-only. Personal deliveries grant individual attachment paths, never the whole CID. */
+  isolateConversationAttachments?: boolean;
   /** File-tool-only read roots. These are visible to `read_file` /
    *  `search_files` / `grep_files` / `stat_file`, but are intentionally not
    *  passed to local-exec tools such as `delete_file`, `bash`, `write_file`,
@@ -408,6 +410,7 @@ export interface ChatOptions {
    *  turn. The group-chat bus passes a closure that drains pending user
    *  messages aimed at the running actor from its FIFO. Synchronous. */
   drainSteer?: () => string[] | undefined;
+  onSteerApplied?: () => void;
 }
 
 export const chatWithModel = _chatWithModel;

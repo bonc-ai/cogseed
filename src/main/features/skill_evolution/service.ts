@@ -1,4 +1,4 @@
-import { captureHostTaskAction, assertHostTaskAction, assertSecondaryLearningAllowed, prepareTaskLearningWriteGuard, type TaskActionSource, type HostTaskInstruction } from '../recall/task-learning-boundary';
+import { captureHostTaskAction, assertHostTaskAction, type TaskActionSource, type HostTaskInstruction } from '../cognition/task-learning-boundary';
 /**
  * SKILL 自进化最小引擎：proposal → bounded patch → 三道门 → 人工确认 → staged。
  *
@@ -14,10 +14,6 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { captureSessionAccountGuard } from '../../model/core-agent/session-store';
 import { createReadInputProof } from '../../util/read-input-proof';
-import { readRecallCandidate, candidateIdForCaptureKey } from '../recall/candidate-service';
-import { readRecallJsonRecord } from '../recall/store';
-import { recallJsonRecordPath } from '../recall/paths';
-import { humanInstructionDigest } from '../cognition/human-instruction-provenance';
 
 import { userLocalRoot, userSkillsDir } from '../../paths';
 import { safeId } from '../../storage';
@@ -28,21 +24,34 @@ import { validateSkillDir } from '../../quality';
 import { scanSkillDir, scanVerdictBlocksInstall } from '../security/sentry-adapter';
 import { confirmCognitionManagement } from '../cognition/management-confirmation';
 import { skillReferenceId } from '../cognition/skill-home';
-import { cognitionStorePath, editCognitionDocument } from '../cognition_kernel/store';
+import { editCognitionDocument } from '../cognition_kernel/store';
 import { getCustomSkillForUser, isSelfBuiltSkillForUser, assertCustomSkillIdAvailableForUser } from '../skills';
 import { captureSkillTree, materializeSkillTree, snapshotSkillFiles, type SkillTreeSnapshot } from '../skills/snapshot-service';
 import { applySkillTreeVersion, prepareSkillTreeVersion, retireCreatedSkillTreeVersion, recoverSkillVersionMutations, skillTreeOwnershipHash, skillMutationJournalFile } from '../skills/version-mutation-service';
 import { readSkillVersionEnvelope, appendFullSkillVersion, type SkillVersionRecord, type SkillVersionSource, normalizeSkillCandidateSourceSnapshot, type SkillCandidateSourceSnapshot } from '../skills/version-store';
 import { writeReviewDecision } from '../cognition/review-decision';
+import { notifyCognitionWrite } from '../cognition/store-events';
 import { validateMaterializedSkillPackage, validateSkillPackageFiles, type SkillPackageFile } from '../skills/package-builder';
 import { runSkillEvals, type SkillEvalResult, type SkillEvalRunModel } from './eval-runner';
-import { assertKstarSkillEvolutionSourceCurrent, withKstarFormationSourceLocks, kstarFormationCaptureKey, verifyKstarFormationCandidate, type KstarFormationProvenance } from '../recall/kstar-formation-provenance';
 
 const log = createLogger('skill.evolution');
+
+function emitSkillEvolutionWrite(
+  userId: string,
+  op: 'write' | 'update' | 'append' | 'remove',
+  recordId?: string,
+): void {
+  try {
+    notifyCognitionWrite(userId, 'skill-evolution', op, recordId);
+  } catch {
+    // Broadcaster is best-effort and must never disrupt skill evolution writes.
+  }
+}
 
 export const SKILL_EVOLUTION_VERSION = 1;
 export const MAX_PATCH_FILE_CHARS = 8_000;
 export const MAX_PATCH_LINES = 200;
+export const MAX_PATCH_FILES = 4;
 export const MAX_SKILL_FILE_CHARS = 16_000;
 
 export interface SkillEvolutionPatch {
@@ -59,9 +68,14 @@ export interface SkillEvolutionProposalInput {
   rationale: string;
   evidenceRefs?: string[];
   baseVersion?: string;
-  patch: SkillEvolutionPatch;
+  /** 单文件补丁（向后兼容）；与 patches 二选一。 */
+  patch?: SkillEvolutionPatch;
+  /** 多文件有界补丁（最多 4 个文件，用于 scripts/* + evals/evals.json + SKILL.md 联动演进）。 */
+  patches?: SkillEvolutionPatch[];
   /** Frozen before drafting; absent means a manual proposal prepared here. */
   preparedId?: string;
+  /** Optional explicit evolution source (e.g. BOT task KSTAR envelope). */
+  source?: SkillEvolutionSource;
 }
 
 export type SkillEvolutionMode = 'patch' | 'create';
@@ -79,6 +93,7 @@ export interface SkillEvolutionProposal {
   rationale: string;
   evidenceRefs: string[];
   patch?: SkillEvolutionPatch;
+  patches?: SkillEvolutionPatch[];
   files?: Array<{ path: string; contentHash: string }>;
   title?: string;
   status: 'staged' | 'rejected' | 'confirmed' | 'promoted' | 'rolled_back';
@@ -86,6 +101,7 @@ export interface SkillEvolutionProposal {
   stagedDir?: string;
   cardId?: string;
   reviewIds?: string[];
+  sourceEnvelopeId?: string;
   baseRevisionId?: string;
   baseManifestHash?: string;
   promotedVersion?: string;
@@ -123,7 +139,7 @@ function evolutionRoot(userId: string, skillId: string): string {
   return path.join(userLocalRoot(userId), 'skill-evolution', skillId);
 }
 
-function isPatchableFile(file: string): boolean {
+export function isPatchableFile(file: string): boolean {
   return file === 'SKILL.md'
     || /^references\/[A-Za-z0-9_-]+\.md$/.test(file)
     || /^scripts\/[A-Za-z0-9_.-]+$/.test(file)
@@ -159,21 +175,127 @@ function resolvePatch(content: string, patch: SkillEvolutionPatch): string {
   const replace = String(patch.replace ?? '');
   if (!find) throw new Error('patch find is required');
   if (find.length > MAX_PATCH_FILE_CHARS || replace.length > MAX_PATCH_FILE_CHARS) throw new Error('patch exceeds size cap');
-  if (!content.includes(find)) throw new Error('patch find text not found in current file');
-  return content.replace(find, replace);
+  const idx = content.indexOf(find);
+  if (idx < 0) throw new Error('patch find text not found in current file');
+  if (content.indexOf(find, idx + 1) >= 0) throw new Error('patch find text matched multiple locations');
+  const next = content.slice(0, idx) + replace + content.slice(idx + find.length);
+  if (next.length > MAX_SKILL_FILE_CHARS) throw new Error('patch exceeds size cap');
+  return next;
+}
+
+export function computeLineStats(before: string, after: string): {
+  changed: number;
+  added: number;
+  removed: number;
+  addedTexts: string[];
+} {
+  if (before === after) return { changed: 0, added: 0, removed: 0, addedTexts: [] };
+  const a = before ? before.split('\n') : [];
+  const b = after ? after.split('\n') : [];
+
+  let prefix = 0;
+  const minLen = Math.min(a.length, b.length);
+  while (prefix < minLen && a[prefix] === b[prefix]) prefix += 1;
+  let aEnd = a.length;
+  let bEnd = b.length;
+  while (aEnd > prefix && bEnd > prefix && a[aEnd - 1] === b[bEnd - 1]) {
+    aEnd -= 1;
+    bEnd -= 1;
+  }
+
+  const aMid = a.slice(prefix, aEnd);
+  const bMid = b.slice(prefix, bEnd);
+  const m = aMid.length;
+  const n = bMid.length;
+
+  if (m === 0) return { changed: n, added: n, removed: 0, addedTexts: bMid };
+  if (n === 0) return { changed: m, added: 0, removed: m, addedTexts: [] };
+
+  if (m * n <= 400_000) {
+    const cols = n + 1;
+    const dp = new Int32Array((m + 1) * cols);
+    for (let i = m - 1; i >= 0; i -= 1) {
+      const rowOff = i * cols;
+      const nextRowOff = (i + 1) * cols;
+      for (let j = n - 1; j >= 0; j -= 1) {
+        if (aMid[i] === bMid[j]) {
+          dp[rowOff + j] = dp[nextRowOff + j + 1] + 1;
+        } else {
+          const down = dp[nextRowOff + j];
+          const right = dp[rowOff + j + 1];
+          dp[rowOff + j] = down >= right ? down : right;
+        }
+      }
+    }
+    const addedTexts: string[] = [];
+    let i = 0;
+    let j = 0;
+    let added = 0;
+    let removed = 0;
+    while (i < m && j < n) {
+      if (aMid[i] === bMid[j]) {
+        i += 1;
+        j += 1;
+      } else if (dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)]) {
+        removed += 1;
+        i += 1;
+      } else {
+        added += 1;
+        addedTexts.push(bMid[j]);
+        j += 1;
+      }
+    }
+    while (i < m) { removed += 1; i += 1; }
+    while (j < n) { added += 1; addedTexts.push(bMid[j]); j += 1; }
+    return { changed: Math.max(added, removed), added, removed, addedTexts };
+  }
+
+  const beforeCounts = new Map<string, number>();
+  for (const line of aMid) beforeCounts.set(line, (beforeCounts.get(line) ?? 0) + 1);
+  const afterCounts = new Map<string, number>();
+  for (const line of bMid) afterCounts.set(line, (afterCounts.get(line) ?? 0) + 1);
+  let added = 0;
+  const addedTexts: string[] = [];
+  for (const line of bMid) {
+    const remaining = beforeCounts.get(line) ?? 0;
+    if (remaining > 0) beforeCounts.set(line, remaining - 1);
+    else { added += 1; addedTexts.push(line); }
+  }
+  let removed = 0;
+  for (const line of aMid) {
+    const remaining = afterCounts.get(line) ?? 0;
+    if (remaining > 0) afterCounts.set(line, remaining - 1);
+    else removed += 1;
+  }
+  const changed = Math.max(added, removed);
+  return { changed: changed || 1, added, removed, addedTexts };
 }
 
 function changedLineCount(before: string, after: string): number {
-  const a = before.split('\n');
-  const b = after.split('\n');
-  let changed = 0;
-  const max = Math.max(a.length, b.length);
-  for (let index = 0; index < max; index += 1) if (a[index] !== b[index]) changed += 1;
-  return changed;
+  return computeLineStats(before, after).changed;
+}
+
+export interface LegacyKstarSkillProvenance {
+  cardId: string;
+  requirementId: string;
+  episodeIds: string[];
+  reviewIds: string[];
+  approvalMode?: string;
+  sourceOrigin?: unknown;
+  sourceRevision?: string;
+  createdAt?: string;
+  [key: string]: unknown;
 }
 
 export type SkillEvolutionSource = { kind: 'manual'; taskAction?: TaskActionSource }
-  | ({ kind: 'kstar'; provenance: KstarFormationProvenance } & Partial<SkillCandidateSourceSnapshot>);
+  | { kind: 'bot_envelope'; envelopeId: string }
+  | ({ kind: 'kstar'; provenance: LegacyKstarSkillProvenance } & Partial<SkillCandidateSourceSnapshot>);
+
+function evolutionModeForSource(source: SkillEvolutionSource): 'human' | 'kstar' | 'bot_envelope' {
+  if (source.kind === 'manual') return 'human';
+  if (source.kind === 'bot_envelope') return 'bot_envelope';
+  return 'kstar';
+}
 export interface PreparedSkillEvolution {
   schemaVersion: 1;
   mode?: 'patch';
@@ -213,24 +335,37 @@ function readPrepared(userId: string, skillId: string, id: string): EvolutionPre
         || prepared.expectedCurrentRevisionId !== null && !safeId(prepared.expectedCurrentRevisionId)
         || prepared.baseline !== undefined
       : !safeId(prepared.baseRevisionId) || !/^[a-f0-9]{64}$/.test(prepared.treeOwnershipHash))
-    || !['manual', 'kstar'].includes(prepared.source?.kind)) throw new Error('initial evolution baseline unavailable');
+    || !['manual', 'kstar', 'bot_envelope'].includes(prepared.source?.kind)
+    || (prepared.source.kind === 'bot_envelope' && !safeId(prepared.source.envelopeId))) throw new Error('initial evolution baseline unavailable');
   const { id: actualId, ...identity } = prepared;
   if (preparedIdentity(identity) !== actualId || prepared.mode !== 'create' && snapshotSkillFiles(prepared.baseline.files).manifestHash !== prepared.baseline.manifestHash)
     throw new Error('initial evolution baseline changed');
   return prepared;
 }
-function patchPayload(input: Pick<SkillEvolutionProposalInput, 'patch' | 'rationale' | 'evidenceRefs'>) {
-  const patch: SkillEvolutionPatch = { file: input.patch.file,
-    ...(input.patch.content !== undefined ? { content: input.patch.content }
-      : { find: input.patch.find, replace: input.patch.replace }) };
+function normalizeSinglePatch(raw: SkillEvolutionPatch): SkillEvolutionPatch {
+  return {
+    file: raw.file,
+    ...(raw.content !== undefined ? { content: raw.content }
+      : { find: raw.find, replace: raw.replace }),
+  };
+}
+function patchPayload(input: Pick<SkillEvolutionProposalInput, 'patch' | 'patches' | 'rationale' | 'evidenceRefs'>) {
+  if (input.patches?.length) {
+    const patches = [...input.patches]
+      .map(normalizeSinglePatch)
+      .sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : 0));
+    return { patches, rationale: input.rationale.slice(0, 2_000), evidenceRefs: (input.evidenceRefs ?? []).slice(0, 32) };
+  }
+  if (!input.patch) throw new Error('evolution patch missing');
+  const patch = normalizeSinglePatch(input.patch);
   return { patch, rationale: input.rationale.slice(0, 2_000), evidenceRefs: (input.evidenceRefs ?? []).slice(0, 32) };
 }
-function proposalPayload(input: Pick<SkillEvolutionProposal, 'patch' | 'files' | 'mode' | 'title' | 'rationale'> & { evidenceRefs?: string[] }) {
-  if (input.files && input.patch) throw new Error('evolution payload must select patch or package');
+function proposalPayload(input: Pick<SkillEvolutionProposal, 'patch' | 'patches' | 'files' | 'mode' | 'title' | 'rationale'> & { evidenceRefs?: string[] }) {
+  if (input.files && (input.patch || input.patches?.length)) throw new Error('evolution payload must select patch or package');
   if (input.files) return { mode: input.mode || 'patch', files: [...input.files].sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0),
     ...(input.title ? { title: input.title } : {}), rationale: input.rationale.slice(0, 2_000), evidenceRefs: (input.evidenceRefs ?? []).slice(0, 32) };
-  if (!input.patch) throw new Error('evolution payload missing');
-  return patchPayload({ ...input, patch: input.patch });
+  if (!input.patch && !input.patches?.length) throw new Error('evolution payload missing');
+  return patchPayload({ ...input, patch: input.patch, patches: input.patches });
 }
 function proposalIdentity(preparedId: string, payload: ReturnType<typeof proposalPayload>): string {
   return 'sev-' + digest({ preparedId, ...payload }).slice(0, 32);
@@ -246,165 +381,21 @@ function readProposalPreparation(userId: string, skillId: string, proposalId: st
 function withProposalOwner<T>(userId: string, skillId: string, proposalId: string, work: () => Promise<T>): Promise<T> {
   return fileEditLock(path.join(evolutionRoot(userId, skillId), proposalId, 'publication')).runExclusive(work);
 }
-function withEvolutionSource<T>(userId: string, source: SkillEvolutionSource, work: () => Promise<T>): Promise<T> {
-  return withCognitionTransition(userId, () => source.kind === 'kstar'
-    ? withKstarFormationSourceLocks(userId, source.provenance, work) : work());
-}
-function hasCandidateBinding(source: Extract<SkillEvolutionSource, { kind: 'kstar' }>): boolean {
-  return source.candidateId !== undefined
-    || source.candidateSnapshotHash !== undefined
-    || source.captureReceiptBindings !== undefined;
-}
-/** The capture key/proof, not a caller optional selector, owns candidate
- * identity. All new KSTAR writes use the independent paired original receipt. */
-async function readCandidateSource(
-  userId: string,
-  source: Extract<SkillEvolutionSource, { kind: 'kstar' }>,
-  options?: { allowCommittedForSkillId?: string },
-) {
-  const account = captureSessionAccountGuard(userId);
-  const inputs = createReadInputProof();
-  // Recall records can be authoritative in the unified main file, not their
-  // compatibility projection. Freeze that input before reading either row.
-  inputs.file(cognitionStorePath(userId));
-  const key = kstarFormationCaptureKey(source.provenance);
-  const receiptPath = recallJsonRecordPath(userId, 'capture-candidate-receipts', candidateIdForCaptureKey(key));
-  inputs.file(receiptPath);
-  const receipt = await readRecallJsonRecord(userId, 'capture-candidate-receipts', candidateIdForCaptureKey(key));
-  if (!receipt || receipt.ownerId !== userId || receipt.captureKey !== key
-    || typeof receipt.candidateId !== 'string' || !safeId(receipt.candidateId)
-    || source.candidateId !== undefined && source.candidateId !== receipt.candidateId)
-    throw new Error('skill original candidate receipt unavailable or mismatched');
-  inputs.file(recallJsonRecordPath(userId, 'candidates', receipt.candidateId));
-  const candidate = await readRecallCandidate(userId, receipt.candidateId);
-  const committedForSkill = Boolean(options?.allowCommittedForSkillId
-    && candidate.status === 'confirmed'
-    && candidate.promotedAssetId === options.allowCommittedForSkillId
-    && candidate.reviewDecisionId);
-  if (candidate.ownerId !== userId || candidate.proposalTarget !== 'skill' || candidate.captureKey !== key
-    || candidate.suggestedAction !== 'create' || candidate.targetAssetId || candidate.targetVersionUsed || candidate.risk === 'high'
-    || (!committedForSkill && !['pending_review', 'observed', 'weak_observation'].includes(candidate.status))
-    || !candidate.kstarProvenance || candidate.captureProvenance || candidate.humanInstructionProvenance
-    || !isDeepStrictEqual(stableEvolutionSource({ kind: 'kstar', provenance: candidate.kstarProvenance }),
-      stableEvolutionSource({ kind: 'kstar', provenance: source.provenance }))
-    || !Array.isArray(candidate.captureReceiptKeys) || candidate.captureReceiptKeys.length !== 1
-    || candidate.captureReceiptKeys[0] !== key || !candidate.captureReceiptBindings
-    || Object.keys(candidate.captureReceiptBindings).length !== 1 || !Object.hasOwn(candidate.captureReceiptBindings, key)
-    || (!committedForSkill && (!Number.isFinite(Date.parse(candidate.expiresAt)) || Date.parse(candidate.expiresAt) <= Date.now())))
-    throw new Error('skill original candidate full source contract unavailable');
-  const snapshotHash = committedForSkill && typeof source.candidateSnapshotHash === 'string'
-    ? source.candidateSnapshotHash
-    : humanInstructionDigest(candidate);
-  const snapshot = normalizeSkillCandidateSourceSnapshot({ candidateId: candidate.id,
-    candidateSnapshotHash: snapshotHash, captureReceiptBindings: candidate.captureReceiptBindings,
-    scopePolicy: candidate.scopePolicy, ...(candidate.spaceId ? { spaceId: candidate.spaceId } : {}) })!;
-  const binding = snapshot.captureReceiptBindings[key];
-  if (binding.sourceRevision !== source.provenance.sourceRevision || receipt.sourceRevision !== binding.sourceRevision
-    || receipt.payloadDigest !== binding.payloadDigest || !isDeepStrictEqual(receipt.sourceContract, binding.sourceContract)
-    || !isDeepStrictEqual(binding.sourceContract?.sourceOrigin, source.provenance.sourceOrigin))
-    throw new Error('skill original paired source contract conflict');
-  // A successful async verifier is not a lifetime fence. Register the same
-  // original source inputs before re-running that owner, then retain their
-  // synchronous witnesses through the version ledger's final rename.
-  const [paths, episodes, projections, layout, runs, taskPaths, tasks, controls] = await Promise.all([
-    import('../kstar/paths'), import('../kstar/episode-store'), import('../recall/context-projection'),
-    import('../../util/project-layout'), import('../group_chat/run_store'),
-    import('../cogseed_backend/paths'), import('../cogseed_backend/task-store'), import('../recall/source-control'),
-  ]);
-  const proof = candidate.kstarProvenance;
-  const origin = proof.sourceOrigin;
-  if (!origin || origin.kind !== 'task') throw new Error('skill original task source origin unavailable');
-  inputs.file(paths.kstarRecordPath(userId, 'evolution-cards', proof.cardId));
-  inputs.file(paths.kstarRecordPath(userId, 'requirements', proof.requirementId));
-  inputs.file(paths.kstarRecordPath(userId, 'tasks', origin.taskId));
-  inputs.file(recallJsonRecordPath(userId, 'capture-settings', 'settings'));
-  for (const reviewId of proof.reviewIds) inputs.file(paths.kstarRecordPath(userId, 'reviews', reviewId));
-  const refs = [...candidate.sourceRefs, ...candidate.evidenceRefs];
-  const sourceGuards: Array<() => void> = [];
-  for (const episodeId of proof.episodeIds) {
-    inputs.file(paths.kstarRecordPath(userId, 'episodes', episodeId));
-    const episode = await episodes.readKstarEpisode(userId, episodeId);
-    if (!episode?.projectionId) throw new Error('skill original source episode unavailable');
-    inputs.file(recallJsonRecordPath(userId, 'projections', episode.projectionId));
-    const projection = await projections.readContextProjection(userId, episode.projectionId, { preserveSourceBindings: true });
-    refs.push(...episode.evidenceRefs, ...projection.sourceRefs,
-      { kind: 'execution_evaluation', subtype: 'execution', taxonomyVersion: 2, id: episode.id });
-    inputs.directory(taskPaths.cogseedTasksDirectory(userId));
-    if (episode.sessionKind === 'group_chat' && episode.taskRunId) {
-      inputs.file(runs.runFileOf(userId, origin.conversationId, episode.taskRunId));
-      const run = await runs.readRun(userId, origin.conversationId, episode.taskRunId);
-      if (!run) throw new Error('skill original source Run unavailable');
-      for (const task of (await tasks.listCogSeedTasks(userId)).filter(row =>
-        row.conversationId === origin.conversationId && row.groupChatRunId === episode.taskRunId))
-        inputs.file(taskPaths.cogseedTaskFile(userId, task.taskId));
-      sourceGuards.push(await (await import('../personal_bot_collaboration'))
-        .capturePersonalBotCollaborationAccess(userId, origin.conversationId, run, [origin.assistantId]));
-      const protection = await (await import('../p3394_bridge/background-recovery'))
-        .readOriginalBackgroundProtection(userId, origin.conversationId, episode.taskRunId);
-      sourceGuards.push(protection.isCurrent);
-    } else if (episode.sessionKind === 'cogseed_runtime' && episode.requestId && episode.taskRunId) {
-      // Native sources retain their existing exact request/instance/runtime
-      // owner. These files are witnesses only; the original verifier below
-      // still proves terminal content and origin instead of trusting shapes.
-      inputs.file(taskPaths.cogseedRequestClaimFile(userId, episode.requestId));
-      const task = await tasks.readCogSeedTaskByRequestId(userId, episode.requestId);
-      if (!task) throw new Error('skill original native task unavailable');
-      inputs.file(taskPaths.cogseedTaskFile(userId, task.taskId));
-      inputs.file(taskPaths.cogseedSessionFile(userId, task.sessionId));
-      if (task.kstarForecastId) inputs.file(recallJsonRecordPath(userId, 'world-model-forecasts', task.kstarForecastId));
-      const [instances, execution, runtime] = await Promise.all([
-        import('../kstar/execution-instance-store'), import('../kstar/execution-instance-service'), import('../cogseed_runtime/store'),
-      ]);
-      const runId = execution.executionRunIdForRequest(episode.requestId);
-      inputs.file(paths.kstarRecordPath(userId, instances.ACTIVE_INSTANCE_COLLECTION, instances.activeInstanceRecordId(runId)));
-      const active = await instances.readActiveExecutionInstance(userId, runId);
-      if (!active) throw new Error('skill original native instance unavailable');
-      inputs.file(paths.kstarRecordPath(userId, instances.INSTANCE_COLLECTION, active.instance.instanceId));
-      inputs.file(runtime.runtimeRunMetaFile(userId, episode.taskRunId));
-      inputs.file(runtime.runtimeRunEventsFile(userId, episode.taskRunId));
-    }
-  }
-  const parents = new Set([origin.conversationId]);
-  for (const ref of refs) {
-    if (ref.locator) parents.add(ref.locator.conversationId);
-    else if (ref.kind === 'conversation' && ref.subtype === 'session') parents.add(ref.id);
-  }
-  for (const cid of parents) {
-    const files = layout.conversationLayout(userId, cid);
-    inputs.file(files.indexFile); inputs.file(files.metaFile); inputs.file(layout.conversationMessageReadFile(userId, cid));
-  }
-  const sourceControls = refs.map(ref => ({ ref, snapshot: controls.cognitionSourceControlSnapshot(userId, ref) }));
-  await verifyKstarFormationCandidate(userId, candidate, { publication: true });
-  const current = () => {
-    account(); inputs.assertCurrent();
-    for (const guard of sourceGuards) guard();
-    for (const row of sourceControls)
-      if (controls.cognitionSourceControlSnapshot(userId, row.ref) !== row.snapshot)
-        throw new Error('skill original source changed before version commit');
-  };
-  current();
-  return { snapshot, current };
+function withEvolutionSource<T>(userId: string, _source: SkillEvolutionSource, work: () => Promise<T>): Promise<T> {
+  return withCognitionTransition(userId, work);
 }
 
 async function freezeEvolutionSource(
   userId: string,
   source: SkillEvolutionSource,
-  options?: { requireCandidateSource?: boolean },
+  _options?: { requireCandidateSource?: boolean },
 ): Promise<SkillEvolutionSource> {
   if (source.kind === 'manual') { await assertSource(userId, source); return source; }
-  const account = captureSessionAccountGuard(userId);
-  await assertKstarSkillEvolutionSourceCurrent(userId, source.provenance);
-  if (options?.requireCandidateSource || hasCandidateBinding(source)) {
-    const actual = await readCandidateSource(userId, source);
-    // An optional input selector cannot select legacy or replace a stored proof.
-    if ((source.captureReceiptBindings !== undefined || source.candidateSnapshotHash !== undefined)
-      && !isDeepStrictEqual(normalizeSkillCandidateSourceSnapshot(source), actual.snapshot))
-      throw new Error('skill candidate source snapshot conflict');
-    account(); actual.current();
-    return { kind: 'kstar', provenance: source.provenance, ...actual.snapshot };
+  if (source.kind === 'bot_envelope') {
+    await assertSource(userId, source);
+    return { kind: 'bot_envelope', envelopeId: source.envelopeId };
   }
-  account();
-  return { kind: 'kstar', provenance: source.provenance };
+  throw new Error('legacy_kstar_skill_source_retired');
 }
 
 async function assertSource(
@@ -412,29 +403,63 @@ async function assertSource(
   source: SkillEvolutionSource,
   options?: { requireCandidateSource?: boolean; allowCommittedForSkillId?: string },
 ): Promise<() => void> {
-  const account = source.kind === 'kstar' ? captureSessionAccountGuard(userId) : undefined;
-  if(source.kind==='manual') {
-    if(source.taskAction){
-      await assertHostTaskAction(userId,source.taskAction);
-      const message=await(await import('../cognition/human-instruction-provenance')).readHumanInstructionSource(userId,source.taskAction.cid,source.taskAction.sourceMessageId);
-      await assertProposalTaskInstruction(userId,{cid:source.taskAction.cid,sourceMessageId:source.taskAction.sourceMessageId,sourceMessageFromUser:true,taskText:message.text},source.taskAction.targetId);
+  if (source.kind === 'manual') {
+    if (source.taskAction) {
+      await assertHostTaskAction(userId, source.taskAction);
+      const message = await (await import('../cognition/human-instruction-provenance')).readHumanInstructionSource(userId, source.taskAction.cid, source.taskAction.sourceMessageId);
+      await assertProposalTaskInstruction(userId, { cid: source.taskAction.cid, sourceMessageId: source.taskAction.sourceMessageId, sourceMessageFromUser: true, taskText: message.text }, source.taskAction.targetId);
     }
     return () => {};
   }
-  await assertKstarSkillEvolutionSourceCurrent(userId,source.provenance);
-  let candidateCurrent: (() => void) | undefined;
-  if (options?.requireCandidateSource || hasCandidateBinding(source)) {
-    const actual = await readCandidateSource(userId, source, { allowCommittedForSkillId: options?.allowCommittedForSkillId });
-    if (!isDeepStrictEqual(normalizeSkillCandidateSourceSnapshot(source), actual.snapshot))
-      throw new Error('skill candidate approval source snapshot changed');
-    candidateCurrent = actual.current;
+  if (source.kind === 'bot_envelope') {
+    if (!safeId(source.envelopeId)) throw new Error('bot_envelope_source_invalid');
+    let envAccount: (() => void) | undefined;
+    try {
+      envAccount = captureSessionAccountGuard(userId);
+    } catch (err) {
+      if (!(err instanceof Error) || !err.message.includes('no active user')) throw err;
+    }
+    // Safety rollback of an already-committed evolution must remain allowed even if
+    // the originating historical conversation was later paused or its envelope pruned.
+    if (options?.allowCommittedForSkillId && safeId(options.allowCommittedForSkillId)) {
+      const current = () => {
+        envAccount?.();
+      };
+      current();
+      return current;
+    }
+    const inputs = createReadInputProof();
+    const [{ kstarEnvelopePath }, { readBotKstarEnvelope }, controls] = await Promise.all([
+      import('../kstar/paths'),
+      import('../kstar/envelope-store'),
+      import('../cognition/source-control'),
+    ]);
+    inputs.file(kstarEnvelopePath(userId, source.envelopeId));
+    const envelope = await readBotKstarEnvelope(userId, source.envelopeId);
+    if (!envelope || envelope.ownerId !== userId || envelope.phase !== 'closed' || envelope.learningPolicy === 'denied') {
+      throw new Error('bot_envelope_source_unavailable');
+    }
+    let convRef: { kind: 'conversation'; id: string } | undefined;
+    let controlSnapshot: string | undefined;
+    if (envelope.conversationId && safeId(envelope.conversationId)) {
+      convRef = { kind: 'conversation', id: envelope.conversationId };
+      controlSnapshot = controls.cognitionSourceControlSnapshot(userId, convRef);
+      if (!(await controls.isCognitionSourceEnabled(userId, convRef))) {
+        throw new Error('bot_envelope_source_paused');
+      }
+    }
+    const current = () => {
+      envAccount?.();
+      inputs.assertCurrent();
+      if (convRef && controlSnapshot !== undefined
+        && controls.cognitionSourceControlSnapshot(userId, convRef) !== controlSnapshot) {
+        throw new Error('bot_envelope_source_control_changed');
+      }
+    };
+    current();
+    return current;
   }
-  const refs=[];
-  for(const id of source.provenance.episodeIds){const episode=await(await import('../kstar/episode-store')).readKstarEpisode(userId,id);if(!episode)throw new Error('task_scope_source_unverifiable');refs.push(...episode.evidenceRefs);}
-  await assertSecondaryLearningAllowed(userId,{sourceRefs:refs});
-  const current = () => { account?.(); candidateCurrent?.(); };
-  current();
-  return current;
+  throw new Error('legacy_kstar_skill_source_retired');
 }
 function assertSelfBuilt(userId: string, skillId: string): void {
   if (!isSelfBuiltSkillForUser(userId, skillId)) throw new Error('only self-built skills may evolve');
@@ -498,11 +523,22 @@ export async function proposeSkillEvolution(
   if (!safeId(input.skillId)) throw new Error('invalid skill id');
   // E1 按归属判定：cloud/skills 下的自建技能都可演进；导入/复制只是来源标记。
   if (!isSelfBuiltSkillForUser(userId, input.skillId)) throw new Error('custom skill not found (only self-built skills may evolve)');
-  if (!isPatchableFile(input.patch.file)) throw new Error('patch may only touch SKILL.md or references/*.md (scripts/* and evals/evals.json are also allowed)');
+  const rawPatches = input.patches?.length ? input.patches : (input.patch ? [input.patch] : []);
+  if (!rawPatches.length) throw new Error('evolution patch missing');
+  if (rawPatches.length > MAX_PATCH_FILES) throw new Error(`patch may touch at most ${MAX_PATCH_FILES} files`);
+  const declaredFileSet = new Set<string>();
+  for (const item of rawPatches) {
+    if (!isPatchableFile(item.file)) {
+      throw new Error('patch may only touch SKILL.md or references/*.md (scripts/* and evals/evals.json are also allowed)');
+    }
+    if (declaredFileSet.has(item.file)) throw new Error(`duplicate patch target: ${item.file}`);
+    declaredFileSet.add(item.file);
+  }
 
   const payload = patchPayload(input);
+  const patchList = 'patches' in payload && payload.patches ? payload.patches : [payload.patch!];
   const prepared = input.preparedId ? readPrepared(userId, input.skillId, input.preparedId)
-    : await prepareSkillEvolution(userId, input.skillId);
+    : await prepareSkillEvolution(userId, input.skillId, input.source ?? { kind: 'manual' });
   if (prepared.mode === 'create') throw new Error('patch requires an installed baseline');
   const proposalId = proposalIdentity(prepared.id, payload);
   return withProposalOwner<SkillEvolutionResult>(userId, input.skillId, proposalId, async () => {
@@ -518,12 +554,34 @@ export async function proposeSkillEvolution(
     }
     await materializeSkillTree(stagedDir, prepared.baseline.files);
 
-    const target = path.join(stagedDir, payload.patch.file);
-    if (!fs.existsSync(target)) throw new Error(`patch target missing: ${payload.patch.file}`);
-    const before = fs.readFileSync(target, 'utf8');
-    const after = resolvePatch(before, payload.patch);
-    if (changedLineCount(before, after) > MAX_PATCH_LINES) throw new Error('patch exceeds 200 changed lines');
-    fs.writeFileSync(target, after, 'utf8');
+    let totalChangedLines = 0;
+    for (const item of patchList) {
+      const rawPatchText = item.content ?? `${item.find ?? ''}${item.replace ?? ''}`;
+      if (rawPatchText.includes('\0')) {
+        throw new Error(`cannot apply binary patch content to file: ${item.file}`);
+      }
+      const baselineEntry = prepared.baseline.files.find((file) => file.path === item.file);
+      if (baselineEntry?.encoding === 'base64') {
+        throw new Error(`cannot apply text patch to binary file: ${item.file}`);
+      }
+      const target = path.join(stagedDir, item.file);
+      const exists = fs.existsSync(target);
+      if (!exists) {
+        const allowCreate = item.content !== undefined
+          && (item.file === 'evals/evals.json' || item.file.startsWith('scripts/') || item.file.startsWith('references/'));
+        if (!allowCreate) throw new Error(`patch target missing: ${item.file}`);
+      }
+      const rawBefore = exists ? fs.readFileSync(target) : null;
+      if (rawBefore && rawBefore.includes(0)) {
+        throw new Error(`cannot apply text patch to binary file: ${item.file}`);
+      }
+      const before = rawBefore ? rawBefore.toString('utf8') : '';
+      const after = resolvePatch(before, item);
+      totalChangedLines += changedLineCount(before, after);
+      if (totalChangedLines > MAX_PATCH_LINES) throw new Error('patch exceeds 200 changed lines');
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, after, 'utf8');
+    }
 
     const gates: SkillEvolutionProposal['gates'] = [];
     const reasons: string[] = [];
@@ -547,18 +605,17 @@ export async function proposeSkillEvolution(
     gates.push({ gate: 'security_scan', ok: !security.blocked, ...(security.detail ? { detail: security.detail } : {}) });
     if (security.blocked) reasons.push('security scan blocked the staged patch');
 
-    // 门三：封顶复验——补丁必须真的只改了它声明的那个文件。之前这一档
-    // 用的是「前面没报错」，同义反复，等于没有门。
+    // 门三：封顶复验——补丁必须真的只改了它声明的文件集合。
     const stagedTree = await captureSkillTree(stagedDir);
     const initialFiles = new Map(prepared.baseline.files.map(file => [file.path, file.contentHash]));
     const changed = [...new Set([...initialFiles.keys(), ...stagedTree.files.map(file => file.path)])]
       .filter(file => initialFiles.get(file) !== stagedTree.files.find(row => row.path === file)?.contentHash);
-    const ceilingOk = changed.length > 0 && changed.every((file) => file === payload.patch.file);
+    const ceilingOk = changed.length > 0 && changed.every((file) => declaredFileSet.has(file));
     gates.push({ gate: 'staged_ceiling', ok: ceilingOk, detail: ceilingOk
       ? `ceiling=staged; changed=${changed.join(',')}; production_release_allowed=false`
       : changed.length === 0
         ? 'patch produced no change'
-        : `patch touched undeclared files: ${changed.filter(file => file !== payload.patch.file).join(',')}` });
+        : `patch touched undeclared files: ${changed.filter(file => !declaredFileSet.has(file)).join(',')}` });
     if (!ceilingOk) reasons.push('staged ceiling rejected the patch payload');
 
     const stagedOk = reasons.length === 0;
@@ -577,7 +634,8 @@ export async function proposeSkillEvolution(
       baseVersion: prepared.baseVersion,
       rationale: payload.rationale,
       evidenceRefs: payload.evidenceRefs,
-      patch: payload.patch,
+      ...(prepared.source.kind === 'bot_envelope' ? { sourceEnvelopeId: prepared.source.envelopeId } : {}),
+      ...('patches' in payload && payload.patches ? { patches: payload.patches } : { patch: payload.patch }),
       status,
       gates,
       ...(stagedOk ? { stagedDir } : {}),
@@ -585,6 +643,7 @@ export async function proposeSkillEvolution(
       updatedAt: at,
     };
     writeJson(path.join(root, 'proposal.json'), proposal);
+    emitSkillEvolutionWrite(userId, 'write', proposalId);
     log.info('skill evolution proposal evaluated', { userId, skillId: input.skillId, proposalId, status: proposal.status });
     return { proposalId, status, reasons, ...(stagedOk ? { stagedDir } : {}) };
   });
@@ -759,10 +818,12 @@ async function proposeSkillPackage(userId: string, input: SkillCreationInput, mo
       const at = new Date().toISOString();
       const proposal: SkillEvolutionProposal = { schemaVersion: 1, ownerId: userId, id: proposalId, skillId: input.skillId,
         preparedId: prepared.id, ...payload, baseVersion: prepared.baseVersion,
+        ...(prepared.source.kind === 'bot_envelope' ? { sourceEnvelopeId: prepared.source.envelopeId } : {}),
         ...(prepared.baseRevisionId ? { baseRevisionId: prepared.baseRevisionId } : {}),
         baseManifestHash: prepared.baseline?.manifestHash, stagedManifestHash: target.manifestHash,
         gates, status, ...(status === 'staged' ? { stagedDir } : {}), createdAt: at, updatedAt: at };
       writeJson(path.join(proposalRoot, 'proposal.json'), proposal);
+      emitSkillEvolutionWrite(userId, 'write', proposalId);
       return { proposalId, status, reasons, ...(status === 'staged' ? { stagedDir } : {}) };
     }));
   } finally {
@@ -783,6 +844,7 @@ export async function markSkillObservationHealthy(userId: string, skillId: strin
     const proposal = readJson<SkillEvolutionProposal>(file);
     if (!proposal || proposal.schemaVersion !== 1 || proposal.regression !== 'watching') return false;
     writeJson(file, { ...proposal, regression: 'healthy', updatedAt: new Date().toISOString() });
+    emitSkillEvolutionWrite(userId, 'update', proposalId);
     return true;
   });
 }
@@ -874,6 +936,7 @@ export async function confirmSkillEvolution(
     });
     const updated: SkillEvolutionProposal = { ...proposal, status: 'confirmed', updatedAt: new Date().toISOString() };
     writeJson(path.join(evolutionRoot(userId, skillId), proposalId, 'proposal.json'), updated);
+    emitSkillEvolutionWrite(userId, 'update', proposalId);
     return { confirmed: true };
   }));
 }
@@ -904,6 +967,7 @@ export async function rejectSkillEvolution(
       updatedAt: at,
     };
     writeJson(path.join(root, 'proposal.json'), updated);
+    emitSkillEvolutionWrite(userId, 'update', proposalId);
     fs.rmSync(path.join(root, 'staged'), { recursive: true, force: true });
     fs.rmSync(path.join(root, 'confirmed'), { recursive: true, force: true });
     await writeReviewDecision(userId, {
@@ -949,6 +1013,7 @@ export async function confirmSkillEvolutionForKstarAuto(
     });
     writeJson(path.join(evolutionRoot(userId, skillId), proposalId, 'proposal.json'),
       { ...proposal, status: 'confirmed', updatedAt: new Date().toISOString() });
+    emitSkillEvolutionWrite(userId, 'update', proposalId);
     return { confirmed: true };
   });
 }
@@ -959,6 +1024,8 @@ export interface SkillEvolutionPromoteOptions {
   /** 测试/宿主注入；缺省用配置模型跑一次用例检查。 */
   evalModel?: SkillEvalRunModel;
   modelCandidates?: readonly { provider: string; model: string }[];
+  /** When true, evaluate only deterministic `kind: "script"` cases without calling an LLM. */
+  scriptOnly?: boolean;
 }
 
 /** 显式晋升：confirmed 的 staged 补丁经用户再次确认后落 live 正文。
@@ -1001,11 +1068,13 @@ function assertConfirmed(userId: string, skillId: string, proposalId: string, pr
 }
 function committedVersion(records: SkillVersionRecord[], prepared: EvolutionPreparation, proposalId: string, phase: 'promotion' | 'rollback'): SkillVersionRecord | undefined {
   const matches = records.filter(row => row.source.proposalId === proposalId && row.source.evolutionPhase === phase
-    && row.source.evolutionMode === (prepared.source.kind === 'manual' ? 'human' : 'kstar')
+    && row.source.evolutionMode === evolutionModeForSource(prepared.source)
     && row.source.baseRevisionId === prepared.baseRevisionId
     && (prepared.source.kind === 'manual' ? row.source.cardId === undefined
-      : phase === 'rollback' || row.source.cardId === prepared.source.provenance.cardId
-        && digest(row.source.reviewIds) === digest(prepared.source.provenance.reviewIds)));
+      : prepared.source.kind === 'bot_envelope'
+        ? row.source.cardId === undefined && (phase === 'rollback' || row.source.envelopeId === prepared.source.envelopeId)
+        : phase === 'rollback' || row.source.cardId === prepared.source.provenance.cardId
+          && digest(row.source.reviewIds) === digest(prepared.source.provenance.reviewIds)));
   if (matches.length > 1) throw new Error('ambiguous evolution commit');
   const record = matches[0];
   if (record && phase === 'promotion' && prepared.source.kind === 'kstar') {
@@ -1061,11 +1130,32 @@ export function readApprovedSkillVersionSource(userId: string, skillId: string, 
   inputs.file(proposalFile);
   const proposal = readSkillEvolutionProposal(userId, skillId, proposalId);
   if (!proposal?.preparedId) {
-    if (source || record.source.evolutionMode === 'kstar') throw new Error('skill original source approval unavailable');
+    if (source || record.source.evolutionMode === 'kstar' || record.source.evolutionMode === 'bot_envelope') {
+      throw new Error('skill original source approval unavailable');
+    }
     return undefined; // Historical formation receipts predate full-package preparation.
   }
   inputs.file(path.join(root, proposal.preparedId, 'initial.json'));
   const prepared = readProposalPreparation(userId, skillId, proposalId);
+  if (record.source.evolutionMode === 'bot_envelope' || prepared.source.kind === 'bot_envelope') {
+    if (record.source.evolutionMode !== 'bot_envelope'
+      || prepared.source.kind !== 'bot_envelope'
+      || typeof record.source.envelopeId !== 'string'
+      || !safeId(record.source.envelopeId)
+      || record.source.envelopeId !== prepared.source.envelopeId) {
+      throw new Error('skill bot envelope source lineage conflict');
+    }
+    inputs.file(path.join(root, proposalId, 'confirmation.json'));
+    const commit = committedVersion([record], prepared, proposalId, 'promotion');
+    const promotion = readJson<Record<string, unknown>>(path.join(root, proposalId, 'promotion.json'));
+    if (!commit || commit.revisionId !== record.revisionId || !promotion
+      || promotion.ownerId !== userId || promotion.skillId !== skillId || promotion.proposalId !== proposalId
+      || promotion.version !== record.version || promotion.revisionId !== record.revisionId
+      || promotion.manifestHash !== record.manifestHash || !isDeepStrictEqual(promotion.source, record.source)) {
+      throw new Error('skill exact committed bot envelope approval source unavailable');
+    }
+    return undefined;
+  }
   const approved = prepared.source.kind === 'kstar' ? normalizeSkillCandidateSourceSnapshot(prepared.source) : undefined;
   if (!isDeepStrictEqual(source, approved)) throw new Error('skill frozen approved source differs from exact version');
   if (!source) {
@@ -1097,91 +1187,19 @@ async function refreshCurrentOperationBindings(userId: string, skillId: string, 
     try { ownership = skillTreeOwnershipHash(customSkillDir(userId, skillId)); }
     catch { return; } // Unknown live bytes do not grant metadata-write authority.
     if (ownership !== record.treeOwnershipHash) return;
-    const { refreshBindingsForSkill } = await import('../recall/skill-binding-service');
+    const { refreshBindingsForSkill } = await import('../cognition/skill-binding-service');
     await refreshBindingsForSkill(userId, skillId, current.version, current.revisionId, current.manifestHash!);
   });
 }
-/** Close only metadata for an already committed, explicitly approved package.
- * This does not re-grant publication or rewrite frozen source/version bytes.
- * Legacy single-body formation decisions keep their own matching contract. */
-async function finishPackageSourceCandidate(userId: string, prepared: EvolutionPreparation,
-  proposalId: string, record: SkillVersionRecord, publicationAccount?: () => void): Promise<void> {
-  if (!normalizeSkillCandidateSourceSnapshot(record.source)) return;
-  publicationAccount?.();
-  const account = captureSessionAccountGuard(userId);
-  const inputs = createReadInputProof();
-  const versions = await import('../skills/version-store');
-  inputs.file(versions.skillVersionsPath(userId, prepared.skillId));
-  const envelope = await versions.readSkillVersionEnvelope(userId, prepared.skillId);
-  const matches = envelope.records.filter(row => row.revisionId === record.revisionId
-    && row.version === record.version && row.manifestHash === record.manifestHash);
-  if (matches.length !== 1 || !isDeepStrictEqual(normalizeSkillCandidateSourceSnapshot(matches[0].source),
-    normalizeSkillCandidateSourceSnapshot(record.source))) throw new Error('skill candidate actual publication version conflict');
-  const actual = matches[0];
-  const approved = readApprovedSkillVersionSource(userId, prepared.skillId, actual, inputs);
-  if (!approved || actual.source.proposalId !== proposalId || prepared.source.kind !== 'kstar')
-    throw new Error('skill candidate actual approved publication unavailable');
-  // Keep the entry account epoch and exact immutable approval proof through
-  // metadata rename. Candidate bytes legitimately change during closure.
-  const isCurrent = () => {
-    publicationAccount?.(); account(); inputs.assertCurrent();
-    return true;
-  };
-  isCurrent();
-  const owner = await import('../recall/candidate-service');
-  const decisions = await import('../cognition/review-decision');
-  // Version mutation has released its lock. Reuse the original candidate
-  // promotion owner under the existing cognition/proposal metadata owners.
-  await owner.withRecallCandidatePromotionLock(userId, async () => {
-    const candidate = await owner.readRecallCandidate(userId, approved.candidateId);
-    const targetRef = `recall_candidate:${candidate.id}`;
-    const idempotencyKey = `skill-package-publication:${proposalId}:${actual.revisionId}`;
-    const modifiedContent = JSON.stringify({ kind: 'skill_package_publication', candidateId: candidate.id,
-      skillId: prepared.skillId, proposalId, revisionId: actual.revisionId,
-      version: actual.version, manifestHash: actual.manifestHash,
-      candidateSnapshotHash: approved.candidateSnapshotHash });
-    const prior = (await decisions.listReviewDecisions(userId, targetRef))
-      .find(row => row.idempotency_key === idempotencyKey);
-    const matchesDecision = (decision: Awaited<ReturnType<typeof decisions.writeReviewDecision>>) =>
-      decision.target_ref === targetRef && decision.antecedent_ref === candidate.id
-      && decision.decision_type === 'accept' && decision.decision === 'confirm_skill_package_publication'
-      && decision.actor === 'user' && decision.scope === candidate.suggestedScope
-      && decision.modified_content === modifiedContent
-      && (!decision.asset_id || decision.asset_id === prepared.skillId);
-    if (candidate.ownerId !== userId || prior && !matchesDecision(prior))
-      throw new Error('skill candidate publication decision conflict');
-    if (candidate.status === 'confirmed') {
-      // The whole-candidate hash legitimately changed during closure. Retain
-      // the original approved binding/scope, not a freshly captured source.
-      const retained = normalizeSkillCandidateSourceSnapshot({ candidateId: candidate.id,
-        candidateSnapshotHash: approved.candidateSnapshotHash, captureReceiptBindings: candidate.captureReceiptBindings,
-        scopePolicy: candidate.scopePolicy, ...(candidate.spaceId ? { spaceId: candidate.spaceId } : {}) });
-      if (!prior || candidate.promotedAssetId !== prepared.skillId || candidate.reviewDecisionId !== prior.decision_id
-        || !isDeepStrictEqual(retained, approved))
-        throw new Error('skill candidate is confirmed by another publication');
-      const receipt = await owner.readRecallAssetHandoffReceipt(userId, candidate.id, prior.decision_id, { recovery: 'none' });
-      if (!receipt || receipt.assetId !== prepared.skillId || receipt.version !== actual.version
-        || receipt.scope !== candidate.suggestedScope || !isDeepStrictEqual(receipt.sourceRefs, candidate.sourceRefs))
-        throw new Error('skill candidate actual publication handoff unavailable');
-      isCurrent();
-      return;
-    }
-    if (!['pending_review', 'observed', 'weak_observation'].includes(candidate.status)
-      || candidate.promotedAssetId || candidate.reviewDecisionId
-      || humanInstructionDigest(candidate) !== approved.candidateSnapshotHash)
-      throw new Error('skill source candidate changed after package approval; metadata closure held');
-    isCurrent();
-    // The original renderer/dialog confirmation was already verified by
-    // readApprovedSkillVersionSource. This records its actual committed result,
-    // not a new user click, system approval or legacy formation decision.
-    const decision = await decisions.writeReviewDecision(userId, { targetRef,
-      decisionType: 'accept', decision: 'confirm_skill_package_publication', actor: 'user',
-      antecedentRef: candidate.id, scope: candidate.suggestedScope, modifiedContent, idempotencyKey }, { isCurrent });
-    if (!matchesDecision(decision)) throw new Error('skill candidate publication decision conflict');
-    isCurrent();
-    await owner.recordSkillCandidatePublication(userId, candidate, prepared.skillId, actual.version, decision, { isCurrent });
-    isCurrent();
-  });
+/** Legacy candidate closure is retired; no-op after recall/candidate-service removal. */
+async function finishPackageSourceCandidate(
+  _userId: string,
+  _prepared: EvolutionPreparation,
+  _proposalId: string,
+  _record: SkillVersionRecord,
+  _publicationAccount?: () => void,
+): Promise<void> {
+  // No-op: legacy recall candidates are retired under BOT single-rail.
 }
 
 async function finishPromotion(userId: string, prepared: EvolutionPreparation, proposalId: string, record: SkillVersionRecord,
@@ -1214,16 +1232,19 @@ async function finishPromotion(userId: string, prepared: EvolutionPreparation, p
   isCurrent();
   await refreshCurrentOperationBindings(userId, skillId, record);
   isCurrent();
+  const observeRegression = prepared.source.kind === 'kstar' || prepared.source.kind === 'bot_envelope';
   writeJson(path.join(root, 'proposal.json'), { ...proposal, status: 'promoted',
     ...(prepared.source.kind === 'kstar' ? { cardId: prepared.source.provenance.cardId, reviewIds: prepared.source.provenance.reviewIds } : {}),
+    ...(prepared.source.kind === 'bot_envelope' ? { sourceEnvelopeId: prepared.source.envelopeId } : {}),
     promotedVersion: record.version, promotedRevisionId: record.revisionId, promotedManifestHash: record.manifestHash,
     ...(evalResult ? { eval: evalResult } : {}),
-    promotionMode: prepared.source.kind === 'manual' ? 'human' : 'kstar',
-    ...(prepared.source.kind === 'kstar' ? {
+    promotionMode: prepared.source.kind === 'kstar' ? 'kstar' : 'human',
+    ...(observeRegression ? {
       regression: 'watching',
       promotedAt: record.at,
       watchUntil: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString(),
     } : {}), updatedAt: new Date().toISOString() });
+  emitSkillEvolutionWrite(userId, 'update', proposalId);
   await writeReviewDecision(userId, { targetRef: `skill_evolution:${skillId}:${proposalId}`, decisionType: 'accept',
     decision: 'promote_skill_evolution',
     actor: readJson<Record<string, unknown>>(path.join(root, 'confirmation.json'))?.confirmedVia === 'kstar-auto' ? 'system' : 'user',
@@ -1330,11 +1351,22 @@ async function publishEvolution(userId: string, skillId: string, proposalId: str
     const preparedTree = await prepareSkillTreeVersion({ userId, skillId, files: target.files,
       ...(metadataJson === undefined ? {} : { metadataJson }),
       ...(prepared.mode === 'create' ? { extraMetadata: { cognition_owned: true, cognition_source: 'formed' } } : {}) });
+    const touchesScript = Boolean(
+      proposal.patch?.file?.startsWith('scripts/')
+      || proposal.patches?.some((item) => item.file.startsWith('scripts/'))
+      || proposal.files?.some((item) => item.path.startsWith('scripts/')),
+    );
+    const scriptOnly = options.scriptOnly ?? (touchesScript && !options.evalModel);
     let evalResult: Awaited<ReturnType<typeof runSkillEvals>>;
     try {
-      evalResult = await runSkillEvals({ userId, skillId, dir: confirmedDir,
+      evalResult = await runSkillEvals({
+        userId,
+        skillId,
+        dir: confirmedDir,
+        ...(scriptOnly ? { scriptOnly: true } : {}),
         ...(options.evalModel ? { runModel: options.evalModel } : {}),
-        ...(options.modelCandidates?.length ? { modelCandidates: options.modelCandidates } : {}) });
+        ...(options.modelCandidates?.length ? { modelCandidates: options.modelCandidates } : {}),
+      });
     // Reacquire in the established order: transition -> grant/sources ->
     // proposal -> skill mutation -> version store. Never invert via a held proposal.
     return await withEvolutionSource(userId, prepared.source, () => withProposalOwner(userId, skillId, proposalId, async () => {
@@ -1346,16 +1378,21 @@ async function publishEvolution(userId: string, skillId: string, proposalId: str
       if (concurrentCommit) return finishPromotion(userId, prepared, proposalId, concurrentCommit, publicationAccount);
       await guard();
       writeJson(path.join(evolutionRoot(userId, skillId), proposalId, 'eval.json'), evalResult);
-      // KSTAR still requires passed evals; human publication retains its explicit escape hatch.
-      if (prepared.source.kind === 'kstar' && evalResult.status !== 'passed') {
+      // KSTAR and any executable script patch require passed evals; failed BOT evals always block.
+      const requiresPassedEval = prepared.source.kind === 'kstar' || touchesScript;
+      const failedBotEval = prepared.source.kind === 'bot_envelope' && evalResult.status === 'failed';
+      if ((requiresPassedEval && evalResult.status !== 'passed') || failedBotEval) {
         writeJson(path.join(evolutionRoot(userId, skillId), proposalId, 'proposal.json'), { ...proposal, eval: evalResult, updatedAt: new Date().toISOString() });
         return { promoted: false, reason: `eval_not_passed:${evalResult.status}` };
       }
       const source: SkillVersionSource = { ...(prepared.source.kind === 'kstar' ? normalizeSkillCandidateSourceSnapshot(prepared.source) : {}),
         kind: 'skill_evolution', proposalId, baseRevisionId: prepared.baseRevisionId, acknowledgedAt,
-        evolutionMode: prepared.source.kind === 'manual' ? 'human' : 'kstar', evolutionPhase: 'promotion',
-        draftHash: target.manifestHash, runId: 'ack-' + digest({ userId, skillId, proposalId, confirmationHash, acknowledgedAt }), ...(prepared.source.kind === 'kstar'
-          ? { cardId: prepared.source.provenance.cardId, reviewIds: prepared.source.provenance.reviewIds } : {}) };
+        evolutionMode: evolutionModeForSource(prepared.source), evolutionPhase: 'promotion',
+        draftHash: target.manifestHash, runId: 'ack-' + digest({ userId, skillId, proposalId, confirmationHash, acknowledgedAt }),
+        ...(prepared.source.kind === 'kstar'
+          ? { cardId: prepared.source.provenance.cardId, reviewIds: prepared.source.provenance.reviewIds } : {}),
+        ...(prepared.source.kind === 'bot_envelope'
+          ? { envelopeId: prepared.source.envelopeId } : {}) };
       const result = await applySkillTreeVersion({ userId, skillId, files: target.files, operation: prepared.mode === 'create' ? 'install' : 'evolution', source,
         ...(prepared.mode === 'create' ? { requireAbsent: true, expectedCurrentRevisionId: prepared.expectedCurrentRevisionId }
           : { expectedManifestHash: prepared.baseline.manifestHash, expectedCurrentRevisionId: prepared.baseRevisionId,
@@ -1405,6 +1442,7 @@ async function finishRollback(userId: string, prepared: EvolutionPreparation, pr
     manifestHash: record.manifestHash, reason: reason.slice(0, 2_000), rolledBackAt: record.at });
   await refreshCurrentOperationBindings(userId, skillId, record);
   writeJson(path.join(root, 'proposal.json'), { ...proposal, status: 'rolled_back', regression: 'rolled_back', updatedAt: new Date().toISOString() });
+  emitSkillEvolutionWrite(userId, 'update', proposalId);
   await writeReviewDecision(userId, { targetRef: `skill_evolution:${skillId}:${proposalId}`, decisionType: 'reject',
     decision: 'rollback_skill_evolution', actor: 'system', reason: reason.slice(0, 2_000),
     idempotencyKey: `skill-evolution-rollback:${proposalId}:${record.revisionId}` }).catch(() => log.warn('skill evolution rollback audit degraded', { skillId, proposalId }));
@@ -1429,6 +1467,7 @@ async function finishCreationRollback(userId: string, skillId: string, proposalI
   writeJson(path.join(root, 'rollback.json'), { schemaVersion: 1, ownerId: userId, skillId, proposalId,
     restoredFromVersion: promoted.revisionId, version: promoted.version, reason: reason.slice(0, 2_000), rolledBackAt: new Date().toISOString() });
   writeJson(path.join(root, 'proposal.json'), { ...proposal, status: 'rolled_back', regression: 'rolled_back', updatedAt: new Date().toISOString() });
+  emitSkillEvolutionWrite(userId, 'update', proposalId);
   await writeReviewDecision(userId, { targetRef: `skill_evolution:${skillId}:${proposalId}`, decisionType: 'reject',
     decision: 'rollback_skill_creation', actor: 'system', reason: reason.slice(0, 2_000),
     idempotencyKey: `skill-creation-rollback:${proposalId}:${promoted.revisionId}` }).catch(() => log.warn('skill creation rollback audit degraded', { skillId, proposalId }));
@@ -1522,7 +1561,8 @@ export async function rollbackSkillEvolutionForKstar(userId: string, skillId: st
         await frozen.guard();
         const result = await applySkillTreeVersion({ userId, skillId, files: prepared.baseline.files, operation: 'rollback',
           source: { kind: 'rollback', proposalId, baseRevisionId: prepared.baseRevisionId, restoredFromVersion: frozen.promoted.revisionId,
-            evolutionMode: prepared.source.kind === 'manual' ? 'human' : 'kstar', evolutionPhase: 'rollback', draftHash: prepared.baseline.manifestHash },
+            evolutionMode: evolutionModeForSource(prepared.source), evolutionPhase: 'rollback', draftHash: prepared.baseline.manifestHash,
+            ...(prepared.source.kind === 'bot_envelope' ? { envelopeId: prepared.source.envelopeId } : {}) },
           expectedManifestHash: frozen.promoted.manifestHash, expectedCurrentRevisionId: frozen.promoted.revisionId,
           expectedTreeOwnershipHash: frozen.promoted.treeOwnershipHash, preserveCommittedVersion: true,
           beforeMutation: frozen.guard, prepared: preparedTree });

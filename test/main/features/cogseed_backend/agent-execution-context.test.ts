@@ -62,6 +62,8 @@ describe('CogSeed formal Agent execution context', () => {
       }),
     ]);
     expect(JSON.stringify(context)).toContain('skill-alpha');
+    // Every personal assistant receives this block, including non-reporting agents.
+    expect(context[0].content).not.toMatch(/daily report|timesheet|itemized hours/i);
   });
 
   it('injects a workspace-local ws- skill from the current workspace', async () => {

@@ -32,7 +32,7 @@ const RETIRED_CHANNELS = [
 
 const ipcSource = readFileSync(resolve(__dirname, '../../../../src/main/ipc/index.ts'), 'utf8');
 const fixtureSource = readFileSync(
-  resolve(__dirname, '../recall/fixtures/ipc-channel-baseline-014.txt'),
+  resolve(__dirname, '../../../static/fixtures/ipc-channel-baseline-014.txt'),
   'utf8',
 );
 

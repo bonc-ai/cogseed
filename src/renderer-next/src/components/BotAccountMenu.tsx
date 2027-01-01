@@ -13,7 +13,7 @@ const destinations = [
   { action: 'run-center', icon: 'activity', key: 'rendererNext.runCenter.title', fallback: '运行中心' },
   { action: 'settings', icon: 'settings', key: 'settings.title', fallback: '设置' },
 ] as const;
-type BotAccountDestination = typeof destinations[number]['action'];
+type BotAccountDestination = typeof destinations[number]['action'] | 'configuration';
 
 const triggerId = 'bot-account-menu-trigger';
 const panelId = 'bot-account-menu-panel';
@@ -110,12 +110,14 @@ export function BotAccountMenu({ t, view, onSelect, accountName }: {
       onBlur={event => {
         if (event.relatedTarget instanceof Node && !event.currentTarget.contains(event.relatedTarget)) setOpen(false);
       }}>
-      <div><button type="button" className="hub-chip" id={triggerId} aria-label={label}
+      <div className="bot-account-actions"><button type="button" className="hub-chip" id={triggerId} aria-label={label}
         aria-haspopup="menu" aria-expanded={open} aria-controls={panelId}>
-        <span className="hub-chip-avatar" aria-hidden="true"><Glyph name="user" className="hub-chip-avatar-icon" /></span>
-        <span className="hub-chip-meta"><span className="hub-chip-name">{name}</span></span>
+        <span className="hub-chip-avatar" aria-hidden="true"><Glyph name="user" /></span>
+        <span className="hub-chip-meta">{name}</span>
         <span className="hub-chip-chev"><Glyph name="chevron-down" /></span>
-      </button></div>
+      </button>
+
+      </div>
       <div id={panelId} className="bot-account-panel" role="menu" aria-labelledby={triggerId} ref={panel} hidden={!open}>
         {destinations.map(({ action, icon, key, fallback }) => <button key={action} type="button"
           className={'hub-chip-menu-item' + (view === action ? ' is-active' : '')}

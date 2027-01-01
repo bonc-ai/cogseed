@@ -11,6 +11,14 @@ import type { GroupMessage } from './visibility';
 export const sameFormValues = (a: unknown, b: unknown): boolean =>
   canonicalCogSeedRequestJson(a) === canonicalCogSeedRequestJson(b);
 
+export function confirmedFormAttachments(form: NonNullable<GroupMessage['form']>): string[] {
+  return Array.from(new Set(form.fields.filter(field => field.type === 'file').flatMap(field => {
+    const value = form.values?.[field.id];
+    return Array.isArray(value) ? value.filter(item => typeof item === 'string' && item)
+      : typeof value === 'string' && value ? [value] : [];
+  })));
+}
+
 export async function readOriginalForm(userId: string, cid: string, msgId: string): Promise<GroupMessage | undefined> {
   return (await readJsonl<GroupMessage>(conversationMessageFile(userId, cid), 100_000))
     .find(row => row.id === msgId && !row.deleted_at && !row.dispatch && row.from === row.form?.agent_id);
@@ -22,7 +30,7 @@ export async function isOriginalFormWaiting(userId: string, cid: string, source:
   const state = await readState(userId, cid);
   if (state.status === 'aborted') return false;
   const rootRun = await readRun(userId, cid, source.run_id);
-  if (rootRun?.input_snapshot.personal_bot_root && source.from === rootRun.input_snapshot.personal_bot_owner_id) return isOriginalRootFormWaiting(userId, cid, source, rootRun);
+  if (rootRun?.input_snapshot.direct_delivery || rootRun?.input_snapshot.personal_bot_root && source.from === rootRun.input_snapshot.personal_bot_owner_id) return isOriginalRootFormWaiting(userId, cid, source, rootRun);
   const ledger = state.orchestration_ledger;
   if (ledger?.status !== 'waiting_for_form'
     || ledger.owner_agent_id !== source.form.agent_id || ledger.form_id !== source.form.form_id) return false;
@@ -61,8 +69,9 @@ export async function projectFormContinuation<T>(userId: string, cid: string, me
     if (!source?.form?.submitted || source.run_id !== row.run_id || source.form.form_id !== form.form_id
       || source.form.submit_request_id !== form.submit_request_id || source.form.submission_text !== form.submission_text
       || !sameFormValues(source.form.values, form.values) || !await isOriginalFormWaiting(userId, cid, source)) return clean as T;
-    if (!source.native_form_owner && !(await readRun(userId, cid, source.run_id!))?.input_snapshot.personal_bot_owner_id) return clean as T;
-    const { _readSubmitClaimStrict } = await import('./index');
+    const snapshot = (await readRun(userId, cid, source.run_id!))?.input_snapshot;
+    if (!source.native_form_owner && !snapshot?.personal_bot_owner_id && !snapshot?.direct_delivery) return clean as T;
+    const { _readSubmitClaimStrict } = await import('./submit-claims');
     const claim = await _readSubmitClaimStrict(userId, cid, form.submit_request_id);
     if (claim && (claim.state !== 'preparing' || claim.run_id !== source.run_id)) return clean as T;
     return { ...clean, form: { ...form, continuation_pending: true } } as T;
@@ -116,7 +125,7 @@ export async function captureNativeFormProof(uid: string, owner: ExecutionOwner,
   const paths=collaborationPaths(uid,owner.cid), wfFile=paths.runFile(owner.workflowRunId);
   const {cogseedTaskFile}=await import('../cogseed_backend/paths');
   const taskFile=cogseedTaskFile(uid,owner.observedTaskId), rootFile=cogseedTaskFile(uid,owner.rootTaskId), parentFile=cogseedTaskFile(uid,owner.parentInvocation.observedTaskId);
-  const { _readSubmitClaimStrict }=await import('./index');
+  const { _readSubmitClaimStrict }=await import('./submit-claims');
   const claim=form.admission?await _readSubmitClaimStrict(uid,owner.cid,form.admission.requestId):null;
   if(form.admission){
     // Claim file has a stable identity but its owning state may advance from
@@ -287,8 +296,11 @@ export async function settleNativeFormAnswer(uid:string,owner:ExecutionOwner,for
 /** Root-owned forms do not fabricate a delegated execution or a Commander
  * ledger. Their exact observed root turn and durable source own the wait. */
 export async function isOriginalRootFormWaiting(uid: string, cid: string, source: GroupMessage, run: RunRecord): Promise<boolean> {
-  const owner = run.input_snapshot.personal_bot_owner_id;
-  if (!run.input_snapshot.personal_bot_root || !owner || source.from !== owner || !source.form
+  const primary = run.input_snapshot.personal_bot_owner_id;
+  const direct = run.input_snapshot.direct_delivery;
+  const owner = direct ? source.from : primary;
+  if (direct && !run.input_snapshot.mention_agent_ids.includes(source.from)) return false;
+  if ((!run.input_snapshot.personal_bot_root && !direct) || !owner || source.from !== owner || !source.form
     || source.form.agent_id !== owner || source.run_id !== run.run_id || !source.turn_id || !source.turn_end
     || !['running', 'blocked'].includes(run.status) || (await readState(uid, cid)).status === 'aborted') return false;
   const stored = await readOriginalForm(uid, cid, source.id);
@@ -304,7 +316,7 @@ export async function isOriginalRootFormWaiting(uid: string, cid: string, source
     // Only the original host-confirmed submit claim may explain a dispatch
     // advancing beyond this form's turn during append/queue recovery.
     if (!source.form.submitted || !source.form.submit_request_id || !source.form.submission_text) return false;
-    const claim = await (await import('./index'))._readSubmitClaimStrict(uid, cid, source.form.submit_request_id);
+    const claim = await (await import('./submit-claims'))._readSubmitClaimStrict(uid, cid, source.form.submit_request_id);
     const nextTurn = claim?.dispatch_turn_ids[owner];
     if (!claim || claim.run_id !== run.run_id || !nextTurn) return false;
     const lastDispatched = actor.dispatched.at(-1);
@@ -324,7 +336,11 @@ export async function isOriginalRootFormWaiting(uid: string, cid: string, source
     || task.groupChatMessageId !== source.id
     || !['waiting_user', ...(pending && !pendingBeforeDispatch ? ['running'] : [])].includes(task.status)
     || !root || root.parentTaskId || root.ownerId !== uid || root.conversationId !== cid || root.groupChatRunId !== run.run_id
-    || root.agentId !== owner || root.archivedAt || ['cancelled', 'completed'].includes(root.status)) return false;
-  try { await (await import('../personal_bot_collaboration')).assertPersonalBotCollaborationAccess(uid, cid, run, [owner]); return true; }
+    || primary && root.agentId !== primary || root.archivedAt || ['cancelled', 'completed'].includes(root.status)) return false;
+  try {
+    if (direct) await (await import('./message-routing')).assertDirectRecipients(uid, cid, run, [owner]);
+    else await (await import('../personal_bot_collaboration')).assertPersonalBotCollaborationAccess(uid, cid, run, [owner]);
+    return true;
+  }
   catch { return false; }
 }

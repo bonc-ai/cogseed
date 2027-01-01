@@ -731,6 +731,41 @@ export function detectRoleTemplateMigration(
   }
 
   // ── 第三趟：按 catalog 结算缺什么、改了什么、搬到哪 ─────────────────────
+  collectTemplateChanges({ template, matchedSections, base, placements, unknownBySection });
+
+  // 分节层的同类嫌疑：文件里有认不出的节，catalog 又有节缺失。字段层放行、
+  // 分节层拦住的理由见 possible_undeclared_rename 的注释。
+  if (base.unknownInFile.sections.length && base.additions.sections.length) {
+    base.conflicts.push({
+      kind: 'possible_undeclared_rename',
+      detail: `unknown sections [${base.unknownInFile.sections.join(', ')}] alongside missing sections [${base.additions.sections.map((s) => s.title).join(', ')}]`,
+    });
+  }
+
+  base.needsMigration = Boolean(
+    base.additions.sections.length
+      || base.additions.fields.length
+      || base.renamedSections.length
+      || base.renamedFields.length
+      || base.movedFields.length
+      || base.unsupportedChanges.length
+      || base.conflicts.length
+      || compareTemplateVersion(installed.version, template.version) !== 0
+      // 台账缓存与文件权威分叉也算「有事要做」——否则「文件已写、台账未更新」
+      // 的崩溃窗口永远自愈不了：结构和版本都已到位，只有缓存落后。
+      || Boolean(ledgerVersion && ledgerVersion !== installed.version),
+  );
+
+  return base;
+}
+
+function collectTemplateChanges({ template, matchedSections, base, placements, unknownBySection }: {
+  template: RoleTemplate;
+  matchedSections: Map<string, InstalledSectionShape>;
+  base: RoleTemplateMigrationDetection;
+  placements: Map<string, { fromSectionId: string; fromSectionTitle: string; fromName: string; valueCount: number; }>;
+  unknownBySection: Map<string, { name: string; valueCount: number; }[]>;
+}) {
   for (let i = 0; i < template.preset_groups.length; i++) {
     const catSec = template.preset_groups[i];
     const fileSec = matchedSections.get(catSec.id);
@@ -809,31 +844,6 @@ export function detectRoleTemplateMigration(
     }
     base.additions.fields.push(...missing);
   }
-
-  // 分节层的同类嫌疑：文件里有认不出的节，catalog 又有节缺失。字段层放行、
-  // 分节层拦住的理由见 possible_undeclared_rename 的注释。
-  if (base.unknownInFile.sections.length && base.additions.sections.length) {
-    base.conflicts.push({
-      kind: 'possible_undeclared_rename',
-      detail: `unknown sections [${base.unknownInFile.sections.join(', ')}] alongside missing sections [${base.additions.sections.map((s) => s.title).join(', ')}]`,
-    });
-  }
-
-  base.needsMigration = Boolean(
-    base.additions.sections.length
-      || base.additions.fields.length
-      || base.renamedSections.length
-      || base.renamedFields.length
-      || base.movedFields.length
-      || base.unsupportedChanges.length
-      || base.conflicts.length
-      || compareTemplateVersion(installed.version, template.version) !== 0
-      // 台账缓存与文件权威分叉也算「有事要做」——否则「文件已写、台账未更新」
-      // 的崩溃窗口永远自愈不了：结构和版本都已到位，只有缓存落后。
-      || Boolean(ledgerVersion && ledgerVersion !== installed.version),
-  );
-
-  return base;
 }
 
 // ── Migration Plan ─────────────────────────────────────────────────────────

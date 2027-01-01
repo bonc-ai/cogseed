@@ -71,4 +71,42 @@ describe('cognition scan proposal inbox projection', () => {
     expect(serialized).not.toContain('secret-source-skill');
     expect(serialized).not.toContain('secret-keeper-skill');
   });
+
+  it('preserves multiline createRecord.body for skill-creation proposals via codeText', () => {
+    const body = '## Steps\n\n  1. Collect inputs\n  2. Run checks\n';
+    const view = projectCognitionScanProposal({
+      ...base,
+      action: 'create',
+      target: null,
+      patch: undefined,
+      createRecord: {
+        kind: 'skill',
+        skillId: 'release-checklist',
+        name: 'Release Checklist',
+        description: 'Run pre-release checks',
+        body,
+      },
+    });
+    expect(view.createRecord).toEqual({
+      kind: 'skill',
+      name: 'Release Checklist',
+      description: 'Run pre-release checks',
+      body,
+      requirement: '',
+      value: '',
+    });
+
+    const withoutBody = projectCognitionScanProposal({
+      ...base,
+      action: 'create',
+      target: null,
+      patch: undefined,
+      createRecord: {
+        kind: 'skill',
+        name: 'No Body Skill',
+        description: 'Desc only',
+      },
+    });
+    expect(withoutBody.createRecord?.body).toBeUndefined();
+  });
 });

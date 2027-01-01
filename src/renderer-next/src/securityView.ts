@@ -54,16 +54,21 @@ export function receiptNeedsAttention(receipt: SecurityReceiptView): boolean {
   return key === 'blocked' || key === 'blocked_overridden' || key === 'risk' || key === 'paused';
 }
 
-export function receiptCounts(receipts: readonly SecurityReceiptView[]) {
-  const counts = { blocked: 0, waived: 0, risk: 0, declaration: 0, pass: 0 };
-  for (const receipt of receipts) {
-    const key = receiptVerdictKey(receipt);
-    if (key === 'blocked' || key === 'paused') counts.blocked += 1;
-    else if (key === 'blocked_overridden') counts.waived += 1;
-    else if (key === 'risk') counts.risk += 1;
-    else if (key === 'declaration') counts.declaration += 1;
-    else if (key === 'pass') counts.pass += 1;
-  }
+/** Keep the security summary and its filters on the same main-resolved verdict. */
+export function receiptBucket(receipt: SecurityReceiptView) {
+  const key = receiptVerdictKey(receipt);
+  if (key === 'paused') return 'blocked';
+  if (key === 'blocked_overridden') return 'waived';
+  return key;
+}
+
+export function receiptCounts(receipts: readonly SecurityReceiptView[], withoutReceipt = 0) {
+  // The trust list can include external skills absent from the local catalog.
+  const counts = {
+    all: receipts.length + withoutReceipt, blocked: 0, waived: 0, risk: 0,
+    declaration: 0, pass: 0, unchecked: withoutReceipt,
+  };
+  for (const receipt of receipts) counts[receiptBucket(receipt)] += 1;
   return counts;
 }
 

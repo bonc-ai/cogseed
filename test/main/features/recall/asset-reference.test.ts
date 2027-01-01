@@ -4,7 +4,7 @@ import {
   abilityAssetReferenceMatches,
   abilityAssetReferencesCover,
   parseAbilityAssetReference,
-} from '../../../../src/main/features/recall/asset-reference';
+} from '../../../../src/main/features/cognition/asset-reference';
 
 describe('Recall ability asset references', () => {
   it('parses the supported persisted receipt forms', () => {

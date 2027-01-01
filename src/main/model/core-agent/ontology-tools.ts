@@ -1,18 +1,27 @@
 /** 按任务时间、对象和显式模块引用读取本体（ONTOLOGY.md 单一真源）；查询不会保存任务临时安排。 */
-import type { AgentTool } from '#core-agent';
+import type { AgentTool, ToolContext } from '#core-agent';
 import type { CognitionEditHost } from '../../features/cognition/edit-service';
 import { isCalendarDate, OntologyError, type OntologyTaskScopeContext } from '../../features/cognition/ontology-primitives';
 import { localCalendarDay } from '../../features/cognition/ontology-shared/calendar-day';
 import { recordOntologyQueryEmptyResult, recordOntologyQueryReadReceipt, type OntologyQueryReadRef } from '../../features/cognition/ontology-shared/query-receipt';
 import {
   ONTOLOGY_TASK_USAGE_RECEIPT_POLICY,
-  runOntologyTaskQuery,
+  ONTOLOGY_TASK_USE_BOUNDARY,
 } from '../../features/cognition/ontology-md/task-query';
 import { createLogger } from '../../logger';
 import { t } from '../../i18n';
 import { MANAGEMENT_PAGE_TOKENS, managementContentChunk, managementReadVersion } from '../../features/cognition/management-read';
-import { readOntologyMdRecord, queryOntologyMdInventory } from '../../features/cognition/ontology-md/query';
-import { ontologyMdReadRef, ontologyMdTaskContext, ontologyMdTopicRefs, readOntologyMdTaskTopic } from '../../features/cognition/ontology-md/task-read';
+import {
+  readOntologyMdRecord,
+  queryOntologyMdInventory,
+  runOntologyMdTaskQueryHybrid,
+} from '../../features/cognition/ontology-md/query';
+import {
+  ontologyMdReadRef,
+  ontologyMdTaskContext,
+  ontologyMdTopicRefs,
+  readOntologyMdTaskTopicHybrid,
+} from '../../features/cognition/ontology-md/task-read';
 import { recordOntologyMdReadReceipt } from '../../features/cognition/harness/cognition-harness';
 import { esticogseedToolResultTokens } from '../../util/tool-result-cap';
 import { logErrorRef, maskId } from '../../util/log-redact';
@@ -54,15 +63,6 @@ async function resolveReceiptRunId(options: OntologyToolsOptions): Promise<strin
   if (typeof options.receiptRunId === 'string') return options.receiptRunId;
   if (typeof options.receiptRunId === 'function') {
     try { return await options.receiptRunId() || options.turnId; } catch { return options.turnId; }
-  }
-  if (options.cid) {
-    try {
-      const { readKstarTaskLifecycle } = await import('../../features/kstar/lifecycle-adapter');
-      const lifecycle = await readKstarTaskLifecycle(options.userId, options.cid);
-      if (lifecycle.task?.id) return lifecycle.task.id;
-    } catch {
-      // 无任务或任务不可读时按回合记账。
-    }
   }
   return options.turnId;
 }
@@ -130,7 +130,7 @@ export function createOntologyTools(options: OntologyToolsOptions): AgentTool[] 
       required: [],
       additionalProperties: false,
     },
-    async execute(input: ToolInput) {
+    async execute(input: ToolInput, toolContext?: ToolContext) {
       try {
         const context = options.resolveContext ? await options.resolveContext() : options.context || {};
         const mdContext = ontologyMdTaskContext(context);
@@ -202,7 +202,14 @@ export function createOntologyTools(options: OntologyToolsOptions): AgentTool[] 
           throw new OntologyError('invalid_time', 'query date must be a calendar day');
         }
         if (!input.at && input.entityId === undefined) {
-          const result = readOntologyMdTaskTopic(options.userId, query, requestedModule, context);
+          const result = await readOntologyMdTaskTopicHybrid(
+            options.userId,
+            query,
+            requestedModule,
+            context,
+            undefined,
+            { ...(toolContext?.signal ? { signal: toolContext.signal } : {}) },
+          );
           let queryAttemptId: string | undefined;
           if (result.emptyResult && input.contentCursor === undefined) {
             try {
@@ -219,7 +226,7 @@ export function createOntologyTools(options: OntologyToolsOptions): AgentTool[] 
             ontologyMdTopicRefs(result));
         }
         const at = typeof input.at === 'string' && input.at ? input.at : localCalendarDay();
-        const result = await runOntologyTaskQuery({
+        const result = await runOntologyMdTaskQueryHybrid({
           userId: options.userId,
           context: { ...context, ...mdContext, workspaceId: mdContext.workspaceId },
           query,
@@ -228,6 +235,9 @@ export function createOntologyTools(options: OntologyToolsOptions): AgentTool[] 
           ...(typeof input.purpose === 'string' && input.purpose ? { purpose: input.purpose } : {}),
           ...(typeof input.taskKind === 'string' && input.taskKind ? { taskKind: input.taskKind } : {}),
           ...(typeof input.entityId === 'string' && input.entityId ? { entityId: input.entityId } : {}),
+        }, {
+          useBoundary: ONTOLOGY_TASK_USE_BOUNDARY,
+          ...(toolContext?.signal ? { signal: toolContext.signal } : {}),
         });
         const excludedCount = result.scopeExcluded.ownerOnly.modules + result.scopeExcluded.ownerOnly.records
           + result.scopeExcluded.otherScope.modules + result.scopeExcluded.otherScope.records;

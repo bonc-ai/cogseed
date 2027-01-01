@@ -6,10 +6,10 @@ const mocks = vi.hoisted(() => ({ entries: vi.fn(), buildRunner: vi.fn(), run: v
 vi.mock('../../../../src/main/features/auth', () => ({ listEntriesForUser: mocks.entries }));
 vi.mock('../../../../src/main/model/core-agent/runner', () => ({ buildRunner: mocks.buildRunner }));
 vi.mock('../../../../src/main/features/config', () => ({ getThinkingLevel: () => 'auto' }));
-import { readRecallCaptureModelSelection, resolveRecallCaptureModelCandidates } from '../../../../src/main/features/recall/capture-model-selection';
-import { readRecallCaptureSettings, updateRecallCaptureSettings } from '../../../../src/main/features/recall/capture-settings';
-import { writeRecallJsonRecord } from '../../../../src/main/features/recall/store';
-import { runRecallCaptureModel } from '../../../../src/main/features/recall/capture-model-routing';
+import { readRecallCaptureModelSelection, resolveRecallCaptureModelCandidates } from '../../../../src/main/features/cognition/capture-model-selection';
+import { readRecallCaptureSettings, updateRecallCaptureSettings } from '../../../../src/main/features/cognition/capture-settings';
+import { writeRecallJsonRecord } from '../../../../src/main/features/cognition/store';
+import { runRecallCaptureModel } from '../../../../src/main/features/cognition/capture-model-routing';
 const first = { provider: 'one', model: 'first' };
 const second = { provider: 'two', model: 'second' };
 let root: string;

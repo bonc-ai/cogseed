@@ -91,6 +91,64 @@ describe('contexts.attachToDraft', () => {
   });
 });
 
+describe('library folder attachments', () => {
+  async function assistantFor() {
+    const agents = await import('../../../src/main/features/agents');
+    const assistant = await agents.createPersonalAssistantForUser(TEST_UID, { name: 'Folder attachment test' });
+    if (!assistant) throw new Error('assistant precondition failed');
+    return assistant;
+  }
+  async function draftFor(assistantId: string, spaceId: string | null) {
+    const chatAttachments = await import('../../../src/main/features/chat_attachments');
+    const draft = await chatAttachments.createPersonalDraft(TEST_UID, { assistantId, spaceId });
+    return { draft: { ...draft, assistantId, spaceId }, chatAttachments };
+  }
+
+  it('imports a personal Library folder as one folder snapshot without exposing its child files', async () => {
+    const contexts = await import('../../../src/main/features/contexts');
+    contexts.writeContextFile('folder-a/inside.md', '# Inside');
+    contexts.writeContextFile('folder-a/nested/second.md', '# Nested');
+    const assistant = await assistantFor();
+    const { draft, chatAttachments } = await draftFor(assistant.agent_id, null);
+    const { _libraryDraftHandlersForTest } = await import('../../../src/main/ipc/index');
+
+    const result = await _libraryDraftHandlersForTest['contexts.attachToDraft']({
+      relPath: 'folder-a', cid: draft.draftCid, personalDraft: draft, folder: true,
+    }, { userId: TEST_UID });
+
+    expect(result.info).toMatchObject({ kind: 'folder', displayName: 'folder-a', fileCount: 2 });
+    const items = chatAttachments.listPendingAttachments(TEST_UID, draft.draftCid);
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({ kind: 'folder', displayName: 'folder-a', fileCount: 2 });
+    expect(items.map(item => item.name)).not.toContain('inside.md');
+  });
+
+  it('imports a workspace Library folder as one snapshot in the Bot space', async () => {
+    const spaces = await import('../../../src/main/features/spaces');
+    const { spaceFilesDir } = await import('../../../src/main/paths');
+    const assistant = await assistantFor();
+    const created = await spaces.createSpace(TEST_UID, { name: 'Folder Library Space', extra_agents: [assistant.agent_id] });
+    if (!created.ok) throw new Error('space precondition failed');
+    const spaceId = created.space.space_id;
+    const folder = path.join(spaceFilesDir(TEST_UID, spaceId), 'folder-b');
+    fs.mkdirSync(path.join(folder, 'nested'), { recursive: true });
+    fs.writeFileSync(path.join(folder, 'one.md'), '# One');
+    fs.writeFileSync(path.join(folder, 'nested', 'two.md'), '# Two');
+    const { draft, chatAttachments } = await draftFor(assistant.agent_id, spaceId);
+    const { _libraryDraftHandlersForTest } = await import('../../../src/main/ipc/index');
+
+    const result = await _libraryDraftHandlersForTest['spaces.files.attachToDraft']({
+      spaceId, name: 'folder-b', cid: draft.draftCid, personalDraft: draft, folder: true,
+    }, { userId: TEST_UID });
+
+    expect(result.info).toMatchObject({ kind: 'folder', displayName: 'folder-b', fileCount: 2 });
+    const items = chatAttachments.listPendingAttachments(TEST_UID, draft.draftCid);
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({ kind: 'folder', displayName: 'folder-b', fileCount: 2 });
+    expect(items.map(item => item.name)).not.toContain('one.md');
+  });
+});
+
 describe('spaces.files.attachToDraft', () => {
   it('imports a project Library file into that project draft pool', async () => {
     const spaces = await import('../../../src/main/features/spaces');
@@ -120,5 +178,43 @@ describe('spaces.files.attachToDraft', () => {
       cid: 'projchat-not-a-real-project',
     });
     expect(res.ok).toBe(false);
+  });
+
+  it('rejects a file from a different project when the bot does not request a copy', async () => {
+    const { _libraryDraftHandlersForTest } = await import('../../../src/main/ipc/index');
+    const draft = {
+      draftCid: 'pdraft.target', bindingToken: 'binding', assistantId: 'assistant', spaceId: 'sp_target',
+    };
+
+    await expect(_libraryDraftHandlersForTest['spaces.files.attachToDraft']({
+      spaceId: 'sp_source', name: 'brief.md', cid: draft.draftCid, personalDraft: draft,
+    }, { userId: TEST_UID })).rejects.toThrow('invalid cid');
+  });
+
+  it('copies an explicitly selected file into the bot draft without changing its project', async () => {
+    const { _libraryDraftHandlersForTest } = await import('../../../src/main/ipc/index');
+    const spaceFiles = await import('../../../src/main/features/project_files');
+    const chatAttachments = await import('../../../src/main/features/chat_attachments');
+    const source = path.join(tmpDir, 'source-brief.md');
+    fs.writeFileSync(source, '# Source brief', 'utf8');
+    const draft = {
+      draftCid: 'pdraft.target', bindingToken: 'binding', assistantId: 'assistant', spaceId: 'sp_target',
+    };
+    const resolve = vi.spyOn(spaceFiles, 'resolveSpaceFileAbsPath')
+      .mockResolvedValue({ ok: true, absPath: source } as never);
+    const imported = {
+      ok: true as const,
+      info: { name: 'brief.md', attachmentId: 'att_1', revision: 'a'.repeat(64) },
+    };
+    const importDraft = vi.spyOn(chatAttachments, 'importPersonalDraftPath')
+      .mockResolvedValue(imported as never);
+
+    const result = await _libraryDraftHandlersForTest['spaces.files.attachToDraft']({
+      spaceId: 'sp_source', name: 'brief.md', cid: draft.draftCid, personalDraft: draft, copyToBot: true,
+    }, { userId: TEST_UID });
+
+    expect(result).toEqual({ info: imported.info });
+    expect(resolve).toHaveBeenCalledWith(TEST_UID, 'sp_source', 'brief.md');
+    expect(importDraft).toHaveBeenCalledWith(TEST_UID, draft, source, undefined, true);
   });
 });

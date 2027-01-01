@@ -10,7 +10,7 @@ import {
 } from '../../features/cognition_kernel';
 import { logErrorRef, maskId } from '../../util/log-redact';
 
-import { recordAssetAgentReads } from '../../features/recall/agent-read-accounting';
+import { recordAssetAgentReads } from '../../features/cognition/agent-read-accounting';
 import type { ResolvePersonalFieldsRequest } from '../../features/cognition_kernel/types';
 import { createTranscriptMemoryTools } from './transcript-memory-tools';
 import { createOntologyTools, type OntologyTaskReadScope } from './ontology-tools';

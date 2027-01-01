@@ -4,76 +4,58 @@ import {
   readKstarExperience,
 } from '../../../../../src/main/features/kb_agent/kstar/experience-provider';
 
-const requirement = (overrides: Record<string, unknown> = {}) => ({
+const botEnvelope = (overrides: Record<string, unknown> = {}) => ({
   schemaVersion: 1,
+  id: 'env-1',
   ownerId: 'u1',
-  id: 'req-1',
-  taskId: 'task-1',
+  botId: 'bot-math',
   conversationId: 'conversation-1',
-  userMessageIds: [],
-  episodeIds: [],
-  status: 'closed',
+  cogseedTaskId: 'task-1',
+  legacyRequirementId: 'req-1',
+  engineTrack: 'cogseed-native',
+  triggerKind: 'interactive',
+  learningPolicy: 'allowed',
+  phase: 'closed',
   title: 'Closed interval maximum endpoint exercise',
   goalText: 'Solve the closed interval maximum endpoint exercise.',
-  projectionIds: [],
-  forecastId: 'forecast-1',
-  prmReview: {
-    expectedResult: 'Compare endpoints and critical points.',
-    actualResult: 'The student solved the maximum endpoint exercise.',
-    scores: { accuracy: 1, completeness: 1, usefulness: 1, clarity: 1 },
-    weightedScore: 1,
-    deltaR: 0,
-    deltaA: 0,
+  forecast: {
+    forecastId: 'forecast-1',
+    summary: 'Solve the maximum endpoint exercise; compare endpoints and critical points.',
+    acceptanceSignals: ['Always compare endpoints after critical points.'],
+    frozenAt: '2026-11-20T00:00:00Z',
+    source: 'model_forecast',
+  },
+  knowledge: {
+    ontologyDocIds: ['personal'],
+    l1RuleIds: ['md-rule:personal:endpoint-1'],
+    l2ReadRefs: [],
+    skillCatalogIds: [],
+    invokedSkills: [],
+  },
+  evidence: {
+    toolCalls: [],
+    producedFiles: [],
+    writeReceipts: [],
+    finalStatus: 'completed',
+  },
+  userConfirmation: { status: 'met' },
+  review: {
+    reviewId: 'ksr-1',
+    status: 'completed',
     outcome: 'met_expected',
-    attribution: { source: 'host', ruleId: 'rule-1' },
     reason: 'Endpoint comparison was complete.',
+    lesson: 'Always compare endpoints after critical points.',
     confidence: 0.9,
-    evidenceRefs: [{ kind: 'task', id: 'task-1', taxonomyVersion: 2, subtype: 'turn' }],
+    updatedAt: '2026-11-21T00:00:00Z',
   },
   createdAt: '2026-11-20T00:00:00Z',
   updatedAt: '2026-11-21T00:00:00Z',
+  closedAt: '2026-11-21T00:00:00Z',
   ...overrides,
 } as any);
 
-const task = {
-  schemaVersion: 1,
-  ownerId: 'u1',
-  id: 'task-1',
-  conversationId: 'conversation-1',
-  title: 'Closed interval maximum endpoint practice',
-  status: 'closed',
-  requirementIds: ['req-1'],
-  createdAt: '2026-11-20T00:00:00Z',
-  updatedAt: '2026-11-21T00:00:00Z',
-} as any;
-
-const forecast = {
-  schemaVersion: 1,
-  ownerId: 'u1',
-  id: 'forecast-1',
-  taskRunId: 'task-1',
-  requirementId: 'req-1',
-  input: {} as any,
-  forecast: {
-    aHat: { plan: ['Review endpoint examples'], expectedTools: [], expectedActors: [] },
-    rHat: { summary: 'Solve the maximum endpoint exercise', acceptanceSignals: [], predictedFiles: [] },
-    predictedRisks: [{
-      ruleId: 'rule-risk',
-      cause: 'Forgetting endpoint comparison',
-      effect: 'The maximum value may be wrong.',
-      mitigation: 'Always compare endpoints after critical points.',
-      severity: 'high',
-      deltaR: -0.2,
-    }],
-    forecastConfidence: 0.82,
-  },
-  createdAt: '2026-11-20T00:00:00Z',
-} as any;
-
 const deps = {
-  listRequirements: async () => [requirement()],
-  readTask: async () => task,
-  readForecast: async () => forecast,
+  listEnvelopes: async () => [botEnvelope()],
 };
 
 const abilityAsset = (overrides: Record<string, unknown> = {}) => ({
@@ -194,8 +176,8 @@ describe('readKstarAssets', () => {
   });
 });
 
-describe('readKstarExperience', () => {
-  it('returns a related past task when query evidence matches', async () => {
+describe('readKstarExperience (envelope single-rail)', () => {
+  it('returns a related past task and forecast when query evidence matches', async () => {
     const result = await readKstarExperience({
       userId: 'u1',
       query: 'How do I solve the maximum endpoint exercise?',
@@ -207,10 +189,21 @@ describe('readKstarExperience', () => {
       taskId: 'task-1',
       requirementId: 'req-1',
       outcome: 'success',
-      citation: 'kstar:requirement/req-1',
+      citation: 'kstar:envelope/env-1',
     });
-    expect(result.relatedPastTasks[0].summary).toContain('solved the maximum endpoint');
-    expect(result.relatedPastTasks[0].evidenceRefs).toContain('task:task-1');
+    expect(result.relatedPastTasks[0].evidenceRefs).toEqual(expect.arrayContaining([
+      'envelope:env-1',
+      'task:task-1',
+      'review:ksr-1',
+    ]));
+    expect(result.forecasts).toHaveLength(1);
+    expect(result.forecasts[0]).toMatchObject({
+      forecastId: 'forecast-1',
+      requirementId: 'req-1',
+      recommendedAction: 'Always compare endpoints after critical points.',
+      status: 'active',
+      citation: 'kstar:forecast/forecast-1',
+    });
   });
 
   it('excludes the current conversation from past examples', async () => {
@@ -223,35 +216,20 @@ describe('readKstarExperience', () => {
     expect(result.degradationReason).toBe('kstar_empty');
   });
 
-  it('excludes open requirements', async () => {
+  it('excludes open envelopes, denied learningPolicy, and foreign owners', async () => {
     const result = await readKstarExperience({
       userId: 'u1',
       query: 'maximum endpoint exercise',
     }, {
-      ...deps,
-      listRequirements: async () => [requirement({ status: 'open' })],
+      listEnvelopes: async () => [
+        botEnvelope({ id: 'env-open', phase: 'open' }),
+        botEnvelope({ id: 'env-denied', learningPolicy: 'denied' }),
+        botEnvelope({ id: 'env-other', ownerId: 'u2' }),
+      ],
     });
     expect(result.relatedPastTasks).toEqual([]);
+    expect(result.forecasts).toEqual([]);
     expect(result.degradationReason).toBe('kstar_empty');
-  });
-
-  it('maps forecast risks with the forecast citation', async () => {
-    const result = await readKstarExperience({
-      userId: 'u1',
-      query: 'maximum endpoint exercise',
-    }, deps);
-    expect(result.forecasts).toHaveLength(1);
-    expect(result.forecasts[0]).toMatchObject({
-      forecastId: 'forecast-1',
-      requirementId: 'req-1',
-      risk: 'Forgetting endpoint comparison — The maximum value may be wrong.',
-      recommendedAction: 'Always compare endpoints after critical points.',
-      status: 'active',
-      severity: 'high',
-      confidence: 0.82,
-      evidenceRefs: ['forecast:forecast-1'],
-      citation: 'kstar:forecast/forecast-1',
-    });
   });
 
   it('retrieves Chinese high-math experience from query concepts', async () => {
@@ -268,130 +246,114 @@ describe('readKstarExperience', () => {
     expect(result.relatedPastTasks[0].similarity).toBeGreaterThan(0);
   });
 
-  it('does not return another owner’s KSTAR records', async () => {
-    const result = await readKstarExperience({
+  it('degrades when the user has no usable KSTAR envelopes or store throws', async () => {
+    const empty = await readKstarExperience({
       userId: 'u1',
       query: 'maximum endpoint exercise',
-    }, {
-      ...deps,
-      listRequirements: async () => [requirement({ ownerId: 'u2' })],
-    });
-    expect(result.relatedPastTasks).toEqual([]);
-    expect(result.forecasts).toEqual([]);
-    expect(result.degradationReason).toBe('kstar_empty');
-  });
+    }, { listEnvelopes: async () => [] });
+    expect(empty).toEqual({ relatedPastTasks: [], forecasts: [], degradationReason: 'kstar_empty' });
 
-  it('excludes failed forecasts and marks pending forecasts as candidates', async () => {
     const failed = await readKstarExperience({
       userId: 'u1',
       query: 'maximum endpoint exercise',
     }, {
-      ...deps,
-      listRequirements: async () => [requirement({ forecastStatus: 'failed' })],
-    });
-    expect(failed.forecasts).toEqual([]);
-    expect(failed.relatedPastTasks).toHaveLength(1);
-
-    const pending = await readKstarExperience({
-      userId: 'u1',
-      query: 'maximum endpoint exercise',
-    }, {
-      ...deps,
-      listRequirements: async () => [requirement({ forecastStatus: 'pending' })],
-    });
-    expect(pending.forecasts[0]?.status).toBe('candidate');
-  });
-
-  it('degrades when the user has no usable KSTAR experience', async () => {
-    const result = await readKstarExperience({
-      userId: 'u1',
-      query: 'maximum endpoint exercise',
-    }, { ...deps, listRequirements: async () => [] });
-    expect(result).toEqual({ relatedPastTasks: [], forecasts: [], degradationReason: 'kstar_empty' });
-  });
-
-  it('degrades instead of fabricating context when KSTAR reads fail', async () => {
-    const result = await readKstarExperience({
-      userId: 'u1',
-      query: 'maximum endpoint exercise',
-    }, {
-      ...deps,
-      listRequirements: async () => {
+      listEnvelopes: async () => {
         throw new Error('store unavailable');
       },
     });
-    expect(result).toEqual({ relatedPastTasks: [], forecasts: [], degradationReason: 'query_error' });
+    expect(failed).toEqual({ relatedPastTasks: [], forecasts: [], degradationReason: 'query_error' });
   });
 
-  it('recalls paraphrased past tasks and forecasts with zero lexical overlap when semantic recall is enabled', async () => {
-    const result = await readKstarExperience({
+  it('recalls paraphrased envelopes with semantic ranking, scopes by workspaceId, and keeps scores normalized', async () => {
+    const missedEnv = botEnvelope({
+      id: 'env-canary',
+      conversationId: 'conv-past-bot',
+      cogseedTaskId: 'task-bot-1',
+      legacyRequirementId: undefined,
+      spaceId: 'space-prod',
+      title: 'Production gateway canary rollback checklist',
+      goalText: 'Verify gateway canary error rate before promoting traffic.',
+      forecast: {
+        summary: 'Hold traffic promotion when canary error rate rises.',
+        acceptanceSignals: ['canary metrics verified'],
+        frozenAt: '2026-12-20T00:00:00Z',
+        source: 'model_forecast',
+      },
+      knowledge: {
+        ontologyDocIds: ['personal'],
+        l1RuleIds: ['md-rule:personal:canary-1'],
+        l2ReadRefs: ['md-rule:personal:rollback-2'],
+        skillCatalogIds: [],
+        invokedSkills: [],
+      },
+      userConfirmation: { status: 'missed', note: 'Forgot to verify 5xx spike on canary node.' },
+      review: {
+        status: 'completed',
+        outcome: 'worse_than_expected',
+        lesson: 'Always inspect 5xx spike metrics before cutting over gateway traffic.',
+        updatedAt: '2026-12-20T01:00:00Z',
+      },
+    });
+
+    const scoped = await readKstarExperience({
       userId: 'u1',
-      query: '如何在有界连续区间找函数的最高点和最低点',
+      cid: 'conv-current',
+      workspaceId: 'space-prod',
+      query: 'gateway canary rollback checklist',
+    }, {
+      listEnvelopes: async () => [
+        missedEnv,
+        botEnvelope({ id: 'env-staging', spaceId: 'space-staging', title: 'Staging gateway canary rollback checklist' }),
+        botEnvelope({ id: 'env-global', spaceId: undefined, title: 'Global gateway canary rollback checklist' }),
+      ],
+    });
+    expect(scoped.relatedPastTasks.map(t => t.citation)).toEqual(expect.arrayContaining([
+      'kstar:envelope/env-canary',
+      'kstar:envelope/env-global',
+    ]));
+    expect(scoped.relatedPastTasks.map(t => t.citation)).not.toContain('kstar:envelope/env-staging');
+    expect(scoped.relatedPastTasks[0]).toMatchObject({ outcome: 'failure' });
+    expect(scoped.forecasts[0]).toMatchObject({ severity: 'high', status: 'active' });
+
+    const semResult = await readKstarExperience({
+      userId: 'u1',
+      query: '灰度发布前如何检查网关异常回滚',
       semantic: true,
     }, {
-      ...deps,
-      listRequirements: async () => [
-        requirement({ id: 'req-1', taskId: 'task-1' }),
-        requirement({ id: 'req-unrelated', taskId: 'task-2', title: 'Prepare quarterly travel budget', goalText: 'Collect hotel receipts', forecastId: undefined }),
-      ],
+      listEnvelopes: async () => [missedEnv],
       semanticRank: async (_uid, _query, candidates) => {
-        // Must receive zero-lexical-overlap candidates before filtering.
-        expect(candidates.map(c => c.id)).toContain('req-1');
+        expect(candidates.map(c => c.id)).toEqual(['env:env-canary']);
         return {
           status: 'ok',
           method: 'embedding',
-          scores: new Map([
-            ['req-1', 0.84],
-            ['req-unrelated', 0.18],
-          ]),
+          scores: new Map([['env:env-canary', 0.86]]),
         };
       },
     });
-    expect(result.degradationReason).toBeUndefined();
-    expect(result.relatedPastTasks.map(t => t.requirementId)).toEqual(['req-1']);
-    expect(result.relatedPastTasks[0].similarity).toBeGreaterThan(0.5);
-    expect(result.forecasts).toHaveLength(1);
-    expect(result.forecasts[0].forecastId).toBe('forecast-1');
-  });
+    expect(semResult.relatedPastTasks.map(t => t.citation)).toEqual(['kstar:envelope/env-canary']);
 
-  it('ranks high semantic+lexical matches above weak lexical-only matches on one normalized scale', async () => {
-    const result = await readKstarExperience({
+    // Beyond 60 candidates in semantic mode, tail lexical matches stay on [0, 1] scale.
+    const manyEnvelopes = Array.from({ length: 65 }, (_, idx) => botEnvelope({
+      id: `env-many-${idx}`,
+      cogseedTaskId: `task-many-${idx}`,
+      title: `Gateway canary item ${idx}`,
+      goalText: idx === 0 ? 'gateway canary rollback checklist priority' : 'gateway canary checklist',
+      updatedAt: `2026-12-${String(20 - Math.floor(idx / 10)).padStart(2, '0')}T00:${String(idx % 60).padStart(2, '0')}:00Z`,
+    }));
+    const scaleRes = await readKstarExperience({
       userId: 'u1',
-      query: 'endpoint optimization check',
+      query: 'gateway canary rollback checklist',
       semantic: true,
+      maxPastTasks: 2,
     }, {
-      ...deps,
-      listRequirements: async () => [
-        requirement({ id: 'req-weak-lex', taskId: 'task-1', title: 'Random endpoint note', goalText: 'endpoint only', forecastId: undefined }),
-        requirement({ id: 'req-strong-sem', taskId: 'task-1', title: 'Boundary verification workflow', goalText: 'Always compare boundary values', forecastId: undefined }),
-      ],
+      listEnvelopes: async () => manyEnvelopes,
       semanticRank: async () => ({
         status: 'ok',
         method: 'embedding',
-        scores: new Map([
-          ['req-weak-lex', 0],
-          ['req-strong-sem', 0.88],
-        ]),
+        scores: new Map([['env:env-many-0', 0.95]]),
       }),
     });
-    expect(result.relatedPastTasks.map(t => t.requirementId)).toEqual(['req-strong-sem', 'req-weak-lex']);
-  });
-
-  it('degrades cleanly to lexical matching when embedding runtime is unavailable', async () => {
-    const result = await readKstarExperience({
-      userId: 'u1',
-      query: '如何在有界连续区间找函数的最高点和最低点',
-      semantic: true,
-    }, {
-      ...deps,
-      semanticRank: async () => ({
-        status: 'degraded',
-        reason: 'embedding_unavailable',
-        method: 'embedding',
-        scores: new Map(),
-      }),
-    });
-    expect(result.relatedPastTasks).toEqual([]);
-    expect(result.degradationReason).toBe('kstar_empty');
+    expect(scaleRes.relatedPastTasks[0].citation).toBe('kstar:envelope/env-many-0');
+    expect(scaleRes.relatedPastTasks[0].similarity).toBeLessThanOrEqual(1);
   });
 });

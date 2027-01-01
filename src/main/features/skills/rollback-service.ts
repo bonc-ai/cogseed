@@ -1,5 +1,5 @@
 import { getCustomSkillForUser, writeSkillFileForEdit } from '../skills';
-import { refreshBindingsForSkill } from '../recall/skill-binding-service';
+import { refreshBindingsForSkill } from '../cognition/skill-binding-service';
 import { applySkillTreeVersion } from './version-mutation-service';
 import {
   appendSkillVersion,

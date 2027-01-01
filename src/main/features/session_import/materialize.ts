@@ -180,7 +180,7 @@ export async function materializeSession(input: MaterializeInput): Promise<Mater
   // no-model CLI fallback conversation never produces recall candidates).
   // Restore the source to `active` so the capture pipeline picks it up again.
   try {
-    const { resumeCognitionSource } = await import('../recall/source-control');
+    const { resumeCognitionSource } = await import('../cognition/source-control');
     await resumeCognitionSource(input.userId, {
       kind: 'conversation',
       id: conv.conversation_id,
@@ -188,7 +188,7 @@ export async function materializeSession(input: MaterializeInput): Promise<Mater
       scope: 'conversation',
       taxonomyVersion: 2,
       title: conv.title,
-    } as import('../recall/source-service').CognitionSourceRef);
+    } as import('../cognition/source-service').CognitionSourceRef);
   } catch (sourceErr) {
     log.warn('failed to restore recall source for re-imported conversation', {
       conversationId: conv.conversation_id,

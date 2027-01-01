@@ -27,4 +27,9 @@ if (!isolated && git('rev-parse', '--git-dir') !== git('rev-parse', '--git-commo
 if (git('config', isolated ? '--worktree' : '--local', 'core.hooksPath', '.githooks') === null) {
   throw new Error('Cannot install pre-push hook.');
 }
+if (process.env.npm_execpath) {
+  if (git('config', '--local', 'cogseed.npmExecPath', process.env.npm_execpath) === null) {
+    throw new Error('Cannot record the npm path used by the gate.');
+  }
+}
 console.log('[install-git-hooks] core.hooksPath -> .githooks');

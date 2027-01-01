@@ -420,6 +420,21 @@ function normalizeSource(v: unknown): EntrySource {
 
 // ── 存储 ────────────────────────────────────────────────────────────────
 
+/** 库级存储隔离。空间词表放在显式 workspace 子树，绝不回落或混入个人表。 */
+export type GlossaryStorageScope =
+  | { kind: 'personal' }
+  | { kind: 'workspace'; workspaceId: string };
+
+const SAFE_WORKSPACE_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/;
+
+function storageScopeTarget(userId: string, scope?: GlossaryStorageScope): string {
+  if (!scope || scope.kind === 'personal') return userTranscriptGlossaryFile(userId);
+  if (!SAFE_WORKSPACE_ID.test(scope.workspaceId) || scope.workspaceId.includes('..')) {
+    throw new Error('transcript glossary: invalid workspace scope');
+  }
+  return path.join(userTranscriptGlossaryDir(userId), 'workspaces', scope.workspaceId, 'transcript-glossary.json');
+}
+
 export function emptyGlossary(uid: string): GlossaryFile {
   return { version: GLOSSARY_VERSION, uid, entries: [], meta: { lastReconcileAt: 0, ownerNote: '' } };
 }
@@ -428,8 +443,8 @@ export function emptyGlossary(uid: string): GlossaryFile {
  * 坏 JSON / 非对象载荷 → copy 备份 + 登记 + 拒写 latch（saveGlossary 的
  * assertNotCorrupt 抛 CorruptFileError），读侧**继续返回空表**保兼容——面板、
  * 扫描、检索改写等读路径不因坏档抛错；只有真 ENOENT 才允许空初始化落盘。 */
-export function loadGlossary(userId: string): GlossaryFile {
-  const file = userTranscriptGlossaryFile(userId);
+export function loadGlossary(userId: string, storageScope?: GlossaryStorageScope): GlossaryFile {
+  const file = storageScopeTarget(userId, storageScope);
   let raw: unknown;
   try {
     raw = JSON.parse(fs.readFileSync(file, 'utf8'));
@@ -541,8 +556,12 @@ function normalizeScope(v: unknown): GlossaryScope {
   };
 }
 
-export function saveGlossary(userId: string, file: GlossaryFile): void {
-  const target = userTranscriptGlossaryFile(userId);
+export function saveGlossary(
+  userId: string,
+  file: GlossaryFile,
+  storageScope?: GlossaryStorageScope,
+): void {
+  const target = storageScopeTarget(userId, storageScope);
   // 坏档三件套·写侧门：登记在案即拒绝（备份被移走不影响判定；恢复/重置后才可写）。
   assertNotCorrupt(target);
   fs.mkdirSync(path.dirname(target), { recursive: true });
@@ -566,10 +585,11 @@ export function entryId(wrong: string, correct: string): string {
 export function listEntries(
   userId: string,
   filter: { kind?: GlossaryKind; riskLevel?: RiskLevel; status?: EntryStatus; search?: string } = {},
+  storageScope?: GlossaryStorageScope,
 ): GlossaryEntry[] {
   // 搜索按折叠值做子串匹配：用户记得的是"大概长这样"，不该被大小写/全角挡住。
   const needle = filter.search ? foldText(String(filter.search)).trim() : '';
-  return loadGlossary(userId).entries.filter((e) =>
+  return loadGlossary(userId, storageScope).entries.filter((e) =>
     (!filter.kind || e.kind === filter.kind)
     && (!filter.riskLevel || e.riskLevel === filter.riskLevel)
     && (!filter.status || e.status === filter.status)
@@ -578,8 +598,12 @@ export function listEntries(
       || foldText(e.correct).includes(needle)));
 }
 
-export function findEntry(userId: string, id: string): GlossaryEntry | null {
-  return loadGlossary(userId).entries.find((e) => e.id === id) ?? null;
+export function findEntry(
+  userId: string,
+  id: string,
+  storageScope?: GlossaryStorageScope,
+): GlossaryEntry | null {
+  return loadGlossary(userId, storageScope).entries.find((e) => e.id === id) ?? null;
 }
 
 /** 作用域选择（面板「接受」动作的范围）。 */
@@ -639,10 +663,15 @@ export function setScope(
  * 忽略 / 恢复（可逆忽略与降权）。
  * 忽略不删词条、不动台账：只累计次数与时间（面板据此折叠到末尾、默认不勾选）。
  */
-export function setIgnored(userId: string, ids: string[], ignored: boolean): number {
+export function setIgnored(
+  userId: string,
+  ids: string[],
+  ignored: boolean,
+  storageScope?: GlossaryStorageScope,
+): number {
   const wanted = new Set(ids.filter((id) => typeof id === 'string' && !!id));
   if (wanted.size === 0) return 0;
-  const file = loadGlossary(userId);
+  const file = loadGlossary(userId, storageScope);
   const now = Date.now();
   let updated = 0;
   for (const entry of file.entries) {
@@ -657,7 +686,7 @@ export function setIgnored(userId: string, ids: string[], ignored: boolean): num
     entry.updatedAt = now;
     updated += 1;
   }
-  if (updated > 0) saveGlossary(userId, file);
+  if (updated > 0) saveGlossary(userId, file, storageScope);
   return updated;
 }
 
@@ -665,12 +694,17 @@ export function setIgnored(userId: string, ids: string[], ignored: boolean): num
  * 加白（方案 §七「加白（误杀加白）」）：把某个上下文词加到白名单，
  * 以后这些词出现在窗口里就整条静默，不再提示。重复加白只留一条。
  */
-export function addContextAllow(userId: string, ids: string[], term: string): number {
+export function addContextAllow(
+  userId: string,
+  ids: string[],
+  term: string,
+  storageScope?: GlossaryStorageScope,
+): number {
   const needle = bounded(term, 'contextAllow', 40);
   if (!needle) throw new Error('transcript glossary: contextAllow term is required');
   const wanted = new Set(ids.filter((id) => typeof id === 'string' && !!id));
   if (wanted.size === 0) return 0;
-  const file = loadGlossary(userId);
+  const file = loadGlossary(userId, storageScope);
   const now = Date.now();
   let updated = 0;
   for (const entry of file.entries) {
@@ -681,7 +715,7 @@ export function addContextAllow(userId: string, ids: string[], term: string): nu
     entry.updatedAt = now;
     updated += 1;
   }
-  if (updated > 0) saveGlossary(userId, file);
+  if (updated > 0) saveGlossary(userId, file, storageScope);
   return updated;
 }
 
@@ -689,18 +723,22 @@ export function addContextAllow(userId: string, ids: string[], term: string): nu
  * 检索前 query 同义改写开关。
  * 默认关：改检索词会改变用户看到的结果，必须由用户显式打开。
  */
-export function setQueryRewrite(userId: string, enabled: boolean): boolean {
-  const file = loadGlossary(userId);
+export function setQueryRewrite(
+  userId: string,
+  enabled: boolean,
+  storageScope?: GlossaryStorageScope,
+): boolean {
+  const file = loadGlossary(userId, storageScope);
   file.meta = { ...file.meta, queryRewrite: enabled === true };
-  saveGlossary(userId, file);
+  saveGlossary(userId, file, storageScope);
   return enabled === true;
 }
 
 /** 读取开关状态（缺省 false）。词表坏档时按 false 降级——改写依赖词表，
  *  词表不可用就不改写，不把坏档故障放大到检索路径。 */
-export function isQueryRewriteEnabled(userId: string): boolean {
+export function isQueryRewriteEnabled(userId: string, storageScope?: GlossaryStorageScope): boolean {
   try {
-    return loadGlossary(userId).meta.queryRewrite === true;
+    return loadGlossary(userId, storageScope).meta.queryRewrite === true;
   } catch (err) {
     log.warn('glossary corrupt/unreadable; query rewrite disabled', {
       error: (err as Error).message,
@@ -722,17 +760,22 @@ export function setOwnerNote(userId: string, note: string): string {
 }
 
 /** 词表级元数据（面板/管理页展示用）。 */
-export function readMeta(userId: string): GlossaryFile['meta'] {
-  return loadGlossary(userId).meta;
+export function readMeta(userId: string, storageScope?: GlossaryStorageScope): GlossaryFile['meta'] {
+  return loadGlossary(userId, storageScope).meta;
 }
 
 /** 移除一条加白（误加了就得能撤：白名单静默候选，不能只进不出）。 */
-export function removeContextAllow(userId: string, ids: string[], term: string): number {
+export function removeContextAllow(
+  userId: string,
+  ids: string[],
+  term: string,
+  storageScope?: GlossaryStorageScope,
+): number {
   const needle = foldText(bounded(term, 'contextAllow', 40)).trim();
   if (!needle) throw new Error('transcript glossary: contextAllow term is required');
   const wanted = new Set(ids.filter((id) => typeof id === 'string' && !!id));
   if (wanted.size === 0) return 0;
-  const file = loadGlossary(userId);
+  const file = loadGlossary(userId, storageScope);
   const now = Date.now();
   let updated = 0;
   for (const entry of file.entries) {
@@ -744,7 +787,7 @@ export function removeContextAllow(userId: string, ids: string[], term: string):
     entry.updatedAt = now;
     updated += 1;
   }
-  if (updated > 0) saveGlossary(userId, file);
+  if (updated > 0) saveGlossary(userId, file, storageScope);
   return updated;
 }
 
@@ -756,14 +799,19 @@ export function removeContextAllow(userId: string, ids: string[], term: string):
  *   - 不碰 `replacedIn` 台账与 `freq`：一次写法修正不等于一次新确认（审计口径）；
  *   - 风险等级按新写法重算（写法变长变短会改变误替换风险），调用方无需自己猜。
  */
-export function retargetEntry(userId: string, id: string, correctInput: unknown): GlossaryEntry | null {
-  const target = findEntry(userId, id);
+export function retargetEntry(
+  userId: string,
+  id: string,
+  correctInput: unknown,
+  storageScope?: GlossaryStorageScope,
+): GlossaryEntry | null {
+  const target = findEntry(userId, id, storageScope);
   if (!target) return null;
   const correct = bounded(correctInput, 'correct', MAX_CORRECT_LEN);
   if (!correct) throw new Error('transcript glossary: correct is required');
   if (correct === target.correct && target.action !== 'delete') return target;
 
-  const file = loadGlossary(userId);
+  const file = loadGlossary(userId, storageScope);
   const entry = file.entries.find((e) => e.id === target.id);
   if (!entry) return null;
   const others = file.entries
@@ -783,11 +831,15 @@ export function retargetEntry(userId: string, id: string, correctInput: unknown)
     { otherCorrects: others },
   );
   entry.updatedAt = Date.now();
-  saveGlossary(userId, file);
+  saveGlossary(userId, file, storageScope);
   return entry;
 }
 
-export function upsertEntry(userId: string, input: UpsertEntryInput): UpsertResult {
+export function upsertEntry(
+  userId: string,
+  input: UpsertEntryInput,
+  storageScope?: GlossaryStorageScope,
+): UpsertResult {
   const wrong = bounded(input.wrong, 'wrong', MAX_WRONG_LEN);
   const correct = input.action === 'delete' ? '' : bounded(input.correct, 'correct', MAX_CORRECT_LEN);
   const action: GlossaryAction = input.action === 'delete' ? 'delete' : 'replace';
@@ -797,7 +849,7 @@ export function upsertEntry(userId: string, input: UpsertEntryInput): UpsertResu
   // 纯数字变体拒绝入册：无法与真实数字（学号、指标、金额）区分。
   if (isPureDigits(wrong)) return { entry: null, created: false, skippedReason: 'pure_digit_variant' };
 
-  const file = loadGlossary(userId);
+  const file = loadGlossary(userId, storageScope);
   const foldedWrong = foldText(wrong).trim();
   const foldedCorrect = foldText(correct).trim();
   const kind = normalizeKind(input.kind);
@@ -874,26 +926,35 @@ export function upsertEntry(userId: string, input: UpsertEntryInput): UpsertResu
 
   if (existingIndex >= 0) file.entries[existingIndex] = entry;
   else file.entries.push(entry);
-  saveGlossary(userId, file);
+  saveGlossary(userId, file, storageScope);
   return { entry, created: existingIndex < 0 };
 }
 
-export function setEntryStatus(userId: string, id: string, status: EntryStatus): GlossaryEntry | null {
-  const file = loadGlossary(userId);
+export function setEntryStatus(
+  userId: string,
+  id: string,
+  status: EntryStatus,
+  storageScope?: GlossaryStorageScope,
+): GlossaryEntry | null {
+  const file = loadGlossary(userId, storageScope);
   const target = file.entries.find((e) => e.id === id);
   if (!target) return null;
   target.status = status;
   target.updatedAt = Date.now();
-  saveGlossary(userId, file);
+  saveGlossary(userId, file, storageScope);
   return target;
 }
 
-export function deleteEntry(userId: string, id: string): boolean {
-  const file = loadGlossary(userId);
+export function deleteEntry(
+  userId: string,
+  id: string,
+  storageScope?: GlossaryStorageScope,
+): boolean {
+  const file = loadGlossary(userId, storageScope);
   const next = file.entries.filter((e) => e.id !== id);
   if (next.length === file.entries.length) return false;
   file.entries = next;
-  saveGlossary(userId, file);
+  saveGlossary(userId, file, storageScope);
   return true;
 }
 
@@ -930,8 +991,9 @@ export function updateEntry(
   userId: string,
   id: string,
   changes: { wrong?: unknown; correct?: unknown; kind?: unknown; riskLevel?: unknown },
+  storageScope?: GlossaryStorageScope,
 ): UpdateEntryResult {
-  const prev = findEntry(userId, id);
+  const prev = findEntry(userId, id, storageScope);
   if (!prev) return { ok: false, reason: 'not_found' };
 
   const hasWrong = changes.wrong !== undefined;
@@ -955,25 +1017,25 @@ export function updateEntry(
   // ── 分支 1：身份没变 → 交给 retargetEntry（保住"写法修正 ≠ 新确认"的台账语义）──
   if (!wrongChanged) {
     if (correctChanged) {
-      const retargeted = retargetEntry(userId, id, correct);
+      const retargeted = retargetEntry(userId, id, correct, storageScope);
       if (!retargeted) return { ok: false, reason: 'not_found' };
     }
     if (hasKind || hasRisk) {
-      const file = loadGlossary(userId);
+      const file = loadGlossary(userId, storageScope);
       const entry = file.entries.find((e) => e.id === id);
       if (!entry) return { ok: false, reason: 'not_found' };
       if (hasKind) entry.kind = normalizeKind(changes.kind);
       if (riskChoice) entry.riskLevel = riskChoice;
       entry.updatedAt = Date.now();
-      saveGlossary(userId, file);
+      saveGlossary(userId, file, storageScope);
     }
-    const entry = findEntry(userId, id);
+    const entry = findEntry(userId, id, storageScope);
     if (!entry) return { ok: false, reason: 'not_found' };
     return { ok: true, entry, replacedId: null };
   }
 
   // ── 分支 2：wrong 变了 → 换身份，一次读写完成替换 ──
-  const file = loadGlossary(userId);
+  const file = loadGlossary(userId, storageScope);
   const index = file.entries.findIndex((e) => e.id === id);
   if (index < 0) return { ok: false, reason: 'not_found' };
   const current = file.entries[index];
@@ -1009,7 +1071,7 @@ export function updateEntry(
 
   const replacedId = current.id;
   file.entries[index] = entry;
-  saveGlossary(userId, file);
+  saveGlossary(userId, file, storageScope);
   return { ok: true, entry, replacedId };
 }
 
@@ -1032,9 +1094,10 @@ export function recordReplacement(
   userId: string,
   entryIds: string[],
   ref: { docId: string; runId: string; at?: number },
+  storageScope?: GlossaryStorageScope,
 ): void {
   if (entryIds.length === 0) return;
-  const file = loadGlossary(userId);
+  const file = loadGlossary(userId, storageScope);
   const at = ref.at ?? Date.now();
   let changed = false;
   for (const id of new Set(entryIds)) {
@@ -1060,9 +1123,9 @@ const GLOSSARY_PACK_VERSION = 2 as const;
 /** 导出：人名类默认不导出（披露红线），可用 includePeople 显式放开。 */
 export function exportGlossary(
   userId: string,
-  opts: { includePeople?: boolean } = {},
+  opts: { includePeople?: boolean; storageScope?: GlossaryStorageScope } = {},
 ): { version: 2; exportedAt: number; entries: Array<Partial<GlossaryEntry>> } {
-  const file = loadGlossary(userId);
+  const file = loadGlossary(userId, opts.storageScope);
   const entries = file.entries
     .filter((e) => opts.includePeople || e.kind !== 'people')
     .map((e) => ({
@@ -1076,7 +1139,7 @@ export function exportGlossary(
 export function importGlossary(
   userId: string,
   payload: unknown,
-  opts: { mode?: 'merge' | 'replace' } = {},
+  opts: { mode?: 'merge' | 'replace'; storageScope?: GlossaryStorageScope } = {},
 ): { imported: number; skipped: number } {
   const list = (payload as { entries?: unknown })?.entries;
   if (!Array.isArray(list)) throw new Error('transcript glossary: payload.entries must be an array');
@@ -1085,16 +1148,16 @@ export function importGlossary(
     // 坏档三件套收口：replace 是词表唯一「先写后读」的路径（直接落空表），
     // 先走一次 loadGlossary 探测——坏档时它会拒（备份+登记），下面的清空
     // 保存随之被写侧门拒绝，不会把坏档静默覆盖成空表。
-    loadGlossary(userId);
+    loadGlossary(userId, opts.storageScope);
     const empty = emptyGlossary(userId);
-    saveGlossary(userId, empty);
+    saveGlossary(userId, empty, opts.storageScope);
   }
   let imported = 0;
   let skipped = 0;
   for (const item of list.slice(0, MAX_ENTRIES)) {
     const rec = item as UpsertEntryInput & { riskLevel?: unknown };
     try {
-      const res = upsertEntry(userId, { ...rec, source: 'import' });
+      const res = upsertEntry(userId, { ...rec, source: 'import' }, opts.storageScope);
       if (res.entry) imported += 1;
       else skipped += 1;
     } catch {

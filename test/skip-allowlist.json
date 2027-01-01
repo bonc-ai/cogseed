@@ -1,12 +1,4 @@
 {
   "$comment": "硬跳过（it.skip / test.skip / describe.skip）的显式登记表。scripts/check-skipped-tests.mjs --strict 会对白名单之外的任何硬跳过判失败（nightly 会因此变红）。新增条目必须在 PR 描述里写明理由与恢复条件；恢复后用例应删掉条目。",
-  "allowed": [
-    {
-      "file": "test/main/features/group_chat/bus-integration.test.ts",
-      "title": "CLI process-info accepts only a positive integer number as the in-memory PID",
-      "reason": "此用例验证直连 CLI 的内存 PID 探活与会话持久化；当前默认网关路径由 P3394 session 保持连续性，尚未提供等价的 PID 数据源和探活接口。",
-      "since": "2026-08-24",
-      "restore_when": "网关侧 PID 数据源与探活语义补齐后"
-    }
-  ]
+  "allowed": []
 }

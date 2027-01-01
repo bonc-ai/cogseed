@@ -39,25 +39,12 @@ function mainRegisteredChannels(): Set<string> {
 
 describe('skills.listPrivate：渲染调用零注册 + 恒真守卫死代码', () => {
   // 私有技能合并函数、invoke、恒真守卫及配套服务导出均已退役，不能部分恢复。
-  it('主靶：死函数/死调用/恒真守卫零残留，通道保持零注册', () => {
-    const skills = read('src/renderer/modules/skills.js');
-    // ① 渲染层不再有该调用（死函数已删；注释里的历史说明不算残留，锚定
-    // 函数定义与调用语法）
-    expect(skills).not.toContain("invoke('skills.listPrivate')");
-    expect(skills).not.toContain('async function _mergeAgentPrivateSkills');
-    expect(skills).not.toContain('await _mergeAgentPrivateSkills');
-    // ② 恒真守卫指纹在代码行不复存在（剥离 // 注释行再匹配——历史说明
-    // 注释允许引用该指纹）
-    const codeLines = skills.split('\n').filter((line) => !line.trim().startsWith('//'));
-    expect(codeLines.join('\n')).not.toMatch(/\|\| !false \|\|/);
-    // ③ 主进程全部注册源仍无该键（通道从未注册，保持零注册）
+  it('主靶：旧模块已删除且通道保持零注册', () => {
+    expect(fs.existsSync(path.join(repoRoot, 'src/renderer/modules/skills.js'))).toBe(false);
     const registered = mainRegisteredChannels();
     expect(registered.has('skills.listPrivate')).toBe(false);
-    // 主进程配套服务函数不再导出。
     const skillsService = read('src/main/features/skills.ts');
     expect(skillsService).not.toContain('export async function listAgentPrivateSkills');
-    // 渲染防御分支保留：listSkills 排除 ownerAgent，分组分支防未来泄漏
-    expect(skills).toContain("if (s.ownerAgent) { groups.private.push(s); continue; }");
   });
 
   it('对照组：真实注册的 skills.list / skills.read 在注册集合内（扫描口径有效非漏扫）', () => {

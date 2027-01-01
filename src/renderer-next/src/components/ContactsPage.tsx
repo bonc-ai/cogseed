@@ -12,8 +12,9 @@ import { ContactStartDialog } from './ContactStartDialog';
 import { ContactConversationWorkspace } from './ContactConversationWorkspace';
 import type { useI18n } from '../i18n';
 import { Icon } from './Icon';
-import { SharedButton, SharedField } from './SharedFormControls';
-import { SharedEmptyState, SharedPageTitle, SharedSegments, SharedTabs } from './SharedPageParts';
+import { ReceptionInbox } from './ReceptionInbox';
+import { Button, SharedButton, SharedField } from './SharedFormControls';
+import { SharedEmptyState, SharedModuleHeader, SharedSegments, SharedTabs } from './SharedPageParts';
 import './contacts-page.css';
 
 type T = ReturnType<typeof useI18n>['t'];
@@ -430,7 +431,7 @@ export function ContactsPage({ t, accountGeneration }: {
   const incoming = requests.filter(request => request.direction === 'in');
   const outgoing = requests.filter(request => request.direction === 'out');
 
-  const title = t('contacts.title', '通讯录');
+  const title = t('sidebar.contacts', '通讯录');
   const searchLabel = t('contacts.search_placeholder', '搜索联系人');
   const clearDetail = (restoreFocus = false) => {
     if (restoreFocus) focusAfterBack.current = selectedId;
@@ -441,17 +442,26 @@ export function ContactsPage({ t, accountGeneration }: {
   };
 
   return (
-    <section className={`contacts-page${selected ? ' has-detail' : ''}`} data-contacts-page>
-      <div className="contacts-heading">
-        <SharedPageTitle title={title} className="contacts-title" />
-        <div className="contacts-heading-actions">
-          <SharedButton role="secondary" label={t('contacts.add', '添加联系人')} icon="plus"
+    <section className={`module-page contacts-page${selected ? ' has-detail' : ''}`} data-contacts-page aria-labelledby="contacts-page-title">
+      <SharedModuleHeader
+        title={title}
+        titleId="contacts-page-title"
+        tabs={!workspace ? <SharedTabs className="contacts-tabs" label={title} value={tab} onChange={setTab} items={[
+          { value: 'contacts', label: t('contacts.tab.contacts', '联系人'), count: contacts.length,
+            attrs: { id: 'bot-contacts-tab-contacts', 'aria-controls': 'bot-contacts-panel', 'data-contacts-tab': 'contacts' } },
+          { value: 'requests', label: t('contacts.tab.requests', '新的联系人'), count: pendingCount,
+            attrs: { id: 'bot-contacts-tab-requests', 'aria-controls': 'bot-contacts-panel', 'data-contacts-tab': 'requests' } },
+        ]} /> : undefined}
+        actions={<>
+          <SharedButton size="sm" role="primary" label={t('contacts.add', '添加联系人')} icon="plus"
             attrs={{ 'data-contacts-add': true }} onClick={() => setAddOpen(true)} />
-          <SharedButton iconOnly icon="refresh" label={t('rendererNext.refreshContacts', '刷新通讯录')}
+          <SharedButton size="sm" iconOnly icon="refresh" label={t('rendererNext.refreshContacts', '刷新通讯录')}
             attrs={{ 'data-contacts-refresh': true }} onClick={refresh} />
-        </div>
-      </div>
+        </>}
+      />
 
+      <div className="contacts-body">
+      <ReceptionInbox t={t} accountGeneration={accountGeneration} />
       {workspace ? (
         <ContactConversationWorkspace key={`${workspace.contact.userId}:${workspace.conversationId ?? 'new'}`} contact={activePeer ?? workspace.contact}
           initialConversationId={workspace.conversationId} t={t} accountGeneration={accountGeneration}
@@ -462,13 +472,6 @@ export function ContactsPage({ t, accountGeneration }: {
           }} />
       ) : (
         <>
-      <SharedTabs className="contacts-tabs" label={title} value={tab} onChange={setTab} items={[
-        { value: 'contacts', label: t('contacts.tab.contacts', '联系人'), count: contacts.length,
-          attrs: { id: 'bot-contacts-tab-contacts', 'aria-controls': 'bot-contacts-panel', 'data-contacts-tab': 'contacts' } },
-        { value: 'requests', label: t('contacts.tab.requests', '新的联系人'), count: pendingCount,
-          attrs: { id: 'bot-contacts-tab-requests', 'aria-controls': 'bot-contacts-panel', 'data-contacts-tab': 'requests' } },
-      ]} />
-
       <div id="bot-contacts-panel" role="tabpanel" aria-labelledby={`bot-contacts-tab-${tab}`} className="contacts-layout">
         <section className="contacts-list-pane" ref={listPane} aria-label={tab === 'contacts' ? t('contacts.tab.contacts', '联系人') : t('contacts.tab.requests', '新的联系人')}>
             {tab === 'contacts' ? (
@@ -636,6 +639,7 @@ export function ContactsPage({ t, accountGeneration }: {
       </div>
         </>
       )}
+      </div>
 
       {startContact && (
         <ContactStartDialog contact={startContact} t={t} accountGeneration={accountGeneration}
@@ -658,14 +662,15 @@ export function ContactsPage({ t, accountGeneration }: {
           onClose={closeAdd}
           initialFocus="[data-contact-add-phone]"
           footer={<>
-            <button type="button" className="secondary-button" data-contact-add-cancel disabled={addRequestState === 'sending'} onClick={closeAdd}>{t('common.cancel', '取消')}</button>
-            <button type="button" className="secondary-button" data-contact-add-lookup disabled={addLookupState === 'looking' || addRequestState === 'sending' || !addPhone.trim()} onClick={() => void lookupPhone()}>
-              {addLookupState === 'looking' ? t('rendererNext.contacts.lookupLoading', '正在查找…') : t('rendererNext.contacts.lookup', '查找')}
-            </button>
+            <Button label={t('common.cancel', '取消')} disabled={addRequestState === 'sending'}
+              attrs={{ 'data-contact-add-cancel': '' }} onClick={closeAdd} />
+            <Button disabled={addLookupState === 'looking' || addRequestState === 'sending' || !addPhone.trim()}
+              attrs={{ 'data-contact-add-lookup': '' }} onClick={() => void lookupPhone()}
+              label={addLookupState === 'looking' ? t('rendererNext.contacts.lookupLoading', '正在查找…') : t('rendererNext.contacts.lookup', '查找')} />
             {addLookup && addLookup.registered && !addLookup.is_contact && addLookup.discoverable && (
-              <button type="button" className="primary-button" data-contact-add-request disabled={addRequestState === 'sending'} onClick={() => void sendAddRequest()}>
-                {addRequestState === 'sending' ? t('rendererNext.contacts.requestSending', '正在发起…') : t('rendererNext.contacts.requestSend', '发起申请')}
-              </button>
+              <Button role="primary" disabled={addRequestState === 'sending'} attrs={{ 'data-contact-add-request': '' }}
+                onClick={() => void sendAddRequest()}
+                label={addRequestState === 'sending' ? t('rendererNext.contacts.requestSending', '正在发起…') : t('rendererNext.contacts.requestSend', '发起申请')} />
             )}
           </>}>
           <label htmlFor="contact-add-phone">{t('rendererNext.contacts.phone', '手机号')}</label>
@@ -698,10 +703,11 @@ export function ContactsPage({ t, accountGeneration }: {
           onClose={cancelDelete}
           initialFocus="[data-contact-delete-cancel]"
           footer={<>
-            <button type="button" className="secondary-button" data-contact-delete-cancel disabled={deleteState === 'deleting'} onClick={cancelDelete}>{t('common.cancel', '取消')}</button>
-            <button type="button" className="secondary-button danger-button" data-contact-delete-confirm disabled={deleteState === 'deleting'} onClick={() => void confirmDelete()}>
-              {deleteState === 'deleting' ? t('rendererNext.contacts.deleting', '正在删除…') : t('contacts.delete', '删除联系人')}
-            </button>
+            <Button label={t('common.cancel', '取消')} disabled={deleteState === 'deleting'}
+              attrs={{ 'data-contact-delete-cancel': '' }} onClick={cancelDelete} />
+            <Button role="danger" disabled={deleteState === 'deleting'} attrs={{ 'data-contact-delete-confirm': '' }}
+              onClick={() => void confirmDelete()}
+              label={deleteState === 'deleting' ? t('rendererNext.contacts.deleting', '正在删除…') : t('contacts.delete', '删除联系人')} />
           </>}>
           <p>{deleteTarget.name}</p>
           {deleteState === 'failed' && <p className="plugin-install-error" role="alert" data-contact-delete-error>{deleteError}</p>}

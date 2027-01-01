@@ -1,6 +1,6 @@
 import { createLogger } from '../../logger';
 import { logErrorRef } from '../../util/log-redact';
-import { isCogSeedTaskActiveStatus } from './task-status';
+import { needsLocalExecutor } from './task-status';
 import type { CogSeedTaskRecord } from './types';
 
 const log = createLogger('cogseed-backend:runtime-health-watchdog');
@@ -218,7 +218,7 @@ export function createCogSeedRuntimeHealthWatchdog(
         log.warn('CogSeed Runtime health task scan failed', { error: logErrorRef(error) });
         continue;
       }
-      const candidates = tasks.filter((task) => isCogSeedTaskActiveStatus(task.status) && task.status !== 'waiting_user');
+      const candidates = tasks.filter((task) => needsLocalExecutor(task));
       report.scannedCount += candidates.length;
       const candidateKeys = new Set(candidates.map((task) => observationKey(userId, task)));
       for (const key of missingSince.keys()) {

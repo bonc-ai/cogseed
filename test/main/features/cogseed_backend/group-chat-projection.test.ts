@@ -202,6 +202,60 @@ describe('CogSeed Group Chat projection bridge', () => {
     await bus.dropConv(userId, cid);
   });
 
+  it.each(['missing-prompt', 'conflicting-failure'] as const)('aligns durable reply and collaboration outcome: %s', async scenario => {
+    const userId = 'projection-state-user', agentId = 'agent-state';
+    (await import('../../../../src/main/features/users')).activateUser(userId);
+    const { createConversation } = await import('../../../../src/main/features/chats');
+    const { conversation_id: cid } = await createConversation(userId, { title: 'State reconciliation' });
+    const store = await import('../../../../src/main/features/group_chat/run_store');
+    const bus = await import('../../../../src/main/features/group_chat/bus');
+    const { readMessages } = await import('../../../../src/main/features/group_chat');
+    const run = await store.createRun({ uid: userId, cid, submittedText: 'Review', memberAgentIds: [agentId], mentionAgentIds: [agentId] });
+    const runId = run!.run_id;
+    const wait = scenario === 'missing-prompt';
+    try {
+      if (wait) {
+        const { cogseedGroupChatProjection } = await import('../../../../src/main/features/cogseed_backend/group-chat-projection');
+        const base = { userId, conversationId: cid, agentId, taskId: 'cogseed-task-state', sessionId: 'cogseed-session-state', groupChatRunId: runId };
+        await cogseedGroupChatProjection.project({ ...base, event: { eventId: 'start-state', type: 'task.started', payload: {} } });
+        await cogseedGroupChatProjection.project({ ...base, event: { eventId: 'wait-state', type: 'task.waiting_user', payload: { text: '  ' } } });
+      } else {
+        await bus.appendProjectedAgentMessage({ uid: userId, cid, runId, agentId, turnId: 'turn-state',
+          text: 'Incomplete', terminalStatus: 'completed', failureKind: 'runtime', failureCode: 'connection_lost' });
+      }
+      const messages = (await readMessages(userId, cid)).filter(m => m.from === agentId);
+      expect(messages).toHaveLength(1);
+      expect(messages[0].terminal_status).toBe(wait ? 'waiting_input' : 'failed');
+      expect(messages[0].text).not.toContain('cogseed.');
+      if (wait) expect(messages[0].failure_kind).toBeUndefined();
+      expect((await store.readRun(userId, cid, runId))?.actors[0]).toMatchObject({
+        terminal: wait ? 'blocked' : 'failed', reason: wait ? 'waiting_user' : 'connection_lost',
+      });
+    } finally { await bus.dropConv(userId, cid); }
+  });
+
+  it('settles the active projected member on cancellation without manufacturing an answer', async () => {
+    const userId = 'projection-cancel-user', agentId = 'cancel-agent';
+    (await import('../../../../src/main/features/users')).activateUser(userId);
+    const { createConversation } = await import('../../../../src/main/features/chats');
+    const { conversation_id: cid } = await createConversation(userId, { title: 'Cancel' });
+    const store = await import('../../../../src/main/features/group_chat/run_store');
+    const { readMessages } = await import('../../../../src/main/features/group_chat');
+    const bus = await import('../../../../src/main/features/group_chat/bus');
+    const { cogseedGroupChatProjection: projection } = await import('../../../../src/main/features/cogseed_backend/group-chat-projection');
+    const run = await store.createRun({ uid: userId, cid, submittedText: 'Check', memberAgentIds: [agentId], mentionAgentIds: [agentId] });
+    const base = { userId, conversationId: cid, agentId, taskId: 'cogseed-task-cancel', sessionId: 'cogseed-session-cancel', groupChatRunId: run!.run_id };
+    try {
+      await projection.project({ ...base, event: { eventId: 'cancel-start', type: 'task.started', payload: {} } });
+      await projection.project({ ...base, event: { eventId: 'cancel-stop', type: 'task.cancelled', payload: {} } });
+      expect(await projection.project({ ...base, event: { eventId: 'cancel-late', type: 'task.completed', payload: { text: 'late' } } })).toBe('dropped');
+      expect((await readMessages(userId, cid)).some(row => row.from === agentId)).toBe(false);
+      const persisted = await store.readRun(userId, cid, run!.run_id);
+      expect(persisted?.actors[0]).toMatchObject({ terminal: 'stopped', reason: 'user_stopped' });
+      expect(persisted?.status).toBe('stopped');
+    } finally { await bus.dropConv(userId, cid); }
+  });
+
   it('projects confirmation as waiting and resumes the same task in a fresh bubble exactly once', async () => {
     const { createCogSeedGroupChatProjection } = await import('../../../../src/main/features/cogseed_backend/group-chat-projection');
     const appendTerminalMessage = vi.fn(async (_input: unknown) => true);
@@ -330,7 +384,7 @@ describe('CogSeed Group Chat projection bridge', () => {
       terminalStatus: 'completed' as const,
     };
 
-    await bus.appendProjectedAgentMessage(input);
+    await Promise.all([bus.appendProjectedAgentMessage(input), bus.appendProjectedAgentMessage(input)]);
     await bus.appendProjectedAgentMessage(input);
 
     const groupChat = await import('../../../../src/main/features/group_chat');
@@ -414,11 +468,16 @@ describe('CogSeed Group Chat projection bridge', () => {
     });
     expect(afterDelete[0]).not.toHaveProperty('process');
 
+    // A tombstone outside the recent history window still owns the turn.
+    const padding = Array.from({ length: 10_000 }, (_, i) => ({
+      id: 'pad' + i, from: 'user', to: ['owner'], text: 'pad', ts: new Date().toISOString(),
+    }));
+    fs.appendFileSync(layout.conversationMessageFile(userId, cid), padding.map(row => JSON.stringify(row)).join('\n') + '\n');
     await expect(projection.project(input)).resolves.toBe('projected');
-    await expect(groupChat.readMessages(userId, cid)).resolves.toEqual([]);
     const afterRecovery = fs.readFileSync(layout.conversationMessageFile(userId, cid), 'utf8')
       .split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line));
-    expect(afterRecovery).toEqual(afterDelete);
+    expect(afterRecovery).toHaveLength(padding.length + 1);
+    expect(afterRecovery.filter(row => row.turn_id === input.executionId)).toEqual(afterDelete);
     expect(messageEvents).toHaveLength(1);
     expect(appendTerminalMessage).toHaveBeenCalledTimes(2);
 

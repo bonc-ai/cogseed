@@ -18,7 +18,7 @@ The Vite build checks static and dynamic imports, watched CSS dependencies, and 
 | `components/Icon.tsx` and `Avatar.tsx` | Icon registry, assistant identities, catalog and portrait selection |
 | `components/Composer.tsx`, `useBotTimeline.ts`, `useThreadExecution.ts` | Drafts, scoped history, submission and live execution |
 | `components/TaskContinuation.tsx`, `TaskForm.tsx` | Resume the original task with its owner, IDs and confirmation receipt |
-| `components/RunCenter.tsx`, `runModels.ts`, `runDirectory.ts` | Run projections, scoped attempt selection and agent directory |
+| `components/RunCenter.tsx`, `runModels.ts` | Run projections and scoped attempt selection |
 | `components/CognitionOntology.tsx`, `ontologyGraphModel.ts`, `ontology-graph-engine.ts` | Markdown-backed documents, pure projections and layout, per-view diagram controller |
 | `components/markdown.ts`, `dashboard.ts`, `documentControls.tsx` | Sanitized document rendering and static document fragments |
 | `components/PluginManager.tsx`, `PluginIframeHost.tsx`, `EduSeedBot.tsx` | Plugin actions, isolated content and bound education assistants |

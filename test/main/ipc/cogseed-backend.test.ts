@@ -147,7 +147,7 @@ describe('Mate Agent backend IPC channels', () => {
     await expect(call('cogseed.worktree.create', { branch: 'dev/test', baseRef: 'develop', uid: 'attacker' })).resolves.toMatchObject({ ok: true, branch: 'dev/test', verifiable: true });
     await expect(call('cogseed.worktree.remove', { path: '/safe/cogseed-worktree-dev-test', expectedBranch: 'dev/test', uid: 'attacker' })).resolves.toMatchObject({ ok: true, removed: true, branch: 'dev/test' });
     await expect(call('cogseed.task.action', { action: 'abort', taskId: 'cogseed-task-ipc', uid: 'attacker' })).resolves.toMatchObject({ ok: true, sessionId: 'cogseed-session-ipc', workflow: expect.objectContaining({ childTaskIds: [] }) });
-    await expect(call('cogseed.task.archived.purge', { uid: 'attacker' })).resolves.toMatchObject({ ok: true, purgedTaskIds: ['cogseed-task-archived'] });
+    await expect(call('cogseed.task.archived.purge', { taskIds: ['cogseed-task-archived'], uid: 'attacker' })).resolves.toMatchObject({ ok: true, purgedTaskIds: ['cogseed-task-archived'] });
     await expect(call('cogseed.collaboration.action', { action: 'approve-gate', taskId: 'cogseed-task-ipc', targetId: 'gate-1', uid: 'attacker' })).resolves.toMatchObject({ ok: true, sessionId: 'cogseed-session-ipc' });
 
     expect(cogseedService.create).toHaveBeenCalledWith(TEST_UID, expect.objectContaining({ requestId: 'req-ipc-planned', task: 'Do later.', uid: 'attacker' }));
@@ -167,7 +167,7 @@ describe('Mate Agent backend IPC channels', () => {
     expect(cogseedService.createWorktree).toHaveBeenCalledWith(TEST_UID, expect.objectContaining({ branch: 'dev/test', uid: 'attacker' }));
     expect(cogseedService.removeWorktree).toHaveBeenCalledWith(TEST_UID, expect.objectContaining({ expectedBranch: 'dev/test', uid: 'attacker' }));
     expect(cogseedService.action).toHaveBeenCalledWith(TEST_UID, expect.objectContaining({ action: 'abort', taskId: 'cogseed-task-ipc', uid: 'attacker' }));
-    expect(cogseedService.purgeArchived).toHaveBeenCalledWith(TEST_UID);
+    expect(cogseedService.purgeArchived).toHaveBeenCalledWith(TEST_UID, { taskIds: ['cogseed-task-archived'], uid: 'attacker' });
     expect(cogseedService.collaborationAction).toHaveBeenCalledWith(TEST_UID, expect.objectContaining({ action: 'approve-gate', targetId: 'gate-1', uid: 'attacker' }));
   });
 

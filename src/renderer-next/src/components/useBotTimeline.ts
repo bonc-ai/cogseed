@@ -64,7 +64,10 @@ export function isProjectionSidecar(message: Record<string, unknown>): boolean {
 export function messageFileNames(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
   const paths = value.filter((path): path is string => typeof path === 'string');
-  return [...new Set(paths)].map(path => path.split(/[\\/]/).at(-1) ?? '').filter(Boolean);
+  return [...new Set(paths)].map(path => {
+    const folder = path.match(/^folder:folder-[A-Za-z0-9_-]{8,80}:(.+)$/);
+    return folder ? folder[1] + '/' : path.split(/[\\/]/).at(-1) ?? '';
+  }).filter(Boolean);
 }
 
 export function threadMessageText(message: Record<string, unknown>): string {
@@ -77,8 +80,8 @@ export function threadMessageText(message: Record<string, unknown>): string {
 
 function isVisibleMessage(item: ThreadItem): boolean {
   if (item.kind === 'message' && isProjectionSidecar(item.message)) {
-    const { recall_citations, cognition_save_receipts, form } = item.message;
-    return Boolean(form || [recall_citations, cognition_save_receipts].some(rows => Array.isArray(rows) && rows.length));
+    const { recall_citations, cognition_save_receipts, form, kstar_envelope_confirm } = item.message;
+    return Boolean(form || kstar_envelope_confirm || [recall_citations, cognition_save_receipts].some(rows => Array.isArray(rows) && rows.length));
   }
   // The group host writes a separate run summary after the answer. Keep its
   // identity in the page merge, but show execution state in the task panel.

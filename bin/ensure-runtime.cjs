@@ -28,10 +28,9 @@ const KINDS = MANIFEST_RUNTIME_KINDS;
 const DOWNLOAD_TIMEOUT_MS = 10 * 60 * 1000;
 
 function die(message, extra) {
-  const payload = { ok: false, error: message };
-  if (extra) Object.assign(payload, extra);
-  process.stderr.write(JSON.stringify(payload, null, 2) + '\n');
-  process.exit(1);
+  const error = new Error(message);
+  error.cogseedPayload = { ok: false, error: message, ...(extra || {}) };
+  throw error;
 }
 
 function parseArgs(argv) {
@@ -246,7 +245,13 @@ function extractArchive(archive, extractDir, asset, opts) {
   const tarArgs = asset.archive === 'tar.gz'
     ? ['-xzf', archive, '-C', extractDir]
     : ['-xf', archive, '-C', extractDir];
-  let res = runCommand('tar', tarArgs, opts);
+  // The release gate prepends Git Bash so shell fixtures are available. Git
+  // Bash's tar treats a drive-letter path as a remote `C:` archive, while the
+  // Windows system binary handles native paths correctly.
+  const tarCommand = process.platform === 'win32'
+    ? path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe')
+    : 'tar';
+  let res = runCommand(tarCommand, tarArgs, opts);
   if (res.ok) return;
 
   if (asset.archive === 'zip') {
@@ -458,6 +463,17 @@ function replaceDir(dest, payloadDir) {
   }
 }
 
+function cleanupTempDir(tmp, opts) {
+  try {
+    fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 });
+  } catch (err) {
+    log(opts, 'runtime temporary directory cleanup failed', {
+      tmp,
+      error: err && err.message ? err.message : String(err),
+    });
+  }
+}
+
 function shouldRunSelfCheck(key) {
   return key === platformKey(process.platform, process.arch);
 }
@@ -525,7 +541,10 @@ async function ensureInRoot(root, kind, key, spec, asset, opts) {
   if (opts.check || opts.noDownload) return { kind, key, ...current };
 
   const dest = runtimeDir(root, kind, key);
-  const tmp = fs.mkdtempSync(path.join(root, `.${kind}-${key}-`));
+  // Stage beside the packaged runtime root. If Windows Defender or another
+  // process briefly holds a failed download, the leftover directory must not
+  // become a top-level packaged runtime kind and trip the closed-world gate.
+  const tmp = fs.mkdtempSync(path.join(path.dirname(root), `.cogseed-runtime-${kind}-${key}-`));
   const archive = path.join(tmp, asset.name);
   const extractDir = path.join(tmp, 'extract');
   const payloadDir = path.join(tmp, 'payload');
@@ -547,7 +566,7 @@ async function ensureInRoot(root, kind, key, spec, asset, opts) {
     writeMarker(payloadDir, kind, key, spec, asset);
     const versionOutput = selfCheck(kind, payloadDir, asset, key, { ...opts, manifestSpec: spec });
     replaceDir(dest, payloadDir);
-    fs.rmSync(tmp, { recursive: true, force: true });
+    cleanupTempDir(tmp, opts);
     return {
       kind,
       key,
@@ -560,7 +579,7 @@ async function ensureInRoot(root, kind, key, spec, asset, opts) {
       versionOutput,
     };
   } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    cleanupTempDir(tmp, opts);
   }
 }
 
@@ -608,4 +627,10 @@ async function main() {
   if (!ok) process.exit(1);
 }
 
-main().catch((err) => die('runtime ensure failed', { error: err && err.message }));
+main().catch((err) => {
+  const payload = err && err.cogseedPayload
+    ? err.cogseedPayload
+    : { ok: false, error: err && err.message ? err.message : String(err) };
+  process.stderr.write(JSON.stringify(payload, null, 2) + '\n');
+  process.exitCode = 1;
+});

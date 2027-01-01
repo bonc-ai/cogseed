@@ -139,7 +139,7 @@ describe('登录结果通道名三处一致', () => {
   });
 
   it('渲染端订阅同一通道', () => {
-    const renderer = fs.readFileSync(path.join(SRC, '../renderer/modules/hub-account.js'), 'utf8');
-    expect(renderer).toContain(`onPushEvent('${CHANNEL}'`);
+    const renderer = fs.readFileSync(path.join(SRC, '../renderer-next/src/App.tsx'), 'utf8');
+    expect(renderer).toContain(`'${CHANNEL}'`);
   });
 });

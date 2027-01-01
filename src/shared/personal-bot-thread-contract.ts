@@ -9,6 +9,14 @@ export type ComposerReference = z.infer<typeof composerReferenceSchema>;
 export const composerReferencesSchema = z.array(composerReferenceSchema).min(1).max(MAX_COMPOSER_REFERENCES);
 
 const identifier = z.string().min(1);
+export const threadOutputSchema = z.object({
+  id: z.string().regex(/^[0-9a-f]{64}$/), name: identifier, kind: z.enum(['file', 'web']), previewable: z.boolean(),
+  copyableText: z.boolean().optional(),
+});
+export type ThreadOutput = z.infer<typeof threadOutputSchema>;
+export function isBrowserOutput(output: Pick<ThreadOutput, 'kind' | 'name'>): boolean {
+  return output.kind === 'web' || /\.html?$/i.test(output.name);
+}
 const threadFilter = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('current-space'), spaceId: identifier.nullable() }).strict(),
   z.object({ kind: z.literal('all-readable-spaces') }).strict(),
@@ -43,7 +51,7 @@ export const personalBotThreadPageContract = {
   }),
   result: z.object({
     items: z.array(z.discriminatedUnion('kind', [
-      item.extend({ kind: z.literal('message'), message: z.record(z.unknown()) }),
+      item.extend({ kind: z.literal('message'), message: z.record(z.unknown()), outputs: z.array(threadOutputSchema).optional() }),
       item.extend({ kind: z.literal('unavailable') }),
     ])),
     nextCursor: cursor.nullable(),
@@ -59,6 +67,7 @@ const workScope = z.object({
 });
 const statusTarget = z.discriminatedUnion('kind', [
   workScope.extend({ kind: z.literal('new-work') }).passthrough(),
+  workScope.extend({ kind: z.literal('resume-session'), cid: z.string().min(1) }).passthrough(),
   workScope.extend({ kind: z.literal('checkpoint-branch'), cid: z.string() }).passthrough(),
 ]);
 
@@ -125,10 +134,18 @@ const taskDelegation = z.object({
   errorCode: z.string().optional(),
 }).passthrough();
 
+export const taskBrowserSchema = z.object({
+  phase: z.enum(['running', 'waiting', 'manual', 'expired']),
+  site: z.string(),
+  version: z.string().min(1),
+}).strict();
+
 const taskItem = z.object({
+  browser: taskBrowserSchema.optional(),
   reviewStatus: z.enum(['waiting_confirmation', 'acknowledged']).optional(),
   id: z.string(),
   title: z.string(),
+  displayTitle: z.string().optional(),
   status: z.string(),
   presentedState: z.string(),
   executionKind: z.string().optional(),
@@ -142,6 +159,10 @@ const taskItem = z.object({
   projectId: z.string().optional(),
   createdAt: z.string().optional(),
   updatedAt: z.string(),
+  /** Host timing lets the live execution surface resume its elapsed clock
+   * after a renderer refresh without changing the message timeline. */
+  executionStartedAt: z.string().optional(),
+  durationMs: z.number().nonnegative().optional(),
   waitingFor: z.object({}).passthrough().optional(),
   resultDeliveryState: z.string(),
   collaborators: z.array(taskCollaborator).optional(),
@@ -269,6 +290,7 @@ export const personalBotThreadPinContract = {
     requestId: z.string(),
     target: statusTarget,
     content: z.string(),
+    expectedCid: z.string().min(1).optional(),
     composerReferences: composerReferencesSchema.optional(),
   }).passthrough(),
   result: statusReceipt.nullable(),

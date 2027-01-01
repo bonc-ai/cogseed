@@ -299,7 +299,7 @@ export async function appendToGroup(uid: string, groupId: string, text: string):
 /** 写后矛盾检查：fire-and-forget，只报忧不报喜。 */
 function fireConflictCheck(uid: string, groupId: string, fieldName: string, value: string, existing: Array<{ value: string; restricted: boolean }>): void {
   if (!existing.length) return;
-  void import('./recall/ontology-conflicts')
+  void import('./cognition/ontology-conflicts')
     .then((m) => m.checkNewValueAgainst(uid, groupId, fieldName, value, existing))
     .catch(() => {});
 }

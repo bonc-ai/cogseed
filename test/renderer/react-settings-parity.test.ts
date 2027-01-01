@@ -7,7 +7,7 @@ import { expect, it } from 'vitest';
 const requireCjs = createRequire(import.meta.url);
 const rendererEntry = resolve(__dirname, '../../src/renderer-next/dist/index.html');
 
-it.runIf(process.env.COGSEED_VERIFY_REACT_DESKTOP === '1')('shows the auto-update retry entry and manual security re-check progress in the formal settings page', () => {
+it.runIf(process.env.COGSEED_VERIFY_REACT_DESKTOP === '1' || process.env.COGSEED_VERIFY_REACT_SETTINGS === '1')('shows the auto-update retry entry and manual security re-check progress in the formal settings page', () => {
   expect(existsSync(rendererEntry), 'Build the production renderer before opening Electron').toBe(true);
   const env = { ...process.env };
   delete env.ELECTRON_RUN_AS_NODE;

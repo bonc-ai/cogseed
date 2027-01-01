@@ -7,7 +7,7 @@ import type { AssetRuntimeContext } from '../runtime-eligibility';
 import { localCalendarDay } from '../ontology-shared/calendar-day';
 import { recordOntologyQueryReadReceipt } from '../ontology-shared/query-receipt';
 import { ontologySearchTokens } from '../ontology-shared/search-text';
-import { ontologyMdVisibleToTask } from './standing';
+import { evaluateBotRuleCondition, ontologyMdVisibleToTask } from './standing';
 import { listOntologiesMd, readOntologyMd } from './store';
 import { safeMdReadRefId } from './ref-id';
 
@@ -55,7 +55,9 @@ export async function readTaskRuleDigest(userId: string, input: {
       if (!doc || !ontologyMdVisibleToTask(doc.parsed.meta, input.context)) continue;
       const docVersion = Math.max(1, Math.trunc(doc.parsed.meta.version || 1));
       for (const rule of doc.parsed.rules) {
-        const values = [rule.title, rule.condition, rule.body, rule.exception || '']
+        const scope = evaluateBotRuleCondition(rule.condition, input.context?.agentId);
+        if (!scope.visible) continue;
+        const values = [rule.title, scope.effectiveCondition, rule.body, rule.exception || '']
           .map((value) => String(value).normalize('NFKC').toLowerCase());
         const joined = values.join('\u0000');
         const nameText = String(rule.title).normalize('NFKC').toLowerCase();

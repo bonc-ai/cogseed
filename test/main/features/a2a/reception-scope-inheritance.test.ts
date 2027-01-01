@@ -30,12 +30,6 @@ vi.mock('../../../../src/main/logger', () => {
   };
 });
 
-// KStar 投影预检在全新会话里会拦截 commander dispatch；本用例只关心 scope
-// 继承，不验证投影门禁。
-vi.mock('../../../../src/main/features/recall/context-projection', () => ({
-  previewContextProjection: vi.fn(async () => { throw new Error('no projection in inheritance tests'); }),
-}));
-
 const probe = vi.hoisted(() => ({
   calls: [] as Array<{
     sessionId: string;

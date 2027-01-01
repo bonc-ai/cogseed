@@ -1,24 +1,38 @@
-import { SharedTabs } from './SharedPageParts';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
-  buildGrowthQueue, buildGrowthUpdatePayload, confirmSkillEvolutionProposal, deferCognitionCandidate,
-  directInboxActions, growthCandidateTitle, growthContentCategory, growthOntologyRecheckRequired,
-  growthReadbackMatches, growthUpdateReadbackMatches, isSkillEvolutionPending, promoteCognitionCandidate,
-  promoteSkillEvolutionProposal, readCognitionGrowthCandidate, readCognitionGrowthCandidates, readCognitionGrowthEvidence,
-  readCognitionInbox, readCognitionSourceMessage, readSkillEvolutionProposals, rejectCognitionCandidate,
-  rejectSkillEvolutionProposal, resolveInboxItem, updateCognitionCandidate,
-  type GrowthCandidate, type GrowthCandidateEdit, type GrowthEvidence, type InboxAction, type InboxItem,
+  confirmSkillEvolutionProposal,
+  directInboxActions,
+  isSkillEvolutionPending,
+  promoteSkillEvolutionProposal,
+  readCognitionInbox,
+  readCognitionInboxBundle,
+  readSkillEvolutionProposals,
+  rejectSkillEvolutionProposal,
+  resolveInboxItem,
+  updateInboxProposal,
+  type InboxAction,
+  type InboxItem,
+  type InboxProposalUpdateInput,
+  type ScanProposalDetail,
   type SkillEvolutionProposal,
+  type SkillForkSource,
+  type SkillPatchDiffItem,
+  type SkillVerification,
 } from '../api/cognitionWorkspace';
 import {
-  confirmKstarReview, listKstarEpisodes, readKstarEpisode, readKstarReviewState, readKstarTrace,
-  type KstarEpisodeDetail, type KstarEpisodeReview, type KstarEpisodeRow, type KstarReviewState,
-  type KstarTrace, type KstarVerdict,
+  confirmBotKstarEnvelope,
+  listBotKstarEnvelopes,
+  listPendingBotKstarEnvelopes,
+  triggerBotKstarEnvelopeReview,
+  type BotKstarEnvelope,
 } from '../api/kstar';
+import { listAgents } from '../api/agents';
+import { listSpaces } from '../api/spaces';
 import type { useI18n } from '../i18n';
+import { CognitionSplitShell } from './CognitionSplitShell';
 import { ContactsDialog } from './ContactsDialog';
-import { Icon } from './Icon';
-import { SharedButton } from './SharedFormControls';
+import { Glyph, Icon } from './Icon';
+import { Button, SharedButton, SharedField } from './SharedFormControls';
 import './cognition-growth.css';
 
 type T = ReturnType<typeof useI18n>['t'];
@@ -27,50 +41,88 @@ type Props = { t: T; accountGeneration: AccountGeneration };
 export type GrowthTab = 'attention' | 'done' | 'reviews';
 type ActiveTab = 'attention' | 'done';
 type Phase = 'loading' | 'ready' | 'failed';
-type Loadable<T> = { phase: Phase; items: T[]; error: string };
-type CandidateAction = 'promote' | 'reject' | 'defer';
+type Loadable<V> = { phase: Phase; items: V[]; error: string };
 type EvolutionAction = 'confirm' | 'promote' | 'reject';
-type TypeFilter = 'all' | 'ontology' | 'skill' | 'review' | 'other';
+type Category = 'ontology' | 'skill' | 'review' | 'other';
+type ProgressInfo = { current: number; total: number };
 
 const MD_ONTOLOGY_REF_RE = /^(?:md|md-(?:rule|entity|concept)):/;
-
-function normalizeOntologyModuleRef(raw: string): string {
-  const clean = raw.trim();
-  if (!clean) return '';
-  if (MD_ONTOLOGY_REF_RE.test(clean)) return clean;
-  if (clean === 'mod-personal') return 'md:personal';
-  if (clean.startsWith('mod-')) return `md:${clean.slice(4)}`;
-  return `md:${clean}`;
-}
+const NUMERIC_ID_RE = /^\d+$/;
+const RAW_TECHNICAL_ID_RE = /^(?:sp_|bot_|agent_|usr_|u_|conv_|env_|sk_)[A-Za-z0-9_-]{3,}$/i;
+const RAW_UUID_OR_HEX_RE = /^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{12,})$/i;
+const OPAQUE_SLUG_ID_RE = /^[a-z0-9]+[-_][a-z0-9_-]{6,}$/i;
+const PERSONAL_SPACE_FILTER = '__personal__';
 
 function inboxOntologyTargetRef(item: InboxItem): string | undefined {
   const hit = (item.assetIds ?? []).find(id => MD_ONTOLOGY_REF_RE.test(id));
   return hit || undefined;
 }
 
-function candidateOntologyTargetRef(candidate: GrowthCandidate): string | undefined {
-  const recordIds = candidate.ontologyHandoff?.recordIds ?? [];
-  const mdRecord = recordIds.find(id => MD_ONTOLOGY_REF_RE.test(id));
-  if (mdRecord) return mdRecord;
-  const moduleId = candidate.ontologyHandoff?.moduleIds?.[0];
-  if (moduleId) return normalizeOntologyModuleRef(moduleId);
-  if (candidate.promotedAssetId && MD_ONTOLOGY_REF_RE.test(candidate.promotedAssetId)) return candidate.promotedAssetId;
-  if (candidate.targetAssetId && MD_ONTOLOGY_REF_RE.test(candidate.targetAssetId)) return candidate.targetAssetId;
-  if (recordIds[0]) return recordIds[0];
-  return undefined;
+function isPersonalRawSpaceId(rawId: string | undefined, spaceNames: ReadonlyMap<string, string>): boolean {
+  const id = rawId?.trim();
+  if (!id || spaceNames.has(id)) return false;
+  return NUMERIC_ID_RE.test(id) || id === 'personal' || id === 'default';
+}
+
+function isRawTechnicalId(id: string): boolean {
+  return NUMERIC_ID_RE.test(id)
+    || RAW_TECHNICAL_ID_RE.test(id)
+    || RAW_UUID_OR_HEX_RE.test(id)
+    || OPAQUE_SLUG_ID_RE.test(id);
+}
+
+function resolveSpaceDisplayName(
+  rawId: string | undefined,
+  spaceNames: ReadonlyMap<string, string>,
+  t: T,
+  options?: { omitPersonal?: boolean },
+): string {
+  const id = rawId?.trim();
+  if (!id) return '';
+  const known = spaceNames.get(id)?.trim();
+  if (known) return known;
+  if (NUMERIC_ID_RE.test(id) || id === 'personal' || id === 'default') {
+    return options?.omitPersonal ? '' : t('cognition.approval_space_personal', '个人空间');
+  }
+  if (isRawTechnicalId(id)) return '';
+  return id;
+}
+
+function resolveBotDisplayName(
+  rawId: string | undefined,
+  botNames: ReadonlyMap<string, string>,
+): string {
+  const id = rawId?.trim();
+  if (!id) return '';
+  const known = botNames.get(id)?.trim();
+  if (known) return known;
+  if (isRawTechnicalId(id)) return '';
+  return id;
+}
+
+function spaceFilterBucket(rawId: string | undefined, spaceNames: ReadonlyMap<string, string>): string | undefined {
+  const id = rawId?.trim();
+  if (!id) return undefined;
+  if (spaceNames.has(id)) return id;
+  if (isPersonalRawSpaceId(id, spaceNames)) return PERSONAL_SPACE_FILTER;
+  if (isRawTechnicalId(id)) return undefined;
+  return id;
 }
 
 type UnifiedPendingItem =
   | {
     key: string;
-    category: Exclude<TypeFilter, 'all'>;
+    category: Category;
     tag: string;
-    tone: 'ontology' | 'skill' | 'review' | 'other';
+    tone: Category;
     title: string;
     summary: string;
     meta: string;
     at: string;
     hardEvidence?: string;
+    sourceBotId?: string;
+    sourceSpaceId?: string;
+    sourceTriggerKind?: 'interactive' | 'routine' | 'delegated';
     kind: 'inbox';
     item: InboxItem;
   }
@@ -84,21 +136,11 @@ type UnifiedPendingItem =
     meta: string;
     at: string;
     hardEvidence?: string;
-    kind: 'review';
-    episode: KstarEpisodeRow;
-  }
-  | {
-    key: string;
-    category: Exclude<TypeFilter, 'all'>;
-    tag: string;
-    tone: 'ontology' | 'skill' | 'other';
-    title: string;
-    summary: string;
-    meta: string;
-    at: string;
-    hardEvidence?: string;
-    kind: 'candidate';
-    candidate: GrowthCandidate;
+    sourceBotId?: string;
+    sourceSpaceId?: string;
+    sourceTriggerKind?: 'interactive' | 'routine' | 'delegated';
+    kind: 'envelope_review';
+    envelope: BotKstarEnvelope;
   }
   | {
     key: string;
@@ -114,6 +156,47 @@ type UnifiedPendingItem =
     proposal: SkillEvolutionProposal;
   };
 
+type UnifiedDoneItem =
+  | {
+    key: string;
+    statusText: string;
+    title: string;
+    summary: string;
+    at: string;
+    searchText: string;
+    kind: 'inbox';
+    item: InboxItem;
+  }
+  | {
+    key: string;
+    statusText: string;
+    title: string;
+    summary: string;
+    at: string;
+    searchText: string;
+    kind: 'evolution';
+    proposal: SkillEvolutionProposal;
+  };
+
+function resolvedInboxStatusLabel(t: T, item: InboxItem): string {
+  const status = item.status || item.scan?.status;
+  if (status === 'applied') {
+    if (item.scan?.action === 'archive_delete') {
+      return t('cognition.asset_status.archived', '已归档');
+    }
+    const isSkill = item.scan?.target?.kind === 'skill'
+      || item.scan?.targetRecordKind === 'skill'
+      || item.scan?.createRecord?.kind === 'skill'
+      || Boolean(item.scan?.skillPatch)
+      || Boolean(item.scan?.skillPatches?.length);
+    if (isSkill) return t('cognition.activity_outcome_update', '已更新');
+    return t('cognition.activity_outcome_integrated', '已纳入本体');
+  }
+  if (status === 'rejected') return t('cognition.activity_outcome_rejected', '已拒绝');
+  if (status === 'superseded') return t('cognition.candidate_status_expired', '已失效');
+  return t('cognition.activity_outcome_confirmed', '已保存');
+}
+
 function errorText(cause: unknown): string {
   return cause instanceof Error ? cause.message : String(cause);
 }
@@ -128,17 +211,30 @@ function dateLabel(value?: string): string {
   return Number.isFinite(at) ? new Date(at).toLocaleString() : value;
 }
 
+function compactDateLabel(value?: string): string {
+  if (!value) return '';
+  const at = Date.parse(value);
+  if (!Number.isFinite(at)) return value;
+  const date = new Date(at);
+  return date.toLocaleString(undefined, {
+    month: 'numeric',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
 function sortTimestamp(value?: string): number {
   if (!value) return 0;
   const ts = Date.parse(value);
   return Number.isFinite(ts) ? ts : 0;
 }
 
-function useLoadable<T>(accountGeneration: AccountGeneration, reader: () => Promise<T[]>) {
-  const [state, setState] = useState<Loadable<T>>({ phase: 'loading', items: [], error: '' });
+function useLoadable<V>(accountGeneration: AccountGeneration, reader: () => Promise<V[]>) {
+  const [state, setState] = useState<Loadable<V>>({ phase: 'loading', items: [], error: '' });
   const mounted = useRef(false);
   const token = useRef(0);
-  const reload = useCallback(async (background = false): Promise<T[] | null> => {
+  const reload = useCallback(async (background = false): Promise<V[] | null> => {
     const request = ++token.current;
     const account = accountGeneration.current;
     const current = () => mounted.current && token.current === request && account === accountGeneration.current;
@@ -167,155 +263,63 @@ function useLoadable<T>(accountGeneration: AccountGeneration, reader: () => Prom
   return { state, reload };
 }
 
-function GrowthTabs({ t, value, attentionCount, doneCount, onChange }: {
-  t: T; value: ActiveTab; attentionCount: number; doneCount: number; onChange: (next: ActiveTab) => void;
-}) {
-  return <SharedTabs<ActiveTab> className="cognition-growth-tabs" label={t('cognition.growth_views', '待审批与已处理')}
-    value={value} onChange={onChange} items={[
-        {
-          value: 'attention',
-          label: t('cognition.growth_view_pending', '待审批'),
-          count: attentionCount,
-          attrs: { 'data-cognition-growth-tab': 'attention' },
-        },
-        {
-          value: 'done',
-          label: t('cognition.growth_view_done', '已处理'),
-          count: doneCount,
-          attrs: { 'data-cognition-growth-tab': 'done' },
-        },
-    ]} />;
+type LoadableValue<V> = { phase: Phase; value: V; error: string };
+type InboxBundle = { items: InboxItem[]; resolved: InboxItem[] };
+const EMPTY_INBOX_BUNDLE: InboxBundle = { items: [], resolved: [] };
+const hasInboxBundleData = (bundle: InboxBundle) => bundle.items.length > 0 || bundle.resolved.length > 0;
+
+function useLoadableValue<V>(
+  accountGeneration: AccountGeneration,
+  initialValue: V,
+  reader: () => Promise<V>,
+  hasValue: (value: V) => boolean,
+) {
+  const [state, setState] = useState<LoadableValue<V>>({ phase: 'loading', value: initialValue, error: '' });
+  const mounted = useRef(false);
+  const token = useRef(0);
+  const reload = useCallback(async (background = false, failureMessage?: string): Promise<V | null> => {
+    const request = ++token.current;
+    const account = accountGeneration.current;
+    const current = () => mounted.current && token.current === request && account === accountGeneration.current;
+    if (!background) setState(previous => ({ ...previous, phase: 'loading', error: '' }));
+    try {
+      const value = await reader();
+      if (!current()) return null;
+      setState({ phase: 'ready', value, error: '' });
+      return value;
+    } catch (cause) {
+      if (!current()) return null;
+      const error = failureMessage ?? errorText(cause);
+      setState(previous => hasValue(previous.value)
+        ? { phase: 'ready', value: previous.value, error }
+        : { phase: 'failed', value: initialValue, error });
+      return null;
+    }
+  }, [accountGeneration, hasValue, initialValue, reader]);
+  useEffect(() => {
+    mounted.current = true;
+    void reload();
+    return () => {
+      mounted.current = false;
+      token.current += 1;
+    };
+  }, [reload]);
+  return { state, reload };
 }
 
-function scopeValues(candidate: GrowthCandidate): string[] {
-  return String(candidate.suggestedScope || '').split(',').map(value => value.trim()).filter(Boolean);
-}
-
-function scopeLabel(t: T, candidate: GrowthCandidate): string {
-  const values = scopeValues(candidate);
-  if (!values.length) return t('cognition.activity_scope_unknown', '范围待核对');
-  const labels: Record<string, [string, string]> = {
-    general: ['cognition.capture.scope_general', '跨任务通用'],
-    personal: ['cognition.capture.scope_personal', '个人偏好与身份'],
-    report: ['cognition.capture.scope_report', '报告'],
-    code: ['cognition.capture.scope_code', '编程'],
-    review: ['cognition.capture.scope_review', '审查与评审'],
-    product: ['cognition.capture.scope_product', '产品工作'],
-  };
-  return values.map(value => {
-    const entry = labels[value.toLocaleLowerCase()];
-    return entry ? t(entry[0], entry[1]) : value;
-  }).join('、');
-}
-
-function typeLabel(t: T, candidate: GrowthCandidate): string {
-  const labels: Record<string, [string, string]> = {
-    cognition: ['cognition.growth_type_cognition', '认知内容'],
-    personal: ['ws.asset_type.personal', '个人身份与偏好'],
-    rule: ['ws.asset_type.rule', '决策规则与方法'],
-    template: ['ws.asset_type.template', '文档模板及项目事实'],
-    skill_method: ['ws.asset_type.skill_method', '可复用的技能'],
-    fact: ['cognition.asset_category_fact', '事实与知识'],
-  };
-  const entry = labels[String(candidate.suggestedType || '')];
-  return entry ? t(entry[0], entry[1]) : t('cognition.growth_type_other', '其他');
-}
-
-function riskLabel(t: T, candidate: GrowthCandidate): string {
-  const labels: Record<string, [string, string]> = {
-    low: ['cognition.capture.risk_low', '低'],
-    medium: ['cognition.capture.risk_medium', '中'],
-    high: ['cognition.capture.risk_high', '高'],
-  };
-  const entry = labels[String(candidate.risk || '')];
-  return entry ? t(entry[0], entry[1]) : t('cognition.growth_type_other', '其他');
-}
-
-function statusLabel(t: T, candidate: GrowthCandidate): string {
-  if (candidate.contentPurgedAt) return t('cognition.content_purged', '内容已清除');
-  if (candidate.ontologyHandoff?.status === 'integrated' || candidate.status === 'integrated')
-    return t('cognition.activity_outcome_integrated', '已纳入本体');
-  if (candidate.status === 'confirmed') return t('cognition.activity_outcome_confirmed', '已保存');
-  if (candidate.status === 'rejected') return t('cognition.activity_outcome_rejected', '已拒绝');
-  if (candidate.status === 'ignored') return t('cognition.activity_outcome_ignored', '已忽略');
-  if (candidate.status === 'expired') return t('cognition.activity_outcome_expired', '已过期');
-  if (candidate.status === 'superseded') return t('cognition.candidate_status_expired', '已失效');
-  if (candidate.status === 'failed') return t('cognition.candidate_status_failed', '处理失败');
-  if (candidate.status === 'deferred' || candidate.capabilities.isSnoozed)
-    return t('cognition.activity_deferred_result', '稍后 · 待处理');
-  if (candidate.capabilities.displayState === 'retired')
-    return t('cognition.candidate_status_retired', '旧资产候选');
-  if (candidate.capabilities.displayState === 'weak_evidence')
-    return t('cognition.candidate_status_weak_evidence', '证据不足');
-  if (candidate.capabilities.eligibility === 'ineligible')
-    return t('cognition.activity_attention_content', '需修改内容后重核');
-  return t('cognition.candidate_status_pending', '待确认');
-}
-
-function reasonLabel(t: T, candidate: GrowthCandidate): string {
-  if (candidate.contentPurgedAt) return t('cognition.content_purged', '内容已清除');
-  if (candidate.capabilities.isSnoozed) return t('cognition.activity_deferred_result', '稍后 · 待处理');
-  if (candidate.ontologyHandoff || ['confirmed', 'integrated', 'rejected', 'ignored', 'expired', 'superseded'].includes(candidate.status))
-    return statusLabel(t, candidate);
-  const reasons = candidate.capabilities.ineligibleReasons ?? [];
-  if (reasons.includes('type_conflicts_with_existing'))
-    return t('cognition.activity_attention_conflict', '需裁定冲突');
-  if (reasons.some(reason => ['rule_boundary_required', 'rule_missing_boundary'].includes(reason)))
-    return t('cognition.activity_attention_boundary', '需补充边界');
-  if (candidate.capabilities.displayState === 'weak_evidence' || reasons.includes('evidence_missing'))
-    return t('cognition.activity_attention_evidence', '需补充或核对证据');
-  if (candidate.capabilities.eligibility === 'ineligible')
-    return t('cognition.activity_attention_content', '需修改内容后重核');
-  const labels: Record<string, [string, string]> = {
-    create: ['cognition.activity_decision_create', '确认保存'],
-    update: ['cognition.activity_decision_update', '核对更新'],
-    limit_scope: ['cognition.activity_decision_limit_scope', '核对范围'],
-    pause: ['cognition.activity_decision_pause', '确认停用'],
-    keep_current: ['cognition.activity_decision_keep_current', '确认保留现有内容'],
-    reject: ['cognition.activity_decision_reject', '确认忽略'],
-  };
-  const entry = labels[String(candidate.suggestedAction || 'create')];
-  return entry ? t(entry[0], entry[1]) : t('cognition.activity_check', '需要核对');
-}
-
-function sourceLabel(t: T, candidate: GrowthCandidate): string {
-  if (candidate.origin === 'manual') return t('cognition.source_manual', '手动输入');
-  const signal = candidate.learningSignal as { source?: unknown } | null | undefined;
-  if (signal && String(signal.source || '') === 'preference_scan')
-    return t('cognition.source_pref_scan', '偏好扫描');
-  if (signal || candidate.learningProvenance || candidate.origin === 'kstar')
-    return t('cognition.source_kstar_review', '任务复盘');
-  if (candidate.origin === 'teaching') return t('cognition.source_teaching', '教学记录');
-  return t('cognition.source_capture', '会话整理');
-}
-
-function promoteLabel(t: T, candidate: GrowthCandidate): string {
-  if (candidate.proposalTarget === 'ontology') return t('cognition.ontology_proposal_save', '批准并写入本体');
-  if (['update', 'limit_scope'].includes(String(candidate.suggestedAction || '')) && candidate.targetAssetId)
-    return t('recall.asset_approval.confirm', '保存更新');
-  return t('cognition.candidate_save_and_use', '批准保存');
-}
-
-function sourceKindLabel(t: T, ref: GrowthEvidence['ref']): string {
-  const kind = String(ref.kind || '');
-  if (kind === 'conversation' || kind === 'message') return t('cognition.source_conversation', '会话');
-  if (kind === 'artifact_file' || kind === 'artifact') return t('cognition.source_artifact', 'Artifact 与文件');
-  if (kind === 'execution_evaluation' || kind === 'execution') return t('cognition.growth_source_execution', '任务复盘');
-  if (kind === 'user_teaching_signal') return t('cognition.growth_source_teaching', '教学记录');
-  if (kind === 'authorized_external_system') return t('cognition.growth_source_external', '外部系统');
-  return t('cognition.evidence_fallback', '来源记录');
-}
-
-function evidenceStateText(t: T, item: GrowthEvidence): string {
-  if (item.state === 'available') return '';
-  if (item.state === 'unavailable') return t('cognition.source_unavailable_label', '来源记录不可用');
-  if (item.state === 'missing') return t('cognition.growth_evidence_missing', '来源记录不存在');
-  if (item.state === 'read_failed') return t('cognition.activity_source_unavailable', '当前无法读取此来源，不能核对原文；其他可用来源仍可逐项查看。');
-  if (item.state === 'changed') return t('cognition.activity_source_changed', '来源内容发生变化，需要重新核对原文。');
-  if (item.state === 'ambiguous') return t('cognition.activity_source_ambiguous', '找到多处相同原文，尚未确定引用位置。');
-  if (item.state === 'unmatched') return t('cognition.activity_source_unmatched', '来源线索已保留，但未在对应消息或附件中找到原文。');
-  if (item.state === 'unrecorded') return t('cognition.growth_evidence_no_excerpt', '此来源未保留可读的原文摘录。');
-  return '';
+function MetaLine({ parts }: { parts: Array<ReactNode | null | undefined | false> }) {
+  const visible = parts.filter(Boolean);
+  if (!visible.length) return null;
+  return (
+    <div className="cognition-meta-line">
+      {visible.map((part, idx) => (
+        <span key={idx} className="cognition-meta-item">
+          {idx > 0 && <span className="cognition-meta-sep" aria-hidden="true">·</span>}
+          {part}
+        </span>
+      ))}
+    </div>
+  );
 }
 
 function sharedProposalErrorText(t: T, code: string): string | null {
@@ -324,52 +328,16 @@ function sharedProposalErrorText(t: T, code: string): string | null {
   if (code === 'source_changed')
     return t('cognition.proposal_error_source_changed', '来源证据已变更或不可用，无法直接应用此提案');
   if (code === 'baseline_changed')
-    return t('cognition.proposal_error_baseline_changed', '目标本体已更新到新版本，请刷新后重新核对再批准');
+    return t('cognition.proposal_error_baseline_changed', '目标本体已变更或存在同名冲突，这条旧提案无法直接套用；请拒绝后等待下次整理重新生成。');
   if (code === 'target_missing' || code === 'not_found')
     return t('cognition.proposal_error_target_missing', '目标本体不存在或已被删除');
   if (code === 'proposal_binding_invalid')
     return t('cognition.proposal_error_binding_invalid', '提案绑定信息已失效，请重新触发扫描');
   if (code === 'scope_changed')
     return t('cognition.proposal_error_scope_changed', '目标本体权限或范围已变更，无法直接写入');
-  return null;
-}
-
-function candidateErrorText(t: T, cause: unknown): string {
-  const code = errorCode(cause);
-  if (!code) return errorText(cause);
-  const shared = sharedProposalErrorText(t, code);
-  if (shared) return shared;
-  if (code === 'two_homes_target_retired')
-    return t('cognition.candidate_error_two_homes_retired', '资产库已退役：新知识只能保存到本体或技能包，这条旧资产候选不能再确认。');
-  if (code === 'recall_candidate_terminal')
-    return t('cognition.candidate_error_terminal', '这条候选已经处理过了（已确认、已拒绝或已失效），不能再改。');
-  if (code === 'recall_candidate_evidence_insufficient')
-    return t('cognition.candidate_error_evidence_insufficient', '证据不足：补上可追溯的证据引用后才能确认。');
-  if (code === 'recall_candidate_risk_gate')
-    return t('cognition.candidate_error_risk_gate', '这是高风险变更，需要你单独确认后才能保存。');
-  if (code === 'recall_candidate_not_found')
-    return t('cognition.candidate_error_not_found', '这条候选已经不在了，可能已被处理或已过期。');
-  if (code === 'recall_candidate_content_too_long')
-    return t('cognition.candidate_error_content_too_long', '内容太长，先精简后再保存。');
-  if (code === 'ontology_meaning_unresolved')
-    return t('cognition.candidate_error_ontology_unresolved', '本体建议还有未明确的含义，先核对再保存。');
-  if (code === 'recall_candidate_similar_asset')
-    return t('cognition.candidate_error_similar_asset', '检测到与现有资产高度相似——确认是新条目，还是同一条的修订（改为更新）。');
-  if (code === 'recall_candidate_duplicate')
-    return t('cognition.candidate_error_duplicate', '已经有一条内容相同的候选，先去处理那一条。');
-  if (code === 'recall_candidate_unknown_source')
-    return t('cognition.candidate_error_unknown_source', '有一条证据引用在来源列表里找不到，不能保存。证据只能从真实来源中选取。');
-  if (code === 'recall_candidate_handoff_incomplete')
-    return t('cognition.candidate_error_handoff_incomplete', '上一次确认没有走完，资产还没落定。先重试确认，再修改内容。');
-  if (code === 'recall_candidate_scope_policy_mismatch')
-    return t('cognition.candidate_error_scope_mismatch', '这条建议与目标资产的使用范围不一致，不能合并更新。请保存为新资产，或选择范围相同的目标。');
-  if (code === 'recall_candidate_security_blocked')
+  if (code === 'gate_blocked')
     return t('cognition.candidate_error_security_blocked', '内容被认知安全闸门拦下，不能沉淀为资产。');
-  if (code === 'recall_capture_not_review_ready')
-    return t('cognition.candidate_error_capture_not_review_ready', '它所属的整理任务还没到可复核状态，稍后再确认。');
-  if (code === 'recall_capture_writing')
-    return t('cognition.candidate_error_capture_writing', '它所属的整理任务正在写入，等这一次写完再试。');
-  return t('cognition.candidate_error_generic', '这次操作没有完成，请稍后重试。');
+  return null;
 }
 
 function inboxErrorText(t: T, cause: unknown): string {
@@ -377,7 +345,7 @@ function inboxErrorText(t: T, cause: unknown): string {
   const shared = sharedProposalErrorText(t, code);
   if (shared) return shared;
   if (code === 'promotion_gate_rejected')
-    return t('cognition.inbox_error_gate_rejected', '选边已生效，但保留的这一条还需要完成确认检查。');
+    return t('cognition.inbox_error_gate_rejected', '保留的这一条还需要完成确认检查。');
   if (code === 'version_conflict')
     return t('cognition.inbox_error_version_conflict', '这条资产刚被别的改动更新过（版本冲突），请重试。');
   if (code === 'unsupported_item_kind')
@@ -388,18 +356,22 @@ function inboxErrorText(t: T, cause: unknown): string {
 }
 
 function inboxActionLabel(t: T, action: InboxAction, item: InboxItem): string {
-  if (action === 'claim') return t('cognition.inbox_action_claim', '保留这一条');
   if (action === 'approve') return t('cognition.scan_adjustment_approve', '批准并写入');
   if (action === 'reject' && item.kind === 'scan_adjustment') return t('cognition.scan_adjustment_reject', '拒绝');
-  if (action === 'reject') return t('cognition.inbox_action_reject', '拒绝');
-  return t('cognition.inbox_action_ignore', '忽略');
+  return t('cognition.inbox_action_reject', '拒绝');
 }
 
-function verdictLabel(t: T, verdict: KstarVerdict): string {
-  if (verdict === 'met') return t('rendererNext.kstar.verdictMet', '符合预期');
-  if (verdict === 'partial') return t('rendererNext.kstar.verdictPartial', '部分符合');
-  if (verdict === 'not_met') return t('rendererNext.kstar.verdictNotMet', '未达预期');
-  return t('rendererNext.kstar.verdictSkip', '跳过确认');
+function isSkillCodeProposal(scan?: ScanProposalDetail): boolean {
+  if (!scan) return false;
+  if (scan.skillPatches && scan.skillPatches.length > 0) return true;
+  return Boolean(scan.skillPatch && /^(?:scripts\/|evals\/)/.test(scan.skillPatch.file));
+}
+
+function canEditInboxItem(item: InboxItem): boolean {
+  const actions = directInboxActions(item);
+  if (!actions.length) return false;
+  if (isSkillCodeProposal(item.scan)) return false;
+  return item.scan?.action !== 'archive_delete' && item.scan?.action !== 'merge';
 }
 
 function outcomeLabel(t: T, outcome?: string) {
@@ -412,308 +384,6 @@ function outcomeLabel(t: T, outcome?: string) {
   };
   const label = Object.hasOwn(labels, outcome) ? labels[outcome] : undefined;
   return label ? t(`cognition.review_outcome_${label}`, outcome) : outcome;
-}
-
-function episodeStatusLabel(t: T, status?: string): string {
-  if (status === 'completed') return t('rendererNext.kstar.statusCompleted', '已完成');
-  if (status === 'failed') return t('rendererNext.kstar.statusFailed', '失败');
-  if (status === 'running') return t('rendererNext.kstar.statusRunning', '进行中');
-  if (status === 'cancelled') return t('rendererNext.kstar.statusCancelled', '已取消');
-  return status || t('rendererNext.kstar.statusUnknown', '未知');
-}
-
-type SourceTarget = {
-  conversationId: string;
-  messageId: string;
-  title?: string;
-  location?: string;
-};
-
-function EvidenceBlock({ t, candidate, state, onRetry, onOpenSource }: {
-  t: T;
-  candidate: GrowthCandidate;
-  state: { id: string; phase: Phase; items: GrowthEvidence[]; error: string } | null;
-  onRetry: () => void;
-  onOpenSource: (target: SourceTarget) => void;
-}) {
-  const loaded = state && state.id === candidate.id ? state : null;
-  const count = loaded?.phase === 'ready' ? loaded.items.length : 0;
-  return <section className="cognition-growth-evidence" data-cognition-growth-evidence>
-    <div className="cognition-growth-evidence-head">
-      <h4>{t('cognition.growth_evidence_title', '来源证据')}</h4>
-      {count > 0 && <span className="cognition-count-badge">{count}</span>}
-    </div>
-    {(!loaded || loaded.phase === 'loading')
-      && <p className="state-row" role="status">{t('cognition.growth_evidence_loading', '正在读取来源证据…')}</p>}
-    {loaded?.phase === 'failed' && <>
-      <p className="plugin-install-error" role="alert">{t('cognition.growth_evidence_failed', '来源证据读取失败')} · {loaded.error}</p>
-      <button type="button" className="text-button" onClick={onRetry}>{t('rendererNext.retry', '重试')}</button>
-    </>}
-    {loaded?.phase === 'ready' && loaded.items.length === 0
-      && <p className="section-empty">{t('cognition.growth_evidence_empty', '没有可核对的来源记录')}</p>}
-    {loaded?.phase === 'ready' && loaded.items.length > 0
-      && <ul className="cognition-growth-evidence-list">
-        {loaded.items.map((item, index) => {
-          const title = item.title || item.ref.title
-            || (item.ref.kind === 'conversation'
-              ? t('cognition.evidence_conversation_generic', '一段对话')
-              : t('cognition.evidence_fallback', '来源记录'));
-          const stateText = evidenceStateText(t, item);
-          const excerpt = item.state === 'available' ? String(item.excerpt || '').trim() : '';
-          const openTarget = item.state === 'available' ? item.openTarget : undefined;
-          const sourceLines = item.state === 'available' && item.location
-            ? t('cognition.activity_source_lines', '原文第 {start}–{end} 行', {
-              start: String(item.location.startLine), end: String(item.location.endLine),
-            })
-            : '';
-          return <li key={`${item.ref.kind || 'source'}:${item.ref.id || index}:${index}`}>
-            <div className="cognition-growth-evidence-head">
-              <strong>{title}</strong>
-              <span className="cognition-workspace-note">{sourceKindLabel(t, item.ref)}</span>
-            </div>
-            {stateText && <p className="cognition-workspace-note">{stateText}</p>}
-            {!stateText && !excerpt
-              && <p className="cognition-workspace-note">{t('cognition.growth_evidence_no_excerpt', '此来源未保留可读的原文摘录。')}</p>}
-            {excerpt && (excerpt.length > 600
-              ? <details className="cognition-growth-excerpt">
-                <summary>{excerpt.slice(0, 240)}…</summary>
-                <p>{excerpt}</p>
-              </details>
-              : <blockquote className="cognition-growth-excerpt">
-                {item.excerptKind === 'conversation_context'
-                  && <span className="cognition-growth-excerpt-label">{t('cognition.prototype_context_excerpt', '来源对话节选（供核对）')}</span>}
-                <p>{excerpt}</p>
-              </blockquote>)}
-            {sourceLines && <p className="cognition-workspace-note"
-              data-cognition-growth-source-location={`${item.location?.startLine}:${item.location?.endLine}`}>{sourceLines}</p>}
-            {!sourceLines && item.state === 'available' && <p className="cognition-workspace-note"
-              data-cognition-growth-source-location={openTarget ? 'message' : 'missing'}>
-              {openTarget
-                ? t('cognition.growth_evidence_location_partial', '来源可定位到对话消息，但未记录行号。')
-                : t('cognition.growth_evidence_location_missing', '来源未记录可定位位置。')}
-            </p>}
-            {openTarget?.attachmentName && <p className="cognition-workspace-note">
-              {t('cognition.growth_evidence_attachment', '附件：{name}', { name: openTarget.attachmentName })}
-            </p>}
-            {openTarget && <button type="button" className="text-button"
-              data-cognition-source-open={openTarget.messageId}
-              onClick={() => onOpenSource({
-                conversationId: openTarget.conversationId,
-                messageId: openTarget.messageId,
-                title,
-                ...(sourceLines ? { location: sourceLines } : {}),
-              })}>
-              {t('cognition.growth_source_open', '查看原文')}
-            </button>}
-          </li>;
-        })}
-      </ul>}
-  </section>;
-}
-
-const CONTENT_CATEGORIES = [
-  ['rule', 'cognition.content_category_rule', '规则'],
-  ['preference', 'cognition.content_category_preference', '偏好'],
-  ['template', 'cognition.content_category_template', '模板'],
-  ['method', 'cognition.content_category_method', '方法'],
-  ['lesson', 'cognition.content_category_lesson', '经验教训'],
-  ['unclassified', 'cognition.content_category_unclassified', '待分类'],
-] as const;
-
-function editLines(value: string): string[] {
-  return value.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
-}
-
-function SourceMessageDialog({ t, target, accountGeneration, onClose }: {
-  t: T;
-  target: SourceTarget;
-  accountGeneration: AccountGeneration;
-  onClose: () => void;
-}) {
-  const [attempt, setAttempt] = useState(0);
-  const [state, setState] = useState<{
-    phase: Phase;
-    message?: Awaited<ReturnType<typeof readCognitionSourceMessage>>;
-    error?: string;
-  }>({ phase: 'loading' });
-
-  useEffect(() => {
-    let active = true;
-    const account = accountGeneration.current;
-    setState({ phase: 'loading' });
-    readCognitionSourceMessage(target.conversationId, target.messageId)
-      .then(message => {
-        if (active && account === accountGeneration.current) setState({ phase: 'ready', message });
-      })
-      .catch(cause => {
-        if (active && account === accountGeneration.current) setState({ phase: 'failed', error: errorText(cause) });
-      });
-    return () => { active = false; };
-  }, [accountGeneration, attempt, target]);
-
-  const message = state.message;
-  const role = message?.from === 'user'
-    ? t('rendererNext.roleUser', '用户')
-    : message?.from === 'system'
-      ? t('rendererNext.roleSystem', '系统')
-      : t('rendererNext.roleAssistant', '助手');
-  return <ContactsDialog title={t('cognition.growth_source_title', '来源原文')}
-    description={target.title} onClose={onClose} initialFocus="[data-cognition-source-close]"
-    footer={<button type="button" className="secondary-button" data-cognition-source-close onClick={onClose}>
-      {t('common.close', '关闭')}
-    </button>}>
-    <div data-cognition-source-dialog>
-      {state.phase === 'loading' && <p className="state-row" role="status">{t('cognition.growth_source_loading', '正在读取来源原文…')}</p>}
-      {state.phase === 'failed' && <>
-        <p className="plugin-install-error" role="alert">{t('cognition.growth_source_failed', '来源原文读取失败')} · {state.error}</p>
-        <button type="button" className="text-button" data-cognition-source-retry
-          onClick={() => setAttempt(value => value + 1)}>{t('rendererNext.retry', '重试')}</button>
-      </>}
-      {state.phase === 'ready' && message && !message.found && <p className="section-empty">
-        {t('cognition.growth_source_not_found', '当前可读窗口里找不到这条来源消息；它可能超出最近 500 条或已被删除。')}
-      </p>}
-      {state.phase === 'ready' && message?.found && <>
-        <p className="cognition-workspace-note">
-          {[message.conversationTitle || target.title, role, message.at ? dateLabel(message.at) : ''].filter(Boolean).join(' · ')}
-        </p>
-        {target.location && <p className="cognition-workspace-note">{target.location}</p>}
-        {message.deleted
-          ? <p className="section-empty" role="status">{t('cognition.growth_source_deleted', '这条来源消息已删除。')}</p>
-          : <blockquote className="cognition-growth-excerpt">
-            <p>{message.text || t('cognition.growth_source_empty', '这条消息没有可读正文。')}</p>
-          </blockquote>}
-      </>}
-    </div>
-  </ContactsDialog>;
-}
-
-function CandidateEditor({ t, candidate, busy, error, onSave, onCancel }: {
-  t: T;
-  candidate: GrowthCandidate;
-  busy: boolean;
-  error: string;
-  onSave: (edit: GrowthCandidateEdit) => void;
-  onCancel: () => void;
-}) {
-  const ontology = candidate.proposalTarget === 'ontology';
-  const [summary, setSummary] = useState(candidate.summary || '');
-  const [judgment, setJudgment] = useState(candidate.judgment || '');
-  const [value, setValue] = useState(candidate.value || '');
-  const [contentCategory, setContentCategory] = useState(growthContentCategory(candidate));
-  const [suggestedScope, setSuggestedScope] = useState(candidate.suggestedScope || '');
-  const [applicable, setApplicable] = useState((candidate.applicableWhen ?? []).join('\n'));
-  const [forbidden, setForbidden] = useState((candidate.forbiddenWhen ?? []).join('\n'));
-  const [uncertainty, setUncertainty] = useState(candidate.uncertainty || '');
-  const [formError, setFormError] = useState('');
-
-  const validate = (): string => {
-    if (!summary.trim()) return t('cognition.growth_edit_name_required', '请填写认知名称。');
-    if (!judgment.trim()) return t('cognition.growth_edit_content_required', '请填写可复用内容。');
-    if (summary.trim().length > 60) return t('cognition.growth_edit_name_too_long', '认知名称最多 60 个字符。');
-    if (judgment.trim().length > 4_000) return t('cognition.growth_edit_content_too_long', '可复用内容最多 4000 个字符。');
-    if (!ontology && !value.trim()) return t('cognition.growth_edit_value_required', '请填写用途。');
-    if (!ontology && value.trim().length > 4_000) return t('cognition.growth_edit_value_too_long', '用途最多 4000 个字符。');
-    if (!ontology && !suggestedScope.trim()) return t('cognition.candidate_scope_required', '先填写作用范围：没有范围的资产不会被带入任何任务。');
-    if (!ontology && suggestedScope.trim().length > 500) return t('cognition.growth_edit_scope_too_long', '适用范围最多 500 个字符。');
-    if (!ontology && editLines(applicable).length > 32) return t('cognition.growth_edit_conditions_limit', '适用场景最多 32 条。');
-    if (!ontology && editLines(forbidden).length > 32) return t('cognition.growth_edit_conditions_limit', '禁用场景最多 32 条。');
-    if (!ontology && [...editLines(applicable), ...editLines(forbidden)].some(line => line.length > 500))
-      return t('cognition.growth_edit_condition_too_long', '每条适用或禁用场景最多 500 个字符。');
-    if (!ontology && uncertainty.trim().length > 1_000) return t('cognition.growth_edit_uncertainty_too_long', '不确定性说明最多 1000 个字符。');
-    return '';
-  };
-
-  const submit = () => {
-    const invalid = validate();
-    if (invalid) {
-      setFormError(invalid);
-      return;
-    }
-    setFormError('');
-    onSave({
-      summary: summary.trim(),
-      judgment: judgment.trim(),
-      value: ontology ? String(candidate.value || '') : value.trim(),
-      suggestedScope: ontology ? String(candidate.suggestedScope || '') : suggestedScope.trim(),
-      applicableWhen: ontology ? (candidate.applicableWhen ?? []) : editLines(applicable),
-      forbiddenWhen: ontology ? (candidate.forbiddenWhen ?? []) : editLines(forbidden),
-      uncertainty: ontology ? String(candidate.uncertainty || '') : uncertainty.trim(),
-      ...(!ontology ? { contentCategory } : {}),
-    });
-  };
-
-  return <form className="cognition-growth-editor" data-cognition-growth-editor
-    onSubmit={event => { event.preventDefault(); if (!busy) submit(); }}>
-    <p className="cognition-workspace-note">
-      {ontology
-        ? t('cognition.growth_edit_ontology_hint', '这里保存的是修改要求；保存后需要重新核对关联的本体建议，不能直接确认保存。')
-        : t('cognition.growth_edit_hint', '保存会保留原有来源引用、目标与风险规格；不会改写来源证据。')}
-    </p>
-    {(formError || error) && <p className="plugin-install-error" role="alert">{formError || error}</p>}
-    <label className="cognition-growth-field">
-      <span>{t('cognition.capture.name', '认知名称')}</span>
-      <input value={summary} maxLength={60} disabled={busy} data-cognition-growth-field="summary"
-        onChange={event => setSummary(event.currentTarget.value)} />
-    </label>
-    <label className="cognition-growth-field">
-      <span>{ontology ? t('cognition.ontology_edit_request', '修改要求') : t('cognition.capture.summary', '可复用内容')}</span>
-      <textarea value={judgment} maxLength={4_000} rows={5} disabled={busy} data-cognition-growth-field="judgment"
-        onChange={event => setJudgment(event.currentTarget.value)} />
-    </label>
-    {!ontology && <>
-      <label className="cognition-growth-field">
-        <span>{t('cognition.detail_future_use', '用途')}</span>
-        <textarea value={value} maxLength={4_000} rows={3} disabled={busy} data-cognition-growth-field="value"
-          onChange={event => setValue(event.currentTarget.value)} />
-      </label>
-      <label className="cognition-growth-field">
-        <span>{t('cognition.content_category', '分类')}</span>
-        <select value={contentCategory} disabled={busy} data-cognition-growth-field="contentCategory"
-          onChange={event => setContentCategory(event.currentTarget.value)}>
-          {CONTENT_CATEGORIES.map(([val, key, fallback]) =>
-            <option key={val} value={val}>{t(key, fallback)}</option>)}
-        </select>
-      </label>
-      <label className="cognition-growth-field">
-        <span>{t('cognition.candidate_scope_domain', '适用任务')}</span>
-        <input value={suggestedScope} maxLength={500} disabled={busy} data-cognition-growth-field="scope"
-          onChange={event => setSuggestedScope(event.currentTarget.value)} />
-      </label>
-      <label className="cognition-growth-field">
-        <span>{t('cognition.asset_version_applicable', '适用场景')}</span>
-        <textarea value={applicable} rows={2} disabled={busy} data-cognition-growth-field="applicable"
-          placeholder={t('cognition.growth_edit_lines_hint', '每行一条')}
-          onChange={event => setApplicable(event.currentTarget.value)} />
-      </label>
-      <label className="cognition-growth-field">
-        <span>{t('cognition.asset_version_forbidden', '禁用场景')}</span>
-        <textarea value={forbidden} rows={2} disabled={busy} data-cognition-growth-field="forbidden"
-          placeholder={t('cognition.growth_edit_lines_hint', '每行一条')}
-          onChange={event => setForbidden(event.currentTarget.value)} />
-      </label>
-      <label className="cognition-growth-field">
-        <span>{t('cognition.chain_uncertainty_label', '还不确定的地方')}</span>
-        <textarea value={uncertainty} maxLength={1_000} rows={2} disabled={busy} data-cognition-growth-field="uncertainty"
-          onChange={event => setUncertainty(event.currentTarget.value)} />
-      </label>
-    </>}
-    <div className="cognition-growth-actions">
-      <button type="submit" className="primary-button" disabled={busy} data-cognition-growth-action="save-edit">
-        {busy ? t('common.loading', '加载中…') : t('cognition.activity_save_validate', '保存修改并校验')}
-      </button>
-      <button type="button" className="secondary-button" disabled={busy} data-cognition-growth-action="cancel-edit"
-        onClick={onCancel}>{t('common.cancel', '取消')}</button>
-    </div>
-  </form>;
-}
-
-function hardEvidenceHint(t: T, candidate: GrowthCandidate): string {
-  const raw = (candidate as { evidenceGate?: { tier?: unknown; distinctTaskCount?: unknown } }).evidenceGate;
-  if (!raw || raw.tier !== 'hard_evidence') return '';
-  const tasks = Number(raw.distinctTaskCount || 0);
-  return tasks >= 2
-    ? t('cognition.growth_hard_evidence_multi', '优先核对 · 跨 {n} 个任务硬证据', { n: String(tasks) })
-    : t('cognition.growth_hard_evidence', '优先核对 · 含硬证据');
 }
 
 const SCAN_FIELD_LABELS: Record<string, [string, string]> = {
@@ -748,469 +418,1351 @@ function scanActionLabel(t: T, action: string): string {
   return t('cognition.activity_check', '需要核对');
 }
 
-function InboxReviewWorkbench({ t, item, busy, error, onBack, onAction, onOpenOntology }: {
+function normCompare(value?: string): string {
+  return (value || '').trim().replace(/\s+/g, ' ').toLocaleLowerCase();
+}
+
+function duplicatesTitle(value: string, title: string): boolean {
+  const v = normCompare(value);
+  const t = normCompare(title);
+  if (!v || !t) return false;
+  return v === t || t.includes(v);
+}
+
+function duplicatesTarget(value: string, moduleTitle?: string, targetTitle?: string): boolean {
+  const v = normCompare(value);
+  if (!v) return false;
+  const m = normCompare(moduleTitle);
+  const tt = normCompare(targetTitle);
+  return (Boolean(m) && (v === m || m.includes(v))) || (Boolean(tt) && (v === tt || tt.includes(v)));
+}
+
+const CREATE_PREVIEW_ORDER: Record<string, number> = {
+  name: 0,
+  module: 1,
+  condition: 2,
+  requirement: 3,
+  body: 4,
+  description: 5,
+  conversationGuidance: 6,
+  value: 7,
+  exception: 8,
+};
+
+const PROSE_FIELD_KEYS = new Set(['requirement', 'body', 'description', 'conversationGuidance']);
+
+function formatNonZeroEvidenceCounts(t: T, counts: NonNullable<ScanProposalDetail['evidenceCounts']>): string {
+  const parts: string[] = [];
+  if (counts.conversations > 0) parts.push(`${t('cognition.source_conversation', '会话')} ${counts.conversations}`);
+  if (counts.reviews > 0) parts.push(`${t('cognition.source_kstar_review', '任务复盘')} ${counts.reviews}`);
+  if (counts.usage > 0) parts.push(`${t('cognition.asset_usage_section', '使用记录')} ${counts.usage}`);
+  if (counts.structural > 0) parts.push(`${t('cognition.formation_structure', '结构')} ${counts.structural}`);
+  return parts.join(' · ');
+}
+
+type ParsedReviewEvidence = {
+  goal?: string;
+  conclusion?: string;
+  lesson?: string;
+};
+
+function parseStructuredEvidenceText(raw: string): ParsedReviewEvidence | null {
+  const text = raw.trim();
+  if (!text) return null;
+  const pattern = /(?:^|(?<=[\s\n\r；;。！？]))((?:任务)?目标|复盘结论|经验提炼|提炼经验)\s*[：:]\s*/g;
+  const matches: Array<{ field: keyof ParsedReviewEvidence; labelStart: number; valueStart: number }> = [];
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(text)) !== null) {
+    const label = match[1];
+    const field: keyof ParsedReviewEvidence = label.endsWith('目标')
+      ? 'goal'
+      : label === '复盘结论'
+        ? 'conclusion'
+        : 'lesson';
+    matches.push({
+      field,
+      labelStart: match.index,
+      valueStart: match.index + match[0].length,
+    });
+  }
+  if (matches.length < 2) return null;
+  const parsed: ParsedReviewEvidence = {};
+  for (let i = 0; i < matches.length; i += 1) {
+    const cur = matches[i];
+    const end = i + 1 < matches.length ? matches[i + 1].labelStart : text.length;
+    const val = text.slice(cur.valueStart, end).trim().replace(/[；;]\s*$/, '').trim();
+    if (val && !parsed[cur.field]) parsed[cur.field] = val;
+  }
+  const filled = [parsed.goal, parsed.conclusion, parsed.lesson].filter(Boolean).length;
+  return filled >= 2 ? parsed : null;
+}
+
+function resolveEvidenceTitle(t: T, ev: { kind: string; title?: string }): string {
+  const raw = (ev.title || '').trim();
+  const isTrivialDirective = raw.length > 0 && raw.length < 16 && raw.endsWith('。');
+  if (raw && !isTrivialDirective) return raw;
+  return ev.kind === 'review'
+    ? t('cognition.source_kstar_review', '任务复盘')
+    : t('cognition.source_conversation', '历史对话');
+}
+
+function firstNonEmpty(...values: Array<string | undefined>): string {
+  for (const value of values) {
+    if (value && value.trim()) return value;
+  }
+  return '';
+}
+
+export function initialProposalEditValues(item: InboxItem): {
+  summary: string;
+  title: string;
+  body: string;
+  condition: string;
+  exception: string;
+  showTitle: boolean;
+  hasBody: boolean;
+  hasRuleFields: boolean;
+} {
+  const scan = item.scan;
+  const patchByKey = new Map((scan?.patch ?? []).map(row => [row.key, row.value]));
+  const body = firstNonEmpty(
+    patchByKey.get('requirement'),
+    patchByKey.get('body'),
+    scan?.createRecord?.body,
+    scan?.createRecord?.requirement,
+    scan?.skillPatch?.replace,
+    scan?.skillPatch?.content,
+    patchByKey.get('description'),
+  );
+  const title = firstNonEmpty(
+    patchByKey.get('name'),
+    scan?.createRecord?.name,
+    scan?.target?.title,
+  );
+  const condition = patchByKey.get('condition') ?? '';
+  const exception = patchByKey.get('exception') ?? '';
+  const hasRuleFields = scan?.targetRecordKind === 'rule'
+    || patchByKey.has('requirement')
+    || patchByKey.has('condition')
+    || patchByKey.has('exception');
+  return {
+    summary: item.detail || item.title || '',
+    title,
+    body,
+    condition,
+    exception,
+    showTitle: !scan?.skillPatch && Boolean(title),
+    hasBody: Boolean(body) || Boolean(scan?.skillPatch) || Boolean(scan?.skillPatches?.length) || Boolean(scan?.createRecord) || hasRuleFields,
+    hasRuleFields,
+  };
+}
+
+const SKILL_VERIFICATION_GATE_LABELS: Record<string, [string, string]> = {
+  bounds: ['cognition.skill_gate_bounds', '边界合规'],
+  syntax: ['cognition.skill_gate_syntax', '语法校验'],
+  security_no_escalation: ['cognition.skill_gate_security', '安全未扩权'],
+  sandbox_eval: ['cognition.skill_gate_sandbox_eval', '沙箱实测'],
+  baseline_repro: ['cognition.skill_gate_baseline_repro', '基线复现'],
+  structure: ['cognition.growth_evolution_gate_structure', '结构校验'],
+};
+
+type CodeDiffRow =
+  | { kind: 'context' | 'del' | 'add'; text: string; oldLine?: number; newLine?: number }
+  | { kind: 'skip'; count: number };
+
+function splitDiffLines(text: string): string[] {
+  if (!text) return [];
+  const normalized = text.replace(/\r\n/g, '\n');
+  const lines = normalized.split('\n');
+  if (lines.length > 1 && lines[lines.length - 1] === '') lines.pop();
+  return lines;
+}
+
+function computeCodeLineDiff(beforeText: string, afterText: string): {
+  rows: CodeDiffRow[];
+  addedCount: number;
+  removedCount: number;
+} {
+  const oldLines = splitDiffLines(beforeText);
+  const newLines = splitDiffLines(afterText);
+  const raw: Array<Exclude<CodeDiffRow, { kind: 'skip' }>> = [];
+  let addedCount = 0;
+  let removedCount = 0;
+
+  if (!oldLines.length && !newLines.length) {
+    return { rows: [], addedCount: 0, removedCount: 0 };
+  }
+
+  if (!oldLines.length) {
+    for (let i = 0; i < newLines.length; i += 1) {
+      raw.push({ kind: 'add', text: newLines[i], newLine: i + 1 });
+    }
+    return { rows: raw, addedCount: newLines.length, removedCount: 0 };
+  }
+
+  if (!newLines.length) {
+    for (let i = 0; i < oldLines.length; i += 1) {
+      raw.push({ kind: 'del', text: oldLines[i], oldLine: i + 1 });
+    }
+    return { rows: raw, addedCount: 0, removedCount: oldLines.length };
+  }
+
+  let prefix = 0;
+  while (prefix < oldLines.length && prefix < newLines.length && oldLines[prefix] === newLines[prefix]) {
+    prefix += 1;
+  }
+  let suffix = 0;
+  while (
+    suffix < oldLines.length - prefix
+    && suffix < newLines.length - prefix
+    && oldLines[oldLines.length - 1 - suffix] === newLines[newLines.length - 1 - suffix]
+  ) {
+    suffix += 1;
+  }
+
+  for (let i = 0; i < prefix; i += 1) {
+    raw.push({ kind: 'context', text: oldLines[i], oldLine: i + 1, newLine: i + 1 });
+  }
+
+  const oldMid = oldLines.slice(prefix, oldLines.length - suffix);
+  const newMid = newLines.slice(prefix, newLines.length - suffix);
+  const m = oldMid.length;
+  const n = newMid.length;
+
+  if (m > 0 || n > 0) {
+    if (m * n <= 250_000) {
+      const cols = n + 1;
+      const dp = new Uint32Array((m + 1) * cols);
+      for (let i = m - 1; i >= 0; i -= 1) {
+        const rowOffset = i * cols;
+        const nextRowOffset = (i + 1) * cols;
+        for (let j = n - 1; j >= 0; j -= 1) {
+          if (oldMid[i] === newMid[j]) {
+            dp[rowOffset + j] = dp[nextRowOffset + j + 1] + 1;
+          } else {
+            const down = dp[nextRowOffset + j];
+            const right = dp[rowOffset + j + 1];
+            dp[rowOffset + j] = down >= right ? down : right;
+          }
+        }
+      }
+      let i = 0;
+      let j = 0;
+      while (i < m && j < n) {
+        if (oldMid[i] === newMid[j]) {
+          raw.push({ kind: 'context', text: oldMid[i], oldLine: prefix + i + 1, newLine: prefix + j + 1 });
+          i += 1;
+          j += 1;
+        } else if (dp[(i + 1) * cols + j] >= dp[i * cols + j + 1]) {
+          raw.push({ kind: 'del', text: oldMid[i], oldLine: prefix + i + 1 });
+          removedCount += 1;
+          i += 1;
+        } else {
+          raw.push({ kind: 'add', text: newMid[j], newLine: prefix + j + 1 });
+          addedCount += 1;
+          j += 1;
+        }
+      }
+      while (i < m) {
+        raw.push({ kind: 'del', text: oldMid[i], oldLine: prefix + i + 1 });
+        removedCount += 1;
+        i += 1;
+      }
+      while (j < n) {
+        raw.push({ kind: 'add', text: newMid[j], newLine: prefix + j + 1 });
+        addedCount += 1;
+        j += 1;
+      }
+    } else {
+      for (let i = 0; i < m; i += 1) {
+        raw.push({ kind: 'del', text: oldMid[i], oldLine: prefix + i + 1 });
+        removedCount += 1;
+      }
+      for (let j = 0; j < n; j += 1) {
+        raw.push({ kind: 'add', text: newMid[j], newLine: prefix + j + 1 });
+        addedCount += 1;
+      }
+    }
+  }
+
+  for (let i = 0; i < suffix; i += 1) {
+    const oldIdx = oldLines.length - suffix + i;
+    const newIdx = newLines.length - suffix + i;
+    raw.push({ kind: 'context', text: oldLines[oldIdx], oldLine: oldIdx + 1, newLine: newIdx + 1 });
+  }
+
+  if (raw.length <= 60 || (addedCount === 0 && removedCount === 0)) {
+    return { rows: raw, addedCount, removedCount };
+  }
+
+  const contextRadius = 3;
+  const keep = new Uint8Array(raw.length);
+  for (let idx = 0; idx < raw.length; idx += 1) {
+    if (raw[idx].kind !== 'context') {
+      const start = Math.max(0, idx - contextRadius);
+      const end = Math.min(raw.length - 1, idx + contextRadius);
+      for (let k = start; k <= end; k += 1) keep[k] = 1;
+    }
+  }
+
+  const folded: CodeDiffRow[] = [];
+  let idx = 0;
+  while (idx < raw.length) {
+    if (keep[idx]) {
+      folded.push(raw[idx]);
+      idx += 1;
+      continue;
+    }
+    let end = idx;
+    while (end < raw.length && !keep[end]) end += 1;
+    const skipped = end - idx;
+    if (skipped <= 2) {
+      for (let k = idx; k < end; k += 1) folded.push(raw[k]);
+    } else {
+      folded.push({ kind: 'skip', count: skipped });
+    }
+    idx = end;
+  }
+
+  return { rows: folded, addedCount, removedCount };
+}
+
+function SkillForkCallout({ t, fork }: { t: T; fork: SkillForkSource }) {
+  const kindLabel = fork.sourceKind === 'marketplace'
+    ? t('cognition.skill_fork_kind_marketplace', '官方市场技能')
+    : t('cognition.skill_fork_kind_system', '系统内置技能');
+  const ver = fork.sourceVersion?.trim();
+  const formattedVer = ver ? (ver.startsWith('v') ? ver : `v${ver}`) : '';
+  const source = formattedVer ? `${fork.sourceTitle} · ${formattedVer}` : fork.sourceTitle;
+  return (
+    <div className="cognition-growth-fork-note" data-cognition-skill-fork>
+      <Glyph name="git-branch" className="cognition-growth-fork-icon" />
+      <p>
+        {t('cognition.skill_fork_callout', '批准后将先基于{kind}「{source}」派生个人认知副本再写入改动，原技能保持不变。', {
+          kind: kindLabel,
+          source,
+        })}
+      </p>
+    </div>
+  );
+}
+
+function SkillVerificationStrip({ t, verification }: { t: T; verification: SkillVerification }) {
+  const evalSummary = verification.evalSummary;
+  const caseResults = evalSummary?.caseResults ?? [];
+  const failedDetails = verification.gates.filter(gate => !gate.ok && gate.detail.trim());
+
+  return (
+    <section
+      className={`cognition-review-section cognition-growth-gate-strip${verification.allPassed ? '' : ' is-failed'}`}
+      data-cognition-skill-gates={verification.allPassed ? 'passed' : 'failed'}
+    >
+      <div className="cognition-review-section-head">
+        <h4>{t('cognition.skill_verification_title', '自动门禁体检')}</h4>
+        {verification.verifiedAt && (
+          <time className="cognition-workspace-note" dateTime={verification.verifiedAt}>
+            {compactDateLabel(verification.verifiedAt)}
+          </time>
+        )}
+      </div>
+
+      {verification.plainExplanation && (
+        <p className="cognition-gate-explanation">{verification.plainExplanation}</p>
+      )}
+
+      <div className="cognition-gate-chips">
+        {verification.gates.map(gate => {
+          const entry = SKILL_VERIFICATION_GATE_LABELS[gate.gate];
+          const label = entry ? t(entry[0], entry[1]) : gate.gate;
+          return (
+            <span
+              key={gate.gate}
+              className={`cognition-gate-chip ${gate.ok ? 'is-ok' : 'is-fail'}`}
+              title={gate.detail || undefined}
+              data-cognition-skill-gate={gate.gate}
+            >
+              <Glyph name={gate.ok ? 'check' : 'x'} className="cognition-gate-chip-icon" />
+              <span>{label}</span>
+            </span>
+          );
+        })}
+
+        {evalSummary && evalSummary.total > 0 && (
+          <span
+            className={`cognition-gate-chip ${evalSummary.passed === evalSummary.total ? 'is-ok' : 'is-fail'}`}
+            data-cognition-skill-eval-summary
+          >
+            <Glyph
+              name={evalSummary.passed === evalSummary.total ? 'check' : 'x'}
+              className="cognition-gate-chip-icon"
+            />
+            <span>
+              {t('cognition.skill_gate_eval_summary', '实测 {passed}/{total} 通过', {
+                passed: String(evalSummary.passed),
+                total: String(evalSummary.total),
+              })}
+            </span>
+          </span>
+        )}
+
+        {evalSummary?.baselineReproduced && (
+          <span className="cognition-gate-chip is-accent" data-cognition-skill-baseline-repro>
+            <Glyph name="check" className="cognition-gate-chip-icon" />
+            <span>{t('cognition.skill_gate_baseline_reproduced', '旧版复现失败 → 新版通过')}</span>
+          </span>
+        )}
+      </div>
+
+      {failedDetails.length > 0 && (
+        <ul className="cognition-gate-failures">
+          {failedDetails.map(gate => {
+            const entry = SKILL_VERIFICATION_GATE_LABELS[gate.gate];
+            const label = entry ? t(entry[0], entry[1]) : gate.gate;
+            return (
+              <li key={gate.gate}>
+                <strong>{label}</strong>：{gate.detail}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+
+      {caseResults.length > 0 && (
+        <details className="cognition-gate-cases">
+          <summary className="cognition-gate-cases-summary">
+            {t('cognition.skill_gate_cases_summary', '查看 {n} 条脚本实测用例明细', {
+              n: String(caseResults.length),
+            })}
+          </summary>
+          <ul className="cognition-gate-case-list">
+            {caseResults.map(item => (
+              <li key={`${item.id}:${item.script}`} className={`cognition-gate-case-row ${item.ok ? 'is-ok' : 'is-fail'}`}>
+                <Glyph name={item.ok ? 'check' : 'x'} className="cognition-gate-case-icon" />
+                <span className="cognition-gate-case-id">{item.id}</span>
+                <code className="cognition-gate-case-script">{item.script}</code>
+                <span className="cognition-gate-case-exit">
+                  {t('cognition.skill_gate_case_exit', '退出码 {code}', { code: String(item.exitCode) })}
+                </span>
+                {item.detail && <span className="cognition-gate-case-detail">{item.detail}</span>}
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
+    </section>
+  );
+}
+
+function SkillPatchesDiffViewer({ t, patches }: { t: T; patches: SkillPatchDiffItem[] }) {
+  const defaultIdx = useMemo(() => {
+    const scriptIdx = patches.findIndex(item => item.file.startsWith('scripts/'));
+    return scriptIdx >= 0 ? scriptIdx : 0;
+  }, [patches]);
+
+  const [selectedIdx, setSelectedIdx] = useState(defaultIdx);
+
+  useEffect(() => {
+    setSelectedIdx(prev => (prev >= 0 && prev < patches.length ? prev : defaultIdx));
+  }, [defaultIdx, patches.length]);
+
+  const diffs = useMemo(() => patches.map(patch => {
+    const beforeText = patch.before ?? patch.find ?? '';
+    const afterText = patch.after ?? patch.replace ?? patch.content ?? '';
+    const computed = computeCodeLineDiff(beforeText, afterText);
+    return {
+      patch,
+      rows: computed.rows,
+      addedLines: patch.addedLines ?? computed.addedCount,
+      removedLines: patch.removedLines ?? computed.removedCount,
+    };
+  }), [patches]);
+
+  const safeIdx = selectedIdx >= 0 && selectedIdx < diffs.length ? selectedIdx : 0;
+  const active = diffs[safeIdx];
+  if (!active) return null;
+
+  return (
+    <div className="cognition-code-diff" data-cognition-code-diff-viewer>
+      <div
+        className="cognition-code-diff-tabs"
+        role="tablist"
+        aria-label={t('cognition.skill_patch_files_aria', '变更文件列表')}
+      >
+        {diffs.map((entry, idx) => {
+          const isActive = idx === safeIdx;
+          return (
+            <button
+              key={`${entry.patch.file}:${idx}`}
+              type="button"
+              role="tab"
+              aria-selected={isActive}
+              className={`cognition-code-diff-tab${isActive ? ' is-active' : ''}`}
+              data-cognition-diff-file={entry.patch.file}
+              onClick={() => setSelectedIdx(idx)}
+            >
+              <span className="cognition-code-diff-tab-name">{entry.patch.file}</span>
+              {entry.patch.action === 'create' && (
+                <span className="cognition-code-diff-badge">
+                  {t('cognition.skill_patch_action_create', '新建')}
+                </span>
+              )}
+              {(entry.addedLines > 0 || entry.removedLines > 0) && (
+                <span className="cognition-code-diff-stat">
+                  {entry.addedLines > 0 && (
+                    <span className="cognition-code-diff-stat-add">+{entry.addedLines}</span>
+                  )}
+                  {entry.removedLines > 0 && (
+                    <span className="cognition-code-diff-stat-del">-{entry.removedLines}</span>
+                  )}
+                </span>
+              )}
+            </button>
+          );
+        })}
+      </div>
+
+      {active.rows.length > 0 ? (
+        <pre className="cognition-code-diff-pre" data-cognition-code-diff={active.patch.file}>
+          <code>
+            {active.rows.map((row, idx) => {
+              if (row.kind === 'skip') {
+                return (
+                  <span key={`skip:${idx}`} className="cognition-code-diff-line is-skip">
+                    <span className="cognition-code-diff-ln" aria-hidden="true">⋮</span>
+                    <span className="cognition-code-diff-sign" aria-hidden="true"> </span>
+                    <span className="cognition-code-diff-text">
+                      {t('cognition.skill_diff_skipped_lines', '… 已折叠 {n} 行未变更代码 …', { n: String(row.count) })}
+                    </span>
+                  </span>
+                );
+              }
+              const lineNo = row.kind === 'del' ? row.oldLine : row.newLine;
+              const sign = row.kind === 'add' ? '+' : row.kind === 'del' ? '-' : ' ';
+              const kindCls = row.kind === 'add' ? 'is-add' : row.kind === 'del' ? 'is-del' : 'is-ctx';
+              return (
+                <span key={idx} className={`cognition-code-diff-line ${kindCls}`}>
+                  <span className="cognition-code-diff-ln" aria-hidden="true">{lineNo ?? ''}</span>
+                  <span className="cognition-code-diff-sign" aria-hidden="true">{sign}</span>
+                  <span className="cognition-code-diff-text">{row.text}</span>
+                </span>
+              );
+            })}
+          </code>
+        </pre>
+      ) : (
+        <p className="cognition-workspace-note cognition-code-diff-empty">
+          {t('cognition.skill_diff_no_changes', '文件内容无行级差异。')}
+        </p>
+      )}
+    </div>
+  );
+}
+
+function InboxProposalEditor({
+  t,
+  formId,
+  item,
+  busy,
+  error,
+  onSave,
+}: {
   t: T;
+  formId: string;
   item: InboxItem;
   busy: boolean;
   error: string;
+  onSave: (patch: InboxProposalUpdateInput) => void;
+}) {
+  const init = useMemo(() => initialProposalEditValues(item), [item]);
+  const [summary, setSummary] = useState(init.summary);
+  const [title, setTitle] = useState(init.title);
+  const [body, setBody] = useState(init.body);
+  const [condition, setCondition] = useState(init.condition);
+  const [exception, setException] = useState(init.exception);
+  const [formError, setFormError] = useState('');
+
+  const submit = () => {
+    if (!summary.trim()) {
+      setFormError(t('cognition.growth_edit_name_required', '请填写调整说明或摘要。'));
+      return;
+    }
+    const patch: InboxProposalUpdateInput = { summary: summary.trim() };
+    if (init.showTitle && title.trim() && title.trim() !== init.title) patch.title = title.trim();
+    if (init.hasBody && body.trim() && body.trim() !== init.body.trim()) patch.body = body.trim();
+    if (init.hasRuleFields && condition.trim() !== init.condition) patch.condition = condition.trim();
+    if (init.hasRuleFields && exception.trim() !== init.exception) patch.exception = exception.trim();
+    setFormError('');
+    onSave(patch);
+  };
+
+  return (
+    <form
+      id={formId}
+      className="cognition-growth-editor"
+      data-cognition-growth-editor
+      onSubmit={event => { event.preventDefault(); if (!busy) submit(); }}
+    >
+      <p className="cognition-workspace-note">
+        {t('cognition.growth_edit_hint', '修改会直接更新这条待审批提案并经过安全闸校验，原有来源证据保持不变。')}
+      </p>
+      {(formError || error) && <p className="plugin-install-error" role="alert">{formError || error}</p>}
+      <div className="cognition-growth-field">
+        <label htmlFor={`${formId}-summary`}>{t('cognition.review_reason_heading', '调整说明')}</label>
+        <SharedField
+          id={`${formId}-summary`}
+          value={summary}
+          disabled={busy}
+          attrs={{ maxlength: 4_000, 'data-cognition-growth-field': 'summary' }}
+          onChange={setSummary}
+        />
+      </div>
+      {init.showTitle && (
+        <div className="cognition-growth-field">
+          <label htmlFor={`${formId}-title`}>{t('cognition.capture.name', '名称')}</label>
+          <SharedField
+            id={`${formId}-title`}
+            value={title}
+            disabled={busy}
+            attrs={{ maxlength: 200, 'data-cognition-growth-field': 'title' }}
+            onChange={setTitle}
+          />
+        </div>
+      )}
+      {init.hasBody && (
+        <div className="cognition-growth-field">
+          <label htmlFor={`${formId}-body`}>{t('cognition.capture.summary', '正文内容')}</label>
+          <SharedField
+            kind="textarea"
+            id={`${formId}-body`}
+            value={body}
+            disabled={busy}
+            attrs={{ maxlength: 16_000, rows: 6, 'data-cognition-growth-field': 'body' }}
+            onChange={setBody}
+          />
+        </div>
+      )}
+      {init.hasRuleFields && (
+        <>
+          <div className="cognition-growth-field">
+            <label htmlFor={`${formId}-condition`}>{t('cognition.formation_conditions', '适用条件')}</label>
+            <SharedField
+              id={`${formId}-condition`}
+              value={condition}
+              disabled={busy}
+              attrs={{ maxlength: 1_000, 'data-cognition-growth-field': 'condition' }}
+              onChange={setCondition}
+            />
+          </div>
+          <div className="cognition-growth-field">
+            <label htmlFor={`${formId}-exception`}>{t('cognition.formation_exception', '例外')}</label>
+            <SharedField
+              id={`${formId}-exception`}
+              value={exception}
+              disabled={busy}
+              attrs={{ maxlength: 1_000, 'data-cognition-growth-field': 'exception' }}
+              onChange={setException}
+            />
+          </div>
+        </>
+      )}
+    </form>
+  );
+}
+
+function InboxReviewWorkbench({
+  t,
+  item,
+  busy,
+  busyAction,
+  error,
+  editing,
+  progress,
+  onBack,
+  onAction,
+  onEdit,
+  onCancelEdit,
+  onSaveEdit,
+  onOpenOntology,
+}: {
+  t: T;
+  item: InboxItem;
+  busy: boolean;
+  busyAction?: InboxAction | null;
+  error: string;
+  editing: boolean;
+  progress?: ProgressInfo;
   onBack: () => void;
   onAction: (action: InboxAction) => void;
+  onEdit: () => void;
+  onCancelEdit: () => void;
+  onSaveEdit: (patch: InboxProposalUpdateInput) => void;
   onOpenOntology?: (recordId?: string, version?: number) => void;
 }) {
   const scan = item.scan;
   const actions = directInboxActions(item);
+  const isResolved = !actions.length;
+  const hasSkillCodePatches = isSkillCodeProposal(scan);
+  const hasAnySkillPatch = Boolean(scan?.skillPatches?.length) || Boolean(scan?.skillPatch);
+  const canEdit = canEditInboxItem(item);
   const ontologyTargetRef = inboxOntologyTargetRef(item);
-  const targetLabel = scan?.target
-    ? `${scan.moduleTitle ? `${scan.moduleTitle} · ` : ''}${scan.target.title || ''}${scan.target.version ? ` · v${scan.target.version}` : ''}`
-    : '';
+  const isCreate = scan?.action === 'create';
+  const editFormId = `cognition-growth-edit-${item.id.replace(/[^a-zA-Z0-9_-]/g, '-')}`;
+
+  const targetSummary = scan?.target
+    ? [
+      scan.moduleTitle && scan.moduleTitle !== scan.target.title ? scan.moduleTitle : '',
+      scan.target.title || '',
+      scan.target.version ? `v${scan.target.version}` : '',
+    ].filter(Boolean).join(' · ')
+    : (scan?.moduleTitle || '');
+
   const mergeLabel = scan?.mergeInto
     ? `${scan.mergeInto.title || ''}${scan.mergeInto.version ? ` · v${scan.mergeInto.version}` : ''}`
     : '';
+
   const counts = scan?.evidenceCounts;
+  const evidenceCountText = counts ? formatNonZeroEvidenceCounts(t, counts) : '';
   const evidenceItems = scan?.evidenceItems ?? [];
-  const createFields = scan?.createRecord
-    ? [
-      [t('cognition.capture.name', '名称'), scan.createRecord.name],
-      [t('cognition.formation_description', '说明'), scan.createRecord.description],
-      [t('cognition.capture.summary', '正文内容'), scan.createRecord.requirement],
-      [t('cognition.formation_value', '取值'), scan.createRecord.value],
-    ].filter(([, val]) => String(val || '').trim())
-    : [];
+
+  const createPreview = useMemo(() => {
+    if (!scan || !isCreate) return null;
+    const rawPatch = scan.patch ?? [];
+    const dedupedPatch = rawPatch
+      .filter(row => {
+        if (row.structured) return true;
+        if (!row.value.trim()) return false;
+        if (row.key === 'name' && duplicatesTitle(row.value, item.title)) return false;
+        if (row.key === 'module' && duplicatesTarget(row.value, scan.moduleTitle, scan.target?.title)) return false;
+        return true;
+      })
+      .sort((a, b) => (CREATE_PREVIEW_ORDER[a.key] ?? 50) - (CREATE_PREVIEW_ORDER[b.key] ?? 50));
+
+    const seenNorms = new Set(dedupedPatch.map(row => normCompare(row.value)).filter(Boolean));
+    const extraRecordRows: Array<{ key: string; label: string; value: string; prose?: boolean }> = [];
+    if (scan.createRecord) {
+      const createBody = scan.createRecord.body?.trim() ? scan.createRecord.body : scan.createRecord.requirement;
+      const candidates: Array<{ key: string; label: string; value?: string; prose?: boolean }> = [
+        { key: 'name', label: t('cognition.capture.name', '名称'), value: scan.createRecord.name },
+        { key: 'description', label: t('cognition.formation_description', '说明'), value: scan.createRecord.description, prose: true },
+        { key: 'body', label: t('cognition.capture.summary', '正文内容'), value: createBody, prose: true },
+        { key: 'value', label: t('cognition.formation_value', '取值'), value: scan.createRecord.value },
+      ];
+      for (const entry of candidates) {
+        const val = String(entry.value || '').trim();
+        if (!val) continue;
+        if (entry.key === 'name' && duplicatesTitle(val, item.title)) continue;
+        const norm = normCompare(val);
+        if (seenNorms.has(norm)) continue;
+        seenNorms.add(norm);
+        extraRecordRows.push({ key: entry.key, label: entry.label, value: val, prose: entry.prose });
+      }
+    }
+
+    const moduleFromPatch = rawPatch.find(r => r.key === 'module')?.value?.trim();
+    const previewTarget = scan.moduleTitle || scan.target?.title || moduleFromPatch || '';
+    const proseCount = dedupedPatch.filter(r => PROSE_FIELD_KEYS.has(r.key)).length
+      + extraRecordRows.filter(r => r.prose).length;
+    return { dedupedPatch, extraRecordRows, previewTarget, proseCount };
+  }, [isCreate, item.title, scan, t]);
+
+  const nonCreateRecordFields = useMemo(() => {
+    if (!scan?.createRecord || isCreate) return [];
+    const createBody = scan.createRecord.body?.trim() ? scan.createRecord.body : scan.createRecord.requirement;
+    const rows: Array<{ key: string; label: string; value: string; prose?: boolean }> = [
+      { key: 'name', label: t('cognition.capture.name', '名称'), value: String(scan.createRecord.name || '').trim() },
+      { key: 'description', label: t('cognition.formation_description', '说明'), value: String(scan.createRecord.description || '').trim(), prose: true },
+      { key: 'body', label: t('cognition.capture.summary', '正文内容'), value: String(createBody || '').trim(), prose: true },
+      { key: 'value', label: t('cognition.formation_value', '取值'), value: String(scan.createRecord.value || '').trim() },
+    ];
+    return rows.filter(row => row.value);
+  }, [isCreate, scan?.createRecord, t]);
+
+  const hasReject = actions.includes('reject');
+  const hasApprove = actions.includes('approve');
 
   return (
     <div className="cognition-review-workbench" data-cognition-inbox-workbench={item.id}>
-      <button type="button" className="text-button cognition-growth-back" onClick={onBack}>
-        <Icon name="chevron-left" />{t('common.back', '返回')}
-      </button>
+      <div className="cognition-review-body">
+        <div className="cognition-review-content">
+          <SharedButton
+            role="ghost"
+            size="sm"
+            className="cognition-growth-back"
+            icon="chevron-left"
+            label={t('common.back', '返回')}
+            onClick={onBack}
+          />
 
-      <header className="cognition-review-head">
-        <div className="cognition-review-badges">
-          <span className="cognition-review-kind-pill is-ontology">
-            {scan ? scanActionLabel(t, scan.action) : t('cognition.growth_other_badge', '待处理')}
-          </span>
-          {targetLabel && <span className="cognition-pill">{targetLabel}</span>}
-          {ontologyTargetRef && onOpenOntology && (
-            <button
-              type="button"
-              className="text-button"
-              data-cognition-inbox-open-ontology={ontologyTargetRef}
-              onClick={() => onOpenOntology(ontologyTargetRef)}
-            >
-              {t('chat.cognition_save.open_ontology', '查看本体')}
-            </button>
-          )}
-          {item.at && <span className="cognition-workspace-note">{dateLabel(item.at)}</span>}
-        </div>
-        <h3>{item.title}</h3>
-      </header>
+          <header className="cognition-review-head">
+            <MetaLine
+              parts={[
+                <span key="action" className="cognition-text-status" data-state="active">
+                  {scan ? scanActionLabel(t, scan.action) : t('cognition.growth_other_badge', '待处理')}
+                </span>,
+                (item.status || scan?.status) && (item.status || scan?.status) !== 'pending_review' && (
+                  <span key="status" className="cognition-text-status">{resolvedInboxStatusLabel(t, item)}</span>
+                ),
+                targetSummary && <span key="target">{targetSummary}</span>,
+                ontologyTargetRef && onOpenOntology && (
+                  <Button
+                    key="open-ontology"
+                    role="ghost"
+                    size="sm"
+                    className="cognition-inline-link"
+                    attrs={{ 'data-cognition-inbox-open-ontology': ontologyTargetRef }}
+                    label={t('chat.cognition_save.open_ontology', '查看本体')}
+                    onClick={() => onOpenOntology(ontologyTargetRef)}
+                  />
+                ),
+                item.at && <time key="time" dateTime={item.at}>{dateLabel(item.at)}</time>,
+                scan?.evidenceGrade === 'hard' && (
+                  <span key="hard" className="cognition-growth-evidence-badge">
+                    {t('cognition.hard_evidence_hint', '硬证据优先核对')}
+                  </span>
+                ),
+              ]}
+            />
+            <h3>{item.title}</h3>
+          </header>
 
-      {error && <p className="plugin-install-error" role="alert">{error}</p>}
+          {editing ? (
+            <InboxProposalEditor
+              t={t}
+              formId={editFormId}
+              item={item}
+              busy={busy}
+              error={error}
+              onSave={onSaveEdit}
+            />
+          ) : (
+            <>
+              {error && <p className="plugin-install-error" role="alert">{error}</p>}
 
-      {item.detail && item.detail !== item.title && (
-        <section className="cognition-review-section">
-          <h4>{t('cognition.review_reason_heading', '调整原因')}</h4>
-          <p className="cognition-review-rationale">{item.detail}</p>
-        </section>
-      )}
+              {item.detail && item.detail !== item.title && (
+                <section className="cognition-review-section">
+                  <h4>{t('cognition.review_reason_heading', '调整原因')}</h4>
+                  <p className="cognition-review-rationale">{item.detail}</p>
+                </section>
+              )}
 
-      {scan && (
-        <section className="cognition-review-section" data-cognition-scan-diff>
-          <div className="cognition-review-section-head">
-            <h4>{t('cognition.detail_changes', '变更对照')}</h4>
-            {mergeLabel && <span className="cognition-workspace-note">
-              {t('cognition.growth_scan_merge_keep', '并入')}：{mergeLabel}
-            </span>}
-          </div>
+              {scan?.skillForkSource && (
+                <SkillForkCallout t={t} fork={scan.skillForkSource} />
+              )}
 
-          {createFields.length > 0 && (
-            <dl className="cognition-review-create-card">
-              {createFields.flatMap(([label, val]) => [
-                <dt key={`dt:${label}`}>{label}</dt>,
-                <dd key={`dd:${label}`}>{val}</dd>,
-              ])}
-            </dl>
-          )}
+              {scan?.skillVerification && (
+                <SkillVerificationStrip t={t} verification={scan.skillVerification} />
+              )}
 
-          {scan.patch && scan.patch.length > 0 && (
-            <div className="cognition-diff-fields">
-              {scan.patch.map(row => {
-                const hasBefore = row.before !== undefined;
-                return (
-                  <div key={row.key} className="cognition-diff-field" data-cognition-scan-field={row.key}>
-                    <div className="cognition-diff-field-title">{scanFieldLabel(t, row.key)}</div>
-                    {row.structured ? (
-                      <p className="cognition-workspace-note">
-                        {t('cognition.growth_scan_field_structured', '结构化取值已变更，请在批准前确认对象范围。')}
-                      </p>
-                    ) : hasBefore ? (
-                      <div className="cognition-diff-pair">
-                        <div className="cognition-diff-box is-del">
-                          <span className="cognition-diff-tag">- {t('cognition.formation_before', '修改前')}</span>
-                          <p>{row.before || t('cognition.diff_empty', '（空）')}</p>
-                        </div>
-                        <div className="cognition-diff-box is-add">
-                          <span className="cognition-diff-tag">+ {t('cognition.formation_after', '修改后')}</span>
-                          <p>{row.value || t('cognition.diff_removed', '（删除此项）')}</p>
-                        </div>
-                      </div>
-                    ) : (
-                      <div className="cognition-diff-box is-add">
-                        <span className="cognition-diff-tag">+ {t('cognition.diff_added', '拟写入')}</span>
-                        <p>{row.value || t('cognition.activity_not_recorded', '未记录')}</p>
-                      </div>
+              {scan && (
+                <section className="cognition-review-section" data-cognition-scan-diff>
+                  <div className="cognition-review-section-head">
+                    <h4>
+                      {isCreate && createPreview?.previewTarget
+                        ? t('cognition.approval_preview_write', '拟写入「{target}」的内容预览', { target: createPreview.previewTarget })
+                        : t('cognition.detail_changes', '变更对照')}
+                    </h4>
+                    {mergeLabel && (
+                      <span className="cognition-workspace-note">
+                        {t('cognition.growth_scan_merge_keep', '并入')}：{mergeLabel}
+                      </span>
                     )}
                   </div>
-                );
-              })}
-            </div>
-          )}
 
-          {scan.skillPatch && (
-            <div className="cognition-diff-field">
-              <div className="cognition-diff-field-title">
-                {t('cognition.growth_scan_skill_patch', '技能文件变更')} · <code>{scan.skillPatch.file}</code>
-              </div>
-              <div className="cognition-diff-pair">
-                {scan.skillPatch.find && (
-                  <div className="cognition-diff-box is-del">
-                    <span className="cognition-diff-tag">- {t('cognition.formation_before', '修改前')}</span>
-                    <p>{scan.skillPatch.find}</p>
-                  </div>
-                )}
-                {(scan.skillPatch.replace || scan.skillPatch.content) && (
-                  <div className="cognition-diff-box is-add">
-                    <span className="cognition-diff-tag">+ {t('cognition.formation_after', '修改后')}</span>
-                    <p>{scan.skillPatch.replace || scan.skillPatch.content}</p>
-                  </div>
-                )}
-              </div>
-            </div>
-          )}
+                  {isCreate && createPreview && (createPreview.dedupedPatch.length > 0 || createPreview.extraRecordRows.length > 0) ? (
+                    <div className="cognition-preview-card">
+                      {createPreview.dedupedPatch.map(row => {
+                        if (row.structured) {
+                          return (
+                            <div key={row.key} className="cognition-preview-field" data-cognition-scan-field={row.key}>
+                              <span className="cognition-preview-label">{scanFieldLabel(t, row.key)}</span>
+                              <p className="cognition-workspace-note">
+                                {t('cognition.growth_scan_field_structured', '结构化取值已变更，请在批准前确认对象范围。')}
+                              </p>
+                            </div>
+                          );
+                        }
+                        if (row.key === 'name') {
+                          return (
+                            <div key={row.key} className="cognition-preview-heading" data-cognition-scan-field={row.key}>
+                              {row.value}
+                            </div>
+                          );
+                        }
+                        if (PROSE_FIELD_KEYS.has(row.key)) {
+                          return (
+                            <div key={row.key} className="cognition-preview-prose" data-cognition-scan-field={row.key}>
+                              {createPreview.proseCount > 1 && (
+                                <span className="cognition-preview-label">{scanFieldLabel(t, row.key)}</span>
+                              )}
+                              <p>{row.value}</p>
+                            </div>
+                          );
+                        }
+                        return (
+                          <div key={row.key} className="cognition-preview-meta-row" data-cognition-scan-field={row.key}>
+                            <span className="cognition-preview-label">{scanFieldLabel(t, row.key)}</span>
+                            <span className="cognition-preview-val">{row.value}</span>
+                          </div>
+                        );
+                      })}
+                      {createPreview.extraRecordRows.map(entry => (
+                        entry.prose ? (
+                          <div key={`rec:${entry.key}`} className="cognition-preview-prose" data-cognition-scan-field={entry.key}>
+                            {createPreview.proseCount > 1 && (
+                              <span className="cognition-preview-label">{entry.label}</span>
+                            )}
+                            <p>{entry.value}</p>
+                          </div>
+                        ) : (
+                          <div key={`rec:${entry.key}`} className="cognition-preview-meta-row" data-cognition-scan-field={entry.key}>
+                            <span className="cognition-preview-label">{entry.label}</span>
+                            <span className="cognition-preview-val">{entry.value}</span>
+                          </div>
+                        )
+                      ))}
+                    </div>
+                  ) : (
+                    <>
+                      {nonCreateRecordFields.length > 0 && (
+                        <div className="cognition-preview-card">
+                          {nonCreateRecordFields.map(entry => (
+                            entry.prose ? (
+                              <div key={entry.key} className="cognition-preview-prose" data-cognition-scan-field={entry.key}>
+                                <span className="cognition-preview-label">{entry.label}</span>
+                                <p>{entry.value}</p>
+                              </div>
+                            ) : (
+                              <div key={entry.key} className="cognition-preview-meta-row" data-cognition-scan-field={entry.key}>
+                                <span className="cognition-preview-label">{entry.label}</span>
+                                <span className="cognition-preview-val">{entry.value}</span>
+                              </div>
+                            )
+                          ))}
+                        </div>
+                      )}
 
-          {!createFields.length && !scan.patch?.length && !scan.skillPatch && (
-            <p className="cognition-workspace-note">{t('cognition.scan_no_diff_preview', '本次操作将按上述调整原因执行归档或合并。')}</p>
-          )}
-        </section>
-      )}
+                      {!isCreate && scan.patch && scan.patch.length > 0 && (
+                        <div className="cognition-diff-fields">
+                          {scan.patch.map(row => {
+                            const hasBefore = row.before !== undefined;
+                            return (
+                              <div key={row.key} className="cognition-diff-field" data-cognition-scan-field={row.key}>
+                                <div className="cognition-diff-field-title">{scanFieldLabel(t, row.key)}</div>
+                                {row.structured ? (
+                                  <p className="cognition-workspace-note">
+                                    {t('cognition.growth_scan_field_structured', '结构化取值已变更，请在批准前确认对象范围。')}
+                                  </p>
+                                ) : hasBefore ? (
+                                  <div className="cognition-diff-pair">
+                                    <div className="cognition-diff-box is-del">
+                                      <span className="cognition-diff-tag">- {t('cognition.formation_before', '修改前')}</span>
+                                      <p>{row.before || t('cognition.diff_empty', '（空）')}</p>
+                                    </div>
+                                    <div className="cognition-diff-box is-add">
+                                      <span className="cognition-diff-tag">+ {t('cognition.formation_after', '修改后')}</span>
+                                      <p>{row.value || t('cognition.diff_removed', '（删除此项）')}</p>
+                                    </div>
+                                  </div>
+                                ) : (
+                                  <div className="cognition-diff-box is-add">
+                                    <span className="cognition-diff-tag">+ {t('cognition.diff_added', '拟写入')}</span>
+                                    <p>{row.value || t('cognition.activity_not_recorded', '未记录')}</p>
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </>
+                  )}
 
-      {(counts || evidenceItems.length > 0 || (scan?.evidenceLabels?.length ?? 0) > 0) && (
-        <section className="cognition-review-section">
-          <div className="cognition-review-section-head">
-            <h4>{t('cognition.growth_scan_evidence_title', '判断依据与出处')}</h4>
-            {counts && (
-              <span className="cognition-workspace-note">
-                {t('cognition.growth_scan_evidence_counts', '对话 {conversations} · 复盘 {reviews} · 采用 {usage} · 结构 {structural}', {
-                  conversations: String(counts.conversations),
-                  reviews: String(counts.reviews),
-                  usage: String(counts.usage),
-                  structural: String(counts.structural),
-                })}
-              </span>
-            )}
-          </div>
-          {evidenceItems.length > 0 ? (
-            <ul className="cognition-growth-evidence-list">
-              {evidenceItems.map((ev, idx) => (
-                <li key={idx}>
-                  <div className="cognition-growth-evidence-head">
-                    <strong>{ev.title || (ev.kind === 'review' ? t('cognition.source_kstar_review', '任务复盘') : t('cognition.source_conversation', '历史对话'))}</strong>
-                    <span className="cognition-workspace-note">
-                      {[ev.kind === 'review' ? t('cognition.source_kstar_review', '复盘') : t('cognition.source_conversation', '对话'),
-                        ev.outcome ? outcomeLabel(t, ev.outcome) : '',
-                        ev.turns ? `${ev.turns} 轮` : ''].filter(Boolean).join(' · ')}
-                    </span>
+                  {scan.skillPatches && scan.skillPatches.length > 0 ? (
+                    <SkillPatchesDiffViewer t={t} patches={scan.skillPatches} />
+                  ) : scan.skillPatch ? (
+                    <div className="cognition-diff-field">
+                      <div className="cognition-diff-field-title">
+                        {t('cognition.growth_scan_skill_patch', '技能文件变更')} · <code>{scan.skillPatch.file}</code>
+                      </div>
+                      <div className="cognition-diff-pair">
+                        {scan.skillPatch.find && (
+                          <div className="cognition-diff-box is-del">
+                            <span className="cognition-diff-tag">- {t('cognition.formation_before', '修改前')}</span>
+                            <pre className="cognition-diff-pre">{scan.skillPatch.find}</pre>
+                          </div>
+                        )}
+                        {(scan.skillPatch.replace || scan.skillPatch.content) && (
+                          <div className="cognition-diff-box is-add">
+                            <span className="cognition-diff-tag">+ {t('cognition.formation_after', '修改后')}</span>
+                            <pre className="cognition-diff-pre">{scan.skillPatch.replace || scan.skillPatch.content}</pre>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  ) : null}
+
+                  {hasSkillCodePatches && !isResolved && (
+                    <p className="cognition-workspace-note">
+                      {t('cognition.skill_code_patch_no_edit_hint', '脚本代码变更已通过自动门禁校验；为保持实测结果一致，不支持在此直接手改代码。')}
+                    </p>
+                  )}
+
+                  {isCreate && createPreview && !createPreview.dedupedPatch.length && !createPreview.extraRecordRows.length && !hasAnySkillPatch && (
+                    <div className="cognition-preview-card">
+                      <div className="cognition-preview-heading">{item.title}</div>
+                    </div>
+                  )}
+
+                  {!isCreate && !nonCreateRecordFields.length && !scan.patch?.length && !hasAnySkillPatch && (
+                    <p className="cognition-workspace-note">
+                      {isResolved
+                        ? t('cognition.growth_done_readonly', '已处理的建议只读；结果以这里读回的状态为准。')
+                        : t('cognition.scan_no_diff_preview', '本次操作将按上述调整原因执行归档或合并。')}
+                    </p>
+                  )}
+                </section>
+              )}
+
+              {(evidenceCountText || evidenceItems.length > 0 || (scan?.evidenceLabels?.length ?? 0) > 0) && (
+                <section className="cognition-review-section cognition-review-evidence-section">
+                  <div className="cognition-review-section-head">
+                    <h4>{t('cognition.growth_scan_evidence_title', '判断依据与出处')}</h4>
+                    {evidenceCountText && (
+                      <span className="cognition-workspace-note">{evidenceCountText}</span>
+                    )}
                   </div>
-                  {ev.text && <blockquote className="cognition-growth-excerpt"><p>{ev.text}</p></blockquote>}
-                </li>
-              ))}
-            </ul>
-          ) : scan?.evidenceLabels?.length ? (
-            <ul className="cognition-growth-evidence-list">
-              {scan.evidenceLabels.map((label, idx) => (
-                <li key={idx}><p className="cognition-workspace-note">{label}</p></li>
-              ))}
-            </ul>
-          ) : null}
-        </section>
-      )}
+                  {evidenceItems.length > 0 ? (
+                    <ul className="cognition-growth-evidence-list">
+                      {evidenceItems.map((ev, idx) => {
+                        const title = resolveEvidenceTitle(t, ev);
+                        const kindLabel = ev.kind === 'review'
+                          ? t('cognition.source_kstar_review', '任务复盘')
+                          : t('cognition.source_conversation', '会话');
+                        const metaText = [
+                          title !== kindLabel ? kindLabel : '',
+                          ev.outcome ? outcomeLabel(t, ev.outcome) : '',
+                          ev.turns ? `${ev.turns} 轮` : '',
+                        ].filter(Boolean).join(' · ');
+                        const parsed = ev.text ? parseStructuredEvidenceText(ev.text) : null;
+                        return (
+                          <li key={idx}>
+                            <div className="cognition-growth-evidence-head">
+                              <strong>{title}</strong>
+                              {metaText && <span className="cognition-workspace-note">{metaText}</span>}
+                            </div>
+                            {parsed ? (
+                              <dl className="cognition-evidence-dl">
+                                {parsed.goal && (
+                                  <div className="cognition-evidence-dl-row">
+                                    <dt>{t('cognition.approval_evidence_goal', '任务目标')}</dt>
+                                    <dd>{parsed.goal}</dd>
+                                  </div>
+                                )}
+                                {parsed.conclusion && (
+                                  <div className="cognition-evidence-dl-row">
+                                    <dt>{t('cognition.approval_evidence_conclusion', '复盘结论')}</dt>
+                                    <dd>{parsed.conclusion}</dd>
+                                  </div>
+                                )}
+                                {parsed.lesson && (
+                                  <div className="cognition-evidence-dl-row">
+                                    <dt>{t('cognition.approval_evidence_lesson', '提炼经验')}</dt>
+                                    <dd>{parsed.lesson}</dd>
+                                  </div>
+                                )}
+                              </dl>
+                            ) : ev.text ? (
+                              <blockquote className="cognition-growth-excerpt"><p>{ev.text}</p></blockquote>
+                            ) : null}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  ) : scan?.evidenceLabels?.length ? (
+                    <ul className="cognition-growth-evidence-list">
+                      {scan.evidenceLabels.map((label, idx) => (
+                        <li key={idx}><p className="cognition-workspace-note">{label}</p></li>
+                      ))}
+                    </ul>
+                  ) : null}
+                </section>
+              )}
+            </>
+          )}
+        </div>
+      </div>
 
       <footer className="cognition-review-footer">
-        {actions.length > 0 ? (
-          <div className="cognition-growth-actions">
-            {actions.map(action => {
-              const isPrimary = action === 'approve' || action === 'claim';
-              const isDanger = action === 'reject';
-              return (
-                <button
-                  key={action}
-                  type="button"
-                  className={isPrimary ? 'primary-button' : `secondary-button${isDanger ? ' cognition-action-danger' : ''}`}
+        {editing ? (
+          <>
+            <span className="cognition-review-footer-meta">
+              {progress && progress.total > 0 && t('cognition.approval_progress', '第 {current} / {total} 条', {
+                current: String(progress.current),
+                total: String(progress.total),
+              })}
+            </span>
+            <div className="cognition-growth-actions">
+              <Button
+                role="secondary"
+                size="sm"
+                disabled={busy}
+                attrs={{ 'data-cognition-growth-action': 'cancel-edit' }}
+                label={t('common.cancel', '取消')}
+                onClick={onCancelEdit}
+              />
+              <Button
+                role="primary"
+                size="sm"
+                submitForm={editFormId}
+                disabled={busy}
+                loading={busy}
+                attrs={{ 'data-cognition-growth-action': 'save-edit' }}
+                label={busy ? t('common.loading', '加载中…') : t('cognition.activity_save_validate', '保存修改并校验')}
+              />
+            </div>
+          </>
+        ) : actions.length > 0 ? (
+          <>
+            <div className="cognition-review-footer-meta">
+              {progress && progress.total > 0 && (
+                <span>
+                  {t('cognition.approval_progress', '第 {current} / {total} 条', {
+                    current: String(progress.current),
+                    total: String(progress.total),
+                  })}
+                </span>
+              )}
+              <span className="cognition-shortcut-hint">
+                {progress && progress.total > 0 && (
+                  <span className="cognition-meta-sep" aria-hidden="true">·</span>
+                )}
+                <span>
+                  {canEdit
+                    ? t('cognition.approval_shortcut_hint', '↑↓ 切换 · E 修改')
+                    : t('cognition.approval_shortcut_hint_nav', '↑↓ 切换')}
+                </span>
+              </span>
+            </div>
+            <div className="cognition-growth-actions">
+              {hasReject && (
+                <Button
+                  role="danger"
+                  size="sm"
                   disabled={busy}
-                  data-cognition-inbox-action={action}
-                  onClick={() => onAction(action)}
-                >
-                  {inboxActionLabel(t, action, item)}
-                </button>
-              );
-            })}
-          </div>
+                  loading={busy && busyAction === 'reject'}
+                  attrs={{ 'data-cognition-inbox-action': 'reject' }}
+                  label={inboxActionLabel(t, 'reject', item)}
+                  onClick={() => onAction('reject')}
+                />
+              )}
+              {canEdit && (
+                <Button
+                  role="secondary"
+                  size="sm"
+                  disabled={busy}
+                  attrs={{ 'data-cognition-growth-action': 'edit' }}
+                  label={t('cognition.activity_edit_content', '修改内容')}
+                  onClick={onEdit}
+                />
+              )}
+              {hasApprove && (
+                <Button
+                  role="primary"
+                  size="sm"
+                  disabled={busy}
+                  loading={busy && busyAction === 'approve'}
+                  attrs={{ 'data-cognition-inbox-action': 'approve' }}
+                  label={inboxActionLabel(t, 'approve', item)}
+                  onClick={() => onAction('approve')}
+                />
+              )}
+            </div>
+          </>
         ) : (
-          <p className="cognition-workspace-note">{t('cognition.growth_no_actions', '这条建议目前只能查看，暂时不能在这里处理。')}</p>
+          <p className="cognition-review-footer-meta">
+            {(item.status || scan?.status) && (item.status || scan?.status) !== 'pending_review'
+              ? `${resolvedInboxStatusLabel(t, item)}${item.resolvedAt || scan?.resolvedAt ? ` · ${dateLabel(item.resolvedAt || scan?.resolvedAt)}` : ''}`
+              : t('cognition.growth_no_actions', '这条建议目前只能查看，暂时不能在这里处理。')}
+          </p>
         )}
       </footer>
     </div>
   );
 }
 
-function EpisodeReviewWorkbench({
+function EnvelopeReviewWorkbench({
   t,
-  episodeRow,
-  accountGeneration,
+  envelope,
+  botName,
+  spaceName,
   busy,
+  error,
+  progress,
   onBack,
-  onCompleted,
+  onVerdict,
+  onTriggerReview,
 }: {
   t: T;
-  episodeRow: KstarEpisodeRow;
-  accountGeneration: AccountGeneration;
+  envelope: BotKstarEnvelope;
+  botName?: string;
+  spaceName?: string;
   busy: boolean;
+  error: string;
+  progress?: ProgressInfo;
   onBack: () => void;
-  onCompleted: (receipt: string) => void;
+  onVerdict: (verdict: 'met' | 'missed' | 'skipped', note: string) => void;
+  onTriggerReview: () => void;
 }) {
-  const [loadState, setLoadState] = useState<Phase>('loading');
-  const [loadError, setLoadError] = useState('');
-  const [episode, setEpisode] = useState<KstarEpisodeDetail | null>(null);
-  const [review, setReview] = useState<KstarEpisodeReview>(null);
-  const [reviewState, setReviewState] = useState<KstarReviewState>();
-  const [trace, setTrace] = useState<KstarTrace | null>(null);
-  const [traceError, setTraceError] = useState('');
-  const [decision, setDecision] = useState<{ verdict: KstarVerdict; revision: string } | null>(null);
-  const [decisionReason, setDecisionReason] = useState('');
-  const [submitBusy, setSubmitBusy] = useState(false);
-  const [submitError, setSubmitError] = useState('');
-  const mounted = useRef(true);
-  const reqToken = useRef(0);
-  const lock = useRef(false);
+  const [note, setNote] = useState('');
 
-  const load = useCallback(async () => {
-    const req = ++reqToken.current;
-    const account = accountGeneration.current;
-    const isCurrent = () => mounted.current && req === reqToken.current && account === accountGeneration.current;
-    setLoadState('loading');
-    setLoadError('');
-    setTrace(null);
-    setTraceError('');
-    try {
-      const [epRes, revRes] = await Promise.all([
-        readKstarEpisode(episodeRow.id),
-        readKstarReviewState(episodeRow.id),
-      ]);
-      if (!isCurrent()) return;
-      setEpisode(epRes.episode);
-      setReview(epRes.review);
-      setReviewState(revRes.review);
-      setLoadState('ready');
-      if (epRes.episode.traceRef) {
-        readKstarTrace(epRes.episode.traceRef).then(
-          tr => { if (isCurrent()) setTrace(tr); },
-          err => { if (isCurrent()) setTraceError(errorText(err)); },
-        );
-      }
-    } catch (cause) {
-      if (!isCurrent()) return;
-      setLoadError(errorText(cause));
-      setLoadState('failed');
-    }
-  }, [accountGeneration, episodeRow.id]);
+  const triggerLabel = envelope.triggerKind === 'routine'
+    ? t('cognition.source_routine', 'Routine')
+    : envelope.triggerKind === 'delegated'
+      ? t('cognition.source_delegated', '多BOT协作')
+      : t('cognition.kstar_trigger_interactive', '交互任务');
 
-  useEffect(() => {
-    mounted.current = true;
-    void load();
-    return () => {
-      mounted.current = false;
-      reqToken.current += 1;
-    };
-  }, [load]);
-
-  const submitDecision = async () => {
-    if (!decision || lock.current) return;
-    lock.current = true;
-    const account = accountGeneration.current;
-    const isCurrent = () => mounted.current && account === accountGeneration.current;
-    setSubmitBusy(true);
-    setSubmitError('');
-    try {
-      const receipt = await confirmKstarReview(episodeRow.id, decision.verdict, decision.revision, decisionReason.trim());
-      if (!isCurrent()) return;
-      const latest = await readKstarReviewState(episodeRow.id);
-      if (!isCurrent()) return;
-      const expected = decision.verdict === 'skip' ? 'unknown' : 'confirmed';
-      if (latest.review?.reviewState !== expected || latest.review.revision !== receipt.revision) {
-        setSubmitError(t('rendererNext.kstar.reviewStateMismatch', '已收到写入回执，当前审阅状态与决定不一致。'));
-        return;
-      }
-      setDecision(null);
-      onCompleted(t('rendererNext.kstar.reviewReceipt', '已裁决：{verdict}', {
-        verdict: verdictLabel(t, decision.verdict),
-      }));
-    } catch (cause) {
-      if (!isCurrent()) return;
-      setSubmitError(errorText(cause));
-      void load();
-    } finally {
-      lock.current = false;
-      if (mounted.current && account === accountGeneration.current) setSubmitBusy(false);
-    }
-  };
-
-  const displayReview = reviewState?.revision ? reviewState : review;
-  const expectedResult = displayReview?.expectedResult || episodeRow.expectedResult;
-  const actualResult = displayReview?.actualResult || episodeRow.actualResult;
-  const canConfirm = Boolean(reviewState?.canConfirm && reviewState.revision);
+  const failedTools = envelope.evidence.toolCalls.filter(c => c.status === 'error').length;
 
   return (
-    <div className="cognition-review-workbench" data-cognition-review-workbench={episodeRow.id}>
-      <button type="button" className="text-button cognition-growth-back" onClick={onBack}>
-        <Icon name="chevron-left" />{t('common.back', '返回')}
-      </button>
+    <div className="cognition-review-workbench" data-cognition-envelope-review={envelope.id}>
+      <div className="cognition-review-body">
+        <div className="cognition-review-content">
+          <SharedButton
+            role="ghost"
+            size="sm"
+            className="cognition-growth-back"
+            icon="chevron-left"
+            label={t('common.back', '返回')}
+            onClick={onBack}
+          />
 
-      <header className="cognition-review-head">
-        <div className="cognition-review-badges">
-          <span className="cognition-review-kind-pill is-review">{t('cognition.review_kind_badge', '任务复盘裁决')}</span>
-          <span className="cognition-status-pill" data-state={episode?.status || episodeRow.status || 'unknown'}>
-            {episodeStatusLabel(t, episode?.status || episodeRow.status)}
-          </span>
-          {(episode?.at || episodeRow.createdAt) && (
-            <span className="cognition-workspace-note">{dateLabel(episode?.at || episodeRow.createdAt)}</span>
-          )}
-        </div>
-        <h3>{episode?.goal || episodeRow.goal || t('rendererNext.kstar.untitled', '未命名任务')}</h3>
-      </header>
+          <header className="cognition-review-head">
+            <MetaLine
+              parts={[
+                <span key="kind" className="cognition-text-status" data-state="paused">
+                  {t('cognition.review_kind_badge', '复盘裁决')}
+                </span>,
+                <span key="trigger">{triggerLabel}</span>,
+                botName && <span key="bot">{botName}</span>,
+                spaceName && <span key="space">{spaceName}</span>,
+                (envelope.closedAt || envelope.updatedAt || envelope.createdAt) && (
+                  <time key="time" dateTime={envelope.closedAt || envelope.updatedAt || envelope.createdAt}>
+                    {dateLabel(envelope.closedAt || envelope.updatedAt || envelope.createdAt)}
+                  </time>
+                ),
+                envelope.review?.evidenceGrade === 'hard' && (
+                  <span key="hard" className="cognition-growth-evidence-badge">
+                    {t('cognition.hard_evidence_hint', '硬证据优先核对')}
+                  </span>
+                ),
+              ]}
+            />
+            <h3>{envelope.title || envelope.goalText || t('rendererNext.kstar.untitled', '未命名任务')}</h3>
+          </header>
 
-      {loadState === 'loading' && <p className="state-row" role="status">{t('rendererNext.kstar.detailLoading', '正在读取复盘详情…')}</p>}
-      {loadState === 'failed' && (
-        <div className="plugin-install-error" role="alert">
-          {loadError}
-          <button type="button" className="text-button" onClick={() => void load()}>{t('rendererNext.retry', '重试')}</button>
-        </div>
-      )}
+          {error && <p className="plugin-install-error" role="alert">{error}</p>}
 
-      {loadState === 'ready' && (
-        <>
-          {(expectedResult || actualResult) && (
+          {(envelope.review?.expectedResult || envelope.forecast?.summary) && (
             <section className="cognition-review-section">
-              <h4>{t('cognition.review_compare_title', '预期与实际对照')}</h4>
-              <div className="cognition-review-compare">
-                <div className="cognition-review-compare-card">
-                  <span>{t('rendererNext.kstar.expected', '预期结果')}</span>
-                  <p>{expectedResult || t('cognition.activity_not_recorded', '未记录')}</p>
-                </div>
-                <div className="cognition-review-compare-card">
-                  <span>{t('rendererNext.kstar.actual', '实际结果')}</span>
-                  <p>{actualResult || t('cognition.activity_not_recorded', '未记录')}</p>
-                </div>
+              <h4>{t('cognition.kstar_expected_ledger', '预期账（R_hat）')}</h4>
+              <p className="cognition-review-rationale">{envelope.review?.expectedResult || envelope.forecast?.summary}</p>
+            </section>
+          )}
+
+          <section className="cognition-review-section">
+            <h4>{t('cognition.kstar_actual_ledger', '实绩账（A/R）')}</h4>
+            <dl className="cognition-evidence-dl">
+              <div className="cognition-evidence-dl-row">
+                <dt>{t('cognition.kstar_final_status', '执行状态')}</dt>
+                <dd>{envelope.evidence.finalStatus || envelope.phase}</dd>
               </div>
-            </section>
-          )}
-
-          {episode?.finalText && (
-            <section className="cognition-review-section">
-              <h4>{t('rendererNext.kstar.conclusion', '交付结论')}</h4>
-              <p className="cognition-review-rationale">{episode.finalText}</p>
-            </section>
-          )}
-
-          {(displayReview?.outcome || displayReview?.attribution || displayReview?.lesson) && (
-            <section className="cognition-review-section">
-              <h4>{t('cognition.review_diagnosis_title', '复盘判断与沉淀')}</h4>
-              <dl className="plugin-facts">
-                {displayReview.outcome && <>
-                  <dt>{t('rendererNext.kstar.outcome', '复盘结论')}</dt>
-                  <dd>{outcomeLabel(t, displayReview.outcome)}</dd>
-                </>}
-                {displayReview.attribution && <>
-                  <dt>{t('rendererNext.kstar.attribution', '归因')}</dt>
-                  <dd>{t(`cognition.attribution_${displayReview.attribution}`, displayReview.attribution)}</dd>
-                </>}
-                {displayReview.lesson && <>
-                  <dt>{t('rendererNext.kstar.lesson', '可复用经验')}</dt>
-                  <dd>{displayReview.lesson}</dd>
-                </>}
-              </dl>
-            </section>
-          )}
-
-          <details className="cognition-review-trace-fold">
-            <summary>{t('cognition.review_trace_fold', '技术溯源（会话与轨迹）')}</summary>
-            <dl className="plugin-facts">
-              <dt>{t('rendererNext.kstar.session', '会话')}</dt><dd>{episode?.sessionId || '—'}</dd>
+              <div className="cognition-evidence-dl-row">
+                <dt>{t('cognition.kstar_tool_receipts', '工具调用 / 失败')}</dt>
+                <dd>{`${envelope.evidence.toolCalls.length} / ${failedTools}`}</dd>
+              </div>
+              {envelope.evidence.producedFiles.length > 0 && (
+                <div className="cognition-evidence-dl-row">
+                  <dt>{t('cognition.kstar_produced_files', '产出文件')}</dt>
+                  <dd>{envelope.evidence.producedFiles.slice(0, 5).join(' · ')}</dd>
+                </div>
+              )}
             </dl>
-            {traceError && <p className="cognition-workspace-note">{traceError}</p>}
-            {trace && trace.nodes.length > 0 && (
-              <div className="kstar-trace-list">
-                {trace.nodes.slice(0, 10).map((node, index) => (
-                  <div className="kstar-trace-row" key={`${node.stage}:${node.primaryId || index}`}>
-                    <span className="kstar-trace-stage">{node.stage}</span>
-                    <span className="kstar-trace-status">{node.status}</span>
-                    <span className="kstar-trace-summary">{[node.source, node.summary].filter(Boolean).join(' · ') || '—'}</span>
-                  </div>
-                ))}
-              </div>
-            )}
-          </details>
+          </section>
 
-          <footer className="cognition-review-footer">
-            {canConfirm ? (
-              <div className="cognition-growth-actions">
-                <button type="button" className="primary-button" disabled={busy || submitBusy}
-                  data-kstar-verdict="met" onClick={() => setDecision({ verdict: 'met', revision: reviewState!.revision! })}>
-                  {t('rendererNext.kstar.verdictMet', '符合预期')}
-                </button>
-                <button type="button" className="secondary-button" disabled={busy || submitBusy}
-                  data-kstar-verdict="partial" onClick={() => setDecision({ verdict: 'partial', revision: reviewState!.revision! })}>
-                  {t('rendererNext.kstar.verdictPartial', '部分符合')}
-                </button>
-                <button type="button" className="secondary-button" disabled={busy || submitBusy}
-                  data-kstar-verdict="not_met" onClick={() => setDecision({ verdict: 'not_met', revision: reviewState!.revision! })}>
-                  {t('rendererNext.kstar.verdictNotMet', '未达预期')}
-                </button>
-                <button type="button" className="text-button" disabled={busy || submitBusy}
-                  data-kstar-verdict="skip" onClick={() => setDecision({ verdict: 'skip', revision: reviewState!.revision! })}>
-                  {t('rendererNext.kstar.verdictSkip', '跳过确认')}
-                </button>
-              </div>
-            ) : (
-              <p className="cognition-workspace-note">{t('rendererNext.kstar.reviewReadOnly', '该复盘当前不可再裁决。')}</p>
-            )}
-          </footer>
-        </>
-      )}
+          {envelope.review && (
+            <section className="cognition-review-section">
+              <h4>{t('cognition.kstar_async_review', '后台复盘结论')}</h4>
+              {envelope.review.reason && <p className="cognition-review-rationale">{envelope.review.reason}</p>}
+              {envelope.review.lesson && <p className="cognition-workspace-note">{envelope.review.lesson}</p>}
+              {envelope.review.heldReason && <p className="cognition-workspace-note">{envelope.review.heldReason}</p>}
+            </section>
+          )}
 
-      {decision && (
-        <ContactsDialog
-          title={t('rendererNext.kstar.decisionTitle', '确认复盘裁决')}
-          description={t('rendererNext.kstar.decisionDescription', '提交后会记录本次任务评估结论，供后续能力演进参考。')}
-          onClose={() => { if (!submitBusy) { setDecision(null); setSubmitError(''); } }}
-          initialFocus="[data-kstar-decision-cancel]"
-          footer={<>
-            <button type="button" className="secondary-button" data-kstar-decision-cancel disabled={submitBusy}
-              onClick={() => { if (!submitBusy) { setDecision(null); setSubmitError(''); } }}>{t('common.cancel', '取消')}</button>
-            <button type="button" className="primary-button" data-kstar-decision-confirm disabled={submitBusy}
-              onClick={() => void submitDecision()}>{submitBusy ? t('rendererNext.kstar.reviewSubmitting', '正在写入…') : t('rendererNext.kstar.reviewSubmit', '提交裁决')}</button>
-          </>}>
-          <div className="kstar-decision" data-kstar-decision-dialog data-kstar-decision={decision.verdict}>
-            <p><strong>{t('rendererNext.kstar.selectedVerdict', '所选裁决：')}</strong>{verdictLabel(t, decision.verdict)}</p>
-            {decision.verdict !== 'met' && (
-              <>
-                <label htmlFor="kstar-decision-reason">{t('rendererNext.kstar.reasonOptional', '补充说明（可选）')}</label>
-                <textarea id="kstar-decision-reason" data-kstar-decision-reason rows={3} value={decisionReason}
-                  disabled={submitBusy} onChange={(event) => setDecisionReason(event.target.value)} />
-              </>
-            )}
-            {submitError && <p className="plugin-install-error" role="alert" data-kstar-decision-error>{submitError}</p>}
-          </div>
-        </ContactsDialog>
-      )}
+          <section className="cognition-review-section cognition-growth-field">
+            <label htmlFor={`envelope-review-note-${envelope.id}`}>
+              {t('rendererNext.kstar.reasonOptional', '补充说明（可选）')}
+            </label>
+            <SharedField
+              kind="textarea"
+              id={`envelope-review-note-${envelope.id}`}
+              value={note}
+              onChange={setNote}
+              disabled={busy}
+              placeholder={t('cognition.kstar_confirm_note_ph', '如有偏差，写明哪里不符预期，复盘会据此生成改进提案…')}
+              attrs={{ rows: 2 }}
+            />
+          </section>
+        </div>
+      </div>
+
+      <footer className="cognition-review-footer">
+        <div className="cognition-review-footer-meta">
+          {progress && progress.total > 0 && (
+            <span>
+              {t('cognition.approval_progress', '第 {current} / {total} 条', {
+                current: String(progress.current),
+                total: String(progress.total),
+              })}
+            </span>
+          )}
+        </div>
+        <div className="cognition-growth-actions">
+          {(!envelope.review || envelope.review.status === 'held' || envelope.review.status === 'pending') && (
+            <SharedButton
+              role="ghost"
+              size="sm"
+              label={t('cognition.kstar_manual_review', '立即复盘')}
+              disabled={busy}
+              attrs={{ 'data-envelope-review-trigger': '' }}
+              onClick={onTriggerReview}
+            />
+          )}
+          <SharedButton
+            role="ghost"
+            size="sm"
+            label={t('rendererNext.kstar.verdictSkip', '跳过确认')}
+            disabled={busy}
+            attrs={{ 'data-envelope-verdict': 'skipped' }}
+            onClick={() => onVerdict('skipped', note)}
+          />
+          <SharedButton
+            role="secondary"
+            size="sm"
+            label={t('rendererNext.kstar.verdictNotMet', '未达预期')}
+            disabled={busy}
+            attrs={{ 'data-envelope-verdict': 'missed' }}
+            onClick={() => onVerdict('missed', note)}
+          />
+          <SharedButton
+            role="primary"
+            size="sm"
+            label={t('rendererNext.kstar.verdictMet', '符合预期')}
+            disabled={busy}
+            attrs={{ 'data-envelope-verdict': 'met' }}
+            onClick={() => onVerdict('met', note)}
+          />
+        </div>
+      </footer>
     </div>
   );
 }
@@ -1249,6 +1801,7 @@ function EvolutionReviewWorkbench({
   proposal,
   busy,
   error,
+  progress,
   onBack,
   onAction,
 }: {
@@ -1256,222 +1809,121 @@ function EvolutionReviewWorkbench({
   proposal: SkillEvolutionProposal;
   busy: boolean;
   error: string;
+  progress?: ProgressInfo;
   onBack: () => void;
   onAction: (action: EvolutionAction) => void;
 }) {
+  const actionable = proposal.status === 'staged' || proposal.status === 'confirmed';
   return (
     <div className="cognition-review-workbench" data-cognition-evolution-id={proposal.id} data-cognition-evolution-status={proposal.status}>
-      <button type="button" className="text-button cognition-growth-back" onClick={onBack}>
-        <Icon name="chevron-left" />{t('common.back', '返回')}
-      </button>
+      <div className="cognition-review-body">
+        <div className="cognition-review-content">
+          <SharedButton
+            role="ghost"
+            size="sm"
+            className="cognition-growth-back"
+            icon="chevron-left"
+            label={t('common.back', '返回')}
+            onClick={onBack}
+          />
 
-      <header className="cognition-review-head">
-        <div className="cognition-review-badges">
-          <span className="cognition-review-kind-pill is-skill">{t('skills.evolution.label', '技能演进')}</span>
-          <span className="cognition-pill">{evolutionStatusLabel(t, proposal)}</span>
-          {proposal.baseVersion && <span className="cognition-pill is-version">v{proposal.baseVersion}</span>}
-          {proposal.createdAt && <span className="cognition-workspace-note">{dateLabel(proposal.createdAt)}</span>}
+          <header className="cognition-review-head">
+            <MetaLine
+              parts={[
+                <span key="kind" className="cognition-text-status" data-state="active">
+                  {t('skills.evolution.label', '技能演进')}
+                </span>,
+                <span key="status">{evolutionStatusLabel(t, proposal)}</span>,
+                proposal.baseVersion && <span key="ver" className="cognition-pill is-version">v{proposal.baseVersion}</span>,
+                proposal.createdAt && <time key="time" dateTime={proposal.createdAt}>{dateLabel(proposal.createdAt)}</time>,
+              ]}
+            />
+            <h3>{proposal.title || proposal.skillId}</h3>
+          </header>
+
+          {error && <p className="plugin-install-error" role="alert">{error}</p>}
+
+          {proposal.rationale && (
+            <section className="cognition-review-section">
+              <h4>{t('cognition.review_reason_heading', '演进原因与改动说明')}</h4>
+              <p className="cognition-review-rationale">{proposal.rationale}</p>
+            </section>
+          )}
+
+          {proposal.gates.length > 0 && (
+            <section className="cognition-review-section">
+              <h4>{t('cognition.evolution_gates_title', '安全与质量门禁检查')}</h4>
+              <div className="cognition-evolution-gates">
+                {proposal.gates.map(gate => {
+                  const entry = EVOLUTION_GATE_LABELS[gate.gate];
+                  const label = entry ? t(entry[0], entry[1]) : gate.gate;
+                  return (
+                    <span
+                      key={gate.gate}
+                      className="cognition-text-status"
+                      data-state={gate.ok ? 'completed' : 'failed'}
+                    >
+                      {label} · {t(gate.ok ? 'skills.evolution.gate_passed' : 'skills.evolution.gate_failed', gate.ok ? '通过' : '未通过')}
+                    </span>
+                  );
+                })}
+              </div>
+            </section>
+          )}
         </div>
-        <h3>{proposal.title || proposal.skillId}</h3>
-      </header>
-
-      {error && <p className="plugin-install-error" role="alert">{error}</p>}
-
-      {proposal.rationale && (
-        <section className="cognition-review-section">
-          <h4>{t('cognition.review_reason_heading', '演进原因与改动说明')}</h4>
-          <p className="cognition-review-rationale">{proposal.rationale}</p>
-        </section>
-      )}
-
-      {proposal.gates.length > 0 && (
-        <section className="cognition-review-section">
-          <h4>{t('cognition.evolution_gates_title', '安全与质量门禁检查')}</h4>
-          <div className="cognition-evolution-gates">
-            {proposal.gates.map(gate => {
-              const entry = EVOLUTION_GATE_LABELS[gate.gate];
-              const label = entry ? t(entry[0], entry[1]) : gate.gate;
-              return (
-                <span key={gate.gate} className={`cognition-gate-pill ${gate.ok ? 'is-pass' : 'is-fail'}`}>
-                  {label} · {t(gate.ok ? 'skills.evolution.gate_passed' : 'skills.evolution.gate_failed', gate.ok ? '通过' : '未通过')}
-                </span>
-              );
-            })}
-          </div>
-        </section>
-      )}
+      </div>
 
       <footer className="cognition-review-footer">
-        <div className="cognition-growth-actions">
-          {proposal.status === 'staged' && (
-            <button type="button" className="primary-button" disabled={busy}
-              data-cognition-evolution-action="confirm"
-              onClick={() => onAction('confirm')}>
-              {t('skills.evolution.confirm', '确认提案')}
-            </button>
-          )}
-          {proposal.status === 'confirmed' && (
-            <button type="button" className="primary-button" disabled={busy}
-              data-cognition-evolution-action="promote"
-              onClick={() => onAction('promote')}>
-              {t('skills.evolution.promote', '晋升到正文')}
-            </button>
-          )}
-          {(proposal.status === 'staged' || proposal.status === 'confirmed') && (
-            <button type="button" className="secondary-button cognition-action-danger" disabled={busy}
-              data-cognition-evolution-action="reject"
-              onClick={() => onAction('reject')}>
-              {t('skills.evolution.reject', '拒绝')}
-            </button>
-          )}
+        <div className="cognition-review-footer-meta">
+          {actionable && progress && progress.total > 0 ? (
+            <span>
+              {t('cognition.approval_progress', '第 {current} / {total} 条', {
+                current: String(progress.current),
+                total: String(progress.total),
+              })}
+            </span>
+          ) : !actionable ? (
+            <span>
+              {evolutionStatusLabel(t, proposal)}
+              {proposal.updatedAt || proposal.createdAt ? ` · ${dateLabel(proposal.updatedAt || proposal.createdAt)}` : ''}
+            </span>
+          ) : null}
         </div>
+        {actionable && (
+          <div className="cognition-growth-actions">
+            <Button
+              role="danger"
+              size="sm"
+              disabled={busy}
+              attrs={{ 'data-cognition-evolution-action': 'reject' }}
+              label={t('skills.evolution.reject', '拒绝')}
+              onClick={() => onAction('reject')}
+            />
+            {proposal.status === 'staged' && (
+              <Button
+                role="primary"
+                size="sm"
+                disabled={busy}
+                attrs={{ 'data-cognition-evolution-action': 'confirm' }}
+                label={t('skills.evolution.confirm', '确认提案')}
+                onClick={() => onAction('confirm')}
+              />
+            )}
+            {proposal.status === 'confirmed' && (
+              <Button
+                role="primary"
+                size="sm"
+                disabled={busy}
+                attrs={{ 'data-cognition-evolution-action': 'promote' }}
+                label={t('skills.evolution.promote', '晋升到正文')}
+                onClick={() => onAction('promote')}
+              />
+            )}
+          </div>
+        )}
       </footer>
     </div>
   );
-}
-
-function CandidateDetail({ t, candidate, evidence, busy, error, editing, onAction, onRetryEvidence, onBack, onEdit, onCancelEdit, onSaveEdit, onOpenSource, onOpenOntology }: {
-  t: T;
-  candidate: GrowthCandidate;
-  evidence: { id: string; phase: Phase; items: GrowthEvidence[]; error: string } | null;
-  busy: boolean;
-  error: string;
-  editing: boolean;
-  onAction: (action: CandidateAction) => void;
-  onRetryEvidence: () => void;
-  onBack: () => void;
-  onEdit: () => void;
-  onCancelEdit: () => void;
-  onSaveEdit: (edit: GrowthCandidateEdit) => void;
-  onOpenSource: (target: SourceTarget) => void;
-  onOpenOntology?: (recordId?: string, version?: number) => void;
-}) {
-  const done = ['confirmed', 'integrated', 'rejected', 'ignored', 'expired', 'superseded'].includes(candidate.status)
-    || Boolean(candidate.contentPurgedAt);
-  const capabilities = candidate.capabilities;
-  const recheckRequired = growthOntologyRecheckRequired(candidate);
-  const canPromote = !done && !recheckRequired && capabilities.eligibility !== 'ineligible'
-    && (capabilities.canPromote === true || capabilities.canConfirm === true);
-  const canEdit = !done && capabilities.canEdit === true;
-  const canDefer = !done && capabilities.canDefer === true;
-  const canReject = !done && capabilities.canReject === true;
-  const title = growthCandidateTitle(candidate) || t('cognition.candidate_untitled', '未命名候选');
-  const at = done ? candidate.updatedAt || candidate.createdAt : candidate.createdAt || candidate.updatedAt;
-  const target = candidate.proposalTarget === 'ontology'
-    ? t('cognition.tab_ontology', '本体')
-    : candidate.proposalTarget === 'skill'
-      ? t('cognition.tab_skill', '认知技能')
-      : '';
-  const ontologyTargetRef = candidateOntologyTargetRef(candidate);
-  const canOpenOntology = Boolean(
-    onOpenOntology && (
-      candidate.ontologyHandoff?.recordIds?.length
-      || candidate.ontologyHandoff?.moduleIds?.length
-      || ontologyTargetRef
-      || candidate.proposalTarget === 'ontology'
-    ),
-  );
-  return <div className="cognition-review-workbench" data-cognition-growth-detail-id={candidate.id}>
-    <button type="button" className="text-button cognition-growth-back" onClick={onBack}>
-      <Icon name="chevron-left" />{t('common.back', '返回')}
-    </button>
-    <header className="cognition-review-head">
-      <div className="cognition-review-badges">
-        <span className={`cognition-review-kind-pill ${candidate.proposalTarget === 'skill' ? 'is-skill' : 'is-ontology'}`}>
-          {target || sourceLabel(t, candidate)}
-        </span>
-        <span className="cognition-pill">{statusLabel(t, candidate)}</span>
-        {canOpenOntology && (
-          <button
-            type="button"
-            className="text-button"
-            data-cognition-candidate-open-ontology={ontologyTargetRef || ''}
-            onClick={() => onOpenOntology?.(ontologyTargetRef)}
-          >
-            {t('chat.cognition_save.open_ontology', '查看本体')}
-          </button>
-        )}
-        <span className="cognition-workspace-note">{[reasonLabel(t, candidate), dateLabel(at)].filter(Boolean).join(' · ')}</span>
-      </div>
-      <h3>{title}</h3>
-    </header>
-    {error && !editing && <p className="plugin-install-error" role="alert">{error}</p>}
-    {recheckRequired && <p className="cognition-growth-warning" role="status">
-      {(candidate.ontologyFormation?.blockedReasons ?? []).includes('candidate_edited_requires_ontology_review')
-        ? t('cognition.formation_edited_review', '你已修改认知内容，关联本体建议仍基于旧内容；请重新核对整体变化后再确认。')
-        : t('cognition.growth_ontology_blocked', '关联变化尚不能保存，需要重新核对或提取。')}
-    </p>}
-    {editing ? <CandidateEditor t={t} candidate={candidate} busy={busy} error={error}
-      onSave={onSaveEdit} onCancel={onCancelEdit} /> : <>
-      <dl className="plugin-facts">
-        <dt>{t('cognition.asset_version_diff_scope', '适用范围')}</dt><dd>{scopeLabel(t, candidate)}</dd>
-        <dt>{t('cognition.type', '类型')}</dt><dd>{typeLabel(t, candidate)}</dd>
-        <dt>{t('cognition.capture.risk', '风险等级')}</dt><dd>{riskLabel(t, candidate)}</dd>
-        {hardEvidenceHint(t, candidate) && <><dt>{t('cognition.growth_evidence_priority', '核对参考')}</dt><dd>{hardEvidenceHint(t, candidate)}</dd></>}
-      </dl>
-      <section className="cognition-review-section">
-        <h4>{t('cognition.detail_content_label', '建议保存的内容')}</h4>
-        <p className="cognition-review-rationale">{candidate.judgment || t('cognition.activity_not_recorded', '未记录')}</p>
-        {candidate.value && <><h4>{t('cognition.detail_future_use', '用途')}</h4><p>{candidate.value}</p></>}
-        {candidate.uncertainty && <><h4>{t('cognition.chain_uncertainty_label', '还不确定的地方')}</h4><p>{candidate.uncertainty}</p></>}
-        {candidate.capabilities.eligibility === 'ineligible' && <p className="cognition-growth-warning" role="status">
-          {t('cognition.growth_ineligible_hint', '这条内容还不够格成为正式认知；先修改到合格后再确认。')}
-        </p>}
-      </section>
-    </>}
-    <EvidenceBlock t={t} candidate={candidate} state={evidence} onRetry={onRetryEvidence} onOpenSource={onOpenSource} />
-    {!editing && busy && <p className="cognition-workspace-note" role="status">{t('common.loading', '加载中…')}</p>}
-    {!editing && !done && (canPromote || canEdit || canDefer || canReject) && (
-      <footer className="cognition-review-footer">
-        <div className="cognition-growth-actions">
-          {canPromote && <button type="button" className="primary-button" disabled={busy}
-            data-cognition-growth-action="promote" onClick={() => onAction('promote')}>{promoteLabel(t, candidate)}</button>}
-          {canEdit && <button type="button" className="secondary-button" disabled={busy}
-            data-cognition-growth-action="edit" onClick={onEdit}>{t('cognition.activity_edit_content', '修改内容')}</button>}
-          {canDefer && <button type="button" className="secondary-button" disabled={busy}
-            data-cognition-growth-action="defer" onClick={() => onAction('defer')}>{t('cognition.activity_defer', '稍后处理')}</button>}
-          {canReject && <button type="button" className="secondary-button cognition-action-danger" disabled={busy}
-            data-cognition-growth-action="reject" onClick={() => onAction('reject')}>{t('cognition.candidate_reject', '不保存')}</button>}
-        </div>
-      </footer>
-    )}
-    {!editing && !done && !canPromote && !canEdit && !canDefer && !canReject
-      && <p className="section-empty">{t('cognition.growth_no_actions', '这条建议目前只能查看，暂时不能在这里处理。')}</p>}
-    {!editing && done && <p className="cognition-workspace-note">{t('cognition.growth_done_readonly', '已处理的建议只读；结果以这里读回的状态为准。')}</p>}
-  </div>;
-}
-
-function CandidateActionDialog({ t, candidate, action, busy, error, onClose, onConfirm }: {
-  t: T; candidate: GrowthCandidate; action: CandidateAction; busy: boolean; error: string;
-  onClose: () => void; onConfirm: () => void;
-}) {
-  const promote = action === 'promote';
-  const title = promote
-    ? t('cognition.growth_confirm_title', '确认保存这条认知')
-    : t('cognition.growth_reject_title', '确认拒绝这条建议');
-  const description = promote
-    ? t('cognition.growth_promote_description', '请核对内容、适用范围与来源证据；保存结果以读回状态为准。')
-    : t('cognition.growth_reject_description', '拒绝后这条建议会从待审批中移除；读回确认前不会显示为已拒绝。');
-  return <ContactsDialog title={title} description={description} onClose={onClose}
-    initialFocus="[data-cognition-growth-cancel]" footer={<>
-      <button type="button" className="secondary-button" disabled={busy} data-cognition-growth-cancel onClick={onClose}>
-        {t('common.cancel', '取消')}
-      </button>
-      <button type="button" className="primary-button" disabled={busy} data-cognition-growth-confirm onClick={onConfirm}>
-        {busy ? t('common.loading', '加载中…') : promote ? promoteLabel(t, candidate) : t('cognition.growth_reject_confirm', '拒绝')}
-      </button>
-    </>}>
-    <p><strong>{growthCandidateTitle(candidate) || t('cognition.candidate_untitled', '未命名候选')}</strong></p>
-    <p className="cognition-workspace-note">
-      {[scopeLabel(t, candidate), typeLabel(t, candidate), reasonLabel(t, candidate)].join(' · ')}
-    </p>
-    {candidate.judgment && <p className="cognition-growth-dialog-copy">{candidate.judgment.slice(0, 600)}</p>}
-    {promote && candidate.risk === 'high'
-      && <p className="cognition-growth-warning" role="status">{t('cognition.candidate_high_risk_confirm', '这是高风险资产变更。确认继续保存吗？')}</p>}
-    {promote && candidate.capabilities.kstarDraftApproval === true
-      && <p className="cognition-workspace-note">{t('cognition.activity_draft_review_hint', '批准此改动会同时确认对应的任务复盘。')}</p>}
-    {error && <p className="plugin-install-error" role="alert">{error}</p>}
-  </ContactsDialog>;
 }
 
 function InboxActionDialog({ t, item, action, busy, error, onClose, onConfirm }: {
@@ -1480,18 +1932,12 @@ function InboxActionDialog({ t, item, action, busy, error, onClose, onConfirm }:
 }) {
   return <ContactsDialog title={inboxActionLabel(t, action, item)} onClose={onClose}
     initialFocus="[data-cognition-inbox-cancel]" footer={<>
-      <button type="button" className="secondary-button" disabled={busy} data-cognition-inbox-cancel onClick={onClose}>
-        {t('common.cancel', '取消')}
-      </button>
-      <button type="button" className="primary-button" disabled={busy} data-cognition-inbox-confirm onClick={onConfirm}>
-        {busy ? t('common.loading', '加载中…') : t('common.confirm', '确认')}
-      </button>
+      <Button label={t('common.cancel', '取消')} disabled={busy} attrs={{ 'data-cognition-inbox-cancel': '' }} onClick={onClose} />
+      <Button role="primary" disabled={busy} attrs={{ 'data-cognition-inbox-confirm': '' }} onClick={onConfirm}
+        label={busy ? t('common.loading', '加载中…') : t('common.confirm', '确认')} />
     </>}>
     <p><strong>{item.title}</strong></p>
     {item.detail && item.detail !== item.title && <p className="cognition-growth-dialog-copy">{item.detail}</p>}
-    {action === 'claim' && <p className="cognition-workspace-note">
-      {t('cognition.growth_claim_note', '保留这条后，同组冲突的另一条会先被拒绝；保留的这条仍需通过完整确认检查。')}
-    </p>}
     {error && <p className="plugin-install-error" role="alert">{error}</p>}
   </ContactsDialog>;
 }
@@ -1525,12 +1971,9 @@ function EvolutionDialog({ t, proposal, action, busy, error, onClose, onConfirm 
     title={title}
     description={description}
     onClose={onClose} initialFocus="[data-cognition-evolution-cancel]" footer={<>
-      <button type="button" className="secondary-button" disabled={busy} data-cognition-evolution-cancel onClick={onClose}>
-        {t('common.cancel', '取消')}
-      </button>
-      <button type="button" className="primary-button" disabled={busy} data-cognition-evolution-confirm onClick={onConfirm}>
-        {busy ? t('common.loading', '加载中…') : confirmLabel}
-      </button>
+      <Button label={t('common.cancel', '取消')} disabled={busy} attrs={{ 'data-cognition-evolution-cancel': '' }} onClick={onClose} />
+      <Button role="primary" disabled={busy} attrs={{ 'data-cognition-evolution-confirm': '' }} onClick={onConfirm}
+        label={busy ? t('common.loading', '加载中…') : confirmLabel} />
     </>}>
     <p><strong>{proposal.title || proposal.skillId}</strong></p>
     {proposal.rationale && <p className="cognition-growth-dialog-copy">{proposal.rationale}</p>}
@@ -1559,108 +2002,218 @@ export function CognitionGrowth({
   onOpenOntology?: (recordId?: string, version?: number) => void;
   onPendingCountChange?: (count: number) => void;
 }) {
-  const candidates = useLoadable(accountGeneration, readCognitionGrowthCandidates);
-  const inbox = useLoadable(accountGeneration, readCognitionInbox);
+  const mounted = useRef(false);
+  const inbox = useLoadableValue(accountGeneration, EMPTY_INBOX_BUNDLE, readCognitionInboxBundle, hasInboxBundleData);
+  const resolvedInboxItems = inbox.state.value.resolved;
   const evolution = useLoadable(accountGeneration, readSkillEvolutionProposals);
-  const readPendingEpisodes = useCallback(async () => {
-    const res = await listKstarEpisodes(50);
-    return res.episodes.filter(ep => ep.canConfirm === true);
+  const readPendingEnvelopes = useCallback(async (): Promise<BotKstarEnvelope[]> => {
+    const envelopes = await listBotKstarEnvelopes({ limit: 80 });
+    return listPendingBotKstarEnvelopes(envelopes);
   }, []);
-  const pendingReviews = useLoadable(accountGeneration, readPendingEpisodes);
+  const pendingEnvelopes = useLoadable(accountGeneration, readPendingEnvelopes);
 
   const [view, setView] = useState<ActiveTab>(initialView === 'done' ? 'done' : 'attention');
-  const [typeFilter, setTypeFilter] = useState<TypeFilter>('all');
+  const [botFilter, setBotFilter] = useState<string>('all');
+  const [spaceFilter, setSpaceFilter] = useState<string>('all');
+  const [filterOpen, setFilterOpen] = useState(false);
+  const [reviewsOpen, setReviewsOpen] = useState(true);
+  const [botNames, setBotNames] = useState<ReadonlyMap<string, string>>(() => new Map());
+  const [spaceNames, setSpaceNames] = useState<ReadonlyMap<string, string>>(() => new Map());
   const [query, setQuery] = useState('');
   const [selectedKey, setSelectedKey] = useState('');
+  const selectedKeyRef = useRef(selectedKey);
+  selectedKeyRef.current = selectedKey;
   const [editingId, setEditingId] = useState('');
-  const [evidence, setEvidence] = useState<{ id: string; phase: Phase; items: GrowthEvidence[]; error: string } | null>(null);
-  const [candidateDecision, setCandidateDecision] = useState<{ candidate: GrowthCandidate; action: CandidateAction } | null>(null);
   const [inboxDecision, setInboxDecision] = useState<{ item: InboxItem; action: InboxAction } | null>(null);
   const [evolutionDecision, setEvolutionDecision] = useState<{ proposal: SkillEvolutionProposal; action: EvolutionAction } | null>(null);
-  const [sourceTarget, setSourceTarget] = useState<SourceTarget | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [busyInboxAction, setBusyInboxAction] = useState<InboxAction | null>(null);
   const [error, setError] = useState('');
+  const [errorTargetKey, setErrorTargetKey] = useState<string | null>(null);
   const [receipt, setReceipt] = useState('');
   const [receiptOntologyRef, setReceiptOntologyRef] = useState<string | undefined>(undefined);
-  const mounted = useRef(false);
   const writeLock = useRef(false);
-  const evidenceToken = useRef(0);
-  // A directed review owns selection until the candidate queue has resolved.
-  // An unrelated inbox response must never expose a different approval first.
   const [requestedId, setRequestedId] = useState(initialCandidateId);
   const detailRef = useRef<HTMLElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const filterHostRef = useRef<HTMLDivElement>(null);
+  const returnPoint = useRef<{ row: HTMLButtonElement; listTop: number; workspaceTop: number } | null>(null);
   const [missingCandidate, setMissingCandidate] = useState(false);
+
+  const clearError = useCallback(() => {
+    setError('');
+    setErrorTargetKey(null);
+  }, []);
+
+  const setScopedError = useCallback((message: string, targetKey: string | null) => {
+    setError(message);
+    setErrorTargetKey(targetKey);
+  }, []);
+
+  const isCompact = useCallback(() => {
+    const shell = detailRef.current?.closest('.cognition-split-shell');
+    return Boolean(shell && getComputedStyle(shell).getPropertyValue('--approval-compact').trim() === '1');
+  }, []);
+
+  useLayoutEffect(() => {
+    const point = returnPoint.current;
+    if (!point) return;
+    const workspace = detailRef.current?.closest('.workspace');
+    if (selectedKey) {
+      if (isCompact()) {
+        if (workspace) workspace.scrollTop = 0;
+        detailRef.current?.focus({ preventScroll: true });
+      }
+      return;
+    }
+    returnPoint.current = null;
+    if (!isCompact()) return;
+    if (listRef.current) listRef.current.scrollTop = point.listTop;
+    if (workspace) workspace.scrollTop = point.workspaceTop;
+    if (point.row.isConnected) point.row.focus({ preventScroll: true });
+  }, [isCompact, selectedKey]);
+
+  useEffect(() => {
+    if (!filterOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (filterHostRef.current && event.target instanceof Node && !filterHostRef.current.contains(event.target)) {
+        setFilterOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.key === 'Escape') setFilterOpen(false);
+    };
+    window.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [filterOpen]);
+
+  function openReview(key: string, row: HTMLButtonElement) {
+    returnPoint.current = {
+      row, listTop: listRef.current?.scrollTop ?? 0, workspaceTop: row.closest('.workspace')?.scrollTop ?? 0,
+    };
+    if (selectedKey !== key) setEditingId('');
+    setRequestedId(undefined);
+    setMissingCandidate(false);
+    selectedKeyRef.current = key;
+    setSelectedKey(key);
+    if (errorTargetKey !== key) clearError();
+    setReceipt('');
+    setReceiptOntologyRef(undefined);
+  }
+
+  function backToList() {
+    selectedKeyRef.current = '';
+    setSelectedKey('');
+    setEditingId('');
+    clearError();
+  }
 
   useEffect(() => {
     mounted.current = true;
-    return () => { mounted.current = false; };
-  }, []);
+    let cancelled = false;
+    const gen = accountGeneration.current;
+    void Promise.all([
+      listAgents().catch(() => []),
+      listSpaces().catch(() => []),
+    ]).then(([agentList, spaceList]) => {
+      if (cancelled || gen !== accountGeneration.current) return;
+      const botsMap = new Map<string, string>();
+      for (const a of agentList || []) {
+        if (a.agent_id && a.name) botsMap.set(a.agent_id, a.name);
+      }
+      setBotNames(botsMap);
+      const spacesMap = new Map<string, string>();
+      for (const s of spaceList || []) {
+        if (s.space_id && s.name) spacesMap.set(s.space_id, s.name);
+      }
+      setSpaceNames(spacesMap);
+    });
+    return () => { cancelled = true; mounted.current = false; };
+  }, [accountGeneration]);
 
-  const queue = useMemo(
-    () => buildGrowthQueue(candidates.state.items, inbox.state.items),
-    [candidates.state.items, inbox.state.items],
-  );
   const pendingEvolution = useMemo(
     () => evolution.state.items.filter(isSkillEvolutionPending),
+    [evolution.state.items],
+  );
+  const doneEvolution = useMemo(
+    () => evolution.state.items.filter(proposal => !isSkillEvolutionPending(proposal)),
     [evolution.state.items],
   );
 
   const unifiedPending = useMemo<UnifiedPendingItem[]>(() => {
     const rows: UnifiedPendingItem[] = [];
-    for (const item of queue.inboxRows) {
+    for (const item of inbox.state.value.items) {
       const targetKind = item.scan?.target?.kind || item.scan?.createRecord?.kind;
-      const isSkill = targetKind === 'skill' || item.kind === 'skill_creation_suggested' || item.kind === 'skill_upgrade_suggested';
-      const isOnt = item.kind === 'scan_adjustment' || targetKind === 'ontology'
-        || ['rule_scope_changed', 'template_updated', 'rule_boundary_missing'].includes(item.kind);
-      const category: Exclude<TypeFilter, 'all'> = isSkill ? 'skill' : isOnt ? 'ontology' : 'other';
+      const isSkill = targetKind === 'skill'
+        || item.kind === 'skill_creation_suggested'
+        || item.kind === 'skill_upgrade_suggested'
+        || Boolean(item.scan?.skillPatches?.length)
+        || Boolean(item.scan?.skillPatch);
+      const isOnt = item.kind === 'scan_adjustment' || targetKind === 'ontology';
+      const category: Category = isSkill ? 'skill' : isOnt ? 'ontology' : 'other';
       const tag = item.scan
         ? scanActionLabel(t, item.scan.action)
         : isSkill ? t('cognition.tab_skill', '认知技能') : t('cognition.growth_other_badge', '待处理');
       const targetTitle = item.scan?.moduleTitle || item.scan?.target?.title || '';
       const targetVer = item.scan?.target?.version ? `v${item.scan.target.version}` : '';
+      const triggerBadge = item.scan?.sourceTriggerKind === 'routine'
+        ? t('cognition.source_routine', 'Routine')
+        : item.scan?.sourceTriggerKind === 'delegated'
+          ? t('cognition.source_delegated', '多BOT协作')
+          : '';
+      const botDisplayName = resolveBotDisplayName(item.scan?.sourceBotId, botNames);
+      const spaceDisplayName = resolveSpaceDisplayName(item.scan?.sourceSpaceId, spaceNames, t, { omitPersonal: true });
+      const hardHint = item.scan?.evidenceGrade === 'hard'
+        ? t('cognition.hard_evidence_hint', '硬证据优先核对')
+        : undefined;
       rows.push({
         key: `inbox:${item.id}`,
         category,
         tag,
-        tone: isSkill ? 'skill' : isOnt ? 'ontology' : 'other',
+        tone: category,
         title: item.title,
         summary: item.detail && item.detail !== item.title ? item.detail : '',
-        meta: [targetTitle, targetVer, dateLabel(item.at)].filter(Boolean).join(' · '),
+        meta: [targetTitle, targetVer, triggerBadge, botDisplayName, spaceDisplayName, compactDateLabel(item.at)].filter(Boolean).join(' · '),
         at: item.at || '',
+        ...(hardHint ? { hardEvidence: hardHint } : {}),
+        ...(item.scan?.sourceBotId ? { sourceBotId: item.scan.sourceBotId } : {}),
+        ...(item.scan?.sourceSpaceId ? { sourceSpaceId: item.scan.sourceSpaceId } : {}),
+        ...(item.scan?.sourceTriggerKind ? { sourceTriggerKind: item.scan.sourceTriggerKind } : {}),
         kind: 'inbox',
         item,
       });
     }
-    for (const ep of pendingReviews.state.items) {
+    for (const env of pendingEnvelopes.state.items) {
+      const triggerBadge = env.triggerKind === 'routine'
+        ? t('cognition.source_routine', 'Routine')
+        : env.triggerKind === 'delegated'
+          ? t('cognition.source_delegated', '多BOT协作')
+          : '';
+      const botDisplayName = resolveBotDisplayName(env.botId, botNames);
+      const spaceDisplayName = resolveSpaceDisplayName(env.spaceId, spaceNames, t, { omitPersonal: true });
+      const hardHint = env.review?.evidenceGrade === 'hard'
+        ? t('cognition.hard_evidence_hint', '硬证据优先核对')
+        : undefined;
       rows.push({
-        key: `review:${ep.id}`,
+        key: `envelope:${env.id}`,
         category: 'review',
         tag: t('cognition.review_kind_badge', '复盘裁决'),
         tone: 'review',
-        title: ep.goal || t('rendererNext.kstar.untitled', '未命名任务'),
-        summary: ep.actualResult || ep.summary || '',
-        meta: [episodeStatusLabel(t, ep.status), dateLabel(ep.createdAt)].filter(Boolean).join(' · '),
-        at: ep.createdAt || '',
-        kind: 'review',
-        episode: ep,
-      });
-    }
-    for (const candidate of queue.attention) {
-      const isSkill = candidate.proposalTarget === 'skill' || candidate.suggestedType === 'skill_method';
-      const isOnt = candidate.proposalTarget === 'ontology' || ['rule', 'personal', 'fact', 'cognition'].includes(String(candidate.suggestedType || ''));
-      const category: Exclude<TypeFilter, 'all'> = isSkill ? 'skill' : isOnt ? 'ontology' : 'other';
-      rows.push({
-        key: `candidate:${candidate.id}`,
-        category,
-        tag: isSkill ? t('cognition.tab_skill', '技能建议') : t('cognition.growth_candidate_badge', '认知建议'),
-        tone: isSkill ? 'skill' : isOnt ? 'ontology' : 'other',
-        title: growthCandidateTitle(candidate) || t('cognition.candidate_untitled', '未命名候选'),
-        summary: candidate.judgment || '',
-        meta: [sourceLabel(t, candidate), scopeLabel(t, candidate), dateLabel(candidate.createdAt || candidate.updatedAt)].filter(Boolean).join(' · '),
-        at: candidate.updatedAt || candidate.createdAt || '',
-        hardEvidence: hardEvidenceHint(t, candidate) || undefined,
-        kind: 'candidate',
-        candidate,
+        title: env.title || env.goalText || t('rendererNext.kstar.untitled', '未命名任务'),
+        summary: env.review?.reason || env.forecast?.summary || '',
+        meta: [triggerBadge, botDisplayName, spaceDisplayName, compactDateLabel(env.closedAt || env.updatedAt || env.createdAt)].filter(Boolean).join(' · '),
+        at: env.closedAt || env.updatedAt || env.createdAt || '',
+        ...(hardHint ? { hardEvidence: hardHint } : {}),
+        ...(env.botId ? { sourceBotId: env.botId } : {}),
+        ...(env.spaceId ? { sourceSpaceId: env.spaceId } : {}),
+        sourceTriggerKind: env.triggerKind,
+        kind: 'envelope_review',
+        envelope: env,
       });
     }
     for (const proposal of pendingEvolution) {
@@ -1671,163 +2224,299 @@ export function CognitionGrowth({
         tone: 'skill',
         title: proposal.title || proposal.skillId,
         summary: proposal.rationale || '',
-        meta: [evolutionStatusLabel(t, proposal), proposal.baseVersion ? `v${proposal.baseVersion}` : '', dateLabel(proposal.createdAt)].filter(Boolean).join(' · '),
+        meta: [evolutionStatusLabel(t, proposal), proposal.baseVersion ? `v${proposal.baseVersion}` : '', compactDateLabel(proposal.createdAt)].filter(Boolean).join(' · '),
         at: proposal.createdAt,
         kind: 'evolution',
         proposal,
       });
     }
     return rows.sort((a, b) => sortTimestamp(b.at) - sortTimestamp(a.at));
-  }, [pendingEvolution, pendingReviews.state.items, queue.attention, queue.inboxRows, t]);
+  }, [botNames, inbox.state.value.items, pendingEnvelopes.state.items, pendingEvolution, spaceNames, t]);
+
+  const allPendingSourcesReady = inbox.state.phase === 'ready'
+    && evolution.state.phase === 'ready'
+    && pendingEnvelopes.state.phase === 'ready';
 
   useEffect(() => {
+    if (!allPendingSourcesReady) return;
     onPendingCountChange?.(unifiedPending.length);
-  }, [onPendingCountChange, unifiedPending.length]);
+  }, [allPendingSourcesReady, onPendingCountChange, unifiedPending.length]);
 
   const normalizedQuery = query.trim().toLocaleLowerCase();
-  const matches = (value: string) => !normalizedQuery || value.toLocaleLowerCase().includes(normalizedQuery);
+  const matches = useCallback(
+    (value: string) => !normalizedQuery || value.toLocaleLowerCase().includes(normalizedQuery),
+    [normalizedQuery],
+  );
+
+  const botFilterOptions = useMemo(() => {
+    const seen = new Map<string, string>();
+    for (const entry of unifiedPending) {
+      if ((entry.kind === 'inbox' || entry.kind === 'envelope_review') && entry.sourceBotId) {
+        const label = resolveBotDisplayName(entry.sourceBotId, botNames);
+        if (label) seen.set(entry.sourceBotId, label);
+      }
+    }
+    return [...seen.entries()]
+      .sort((a, b) => a[1].localeCompare(b[1]))
+      .map(([value, label]) => ({ value, label }));
+  }, [botNames, unifiedPending]);
+
+  const spaceFilterOptions = useMemo(() => {
+    const seen = new Map<string, string>();
+    for (const entry of unifiedPending) {
+      if ((entry.kind === 'inbox' || entry.kind === 'envelope_review') && entry.sourceSpaceId) {
+        const bucket = spaceFilterBucket(entry.sourceSpaceId, spaceNames);
+        if (!bucket) continue;
+        const label = bucket === PERSONAL_SPACE_FILTER
+          ? t('cognition.approval_space_personal', '个人空间')
+          : (spaceNames.get(bucket) || bucket);
+        seen.set(bucket, label);
+      }
+    }
+    return [...seen.entries()]
+      .sort((a, b) => {
+        if (a[0] === PERSONAL_SPACE_FILTER) return -1;
+        if (b[0] === PERSONAL_SPACE_FILTER) return 1;
+        return a[1].localeCompare(b[1]);
+      })
+      .map(([value, label]) => ({ value, label }));
+  }, [spaceNames, t, unifiedPending]);
 
   const visiblePending = useMemo(() => unifiedPending.filter(entry => {
-    if (typeFilter !== 'all' && entry.category !== typeFilter) return false;
+    if (botFilter !== 'all') {
+      const entryBot = entry.kind === 'inbox' || entry.kind === 'envelope_review' ? entry.sourceBotId : undefined;
+      if (entryBot !== botFilter) return false;
+    }
+    if (spaceFilter !== 'all') {
+      const rawSpace = entry.kind === 'inbox' || entry.kind === 'envelope_review' ? entry.sourceSpaceId : undefined;
+      if (spaceFilterBucket(rawSpace, spaceNames) !== spaceFilter) return false;
+    }
     return matches([entry.title, entry.summary, entry.meta, entry.tag].filter(Boolean).join(' '));
-  }), [normalizedQuery, typeFilter, unifiedPending]);
+  }), [botFilter, matches, spaceFilter, spaceNames, unifiedPending]);
+
+  const knowledgePending = useMemo(
+    () => visiblePending.filter(entry => entry.category !== 'review'),
+    [visiblePending],
+  );
+  const reviewPending = useMemo(
+    () => visiblePending.filter(entry => entry.category === 'review'),
+    [visiblePending],
+  );
+  const orderedPending = useMemo(
+    () => [...knowledgePending, ...reviewPending],
+    [knowledgePending, reviewPending],
+  );
+  const orderedPendingRef = useRef(orderedPending);
+  orderedPendingRef.current = orderedPending;
+
+  const effectiveReviewsOpen = reviewsOpen || knowledgePending.length === 0;
+  const navigablePending = useMemo(
+    () => (effectiveReviewsOpen ? orderedPending : knowledgePending),
+    [effectiveReviewsOpen, knowledgePending, orderedPending],
+  );
+
+  const unifiedDone = useMemo<UnifiedDoneItem[]>(() => {
+    const rows: UnifiedDoneItem[] = [];
+    for (const item of resolvedInboxItems) {
+      const statusText = resolvedInboxStatusLabel(t, item);
+      const summary = item.detail && item.detail !== item.title ? item.detail : '';
+      const targetTitle = item.scan?.moduleTitle || item.scan?.target?.title || '';
+      rows.push({
+        key: `inbox:${item.id}`,
+        statusText,
+        title: item.title,
+        summary,
+        at: item.resolvedAt || item.scan?.resolvedAt || item.at || '',
+        searchText: [item.title, summary, targetTitle, statusText].filter(Boolean).join(' '),
+        kind: 'inbox',
+        item,
+      });
+    }
+    for (const proposal of doneEvolution) {
+      const statusText = evolutionStatusLabel(t, proposal);
+      const title = proposal.title || proposal.skillId;
+      rows.push({
+        key: `evolution:${proposal.id}`,
+        statusText,
+        title,
+        summary: proposal.rationale || '',
+        at: proposal.updatedAt || proposal.createdAt || '',
+        searchText: [title, proposal.skillId, proposal.rationale, statusText].filter(Boolean).join(' '),
+        kind: 'evolution',
+        proposal,
+      });
+    }
+    return rows.sort((a, b) => sortTimestamp(b.at) - sortTimestamp(a.at));
+  }, [doneEvolution, resolvedInboxItems, t]);
 
   const doneRows = useMemo(() => {
-    const recent = queue.done.slice(0, 50);
-    const target = queue.done.find(item => item.id === initialCandidateId);
+    const recent = unifiedDone.slice(0, 50);
+    const target = initialCandidateId
+      ? unifiedDone.find(entry => (
+        (entry.kind === 'inbox' && (entry.item.id === `scan:${initialCandidateId}` || entry.item.id === initialCandidateId))
+        || (entry.kind === 'evolution' && entry.proposal.id === initialCandidateId)
+      ))
+      : undefined;
     return target && !recent.includes(target) ? [target, ...recent.slice(0, 49)] : recent;
-  }, [initialCandidateId, queue.done]);
-  const visibleDone = useMemo(() => doneRows.filter(candidate => matches([
-    growthCandidateTitle(candidate), candidate.judgment, candidate.value,
-    scopeLabel(t, candidate), statusLabel(t, candidate),
-  ].filter(Boolean).join(' '))), [doneRows, normalizedQuery, t]);
-
-  const presentCategories = useMemo(() => {
-    const set = new Set(unifiedPending.map(item => item.category));
-    return set;
-  }, [unifiedPending]);
+  }, [initialCandidateId, unifiedDone]);
+  const visibleDone = useMemo(() => doneRows.filter(entry => matches(entry.searchText)), [doneRows, matches]);
 
   useEffect(() => {
-    if (typeFilter !== 'all' && !presentCategories.has(typeFilter)) setTypeFilter('all');
-  }, [presentCategories, typeFilter]);
+    if (botFilter !== 'all' && !botFilterOptions.some(opt => opt.value === botFilter)) setBotFilter('all');
+  }, [botFilter, botFilterOptions]);
+
+  useEffect(() => {
+    if (spaceFilter !== 'all' && !spaceFilterOptions.some(opt => opt.value === spaceFilter)) setSpaceFilter('all');
+  }, [spaceFilter, spaceFilterOptions]);
 
   useEffect(() => {
     if (requestedId) {
-      if (candidates.state.phase !== 'ready' || inbox.state.phase !== 'ready') return;
-      const pending = queue.attention.some(candidate => candidate.id === requestedId);
-      const done = queue.done.some(candidate => candidate.id === requestedId);
-      const proposals = queue.inboxRows.filter(item =>
-        item.id === `scan:${requestedId}` || item.candidateId === requestedId);
-      const found = Number(pending) + Number(done) + proposals.length === 1;
+      if (inbox.state.phase !== 'ready' || evolution.state.phase !== 'ready' || pendingEnvelopes.state.phase !== 'ready') return;
+      const proposals = inbox.state.value.items.filter(item =>
+        item.id === `scan:${requestedId}` || item.id === requestedId);
+      const resolvedProposals = resolvedInboxItems.filter(item =>
+        item.id === `scan:${requestedId}` || item.id === requestedId);
+      const envMatches = pendingEnvelopes.state.items.filter(env => env.id === requestedId);
+      const pendingEvoMatches = pendingEvolution.filter(proposal => proposal.id === requestedId);
+      const doneEvoMatches = doneEvolution.filter(proposal => proposal.id === requestedId);
+      const hits: Array<{ key: string; done: boolean; isReview?: boolean }> = [];
+      for (const item of proposals) hits.push({ key: `inbox:${item.id}`, done: false });
+      for (const item of resolvedProposals) hits.push({ key: `inbox:${item.id}`, done: true });
+      for (const env of envMatches) hits.push({ key: `envelope:${env.id}`, done: false, isReview: true });
+      for (const proposal of pendingEvoMatches) hits.push({ key: `evolution:${proposal.id}`, done: false });
+      for (const proposal of doneEvoMatches) hits.push({ key: `evolution:${proposal.id}`, done: true });
+      const found = hits.length === 1;
       setMissingCandidate(!found);
       setRequestedId(undefined);
-      const key = proposals.length ? `inbox:${proposals[0].id}` : `candidate:${requestedId}`;
-      setSelectedKey(found ? key : '');
+      setSelectedKey(found ? hits[0].key : '');
       if (found) {
-        setView(done ? 'done' : 'attention');
-        setTypeFilter('all');
+        setView(hits[0].done ? 'done' : 'attention');
+        if (hits[0].isReview) setReviewsOpen(true);
+        setBotFilter('all');
+        setSpaceFilter('all');
         setQuery('');
       }
       return;
     }
     if (missingCandidate) return;
-    if (view === 'attention') {
-      if (!visiblePending.length) {
-        if (selectedKey) setSelectedKey('');
-        return;
-      }
-      if (!selectedKey || !visiblePending.some(item => item.key === selectedKey)) {
-        setSelectedKey(visiblePending[0].key);
-        setEditingId('');
-      }
-    } else {
-      if (!visibleDone.length) {
-        if (selectedKey) setSelectedKey('');
-        return;
-      }
-      if (!selectedKey || !visibleDone.some(item => `candidate:${item.id}` === selectedKey)) {
-        setSelectedKey(`candidate:${visibleDone[0].id}`);
-        setEditingId('');
-      }
-    }
-  }, [requestedId, missingCandidate, candidates.state.phase, inbox.state.phase, queue, selectedKey, view, visibleDone, visiblePending]);
-
-  const selectedPending = useMemo(
-    () => (view === 'attention' ? visiblePending.find(entry => entry.key === selectedKey) : undefined),
-    [selectedKey, view, visiblePending],
-  );
-  const selectedDone = useMemo(
-    () => (view === 'done' ? visibleDone.find(candidate => `candidate:${candidate.id}` === selectedKey) : undefined),
-    [selectedKey, view, visibleDone],
-  );
-  const activeCandidate = selectedPending?.kind === 'candidate' ? selectedPending.candidate : selectedDone;
-  const activeCandidateId = activeCandidate?.id || '';
-  const selectedEvidence = evidence && evidence.id === activeCandidateId ? evidence : null;
-
-  const loadEvidence = useCallback(async (candidateId: string) => {
-    const request = ++evidenceToken.current;
-    const account = accountGeneration.current;
-    const current = () => mounted.current && evidenceToken.current === request
-      && account === accountGeneration.current;
-    setEvidence({ id: candidateId, phase: 'loading', items: [], error: '' });
-    try {
-      const items = await readCognitionGrowthEvidence(candidateId);
-      if (current()) setEvidence({ id: candidateId, phase: 'ready', items, error: '' });
-    } catch (cause) {
-      if (current()) setEvidence({ id: candidateId, phase: 'failed', items: [], error: errorText(cause) });
-    }
-  }, [accountGeneration]);
-
-  useEffect(() => {
-    if (!activeCandidateId) {
-      evidenceToken.current += 1;
-      setEvidence(null);
+    const selectedVisible = view === 'attention'
+      ? orderedPending.some(item => item.key === selectedKey)
+      : visibleDone.some(item => item.key === selectedKey);
+    if (selectedVisible) return;
+    const first = view === 'attention' ? orderedPending[0]?.key : visibleDone[0]?.key;
+    const panel = detailRef.current?.closest('.cognition-workspace-panel');
+    if (!first || !isCompact() || !panel) {
+      setSelectedKey(first || '');
+      setEditingId('');
       return;
     }
-    void loadEvidence(activeCandidateId);
-    // Source controls can change from another window while the original
-    // message is open. Drop that snapshot before reading its new visibility.
-    const stop = window.cogseed?.onPushEvent?.('cognition:changed', event => {
-      if (event.collection !== 'source-controls') return;
-      setSourceTarget(null);
-      void loadEvidence(activeCandidateId);
+    if (selectedKey) backToList();
+    const observer = new ResizeObserver(() => {
+      if (!isCompact()) setSelectedKey(first);
     });
-    return () => { evidenceToken.current += 1; stop?.(); };
-  }, [activeCandidateId, loadEvidence]);
+    observer.observe(panel);
+    return () => observer.disconnect();
+  }, [
+    requestedId, missingCandidate, inbox.state.phase, inbox.state.value.items, evolution.state.phase,
+    pendingEnvelopes.state.phase, pendingEnvelopes.state.items, resolvedInboxItems, pendingEvolution,
+    doneEvolution, selectedKey, view, visibleDone, orderedPending, isCompact,
+  ]);
+
+  const selectedPendingIndex = useMemo(
+    () => (view === 'attention' ? orderedPending.findIndex(entry => entry.key === selectedKey) : -1),
+    [orderedPending, selectedKey, view],
+  );
+  const selectedPending = selectedPendingIndex >= 0 ? orderedPending[selectedPendingIndex] : undefined;
+  const selectedDone = useMemo(
+    () => (view === 'done' ? visibleDone.find(entry => entry.key === selectedKey) : undefined),
+    [selectedKey, view, visibleDone],
+  );
+
+  const pendingProgress = useMemo<ProgressInfo | undefined>(() => {
+    if (view !== 'attention' || selectedPendingIndex < 0 || !orderedPending.length) return undefined;
+    return { current: selectedPendingIndex + 1, total: orderedPending.length };
+  }, [orderedPending.length, selectedPendingIndex, view]);
+
+  useEffect(() => {
+    if (view !== 'attention' || inboxDecision || evolutionDecision || editingId || filterOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      const target = event.target instanceof HTMLElement ? event.target : null;
+      if (target && (
+        target.isContentEditable
+        || target.closest('input, textarea, select, [contenteditable="true"], [role="dialog"], [role="alertdialog"], dialog, [role="tablist"]')
+      )) return;
+      if (document.querySelector('[role="dialog"], [role="alertdialog"], dialog[open]')) return;
+
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        if (!navigablePending.length) return;
+        event.preventDefault();
+        const curIdx = navigablePending.findIndex(entry => entry.key === selectedKey);
+        const nextIdx = event.key === 'ArrowDown'
+          ? (curIdx < 0 ? 0 : Math.min(curIdx + 1, navigablePending.length - 1))
+          : (curIdx <= 0 ? 0 : curIdx - 1);
+        const next = navigablePending[nextIdx];
+        if (!next || next.key === selectedKey) return;
+        setEditingId('');
+        setRequestedId(undefined);
+        setMissingCandidate(false);
+        selectedKeyRef.current = next.key;
+        setSelectedKey(next.key);
+        if (errorTargetKey !== next.key) clearError();
+        setReceipt('');
+        setReceiptOntologyRef(undefined);
+        requestAnimationFrame(() => {
+          listRef.current?.querySelector<HTMLElement>(`[data-cognition-row-key="${CSS.escape(next.key)}"]`)?.scrollIntoView({ block: 'nearest' });
+        });
+        return;
+      }
+
+      if ((event.key === 'e' || event.key === 'E') && busyKey !== selectedKey && selectedPending?.kind === 'inbox' && canEditInboxItem(selectedPending.item)) {
+        event.preventDefault();
+        setEditingId(selectedPending.item.id);
+        clearError();
+        setReceipt('');
+        setReceiptOntologyRef(undefined);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [busyKey, clearError, editingId, errorTargetKey, evolutionDecision, filterOpen, inboxDecision, navigablePending, selectedKey, selectedPending, view]);
 
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const stop = window.cogseed?.onPushEvent?.('cognition:changed', event => {
       const collection = String(event.collection || '');
-      if (!['candidates', 'ability-assets', 'ability-asset-versions', 'ontology'].includes(collection)) return;
+      if (!['ontology', 'cognition-scan', 'kstar-envelope', 'skill-evolution'].includes(collection)) return;
       if (timer) clearTimeout(timer);
       timer = setTimeout(() => {
-        void candidates.reload(true);
         void inbox.reload(true);
         void evolution.reload(true);
-        void pendingReviews.reload(true);
+        void pendingEnvelopes.reload(true);
       }, 250);
     });
     return () => {
       if (timer) clearTimeout(timer);
       stop?.();
     };
-  }, [candidates.reload, evolution.reload, inbox.reload, pendingReviews.reload]);
+  }, [evolution.reload, inbox.reload, pendingEnvelopes.reload]);
 
   const changeView = useCallback((next: ActiveTab) => {
+    returnPoint.current = null;
     setView(next);
+    setFilterOpen(false);
     setRequestedId(undefined);
     setMissingCandidate(false);
+    selectedKeyRef.current = '';
     setSelectedKey('');
     setEditingId('');
-    setCandidateDecision(null);
     setInboxDecision(null);
     setEvolutionDecision(null);
-    setSourceTarget(null);
-    setError('');
+    clearError();
     setReceipt('');
     setReceiptOntologyRef(undefined);
-  }, []);
+  }, [clearError]);
 
   useEffect(() => {
     if (!viewSeq || !initialView) return;
@@ -1838,112 +2527,19 @@ export function CognitionGrowth({
   const refresh = () => {
     setReceipt('');
     setReceiptOntologyRef(undefined);
-    setError('');
-    void candidates.reload();
+    clearError();
     void inbox.reload();
     void evolution.reload();
-    void pendingReviews.reload();
+    void pendingEnvelopes.reload();
   };
 
-  const runCandidateAction = useCallback(async (candidate: GrowthCandidate, action: CandidateAction) => {
-    if (writeLock.current) return;
-    const account = accountGeneration.current;
-    const current = () => mounted.current && account === accountGeneration.current;
-    writeLock.current = true;
-    setBusy(true);
-    setError('');
-    setReceipt('');
-    setReceiptOntologyRef(undefined);
-    try {
-      let promotedOntologyRef: string | undefined;
-      if (action === 'promote') {
-        const promoted = await promoteCognitionCandidate(candidate.id, { riskAcknowledged: candidate.risk === 'high' });
-        const handoff = promoted.ontologyHandoff ?? promoted.candidate?.ontologyHandoff;
-        const mdRecord = handoff?.recordIds?.find(id => MD_ONTOLOGY_REF_RE.test(id));
-        const modId = handoff?.moduleIds?.[0];
-        promotedOntologyRef = mdRecord || (modId ? normalizeOntologyModuleRef(modId) : undefined);
-      } else if (action === 'reject') {
-        await rejectCognitionCandidate(candidate.id);
-      } else {
-        await deferCognitionCandidate(candidate.id);
-      }
-      if (!current()) return;
-      let fresh: GrowthCandidate;
-      try {
-        fresh = await readCognitionGrowthCandidate(candidate.id);
-      } catch {
-        throw new Error(t('cognition.growth_readback_failed', '写入已提交，但读回候选失败，请刷新核对。'));
-      }
-      if (!current()) return;
-      const expectation = action === 'promote' ? 'promoted' : action === 'reject' ? 'rejected' : 'deferred';
-      if (fresh.id !== candidate.id || !growthReadbackMatches(fresh, expectation)) {
-        throw new Error(t('cognition.growth_readback_mismatch', '已收到写入回执，但读回状态仍是「{status}」，请刷新核对。', {
-          status: statusLabel(t, fresh),
-        }));
-      }
-      const freshStatus = statusLabel(t, fresh);
-      setCandidateDecision(null);
-      setEditingId('');
-      setSelectedKey('');
-      setReceipt(action === 'promote'
-        ? t('cognition.growth_receipt_promote', '已保存：读回状态为「{status}」。', { status: freshStatus })
-        : action === 'reject'
-          ? t('cognition.growth_receipt_reject', '已拒绝：读回状态为「{status}」。', { status: freshStatus })
-          : t('cognition.growth_receipt_defer', '已稍后处理：仍保留在待审批中。'));
-      if (action === 'promote') {
-        setReceiptOntologyRef(promotedOntologyRef ?? candidateOntologyTargetRef(fresh));
-      }
-      void candidates.reload(true);
-      void inbox.reload(true);
-    } catch (cause) {
-      if (current()) setError(candidateErrorText(t, cause));
-    } finally {
-      writeLock.current = false;
-      if (current()) setBusy(false);
-    }
-  }, [accountGeneration, candidates.reload, inbox.reload, t]);
-
-  const runCandidateUpdate = useCallback(async (candidate: GrowthCandidate, edit: GrowthCandidateEdit) => {
-    if (writeLock.current) return;
-    let payload;
-    try {
-      payload = buildGrowthUpdatePayload(candidate, edit);
-    } catch (cause) {
-      setError(errorText(cause));
-      return;
-    }
-    const account = accountGeneration.current;
-    const current = () => mounted.current && account === accountGeneration.current;
-    writeLock.current = true;
-    setBusy(true);
-    setError('');
-    setReceipt('');
-    setReceiptOntologyRef(undefined);
-    try {
-      await updateCognitionCandidate(payload);
-      if (!current()) return;
-      let fresh: GrowthCandidate;
-      try {
-        fresh = await readCognitionGrowthCandidate(candidate.id);
-      } catch {
-        throw new Error(t('cognition.growth_readback_failed', '写入已提交，但读回候选失败，请刷新核对。'));
-      }
-      if (!current()) return;
-      if (fresh.id !== candidate.id || !growthUpdateReadbackMatches(candidate, fresh, edit)) {
-        throw new Error(t('cognition.growth_edit_readback_mismatch', '保存已提交，但读回内容或来源引用与提交不一致；请刷新核对。'));
-      }
-      setEditingId('');
-      setReceipt(growthOntologyRecheckRequired(fresh)
-        ? t('cognition.growth_edit_receipt_recheck', '修改已保存并读回；关联本体建议需要重新核对后才能确认。')
-        : t('cognition.growth_edit_receipt', '修改已保存并读回。'));
-      void candidates.reload(true);
-    } catch (cause) {
-      if (current()) setError(candidateErrorText(t, cause));
-    } finally {
-      writeLock.current = false;
-      if (current()) setBusy(false);
-    }
-  }, [accountGeneration, candidates.reload, t]);
+  const nextKeyAfter = useCallback((resolvedKey: string) => {
+    if (isCompact()) return '';
+    const list = orderedPendingRef.current;
+    const idx = list.findIndex(entry => entry.key === resolvedKey);
+    if (idx < 0) return '';
+    return list[idx + 1]?.key ?? list[idx - 1]?.key ?? '';
+  }, [isCompact]);
 
   const runEvolutionAction = useCallback(async (
     proposal: SkillEvolutionProposal,
@@ -1951,10 +2547,11 @@ export function CognitionGrowth({
   ) => {
     if (writeLock.current) return;
     const account = accountGeneration.current;
+    const targetKey = `evolution:${proposal.id}`;
     const current = () => mounted.current && account === accountGeneration.current;
     writeLock.current = true;
-    setBusy(true);
-    setError('');
+    setBusyKey(targetKey);
+    clearError();
     setReceipt('');
     setReceiptOntologyRef(undefined);
     try {
@@ -1991,8 +2588,12 @@ export function CognitionGrowth({
           throw new Error(t('cognition.growth_evolution_readback_mismatch', '已收到回执，但读回状态仍是「{status}」，请刷新核对。', { status: evolutionStatusLabel(t, fresh) }));
         }
       }
-      setEvolutionDecision(null);
-      if (action === 'reject') setSelectedKey('');
+      setEvolutionDecision(prev => (prev?.proposal.id === proposal.id ? null : prev));
+      if ((action === 'reject' || action === 'promote') && selectedKeyRef.current === targetKey) {
+        const nextKey = nextKeyAfter(targetKey);
+        selectedKeyRef.current = nextKey;
+        setSelectedKey(nextKey);
+      }
       setReceipt(action === 'confirm'
         ? t('cognition.growth_evolution_confirmed', '技能演进提案已确认；仍待显式写入正文。')
         : action === 'reject'
@@ -2002,20 +2603,22 @@ export function CognitionGrowth({
           }));
       void evolution.reload(true);
     } catch (cause) {
-      if (current()) setError(evolutionErrorText(t, cause));
+      if (current()) setScopedError(evolutionErrorText(t, cause), targetKey);
     } finally {
       writeLock.current = false;
-      if (current()) setBusy(false);
+      if (current()) setBusyKey(prev => (prev === targetKey ? null : prev));
     }
-  }, [accountGeneration, evolution.reload, t]);
+  }, [accountGeneration, clearError, evolution.reload, nextKeyAfter, setScopedError, t]);
 
   const runInboxAction = useCallback(async (item: InboxItem, action: InboxAction) => {
     if (writeLock.current) return;
     const account = accountGeneration.current;
+    const targetKey = `inbox:${item.id}`;
     const current = () => mounted.current && account === accountGeneration.current;
     writeLock.current = true;
-    setBusy(true);
-    setError('');
+    setBusyKey(targetKey);
+    setBusyInboxAction(action);
+    clearError();
     setReceipt('');
     setReceiptOntologyRef(undefined);
     try {
@@ -2030,128 +2633,255 @@ export function CognitionGrowth({
       if (!current()) return;
       if (refreshed.some(entry => entry.id === item.id))
         throw new Error(t('cognition.growth_inbox_still_pending', '已收到处理回执，但这条待办仍在清单里，请刷新核对。'));
-      setInboxDecision(null);
-      setEditingId('');
-      setSelectedKey('');
-      setReceipt(action === 'approve'
-        ? t('cognition.inbox_approved_receipt', '已批准并写入对应知识。')
-        : t('cognition.inbox_resolved', '已处理。'));
-      if (action === 'approve') {
-        setReceiptOntologyRef(inboxOntologyTargetRef(item));
+      setInboxDecision(prev => (prev?.item.id === item.id ? null : prev));
+      setEditingId(prev => (prev === item.id ? '' : prev));
+      if (selectedKeyRef.current === targetKey) {
+        const nextKey = nextKeyAfter(targetKey);
+        selectedKeyRef.current = nextKey;
+        setSelectedKey(nextKey);
+        setReceipt(action === 'approve'
+          ? t('cognition.inbox_approved_receipt', '已批准并写入对应知识。')
+          : t('cognition.inbox_resolved', '已处理。'));
+        if (action === 'approve') setReceiptOntologyRef(inboxOntologyTargetRef(item));
       }
       void inbox.reload(true);
-      void candidates.reload(true);
-      void pendingReviews.reload(true);
+      void pendingEnvelopes.reload(true);
     } catch (cause) {
-      if (current()) {
-        setError(inboxErrorText(t, cause));
-        if (errorCode(cause) === 'promotion_gate_rejected') {
-          void inbox.reload(true);
-          void candidates.reload(true);
-        }
-      }
+      if (current()) setScopedError(inboxErrorText(t, cause), targetKey);
     } finally {
       writeLock.current = false;
-      if (current()) setBusy(false);
+      if (current()) {
+        setBusyKey(prev => (prev === targetKey ? null : prev));
+        setBusyInboxAction(null);
+      }
     }
-  }, [accountGeneration, candidates.reload, inbox.reload, pendingReviews.reload, t]);
+  }, [accountGeneration, clearError, inbox.reload, nextKeyAfter, pendingEnvelopes.reload, setScopedError, t]);
+
+  const runInboxUpdate = useCallback(async (item: InboxItem, patch: InboxProposalUpdateInput) => {
+    if (writeLock.current) return;
+    const account = accountGeneration.current;
+    const targetKey = `inbox:${item.id}`;
+    const current = () => mounted.current && account === accountGeneration.current;
+    writeLock.current = true;
+    setBusyKey(targetKey);
+    clearError();
+    setReceipt('');
+    setReceiptOntologyRef(undefined);
+    try {
+      await updateInboxProposal(item.id, patch);
+      if (!current()) return;
+      const readbackFailed = t('cognition.growth_readback_failed', '写入已提交，但读回清单失败；请刷新核对。');
+      const refreshed = await inbox.reload(true, readbackFailed);
+      // A failed or superseded read is not confirmation. Preserve the draft for retry.
+      if (!current() || !refreshed || selectedKeyRef.current !== targetKey) return;
+      if (!refreshed.items.some(entry => entry.id === item.id)) throw new Error(readbackFailed);
+      setEditingId(prev => (prev === item.id ? '' : prev));
+      setReceipt(t('cognition.growth_edit_receipt', '修改已保存并读回。'));
+    } catch (cause) {
+      if (current()) setScopedError(inboxErrorText(t, cause), targetKey);
+    } finally {
+      writeLock.current = false;
+      if (current()) setBusyKey(prev => (prev === targetKey ? null : prev));
+    }
+  }, [accountGeneration, clearError, inbox.reload, setScopedError, t]);
+
+  const runEnvelopeAction = useCallback(async (
+    envelope: BotKstarEnvelope,
+    action: 'met' | 'missed' | 'skipped' | 'review',
+    note: string,
+  ) => {
+    if (writeLock.current) return;
+    const account = accountGeneration.current;
+    const targetKey = `envelope:${envelope.id}`;
+    const current = () => mounted.current && account === accountGeneration.current;
+    writeLock.current = true;
+    setBusyKey(targetKey);
+    clearError();
+    setReceipt('');
+    setReceiptOntologyRef(undefined);
+    try {
+      if (action === 'review') {
+        await triggerBotKstarEnvelopeReview(envelope.id);
+      } else {
+        await confirmBotKstarEnvelope({
+          envelopeId: envelope.id,
+          verdict: action,
+          ...(note.trim() ? { note: note.trim() } : {}),
+          ...(envelope.conversationId ? { conversationId: envelope.conversationId } : {}),
+        });
+      }
+      if (!current()) return;
+      const nextReceipt = action === 'review'
+        ? t('cognition.kstar_review_triggered', '已触发复盘分析并刷新状态。')
+        : action === 'met'
+          ? t('cognition.review_confirmed_met', '已确认本次任务符合预期。')
+          : action === 'missed'
+            ? t('cognition.review_confirmed_missed', '已记录偏差，后台复盘将生成待审批改进提案。')
+            : t('cognition.review_confirmed_skipped', '已跳过本次复盘确认。');
+      setReceipt(nextReceipt);
+      setReceiptOntologyRef(undefined);
+      if (action === 'review' || action === 'missed') void inbox.reload(true);
+      if (action !== 'review' && selectedKeyRef.current === targetKey) {
+        const nextKey = nextKeyAfter(targetKey);
+        selectedKeyRef.current = nextKey;
+        setSelectedKey(nextKey);
+      }
+      await pendingEnvelopes.reload(true);
+    } catch (cause) {
+      if (current()) setScopedError(errorText(cause), targetKey);
+    } finally {
+      writeLock.current = false;
+      if (current()) setBusyKey(prev => (prev === targetKey ? null : prev));
+    }
+  }, [accountGeneration, clearError, inbox.reload, nextKeyAfter, pendingEnvelopes.reload, setScopedError, t]);
 
   const closeDialogs = () => {
-    if (busy) return;
-    setCandidateDecision(null);
+    const dialogKey = inboxDecision
+      ? `inbox:${inboxDecision.item.id}`
+      : evolutionDecision
+        ? `evolution:${evolutionDecision.proposal.id}`
+        : null;
+    if (dialogKey && busyKey === dialogKey) return;
     setInboxDecision(null);
     setEvolutionDecision(null);
-    setSourceTarget(null);
-    setError('');
+    clearError();
   };
 
-  const initialLoading = candidates.state.phase === 'loading'
-    && inbox.state.phase === 'loading'
+  const initialLoading = inbox.state.phase === 'loading'
     && evolution.state.phase === 'loading'
-    && pendingReviews.state.phase === 'loading';
+    && pendingEnvelopes.state.phase === 'loading';
 
-  const anyError = candidates.state.error || inbox.state.error || evolution.state.error || pendingReviews.state.error;
+  const anyError = inbox.state.error || evolution.state.error || pendingEnvelopes.state.error;
+  const showFilterPopover = view === 'attention' && (botFilterOptions.length > 0 || spaceFilterOptions.length > 0);
+  const activeFilterCount = (botFilter !== 'all' ? 1 : 0) + (spaceFilter !== 'all' ? 1 : 0);
 
-  const filterChips: Array<{ id: TypeFilter; label: string }> = [
-    { id: 'all', label: t('cognition.approval_filter_all', '全部') },
-    { id: 'ontology', label: t('cognition.approval_filter_ontology', '本体变更') },
-    { id: 'skill', label: t('cognition.approval_filter_skill', '技能改进') },
-    { id: 'review', label: t('cognition.approval_filter_review', '复盘裁决') },
-    { id: 'other', label: t('cognition.approval_filter_other', '其他') },
-  ];
+  const renderPendingRow = (entry: UnifiedPendingItem) => {
+    const isSelected = selectedKey === entry.key;
+    return (
+      <li
+        key={entry.key}
+        className="cognition-growth-list-item"
+        data-cognition-inbox-id={entry.kind === 'inbox' ? entry.item.id : undefined}
+        data-cognition-evolution-id={entry.kind === 'evolution' ? entry.proposal.id : undefined}
+      >
+        <button
+          type="button"
+          className={`cognition-index-row${isSelected ? ' is-selected' : ''}`}
+          aria-pressed={isSelected}
+          data-cognition-row-key={entry.key}
+          onClick={event => openReview(entry.key, event.currentTarget)}
+        >
+          <span className="cognition-growth-row-top">
+            <span className={`cognition-growth-row-kind is-${entry.tone}`}>{entry.tag}</span>
+            {entry.hardEvidence && <span className="cognition-growth-evidence-badge">{entry.hardEvidence}</span>}
+          </span>
+          <span className="cognition-growth-row-title">{entry.title}</span>
+          {entry.meta && <span className="cognition-growth-row-meta">{entry.meta}</span>}
+        </button>
+      </li>
+    );
+  };
 
-  const showFilterChips = view === 'attention' && presentCategories.size >= 2;
-  const showSearch = view === 'attention' ? unifiedPending.length > 0 : queue.done.length > 0;
-
-  return <section className="recall-kstar cognition-workspace-view" data-cognition-growth>
-    <div className="cognition-growth-toolbar">
-      <GrowthTabs t={t} value={view} attentionCount={unifiedPending.length} doneCount={queue.done.length} onChange={changeView} />
-      <div className="cognition-growth-toolbar-right">
-        {showSearch && (
-          <input type="search" className="cognition-workspace-search" value={query}
-            aria-label={t('cognition.activity_search', '搜索变化内容或适用范围')}
-            placeholder={t('cognition.activity_search_placeholder', '搜索标题、摘要或目标…')}
-            onChange={event => setQuery(event.currentTarget.value)} />
-        )}
-        <SharedButton iconOnly label={t('common.refresh', '刷新')} className="icon-button" icon="refresh"
-          disabled={busy || initialLoading} onClick={refresh} />
-      </div>
-    </div>
-
-    {missingCandidate && <p data-missing-candidate className="plugin-install-error" role="alert">
-      {t('cognition.candidate_error_not_found', '这条候选已经不在了，可能已被处理或已过期。')}
-    </p>}
-    {receipt && (
-      <p className="task-continuation-ok" role="status" data-cognition-growth-receipt>
-        <span>{receipt}</span>
-        {receiptOntologyRef && onOpenOntology && (
-          <>
-            {' '}
-            <button
-              type="button"
-              className="text-button"
-              data-cognition-growth-receipt-ontology={receiptOntologyRef}
-              onClick={() => onOpenOntology(receiptOntologyRef)}
-            >
-              {t('chat.cognition_save.open_ontology', '查看本体')}
-            </button>
-          </>
-        )}
-      </p>
-    )}
-    {anyError && (
-      <p className="plugin-install-error" role="alert">
-        {anyError}
-        <button type="button" className="text-button" onClick={refresh}>{t('rendererNext.retry', '重试')}</button>
-      </p>
-    )}
-    {error && !candidateDecision && !inboxDecision && !evolutionDecision && !selectedPending && !selectedDone && (
-      <p className="plugin-install-error" role="alert">{error}</p>
-    )}
-
-    <div className="recall-kstar-layout cognition-growth-layout" data-cognition-growth-has-selection={Boolean(selectedKey)}>
-      <div className="cognition-growth-queue">
-        {view === 'attention' ? (
-          <section className="cognition-growth-section">
-            {showFilterChips && (
-              <div className="cognition-growth-filters" role="group" aria-label={t('cognition.approval_filter_aria', '按类型筛选')}>
-                {filterChips
-                  .filter(chip => chip.id === 'all' || presentCategories.has(chip.id))
-                  .map(chip => (
-                    <button
-                      key={chip.id}
-                      type="button"
-                      className={`cognition-growth-filter-pill${typeFilter === chip.id ? ' is-active' : ''}`}
-                      onClick={() => setTypeFilter(chip.id)}
-                    >
-                      {chip.label}
-                    </button>
-                  ))}
+  const leftPane = (
+    <div className="cognition-growth-queue">
+      <div className="cognition-index-bar cognition-growth-index-bar">
+        <SharedField
+          id="cognition-approval-search"
+          type="search"
+          className="cognition-workspace-search"
+          value={query}
+          ariaLabel={t('cognition.activity_search', '搜索变化内容或适用范围')}
+          placeholder={t('cognition.activity_search_placeholder', '搜索标题、摘要或目标…')}
+          onChange={setQuery}
+        />
+        {showFilterPopover && (
+          <div ref={filterHostRef} className="cognition-growth-filter-host">
+            <SharedButton
+              role="secondary"
+              size="sm"
+              className={[
+                'cognition-growth-filter-trigger',
+                filterOpen && 'is-open',
+                activeFilterCount > 0 && 'is-filtered',
+              ].filter(Boolean).join(' ')}
+              iconEnd="chevron-down"
+              attrs={{
+                'aria-expanded': filterOpen ? 'true' : 'false',
+                'aria-haspopup': 'true',
+                'data-cognition-approval-filter-btn': '',
+              }}
+              label={activeFilterCount > 0
+                ? `${t('cognition.approval_filter_btn', '筛选')} · ${activeFilterCount}`
+                : t('cognition.approval_filter_btn', '筛选')}
+              onClick={() => setFilterOpen(open => !open)}
+            />
+            {filterOpen && (
+              <div className="cognition-growth-filter-popover" role="group" aria-label={t('cognition.approval_filter_btn', '筛选')}>
+                {botFilterOptions.length > 0 && (
+                  <div className="cognition-growth-filter-row">
+                    <label htmlFor="cognition-approval-bot-filter">{t('cognition.approval_bot_filter', '按 Bot 筛选')}</label>
+                    <SharedField
+                      kind="select"
+                      id="cognition-approval-bot-filter"
+                      ariaLabel={t('cognition.approval_bot_filter', '按 Bot 筛选')}
+                      value={botFilter}
+                      options={[
+                        { value: 'all', label: t('cognition.approval_bot_all', '全部 Bot') },
+                        ...botFilterOptions,
+                      ]}
+                      onChange={setBotFilter}
+                    />
+                  </div>
+                )}
+                {spaceFilterOptions.length > 0 && (
+                  <div className="cognition-growth-filter-row">
+                    <label htmlFor="cognition-approval-space-filter">{t('cognition.approval_space_filter', '按空间筛选')}</label>
+                    <SharedField
+                      kind="select"
+                      id="cognition-approval-space-filter"
+                      ariaLabel={t('cognition.approval_space_filter', '按空间筛选')}
+                      value={spaceFilter}
+                      options={[
+                        { value: 'all', label: t('cognition.approval_space_all', '全部空间') },
+                        ...spaceFilterOptions,
+                      ]}
+                      onChange={setSpaceFilter}
+                    />
+                  </div>
+                )}
+                <div className="cognition-growth-filter-footer">
+                  <Button
+                    role="ghost"
+                    size="sm"
+                    disabled={activeFilterCount === 0}
+                    label={t('cognition.approval_filter_reset', '重置筛选')}
+                    onClick={() => {
+                      setBotFilter('all');
+                      setSpaceFilter('all');
+                    }}
+                  />
+                </div>
               </div>
             )}
+          </div>
+        )}
+        <button
+          type="button"
+          className="icon-button"
+          disabled={busyKey !== null || initialLoading}
+          onClick={refresh}
+          title={t('common.refresh', '刷新')}
+          aria-label={t('common.refresh', '刷新')}
+        >
+          <Icon name="refresh" />
+        </button>
+      </div>
 
+      <div ref={listRef} className="cognition-index-scroll">
+        {view === 'attention' ? (
+          <>
             {initialLoading && !unifiedPending.length && (
-              <p className="state-row" role="status">{t('common.loading', '加载中…')}</p>
+              <p className="state-row cognition-growth-queue-msg" role="status">{t('common.loading', '加载中…')}</p>
             )}
 
             {!initialLoading && !unifiedPending.length && (
@@ -2162,216 +2892,324 @@ export function CognitionGrowth({
               </div>
             )}
 
-            {unifiedPending.length > 0 && !visiblePending.length && (
-              <p className="section-empty">{t('cognition.activity_search_empty', '没有匹配的变化，请调整搜索或筛选条件。')}</p>
+            {unifiedPending.length > 0 && !orderedPending.length && (
+              <p className="section-empty cognition-growth-queue-msg">
+                {t('cognition.activity_search_empty', '没有匹配的变化，请调整搜索或筛选条件。')}
+              </p>
             )}
 
-            {visiblePending.length > 0 && (
+            {knowledgePending.length > 0 && (
+              <div className="cognition-growth-group">
+                <div className="cognition-index-group-label cognition-growth-group-head">
+                  <span>{t('cognition.approval_group_knowledge', '知识变更')}</span>
+                  <span className="cognition-count-badge">{knowledgePending.length}</span>
+                </div>
+                <ul className="cognition-growth-list">
+                  {knowledgePending.map(renderPendingRow)}
+                </ul>
+              </div>
+            )}
+
+            {reviewPending.length > 0 && (
+              <div className="cognition-growth-group">
+                <button
+                  type="button"
+                  className="cognition-index-group-toggle"
+                  aria-expanded={effectiveReviewsOpen}
+                  onClick={() => setReviewsOpen(open => !open)}
+                >
+                  <Glyph
+                    name={effectiveReviewsOpen ? 'chevron-down' : 'chevron-right'}
+                    className="cognition-index-group-chevron"
+                  />
+                  <span>{t('cognition.approval_group_reviews', '任务复盘确认')}</span>
+                  <span className="cognition-count-badge">{reviewPending.length}</span>
+                </button>
+                {effectiveReviewsOpen && (
+                  <ul className="cognition-growth-list">
+                    {reviewPending.map(renderPendingRow)}
+                  </ul>
+                )}
+              </div>
+            )}
+          </>
+        ) : (
+          <>
+            {initialLoading && !unifiedDone.length && (
+              <p className="state-row cognition-growth-queue-msg" role="status">{t('common.loading', '加载中…')}</p>
+            )}
+            {!initialLoading && !unifiedDone.length && (
+              <p className="section-empty cognition-growth-queue-msg" data-cognition-growth-done-empty>
+                {t('cognition.growth_done_empty', '还没有处理记录')}
+              </p>
+            )}
+            {unifiedDone.length > 0 && !visibleDone.length && (
+              <p className="section-empty cognition-growth-queue-msg">
+                {t('cognition.activity_search_empty', '没有匹配的变化，请调整搜索条件。')}
+              </p>
+            )}
+            {visibleDone.length > 0 && (
               <ul className="cognition-growth-list">
-                {visiblePending.map(entry => {
+                {visibleDone.map(entry => {
                   const isSelected = selectedKey === entry.key;
                   return (
                     <li
                       key={entry.key}
-                      className={`cognition-growth-item${isSelected ? ' is-selected' : ''}`}
+                      className="cognition-growth-list-item"
                       data-cognition-inbox-id={entry.kind === 'inbox' ? entry.item.id : undefined}
-                      data-cognition-growth-candidate-id={entry.kind === 'candidate' ? entry.candidate.id : undefined}
                       data-cognition-evolution-id={entry.kind === 'evolution' ? entry.proposal.id : undefined}
                     >
                       <button
                         type="button"
-                        className="cognition-growth-item-main"
+                        className={`cognition-index-row${isSelected ? ' is-selected' : ''}`}
                         aria-pressed={isSelected}
-                        onClick={() => {
-                          if (selectedKey !== entry.key) setEditingId('');
-                          setRequestedId(undefined);
-                          setMissingCandidate(false);
-                          setSelectedKey(entry.key);
-                          setError('');
-                          setReceipt('');
-                          setReceiptOntologyRef(undefined);
-                        }}
+                        data-cognition-row-key={entry.key}
+                        onClick={event => openReview(entry.key, event.currentTarget)}
                       >
-                        <span className="cognition-growth-item-head">
-                          <span className={`cognition-review-kind-pill is-${entry.tone}`}>{entry.tag}</span>
-                          {entry.hardEvidence && <span className="cognition-growth-evidence-badge">{entry.hardEvidence}</span>}
+                        <span className="cognition-growth-row-top">
+                          <span className="cognition-growth-row-kind">{entry.statusText}</span>
+                          {entry.at && (
+                            <time className="cognition-growth-row-time" dateTime={entry.at}>
+                              {compactDateLabel(entry.at)}
+                            </time>
+                          )}
                         </span>
-                        <strong className="cognition-growth-item-title">{entry.title}</strong>
-                        {entry.summary && <span className="cognition-growth-item-copy">{entry.summary}</span>}
-                        {entry.meta && <span className="cognition-growth-item-meta">{entry.meta}</span>}
+                        <span className="cognition-growth-row-title">{entry.title}</span>
                       </button>
                     </li>
                   );
                 })}
               </ul>
             )}
-          </section>
-        ) : (
-          <section className="cognition-growth-section">
-            <div className="cognition-growth-section-head">
-              <h3>{t('cognition.growth_view_done', '已处理')}</h3>
-              <span className="cognition-count-badge">{queue.done.length}</span>
-            </div>
-            {candidates.state.phase === 'loading' && !candidates.state.items.length
-              && <p className="state-row" role="status">{t('common.loading', '加载中…')}</p>}
-            {candidates.state.phase === 'ready' && !queue.done.length
-              && <p className="section-empty" data-cognition-growth-done-empty>{t('cognition.growth_done_empty', '还没有处理记录')}</p>}
-            {queue.done.length > 0 && !visibleDone.length
-              && <p className="section-empty">{t('cognition.activity_search_empty', '没有匹配的变化，请调整搜索条件。')}</p>}
-            {visibleDone.length > 0 && (
-              <ul className="cognition-growth-list">
-                {visibleDone.map(candidate => {
-                  const key = `candidate:${candidate.id}`;
-                  const isSelected = selectedKey === key;
-                  return (
-                    <li
-                      key={candidate.id}
-                      className={`cognition-growth-item${isSelected ? ' is-selected' : ''}`}
-                      data-cognition-growth-candidate-id={candidate.id}
-                    >
-                      <button
-                        type="button"
-                        className="cognition-growth-item-main"
-                        aria-pressed={isSelected}
-                        onClick={() => {
-                          setRequestedId(undefined);
-                          setMissingCandidate(false);
-                          setSelectedKey(key);
-                          setEditingId('');
-                          setError('');
-                          setReceipt('');
-                          setReceiptOntologyRef(undefined);
-                        }}
-                      >
-                        <span className="cognition-growth-item-head">
-                          <span className="cognition-growth-item-status">{statusLabel(t, candidate)}</span>
-                          <span className="cognition-growth-item-meta">
-                            <time dateTime={candidate.updatedAt || candidate.createdAt}>{dateLabel(candidate.updatedAt || candidate.createdAt)}</time>
-                          </span>
-                        </span>
-                        <strong className="cognition-growth-item-title">
-                          {growthCandidateTitle(candidate) || t('cognition.candidate_untitled', '未命名候选')}
-                        </strong>
-                        {candidate.judgment && <span className="cognition-growth-item-copy">{candidate.judgment}</span>}
-                      </button>
-                    </li>
-                  );
-                })}
-              </ul>
+            {unifiedDone.length > doneRows.length && (
+              <p className="cognition-workspace-note cognition-growth-queue-msg">
+                {t('cognition.growth_done_more', '只显示最近 50 条处理记录。')}
+              </p>
             )}
-            {queue.done.length > doneRows.length && (
-              <p className="cognition-workspace-note">{t('cognition.growth_done_more', '只显示最近 50 条处理记录。')}</p>
-            )}
-          </section>
+          </>
         )}
       </div>
 
-      <section
-        ref={detailRef}
-        tabIndex={-1}
-        className="plugin-detail cognition-growth-detail"
-        data-cognition-growth-detail
-        aria-label={t('cognition.detail_content_label', '审阅工作台')}
+      <div
+        className="cognition-growth-index-foot"
+        role="tablist"
+        aria-label={t('cognition.growth_views', '待审批与已处理')}
       >
-        {selectedPending?.kind === 'inbox' && (
+        <button
+          type="button"
+          role="tab"
+          aria-selected={view === 'attention'}
+          className={`cognition-growth-foot-toggle${view === 'attention' ? ' is-active' : ''}`}
+          data-cognition-growth-tab="attention"
+          onClick={() => changeView('attention')}
+        >
+          {t('cognition.growth_view_pending', '待审批')}
+          <span className="cognition-growth-foot-count">{unifiedPending.length}</span>
+        </button>
+        <span className="cognition-meta-sep" aria-hidden="true">·</span>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={view === 'done'}
+          className={`cognition-growth-foot-toggle${view === 'done' ? ' is-active' : ''}`}
+          data-cognition-growth-tab="done"
+          onClick={() => changeView('done')}
+        >
+          {t('cognition.growth_view_done', '已处理')}
+          <span className="cognition-growth-foot-count">{unifiedDone.length}</span>
+        </button>
+      </div>
+    </div>
+  );
+
+  const activeWorkbenchKey = selectedPending?.key ?? selectedDone?.key ?? '';
+  const errorShownInWorkbench = Boolean(error && activeWorkbenchKey && (!errorTargetKey || errorTargetKey === activeWorkbenchKey));
+  const errorShownInDialog = Boolean(
+    error && (
+      (inboxDecision && (!errorTargetKey || errorTargetKey === `inbox:${inboxDecision.item.id}`))
+      || (evolutionDecision && (!errorTargetKey || errorTargetKey === `evolution:${evolutionDecision.proposal.id}`))
+    ),
+  );
+
+  const rightPane = (
+    <section
+      ref={detailRef}
+      tabIndex={-1}
+      className="cognition-growth-detail"
+      data-cognition-growth-detail
+      aria-label={t('cognition.detail_content_label', '审阅工作台')}
+    >
+      {(() => {
+        const activeInboxItem = selectedPending?.kind === 'inbox'
+          ? selectedPending.item
+          : selectedDone?.kind === 'inbox'
+            ? selectedDone.item
+            : null;
+        if (!activeInboxItem) return null;
+        const activeKey = `inbox:${activeInboxItem.id}`;
+        const itemBusy = busyKey === activeKey;
+        const itemError = !errorTargetKey || errorTargetKey === activeKey ? error : '';
+        return (
           <InboxReviewWorkbench
+            key={activeInboxItem.id}
             t={t}
-            item={selectedPending.item}
-            busy={busy}
-            error={error}
-            onBack={() => { setSelectedKey(''); setError(''); }}
-            onAction={action => { setError(''); setReceipt(''); setReceiptOntologyRef(undefined); setInboxDecision({ item: selectedPending.item, action }); }}
-            onOpenOntology={onOpenOntology}
-          />
-        )}
-
-        {selectedPending?.kind === 'review' && (
-          <EpisodeReviewWorkbench
-            key={selectedPending.episode.id}
-            t={t}
-            episodeRow={selectedPending.episode}
-            accountGeneration={accountGeneration}
-            busy={busy}
-            onBack={() => { setSelectedKey(''); setError(''); }}
-            onCompleted={nextReceipt => {
-              setSelectedKey('');
-              setReceipt(nextReceipt);
-              setReceiptOntologyRef(undefined);
-              void pendingReviews.reload(true);
-            }}
-          />
-        )}
-
-        {selectedPending?.kind === 'evolution' && (
-          <EvolutionReviewWorkbench
-            t={t}
-            proposal={selectedPending.proposal}
-            busy={busy}
-            error={error}
-            onBack={() => { setSelectedKey(''); setError(''); }}
-            onAction={action => { setError(''); setReceipt(''); setReceiptOntologyRef(undefined); setEvolutionDecision({ proposal: selectedPending.proposal, action }); }}
-          />
-        )}
-
-        {activeCandidate && (
-          <CandidateDetail
-            t={t}
-            candidate={activeCandidate}
-            evidence={selectedEvidence}
-            busy={busy}
-            error={error}
-            editing={editingId === activeCandidate.id}
+            item={activeInboxItem}
+            busy={itemBusy}
+            busyAction={itemBusy ? busyInboxAction : null}
+            error={itemError}
+            editing={editingId === activeInboxItem.id}
+            progress={selectedPending ? pendingProgress : undefined}
+            onBack={backToList}
             onAction={action => {
-              if (action === 'defer') {
-                void runCandidateAction(activeCandidate, action);
-                return;
-              }
-              setError('');
+              clearError();
               setReceipt('');
               setReceiptOntologyRef(undefined);
-              setCandidateDecision({ candidate: activeCandidate, action });
+              const scanAction = activeInboxItem.scan?.action;
+              if (scanAction === 'archive_delete' || scanAction === 'merge') {
+                setInboxDecision({ item: activeInboxItem, action });
+              } else {
+                void runInboxAction(activeInboxItem, action);
+              }
             }}
-            onRetryEvidence={() => void loadEvidence(activeCandidate.id)}
-            onBack={() => { setSelectedKey(''); setEditingId(''); setError(''); }}
-            onEdit={() => { setEditingId(activeCandidate.id); setError(''); setReceipt(''); setReceiptOntologyRef(undefined); }}
-            onCancelEdit={() => { setEditingId(''); setError(''); }}
-            onSaveEdit={edit => void runCandidateUpdate(activeCandidate, edit)}
-            onOpenSource={target => setSourceTarget(target)}
+            onEdit={() => { setEditingId(activeInboxItem.id); clearError(); setReceipt(''); setReceiptOntologyRef(undefined); }}
+            onCancelEdit={() => { setEditingId(''); clearError(); }}
+            onSaveEdit={patch => void runInboxUpdate(activeInboxItem, patch)}
             onOpenOntology={onOpenOntology}
           />
-        )}
+        );
+      })()}
 
-        {!selectedPending && !activeCandidate && (
-          <div className="cognition-growth-detail-placeholder">
-            <Icon name="inbox" />
-            <p className="section-empty">
-              {view === 'attention' && !unifiedPending.length
-                ? t('cognition.approval_detail_clear', '当前没有需要你审阅的内容。')
-                : t('cognition.growth_detail_empty', '从左侧选择一条待审条目，在这里核对变更与依据。')}
-            </p>
-          </div>
-        )}
-      </section>
-    </div>
+      {selectedPending?.kind === 'envelope_review' && (() => {
+        const activeKey = `envelope:${selectedPending.envelope.id}`;
+        const itemBusy = busyKey === activeKey;
+        const itemError = !errorTargetKey || errorTargetKey === activeKey ? error : '';
+        return (
+          <EnvelopeReviewWorkbench
+            key={selectedPending.envelope.id}
+            t={t}
+            envelope={selectedPending.envelope}
+            botName={resolveBotDisplayName(selectedPending.envelope.botId, botNames) || undefined}
+            spaceName={resolveSpaceDisplayName(selectedPending.envelope.spaceId, spaceNames, t) || undefined}
+            busy={itemBusy}
+            error={itemError}
+            progress={pendingProgress}
+            onBack={backToList}
+            onVerdict={(verdict, note) => void runEnvelopeAction(selectedPending.envelope, verdict, note)}
+            onTriggerReview={() => void runEnvelopeAction(selectedPending.envelope, 'review', '')}
+          />
+        );
+      })()}
 
-    {candidateDecision && (
-      <CandidateActionDialog t={t} candidate={candidateDecision.candidate} action={candidateDecision.action}
-        busy={busy} error={error} onClose={closeDialogs}
-        onConfirm={() => void runCandidateAction(candidateDecision.candidate, candidateDecision.action)} />
-    )}
-    {inboxDecision && (
-      <InboxActionDialog t={t} item={inboxDecision.item} action={inboxDecision.action}
-        busy={busy} error={error} onClose={closeDialogs}
-        onConfirm={() => void runInboxAction(inboxDecision.item, inboxDecision.action)} />
-    )}
-    {evolutionDecision && (
-      <EvolutionDialog t={t} proposal={evolutionDecision.proposal} action={evolutionDecision.action}
-        busy={busy} error={error} onClose={closeDialogs}
-        onConfirm={() => void runEvolutionAction(evolutionDecision.proposal, evolutionDecision.action)} />
-    )}
-    {sourceTarget && (
-      <SourceMessageDialog t={t} target={sourceTarget} accountGeneration={accountGeneration}
-        onClose={() => setSourceTarget(null)} />
-    )}
-  </section>;
+      {(() => {
+        const activeEvolutionProposal = selectedPending?.kind === 'evolution'
+          ? selectedPending.proposal
+          : selectedDone?.kind === 'evolution'
+            ? selectedDone.proposal
+            : null;
+        if (!activeEvolutionProposal) return null;
+        const activeKey = `evolution:${activeEvolutionProposal.id}`;
+        const itemBusy = busyKey === activeKey;
+        const itemError = !errorTargetKey || errorTargetKey === activeKey ? error : '';
+        return (
+          <EvolutionReviewWorkbench
+            t={t}
+            proposal={activeEvolutionProposal}
+            busy={itemBusy}
+            error={itemError}
+            progress={selectedPending ? pendingProgress : undefined}
+            onBack={backToList}
+            onAction={action => {
+              clearError(); setReceipt(''); setReceiptOntologyRef(undefined); setEvolutionDecision({ proposal: activeEvolutionProposal, action });
+            }}
+          />
+        );
+      })()}
+
+      {!selectedPending && !selectedDone && (
+        <div className="cognition-growth-detail-placeholder">
+          <Icon name="mail" />
+          <p className="section-empty">
+            {view === 'attention' && !unifiedPending.length
+              ? t('cognition.approval_detail_clear', '当前没有需要你审阅的内容。')
+              : t('cognition.growth_detail_empty', '从左侧选择一条待审条目，在这里核对变更与依据。')}
+          </p>
+        </div>
+      )}
+    </section>
+  );
+
+  return (
+    <section className="recall-kstar cognition-workspace-view cognition-growth-page" data-cognition-growth>
+      {missingCandidate && (
+        <div data-missing-candidate className="cognition-growth-banner is-error" role="alert">
+          <span>{t('cognition.candidate_error_not_found', '这条提案已经不在了，可能已被处理或已过期。')}</span>
+        </div>
+      )}
+      {receipt && (
+        <div className="cognition-growth-banner is-ok" role="status" data-cognition-growth-receipt>
+          <span>{receipt}</span>
+          {receiptOntologyRef && onOpenOntology && (
+            <Button
+              role="ghost"
+              size="sm"
+              className="cognition-inline-link"
+              attrs={{ 'data-cognition-growth-receipt-ontology': receiptOntologyRef }}
+              label={t('chat.cognition_save.open_ontology', '查看本体')}
+              onClick={() => onOpenOntology(receiptOntologyRef)}
+            />
+          )}
+        </div>
+      )}
+      {anyError && (
+        <div className="cognition-growth-banner is-error" role="alert">
+          <span>{anyError}</span>
+          <Button
+            role="ghost"
+            size="sm"
+            className="cognition-inline-link"
+            label={t('rendererNext.retry', '重试')}
+            onClick={refresh}
+          />
+        </div>
+      )}
+      {error && !errorShownInDialog && !errorShownInWorkbench && (
+        <div className="cognition-growth-banner is-error" role="alert">
+          <span>{error}</span>
+        </div>
+      )}
+
+      <CognitionSplitShell
+        storageKey="cognition-approval"
+        defaultLeftWidth={304}
+        minLeftWidth={240}
+        maxLeftWidth={440}
+        className="cognition-growth-shell"
+        hasSelection={Boolean(selectedKey)}
+        selectionAttrName="data-cognition-growth-has-selection"
+        left={leftPane}
+        right={rightPane}
+      />
+
+      {inboxDecision && (() => {
+        const dialogKey = `inbox:${inboxDecision.item.id}`;
+        return (
+          <InboxActionDialog t={t} item={inboxDecision.item} action={inboxDecision.action}
+            busy={busyKey === dialogKey}
+            error={!errorTargetKey || errorTargetKey === dialogKey ? error : ''}
+            onClose={closeDialogs}
+            onConfirm={() => void runInboxAction(inboxDecision.item, inboxDecision.action)} />
+        );
+      })()}
+      {evolutionDecision && (() => {
+        const dialogKey = `evolution:${evolutionDecision.proposal.id}`;
+        return (
+          <EvolutionDialog t={t} proposal={evolutionDecision.proposal} action={evolutionDecision.action}
+            busy={busyKey === dialogKey}
+            error={!errorTargetKey || errorTargetKey === dialogKey ? error : ''}
+            onClose={closeDialogs}
+            onConfirm={() => void runEvolutionAction(evolutionDecision.proposal, evolutionDecision.action)} />
+        );
+      })()}
+    </section>
+  );
 }

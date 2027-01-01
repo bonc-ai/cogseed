@@ -22,6 +22,7 @@ import { foregroundReplyMatches, validateHostExecutionBinding, type P3394HostExe
 import { captureSessionAccountGuard, verifyStoredToolInvocation } from '../../model/core-agent/session-store';
 import type { P3394BackgroundAccepted } from './background-jobs';
 import { p3394GatewayErrorDetail, type P3394Envelope } from './envelope';
+import { assertSessionBinding } from './session-store';
 import { captureP3394WorkspaceScope } from './workspace-scope';
 
 const log = createLogger('p3394-bridge:gateway-turn');
@@ -226,12 +227,12 @@ export async function runP3394GatewayTurn(input: P3394GatewayTurnInput): Promise
 
   let workspace: Awaited<ReturnType<typeof captureP3394WorkspaceScope>>;
   try {
-    workspace = await captureP3394WorkspaceScope(input.uid, input.cid);
+    workspace = await captureP3394WorkspaceScope(input.uid, input.cid, nodeId === 'codex'
+      ? { workingDir: input.workingDir, agentId: input.agent.agent_id } : undefined, true);
   } catch {
     return { text: '', error: 'p3394_workspace_scope_changed', failureKind: 'config',
       failureCode: 'p3394_workspace_scope_changed', deliveryPhase: 'pre_send' };
   }
-  let existingWire = false;
   let origin: ForegroundOrigin;
   try {
     const handle = getP3394BridgeHandle();
@@ -260,9 +261,65 @@ export async function runP3394GatewayTurn(input: P3394GatewayTurnInput): Promise
       failureCode: 'p3394_original_conversation_unproven', deliveryPhase: 'pre_send' };
   }
 
-  let workspaceReservation: ReturnType<typeof hub.tryReservePeerWorkspaceChange> = null;
-  const desiredWorkspaceRoot = input.workingDir && path.isAbsolute(input.workingDir)
-    ? path.resolve(input.workingDir) : undefined;
+  return await sendGatewayTurn({
+    input, presetNodeId, nodeId, hub, prompt, workspace, origin, verifyParent, hostBinding,
+    terminalBackground
+  });
+}
+
+function prepareGatewayEnvelope(nodeId: string, prompt: string, workspace: Awaited<ReturnType<typeof captureP3394WorkspaceScope>>, input: P3394GatewayTurnInput) {
+  const buildEnvelope = () => buildP3394OutboundEnvelope(nodeId, prompt, 'gateway-turn', {
+    scopeKey: workspace?.key ?? input.cid,
+    ...(workspace?.codexWorkspace ? { codexWorkspace: true } : {}),
+    ...(workspace?.codexThreadName ? { codexThreadName: workspace.codexThreadName } : {}),
+    ...(input.references && input.references.length ? { references: input.references } : {}),
+    ...(input.workingDir ? { workingDir: input.workingDir } : {}),
+    ...((input.reasoningEffort || input.model)
+      ? { executionPrefs: {
+          ...(input.reasoningEffort ? { reasoningEffort: input.reasoningEffort } : {}),
+          ...(input.model ? { model: input.model } : {}),
+        } }
+      : {}),
+  });
+  return buildEnvelope;
+}
+
+function createGatewayMetrics(input: P3394GatewayTurnInput) {
+  const turnStartedAt = Date.now();
+  let firstTokenAt: number | null = null;
+  const extractReplyMetrics = (completedAt: number, replyEnvelope: unknown) => {
+    const meta = (replyEnvelope as { payload?: { metadata?: { usage?: Record<string, unknown>; model?: unknown } } } | undefined)
+      ?.payload?.metadata;
+    const raw = meta?.usage;
+    const usageIn = (raw && typeof raw === 'object') ? raw : undefined;
+    const usage: NonNullable<NonNullable<P3394GatewayTurnResult['metrics']>>['usage'] = {};
+    if (typeof usageIn?.input === 'number') usage.inputTokens = usageIn.input;
+    if (typeof usageIn?.output === 'number') usage.outputTokens = usageIn.output;
+    if (typeof usageIn?.cacheRead === 'number') usage.cacheReadTokens = usageIn.cacheRead;
+    if (typeof usageIn?.cacheCreate === 'number') usage.cacheWriteTokens = usageIn.cacheCreate;
+    if (typeof usageIn?.costUsd === 'number') usage.costUsd = usageIn.costUsd;
+    const model = (typeof usageIn?.model === 'string' && usageIn.model) || (typeof meta?.model === 'string' ? meta.model : '');
+    const hasUsage = Object.keys(usage).length > 0;
+    return {
+      startedAt: turnStartedAt,
+      firstTokenAt,
+      completedAt,
+      ...(hasUsage ? { usage } : {}),
+      ...(model ? { model } : {}),
+    };
+  };
+  const markFirstToken = () => { if (firstTokenAt === null) firstTokenAt = Date.now(); };
+  return { extractReplyMetrics, markFirstToken };
+}
+
+function createGatewayRecovery({ input, presetNodeId, nodeId, hub, desiredWorkspaceRoot, reserve }: {
+  input: P3394GatewayTurnInput;
+  presetNodeId: string;
+  nodeId: string;
+  hub: NonNullable<ReturnType<typeof getP3394OutboundHub>>;
+  desiredWorkspaceRoot: string;
+  reserve: () => boolean;
+}) {
   const recoverGateway = async (): Promise<P3394GatewayTurnResult | null> => {
     if (input.signal?.aborted) return { text: '', aborted: true, deliveryPhase: 'pre_send' };
     if (!presetNodeId) {
@@ -275,9 +332,8 @@ export async function runP3394GatewayTurn(input: P3394GatewayTurnInput): Promise
         failureCode: 'p3394_node_offline',
       };
     }
-    if (!workspaceReservation) {
-      workspaceReservation = hub.tryReservePeerWorkspaceChange(nodeId);
-      if (!workspaceReservation) return { text: '', error: 'p3394_gateway_workspace_busy',
+    if (!reserve()) {
+      return { text: '', error: 'p3394_gateway_workspace_busy',
         failureKind: 'config', failureCode: 'p3394_gateway_workspace_busy' };
     }
     input.onProcess?.({ type: 'progress', text: '正在唤起 ' + (input.agent.name || nodeId) + ' 的 P3394 网关…' });
@@ -318,20 +374,33 @@ export async function runP3394GatewayTurn(input: P3394GatewayTurnInput): Promise
     }
     return null;
   };
+  return recoverGateway;
+}
+
+async function sendGatewayTurn({
+  input, presetNodeId, nodeId, hub, prompt, workspace, origin, verifyParent, hostBinding,
+  terminalBackground
+}: {
+  input: P3394GatewayTurnInput;
+  presetNodeId: string;
+  nodeId: string;
+  hub: NonNullable<ReturnType<typeof getP3394OutboundHub>>;
+  prompt: string;
+  workspace: { codexWorkspace?: boolean; key: string; assertCurrent: () => void; assertGateway: () => void; codexThreadName: string; };
+  origin: ForegroundOrigin;
+  verifyParent: () => void;
+  hostBinding: P3394HostExecutionBinding;
+  terminalBackground: (accepted: P3394BackgroundAccepted, text: string) => Promise<void>;
+}): Promise<P3394GatewayTurnResult> {
+  let existingWire = false;
+  let workspaceReservation: ReturnType<typeof hub.tryReservePeerWorkspaceChange> = null;
+  const desiredWorkspaceRoot = input.workingDir && path.isAbsolute(input.workingDir)
+    ? path.resolve(input.workingDir) : undefined;
+  const recoverGateway = createGatewayRecovery({ input, presetNodeId, nodeId, hub, desiredWorkspaceRoot, reserve: () => Boolean(workspaceReservation ??= hub.tryReservePeerWorkspaceChange(nodeId)) });
 
   // One logical attempt owns one immutable envelope. Conflict waits and
   // known pre-send self-heal reuse it; a wire ambiguity is never retried.
-  const buildEnvelope = () => buildP3394OutboundEnvelope(nodeId, prompt, 'gateway-turn', {
-    scopeKey: workspace?.key ?? input.cid,
-    ...(input.references && input.references.length ? { references: input.references } : {}),
-    ...(input.workingDir ? { workingDir: input.workingDir } : {}),
-    ...((input.reasoningEffort || input.model)
-      ? { executionPrefs: {
-          ...(input.reasoningEffort ? { reasoningEffort: input.reasoningEffort } : {}),
-          ...(input.model ? { model: input.model } : {}),
-        } }
-      : {}),
-  });
+  const buildEnvelope = prepareGatewayEnvelope(nodeId, prompt, workspace, input);
   let envelope: ReturnType<typeof buildEnvelope>;
   let streamed = false;
   // 同一助手、空间与对端会复用稳定的 P3394 会话（session-store），outbound
@@ -344,29 +413,7 @@ export async function runP3394GatewayTurn(input: P3394GatewayTurnInput): Promise
   // 回合计时/用量：startedAt 在首轮发送前打点；firstTokenAt 以首个 delta 帧
   // 为准（无流式的 CLI 保持 null）；usage 来自回复信封的
   // payload.metadata.usage（CLI 自报，数字字段）。
-  const turnStartedAt = Date.now();
-  let firstTokenAt: number | null = null;
-  const extractReplyMetrics = (completedAt: number, replyEnvelope: unknown) => {
-    const meta = (replyEnvelope as { payload?: { metadata?: { usage?: Record<string, unknown>; model?: unknown } } } | undefined)
-      ?.payload?.metadata;
-    const raw = meta?.usage;
-    const usageIn = (raw && typeof raw === 'object') ? raw : undefined;
-    const usage: NonNullable<NonNullable<P3394GatewayTurnResult['metrics']>>['usage'] = {};
-    if (typeof usageIn?.input === 'number') usage.inputTokens = usageIn.input;
-    if (typeof usageIn?.output === 'number') usage.outputTokens = usageIn.output;
-    if (typeof usageIn?.cacheRead === 'number') usage.cacheReadTokens = usageIn.cacheRead;
-    if (typeof usageIn?.cacheCreate === 'number') usage.cacheWriteTokens = usageIn.cacheCreate;
-    if (typeof usageIn?.costUsd === 'number') usage.costUsd = usageIn.costUsd;
-    const model = (typeof usageIn?.model === 'string' && usageIn.model) || (typeof meta?.model === 'string' ? meta.model : '');
-    const hasUsage = Object.keys(usage).length > 0;
-    return {
-      startedAt: turnStartedAt,
-      firstTokenAt,
-      completedAt,
-      ...(hasUsage ? { usage } : {}),
-      ...(model ? { model } : {}),
-    };
-  };
+  const { extractReplyMetrics, markFirstToken } = createGatewayMetrics(input);
   const send = async (): Promise<{ text: string; replyEnvelope?: P3394Envelope; background?: P3394BackgroundAccepted }> => {
     let waited = false;
     for (;;) {
@@ -405,7 +452,7 @@ export async function runP3394GatewayTurn(input: P3394GatewayTurnInput): Promise
             });
             return;
           }
-          if (firstTokenAt === null) firstTokenAt = Date.now();
+          markFirstToken();
           streamed = true;
           input.onProcess?.({ type: 'delta', text: event.text });
         };
@@ -414,6 +461,10 @@ export async function runP3394GatewayTurn(input: P3394GatewayTurnInput): Promise
           input.beforeDispatch?.();
           try {
             origin.assertCurrent(); workspace?.assertCurrent();
+            if (existingWire) assertSessionBinding(workspace?.key ?? input.cid, nodeId, envelope.session_id);
+            workspace?.assertGateway?.();
+            if (workspace?.codexWorkspace && (envelope.extensions?.codex_workspace !== true
+              || envelope.extensions?.working_dir !== input.workingDir)) throw new Error('p3394_codex_scope_changed');
             if (origin.kind === 'host-outbox') {
               // sendAndWait writes its submitted snapshot before invoking this
               // existing pre-wire barrier. Verify those real durable bytes; an
@@ -467,6 +518,14 @@ export async function runP3394GatewayTurn(input: P3394GatewayTurnInput): Promise
     if (existing && existing.status !== 'failed') {
       throw Object.assign(new Error('p3394_execution_uncertain'), { deliveryPhase: 'uncertain' });
     }
+    if (existing) {
+      try {
+        assertSessionBinding(workspace?.key ?? input.cid, nodeId, existing.envelope.session_id);
+      } catch {
+        return { text: '', error: 'p3394_workspace_scope_changed', failureKind: 'config',
+          failureCode: 'p3394_workspace_scope_changed', deliveryPhase: 'pre_send' };
+      }
+    }
     existingWire = !!existing;
     envelope = existing?.envelope || buildEnvelope();
     const peers = await import('./app-wiring').then((m) => m.listP3394Peers());
@@ -506,6 +565,9 @@ export async function runP3394GatewayTurn(input: P3394GatewayTurnInput): Promise
       if (recoveryError) return recoveryError;
       result = await send();
     }
+    // An in-flight result cannot renew a revoked workspace. The wire has
+    // already run, so a stale text-only reply must not trigger self-heal.
+    workspace?.assertCurrent();
     // 决策 2 两段式：第一段 accepted 不是任务结果，回合以「已转后台」收尾；
     // 第二段由 hub 的独立通道回填到同一会话，不占用本条 waiter 的 12 分钟。
     if (result.background) {

@@ -17,6 +17,13 @@ vi.mock('../../../src/main/features/search', () => ({
   upsertContext: () => {},
   dropContext: () => {},
 }));
+// Appending a second value schedules an independent conflict check. Exercise
+// its offline path without starting a real embedding worker during teardown.
+// recall/ontology-conflicts.test.ts covers similarity and conflict decisions.
+vi.mock('../../../src/main/features/cognition/similarity', () => ({
+  embedForDedup: async () => null,
+  cosineScore: vi.fn(),
+}));
 
 // ── F-r1-12 测试缝（默认全透传，不影响其他用例）────────────────────────────
 // ① mock fileEditLock：beforeLock 可在「被测函数的 editPoDoc 拿锁执行前」注入
@@ -90,8 +97,10 @@ beforeEach(() => {
   vi.resetModules();
 });
 
-afterEach(() => {
-  process.env.COGSEED_WORKSPACE_ROOT = prevWs;
+afterEach(async () => {
+  await vi.dynamicImportSettled();
+  if (prevWs === undefined) delete process.env.COGSEED_WORKSPACE_ROOT;
+  else process.env.COGSEED_WORKSPACE_ROOT = prevWs;
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 

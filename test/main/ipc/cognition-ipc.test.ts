@@ -129,29 +129,18 @@ describe('ipc cognition channels', () => {
     expect((await call('cognition.assets.list')).ok).toBe(true);
   });
 
-  it('matches md-entity usage only by exact read identity and keeps adoption empty', async () => {
-    const { recordAssetAgentReads } = await import('../../../src/main/features/recall/agent-read-accounting');
+  it('matches md-entity usage only by exact read identity and retires legacy usage/version IPC channels', async () => {
+    const { recordAssetAgentReads } = await import('../../../src/main/features/cognition/agent-read-accounting');
+    const { listRecallUsage } = await import('../../../src/main/features/cognition/usage-service');
     const assetId = 'md-entity:project:出勤:联系人';
     await recordAssetAgentReads({ userId: TEST_UID, turnId: 'turn-read' },
       [assetId, 'md-entity:project:出勤'].map(id => ({ assetId: id, assetVersion: '2' })));
-    expect(await call('recall.usage.list', { assetId })).toMatchObject({
-      ok: true, usage: [{ assetId, assetVersion: '2', outcome: 'agent_read', taskRunId: 'turn-read' }],
-    });
-    expect(await call('cognition.assets.usage.list', { assetId })).toMatchObject({ ok: true, items: [] });
-    for (const id of ['md-entity:project', 'md-entity:project:../unsafe', 'md-concept:project:出勤']) {
-      expect((await call('recall.usage.list', { assetId: id })).ok).toBe(false);
-    }
-  });
-
-  it('版本与采用记录走只读 cognition 通道', async () => {
-    const versions = await call('cognition.assets.versions.list', { assetId: 'asset_1' });
-    expect(versions).toMatchObject({ ok: true, versions: [], usage: [], audit: [] });
-    const mdVersions = await call('cognition.assets.versions.list', { assetId: 'md-rule:personal:规则' });
-    expect(mdVersions).toMatchObject({ ok: true, versions: [], usage: [], audit: [] });
-    const usage = await call('cognition.assets.usage.list', { assetId: 'asset_1' });
-    expect(usage).toMatchObject({ ok: true, items: [] });
-    expect((await call('cognition.assets.versions.list', { assetId: '../bad' })).ok).toBe(false);
-    expect((await call('cognition.assets.usage.list', { assetId: '../bad' })).ok).toBe(false);
+    expect(await listRecallUsage(TEST_UID, assetId)).toMatchObject([
+      { assetId, assetVersion: '2', outcome: 'agent_read', taskRunId: 'turn-read' },
+    ]);
+    expect((await call('recall.usage.list', { assetId })).ok).toBe(false);
+    expect((await call('cognition.assets.usage.list', { assetId })).ok).toBe(false);
+    expect((await call('cognition.assets.versions.list', { assetId: 'asset_1' })).ok).toBe(false);
   });
 
   it('本体错误详情只转发固定计数与已知 remedy，不带路径或消息，且旧 6 表通道已下线', async () => {

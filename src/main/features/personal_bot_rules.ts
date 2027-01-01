@@ -234,7 +234,7 @@ export async function confirmPersonalBotRule(
     const scope = conversationId ? await personalBotRuleScope(userId, conversationId, agent.agent_id) : { agentId: agent.agent_id };
     const assetId = await canonicalAssetId(userId, raw, scope);
     if (!assetId) throw new PersonalBotError('rule asset is unavailable', 'rule_asset_unavailable');
-    const { buildDispatchedAssetsPromptBlock } = await import('./recall/prompt-injection');
+    const { buildDispatchedAssetsPromptBlock } = await import('./cognition/harness/context-block');
     const resolved = await buildDispatchedAssetsPromptBlock(userId, [assetId], { ...scope, purpose, taskText: purpose }, 'personal-rule');
     const live = resolved.assets.find(asset => asset.id === assetId);
     if (!live) throw new PersonalBotError('rule asset is not injectable', 'rule_asset_unavailable');
@@ -300,7 +300,7 @@ async function personalRuleSourceFiles(userId: string, assetId: string): Promise
     return [ontologyMdFile(userId, ref.docId)];
   }
   const { cognitionStorePath } = await import('./cognition_kernel/store');
-  const { recallJsonRecordPath } = await import('./recall/paths');
+  const { recallJsonRecordPath } = await import('./cognition/paths');
   return [cognitionStorePath(userId), recallJsonRecordPath(userId, 'ability-assets', assetId)];
 }
 
@@ -333,8 +333,8 @@ export async function resolvePersonalBotRulesForRun(
   deliveryProof?.file(userPersonalBotRulesFile(userId, agentId));
   const { rules } = await readRulesFile(userId, agentId);
   if (!rules.length) return result;
-  const { buildDispatchedAssetsPromptBlock } = await import('./recall/prompt-injection');
-  const { scopeIncludes } = await import('./recall/scope-policy');
+  const { buildDispatchedAssetsPromptBlock } = await import('./cognition/harness/context-block');
+  const { scopeIncludes } = await import('./cognition/scope-policy');
   const seen = new Set(supplied);
   let active = 0;
   for (const rule of rules.filter(isRule)) {

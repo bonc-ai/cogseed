@@ -14,7 +14,7 @@ import { userSkillsDir } from '../../paths';
 import { parseSkillFrontmatter } from '../skills';
 import type { CognitionObject, CognitionStoreDocument } from '../cognition_kernel/object-model';
 import { loadCognitionStoreSync } from '../cognition_kernel/store';
-import type { RecallAbilityAssetRecord } from '../recall/candidate-service';
+import type { RecallAbilityAssetRecord } from './asset-types';
 import { readRegisteredSkillReferences } from './skill-home';
 import { listOntologiesMd, readOntologyMd } from './ontology-md/store';
 import { safeMdReadRefId } from './ontology-md/query';

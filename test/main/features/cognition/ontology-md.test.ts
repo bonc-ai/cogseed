@@ -490,4 +490,225 @@ describe('ontology-md: Markdown-first 本体内核', () => {
     expect(fs.existsSync(userOntologyMdMigrationMarkerFile(uid))).toBe(true);
     expect(readOntologyMd(uid, 'personal')).not.toBeNull();
   });
+
+  it('parses human-centered free-form headings and Markdown tables for entities, plans, and R-box rules', () => {
+    const richMarkdown = `---
+id: personal
+title: 个人本体
+scope: personal
+access: task
+status: active
+version: 3
+created_at: 2026-12-25T00:00:00.000Z
+updated_at: 2026-12-25T00:00:00.000Z
+---
+
+# 个人本体
+
+## 身份、角色与工作领域
+
+| 维度 | 当前内容 | 边界与说明 |
+| --- | --- | --- |
+| 核心角色 | 产品负责人 | 聚焦方向与审美 |
+| 关联空间 | [[ontology:ws-lamp|晨星台灯测试空间]] | 日报验证环境 |
+
+## 协作偏好与规则目录（R-box）
+
+| 类别与适用场景 | 规则内容与例外 | 状态 |
+| --- | --- | --- |
+| **对外展示 · 制作公开演示 PPT** | 必须具备高设计感与留白，遵循 [[skill:ppt-visual-design|PPT visual design]]。 | 生效中 |
+| **诚实边界** | 缺少工具或路径时首轮直接说明限制。 | 生效中 |
+
+## 完整 R-box 目录
+
+| ID | 种类 / 范围 | 规则效果 | 状态 |
+| --- | --- | --- | --- |
+| **R03** | 完整性约束 / 身份与权限 | 不从角色关系推断授权或凭据。 | 提议 |
+`;
+    const parsed = parseOntologyMd(richMarkdown, 'personal');
+    expect(parsed.entities.map((e) => e.name)).toContain('核心角色');
+    expect(parsed.entities.some((e) => e.relations.some((r) => r.targetKind === 'ontology' && r.target.includes('ws-lamp')))).toBe(true);
+    expect(parsed.rules).toHaveLength(3);
+    expect(parsed.rules[0]).toMatchObject({
+      title: '对外展示',
+      condition: '制作公开演示 PPT',
+      unconditional: false,
+    });
+    expect(parsed.rules[0].links.some((l) => l.includes('skill:ppt-visual-design'))).toBe(true);
+    expect(parsed.rules[1]).toMatchObject({
+      title: '诚实边界',
+      unconditional: true,
+    });
+    expect(parsed.rules[2]).toMatchObject({
+      title: 'R03 · 完整性约束 / 身份与权限',
+      body: '不从角色关系推断授权或凭据。',
+    });
+  });
+
+  it('writes rules as clean bullet metadata without blockquote syntax and parses both legacy and new formats', () => {
+    const base = [
+      '---',
+      'id: personal',
+      'title: 个人本体',
+      'scope: personal',
+      'access: task',
+      'status: active',
+      'version: 1',
+      '---',
+      '',
+      '## 规则',
+      '',
+      '### 历史引用规则',
+      '> 适用：旧文件兼容场景',
+      '保留对历史 > 适用 / > 例外 行的解析。',
+      '> 例外：显式关闭时',
+    ].join('\n');
+
+    const updated = upsertRuleInMarkdown(base, {
+      anchorId: 'r_clean1',
+      title: '公开演示PPT须有高设计感',
+      condition: '制作公开场合或对外展示的 PPT 时',
+      body: '必须包含视觉设计与合理留白。',
+      exception: '内部草稿可先出文字大纲',
+      sources: ['S1'],
+    });
+
+    expect(updated).toContain('- **适用**：制作公开场合或对外展示的 PPT 时');
+    expect(updated).toContain('- **例外**：内部草稿可先出文字大纲');
+    expect(updated).not.toContain('> 适用：制作公开场合或对外展示的 PPT 时');
+    expect(updated).not.toContain('> 例外：内部草稿可先出文字大纲');
+
+    const parsed = parseOntologyMd(updated, 'personal');
+    expect(parsed.rules).toHaveLength(2);
+    expect(parsed.rules[0]).toMatchObject({
+      title: '历史引用规则',
+      condition: '旧文件兼容场景',
+      exception: '显式关闭时',
+      unconditional: false,
+    });
+    expect(parsed.rules[1]).toMatchObject({
+      anchorId: 'r_clean1',
+      title: '公开演示PPT须有高设计感',
+      condition: '制作公开场合或对外展示的 PPT 时',
+      body: '必须包含视觉设计与合理留白。',
+      exception: '内部草稿可先出文字大纲',
+      unconditional: false,
+    });
+  });
+
+  it('ignores ### headings inside ``` and ~~~ fenced code blocks during parsing, updates, and deletion', async () => {
+    const mdWithFences = [
+      '---',
+      'id: personal',
+      'title: 代码块边界测试',
+      'scope: personal',
+      'access: task',
+      'status: active',
+      'version: 1',
+      '---',
+      '',
+      '## 实体与关系',
+      '',
+      '### [[服务A]] `系统`',
+      '配置片段：',
+      '~~~yaml',
+      '### 不是实体标题',
+      'key: value',
+      '~~~',
+      '- **负责人** · 研发组',
+      '',
+      '## 规则',
+      '',
+      '### 示例规范',
+      '输出模板如下：',
+      '```markdown',
+      '### 代码块里的假标题',
+      '不要把我拆成第二条规则',
+      '```',
+      '继续保持正文完整。',
+      '',
+      '### 后续真实规则',
+      '这是第二条真实规则。',
+      '',
+    ].join('\n');
+
+    const parsed = parseOntologyMd(mdWithFences, 'personal');
+    expect(parsed.entities.map((e) => e.name)).toEqual(['服务A']);
+    expect(parsed.entities[0].facts).toEqual([{ key: '负责人', value: '研发组', sources: [] }]);
+    expect(parsed.rules.map((r) => r.title)).toEqual(['示例规范', '后续真实规则']);
+    expect(parsed.rules[0].body).toContain('### 代码块里的假标题');
+    expect(parsed.rules[0].body).toContain('继续保持正文完整。');
+
+    // Updating the first rule replaces its full block including lines after the fenced block.
+    const updated = upsertRuleInMarkdown(mdWithFences, {
+      title: '示例规范',
+      body: '更新后的简洁正文。',
+    }, 'personal');
+    const reparsed = parseOntologyMd(updated, 'personal');
+    expect(reparsed.rules.map((r) => r.title)).toEqual(['示例规范', '后续真实规则']);
+    expect(reparsed.rules[0].body).toBe('更新后的简洁正文。');
+    expect(updated).not.toContain('继续保持正文完整。');
+  });
+
+  it('deletes Markdown table-format rules cleanly and rejects missing deleteRule with not_found without bumping version', async () => {
+    const tableMd = [
+      '---',
+      'id: personal',
+      'title: 表格规则测试',
+      'scope: personal',
+      'access: task',
+      'status: active',
+      'version: 1',
+      '---',
+      '',
+      '## 规则',
+      '',
+      '| 类别与适用场景 | 规则内容与例外 | 状态 |',
+      '| --- | --- | --- |',
+      '| **对外展示 · 制作公开演示 PPT** | 必须具备高设计感。 | 生效中 |',
+      '| **诚实边界** | 缺少工具时首轮直接说明限制。 | 生效中 |',
+      '',
+    ].join('\n');
+
+    const created = await createOntologyMd(uid, {
+      id: 'personal',
+      title: '表格规则测试',
+      markdown: tableMd,
+    });
+    expect(created.parsed.rules.map((r) => r.title)).toEqual(['对外展示', '诚实边界']);
+
+    const afterDelete = await mutateOntologyMd(uid, 'personal', {
+      kind: 'deleteRule',
+      ruleTitle: '对外展示',
+    });
+    expect(afterDelete.parsed.meta.version).toBe(2);
+    expect(afterDelete.parsed.rules.map((r) => r.title)).toEqual(['诚实边界']);
+
+    // Deleting a non-existent rule throws OntologyMdError('not_found') and does NOT bump version.
+    await expect(mutateOntologyMd(uid, 'personal', {
+      kind: 'deleteRule',
+      ruleTitle: '根本不存在的规则',
+    })).rejects.toMatchObject({ code: 'not_found' });
+    expect(readOntologyMd(uid, 'personal')!.parsed.meta.version).toBe(2);
+  });
+
+  it('unquotes double-quoted YAML frontmatter in a single pass without corrupting \\\\n or \\\\"', () => {
+    const raw = [
+      '---',
+      'id: personal',
+      'title: "Path: C:\\\\new\\\\dir"',
+      'description: "Keep literal \\\\n and quote \\"ok\\""',
+      'scope: personal',
+      'access: task',
+      'status: active',
+      'version: 1',
+      '---',
+      '',
+      '## 规则',
+      '',
+    ].join('\n');
+    const parsed = parseOntologyMd(raw, 'personal');
+    expect(parsed.meta.title).toBe('Path: C:\\new\\dir');
+    expect(parsed.meta.description).toBe('Keep literal \\n and quote "ok"');
+  });
 });

@@ -85,7 +85,7 @@ it('H3c actual direct flat binding preserves original legacy phase2 delivery wit
  const jobs=await import('../../../../src/main/features/p3394_bridge/background-job-store');const job=jobs.loadBackgroundJobs(uid).find(j=>j.conversation_id===cid);expect(job.hostBinding.executionId).toBe('turn-'+job.hostBinding.turnId);expect(job.hostBinding.parentInvocation).toBeUndefined();
  expect(await post(terminal('first')),lastHttpBody+JSON.stringify(consumerErrors)).toBe(200);expect(jobs.getBackgroundJob(uid,job.job_id).state).toBe('delivered');expect(builds).toHaveLength(0);
 },20000);
-it.each(['completed','failed','rebound'])('H3c direct result arriving during foreground root completion checks %s',async variant=>{
+it.each(['completed','legacy','mismatched-terminal-time','failed','rebound'])('H3c direct result arriving during foreground root completion checks %s',async variant=>{
  const tasks=await import('../../../../src/main/features/cogseed_backend/task-store');
  const pending=deferred(),release=deferred(),completed=deferred();
  const converge=tasks.convergeCogSeedTaskForRun;
@@ -94,6 +94,12 @@ it.each(['completed','failed','rebound'])('H3c direct result arriving during for
   pending.resolve();await release.promise;
   try{
    const result=await converge(user,variant==='failed'?{...input,outcome:'failed'}:input);
+   if(result&&variant==='legacy')await tasks.updateCogSeedTask(user,result.taskId,row=>{
+    const legacy={...row};delete legacy.terminalAt;return legacy;
+   });
+   if(result&&variant==='mismatched-terminal-time')await tasks.updateCogSeedTask(user,result.taskId,row=>({
+    ...row,terminalAt:new Date(Date.parse(row.updatedAt)-1).toISOString(),
+   }));
    if(result&&variant==='rebound')await tasks.updateCogSeedTask(user,result.taskId,row=>({...row,groupChatRunId:'other-run'}));
    return result;
   }finally{completed.resolve();}
@@ -113,9 +119,12 @@ it.each(['completed','failed','rebound'])('H3c direct result arriving during for
    }
    return before;
   });
-  expect(await post(terminal('first')),lastHttpBody+JSON.stringify(consumerErrors)).toBe(variant==='completed'?200:400);
+  expect(await post(terminal('first')),lastHttpBody+JSON.stringify(consumerErrors)).toBe(variant==='completed'||variant==='legacy'?200:400);
   expect(verified).toBe(true);
   expect(afterTask.status).toBe(variant==='failed'?'failed':'completed');
+  if(variant==='completed')expect(afterTask.terminalAt).toBe(afterTask.updatedAt);
+  if(variant==='legacy')expect(afterTask.terminalAt).toBeUndefined();
+  if(variant==='mismatched-terminal-time')expect(afterTask.terminalAt).not.toBe(afterTask.updatedAt);
   expect(afterTask.groupChatRunId).toBe(variant==='rebound'?'other-run':run.run_id);
   expect(builds).toHaveLength(0);
  }finally{release.resolve();}
@@ -338,7 +347,7 @@ it.each(['valid','unscoped-external','revoked','removed-member','removed-space',
    const spec=JSON.parse(fs.readFileSync(file,'utf8'));delete spec.runtime;fs.writeFileSync(file,JSON.stringify(spec));
   }
  }
- editCommander=true;draftCommander=true;const original=await facade.send({userId:uid,cid,text:'original structured personal collaboration',recipient_agent_id:'owner',member_agent_ids:['first','second'],mention_agent_ids:['first','second']});expect(original.ok,original.error).toBe(true);expect(original.msg.to).toEqual(['owner']);expect(original.msg.member_snapshot.mention_agent_ids).toEqual(['owner','first','second']);
+ editCommander=true;draftCommander=true;const original=await facade.send({userId:uid,cid,text:'original structured personal collaboration',recipient_agent_id:'owner',member_agent_ids:['first','second']});expect(original.ok,original.error).toBe(true);expect(original.msg.to).toEqual(['owner']);expect(original.msg.member_snapshot.mention_agent_ids).toEqual(['owner']);
  await vi.waitFor(()=>expect(bus.isQuiescent(uid,cid)&&builds.length===1).toBe(true),{timeout:5000,interval:10});await vi.waitFor(()=>{const state=bus._cidStateForTest(uid,cid);expect(state.backgroundWrites.size).toBe(0);expect(state.finalizingMemberRuns.size).toBe(0);},{timeout:5000,interval:10});
  const beforeIds=await store.listRunIds(uid,cid);expect(wireRequests.filter(w=>w.kind==='task')).toHaveLength(0);await(await import('../../../../src/main/features/agents')).listAgentsForUser(uid);
  if(variant==='revoked')(await import('../../../../src/main/features/agents')).setAgentEnabledForUser(uid,'first',false);
@@ -349,7 +358,7 @@ it.each(['valid','unscoped-external','revoked','removed-member','removed-space',
  const edited=await facade.replaceUserMessage({userId:uid,cid,messageId:original.msg.id,text:'edited structured collaboration without prose mentions'});
  if(variant!=='valid' && scoped){expect(edited.ok,edited.error).toBe(false);expect(wireRequests.filter(w=>w.kind==='task')).toHaveLength(0);expect(await store.listRunIds(uid,cid)).toEqual(beforeIds);return;}
  expect(edited.ok,edited.error).toBe(true);expect(edited.msg.to).toEqual(['owner']);expect(edited.msg.member_snapshot.personal_bot_owner_id).toBe('owner');expect(edited.msg.member_snapshot.mention_agent_ids).toEqual(original.msg.member_snapshot.mention_agent_ids);expect(edited.msg.member_snapshot.member_agent_ids).toEqual(original.msg.member_snapshot.member_agent_ids);expect(edited.msg.member_snapshot.external_agent_ids).toEqual(original.msg.member_snapshot.external_agent_ids);
- run=await store.readRun(uid,cid,edited.msg.run_id);expect(run.input_snapshot.personal_bot_owner_id).toBe('owner');expect(run.input_snapshot.mention_agent_ids).toEqual(['owner','first','second']);expect(run.run_id).not.toBe(original.msg.run_id);
+ run=await store.readRun(uid,cid,edited.msg.run_id);expect(run.input_snapshot.personal_bot_owner_id).toBe('owner');expect(run.input_snapshot.mention_agent_ids).toEqual(['owner']);expect(run.run_id).not.toBe(original.msg.run_id);
  if(!scoped){
  await vi.waitFor(()=>expect(requests.size).toBe(2),{timeout:3000,interval:10});await vi.waitFor(async()=>{const saved=await store.readRun(uid,cid,run.run_id);expect(saved.execution_ledger.executions.filter((e:any)=>e.kind==='external'&&e.progress)).toHaveLength(2);},{timeout:2000,interval:10});expect(builds.find(b=>b.completionPolicy)).toBeDefined();
  expect(await post(terminal('first')),lastHttpBody+JSON.stringify(consumerErrors)).toBe(200);expect(await post(terminal('second')),lastHttpBody+JSON.stringify(consumerErrors)).toBe(200);

@@ -209,7 +209,7 @@ export const invokeHandlers: Record<string, Handler> = {
     const account = captureSessionAccountGuard(ctx.userId);
     const request = personalBotListBotsContract.request.safeParse(payload);
     if (!request.success) throw new Error('invalid personal bot list request');
-    const bots = await personalBot.listPersonalBotBots(ctx.userId);
+    const bots = await personalBot.listPersonalBotBots(ctx.userId, { includeHidden: true });
     // The hidden set is a second async read; neither result may cross into a
     // newer account. Recheck the original generation after each await.
     account();
@@ -239,7 +239,8 @@ export const invokeHandlers: Record<string, Handler> = {
   },
 
   'personal_bot.add_to_shelf': async (payload, ctx) => ({
-    bot: await personalBot.addPersonalBotToShelf(ctx.userId, payload.agentId),
+    bot: await personalBot.addPersonalBotToShelf(ctx.userId, payload.agentId,
+      payload.requestId === undefined ? undefined : workspaceField(payload, 'requestId')),
   }),
 
   'personal_bot.workspaces_list': async (payload, ctx) => {
@@ -281,7 +282,8 @@ export const invokeHandlers: Record<string, Handler> = {
     const agentId = payload?.agentId === undefined ? undefined : workspaceField(payload, 'agentId');
     const name = agentId === undefined ? workspaceField(payload, 'name') : '';
     const { createPersonalBotWorkspaceMember } = await import('../features/personal_bot_workspace');
-    return createPersonalBotWorkspaceMember(ctx.userId, assistantId, spaceId, name, agentId);
+    const requestId = payload.requestId === undefined ? undefined : workspaceField(payload, 'requestId');
+    return createPersonalBotWorkspaceMember(ctx.userId, assistantId, spaceId, name, agentId, requestId);
   },
 
   // P1-B M1：导航投影（常用）显式隐藏/重新加入。只影响导航，不动定义/
@@ -446,7 +448,7 @@ export const invokeHandlers: Record<string, Handler> = {
     }
     const offset = Number.isSafeInteger(payload.offset) && Number(payload.offset) >= 0 ? Number(payload.offset) : 0;
     return {
-      sessions: await personalBot.listPersonalBotSessions(ctx.userId, payload.agentId, limit, payload.spaceId, offset),
+      sessions: await personalBot.listPersonalBotSessions(ctx.userId, payload.agentId, limit, payload.spaceId, offset, payload.conversationIds),
     };
   },
 };

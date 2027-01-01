@@ -30,6 +30,37 @@ export const AGENT_COLORS = [
   'blush', 'cyan', 'violet', 'lime', 'salmon', 'emerald',
 ] as const;
 
+/**
+ * 本机 assistant portrait 头像（`assistant_portrait: true`，`squirrel-*`）是界面展示身份，
+ * 不在 Hub 的 `AGENT_ICONS` 词表里。贡献副本的 `icon` 必须是可分发 token：直接带 portrait id
+ * 会被 Hub 以 AGENT_SCHEMA_INVALID / agent.field.invalid / icon 拒绝（2026-12-24 真实 Hub 验收）。
+ * 语义相近的映射到此；没有对应语义的一律退到中性的 `bot`。
+ * `agent-package-rules.test.ts` 要求 avatar 目录里的每个 portrait 都有映射，新增头像时同步这里。
+ */
+export const AGENT_PORTRAIT_ICON_ALIASES: Readonly<Record<string, (typeof AGENT_ICONS)[number]>> = {
+  'squirrel-classic': 'bot',
+  'squirrel-round-glasses': 'brain',
+  'squirrel-headset': 'users',
+  'squirrel-magnifier': 'search',
+  'squirrel-goggles': 'search',
+  'squirrel-graduation-cap': 'graduation-cap',
+  'squirrel-beret': 'palette',
+  'squirrel-safety-helmet': 'shield',
+  'squirrel-detective-cap': 'search',
+  'squirrel-leaf-sprout': 'bulb',
+  'squirrel-bandana': 'flag',
+  'squirrel-wink-wave': 'sparkle',
+};
+
+/** 把本机头像 token 归一为可分发 `AGENT_ICONS` 值；未知值原样返回由校验拒绝。 */
+export function distributableAgentIcon(icon: unknown): string | undefined {
+  if (typeof icon !== 'string') return undefined;
+  const value = icon.trim();
+  if (!value) return undefined;
+  if ((AGENT_ICONS as readonly string[]).includes(value)) return value;
+  return AGENT_PORTRAIT_ICON_ALIASES[value];
+}
+
 export const AGENT_INPUT_TYPES = [
   'text', 'textarea', 'select', 'multiselect', 'number', 'boolean', 'file', 'directory',
 ] as const;
@@ -310,7 +341,9 @@ export interface DistributableAgent {
  * 从本机 `agent.json` 得到可提交的作者原文。**不修改入参**。
  *
  * 剥离：生命周期、本机偏好、运行时派生字段。阻断：宿主专有字段、非 `in_process` 的运行时
- * （外接 CLI Agent 依赖本机环境）、`crown` 图标（指挥官专用）。未知字段**不静默丢弃**，留给
+ * （外接 CLI Agent 依赖本机环境）、`crown` 图标（指挥官专用）。本机 assistant portrait
+ * 图标（`squirrel-*`）改写为 `AGENT_ICONS` 内的语义 token 并登记为 `derived`（见
+ * `AGENT_PORTRAIT_ICON_ALIASES`）。未知字段**不静默丢弃**，留给
  * {@link validateAgentJson} 以 `agent.field.unexpected` 拒绝，让作者看到而不是被悄悄改写。
  */
 export function toDistributableAgent(raw: Record<string, unknown>): DistributableAgent {
@@ -351,6 +384,13 @@ export function toDistributableAgent(raw: Record<string, unknown>): Distributabl
   }
   if (agent.icon === 'crown') {
     blockers.push({ rule: 'agent.icon_not_distributable', field: 'icon', message: 'the commander icon cannot be distributed' });
+  }
+  if (typeof agent.icon === 'string' && agent.icon.trim()) {
+    const mapped = distributableAgentIcon(agent.icon);
+    if (mapped && mapped !== agent.icon.trim()) {
+      agent.icon = mapped;
+      handled.push({ kind: 'derived', field: 'icon' });
+    }
   }
   strip(DERIVED_FIELDS, 'derived');
   // 协议里 `skill_list` 可选，但 Hub 的引用解析把"缺省"也当成"不是数组"而拒绝（真 Hub 联调发现）。

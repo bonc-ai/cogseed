@@ -283,4 +283,14 @@ it('keeps send/abort/approval request shapes and approval error semantics', asyn
     .toMatchObject({ ok: false, error: 'invalid approval decision' });
   expect(await call('groupChat.abort', { cid: 'bad.cid' }))
     .toMatchObject({ ok: false, error: 'invalid cid' });
+  for (const scope of [
+    { run_id: 'run-a', agent_ids: 'member' },
+    { run_id: 'run-a', agent_ids: [], reason: 'member_removed' },
+    { reason: 'member_removed' },
+  ]) {
+    expect(await call('groupChat.abort', { cid: 'c', ...scope }))
+      .toMatchObject({ ok: false, error: 'invalid run abort actors' });
+  }
+  expect(await call('groupChat.abort', { cid: 'c', agent_ids: ['member'] }))
+    .toMatchObject({ ok: false, error: 'invalid run id' });
 });

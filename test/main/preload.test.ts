@@ -157,6 +157,17 @@ describe('preload bridge', () => {
     expect(ipcRenderer.removeListener).toHaveBeenCalledWith('marketplace:changed', registered);
   });
 
+  it('only exposes the specific background signal, not arbitrary window events', () => {
+    const { api, emit } = loadPreload();
+    const handler = vi.fn();
+    expect(() => api.onPushEvent('window:other', handler)).toThrow(/not allowed/);
+    const off = api.onPushEvent('window:hidden', handler);
+    emit('window:hidden', {});
+    off();
+    emit('window:hidden', {});
+    expect(handler).toHaveBeenCalledExactlyOnceWith({});
+  });
+
   it('delivers stream events, resolves on done, and cleans the listener', async () => {
     const { api, emit, ipcRenderer, listeners } = loadPreload();
     const onEvent = vi.fn();

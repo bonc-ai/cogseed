@@ -187,14 +187,17 @@ describe('prompts › chat_shared_rules PDF toolchain invariants', () => {
   });
 });
 
-describe('prompts › chat_shared_rules ordinary reply structure', () => {
+describe('prompts › common user-facing reply policy', () => {
   it('defaults to conversational prose and preserves intentional structure', () => {
-    const body = prompts.load('chat_shared_rules', {});
+    const body = prompts.load('chat_reply_policy', {});
     expect(body).toContain('## Ordinary reply structure');
     expect(body).toMatch(/ordinary conversation uses plain text/i);
     expect(body).toMatch(/natural paragraphs and normal punctuation/i);
     expect(body).toMatch(/preserve meaningful symbols/i);
     expect(body).toMatch(/structured approvals, machine blocks, citations and file deliverables intact/i);
+    expect(body).toMatch(/after verified success.*not its source/i);
+    expect(body).toMatch(/fenced code without creating a file.*both only if explicitly requested/i);
+    expect(body).toMatch(/file creation fails.*fenced source/i);
     expect(body).not.toMatch(/tight bullets|dashboard. by default/i);
   });
 });

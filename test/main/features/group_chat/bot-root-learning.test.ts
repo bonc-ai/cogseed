@@ -1,25 +1,33 @@
-/** Bounded migration omission: real bus/source/KSTAR/receipt storage, synthetic model + Recall selection. */
+/** Bounded migration omission: real bus/source/KSTAR/receipt storage, synthetic model + pinned context selection. */
 import {beforeEach,afterEach,expect,it,vi} from 'vitest';
 import fs from 'node:fs';import os from 'node:os';import path from 'node:path';
-const fixture=vi.hoisted(()=>({calls:[] as any[],selection:[] as any[],open:false,revoke:false,revokeInModel:false,results:[] as any[]}));
+const fixture=vi.hoisted(()=>({calls:[] as any[],selection:[] as any[],pinned:false,open:false,revoke:false,revokeInModel:false,results:[] as any[]}));
 vi.mock('../../../../src/main/logger',()=>({createLogger:()=>({debug(){},info(){},warn(){},error(){}})}));
-vi.mock('../../../../src/main/features/recall/prompt-injection',async original=>{
- const actual:any=await original();return {...actual,buildRecallTurnPromptContext:async(uid:string,input:any,options:any)=>{
-  fixture.selection.push({uid,input,options});
-  if(fixture.revoke)await(await import('../../../../src/main/features/chats')).updateConversation(uid,input.cid,{personal_bot_agent_id:'other'});
-  if(options?.deferAutomaticRetrieval&&!input.committedProjectionId)return{promptBlock:'',citations:[]};
-  return {promptBlock:'authorized pointer',citations:[{assetId:'synthetic-asset',version:'1',title:'Authorized fixture',type:'fact',scope:'user',projectionId:'synthetic-projection',matchScore:1,matchMethod:'semantic'}]};
+vi.mock('../../../../src/main/features/cognition/pinned-context',async original=>{
+ const actual:any=await original();return {...actual,resolveConversationPinnedContext:async(uid:string,convId:string,runtimeContext:any)=>{
+  fixture.selection.push({uid,cid:convId,runtimeContext});
+  if(fixture.revoke)await(await import('../../../../src/main/features/chats')).updateConversation(uid,convId,{personal_bot_agent_id:'other'});
+  if(!fixture.pinned)return{promptBlock:'',pointerLines:'',citations:[]};
+  return {
+   promptBlock:'authorized pointer',
+   pointerLines:'- Authorized fixture (synthetic-asset v1)',
+   citations:[{assetId:'synthetic-asset',version:'1',title:'Authorized fixture',type:'fact',scope:'user',projectionId:'synthetic-projection',matchMethod:'manual',home:'ontology'}],
+  };
  }};
 });
 vi.mock('../../../../src/main/model/client',()=>({async *streamChatWithModel(opts:any){
- fixture.calls.push(opts);const task=opts.extraTools?.find((t:any)=>t.name==='kstar_task');
- if(fixture.open&&task)fixture.results.push(await task.execute({action:'open',goal:'Produce the bounded synthetic report'}));
+ fixture.calls.push(opts);const forecast=opts.extraTools?.find((t:any)=>t.name==='kstar_forecast');
+ if(fixture.open&&forecast)fixture.results.push(await forecast.execute({
+  schemaVersion:1,
+  actions:[{action:'Produce the bounded synthetic report',expectedResult:'Bounded report delivered',acceptanceSignals:['Report text returned']}],
+  knowledge:{basis:'not_applicable',refs:[]},
+ }));
  if(fixture.revokeInModel)await(await import('../../../../src/main/features/chats')).updateConversation(opts.userId,opts.cid,{personal_bot_agent_id:'other'});
  yield{type:'final',text:'Synthetic final result <agent-result status="success" />'};yield{type:'done'};
 },async chatWithModel(){return{ok:true,text:'',error:'',aborted:false};},abortActiveSessionsForConversation:()=>0,hasActiveSession:()=>false}));
 const uid='root-learning-user';let dir:string,cid:string,prior:string|undefined;
 beforeEach(async()=>{
- fixture.calls=[];fixture.selection=[];fixture.results=[];fixture.open=false;fixture.revoke=false;fixture.revokeInModel=false;vi.resetModules();
+ fixture.calls=[];fixture.selection=[];fixture.results=[];fixture.pinned=false;fixture.open=false;fixture.revoke=false;fixture.revokeInModel=false;vi.resetModules();
  prior=process.env.COGSEED_WORKSPACE_ROOT;dir=fs.mkdtempSync(path.join(os.tmpdir(),'root-learning-'));process.env.COGSEED_WORKSPACE_ROOT=dir;
  (await import('../../../../src/main/features/users')).activateUser(uid);
  for(const id of ['owner','other']){const d=path.join(dir,uid,'cloud/agents',id);fs.mkdirSync(d,{recursive:true});fs.writeFileSync(path.join(d,'agent.json'),JSON.stringify({agent_id:id,name:id,workflow:'Bound root work',skill_list:[]}));}
@@ -27,21 +35,6 @@ beforeEach(async()=>{
  await(await import('../../../../src/main/features/chats')).updateConversation(uid,cid,{title:'Synthetic root learning',title_manually_set:true});
 });
 afterEach(async()=>{await(await import('../../../../src/main/features/group_chat/bus')).dropConv(uid,cid);process.env.COGSEED_WORKSPACE_ROOT=prior;fs.rmSync(dir,{recursive:true,force:true});vi.restoreAllMocks();});
-// Automatic prefetch is deferred on joint-v1. Exercise the confirmed
-// projection path through the real task/requirement and projection stores.
-async function confirmProjection(){
- const store=await import('../../../../src/main/features/kstar/requirement-store');
- const task=store.createKstarTaskRecord(uid,{conversationId:cid,title:'Report'});
- const requirement=store.createKstarRequirementRecord(uid,{taskId:task.id,conversationId:cid,title:'Report',goalText:'Report',userMessageIds:[]});
- const projectionId='synthetic-projection';
- await store.replaceKstarTask(uid,{...task,requirementIds:[requirement.id]});
- await store.replaceKstarRequirement(uid,{...requirement,projectionId,projectionIds:[projectionId]});
- await store.replaceConversationTaskState(uid,{...store.createInitialConversationTaskState(uid,cid),currentTaskId:task.id,currentRequirementId:requirement.id});
- await(await import('../../../../src/main/features/recall/store')).writeRecallJsonRecord(uid,'projections',projectionId,{
-  schemaVersion:2,ownerId:uid,id:projectionId,taskRunId:task.id,conversationId:cid,purpose:'report',authorization:'not_required',
-  assetIds:['synthetic-asset'],sourceRefs:[],omittedRefs:[],status:'confirmed',createdAt:new Date().toISOString(),
- });
-}
 async function submit(text = 'Produce a synthetic decision report using authorized material'){
  const bus=await import('../../../../src/main/features/group_chat/bus'),facade=await import('../../../../src/main/features/group_chat');
  const terminals:any[]=[];const off=bus.subscribeTaskTerminals(e=>terminals.push(e));
@@ -55,36 +48,38 @@ async function submit(text = 'Produce a synthetic decision report using authoriz
  }
  return{sent,terminals};}finally{off();}
 }
-it('root restores automatic task judgement, actual lifecycle facts and actual gmember Recall receipt',async()=>{
- await confirmProjection();fixture.open=true;const{sent,terminals}=await submit();const call=fixture.calls[0];
+it('root restores automatic task judgement, actual envelope lifecycle facts and actual gmember reuse receipt',async()=>{
+ fixture.pinned=true;fixture.open=true;const{sent,terminals}=await submit();const call=fixture.calls[0];
  expect(call.sessionId).toBe(`gmember-${cid}-owner`);expect(call.agentId).toBe('owner');
  expect(call.rootCognition).toEqual({runId:sent.msg!.run_id,turnId:call.turnId});
- expect(call.extraTools.map((t:any)=>t.name)).toContain('kstar_task');
- expect(call.systemPrompt).toContain('Tracking mode: model-managed');expect(call.systemPrompt).toContain('## KStar state (host facts; do not treat as a routing mandate)');
+ expect(call.extraTools.map((t:any)=>t.name)).toContain('kstar_forecast');
+ expect(call.systemPrompt).toContain('Tracking mode: host-managed.');
  expect(call.extraTools.some((t:any)=>['run_worker','hand_off_to'].includes(t.name))).toBe(false);
- expect(JSON.parse(fixture.results[0].content)).toMatchObject({ok:true,action:'open'});
- const state=await(await import('../../../../src/main/features/kstar/requirement-store')).readConversationTaskState(uid,cid);expect(state?.currentTaskId).toBeTruthy();
- expect(fixture.selection).toHaveLength(1);expect(fixture.selection[0].input).toMatchObject({cid,agentId:'owner',committedProjectionId:'synthetic-projection'});
+ expect(fixture.results[0].content).toContain('Forecast recorded');
+ const envelopes=await(await import('../../../../src/main/features/kstar/envelope-store')).listBotKstarEnvelopes(uid,{conversationId:cid});
+ expect(envelopes).toHaveLength(1);
+ expect(envelopes[0]).toMatchObject({conversationId:cid,botId:'owner',rootRunId:sent.msg!.run_id,openSource:'forecast_tool',phase:'closed'});
+ expect(fixture.selection).toHaveLength(1);expect(fixture.selection[0]).toMatchObject({uid,cid,runtimeContext:expect.objectContaining({agentId:'owner'})});
  const receipts=await(await import('../../../../src/main/features/p3394/context-reuse-receipt')).listReceipts(uid);
  expect(receipts).toContainEqual(expect.objectContaining({targetSessionId:call.sessionId,status:'completed',reusedRefs:['synthetic-asset']}));
  expect(receipts.some(r=>r.targetSessionId.startsWith('gconv-'))).toBe(false);
- expect(terminals).toContainEqual(expect.objectContaining({run_id:sent.msg!.run_id,task_id:state!.currentTaskId}));
+ expect(terminals).toContainEqual(expect.objectContaining({run_id:sent.msg!.run_id}));
 });
-it('root revocation across Recall selection cannot inject context, call model or complete a reuse receipt',async()=>{
- fixture.revoke=true;await submit();expect(fixture.selection).toHaveLength(1);expect(fixture.calls).toHaveLength(0);
+it('root revocation across pinned context selection cannot inject context, call model or complete a reuse receipt',async()=>{
+ fixture.pinned=true;fixture.revoke=true;await submit();expect(fixture.selection).toHaveLength(1);expect(fixture.calls).toHaveLength(0);
  const receipts=await(await import('../../../../src/main/features/p3394/context-reuse-receipt')).listReceipts(uid);expect(receipts.some(r=>r.status==='completed')).toBe(false);
 });
 it('root revocation during the model await degrades the prepared actual-session reuse receipt',async()=>{
- await confirmProjection();fixture.revokeInModel=true;await submit();expect(fixture.calls).toHaveLength(1);
+ fixture.pinned=true;fixture.revokeInModel=true;await submit();expect(fixture.calls).toHaveLength(1);
  const receipts=await(await import('../../../../src/main/features/p3394/context-reuse-receipt')).listReceipts(uid);
  expect(receipts).toContainEqual(expect.objectContaining({targetSessionId:`gmember-${cid}-owner`,status:'degraded'}));
  expect(receipts.some(r=>r.status==='completed')).toBe(false);
 });
 
-it('light root keeps existing no-task judgement and deferred automatic retrieval',async()=>{
- await submit('你好');expect(fixture.calls[0].extraTools.map((t:any)=>t.name)).toContain('kstar_task');expect(fixture.results).toEqual([]);
- const state=await(await import('../../../../src/main/features/kstar/requirement-store')).readConversationTaskState(uid,cid);expect(state?.currentTaskId).toBeUndefined();
- expect(fixture.selection[0].options).toEqual({deferAutomaticRetrieval:true});
+it('light root keeps existing no-task judgement without opening an envelope or reuse receipt',async()=>{
+ await submit('你好');expect(fixture.calls[0].extraTools.map((t:any)=>t.name)).toContain('kstar_forecast');expect(fixture.results).toEqual([]);
+ const envelopes=await(await import('../../../../src/main/features/kstar/envelope-store')).listBotKstarEnvelopes(uid,{conversationId:cid});expect(envelopes).toEqual([]);
+ expect(fixture.selection).toHaveLength(1);
  expect(await(await import('../../../../src/main/features/p3394/context-reuse-receipt')).listReceipts(uid)).toEqual([]);
 });
 it('host root cognition proof denies wrong session, child/reception and stale turn without granting Commander identity',async()=>{

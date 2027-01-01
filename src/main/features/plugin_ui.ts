@@ -341,6 +341,11 @@ export async function savePluginRuntimeConfig(
   // A disabled package's panel may still be open; it must not persist new
   // runtime credentials until the owner re-enables it.
   if (pkg.enabled === false) return { ok: false, error: 'package disabled' };
+  // EduSeed retired its manual API-key connection; identities now come only
+  // from the OAuth grant, so stale renderers/IPC cannot write legacy fields.
+  if (name === EDUSEED_PACKAGE) {
+    return { ok: false, error: '该插件已改为账号授权，不再支持手工配置' };
+  }
   const generation = getActiveUserGeneration();
   if (!raw || typeof raw !== 'object') return { ok: false, error: 'invalid config' };
   const input = raw as Record<string, unknown>;
@@ -602,11 +607,27 @@ export async function pluginUiInfo(uid: string, name: string): Promise<{ ok: boo
   const manifest = readPackageManifest(uid, name);
   const config = readPluginRuntimeConfig(uid, name);
   const uiInfo = resolvePluginUiInfo(uid, name);
-  const authStatus = getPluginAuthStatus(uid, name, { apiKey: config.api_key, serverUrl: config.server_url });
+  const isEduSeed = name === EDUSEED_PACKAGE;
+  // EduSeed：旧版手工 Key / 平台地址已下线，授权状态只认 OAuth。
+  const authStatus = getPluginAuthStatus(uid, name,
+    isEduSeed ? {} : { apiKey: config.api_key, serverUrl: config.server_url });
   // 只读缓存 + 后台刷新：详情页不再为了版本公告等一次网络往返（见上方注释）。
-  const announceBase = (config.api_key && config.server_url) ? platformApiBase(config.server_url) : null;
+  // EduSeed 不再用旧 API Key 查询版本公告。
+  const announceBase = (!isEduSeed && config.api_key && config.server_url) ? platformApiBase(config.server_url) : null;
   if (announceBase && config.api_key) refreshVersionAnnouncement(announceBase, config.api_key);
   const announce: { latest?: string; min?: string } = (announceBase && _versionAnnounceCache.get(announceBase)) || {};
+  // 当前实际连的是生产还是本地（features/service_origins.ts 的启动探测结果）。
+  const resolvedServices = (() => {
+    const sel = selectedServices();
+    return sel
+      ? {
+          resolved: {
+            hub: { base: sel.hub.base, source: sel.hub.source },
+            platform: { base: sel.platform.base, source: sel.platform.source },
+          },
+        }
+      : {};
+  })();
   const info: PluginUiInfoResult = {
     name: pkg.name,
     ...(manifest?.name?.zh || manifest?.name?.en ? { display_name: manifest.name.zh || manifest.name.en } : {}),
@@ -620,31 +641,24 @@ export async function pluginUiInfo(uid: string, name: string): Promise<{ ok: boo
     skill_count: listPackageSkills(uid, pkg).length,
     skills: listPackageSkills(uid, pkg),
     ...(uiInfo ? { ui: { entry: uiInfo.entry, commands: uiInfo.commands, entryAvailable: resolvePluginUiFile(uid, name, uiInfo.entry).ok } } : {}),
-    config: {
-      configured: !!config.api_key,
-      has_manual_key: !!config.api_key,
-      manual_key_ignored: authStatus.method === 'oauth',
-      // v2 密钥自带平台地址 → 前端隐藏地址输入框；老格式 key 才显示。
-      key_format: (config.api_key || '').startsWith('eduseed1.') ? 'v2' : 'legacy',
-      ...(config.server_url ? { server_url: config.server_url } : {}),
-      ...(config.role ? { role: config.role } : {}),
-      ...(config.student_id ? { student_id: config.student_id } : {}),
-      ...(config.cohort ? { cohort: config.cohort } : {}),
-      ...(config.course_id ? { course_id: config.course_id } : {}),
-      // 当前实际连的是生产还是本地（features/service_origins.ts 的启动探测结果）。
-      // 渲染层据此显示一行「当前连接」——避免"静默换环境"，出问题时能一眼看出连的哪台。
-      ...(() => {
-        const sel = selectedServices();
-        return sel
-          ? {
-              resolved: {
-                hub: { base: sel.hub.base, source: sel.hub.source },
-                platform: { base: sel.platform.base, source: sel.platform.source },
-              },
-            }
-          : {};
-      })(),
-    },
+    config: isEduSeed
+      ? {
+          configured: false,
+          ...resolvedServices,
+        }
+      : {
+          configured: !!config.api_key,
+          has_manual_key: !!config.api_key,
+          manual_key_ignored: authStatus.method === 'oauth',
+          // v2 密钥自带平台地址 → 前端隐藏地址输入框；老格式 key 才显示。
+          key_format: (config.api_key || '').startsWith('eduseed1.') ? 'v2' : 'legacy',
+          ...(config.server_url ? { server_url: config.server_url } : {}),
+          ...(config.role ? { role: config.role } : {}),
+          ...(config.student_id ? { student_id: config.student_id } : {}),
+          ...(config.cohort ? { cohort: config.cohort } : {}),
+          ...(config.course_id ? { course_id: config.course_id } : {}),
+          ...resolvedServices,
+        },
     auth: {
       state: authStatus.state,
       method: authStatus.method,
@@ -783,7 +797,8 @@ export async function invokePluginRuntime(
   const script = path.join(pcDir, 'bin', 'run-skill.cjs');
   if (!fs.existsSync(script)) return { ok: false, error: 'run-skill.cjs not found' };
 
-  const credential = await resolvePluginCredential(uid, name, {
+  const isEduSeed = name === EDUSEED_PACKAGE;
+  const credential = await resolvePluginCredential(uid, name, isEduSeed ? {} : {
     apiKey: config.api_key,
     serverUrl: config.server_url,
   });
@@ -810,17 +825,17 @@ export async function invokePluginRuntime(
   // Platform credentials injected from main only (renderer/iframe never see
   // the key). EDUSEED_* names are exported for the plugin runtime to read.
   //
-  // 🔴 身份字段（学生号/角色）优先取**授权**里的绑定，其次才是手工配置：
-  //    授权路径下平台已按登录身份确定 person_id，手工配置里的旧学号可能
-  //    是别人的（换人用同一台机器就会串号）。
+  // 🔴 身份字段（学生号/角色）优先取**授权**里的绑定。EduSeed 的旧手工
+  //    配置已下线，不再把本机残留的学号/角色/班级/课程注入插件。
+  //    其他插件仍保留授权绑定优先、手工配置兜底的既有兼容逻辑。
   const bindingPersonId = readPluginOAuth(uid, name).record.tokens?.binding?.person_id;
   const bindingRole = readPluginOAuth(uid, name).record.tokens?.binding?.role;
   const injected: Record<string, string> = {
-    EDUSEED_SERVER_URL: credential.serverUrl || config.server_url || 'http://localhost:3000',
+    EDUSEED_SERVER_URL: credential.serverUrl || (isEduSeed ? '' : config.server_url) || 'http://localhost:3000',
     EDUSEED_API_KEY: credential.apiKey,
   };
-  const studentId = bindingPersonId || config.student_id;
-  const role = bindingRole || config.role;
+  const studentId = bindingPersonId || (isEduSeed ? undefined : config.student_id);
+  const role = bindingRole || (isEduSeed ? undefined : config.role);
   options.assertAuthority?.(credential.method, role, studentId, credential.serverUrl);
   if (studentId) {
     injected.EDUSEED_STUDENT_ID = studentId;
@@ -828,8 +843,8 @@ export async function invokePluginRuntime(
   if (role) {
     injected.EDUSEED_ROLE = role;
   }
-  if (config.cohort) injected.EDUSEED_COHORT = config.cohort;
-  if (config.course_id) injected.EDUSEED_COURSE_ID = config.course_id;
+  if (!isEduSeed && config.cohort) injected.EDUSEED_COHORT = config.cohort;
+  if (!isEduSeed && config.course_id) injected.EDUSEED_COURSE_ID = config.course_id;
   Object.assign(env, injected);
   if (options.writeApprovalFile) env.EDUSEED_WRITE_APPROVAL_FILE = options.writeApprovalFile;
 
@@ -839,7 +854,7 @@ export async function invokePluginRuntime(
   //    （对话记录会同步到 cloud、也可能发给模型服务）。
   //    run-skill.cjs 已在**流层面**脱敏；这里再兜一层，覆盖
   //    `stdio: 'inherit'` 的孙进程直接写 fd（绕过 JS 层 write）的情况。
-  const secretValues = [credential.apiKey, config.api_key].filter(
+  const secretValues = [credential.apiKey, ...(isEduSeed ? [] : [config.api_key])].filter(
     (s): s is string => typeof s === 'string' && s.length >= 8,
   );
   const secretForms = [...new Set(secretValues.flatMap(secret => [secret, JSON.stringify(secret).slice(1, -1)]))];

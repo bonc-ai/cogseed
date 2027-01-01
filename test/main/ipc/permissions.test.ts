@@ -58,6 +58,22 @@ function call(channel: string, payload: unknown = {}): ReturnType<InvokeFn> {
   return invokeHandler({ sender: trustedIpcSender() }, { channel, payload });
 }
 
+describe('ipc › notification settings', () => {
+  it('uses the runtime identity helper and propagates a failed settings launch', async () => {
+    const permissions = await import('../../../src/main/features/notification_permissions');
+    const open = vi.spyOn(permissions, 'openSystemNotificationSettings')
+      .mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+    try {
+      const channel = 'prefs.openTaskNotificationSettings';
+      expect(await call(channel, { appId: 'untrusted' })).toMatchObject({ ok: true });
+      expect(open).toHaveBeenCalledWith();
+      expect(await call(channel)).toMatchObject({ ok: false });
+    } finally {
+      open.mockRestore();
+    }
+  });
+});
+
 describe('ipc › permissions.* routes', () => {
   it('rejects calls from any sender other than the renderer entry document', async () => {
     if (!invokeHandler) throw new Error('invoke handler not registered');

@@ -7,11 +7,6 @@
   "plugins.css": {
     "fontSize": 1
   },
-  "recall-local.css": {
-    "color": 452,
-    "fontSize": 13,
-    "radius": 4
-  },
   "style.css": {
     "color": 1141,
     "zIndex": 6,

@@ -405,6 +405,10 @@ describe('direct native form closure', () => {
     expect(items[0].content.length).toBeLessThanOrEqual(24_001);
     const protocol = items.find(i=>i.label==='Native input form protocol')!;
     expect(protocol.content).toContain('<agent-input-submission');
+    // The complete draft and missing-required-input branches must survive a long workflow together.
+    expect(protocol.content).toContain('## Ordinary reply structure');
+    expect(protocol.content).toContain('A supplied total is sufficient');
+    expect(protocol.content).toContain('ask only for that missing value');
     // The actual runtime example must leave unknown amounts unanswered.
     const parsed = (await import('../../../../src/main/features/group_chat/router')).extractFormFromFinal(protocol.content, agentId);
     expect(parsed.form?.fields).toEqual(expect.arrayContaining([

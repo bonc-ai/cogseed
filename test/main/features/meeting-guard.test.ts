@@ -241,13 +241,11 @@ function detectHookCodeInMeetingLine(files: Map<string, string>): string[] {
 /** T060/T061 边界文件清单（tasks.md 原文点名；断言的是"零 meeting 引用"的
  *  源码投影，git 提交级证据在实现日志）。 */
 const BOUNDARY_FILES: readonly string[] = [
-  'src/main/features/recall/asset-service.ts',            // 008
-  'src/main/features/cognition/candidate-rules.ts',  // 008
-  'src/main/features/recall/context-projection.ts',       // 015 投影记录
-  'src/main/features/recall/prompt-injection.ts',         // 008/015
-  'src/main/features/recall/projection-card.ts',          // 008/015
-  'src/main/features/personal_ontology_groups.ts',        // 009
-  'src/main/features/cognition/candidate-inbox.ts',      // 010
+  'src/main/features/cognition/asset-service.ts',            // 008
+  'src/main/features/cognition/pinned-context.ts',           // 015 固定上下文
+  'src/main/features/cognition/asset-read-filter.ts',        // 008/015
+  'src/main/features/personal_ontology_groups.ts',           // 009
+  'src/main/features/cognition/inbox-adapter.ts',            // 010
 ];
 
 function detectMeetingReferencesInBoundaryFiles(files: Map<string, string>): string[] {
@@ -320,38 +318,19 @@ describe('T059② 外发闸唯一处（assertActionDraftSendable）', () => {
 // T059 ③ 沉淀只有 1 个候选写口
 // ═══════════════════════════════════════════════════════════════════════════
 
-describe('T059③ 候选写口唯一（saveRecallCandidate）', () => {
-  it('save*Candidate 实现要么在 candidate-service（唯一写口本体），要么必须委托它', () => {
+describe('T059③ 旧候选写口已彻底下线（saveRecallCandidate 归零）', () => {
+  it('src/main 下不再存在任何 save*Candidate 实现或 saveRecallCandidate 生产调用', () => {
     const files = allSourceFiles();
-    const impls = detectSaveCandidateImplementations(files);
-    expect(impls.length).toBeGreaterThan(0);
-    for (const impl of impls) {
-      if (impl.file === 'src/main/features/recall/candidate-service.ts') continue; // 本体（含其同文件锁内助手）
-      // 非本体实现必须委托统一候选入口。
-      const body = (files.get(impl.file) ?? '').slice(impl.index, impl.index + 4000);
-      if (impl.file === 'src/main/features/kstar/recall-bridge.ts') {
-        expect(body).toContain('return []');
-        expect(body).not.toMatch(/(?:saveRecallCandidate|submitCognitionCandidate|createAbilityAsset)\s*\(/);
-        continue;
-      }
-      const delegates = body.includes('saveRecallCandidate(') || body.includes('submitCognitionCandidate(');
-      expect(delegates, `${impl.file} 的 ${impl.name} 必须委托 saveRecallCandidate（直接或经统一提取入口 submitCognitionCandidate）`).toBe(true);
-    }
-  });
-
-  it('生产候选写入只存在于候选服务和夜间形成入口', () => {
-    const callSites = [...allSourceFiles()].filter(([file, source]) =>
+    expect(detectSaveCandidateImplementations(files)).toEqual([]);
+    const callSites = [...files].filter(([file, source]) =>
       file.startsWith('src/main/') && /\bsaveRecallCandidate\s*\(/.test(stripCommentLines(source)),
     ).map(([file]) => file).sort();
-    expect(callSites).toEqual([
-      'src/main/features/cognition/candidate-submission.ts',
-      'src/main/features/recall/candidate-service.ts',
-    ]);
+    expect(callSites).toEqual([]);
   });
 
-  it('候选池记录写 API（write/updateRecallJsonRecord）不出 features/recall/；会议线不写候选', () => {
+  it('旧记录写 API（write/updateRecallJsonRecord）不出 features/cognition/；会议线不写候选', () => {
     const files = allSourceFiles();
-    const writers = detectRecallRecordWriteUsers(files).filter((file) => !file.startsWith('src/main/features/recall/'));
+    const writers = detectRecallRecordWriteUsers(files).filter((file) => !file.startsWith('src/main/features/cognition/'));
     expect(writers).toEqual([]);
     const conclusions = files.get('src/main/features/meeting_conclusions.ts') ?? '';
     expect(conclusions).not.toContain('saveRecallCandidate');
@@ -538,7 +517,7 @@ describe('T059 反向自证（检测器判别力，src/ 零改动）', () => {
 
   it('边界文件里注入 meeting 引用 ⇒ T061 的检测器必须报出', () => {
     const files = allSourceFiles();
-    const victim = 'src/main/features/recall/asset-service.ts';
+    const victim = 'src/main/features/cognition/asset-service.ts';
     files.set(victim, `${files.get(victim)}\n// injected meeting reference\nimport { x } from '../meeting_refs';\n`);
     expect(detectMeetingReferencesInBoundaryFiles(files)).toContain(victim);
   });

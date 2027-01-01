@@ -21,6 +21,8 @@
 }
 
 .bot-creator-work .ui-button { justify-self: start; }
+.bot-directory-picker { display:flex; align-items:center; gap:8px; min-width:0; }
+.bot-directory-picker > :first-child { flex:1; min-width:0; }
 
 .bot-creator-work [data-bot-preview]:not([hidden]) {
   display: grid;

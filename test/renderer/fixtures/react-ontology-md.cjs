@@ -132,6 +132,24 @@ ipcMain.handle('cogseed.invoke', async (event, { channel, payload = {} }) => {
     { id: 'fixture-skill', title: 'Fixture delivery skill', description: 'Synthetic skill for the ontology deep link.',
       version: '1', status: 'active', reference: { id: 'md-rule:fixture-personal:先核对来源' } },
   ] } };
+  if (channel === 'skills.read' && payload.id === 'fixture-skill') return {
+    ok: true,
+    content: [
+      '---',
+      'name: "Fixture delivery skill"',
+      'description: "Synthetic skill for the ontology deep link."',
+      '---',
+      '',
+      '## 一、执行顺序',
+      '- 先核对来源与交付范围。',
+      '',
+      '### 复核要点',
+      '- 确保引用的本体条目仍然生效。',
+      '',
+      '## 二、交付校验',
+      '- 逐页核对关键结论。',
+    ].join('\n'),
+  };
   if (channel.startsWith('cognition.ontologyMd.') || channel === 'cognition.knowledge.resolve') {
     const handler = load('ipc/cognition.ts').invokeHandlers[channel];
     if (!handler) throw new Error(`unknown ontology handler: ${channel}`);
@@ -174,7 +192,7 @@ app.whenReady().then(async () => {
       });
     }
     metrics.seedMs = Math.round(performance.now() - started);
-  } else await seedUser();
+  } else if (mode !== 'empty') await seedUser();
   const createWindow = () => new BrowserWindow({ show: false, width: 1280, height: 860, webPreferences: {
     sandbox: true, contextIsolation: true, backgroundThrottling: false, preload: path.join(root, 'src/main/preload.js'),
   } });
@@ -256,6 +274,25 @@ app.whenReady().then(async () => {
       pass('the search result resolves the actual final document', metrics.searchRequests > 0 && metrics.reads > 0);
       return finish();
     }
+    if (mode === 'empty') {
+      await openWorkspace(window, run);
+      await waitFor('empty ontology state', () => run(`Boolean(${query('[data-ontology-md-list-status="empty"]')})`));
+      const gaps = await run(`(() => {
+        const box = document.querySelector('[data-ontology-md-list-status="empty"]');
+        const rows = Array.from(box.children)
+          .flatMap(child => getComputedStyle(child).display === 'contents' ? Array.from(child.children) : [child])
+          .map(child => child.getBoundingClientRect());
+        return rows.slice(1).map((row, index) => row.top - rows[index].bottom);
+      })()`);
+      pass('empty ontology state keeps a compact vertical rhythm',
+        gaps.length === 3 && gaps.every(gap => gap >= 0 && gap <= 32));
+      if (process.env.COGSEED_GRAPH_EVIDENCE_DIR) {
+        await new Promise(resolve => setTimeout(resolve, 130));
+        fs.mkdirSync(process.env.COGSEED_GRAPH_EVIDENCE_DIR, { recursive: true });
+        fs.writeFileSync(path.join(process.env.COGSEED_GRAPH_EVIDENCE_DIR, 'ontology-empty.png'), (await window.webContents.capturePage()).toPNG());
+      }
+      return finish();
+    }
     await openWorkspace(window, run);
     await waitFor('ontology list', () => run(`Boolean(${query('[data-ontology-md-id="fixture-personal"]')})`));
     pass('full list exposes active and archived counts', await run(`Boolean(${query('[data-ontology-md-filter="all"]')}) && ${query('[data-ontology-md-filter="archived"]')}.textContent.includes('1')`));
@@ -276,7 +313,7 @@ app.whenReady().then(async () => {
       const confirm = '[data-ontology-md-confirm-action]';
       const archived = query('[data-ontology-md-archived]');
       await waitFor('second window document', () => runPeer(`${paper}?.textContent.includes('先核对来源')`));
-      load('features/recall/store-events.ts').setCognitionChangeBroadcaster(notice => {
+      load('features/cognition/store-events.ts').setCognitionChangeBroadcaster(notice => {
         for (const win of [window, peer]) win.webContents.send('cognition:changed', notice);
       });
       const editPeer = async text => {
@@ -324,18 +361,20 @@ app.whenReady().then(async () => {
       await waitFor('explicit reload sees current revision', () => run(`${paper}?.textContent.includes('另一窗口已提交的修改')`));
       return finish();
     }
-    pass('Markdown read view renders headings, table and wikilinks', await run(`Boolean(${query('[data-ontology-ontmd-prose] h2')}) &&
+    pass('Markdown read view renders clean headings and table without cite/wikilink/sources/rule-quote chrome', await run(`Boolean(${query('[data-ontology-ontmd-prose] h2')}) &&
       Boolean(${query('[data-ontology-ontmd-prose] table')}) &&
-      Boolean(${query('[data-ontmd-wikilink="skill"]')})`));
+      !${query('[data-ontology-ontmd-prose] blockquote')} &&
+      (${query('[data-ontology-ontmd-prose]')}?.textContent || '').includes('用户明确只要一句话结论') &&
+      !${query('[data-ontmd-wikilink]')} && !${query('[data-ontmd-cite]')} &&
+      !(${query('[data-ontology-ontmd-prose]')}?.textContent || '').includes('[[') &&
+      !(${query('[data-ontology-ontmd-prose]')}?.textContent || '').includes('[S1]') &&
+      !(${query('[data-ontology-ontmd-prose]')}?.textContent || '').includes('来源登记')`));
     await setInput('[data-ontology-md-search]', '先核对来源');
     await waitFor('search finds a rule inside the document', () => run(`Boolean(${query('[data-ontology-md-id="fixture-personal"]')}) &&
       !${query('[data-ontology-md-id="fixture-project"]')}`));
     pass('full-text IPC search matches the rule body', true);
     await setInput('[data-ontology-md-search]', '');
-    await click('[data-ontology-md-relationships] summary');
-    await waitFor('graph projection', () => run(`${query('[data-ontology-md-relationships]')}?.textContent.includes('fixture-skill')`));
-    pass('graph IPC projects the authored relationship', true);
-    await click('[data-ontology-md-open-graph]');
+    await click('[data-ontology-md-view="graph"]');
     const graph = '[data-ontology-md-graph-host]';
     const visibleNodes = () => run(`document.querySelectorAll('${graph} [data-og-node]').length`);
     await waitFor('the local relation graph has nodes', async () => (await visibleNodes()) > 0);
@@ -419,6 +458,19 @@ app.whenReady().then(async () => {
     await click('[data-ontology-md-reload]');
     await waitFor('conflict reload', () => run(`${query('[data-ontology-md-paper]')}?.textContent.includes('外部编辑')`));
     await click('[data-ontology-md-create]');
+    await waitFor('create dialog buttons aligned', () => run(`(() => {
+      const buttons = Array.from(document.querySelectorAll('dialog[open] .contacts-dialog-actions button'));
+      if (buttons.length !== 2) return false;
+      const [cancel, create] = buttons.map(button => button.getBoundingClientRect());
+      return Math.abs(cancel.top - create.top) <= 0.5 && Math.abs(cancel.height - create.height) <= 0.5
+        && Math.abs(cancel.bottom - create.bottom) <= 0.5;
+    })()`));
+    pass('create dialog cancel and create buttons share the same row and height', true);
+    if (process.env.COGSEED_GRAPH_EVIDENCE_DIR) {
+      await new Promise(resolve => setTimeout(resolve, 130));
+      fs.mkdirSync(process.env.COGSEED_GRAPH_EVIDENCE_DIR, { recursive: true });
+      fs.writeFileSync(path.join(process.env.COGSEED_GRAPH_EVIDENCE_DIR, 'ontology-create-dialog.png'), (await window.webContents.capturePage()).toPNG());
+    }
     await setInput('[data-ontology-md-create-title]', '新建验收本体');
     await click('[data-ontology-md-create-submit]');
     await waitFor('new ontology persisted', () => run(`${query('[data-ontology-md-paper] h3')}?.textContent === '新建验收本体'`));
@@ -426,6 +478,16 @@ app.whenReady().then(async () => {
       .some(item => item.title === '新建验收本体' && item.scope === 'personal' && item.access === 'owner_only'));
     await click('[data-cognition-tab="skill"]');
     await waitFor('skill list', () => run(`Boolean(${query('[data-cognition-skill-id="fixture-skill"]')})`));
+    await waitFor('skill markdown paper and right TOC rendered', () => run(
+      `Boolean(${query('[data-cognition-skill-markdown].cognition-skills-paper h2')}) && `
+      + `${query('[data-cognition-skill-toc]')}?.querySelectorAll('[data-cognition-skill-toc-item]').length === 3`,
+    ));
+    pass('skill markdown uses shared ontology paper typography and auto-outline TOC', true);
+    await click('[data-cognition-skill-toc-toggle]');
+    await waitFor('skill TOC hidden after toggle', () => run(`!${query('[data-cognition-skill-toc]')}`));
+    await click('[data-cognition-skill-toc-toggle]');
+    await waitFor('skill TOC restored after toggle', () => run(`Boolean(${query('[data-cognition-skill-toc]')})`));
+    pass('skill TOC toggle collapses and restores outline rail', true);
     await run(`Array.from(document.querySelectorAll('.cognition-skills-subtabs [role=tab]'))
       .find(tab => tab.textContent.trim() === ${JSON.stringify(tables.zh['cognition.skill_tab_usage'])}).click()`);
     await waitFor('resolved ontology backlink in skill details', () => run(

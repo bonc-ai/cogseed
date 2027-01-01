@@ -4,10 +4,10 @@
  * 网关重启（threads 内存清空）后，同一 P3394 会话必须 thread/resume 续接
  * 原 thread，而不是 thread/start 换新原生会话。
  *
- * 三个断言：
+ * 关键断言：
  *  1. 首次 deliver（无盘绑定）→ thread/start，成功后 cli-session.json 落盘；
  *  2. 新实例（模拟网关重启）→ thread/resume 用盘上 id，不再 thread/start；
- *  3. resume 被拒（rollout 已删等）→ 清盘回退 thread/start，并写回新 id。
+ *  3. 恢复拒绝、权限降级、重叠发言均不得自动创建第二条线程。
  *
  * 运行：node test/codex-thread-persistence.cjs
  */
@@ -35,7 +35,7 @@ function extract(name, kind = 'function') {
 
 const GATEWAY_HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'p3394-codex-persist-'));
 const sandbox = {
-  fs, path,
+  fs, path, TIMEOUT_MS: 30000, isCodexModelRejection: () => false, crypto: require('node:crypto'), probeCodexConfigModel: () => '', probeCodexModelsCache: () => null, codexModelProblem: () => null,
   console: { warn() {}, error() {}, log() {} },
   process: { env: { P3394_GATEWAY_HOME: GATEWAY_HOME } },
   setTimeout: () => 0, clearTimeout() {},
@@ -73,6 +73,7 @@ function stubRequests(runtime, script) {
     const step = script.find((s) => s.method === method && !s.used) || script.find((s) => s.method === method);
     if (!step) throw new Error('unexpected method: ' + method);
     if (step.reject) throw new Error(step.reject);
+    if (method === 'turn/start') settleTurn(runtime);
     return typeof step.result === 'function' ? step.result(params) : step.result;
   };
   return calls;
@@ -98,7 +99,7 @@ function settleTurn(runtime) {
       { method: 'turn/start', result: {} },
     ]);
     const p = rt.deliver(SESSION, 'msg-1', 'hello', {}, () => {}, () => {});
-    settleTurn(rt); await p.catch(() => {});
+    await p;
     check('首次 deliver 走 thread/start', calls.some((c) => c.method === 'thread/start'));
     const saved = readCliSession(SESSION);
     check('threadId 落盘 cli-session.json', !!saved && saved.sessionId === 'thread-AAA', JSON.stringify(saved));
@@ -112,27 +113,92 @@ function settleTurn(runtime) {
       { method: 'turn/start', result: {} },
     ]);
     const p = rt.deliver(SESSION, 'msg-2', 'again', {}, () => {}, () => {});
-    settleTurn(rt); await p.catch(() => {});
+    await p;
     const resume = calls.find((c) => c.method === 'thread/resume');
     check('重启后走 thread/resume', !!resume);
     check('resume 用盘上的原 threadId', resume && resume.params.threadId === 'thread-AAA', JSON.stringify(resume && resume.params));
+    check('恢复携带与首次相同的写入策略', resume.params.sandbox === 'workspace-write' && resume.params.approvalPolicy === 'never');
     check('未再 thread/start', !calls.some((c) => c.method === 'thread/start'));
     check('turn 用续接的 threadId', calls.find((c) => c.method === 'turn/start' && c.params.threadId === 'thread-AAA') != null);
   }
 
-  // ── 3. resume 被拒：清盘回退 start，写回新 id ──
+  for (const step of [{ reject: 'writer busy' }, { result: { thread: { id: 'other' } } }]) {
+    const rt = makeRuntime();
+    const calls = stubRequests(rt, [{ method: 'thread/resume', ...step }]);
+    const error = await rt.deliver(SESSION, 'msg-3', 'third', {}).catch(e => e);
+    check('恢复失败不会另起线程', !!error.message && calls.length === 1 && calls[0].method === 'thread/resume');
+    check('保留原绑定', readCliSession(SESSION).sessionId === 'thread-AAA');
+  }
   {
     const rt = makeRuntime();
+    const opts = { cwd: GATEWAY_HOME, codexWorkspace: true };
     const calls = stubRequests(rt, [
-      { method: 'thread/resume', reject: 'no rollout found for thread id thread-AAA' },
-      { method: 'thread/start', result: { thread: { id: 'thread-BBB' } } },
+      { method: 'thread/resume', result: params => {
+        const rules = params.config.permissions[params.permissions].filesystem;
+        check('恢复只授权当前目录', params.cwd === GATEWAY_HOME && rules[GATEWAY_HOME] === 'write' && rules[':minimal'] === 'read');
+        return { thread: { id: 'thread-AAA' }, cwd: params.cwd, approvalPolicy: 'never',
+          activePermissionProfile: { id: params.permissions }, sandbox: { type: 'workspaceWrite', networkAccess: false,
+            excludeTmpdirEnvVar: true, excludeSlashTmp: true, writableRoots: [] } };
+      } },
       { method: 'turn/start', result: {} },
     ]);
-    const p = rt.deliver(SESSION, 'msg-3', 'third', {}, () => {}, () => {});
-    settleTurn(rt); await p.catch(() => {});
-    check('resume 被拒后回退 thread/start', calls.some((c) => c.method === 'thread/start'));
-    const saved = readCliSession(SESSION);
-    check('盘上更新为新 threadId', !!saved && saved.sessionId === 'thread-BBB', JSON.stringify(saved));
+    const first = rt.deliver(SESSION, 'a', 'write', opts);
+    const conflict = await rt.deliver(SESSION, 'b', 'overlap', opts).catch(e => e);
+    check('重叠调用不能创建第二个线程', conflict.message === 'p3394_session_conflict');
+    await first;
+    await rt.deliver(SESSION, 'c', 'continue', opts);
+    check('两次发言共用一个线程', calls.map(x => x.method).join(',') === 'thread/resume,turn/start,turn/start'
+      && calls.every(x => x.params.threadId === 'thread-AAA'));
+    const changed = await rt.deliver(SESSION, 'd', 'changed', { ...opts, cwd: path.dirname(GATEWAY_HOME) }).catch(e => e);
+    check('内存线程不可借用变更的目录', changed.message === 'p3394_codex_workspace_changed' && calls.length === 3);
+  }
+  {
+    const rt = makeRuntime();
+    const calls = stubRequests(rt, [{ method: 'thread/resume', result: { thread: { id: 'thread-AAA' } } }]);
+    const error = await rt.deliver(SESSION, 'e', 'scope', { cwd: GATEWAY_HOME, codexWorkspace: true }).catch(e => e);
+    check('不支持受限权限的 CLI 不执行任务', error.message === 'p3394_codex_workspace_profile_unavailable' && calls.length === 1);
+  }
+  {
+    const session = 'ses-naming';
+    const thread = { id: 'thread-naming', name: null };
+    const title = '研发协作助手 · 页面研发';
+    const script = [
+      { method: 'thread/start', result: { thread } },
+      { method: 'thread/resume', result: { thread } },
+      { method: 'thread/read', result: { thread } },
+      { method: 'thread/name/set', result: params => { thread.name = params.name; return {}; } },
+      { method: 'turn/start', result: {} },
+    ];
+    const first = makeRuntime();
+    const initial = stubRequests(first, script);
+    await first.deliver(session, 'a', 'first request', { codexThreadName: title });
+    await first.deliver(session, 'b', 'second request', { codexThreadName: title });
+    check('多轮仅命名一次，不用请求正文', thread.name === title
+      && initial.filter(c => c.method === 'thread/name/set').length === 1);
+    const resumed = makeRuntime();
+    const calls = stubRequests(resumed, script);
+    await resumed.deliver(session, 'c', 'new name', { codexThreadName: '研发协作助手 · 设计' });
+    check('重启后空间更名沿用原线程', thread.name === '研发协作助手 · 设计'
+      && !calls.some(c => c.method === 'thread/start'));
+    thread.name = '手动标题';
+    await resumed.deliver(session, 'd', 'changed', { codexThreadName: '新助手 · 设计' });
+    check('手动标题不被自动覆盖', thread.name === '手动标题'
+      && calls.filter(c => c.method === 'thread/name/set').length === 1);
+    const unavailable = makeRuntime();
+    const unsupported = stubRequests(unavailable, [
+      { method: 'thread/resume', result: { thread } },
+      { method: 'thread/read', reject: 'unsupported' },
+      { method: 'turn/start', result: {} },
+    ]);
+    await unavailable.deliver(session, 'e', 'retry', { codexThreadName: title });
+    check('标题接口不可用不阻断正常协作', unsupported.at(-1).method === 'turn/start');
+  }
+  {
+    fs.writeFileSync(path.join(sessionDir(SESSION), 'cli-session.json'), '{');
+    const rt = makeRuntime();
+    const calls = stubRequests(rt, []);
+    const error = await rt.deliver(SESSION, 'f', 'corrupt', {}).catch(e => e);
+    check('绑定文件损坏不另起线程', error.message === 'p3394_codex_binding_invalid' && !calls.length);
   }
 
   console.log(failed ? `\nFAIL: ${failed} 项断言未过` : '\nPASS: codex thread 持久化回归全过');

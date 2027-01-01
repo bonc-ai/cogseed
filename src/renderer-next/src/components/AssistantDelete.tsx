@@ -15,7 +15,7 @@ export function AssistantDelete({ assistant, t, accountGeneration, onRemoved }: 
   const [busy, setBusy] = useState(false);
   const [errorKey, setErrorKey] = useState<string>();
   const pending = useRef(false);
-  const title = t('rendererNext.assistantDelete.title');
+  const title = t('home.archiveAssistant', '归档这个助手');
 
   function close() {
     if (!pending.current) setOpen(false);
@@ -54,7 +54,7 @@ export function AssistantDelete({ assistant, t, accountGeneration, onRemoved }: 
       setOpen(true);
     }} />
     {open && <ContactsDialog title={title}
-      description={t('rendererNext.assistantDelete.confirm', undefined, { name: assistant.name })}
+      description={t('home.archiveAssistantConfirm', '危险操作：归档会将助手移入回收站，并从助手列表移除。请确认是否继续。')}
       alert onClose={close} initialFocus="[data-assistant-delete-cancel]" footer={<>
         <SharedButton label={t('common.cancel')} role="secondary" disabled={busy}
           attrs={{ 'data-assistant-delete-cancel': '' }} onClick={close} />

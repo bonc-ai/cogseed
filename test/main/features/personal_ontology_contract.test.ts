@@ -127,8 +127,8 @@ describe('PO contract › B Runtime 角色画像', () => {
     const assetId = 'aa-profile-source';
     await contract.appendRoleTemplateFieldValue(UID, target.fieldRef, '旧版本措辞', '智能', undefined, assetId);
 
-    const assetService = await import('../../../src/main/features/recall/asset-service');
-    const promptInjection = await import('../../../src/main/features/recall/prompt-injection');
+    const assetService = await import('../../../src/main/features/cognition/asset-service');
+    const assetReadFilter = await import('../../../src/main/features/cognition/asset-read-filter');
     const asset = {
       id: assetId,
       type: 'personal',
@@ -136,7 +136,7 @@ describe('PO contract › B Runtime 角色画像', () => {
       statement: '当前正式资产正文',
     } as any;
     const listSpy = vi.spyOn(assetService, 'listAbilityAssets').mockResolvedValue([asset]);
-    const eligibilitySpy = vi.spyOn(promptInjection, 'filterRecallAssetsForAgentRead')
+    const eligibilitySpy = vi.spyOn(assetReadFilter, 'filterRecallAssetsForAgentRead')
       .mockImplementation(async (_uid, assets, context) => (
         context.projectId === 'project-allowed' ? [...assets] : []
       ));

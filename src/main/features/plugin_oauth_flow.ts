@@ -47,7 +47,7 @@ import {
   writeRuntimeCredential,
   sweepStaleRuntimeCredentials,
 } from './plugin_oauth_store';
-import { isTrustedEduSeedOAuthBase, joinApiUrl, resolveEduSeedBase } from './plugin_platform_url';
+import { isTrustedEduSeedOAuthBase, joinApiUrl, platformApiBase, resolveEduSeedBase } from './plugin_platform_url';
 import { ensureServiceOriginsResolved } from './service_origins';
 import {
   type InjectionFailureReason,
@@ -72,6 +72,20 @@ function educationGrantOwner(uid: string): string | undefined {
 
 function isCurrentEducationGrant(uid: string, record: PluginOAuthRecord): boolean {
   return Boolean(record.hub_account_id && record.hub_account_id === educationGrantOwner(uid));
+}
+
+/**
+ * EduSeed's platform base is product-owned. A stored/legacy `server_url` must
+ * never redirect OAuth tokens or the browser consent flow to another host.
+ */
+function eduSeedPlatformBase(): string | null {
+  return resolveEduSeedBase(undefined);
+}
+
+function isEduSeedRecordOnBuiltInPlatform(record: PluginOAuthRecord, base: string | null): boolean {
+  if (!base) return false;
+  if (!record.server_url) return true;
+  return platformApiBase(record.server_url) === base;
 }
 
 /** 固定客户端标识（必须与平台 `ALLOWED_CLIENTS` 一致）。 */
@@ -325,9 +339,13 @@ export async function startPluginAuthorization(
   // 🔴 授权流程开始前先确定服务器（生产优先 / 本地兜底，启动时探测一次）。
   //    必须在流程**开始**时确定：中途换服务器会让 state 与授权码对不上另一台机器的库。
   await ensureServiceOriginsResolved();
-  const base = resolveEduSeedBase(opts.serverUrl);
+  const base = name === EDUSEED_PACKAGE ? eduSeedPlatformBase() : resolveEduSeedBase(opts.serverUrl);
   if (!base) {
-    return { ok: false, error: 'NO_PLATFORM_URL', message: '未配置平台地址，请先在插件配置里填写' };
+    return {
+      ok: false,
+      error: 'NO_PLATFORM_URL',
+      message: name === EDUSEED_PACKAGE ? '平台服务暂时不可用，请稍后重试或联系管理员' : '未配置平台地址，请先在插件配置里填写',
+    };
   }
   if (!isTrustedEduSeedOAuthBase(base)) {
     return { ok: false, error: 'UNTRUSTED_PLATFORM', message: UNTRUSTED_PLATFORM };
@@ -512,9 +530,17 @@ async function handlePluginAuthorizeCallbackUrlUnclaimed(
     return { ok: false, name, error: 'flow_timeout', ...callbackMessage('flow_timeout') };
   }
 
-  const base = match.pending.server_url || match.record.server_url || resolveEduSeedBase(undefined);
+  const base = name === EDUSEED_PACKAGE
+    ? eduSeedPlatformBase()
+    : (match.pending.server_url || match.record.server_url || resolveEduSeedBase(undefined));
   if (!base) {
     return { ok: false, name, error: 'NO_PLATFORM_URL', message: '未配置平台地址', needsReauth: false };
+  }
+  if (name === EDUSEED_PACKAGE) {
+    const recorded = match.pending.server_url || match.record.server_url;
+    if (recorded && platformApiBase(recorded) !== base) {
+      return { ok: false, name, error: 'UNTRUSTED_PLATFORM', message: UNTRUSTED_PLATFORM, needsReauth: true };
+    }
   }
   if (!isTrustedEduSeedOAuthBase(base)) {
     return { ok: false, name, error: 'UNTRUSTED_PLATFORM', message: UNTRUSTED_PLATFORM, needsReauth: true };
@@ -806,10 +832,10 @@ export type ResolveCredentialResult =
 /**
  * 解析出要注入给插件进程的凭据。
  *
- * 🔴 优先级：**授权令牌 > 手工 API Key**。
+ * 🔴 EduSeed 只接受授权令牌：旧的手工 API Key 已下线，不再作为兜底。
+ *    其他插件仍保留「授权令牌 > 手工 API Key」的既有兼容逻辑。
  *    一旦用户完成过授权，令牌就是唯一真相；继续沿用旧的手工 Key 会让
  *    "撤销授权"失效（插件仍能用旧 Key 跑）—— 那是安全漏洞，不是兼容性。
- *    反之，没授权过的存量用户**照旧可用**手工 Key（不做破坏性升级）。
  */
 export async function resolvePluginCredential(
   uid: string,
@@ -820,7 +846,7 @@ export async function resolvePluginCredential(
   const { record, corrupt } = readPluginOAuth(uid, name);
 
   if (!record.tokens) {
-    if (legacy.apiKey) {
+    if (name !== EDUSEED_PACKAGE && legacy.apiKey) {
       return {
         ok: true,
         apiKey: legacy.apiKey,
@@ -834,7 +860,9 @@ export async function resolvePluginCredential(
       reason: corrupt ? 'STORE_UNAVAILABLE' : 'NOT_AUTHORIZED',
       message: corrupt
         ? '本地授权信息已损坏，请重新连接课程平台'
-        : '尚未连接课程平台，请在插件配置里点击「连接」完成授权',
+        : name === EDUSEED_PACKAGE
+          ? '尚未连接教育平台，请点击「连接教育平台」完成授权'
+          : '尚未连接平台，请在插件配置里点击「连接」完成授权',
       needsReauth: true,
     };
   }
@@ -843,7 +871,10 @@ export async function resolvePluginCredential(
     ok: false, reason: 'NOT_AUTHORIZED', message: '请使用当前 CogSeed 账号重新连接课程平台', needsReauth: true,
   });
   if (name === EDUSEED_PACKAGE && !isCurrentEducationGrant(uid, record)) return unavailable();
-  const serverUrl = resolveEduSeedBase(record.server_url || legacy.serverUrl);
+  const serverUrl = name === EDUSEED_PACKAGE
+    ? eduSeedPlatformBase()
+    : resolveEduSeedBase(record.server_url || legacy.serverUrl);
+  if (name === EDUSEED_PACKAGE && !isEduSeedRecordOnBuiltInPlatform(record, serverUrl)) return unavailable();
   if (!serverUrl || !isTrustedEduSeedOAuthBase(serverUrl)) {
     return { ok: false, reason: 'NOT_AUTHORIZED', message: UNTRUSTED_PLATFORM, needsReauth: true };
   }
@@ -985,7 +1016,9 @@ export function getPluginAuthStatus(
   const hubSignedIn = (() => {
     try { return name === EDUSEED_PACKAGE ? Boolean(educationGrantOwner(uid)) : !!loadHubSession(uid); } catch { return false; }
   })();
-  const base = resolveEduSeedBase(record.server_url || legacy.serverUrl);
+  const base = name === EDUSEED_PACKAGE
+    ? eduSeedPlatformBase()
+    : resolveEduSeedBase(record.server_url || legacy.serverUrl);
 
   const empty = {
     method: 'none' as const,
@@ -1011,7 +1044,8 @@ export function getPluginAuthStatus(
 
   if (record.tokens) {
     if (name === EDUSEED_PACKAGE
-      && (!isCurrentEducationGrant(uid, record) || !base || !isTrustedEduSeedOAuthBase(base))) {
+      && (!isCurrentEducationGrant(uid, record) || !isEduSeedRecordOnBuiltInPlatform(record, base)
+        || !isTrustedEduSeedOAuthBase(base))) {
       return { ...empty, state: hubSignedIn ? 'F' : 'A', needsReauth: true };
     }
     const display = describeAuthForDisplay(
@@ -1072,7 +1106,7 @@ export function getPluginAuthStatus(
     return { ...empty, state: 'D', needsReauth: false };
   }
 
-  if (legacy.apiKey) {
+  if (name !== EDUSEED_PACKAGE && legacy.apiKey) {
     // 存量用户：手工 Key 仍在用，界面**不**呈现"未接入"。
     return { ...empty, state: 'C', method: 'legacy', authorized: true, needsReauth: false };
   }
@@ -1099,7 +1133,9 @@ export async function disconnectPluginAuthorization(
   opts: { revokeAll?: boolean } = {},
 ): Promise<DisconnectResult> {
   const { record } = readPluginOAuth(uid, name);
-  const base = resolveEduSeedBase(record.server_url);
+  const base = name === EDUSEED_PACKAGE
+    ? eduSeedPlatformBase()
+    : resolveEduSeedBase(record.server_url);
   const accessToken = record.tokens?.access_token ?? '';
 
   // 🔴 物化文件也要删：否则 run-skill.cjs 那条路径仍能拿到已撤销的令牌
@@ -1110,7 +1146,8 @@ export async function disconnectPluginAuthorization(
 
   let revoked = 0;
   let serverRevoked = false;
-  if (accessToken && base && isTrustedEduSeedOAuthBase(base)) {
+  const recordOnSamePlatform = name !== EDUSEED_PACKAGE || isEduSeedRecordOnBuiltInPlatform(record, base);
+  if (accessToken && base && isTrustedEduSeedOAuthBase(base) && recordOnSamePlatform) {
     const res = await postJson(joinApiUrl(base, '/api/oauth/revoke'), {
       scope: opts.revokeAll ? 'all' : 'session',
       ...(record.tokens?.refresh_token ? { token: record.tokens.refresh_token } : {}),

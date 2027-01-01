@@ -110,6 +110,12 @@ app.whenReady().then(async () => {
   await click('[data-bot-connections-tab="touchpoints"]');
   await visible('[data-im-add]');
   assert.equal(await run("document.querySelectorAll('[data-im-add]').length"), 4);
+  const hint = selector => run(`document.getElementById(${node(selector)}.getAttribute('aria-describedby'))?.textContent`);
+  await visible('[data-im-routes]:disabled');
+  await visible('[data-im-test]:disabled');
+  assert.equal(await hint('[data-im-routes]'), tables.zh['messaging.routing.unchanged']);
+  assert.equal(await hint('[data-im-test]'), tables.zh['messaging.routing.test_target']);
+  await capture('routing-empty');
   await click('[data-im-add="wechat_personal"]');
   await click('[data-im-scan]');
   await visible('.im-qr');
@@ -126,16 +132,26 @@ app.whenReady().then(async () => {
   await fill('#im-users', 'ou_offline_owner');
   await click('[data-im-save]');
   await click('[data-im-toggle]');
-  await visible('[data-im-item] .is-enabled');
+  await visible('[data-im-item] .ui-status-pill--success');
   const [bot] = await manager.listInstances(uid);
   assert.deepEqual(bot.workspace, { type: 'space', spaceId });
   await click('[data-im-health]');
   await wait('health', () => calls.includes('messaging.health'));
   await fill('#im-route-default', bot.id);
+  await visible('[data-im-routes]:not(:disabled)');
+  assert.equal(await hint('[data-im-test]'), tables.zh['messaging.routing.test_save_first']);
   await click('[data-im-routes]');
   await visible('[data-im-test]:not(:disabled)');
   assert.equal((await load('features/touchpoints/config.ts').getTouchpointConfig(uid)).defaultInstanceId, bot.id);
+  await gone('#im-test-hint');
+  assert.equal(await hint('[data-im-routes]'), tables.zh['messaging.routing.saved']);
   await capture('catalog');
+  await click('[data-im-toggle]');
+  await visible('[data-im-test]:disabled');
+  assert.equal(await hint('[data-im-test]'), tables.zh['messaging.routing.test_offline']);
+  await click('[data-im-toggle]');
+  await visible('[data-im-test]:not(:disabled)');
+  await gone('#im-test-hint');
   const message = text => callbacks.onInbound({
     platform: bot.platform, instanceId: bot.id, externalMessageId: text, externalChatId: 'local',
     externalUserId: 'ou_offline_owner', isGroup: false, mentionPresent: false, receivedAt: new Date().toISOString(), text,
@@ -175,7 +191,7 @@ app.whenReady().then(async () => {
   await click('[data-im-unbind]');
   await click('[data-im-confirm="unbind"]');
   await gone('[data-im-confirm="unbind"]');
-  await visible('[data-im-item] .plugin-status:not(.is-enabled)');
+  await visible('[data-im-item] .ui-status-pill--attention');
   await visible('[data-im-toggle]:disabled');
   assert.equal(callbacks, undefined);
   assert.equal((await manager.listInstances(uid))[0].hasCredentials, false);

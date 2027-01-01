@@ -51,9 +51,9 @@ vi.mock('../../../../src/main/features/cogseed_backend/runtime-tool-policy', asy
 }));
 
 import * as users from '../../../../src/main/features/users';
-import * as similarity from '../../../../src/main/features/recall/similarity';
-import * as relevance from '../../../../src/main/features/recall/catalog-relevance';
-import { drainCatalogEmbeddingsForTest, resetCatalogVectorCacheForTest } from '../../../../src/main/features/recall/catalog-vector-cache';
+import * as similarity from '../../../../src/main/features/cognition/similarity';
+import * as relevance from '../../../../src/main/features/cognition/catalog-relevance';
+import { drainCatalogEmbeddingsForTest, resetCatalogVectorCacheForTest } from '../../../../src/main/features/cognition/catalog-vector-cache';
 import { localCalendarDay } from '../../../../src/main/features/cognition/ontology-shared/calendar-day';
 import { boundCognitionQueryResult, runCognitionQueryHostTool } from '../../../../src/main/features/cogseed_backend/cognition-query-host-adapter';
 import { createCogSeedHostToolRouter } from '../../../../src/main/features/cogseed_backend/host-tool-router';
@@ -261,8 +261,8 @@ describe('explicit authorized hybrid retrieval', () => {
     expect((await search('超额不予报销')).assets[0].id).toBe(found.assets[0].id);
     expect((await search(found.assets[0].id)).assets[0].id).toBe(found.assets[0].id);
     embed.mockClear();
-    const { listInjectionReceipts } = await import('../../../../src/main/features/recall/injection-receipt');
-    const { listRecallUsage } = await import('../../../../src/main/features/recall/usage-service');
+    const { listInjectionReceipts } = await import('../../../../src/main/features/cognition/injection-receipt');
+    const { listRecallUsage } = await import('../../../../src/main/features/cognition/usage-service');
     const assetId = found.assets[0].id;
     expect(await listInjectionReceipts(userId, baseTask.taskId)).toEqual([]);
     expect(await listRecallUsage(userId, assetId)).toEqual([]);
@@ -279,7 +279,7 @@ describe('explicit authorized hybrid retrieval', () => {
   it.each(['revoke', 'workspace', 'reception'])('withholds exact bodies after %s during read accounting', async mode => {
     const mutate = await seed();
     const id = (await search('')).assets.find(asset => asset.id.startsWith('md-entity:hotel:'))!.id;
-    const accounting = await import('../../../../src/main/features/recall/agent-read-accounting');
+    const accounting = await import('../../../../src/main/features/cognition/agent-read-accounting');
     const record = accounting.recordAssetAgentReads;
     const reads = vi.spyOn(accounting, 'recordAssetAgentReads').mockImplementationOnce(async (opts, entries) => {
       await record(opts, entries);
@@ -434,7 +434,7 @@ describe('native ability search host dispatch', () => {
     expect(await authorizeHistory()).not.toBeNull();
     const read = await router.handle({ ...call, input: { assetIds: [seeded.skillAssetId, seeded.privateRecordId] } }, context);
     expect(JSON.parse(read.content).assets).toEqual([expect.objectContaining({ id: seeded.skillAssetId, statement: expect.stringContaining('王工') })]);
-    const { listInjectionReceipts } = await import('../../../../src/main/features/recall/injection-receipt');
+    const { listInjectionReceipts } = await import('../../../../src/main/features/cognition/injection-receipt');
     expect(await listInjectionReceipts(userId, task.taskId)).toEqual([
       expect.objectContaining({ channel: 'agent_read', assetId: seeded.skillAssetId, assetVersion: '1' }),
     ]);

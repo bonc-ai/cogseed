@@ -19,7 +19,8 @@ describe('contribution privacy boundary', () => {
 
   it('sends only sanitized violation summaries into local_check', () => {
     const ipc = fs.readFileSync(path.join(root, 'src/main/ipc/contribution.ts'), 'utf8');
-    expect(ipc).toContain('.map(toUploadableIssue)');
-    expect(ipc).not.toMatch(/local_check:\s*\{[^}]*snippet/s);
+    const service = fs.readFileSync(path.join(root, 'src/main/features/contribution/skill-contribution.ts'), 'utf8');
+    expect(service).toContain('.map(toUploadableIssue)');
+    expect(`${ipc}\n${service}`).not.toMatch(/local_check:\s*\{[^}]*snippet/s);
   });
 });

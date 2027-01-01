@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { openBotModule } = require('./bot-workbench-nav.cjs');
 
 const root = path.resolve(__dirname, '../../..');
 const renderer = path.resolve(process.argv[2]);
@@ -13,12 +14,13 @@ const tables = { zh: JSON.parse(fs.readFileSync(path.join(root, 'src/renderer/lo
 ipcMain.handle('cogseed.env', () => ({ ok: true, platform: process.platform, isDev: true }));
 ipcMain.handle('cogseed.ping', () => ({ ok: true, pong: 'pong' }));
 ipcMain.on('cogseed:bootI18n', event => { event.returnValue = { ok: true, lang: 'zh', tables }; });
+let agentReads = 0;
 ipcMain.handle('cogseed.invoke', (_event, { channel }) => {
   switch (channel) {
     case 'personal_bot.list_bots':
       return { bots: [], hidden_agent_ids: [] };
     case 'spaces.list': return { spaces: [] };
-    case 'agents.list': return { agents: [] };
+    case 'agents.list': agentReads++; return { agents: [] };
     case 'config.getUiLanguage': return { uiLanguage: 'zh' };
     case 'prefs.getOnboarding': return { completed: true };
     case 'prefs.getThinkingLevel': return { level: 'auto' };
@@ -70,9 +72,10 @@ app.whenReady().then(async () => {
   }
   const evidenceDir = process.env.COGSEED_CLASSIC_DESKTOP_SCREENSHOTS;
   const modules = [
+    { id: 'workspace' }, { id: 'kb' }, { id: 'connections' }, { id: 'contacts' },
     { id: 'settings', attribute: 'data-bot-settings-tab', expected: ['data', 'configuration', 'account', 'usage', 'general', 'appearance', 'security', 'about'] },
     { id: 'recall', attribute: 'data-cognition-tab', expected: ['tree', 'activity', 'ontology', 'skill', 'settings'] },
-    { id: 'run-center', attribute: 'data-run-center-tab', expected: ['tasks', 'agents', 'collaboration', 'executions'] },
+    { id: 'run-center', attribute: 'data-run-center-tab', expected: ['ops', 'agents', 'stats'] },
   ];
   const scheme = () => run('getComputedStyle(document.documentElement).colorScheme');
   async function openAppearance() {
@@ -164,19 +167,163 @@ app.whenReady().then(async () => {
     await verifyAppearance();
     await until('Account menu trigger', () => visible('#bot-account-menu-trigger'));
     for (const width of [1280, 950, 760, 520]) {
+      let headerBaseline, tabsBaseline;
       window.setContentSize(width, 720);
       await until('Content width', () => run(`innerWidth === ${width}`));
+      if (width === 1280) {
+        await until('desktop directory visible', () => visible('[data-bot-sidebar-collapse]'));
+        const devtools = window.webContents.debugger;
+        devtools.attach('1.3');
+        try {
+          await devtools.sendCommand('Emulation.setFocusEmulationEnabled', { enabled: true });
+          await run(`${q('#bot-account-menu-trigger')}.focus()`);
+          const press = (keyCode, modifiers = []) => {
+            for (const type of ['keyDown', 'keyUp']) window.webContents.sendInputEvent({ type, keyCode, modifiers });
+          };
+          press('Tab');
+          await until('Tab moves to the directory divider', () => run(`document.activeElement === ${q('.bot-sidebar-resize[role="separator"]')}`));
+          assert.ok(await run(`document.activeElement.matches(':focus-visible') && getComputedStyle(document.activeElement).borderInlineEndWidth === '2px'`));
+          press('Tab', ['shift']);
+          await until('Shift+Tab returns to account', () => run(`document.activeElement === ${q('#bot-account-menu-trigger')}`));
+          assert.deepEqual(await run(`({ focused: document.hasFocus(), visible: document.activeElement.matches(':focus-visible'),
+            outline: getComputedStyle(document.activeElement).outlineStyle })`), { focused: true, visible: true, outline: 'solid' });
+          press('Up');
+          await until('ArrowUp opens settings shortcut', () => run(`document.activeElement === ${q('.bot-account-panel [data-chip-action="settings"]')}`));
+          press('Escape');
+          await until('Escape restores the trigger', () => run(`document.activeElement === ${q('#bot-account-menu-trigger')}
+            && ${q('#bot-account-menu-trigger')}.getAttribute('aria-expanded') === 'false'`));
+        } finally { devtools.detach(); }
+      }
       for (const { id, attribute, expected } of modules) {
-        if (!await visible('#bot-account-menu-trigger')) await click('.bot-mobile-directory-back');
-        await click('#bot-account-menu-trigger');
-        await click(`.bot-account-panel:not([hidden]) [data-chip-action="${id}"]`);
+        if (!await visible('#bot-account-menu-trigger')) await click('.main-bot .thread-directory-back');
+        if (id === 'settings') {
+          await click('#bot-account-menu-trigger');
+          assert.equal(await run(`(() => {
+            const items = [...document.querySelectorAll('.bot-account-panel:not([hidden]) [role="menuitem"]')];
+            return items.length > 0 && items.every(item => {
+              const icon = item.querySelector('svg');
+              return icon?.getBoundingClientRect().width === 16 && item.scrollWidth <= item.clientWidth + 1;
+            });
+          })()`), true, 'Account menu labels and icons fit at ' + width);
+          await click('.bot-account-panel:not([hidden]) [data-chip-action="settings"]');
+        } else {
+          await openBotModule(run, id);
+        }
         const main = `main[data-bot-module="${id}"]`;
-        const tablist = `${main} .module-subnav [role="tablist"]`;
+        await until(`${id} visible`, () => visible(main));
+        await until(`${id} keyboard focus`, () => run(`document.activeElement === ${q(main)}`));
+        assert.equal(await visible('.assistant-sidebar'), false, `hidden directory on ${id} at ${width}`);
+        await until(`${id} active settings destination`, () => visible('.settings-group-nav [aria-current="page"]'));
+        const navigation = await run(`(() => {
+          const nav = ${q('.settings-group-nav')};
+          const active = nav.querySelector('[aria-current="page"]');
+          const panel = ${q('#bot-settings-panel[role="region"]')};
+          const navBox = nav.getBoundingClientRect();
+          const panelBox = panel.getBoundingClientRect();
+          return {
+            connected: nav.querySelectorAll('[aria-current="page"]').length === 1
+              && active.getAttribute('aria-controls') === panel.id && panel.getAttribute('aria-labelledby') === active.id,
+            area: active.dataset.settingsDestination ?? 'settings',
+            settings: Array.from(nav.querySelectorAll('[data-bot-settings-tab]'), item => item.dataset.botSettingsTab),
+            before: navBox.right <= panelBox.left + 1, above: navBox.bottom <= panelBox.top + 1,
+          };
+        })()`);
+        assert.ok(navigation.connected, `${id} controls its named region at ${width}`);
+        assert.equal(navigation.area, id);
+        assert.ok(width > 700 ? navigation.before : navigation.above, `${id} group navigation at ${width}`);
+        if (id === 'settings') assert.deepEqual(navigation.settings.sort(), [...expected].sort());
+        assert.ok(await run(`${q(main)}.scrollWidth <= ${q(main)}.clientWidth + 1 && document.documentElement.scrollWidth <= innerWidth + 1`), `${id} overflows at ${width}`);
+        if (['workspace', 'kb', 'connections', 'contacts', 'recall', 'run-center'].includes(id)) {
+          await until(`${id} module mounted`, () => visible(`${main} #bot-settings-panel .module-header`));
+          const header = await run(`(() => {
+            const main = ${q(main)};
+            const node = main.querySelector('#bot-settings-panel .module-header');
+            const heading = node?.querySelector('h1');
+            if (!heading) return null;
+            const rect = node.getBoundingClientRect();
+            const title = heading.getBoundingClientRect();
+            const windowTitle = document.querySelector('.window-drag-bar .bot-window-title');
+            const top = windowTitle?.getBoundingClientRect();
+            const tabs = node.querySelector('[role="tablist"]');
+            return {
+              name: heading.textContent, module: main.getAttribute('aria-label'),
+              hiddenHeading: title.width <= 1 && title.height <= 1 && getComputedStyle(heading).position === 'absolute',
+              windowTitle: windowTitle?.textContent,
+              aboveTabs: top && top.width > 0 && top.bottom <= rect.top && Math.abs(top.left + top.width / 2 - innerWidth / 2) < 1,
+              position: getComputedStyle(node).position, height: rect.height,
+              divider: getComputedStyle(node).borderBottomWidth,
+              tabStart: tabs && tabs.getBoundingClientRect().left - rect.left,
+              bounds: { x: 0, y: 0, width: innerWidth, height: Math.ceil(rect.bottom) },
+              fits: node.scrollWidth <= node.clientWidth + 1,
+              gutter: parseFloat(getComputedStyle(node).paddingLeft),
+              tabsOverflow: tabs && tabs.scrollWidth - tabs.clientWidth,
+              geometry: [rect.left, rect.top, rect.width, getComputedStyle(node).borderBottom],
+            };
+          })()`);
+          assert.ok(header && header.name && header.name === header.module && header.fits,
+            `${id} has an accessible name and fits at ${width}: ${JSON.stringify(header)}`);
+          assert.ok(header.hiddenHeading, `${id} should not repeat its name next to the tabs`);
+          if (process.platform === 'darwin') {
+            assert.equal(header.windowTitle, header.module);
+            assert.ok(header.aboveTabs, `${id} title centered in window bar at ${width}`);
+          }
+          assert.equal(header.height, 44, `${id} header height at ${width}`);
+          assert.equal(header.position, 'sticky');
+          assert.equal(header.divider, '1px');
+          if (id !== 'workspace') {
+            assert.ok(header.tabsOverflow !== null && header.tabsOverflow <= 1,
+              `${id} tabs overflow by ${header.tabsOverflow}px at ${width}`);
+            assert.ok(Math.abs(header.tabStart - header.gutter) < 1, `${id} tabs start at the page gutter`);
+            tabsBaseline ??= header.tabStart;
+            assert.equal(header.tabStart, tabsBaseline, `${id} tab alignment at ${width}`);
+          }
+          if (evidenceDir) {
+            fs.mkdirSync(evidenceDir, { recursive: true });
+            await run('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
+            const image = await window.webContents.capturePage(header.bounds);
+            fs.writeFileSync(path.join(evidenceDir, `header-${id}-${width}.png`), image.toPNG());
+          }
+          headerBaseline ??= header.geometry;
+          assert.deepEqual(header.geometry, headerBaseline, `${id} toolbar and divider alignment at ${width}`);
+        }
+        if (evidenceDir && (width === 1280 || width === 520)) {
+          fs.mkdirSync(evidenceDir, { recursive: true });
+          await run('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
+          fs.writeFileSync(path.join(evidenceDir, `${id}-${width}.png`), (await window.webContents.capturePage()).toPNG());
+        }
+        if (id === 'connections') {
+          const refresh = '[data-connections-agents-refresh]';
+          assert.ok(await run(`(() => {
+            const panel = document.querySelector('[data-bot-connections-panel="agents"]');
+            const tab = document.getElementById(panel.getAttribute('aria-labelledby'));
+            const filters = panel.querySelector('[data-agents-view="all"]').closest('[role="group"]').getBoundingClientRect();
+            const action = ${q(refresh)}.getBoundingClientRect();
+            return tab?.getAttribute('aria-selected') === 'true'
+              && ![...panel.querySelectorAll('h1,h2,h3')].some(h => h.textContent.trim() === tab.textContent.trim())
+              && filters.right <= action.left && Math.abs(filters.top + filters.height / 2 - action.top - action.height / 2) < 1;
+          })()`), `Agent filters and refresh share a row without repeating the selected tab at ${width}`);
+          if (width === 520) {
+            await click('[data-agents-view="mine"]');
+            await until('My agents selected', () => visible('[data-agents-view="mine"][aria-pressed="true"]'));
+            const before = agentReads;
+            await click(refresh);
+            await until('Refresh retains My agents', () => agentReads > before && run(
+              `!${q(refresh)}.disabled && ${q('[data-agents-view="mine"]')}.getAttribute('aria-pressed') === 'true'`));
+          }
+        }
+        const back = async () => {
+          await click('[data-bot-settings-back]');
+          await until(`Back from ${id} restores focus at ${width}`, () => run(
+            `Boolean(${q('main[data-bot-module="task"]')}) && !document.querySelector('.bot-window-title') && document.activeElement === ${q('#bot-account-menu-trigger')}
+              && ${q('#bot-account-menu-trigger')}.getClientRects().length > 0`));
+        };
+        if (!attribute || id === 'settings') { await back(); continue; }
+        const tablist = `${main} #bot-settings-panel .module-header [role="tablist"]`;
         await until(`${id} tablist`, () => visible(tablist));
         const layout = await run(`(() => {
           const nav = ${q(tablist)};
-          const main = nav.closest('main');
-          const navBox = nav.closest('.module-subnav').getBoundingClientRect();
+          const main = nav.closest('#bot-settings-panel');
+          const navBox = nav.closest('.module-header, .module-subnav').getBoundingClientRect();
           const panelBox = main.querySelector('[role="tabpanel"]:not([hidden])').getBoundingClientRect();
           return {
             navLeftOfPanel: navBox.right <= panelBox.left + 1,
@@ -184,17 +331,18 @@ app.whenReady().then(async () => {
             tabs: [...nav.querySelectorAll('[' + ${JSON.stringify(attribute)} + ']')]
               .map(tab => tab.getAttribute(${JSON.stringify(attribute)})),
             orientation: nav.getAttribute('aria-orientation'),
-            noOverflow: main.scrollWidth <= main.clientWidth + 1 && document.documentElement.scrollWidth <= innerWidth + 1,
           };
         })()`);
         for (const key of expected) assert.ok(layout.tabs.includes(key), `${id} is missing ${key}`);
-        const vertical = id !== 'recall' && width >= 901;
-        assert.equal(layout.orientation, vertical ? 'vertical' : 'horizontal', `${id} orientation at ${width}`);
-        assert.ok(vertical ? layout.navLeftOfPanel : layout.navAbovePanel, `${id} navigation position at ${width}`);
-        assert.ok(layout.noOverflow, `${id} overflows horizontally at ${width}`);
-        if (width === 520) await until(`${id} keyboard focus`, () => run(`document.activeElement === ${q(main)}`));
+        assert.equal(layout.orientation, 'horizontal', `${id} orientation at ${width}`);
+        assert.ok(layout.navAbovePanel, `${id} navigation position at ${width}`);
         if (id === 'recall') {
           const ontology = '[data-cognition-tab="ontology"]';
+          assert.ok(await run(`(() => {
+            const setting = ${q('.recall-display-settings')};
+            return setting?.querySelector('[role="switch"]')?.getClientRects().length > 0
+              && setting.getBoundingClientRect().top >= ${q(tablist)}.getBoundingClientRect().bottom;
+          })()`), `Recall display preference remains visible below tabs at ${width}`);
           if (process.platform === 'darwin') {
             assert.ok(await run(`(() => {
               const drag = document.querySelector('.app-shell--bot > .window-drag-bar');
@@ -212,18 +360,13 @@ app.whenReady().then(async () => {
           await click('[data-cognition-tab="ontology"]');
           await until('ontology panel restored', () => visible('#cognition-panel-ontology'));
         }
-        if (evidenceDir && (width === 1280 || width === 520)) {
-          fs.mkdirSync(evidenceDir, { recursive: true });
-          await run('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
-          fs.writeFileSync(path.join(evidenceDir, `${id}-${width}.png`), (await window.webContents.capturePage()).toPNG());
+        if (id === 'run-center') {
+          await click('[data-bot-settings-tab="general"]');
+          await until('settings within the same shell', () => visible('main[data-bot-module="settings"]'));
         }
+        await back();
       }
     }
-    await click('.bot-mobile-directory-back');
-    await click('#bot-account-menu-trigger');
-    await click('.bot-account-panel [data-chip-action="settings"]');
-    await click('[data-bot-settings-back]');
-    await until('Settings returns to previously open run center', () => visible('main[data-bot-module="run-center"]'));
     console.log('Desktop navigation, overflow, focus and settings history verified at 1280, 950, 760 and 520px.');
     window.destroy();
     app.exit(0);

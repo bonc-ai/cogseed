@@ -6,7 +6,7 @@ import { EventEmitter } from 'node:events';
  * （`local_agents/backends/base.ts` 另有一份更完整的实现，返回
  * `termination-unverified` 结局）。
  *
- * 这里锁住审查（对照 Orkas）后补上的两点：
+ * 这里锁住审查（对照 早期版本）后补上的两点：
  *   1. taskkill 是有界工具 → spawn 必须带 timeout（超时即失败，不再无限等）
  *   2. 树终止失败必须**让调用方能留痕**：降级为直接 kill 的同时回调
  *      `onFailure(reason)`（本文件属"依赖极轻"边界，不许 import logger——

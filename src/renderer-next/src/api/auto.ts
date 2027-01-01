@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { invokeContract, streamChannel } from './bridge';
+import type { TaskTemplateRef } from './taskTemplates';
 
 const schedule = z.discriminatedUnion('type', [
   z.object({ type: z.literal('one_time'), at: z.string() }).passthrough(),
@@ -7,6 +8,7 @@ const schedule = z.discriminatedUnion('type', [
   z.object({ type: z.literal('weekly'), weekday: z.number(), hour: z.number(), minute: z.number() }).passthrough(),
   z.object({ type: z.literal('monthly'), day: z.number(), hour: z.number(), minute: z.number() }).passthrough(),
 ]);
+export type AutoTaskSchedule = z.output<typeof schedule>;
 
 const routineStatus = z.object({
   schemaVersion: z.number().optional(), routineId: z.string().optional(), runKey: z.string().optional(),
@@ -80,6 +82,36 @@ export async function createAutoRoutine(draft: {
       agentId: assistant.agent_id, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       missed_run_policy: draft.policy.missed, background_confirmed: draft.policy.background,
     },
+  });
+  return result.task;
+}
+
+export type AutoTaskMessagePart =
+  | { type: 'text'; text: string }
+  | { type: 'use'; kind: 'skill'; id: string; name: string };
+
+export async function createAutoTaskFromTemplate(draft: {
+  title: string;
+  content: string;
+  schedule: AutoTaskSchedule;
+  recipient: { kind: 'commander' } | { kind: 'agent'; id: string; name: string };
+  templateOrigin: { template_id: string; version: string; request_id: string };
+  requirements: { agent?: TaskTemplateRef; skills: TaskTemplateRef[] };
+  /** Ordered message content derived from the template's inline skill tags. */
+  messageParts?: AutoTaskMessagePart[];
+}) {
+  const result = await invokeContract({
+    channel: 'autoTasks.create',
+    result: z.object({ task: autoTask }).passthrough(),
+  }, {
+    title: draft.title,
+    content: draft.content,
+    enabled: false,
+    schedule: draft.schedule,
+    recipient: draft.recipient,
+    template_origin: draft.templateOrigin,
+    requirements: draft.requirements,
+    ...(draft.messageParts ? { message_parts: draft.messageParts } : {}),
   });
   return result.task;
 }

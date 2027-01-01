@@ -2,12 +2,12 @@
  *  对外沿用当前消费方仍需的只读记录形状，字段由两家实时合成。 */
 import { loadCognitionStoreSync } from '../cognition_kernel/store';
 import { legacyAssetAliasFor, legacyAssetAliasToAssetRecord, objectToAssetRecord, skillAliasToAssetRecord } from './object-compat';
-import { listRecallJsonlRecords, readRecallJsonRecord } from '../recall/store';
+import { listRecallJsonlRecords, readRecallJsonRecord } from './store';
 import { readSkillReferences } from './skill-home';
 import { listCognitionSkillsForUser, readSkillFileForUser, type SkillListing } from '../skills';
 import { listSkillVersions } from '../skills/version-store';
-import type { RecallAbilityAssetRecord } from '../recall/candidate-service';
-import type { RecallAgentReadContext } from '../recall/prompt-injection';
+import type { RecallAbilityAssetRecord } from './asset-types';
+import type { RecallAgentReadContext } from './asset-read-filter';
 import {
   parseOntologyMd,
   type OntologyMdConcept,
@@ -256,7 +256,7 @@ export async function listKnowledgeRecords(
   const selected = filterStatuses(rows, options.statuses);
   if (!taskScope) return selected;
 
-  const { filterRecallAssetsForAgentRead } = await import('../recall/prompt-injection');
+  const { filterRecallAssetsForAgentRead } = await import('./asset-read-filter');
   const taskRows = selected.filter(row => (
     row.ownerId === userId
     && row.status === 'active'

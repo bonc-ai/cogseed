@@ -16,7 +16,7 @@ import { readTaskRuleDigest } from '../../../../src/main/features/cognition/onto
 import { listOntologyQueryReadReceipts } from '../../../../src/main/features/cognition/ontology-shared/query-receipt';
 import { buildRuntimeOntologyContext } from '../../../../src/main/features/cogseed_backend/runtime-asset-context';
 import { createTranscriptMemoryTools } from '../../../../src/main/model/core-agent/transcript-memory-tools';
-import { resolveAppliedOntologyRecordPins } from '../../../../src/main/features/kstar/evolution-evaluate';
+import { resolveAppliedOntologyRecordPins } from '../../../../src/main/features/kstar/evolution-ontology-observation';
 import { resolveOntologyRecordRefForUser } from '../../../../src/main/features/cognition/ontology-md/record-ref';
 import { shouldPreferOntologyMdForStanding } from '../../../../src/main/features/cognition/ontology-md/standing';
 import { queryOntologyMdInventory } from '../../../../src/main/features/cognition/ontology-md/query';
@@ -133,7 +133,7 @@ describe('Markdown-first Ontology AI query, writeback sync, and scan patches', (
     const fullRead = JSON.parse((await taskTool.execute({ recordId: 'md:personal' })).content as string);
     expect(fullRead.source).toBe('ontology-md');
     expect(fullRead.markdown).toContain('## 规则');
-    expect(fullRead.markdown).toContain('> 适用：整理周报时');
+    expect(fullRead.markdown).toContain('- **适用**：整理周报时');
     expect(fullRead.markdown).toContain('回复采用白话中文');
 
     const entityRead = JSON.parse((await taskTool.execute({ recordId: 'md-entity:personal:核心研发' })).content as string);

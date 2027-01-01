@@ -42,6 +42,16 @@ describe('group_chat plan executor terminal delivery', () => {
     });
   });
 
+  it.each(['', 'Partial reply'])('persists a plain interruption after %j with retry metadata intact', async finalText => {
+    const outcome = await onTurnFinished('u1', 'c1', commanderEvent({
+      finalText, errText: 'Error: Interrupted', failureKind: 'model', failureCode: 'model_stream_exception',
+    }));
+    expect(outcome).toMatchObject({
+      kind: 'persist', failureKind: 'model', failureCode: 'model_stream_exception',
+      text: [finalText, '⚠️ Model call failed: Interrupted'].filter(Boolean).join('\n\n'),
+    });
+  });
+
   it('preserves structured config failure metadata on the error bubble', async () => {
     const outcome = await onTurnFinished('u1', 'c1', commanderEvent({
       errText: 'No model configured',
@@ -74,7 +84,7 @@ describe('group_chat plan executor terminal delivery', () => {
       failureCode: 'version_unknown',
     });
     const text = outcome.kind === 'persist' ? outcome.text : '';
-    expect(text).toContain(message);
+    expect(text).toBe(message);
     expect(text).not.toContain('Model call failed');
     expect(text.match(/⚠️/g)).toHaveLength(1);
   });

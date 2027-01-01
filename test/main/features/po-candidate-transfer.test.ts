@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-vi.mock('../../../src/main/features/recall/store-events', () => ({ notifyCognitionWrite: vi.fn() }));
+vi.mock('../../../src/main/features/cognition/store-events', () => ({ notifyCognitionWrite: vi.fn() }));
 vi.mock('../../../src/main/logger', () => ({ createLogger: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }) }));
 
 const userId = 'po-candidate-transfer-user';
@@ -24,7 +24,7 @@ afterEach(() => {
 describe('旧个人本体候选仅保留历史，不再转入认知生产链', () => {
   it('旧确认与转移导出不存在，读取不会消费候选或生成新认知', async () => {
     const po = await import('../../../src/main/features/personal_ontology_candidates');
-    const recall = await import('../../../src/main/features/recall/candidate-service');
+    const scanStore = await import('../../../src/main/features/cognition/scan/store');
     const candidate = { candidate_id: 'legacy-po-relation', kind: 'relation' as const, confidence: 'high' as const,
       summary: '项目负责人', memory_scope: 'shared' as const, memory_text: '项目负责人需核对来源。', source_memory_refs: ['source-note-1'] };
     await po.addCandidate(userId, candidate);
@@ -33,13 +33,12 @@ describe('旧个人本体候选仅保留历史，不再转入认知生产链', (
     expect(po).not.toHaveProperty('transferCandidateToRecall');
     expect((await po.listCandidates(userId)).candidate_updates[0].candidate_id).toBe(candidate.candidate_id);
     expect(fs.readFileSync(po.candidatesMdPath(userId), 'utf8')).toBe(before);
-    expect(await recall.listRecallCandidates(userId)).toEqual([]);
-    expect(await (await import('../../../src/main/features/recall/asset-service')).listAbilityAssets(userId)).toEqual([]);
+    expect(await scanStore.listCognitionScanProposals(userId)).toEqual([]);
+    expect(await (await import('../../../src/main/features/cognition/asset-service')).listAbilityAssets(userId)).toEqual([]);
   });
 
   it('legacy JSON所有状态原样保留，只读历史不补写memory、不rename源文件', async () => {
     const po = await import('../../../src/main/features/personal_ontology_candidates');
-    const recall = await import('../../../src/main/features/recall/candidate-service');
     const paths = await import('../../../src/main/paths');
     const legacyFile = path.join(path.dirname(po.candidatesMdPath(userId)), 'candidates.json');
     const legacy = { candidate_updates: ['pending', 'confirmed', 'rejected'].map(status => ({ candidate_id: 'legacy-'+status,
@@ -52,7 +51,7 @@ describe('旧个人本体候选仅保留历史，不再转入认知生产链', (
     expect(fs.existsSync(po.candidatesMdPath(userId))).toBe(false);
     expect(fs.existsSync(paths.userProfileFile(userId))).toBe(false);
     expect(fs.existsSync(paths.userMemoryFile(userId))).toBe(false);
-    expect(await (await import('../../../src/main/features/recall/asset-service')).listAbilityAssets(userId)).toEqual([]);
+    expect(await (await import('../../../src/main/features/cognition/asset-service')).listAbilityAssets(userId)).toEqual([]);
   });
   it('旧个人上下文审批与拒绝函数明确关闭，不走任何候选写回', async () => {
     const application = await import('../../../src/main/features/personal_context/application/management');

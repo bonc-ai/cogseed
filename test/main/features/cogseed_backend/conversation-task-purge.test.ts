@@ -67,6 +67,37 @@ function artifactsOf(paths: Awaited<ReturnType<typeof modules>>['paths'], taskId
 }
 
 describe('purging CogSeed tasks for a deleted conversation', () => {
+  it.each(['conversation', 'archive'])('serializes %s deletion with an earlier and a later event writer', async mode => {
+    const { tasks, paths, lifecycle } = await modules();
+    const events = await import('../../../../src/main/features/cogseed_backend/event-store');
+    const { fileEditLock } = await import('../../../../src/main/util/locks');
+    const taskId = await groupChatTask('req-purge-race', CID);
+    if (mode === 'archive') await lifecycle.archiveCogSeedTask(USER, taskId);
+    const files = artifactsOf(paths, taskId, 'req-purge-race');
+    const sessionId = (await tasks.readCogSeedTask(USER, taskId))!.sessionId;
+    const lock = fileEditLock(files.events);
+    const release = await lock.acquire();
+    const append = () => events.appendCogSeedTaskEvent(USER, taskId, sessionId, 'progress', {});
+    const earlier = append();
+    const waiting = vi.spyOn(lock, 'runExclusive');
+    const purge = mode === 'archive'
+      ? tasks.purgeCogSeedArchivedTasks(USER, [taskId])
+      : tasks.purgeCogSeedGroupChatTasksByConversation(USER, CID);
+    try {
+      await vi.waitFor(() => expect(waiting).toHaveBeenCalled());
+      expect(fs.existsSync(files.task)).toBe(true);
+      expect(fs.existsSync(files.events)).toBe(true);
+    } finally {
+      waiting.mockRestore();
+      release();
+    }
+    const later = expect(append()).rejects.toThrow('missing CogSeed task');
+    await expect(earlier).resolves.toMatchObject({ taskId, type: 'progress' });
+    await expect(purge).resolves.toEqual({ purgedTaskIds: [taskId], retainedTaskIds: [], failedTaskIds: [] });
+    await later;
+    for (const file of Object.values(files)) expect(fs.existsSync(file)).toBe(false);
+  });
+
   it('removes every durable file of a matching Group Chat task', async () => {
     const { tasks, paths } = await modules();
     const taskId = await groupChatTask('req-purge-1', CID);

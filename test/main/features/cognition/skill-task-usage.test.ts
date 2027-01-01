@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { summarizeSkillTaskUsage } from '../../../../src/main/features/cognition/skill-task-usage';
-import type { RecallUsageRecord } from '../../../../src/main/features/recall/usage-service';
+import type { RecallUsageRecord } from '../../../../src/main/features/cognition/usage-service';
 
 function row(input: Partial<RecallUsageRecord> & { assetId: string; taskRunId: string; createdAt: string }): RecallUsageRecord {
   return {

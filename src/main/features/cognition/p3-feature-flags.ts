@@ -1,11 +1,15 @@
 /**
- * Unified P3 algorithm feature-flag registry (all flags default to `false`).
+ * Unified P3 algorithm feature-flag registry.
+ *
+ * Production-ready zero-shot algorithms (`hybridRetrieval`, `scanVectorClustering`,
+ * `bayesianObservation`) default to `true` and can still be disabled per-user,
+ * via `COGSEED_P3_*` env vars, or via explicit caller overrides for rollback/tests.
  *
  * Resolution priority (lowest -> highest):
- *   1. `DEFAULT_P3_FEATURE_FLAGS` (all `false`)
+ *   1. `DEFAULT_P3_FEATURE_FLAGS` (all active P3 flags default `true`)
  *   2. Optional sync per-user JSON config (`<uid>/cloud/config/preferences.json` & `<uid>/local/config/p3-feature-flags.json`)
  *   3. Process/injected env vars (`COGSEED_P3_*`)
- *   4. Explicit `overrides` argument (tests / gray rollout callers)
+ *   4. Explicit `overrides` argument (tests / rollback callers)
  *
  * Strictly synchronous with zero module-load side effects.
  */
@@ -15,34 +19,26 @@ import * as path from 'node:path';
 export type P3FeatureFlagName =
   | 'hybridRetrieval'
   | 'scanVectorClustering'
-  | 'bayesianObservation'
-  | 'confidenceCalibration'
-  | 'localIntentRouter';
+  | 'bayesianObservation';
 
 export type P3FeatureFlags = Record<P3FeatureFlagName, boolean>;
 
 export const DEFAULT_P3_FEATURE_FLAGS: Readonly<P3FeatureFlags> = Object.freeze({
-  hybridRetrieval: false,
-  scanVectorClustering: false,
-  bayesianObservation: false,
-  confidenceCalibration: false,
-  localIntentRouter: false,
+  hybridRetrieval: true,
+  scanVectorClustering: true,
+  bayesianObservation: true,
 });
 
 export const P3_FEATURE_FLAG_ENV_KEYS: Readonly<Record<P3FeatureFlagName, string>> = Object.freeze({
   hybridRetrieval: 'COGSEED_P3_HYBRID_RETRIEVAL',
   scanVectorClustering: 'COGSEED_P3_SCAN_VECTOR_CLUSTERING',
   bayesianObservation: 'COGSEED_P3_BAYESIAN_OBSERVATION',
-  confidenceCalibration: 'COGSEED_P3_CONFIDENCE_CALIBRATION',
-  localIntentRouter: 'COGSEED_P3_LOCAL_INTENT_ROUTER',
 });
 
 const FLAG_NAMES: readonly P3FeatureFlagName[] = Object.freeze([
   'hybridRetrieval',
   'scanVectorClustering',
   'bayesianObservation',
-  'confidenceCalibration',
-  'localIntentRouter',
 ]);
 
 function parseFlagValue(raw: unknown): boolean | undefined {

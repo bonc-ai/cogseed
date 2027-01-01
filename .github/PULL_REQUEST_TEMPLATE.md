@@ -21,7 +21,7 @@ Fixes #(issue)
 
 ## Local changed gate
 
-- Command `npm run gate:changed`
+- Command `npm run gate:fast` (change-scoped; note if `npm run gate:full` was required / used)
 - HEAD / develop merge-base
 - Receipt status, passed / failed / skipped counts, local log reference
 - Exceptions and expiry, if any, from `docs/local-gate-baseline.json`

@@ -184,8 +184,8 @@ export async function loadPersonalSourceSnapshot(
   const [{ loadPoDocSync }, { listAbilityAssets }, { filterRecallAssetsForAgentRead }, { loadCognitionStoreSync }] =
     await Promise.all([
       import('../po/store'),
-      import('../recall/asset-service'),
-      import('../recall/prompt-injection'),
+      import('../cognition/asset-service'),
+      import('../cognition/asset-read-filter'),
       import('./store'),
     ]);
 

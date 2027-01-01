@@ -240,13 +240,16 @@ export async function listRunTraces(
   }
   const days = Math.max(1, options.days ?? 7);
   const limit = Math.max(1, options.limit ?? 200);
-  const out: RunTraceRecord[] = [];
+  const chunksNewestFirst: RunTraceRecord[][] = [];
+  let remaining = limit;
   for (const file of names.slice(0, days)) {
+    if (remaining <= 0) break;
     const rows = await readJsonl<RunTraceRecord>(path.join(dir, file), limit);
-    for (const row of rows) {
-      if (row && row.schemaVersion === 1 && row.ownerId === userId) out.push(row);
-    }
-    if (out.length >= limit) break;
+    const valid = rows.filter((row) => row && row.schemaVersion === 1 && row.ownerId === userId);
+    if (!valid.length) continue;
+    const take = valid.slice(-remaining);
+    chunksNewestFirst.push(take);
+    remaining -= take.length;
   }
-  return out.slice(-limit);
+  return chunksNewestFirst.reverse().flat();
 }

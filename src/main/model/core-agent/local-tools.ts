@@ -132,6 +132,7 @@ export interface LocalToolsOpts {
    * all-files permission cannot widen it. Read-only roots stay deny-only here. */
   scopedWorkspaceRoot?: string;
   workspaceOnly?: boolean;
+  isolateConversationAttachments?: boolean;
   assertScopedWorkspaceCurrent?: () => void;
   /** Single authorized root for a trusted inbound A2A reception turn. When set,
    *  it replaces the union of workspace/attachment/extra roots and ignores the
@@ -1360,7 +1361,7 @@ function allowedRootsFor(opts: LocalToolsOpts): string[] {
       const ws = opts.scopedWorkspaceRoot ?? getWorkspacePath(opts.userId, opts.projectId);
       if (ws) roots.push(ws);
     } catch (err) { log.warn('edit_file resolve workspace failed', { user_id: maskId(opts.userId), project_id: maskId(opts.projectId), error: logErrorRef(err) }); }
-    if (opts.cid) {
+    if (opts.cid && !opts.isolateConversationAttachments) {
       try { roots.push(chatAttachmentDirForConversation(opts.userId, opts.cid)); }
       catch (err) { log.warn('edit_file resolve attachment dir failed', { user_id: maskId(opts.userId), cid: maskId(opts.cid), error: logErrorRef(err) }); }
     }
@@ -2952,41 +2953,10 @@ function runWithShellGrant(grant: ShellApprovalGrant | undefined, execute: () =>
 /** Wrapped `bash` tool — identical schema, permission-gated, host-shell wording. */
 function createBashTool(opts: LocalToolsOpts): AgentTool {
   const wafBlockedCommands = new Set<string>();
-  const windowsShellDescription = process.platform === 'win32'
-    ? 'This tool is the host shell (PowerShell on Windows), despite its compatibility name `bash`. ' +
-      'Use `$env:NAME` for environment variables, `;` for sequencing, and PowerShell-native ' +
-      'pipelines. Do not use POSIX-only `&&`, heredocs, `source`/`export`, `/dev/null`, `head`, ' +
-      'or `mktemp`. Invoke a quoted executable with `&`, for example ' +
-      '`& "$env:COGSEED_NODE" "$env:COGSEED_PC_DIR/bin/run-skill.cjs" ...`. '
-    : '';
-  const outputDirDescription = process.platform === 'win32'
-    ? 'Use the absolute `$env:COGSEED_OUTPUT_DIR` path for final generated outputs. ' +
-      'Complex scripts may append one final output path per line to `$env:COGSEED_OUTPUT_MANIFEST`. '
-    : 'Use the absolute `$COGSEED_OUTPUT_DIR` path for final generated outputs. ' +
-      'Complex scripts may append one final output path per line to `$COGSEED_OUTPUT_MANIFEST`. ';
-
   return {
     name: 'bash',
-    description:
-        'Execute a shell command on the user\'s local machine. Use for installing CLIs, builds, conversions, ' +
-        'filesystem inspection, and other host-side work. Runs in the current workspace directory. ' +
-        'Files created in the conversation workspace surface as produced-file chips, except those made by ' +
-        'download/clone commands (git clone, gh repo clone, curl, wget). ' +
-        outputDirDescription +
-        windowsShellDescription +
-        'Keep scratch/cache files in temp or cache directories. ' +
-        'For GUI apps, servers, watchers, or anything you would normally background with `&`, set ' +
-        'run_in_background=true: inherited stdout/stderr can otherwise keep the tool waiting.',
-    inputSchema: {
-      ...(coreBashTool.inputSchema as Record<string, unknown>),
-      properties: {
-        ...(((coreBashTool.inputSchema as Record<string, unknown>).properties || {}) as Record<string, unknown>),
-        allow_browser_runtime_install: {
-          type: 'boolean',
-          description: 'Set true only when the user explicitly requested installing Playwright/Puppeteer or another browser automation runtime. Leave false for ordinary web research or one-off page actions.',
-        },
-      },
-    },
+    description: bashToolDescription(),
+    inputSchema: bashInputSchema(),
     async execute(input, ctx) {
       const mode = getLocalExecMode();
       const command = String(input.command ?? '');
@@ -3222,6 +3192,43 @@ function createBashTool(opts: LocalToolsOpts): AgentTool {
       }
     },
   };
+}
+
+function bashInputSchema() {
+  return {
+    ...(coreBashTool.inputSchema as Record<string, unknown>),
+    properties: {
+      ...(((coreBashTool.inputSchema as Record<string, unknown>).properties || {}) as Record<string, unknown>),
+      allow_browser_runtime_install: {
+        type: 'boolean',
+        description: 'Set true only when the user explicitly requested installing Playwright/Puppeteer or another browser automation runtime. Leave false for ordinary web research or one-off page actions.',
+      },
+    },
+  };
+}
+
+function bashToolDescription() {
+  const windowsShellDescription = process.platform === 'win32'
+    ? 'This tool is the host shell (PowerShell on Windows), despite its compatibility name `bash`. ' +
+      'Use `$env:NAME` for environment variables, `;` for sequencing, and PowerShell-native ' +
+      'pipelines. Do not use POSIX-only `&&`, heredocs, `source`/`export`, `/dev/null`, `head`, ' +
+      'or `mktemp`. Invoke a quoted executable with `&`, for example ' +
+      '`& "$env:COGSEED_NODE" "$env:COGSEED_PC_DIR/bin/run-skill.cjs" ...`. '
+    : '';
+  const outputDirDescription = process.platform === 'win32'
+    ? 'Use the absolute `$env:COGSEED_OUTPUT_DIR` path for final generated outputs. ' +
+      'Complex scripts may append one final output path per line to `$env:COGSEED_OUTPUT_MANIFEST`. '
+    : 'Use the absolute `$COGSEED_OUTPUT_DIR` path for final generated outputs. ' +
+      'Complex scripts may append one final output path per line to `$COGSEED_OUTPUT_MANIFEST`. ';
+  return 'Execute a shell command on the user\'s local machine. Use for installing CLIs, builds, conversions, ' +
+        'filesystem inspection, and other host-side work. Runs in the current workspace directory. ' +
+        'Files created in the conversation workspace surface as produced-file chips, except those made by ' +
+        'download/clone commands (git clone, gh repo clone, curl, wget). ' +
+        outputDirDescription +
+        windowsShellDescription +
+        'Keep scratch/cache files in temp or cache directories. ' +
+        'For GUI apps, servers, watchers, or anything you would normally background with `&`, set ' +
+        'run_in_background=true: inherited stdout/stderr can otherwise keep the tool waiting.';
 }
 
 async function gateInteractiveCliStart(

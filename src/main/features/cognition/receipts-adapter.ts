@@ -1,5 +1,5 @@
 import { createLogger } from '../../logger';
-import { cognitionSourceRefKeys } from '../recall/source-service';
+import { cognitionSourceRefKeys } from './source-service';
 import * as executionRecords from '../execution-records';
 import type { ExecutionRecord } from '../execution-records';
 import { listReceipts } from '../p3394/context-reuse-receipt';

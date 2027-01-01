@@ -109,6 +109,8 @@ export interface FileToolsOpts {
    *  dir (in addition to the user's active workspace). Omitted = no
    *  attachment scope (workspace-only). */
   cid?: string;
+  /** Keep CID for identity and approvals. Only selected attachment files are granted. */
+  isolateConversationAttachments?: boolean;
   /** 每会话访问权限模式（full / auto_approve / ask）。`full` / `auto_approve`
    *  直接放行敏感操作，`ask` / 未设置走弹窗。 */
   permissionMode?: 'full' | 'auto_approve' | 'ask';
@@ -212,6 +214,11 @@ export function scopedWorkspaceError(opts: Pick<FileToolsOpts, 'scopedWorkspaceR
   }
 }
 
+function extraReadRoots(opts: FileToolsOpts): readonly string[] {
+  const readOnly = opts.readOnlyExtraRoots ?? [];
+  return opts.isolateConversationAttachments ? readOnly : [...(opts.extraRoots ?? []), ...readOnly];
+}
+
 /** Assemble the allowed-roots list for the current (uid, cid). File-tools
  *  read side: workspace + attachment + extraRoots + readOnlyExtraRoots.
  *  A trusted reception turn is the single-root exception: only `receptionRoot`
@@ -226,16 +233,11 @@ function allowedRoots(opts: FileToolsOpts): string[] {
     const ws = opts.scopedWorkspaceRoot ?? getWorkspacePath(opts.userId, opts.projectId);
     if (ws) roots.push(ws);
   } catch (err) { log.warn('resolve workspace failed', { user_id: maskId(opts.userId), project_id: maskId(opts.projectId), error: logErrorRef(err) }); }
-  if (opts.cid) {
+  if (opts.cid && !opts.isolateConversationAttachments) {
     try { roots.push(chatAttachmentDirForConversation(opts.userId, opts.cid)); }
     catch (err) { log.warn('resolve attachment dir failed', { user_id: maskId(opts.userId), cid: maskId(opts.cid), error: logErrorRef(err) }); }
   }
-  if (opts.extraRoots?.length) {
-    for (const r of opts.extraRoots) if (r) roots.push(r);
-  }
-  if (opts.readOnlyExtraRoots?.length) {
-    for (const r of opts.readOnlyExtraRoots) if (r) roots.push(r);
-  }
+  for (const root of extraReadRoots(opts)) if (root) roots.push(root);
   return roots;
 }
 
@@ -254,10 +256,10 @@ function scanRoots(opts: FileToolsOpts): { roots: ScanRoot[]; error: string | nu
   const roots: ScanRoot[] = [];
   try { roots.push({ root: opts.scopedWorkspaceRoot ?? getWorkspacePath(opts.userId, opts.projectId), source: 'workspace' }); }
   catch { /* workspace unavailable → skip */ }
-  if (opts.cid) {
+  if (opts.cid && !opts.isolateConversationAttachments) {
     roots.push({ root: chatAttachmentDirForConversation(opts.userId, opts.cid), source: 'attachment' });
   }
-  for (const root of [...(opts.extraRoots || []), ...(opts.readOnlyExtraRoots || [])]) {
+  for (const root of extraReadRoots(opts)) {
     if (root) roots.push({ root, source: 'extra' });
   }
   return { roots, error: null };
@@ -315,7 +317,7 @@ function guardPath(opts: FileToolsOpts, abs: string): string | null {
   }
   const roots = allowedRoots(opts);
   if (roots.length && isPathAllowed(abs, roots)) return null;
-  if (opts.scopedWorkspaceRoot !== undefined || opts.workspaceOnly || !localAccessAllowsOutsideWorkspace()) {
+  if (opts.isolateConversationAttachments || opts.scopedWorkspaceRoot !== undefined || opts.workspaceOnly || !localAccessAllowsOutsideWorkspace()) {
     return errText(
       'E_PATH_OUT_OF_SCOPE',
       `path is outside the current workspace/attachment scope and the current access mode only allows workspace files: ${abs}.`,
@@ -436,7 +438,7 @@ function createReadFileTool(opts: FileToolsOpts): AgentTool {
 
       try { fs.statSync(abs); }
       catch (err) {
-        const siblings = findUniquifySiblings(abs);
+        const siblings = opts.isolateConversationAttachments ? [] : findUniquifySiblings(abs);
         log.warn('read_file not found', {
           user_id: maskId(opts.userId),
           path: logPathRef(abs),
@@ -769,6 +771,7 @@ function walkFiles(root: string, max: number): { files: string[]; skippedReason?
   let rootStat: fs.Stats;
   try { rootStat = fs.statSync(root); }
   catch { return { files: out }; }
+  if (rootStat.isFile()) return { files: [root] };
   if (!rootStat.isDirectory()) return { files: out };
 
   const stack: string[] = [root];

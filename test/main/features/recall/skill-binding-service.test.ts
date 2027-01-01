@@ -18,7 +18,7 @@ afterEach(async () => {
 
 describe('Recall Skill binding service', () => {
   it('lists bindings and refreshes every asset attached to a Skill', async () => {
-    const service = await import('../../../../src/main/features/recall/skill-binding-service');
+    const service = await import('../../../../src/main/features/cognition/skill-binding-service');
     const base = {
       skillId: 'skill-stable',
       installedAssetVersion: '1',
@@ -48,7 +48,7 @@ describe('Recall Skill binding service', () => {
   });
 
   it('identifies stale bindings and explicit rejection decisions', async () => {
-    const service = await import('../../../../src/main/features/recall/skill-binding-service');
+    const service = await import('../../../../src/main/features/cognition/skill-binding-service');
     const binding = await service.createSkillBinding(UID, {
       assetId: 'asset-a',
       skillId: 'skill-a',

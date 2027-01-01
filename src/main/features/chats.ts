@@ -134,6 +134,7 @@ export interface Conversation {
   /** 空间化重构（删项目层）：会话直接挂空间。缺失/空 = orphan 会话，不算任何
    *  空间（任务/产物列表不纳入）。阶段 0 与 project_id 双字段兼容并存。 */
   space_id?: string;
+  group_parent_id?: string;
   /** Set when this conversation was created by an auto-task fire (sidebar
    *  "Automation" tab). Used by the renderer to render the clock icon next
    * to the title and to group the conv under its originating task in the
@@ -156,6 +157,9 @@ export interface Conversation {
   /** Explicit default segment, stamped only on new personal conversations.
    * Absence on historical null-space records never implies default admission. */
   personal_bot_default_scope?: true;
+  /** Durable routing choice within one owner's space. Activity on an older
+   * task must never change the destination of the next ordinary message. */
+  personal_bot_primary?: true;
   /** Optional sidebar pin timestamp. Pinned conversations sort to the top of
    *  whichever sidebar list currently contains them (project or unprojected). */
   pinned_at?: string;
@@ -407,12 +411,14 @@ function _normaliseConversation(raw: any, fallbackCid = ''): Conversation | null
     }
   }
   if (typeof raw.space_id === 'string' && raw.space_id) out.space_id = raw.space_id;
+  if (out.kind === 'group' && typeof raw.group_parent_id === 'string' && safeId(raw.group_parent_id)) out.group_parent_id = raw.group_parent_id;
   if (typeof raw.origin_auto_task_id === 'string' && raw.origin_auto_task_id) out.origin_auto_task_id = raw.origin_auto_task_id;
   if (typeof raw.channel_platform === 'string' && raw.channel_platform) out.channel_platform = raw.channel_platform;
   if (typeof raw.personal_bot_agent_id === 'string' && safeId(raw.personal_bot_agent_id)) {
     out.personal_bot_agent_id = raw.personal_bot_agent_id;
   }
   if (raw.personal_bot_default_scope === true) out.personal_bot_default_scope = true;
+  if (raw.personal_bot_primary === true) out.personal_bot_primary = true;
   if (typeof raw.pinned_at === 'string' && raw.pinned_at) out.pinned_at = raw.pinned_at;
   if (typeof raw.pin_state_updated_at === 'string' && raw.pin_state_updated_at) out.pin_state_updated_at = raw.pin_state_updated_at;
   if (raw.title_manually_set === true) out.title_manually_set = true;
@@ -2449,7 +2455,15 @@ export function captureDirectResultConversationGuard(userId: string, cid: string
     const raw = conversationJsonStrictOptionalSync(file);
     if (raw === undefined) return null;
     conversationReferenceRowStrict(raw, cid);
-    const { commander_in_chat, ...metadata } = raw as Conversation;
+    // A successful direct delivery appends a visible message and may advance
+    // the conversation activity/participant summary before the final fence.
+    // Those fields are derived display state. Authority is fenced separately
+    // by captureConversationSourceScopeGuard above.
+    const { commander_in_chat, updated_at, agent_ids, participant_summary_updated_at, ...metadata } = raw as Conversation;
+    void commander_in_chat;
+    void updated_at;
+    void agent_ids;
+    void participant_summary_updated_at;
     if (commander_in_chat !== undefined && typeof commander_in_chat !== 'boolean') {
       throw new Error('invalid conversation participant summary');
     }
@@ -2914,6 +2928,7 @@ export interface CreateConversationOptions {
   /** 空间化重构：会话直接挂空间。语义同 projectId——IPC 层负责校验存在性，
    *  chats.ts 原样持久化。缺失 = orphan 会话。 */
   spaceId?: string;
+  groupParentId?: string;
   /** Optional explicit conversation id. Used when an external source already
    *  minted the id. Must be a `safeId`; if it collides with an existing conv,
    *  that conv is returned unchanged. Defaults to a fresh generated id. */
@@ -2966,10 +2981,10 @@ export async function createConversation(
 }
 
 async function createConversationAdmitted(userId: string, {
-  kind = 'normal', agentId = '', skillId = '', title = '', projectId = '', spaceId = '', conversationId = '', originAutoTaskId = '',
+  kind = 'normal', agentId = '', skillId = '', title = '', projectId = '', spaceId = '', groupParentId = '', conversationId = '', originAutoTaskId = '',
   channelPlatform = '', personalBotAgentId = '', personalBotDefaultScope = false, imported = false, needs_welcome = false, reviveDeleted = false,
   reviveDeletedA2AForPeer = '', isCurrent,
-}: CreateConversationOptions = {}): Promise<Conversation> {
+}: CreateConversationOptions = {}, primary = false): Promise<Conversation> {
   const current = () => { if (isCurrent && !isCurrent()) throw new Error('routine authority changed'); };
   current();
   if (personalBotDefaultScope && (!safeId(personalBotAgentId) || projectId || spaceId)) {
@@ -3054,10 +3069,12 @@ async function createConversationAdmitted(userId: string, {
       session_id: buildConversationSessionId(cid),
       ...(projectId ? { project_id: projectId } : {}),
       ...(spaceId ? { space_id: spaceId } : {}),
+      ...(kind === 'group' && groupParentId ? { group_parent_id: groupParentId } : {}),
       ...(originAutoTaskId ? { origin_auto_task_id: originAutoTaskId } : {}),
       ...(channelPlatform ? { channel_platform: channelPlatform } : {}),
       ...(personalBotAgentId ? { personal_bot_agent_id: personalBotAgentId } : {}),
       ...(personalBotDefaultScope ? { personal_bot_default_scope: true as const } : {}),
+      ...(primary ? { personal_bot_primary: true as const } : {}),
       ...(imported ? { imported: true } : {}),
       ...(needs_welcome ? { needs_welcome: true } : {}),
       created_at: now,
@@ -3162,10 +3179,16 @@ export async function listPersonalBotConversations(
   agentId: string,
   limit = 50,
   spaceId?: string | null,
+  selectedIds?: ReadonlySet<string>,
 ): Promise<Conversation[]> {
-  if (!safeId(agentId)) return [];
-  const rows = (await listConversations(userId, { persistBackfill: false }))
-    .filter((c) => !isDeletedConversation(c) && c.kind !== 'checkpoint-branch-preparing' && c.personal_bot_agent_id === agentId
+  if (!safeId(agentId) || selectedIds?.size === 0) return [];
+  // History summaries need the same index and legacy metadata resolution as
+  // the sidebar, but no live state, member roster or transcript enrichment.
+  const indexes = await _readIndexConversations(userId);
+  const candidates = selectedIds ? indexes.filter(row => selectedIds.has(row.conversation_id)) : indexes;
+  const rows = (await _mergeConversationIndexRows(userId, candidates, false))
+    .filter((c) => (!selectedIds || selectedIds.has(c.conversation_id))
+      && !isDeletedConversation(c) && c.kind !== 'checkpoint-branch-preparing' && c.personal_bot_agent_id === agentId
       && (spaceId === undefined || (c.space_id || null) === spaceId));
   rows.sort((a, b) => {
     const delta = _lastActionMs(b) - _lastActionMs(a);
@@ -3291,9 +3314,7 @@ export async function listAssistantConversationReferencesStrict(userId: string, 
   return [...refs].sort();
 }
 
-/** Open a personal Bot's most recent conversation, creating the first one when
- *  none exists yet. Serialized per Bot so a double click yields one default
- *  conversation. Opening never enqueues a model request. */
+/** Ordinary opens and submissions share one serialized choice per Bot and space. */
 export function ensurePersonalBotConversation(
   userId: string,
   agentId: string,
@@ -3304,13 +3325,57 @@ export function ensurePersonalBotConversation(
 }
 
 interface PersonalBotConversationResolutionOptions {
-  requireExplicitDefault?: boolean;
+  checkLatest?: (cid: string | undefined) => void;
   isCurrent?: () => boolean;
 }
 
 interface PersonalBotConversationResolution {
   conversation: Conversation;
   created: boolean;
+}
+
+function isPersonalBotMainCandidate(row: Conversation, agentId: string, spaceId: string | null): boolean {
+  if (row.personal_bot_agent_id !== agentId || isDeletedConversation(row) || row.kind !== 'normal'
+      || row.origin_auto_task_id || row.channel_platform || row.a2a || row.imported) return false;
+  return spaceId === null
+    ? row.personal_bot_default_scope === true && !row.space_id && !row.project_id
+    : row.space_id === spaceId && !row.personal_bot_default_scope;
+}
+
+function comparePersonalBotMain(a: Conversation, b: Conversation): number {
+  // Independently elected records can meet during sync. Resolve such ties
+  // deterministically, without consulting mutable activity timestamps.
+  if (a.personal_bot_primary !== b.personal_bot_primary) return a.personal_bot_primary ? -1 : 1;
+  const activity = a.personal_bot_primary ? 0 : _lastActionMs(b) - _lastActionMs(a);
+  return activity || (a.conversation_id < b.conversation_id ? -1 : a.conversation_id > b.conversation_id ? 1 : 0);
+}
+
+async function resolvePersonalBotMain(
+  userId: string, agentId: string, spaceId: string | null,
+  options: Readonly<PersonalBotConversationResolutionOptions>, current: () => boolean,
+): Promise<Conversation | undefined> {
+  const source = await listPersonalBotConversationSources(userId, agentId);
+  const [selected] = source.conversations
+    .filter(row => isPersonalBotMainCandidate(row, agentId, spaceId))
+    .sort(comparePersonalBotMain);
+  source.assertCurrent();
+  current();
+  options.checkLatest?.(selected?.conversation_id);
+  if (!selected || selected.personal_bot_primary) return selected;
+
+  // Adopt once under the existing index queue. Keep message bytes and the
+  // activity clock intact, including when only recovery metadata survived.
+  return _withConversationIndexStore(userId, async store => {
+    const target = await store.findTarget(selected.conversation_id, selected.project_id ?? null);
+    source.assertCurrent();
+    current();
+    const row = target?.conversation ?? selected;
+    if (!isPersonalBotMainCandidate(row, agentId, spaceId)) throw new Error('personal conversation source changed');
+    const primary = _stampConversationSync(userId, { ...row, personal_bot_primary: true });
+    if (target) await store.persistTarget(target, primary, current);
+    else await store.insert(_conversationRootKey(row.project_id), primary, current);
+    return primary;
+  });
 }
 
 /** Host-only scope for short routing operations that must take their request
@@ -3327,7 +3392,9 @@ export async function withPersonalBotConversationResolution<T>(
   // can wait. Recapturing after a lock wait would accept an account ABA.
   const account = options ? captureSessionAccountGuard(userId) : undefined;
   const callerIsCurrent = options?.isCurrent;
-  const requireExplicitDefault = options?.requireExplicitDefault === true && spaceId === null;
+  // Scoped callers require a marked default. Legacy three-argument callers
+  // still resolve their existing history without adopting it as the primary.
+  const markDefaultScope = !!options && spaceId === null;
   const assertAuthority = () => {
     account?.();
     if (callerIsCurrent && !callerIsCurrent()) throw new Error('personal conversation authority changed');
@@ -3346,16 +3413,7 @@ export async function withPersonalBotConversationResolution<T>(
       current();
       let latest: Conversation | undefined;
       if (options) {
-        // Fresh original compact indexes only: no UI participant enrichment,
-        // repair, scope migration or default-marker backfill on legacy rows.
-        const source = await listPersonalBotConversationSources(userId, agentId);
-        const candidates = source.conversations.filter(c => c.kind !== 'checkpoint-branch' && (c.space_id || null) === spaceId
-          && (!requireExplicitDefault || (c.personal_bot_default_scope === true && !c.project_id && !c.space_id)));
-        candidates.sort((a, b) => _lastActionMs(b) - _lastActionMs(a)
-          || (a.conversation_id < b.conversation_id ? -1 : a.conversation_id > b.conversation_id ? 1 : 0));
-        [latest] = candidates;
-        source.assertCurrent();
-        current();
+        latest = await resolvePersonalBotMain(userId, agentId, spaceId, options, current);
       } else {
         // Existing three-argument callers retain their original selection.
         latest = (await listPersonalBotConversations(userId, agentId, 0, spaceId)).find(row => row.kind !== 'checkpoint-branch');
@@ -3366,9 +3424,9 @@ export async function withPersonalBotConversationResolution<T>(
         agentId,
         personalBotAgentId: agentId,
         ...(spaceId ? { spaceId } : {}),
-        ...(requireExplicitDefault ? { personalBotDefaultScope: true } : {}),
+        ...(markDefaultScope ? { personalBotDefaultScope: true } : {}),
         isCurrent: current,
-      });
+      }, !!options);
       current();
       return { conversation, created: true };
     };
@@ -3413,6 +3471,7 @@ export async function updateConversationAtomic(
   projectIdHint?: string | null,
   isCurrent?: () => boolean,
 ): Promise<Conversation | null> {
+  let inviteScopeChanged = false;
   const apply = async (store: ConversationIndexStore, target: ConversationIndexTarget, updates: Partial<Conversation>): Promise<Conversation> => {
     const previous = target.conversation;
     const updatedAt = nowIso();
@@ -3422,6 +3481,8 @@ export async function updateConversationAtomic(
     });
     delete next.deleted_at;
     await store.persistTarget(target, next, isCurrent);
+    inviteScopeChanged = !!previous.personal_bot_agent_id && (previous.personal_bot_agent_id !== next.personal_bot_agent_id
+      || (previous.space_id || null) !== (next.space_id || null));
     return next;
   };
   const additions = (previous: Conversation, updates: Partial<Conversation>): string[] => [
@@ -3441,17 +3502,23 @@ export async function updateConversationAtomic(
     return { committed: false as const, previous, updates, ids };
   });
   if (!staged) return null;
-  if (staged.committed) return staged.conversation;
+  const afterCommit = async (conversation: Conversation | null) => {
+    if (inviteScopeChanged) {
+      await (await import('./group_chat/state')).discardStaleCollaborationInvite(userId, cid);
+    }
+    return conversation;
+  };
+  if (staged.committed) return afterCommit(staged.conversation);
   // Lifecycle -> canonical queue. Do not replay an async mutator on conflict,
   // and do not let another canonical edit be overwritten by this staged one.
   const pending = staged as Extract<NonNullable<typeof staged>, { committed: false }>;
-  return withAssistantLifecycleAdmissions(userId, pending.ids, () =>
+  return afterCommit(await withAssistantLifecycleAdmissions(userId, pending.ids, () =>
     _withConversationIndexStore(userId, async (store) => {
       const target = await store.findTarget(cid, projectIdHint);
       if (!target || isDeletedConversation(target.conversation) || (isCurrent && !isCurrent())) return null;
       if (JSON.stringify(target.conversation) !== JSON.stringify(pending.previous)) return null;
       return apply(store, target, pending.updates);
-    }));
+    })));
 }
 
 export async function renameConversation(
@@ -3523,7 +3590,7 @@ export async function setConversationSpace(
     const next = { ...target.conversation };
     const normalized = spaceId || null;
     const current = target.conversation.space_id || null;
-    if (target.conversation.personal_bot_agent_id) {
+    if (target.conversation.personal_bot_agent_id || target.conversation.kind === 'group') {
       return current === normalized && !guard?.signal?.aborted ? next : null;
     }
     if (guard) {

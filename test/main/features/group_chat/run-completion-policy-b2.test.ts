@@ -76,7 +76,7 @@ async function fixture(options: { before?: (c: any)=>Promise<void>; complete?: (
       entered.resolve();if(options.waitSibling)await nativeReady.promise;if(options.pause)await pending.promise;
       return options.unknown ? {content:'uncertain',execution:{outcome:'unknown' as const,reasonCode:'connector_dispatch_unconfirmed' as const}}:{content:'child plain producer'};
     }},
-    {name:'native_fixture',description:'scripted sibling',inputSchema:{type:'object'},executionMode:'parallel',execute:async()=>{nativeReady.resolve();return {content:'native sibling'};}},
+    {name:'native_fixture',description:'scripted sibling',inputSchema:{type:'object'},executionMode:'parallel',execute:async()=>{nativeReady.resolve();return options.nativeError ? {content:'invalid query',isError:true} : {content:'native sibling'};}},
   ]});
   let calls=0;
   vi.spyOn(built.runner.getProviders(),'get').mockImplementation(()=>({id:built.providerId,name:'scripted',validateAuth:async()=>true,complete:async()=>{throw new Error('stream only');},async *stream(){const first=calls++===0;yield{type:'message_end',model:built.modelId,usage:{},stopReason:first?'tool_use':'end_turn',content:first?[{type:'tool_use',id:'dispatch-call',name:'dispatch_to',input:{to:options.outsider?'outsider':options.byName?'Original_Child':'child',message:'work'}},{type:'tool_use',id:'native-call',name:'native_fixture',input:{}}]:[{type:'text',text:'finished'}]};}} as any));
@@ -314,6 +314,14 @@ describe('B2 host policy persistence support',()=>{
     await expect(fixture({before:async()=>{failure??=vi.spyOn(storage,'writeJson').mockRejectedValue(new Error('host ledger write failed'));}})).rejects.toThrow();
     failure?.mockRestore();expect(child).toBeUndefined();expect(observed).toEqual([]);
     expect(fs.readFileSync(sessions.resolveSessionPath(uid,context.sessionId),'utf8')).not.toContain('"type":"tool_result"');
+  });
+  it('retains a returned sibling error without treating it as an unknown execution',async()=>{
+    await fixture({nativeError:true});
+    const saved=await store.readRun(uid,cid,run.run_id);
+    const sibling=saved.execution_ledger.policyBatches[0].chain.find((t:any)=>t.invocation.toolUseId==='native-call');
+    expect(sibling.stage).toBe('returned');
+    expect(sibling.canonical.isError).toBe(true);
+    expect(observed.find(r=>r.invocation.toolUseId==='native-call')?.result.isError).toBe(true);
   });
   it('unknown policy is diagnostic-only and creates no actor contribution or continuation',async()=>{
     const f=await fixture({unknown:true});const saved=await store.readRun(uid,cid,run.run_id);

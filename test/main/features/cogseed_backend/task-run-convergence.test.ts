@@ -105,6 +105,36 @@ describe('run → task convergence', () => {
       .resolves.toBeNull();
   });
 
+  it('records a wait once and preserves a cancellation against concurrent and late receipts', async () => {
+    const runId = 'run-owner-wait';
+    const id = await runningRunTask('req-owner-wait', runId);
+    const tasks = await store();
+    const settle = (outcome: 'waiting_user' | 'cancelled' | 'completed') =>
+      tasks.convergeCogSeedTaskForRun(USER, { runId, outcome });
+    const waits = await Promise.all(Array.from({ length: 8 }, () => settle('waiting_user')));
+    expect(waits.filter(Boolean)).toEqual([{ taskId: id, status: 'waiting_user' }]);
+    expect(await settle('cancelled')).toMatchObject({ taskId: id, status: 'cancelled' });
+    expect(await settle('completed')).toBeNull();
+    const task = await tasks.readCogSeedTask(USER, id);
+    expect(task).toMatchObject({ status: 'cancelled', terminalAt: expect.any(String) });
+    expect(task?.errorCode).toBeUndefined();
+    expect((await (await events()).readCogSeedTaskEvents(USER, id, 0, 20)).map(e => e.type))
+      .toEqual(['task.created', 'task.started', 'task.waiting_user', 'task.cancelled']);
+  });
+
+  it('never settles an unrelated conversation or a newer child instead of its root', async () => {
+    const runId = 'run-child-owner';
+    const root = await runningRunTask('req-owner-root', runId);
+    const child = await runningRunTask('req-owner-child', runId);
+    const tasks = await store();
+    await tasks.updateCogSeedTask(USER, child, row => ({ ...row, parentTaskId: root }));
+    expect(await tasks.convergeCogSeedTaskForRun(USER, { runId, conversationId: 'foreign', outcome: 'completed' })).toBeNull();
+    expect(await tasks.convergeCogSeedTaskForRun(USER, { runId, outcome: 'cancelled' }))
+      .toEqual({ taskId: root, status: 'cancelled' });
+    expect(await tasks.convergeCogSeedTaskForRun(USER, { runId, outcome: 'failed' })).toBeNull();
+    expect((await tasks.readCogSeedTask(USER, child))?.status).toBe('running');
+  });
+
   it('ignores runs that own no task', async () => {
     const tasks = await store();
     await expect(tasks.convergeCogSeedTaskForRun(USER, { runId: 'run-without-task', outcome: 'completed' }))

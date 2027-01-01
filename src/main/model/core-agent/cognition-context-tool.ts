@@ -9,7 +9,7 @@ import {
   formatCognitionContextPrompt,
 } from '../../features/cognition/context/CognitionKBContextService';
 import type { CognitionContextMode } from '../../features/cognition/context/types';
-import { recordAssetAgentReads } from '../../features/recall/agent-read-accounting';
+import { recordAssetAgentReads } from '../../features/cognition/agent-read-accounting';
 import { maskId } from '../../util/log-redact';
 import { createLogger } from '../../logger';
 

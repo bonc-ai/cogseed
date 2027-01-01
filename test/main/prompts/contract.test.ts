@@ -24,6 +24,14 @@ function readFile(relPath: string): string {
   return fs.readFileSync(path.join(PROJECT_ROOT, relPath), 'utf-8').replace(/\r\n/g, '\n');
 }
 
+function groupChatPromptCode(): string {
+  const dir = 'src/main/features/group_chat';
+  const files = fs.readdirSync(path.join(PROJECT_ROOT, dir))
+    .filter((name) => name === 'bus.ts' || /^bus-.+\.ts$/.test(name))
+    .sort();
+  return files.map((name) => readFile(dir + '/' + name)).join('\n');
+}
+
 describe('prompts ↔ code contract', () => {
   it.each(['chat_commander', 'chat_agent_in_group'] as const)('%s assembles static cwd rules before runtime injection without blocking explicit materials', async template => {
     const bus = await import('../../../src/main/features/group_chat/bus');
@@ -45,7 +53,7 @@ describe('prompts ↔ code contract', () => {
   // Invariant 1: shadow-tap is removed from bus → prompts must not teach it
   // ─────────────────────────────────────────────────────────────────────
   it('shadow-tap removed from bus AND not mentioned in prompts', () => {
-    const bus = readFile('src/main/features/group_chat/bus.ts');
+    const bus = groupChatPromptCode();
     const commanderPrompt = fs.readFileSync(path.join(PROMPTS_DIR, 'chat_commander.md'), 'utf-8');
     const agentPrompt = fs.readFileSync(path.join(PROMPTS_DIR, 'chat_agent_in_group.md'), 'utf-8');
 
@@ -68,7 +76,7 @@ describe('prompts ↔ code contract', () => {
   // Invariant 2: `@user` strip behavior in code matches prompt language
   // ─────────────────────────────────────────────────────────────────────
   it('@user strip is in bus AND agent prompt acknowledges it', () => {
-    const bus = readFile('src/main/features/group_chat/bus.ts');
+    const bus = groupChatPromptCode();
     const agentPrompt = fs.readFileSync(path.join(PROMPTS_DIR, 'chat_agent_in_group.md'), 'utf-8');
 
     // bus should have the strip pass: a regex/loop replacing `@user` /
@@ -102,7 +110,7 @@ describe('prompts ↔ code contract', () => {
     const sharedFile = path.join(PROMPTS_DIR, 'chat_shared_rules.md');
     expect(fs.existsSync(sharedFile)).toBe(true);
 
-    const bus = readFile('src/main/features/group_chat/bus.ts');
+    const bus = groupChatPromptCode();
     expect(bus).toMatch(/promptLoader\.load\(["']chat_shared_rules["']/);
     expect(bus).toMatch(/concatSharedRules/);
 
@@ -149,7 +157,7 @@ describe('prompts ↔ code contract', () => {
       { template: 'chat_agent_in_group' as const, includeGeneralSharedRules: true },
       { template: 'chat_cli_agent' as const, includeGeneralSharedRules: false },
     ];
-    const busSource = readFile('src/main/features/group_chat/bus.ts');
+    const busSource = groupChatPromptCode();
     for (const item of cases) {
       expect(busSource, `${item.template} must use the shared prompt renderer`)
         .toMatch(new RegExp(`renderPromptWithSharedRules\\s*\\(\\s*prompts\\s*,\\s*["']${item.template}["']`));
@@ -157,6 +165,10 @@ describe('prompts ↔ code contract', () => {
 
     for (const item of cases) {
       const rendered = await render(item.template, {}, item.includeGeneralSharedRules);
+      const policy = readFile('src/main/prompts/chat_reply_policy.md').trim();
+      expect(policy).toContain('## Ordinary reply structure');
+      expect(rendered.replace(/\r\n/g, '\n').split(policy)).toHaveLength(2);
+      expect(rendered.indexOf('## Ordinary reply structure')).toBeLessThan(rendered.indexOf('## Runtime injection'));
       expect(rendered.split(canonical).length - 1, `${item.template} canonical block count`).toBe(1);
       expect(rendered.indexOf(canonical), `${item.template} canonical block placement`)
         .toBeLessThan(rendered.indexOf('## Runtime injection'));
@@ -172,13 +184,15 @@ describe('prompts ↔ code contract', () => {
   });
 
   it('agent profile standards are runtime handoff criteria, not display-only metadata', () => {
-    const bus = readFile('src/main/features/group_chat/bus.ts');
+    const bus = groupChatPromptCode();
+    const replyControls = readFile('src/main/features/group_chat/turn-reply-controls.ts');
     const agentPrompt = fs.readFileSync(path.join(PROMPTS_DIR, 'chat_agent_in_group.md'), 'utf-8');
     const commanderPrompt = fs.readFileSync(path.join(PROMPTS_DIR, 'chat_commander.md'), 'utf-8');
     const creatorSkill = readFile('resources/builtin/system/skills/agent-creator/SKILL.md');
 
     expect(bus).toContain('buildAgentRuntimeGuidance');
-    expect(bus).toContain('extractActorResultFromFinal');
+    expect(bus).toContain('await applyTurnReplyControls(');
+    expect(replyControls).toContain('extractActorResultFromFinal(workingText)');
     expect(bus).toContain('### Delivery standards');
     expect(bus).toContain('Mandatory handoff criteria');
     expect(bus).toContain('Before your final reply, silently compare the result against every item');
@@ -229,7 +243,7 @@ describe('prompts ↔ code contract', () => {
     expect(sharedPrompt).toContain('current response/UI language');
     expect(sharedPrompt).toContain('Preserve proper nouns, commands, file paths, code identifiers, URLs');
     expect(sharedPrompt).not.toContain('Before `add` / `replace`');
-    const bus = readFile('src/main/features/group_chat/bus.ts');
+    const bus = groupChatPromptCode();
     expect(bus).toMatch(/renderPromptWithSharedRules\(\s*prompts\s*,\s*["']chat_commander["']/);
     expect(bus).toMatch(/renderPromptWithSharedRules\(\s*prompts\s*,\s*["']chat_agent_in_group["']/);
     expect(bus).toMatch(/promptLoader\.load\(["']chat_shared_rules["']/);
@@ -243,7 +257,7 @@ describe('prompts ↔ code contract', () => {
   });
 
   it('group-chat system prompts follow the user request language with an interface-language fallback', () => {
-    const bus = readFile('src/main/features/group_chat/bus.ts');
+    const bus = groupChatPromptCode();
     const i18n = readFile('src/main/i18n.ts');
 
     expect(i18n).toContain('reply in the language of the latest user request');
@@ -257,7 +271,7 @@ describe('prompts ↔ code contract', () => {
   });
 
   it('agent runtime prompt includes localized descriptions, not only legacy description', () => {
-    const bus = readFile('src/main/features/group_chat/bus.ts');
+    const bus = groupChatPromptCode();
 
     expect(bus).toContain('pickAgentRuntimeDescription');
     expect(bus).toContain('description_zh?: string');
@@ -368,7 +382,7 @@ describe('prompts ↔ code contract', () => {
 
   it('anonymous workers remain isolated helpers rather than commander or unavailable-agent substitutes', () => {
     const commanderPrompt = fs.readFileSync(path.join(PROMPTS_DIR, 'chat_commander.md'), 'utf-8');
-    const bus = readFile('src/main/features/group_chat/bus.ts');
+    const bus = groupChatPromptCode();
 
     expect(commanderPrompt).toMatch(/anonymous[^\n]+run_worker[^\n]+read-only/i);
     expect(commanderPrompt).toMatch(/does not inherit your skills or evolving context/i);
@@ -410,7 +424,7 @@ describe('prompts ↔ code contract', () => {
 
   it('commander prompt keeps dependent formal-Agent chains under Commander control', () => {
     const commanderPrompt = fs.readFileSync(path.join(PROMPTS_DIR, 'chat_commander.md'), 'utf-8');
-    const bus = readFile('src/main/features/group_chat/bus.ts');
+    const bus = groupChatPromptCode();
 
     expect(commanderPrompt).toMatch(/dependent[^\n]+formal Agent[^\n]+`dispatch_to`/i);
     expect(commanderPrompt).toMatch(/Commander[^\n]+final synthesis/i);
@@ -522,7 +536,7 @@ describe('prompts ↔ code contract', () => {
     const commanderPrompt = fs.readFileSync(path.join(PROMPTS_DIR, 'chat_commander.md'), 'utf-8');
     const setupPrompt = fs.readFileSync(path.join(PROMPTS_DIR, 'chat_agent_setup.md'), 'utf-8');
     const creatorSkill = readFile('resources/builtin/system/skills/agent-creator/SKILL.md');
-    const bus = readFile('src/main/features/group_chat/bus.ts');
+    const bus = groupChatPromptCode();
     const agents = readFile('src/main/features/agents.ts');
 
     expect(commanderPrompt).not.toContain('Avatar icon candidates');
@@ -557,7 +571,7 @@ describe('prompts ↔ code contract', () => {
   });
 
   it('runtime datetime context is appended to group chat system prompts', () => {
-    const bus = readFile('src/main/features/group_chat/bus.ts');
+    const bus = groupChatPromptCode();
     const runner = readFile('src/main/model/core-agent/runner.ts');
     const agents = readFile('src/main/features/agents.ts');
     const skills = readFile('src/main/features/skills.ts');
@@ -636,16 +650,13 @@ describe('prompts › KSTAR knowledge check', () => {
   it('requires the knowledge check before forecast and an explicit none', () => {
     const commander = readPrompt('src/main/prompts/chat_commander.md');
     expect(commander).toContain('$forecast_instructions');
-    expect(commander).toContain('$task_tracking_instructions');
+    expect(commander).not.toContain('$task_tracking_instructions');
     const prompt = readPrompt('src/main/prompts/chat_commander_forecast.md');
     expect(prompt).toContain('knowledge check');
     expect(prompt).toContain('basis:"read"');
     expect(prompt).toContain('basis:"checked_empty"');
     expect(prompt).toContain('basis:"not_applicable"');
-    expect(readPrompt('src/main/prompts/chat_commander_task_tracking.md'))
-      .toContain('Projected titles identify candidates only');
-    const bus = readPrompt('src/main/features/group_chat/bus.ts');
-    expect(bus).toContain("prompts.load('chat_commander_task_tracking'");
+    const bus = groupChatPromptCode();
     expect(bus).toContain("prompts.load('chat_commander_forecast'");
   });
 

@@ -3,14 +3,14 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
-let settings: typeof import('../../../../src/main/features/recall/capture-settings');
+let settings: typeof import('../../../../src/main/features/cognition/capture-settings');
 let root: string;
 const uid = 'kstar-settings';
 beforeEach(async () => {
   vi.resetModules();
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'kstar-draft-settings-'));
   vi.stubEnv('COGSEED_WORKSPACE_ROOT', root);
-  settings = await import('../../../../src/main/features/recall/capture-settings');
+  settings = await import('../../../../src/main/features/cognition/capture-settings');
 });
 afterEach(() => { vi.unstubAllEnvs(); fs.rmSync(root, { recursive: true, force: true }); });
 
@@ -44,7 +44,7 @@ it('allows zero as a pause without revoking the separate grant', async () => {
 
 it('does not admit an on flag without a recorded draft epoch and timestamp', async () => {
   await settings.updateRecallCaptureSettings(uid, { enabled: true });
-  const store = await import('../../../../src/main/features/recall/store');
+  const store = await import('../../../../src/main/features/cognition/store');
   const row = await store.readRecallJsonRecord(uid, 'capture-settings', 'settings');
   await store.writeRecallJsonRecord(uid, 'capture-settings', 'settings', { ...row!, kstarDraftsEnabled: true });
   expect((await settings.readRecallCaptureSettings(uid)).kstarDraftsEnabled).toBe(false);

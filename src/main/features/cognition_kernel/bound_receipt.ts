@@ -17,8 +17,8 @@
  */
 
 import { genId12, safeId } from '../../storage';
-import { appendRecallJsonlRecord, listRecallJsonlRecords } from '../recall/store';
-import type { RecallJsonRecord } from '../recall/types';
+import { appendRecallJsonlRecord, listRecallJsonlRecords } from '../cognition/store';
+import type { RecallJsonRecord } from '../cognition/recall-types';
 import type { MissingReason, PersonalFieldSource } from './types';
 import type { TaskFieldCheck } from './gap';
 

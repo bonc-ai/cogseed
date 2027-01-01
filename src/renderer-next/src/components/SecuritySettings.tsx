@@ -10,16 +10,18 @@ import {
 } from '../api/desktopSettings';
 import { ContactsDialog } from './ContactsDialog';
 import { SettingsLoadState, SettingsSection, type SettingsTranslate } from './DesktopSettingsControls';
-import { receiptCounts, receiptVerdictKey, receiptVerdictLabelKey } from '../securityView';
+import { Button, SharedField } from './SharedFormControls';
+import { SharedSegments, StatusPill } from './SharedPageParts';
+import { receiptBucket, receiptCounts, receiptVerdictKey, receiptVerdictLabelKey } from '../securityView';
 
 type T = SettingsTranslate;
-type SecurityFilter = 'all' | 'pass' | 'risk' | 'declaration' | 'blocked' | 'waived' | 'unchecked';
+type SecurityFilter = keyof ReturnType<typeof receiptCounts>;
 type Notice = { text: string; kind: 'info' | 'error' };
 
 const SEVERITIES = ['critical', 'high', 'medium', 'low', 'info'] as const;
 const SEV_ORDER: Record<string, number> = { critical: 4, high: 3, medium: 2, low: 1, info: 0 };
 
-function sevTone(severity: string): string {
+function sevTone(severity: string) {
   if (severity === 'critical' || severity === 'high') return 'critical';
   if (severity === 'medium') return 'attention';
   return 'neutral';
@@ -171,11 +173,12 @@ export function BotSettingsSecurity({ t, initialSkillId }: { t: T; initialSkillI
     return () => { for (const cleanup of cleanups) cleanup(); };
   }, [load]);
 
-  const counts = useMemo(() => receiptCounts(data.receipts), [data.receipts]);
   const scannable = useMemo(() => data.skills.filter(isScannableSkill), [data.skills]);
   const seenIds = useMemo(() => new Set(data.receipts.map((receipt) => receipt.skillId)), [data.receipts]);
   const uncheckedSkills = useMemo(
     () => scannable.filter((skill) => !seenIds.has(skill.id)), [scannable, seenIds]);
+  const counts = useMemo(() => receiptCounts(data.receipts, uncheckedSkills.length),
+    [data.receipts, uncheckedSkills.length]);
 
   const heroKind = useMemo(() => {
     const st = data.status;
@@ -307,24 +310,16 @@ export function BotSettingsSecurity({ t, initialSkillId }: { t: T; initialSkillI
   const caps = st.capabilities || [];
   const attentionCaps = caps.filter((cap) => cap.status !== 'implemented');
   const filterItems: Array<[SecurityFilter, string, number]> = [
-    ['all', 'settings.security.stat_all', scannable.length],
+    ['all', 'settings.security.filter_all', counts.all],
     ['pass', 'settings.security.stat_pass', counts.pass],
     ['risk', 'settings.security.stat_risk', counts.risk],
     ['declaration', 'settings.security.stat_declaration', counts.declaration],
     ['blocked', 'settings.security.stat_blocked', counts.blocked],
     ['waived', 'settings.security.stat_waived', counts.waived],
-    ['unchecked', 'settings.security.stat_unchecked', uncheckedSkills.length],
+    ['unchecked', 'settings.security.stat_unchecked', counts.unchecked],
   ];
-  const receiptRows = filter === 'unchecked' ? [] : data.receipts.filter((receipt) => {
-    if (filter === 'all') return true;
-    const key = receiptVerdictKey(receipt);
-    if (filter === 'blocked') return key === 'blocked' || key === 'paused';
-    if (filter === 'risk') return key === 'risk';
-    if (filter === 'declaration') return key === 'declaration';
-    if (filter === 'pass') return key === 'pass';
-    if (filter === 'waived') return key === 'blocked_overridden';
-    return true;
-  });
+  const receiptRows = filter === 'all' ? data.receipts
+    : data.receipts.filter(receipt => receiptBucket(receipt) === filter);
   const uncheckedRows = filter === 'all' || filter === 'unchecked' ? uncheckedSkills : [];
   const allRowsCount = receiptRows.length + uncheckedRows.length;
   const showAll = expanded || allRowsCount <= 10;
@@ -337,32 +332,17 @@ export function BotSettingsSecurity({ t, initialSkillId }: { t: T; initialSkillI
       <div className="security-hero" data-kind={heroKind}>
         <div className="security-hero-head">
           <div>
-            <h3>{t(heroTitleKey, heroKind)}</h3>
+            <h4>{t(heroTitleKey, heroKind)}</h4>
             <p>{t(heroDescKey, '')}</p>
             {lastScanned && <p className="security-muted">{t('settings.security.last_checked_at', '最近检查：{time}', { time: formatWhen(lastScanned) })}</p>}
           </div>
         </div>
-        <dl className="desktop-settings-stats security-stats">
-          {([
-            ['blocked', counts.blocked],
-            ['waived', counts.waived],
-            ['risk', counts.risk],
-            ['declaration', counts.declaration],
-            ['pass', counts.pass],
-            ['unchecked', uncheckedSkills.length],
-          ] as const).map(([name, count]) => <div key={name}>
-            <dt>{t(`settings.security.stat_${name}`, name)}</dt><dd>{count}</dd>
-          </div>)}
-        </dl>
         <div className="security-actions">
-          <button type="button" className="primary-button" disabled={refreshing} aria-busy={refreshing || undefined}
-            onClick={() => void refresh()}>
-            {t(refreshing ? 'settings.security.refreshing' : 'settings.security.refresh', '刷新')}
-          </button>
-          <button type="button" className="text-button" disabled={exportBusy}
-            onClick={() => void exportReceipts()}>
-            {t('settings.security.export', '导出检查记录')}
-          </button>
+          <Button size="sm" role="primary" icon="refresh" loading={refreshing}
+            label={t(refreshing ? 'settings.security.refreshing' : 'settings.security.refresh', '刷新')}
+            attrs={{ 'data-security-refresh': '' }} onClick={() => void refresh()} />
+          <Button size="sm" role="secondary" icon="download" label={t('settings.security.export', '导出检查记录')}
+            disabled={exportBusy} attrs={{ 'data-security-export': '' }} onClick={() => void exportReceipts()} />
         </div>
       </div>
       {notice && <p className={`desktop-settings-status${notice.kind === 'error' ? ' desktop-settings-error' : ''}`}
@@ -415,16 +395,16 @@ export function BotSettingsSecurity({ t, initialSkillId }: { t: T; initialSkillI
       {data.receiptsFailed && !data.receipts.length
         ? <p className="desktop-settings-status desktop-settings-error" role="alert">
             {t('settings.security.receipts_load_failed', '检查记录没有读取成功')}
-            <button type="button" className="text-button" onClick={() => void refresh()}>{t('common.retry', '重试')}</button>
+            <Button size="sm" role="secondary" label={t('common.retry', '重试')} onClick={() => void refresh()} />
           </p>
         : <>
-            <div className="security-filters" role="group" aria-label={t('settings.security.stats_aria', '按结论筛选')}>
-              {filterItems.map(([value, key, count]) => <button key={value} type="button"
-                className={`security-filter${filter === value ? ' is-active' : ''}`}
-                aria-pressed={filter === value}
-                onClick={() => { setFilter(value); setExpanded(false); }}>
-                {t(key, value)} <span>{count}</span>
-              </button>)}
+            <div className="security-filter-row">
+              <SharedSegments label={t('settings.security.stats_aria', '按结论筛选')} value={filter}
+                items={filterItems.map(([value, key, count]) => ({
+                  value, label: t(key, value), count,
+                  attrs: { 'data-security-filter': value },
+                }))}
+                onChange={value => { setFilter(value); setExpanded(false); }} />
             </div>
             {counts.declaration > 0 && <p className="security-muted">{t('settings.security.receipts_declaration_note', '另有 {n} 个技能只有声明规范待补', { n: counts.declaration })}</p>}
             {allRowsCount === 0
@@ -446,27 +426,25 @@ export function BotSettingsSecurity({ t, initialSkillId }: { t: T; initialSkillI
                       </span>
                     </div>
                     <div className="security-row-side">
-                      <span className={`security-pill is-${key === 'blocked' || key === 'paused' ? 'critical' : key === 'risk' && receipt.securityNotable !== false ? 'attention' : key === 'pass' ? 'success' : 'neutral'}`}>
-                        {t(receiptVerdictLabelKey(receipt), key)}
-                      </span>
+                      <StatusPill tone={key === 'blocked' || key === 'paused' ? 'critical' : key === 'risk' && receipt.securityNotable !== false ? 'attention' : key === 'pass' ? 'success' : 'neutral'}
+                        label={t(receiptVerdictLabelKey(receipt), key)} />
                       <span className="security-score">{typeof receipt.securityScore === 'number' ? receipt.securityScore : '—'}</span>
-                      <button type="button" className="text-button" onClick={() => setDetailSkillId(receipt.skillId)}>
-                        {t('settings.security.detail', '详情')}
-                      </button>
+                      <Button size="sm" role="secondary" label={t('settings.security.detail', '详情')}
+                        attrs={{ 'data-security-detail': receipt.skillId }}
+                        onClick={() => setDetailSkillId(receipt.skillId)} />
                       {busy
                         ? <>
                             <span className="security-muted" role="status" data-security-recheck-status="running">
                               {t('skills.security_rechecking', '检查中…')}
                             </span>
-                            <button type="button" className="text-button" onClick={() => void cancelCheck(receipt.skillId)}>
-                              {t('settings.security.cancel_check', '取消检查')}
-                            </button>
+                            <Button size="sm" role="secondary" label={t('settings.security.cancel_check', '取消检查')}
+                              attrs={{ 'data-security-cancel-check': receipt.skillId }}
+                              onClick={() => void cancelCheck(receipt.skillId)} />
                           </>
-                        : <button type="button" className="text-button" data-security-recheck={receipt.skillId}
+                        : <Button size="sm" role="secondary" label={t('settings.security.recheck', '重新检查')}
+                            attrs={{ 'data-security-recheck': receipt.skillId }}
                             disabled={Boolean(checking[receipt.skillId])}
-                            onClick={() => void recheck(receipt.skillId)}>
-                            {t('settings.security.recheck', '重新检查')}
-                          </button>}
+                            onClick={() => void recheck(receipt.skillId)} />}
                     </div>
                   </div>;
                 })}
@@ -478,28 +456,26 @@ export function BotSettingsSecurity({ t, initialSkillId }: { t: T; initialSkillI
                       <span className="security-muted">{t('settings.security.unchecked_row_hint', '尚未检查', { id: skill.id })}</span>
                     </div>
                     <div className="security-row-side">
-                      <span className="security-pill is-neutral">{t('settings.security.decision_unchecked', '未检查')}</span>
+                      <StatusPill tone="neutral" label={t('settings.security.decision_unchecked', '未检查')} />
                       {busy
                         ? <>
                             <span className="security-muted" role="status" data-security-recheck-status="running">
                               {t('skills.security_rechecking', '检查中…')}
                             </span>
-                            <button type="button" className="text-button" onClick={() => void cancelCheck(skill.id)}>
-                              {t('settings.security.cancel_check', '取消检查')}
-                            </button>
+                            <Button size="sm" role="secondary" label={t('settings.security.cancel_check', '取消检查')}
+                              attrs={{ 'data-security-cancel-check': skill.id }}
+                              onClick={() => void cancelCheck(skill.id)} />
                           </>
-                        : <button type="button" className="text-button" data-security-check={skill.id}
-                            onClick={() => void recheck(skill.id)}>
-                            {t('settings.security.check_now', '立即检查')}
-                          </button>}
+                        : <Button size="sm" role="secondary" label={t('settings.security.check_now', '立即检查')}
+                            attrs={{ 'data-security-check': skill.id }}
+                            onClick={() => void recheck(skill.id)} />}
                     </div>
                   </div>;
                 })}
               </div>}
-            {allRowsCount > 10 && <button type="button" className="text-button"
-              onClick={() => setExpanded((value) => !value)}>
-              {t(expanded ? 'settings.security.view_recent' : 'settings.security.view_all', expanded ? '收起' : '查看全部')}
-            </button>}
+            {allRowsCount > 10 && <Button size="sm" role="secondary"
+              label={t(expanded ? 'settings.security.view_recent' : 'settings.security.view_all', expanded ? '收起' : '查看全部')}
+              onClick={() => setExpanded((value) => !value)} />}
           </>}
     </SettingsSection>
 
@@ -524,7 +500,7 @@ export function BotSettingsSecurity({ t, initialSkillId }: { t: T; initialSkillI
           : <ul className="security-composition-paths">
             {composition.paths.map((path) => <li key={path.id}>
               <strong>{t(`settings.security.path_${path.id}`, path.id)}</strong>
-              <span className="security-pill is-attention">{t(`settings.security.sev_${path.severity}`, path.severity)}</span>
+              <StatusPill tone="attention" label={t(`settings.security.sev_${path.severity}`, path.severity)} />
               <p>{t(`settings.security.path_${path.id}_desc`, '')}</p>
               <p className="security-muted">
                 {path.participants.map((participant, index) =>
@@ -536,10 +512,9 @@ export function BotSettingsSecurity({ t, initialSkillId }: { t: T; initialSkillI
         <p className="security-muted">{t('settings.security.composition_caveat', '这是能力组合，不是已证实的漏洞。')}</p>
       </div>}
       <div className="security-actions">
-        <button type="button" className="secondary-button" disabled={compositionLoading}
-          onClick={() => void runComposition()}>
-          {t(compositionLoading ? 'settings.security.composition_running' : composition ? 'settings.security.composition_run_continue' : 'settings.security.composition_run', '分析组合风险')}
-        </button>
+        <Button size="sm" role="secondary" loading={compositionLoading}
+          label={t(compositionLoading ? 'settings.security.composition_running' : composition ? 'settings.security.composition_run_continue' : 'settings.security.composition_run', '分析组合风险')}
+          onClick={() => void runComposition()} />
       </div>
     </SettingsSection>
 
@@ -734,6 +709,20 @@ function SecurityDetailDialog({ t, skillId, onClose, onChanged }: {
     .slice()
     .sort((a, b) => (SEV_ORDER[b.severity] || 0) - (SEV_ORDER[a.severity] || 0)
       || String(a.file || '').localeCompare(String(b.file || '')));
+  const severityFilterItems = [
+    { value: 'all', label: t('settings.security.filter_all', '全部'), count: findings.length,
+      attrs: { 'data-security-sev-filter': 'all' } },
+    { value: 'active', label: t('settings.security.filter_active', '有效'), count: activeFindings.length,
+      attrs: { 'data-security-sev-filter': 'active' } },
+    ...SEVERITIES.filter((sev) => (severityCounts[sev] || 0) > 0).map((sev) => ({
+      value: sev, label: t(`settings.security.sev_${sev}`, sev), count: severityCounts[sev],
+      attrs: { 'data-security-sev-filter': sev },
+    })),
+    ...(suppressedFindings.length > 0 ? [{
+      value: 'suppressed', label: t('settings.security.filter_suppressed', '已接受'),
+      count: suppressedFindings.length, attrs: { 'data-security-sev-filter': 'suppressed' },
+    }] : []),
+  ];
   const overrideUntilMs = evidence?.override?.expiresAt ?? verdict?.overrideUntil;
   const overrideActive = Boolean(
     (evidence?.override && (overrideUntilMs === undefined || overrideUntilMs > Date.now()))
@@ -746,27 +735,25 @@ function SecurityDetailDialog({ t, skillId, onClose, onChanged }: {
     description={t('settings.security.drawer_title_hint', '按需重新扫描得到的证据；不会改变安装判定。')}
     onClose={onClose}
     initialFocus="[data-security-detail-close]"
-    footer={<button type="button" className="secondary-button" data-security-detail-close onClick={onClose}>
-      {t('common.close', '关闭')}
-    </button>}>
+    footer={<Button role="secondary" label={t('common.close', '关闭')}
+      attrs={{ 'data-security-detail-close': '' }} onClick={onClose} />}>
     <div className="security-detail">
       {loading && <p role="status">{t('common.loading', '加载中…')}</p>}
       {!loading && loadError && <div role="alert" className="desktop-settings-error">
         <p>{t(`settings.security.detail_failed_${loadError === 'skill_not_found' ? 'skill_not_found' : 'scan_failed'}`, loadError)}</p>
-        <button type="button" className="text-button" onClick={() => void load()}>{t('common.retry', '重试')}</button>
+        <Button size="sm" role="secondary" label={t('common.retry', '重试')} onClick={() => void load()} />
       </div>}
       {!loading && !loadError && evidence && <>
         <div className="security-detail-hero">
           <strong className="security-score-big">{typeof evidence.score === 'number' ? evidence.score : '—'}</strong>
           <div>
-            <span className={`security-pill is-${evidence.hardBlocked || evidence.confirmedCritical || evidence.outcome === 'blocked' ? 'critical' : evidence.outcome === 'pass' ? 'success' : evidence.outcome === 'restricted' ? 'attention' : 'neutral'}`}>
-              {t(evidence.hardBlocked ? 'settings.security.verdict_hard_blocked'
+            <StatusPill tone={evidence.hardBlocked || evidence.confirmedCritical || evidence.outcome === 'blocked' ? 'critical' : evidence.outcome === 'pass' ? 'success' : evidence.outcome === 'restricted' ? 'attention' : 'neutral'}
+              label={t(evidence.hardBlocked ? 'settings.security.verdict_hard_blocked'
                 : evidence.confirmedCritical ? 'settings.security.verdict_confirmed_critical'
                   : evidence.outcome === 'pass' ? 'settings.security.decision_pass'
                     : evidence.outcome === 'restricted' ? 'settings.security.decision_risk'
                       : evidence.outcome === 'blocked' ? 'settings.security.decision_blocked'
-                        : 'settings.security.decision_unknown', evidence.outcome)}
-            </span>
+                        : 'settings.security.decision_unknown', evidence.outcome)} />
             <p className="security-muted">{t('settings.security.field_scanned_at', '扫描时间')}: {formatWhen(evidence.scannedAt)}</p>
             {evidence.recommendation && <p className="security-muted">{t('settings.security.field_recommendation', '部署建议')}: {t(`settings.security.rec_${String(evidence.recommendation).toLowerCase().replace(/-/g, '_')}`, evidence.recommendation)}</p>}
           </div>
@@ -784,59 +771,47 @@ function SecurityDetailDialog({ t, skillId, onClose, onChanged }: {
           {confirmRevokeOverride
             ? <div className="security-actions">
                 <span>{t('settings.security.override_revoke_confirm_body', '撤销后该技能会立刻按原判定被暂停使用。')}</span>
-                <button type="button" className="text-button" onClick={() => void revokeOverride()}>{t('settings.security.override_revoke', '撤销放行')}</button>
-                <button type="button" className="text-button" onClick={() => setConfirmRevokeOverride(false)}>{t('common.cancel', '取消')}</button>
+                <Button size="sm" role="secondary" label={t('common.cancel', '取消')}
+                  onClick={() => setConfirmRevokeOverride(false)} />
+                <Button size="sm" role="danger" label={t('settings.security.override_revoke', '撤销放行')}
+                  onClick={() => void revokeOverride()} />
               </div>
-            : <button type="button" className="text-button" onClick={() => setConfirmRevokeOverride(true)}>{t('settings.security.override_revoke', '撤销放行')}</button>}
+            : <Button size="sm" role="danger" label={t('settings.security.override_revoke', '撤销放行')}
+                onClick={() => setConfirmRevokeOverride(true)} />}
         </div>}
         {canGrantOverride && <div className="security-override">
           {!overrideOpen
-            ? <button type="button" className="secondary-button" onClick={() => setOverrideOpen(true)}>
-                {t('settings.security.override_grant', '人工放行')}
-              </button>
+            ? <Button size="sm" role="secondary" label={t('settings.security.override_grant', '人工放行')}
+                onClick={() => setOverrideOpen(true)} />
             : <div className="security-inline-form">
                 <p>{t('settings.security.override_intro', '放行不改变判定；到期后自动恢复拦截。')}</p>
-                <label>{t('settings.security.override_reason_label', '放行理由')}
-                  <textarea value={overrideReason} rows={3} maxLength={200}
+                <label htmlFor="security-override-reason">{t('settings.security.override_reason_label', '放行理由')}
+                  <SharedField kind="textarea" id="security-override-reason"
+                    ariaLabel={t('settings.security.override_reason_label', '放行理由')}
+                    value={overrideReason} attrs={{ rows: 3, maxlength: 200 }}
                     placeholder={t('settings.security.override_reason_placeholder', '说明为什么仍然要使用这个技能')}
-                    onChange={(event) => setOverrideReason(event.target.value)} />
+                    onChange={setOverrideReason} />
                 </label>
-                <label>{t('settings.security.override_days_label', '有效期（天）')}
-                  <input type="number" min={1} max={365} value={overrideDays}
-                    onChange={(event) => setOverrideDays(event.target.value)} />
+                <label htmlFor="security-override-days">{t('settings.security.override_days_label', '有效期（天）')}
+                  <SharedField id="security-override-days" type="number"
+                    ariaLabel={t('settings.security.override_days_label', '有效期（天）')}
+                    value={overrideDays} attrs={{ min: 1, max: 365 }} onChange={setOverrideDays} />
                 </label>
                 <p className="security-muted">{t('settings.security.override_warn', '放行期间该技能仍可被代理加载使用。请确认你了解命中的风险。')}</p>
                 <div className="security-actions">
-                  <button type="button" className="primary-button" disabled={overrideBusy}
-                    onClick={() => void submitOverride()}>
-                    {t(overrideBusy ? 'settings.security.override_busy' : 'settings.security.override_grant', '人工放行')}
-                  </button>
-                  <button type="button" className="text-button" disabled={overrideBusy}
-                    onClick={() => setOverrideOpen(false)}>{t('common.cancel', '取消')}</button>
+                  <Button size="sm" role="secondary" label={t('common.cancel', '取消')} disabled={overrideBusy}
+                    onClick={() => setOverrideOpen(false)} />
+                  <Button size="sm" role="primary" loading={overrideBusy}
+                    label={t(overrideBusy ? 'settings.security.override_busy' : 'settings.security.override_grant', '人工放行')}
+                    onClick={() => void submitOverride()} />
                 </div>
               </div>}
         </div>}
         {notice && <p className={`desktop-settings-status${notice.kind === 'error' ? ' desktop-settings-error' : ''}`}
           role={notice.kind === 'error' ? 'alert' : 'status'}>{notice.text}</p>}
-        <div className="security-filters" role="group" aria-label={t('settings.security.sev_filter_aria', '按结果筛选发现项')}>
-          <button type="button" className={`security-filter${sevFilter === 'all' ? ' is-active' : ''}`}
-            aria-pressed={sevFilter === 'all'} onClick={() => setSevFilter('all')}>
-            {t('settings.security.filter_all', '全部')} <span>{findings.length}</span>
-          </button>
-          <button type="button" className={`security-filter${sevFilter === 'active' ? ' is-active' : ''}`}
-            aria-pressed={sevFilter === 'active'} onClick={() => setSevFilter('active')}>
-            {t('settings.security.filter_active', '有效')} <span>{activeFindings.length}</span>
-          </button>
-          {SEVERITIES.filter((sev) => (severityCounts[sev] || 0) > 0).map((sev) =>
-            <button key={sev} type="button" className={`security-filter${sevFilter === sev ? ' is-active' : ''}`}
-              aria-pressed={sevFilter === sev} onClick={() => setSevFilter(sev)}>
-              {t(`settings.security.sev_${sev}`, sev)} <span>{severityCounts[sev]}</span>
-            </button>)}
-          {suppressedFindings.length > 0 && <button type="button"
-            className={`security-filter${sevFilter === 'suppressed' ? ' is-active' : ''}`}
-            aria-pressed={sevFilter === 'suppressed'} onClick={() => setSevFilter('suppressed')}>
-            {t('settings.security.filter_suppressed', '已接受')} <span>{suppressedFindings.length}</span>
-          </button>}
+        <div className="security-filter-row">
+          <SharedSegments label={t('settings.security.sev_filter_aria', '按结果筛选发现项')}
+            value={sevFilter} items={severityFilterItems} onChange={setSevFilter} />
         </div>
         {filteredFindings.length === 0
           ? <p className="desktop-settings-status">{t(sevFilter === 'all' ? 'settings.security.no_findings' : 'settings.security.no_findings_filtered', '没有发现项')}</p>
@@ -852,9 +827,8 @@ function SecurityDetailDialog({ t, skillId, onClose, onChanged }: {
               const blockedFinding = finding.hardBlock || finding.severity === 'critical' || finding.severity === 'high';
               return <li key={finding.fingerprint} className="security-finding" data-severity={finding.severity}>
                 <div className="security-finding-head">
-                  <span className={`security-pill is-${sevTone(finding.severity)}`}>
-                    {t(`settings.security.sev_${finding.severity}`, finding.severity)}
-                  </span>
+                  <StatusPill tone={sevTone(finding.severity)}
+                    label={t(`settings.security.sev_${finding.severity}`, finding.severity)} />
                   <strong>{ruleTitle(t, finding.ruleId, finding.category)}</strong>
                   {finding.hardBlock && <span className="security-badge">{t('settings.security.badge_hard_block', '硬拦截')}</span>}
                   {finding.suppressed && <span className="security-badge">{t('settings.security.badge_suppressed', '已接受')}</span>}
@@ -887,9 +861,8 @@ function SecurityDetailDialog({ t, skillId, onClose, onChanged }: {
                           {t('settings.security.accepted_until', '已接受至 {time}', { time: formatWhen(accepted.expiresAt) })}
                           {accepted.reason ? ` · ${accepted.reason}` : ''}
                         </span>}
-                        <button type="button" className="text-button" onClick={() => void revokeAcceptance(finding.fingerprint)}>
-                          {t('settings.security.revoke_accept', '撤销接受')}
-                        </button>
+                        <Button size="sm" role="secondary" label={t('settings.security.revoke_accept', '撤销接受')}
+                          onClick={() => void revokeAcceptance(finding.fingerprint)} />
                       </>
                     : finding.suppressionRefused
                       ? <span className="security-muted">{t('settings.security.accept_refused_note', '该风险等级不可接受')}</span>
@@ -897,25 +870,27 @@ function SecurityDetailDialog({ t, skillId, onClose, onChanged }: {
                         ? <span className="security-muted">{t('settings.security.accept_external_readonly', '外部技能只读，不能接受风险')}</span>
                         : blockedFinding
                           ? <span className="security-muted">{t('settings.security.accept_unavailable', '高风险项不能接受')}</span>
-                          : <button type="button" className="text-button"
-                              onClick={() => { setAcceptTarget(finding); setAcceptReason(''); setAcceptDays('30'); }}>
-                              {t('settings.security.accept_risk', '接受风险')}
-                            </button>}
+                          : <Button size="sm" role="secondary" label={t('settings.security.accept_risk', '接受风险')}
+                              onClick={() => { setAcceptTarget(finding); setAcceptReason(''); setAcceptDays('30'); }} />}
                 </div>
                 {acceptTarget?.fingerprint === finding.fingerprint && <div className="security-inline-form">
-                  <label>{t('settings.security.accept_prompt', '接受风险的理由')}
-                    <textarea value={acceptReason} rows={2} maxLength={200}
-                      onChange={(event) => setAcceptReason(event.target.value)} />
+                  <label htmlFor="security-accept-reason">{t('settings.security.accept_prompt', '接受风险的理由')}
+                    <SharedField kind="textarea" id="security-accept-reason"
+                      ariaLabel={t('settings.security.accept_prompt', '接受风险的理由')}
+                      value={acceptReason} attrs={{ rows: 2, maxlength: 200 }}
+                      onChange={setAcceptReason} />
                   </label>
-                  <label>{t('settings.security.accept_days_prompt', '有效天数（1-365）')}
-                    <input type="number" min={1} max={365} value={acceptDays}
-                      onChange={(event) => setAcceptDays(event.target.value)} />
+                  <label htmlFor="security-accept-days">{t('settings.security.accept_days_prompt', '有效天数（1-365）')}
+                    <SharedField id="security-accept-days" type="number"
+                      ariaLabel={t('settings.security.accept_days_prompt', '有效天数（1-365）')}
+                      value={acceptDays} attrs={{ min: 1, max: 365 }} onChange={setAcceptDays} />
                   </label>
                   <div className="security-actions">
-                    <button type="button" className="primary-button" disabled={acceptBusy}
-                      onClick={() => void submitAccept()}>{t('settings.security.accept_risk', '接受风险')}</button>
-                    <button type="button" className="text-button" disabled={acceptBusy}
-                      onClick={() => setAcceptTarget(null)}>{t('common.cancel', '取消')}</button>
+                    <Button size="sm" role="secondary" label={t('common.cancel', '取消')} disabled={acceptBusy}
+                      attrs={{ 'data-security-accept-cancel': '' }} onClick={() => setAcceptTarget(null)} />
+                    <Button size="sm" role="primary" loading={acceptBusy}
+                      label={t('settings.security.accept_risk', '接受风险')} attrs={{ 'data-security-accept-submit': '' }}
+                      onClick={() => void submitAccept()} />
                   </div>
                 </div>}
               </li>;
@@ -969,10 +944,8 @@ function SecurityDetailDialog({ t, skillId, onClose, onChanged }: {
           <strong>{t('settings.security.export_title', '导出报告')}</strong>
           <p className="security-muted">{t('settings.security.export_sub', '通过系统保存对话框写入文件。')}</p>
           <div className="security-actions">
-            {['json', 'sarif', 'markdown', 'csv'].map((format) => <button key={format} type="button"
-              className="text-button" disabled={exportBusy} onClick={() => void exportReport(format)}>
-              {format.toUpperCase()}
-            </button>)}
+            {['json', 'sarif', 'markdown', 'csv'].map((format) => <Button key={format} size="sm" role="secondary"
+              label={format.toUpperCase()} disabled={exportBusy} onClick={() => void exportReport(format)} />)}
           </div>
         </div>
       </>}

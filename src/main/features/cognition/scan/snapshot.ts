@@ -8,16 +8,18 @@ import { conversationLayout } from '../../../util/project-layout';
 import * as chats from '../../chats';
 import { parseSkillFrontmatter, readSkillCognitionMetaForUser } from '../../skills';
 import { readCognitionSkillForkInfo } from '../skill-fork-status';
-import { listKstarJsonRecords } from '../../kstar/episode-store';
-import { listAssetUsageReceipts } from '../../recall/asset-usage-receipt';
+import { listBotKstarEnvelopes } from '../../kstar/envelope-store';
+import type { BotTaskKstarEnvelopeRecord } from '../../kstar/envelope-types';
+import { ensureKstarLegacyCutoverMigrated } from '../../kstar/kstar-legacy-cutover-migrate';
+import { listAssetUsageReceipts } from '../asset-usage-receipt';
 import { readTwoHomesInspectionReport } from '../two-homes-inspection';
 import { listOntologyUsageReceipts } from '../ontology-shared/usage-receipt';
 import { assessOntologyMdVolume } from '../ontology-md/model';
 import { safeMdReadRefId } from '../ontology-md/ref-id';
 import { listOntologiesMd, readOntologyMd } from '../ontology-md/store';
 import { isP3FeatureEnabled, type P3FeatureFlags } from '../p3-feature-flags';
-import { learningExcludedMessageIds } from '../../recall/task-learning-boundary';
-import { isCognitionSourceEnabled } from '../../recall/source-control';
+import { learningExcludedMessageIds } from '../task-learning-boundary';
+import { isCognitionSourceEnabled } from '../source-control';
 import {
   clusterScanAssets,
   computeDecayedActivityScore,
@@ -52,7 +54,14 @@ export interface CognitionAssetSnapshotEntry {
   bodyText?: string;
   /** The official original has a newer installed version than this copy's fork baseline;
    *  carries the upstream body for integration drafting. Never persisted in the receipt. */
-  upstreamUpdate?: { contentId: string; fromVersion: string; toVersion: string; upstreamBodyText: string };
+  upstreamUpdate?: {
+    contentId: string;
+    fromVersion: string;
+    toVersion: string;
+    upstreamBodyText: string;
+    upstreamScriptsChanged?: boolean;
+    upstreamChangedScriptFiles?: string[];
+  };
   usageReceiptIds: string[];
   reviewIds: string[];
   structuralIssueKeys: string[];
@@ -87,7 +96,14 @@ export interface CognitionAssetSnapshot {
 }
 
 export interface CognitionConversationSnapshot {
-  conversations: Array<{ id: string; title: string; updatedAt: string; messages: string[]; sourceMessages: CognitionScanMessageWitness[] }>;
+  conversations: Array<{
+    id: string;
+    title: string;
+    spaceId?: string;
+    updatedAt: string;
+    messages: string[];
+    sourceMessages: CognitionScanMessageWitness[];
+  }>;
   skipped: number;
   errors: string[];
 }
@@ -178,6 +194,65 @@ function readOntologyMdEntries(userId: string): {
   return { entries, ontologyDocs };
 }
 
+function hashSkillScriptsDir(skillDir: string): Map<string, string> {
+  const files = new Map<string, string>();
+  const scriptsRoot = path.join(skillDir, 'scripts');
+  let rootStat: fs.Stats;
+  try {
+    rootStat = fs.lstatSync(scriptsRoot);
+  } catch {
+    return files;
+  }
+  if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) return files;
+
+  const walk = (dir: string, relPrefix: string) => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.name === '__pycache__' || entry.name === '.DS_Store') continue;
+      if (entry.isSymbolicLink()) continue;
+      const full = path.join(dir, entry.name);
+      const rel = relPrefix ? `${relPrefix}/${entry.name}` : `scripts/${entry.name}`;
+      if (entry.isDirectory()) {
+        walk(full, rel);
+      } else if (entry.isFile()) {
+        try {
+          const buf = fs.readFileSync(full);
+          files.set(rel, createHash('sha256').update(buf).digest('hex'));
+        } catch {
+          files.set(rel, 'unreadable');
+        }
+      }
+    }
+  };
+  walk(scriptsRoot, '');
+  return files;
+}
+
+function diffSkillScriptsDirs(localSkillDir: string, upstreamSkillDir: string): string[] {
+  const localFiles = hashSkillScriptsDir(localSkillDir);
+  const upstreamFiles = hashSkillScriptsDir(upstreamSkillDir);
+  const allPaths = new Set([...localFiles.keys(), ...upstreamFiles.keys()]);
+  const changed: string[] = [];
+  for (const rel of [...allPaths].sort()) {
+    if (localFiles.get(rel) !== upstreamFiles.get(rel)) {
+      changed.push(rel);
+    }
+  }
+  return changed;
+}
+
+/** Compare files under `scripts/` between a forked custom skill and its pending upstream version. */
+export function detectUpstreamSkillScriptChanges(userId: string, skillId: string): string[] {
+  const info = readCognitionSkillForkInfo(userId, skillId);
+  if (!info?.upstreamPending) return [];
+  return diffSkillScriptsDirs(path.join(userSkillsDir(userId), skillId), info.treeDir);
+}
+
 function readUpstreamUpdate(userId: string, skillId: string): CognitionAssetSnapshotEntry['upstreamUpdate'] {
   const info = readCognitionSkillForkInfo(userId, skillId);
   if (!info?.upstreamPending) return undefined;
@@ -186,11 +261,16 @@ function readUpstreamUpdate(userId: string, skillId: string): CognitionAssetSnap
     upstreamBodyText = fs.readFileSync(path.join(info.treeDir, 'SKILL.md'), 'utf8').slice(0, 8_000);
   } catch { return undefined; }
   if (!upstreamBodyText) return undefined;
+  const changedScriptFiles = diffSkillScriptsDirs(path.join(userSkillsDir(userId), skillId), info.treeDir);
   return {
     contentId: info.forkedFrom.contentId,
     fromVersion: info.upstreamPending.fromVersion,
     toVersion: info.upstreamPending.toVersion,
     upstreamBodyText,
+    ...(changedScriptFiles.length > 0 ? {
+      upstreamScriptsChanged: true,
+      upstreamChangedScriptFiles: changedScriptFiles,
+    } : {}),
   };
 }
 
@@ -243,6 +323,66 @@ export interface ReadCognitionAssetSnapshotOptions {
   nliScorer?: NliScorer;
 }
 
+function resolveBotEnvelopeReviewEvidence(env: BotTaskKstarEnvelopeRecord): CognitionReviewEvidence | null {
+  if (!safeId(env.id) || env.phase !== 'closed' || env.learningPolicy === 'denied') return null;
+  let outcome = '';
+  if (env.userConfirmation?.status === 'met') outcome = 'as_expected';
+  else if (env.userConfirmation?.status === 'missed') outcome = 'worse_than_expected';
+  else if (env.review?.status === 'completed' && env.review.outcome) outcome = env.review.outcome;
+  else if (env.terminalVerdict?.verdict === 'met') outcome = 'as_expected';
+  else if (env.terminalVerdict?.verdict === 'not_met' || env.terminalVerdict?.verdict === 'partial') {
+    outcome = 'worse_than_expected';
+  }
+  if (!outcome) return null;
+
+  const lesson = typeof env.review?.lesson === 'string' ? env.review.lesson.slice(0, 2_000) : '';
+  const verdictReasons = Array.isArray(env.terminalVerdict?.reasons) && env.terminalVerdict.reasons.length
+    ? env.terminalVerdict.reasons.join('; ')
+    : '';
+  let reason = (
+    (typeof env.review?.reason === 'string' && env.review.reason)
+    || (typeof env.userConfirmation?.note === 'string' && env.userConfirmation.note)
+    || verdictReasons
+  ).slice(0, 2_000);
+  if (!lesson && !reason) {
+    if (env.userConfirmation?.status === 'met') reason = 'user_confirmed_met';
+    else if (env.userConfirmation?.status === 'missed') reason = 'user_confirmed_missed';
+    else return null;
+  }
+
+  return {
+    id: env.id,
+    outcome,
+    attribution: typeof env.review?.attribution === 'string' ? env.review.attribution : '',
+    confidence: typeof env.review?.confidence === 'number'
+      ? env.review.confidence
+      : (env.userConfirmation?.status === 'met' || env.userConfirmation?.status === 'missed' ? 1 : 0),
+    lesson,
+    reason,
+  };
+}
+
+function envelopeOntologyRefSet(env: BotTaskKstarEnvelopeRecord): Set<string> {
+  const refs = new Set<string>();
+  for (const raw of [...(env.knowledge?.l1RuleIds || []), ...(env.knowledge?.l2ReadRefs || [])]) {
+    if (typeof raw !== 'string') continue;
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    refs.add(trimmed);
+    const tail = trimmed.split('/').pop();
+    if (tail) refs.add(tail);
+  }
+  return refs;
+}
+
+function envelopeMatchesSkillId(env: BotTaskKstarEnvelopeRecord, skillId: string): boolean {
+  return (env.knowledge?.invokedSkills || []).some((inv) => {
+    const invoked = typeof inv?.skillId === 'string' ? inv.skillId.trim() : '';
+    if (!invoked) return false;
+    return invoked === skillId || invoked === `skill-${skillId}` || `skill-${invoked}` === skillId;
+  });
+}
+
 /** Read every in-use knowledge body: active ontology knowledge records and
  * cognition-owned skills. The snapshot is the only asset input of one scan. */
 export async function readCognitionAssetSnapshot(
@@ -250,64 +390,49 @@ export async function readCognitionAssetSnapshot(
   options: ReadCognitionAssetSnapshotOptions = {},
 ): Promise<CognitionAssetSnapshot> {
   if (!safeId(userId)) throw new Error('invalid cognition scan user');
+  await ensureKstarLegacyCutoverMigrated(userId).catch(() => undefined);
   const { entries: ontologyEntries, ontologyDocs } = readOntologyMdEntries(userId);
   const skillEntries = readSkillEntries(userId);
   const entries = [...ontologyEntries, ...skillEntries];
-  const [ontologyReceipts, assetReceipts, reviews] = await Promise.all([
+  const [ontologyReceipts, assetReceipts, botEnvelopes] = await Promise.all([
     listOntologyUsageReceipts(userId).catch(() => []),
     listAssetUsageReceipts(userId).catch(() => []),
-    listKstarJsonRecords(userId, 'reviews').catch(() => []),
+    listBotKstarEnvelopes(userId, { phase: 'closed', limit: 500 }).catch(() => [] as BotTaskKstarEnvelopeRecord[]),
   ]);
   const report = readTwoHomesInspectionReport(userId);
   const reviewEvidence: Record<string, CognitionReviewEvidence> = {};
-  for (const review of reviews) {
-    if (typeof review.id !== 'string' || !safeId(review.id)) continue;
-    const row = review as Record<string, unknown>;
-    const lesson = typeof row.lesson === 'string' ? row.lesson.slice(0, 2_000) : '';
-    const reason = typeof row.reason === 'string' ? row.reason.slice(0, 2_000) : '';
-    if (!lesson && !reason) continue;
-    reviewEvidence[review.id] = {
-      id: review.id,
-      outcome: String(row.outcome || ''),
-      attribution: String(row.attribution || ''),
-      confidence: typeof row.confidence === 'number' ? row.confidence : 0,
-      lesson,
-      reason,
-    };
+
+  const activeBotEnvelopes: Array<{ env: BotTaskKstarEnvelopeRecord; ontRefs: Set<string> }> = [];
+  for (const env of botEnvelopes) {
+    const ev = resolveBotEnvelopeReviewEvidence(env);
+    if (!ev) continue;
+    if (!reviewEvidence[ev.id]) reviewEvidence[ev.id] = ev;
+    activeBotEnvelopes.push({ env, ontRefs: envelopeOntologyRefSet(env) });
   }
+
+  const envelopeById = new Map<string, BotTaskKstarEnvelopeRecord>(
+    activeBotEnvelopes.map(({ env }) => [env.id, env]),
+  );
+
   for (const entry of entries) {
     if (entry.ref.kind === 'ontology') {
       entry.usageReceiptIds.push(...ontologyReceipts
         .filter((receipt) => receipt.recordId === entry.ref.id)
         .map((receipt) => receipt.id));
-      for (const review of reviews) {
-        if (typeof review.id !== 'string' || !reviewEvidence[review.id]) continue;
-        const row = review as Record<string, unknown>;
-        const audit = row.knowledgeAudit as {
-          ontologyRead?: unknown;
-          declared?: { refs?: Array<{ kind?: unknown; id?: unknown }> };
-        } | undefined;
-        const referenced = new Set<string>();
-        if (Array.isArray(audit?.ontologyRead)) {
-          for (const id of audit.ontologyRead) if (typeof id === 'string') referenced.add(id);
+      for (const { env, ontRefs } of activeBotEnvelopes) {
+        if (ontRefs.has(entry.ref.id) || (entry.anchorId && ontRefs.has(entry.anchorId))) {
+          if (!entry.reviewIds.includes(env.id)) entry.reviewIds.push(env.id);
         }
-        for (const ref of audit?.declared?.refs || []) {
-          if (ref.kind !== 'ontology' || typeof ref.id !== 'string') continue;
-          referenced.add(ref.id.split('/').pop() || ref.id);
-        }
-        if (referenced.has(entry.ref.id)) entry.reviewIds.push(review.id);
       }
     } else {
       entry.usageReceiptIds.push(...assetReceipts
         .filter((receipt) => receipt.assetId === entry.ref.id)
         .map((receipt) => receipt.id));
-      entry.reviewIds.push(...reviews
-        .filter((review) => {
-          const usage = (review as Record<string, unknown>).skillUsage;
-          return usage && typeof usage === 'object' && Object.hasOwn(usage as Record<string, unknown>, entry.ref.id)
-            && typeof review.id === 'string';
-        })
-        .map((review) => review.id));
+      for (const { env } of activeBotEnvelopes) {
+        if (envelopeMatchesSkillId(env, entry.ref.id) && !entry.reviewIds.includes(env.id)) {
+          entry.reviewIds.push(env.id);
+        }
+      }
     }
     entry.structuralIssueKeys.push(...(report?.issues || [])
       .filter((issue) => issue.status === 'open' && issue.key.includes(entry.ref.id))
@@ -343,6 +468,11 @@ export async function readCognitionAssetSnapshot(
         if (!rev) continue;
         if (rev.outcome === 'worse_than_expected' || rev.outcome === 'failed') negativeReviewCount += 1;
         else if (rev.outcome === 'better_than_expected' || rev.outcome === 'as_expected' || rev.outcome === 'met') positiveReviewCount += 1;
+        const matchedEnv = envelopeById.get(reviewId);
+        if (matchedEnv) {
+          const envMs = Date.parse(matchedEnv.closedAt || matchedEnv.updatedAt || '');
+          if (Number.isFinite(envMs) && envMs > latestCitationMs) latestCitationMs = envMs;
+        }
       }
 
       const daysSinceLastCitation = latestCitationMs > 0
@@ -433,16 +563,33 @@ export async function readCognitionConversationSnapshot(
   } catch (error) {
     return { conversations, skipped, errors: [`conversation_list_unavailable:${(error as Error).message}`] };
   }
+  const parseTs = (value: unknown): number => {
+    const ms = Date.parse(String(value || ''));
+    return Number.isFinite(ms) ? ms : 0;
+  };
+  const sinceFloorSec = sinceMs > 0 ? Math.floor(sinceMs / 1000) * 1000 : 0;
+  const isAfterSince = (rawTs: string): boolean => {
+    if (!sinceMs) return true;
+    const parsed = Date.parse(rawTs);
+    if (!Number.isFinite(parsed)) return false;
+    if (parsed > sinceMs) return true;
+    // `nowIso()` formats timestamps at 1-second granularity (no fractional seconds).
+    // When `sinceMs` falls mid-second, floor to 1-second granularity so same-second
+    // `nowIso()`-formatted timestamps are never silently dropped.
+    const hasFractionalSeconds = /\.\d+/.test(rawTs);
+    return !hasFractionalSeconds && sinceMs > sinceFloorSec && parsed >= sinceFloorSec;
+  };
   // 增量扫描（存在 lastConversationAt 水位线）按时间升序取批，配合水位线分批前推避免饿死旧对话；
   // 首次全量回填按最新倒序取最近 limit 条，作为有界冷启动窗口。
-  const ordered = [...rows].sort((a, b) => (
-    sinceMs > 0
-      ? String(a.updated_at || '').localeCompare(String(b.updated_at || ''))
-      : String(b.updated_at || '').localeCompare(String(a.updated_at || ''))
-  ));
+  const ordered = [...rows].sort((a, b) => {
+    const diff = sinceMs > 0
+      ? parseTs(a.updated_at) - parseTs(b.updated_at)
+      : parseTs(b.updated_at) - parseTs(a.updated_at);
+    return diff || String(a.conversation_id || '').localeCompare(String(b.conversation_id || ''));
+  });
   for (const conversation of ordered) {
     const updatedAt = String(conversation.updated_at || '');
-    if (sinceMs && (!Number.isFinite(Date.parse(updatedAt)) || Date.parse(updatedAt) <= sinceMs)) continue;
+    if (!isAfterSince(updatedAt)) continue;
     if (conversations.length >= limit) { skipped += 1; continue; }
     const cid = String(conversation.conversation_id || '');
     if (!safeId(cid)) continue;
@@ -455,8 +602,7 @@ export async function readCognitionConversationSnapshot(
       const candidates = raw.filter((row): row is Record<string, unknown> & { id: string } => {
         if (row.deleted_at || row.origin_auto_task_id) return false;
         const ts = typeof row.ts === 'string' ? row.ts : '';
-        return safeId(row.id) && messageText(row).trim().length > 0
-          && (!sinceMs || (Number.isFinite(Date.parse(ts)) && Date.parse(ts) > sinceMs));
+        return safeId(row.id) && messageText(row).trim().length > 0 && isAfterSince(ts);
       });
       const excluded = await learningExcludedMessageIds(userId, cid, candidates);
       const readable = candidates.filter((row) => !excluded.has(row.id));
@@ -469,9 +615,13 @@ export async function readCognitionConversationSnapshot(
     // new dialogue. Scanning input requires at least one readable new message;
     // an empty work order would only burn the semantic extraction budget.
     if (!messages.length) continue;
+    const spaceId = typeof conversation.space_id === 'string' && safeId(conversation.space_id)
+      ? conversation.space_id
+      : undefined;
     conversations.push({
       id: cid,
       title: normalized(conversation.title) || cid,
+      ...(spaceId ? { spaceId } : {}),
       updatedAt,
       messages,
       sourceMessages,

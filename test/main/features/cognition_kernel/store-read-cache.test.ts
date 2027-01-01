@@ -159,7 +159,7 @@ describe('cognition store read cache', () => {
       po: { groups: [], trash: [] }, pendingProjection: false, migratedAt: at,
     });
     const store = await import('../../../../src/main/features/cognition_kernel/store');
-    const recallStore = await import('../../../../src/main/features/recall/store');
+    const recallStore = await import('../../../../src/main/features/cognition/store');
     const cached = store.loadCognitionStoreSync(userId);
     const shared = cached.compatibility!.records['ability-assets'][asset.id];
     expect(shared?.title).toBe('合成来源');
@@ -223,7 +223,7 @@ describe('cognition store read cache', () => {
       po: { groups: [], trash: [] }, pendingProjection: false, migratedAt: at,
     });
     const store = await import('../../../../src/main/features/cognition_kernel/store');
-    const recallStore = await import('../../../../src/main/features/recall/store');
+    const recallStore = await import('../../../../src/main/features/cognition/store');
     const shared = await recallStore.readRecallJsonRecord(userId, 'ability-assets', asset.id);
     expect(() => { (shared as unknown as Record<string, unknown>).title = '被篡改'; }).toThrow();
     // updater 边界拿到的是解冻私有稿，正常修改且不落盘（沿用 stop 中断语义验证）。

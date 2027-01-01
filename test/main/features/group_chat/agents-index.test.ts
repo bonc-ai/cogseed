@@ -74,6 +74,76 @@ async function buildBlock(uid: string): Promise<string> {
 }
 
 describe('agents_index block — header + per-entry shape', () => {
+  it('never expands an empty or bounded roster into a full dispatch scan', async () => {
+    const agents = await import('../../../../src/main/features/agents');
+    const prompts = await import('../../../../src/main/features/group_chat/bus-prompts');
+    const list = vi.spyOn(agents, 'listChatDispatchableAgentsForUser');
+    const get = vi.spyOn(agents, 'getAgentForChatDispatch');
+    writeAgent(customAgentsDir(), 'visible', { name: 'Writer', description_en: 'Draft an article.' });
+    writeAgent(customAgentsDir(), 'absent', { name: 'Hidden' });
+    const empty = await prompts.buildAgentsIndexBlock(TEST_UID, []);
+    expect(empty).toContain('read_file(<ROOT>/<id>/agent.json)');
+    expect(empty.endsWith('(no agents)')).toBe(true);
+    const personal = await prompts.buildPersonalBotCollaboratorsBlock(TEST_UID, []);
+    expect(personal).toContain('No other local collaborators');
+    expect(personal).toContain('list_collaboration_candidates');
+    expect(personal).toContain('Never scan');
+    expect(get).not.toHaveBeenCalled();
+    const subset = await prompts.buildAgentsIndexBlock(TEST_UID, ['visible', 'visible', 'missing']);
+    expect(subset).toContain('@Writer (Source: custom, id: visible)');
+    expect(subset).not.toContain('Hidden');
+    const invited = await prompts.buildPersonalBotCollaboratorsBlock(TEST_UID, ['visible']);
+    expect(invited).toContain('Draft an article.');
+    expect(invited).toContain('"id":"visible"');
+    for (const block of [invited, personal]) {
+      expect(block).not.toMatch(/Hidden|read_file|\(no agents\)|agent\.json/);
+      expect(block).not.toContain(customAgentsDir());
+      expect(block).not.toContain(builtinAgentsDir());
+    }
+    expect(get.mock.calls.map(call => call[1])).toEqual(['visible', 'visible']);
+    expect(list).not.toHaveBeenCalled();
+    get.mockRestore();
+    list.mockRestore();
+  });
+
+  it('filters the stable catalog before dispatch, preserving order and one gateway per CLI', async () => {
+    const agents = await import('../../../../src/main/features/agents');
+    const prompts = await import('../../../../src/main/features/group_chat/bus-prompts');
+    const runtime = { kind: 'p3394-gateway', cli: 'codex' };
+    writeAgent(customAgentsDir(), 'gateway-old', { name: 'First', runtime });
+    writeAgent(customAgentsDir(), 'gateway-new', { name: 'Second', runtime, created_at: '2026-02-01' });
+    writeAgent(customAgentsDir(), 'helper', { name: 'Helper' });
+    writeAgent(customAgentsDir(), 'private', { name: 'Private' });
+    const expected = (await agents.listAgentDispatchSpecsForUser(TEST_UID))
+      .map(a => a.agent_id).filter(id => id !== 'private');
+    expect([...expected].sort()).toEqual(['gateway-old', 'helper']);
+    const get = vi.spyOn(agents, 'getAgentForChatDispatch');
+    const block = await prompts.buildAgentsIndexBlock(TEST_UID, [...expected].reverse().concat('gateway-new'));
+    expect(get.mock.calls.map(call => call[1])).toEqual(expected);
+    expect(block).not.toMatch(/Second|Private/);
+    expect(block.indexOf('id: ' + expected[0])).toBeGreaterThan(0);
+    expect(block.indexOf('id: ' + expected[0])).toBeLessThan(block.indexOf('id: ' + expected[1]));
+    get.mockRestore();
+  });
+
+  it('keeps Creator prompts within their tool scope and suppresses candidate ids in display fields', async () => {
+    const root = await import('../../../../src/main/features/personal_bot_collaboration');
+    const prompts = await import('../../../../src/main/features/group_chat/bus-prompts');
+    writeAgent(customAgentsDir(), 'private-key', { name: 'private-key', description_en: 'See private-key' });
+    const block = await prompts.buildPersonalBotCollaboratorsBlock(TEST_UID, ['private-key'], false);
+    expect(block + root.personalBotRootInstructions(false)).not.toMatch(/list_collaboration_candidates|marketplace/i);
+    expect(block.match(/private-key/g)).toHaveLength(1); // Only the structured tool id.
+    expect(block).toContain('"id":"private-key"');
+  });
+
+  it('grants installed assistant directory reads only to Commander in the bus', async () => {
+    const { roleReadRoots } = await import('../../../../src/main/features/group_chat/turn-role-tools');
+    for (const kind of ['agent', 'worker', 'commander'] as const) {
+      const roots = roleReadRoots(TEST_UID, { id: kind, kind, joined_at: new Date().toISOString() });
+      for (const dir of [customAgentsDir(), builtinAgentsDir()]) expect(roots.includes(dir)).toBe(kind === 'commander');
+    }
+  });
+
   it('uses the requested uid when the active user is different', async () => {
     writeAgent(customAgentsDir(), 'requested-agent', { name: 'RequestedAgent', description_en: 'Requested' });
     const otherUid = 'u-agents-active';

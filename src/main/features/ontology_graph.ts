@@ -10,7 +10,7 @@ import * as fs from 'node:fs/promises';
 import { userOntologyGraphFile } from '../paths';
 import { genId12, nowIso, safeId, writeJson } from '../storage';
 import { fileEditLock } from '../util/locks';
-import { notifyCognitionWrite } from './recall/store-events';
+import { notifyCognitionWrite } from './cognition/store-events';
 import { createLogger } from '../logger';
 
 const log = createLogger('ontology-graph');

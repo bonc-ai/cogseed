@@ -16,10 +16,10 @@ import { corruptRecordFor } from '../util/corrupt-guard';
 import { createLogger } from '../logger';
 import { cognitionStorePath, loadCognitionStoreSync, editCognitionCompatibility, editCognitionDocument, assertCognitionCommitActive, beginCognitionCommit } from './cognition_kernel/store';
 import type { CognitionCompatibilityState, CognitionObject, CognitionStoreDocument } from './cognition_kernel/object-model';
-import type { RecallAbilityAssetRecord } from './recall/candidate-service';
+import type { RecallAbilityAssetRecord } from './cognition/asset-types';
 import type { PoDocument } from './po/model';
 import { assetRecordToObjectFields, legacyAssetAliasFor, legacyAssetAliasIds, legacyAssetAliasToAssetRecord, objectToAssetRecord, skillAliasToAssetRecord } from './cognition/object-compat';
-import { refreshPendingAssetVersion } from './recall/asset-version-journal';
+import { refreshPendingAssetVersion } from './cognition/asset-version-journal';
 
 const log = createLogger('cognition-bridge');
 export const MANAGED_COLLECTIONS = ['ability-assets', 'candidates'] as const;

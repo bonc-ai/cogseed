@@ -30,19 +30,24 @@ describe('KSTAR evolution single driver', () => {
     const ipc = read('src/main/ipc/index.ts');
     expect(ipc).toContain("'kstar.nightly.run'");
     expect(ipc).toContain("startNightlyEvolution(ctx.userId, 'manual'");
-    expect(ipc).toContain('createNightlyRunOptions(ctx.userId)');
+    expect(ipc).toContain('createNightlyRunOptions(ctx.userId');
     expect(ipc).not.toContain('runManualCaptureSweep(ctx.userId)');
     expect(ipc).not.toContain("'recall.captures.sweep.run'");
-    expect(read('src/main/features/recall/capture-settings.ts'))
+    expect(read('src/main/features/cognition/capture-settings.ts'))
       .toContain('automatic ontology confirmation is retired');
   });
 
-  it('runs capture tasks inside the already-admitted nightly model lane', () => {
-    const extraction = read('src/main/features/kstar/nightly-extraction.ts');
-    const capture = read('src/main/features/recall/capture-service.ts');
-    expect(extraction).toContain('parentHoldsModelLane: true');
-    expect(capture).toContain('parentHoldsModelLane: options.parentHoldsModelLane === true');
-    expect(capture).toContain('{ preferIdle: false }');
+  it('drives single-rail BOT nightly evolution without retired capture or evolution-card loops', () => {
+    const nightly = read('src/main/features/kstar/nightly-evolution.ts');
+    expect(nightly).toContain('sweepOntologyObservations');
+    expect(nightly).toContain('sweepSkillObservations');
+    expect(nightly).toContain('runCognitionScan');
+    expect(nightly).toContain('runBotEnvelopeReview');
+    expect(fs.existsSync(path.join(ROOT, 'src/main/features/kstar/nightly-extraction.ts'))).toBe(false);
+    expect(fs.existsSync(path.join(ROOT, 'src/main/features/recall/capture-service.ts'))).toBe(false);
+    expect(fs.existsSync(path.join(ROOT, 'src/main/features/kstar/task-closure.ts'))).toBe(false);
+    expect(fs.existsSync(path.join(ROOT, 'src/main/features/kstar/evolution-card.ts'))).toBe(false);
+    expect(fs.existsSync(path.join(ROOT, 'src/main/features/kstar/requirement-closure.ts'))).toBe(false);
   });
 
   it('has no production import of deleted nightly scan or crystallization modules', () => {
@@ -57,19 +62,10 @@ describe('KSTAR evolution single driver', () => {
     expect(offenders).toEqual([]);
   });
 
-  it('creates cards at requirement closure and evaluates them through one orchestrator', () => {
-    expect(read('src/main/features/kstar/requirement-closure.ts')).toContain('notifyRequirementSettled');
-    expect(read('src/main/features/kstar/requirement-closure.ts')).toContain('scheduleKstarEvolution');
-    expect(read('src/main/features/kstar/task-closure.ts')).toContain('scheduleKstarEvolution');
-    expect(read('src/main/features/kstar/control-service.ts')).not.toContain('precipitateRequirementLevel');
-  });
-
   it('ships the ontology skill KSTAR reference with the host-driven contract', () => {
     const doc = read('resources/builtin/system/skills/personal-ontology-candidate-builder/references/kstar-evolution.md');
     expect(doc).toContain('宿主侧演进');
-    expect(doc).toContain('evolution card');
     expect(doc).toContain('pre-image');
-    expect(doc).toContain('src/main/features/kstar/evolution-card.ts');
     expect(doc).not.toContain('至少 3 条可信 KSTAR episode');
     expect(doc).not.toContain('EvolutionCampaign（回放/回归');
     expect(doc).not.toContain('auto_adopt=false（候选不自动生效）');

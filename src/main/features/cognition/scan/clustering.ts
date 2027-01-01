@@ -8,7 +8,7 @@
  * - Exponential half-life decay activity scoring (`computeDecayedActivityScore`) weighted by
  *   citations, review feedback, and user overrides.
  */
-import { cosineScore } from '../../recall/similarity';
+import { cosineScore } from '../similarity';
 import { tokenizeHybridText } from '../ontology-md/hybrid-ranker';
 
 export const CLUSTER_RELATED_THRESHOLD = 0.70;

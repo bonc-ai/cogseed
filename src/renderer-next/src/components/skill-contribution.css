@@ -1,0 +1,21 @@
+.skill-contribution-file-list { max-height: 180px; overflow: auto; margin: var(--space-2) 0; padding-left: var(--space-4); }
+.skill-contribution-file-list li { display: flex; justify-content: space-between; gap: var(--space-3); font-size: var(--font-size-2); }
+.skill-contribution-file-content { max-height: 200px; overflow: auto; margin: var(--space-2) 0; padding: var(--space-2); background: var(--bot-subtle); font-size: var(--font-size-1); white-space: pre-wrap; overflow-wrap: anywhere; }
+.skill-contribution-digest { font-size: var(--font-size-1); color: var(--bot-muted); overflow-wrap: anywhere; }
+.skill-contribution-meta { display: grid; grid-template-columns: auto 1fr; gap: var(--space-1) var(--space-3); margin: var(--space-2) 0; }
+.skill-contribution-meta dt { color: var(--bot-muted); }
+.skill-contribution-meta dd { margin: 0; overflow-wrap: anywhere; }
+.skill-contribution-check { display: flex; align-items: flex-start; gap: var(--space-2); font-size: var(--font-size-2); }
+.contacts-dialog:has([data-skill-contribution]) { width: min(760px, calc(100vw - 32px)); max-width: 760px; }
+.contacts-dialog:has([data-agent-contribution]) { width: min(760px, calc(100vw - 32px)); max-width: 760px; }
+.contacts-dialog:has([data-my-contributions]) { width: min(680px, calc(100vw - 32px)); max-width: 680px; }
+.my-contributions-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--space-2); }
+.my-contributions-list > li { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); border-bottom: 1px solid var(--bot-line); padding-bottom: var(--space-2); }
+.my-contribution-main { display: flex; flex-direction: column; gap: var(--space-1); min-width: 0; }
+.my-contribution-main small { color: var(--bot-muted); font-size: var(--font-size-1); }
+.my-contributions-tools { display: flex; flex-direction: column; gap: var(--space-2); margin-bottom: var(--space-2); }
+.my-contribution-detail { border: 1px solid var(--bot-line); border-radius: var(--radius-2); padding: var(--space-3); margin-top: var(--space-3); }
+.my-contribution-detail h4 { margin-top: 0; }
+.skill-contribution-blocking { margin: var(--space-2) 0; padding-left: var(--space-4); font-size: var(--font-size-2); }
+.skill-contribution-blocking li { overflow-wrap: anywhere; }
+.skill-contribution-blocking code { overflow-wrap: anywhere; }

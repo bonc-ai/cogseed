@@ -47,7 +47,11 @@ function freePort(): Promise<number> {
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
-async function waitFor<T>(read: () => T | null | undefined | false | Promise<T | null | undefined | false>, timeoutMs = 8_000, intervalMs = 25): Promise<T> {
+// A full Electron/Vitest gate on Windows can briefly starve the gateway child
+// while other native-process fixtures are being reaped. Keep the same polling
+// contract with a bounded Windows allowance instead of treating that scheduling
+// delay as a relay failure.
+async function waitFor<T>(read: () => T | null | undefined | false | Promise<T | null | undefined | false>, timeoutMs = process.platform === 'win32' ? 15_000 : 8_000, intervalMs = 25): Promise<T> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
     const value = await read();
@@ -397,7 +401,10 @@ it('promotes at the agent deadline when enabled, without a CLI sentinel', async 
 
   // The child was NOT killed at the deadline: it finishes later and the gateway
   // pushes phase 2 with that result.
-  const finished = await waitFor(() => stub.backgroundFrames().find((frame) => frame.phase === 'finished'), 8_000);
+  const finished = await waitFor(
+    () => stub.backgroundFrames().find((frame) => frame.phase === 'finished'),
+    process.platform === 'win32' ? 20_000 : 8_000,
+  );
   expect(finished.job_id).toBe(accepted.job_id);
   expect(finished.outcome).toBe('completed');
   expect(String(finished.summary) + '\n--- gateway ---\n' + gateway.output()).toContain('LATE_RESULT');
@@ -405,8 +412,8 @@ it('promotes at the agent deadline when enabled, without a CLI sentinel', async 
   await waitFor(() => {
     const rows = readJobFile(gateway.home);
     return rows.length === 1 && rows[0].state === 'delivered' ? rows : null;
-  });
-}, 25_000);
+  }, process.platform === 'win32' ? 30_000 : 15_000);
+}, 60_000);
 
 
 it('promotes through the sscli shim too, carrying the CLI text into phase 2', async () => {

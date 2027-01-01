@@ -11,9 +11,9 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import type { CogSeedTaskRecord } from '../../../../src/main/features/cogseed_backend/types';
 
 const USER = 'cogseed-scan-reuse-user';
 let tmpDir: string;
@@ -66,6 +66,56 @@ async function countingService(listTasks: typeof import('../../../../src/main/fe
 }
 
 describe('task-directory scans per Run Center read', () => {
+  it.each(['board', 'diagnostics', 'registry', 'recovery'] as const)(
+    'keeps a concurrent purge scoped to the removed task during a %s scan', async view => {
+      const { tasks, seeded: [removed, kept] } = await seedTasks(2);
+      const { transitionCogSeedTask, archiveCogSeedTask } = await import('../../../../src/main/features/cogseed_backend/lifecycle');
+      const { cogseedTaskFile } = await import('../../../../src/main/features/cogseed_backend/paths');
+      const { createCogSeedIpcService } = await import('../../../../src/main/features/cogseed_backend/ipc-service');
+      const { buildCogSeedAgentRegistryProjection } = await import('../../../../src/main/features/cogseed_backend/agent-registry-projection');
+      const { default: fsp } = await import('node:fs/promises');
+      await transitionCogSeedTask(USER, removed, 'completed');
+      await archiveCogSeedTask(USER, removed);
+      const service = createCogSeedIpcService();
+      const file = cogseedTaskFile(USER, removed);
+      const read = fsp.readFile;
+      let purged = false;
+      // Finish the real purge between readdir and the first open of that entry.
+      const spy = vi.spyOn(fsp, 'readFile').mockImplementation((async (...args: Parameters<typeof fsp.readFile>) => {
+        if (!purged && args[0] === file) {
+          purged = true;
+          const result = await tasks.purgeCogSeedArchivedTasks(USER, [removed]);
+          expect(result.purgedTaskIds).toEqual([removed]);
+        }
+        return read(...args);
+      }) as typeof fsp.readFile);
+      syncBuiltinESMExports();
+      try {
+        if (view === 'recovery') {
+          await expect(tasks.listCogSeedTasks(USER)).rejects.toThrow('disappeared during recovery');
+        } else if (view === 'board') {
+          const board = await service.board(USER);
+          expect(board.tasks.map(task => task.taskId)).toEqual([kept]);
+        } else if (view === 'diagnostics') {
+          const diagnostics = await service.diagnostics(USER);
+          expect(diagnostics.statusCounts).toEqual({ running: 1 });
+        } else {
+          const projection = await buildCogSeedAgentRegistryProjection(USER, {
+            listAgentSummaries: async () => [], detectAll: async () => [], listChannels: async () => [],
+            listPeers: () => [], listGateways: () => [], listRemoteNodes: () => ({ nodes: [] }),
+          });
+          expect(projection.agents).toEqual([]);
+        }
+        expect(purged).toBe(true);
+      } finally {
+        spy.mockRestore();
+        syncBuiltinESMExports();
+      }
+      fs.writeFileSync(cogseedTaskFile(USER, kept), '{bad json');
+      await expect(service.board(USER)).rejects.toThrow('malformed CogSeed task');
+    },
+  );
+
   it('reads the task directory once per session projection', async () => {
     const { tasks, seeded } = await seedTasks(4);
     const { service, scans } = await countingService(tasks.listCogSeedTasks);
@@ -125,18 +175,27 @@ describe('task-directory scans per Run Center read', () => {
     expect(viaSession).toEqual(standalone);
   });
 
-  it('honours the caller-supplied set rather than silently re-reading', async () => {
+  it('reuses the visible set within one projection but never trusts stale rows on a new request', async () => {
     const { tasks, seeded } = await seedTasks(3);
     const ipc = await import('../../../../src/main/features/cogseed_backend/ipc-service');
+    const first = await tasks.listCogSeedTasks(USER);
+    const taskId = seeded[0];
+    // Simulate a visibility change between the session read and a later
+    // standalone request. Only the private reader may reuse the first scan.
+    const listTasks = vi.fn<typeof tasks.listCogSeedTasks>()
+      .mockResolvedValueOnce(first)
+      .mockResolvedValue(first.filter(task => task.taskId !== taskId));
     const service = ipc.createCogSeedIpcService({
-      listTasks: async () => { throw new Error('collaborationSnapshot must not scan when handed a task set'); },
+      listTasks,
       isConversationAvailable: async () => true,
       countConversationAgents: async () => 1,
     });
-    const preloaded = await Promise.all(seeded.map((id) => tasks.readCogSeedTask(USER, id))) as CogSeedTaskRecord[];
 
-    const snapshot = await service.collaborationSnapshot(USER, { taskId: seeded[0] }, preloaded);
-
-    expect(snapshot.task?.taskId).toBe(seeded[0]);
+    const snapshot = await service.sessionProjection(USER, { taskId });
+    expect(snapshot.collaboration?.task?.taskId).toBe(taskId);
+    expect(listTasks).toHaveBeenCalledTimes(1);
+    await expect(service.collaborationSnapshot(USER, { taskId, visibleTasks: first }))
+      .rejects.toThrow('collaboration task not found');
+    expect(listTasks).toHaveBeenCalledTimes(2);
   });
 });

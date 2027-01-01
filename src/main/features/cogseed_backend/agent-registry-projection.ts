@@ -205,7 +205,7 @@ export async function buildCogSeedAgentRegistryProjection(
   const [definitions, cliEntries, tasks, channels, peers, gateways, remoteNodes] = await Promise.all([
     readAgentSummaries(),
     readCliEntries(),
-    readTasks(userId),
+    readTasks(userId, 'dashboard'),
     Promise.resolve().then(() => readChannels(userId)).catch(() => []),
     readPeers(),
     readGateways(),

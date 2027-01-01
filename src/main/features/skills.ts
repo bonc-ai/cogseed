@@ -897,6 +897,12 @@ export function invalidateSkillCachesForEdit(): void {
   invalidateCoreAgentSkills().catch(() => { /* runner may not be loaded yet */ });
 }
 
+export function invalidateSkillCachesForEditForUser(userId: string): void {
+  if (safeId(userId)) _invalidateSkillListCacheForUser(userId);
+  else _invalidateSkillListCache();
+  invalidateCoreAgentSkills().catch(() => { /* runner may not be loaded yet */ });
+}
+
 /** Drop only the renderer-facing list cache. Marketplace reconcile writes local marketplace
  *  installs, not cloud/custom skill files, so it should not mark the sync domain dirty. */
 export function clearSkillListCache(): void {
@@ -1082,7 +1088,7 @@ async function _allSkillListingsCached(userId = getActiveUserId()): Promise<Skil
           // 它和目录版本比的。此处**不再自行解释** `_install.json.version`：落盘未完成或标记
           // 损坏时该入口返回 null（判不出），而直接读文件会把一个未落地的版本当成已装版本。
           // 其余字段（发布时间、默认安装、停用状态）仍来自同一个标记文件，语义不同、各取各的。
-          const actualVersion = installedVersionOf(getActiveUserId(), name);
+          const actualVersion = installedVersionOf(userId, name);
           version = actualVersion ? normalizeInstallVersion(actualVersion) : undefined;
           try {
             const metaFile = path.join(baseDir, name, '_install.json');
@@ -1899,17 +1905,19 @@ export function findCustomSkillIdsByDisplayName(displayName: string): string[] {
  * dedupe, because the rename it may imply is a user-facing decision.
  */
 export async function adoptCustomSkillFromStagedTree(opts: {
+  userId?: string;
   stagingDir: string;
   desiredId: string;
-  forkedFrom?: { content_id: string; version: string };
+  forkedFrom?: { content_id: string; version: string; source?: 'marketplace' | 'system' };
 }): Promise<CustomSkill | null> {
   const { stagingDir, desiredId, forkedFrom } = opts;
+  const uid = opts.userId || getActiveUserId();
   const err = validateSkillName(desiredId);
   if (err) throw new Error(err);
   if (!hasSkillMd(stagingDir)) throw new Error(t('skills.errors.create_missing_skill_md'));
-  assertCustomSkillIdAvailable(desiredId);
+  assertCustomSkillIdAvailableForUser(uid, desiredId);
 
-  const d = customSkillDir(desiredId);
+  const d = customSkillDirForUser(uid, desiredId);
   fs.mkdirSync(path.dirname(d), { recursive: true });
   fs.renameSync(stagingDir, d);
   if (forkedFrom) markSkillForkedFromSync(d, forkedFrom);
@@ -1917,9 +1925,9 @@ export async function adoptCustomSkillFromStagedTree(opts: {
   // tombstone for this id cannot make the next sync pass re-delete the adopted tree.
   try { fs.utimesSync(skillMdFile(d), new Date(), new Date()); } catch { /* best effort */ }
   log.info(`adopted custom skill id=${desiredId}${forkedFrom ? ` forked_from=${forkedFrom.content_id}@${forkedFrom.version}` : ''}`);
-  _invalidateSkillListCache();
+  _invalidateSkillListCacheForUser(uid);
   invalidateCoreAgentSkills().catch(() => { /* runner may not be loaded yet */ });
-  return getCustomSkill(desiredId);
+  return getCustomSkillForUser(uid, desiredId);
 }
 
 export async function createCustomSkillForUser(
@@ -3259,7 +3267,7 @@ async function writeBoundRecallSkillFile(
   sidecarPatch: SkillCogSeedMeta,
   beforeMutation?: (phase:'before_swap'|'after_swap')=>Promise<void>,
 ): Promise<WriteSkillFileResult | undefined> {
-  const bindings = await import('./recall/skill-binding-service');
+  const bindings = await import('./cognition/skill-binding-service');
   const binding = (await bindings.listSkillBindings(userId)).find((item) => item.skillId === skillId);
   if (!binding) return undefined;
   const skill = await getCustomSkillForUser(userId, skillId);
@@ -3489,7 +3497,7 @@ export async function writeSkillFilesForEditCheckedForUser(
   skillId: string,
   files: Array<{ path: string; content: string }>,
 ): Promise<WriteSkillFileResult[] | undefined> {
-  const bindings = await import('./recall/skill-binding-service');
+  const bindings = await import('./cognition/skill-binding-service');
   const binding = (await bindings.listSkillBindings(userId)).find((item) => item.skillId === skillId);
   if (!binding) return undefined;
   const skill = await getCustomSkillForUser(userId, skillId);
@@ -4851,9 +4859,6 @@ export async function* streamSendToSkillChat(
         // those are the ones we should auto-rename to match the new
         // frontmatter `name` field.
         const skillsTouchingMd = new Set<string>();
-        let currentSkillId = skillId;
-        let updatedMetadata = false;
-        let usedImportDraftAsSkill = false;
         for (const fb of fileBlocks) {
           if (await writeSkillFileForEditForUser(userId, skillId, fb.path, fb.content)) {
             written.push(fb.path);
@@ -4867,141 +4872,10 @@ export async function* streamSendToSkillChat(
           }
         }
         const createdSkills: Array<{ skill_id: string; name: string; kind?: 'created' | 'updated' }> = [];
-        let processedExternalContainers = false;
-        if (externalContainers.length) {
-          const allowExternalImportDraft = skill.source === 'custom'
-            && _isImportDraftForExternalSkillContainersSyncForUser(userId, skillId);
-          const allowExternalMetadataTargets = skill.source === 'custom' && directImportMetadataOnly;
-          if (allowExternalImportDraft) {
-            for (const container of externalContainers) {
-              const useCurrentDraft = !usedImportDraftAsSkill
-                && container.files.some((f) => f.path.toUpperCase() === 'SKILL.MD');
-              const targetBefore = currentSkillId;
-              const res = useCurrentDraft
-                ? await _applySkillContainerEdit(userId, currentSkillId, container.files, container.metadata)
-                : await applySkillContainerFromCommander(userId, container);
-              if (res.ok && res.skillId) {
-                if (useCurrentDraft) {
-                  usedImportDraftAsSkill = true;
-                  currentSkillId = res.skillId;
-                  clearSkillImportDraftMarkerSyncForUser(userId, currentSkillId);
-                  if (res.skillId !== targetBefore) {
-                    const evt = {
-                      type: 'event',
-                      event: { stream: 'skill_renamed', data: { oldId: targetBefore, newId: res.skillId } },
-                    };
-                    processItems.push({ type: 'event', event: evt.event });
-                    yield evt;
-                  }
-                }
-                createdSkills.push({
-                  skill_id: res.skillId,
-                  name: res.name || res.skillId,
-                  kind: res.kind,
-                });
-                processedExternalContainers = true;
-                if (res.kind === 'updated') clearSkillImportDraftMarkerSyncForUser(userId, res.skillId);
-                synthesizedProgress.push(t(
-                  res.kind === 'updated' ? 'process.skill.import_updated' : 'process.skill.import_created',
-                  { name: res.name || res.skillId },
-                ));
-              } else {
-                log.warn(`rejected inline import skill container skill=${skillId}: ${res.error || 'unknown'}`);
-                synthesizedProgress.push(t('process.skill.metadata_rejected'));
-              }
-            }
-          } else if (allowExternalMetadataTargets) {
-            for (const container of externalContainers) {
-              for (const fb of container.files) {
-                synthesizedProgress.push(t('process.skill.file_rejected', { path: fb.path }));
-              }
-              const metadataOnly = _importSidecarOnlyMetadata(container.metadata);
-              if (!container.skillId || !importMetaTargets.has(container.skillId) || !_hasSkillMetadataUpdate(metadataOnly)) {
-                log.warn(`rejected inline import metadata container skill=${skillId}`);
-                synthesizedProgress.push(t('process.skill.metadata_rejected'));
-                continue;
-              }
-              const res = await _applySkillContainerEdit(
-                userId,
-                container.skillId,
-                [],
-                metadataOnly,
-                { replaceSidecar: true },
-              );
-              if (res.ok && res.skillId) {
-                createdSkills.push({
-                  skill_id: res.skillId,
-                  name: res.name || res.skillId,
-                  kind: res.kind,
-                });
-                processedExternalContainers = true;
-                clearSkillImportDraftMarkerSyncForUser(userId, res.skillId);
-                synthesizedProgress.push(t('process.skill.import_updated', { name: res.name || res.skillId }));
-              } else {
-                log.warn(`rejected inline import metadata update skill=${container.skillId}: ${res.error || 'unknown'}`);
-                synthesizedProgress.push(t('process.skill.metadata_rejected'));
-              }
-            }
-          } else {
-            log.warn(`rejected ${externalContainers.length} cross-skill container(s) in non-import skill chat skill=${skillId}`);
-            synthesizedProgress.push(t('process.skill.metadata_rejected'));
-          }
-        }
-        if (written.length) log.info(`skill=${skillId} wrote ${written.length} file(s): ${JSON.stringify(written)}`);
-        // Auto-rename any skill whose SKILL.md `name:` differs from its
-        // current dir-id. Yields `skill_renamed` events so the renderer
-        // can switch the active edit chat to the new id transparently.
-        // Built-in renames are skipped — git-tracked dir, dual-write would
-        // also need to rename src and data trees plus migrate user chat dirs.
-        if (skill.source === 'custom') {
-          for (const sid of skillsTouchingMd) {
-            const newId = await _renameSkillByFrontmatterIfNeededForUser(userId, sid);
-            if (newId && newId !== sid) {
-              if (sid === currentSkillId) currentSkillId = newId;
-              const evt = {
-                type: 'event',
-                event: { stream: 'skill_renamed', data: { oldId: sid, newId } },
-              };
-              processItems.push({ type: 'event', event: evt.event });
-              yield evt;
-            }
-          }
-        }
-        if (_hasSkillMetadataUpdate(metadataUpdate)) {
-          const metaRes = await applySkillMetadataForEditForUser(
-            userId,
-            currentSkillId,
-            metadataUpdate,
-            { replaceSidecar: directImportMetadataOnly },
-          );
-          if (metaRes.ok) {
-            updatedMetadata = true;
-            if (metaRes.written && !written.includes('SKILL.md')) {
-              written.push('SKILL.md');
-              synthesizedProgress.push(t('process.skill.metadata_updated'));
-            }
-            if (metaRes.skillId !== currentSkillId) {
-              const evt = {
-                type: 'event',
-                event: { stream: 'skill_renamed', data: { oldId: currentSkillId, newId: metaRes.skillId } },
-              };
-              processItems.push({ type: 'event', event: evt.event });
-              yield evt;
-              currentSkillId = metaRes.skillId;
-            }
-          } else {
-            log.warn(`rejected metadata update skill=${currentSkillId}`);
-            synthesizedProgress.push(t('process.skill.metadata_rejected'));
-          }
-        }
-        if (skill.source === 'custom' && (
-          written.length > 0
-          || updatedMetadata
-          || usedImportDraftAsSkill
-          || processedExternalContainers
-        )) {
-          clearSkillImportDraftMarkerSyncForUser(userId, currentSkillId);
-        }
+        const updatedMetadata = yield* applyImportedSkill(userId, {
+          externalContainers, skill, skillId, directImportMetadataOnly, processItems, createdSkills,
+          synthesizedProgress, importMetaTargets, written, skillsTouchingMd, metadataUpdate
+        });
         finalText = _skillEditMutationFinalText({
           extracted,
           wroteFiles: written.length > 0,
@@ -5085,4 +4959,161 @@ export async function* streamSendToSkillChat(
       }
     }
   }
+}
+
+async function* applyImportedSkill(userId: string, {
+  externalContainers, skill, skillId, directImportMetadataOnly, processItems, createdSkills,
+  synthesizedProgress, importMetaTargets, written, skillsTouchingMd, metadataUpdate
+}: {
+  externalContainers: SkillContainerExtracted[];
+  skill: SkillForEdit;
+  skillId: string;
+  directImportMetadataOnly: boolean;
+  processItems: any[];
+  createdSkills: { skill_id: string; name: string; kind?: "created" | "updated"; }[];
+  synthesizedProgress: string[];
+  importMetaTargets: Set<string>;
+  written: string[];
+  skillsTouchingMd: Set<string>;
+  metadataUpdate: SkillMetadataUpdate;
+}) {
+  let currentSkillId = skillId;
+  let updatedMetadata = false;
+  let usedImportDraftAsSkill = false;
+  let processedExternalContainers = false;
+  if (externalContainers.length) {
+    const allowExternalImportDraft = skill.source === 'custom'
+      && _isImportDraftForExternalSkillContainersSyncForUser(userId, skillId);
+    const allowExternalMetadataTargets = skill.source === 'custom' && directImportMetadataOnly;
+    if (allowExternalImportDraft) {
+      for (const container of externalContainers) {
+        const useCurrentDraft = !usedImportDraftAsSkill
+          && container.files.some((f) => f.path.toUpperCase() === 'SKILL.MD');
+        const targetBefore = currentSkillId;
+        const res = useCurrentDraft
+          ? await _applySkillContainerEdit(userId, currentSkillId, container.files, container.metadata)
+          : await applySkillContainerFromCommander(userId, container);
+        if (res.ok && res.skillId) {
+          if (useCurrentDraft) {
+            usedImportDraftAsSkill = true;
+            currentSkillId = res.skillId;
+            clearSkillImportDraftMarkerSyncForUser(userId, currentSkillId);
+            if (res.skillId !== targetBefore) {
+              const evt = {
+                type: 'event',
+                event: { stream: 'skill_renamed', data: { oldId: targetBefore, newId: res.skillId } },
+              };
+              processItems.push({ type: 'event', event: evt.event });
+              yield evt;
+            }
+          }
+          createdSkills.push({
+            skill_id: res.skillId,
+            name: res.name || res.skillId,
+            kind: res.kind,
+          });
+          processedExternalContainers = true;
+          if (res.kind === 'updated') clearSkillImportDraftMarkerSyncForUser(userId, res.skillId);
+          synthesizedProgress.push(t(
+            res.kind === 'updated' ? 'process.skill.import_updated' : 'process.skill.import_created',
+            { name: res.name || res.skillId },
+          ));
+        } else {
+          log.warn(`rejected inline import skill container skill=${skillId}: ${res.error || 'unknown'}`);
+          synthesizedProgress.push(t('process.skill.metadata_rejected'));
+        }
+      }
+    } else if (allowExternalMetadataTargets) {
+      for (const container of externalContainers) {
+        for (const fb of container.files) {
+          synthesizedProgress.push(t('process.skill.file_rejected', { path: fb.path }));
+        }
+        const metadataOnly = _importSidecarOnlyMetadata(container.metadata);
+        if (!container.skillId || !importMetaTargets.has(container.skillId) || !_hasSkillMetadataUpdate(metadataOnly)) {
+          log.warn(`rejected inline import metadata container skill=${skillId}`);
+          synthesizedProgress.push(t('process.skill.metadata_rejected'));
+          continue;
+        }
+        const res = await _applySkillContainerEdit(
+          userId,
+          container.skillId,
+          [],
+          metadataOnly,
+          { replaceSidecar: true },
+        );
+        if (res.ok && res.skillId) {
+          createdSkills.push({
+            skill_id: res.skillId,
+            name: res.name || res.skillId,
+            kind: res.kind,
+          });
+          processedExternalContainers = true;
+          clearSkillImportDraftMarkerSyncForUser(userId, res.skillId);
+          synthesizedProgress.push(t('process.skill.import_updated', { name: res.name || res.skillId }));
+        } else {
+          log.warn(`rejected inline import metadata update skill=${container.skillId}: ${res.error || 'unknown'}`);
+          synthesizedProgress.push(t('process.skill.metadata_rejected'));
+        }
+      }
+    } else {
+      log.warn(`rejected ${externalContainers.length} cross-skill container(s) in non-import skill chat skill=${skillId}`);
+      synthesizedProgress.push(t('process.skill.metadata_rejected'));
+    }
+  }
+  if (written.length) log.info(`skill=${skillId} wrote ${written.length} file(s): ${JSON.stringify(written)}`);
+  // Auto-rename any skill whose SKILL.md `name:` differs from its
+  // current dir-id. Yields `skill_renamed` events so the renderer
+  // can switch the active edit chat to the new id transparently.
+  // Built-in renames are skipped — git-tracked dir, dual-write would
+  // also need to rename src and data trees plus migrate user chat dirs.
+  if (skill.source === 'custom') {
+    for (const sid of skillsTouchingMd) {
+      const newId = await _renameSkillByFrontmatterIfNeededForUser(userId, sid);
+      if (newId && newId !== sid) {
+        if (sid === currentSkillId) currentSkillId = newId;
+        const evt = {
+          type: 'event',
+          event: { stream: 'skill_renamed', data: { oldId: sid, newId } },
+        };
+        processItems.push({ type: 'event', event: evt.event });
+        yield evt;
+      }
+    }
+  }
+  if (_hasSkillMetadataUpdate(metadataUpdate)) {
+    const metaRes = await applySkillMetadataForEditForUser(
+      userId,
+      currentSkillId,
+      metadataUpdate,
+      { replaceSidecar: directImportMetadataOnly },
+    );
+    if (metaRes.ok) {
+      updatedMetadata = true;
+      if (metaRes.written && !written.includes('SKILL.md')) {
+        written.push('SKILL.md');
+        synthesizedProgress.push(t('process.skill.metadata_updated'));
+      }
+      if (metaRes.skillId !== currentSkillId) {
+        const evt = {
+          type: 'event',
+          event: { stream: 'skill_renamed', data: { oldId: currentSkillId, newId: metaRes.skillId } },
+        };
+        processItems.push({ type: 'event', event: evt.event });
+        yield evt;
+        currentSkillId = metaRes.skillId;
+      }
+    } else {
+      log.warn(`rejected metadata update skill=${currentSkillId}`);
+      synthesizedProgress.push(t('process.skill.metadata_rejected'));
+    }
+  }
+  if (skill.source === 'custom' && (
+    written.length > 0
+    || updatedMetadata
+    || usedImportDraftAsSkill
+    || processedExternalContainers
+  )) {
+    clearSkillImportDraftMarkerSyncForUser(userId, currentSkillId);
+  }
+  return updatedMetadata;
 }

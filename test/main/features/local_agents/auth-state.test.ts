@@ -75,7 +75,7 @@ describe('local_agents/auth-state › claude', () => {
   });
 });
 
-describe('local_agents/auth-state › other CLIs stay file-existence based', () => {
+describe('local_agents/auth-state › other CLI profiles', () => {
   let tmp: string;
 
   beforeEach(() => {
@@ -86,11 +86,28 @@ describe('local_agents/auth-state › other CLIs stay file-existence based', () 
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   });
 
-  it('codex: ~/.codex/auth.json presence only', () => {
+  it('codex: supports a legacy top-level session marker', () => {
     expect(detectCliAuth('codex', tmp)).toEqual({ loggedIn: false, mode: 'unknown' });
     fs.mkdirSync(path.join(tmp, '.codex'), { recursive: true });
     fs.writeFileSync(path.join(tmp, '.codex', 'auth.json'), JSON.stringify({ access_token: 't' }));
     expect(detectCliAuth('codex', tmp)).toEqual({ loggedIn: true, mode: 'oauth' });
+  });
+
+  it.each([
+    [{ auth_mode: 'apikey', OPENAI_API_KEY: 'fixture' }, 'api'],
+    [{ OPENAI_API_KEY: 'fixture' }, 'api'],
+    [{ auth_mode: 'chatgpt', tokens: { access_token: 'fixture' }, OPENAI_API_KEY: null }, 'oauth'],
+    [{ tokens: { access_token: 'fixture' } }, 'oauth'],
+    [{ auth_mode: 'apikey', tokens: { access_token: 'stale' } }, 'unknown'],
+    [{ auth_mode: 'chatgpt', OPENAI_API_KEY: 'stale' }, 'unknown'],
+    [{ OPENAI_API_KEY: 'fixture', access_token: 'fixture' }, 'unknown'],
+    [{ OPENAI_API_KEY: '  ' }, 'unknown'],
+    [{ tokens: {} }, 'unknown'],
+    [null, 'unknown'],
+  ] as const)('codex: exposes only login state and mode for profile %#', (profile, mode) => {
+    fs.mkdirSync(path.join(tmp, '.codex'));
+    fs.writeFileSync(path.join(tmp, '.codex', 'auth.json'), profile ? JSON.stringify(profile) : '{broken');
+    expect(detectCliAuth('codex', tmp)).toEqual({ loggedIn: mode !== 'unknown', mode });
   });
 
   it('workbuddy: sessions.json must carry a userId entry', () => {

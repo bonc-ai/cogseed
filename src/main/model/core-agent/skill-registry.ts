@@ -1662,6 +1662,24 @@ async function freshMetadataLoader(dirs: string[], proof: ReadInputProof): Promi
   const core=await import('#core-agent');
   return new core.SkillLoader({dirs});
 }
+/** Resolve only installed, enabled package IDs. Never substitute a same-named
+ * global skill, private skill, or a blocked trusted skill for a package. */
+export async function agentPackageSkillIds(uid: string, agentId: string, refs: string[]): Promise<string[]> {
+  if (!refs.length || !agentId) return [];
+  const dirs = _computeOpenTierDirs(uid);
+  if (!dirs.external.length) return [];
+  const loader = await getOpenLoader(dirs);
+  if (!loader) return [];
+  const roots = new Set(dirs.external.map(root => path.resolve(root)));
+  const trusted = new Set((await getLoaderForUser(uid)).list().map(s => s.id));
+  const candidates = loader.list().filter(s => refs.includes(s.id) && !trusted.has(s.id)
+    && roots.has(path.resolve(s.source)) && (!s.ownerAgent || s.ownerAgent === agentId));
+  return candidates.filter(s => {
+    const meta = packageMetaForSkillDir(uid, s.dir);
+    return meta.package_name && meta.package_enabled !== false;
+  }).map(s => s.id);
+}
+
 export async function listSkillSpecsForAgentMetadata(
   uid: string,
   opts: { forAgentId?: string; proof?: ReadInputProof } = {},

@@ -222,6 +222,14 @@ Later       Other supported agents continue testing and wrap-up
 
 When continuing a task, CogSeed includes confirmed cognitive assets according to task needs and scope, reducing the work of explaining project rules again to a new agent.
 
+### Review and clean up tasks in Run Center
+
+Open a task from its workspace to see its details in Run Center. Switching tasks clears the previous approval target, evidence, artifacts and unsent instructions. In a narrow window, open Statistics to see the trend chart.
+
+Run Center reconnects after a dashboard stream closes. The 10-second stop timer starts when you click Stop. If the request or confirmation stalls, CogSeed refreshes the status and lets you retry manually.
+
+Archiving keeps a task in the archive. Permanent deletion removes the selected Run Center records and their event history. Shared conversations and saved Recall execution records remain. The host checks each task again before removal and protects tasks that still own a browser session. If a batch result is uncertain, refresh the list before selecting any remaining tasks. CogSeed does not automatically resubmit that batch.
+
 ### Multi-agent collaboration when tasks need it
 
 For complex tasks, the Commander coordinates the smallest necessary set of agents:
@@ -273,6 +281,8 @@ npm ci
 ```
 
 On Windows, run `run.cmd` in Command Prompt after `npm ci`. The launcher builds the React frontend before opening Electron. The first install downloads Electron and model assets. To check the frontend build separately, run `node scripts/build-bot-renderer.cjs` from the repository root. See the [Development Guide](./docs/DEVELOPMENT.md) for platform prerequisites and packaging.
+
+Knowledge-base embedding uses the installed local ONNX model. The speech model installer checks the archive and the required files before replacing cached files. GitHub source installs without Git reject archives with links or multiple top-level entries. The download limit is 500 MiB. Expanded files are limited to 128 MiB each and 1 GiB in total, checked before extraction and again before replacing the installation.
 
 The [React renderer guide](./src/renderer-next/README.md) describes the build, module ownership and desktop verification.
 

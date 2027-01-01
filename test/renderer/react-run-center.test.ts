@@ -7,7 +7,7 @@ import { expect, it } from 'vitest';
 const requireCjs = createRequire(import.meta.url);
 const rendererEntry = resolve(__dirname, '../../src/renderer-next/dist/index.html');
 
-it.runIf(process.env.COGSEED_VERIFY_REACT_DESKTOP === '1')(
+it.runIf(process.env.COGSEED_VERIFY_REACT_DESKTOP === '1' || process.env.COGSEED_VERIFY_REACT_RUN_CENTER === '1')(
   'shows translated real runs with usable narrow details, recent history and a full queue',
   () => {
     expect(existsSync(rendererEntry), 'Build the React renderer before opening Electron').toBe(true);

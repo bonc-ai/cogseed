@@ -16,12 +16,13 @@ import { spaceFilesDir, userCloudRoot } from '../paths';
 import { createLogger } from '../logger';
 import { t } from '../i18n';
 import { invalidateFileCache } from './file_indexer';
-import { spaceExists } from './spaces';
+import { getSpace, spaceExists } from './spaces';
 import * as spaceLibraryIndexer from './project_library_indexer';
 import { officePreviewKindForExt } from '../util/office-preview';
 import { buildOfficePreview } from './office/office_preview';
 import {
   assertLocalImportTarget,
+  copyLocalEntryAtomic,
   copyLocalFileAtomic,
   copyVersionedLocalFile,
   inspectLocalImportSource,
@@ -653,21 +654,21 @@ export async function deleteSpaceEntry(
     if (options) {
       await assertLocalImportTarget(root, abs);
       options.assertCurrent();
-      const emptyDirectory = st.isDirectory() && fs.readdirSync(abs).length === 0;
-      if (!emptyDirectory) {
-        const rel = path.relative(userCloudRoot(userId), abs).split(path.sep).join('/');
-        const { createAppRecycleBatch, isSafeCloudRelPath } = await import('./recycle_bin');
-        const archivePath = `cloud/${rel}`;
-        if (!isSafeCloudRelPath(archivePath)) return { ok: false, error: 'invalid path' };
-        options.assertCurrent();
-        const batch = await createAppRecycleBatch(userId, [archivePath], { kind: 'space_file', strict: true })
-          .catch(error => {
-            log.warn('space file recycle archive failed', { error: logErrorSummary(error) });
-            return null;
-          });
-        if (!batch) return { ok: false, error: 'space_file_recycle_failed' };
-        recycled = true;
-      }
+      const rel = path.relative(userCloudRoot(userId), abs).split(path.sep).join('/');
+      const { createAppRecycleBatch, isSafeCloudRelPath } = await import('./recycle_bin');
+      const archivePath = `cloud/${rel}`;
+      if (!isSafeCloudRelPath(archivePath)) return { ok: false, error: 'invalid path' };
+      options.assertCurrent();
+      const space = await getSpace(userId, sid);
+      const batch = await createAppRecycleBatch(userId, [archivePath], {
+        kind: 'space_file', strict: true, targetPath: archivePath,
+        targetSpaceId: sid, label: space?.name,
+      }).catch(error => {
+        log.warn('space file recycle archive failed', { error: logErrorSummary(error) });
+        return null;
+      });
+      if (!batch) return { ok: false, error: 'space_file_recycle_failed' };
+      recycled = true;
       const current = fs.lstatSync(abs);
       if (current.dev !== st.dev || current.ino !== st.ino || current.mtimeMs !== st.mtimeMs || current.size !== st.size) {
         return { ok: false, error: 'entry_changed' };
@@ -785,7 +786,8 @@ function validateSpaceCopySource(sourceAbs: string): Result<{ fileCount: number;
 }
 
 /** Copy a trusted internal entry into a project Library and refresh the
- * project tree/index state. Existing targets are never overwritten. */
+ * project tree/index state. Explicit uid and lock-scoped staged publication
+ * prevent an active-account switch or racing transfer from replacing a target. */
 export async function copySpaceEntryFromPath(
   userId: string,
   spaceId: string,
@@ -808,7 +810,6 @@ export async function copySpaceEntryFromPath(
   try { safeTarget = sourceStat.isDirectory() ? safeDirPath(targetName) : safeFileName(targetName); }
   catch (err) { return { ok: false, error: (err as Error).message }; }
   const targetAbs = resolveUnder(root, safeTarget);
-  if (fs.existsSync(targetAbs)) return { ok: false, error: 'target_exists' };
   try {
     if (!fs.statSync(path.dirname(targetAbs)).isDirectory()) return { ok: false, error: 'not_found' };
   } catch { return { ok: false, error: 'not_found' }; }
@@ -816,24 +817,22 @@ export async function copySpaceEntryFromPath(
   if (checked.ok === false) return { ok: false, error: checked.error };
 
   try {
-    fs.cpSync(sourceAbs, targetAbs, {
+    const published = await copyLocalEntryAtomic(sourceAbs, targetAbs, {
+      root,
+      lockKey: `space:${userId}:${sid}`,
       recursive: sourceStat.isDirectory(),
-      errorOnExist: true,
-      force: false,
-      dereference: false,
     });
+    if (!published.published) return { ok: false, error: 'target_exists' };
+    const copiedFiles = await filesUnderEntry(targetAbs, root);
+    for (const file of copiedFiles) {
+      spaceLibraryIndexer.enqueue(userId, sid, file.relPath, 'upsert');
+      try { invalidateFileCache(userId, file.path); } catch { /* new path; best effort */ }
+    }
+    _notifyDirty(userId, sid);
+    return { ok: true, name: safeTarget, fileCount: checked.fileCount, bytes: checked.bytes };
   } catch (err) {
-    try { fs.rmSync(targetAbs, { recursive: true, force: true }); } catch { /* best-effort rollback */ }
-    return { ok: false, error: (err as Error).message };
+    return { ok: false, error: (err as Error).message || 'copy_failed' };
   }
-
-  const copiedFiles = await filesUnderEntry(targetAbs, root);
-  for (const file of copiedFiles) {
-    spaceLibraryIndexer.enqueue(userId, sid, file.relPath, 'upsert');
-    try { invalidateFileCache(userId, file.path); } catch { /* new path; best effort */ }
-  }
-  _notifyDirty(userId, sid);
-  return { ok: true, name: safeTarget, fileCount: checked.fileCount, bytes: checked.bytes };
 }
 
 export async function readSpaceTextFile(

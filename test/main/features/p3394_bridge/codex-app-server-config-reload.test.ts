@@ -73,6 +73,11 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     return;
   }
   if (msg.method === 'thread/start') {
+    if (process.env.FAKE_REJECT_START === '1') {
+      send({ jsonrpc: '2.0', id: msg.id, error: { code: -32000,
+        message: 'start refused ' + (msg.params.config?.model_reasoning_effort || 'default') } });
+      return;
+    }
     seq += 1;
     const threadId = 'thread-' + process.pid + '-' + seq;
     threads.set(threadId, (msg.params && msg.params.model) || currentModel());
@@ -80,6 +85,14 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
     return;
   }
   if (msg.method === 'thread/resume') {
+    if (fs.existsSync(path.join(home, 'writer-busy'))) {
+      send({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'writer busy' } });
+      return;
+    }
+    if (msg.params.sandbox !== 'workspace-write' || msg.params.approvalPolicy !== 'never' || !msg.params.cwd) {
+      send({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'missing resume policy' } });
+      return;
+    }
     const threadId = (msg.params && msg.params.threadId) || ('resumed-' + process.pid);
     threads.set(threadId, currentModel());
     send({ jsonrpc: '2.0', id: msg.id, result: { thread: { id: threadId } } });
@@ -214,12 +227,13 @@ async function spawnGateway(opts: { codexHome: string; appServer: string; cogsee
 }
 
 /** 发一条 P3394 任务信封（真机链路里由 CogSeed 桥发出）。 */
-async function sendTask(port: number, text: string, tag: string) {
+async function sendTask(port: number, text: string, tag: string, effort?: 'high') {
   const body = JSON.stringify({
     envelope: {
       spec_version: 'p3394/1.0',
       message_id: `msg-${tag}`,
       session_id: 'session-e2e',
+      ...(effort ? { extensions: { execution_prefs: { reasoning_effort: effort } } } : {}),
       idempotency_key: `idem-${tag}`,
       kind: 'message',
       performative: 'request',
@@ -291,6 +305,28 @@ describe('codex app-server config reload end-to-end (E-03)', () => {
     expect(readCalls(home)).toContain('thread/resume');
   }, 60_000);
 
+  it('retains one binding across two turns, a rejected resume and a retry', async () => {
+    const home = codexHome();
+    writeFile('codex-home/config.toml', 'model = "gpt-5.6-sol"\n');
+    const appServer = writeFile('fake-codex-app-server', FAKE_APP_SERVER, 0o755);
+    const cogseed = await startFakeCogseed();
+    const gateway = await spawnGateway({ codexHome: home, appServer, cogseedEndpoint: cogseed.endpoint });
+    for (const [index, tag] of ['create', 'edit'].entries()) {
+      await sendTask(gateway.port, tag, tag);
+      expect(await cogseed.waitForReply(index)).toContain('FAKE_OK');
+    }
+    const busy = writeFile('codex-home/writer-busy', 'test');
+    fs.writeFileSync(path.join(home, 'config.toml'), 'model = "gpt-5.6-luna"\n');
+    await sendTask(gateway.port, 'continue', 'busy');
+    expect(await cogseed.waitForReply(2)).toContain('writer busy');
+    fs.unlinkSync(busy);
+    await sendTask(gateway.port, 'continue', 'retry');
+    expect(await cogseed.waitForReply(3)).toContain('FAKE_OK');
+    expect(readCalls(home).filter(x => x.startsWith('thread/') || x === 'turn/start')).toEqual([
+      'thread/start', 'turn/start', 'turn/start', 'thread/resume', 'thread/resume', 'turn/start',
+    ]);
+  }, 60_000);
+
   it('waits for an in-flight turn before swapping the app-server', async () => {
     const home = codexHome();
     writeFile('codex-home/config.toml', 'model = "gpt-5.6-sol"\n');
@@ -321,6 +357,22 @@ describe('codex app-server config reload end-to-end (E-03)', () => {
 });
 
 describe('codex unknown model diagnosis end-to-end (E-01)', () => {
+  it.each([undefined, 'high'] as const)('reports a rejected start once without retrying under weaker settings (%s)', async effort => {
+    const home = codexHome();
+    // Cached but unavailable from the provider. Diagnosis must still preserve the original rejection.
+    writeFile('codex-home/config.toml', 'model = "gpt-5.5"\n');
+    writeFile('codex-home/models_cache.json', MODELS_CACHE);
+    const appServer = writeFile('fake-codex-app-server', FAKE_APP_SERVER, 0o755);
+    const cogseed = await startFakeCogseed();
+    const gateway = await spawnGateway({ codexHome: home, appServer, cogseedEndpoint: cogseed.endpoint,
+      extraEnv: { FAKE_REJECT_START: '1' } });
+    await sendTask(gateway.port, 'start', 'rejected', effort);
+    const reply = await cogseed.waitForReply(0);
+    expect(reply).toContain('p3394_codex_model_unsupported: gpt-5.5');
+    expect(reply).toContain('start refused ' + (effort ?? 'default'));
+    expect(readCalls(home).filter(x => x === 'thread/start' || x === 'turn/start')).toEqual(['thread/start']);
+  }, 60_000);
+
   it('fails fast with the available models instead of spending a turn (config.toml typo)', async () => {
     const home = codexHome();
     writeFile('codex-home/config.toml', 'model = "gpt-6-sol"\n');

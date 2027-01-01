@@ -109,6 +109,9 @@ async function gatewayDisconnected(cli: string, activation: AbortSignal): Promis
   try {
     const wiring = await import('./app-wiring');
     if (activation.aborted) return;
+    // Drop the peer's heartbeat/endpoints so the management list stops
+    // showing a just-stopped gateway as online during the 90s heartbeat grace.
+    try { wiring.retireManagedPeerEndpoints([peer]); } catch { /* registry unavailable */ }
     wiring.getP3394OutboundHub()?.disconnectManagedPeer(peer);
     const { reconcileDisconnectedDelegations } = await import('../personal_bot_delegation');
     if (!activation.aborted) await reconcileDisconnectedDelegations(uid, peer);

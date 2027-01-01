@@ -24,7 +24,7 @@ async function fixture() {
   const { createCogSeedTask } = await import('../../../../src/main/features/cogseed_backend/task-store');
   const { startOrdinaryInstance } = await import('../../../../src/main/features/kstar/execution-instance-service');
   const snapshots = await import('../../../../src/main/features/kstar/action-snapshot');
-  const store = await import('../../../../src/main/features/kstar/episode-store');
+  const store = await import('../../../../src/main/features/kstar/record-store');
   const { task } = await createCogSeedTask(USER, { requestId: 'req-bind', task: 'Read report', executionRoute: 'joint-v1' });
   const instance = await startOrdinaryInstance(USER, { taskId: task.taskId, requestId: task.requestId, route: 'joint-v1' });
   const scope = { taskId: task.taskId, requestId: task.requestId, runtimeSessionId: task.runtimeSessionId,

@@ -13,6 +13,10 @@ import { spawnSync } from 'node:child_process';
 
 const require_ = createRequire(import.meta.url);
 const hasDesktop = process.platform !== 'linux' || !!(process.env.DISPLAY || process.env.WAYLAND_DISPLAY);
+// Match the React desktop fixtures. process.execPath may be the branded
+// development bundle running the test driver with ELECTRON_RUN_AS_NODE.
+const stock = path.join(path.dirname(require_.resolve('electron/package.json')), 'dist/Electron.app/Contents/MacOS/Electron');
+const electron = process.platform === 'darwin' && fs.existsSync(stock) ? stock : require_('electron');
 
 it.skipIf(!hasDesktop)('starts proxy routing and config refresh hooks from ASAR with real Electron', async () => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'cogseed-packaged-network-'));
@@ -41,6 +45,8 @@ it.skipIf(!hasDesktop)('starts proxy routing and config refresh hooks from ASAR 
     for (const [relative, content] of Object.entries(stubs)) write(`src/main/${relative}.js`, content);
     write('bootstrap.cjs', `
       const assert = require('node:assert/strict');
+      const stage = name => require('node:fs').writeSync(2, '[asar] ' + name + '\\n');
+      stage('bootstrap');
       const path = require('node:path');
       const { app, session, powerMonitor } = require('electron');
       const dependencies = require('node:module').createRequire(${JSON.stringify(path.resolve('package.json'))});
@@ -50,7 +56,9 @@ it.skipIf(!hasDesktop)('starts proxy routing and config refresh hooks from ASAR 
       dependencies('tsx/esm/api').register();
       const proxy = require('./src/main/util/proxy-dispatcher.ts');
       const config = require('./src/main/features/client_config.ts');
+      stage('modules-loaded');
       app.whenReady().then(async () => {
+        stage('ready');
         const s = session.defaultSession;
         await s.setProxy({ mode: 'fixed_servers', proxyRules: 'http=127.0.0.1:9;https=127.0.0.1:9' });
         assert.deepEqual(await proxy.resolveProxyRouteForUrl('https://child.example.test'),
@@ -59,8 +67,10 @@ it.skipIf(!hasDesktop)('starts proxy routing and config refresh hooks from ASAR 
         globalThis.fetch = async () => new Response('node-direct');
         assert.equal(await proxy.installSystemProxyDispatcher(), true);
         assert.equal(await (await fetch('https://proxied.example.test')).text(), 'electron-fixture');
+        stage('proxy-verified');
         await s.setProxy({ mode: 'direct' });
         assert.equal(await (await fetch('https://direct.example.test')).text(), 'node-direct');
+        stage('direct-verified');
         const focus = app.listenerCount('browser-window-focus');
         const resume = powerMonitor.listenerCount('resume');
         config.start();
@@ -74,8 +84,9 @@ it.skipIf(!hasDesktop)('starts proxy routing and config refresh hooks from ASAR 
         assert.equal(powerMonitor.listenerCount('resume'), resume);
         proxy._resetProxyRoutingForTests();
         s.protocol.unhandle('https');
+        stage('hooks-verified');
         clearTimeout(deadline);
-        process.stdout.write('PACKAGED_NETWORK_OK\\n');
+        require('node:fs').writeSync(1, 'PACKAGED_NETWORK_OK\\n');
         app.exit(0);
       }).catch(error => { process.stderr.write(String(error.stack) + '\\n'); app.exit(1); });
     `);
@@ -84,7 +95,7 @@ it.skipIf(!hasDesktop)('starts proxy routing and config refresh hooks from ASAR 
     const env = { ...process.env };
     for (const key of ['ELECTRON_RUN_AS_NODE', 'NODE_OPTIONS', 'COGSEED_NO_AUTO_PROXY',
       'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy']) delete env[key];
-    const result = spawnSync(process.execPath, [archive], { env, encoding: 'utf8', timeout: 25000 });
+    const result = spawnSync(electron, [archive], { env, encoding: 'utf8', timeout: 25000 });
     expect(result.error, result.stderr).toBeUndefined();
     expect(result.status, `${result.stderr}\nsignal: ${result.signal}`).toBe(0);
     expect(result.stdout).toContain('PACKAGED_NETWORK_OK');

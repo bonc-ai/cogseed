@@ -998,7 +998,6 @@ export async function invalidateCognitionMemorySourcesLocked(
 // ── develop 侧能力（candidates/receipts/skill-summary 等）───────────────────
 export * from './types';
 export * from './gate';
-export * from './candidates-adapter';
 export * from './receipts-adapter';
 export * from './inbox-adapter';
 // P-r1-23（2026-10-01 死代码真删批）：version-diff-adapter（资产版本 diff 读口）

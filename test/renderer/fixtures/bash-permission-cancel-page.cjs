@@ -57,7 +57,10 @@ app.whenReady().then(async () => {
     await window.loadFile(path.join(root, 'src/renderer-next/dist/index.html'));
     const js = source => window.webContents.executeJavaScript(source);
     const wait = condition => js(`(async () => {
-      for (let i = 0; i < 500; i++) {
+      // Electron can take longer to commit the modal/queue transition on a
+      // loaded Windows gate run. Keep polling the actual DOM condition instead
+      // of making the page test depend on a short wall-clock budget.
+      for (let i = 0; i < 1500; i++) {
         if (${condition}) return true;
         await new Promise(r => setTimeout(r, 20));
       }

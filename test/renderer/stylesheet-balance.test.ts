@@ -46,7 +46,7 @@ describe('renderer stylesheets', () => {
 
   it('finds the renderer stylesheets to check', () => {
     expect(files.length).toBeGreaterThan(0);
-    expect(files.some((file) => file.endsWith('recall-local.css'))).toBe(true);
+    expect(files.some((file) => file.endsWith('style.css'))).toBe(true);
   });
 
   it.each(files.map((file) => path.relative(RENDERER_DIR, file)))(

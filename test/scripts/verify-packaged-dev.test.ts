@@ -42,8 +42,11 @@ describe('packaged-dev verifier', () => {
         '/src/main/index.ts', '/src/renderer-next/dist/index.html', '/src/renderer/locales/zh.json',
         '/src/renderer/locales/en.json', '/src/renderer/locales/ja.json', '/src/renderer/locales/pt.json',
         '/src/main/util/image-transform.ts',
+        '/src/shared/chat-creation-draft.ts',
         '/src/shared/contact-phone.ts',
+        '/src/shared/group-work.ts',
         '/src/shared/hub-content-status.js',
+        '/src/shared/mindmap-view.ts',
         '/src/shared/personal-bot-shell-output-contract.ts',
         '/src/shared/task-review.ts',
         ...['codex', 'claude', 'hermes', 'openclaw', 'opencode', 'workbuddy']
@@ -60,6 +63,7 @@ describe('packaged-dev verifier', () => {
       exists: (candidate: string) => candidate.endsWith('app.asar') || fs.existsSync(candidate),
     };
     const result = verifyPackagedDevBundle(appPath, { ...options, arch });
+    expect(result.errors).toEqual([]);
     expect(result.ok).toBe(true);
     expect(result.identity).toMatchObject({ channel: 'packaged-dev', commit: 'abc123' });
     const other = arch === 'arm64' ? 'x64' : 'arm64';
@@ -82,6 +86,9 @@ describe('packaged-dev verifier', () => {
     expect(result.errors.join('\n')).toContain('missing app.asar entry: src/renderer-next/dist/index.html');
     expect(result.errors.join('\n')).toContain('unexpected classic renderer entry');
     expect(result.errors).toContain('missing app.asar entry: src/shared/contact-phone.ts');
+    expect(result.errors).toContain('missing app.asar entry: src/shared/chat-creation-draft.ts');
+    expect(result.errors).toContain('missing app.asar entry: src/shared/group-work.ts');
+    expect(result.errors).toContain('missing app.asar entry: src/shared/mindmap-view.ts');
     expect(result.errors).toContain('unexpected legacy avatar in app.asar: src/resources/avatars/external/codex.png');
     expect(result.errors.join('\n')).toContain('missing app.asar entry: src/shared/personal-bot-thread-contract.ts');
     expect(result.errors.join('\n')).toContain('missing app.asar entry: src/shared/workspace-checkpoints-contract.ts');

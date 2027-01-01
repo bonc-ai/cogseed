@@ -69,7 +69,11 @@ export function readJsonSync<T = Record<string, any>>(filePath: string, options:
   }
 }
 
-const RENAME_RETRY_DELAYS_MS = [10, 25, 50, 100, 200, 400, 800];
+// Windows can retain a just-closed handle for several seconds when the test
+// runner, an Electron child, or an index reader is under load. Keep the
+// bounded retry policy, while giving transient sharing violations enough time
+// to clear before surfacing a real write failure.
+const RENAME_RETRY_DELAYS_MS = [10, 25, 50, 100, 200, 400, 800, 1200, 2000, 3000, 5000];
 const RENAME_RETRY_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
 
 function atomicTmpPath(filePath: string): string {
@@ -82,7 +86,11 @@ function isRetryableRenameError(err: unknown): boolean {
 }
 
 function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+  // Keep rename retries independent from test fake timers. Windows can hold
+  // a just-closed destination briefly, and a mocked timer would otherwise
+  // leave the storage lock pending until a caller advances that clock.
+  sleepSync(ms);
+  return Promise.resolve();
 }
 
 function sleepSync(ms: number): void {
@@ -131,7 +139,16 @@ function renameWithRetrySyncUsing(
 }
 
 function renameWithRetrySync(tmp: string, filePath: string): void {
-  return renameWithRetrySyncUsing(tmp, filePath, fs.renameSync);
+  try {
+    renameWithRetrySyncUsing(tmp, filePath, fs.renameSync);
+  } catch (err) {
+    // Windows can keep a read handle on the destination long enough for every
+    // atomic replacement attempt to fail. Copy the complete temp bytes as a
+    // last-resort replacement so the caller does not lose a durable update.
+    if (process.platform !== 'win32' || !isRetryableRenameError(err)) throw err;
+    fs.copyFileSync(tmp, filePath);
+    fs.rmSync(tmp, { force: true });
+  }
 }
 
 export const __storageTestHooks = {
@@ -258,6 +275,8 @@ export interface AtomicAppendOptions {
    * 调用方付费。
    */
   repairTornTail?: boolean;
+  /** Flush the appended record before acknowledging a durable checkpoint. */
+  flush?: boolean;
 }
 
 /**
@@ -337,7 +356,7 @@ export async function appendJsonlAtomic<T>(
     assertWriteCurrent(options.isCurrent);
     const encoded = JSON.stringify(record) + '\n';
     try {
-      await fsp.appendFile(filePath, encoded, 'utf8');
+      await fsp.appendFile(filePath, encoded, options.flush ? { encoding: 'utf8', flush: true } : 'utf8');
     } catch (error) {
       if (options.authorize) throw new AtomicAppendUncertainError(error);
       throw error;
@@ -348,6 +367,79 @@ export async function appendJsonlAtomic<T>(
   });
 }
 
+// Visit complete lines in file order. A false return stops the scan. Only
+// a full scan needs to know whether the last line lacks its separator.
+async function scanJsonlLines(filePath: string, visit: (line: string) => boolean) {
+  const stream = fs.createReadStream(filePath, { encoding: 'utf8' });
+  let carry = '';
+  for await (const chunk of stream) {
+    const lines = (carry + chunk).split('\n');
+    carry = lines.pop()!;
+    for (const line of lines) {
+      if (!visit(line)) return { needsSeparator: false };
+    }
+  }
+  if (carry) visit(carry);
+  return { needsSeparator: carry.length > 0 };
+}
+
+// Safe IDs have no JSON escapes except optional Unicode escapes in imports.
+// The string check only rules out misses; a parsed top-level id decides a hit.
+function jsonlIdCandidate(line: string, literal: string | undefined): boolean {
+  return !literal || line.includes(literal) || line.includes('\\u');
+}
+
+/** Find up to two matches so callers can reject ambiguous history. Keep
+ * tombstones and legacy rows, even beyond the normal pagination window. */
+export async function readJsonlIdMatches<T extends { id: string }>(filePath: string, id: string): Promise<T[]> {
+  const literal = safeId(id) ? JSON.stringify(id) : undefined;
+  const matches: T[] = [];
+  try {
+    await scanJsonlLines(filePath, line => {
+      if (!jsonlIdCandidate(line, literal)) return true;
+      const row = _parseJsonlRecord<T>(line);
+      if (row?.id === id) matches.push(row);
+      return matches.length < 2;
+    });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+  return matches;
+}
+
+// Preserve physical nonblank line indices, including malformed legacy rows.
+type JsonlIdentity<T> = { count: number; existing?: T; needsSeparator?: boolean };
+async function scanJsonlIdentity<T extends { id: string }>(
+  filePath: string, record: T, sameIdentity?: (current: T, incoming: T) => boolean,
+): Promise<JsonlIdentity<T>> {
+  let count = 0;
+  let existing: T | undefined;
+  const literal = !sameIdentity && safeId(record.id) ? JSON.stringify(record.id) : undefined;
+  const { needsSeparator } = await scanJsonlLines(filePath, line => {
+    if (!line.trim()) return true;
+    if (jsonlIdCandidate(line, literal)) {
+      const current = _parseJsonlRecord<T>(line);
+      if (current && (current.id === record.id || sameIdentity?.(current, record))) {
+        existing = current;
+        return false;
+      }
+    }
+    count++;
+    return true;
+  });
+  return { count, existing, needsSeparator };
+}
+
+async function jsonlRevision(filePath: string) {
+  try {
+    const st = await fsp.stat(filePath, { bigint: true });
+    return { size: st.size, stamp: [st.dev, st.ino, st.size, st.mtimeNs, st.ctimeNs].join(':') };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    return undefined;
+  }
+}
+
 /** Append a stable-id JSONL record once under the canonical line lock. */
 export async function appendJsonlByIdIdempotent<T extends { id: string }>(
   filePath: string,
@@ -355,27 +447,32 @@ export async function appendJsonlByIdIdempotent<T extends { id: string }>(
   matches?: (current: T, incoming: T) => boolean,
   isCurrent?: () => boolean,
   authorize?: () => Promise<void | (()=>void)>,
+  // Older records can have random ids. Compare their stable business key
+  // under the same line lock, including records outside the recent window.
+  sameIdentity?: (current: T, incoming: T) => boolean,
 ): Promise<{ inserted: boolean; record: T; msgIndex: number }> {
   await fsp.mkdir(path.dirname(filePath), { recursive: true });
+  assertWriteCurrent(isCurrent);
+  // For large files do the expensive read before taking the writer lock.
+  // Discard the result after any append, compaction or file replacement.
+  const before = await jsonlRevision(filePath);
+  let optimistic: JsonlIdentity<T> | undefined;
+  if (before && before.size >= 1024 * 1024) {
+    try { optimistic = await scanJsonlIdentity(filePath, record, sameIdentity); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+  }
   return _getLineLock(filePath).runExclusive(async () => {
     assertWriteCurrent(isCurrent);
-    let text = '';
-    try { text = await fsp.readFile(filePath, 'utf8'); } catch { /* new stream */ }
-    let count = 0;
-    for (const line of text.split('\n')) {
-      if (!line.trim()) continue;
-      let current: T | undefined;
-      try { current = JSON.parse(line) as T; }
-      catch { /* malformed historical line does not hide a valid append */ }
-      if (current?.id === record.id) {
-        if (matches && !matches(current, record)) throw new Error('stable message id conflict');
-        const fence=await authorize?.();if(typeof fence==='function')fence(); assertWriteCurrent(isCurrent);
-        return { inserted: false, record: current, msgIndex: count };
-      }
-      count += 1;
-    }
-    const fence=await authorize?.();if(typeof fence==='function')fence(); assertWriteCurrent(isCurrent);
-    await fsp.appendFile(filePath, JSON.stringify(record) + '\n', 'utf8');
+    const revision = await jsonlRevision(filePath);
+    const { count, existing, needsSeparator }: JsonlIdentity<T> = !revision ? { count: 0 }
+      : optimistic && before?.stamp === revision.stamp ? optimistic
+        : await scanJsonlIdentity(filePath, record, sameIdentity);
+    if (existing && matches && !matches(existing, record)) throw new Error('stable message id conflict');
+    const fence = await authorize?.();
+    if (typeof fence === 'function') fence();
+    assertWriteCurrent(isCurrent);
+    if (existing) return { inserted: false, record: existing, msgIndex: count };
+    await fsp.appendFile(filePath, (needsSeparator ? '\n' : '') + JSON.stringify(record) + '\n', 'utf8');
     _lineCounts.set(filePath, count + 1);
     return { inserted: true, record, msgIndex: count };
   });
@@ -660,7 +757,7 @@ export async function readJsonlPage<T = Record<string, any>>(
   filePath: string,
   limit = 200,
   before?: number | null,
-  options?: { strict?: boolean; includeByteOffsets?: boolean },
+  options?: { strict?: boolean; includeByteOffsets?: boolean; onInvalidLine?: (line: string, offset: number) => void },
 ): Promise<JsonlPage<T>> {
   const wanted = Math.max(1, Math.floor(Number(limit) || 1));
   let handle: fs.promises.FileHandle;
@@ -696,7 +793,10 @@ export async function readJsonlPage<T = Record<string, any>>(
         if (joined[i] !== 0x0a) continue; // '\n'
         const line = joined.subarray(i + 1, end).toString('utf8');
         const record = _parseJsonlRecord<T>(line);
-        if (options?.strict && record === undefined && line.trim()) throw new Error('invalid JSONL record');
+        if (record === undefined && line.trim()) {
+          if (options?.onInvalidLine) options.onInvalidLine(line, position + i + 1);
+          else if (options?.strict) throw new Error('invalid JSONL record');
+        }
         if (record !== undefined) {
           newestFirst.push(record);
           oldestRecordStart = position + i + 1;
@@ -710,7 +810,10 @@ export async function readJsonlPage<T = Record<string, any>>(
     if (newestFirst.length < wanted && carry.length) {
       const line = carry.toString('utf8');
       const record = _parseJsonlRecord<T>(line);
-      if (options?.strict && record === undefined && line.trim()) throw new Error('invalid JSONL record');
+      if (record === undefined && line.trim()) {
+        if (options?.onInvalidLine) options.onInvalidLine(line, 0);
+        else if (options?.strict) throw new Error('invalid JSONL record');
+      }
       if (record !== undefined) {
         newestFirst.push(record);
         oldestRecordStart = 0;
@@ -726,6 +829,30 @@ export async function readJsonlPage<T = Record<string, any>>(
   } finally {
     await handle.close();
   }
+}
+
+/** Find the newest durable match without a history cutoff. A missing file
+ * is empty, but an unreadable page cannot authorize a retry. */
+export async function findJsonlRecord<T>(
+  filePath: string,
+  match: (row: T, offset: number) => boolean,
+  onInvalidLine?: (line: string, offset: number) => void,
+): Promise<T | undefined> {
+  let cursor: number | null = null;
+  do {
+    let page: JsonlPage<T>;
+    try {
+      page = await readJsonlPage<T>(filePath, 512, cursor, { strict: true, includeByteOffsets: true, onInvalidLine });
+    } catch (error) {
+      if (cursor === null && (error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      throw error;
+    }
+    for (let i = page.records.length - 1; i >= 0; i--) {
+      if (match(page.records[i], page.byteOffsets![i])) return page.records[i];
+    }
+    cursor = page.nextCursor;
+  } while (cursor !== null);
+  return undefined;
 }
 
 export interface JsonlReadFrontier { bytes: number; sha256: string }

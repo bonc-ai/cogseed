@@ -59,14 +59,10 @@ vi.mock('../../../src/main/features/plugin_oauth_flow', () => ({
   }),
 }));
 
-import { readEduSeedBot, runEduSeedBot, prepareEduSeedWrite, confirmEduSeedWrite } from '../../../src/main/features/eduseed_bot';
+import { readEduSeedBot, runEduSeedBot } from '../../../src/main/features/eduseed_bot';
 import { createEduSeedBot, deleteManagedEduSeedBot, disconnectEduSeedBot } from '../../../src/main/features/eduseed_bot_lifecycle';
 
 const uid = 'test-eduseed-account';
-const submission = {
-  action: 'submit-project', challengeId: 'challenge-1', githubRepoUrl: 'https://github.com/student/fixture',
-  projectTitle: 'A verification project', aarText: 'Verified fixture files.', selfEvaluationText: 'Complete.',
-} as const;
 
 beforeEach(() => {
   fixture.root = fs.mkdtempSync(join(tmpdir(), 'eduseed-lifecycle-'));
@@ -136,27 +132,9 @@ describe('EduSeed BOT command boundary', () => {
     await expect(runEduSeedBot(uid, { action: 'list-challenges', name: 'other-package' }, bot)).rejects.toThrow();
   });
 
-  it('binds the student write to the exact preview and consumes confirmation once', async () => {
-    const bot = await create();
-    const prepared = prepareEduSeedWrite(uid, submission, bot);
-    expect(prepared).toMatchObject({ action: 'submit-project', input: { challengeId: 'challenge-1', isPublic: false } });
-    expect(fixture.run).not.toHaveBeenCalled();
-    await expect(confirmEduSeedWrite('different-user', prepared.token, bot)).rejects.toThrow();
-    expect(await confirmEduSeedWrite(uid, prepared.token, bot)).toEqual({ action: 'submit-project', submissionId: 'submission-1' });
-    await expect(confirmEduSeedWrite(uid, prepared.token, bot)).rejects.toThrow();
-    expect(fixture.run).toHaveBeenCalledTimes(1);
-  });
-
-  it('rejects teacher-only actions for a student and invalidates pending writes on role or account changes', async () => {
+  it('rejects teacher-only actions for a student', async () => {
     const bot = await create();
     await expect(runEduSeedBot(uid, { action: 'get-dashboard' }, bot)).rejects.toThrow();
-    const first = prepareEduSeedWrite(uid, submission, bot);
-    fixture.role = 'teacher';
-    await expect(confirmEduSeedWrite(uid, first.token, bot)).rejects.toThrow();
-    fixture.role = 'student';
-    const second = prepareEduSeedWrite(uid, submission, bot);
-    fixture.generation++;
-    await expect(confirmEduSeedWrite(uid, second.token, bot)).rejects.toThrow();
     expect(fixture.run).not.toHaveBeenCalled();
   });
 
@@ -168,16 +146,13 @@ describe('EduSeed BOT command boundary', () => {
     expect(fixture.create).toHaveBeenCalledTimes(1);
   });
 
-  it('disconnects without deleting and invalidates receipts even after the same person reconnects', async () => {
+  it('disconnects without deleting and restores the ready state once the same person reconnects', async () => {
     const bot = await create();
-    const preview = prepareEduSeedWrite(uid, submission, bot);
     expect(await disconnectEduSeedBot(uid)).toMatchObject({ serverRevoked: false });
     expect(readEduSeedBot(uid).bot).toMatchObject({ id: bot, state: 'unbound' });
     expect(fs.existsSync(agentFile(uid, bot))).toBe(true);
     fixture.role = 'student';
     expect(readEduSeedBot(uid).bot).toMatchObject({ id: bot, state: 'ready' });
-    await expect(confirmEduSeedWrite(uid, preview.token, bot)).rejects.toMatchObject({ code: 'E_EDUSEED_AUTH_CHANGED' });
-    expect(fixture.run).not.toHaveBeenCalled();
   });
 
   it('protects unrelated assistants and recycles the education BOT after local disconnection', async () => {
@@ -218,6 +193,5 @@ describe('EduSeed BOT admin identity', () => {
     fixture.run.mockResolvedValue({ ok: true, result: { ok: true, challenges: [] } });
     expect(await runEduSeedBot(uid, { action: 'list-challenges' }, bot)).toMatchObject({ action: 'list-challenges' });
     await expect(runEduSeedBot(uid, { action: 'get-dashboard' }, bot)).rejects.toMatchObject({ code: 'E_EDUSEED_ROLE_DENIED' });
-    expect(() => prepareEduSeedWrite(uid, submission, bot)).toThrow(expect.objectContaining({ code: 'E_EDUSEED_ROLE_DENIED' }));
   });
 });

@@ -4,13 +4,6 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { seedConfirmedCognition, seedPendingCognition } from '../../helpers/cognition-store-fixture';
 
-// 标题闸门后晋升链对不合规 summary 走 LLM 起标题；本文件走的是
-// 内生写入路径（summary＝正文首句/模板拼接），单测无模型，mock 出确定性
-// 合规标题（与 asset-title-suggestion.test.ts 同一边界口径）。
-vi.mock('../../../src/main/features/recall/asset-title-suggestion', () => ({
-  suggestAbilityAssetTitle: async () => ({ title: '模型重起的样本标题' }),
-}))
-
 // runner.ts dynamically imports core-agent when building a real runner, but
 // the auth gate fires BEFORE that import — so these tests can exercise the
 // missing-credential path without core-agent being resolvable/installed.
@@ -30,7 +23,6 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.doUnmock('@earendil-works/pi-ai/oauth');
-  vi.doUnmock('../../../src/main/features/recall/candidate-service');
   process.env.COGSEED_WORKSPACE_ROOT = prevWs;
   if (prevAnthropicKey === undefined) delete process.env.ANTHROPIC_API_KEY;
   else process.env.ANTHROPIC_API_KEY = prevAnthropicKey;
@@ -74,9 +66,9 @@ describe('runner › buildRunner auth gate', () => {
       onCognitionSaveReceipt: receipt => { receipts.push(receipt); } });
     expect(JSON.parse(result.content)).toMatchObject({ ok: false, error: expect.stringContaining('read-only') });
     expect(receipts).toEqual([]);
-    const candidates = await import('../../../src/main/features/recall/candidate-service');
-    const assets = await import('../../../src/main/features/recall/asset-service');
-    expect(await candidates.listRecallCandidates('runner-memory-direct')).toEqual([]);
+    const scanStore = await import('../../../src/main/features/cognition/scan/store');
+    const assets = await import('../../../src/main/features/cognition/asset-service');
+    expect(await scanStore.listCognitionScanProposals('runner-memory-direct')).toEqual([]);
     expect(await assets.listAbilityAssets('runner-memory-direct')).toEqual([]);
   });
 
@@ -290,10 +282,10 @@ describe('runner › buildRunner auth gate', () => {
 
     expect(JSON.parse(result.content)).toMatchObject({ ok: false });
     expect(receipts).toEqual([]);
-    const teaching = await import('../../../src/main/features/recall/teaching-service');
-    const candidates = await import('../../../src/main/features/recall/candidate-service');
-    await expect(teaching.listUserTeachingSignals('runner-teaching-failed')).resolves.toEqual([]);
-    await expect(candidates.listRecallCandidates('runner-teaching-failed')).resolves.toEqual([]);
+    const scanStore = await import('../../../src/main/features/cognition/scan/store');
+    const assets = await import('../../../src/main/features/cognition/asset-service');
+    await expect(scanStore.listCognitionScanProposals('runner-teaching-failed')).resolves.toEqual([]);
+    await expect(assets.listAbilityAssets('runner-teaching-failed')).resolves.toEqual([]);
   });
 
   it('retries the only configured entry instead of reporting a temporary pause when it is cooled down', async () => {

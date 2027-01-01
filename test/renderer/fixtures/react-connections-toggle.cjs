@@ -27,6 +27,9 @@ let window;
 let delayConnectorToggleMs = 0;
 let forceStaleConnector = false;
 let remoteOnline = false;
+let localState = 'stopped';
+let localStarts = 0;
+const localGateway = { cli: 'codex', running: true, agent_id: 'codex', pid: 42, port: 4545 };
 let remoteEndpoint;
 let probes = 0;
 let attempts = 0;
@@ -39,7 +42,9 @@ async function seed() {
     id: connectorId, display_name: 'Synthetic connector', origin: 'custom',
     transport: { kind: 'streamable-http', url: 'https://fixture-connector.invalid/mcp?synthetic=hidden' },
     status: { kind: 'connected', since: 1764547200000 }, enabled_subtools: null,
-    tools_cache: [{ name: 'synthetic-tool', description: 'synthetic', inputSchema: { type: 'object' } }],
+    tools_cache: Array.from({ length: 12 }, (_, index) => ({
+      name: index === 7 ? 'long_tool_' + 'nested_'.repeat(12) : `synthetic-tool-${index + 1}`, description: 'synthetic', inputSchema: { type: 'object' },
+    })),
     tools_cached_at: 0, created_at: '2026-12-01T00:00:00.000Z', updated_at: '2026-12-01T00:00:00.000Z',
   });
   enabled.setConnectorEnabled(uid, connectorId, false);
@@ -55,12 +60,27 @@ ipcMain.on('cogseed:bootI18n', event => { event.returnValue = { ok: true, lang: 
 ipcMain.handle('cogseed.invoke', async (event, { channel, payload }) => {
   if (event.sender !== window?.webContents) throw new Error('unexpected sender');
   if (channel === 'personal_bot.list_bots') return { ok: true, bots: [{ agent_id: 'fixture-assistant', name: 'Fixture assistant', description: '', enabled: true }], hidden_agent_ids: [] };
-  if (channel === 'spaces.list') return { ok: true, spaces: [] };
+  if (channel === 'spaces.list' || channel === 'personal_bot.workspaces_list') return { ok: true, spaces: [] };
   if (channel === 'config.getUiLanguage') return { ok: true, uiLanguage: 'zh' };
   if (channel === 'prefs.getOnboarding') return { ok: true, completed: true };
   if (channel === 'log.record') return { ok: true };
-  if (channel === 'p3394.external.list') return { ok: true, entries: [], gateways: [], peers: remoteOnline
-    ? [{ agent_id: 'fixture-peer', online: true, disabled: false, endpoints: [remoteEndpoint] }] : [] };
+  if (channel === 'p3394.external.start') {
+    localStarts++;
+    if (payload.cli !== 'codex') throw new Error('Unexpected local CLI');
+    localState = 'mismatch';
+    return { ok: true, gateway: localGateway };
+  }
+  if (channel === 'p3394.external.list') {
+    if (localState === 'error') throw new Error('synthetic read failure');
+    const peers = remoteOnline
+      ? [{ agent_id: 'fixture-peer', online: true, disabled: false, endpoints: [remoteEndpoint] }] : [];
+    if (localState !== 'stopped') peers.push({
+      agent_id: 'codex', online: localState !== 'offline', disabled: localState === 'disabled',
+      endpoints: [localState === 'mismatch' ? 'http://127.0.0.1:4546' : 'http://127.0.0.1:4545'],
+    });
+    return { ok: true, entries: [{ type: 'codex', available: true, version: '1.0' }, { type: 'claude', available: true, version: '2.0' }],
+      gateways: localState === 'stopped' ? [] : [localGateway], peers };
+  }
   if (['p3394.remote.list', 'p3394.remote.add', 'p3394.remote.update', 'p3394.remote.test'].includes(channel)) {
     if (channel === 'p3394.remote.test') {
       probes++;
@@ -70,7 +90,10 @@ ipcMain.handle('cogseed.invoke', async (event, { channel, payload }) => {
     return p3394ExternalHandlers[channel](payload);
   }
   if (channel === 'connectors.catalog') {
-    return { catalog: [{ id: 'github', display_name: 'GitHub', auth_mode: 'server_bridge' }] };
+    return { catalog: [
+      { id: 'github', display_name: 'GitHub', auth_mode: 'server_bridge' },
+      { id: 'fixture-disabled', display_name: 'Notes', auth_mode: 'server_bridge', availability: 'visible_disabled' },
+    ] };
   }
   if (channel === 'connectors.start_oauth') {
     const attempt_id = 'attempt-' + ++attempts;
@@ -108,6 +131,9 @@ ipcMain.handle('cogseed.invoke', async (event, { channel, payload }) => {
     }
     return load('ipc/connectors.ts').invokeHandlers['connectors.set_enabled'](payload, { userId: uid });
   }
+  if (channel === 'connectors.remove') {
+    return load('ipc/connectors.ts').invokeHandlers['connectors.remove'](payload, { userId: uid });
+  }
   if (channel === 'skills.setEnabled') {
     calls.skillToggles.push({ ...payload });
     load('features/skills.ts').setSkillEnabledForUser(uid, String(payload?.id || ''), payload?.enabled === true);
@@ -133,6 +159,27 @@ app.whenReady().then(async () => {
   };
   const query = selector => `document.querySelector(${JSON.stringify(selector)})`;
   const click = selector => run(`${query(selector)}.click()`);
+  async function checkLayout(page, selector) {
+    const original = window.getContentSize();
+    for (const width of [1280, 720]) {
+      window.setContentSize(width, original[1]);
+      await waitFor('window width', () => run(`window.innerWidth === ${width}`));
+      await run('new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))');
+      pass(`${page} fits at ${width}`, await run(`(() => {
+        const root = ${query(selector)};
+        const boxes = [root, ...root.querySelectorAll('article, [data-connector-tool], .external-agent-row')];
+        return boxes.every(box => box.clientWidth > 0 && box.scrollWidth <= box.clientWidth + 1);
+      })()`));
+      const dir = process.env.COGSEED_CONNECTIONS_EVIDENCE;
+      if (dir) {
+        fs.mkdirSync(dir, { recursive: true });
+        await run(`Promise.allSettled(document.querySelector('[data-connections-page]').getAnimations({ subtree: true })
+          .filter(animation => animation.effect.getTiming().iterations !== Infinity).map(animation => animation.finished)).then(() => true)`);
+        fs.writeFileSync(path.join(dir, `${page}-${width}.png`), (await window.webContents.capturePage()).toPNG());
+      }
+    }
+    window.setContentSize(...original);
+  }
   const report = { failed: [], passes: [], calls };
   const pass = (label, condition) => { if (condition) report.passes.push(label); else report.failed.push({ label }); };
   try {
@@ -166,6 +213,19 @@ app.whenReady().then(async () => {
     await waitFor('connections page', () => run(`Boolean(${query('[data-connections-page]')})`));
     await click('[data-bot-connections-tab="external"]');
     await waitFor('external agent catalogue', () => run(`Boolean(${query('[data-external-remote-open]')})`));
+    const startLocal = '[data-external-local-start="codex"]';
+    await waitFor('detected Codex', () => run(`Boolean(${query(startLocal)})`));
+    await run(`(() => { const button = ${query(startLocal)}; button.click(); button.click(); })()`);
+    await waitFor('different port is not the managed gateway', () => run(`Boolean(${query('[data-external-local-state=waiting]')})`));
+    pass('one start for a double click', localStarts === 1);
+    for (const state of ['offline', 'disabled', 'online', 'error', 'online']) {
+      localState = state;
+      await click('[data-external-refresh]');
+      const selector = state === 'error' ? '[data-external-agents-page] [role=alert]' : `[data-external-local-state="${state}"]`;
+      await waitFor('gateway state ' + state, () => run(`Boolean(${query(selector)})`));
+      if (state === 'error') pass('read failure removes stale online status', await run(`!${query('[data-external-local-state=online]')}`));
+    }
+    pass('local and remote use the same connection states', await run(`Boolean(${query('[data-external-access-hint]')})`));
     await click('[data-external-remote-open]');
     await run(`(() => {
       ${query('[data-external-remote-label]')}.value = 'Fixture Remote';
@@ -176,6 +236,16 @@ app.whenReady().then(async () => {
     await click('[data-external-remote-submit]');
     await waitFor('remote registration persisted without online status', () =>
       run(`Boolean(${query('[data-external-remote-state="waiting"]')})`));
+    pass('CLI identity and action do not get duplicated for missing entries', await run(`
+      document.querySelectorAll('[data-external-local-type]').length === 6
+      && [...document.querySelectorAll('[data-external-local-type]')].every(row => row.querySelectorAll('.rc-avatar-frame').length === 1)
+      && document.querySelectorAll('[data-external-local-type="opencode"] [data-external-local-unavailable]').length === 1
+      && Boolean(document.querySelector('[data-external-local-type="codex"] img'))
+      && Boolean(document.querySelector('[data-external-local-stop="codex"]'))
+      && Boolean(document.querySelector('[data-external-local-start="claude"]'))
+      && !document.querySelector('[data-external-local-start="opencode"]')
+      && Boolean(document.querySelector('[data-external-remote-state="waiting"] .ui-status-pill--attention'))`));
+    await checkLayout('external', '[data-external-agents-page]');
     const { listRemoteNodes } = load('features/p3394_bridge/remote-nodes.ts');
     pass('remote config is read from the existing host store', listRemoteNodes().nodes.some(row =>
       row.endpoint === remoteEndpoint && row.expected_identity === 'fixture-peer'));
@@ -225,6 +295,13 @@ app.whenReady().then(async () => {
     await waitFor('connector card', () => run(`Boolean(${query(`[data-connector-id="${connectorId}"]`)})`));
     const start = '[data-connector-connect="github"]';
     await waitFor('available connector', () => run('Boolean(' + query(start) + ')'));
+    pass('installed connector uses full width and unsupported entries stay disabled', await run(`(() => {
+      const card = ${query('[data-connector-id]')};
+      return card.clientWidth >= ${query('[data-mcp-toolbar]')}.clientWidth - 4
+        && (card.textContent.match(/已停用/g) || []).length === 1
+        && ${query('[data-connector-connect="fixture-disabled"]')}?.disabled;
+    })()`));
+    await checkLayout('mcp', '[data-mcp]');
     await click(start);
     await waitFor('cancellable attempt', () => run(query('[data-connector-cancel]') + '?.disabled === false'));
     await click('[data-connector-cancel]');
@@ -234,6 +311,50 @@ app.whenReady().then(async () => {
     await waitFor('expired retry', () => run('Boolean(' + query('[data-connector-notice=timeout]') + ')'));
     pass('late success does not complete a retry', attempts === 2 && await run('!' + query('[data-connector-id=github]')));
     pass('disabled connector and connection state are separate', await run(`${query(`[data-connector-enabled]`)}?.textContent.includes('已停用') && ${query(`[data-connector-id="${connectorId}"]`)}?.textContent.includes('已连接')`));
+    const toolToggle = `[data-mcp-tools-toggle="${connectorId}"]`;
+    await waitFor('folded tool list with expand control', () => run(`
+      document.querySelectorAll(${JSON.stringify(`[data-connector-id="${connectorId}"] [data-connector-tool]`)}).length === 8
+      && Boolean(${query(toolToggle)})
+      && ${query(toolToggle)}.getAttribute('aria-expanded') === 'false'
+      && ${query(toolToggle)}.textContent.includes('展开全部 12 个')`));
+    await click(toolToggle);
+    await waitFor('expanded tool list inside the card', () => run(`
+      document.querySelectorAll(${JSON.stringify(`[data-connector-id="${connectorId}"] [data-connector-tool]`)}).length === 12
+      && ${query(toolToggle)}.getAttribute('aria-expanded') === 'true'
+      && ${query(toolToggle)}.textContent.includes('收起')
+      && ${query(`[data-connector-id="${connectorId}"] .mcp-tools`)}.classList.contains('is-expanded')`));
+    await click(toolToggle);
+    await waitFor('tools collapse back to preview', () => run(`
+      document.querySelectorAll(${JSON.stringify(`[data-connector-id="${connectorId}"] [data-connector-tool]`)}).length === 8
+      && ${query(toolToggle)}.getAttribute('aria-expanded') === 'false'`));
+    pass('MCP tool list previews eight tools and expands on demand', true);
+    pass('refresh is an icon-only control and disconnect keeps a separated danger action', await run(`
+      (() => {
+        const refresh = ${query(`[data-connector-refresh="${connectorId}"]`)};
+        const remove = ${query(`[data-connector-remove="${connectorId}"]`)};
+        return refresh?.getAttribute('aria-label') === '刷新工具' && !refresh.textContent.trim()
+          && refresh.classList.contains('ui-icon-button')
+          && remove?.classList.contains('ui-button--danger')
+          && remove.classList.contains('connection-action-danger');
+      })()`));
+    const setSearch = value => run(`(() => {
+      const field = ${query('[data-mcp-search]')};
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(field, ${JSON.stringify(value)});
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await setSearch('synthetic-tool-12');
+    await waitFor('search matches connector tool names', () => run(`Boolean(${query(`[data-connector-id="${connectorId}"]`)}) && !${query('[data-mcp-status="no-match"]')}`));
+    await setSearch('no-such-mcp');
+    await waitFor('search without matches shows no-match state', () => run(`Boolean(${query('[data-mcp-status="no-match"]')}) && !${query(`[data-connector-id="${connectorId}"]`)}`));
+    await setSearch('');
+    await waitFor('clearing search restores the card', () => run(`Boolean(${query(`[data-connector-id="${connectorId}"]`)})`));
+    await click('[data-mcp-filter="enabled"]');
+    await waitFor('enabled filter excludes the disabled connector', () => run(`Boolean(${query('[data-mcp-status="no-match"]')}) && !${query(`[data-connector-id="${connectorId}"]`)}`));
+    await click('[data-mcp-filter="disabled"]');
+    await waitFor('disabled filter keeps the connector', () => run(`Boolean(${query(`[data-connector-id="${connectorId}"]`)}) && !${query('[data-mcp-status="no-match"]')}`));
+    await click('[data-mcp-filter="all"]');
+    await waitFor('all filter restores the catalog', () => run(`Boolean(${query(`[data-connector-id="${connectorId}"]`)})`));
+    pass('MCP search matches tool names and status filters separate enabled and disabled connectors', true);
     await click(`[data-connector-id="${connectorId}"] [data-connector-toggle]`);
     await waitFor('connector confirm', () => run(`Boolean(${query('[data-connection-toggle-dialog="connector"]')})`));
     await run(`(() => { const button = ${query('[data-connection-toggle-confirm]')}; button.click(); button.click(); })()`);
@@ -287,6 +408,23 @@ app.whenReady().then(async () => {
     await waitFor('left connector tab during toggle', () => run(`Boolean(${query('[data-skills]')})`));
     await new Promise(resolve => setTimeout(resolve, 900));
     pass('late connector response does not paint into another tab', await run(`!${query('[data-connection-toggle-dialog]')}`));
+    await click('[data-bot-connections-tab="mcp"]');
+    await waitFor('connector card before removal', () => run(`Boolean(${query(`[data-connector-id="${connectorId}"]`)})`));
+    await click(`[data-connector-id="${connectorId}"] [data-connector-remove]`);
+    await waitFor('disconnect confirm dialog', () => run(`Boolean(${query('[data-connector-confirm-remove]')})`));
+    await click('[data-connector-confirm-remove]');
+    await waitFor('available-only page keeps search', () => run(`
+      !${query(`[data-connector-id="${connectorId}"]`)}
+      && Boolean(${query('[data-mcp-toolbar] [data-mcp-search]')})
+      && Boolean(${query('[data-connector-entry="github"]')})
+      && !${query('[data-mcp-filter="all"]')}`));
+    await setSearch('github');
+    await waitFor('available list filters by search', () => run(`Boolean(${query('[data-connector-entry="github"]')})`));
+    await setSearch('no-such-mcp');
+    await waitFor('available-only search shows no-match', () => run(`Boolean(${query('[data-mcp-status="no-match"]')}) && !${query('[data-connector-entry="github"]')}`));
+    await setSearch('');
+    await waitFor('clearing search restores available list', () => run(`Boolean(${query('[data-connector-entry="github"]')})`));
+    pass('search stays available when no connector is installed', true);
 
     load('features/users.ts').activateUser(otherUid);
     window.webContents.send('hub-account:login-result', { result: 'success' });

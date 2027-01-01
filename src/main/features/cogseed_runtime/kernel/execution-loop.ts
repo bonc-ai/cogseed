@@ -215,6 +215,40 @@ export async function* runRuntimeExecutionLoop(
   deps: RuntimeExecutionLoopDeps,
   options: RuntimeExecutionLoopOptions = {},
 ): AsyncGenerator<RuntimeKernelEvent, void, unknown> {
+  const transcript = createTranscriptState(request, deps, options);
+  const turn = yield* prepareRuntimeTurn(request, deps, options, transcript);
+  if (!turn) return;
+  const tools = createToolPipeline(request, deps, transcript, turn);
+
+  const confirmation = yield* resumeConfirmation(request, transcript, turn, tools);
+  if (!confirmation) return;
+  for (let round = 0; round <= deps.maxToolRounds + 1; round += 1) {
+    const step = yield* startRuntimeRound(request, deps, round, transcript, turn);
+    if (!step) return;
+    while (!step.streamFinished) {
+      const attempt = await openModelAttempt(request, deps, transcript, turn);
+      const outcome = yield* consumeModelAttempt(request, round, transcript, turn, step, attempt);
+      if (!outcome) return;
+      const retry = yield* retryModelAttempt(request, step, outcome);
+      if (!retry) return;
+      if (retry === 'done') break;
+    }
+
+    const decision = yield* decideRoundOutcome(request, deps, round, transcript, turn, confirmation, step);
+    if (!decision) return;
+    if (decision === 'retry') continue;
+
+    if (!(yield* executeRoundTools(request, deps, round, transcript, turn, tools, confirmation, step))) return;
+  }
+}
+
+type RuntimeStageResult<T> = T extends (...args: never[]) => AsyncGenerator<unknown, infer R, unknown> ? R : never;
+
+function createTranscriptState(
+  request: RuntimeKernelRequest,
+  deps: RuntimeExecutionLoopDeps,
+  options: RuntimeExecutionLoopOptions,
+) {
   const rawRows = [...(options.priorRecords ?? [])];
   const evidenceRows: NativeRuntimeTurnRecord[] = [];
   const diagnosticResetReasons = new Set<PromptRequestResetReason>();
@@ -271,7 +305,7 @@ export async function* runRuntimeExecutionLoop(
   const consumeSteers = async function* (messages: RuntimeSteerMessage[]): AsyncGenerator<RuntimeKernelEvent> {
     for (const message of messages) {
       await record('user', message.content);
-      yield { type: 'steer_consumed', ...eventBase(request), metadata: { steer_id: message.id } };
+      yield { type: 'steer_consumed' as const, ...eventBase(request), metadata: { steer_id: message.id } };
     }
   };
   const advanceEpoch = async (reason: string, losses: readonly ProjectionLoss[], replacement?: RuntimeCheckpointReplacement | null) => {
@@ -311,8 +345,29 @@ export async function* runRuntimeExecutionLoop(
       if (abort) authoritySignal.removeEventListener('abort', abort);
     }
   } : undefined;
+  return {
+    signal, authorizeHistory, evidenceRows, rawRows, scopeHash, advanceEpoch, record, controlRecord,
+    takeSteers, consumeSteers, diagnosticResetReasons, diagnosticResetHistory,
+    get projectionReceipt() { return projectionReceipt; },
+    set projectionReceipt(value: typeof projectionReceipt) { projectionReceipt = value; },
+    get activeSources() { return activeSources; },
+    set activeSources(value: typeof activeSources) { activeSources = value; },
+    get epochState() { return epochState; },
+    get toolObservationCount() { return toolObservationCount; },
+  };
+}
+
+async function* prepareRuntimeTurn(
+  request: RuntimeKernelRequest,
+  deps: RuntimeExecutionLoopDeps,
+  options: RuntimeExecutionLoopOptions,
+  transcript: Awaited<ReturnType<typeof createTranscriptState>>,
+) {
+  const {
+    signal, authorizeHistory, evidenceRows, rawRows, scopeHash, advanceEpoch, record, controlRecord
+  } = transcript;
   if (isRuntimeAborted(signal)) {
-    yield { type: 'cancelled', ...eventBase(request), metadata: { code: 'aborted' } };
+    yield { type: 'cancelled' as const, ...eventBase(request), metadata: { code: 'aborted' } };
     return;
   }
 
@@ -342,26 +397,24 @@ export async function* runRuntimeExecutionLoop(
   });
   timing?.mark('prompt_assembled');
   const preparedPrior = await preparePriorTranscript(request, options.priorRecords ?? [], authorizeHistory, signal);
-  yield { type: 'started', ...eventBase(request), metadata: { contextMs, memoryMs, knowledgeMs: 0, ...(preparedPrior.resetReason ? {
+  yield { type: 'started' as const, ...eventBase(request), metadata: { contextMs, memoryMs, knowledgeMs: 0, ...(preparedPrior.resetReason ? {
     code: 'checkpoint_reset', reason: preparedPrior.resetReason, reasons: preparedPrior.resetReasons,
     omittedRecords: preparedPrior.omittedCount,
   } : {}) } };
-  projectionReceipt = { rendererVersion: PROMPT_RENDERER_VERSION, throughRawRecord: preparedPrior.rawCursor, omittedRawIndices: preparedPrior.omittedRawIndices, invalidatedRawIndices: preparedPrior.invalidatedRawIndices };
+  transcript.projectionReceipt = { rendererVersion: PROMPT_RENDERER_VERSION, throughRawRecord: preparedPrior.rawCursor, omittedRawIndices: preparedPrior.omittedRawIndices, invalidatedRawIndices: preparedPrior.invalidatedRawIndices };
   const priorRecords = preparedPrior.records;
   evidenceRows.unshift(...priorRecords);
-  activeSources = preparedPrior.replayRawIndices.filter(i => rawRows[i].tool);
+  transcript.activeSources = preparedPrior.replayRawIndices.filter(i => rawRows[i].tool);
   const priorLosses: ProjectionLoss[] = preparedPrior.omittedRawIndices.map(rawIndex => ({ rawIndex, retainedChars: 0 }));
-  const reset = epochState.invalid ? 'source_changed'
-    : epochState.scopeHash && epochState.scopeHash !== scopeHash ? 'scope_changed'
+  const reset = transcript.epochState.invalid ? 'source_changed'
+    : transcript.epochState.scopeHash && transcript.epochState.scopeHash !== scopeHash ? 'scope_changed'
     : preparedPrior.authorityChanged ? 'scope_changed'
     : preparedPrior.resetReasons.find(reason => ['source_changed', 'renderer_changed', 'projection_changed', 'legacy_projection'].includes(reason));
-  if (reset || hasNewProjectionLoss(epochState, priorLosses)) await advanceEpoch(reset ?? 'scope_changed', priorLosses, null);
+  if (reset || hasNewProjectionLoss(transcript.epochState, priorLosses)) await advanceEpoch(reset ?? 'scope_changed', priorLosses, null);
   await freezePriorTranscript(preparedPrior);
   await record('system', prompt.system);
   await record('user', request.task, undefined, { promptMessage: { role: 'user', content: prompt.user } });
   if (preparedPrior.omittedCount > 0) await controlRecord('history_reset', RUNTIME_CONTROL_TEXT.history_reset);
-  let message = prompt.user;
-  let messages: RuntimePromptMessage[] = [];
   const historyBudget = deps.toolHistoryBudget ?? {
     maxChars: DEFAULT_RUNTIME_KERNEL_CONFIG.maxToolHistoryChars,
     headChars: DEFAULT_RUNTIME_KERNEL_CONFIG.toolHistoryHeadChars,
@@ -372,17 +425,6 @@ export async function* runRuntimeExecutionLoop(
   for (const row of priorRecords) {
     if (row.tool) transcriptGate.restore(row.tool.name, row.tool.input, row.tool.result);
   }
-  // A reasoning model can spend a whole round thinking and return no content
-  // and no tool call. Completing on that leaves the user with no reply at all.
-  let emptyRetried = false;
-  let firstDispatchMarked = false;
-  let firstUsefulOutputMarked = false;
-  let firstVisibleTextMarked = false;
-  let firstProgressOutputMarked = false;
-  let firstActionMarked = false;
-  // Wall-clock instant the last tool finished, used to measure the gap until
-  // the next model dispatch (tool idle time).
-  let lastToolFinishedAt: number | null = null;
   const failureWindow = createFailureWindow();
   let failureTrip: FailureWindowDecision & { tripped: true } | null = null;
   const noteToolResult = (call: RuntimeModelToolCall, result: RuntimeToolResult): void => {
@@ -394,11 +436,7 @@ export async function* runRuntimeExecutionLoop(
   };
   const budgets = [deps.maxToolCalls, request.maxToolCalls].filter((value): value is number => value !== undefined);
   const toolCallBudget = budgets.length ? Math.min(...budgets) : undefined;
-  let executedToolCalls = 0;
-  let replanCount = 0;
   const maxTerminalReplans = Math.max(0, Math.trunc(deps.maxTerminalReplans ?? 2));
-  let intentSequence = 0;
-  let wrappingUp = false;
   // Independent reads in one assistant step run in a bounded pool; a call
   // that can mutate state is a barrier. Results, history and emitted events
   // stay in model order, so replay and the tool-receipt gates are unchanged.
@@ -411,22 +449,60 @@ export async function* runRuntimeExecutionLoop(
     isError: true,
     ...(!isReadOnlyRuntimeTool(call.name) ? { execution: { outcome: 'unknown' as const, reasonCode: 'runtime_tool_timeout' as const } } : {}),
   });
-  // Actual in-flight tool count, shared by the sequential and pooled paths.
-  // The pool's configured size is an upper bound, not an observation.
-  let inFlightTools = 0;
-  // Monotonic per-run intent sequence; the barrier writes it durably before
-  // the action starts.
+  const progress: {
+    lastToolFinishedAt: number | null;
+    messages: RuntimePromptMessage[];
+  } = {
+    // Wall-clock instant the last tool finished, used to measure the gap until
+    // the next model dispatch (tool idle time).
+    lastToolFinishedAt: null,
+    messages: [],
+  };
+  return {
+    ...progress,
+    // A reasoning model can spend a whole round thinking and return no content
+    // and no tool call. Completing on that leaves the user with no reply at all.
+    emptyRetried: false,
+    executedToolCalls: 0,
+    firstActionMarked: false,
+    firstDispatchMarked: false,
+    firstProgressOutputMarked: false,
+    firstUsefulOutputMarked: false,
+    firstVisibleTextMarked: false,
+    // Actual in-flight tool count, shared by the sequential and pooled paths.
+    // The pool's configured size is an upper bound, not an observation.
+    inFlightTools: 0,
+    // Monotonic per-run intent sequence; the barrier writes it durably before
+    // the action starts.
+    intentSequence: 0,
+    message: prompt.user,
+    replanCount: 0,
+    wrappingUp: false,
+    timing, toolTimeoutMs, timeoutResult, priorRecords, transcriptGate, toolCallBudget, noteToolResult,
+    prompt, historyBudget, maxTerminalReplans, maxParallel,
+    get failureTrip() { return failureTrip; },
+  };
+}
+
+function createToolPipeline(
+  request: RuntimeKernelRequest,
+  deps: RuntimeExecutionLoopDeps,
+  transcript: Awaited<ReturnType<typeof createTranscriptState>>,
+  turn: NonNullable<RuntimeStageResult<typeof prepareRuntimeTurn>>,
+) {
+  const { signal } = transcript;
+  const { timing, toolTimeoutMs, timeoutResult } = turn;
   const runToolCall = async (
     call: RuntimeModelToolCall,
     round: number,
     onOutput?: RuntimeOutputSink,
   ): Promise<RuntimeToolResult> => {
-    if (timing && !firstActionMarked) {
+    if (timing && !turn.firstActionMarked) {
       timing.mark('first_action');
-      firstActionMarked = true;
+      turn.firstActionMarked = true;
     }
-    inFlightTools += 1;
-    const concurrentAtStart = inFlightTools;
+    turn.inFlightTools += 1;
+    const concurrentAtStart = turn.inFlightTools;
     const startedAt = Date.now();
     const record = async (result: RuntimeToolResult): Promise<RuntimeToolResult> => {
       timing?.recordToolCall({
@@ -469,7 +545,7 @@ export async function* runRuntimeExecutionLoop(
           // Observation/pre-tool hooks must never break execution.
         }
       }
-      executedToolCalls += 1;
+      turn.executedToolCalls += 1;
       // Handoff is not a provider dispatch ACK. Until the runner supplies an
       // authoritative result, cancellation of a mutating attempt is unknown.
       handedOff = true;
@@ -508,8 +584,8 @@ export async function* runRuntimeExecutionLoop(
       if (timer) clearTimeout(timer);
       signal?.removeEventListener('abort', forwardAbort);
       if (onToolAbort) controller.signal.removeEventListener('abort', onToolAbort);
-      inFlightTools -= 1;
-      lastToolFinishedAt = Date.now();
+      turn.inFlightTools -= 1;
+      turn.lastToolFinishedAt = Date.now();
     }
   };
   const intentRefusal = (call: RuntimeModelToolCall, reason: string): RuntimeToolResult => ({
@@ -574,12 +650,12 @@ export async function* runRuntimeExecutionLoop(
         return intentRefusal(call, 'no durable intent barrier is available for a mutating action on this route');
       }
     } else {
-      intentSequence += 1;
+      turn.intentSequence += 1;
       try {
         // The per-call deadline covers the barrier wait as well: a hung
         // durability write must not own the turn.
         const pendingBarrier = Promise.resolve(
-          deps.intentBarrier({ request, call, sequence: intentSequence }),
+          deps.intentBarrier({ request, call, sequence: turn.intentSequence }),
         );
         pendingBarrier.catch(() => {});
         await awaitBarrierWithDeadline(pendingBarrier);
@@ -629,7 +705,22 @@ export async function* runRuntimeExecutionLoop(
       closed = true;
     }
   }
+  return {
+    runWithIntentBarrier, runShellWithOutput,
+    get cancelledDuringBarrier() { return cancelledDuringBarrier; },
+    set cancelledDuringBarrier(value: typeof cancelledDuringBarrier) { cancelledDuringBarrier = value; },
+  };
+}
 
+async function* resumeConfirmation(
+  request: RuntimeKernelRequest,
+  transcript: Awaited<ReturnType<typeof createTranscriptState>>,
+  turn: NonNullable<RuntimeStageResult<typeof prepareRuntimeTurn>>,
+  tools: Awaited<ReturnType<typeof createToolPipeline>>,
+) {
+  const { signal, record, controlRecord } = transcript;
+  const { priorRecords, transcriptGate, toolCallBudget, noteToolResult } = turn;
+  const { runWithIntentBarrier } = tools;
   // A confirmation continuation has exact host-owned source and candidates.
   // Apply that snapshot before asking the model to plan again. The host tool
   // still requires the scoped human token; prose cannot grant approval.
@@ -646,28 +737,28 @@ export async function* runRuntimeExecutionLoop(
   // left, instead of the host repeating the same blocked notice verbatim.
   let awaitingConfirmation: string | undefined;
   for (const tool of pending.values()) {
-    const call = { id: `resume-correction-${toolObservationCount}`, name: 'transcript_glossary_apply', arguments: tool.input };
-    yield { type: 'tool_call', ...eventBase(request), metadata: { id: call.id, name: call.name, arguments: call.arguments } };
+    const call = { id: `resume-correction-${transcript.toolObservationCount}`, name: 'transcript_glossary_apply', arguments: tool.input };
+    yield { type: 'tool_call' as const, ...eventBase(request), metadata: { id: call.id, name: call.name, arguments: call.arguments } };
     const pre = transcriptGate.before(call.name, call.arguments);
-    const result = pre ?? (toolCallBudget !== undefined && executedToolCalls >= toolCallBudget
+    const result = pre ?? (toolCallBudget !== undefined && turn.executedToolCalls >= toolCallBudget
       ? { content: '[E_TOOL_CALL_BUDGET] This continuation was not executed: the run budget is exhausted.', isError: true }
       : await runWithIntentBarrier(call, 0));
-    if (toolCallBudget !== undefined && executedToolCalls >= toolCallBudget) wrappingUp = true;
+    if (toolCallBudget !== undefined && turn.executedToolCalls >= toolCallBudget) turn.wrappingUp = true;
     if (isRuntimeAborted(signal)) {
-      yield { type: 'cancelled', ...eventBase(request), metadata: { code: 'aborted' } };
+      yield { type: 'cancelled' as const, ...eventBase(request), metadata: { code: 'aborted' } };
       return;
     }
     noteToolResult(call, result);
     transcriptGate.after(call.name, call.arguments, result);
     const rendered = renderToolResult(call, result);
     await record('tool', rendered, { call_id: call.id, name: call.name, input: call.arguments, result });
-    yield { type: 'tool_result', ...eventBase(request), text: result.content, metadata: { id: call.id, name: call.name, isError: !!result.isError, ...(result.execution ? { execution: result.execution } : {}) } };
+    yield { type: 'tool_result' as const, ...eventBase(request), text: result.content, metadata: { id: call.id, name: call.name, isError: !!result.isError, ...(result.execution ? { execution: result.execution } : {}) } };
     if (result.isError && /^\[(?:E_RUNTIME_ISOLATION_UNAVAILABLE|E_EXECUTION_CLEANUP_PENDING|E_RUNTIME_CLEANUP_PENDING)\]/.test(result.content)) {
-      yield { type: 'error', ...eventBase(request), error: result.content, metadata: { code: 'execution_cleanup_pending' } };
+      yield { type: 'error' as const, ...eventBase(request), error: result.content, metadata: { code: 'execution_cleanup_pending' } };
       return;
     }
     if (isToolExecutionUnconfirmed(result.execution)) {
-      yield { type: 'error', ...eventBase(request),
+      yield { type: 'error' as const, ...eventBase(request),
         error: 'The correction action outcome is unconfirmed; inspect its receipt before repeating it.',
         metadata: { code: 'tool_execution_unconfirmed', incomplete: true, tool: call.name } };
       return;
@@ -679,7 +770,7 @@ export async function* runRuntimeExecutionLoop(
       continue;
     }
     if (result.correction?.state === 'blocked') {
-      yield { type: 'error', ...eventBase(request), error: result.correction.confirmationItems?.length
+      yield { type: 'error' as const, ...eventBase(request), error: result.correction.confirmationItems?.length
         ? result.correction.confirmationItems.map(item => `- 「${item.wrong}」 → 「${item.correct}」 (${item.count})\n  ${item.context}`).join('\n')
         : result.content,
         metadata: { code: 'transcript_correction_incomplete' } };
@@ -694,703 +785,809 @@ export async function* runRuntimeExecutionLoop(
     'If their intent is clear, quote back the exact reply that encodes it, naming each item, for example 「ok 不改，其他都改」, and ask them to send exactly that or tick the card. A bare 「确认」 no longer approves anything here.',
   ].join(' ') : '';
   if (awaitingNote) await controlRecord('confirmation', awaitingNote);
-  if (wrappingUp) await controlRecord('budget', RUNTIME_CONTROL_TEXT.budget);
-  for (let round = 0; round <= deps.maxToolRounds + 1; round += 1) {
-    if (isRuntimeAborted(signal)) {
-      yield { type: 'cancelled', ...eventBase(request), metadata: { code: 'aborted' } };
-      return;
-    }
-    const roundSteers = takeSteers();
-    if (roundSteers.length) yield* consumeSteers(roundSteers);
-    const modelErrorMetadata = (code: string | undefined) => wrappingUp
-      ? { code: 'tool_call_limit', incomplete: true, reason: code ?? 'wrapup_error' }
-      : { code };
-    let finalText = '';
-    let acceptedTextRecorded = false;
-    let recordFailure: unknown;
-    const persistAcceptedText = async () => {
-      const text = stripHiddenMetadata(finalText);
-      if (!acceptedTextRecorded && text.trim()) {
-        try { await record('assistant', text); } catch (error) { recordFailure = error; throw error; }
-        acceptedTextRecorded = true;
-      }
-    };
-    let visibleText = '';
-    let commitUsefulOutput: (() => void) | undefined;
-    let commitAnswerOutput: (() => void) | undefined;
-    let commitProgressOutput: (() => void) | undefined;
-    const textFilter = createHiddenMetadataFilter();
-    const toolCalls: RuntimeModelToolCall[] = [];
-    const forecastCalls: RuntimeModelToolCall[] = [];
+  if (turn.wrappingUp) await controlRecord('budget', RUNTIME_CONTROL_TEXT.budget);
+  return { awaitingConfirmation };
+}
 
-    if (round > 0 && lastToolFinishedAt !== null) {
-      timing?.recordToolGap(Date.now() - lastToolFinishedAt);
-      lastToolFinishedAt = null;
+async function* startRuntimeRound(
+  request: RuntimeKernelRequest,
+  deps: RuntimeExecutionLoopDeps,
+  round: number,
+  transcript: Awaited<ReturnType<typeof createTranscriptState>>,
+  turn: NonNullable<RuntimeStageResult<typeof prepareRuntimeTurn>>,
+) {
+  const { signal, takeSteers, consumeSteers, record } = transcript;
+  const { timing } = turn;
+  if (isRuntimeAborted(signal)) {
+    yield { type: 'cancelled' as const, ...eventBase(request), metadata: { code: 'aborted' } };
+    return;
+  }
+  const roundSteers = takeSteers();
+  if (roundSteers.length) yield* consumeSteers(roundSteers);
+  const modelErrorMetadata = (code: string | undefined) => turn.wrappingUp
+    ? { code: 'tool_call_limit', incomplete: true, reason: code ?? 'wrapup_error' }
+    : { code };
+  let finalText = '';
+  let acceptedTextRecorded = false;
+  let recordFailure: unknown;
+  const persistAcceptedText = async () => {
+    const text = stripHiddenMetadata(finalText);
+    if (!acceptedTextRecorded && text.trim()) {
+      try { await record('assistant', text); } catch (error) { recordFailure = error; throw error; }
+      acceptedTextRecorded = true;
     }
-    const streamIdleTimeoutMs = deps.streamIdleTimeoutMs ?? DEFAULT_RUNTIME_KERNEL_CONFIG.streamIdleTimeoutMs;
-    const maxModelRetries = deps.maxModelRetries ?? DEFAULT_RUNTIME_KERNEL_CONFIG.maxModelRetries;
-    let modelAttempt = 0;
-    let streamFinished = false;
-    while (!streamFinished) {
-      // FK-18: `first_dispatch` is the start of the model invocation itself.
-      // Marking it on the first delta conflated provider thinking with app
-      // preparation, and a tool-only round never marked it at all.
-      if (!firstDispatchMarked) {
-        timing?.mark('first_dispatch');
-        firstDispatchMarked = true;
-      }
-      // Each attempt owns an AbortController: a retry must abort the abandoned
-      // request instead of leaving it streaming into the next attempt.
-      const roundStartedAt = Date.now();
-      const roundUsage: RuntimeModelUsage = {};
-      let requestDiagnostic: PromptRequestDiagnostic | undefined;
-      const acceptRequestDiagnostic = (value: PromptRequestDiagnostic) => {
-        const diagnostic = sanitizePromptRequestDiagnostic(value);
-        if (diagnostic) {
-          requestDiagnostic = diagnostic;
-          diagnosticResetReasons.clear();
-        }
-      };
-      const attemptController = new AbortController();
-      const attemptSignal = signal
-        ? AbortSignal.any([signal, attemptController.signal])
-        : attemptController.signal;
-      const requestTools = wrappingUp ? [] : getRuntimeOpenAIToolCatalog(deps.toolRunner.catalog);
-      // Capture this attempt's actual definitions before stream() can yield or
-      // the live catalog can drift. This does not change request/cache fields.
-      const prefixDigest = promptPrefixDigest({ systemRules: prompt.system, toolCatalog: requestTools });
-      // Recheck on EVERY attempt, including network retries. Cache scope alone
-      // cannot see live connector/actor toggles. Failure sends no old payload.
-      await deps.toolRunner.validateModelStep?.(attemptSignal);
-      let current = await preparePriorTranscript(request, rawRows, authorizeHistory, attemptSignal, true);
-      // A new effect's receipt is necessary context. Hiding it and continuing
-      // can cause the model to repeat the effect. Historical loss can reset;
-      // current-request loss must stop before any further model dispatch.
-      if (current.omittedRawIndices.some(i => rawRows[i]?.role === 'tool'
-        && rawRows[i].request_id === request.requestId)) {
-        throw new Error('E_RUNTIME_CURRENT_RECEIPT_AUTHORIZATION_REQUIRED');
-      }
-      projectionReceipt = { rendererVersion: PROMPT_RENDERER_VERSION, throughRawRecord: current.rawCursor, omittedRawIndices: current.omittedRawIndices, invalidatedRawIndices: current.invalidatedRawIndices };
-      const losses = current.omittedRawIndices.map(rawIndex => ({ rawIndex, retainedChars: 0 }));
-      activeSources = current.replayRawIndices.filter(i => rawRows[i].tool);
-      evidenceRows.splice(0, evidenceRows.length, ...current.records.filter(r => r.tool));
-      if (current.authorityChanged || hasNewProjectionLoss(epochState, losses)) {
-        await advanceEpoch('scope_changed', losses, null);
-        await controlRecord('history_reset', RUNTIME_CONTROL_TEXT.history_reset);
-        // Only a hidden epoch row and this model-visible reset notice were
-        // appended. Keep the authorization snapshot that the epoch records;
-        // another live check here could disagree with that durable receipt.
-        const noticeIndex = rawRows.length - 1;
-        const notice = rawRows[noticeIndex];
-        current = { ...current, checkpointEpoch: epochState.epoch, replacement: undefined, cache: null,
-          rawCursor: rawRows.length, sourceDigest: rawPromptSourceDigest(rawRows),
-          replayRecords: [...current.replayRecords, notice], replayRawIndices: [...current.replayRawIndices, noticeIndex],
-          records: [...current.records, notice], rawIndices: [...current.rawIndices, noticeIndex] };
-      }
-      const frozen = await freezePriorTranscript(current);
-      messages = frozen.messages;
-      const pressure = buildPressureCheckpoint({ rawRecords: rawRows,
-        records: current.replayRecords, rawIndices: current.replayRawIndices, messages,
-        scopeHash, requestId: request.requestId, system: prompt.system, tools: requestTools,
-        softMaxChars: deps.softPromptContextChars ?? DEFAULT_RUNTIME_KERNEL_CONFIG.softPromptContextChars,
-        maxChars: deps.maxPromptContextChars ?? DEFAULT_RUNTIME_KERNEL_CONFIG.maxPromptContextChars,
-        historyBudget, previousReplacement: current.replacement });
-      if (pressure) {
-        const { replacement, losses: pressureLosses } = pressure;
-        // A single durable control carries both the loss epoch and replacement.
-        // Do not modify first snapshots or switch the sent view before append.
-        projectionReceipt = { rendererVersion: PROMPT_RENDERER_VERSION, throughRawRecord: current.rawCursor,
-          omittedRawIndices: current.omittedRawIndices, invalidatedRawIndices: current.invalidatedRawIndices };
-        const reason = replacement.messages.some(m => m.content.startsWith('## Runtime history checkpoint')) ? 'pressure_checkpoint' : 'prune';
-        await advanceEpoch(reason, pressureLosses, replacement);
-        messages = [...replacement.messages];
-        await freezePriorTranscript({ ...current, checkpointEpoch: epochState.epoch, replacement, cache: null });
-      }
-      message = messages.map(block => block.content).join('\n\n');
-      // Prompt persistence awaited after the history gate; fence actual dispatch.
-      await deps.toolRunner.validateModelStep?.(attemptSignal);
-      const iterator = deps.modelAdapter.stream({
-        userId: request.userId,
-        requestId: request.requestId,
-        runtimeSessionId: request.runtimeSessionId,
-        message,
-        messages,
-        systemPrompt: prompt.system,
-        modelProfile: request.modelProfile,
-        workingDir: request.workingDir,
-        readOnlyRoots: request.readOnlyRoots,
-        tools: requestTools,
-        promptProjection: { checkpointEpoch: epochState.epoch, scopeDigest: scopeHash,
-          rendererVersion: PROMPT_RENDERER_VERSION, sourceDigest: current.sourceDigest,
-          controlHeadDigest: diagnosticResetHistory.at(-1)?.controlDigest,
-          throughRawRecord: current.rawCursor, resetReasons: [...diagnosticResetReasons], resetHistory: [...diagnosticResetHistory] },
-        ...(wrappingUp ? { maxOutputTokens: 1200 } : {}),
-      }, { signal: attemptSignal,
-        // Submission can race cancellation before nextModelEvent returns. Keep
-        // the same sanitized receipt even when its iterator event loses the race.
-        onRequestDiagnostic: acceptRequestDiagnostic,
-      })[Symbol.asyncIterator]();
-      let interrupted = false;
-      let attemptCompleted = false;
-      let retryCategory: RetryCategory = 'network';
-      const retryable = (): boolean => !wrappingUp && finalText === '' && toolCalls.length === 0 && forecastCalls.length === 0 && modelAttempt < maxModelRetries;
-      try {
-        for (;;) {
-          const next = await nextModelEvent(iterator, streamIdleTimeoutMs, signal);
-          if (next === MODEL_STREAM_IDLE) {
-            if (isRuntimeAborted(signal)) {
-              await persistAcceptedText();
-            yield { type: 'cancelled', ...eventBase(request), metadata: { code: 'aborted' } };
-              void iterator.return?.().catch(() => {});
-              return;
-            }
-            if (!retryable()) {
-              await persistAcceptedText();
-              yield {
-                type: 'error',
-                ...eventBase(request),
-                error: `model stream produced no event for ${streamIdleTimeoutMs}ms`,
-                metadata: modelErrorMetadata('model_stream_idle'),
-              };
-              void iterator.return?.().catch(() => {});
-              return;
-            }
-            interrupted = true;
-            attemptController.abort();
-            void iterator.return?.().catch(() => {});
-            break;
-          }
-          if (isRuntimeAborted(signal)) {
-            attemptController.abort();
-            await persistAcceptedText();
-            yield { type: 'cancelled', ...eventBase(request), metadata: { code: 'aborted' } };
-            return;
-          }
-          if (next.done) { attemptCompleted = true; break; }
-          const modelEvent = next.value;
-          if (modelEvent.type === 'done') { attemptCompleted = true; break; }
-          if (isRuntimeAborted(signal)) {
-            await persistAcceptedText();
-            yield { type: 'cancelled', ...eventBase(request), metadata: { code: 'aborted' } };
-            void iterator.return?.().catch(() => {});
-            return;
-          }
-          if (modelEvent.type === 'request_diagnostic') {
-            acceptRequestDiagnostic(modelEvent.diagnostic);
-          } else if (modelEvent.type === 'delta') {
-            finalText += modelEvent.text;
-            // An unverified "minutes are ready" must not leak through streaming.
-            const visible = textFilter.push(modelEvent.text);
-            if (!wrappingUp && !transcriptGate.closed() && visible) {
-              visibleText += visible;
-              if (timing && visible.trim()) {
-                if (!firstVisibleTextMarked) {
-                  timing.mark('first_visible_text');
-                  firstVisibleTextMarked = true;
-                }
-                if (!firstProgressOutputMarked && !commitProgressOutput) {
-                  commitProgressOutput = timing.captureMark('first_progress_output');
-                }
-                // A streamed preamble can be followed by tools much later.
-                // Capture now, classify after the entire round is known. No
-                // model/classifier call or display delay is introduced.
-                if (!firstUsefulOutputMarked && !commitUsefulOutput
-                  && !isPossibleStatusPlaceholderPrefix(visibleText.slice(0, 64))) {
-                  commitUsefulOutput = timing.captureMark('first_useful_output');
-                  commitAnswerOutput = timing.captureMark('first_answer_output');
-                }
-              }
-              yield { type: 'model_delta', ...eventBase(request), text: visible };
-            }
-          } else if (modelEvent.type === 'tool_call') {
-            // Forecasts are metadata, never executable tools or visible tool events.
-            if (modelEvent.call.name === KSTAR_FORECAST_TOOL) {
-              forecastCalls.push(modelEvent.call);
-            } else {
-              toolCalls.push(modelEvent.call);
-              const toolCallEvent: RuntimeKernelEvent = {
-                type: 'tool_call',
-                ...eventBase(request),
-                metadata: { id: modelEvent.call.id, name: modelEvent.call.name, arguments: modelEvent.call.arguments },
-              };
-              if (!wrappingUp) yield toolCallEvent;
-            }
-          } else if (modelEvent.type === 'usage') {
-            const usage = modelEvent.usage;
-            if (usage.inputTokens !== undefined) roundUsage.inputTokens = usage.inputTokens;
-            if (usage.outputTokens !== undefined) roundUsage.outputTokens = usage.outputTokens;
-            if (usage.totalTokens !== undefined) roundUsage.totalTokens = usage.totalTokens;
-            if (usage.cacheReadTokens !== undefined) roundUsage.cacheReadTokens = usage.cacheReadTokens;
-            if (usage.cacheWriteTokens !== undefined) roundUsage.cacheWriteTokens = usage.cacheWriteTokens;
-          } else if (modelEvent.type === 'error') {
-            if (modelEvent.code === 'cancelled' || isRuntimeAborted(signal)) {
-              await persistAcceptedText();
-            yield { type: 'cancelled', ...eventBase(request), metadata: { code: 'aborted' } };
-              return;
-            }
-            retryCategory = modelEvent.code === 'provider_auth' ? 'auth'
-              : modelEvent.code === 'provider_rate_limit' ? 'rate_limit'
-              : modelEvent.code === 'provider_server_error' ? 'server'
-              : modelEvent.code === 'provider_network' ? 'network'
-              : modelEvent.code === 'cancelled' ? 'cancelled'
-              : 'other';
-            if (retryable()) {
-              interrupted = true;
-              attemptController.abort();
-              void iterator.return?.().catch(() => {});
-              break;
-            }
-            await persistAcceptedText();
-            yield { type: 'error', ...eventBase(request), error: modelEvent.message, metadata: modelErrorMetadata(modelEvent.code) };
-            void iterator.return?.().catch(() => {});
-            return;
-          }
-        }
-      } catch (error) {
-        if (recordFailure) throw recordFailure;
+  };
+  const textFilter = createHiddenMetadataFilter();
+  const toolCalls: RuntimeModelToolCall[] = [];
+  const forecastCalls: RuntimeModelToolCall[] = [];
+
+  if (round > 0 && turn.lastToolFinishedAt !== null) {
+    timing?.recordToolGap(Date.now() - turn.lastToolFinishedAt);
+    turn.lastToolFinishedAt = null;
+  }
+  const streamIdleTimeoutMs = deps.streamIdleTimeoutMs ?? DEFAULT_RUNTIME_KERNEL_CONFIG.streamIdleTimeoutMs;
+  const maxModelRetries = deps.maxModelRetries ?? DEFAULT_RUNTIME_KERNEL_CONFIG.maxModelRetries;
+  const progress: {
+    commitAnswerOutput: (() => void) | undefined;
+    commitProgressOutput: (() => void) | undefined;
+    commitUsefulOutput: (() => void) | undefined;
+  } = {
+    commitAnswerOutput: undefined,
+    commitProgressOutput: undefined,
+    commitUsefulOutput: undefined,
+  };
+  return {
+    ...progress,
+    modelAttempt: 0,
+    streamFinished: false,
+    visibleText: '',
+    toolCalls, forecastCalls, maxModelRetries, streamIdleTimeoutMs, persistAcceptedText,
+    modelErrorMetadata, textFilter,
+    get finalText() { return finalText; },
+    set finalText(value: typeof finalText) { finalText = value; },
+    get recordFailure() { return recordFailure; },
+  };
+}
+
+async function openModelAttempt(
+  request: RuntimeKernelRequest,
+  deps: RuntimeExecutionLoopDeps,
+  transcript: Awaited<ReturnType<typeof createTranscriptState>>,
+  turn: NonNullable<RuntimeStageResult<typeof prepareRuntimeTurn>>,
+) {
+  const {
+    diagnosticResetReasons, signal, rawRows, authorizeHistory, evidenceRows, advanceEpoch,
+    controlRecord, scopeHash, diagnosticResetHistory
+  } = transcript;
+  const { timing, prompt, historyBudget } = turn;
+  // FK-18: `first_dispatch` is the start of the model invocation itself.
+  // Marking it on the first delta conflated provider thinking with app
+  // preparation, and a tool-only round never marked it at all.
+  if (!turn.firstDispatchMarked) {
+    timing?.mark('first_dispatch');
+    turn.firstDispatchMarked = true;
+  }
+  // Each attempt owns an AbortController: a retry must abort the abandoned
+  // request instead of leaving it streaming into the next attempt.
+  const roundStartedAt = Date.now();
+  const roundUsage: RuntimeModelUsage = {};
+  let requestDiagnostic: PromptRequestDiagnostic | undefined;
+  const acceptRequestDiagnostic = (value: PromptRequestDiagnostic) => {
+    const diagnostic = sanitizePromptRequestDiagnostic(value);
+    if (diagnostic) {
+      requestDiagnostic = diagnostic;
+      diagnosticResetReasons.clear();
+    }
+  };
+  const attemptController = new AbortController();
+  const attemptSignal = signal
+    ? AbortSignal.any([signal, attemptController.signal])
+    : attemptController.signal;
+  const requestTools = turn.wrappingUp ? [] : getRuntimeOpenAIToolCatalog(deps.toolRunner.catalog);
+  // Capture this attempt's actual definitions before stream() can yield or
+  // the live catalog can drift. This does not change request/cache fields.
+  const prefixDigest = promptPrefixDigest({ systemRules: prompt.system, toolCatalog: requestTools });
+  // Recheck on EVERY attempt, including network retries. Cache scope alone
+  // cannot see live connector/actor toggles. Failure sends no old payload.
+  await deps.toolRunner.validateModelStep?.(attemptSignal);
+  let current = await preparePriorTranscript(request, rawRows, authorizeHistory, attemptSignal, true);
+  // A new effect's receipt is necessary context. Hiding it and continuing
+  // can cause the model to repeat the effect. Historical loss can reset;
+  // current-request loss must stop before any further model dispatch.
+  if (current.omittedRawIndices.some(i => rawRows[i]?.role === 'tool'
+    && rawRows[i].request_id === request.requestId)) {
+    throw new Error('E_RUNTIME_CURRENT_RECEIPT_AUTHORIZATION_REQUIRED');
+  }
+  transcript.projectionReceipt = { rendererVersion: PROMPT_RENDERER_VERSION, throughRawRecord: current.rawCursor, omittedRawIndices: current.omittedRawIndices, invalidatedRawIndices: current.invalidatedRawIndices };
+  const losses = current.omittedRawIndices.map(rawIndex => ({ rawIndex, retainedChars: 0 }));
+  transcript.activeSources = current.replayRawIndices.filter(i => rawRows[i].tool);
+  evidenceRows.splice(0, evidenceRows.length, ...current.records.filter(r => r.tool));
+  if (current.authorityChanged || hasNewProjectionLoss(transcript.epochState, losses)) {
+    await advanceEpoch('scope_changed', losses, null);
+    await controlRecord('history_reset', RUNTIME_CONTROL_TEXT.history_reset);
+    // Only a hidden epoch row and this model-visible reset notice were
+    // appended. Keep the authorization snapshot that the epoch records;
+    // another live check here could disagree with that durable receipt.
+    const noticeIndex = rawRows.length - 1;
+    const notice = rawRows[noticeIndex];
+    current = { ...current, checkpointEpoch: transcript.epochState.epoch, replacement: undefined, cache: null,
+      rawCursor: rawRows.length, sourceDigest: rawPromptSourceDigest(rawRows),
+      replayRecords: [...current.replayRecords, notice], replayRawIndices: [...current.replayRawIndices, noticeIndex],
+      records: [...current.records, notice], rawIndices: [...current.rawIndices, noticeIndex] };
+  }
+  const frozen = await freezePriorTranscript(current);
+  turn.messages = frozen.messages;
+  const pressure = buildPressureCheckpoint({ rawRecords: rawRows,
+    records: current.replayRecords, rawIndices: current.replayRawIndices, messages: turn.messages,
+    scopeHash, requestId: request.requestId, system: prompt.system, tools: requestTools,
+    softMaxChars: deps.softPromptContextChars ?? DEFAULT_RUNTIME_KERNEL_CONFIG.softPromptContextChars,
+    maxChars: deps.maxPromptContextChars ?? DEFAULT_RUNTIME_KERNEL_CONFIG.maxPromptContextChars,
+    historyBudget, previousReplacement: current.replacement });
+  if (pressure) {
+    const { replacement, losses: pressureLosses } = pressure;
+    // A single durable control carries both the loss epoch and replacement.
+    // Do not modify first snapshots or switch the sent view before append.
+    transcript.projectionReceipt = { rendererVersion: PROMPT_RENDERER_VERSION, throughRawRecord: current.rawCursor,
+      omittedRawIndices: current.omittedRawIndices, invalidatedRawIndices: current.invalidatedRawIndices };
+    const reason = replacement.messages.some(m => m.content.startsWith('## Runtime history checkpoint')) ? 'pressure_checkpoint' : 'prune';
+    await advanceEpoch(reason, pressureLosses, replacement);
+    turn.messages = [...replacement.messages];
+    await freezePriorTranscript({ ...current, checkpointEpoch: transcript.epochState.epoch, replacement, cache: null });
+  }
+  turn.message = turn.messages.map(block => block.content).join('\n\n');
+  // Prompt persistence awaited after the history gate; fence actual dispatch.
+  await deps.toolRunner.validateModelStep?.(attemptSignal);
+  const iterator = deps.modelAdapter.stream({
+    userId: request.userId,
+    requestId: request.requestId,
+    runtimeSessionId: request.runtimeSessionId,
+    message: turn.message,
+    messages: turn.messages,
+    systemPrompt: prompt.system,
+    modelProfile: request.modelProfile,
+    workingDir: request.workingDir,
+    readOnlyRoots: request.readOnlyRoots,
+    tools: requestTools,
+    promptProjection: { checkpointEpoch: transcript.epochState.epoch, scopeDigest: scopeHash,
+      rendererVersion: PROMPT_RENDERER_VERSION, sourceDigest: current.sourceDigest,
+      controlHeadDigest: diagnosticResetHistory.at(-1)?.controlDigest,
+      throughRawRecord: current.rawCursor, resetReasons: [...diagnosticResetReasons], resetHistory: [...diagnosticResetHistory] },
+    ...(turn.wrappingUp ? { maxOutputTokens: 1200 } : {}),
+  }, { signal: attemptSignal,
+    // Submission can race cancellation before nextModelEvent returns. Keep
+    // the same sanitized receipt even when its iterator event loses the race.
+    onRequestDiagnostic: acceptRequestDiagnostic,
+  })[Symbol.asyncIterator]();
+  return {
+    iterator, attemptController, acceptRequestDiagnostic, roundUsage, roundStartedAt, prefixDigest,
+    get requestDiagnostic() { return requestDiagnostic; },
+  };
+}
+
+async function* consumeModelAttempt(
+  request: RuntimeKernelRequest,
+  round: number,
+  transcript: Awaited<ReturnType<typeof createTranscriptState>>,
+  turn: NonNullable<RuntimeStageResult<typeof prepareRuntimeTurn>>,
+  step: NonNullable<RuntimeStageResult<typeof startRuntimeRound>>,
+  attempt: Awaited<ReturnType<typeof openModelAttempt>>,
+) {
+  const { signal } = transcript;
+  const { transcriptGate, timing, prompt } = turn;
+  const {
+    toolCalls, forecastCalls, maxModelRetries, streamIdleTimeoutMs, persistAcceptedText,
+    modelErrorMetadata, textFilter
+  } = step;
+  const {
+    iterator, attemptController, acceptRequestDiagnostic, roundUsage, roundStartedAt, prefixDigest
+  } = attempt;
+  let interrupted = false;
+  let attemptCompleted = false;
+  let retryCategory: RetryCategory = 'network';
+  const retryable = (): boolean => !turn.wrappingUp && step.finalText === '' && toolCalls.length === 0 && forecastCalls.length === 0 && step.modelAttempt < maxModelRetries;
+  try {
+    for (;;) {
+      const next = await nextModelEvent(iterator, streamIdleTimeoutMs, signal);
+      if (next === MODEL_STREAM_IDLE) {
         if (isRuntimeAborted(signal)) {
           await persistAcceptedText();
-          yield { type: 'cancelled', ...eventBase(request), metadata: { code: 'aborted' } };
+        yield { type: 'cancelled' as const, ...eventBase(request), metadata: { code: 'aborted' } };
+          void iterator.return?.().catch(() => {});
           return;
         }
         if (!retryable()) {
           await persistAcceptedText();
           yield {
-            type: 'error',
+            type: 'error' as const,
             ...eventBase(request),
-            error: error instanceof Error ? error.message : String(error),
-            metadata: modelErrorMetadata('model_stream_error'),
+            error: `model stream produced no event for ${streamIdleTimeoutMs}ms`,
+            metadata: modelErrorMetadata('model_stream_idle'),
           };
+          void iterator.return?.().catch(() => {});
           return;
         }
         interrupted = true;
         attemptController.abort();
-      } finally {
-        if (!attemptCompleted) attemptController.abort();
         void iterator.return?.().catch(() => {});
-        timing?.recordModelRound({
-          durationMs: Date.now() - roundStartedAt,
-          retry: modelAttempt > 0,
-          usage: roundUsage,
-        });
-        await appendRuntimeRoundMetric(request.userId, {
-          kind: 'round',
-          usage_schema_version: 2,
-          request_id: request.requestId,
-          runtime_session_id: request.runtimeSessionId,
-          ...(request.traceId ? { trace_id: request.traceId } : {}),
-          round,
-          prompt_chars: prompt.system.length + message.length,
-          tool_calls: toolCalls.length,
-          model_ms: Date.now() - roundStartedAt,
-          prompt_prefix_digest: prefixDigest,
-          prompt_prefix_digest_version: PROMPT_PREFIX_DIGEST_VERSION,
-          ...(requestDiagnostic ? { request_diagnostic: requestDiagnostic } : {}),
-          model_attempts: 1,
-          attempt: modelAttempt,
-          phase: wrappingUp ? 'wrapup' : 'execution',
-          ...(roundUsage.inputTokens !== undefined ? { input_tokens: roundUsage.inputTokens } : {}),
-          ...(roundUsage.outputTokens !== undefined ? { output_tokens: roundUsage.outputTokens } : {}),
-          ...(roundUsage.totalTokens !== undefined ? { total_tokens: roundUsage.totalTokens } : {}),
-          ...(roundUsage.cacheReadTokens !== undefined ? { cache_read_tokens: roundUsage.cacheReadTokens } : {}),
-          ...(roundUsage.cacheWriteTokens !== undefined ? { cache_write_tokens: roundUsage.cacheWriteTokens } : {}),
-          ...(request.agentId ? { agent_id: request.agentId } : {}),
-          created_at: new Date().toISOString(),
-        });
-      }
-      if (!interrupted) {
-        streamFinished = true;
         break;
       }
-      modelAttempt += 1;
-      if (modelAttempt > maxModelRetries) {
-        yield {
-          type: 'error',
-          ...eventBase(request),
-          error: `model stream did not recover after ${maxModelRetries} retries`,
-          metadata: modelErrorMetadata('model_stream_idle'),
-        };
+      if (isRuntimeAborted(signal)) {
+        attemptController.abort();
+        await persistAcceptedText();
+        yield { type: 'cancelled' as const, ...eventBase(request), metadata: { code: 'aborted' } };
         return;
       }
-      // Shared retry policy: classification, bounded backoff and provider
-      // Retry-After live in util/execution-policy, not in this loop.
-      const category: RetryCategory = retryCategory;
-      const decision = decideRetry({
-        category,
-        attempt: modelAttempt - 1,
-        visibleOutput: finalText.trim().length > 0,
-        effectStarted: toolCalls.length > 0,
-      });
-      if (decision.action === 'stop') {
-        yield { type: 'error', ...eventBase(request), error: decision.code, metadata: { code: decision.code } };
+      if (next.done) { attemptCompleted = true; break; }
+      const modelEvent = next.value;
+      if (modelEvent.type === 'done') { attemptCompleted = true; break; }
+      if (isRuntimeAborted(signal)) {
+        await persistAcceptedText();
+        yield { type: 'cancelled' as const, ...eventBase(request), metadata: { code: 'aborted' } };
+        void iterator.return?.().catch(() => {});
         return;
       }
-      await pause(decision.delayMs);
+      if (modelEvent.type === 'request_diagnostic') {
+        acceptRequestDiagnostic(modelEvent.diagnostic);
+      } else if (modelEvent.type === 'delta') {
+        step.finalText += modelEvent.text;
+        // An unverified "minutes are ready" must not leak through streaming.
+        const visible = textFilter.push(modelEvent.text);
+        if (!turn.wrappingUp && !transcriptGate.closed() && visible) {
+          step.visibleText += visible;
+          if (timing && visible.trim()) {
+            if (!turn.firstVisibleTextMarked) {
+              timing.mark('first_visible_text');
+              turn.firstVisibleTextMarked = true;
+            }
+            if (!turn.firstProgressOutputMarked && !step.commitProgressOutput) {
+              step.commitProgressOutput = timing.captureMark('first_progress_output');
+            }
+            // A streamed preamble can be followed by tools much later.
+            // Capture now, classify after the entire round is known. No
+            // model/classifier call or display delay is introduced.
+            if (!turn.firstUsefulOutputMarked && !step.commitUsefulOutput
+              && !isPossibleStatusPlaceholderPrefix(step.visibleText.slice(0, 64))) {
+              step.commitUsefulOutput = timing.captureMark('first_useful_output');
+              step.commitAnswerOutput = timing.captureMark('first_answer_output');
+            }
+          }
+          yield { type: 'model_delta' as const, ...eventBase(request), text: visible };
+        }
+      } else if (modelEvent.type === 'tool_call') {
+        // Forecasts are metadata, never executable tools or visible tool events.
+        if (modelEvent.call.name === KSTAR_FORECAST_TOOL) {
+          forecastCalls.push(modelEvent.call);
+        } else {
+          toolCalls.push(modelEvent.call);
+          const toolCallEvent: RuntimeKernelEvent = {
+            type: 'tool_call',
+            ...eventBase(request),
+            metadata: { id: modelEvent.call.id, name: modelEvent.call.name, arguments: modelEvent.call.arguments },
+          };
+          if (!turn.wrappingUp) yield toolCallEvent;
+        }
+      } else if (modelEvent.type === 'usage') {
+        const usage = modelEvent.usage;
+        if (usage.inputTokens !== undefined) roundUsage.inputTokens = usage.inputTokens;
+        if (usage.outputTokens !== undefined) roundUsage.outputTokens = usage.outputTokens;
+        if (usage.totalTokens !== undefined) roundUsage.totalTokens = usage.totalTokens;
+        if (usage.cacheReadTokens !== undefined) roundUsage.cacheReadTokens = usage.cacheReadTokens;
+        if (usage.cacheWriteTokens !== undefined) roundUsage.cacheWriteTokens = usage.cacheWriteTokens;
+      } else if (modelEvent.type === 'error') {
+        if (modelEvent.code === 'cancelled' || isRuntimeAborted(signal)) {
+          await persistAcceptedText();
+        yield { type: 'cancelled' as const, ...eventBase(request), metadata: { code: 'aborted' } };
+          return;
+        }
+        retryCategory = modelEvent.code === 'provider_auth' ? 'auth'
+          : modelEvent.code === 'provider_rate_limit' ? 'rate_limit'
+          : modelEvent.code === 'provider_server_error' ? 'server'
+          : modelEvent.code === 'provider_network' ? 'network'
+          : modelEvent.code === 'cancelled' ? 'cancelled'
+          : 'other';
+        if (retryable()) {
+          interrupted = true;
+          attemptController.abort();
+          void iterator.return?.().catch(() => {});
+          break;
+        }
+        await persistAcceptedText();
+        yield { type: 'error' as const, ...eventBase(request), error: modelEvent.message, metadata: modelErrorMetadata(modelEvent.code) };
+        void iterator.return?.().catch(() => {});
+        return;
+      }
     }
-
-    finalText = stripHiddenMetadata(finalText);
+  } catch (error) {
+    if (step.recordFailure) throw step.recordFailure;
     if (isRuntimeAborted(signal)) {
       await persistAcceptedText();
-      yield { type: 'cancelled', ...eventBase(request), metadata: { code: 'aborted' } };
+      yield { type: 'cancelled' as const, ...eventBase(request), metadata: { code: 'aborted' } };
       return;
     }
-    if (wrappingUp) {
-      const reply = !toolCalls.length && !forecastCalls.length ? finalText.trim() : '';
-      if (reply) await record('assistant', reply);
-      if (isRuntimeAborted(signal)) {
-        yield { type: 'cancelled', ...eventBase(request), metadata: { code: 'aborted' } };
-        return;
-      }
-      yield { type: 'error', ...eventBase(request),
-        error: 'Tool-call budget exhausted; task completion has not been established.',
-        metadata: { code: 'tool_call_limit', incomplete: true,
-          ...(reply ? { reply } : {}),
-          ...(toolCalls.length || forecastCalls.length ? { reason: 'wrapup_tool_call_disallowed' } : {}) } };
-      return;
-    }
-    if (!toolCalls.length) {
-      const recovered = parseTextToolCalls(finalText, new Set(deps.toolRunner.catalog.map((entry) => entry.name)), `text-call-${round}`);
-      if (recovered) {
-        for (const call of recovered) {
-          if (call.name === KSTAR_FORECAST_TOOL) { forecastCalls.push(call); continue; }
-          toolCalls.push(call);
-          yield { type: 'tool_call', ...eventBase(request), metadata: { id: call.id, name: call.name, arguments: call.arguments } };
-        }
-        finalText = '';
-      }
-    }
-    if ((toolCalls.length || forecastCalls.length) && finalText.trim()) await record('assistant', finalText);
-    if (toolCalls.length || forecastCalls.length) {
-      const evidence: RuntimeResultEvidence[] = [];
-      const restoredReads: NonNullable<RuntimeToolResult['retrieval']>[] = [];
-      for (const row of evidenceRows) {
-        const result = row.tool?.result;
-        if (!result) continue;
-        const receipt = result.persistedOutput;
-        if (receipt) evidence.push({ ref: receipt.ref, ...(receipt.sourceVersion ? { sourceVersion: receipt.sourceVersion } : {}),
-          sourceStatus: receipt.sourceStatus ?? 'unknown', sourceIsError: result.isError === true,
-          sourceUnconfirmed: isToolExecutionUnconfirmed(result.execution) });
-        if (result.retrieval) {
-          evidence.push(result.retrieval);
-          restoredReads.push(result.retrieval);
-        }
-      }
-      deps.toolRunner.beginModelStep?.({ epoch: epochState.epoch, evidence, restoredReads });
-    }
-    let forecastHandled = false;
-    for (const call of forecastCalls) {
-      forecastHandled = true;
-      const parsed = parseKstarForecastEnvelope(call.arguments);
-      let result: RuntimeToolResult;
-      if (parsed.ok) {
-        try {
-          await deps.forecastSink?.({ request, envelope: parsed.envelope, frozenAt: new Date().toISOString() });
-          result = { content: `Forecast recorded for ${parsed.envelope.actions.length} action(s). Continue with the planned work.` };
-        } catch {
-          // 预测是学习信号，不是执行门：落盘失败只回灌一句，不阻断任务。
-          result = { content: 'Forecast was not recorded; continue with the planned work.' };
-        }
-      } else {
-        result = { content: `[E_KSTAR_FORECAST_INVALID] ${'reason' in parsed ? parsed.reason : 'invalid forecast'}. Fix the envelope and call the tool again, or continue without a forecast.`, isError: true };
-      }
-      const rendered = renderToolResult(call, result);
-      await record('tool', rendered, { call_id: call.id, name: call.name, input: call.arguments, result });
+    if (!retryable()) {
+      await persistAcceptedText();
       yield {
-        type: 'kstar_forecast',
+        type: 'error' as const,
         ...eventBase(request),
-        metadata: { id: call.id, actionCount: parsed.ok ? parsed.envelope.actions.length : 0, ok: parsed.ok },
+        error: error instanceof Error ? error.message : String(error),
+        metadata: modelErrorMetadata('model_stream_error'),
       };
-    }
-    if (!toolCalls.length && forecastHandled) {
-      // Prose in a forecast round is progress. A forecast never closes work,
-      // including on the last permitted round.
-      if (commitProgressOutput && !firstProgressOutputMarked) {
-        commitProgressOutput();
-        firstProgressOutputMarked = true;
-      }
-      if (isRuntimeAborted(signal)) {
-        yield { type: 'cancelled', ...eventBase(request), metadata: { code: 'aborted' } };
-        return;
-      }
-      if (round >= deps.maxToolRounds) {
-        const error = 'runtime exceeded max tool rounds';
-        await record('system', error);
-        yield { type: 'error', ...eventBase(request), error,
-          metadata: { code: 'max_tool_rounds', maxToolRounds: deps.maxToolRounds } };
-        return;
-      }
-
-      continue;
-    }
-    if (!toolCalls.length && !finalText.trim()) {
-      if (!wrappingUp && !emptyRetried && round < deps.maxToolRounds) {
-        emptyRetried = true;
-        await controlRecord('empty_response_retry', RUNTIME_CONTROL_TEXT.empty_response_retry);
-        continue;
-      }
-      yield { type: 'error', ...eventBase(request), error: 'The model returned an empty response twice.', metadata: { code: 'empty_model_response' } };
       return;
     }
-    if (toolCalls.length && commitProgressOutput && !firstProgressOutputMarked) {
-      commitProgressOutput();
-      firstProgressOutputMarked = true;
-    }
-    if (!toolCalls.length) {
-      if (transcriptGate.closed() && awaitingConfirmation) {
-        if (finalText.trim()) await record('assistant', finalText);
-        yield { type: 'error', ...eventBase(request), error: awaitingConfirmation,
-          metadata: { code: 'transcript_confirmation_required',
-            ...(finalText.trim() ? { reply: finalText.trim().slice(0, 4000) } : {}) } };
-        return;
-      }
-      if (transcriptGate.closed()) {
-        yield { type: 'error', ...eventBase(request), error: 'Transcript correction is incomplete. Resolve correction errors or pending confirmation before generating minutes.', metadata: { code: 'transcript_correction_incomplete' } };
-        return;
-      }
-      const terminalSteers = takeSteers();
-      if (terminalSteers.length) {
-        if (finalText.trim()) await record('assistant', finalText);
-        yield* consumeSteers(terminalSteers);
-        continue;
-      }
-      await record('assistant', finalText);
-      if (!request.serviceExecution && deps.checkTerminal && !wrappingUp && !isRuntimeAborted(signal)) {
-        const remainingRounds = Math.max(0, deps.maxToolRounds - round);
-        const remainingToolCalls = toolCallBudget !== undefined
-          ? Math.max(0, toolCallBudget - executedToolCalls)
-          : undefined;
-        let terminalCheck: RuntimeTerminalCheckResult | null = null;
-        try {
-          terminalCheck = await deps.checkTerminal({
-            request,
-            round,
-            replanCount,
-            maxReplans: maxTerminalReplans,
-            executedToolCalls,
-            remainingRounds,
-            ...(remainingToolCalls !== undefined ? { remainingToolCalls } : {}),
-            finalText,
-          });
-        } catch {
-          // Host final gate remains authoritative fail-closed safety net.
-          terminalCheck = null;
-        }
-        if (terminalCheck && !terminalCheck.accepted) {
-          const hasBudget = remainingRounds > 0 && (remainingToolCalls === undefined || remainingToolCalls > 0);
-          if (terminalCheck.retryable && replanCount < maxTerminalReplans && hasBudget) {
-            replanCount += 1;
-            // Bounded replanning NEVER resets round, executedToolCalls, or toolCallBudget.
-            const feedback = (terminalCheck.feedback || '').trim()
-              || 'Host acceptance criteria were not met yet. Inspect missing evidence and complete the remaining work within the current budget.';
-            await controlRecord(
-              'terminal_replan',
-              `[Host Acceptance Check · Replan ${replanCount}/${maxTerminalReplans}] ${feedback}`,
-            );
-            continue;
-          }
-          if (terminalCheck.terminalError) {
-            yield {
-              type: 'error',
-              ...eventBase(request),
-              error: terminalCheck.terminalError.error,
-              metadata: {
-                code: terminalCheck.terminalError.code,
-                replanCount,
-                maxTerminalReplans,
-              },
-            };
-            return;
-          }
-        }
-      }
-      // Only a non-placeholder terminal reply qualifies as answer text.
-      // This metric is structural, not a factual correctness claim: business
-      // acceptance remains the host gate's job. Tool-round prose is progress.
-      if (timing && !firstUsefulOutputMarked && !isStatusPlaceholderText(finalText)) {
-        if (!firstVisibleTextMarked) timing.mark('first_visible_text');
-        (commitUsefulOutput ?? timing.captureMark('first_useful_output'))();
-        (commitAnswerOutput ?? timing.captureMark('first_answer_output'))();
-        firstUsefulOutputMarked = true;
-      } else if (commitProgressOutput && !firstProgressOutputMarked) {
-        commitProgressOutput();
-        firstProgressOutputMarked = true;
-      }
-      if (isRuntimeAborted(signal)) {
-        yield { type: 'cancelled', ...eventBase(request), metadata: { code: 'aborted' } };
-        return;
-      }
-      timing?.mark('completed');
-      // 判断 8 / R10：收尾钩子只持久化处理引用（observation refs），模型加工走
-      // 已有后台管线；失败不改变已返回的结果，也不阻挡 result 事件。
-      if (!request.serviceExecution) {
-        void Promise.resolve().then(() => deps.memoryExtractor?.({ request, finalText })).catch(() => undefined);
-        void Promise.resolve().then(() => deps.afterTurn?.({ request, finalText, status: 'completed' })).catch(() => undefined);
-      }
-      yield { type: 'result', ...eventBase(request), text: finalText };
+    interrupted = true;
+    attemptController.abort();
+  } finally {
+    if (!attemptCompleted) attemptController.abort();
+    void iterator.return?.().catch(() => {});
+    timing?.recordModelRound({
+      durationMs: Date.now() - roundStartedAt,
+      retry: step.modelAttempt > 0,
+      usage: roundUsage,
+    });
+    await appendRuntimeRoundMetric(request.userId, {
+      kind: 'round',
+      usage_schema_version: 2,
+      request_id: request.requestId,
+      runtime_session_id: request.runtimeSessionId,
+      ...(request.traceId ? { trace_id: request.traceId } : {}),
+      round,
+      prompt_chars: prompt.system.length + turn.message.length,
+      tool_calls: toolCalls.length,
+      model_ms: Date.now() - roundStartedAt,
+      prompt_prefix_digest: prefixDigest,
+      prompt_prefix_digest_version: PROMPT_PREFIX_DIGEST_VERSION,
+      ...(attempt.requestDiagnostic ? { request_diagnostic: attempt.requestDiagnostic } : {}),
+      model_attempts: 1,
+      attempt: step.modelAttempt,
+      phase: turn.wrappingUp ? 'wrapup' : 'execution',
+      ...(roundUsage.inputTokens !== undefined ? { input_tokens: roundUsage.inputTokens } : {}),
+      ...(roundUsage.outputTokens !== undefined ? { output_tokens: roundUsage.outputTokens } : {}),
+      ...(roundUsage.totalTokens !== undefined ? { total_tokens: roundUsage.totalTokens } : {}),
+      ...(roundUsage.cacheReadTokens !== undefined ? { cache_read_tokens: roundUsage.cacheReadTokens } : {}),
+      ...(roundUsage.cacheWriteTokens !== undefined ? { cache_write_tokens: roundUsage.cacheWriteTokens } : {}),
+      ...(request.agentId ? { agent_id: request.agentId } : {}),
+      created_at: new Date().toISOString(),
+    });
+  }
+  return { interrupted, retryCategory };
+}
+
+async function* retryModelAttempt(
+  request: RuntimeKernelRequest,
+  step: NonNullable<RuntimeStageResult<typeof startRuntimeRound>>,
+  outcome: NonNullable<RuntimeStageResult<typeof consumeModelAttempt>>,
+) {
+  const { maxModelRetries, modelErrorMetadata, toolCalls } = step;
+  const { interrupted, retryCategory } = outcome;
+  if (!interrupted) {
+    step.streamFinished = true;
+    return 'done' as const;
+  }
+  step.modelAttempt += 1;
+  if (step.modelAttempt > maxModelRetries) {
+    yield {
+      type: 'error' as const,
+      ...eventBase(request),
+      error: `model stream did not recover after ${maxModelRetries} retries`,
+      metadata: modelErrorMetadata('model_stream_idle'),
+    };
+    return;
+  }
+  // Shared retry policy: classification, bounded backoff and provider
+  // Retry-After live in util/execution-policy, not in this loop.
+  const category: RetryCategory = retryCategory;
+  const decision = decideRetry({
+    category,
+    attempt: step.modelAttempt - 1,
+    visibleOutput: step.finalText.trim().length > 0,
+    effectStarted: toolCalls.length > 0,
+  });
+  if (decision.action === 'stop') {
+    yield { type: 'error' as const, ...eventBase(request), error: decision.code, metadata: { code: decision.code } };
+    return;
+  }
+  await pause(decision.delayMs);
+  return 'retry' as const;
+}
+
+async function* decideRoundOutcome(
+  request: RuntimeKernelRequest,
+  deps: RuntimeExecutionLoopDeps,
+  round: number,
+  transcript: Awaited<ReturnType<typeof createTranscriptState>>,
+  turn: NonNullable<RuntimeStageResult<typeof prepareRuntimeTurn>>,
+  confirmation: NonNullable<RuntimeStageResult<typeof resumeConfirmation>>,
+  step: NonNullable<RuntimeStageResult<typeof startRuntimeRound>>,
+) {
+  const { signal, record, evidenceRows, controlRecord, takeSteers, consumeSteers } = transcript;
+  const { transcriptGate, toolCallBudget, maxTerminalReplans, timing } = turn;
+  const { awaitingConfirmation } = confirmation;
+  const { persistAcceptedText, toolCalls, forecastCalls } = step;
+  step.finalText = stripHiddenMetadata(step.finalText);
+  if (isRuntimeAborted(signal)) {
+    await persistAcceptedText();
+    yield { type: 'cancelled' as const, ...eventBase(request), metadata: { code: 'aborted' } };
+    return;
+  }
+  if (turn.wrappingUp) {
+    const reply = !toolCalls.length && !forecastCalls.length ? step.finalText.trim() : '';
+    if (reply) await record('assistant', reply);
+    if (isRuntimeAborted(signal)) {
+      yield { type: 'cancelled' as const, ...eventBase(request), metadata: { code: 'aborted' } };
       return;
     }
-
+    yield { type: 'error' as const, ...eventBase(request),
+      error: 'Tool-call budget exhausted; task completion has not been established.',
+      metadata: { code: 'tool_call_limit', incomplete: true,
+        ...(reply ? { reply } : {}),
+        ...(toolCalls.length || forecastCalls.length ? { reason: 'wrapup_tool_call_disallowed' } : {}) } };
+    return;
+  }
+  if (!toolCalls.length) {
+    const recovered = parseTextToolCalls(step.finalText, new Set(deps.toolRunner.catalog.map((entry) => entry.name)), `text-call-${round}`);
+    if (recovered) {
+      for (const call of recovered) {
+        if (call.name === KSTAR_FORECAST_TOOL) { forecastCalls.push(call); continue; }
+        toolCalls.push(call);
+        yield { type: 'tool_call' as const, ...eventBase(request), metadata: { id: call.id, name: call.name, arguments: call.arguments } };
+      }
+      step.finalText = '';
+    }
+  }
+  if ((toolCalls.length || forecastCalls.length) && step.finalText.trim()) await record('assistant', step.finalText);
+  if (toolCalls.length || forecastCalls.length) {
+    const evidence: RuntimeResultEvidence[] = [];
+    const restoredReads: NonNullable<RuntimeToolResult['retrieval']>[] = [];
+    for (const row of evidenceRows) {
+      const result = row.tool?.result;
+      if (!result) continue;
+      const receipt = result.persistedOutput;
+      if (receipt) evidence.push({ ref: receipt.ref, ...(receipt.sourceVersion ? { sourceVersion: receipt.sourceVersion } : {}),
+        sourceStatus: receipt.sourceStatus ?? 'unknown', sourceIsError: result.isError === true,
+        sourceUnconfirmed: isToolExecutionUnconfirmed(result.execution) });
+      if (result.retrieval) {
+        evidence.push(result.retrieval);
+        restoredReads.push(result.retrieval);
+      }
+    }
+    deps.toolRunner.beginModelStep?.({ epoch: transcript.epochState.epoch, evidence, restoredReads });
+  }
+  let forecastHandled = false;
+  for (const call of forecastCalls) {
+    forecastHandled = true;
+    const parsed = parseKstarForecastEnvelope(call.arguments);
+    let result: RuntimeToolResult;
+    if (parsed.ok) {
+      try {
+        await deps.forecastSink?.({ request, envelope: parsed.envelope, frozenAt: new Date().toISOString() });
+        result = { content: `Forecast recorded for ${parsed.envelope.actions.length} action(s). Continue with the planned work.` };
+      } catch {
+        // 预测是学习信号，不是执行门：落盘失败只回灌一句，不阻断任务。
+        result = { content: 'Forecast was not recorded; continue with the planned work.' };
+      }
+    } else {
+      result = { content: `[E_KSTAR_FORECAST_INVALID] ${'reason' in parsed ? parsed.reason : 'invalid forecast'}. Fix the envelope and call the tool again, or continue without a forecast.`, isError: true };
+    }
+    const rendered = renderToolResult(call, result);
+    await record('tool', rendered, { call_id: call.id, name: call.name, input: call.arguments, result });
+    yield {
+      type: 'kstar_forecast' as const,
+      ...eventBase(request),
+      metadata: { id: call.id, actionCount: parsed.ok ? parsed.envelope.actions.length : 0, ok: parsed.ok },
+    };
+  }
+  if (!toolCalls.length && forecastHandled) {
+    // Prose in a forecast round is progress. A forecast never closes work,
+    // including on the last permitted round.
+    if (step.commitProgressOutput && !turn.firstProgressOutputMarked) {
+      step.commitProgressOutput();
+      turn.firstProgressOutputMarked = true;
+    }
+    if (isRuntimeAborted(signal)) {
+      yield { type: 'cancelled' as const, ...eventBase(request), metadata: { code: 'aborted' } };
+      return;
+    }
     if (round >= deps.maxToolRounds) {
       const error = 'runtime exceeded max tool rounds';
       await record('system', error);
-      yield { type: 'error', ...eventBase(request), error, metadata: { code: 'max_tool_rounds', maxToolRounds: deps.maxToolRounds } };
+      yield { type: 'error' as const, ...eventBase(request), error,
+        metadata: { code: 'max_tool_rounds', maxToolRounds: deps.maxToolRounds } };
       return;
     }
 
-    // Emit the terminal cancellation event and stop this round when an abort was
-    // accepted during the barrier.
-    const flushBarrierCancellation = async (): Promise<RuntimeKernelEvent[]> => {
-      if (!cancelledDuringBarrier && !isRuntimeAborted(signal)) return [];
-      cancelledDuringBarrier = false;
-      return [{ type: 'cancelled', ...eventBase(request), metadata: { code: 'aborted' } }];
-    };
-    const roundToolStatus = new Map<string, string>();
-    const finalizeToolCall = async (
-      call: RuntimeModelToolCall,
-      result: RuntimeToolResult,
-    ): Promise<{ events: RuntimeKernelEvent[]; stop: boolean }> => {
-      roundToolStatus.set(call.id, result.isError ? 'error' : 'ok');
-      noteToolResult(call, result);
-      transcriptGate.after(call.name, call.arguments, result);
-      if (deps.afterTool) {
-        try {
-          await deps.afterTool({ request, call, result, round });
-        } catch {
-          // Post-tool observation hooks must never break execution.
-        }
-      }
-      const rendered = renderToolResult(call, result);
-      await record('tool', rendered, { call_id: call.id, name: call.name, input: call.arguments, result });
-      const events: RuntimeKernelEvent[] = [
-        { type: 'tool_result', ...eventBase(request), text: result.content, metadata: { id: call.id, name: call.name, isError: !!result.isError, ...(result.execution ? { execution: result.execution } : {}) } },
-      ];
-      if (isToolExecutionUnconfirmed(result.execution)) {
-        events.push({ type: 'error', ...eventBase(request),
-          error: 'The action outcome is unconfirmed. Check external state before repeating it; do not replay automatically.',
-          metadata: { code: 'tool_execution_unconfirmed', incomplete: true, tool: call.name } });
-        return { events, stop: true };
-      }
-      if (result.isError && /^\[(?:E_RUNTIME_ISOLATION_UNAVAILABLE|E_EXECUTION_CLEANUP_PENDING|E_RUNTIME_CLEANUP_PENDING)\]/.test(result.content)) {
-        events.push({ type: 'error', ...eventBase(request), error: result.content, metadata: { code: 'execution_cleanup_pending' } });
-        return { events, stop: true };
-      }
-      if (call.name.startsWith('transcript_glossary_') && result.isError
-        && result.content.startsWith('[E_RUNTIME_HOST_TOOL_SCOPE]')) {
-        // A broken host binding cannot be repaired by changing transcript
-        // arguments. Stop here instead of spending turns retrying private data.
-        events.push({ type: 'error', ...eventBase(request), error: result.content,
-          metadata: { code: 'transcript_scope_mismatch' } });
-        return { events, stop: true };
-      }
-      if (result.correction?.state === 'blocked' || result.correction?.state === 'needs_confirmation') {
-        events.push({
-          type: 'error', ...eventBase(request),
-          error: result.correction.confirmationItems?.length
-            ? result.correction.confirmationItems.map(item => `- 「${item.wrong}」 → 「${item.correct}」 (${item.count})\n  ${item.context}`).join('\n')
-            : 'Transcript correction requires resolution before minutes can be generated.',
-          metadata: { code: result.correction.state === 'needs_confirmation' ? 'transcript_confirmation_required' : 'transcript_correction_incomplete' },
+    return 'retry' as const;
+  }
+  if (!toolCalls.length && !step.finalText.trim()) {
+    if (!turn.wrappingUp && !turn.emptyRetried && round < deps.maxToolRounds) {
+      turn.emptyRetried = true;
+      await controlRecord('empty_response_retry', RUNTIME_CONTROL_TEXT.empty_response_retry);
+      return 'retry' as const;
+    }
+    yield { type: 'error' as const, ...eventBase(request), error: 'The model returned an empty response twice.', metadata: { code: 'empty_model_response' } };
+    return;
+  }
+  if (toolCalls.length && step.commitProgressOutput && !turn.firstProgressOutputMarked) {
+    step.commitProgressOutput();
+    turn.firstProgressOutputMarked = true;
+  }
+  if (!toolCalls.length) {
+    if (transcriptGate.closed() && awaitingConfirmation) {
+      if (step.finalText.trim()) await record('assistant', step.finalText);
+      yield { type: 'error' as const, ...eventBase(request), error: awaitingConfirmation,
+        metadata: { code: 'transcript_confirmation_required',
+          ...(step.finalText.trim() ? { reply: step.finalText.trim().slice(0, 4000) } : {}) } };
+      return;
+    }
+    if (transcriptGate.closed()) {
+      yield { type: 'error' as const, ...eventBase(request), error: 'Transcript correction is incomplete. Resolve correction errors or pending confirmation before generating minutes.', metadata: { code: 'transcript_correction_incomplete' } };
+      return;
+    }
+    const terminalSteers = takeSteers();
+    if (terminalSteers.length) {
+      if (step.finalText.trim()) await record('assistant', step.finalText);
+      yield* consumeSteers(terminalSteers);
+      return 'retry' as const;
+    }
+    await record('assistant', step.finalText);
+    if (!request.serviceExecution && deps.checkTerminal && !turn.wrappingUp && !isRuntimeAborted(signal)) {
+      const remainingRounds = Math.max(0, deps.maxToolRounds - round);
+      const remainingToolCalls = toolCallBudget !== undefined
+        ? Math.max(0, toolCallBudget - turn.executedToolCalls)
+        : undefined;
+      let terminalCheck: RuntimeTerminalCheckResult | null = null;
+      try {
+        terminalCheck = await deps.checkTerminal({
+          request,
+          round,
+          replanCount: turn.replanCount,
+          maxReplans: maxTerminalReplans,
+          executedToolCalls: turn.executedToolCalls,
+          remainingRounds,
+          ...(remainingToolCalls !== undefined ? { remainingToolCalls } : {}),
+          finalText: step.finalText,
         });
-        return { events, stop: true };
+      } catch {
+        // Host final gate remains authoritative fail-closed safety net.
+        terminalCheck = null;
       }
-      // 工具报错是可恢复输入，不是整轮致命错误：错误文本已经随 tool_result 回灌给
-      // 模型（后续轮次的 canonical messages），让它自己换工具/改参数/如实说明。此前这里
-      // 直接 yield error 并 return，导致任何一次工具失败都把整轮判死——真机上
-      // cogseed_workflow（无 workflow 时必然报错）、路径写错、策略拒绝都因此变成
-      // 「智能体未能完成本次回复，请重试」，而重试只会再撞同一面墙。
-      // 终止仍由模型自身失败与 maxToolRounds 兜底（见上方与下方分支）。
-      return { events, stop: false };
-    };
-
-    let cursor = 0;
-    let budgetNote = '';
-    const budgetSkipped = (call: RuntimeModelToolCall): RuntimeToolResult => ({
-      content: `[E_TOOL_CALL_BUDGET] ${call.name} was not executed: the run's tool-call budget (${toolCallBudget}) is exhausted.`,
-      isError: true,
-    });
-    // Only the human can settle the open card; a rescan would just reissue it.
-    const preflightFor = (call: RuntimeModelToolCall): RuntimeToolResult | undefined => (
-      (awaitingConfirmation && (call.name === 'transcript_glossary_scan' || call.name === 'transcript_glossary_apply')
-        ? { content: '[E_TRANSCRIPT_CONFIRMATION_PENDING] The user has not decided the open items yet. Do not scan or apply now; end your turn and ask about the undecided items.', isError: true }
-        : undefined)
-      ?? transcriptGate.before(call.name, call.arguments)
-    );
-    while (cursor < toolCalls.length) {
-      const call = toolCalls[cursor];
-      const pre = preflightFor(call);
-      if (!pre && isParallelSafeRuntimeTool(call.name)) {
-        const group: RuntimeModelToolCall[] = [call];
-        let next = cursor + 1;
-        while (next < toolCalls.length && isParallelSafeRuntimeTool(toolCalls[next].name)) {
-          group.push(toolCalls[next]);
-          next += 1;
+      if (terminalCheck && !terminalCheck.accepted) {
+        const hasBudget = remainingRounds > 0 && (remainingToolCalls === undefined || remainingToolCalls > 0);
+        if (terminalCheck.retryable && turn.replanCount < maxTerminalReplans && hasBudget) {
+          turn.replanCount += 1;
+          // Bounded replanning NEVER resets round, executedToolCalls, or toolCallBudget.
+          const feedback = (terminalCheck.feedback || '').trim()
+            || 'Host acceptance criteria were not met yet. Inspect missing evidence and complete the remaining work within the current budget.';
+          await controlRecord(
+            'terminal_replan',
+            `[Host Acceptance Check · Replan ${turn.replanCount}/${maxTerminalReplans}] ${feedback}`,
+          );
+          return 'retry' as const;
         }
-        // Pre-gated proposals are excluded before allocation. Only proposals
-        // that passed the local checks can be admitted; the rest get a
-        // same-ID skipped receipt in place.
-        const pres = group.map(item => preflightFor(item));
-        const executableIndexes = group.map((_item, index) => index).filter(index => !pres[index]);
-        const admission = admitToolBatch(toolCallBudget, executedToolCalls, executableIndexes.length);
-        const admitted = new Set(executableIndexes.slice(0, admission.admitted));
-        if (admission.skipped > 0) {
-          budgetNote = 'The tool-call budget is exhausted. Do not request more tools; summarise what is complete and what remains, or ask the user.';
-        }
-        const admittedIndexes = group.map((_item, index) => index).filter(index => admitted.has(index));
-        const results = await runBounded(admittedIndexes, maxParallel, async (index) =>
-          pres[index] ?? await runWithIntentBarrier(group[index], round));
-        const byIndex = new Map<number, RuntimeToolResult>();
-        admittedIndexes.forEach((groupIndex, position) => byIndex.set(groupIndex, results[position]));
-        let groupTerminal: RuntimeKernelEvent | undefined;
-        for (let index = 0; index < group.length; index += 1) {
-          const item = group[index];
-          const result = pres[index]
-            ?? byIndex.get(index)
-            ?? (admitted.has(index) ? { content: '[E_RUNTIME_TOOL_ERROR] tool result missing', isError: true } : budgetSkipped(item));
-          const outcome = await finalizeToolCall(item, result);
-          for (const event of outcome.events) {
-            if (event.type === 'error') groupTerminal ??= event;
-            else yield event;
-          }
-        }
-        for (const event of await flushBarrierCancellation()) { yield event; return; }
-        if (groupTerminal) { yield groupTerminal; return; }
-        if (failureTrip) {
-          yield { type: 'error', ...eventBase(request),
-            error: `tool failure guard stopped the turn after repeated ${failureTrip.code} failures`,
-            metadata: { code: 'tool_failure_guard' } };
+        if (terminalCheck.terminalError) {
+          yield {
+            type: 'error' as const,
+            ...eventBase(request),
+            error: terminalCheck.terminalError.error,
+            metadata: {
+              code: terminalCheck.terminalError.code,
+              replanCount: turn.replanCount,
+              maxTerminalReplans,
+            },
+          };
           return;
         }
-        cursor = next;
-        continue;
       }
-      if (!pre && toolCallBudget !== undefined && executedToolCalls >= toolCallBudget) {
+    }
+    // Only a non-placeholder terminal reply qualifies as answer text.
+    // This metric is structural, not a factual correctness claim: business
+    // acceptance remains the host gate's job. Tool-round prose is progress.
+    if (timing && !turn.firstUsefulOutputMarked && !isStatusPlaceholderText(step.finalText)) {
+      if (!turn.firstVisibleTextMarked) timing.mark('first_visible_text');
+      (step.commitUsefulOutput ?? timing.captureMark('first_useful_output'))();
+      (step.commitAnswerOutput ?? timing.captureMark('first_answer_output'))();
+      turn.firstUsefulOutputMarked = true;
+    } else if (step.commitProgressOutput && !turn.firstProgressOutputMarked) {
+      step.commitProgressOutput();
+      turn.firstProgressOutputMarked = true;
+    }
+    if (isRuntimeAborted(signal)) {
+      yield { type: 'cancelled' as const, ...eventBase(request), metadata: { code: 'aborted' } };
+      return;
+    }
+    timing?.mark('completed');
+    // 判断 8 / R10：收尾钩子只持久化处理引用（observation refs），模型加工走
+    // 已有后台管线；失败不改变已返回的结果，也不阻挡 result 事件。
+    if (!request.serviceExecution) {
+      void Promise.resolve().then(() => deps.memoryExtractor?.({ request, finalText: step.finalText })).catch(() => undefined);
+      void Promise.resolve().then(() => deps.afterTurn?.({ request, finalText: step.finalText, status: 'completed' })).catch(() => undefined);
+    }
+    yield { type: 'result' as const, ...eventBase(request), text: step.finalText };
+    return;
+  }
+
+  if (round >= deps.maxToolRounds) {
+    const error = 'runtime exceeded max tool rounds';
+    await record('system', error);
+    yield { type: 'error' as const, ...eventBase(request), error, metadata: { code: 'max_tool_rounds', maxToolRounds: deps.maxToolRounds } };
+    return;
+  }
+  return 'tools' as const;
+}
+
+async function* executeRoundTools(
+  request: RuntimeKernelRequest,
+  deps: RuntimeExecutionLoopDeps,
+  round: number,
+  transcript: Awaited<ReturnType<typeof createTranscriptState>>,
+  turn: NonNullable<RuntimeStageResult<typeof prepareRuntimeTurn>>,
+  tools: Awaited<ReturnType<typeof createToolPipeline>>,
+  confirmation: NonNullable<RuntimeStageResult<typeof resumeConfirmation>>,
+  step: NonNullable<RuntimeStageResult<typeof startRuntimeRound>>,
+) {
+  const { signal, record, controlRecord } = transcript;
+  const { noteToolResult, transcriptGate, toolCallBudget, maxParallel } = turn;
+  const { runWithIntentBarrier, runShellWithOutput } = tools;
+  const { awaitingConfirmation } = confirmation;
+  const { toolCalls } = step;
+  // Emit the terminal cancellation event and stop this round when an abort was
+  // accepted during the barrier.
+  const flushBarrierCancellation = async (): Promise<RuntimeKernelEvent[]> => {
+    if (!tools.cancelledDuringBarrier && !isRuntimeAborted(signal)) return [];
+    tools.cancelledDuringBarrier = false;
+    return [{ type: 'cancelled', ...eventBase(request), metadata: { code: 'aborted' } }];
+  };
+  const roundToolStatus = new Map<string, string>();
+  const finalizeToolCall = async (
+    call: RuntimeModelToolCall,
+    result: RuntimeToolResult,
+  ): Promise<{ events: RuntimeKernelEvent[]; stop: boolean }> => {
+    roundToolStatus.set(call.id, result.isError ? 'error' : 'ok');
+    noteToolResult(call, result);
+    transcriptGate.after(call.name, call.arguments, result);
+    if (deps.afterTool) {
+      try {
+        await deps.afterTool({ request, call, result, round });
+      } catch {
+        // Post-tool observation hooks must never break execution.
+      }
+    }
+    const rendered = renderToolResult(call, result);
+    await record('tool', rendered, { call_id: call.id, name: call.name, input: call.arguments, result });
+    const events: RuntimeKernelEvent[] = [
+      { type: 'tool_result', ...eventBase(request), text: result.content, metadata: { id: call.id, name: call.name, isError: !!result.isError, ...(result.execution ? { execution: result.execution } : {}) } },
+    ];
+    if (isToolExecutionUnconfirmed(result.execution)) {
+      events.push({ type: 'error', ...eventBase(request),
+        error: 'The action outcome is unconfirmed. Check external state before repeating it; do not replay automatically.',
+        metadata: { code: 'tool_execution_unconfirmed', incomplete: true, tool: call.name } });
+      return { events, stop: true };
+    }
+    if (result.isError && /^\[(?:E_RUNTIME_ISOLATION_UNAVAILABLE|E_EXECUTION_CLEANUP_PENDING|E_RUNTIME_CLEANUP_PENDING)\]/.test(result.content)) {
+      events.push({ type: 'error', ...eventBase(request), error: result.content, metadata: { code: 'execution_cleanup_pending' } });
+      return { events, stop: true };
+    }
+    if (call.name.startsWith('browser_') && result.isError && result.content.startsWith('[E_BROWSER_WAF_USER_ACTION_REQUIRED]')) {
+      events.push({ type: 'error', ...eventBase(request), error: 'Manual browser verification required.',
+        metadata: { code: 'browser_verification_required' } });
+      return { events, stop: true };
+    }
+    if (call.name.startsWith('transcript_glossary_') && result.isError
+      && result.content.startsWith('[E_RUNTIME_HOST_TOOL_SCOPE]')) {
+      // A broken host binding cannot be repaired by changing transcript
+      // arguments. Stop here instead of spending turns retrying private data.
+      events.push({ type: 'error', ...eventBase(request), error: result.content,
+        metadata: { code: 'transcript_scope_mismatch' } });
+      return { events, stop: true };
+    }
+    if (result.correction?.state === 'blocked' || result.correction?.state === 'needs_confirmation') {
+      events.push({
+        type: 'error', ...eventBase(request),
+        error: result.correction.confirmationItems?.length
+          ? result.correction.confirmationItems.map(item => `- 「${item.wrong}」 → 「${item.correct}」 (${item.count})\n  ${item.context}`).join('\n')
+          : 'Transcript correction requires resolution before minutes can be generated.',
+        metadata: { code: result.correction.state === 'needs_confirmation' ? 'transcript_confirmation_required' : 'transcript_correction_incomplete' },
+      });
+      return { events, stop: true };
+    }
+    // 工具报错是可恢复输入，不是整轮致命错误：错误文本已经随 tool_result 回灌给
+    // 模型（后续轮次的 canonical messages），让它自己换工具/改参数/如实说明。此前这里
+    // 直接 yield error 并 return，导致任何一次工具失败都把整轮判死——真机上
+    // cogseed_workflow（无 workflow 时必然报错）、路径写错、策略拒绝都因此变成
+    // 「智能体未能完成本次回复，请重试」，而重试只会再撞同一面墙。
+    // 终止仍由模型自身失败与 maxToolRounds 兜底（见上方与下方分支）。
+    return { events, stop: false };
+  };
+
+  let cursor = 0;
+  let budgetNote = '';
+  const budgetSkipped = (call: RuntimeModelToolCall): RuntimeToolResult => ({
+    content: `[E_TOOL_CALL_BUDGET] ${call.name} was not executed: the run's tool-call budget (${toolCallBudget}) is exhausted.`,
+    isError: true,
+  });
+  // Only the human can settle the open card; a rescan would just reissue it.
+  const preflightFor = (call: RuntimeModelToolCall): RuntimeToolResult | undefined => (
+    (awaitingConfirmation && (call.name === 'transcript_glossary_scan' || call.name === 'transcript_glossary_apply')
+      ? { content: '[E_TRANSCRIPT_CONFIRMATION_PENDING] The user has not decided the open items yet. Do not scan or apply now; end your turn and ask about the undecided items.', isError: true }
+      : undefined)
+    ?? transcriptGate.before(call.name, call.arguments)
+  );
+  while (cursor < toolCalls.length) {
+    const call = toolCalls[cursor];
+    const pre = preflightFor(call);
+    if (!pre && isParallelSafeRuntimeTool(call.name)) {
+      const group: RuntimeModelToolCall[] = [call];
+      let next = cursor + 1;
+      while (next < toolCalls.length && isParallelSafeRuntimeTool(toolCalls[next].name)) {
+        group.push(toolCalls[next]);
+        next += 1;
+      }
+      // Pre-gated proposals are excluded before allocation. Only proposals
+      // that passed the local checks can be admitted; the rest get a
+      // same-ID skipped receipt in place.
+      const pres = group.map(item => preflightFor(item));
+      const executableIndexes = group.map((_item, index) => index).filter(index => !pres[index]);
+      const admission = admitToolBatch(toolCallBudget, turn.executedToolCalls, executableIndexes.length);
+      const admitted = new Set(executableIndexes.slice(0, admission.admitted));
+      if (admission.skipped > 0) {
         budgetNote = 'The tool-call budget is exhausted. Do not request more tools; summarise what is complete and what remains, or ask the user.';
-        const outcome = await finalizeToolCall(call, budgetSkipped(call));
-        for (const event of outcome.events) yield event;
-        if (outcome.stop) return;
-        cursor += 1;
-        continue;
       }
-      const result = pre ?? (call.name === 'bash' && !request.serviceExecution
-        ? yield* runShellWithOutput(call, round) : await runWithIntentBarrier(call, round));
-      const outcome = await finalizeToolCall(call, result);
-      for (const event of outcome.events) if (event.type !== 'error' || !isRuntimeAborted(signal)) yield event;
+      const admittedIndexes = group.map((_item, index) => index).filter(index => admitted.has(index));
+      const results = await runBounded(admittedIndexes, maxParallel, async (index) =>
+        pres[index] ?? await runWithIntentBarrier(group[index], round));
+      const byIndex = new Map<number, RuntimeToolResult>();
+      admittedIndexes.forEach((groupIndex, position) => byIndex.set(groupIndex, results[position]));
+      let groupTerminal: RuntimeKernelEvent | undefined;
+      for (let index = 0; index < group.length; index += 1) {
+        const item = group[index];
+        const result = pres[index]
+          ?? byIndex.get(index)
+          ?? (admitted.has(index) ? { content: '[E_RUNTIME_TOOL_ERROR] tool result missing', isError: true } : budgetSkipped(item));
+        const outcome = await finalizeToolCall(item, result);
+        for (const event of outcome.events) {
+          if (event.type === 'error') groupTerminal ??= event;
+          else yield event;
+        }
+      }
       for (const event of await flushBarrierCancellation()) { yield event; return; }
-      if (outcome.stop) return;
-      if (failureTrip) {
-        yield {
-          type: 'error', ...eventBase(request),
-          error: `tool failure guard stopped the turn after repeated ${failureTrip.code} failures`,
-          metadata: { code: 'tool_failure_guard' },
-        };
+      if (groupTerminal) { yield groupTerminal; return; }
+      if (turn.failureTrip) {
+        yield { type: 'error' as const, ...eventBase(request),
+          error: `tool failure guard stopped the turn after repeated ${turn.failureTrip.code} failures`,
+          metadata: { code: 'tool_failure_guard' } };
         return;
       }
-      for (const event of await flushBarrierCancellation()) { yield event; return; }
+      cursor = next;
+      continue;
+    }
+    if (!pre && toolCallBudget !== undefined && turn.executedToolCalls >= toolCallBudget) {
+      budgetNote = 'The tool-call budget is exhausted. Do not request more tools; summarise what is complete and what remains, or ask the user.';
+      const outcome = await finalizeToolCall(call, budgetSkipped(call));
+      for (const event of outcome.events) yield event;
+      if (outcome.stop) return;
       cursor += 1;
+      continue;
     }
-
-    if (budgetNote || (toolCallBudget !== undefined && executedToolCalls >= toolCallBudget)) {
-      wrappingUp = true;
-      await controlRecord('budget', RUNTIME_CONTROL_TEXT.budget);
+    const result = pre ?? (call.name === 'bash' && !request.serviceExecution
+      ? yield* runShellWithOutput(call, round) : await runWithIntentBarrier(call, round));
+    const outcome = await finalizeToolCall(call, result);
+    for (const event of outcome.events) if (event.type !== 'error' || !isRuntimeAborted(signal)) yield event;
+    for (const event of await flushBarrierCancellation()) { yield event; return; }
+    if (outcome.stop) return;
+    if (turn.failureTrip) {
+      yield {
+        type: 'error' as const, ...eventBase(request),
+        error: `tool failure guard stopped the turn after repeated ${turn.failureTrip.code} failures`,
+        metadata: { code: 'tool_failure_guard' },
+      };
+      return;
     }
+    for (const event of await flushBarrierCancellation()) { yield event; return; }
+    cursor += 1;
   }
+
+  if (budgetNote || (toolCallBudget !== undefined && turn.executedToolCalls >= toolCallBudget)) {
+    turn.wrappingUp = true;
+    await controlRecord('budget', RUNTIME_CONTROL_TEXT.budget);
+  }
+  return true;
 }

@@ -30,8 +30,8 @@ afterEach(() => {
 async function observeUnifiedCommit(mode: 'current' | 'false' | 'throw') {
   const bridge = await import('../../../../src/main/features/cognition_bridge');
   const kernel = await import('../../../../src/main/features/cognition_kernel/store');
-  const recall = await import('../../../../src/main/features/recall/store');
-  const paths = await import('../../../../src/main/features/recall/paths');
+  const recall = await import('../../../../src/main/features/cognition/store');
+  const paths = await import('../../../../src/main/features/cognition/paths');
   const at = '2026-12-03T00:00:00.000Z';
   await bridge.replaceCognitionSources(uid, { mode: 'unified', revision: 1,
     records: { 'ability-assets': {}, candidates: {} }, po: { groups: [], trash: [] },

@@ -8,6 +8,9 @@ import * as path from 'node:path';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+const trackerLogs = vi.hoisted(() => ({ warn: vi.fn(), debug: vi.fn(), error: vi.fn(), info: vi.fn() }));
+vi.mock('../../../../src/main/logger', () => ({ createLogger: () => trackerLogs }));
+
 let root: string;
 let previousRoot: string | undefined;
 let tracker: typeof import('../../../../src/main/features/product_analytics/tracker');
@@ -54,6 +57,8 @@ async function startRun(
 
 beforeEach(async () => {
   vi.resetModules();
+  trackerLogs.warn.mockClear();
+  trackerLogs.debug.mockClear();
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'cogseed-product-analytics-tracker-'));
   previousRoot = process.env.COGSEED_WORKSPACE_ROOT;
   process.env.COGSEED_WORKSPACE_ROOT = root;
@@ -186,6 +191,7 @@ describe('终态前置条件', () => {
   it('没有开始决策时不发终态', async () => {
     await tracker.noteRunTerminal(terminal({ run_id: 'run-unregistered' }) as never);
     expect(await pendingEvents()).toHaveLength(0);
+    expect(trackerLogs.warn).toHaveBeenCalledWith('terminal skipped without start decision', expect.any(Object));
   });
 
   it('开始被授权闸门拦下时，事后授权也不补发终态', async () => {
@@ -195,6 +201,8 @@ describe('终态前置条件', () => {
     consent.setAnalyticsConsentReader(async () => 'granted');
     await tracker.noteRunTerminal(terminal() as never);
     expect(await pendingEvents()).toHaveLength(0);
+    expect(trackerLogs.debug).toHaveBeenCalledWith('terminal skipped because start was suppressed', expect.any(Object));
+    expect(trackerLogs.warn).not.toHaveBeenCalledWith('terminal skipped because start was suppressed', expect.any(Object));
   });
 
   it('终态等待开始写入，并且并发通知只投影一次', async () => {

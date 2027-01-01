@@ -55,7 +55,7 @@ const UNC_ABS_PATH_RE = /(^|[\s'",(=])(\\\\[^\s'",)]+)/g;
 export type ExecutionStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled' | 'timed_out';
 export type ExecutionKind = 'core-agent' | 'codex' | 'local-agent' | 'openclaw';
 export type ExecutionBoundary = 'real' | 'degraded' | 'test-double';
-type ResultRefs = import('./recall/persisted-result-content').PersistedResultContent['refs'];
+type ResultRefs = import('./cognition/persisted-result-content').PersistedResultContent['refs'];
 /** Host-finalized anonymous result, kept locally even after its session is
  * removed. Paths belong in this private manifest, never record/event DTOs. */
 export interface ExecutionOutputManifest {
@@ -76,7 +76,7 @@ export interface ExecutionRecord {
   resultRef?: string;
   /** New host completions bind the exact persisted reply and produced contents.
    * Legacy records omit this field and retain their text-only contract. */
-  resultMessage?: { id: string; refs: import('./recall/persisted-result-content').PersistedResultContent['refs'] } | 'pending';
+  resultMessage?: { id: string; refs: import('./cognition/persisted-result-content').PersistedResultContent['refs'] } | 'pending';
   resultOutput?: 'pending' | { refs: ResultRefs };
   status: ExecutionStatus;
   boundary: ExecutionBoundary;
@@ -794,4 +794,76 @@ export async function readResult(userId: string, executionId: string, resultRef:
   const resolved = path.resolve(outputPath);
   if (resolved !== root && !resolved.startsWith(`${root}${path.sep}`)) throw new Error('invalid result ref');
   return fs.readFile(resolved, 'utf8');
+}
+
+const RESERVED_EXECUTION_SUBDIRS = new Set(['validations', 'contrasts', 'invocability']);
+const DEFAULT_MAX_EXECUTION_DIRS = 80;
+const DEFAULT_MAX_EXECUTION_AGE_MS = 14 * 86_400_000;
+
+/**
+ * Safe bounded retention for per-turn directories under `local/kstar/executions/`.
+ * Explicitly skips reserved subdirectories (`validations`, `contrasts`, `invocability`)
+ * and non-terminal active executions.
+ */
+export async function pruneOldExecutionDirs(
+  userId: string,
+  options: { maxDirs?: number; maxAgeMs?: number; nowMs?: number } = {},
+): Promise<{ pruned: number; kept: number }> {
+  if (!safeId(userId)) return { pruned: 0, kept: 0 };
+  const maxDirs = Math.max(0, Math.floor(options.maxDirs ?? DEFAULT_MAX_EXECUTION_DIRS));
+  const maxAgeMs = Math.max(0, Math.floor(options.maxAgeMs ?? DEFAULT_MAX_EXECUTION_AGE_MS));
+  const nowMs = options.nowMs ?? Date.now();
+  const root = path.join(userLocalRoot(userId), 'kstar', 'executions');
+  let entries: import('node:fs').Dirent[];
+  try {
+    entries = await fs.readdir(root, { withFileTypes: true });
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { pruned: 0, kept: 0 };
+    throw err;
+  }
+
+  const dirs: Array<{ name: string; fullPath: string; mtimeMs: number }> = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    if (RESERVED_EXECUTION_SUBDIRS.has(entry.name)) continue;
+    if (!safeId(entry.name)) continue;
+    const fullPath = path.join(root, entry.name);
+    try {
+      const stat = await fs.stat(fullPath);
+      dirs.push({ name: entry.name, fullPath, mtimeMs: stat.mtimeMs });
+    } catch {
+      // Directory vanished concurrently; skip.
+    }
+  }
+
+  dirs.sort((a, b) => b.mtimeMs - a.mtimeMs || b.name.localeCompare(a.name));
+
+  let pruned = 0;
+  let kept = 0;
+  for (let i = 0; i < dirs.length; i += 1) {
+    const dir = dirs[i];
+    const tooMany = i >= maxDirs;
+    const tooOld = maxAgeMs > 0 && (nowMs - dir.mtimeMs) > maxAgeMs;
+    if (!tooMany && !tooOld) {
+      kept += 1;
+      continue;
+    }
+    try {
+      const rec = await readUnlocked(userId, dir.name).catch(() => null);
+      if (rec && !terminal(rec.status)) {
+        kept += 1;
+        continue;
+      }
+      await fs.rm(dir.fullPath, { recursive: true, force: true });
+      pruned += 1;
+    } catch (err) {
+      kept += 1;
+      log.warn('failed to prune old execution dir', {
+        user_id: maskId(userId),
+        execution_id: maskId(dir.name),
+        error: logErrorRef(err),
+      });
+    }
+  }
+  return { pruned, kept };
 }

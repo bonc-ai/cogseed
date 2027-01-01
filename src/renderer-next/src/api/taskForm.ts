@@ -16,7 +16,7 @@ const formField = z.object({
   accept: z.string().optional(),
 }).passthrough();
 
-const formMessage = z.object({
+export const formMessage = z.object({
   id: z.string(),
   ts: z.string().optional(),
   from: z.string(),

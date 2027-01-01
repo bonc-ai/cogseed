@@ -29,7 +29,7 @@ beforeEach(() => {
 });
 
 it('keeps complete long bodies and owners isolated in the cache and batches all suffix-bearing chunks', async () => {
-  const similarity = await import('../../../../src/main/features/recall/similarity');
+  const similarity = await import('../../../../src/main/features/cognition/similarity');
   const prefix = '完整依据和判断步骤需要逐项记录。'.repeat(150);
   const first = prefix + '边界甲：仅允许人工审核。';
   const second = prefix + '边界乙：仅允许内部演练。';
@@ -51,7 +51,7 @@ it('keeps complete long bodies and owners isolated in the cache and batches all 
 });
 
 it('keeps the established single-query embedding for short text and rejects incomplete long batches without caching partial support', async () => {
-  const similarity = await import('../../../../src/main/features/recall/similarity');
+  const similarity = await import('../../../../src/main/features/cognition/similarity');
   embedding.query.mockResolvedValue([0.6, 0.8]);
   expect(await similarity.embedForDedup(UID, QUERY)).toEqual([0.6, 0.8]);
   expect(embedding.query).toHaveBeenCalledWith(QUERY);
@@ -75,7 +75,7 @@ it('fits real bundled BGE tokenization for complete ordinary Chinese, English, J
   expect(config.model_max_length).toBe(512);
   const tokenizer = Tokenizer.fromFile(path.join(dir, 'tokenizer.json'));
   tokenizer.disableTruncation(); tokenizer.disablePadding();
-  const similarity = await import('../../../../src/main/features/recall/similarity');
+  const similarity = await import('../../../../src/main/features/cognition/similarity');
   embedding.batch.mockImplementation(async (chunks: string[]) => chunks.map(() => [1, 0]));
   const samples = [
     '分析问题时先明确已观察到的证据、判断范围和未经验证的部分。',
@@ -102,7 +102,7 @@ afterEach(() => {
 });
 
 async function loaded() {
-  const similarity = await import('../../../../src/main/features/recall/similarity');
+  const similarity = await import('../../../../src/main/features/cognition/similarity');
   // 向量全部二维：query=[1,0]；dup≈[0.99,0.141]（cos≈0.99）；
   // related=[0.8,0.6]（cos=0.8）；unrelated=[0.5,0.866]（cos=0.5）。
   similarity._injectEmbeddingForTest(UID, QUERY, [1, 0]);
@@ -179,13 +179,13 @@ describe('findSemanticDuplicate related layer', () => {
   });
 
   it('treats unequal vector dimensions as unmeasured instead of comparing a shared prefix', async () => {
-    const similarity = await import('../../../../src/main/features/recall/similarity');
+    const similarity = await import('../../../../src/main/features/cognition/similarity');
     expect(similarity.cosineScore([1, 0], [1, 0, 0])).toBeNaN();
     expect(similarity.cosineScore([1, 0], [1, 0])).toBe(1);
   });
 
   it('does not serve a cached vector from a previous embedding dimension after the model changes', async () => {
-    const similarity = await import('../../../../src/main/features/recall/similarity');
+    const similarity = await import('../../../../src/main/features/cognition/similarity');
     similarity.clearEmbedCacheForTest();
     similarity._injectEmbeddingForTest(UID, 'old-space text', [1, 0]);
     expect(await similarity.embedForDedup(UID, 'old-space text')).toEqual([1, 0]);

@@ -10,6 +10,7 @@
 import {
   Actor, COMMANDER_ID, USER_ID, RESERVED_IDS,
 } from './state';
+import { createHiddenMetadataFilter } from '../../util/hidden-metadata';
 import { safeId } from '../../storage';
 
 // ── Mention parsing ──────────────────────────────────────────────────────
@@ -141,6 +142,7 @@ export interface RouteResolution {
   to: string[];
   /** Tokens that didn't resolve to any known actor. UI may surface these. */
   unknown: string[];
+  ambiguous?: string[];
 }
 
 export interface ResolveOpts {
@@ -153,7 +155,7 @@ export interface ResolveOpts {
    *  name instead of opaque id. Case-insensitive lookup; key may be any
    *  enabled agent's `name` (commander prompt instructs use of names, not
    *  ids, since `@a83d30d995fd` is hostile UX). */
-  agentNameToId?: Map<string, string>;
+  agentNameToId?: ReadonlyMap<string, string | null>;
   /** Original-case display names (with internal spaces preserved). Required
    *  for the mention parser to greedy-match multi-word names like "Software
    *  Requirements Analyst" — `agentNameToId` keys are normalized (lower +
@@ -196,6 +198,30 @@ function _normalizeNameKey(s: string): string {
   return String(s || '').toLowerCase().replace(/\s+/g, '');
 }
 
+/** Task routing and receipt admission must agree before execution.
+ * An exact member id wins over a display alias. Never break ties by catalog
+ * order, and never redirect a disabled member's id to its namesake. */
+export function resolveRosterDispatchTarget(
+  to: string, roster: readonly { id: string; agent: { name?: string; enabled?: boolean } | null }[],
+): string | null {
+  const key = _normalizeNameKey(to);
+  if (!key) return null;
+  const exact = roster.find(row => row.id === to);
+  if (exact) return exact.agent && exact.agent.enabled !== false ? exact.id : null;
+  if (RESERVED_ACTOR_ALIASES.some(alias => alias === key)) return null;
+  const matches = roster.filter(({ agent }) =>
+    agent && agent.enabled !== false && agent.name && _normalizeNameKey(agent.name) === key);
+  return matches.length === 1 ? matches[0].id : null;
+}
+
+/** null is a collision, not a missing alias. Never let a third entry undo a collision. */
+export function addRecipientAlias(index: Map<string, string | null>, name: string, id: string) {
+  const key = _normalizeNameKey(name);
+  if (!key || RESERVED_ACTOR_ALIASES.some(alias => alias === key)) return;
+  const previous = index.get(key);
+  index.set(key, previous === undefined || previous === id ? id : null);
+}
+
 export function resolveRecipients(opts: ResolveOpts): RouteResolution {
   // Build the name list for the mention parser — roster agents + registry
   // display names + reserved aliases. Without this, multi-word names get
@@ -216,14 +242,15 @@ export function resolveRecipients(opts: ResolveOpts): RouteResolution {
   // Build a case + space-insensitive name lookup once. Member display
   // names take precedence over the global agent registry — the roster is
   // what's actually visible in the conversation, not the registry.
-  const memberNameToId = new Map<string, string>();
+  const memberNameToId = new Map<string, string | null>();
   for (const m of opts.members) {
     if (m.kind === 'agent' && m.name) {
-      memberNameToId.set(_normalizeNameKey(m.name), m.id);
+      addRecipientAlias(memberNameToId, m.name, m.id);
     }
   }
   const resolved: string[] = [];
   const unknown: string[] = [];
+  const ambiguous: string[] = [];
   for (const tok of tokens) {
     if (RESERVED_IDS.has(tok) || memberIds.has(tok)) {
       resolved.push(tok);
@@ -233,16 +260,16 @@ export function resolveRecipients(opts: ResolveOpts): RouteResolution {
     const key = _normalizeNameKey(tok);
     if (key === '指挥官' || key === 'cogseed') { resolved.push(COMMANDER_ID); continue; }
     if (key === '用户') { resolved.push(USER_ID); continue; }
-    const fromMembers = memberNameToId.get(key);
-    if (fromMembers) { resolved.push(fromMembers); continue; }
-    const fromGlobal = opts.agentNameToId?.get(key);
-    if (fromGlobal) { resolved.push(fromGlobal); continue; }
+    const recipient = memberNameToId.has(key) ? memberNameToId.get(key) : opts.agentNameToId?.get(key);
+    if (recipient === null) { ambiguous.push(tok); continue; }
+    if (recipient) { resolved.push(recipient); continue; }
     // Fallback: treat as a raw agent_id (for the rare LLM that emits ids).
     const r = opts.resolveUnknown?.(tok);
     if (r && safeId(r)) { resolved.push(r); continue; }
     unknown.push(tok);
   }
 
+  if (ambiguous.length) return { to: [], unknown: [], ambiguous };
   if (resolved.length) {
     // De-dupe (someone might @ the same actor twice).
     return { to: Array.from(new Set(resolved)), unknown };
@@ -325,6 +352,30 @@ export interface ChatFormPayload {
 const FORM_XML_RE = /(?:^|\n)[ \t]*<agent-input-form>[ \t]*\r?\n([\s\S]*?)\r?\n[ \t]*<\/agent-input-form>[ \t]*(?=\n|$)/;
 const FORM_FENCE_RE_LEGACY = /(?:^|\n)```\s*agent[\s\-]*input[\s\-]*form[ \t]*\r?\n([\s\S]*?)\n```(?=\n|$)/;
 
+/** A stopped turn can end mid-JSON. Discard protocol blocks without
+ * validating them or turning them into actions. Match standalone delimiters
+ * only, so inline examples and ordinary fenced code survive. */
+export function interruptedReplyText(text: string): string {
+  const filter = createHiddenMetadataFilter();
+  const visible = filter.push(text) + filter.finish();
+  const lines: string[] = [];
+  let closing: string | undefined;
+  for (const line of visible.split(/\r?\n/)) {
+    const marker = line.trim();
+    if (closing) {
+      if (marker === closing) closing = undefined;
+    } else if (marker === '<agent-input-form>') {
+      closing = '</agent-input-form>';
+    } else if (/^```[ \t]*agent[ \t-]*input[ \t-]*form$/.test(marker)) {
+      closing = '```';
+    } else {
+      lines.push(line);
+    }
+  }
+  const handback = extractHandbackFromFinal(lines.join('\n'));
+  return extractPlanInteractionFromFinal(handback.cleanText).cleanText.trim();
+}
+
 export interface ExtractFormResult {
   cleanText: string;
   error?: 'invalid_runtime_input_form';
@@ -336,6 +387,23 @@ export type PlanInteractionStatus = 'open' | 'closed';
 export interface ExtractPlanInteractionResult {
   cleanText: string;
   status?: PlanInteractionStatus;
+}
+
+// A provider envelope is neither user-facing prose nor a native form.
+// Never reinterpret a model's pseudo tool call as a host action.
+export function startsWithProviderCalls(text: string): boolean {
+  return /^\s*<[｜|]{2}DSML[｜|]{2}\s+(?:calls|function_calls)\s*>/i.test(text);
+}
+
+// Hold only a possible opening tag. Once the prefix diverges, release the
+// entire withheld text so ordinary comparisons and markup remain intact.
+export function mayStartProviderCalls(text: string): boolean {
+  const prefix = text.trimStart().slice(0, 128).replace(/｜/g, '|').toLowerCase();
+  const marker = '<||dsml||';
+  if (marker.startsWith(prefix)) return true;
+  if (!prefix.startsWith(marker) || !/\s/.test(prefix[marker.length])) return false;
+  const rest = prefix.slice(marker.length).trimStart();
+  return ['calls', 'function_calls'].some(name => name.startsWith(rest) || rest.trimEnd() === name);
 }
 
 export type ActorResultStatus = 'success' | 'failure' | 'waiting_input';
@@ -393,9 +461,9 @@ export function extractFormFromFinal(text: string, defaultAgentId?: string): Ext
 // markup; stripped from the visible bubble. Tolerant of attributes /
 // self-closing vs paired form, same as the plan-interaction marker.
 const HANDBACK_RE =
-  /<handback\b[^>]*\/>|<handback\b[^>]*>\s*<\/handback>/gi;
+  /<handback\b([^>]*)\/>|<handback\b([^>]*)>\s*<\/handback>/gi;
 
-export interface ExtractHandbackResult { cleanText: string; handback?: true }
+export interface ExtractHandbackResult { cleanText: string; handback?: true; reason?: string }
 
 /** Strip a `<handback />` marker from an agent's visible text and report
  *  whether it was present. The caller resets the floor to the commander only
@@ -408,9 +476,14 @@ export function extractHandbackFromFinal(text: string): ExtractHandbackResult {
   // should count as a real hand-back, otherwise control is wrongly returned to
   // the commander. (`g`-flag regex is stateful, so reset lastIndex before test.)
   HANDBACK_RE.lastIndex = 0;
-  if (!HANDBACK_RE.test(text)) return { cleanText: text };
+  const match = HANDBACK_RE.exec(text);
+  if (!match) return { cleanText: text };
+  const attrSource = match[1] ?? match[2] ?? '';
+  const reasonMatch = /\breason\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(attrSource);
+  const reason = (reasonMatch?.[1] ?? reasonMatch?.[2] ?? '').trim() || undefined;
+  HANDBACK_RE.lastIndex = 0;
   const cleanText = text.replace(HANDBACK_RE, '\n').replace(/\n{3,}/g, '\n\n').trim();
-  return { cleanText, handback: true };
+  return { cleanText, handback: true, ...(reason ? { reason } : {}) };
 }
 
 const PLAN_INTERACTION_RE =

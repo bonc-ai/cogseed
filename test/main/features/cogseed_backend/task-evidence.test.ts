@@ -30,7 +30,7 @@ vi.mock('../../../../src/main/features/cogseed_backend/browser-manager', async (
 });
 
 let injectedAssets: Array<Record<string, unknown>> = [];
-vi.mock('../../../../src/main/features/recall/injection-receipt', () => ({
+vi.mock('../../../../src/main/features/cognition/injection-receipt', () => ({
   async listInjectionReceipts() { return injectedAssets; },
 }));
 

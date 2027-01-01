@@ -305,6 +305,24 @@ describe('T02d real original runner scoped-root wiring', () => {
     expect(fs.existsSync(target)).toBe(false);
   });
 
+  it('keeps an isolated invite read-only even when extraRoots names the entire attachment directory', async () => {
+    const f = await fixture();
+    const selected = path.join(f.attachments, 'selected.txt');
+    const sibling = path.join(f.attachments, 'wiring-probe-attachment.txt');
+    fs.writeFileSync(selected, 'VISIBLE');
+    const built = await f.build({ isolateConversationAttachments: true, readOnlyExtraRoots: [selected], extraRoots: [f.attachments] });
+    expect((await run(built, 'read_file', { path: selected }, f.root)).content).toContain('VISIBLE');
+    expect((await run(built, 'read_file', { path: sibling }, f.root)).content).toContain('E_PATH_OUT_OF_SCOPE');
+    const listing = await run(built, 'search_files', {}, f.root);
+    expect(listing.content).toContain('wiring-probe-own.txt');
+    expect(listing.content).not.toContain('wiring-probe-attachment.txt');
+    for (const target of [selected, sibling]) {
+      expect((await run(built, 'write_file', { path: target, content: 'NO' }, f.root)).isError).toBe(true);
+    }
+    expect(fs.readFileSync(selected, 'utf8')).toBe('VISIBLE');
+    expect(fs.readFileSync(sibling, 'utf8')).toBe('ORIGINAL-ATTACHMENT');
+  });
+
   it('retains admitted reference reads while denying writes even under an overlapping writable root', async () => {
     const f = await fixture();
     const reference = path.join(f.root, 'reference');

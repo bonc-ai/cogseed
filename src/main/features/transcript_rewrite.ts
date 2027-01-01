@@ -374,6 +374,69 @@ export function verifyRewrite(
   const verified: VerifiedParagraph[] = [];
   const used = new Set<string>();
 
+  verifyRewriteParagraphs({
+    paragraphs, byId, issues, maxParagraphChars, options, used, verified, minSimilarity
+  });
+
+  // ⑥ 覆盖完整性：没被任何段落引用的源发言必须列出来（防模型偷偷丢内容）
+  const uncovered = source.map((u) => u.id).filter((id) => !used.has(id));
+
+  const charsIn = source.reduce((n, u) => n + chars(u.text), 0);
+  const charsOut = verified.filter((p) => !p.suspect).reduce((n, p) => n + chars(p.text), 0);
+  const retention = charsIn ? charsOut / charsIn : 0;
+
+  const lowRatio = verified.length
+    ? verified.filter((p) => p.suspect).length / verified.length
+    : 0;
+  const narrationCount = issues.filter((i) => i.reason === 'narration_style').length;
+  const mixedSpeakerCount = issues.filter((i) => i.reason === 'mixed_speaker').length;
+  const droppedUtteranceCount = issues.filter((i) => i.reason === 'dropped_utterance').length;
+  /**
+   * 质量门：区分三种失败模式，给出可行动的诊断（而不是只报一个"问题数"）。
+   *   `summarized`  = 大量段落相似度过低 → 模型在写摘要，不是在重建；
+   *   `over_rewrite`= 保留率低于下限 → 改写过猛/在丢信息；
+   *   `under_clean` = 保留率高于上限 → 没做书面化；
+   */
+  const qualityGate: 'pass' | 'summarized' | 'over_rewrite' | 'under_clean' =
+    lowRatio > 0.2 || narrationCount > 3 ? 'summarized'
+      : retention < REWRITE_MIN_RETENTION ? 'over_rewrite'
+        : retention > REWRITE_MAX_RETENTION ? 'under_clean'
+          : 'pass';
+
+  return {
+    paragraphs: verified,
+    issues,
+    uncovered,
+    stats: {
+      sourceCount: source.length,
+      charsIn,
+      charsOut,
+      retention,
+      retentionOk: retention >= REWRITE_MIN_RETENTION && retention <= REWRITE_MAX_RETENTION,
+      anchorCoverage: verified.length
+        ? verified.filter((p) => p.srcIds.length > 0).length / verified.length
+        : 1,
+      lowSimilarityRatio: lowRatio,
+      narrationCount,
+      mixedSpeakerCount,
+      droppedUtteranceCount,
+      qualityGate,
+    },
+  };
+}
+
+function verifyRewriteParagraphs({
+  paragraphs, byId, issues, maxParagraphChars, options, used, verified, minSimilarity
+}: {
+  paragraphs: RewriteParagraph[];
+  byId: Map<string, SourceUtterance>;
+  issues: RewriteIssue[];
+  maxParagraphChars: number;
+  options: Parameters<typeof verifyRewrite>[2];
+  used: Set<string>;
+  verified: VerifiedParagraph[];
+  minSimilarity: number;
+}) {
   for (const p of paragraphs) {
     // ① 锚点存在性
     const missing = p.srcIds.filter((id) => !byId.has(id));
@@ -547,52 +610,6 @@ export function verifyRewrite(
       });
     }
   }
-
-  // ⑥ 覆盖完整性：没被任何段落引用的源发言必须列出来（防模型偷偷丢内容）
-  const uncovered = source.map((u) => u.id).filter((id) => !used.has(id));
-
-  const charsIn = source.reduce((n, u) => n + chars(u.text), 0);
-  const charsOut = verified.filter((p) => !p.suspect).reduce((n, p) => n + chars(p.text), 0);
-  const retention = charsIn ? charsOut / charsIn : 0;
-
-  const lowRatio = verified.length
-    ? verified.filter((p) => p.suspect).length / verified.length
-    : 0;
-  const narrationCount = issues.filter((i) => i.reason === 'narration_style').length;
-  const mixedSpeakerCount = issues.filter((i) => i.reason === 'mixed_speaker').length;
-  const droppedUtteranceCount = issues.filter((i) => i.reason === 'dropped_utterance').length;
-  /**
-   * 质量门：区分三种失败模式，给出可行动的诊断（而不是只报一个"问题数"）。
-   *   `summarized`  = 大量段落相似度过低 → 模型在写摘要，不是在重建；
-   *   `over_rewrite`= 保留率低于下限 → 改写过猛/在丢信息；
-   *   `under_clean` = 保留率高于上限 → 没做书面化；
-   */
-  const qualityGate: 'pass' | 'summarized' | 'over_rewrite' | 'under_clean' =
-    lowRatio > 0.2 || narrationCount > 3 ? 'summarized'
-      : retention < REWRITE_MIN_RETENTION ? 'over_rewrite'
-        : retention > REWRITE_MAX_RETENTION ? 'under_clean'
-          : 'pass';
-
-  return {
-    paragraphs: verified,
-    issues,
-    uncovered,
-    stats: {
-      sourceCount: source.length,
-      charsIn,
-      charsOut,
-      retention,
-      retentionOk: retention >= REWRITE_MIN_RETENTION && retention <= REWRITE_MAX_RETENTION,
-      anchorCoverage: verified.length
-        ? verified.filter((p) => p.srcIds.length > 0).length / verified.length
-        : 1,
-      lowSimilarityRatio: lowRatio,
-      narrationCount,
-      mixedSpeakerCount,
-      droppedUtteranceCount,
-      qualityGate,
-    },
-  };
 }
 
 /**

@@ -66,8 +66,10 @@ describe('ipc › personal ontology templates', () => {
       expect(fs.readFileSync(po.candidatesMdPath(TEST_UID), 'utf8')).toBe(before);
     }
     expect((await po.listCandidates(TEST_UID)).candidate_updates.some(row => row.candidate_id === 'legacy-po-ipc')).toBe(true);
-    const recall = await import('../../../src/main/features/recall/candidate-service');
-    expect((await recall.listRecallCandidates(TEST_UID)).some(row => row.captureKey?.startsWith('po-candidate-'))).toBe(false);
+    const { listCognitionScanProposals } = await import('../../../src/main/features/cognition/scan/store');
+    const { listAbilityAssets } = await import('../../../src/main/features/cognition/asset-service');
+    expect(await listCognitionScanProposals(TEST_UID)).toEqual([]);
+    expect(await listAbilityAssets(TEST_UID)).toEqual([]);
   });
 
   it('preserves template restore and archive options across IPC', async () => {

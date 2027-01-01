@@ -1,3 +1,6 @@
+import { spawn } from 'node:child_process';
+import Module, { createRequire } from 'node:module';
+import { join, resolve } from 'node:path';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
 /**
@@ -15,8 +18,18 @@ vi.mock('../../../src/main/features/kb_embed_bridge', () => ({
   createEmbedBridge: factory,
 }));
 
-// 说明：initEmbedder 用 CJS require('fastembed')，vi.mock 拦不住——
-// 兜底路径的断言统一走 _setEmbedderForTests 注入口。
+// Production deliberately loads the CJS entry. Inject at that boundary so
+// these tests observe FlagEmbedding.init without loading native ONNX.
+const cjs = createRequire(import.meta.url);
+const moduleFile = cjs.resolve('fastembed');
+const constants = { EmbeddingModel: { CUSTOM: 'custom', BGESmallZH: 'fast-bge-small-zh-v1.5' }, Pooling: { CLS: 'cls' } };
+let previousModule: NodeJS.Module | undefined;
+function expectedInit(root: string) {
+  return {
+    model: 'custom', pooling: 'cls', showDownloadProgress: false,
+    modelAbsoluteDirPath: join(root, 'fast-bge-small-zh-v1.5'), modelName: 'model_optimized.onnx',
+  };
+}
 
 function makeFakeBridge(opts: { ready?: boolean; failEmbeds?: boolean; failOnCall?: number } = {}) {
   const { ready = true, failEmbeds = false, failOnCall = 0 } = opts;
@@ -44,11 +57,20 @@ function makeFakeBridge(opts: { ready?: boolean; failEmbeds?: boolean; failOnCal
 beforeEach(() => {
   vi.resetModules();
   factory.mockReset();
-  fastembedInit.mockClear();
+  fastembedInit.mockReset().mockResolvedValue({
+    embed: async function* (texts: string[]) { yield texts.map(text => [text.length]); },
+  });
+  previousModule = cjs.cache[moduleFile];
+  const stub = new Module(moduleFile);
+  stub.filename = moduleFile;
+  stub.loaded = true;
+  stub.exports = { ...constants, FlagEmbedding: { init: fastembedInit } };
+  cjs.cache[moduleFile] = stub;
 });
 
 afterEach(() => {
-  // kb_embed 持有的 bridge 由工厂闭包记录；close 断言在用例内完成。
+  if (previousModule) cjs.cache[moduleFile] = previousModule;
+  else delete cjs.cache[moduleFile];
 });
 
 describe('kb_embed › 失败策略（worker 隔离 v2）', () => {
@@ -87,13 +109,45 @@ describe('kb_embed › 失败策略（worker 隔离 v2）', () => {
     const bridge = makeFakeBridge({ failEmbeds: true });
     factory.mockReturnValue(bridge);
     const kbEmbed = await import('../../../src/main/features/kb_embed');
-    kbEmbed._setEmbedderForTests({
-      embed: async function* (texts: string[]) {
-        yield texts.map((t) => [t.length]);
-      },
-    });
+    const { embeddingModelDir } = await import('../../../src/main/paths');
     await expect(kbEmbed.embedTexts(['only'])).resolves.toEqual([[4]]);
-    expect(fastembedInit).not.toHaveBeenCalled();
+    await expect(kbEmbed.embedQuery('next')).resolves.toEqual([4]);
+    expect(fastembedInit).toHaveBeenCalledExactlyOnceWith(expectedInit(embeddingModelDir()));
+  });
+
+  it('initializes the isolated worker with the packaged model and CLS pooling before ready', async () => {
+    const { createEmbedBridge } = await vi.importActual<typeof import('../../../src/main/features/kb_embed_bridge')>(
+      '../../../src/main/features/kb_embed_bridge',
+    );
+    const modelDir = resolve('fixture resources', 'embedding-model');
+    const child = spawn(process.execPath, ['--require', 'tsx/cjs', '--eval', `
+      const Module = require('node:module');
+      const file = require.resolve('fastembed');
+      const stub = new Module(file);
+      stub.filename = file;
+      stub.loaded = true;
+      stub.exports = {
+        ...${JSON.stringify(constants)},
+        FlagEmbedding: {
+          init: async options => {
+            require('node:assert/strict').deepEqual(options, ${JSON.stringify(expectedInit(modelDir))});
+            return { async *embed(texts) { yield texts.map(text => [text.length]); } };
+          },
+        },
+      };
+      require.cache[file] = stub;
+      require('./src/main/features/kb_embed_worker_entry.ts');
+    `], {
+      cwd: resolve(__dirname, '../../..'), timeout: 5000,
+      env: { ...process.env, COGSEED_EMBED_MODEL_DIR: modelDir },
+    });
+    // EOF is the worker's shutdown signal. Keep stdin open through the
+    // real bridge handshake and first request, then close through the owner.
+    const bridge = createEmbedBridge({ spawnWorker: () => child });
+    try {
+      await bridge.ready;
+      await expect(bridge.embedTexts(['local'])).resolves.toEqual([[5]]);
+    } finally { bridge.close(); }
   });
 
   it('abort 信号 → 任何规模都不兜底，拒绝 E_EMBED_CANCELLED', async () => {
@@ -106,5 +160,6 @@ describe('kb_embed › 失败策略（worker 隔离 v2）', () => {
       code: 'E_EMBED_CANCELLED',
     });
     expect(bridge.embedTexts).not.toHaveBeenCalled();
+    expect(fastembedInit).not.toHaveBeenCalled();
   });
 });

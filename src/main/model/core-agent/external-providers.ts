@@ -85,8 +85,8 @@ function moonshotContextWindow(modelId: string): number {
 // value caps every model at the lowest common denominator and complex
 // structured replies get cut mid-stream with `stopReason: "length"` while
 // the renderer just shows whatever streamed before the cap. Numbers from
-// platform.kimi.com/docs/models (2026-06). Unknown ids fall back to 8192
-// to stay safe against providers that 400 on over-cap requests.
+// platform.kimi.com/docs/models (2026-06). Unknown ids fall back to 16384
+// (minimum max_tokens across current Kimi models) to avoid mid-JSON truncation.
 const MOONSHOT_MAX_OUTPUT_TOKENS: Record<string, number> = {
   'kimi-k3': 131072,
   'kimi-k2.7-code': 32768,
@@ -95,7 +95,7 @@ const MOONSHOT_MAX_OUTPUT_TOKENS: Record<string, number> = {
 };
 
 function moonshotMaxOutputTokens(modelId: string): number {
-  return MOONSHOT_MAX_OUTPUT_TOKENS[modelId] ?? 8192;
+  return MOONSHOT_MAX_OUTPUT_TOKENS[modelId] ?? 16384;
 }
 
 const MOONSHOT_K3_PROTOCOL_FALLBACK: Pick<
@@ -316,9 +316,9 @@ function doubaoContextWindow(modelId: string): number {
   return DOUBAO_CONTEXT_WINDOW[modelId] ?? 131072;
 }
 
-// 火山方舟 Seed 2.0 系列官方 max_tokens 上限 16K（控制台接入点配置可见）。
+// 火山方舟 Seed 2.0 系列官方 max_tokens 上限 16K–32K（控制台接入点配置可见）。
 // 用户填的可能是 endpoint id（ep-xxxx）也可能是模型 id；endpoint id 形式
-// 走 fallback 8192 兜底，不会撞到上游 400。
+// 走 fallback 16384 兜底，避免结构化提取被 8K 截断且不超过早期 Seed 2.0 16K 上限。
 const DOUBAO_MAX_OUTPUT_TOKENS: Record<string, number> = {
   'doubao-seed-2-0-pro-260215':  16384,
   'doubao-seed-2-0-lite-260215': 16384,
@@ -326,7 +326,7 @@ const DOUBAO_MAX_OUTPUT_TOKENS: Record<string, number> = {
 };
 
 function doubaoMaxOutputTokens(modelId: string): number {
-  return DOUBAO_MAX_OUTPUT_TOKENS[modelId] ?? 8192;
+  return DOUBAO_MAX_OUTPUT_TOKENS[modelId] ?? 16384;
 }
 
 export function buildDoubaoModel(modelId: string): Model<'openai-completions'> {

@@ -1144,6 +1144,29 @@ export function createPostPolicyObserver(
 }
 
 export async function* streamChatWithModel(opts: ChatOptions): AsyncGenerator<StreamEvent, void, unknown> {
+  const turn = createModelTurn(opts);
+
+  const session = await acquireModelSession(turn);
+
+  const stream = createStreamState(turn, session);
+  try {
+    const engine = await buildModelRunner(turn, stream);
+    const configuration = configureModelRun(turn, stream, engine);
+    const provider = await startModelStream(turn, session, stream, engine, configuration);
+
+    const observer = createResultCapture(turn, session, stream);
+
+    yield* forwardStreamEvents(turn, session, stream, engine, provider, observer);
+  } catch (err) {
+    yield* reportStreamFailure(err, turn, session, stream);
+  } finally {
+    yield* finishModelStream(turn, session, stream);
+  }
+}
+
+function createModelTurn(
+  opts: ChatOptions,
+) {
   // Snapshot before the first await; callers cannot change the strict batch
   // or callback while waiting on the session lock.
   opts = { ...opts, ...(opts.completionPolicy ? { completionPolicy: { ...opts.completionPolicy } } : {}), ...(opts.retainedToolResults !== undefined
@@ -1276,7 +1299,35 @@ export async function* streamChatWithModel(opts: ChatOptions): AsyncGenerator<St
   queueExecutionLifecycle('queued', executionLifecycle
     ? () => executionLifecycle.queued(executionStart)
     : undefined);
+  return {
+    maskedSessionId, sessionId, nested, idleTimeout, streamIdleTimeout, abortSignal, onResolvedRuntime,
+    receptionScope, userId, strictAccountGuard, systemPrompt, modelOverride, disableTools, toolAccess,
+    agentId, agentName, maxToolLoops, toolAllowlist, toolDenylist, ephemeralSession, cid, turnId,
+    sourceMessageId, sourceMessageFromUser, onCognitionSaveReceipt, onAssetUsageClaim,
+    suppliedAbilityAssets, sourceMessageText, message, recallAnswerEvidence, projectId, spaceId,
+    conversationKind, attachmentMetadata, skillList, forceOpenSkillRefs, projectAllowedSkillIds,
+    extraTools, extraRoots, readOnlyExtraRoots, fileReadOnlyExtraRoots, onFileWritten,
+    onOutputsPublished, hasProducedPath, onArtifactCreated, executionLifecycle,
+    queueExecutionLifecycle, onSkillAdvertised, onSkillInvoked, onBeforeToolExecute,
+    onCognitionToolObservation, workingDir, images, historyResources, cacheRetention, thinkingLevel,
+    drainSteer, supportedReasoningLevels, executionStart, liveRunTimings, maxToolCalls,
+    suppressExecutionPlanInstructions, resumeActiveTurn, diagnostics, turnTag, runStartedAt, opts,
+    get turnLogContext() { return turnLogContext; },
+    set turnLogContext(value: typeof turnLogContext) { turnLogContext = value; },
+    get canonicalObserver() { return canonicalObserver; },
+    set canonicalObserver(value: typeof canonicalObserver) { canonicalObserver = value; },
+    get preserveUncommittedSession() { return preserveUncommittedSession; },
+    set preserveUncommittedSession(value: typeof preserveUncommittedSession) { preserveUncommittedSession = value; },
+    get executionLifecycleTail() { return executionLifecycleTail; },
+  };
+}
 
+async function acquireModelSession(
+  turn: Awaited<ReturnType<typeof createModelTurn>>,
+) {
+  const {
+    maskedSessionId, sessionId, nested, idleTimeout, streamIdleTimeout, opts, abortSignal
+  } = turn;
   // Acquire session lock first (scoped to this conversation), then one of
   // the global slots. Release in reverse order in `finally`. Both releases
   // go through idempotent wrappers so the abort-triggered immediate
@@ -1304,7 +1355,7 @@ export async function* streamChatWithModel(opts: ChatOptions): AsyncGenerator<St
   };
 
   const lockWaitStartedAt = Date.now();
-  log.info('model turn queued', turnLogContext);
+  log.info('model turn queued', turn.turnLogContext);
   _releaseSession = await sessionLock(sessionId).acquire();
   if (nested) {
     // G8d nested sub-run: do NOT take a global slot — the parent turn already
@@ -1318,7 +1369,7 @@ export async function* streamChatWithModel(opts: ChatOptions): AsyncGenerator<St
     _slotRelease = slotRelease;
   }
   log.info('model turn locks acquired', {
-    ...turnLogContext,
+    ...turn.turnLogContext,
     lock_wait_ms: Date.now() - lockWaitStartedAt,
     global_slot_acquired: !nested,
   });
@@ -1413,16 +1464,32 @@ export async function* streamChatWithModel(opts: ChatOptions): AsyncGenerator<St
     if (abortSignal.aborted) onExternalAbort();
     else abortSignal.addEventListener('abort', onExternalAbort, { once: true });
   }
+  return {
+    controller, assemblingToolCallIds, openToolIds, leasedToolProgress, resetIdle, activeAbortEntry,
+    onExternalAbort, releaseSlotOnce, releaseSessionOnce,
+    get externalAbort() { return externalAbort; },
+    get directSessionAbort() { return directSessionAbort; },
+    get idleHit() { return idleHit; },
+    get toolDepth() { return toolDepth; },
+    set toolDepth(value: typeof toolDepth) { toolDepth = value; },
+    get modelTextStreamActive() { return modelTextStreamActive; },
+    set modelTextStreamActive(value: typeof modelTextStreamActive) { modelTextStreamActive = value; },
+    get idleHitWindow() { return idleHitWindow; },
+    get idleHitPhase() { return idleHitPhase; },
+    get idleTimer() { return idleTimer; },
+  };
+}
 
+function createStreamState(
+  turn: Awaited<ReturnType<typeof createModelTurn>>,
+  session: Awaited<ReturnType<typeof acquireModelSession>>,
+) {
+  const { onResolvedRuntime } = turn;
   const recorder: ReturnType<typeof startRecording> = startRecording(null);
   const resolvedRuntimePublisher = createResolvedRuntimePublisher(onResolvedRuntime);
-  let agentRunResult: import('#core-agent').AgentRunResult | null = null;
   let finalText = '';
   let errText: string | null = null;
   let abortedFlag = false;
-  let terminalFailureCode = '';
-  let terminalFailureKind: StreamEvent['failureKind'];
-  let terminalFailurePhase: StreamEvent['failurePhase'];
   /** Reporting half of the deterministic-failure breaker. Hoisted because the
    *  terminal-status block runs in `finally`, where `built` is out of scope. */
   let toolFailureProbe: (() => { kind: string; code: string; reason: string; failures: number; tool: string } | null)
@@ -1430,14 +1497,14 @@ export async function* streamChatWithModel(opts: ChatOptions): AsyncGenerator<St
   // Consume only the runner's structured breaker receipt. Individual tool
   // errors can recover and must never decide the terminal state here.
   const toolFailureEvent = (): StreamEvent | null => {
-    if (errText || abortedFlag || externalAbort || directSessionAbort || idleHit) return null;
+    if (errText || abortedFlag || session.externalAbort || session.directSessionAbort || session.idleHit) return null;
     const trip = toolFailureProbe?.();
     if (!trip) return null;
     const failureKind: StreamEvent['failureKind'] = trip.kind === 'missing_dependency' ? 'dependency'
       : trip.kind === 'invalid_args' ? 'validation'
         : trip.kind === 'policy_denied' || trip.kind === 'missing_user_input' ? 'operation' : 'runtime';
     log.warn('model turn ended after repeated deterministic tool failures', {
-      ...turnLogContext,
+      ...turn.turnLogContext,
       tool: safeToolNameForLog(trip.tool),
       failureCode: trip.code,
       failureKind,
@@ -1452,677 +1519,806 @@ export async function* streamChatWithModel(opts: ChatOptions): AsyncGenerator<St
   // Set only after runner construction and all host-side preflight gates pass.
   // This is the taxonomy boundary between setup/config failures and failures
   // produced by an attempted model run; do not replace it with text matching.
-  let modelRunStarted = false;
-  let activeProviderId = '';
-  let activeModelId = '';
-  let activeToolCount = 0;
-  try {
+  const progress: {
+    agentRunResult: import('#core-agent').AgentRunResult | null;
+    terminalFailureKind: StreamEvent['failureKind'];
+    terminalFailurePhase: StreamEvent['failurePhase'];
+  } = {
+    agentRunResult: null,
+    terminalFailureKind: undefined,
+    terminalFailurePhase: undefined,
+  };
+  return {
+    ...progress,
+    activeModelId: '',
+    activeProviderId: '',
+    activeToolCount: 0,
+    modelRunStarted: false,
+    terminalFailureCode: '',
+    recorder, resolvedRuntimePublisher, toolFailureEvent,
+    get toolFailureProbe() { return toolFailureProbe; },
+    set toolFailureProbe(value: typeof toolFailureProbe) { toolFailureProbe = value; },
+    get finalText() { return finalText; },
+    set finalText(value: typeof finalText) { finalText = value; },
+    get errText() { return errText; },
+    set errText(value: typeof errText) { errText = value; },
+    get abortedFlag() { return abortedFlag; },
+    set abortedFlag(value: typeof abortedFlag) { abortedFlag = value; },
+  };
+}
 
-    // Called back when pi-ai's onPayload hook injects the native web
-    // search tool — write the event straight into the recorder so the
-    // devtools archive's events[] shows
-    // `progress/native_search/injected`. The recorder is instantiated
-    // after buildRunner, but onPayload only fires after
-    // runner.runStream, by which time the recorder is ready, so the
-    // closure can simply read the outer `let` variable.
-    const buildStartedAt = Date.now();
-    log.info('model turn build start', turnLogContext);
-    // Trusted external reception: the model-facing history is rebuilt from the
-    // host-owned conversation transcript, never from the local resumable
-    // session. A pair is admitted only when the transcript itself carries the
-    // host-owned relation (the reply row's persisted `turn_id` is
-    // `turn-<question id>`); row order is never used to guess ownership. The
-    // runner opens an in-memory session for this turn and replays only these
-    // pairs.
-    let receptionHistory: import('../../features/a2a/reception-context').ReceptionHistoryTurn[] | undefined;
-    if (receptionScope) {
-      try {
-        const { loadReceptionHistory } = await import('../../features/a2a/reception-context');
-        receptionHistory = await loadReceptionHistory(userId, receptionScope);
-      } catch (error) {
-        // Fail closed toward less history, never toward local history: the turn
-        // still runs, on an empty in-memory session.
-        log.warn('reception history projection failed; external turn runs without prior history', {
-          session_id: maskedSessionId,
-          error: logErrorRef(error),
-        });
-        receptionHistory = [];
-      }
+async function buildModelRunner(
+  turn: Awaited<ReturnType<typeof createModelTurn>>,
+  stream: Awaited<ReturnType<typeof createStreamState>>,
+) {
+  const {
+    receptionScope, userId, maskedSessionId, strictAccountGuard, opts, sessionId, systemPrompt,
+    modelOverride, disableTools, toolAccess, agentId, agentName, maxToolLoops, toolAllowlist,
+    toolDenylist, ephemeralSession, streamIdleTimeout, cid, turnId, sourceMessageId,
+    sourceMessageFromUser, onCognitionSaveReceipt, onAssetUsageClaim, suppliedAbilityAssets,
+    sourceMessageText, message, recallAnswerEvidence, projectId, spaceId, conversationKind,
+    attachmentMetadata, skillList, forceOpenSkillRefs, projectAllowedSkillIds, extraTools, extraRoots,
+    readOnlyExtraRoots, fileReadOnlyExtraRoots, onFileWritten, onOutputsPublished, hasProducedPath,
+    onArtifactCreated, executionLifecycle, queueExecutionLifecycle, onSkillAdvertised, onSkillInvoked,
+    onBeforeToolExecute, onCognitionToolObservation
+  } = turn;
+  const { recorder, resolvedRuntimePublisher } = stream;
+
+  // Called back when pi-ai's onPayload hook injects the native web
+  // search tool — write the event straight into the recorder so the
+  // devtools archive's events[] shows
+  // `progress/native_search/injected`. The recorder is instantiated
+  // after buildRunner, but onPayload only fires after
+  // runner.runStream, by which time the recorder is ready, so the
+  // closure can simply read the outer `let` variable.
+  const buildStartedAt = Date.now();
+  log.info('model turn build start', turn.turnLogContext);
+  // Trusted external reception: the model-facing history is rebuilt from the
+  // host-owned conversation transcript, never from the local resumable
+  // session. A pair is admitted only when the transcript itself carries the
+  // host-owned relation (the reply row's persisted `turn_id` is
+  // `turn-<question id>`); row order is never used to guess ownership. The
+  // runner opens an in-memory session for this turn and replays only these
+  // pairs.
+  let receptionHistory: import('../../features/a2a/reception-context').ReceptionHistoryTurn[] | undefined;
+  if (receptionScope) {
+    try {
+      const { loadReceptionHistory } = await import('../../features/a2a/reception-context');
+      receptionHistory = await loadReceptionHistory(userId, receptionScope);
+    } catch (error) {
+      // Fail closed toward less history, never toward local history: the turn
+      // still runs, on an empty in-memory session.
+      log.warn('reception history projection failed; external turn runs without prior history', {
+        session_id: maskedSessionId,
+        error: logErrorRef(error),
+      });
+      receptionHistory = [];
     }
-    // The tool graph reaches IPC and P3394, both of which own Runtime entrypoints.
-    // Load it only for a model turn, before revalidating the account and receipts.
-    const { buildRunner } = await import('./runner');
-    strictAccountGuard?.();
-    await opts.validateRetainedToolResults?.();
-    strictAccountGuard?.();
-    const built = await buildRunner({
-      ...(opts.beforeModelDispatch ? { beforeModelDispatch: opts.beforeModelDispatch } : {}),
-      ...(opts.completionPolicy ? { completionPolicy: opts.completionPolicy } : {}),
-      sessionId,
-      ...(opts.retainedToolResults !== undefined ? { retainedToolResults: opts.retainedToolResults } : {}),
-      ...(opts.authorizeInitialLoad ? { authorizeInitialLoad: opts.authorizeInitialLoad } : {}),
-      systemPrompt,
-      userId,
-      ...(modelOverride ? { modelOverride } : {}),
-      ...(disableTools ? { disableTools: true } : {}),
-      ...(toolAccess === 'read-only' ? { toolAccess: 'read-only' } : {}),
-      agentId,
-      ...(agentName ? { agentName } : {}),
-      ...(maxToolLoops ? { maxToolLoops } : {}),
-      ...(toolAllowlist !== undefined ? { toolAllowlist } : {}),
-      ...(toolDenylist !== undefined ? { toolDenylist } : {}),
-      ...(disableTools ? { disableTools: true } : {}),
-      ...(toolAccess === 'read-only' ? { toolAccess: 'read-only' } : {}),
-      ...(ephemeralSession ? { ephemeralSession: true } : {}),
-      // Frozen once by the host; the runner and tool layer may only narrow it.
-      ...(receptionScope ? { receptionScope } : {}),
-      // Allowed external history for the in-memory session; only set alongside
-      // a reception scope so ordinary local turns keep their persistent session.
-      ...(receptionScope ? { receptionHistory } : {}),
-      providerFirstEventTimeoutMs: Math.max(1, streamIdleTimeout * 1000),
-      ...(cid ? { cid } : {}),
-      ...(opts.rootCognition ? { rootCognition: opts.rootCognition } : {}),
-      ...(opts.permissionMode ? { permissionMode: opts.permissionMode } : {}),
-      ...(opts.beforeWriteApproval ? { beforeWriteApproval: opts.beforeWriteApproval } : {}),
-      ...(opts.beforeShellApproval ? { beforeShellApproval: opts.beforeShellApproval } : {}),
-      ...(turnId ? { turnId } : {}),
-      ...(sourceMessageId ? { sourceMessageId } : {}),
-      ...(sourceMessageFromUser ? { sourceMessageFromUser: true } : {}),
-      ...(onCognitionSaveReceipt ? { onCognitionSaveReceipt } : {}),
-      ...(onAssetUsageClaim ? { onAssetUsageClaim } : {}),
-      ...(suppliedAbilityAssets ? { suppliedAbilityAssets } : {}),
-      ...(sourceMessageText ? { userMessage: sourceMessageText } : message ? { userMessage: message } : {}),
-      ...(recallAnswerEvidence ? { recallAnswerEvidence } : {}),
-      ...(projectId ? { projectId } : {}),
-      ...(spaceId ? { spaceId } : {}),
-      ...(conversationKind ? { conversationKind } : {}),
-      ...(attachmentMetadata?.attachmentTypes?.length ? { fileKinds: [...attachmentMetadata.attachmentTypes] } : {}),
-      ...(skillList !== undefined ? { skillList } : {}),
-      ...(forceOpenSkillRefs && forceOpenSkillRefs.length ? { forceOpenSkillRefs } : {}),
-      ...(projectAllowedSkillIds !== undefined ? { projectAllowedSkillIds } : {}),
-      ...(extraTools && extraTools.length ? { extraTools: canonicalObserver ? canonicalObserver.wrapTools(extraTools) : extraTools } : {}),
-      ...(extraRoots && extraRoots.length ? { extraRoots } : {}),
-      ...(readOnlyExtraRoots && readOnlyExtraRoots.length ? { readOnlyExtraRoots } : {}),
-      ...(fileReadOnlyExtraRoots && fileReadOnlyExtraRoots.length ? { fileReadOnlyExtraRoots } : {}),
-      ...(onFileWritten ? { onFileWritten } : {}),
-      ...(onOutputsPublished ? { onOutputsPublished } : {}),
-      ...(hasProducedPath ? { hasProducedPath } : {}),
-      ...(onArtifactCreated ? { onArtifactCreated } : {}),
-      ...(onArtifactCreated && executionLifecycle && cid ? {
-        onExecutionArtifactCreated: (artifact: { id: string; title: string }) => {
-          queueExecutionLifecycle('artifact', () => executionLifecycle.artifact({
-            cid,
-            artifactId: artifact.id,
-            title: artifact.title,
-          }));
-        },
-      } : {}),
-      ...(onSkillAdvertised ? { onSkillAdvertised } : {}),
-      ...(onSkillInvoked ? { onSkillInvoked } : {}),
-      ...(onBeforeToolExecute ? { onBeforeToolExecute } : {}),
-      ...(onCognitionToolObservation ? { onCognitionToolObservation } : {}),
-      onNativeSearchInjected: (info) => {
-        recorder.record({
-          type: 'progress',
-          event: { stream: 'native_search', data: { phase: 'injected', ...info } },
-        });
+  }
+  // The tool graph reaches IPC and P3394, both of which own Runtime entrypoints.
+  // Load it only for a model turn, before revalidating the account and receipts.
+  const { buildRunner } = await import('./runner');
+  strictAccountGuard?.();
+  await opts.validateRetainedToolResults?.();
+  strictAccountGuard?.();
+  const built = await buildRunner({
+    ...(opts.beforeModelDispatch ? { beforeModelDispatch: opts.beforeModelDispatch } : {}),
+    ...(opts.completionPolicy ? { completionPolicy: opts.completionPolicy } : {}),
+    sessionId,
+    ...(opts.retainedToolResults !== undefined ? { retainedToolResults: opts.retainedToolResults } : {}),
+    ...(opts.authorizeInitialLoad ? { authorizeInitialLoad: opts.authorizeInitialLoad } : {}),
+    systemPrompt,
+    userId,
+    ...(modelOverride ? { modelOverride } : {}),
+    ...(disableTools ? { disableTools: true } : {}),
+    ...(toolAccess === 'read-only' ? { toolAccess: 'read-only' } : {}),
+    agentId,
+    ...(agentName ? { agentName } : {}),
+    ...(maxToolLoops ? { maxToolLoops } : {}),
+    ...(toolAllowlist !== undefined ? { toolAllowlist } : {}),
+    ...(toolDenylist !== undefined ? { toolDenylist } : {}),
+    ...(disableTools ? { disableTools: true } : {}),
+    ...(toolAccess === 'read-only' ? { toolAccess: 'read-only' } : {}),
+    ...(ephemeralSession ? { ephemeralSession: true } : {}),
+    // Frozen once by the host; the runner and tool layer may only narrow it.
+    ...(receptionScope ? { receptionScope } : {}),
+    // Allowed external history for the in-memory session; only set alongside
+    // a reception scope so ordinary local turns keep their persistent session.
+    ...(receptionScope ? { receptionHistory } : {}),
+    providerFirstEventTimeoutMs: Math.max(1, streamIdleTimeout * 1000),
+    ...(cid ? { cid } : {}),
+    ...(opts.rootCognition ? { rootCognition: opts.rootCognition } : {}),
+    ...(opts.permissionMode ? { permissionMode: opts.permissionMode } : {}),
+    ...(opts.beforeWriteApproval ? { beforeWriteApproval: opts.beforeWriteApproval } : {}),
+    ...(opts.beforeShellApproval ? { beforeShellApproval: opts.beforeShellApproval } : {}),
+    ...(turnId ? { turnId } : {}),
+    ...(sourceMessageId ? { sourceMessageId } : {}),
+    ...(sourceMessageFromUser ? { sourceMessageFromUser: true } : {}),
+    ...(onCognitionSaveReceipt ? { onCognitionSaveReceipt } : {}),
+    ...(onAssetUsageClaim ? { onAssetUsageClaim } : {}),
+    ...(suppliedAbilityAssets ? { suppliedAbilityAssets } : {}),
+    ...(sourceMessageText ? { userMessage: sourceMessageText } : message ? { userMessage: message } : {}),
+    ...(recallAnswerEvidence ? { recallAnswerEvidence } : {}),
+    ...(projectId ? { projectId } : {}),
+    ...(spaceId ? { spaceId } : {}),
+    ...(conversationKind ? { conversationKind } : {}),
+    ...(attachmentMetadata?.attachmentTypes?.length ? { fileKinds: [...attachmentMetadata.attachmentTypes] } : {}),
+    ...(skillList !== undefined ? { skillList } : {}),
+    ...(forceOpenSkillRefs && forceOpenSkillRefs.length ? { forceOpenSkillRefs } : {}),
+    ...(projectAllowedSkillIds !== undefined ? { projectAllowedSkillIds } : {}),
+    ...(extraTools && extraTools.length ? { extraTools: turn.canonicalObserver ? turn.canonicalObserver.wrapTools(extraTools) : extraTools } : {}),
+    ...(extraRoots && extraRoots.length ? { extraRoots } : {}),
+    ...(opts.isolateConversationAttachments ? { isolateConversationAttachments: true } : {}),
+    ...(readOnlyExtraRoots && readOnlyExtraRoots.length ? { readOnlyExtraRoots } : {}),
+    ...(fileReadOnlyExtraRoots && fileReadOnlyExtraRoots.length ? { fileReadOnlyExtraRoots } : {}),
+    ...(onFileWritten ? { onFileWritten } : {}),
+    ...(onOutputsPublished ? { onOutputsPublished } : {}),
+    ...(hasProducedPath ? { hasProducedPath } : {}),
+    ...(onArtifactCreated ? { onArtifactCreated } : {}),
+    ...(onArtifactCreated && executionLifecycle && cid ? {
+      onExecutionArtifactCreated: (artifact: { id: string; title: string }) => {
+        queueExecutionLifecycle('artifact', () => executionLifecycle.artifact({
+          cid,
+          artifactId: artifact.id,
+          title: artifact.title,
+        }));
       },
-      // rotating-provider commits / surfaced-error candidate notice. Rewrite
-      // the archive row so model / provider / profile reflect the candidate
-      // that actually owned this call's visible outcome, not the rotating-
-      // provider's primary label. Recorder may not be set yet at the moment
-      // buildRunner eagerly constructs the rotating-provider; fires at runtime
-      // when complete()/stream() actually picks a candidate, so the recorder
-      // is always live by then.
-      onCandidateChosen: (info) => {
-        recorder.setActiveCandidate(info);
-        resolvedRuntimePublisher.publish(info);
-      },
-    });
-    const { runner, providerId, modelId, resolvedSystemPrompt, turnEphemeral, profileId, entryId, toolDefs, skillDisplayNameById, agentDisplayNameById } = built;
-    toolFailureProbe = built.toolFailure;
-    resolvedRuntimePublisher.setToolNames(toolDefs.map((tool) => tool.name));
-    resolvedRuntimePublisher.publish({
-      providerId,
-      modelId,
-      ...(profileId ? { profileId } : {}),
-      ...(entryId ? { entryId } : {}),
-    });
-    activeProviderId = providerId || '';
-    activeModelId = modelId || '';
-    activeToolCount = toolDefs.length;
-    turnLogContext = modelTurnContextForLog({
-      userId,
-      disableTools,
-      sessionId,
-      cid,
-      agentId,
-      projectId,
-      spaceId,
-      workingDir,
+    } : {}),
+    ...(onSkillAdvertised ? { onSkillAdvertised } : {}),
+    ...(onSkillInvoked ? { onSkillInvoked } : {}),
+    ...(onBeforeToolExecute ? { onBeforeToolExecute } : {}),
+    ...(onCognitionToolObservation ? { onCognitionToolObservation } : {}),
+    onNativeSearchInjected: (info) => {
+      recorder.record({
+        type: 'progress',
+        event: { stream: 'native_search', data: { phase: 'injected', ...info } },
+      });
+    },
+    // rotating-provider commits / surfaced-error candidate notice. Rewrite
+    // the archive row so model / provider / profile reflect the candidate
+    // that actually owned this call's visible outcome, not the rotating-
+    // provider's primary label. Recorder may not be set yet at the moment
+    // buildRunner eagerly constructs the rotating-provider; fires at runtime
+    // when complete()/stream() actually picks a candidate, so the recorder
+    // is always live by then.
+    onCandidateChosen: (info) => {
+      recorder.setActiveCandidate(info);
+      resolvedRuntimePublisher.publish(info);
+    },
+  });
+  const { runner, providerId, modelId, resolvedSystemPrompt, turnEphemeral, profileId, entryId, toolDefs, skillDisplayNameById, agentDisplayNameById } = built;
+  return {
+    built, toolDefs, providerId, modelId, profileId, entryId, resolvedSystemPrompt, buildStartedAt,
+    runner, turnEphemeral, skillDisplayNameById, agentDisplayNameById
+  };
+}
+
+function configureModelRun(
+  turn: Awaited<ReturnType<typeof createModelTurn>>,
+  stream: Awaited<ReturnType<typeof createStreamState>>,
+  engine: Awaited<ReturnType<typeof buildModelRunner>>,
+) {
+  const {
+    userId, disableTools, sessionId, cid, agentId, projectId, spaceId, workingDir, message,
+    systemPrompt, images, attachmentMetadata, historyResources, idleTimeout, streamIdleTimeout,
+    maxToolLoops, skillList, forceOpenSkillRefs, projectAllowedSkillIds, extraTools, extraRoots,
+    readOnlyExtraRoots, fileReadOnlyExtraRoots, cacheRetention, thinkingLevel, nested, abortSignal,
+    drainSteer, supportedReasoningLevels
+  } = turn;
+  const { resolvedRuntimePublisher } = stream;
+  const {
+    built, toolDefs, providerId, modelId, profileId, entryId, resolvedSystemPrompt, buildStartedAt
+  } = engine;
+  stream.toolFailureProbe = built.toolFailure;
+  resolvedRuntimePublisher.setToolNames(toolDefs.map((tool) => tool.name));
+  resolvedRuntimePublisher.publish({
+    providerId,
+    modelId,
+    ...(profileId ? { profileId } : {}),
+    ...(entryId ? { entryId } : {}),
+  });
+  stream.activeProviderId = providerId || '';
+  stream.activeModelId = modelId || '';
+  stream.activeToolCount = toolDefs.length;
+  turn.turnLogContext = modelTurnContextForLog({
+    userId,
+    disableTools,
+    sessionId,
+    cid,
+    agentId,
+    projectId,
+    spaceId,
+    workingDir,
+    message,
+    systemPrompt,
+    images,
+    attachmentMetadata,
+    historyResources,
+    idleTimeout,
+    streamIdleTimeout,
+    maxToolLoops,
+    skillList,
+    forceOpenSkillRefs,
+    projectAllowedSkillIds,
+    extraTools,
+    extraRoots,
+    readOnlyExtraRoots,
+    fileReadOnlyExtraRoots,
+    cacheRetention,
+    thinkingLevel,
+    nested,
+    hasAbortSignal: !!abortSignal,
+    drainSteer,
+    providerId,
+    modelId,
+    profileId,
+    entryId,
+    resolvedSystemPrompt,
+    toolDefs,
+    buildDurationMs: Date.now() - buildStartedAt,
+  });
+  log.info('model turn ready', turn.turnLogContext);
+
+  startRecording({
+    userId,
+    sessionId,
+    input: {
       message,
-      systemPrompt,
-      images,
-      attachmentMetadata,
-      historyResources,
-      idleTimeout,
-      streamIdleTimeout,
-      maxToolLoops,
-      skillList,
-      forceOpenSkillRefs,
-      projectAllowedSkillIds,
-      extraTools,
-      extraRoots,
-      readOnlyExtraRoots,
-      fileReadOnlyExtraRoots,
-      cacheRetention,
-      thinkingLevel,
-      nested,
-      hasAbortSignal: !!abortSignal,
-      drainSteer,
-      providerId,
-      modelId,
+      systemPrompt: resolvedSystemPrompt,
+      model: modelId,
+      provider: providerId,
       profileId,
       entryId,
-      resolvedSystemPrompt,
-      toolDefs,
-      buildDurationMs: Date.now() - buildStartedAt,
-    });
-    log.info('model turn ready', turnLogContext);
-
-    startRecording({
-      userId,
-      sessionId,
-      input: {
-        message,
-        systemPrompt: resolvedSystemPrompt,
-        model: modelId,
-        provider: providerId,
-        profileId,
-        entryId,
-        tools: toolDefs,
-      },
-      context: {
-        ...(agentId ? { agentId } : {}),
-        ...(cid ? { cid } : {}),
-        ...(workingDir ? { workingDir } : {}),
-        // skillList: undefined → no allowlist (full listing); preserve as null
-        // so the renderer can distinguish "all skills" from "explicit []".
-        skillList: skillList === undefined ? null : [...skillList],
-        ...(extraRoots && extraRoots.length ? { extraRoots: [...extraRoots] } : {}),
-        ...(readOnlyExtraRoots && readOnlyExtraRoots.length ? { readOnlyExtraRoots: [...readOnlyExtraRoots] } : {}),
-        ...(fileReadOnlyExtraRoots && fileReadOnlyExtraRoots.length ? { fileReadOnlyExtraRoots: [...fileReadOnlyExtraRoots] } : {}),
-        ...(cacheRetention ? { cacheRetention } : {}),
-        idleTimeoutSec: idleTimeout,
-        ...(images && images.length ? { imageCount: images.length } : {}),
-        ...(attachmentMetadata ? {
-          attachmentMetadata: {
-            hasAttachments: !!attachmentMetadata.hasAttachments,
-            attachmentTypes: [...(attachmentMetadata.attachmentTypes || [])],
-          },
-        } : {}),
-        ...(historyResources && historyResources.length ? { historyResourceCount: historyResources.length } : {}),
-        ...(abortSignal ? { hasAbortSignal: true } : {}),
-      },
-    });
-
-    const sandboxEnv = buildSkillSandboxEnv(userId, agentId);
-
-    // Option C preflight (before `modelRunStarted`, so the taxonomy stays
-    // model_preflight): refuse an explicit tier the effective model does not
-    // declare. Only fires when the caller resolved a declaration — an absent
-    // list means "unknown", not "none", so third-party callers keep today's
-    // behavior.
-    const effortVerdict = validateReasoningEffort({
-      model: `${providerId || ''}/${modelId || ''}`,
-      supported: supportedReasoningLevels,
-      requested: thinkingLevel,
-    });
-    if (!effortVerdict.ok) {
-      log.warn('reasoning effort refused before provider call', {
-        ...turnLogContext,
-        requested_thinking_level: thinkingLevel,
-        supported_thinking_levels: supportedReasoningLevels,
-      });
-      throw new Error(`unsupported reasoning effort '${thinkingLevel}' for ${providerId || ''}/${modelId || ''}`);
-    }
-
-    log.info('model turn run start', turnLogContext);
-    const requestMetadata = attachmentMetadata ? { attachmentMetadata } : {};
-
-    modelRunStarted = true;
-    queueExecutionLifecycle('started', executionLifecycle
-      ? () => executionLifecycle.started(executionStart)
-      : undefined);
-    queueExecutionLifecycle('process', executionLifecycle
-      ? () => executionLifecycle.event('process', {
-        backend: 'in-process',
-        providerId,
-        modelId,
-        toolCount: toolDefs.length,
-      })
-      : undefined);
-    transitionLiveRunTimings(liveRunTimings, 'provider');
-    strictAccountGuard?.();
-    await opts.validateRetainedToolResults?.();
-    strictAccountGuard?.();
-    if (opts.requiredActiveTurnId !== undefined) {
-      const session = await _getCachedSession(sessionId);
-      if (session.getSerializedContextState()?.activeTurn?.id !== opts.requiredActiveTurnId) {
-        throw new Error('original SDK active turn unavailable');
-      }
-    }
-    // A policy stream owns exact canonical completion, including after abort;
-    // default orphan repair must never race its unresolved durable callbacks.
-    preserveUncommittedSession = opts.completionPolicy !== undefined;
-    // R-09 mitigation (host side): run the session's tool-protocol repair
-    // *before* the provider sees the session, not only in the post-turn finally.
-    // A chain left broken by a previous turn (orphan tool_use, unmatched
-    // tool_result, duplicated tool_call_id — the image-as-user-message shape the
-    // vendored provider emits) otherwise surfaces as a hard provider 400 on the
-    // very first attempt of the next turn; the 2026-10-13 run shows exactly that
-    // ("CogSeed model provider request failed (400)" on the worker's first try,
-    // while the post-turn log still reported changed: true).
-    // Reception and ephemeral runs use throwaway in-memory sessions, so there
-    // is no local session protocol to heal — and the local session must not be
-    // loaded (or persisted) on this path at all.
-    if (!receptionScope && !ephemeralSession) {
-      try {
-        const cachedForHeal = await _getCachedSession(sessionId);
-        const heal = (cachedForHeal as { healAndPersist?: () => boolean } | null | undefined)?.healAndPersist;
-        if (typeof heal === 'function' && heal.call(cachedForHeal)) {
-          const report = typeof (cachedForHeal as { getLastToolProtocolRepairReport?: () => unknown })
-            .getLastToolProtocolRepairReport === 'function'
-            ? (cachedForHeal as { getLastToolProtocolRepairReport: () => Record<string, unknown> })
-              .getLastToolProtocolRepairReport()
-            : {};
-          log.warn('repaired tool protocol before provider call', { session_id: maskedSessionId, ...report });
-        }
-      } catch (err) {
-        // Advisory: a heal failure must not block the turn.
-        log.warn('pre-turn tool protocol heal failed', { ...turnLogContext, error: logErrorRef(err) });
-      }
-    }
-    const rawEvents = runner.runStream({
-      message,
-      ...(maxToolCalls !== undefined ? { maxToolCalls } : {}),
-      ...(suppressExecutionPlanInstructions !== undefined ? { suppressExecutionPlanInstructions } : {}),
-      ...(resumeActiveTurn ? { resumeActiveTurn: true } : {}),
-      signal: controller.signal,
-      sandboxEnv,
+      tools: toolDefs,
+    },
+    context: {
+      ...(agentId ? { agentId } : {}),
+      ...(cid ? { cid } : {}),
       ...(workingDir ? { workingDir } : {}),
-      ...(turnEphemeral ? { turnEphemeral } : {}),
-      ...(images && images.length ? { images } : {}),
-      ...(historyResources && historyResources.length ? { historyResources } : {}),
-      ...(Object.keys(requestMetadata).length ? { requestMetadata } : {}),
+      // skillList: undefined → no allowlist (full listing); preserve as null
+      // so the renderer can distinguish "all skills" from "explicit []".
+      skillList: skillList === undefined ? null : [...skillList],
+      ...(extraRoots && extraRoots.length ? { extraRoots: [...extraRoots] } : {}),
+      ...(readOnlyExtraRoots && readOnlyExtraRoots.length ? { readOnlyExtraRoots: [...readOnlyExtraRoots] } : {}),
+      ...(fileReadOnlyExtraRoots && fileReadOnlyExtraRoots.length ? { fileReadOnlyExtraRoots: [...fileReadOnlyExtraRoots] } : {}),
       ...(cacheRetention ? { cacheRetention } : {}),
-      ...(thinkingLevel ? { thinkingLevel } : {}),
-      ...(drainSteer ? { drainSteer } : {}),
-    });
+      idleTimeoutSec: idleTimeout,
+      ...(images && images.length ? { imageCount: images.length } : {}),
+      ...(attachmentMetadata ? {
+        attachmentMetadata: {
+          hasAttachments: !!attachmentMetadata.hasAttachments,
+          attachmentTypes: [...(attachmentMetadata.attachmentTypes || [])],
+        },
+      } : {}),
+      ...(historyResources && historyResources.length ? { historyResourceCount: historyResources.length } : {}),
+      ...(abortSignal ? { hasAbortSignal: true } : {}),
+    },
+  });
 
-    // Wrap raw events to capture the AgentRunResult for termination reporting and telemetry.
-    async function* captureResult(events: AsyncIterable<import('#core-agent').AgentRunEvent>) {
-      for await (const ev of events) {
-        const liveNow = Date.now();
-        if (liveRunTimings.phase === 'retry_wait' && ev.type !== 'retry') {
+  const sandboxEnv = buildSkillSandboxEnv(userId, agentId);
+
+  // Option C preflight (before `modelRunStarted`, so the taxonomy stays
+  // model_preflight): refuse an explicit tier the effective model does not
+  // declare. Only fires when the caller resolved a declaration — an absent
+  // list means "unknown", not "none", so third-party callers keep today's
+  // behavior.
+  const effortVerdict = validateReasoningEffort({
+    model: `${providerId || ''}/${modelId || ''}`,
+    supported: supportedReasoningLevels,
+    requested: thinkingLevel,
+  });
+  if (!effortVerdict.ok) {
+    log.warn('reasoning effort refused before provider call', {
+      ...turn.turnLogContext,
+      requested_thinking_level: thinkingLevel,
+      supported_thinking_levels: supportedReasoningLevels,
+    });
+    throw new Error(`unsupported reasoning effort '${thinkingLevel}' for ${providerId || ''}/${modelId || ''}`);
+  }
+
+  log.info('model turn run start', turn.turnLogContext);
+  return { sandboxEnv };
+}
+
+async function startModelStream(
+  turn: Awaited<ReturnType<typeof createModelTurn>>,
+  session: Awaited<ReturnType<typeof acquireModelSession>>,
+  stream: Awaited<ReturnType<typeof createStreamState>>,
+  engine: Awaited<ReturnType<typeof buildModelRunner>>,
+  configuration: Awaited<ReturnType<typeof configureModelRun>>,
+) {
+  const {
+    attachmentMetadata, queueExecutionLifecycle, executionLifecycle, executionStart, liveRunTimings,
+    strictAccountGuard, opts, sessionId, receptionScope, ephemeralSession, maskedSessionId, message,
+    maxToolCalls, suppressExecutionPlanInstructions, resumeActiveTurn, workingDir, images,
+    historyResources, cacheRetention, thinkingLevel, drainSteer
+  } = turn;
+  const { controller } = session;
+  const { providerId, modelId, toolDefs, runner, turnEphemeral } = engine;
+  const { sandboxEnv } = configuration;
+  const requestMetadata = attachmentMetadata ? { attachmentMetadata } : {};
+
+  stream.modelRunStarted = true;
+  queueExecutionLifecycle('started', executionLifecycle
+    ? () => executionLifecycle.started(executionStart)
+    : undefined);
+  queueExecutionLifecycle('process', executionLifecycle
+    ? () => executionLifecycle.event('process', {
+      backend: 'in-process',
+      providerId,
+      modelId,
+      toolCount: toolDefs.length,
+    })
+    : undefined);
+  transitionLiveRunTimings(liveRunTimings, 'provider');
+  strictAccountGuard?.();
+  await opts.validateRetainedToolResults?.();
+  strictAccountGuard?.();
+  if (opts.requiredActiveTurnId !== undefined) {
+    const session = await _getCachedSession(sessionId);
+    if (session.getSerializedContextState()?.activeTurn?.id !== opts.requiredActiveTurnId) {
+      throw new Error('original SDK active turn unavailable');
+    }
+  }
+  // A policy stream owns exact canonical completion, including after abort;
+  // default orphan repair must never race its unresolved durable callbacks.
+  turn.preserveUncommittedSession = opts.completionPolicy !== undefined;
+  // R-09 mitigation (host side): run the session's tool-protocol repair
+  // *before* the provider sees the session, not only in the post-turn finally.
+  // A chain left broken by a previous turn (orphan tool_use, unmatched
+  // tool_result, duplicated tool_call_id — the image-as-user-message shape the
+  // vendored provider emits) otherwise surfaces as a hard provider 400 on the
+  // very first attempt of the next turn; the 2026-10-13 run shows exactly that
+  // ("CogSeed model provider request failed (400)" on the worker's first try,
+  // while the post-turn log still reported changed: true).
+  // Reception and ephemeral runs use throwaway in-memory sessions, so there
+  // is no local session protocol to heal — and the local session must not be
+  // loaded (or persisted) on this path at all.
+  if (!receptionScope && !ephemeralSession) {
+    try {
+      const cachedForHeal = await _getCachedSession(sessionId);
+      const heal = (cachedForHeal as { healAndPersist?: () => boolean } | null | undefined)?.healAndPersist;
+      if (typeof heal === 'function' && heal.call(cachedForHeal)) {
+        const report = typeof (cachedForHeal as { getLastToolProtocolRepairReport?: () => unknown })
+          .getLastToolProtocolRepairReport === 'function'
+          ? (cachedForHeal as { getLastToolProtocolRepairReport: () => Record<string, unknown> })
+            .getLastToolProtocolRepairReport()
+          : {};
+        log.warn('repaired tool protocol before provider call', { session_id: maskedSessionId, ...report });
+      }
+    } catch (err) {
+      // Advisory: a heal failure must not block the turn.
+      log.warn('pre-turn tool protocol heal failed', { ...turn.turnLogContext, error: logErrorRef(err) });
+    }
+  }
+  const rawEvents = runner.runStream({
+    message,
+    ...(maxToolCalls !== undefined ? { maxToolCalls } : {}),
+    ...(suppressExecutionPlanInstructions !== undefined ? { suppressExecutionPlanInstructions } : {}),
+    ...(resumeActiveTurn ? { resumeActiveTurn: true } : {}),
+    signal: controller.signal,
+    sandboxEnv,
+    ...(workingDir ? { workingDir } : {}),
+    ...(turnEphemeral ? { turnEphemeral } : {}),
+    ...(images && images.length ? { images } : {}),
+    ...(historyResources && historyResources.length ? { historyResources } : {}),
+    ...(Object.keys(requestMetadata).length ? { requestMetadata } : {}),
+    ...(cacheRetention ? { cacheRetention } : {}),
+    ...(thinkingLevel ? { thinkingLevel } : {}),
+    ...(drainSteer ? { drainSteer } : {}),
+    ...(opts.onSteerApplied ? { onSteerApplied: opts.onSteerApplied } : {}),
+  });
+  return { rawEvents };
+}
+
+function createResultCapture(
+  turn: Awaited<ReturnType<typeof createModelTurn>>,
+  session: Awaited<ReturnType<typeof acquireModelSession>>,
+  stream: Awaited<ReturnType<typeof createStreamState>>,
+) {
+  const { liveRunTimings, diagnostics, queueExecutionLifecycle, executionLifecycle, opts } = turn;
+  const { assemblingToolCallIds, openToolIds, leasedToolProgress, resetIdle } = session;
+  // Wrap raw events to capture the AgentRunResult for termination reporting and telemetry.
+  async function* captureResult(events: AsyncIterable<import('#core-agent').AgentRunEvent>) {
+    for await (const ev of events) {
+      const liveNow = Date.now();
+      if (liveRunTimings.phase === 'retry_wait' && ev.type !== 'retry') {
+        transitionLiveRunTimings(liveRunTimings, 'provider', liveNow);
+      }
+      if (ev.type === 'context_status') {
+        if (ev.phase.endsWith('_start')) {
+          transitionLiveRunTimings(liveRunTimings, 'compaction', liveNow);
+        } else if (liveRunTimings.phase === 'compaction') {
           transitionLiveRunTimings(liveRunTimings, 'provider', liveNow);
         }
-        if (ev.type === 'context_status') {
-          if (ev.phase.endsWith('_start')) {
-            transitionLiveRunTimings(liveRunTimings, 'compaction', liveNow);
-          } else if (liveRunTimings.phase === 'compaction') {
-            transitionLiveRunTimings(liveRunTimings, 'provider', liveNow);
-          }
-        } else if (ev.type === 'retry') {
-          transitionLiveRunTimings(liveRunTimings, 'retry_wait', liveNow);
-        } else if (ev.type === 'tool_start' && toolDepth === 0) {
-          transitionLiveRunTimings(liveRunTimings, 'tool', liveNow);
-        }
-        recordModelRawEventForLog(diagnostics, ev);
-        if (ev.type === 'text_delta') {
-          queueExecutionLifecycle('output', executionLifecycle
-            ? () => executionLifecycle.event('output', { output: ev.text })
-            : undefined);
-        } else if (ev.type === 'tool_start') {
-          const inputKeys = ev.input && typeof ev.input === 'object' && !Array.isArray(ev.input)
-            ? Object.keys(ev.input as Record<string, unknown>).slice(0, 64)
-            : [];
-          let inputChars = 0;
-          try { inputChars = JSON.stringify(ev.input ?? null).length; } catch { /* bounded metadata only */ }
-          queueExecutionLifecycle('tool', executionLifecycle
-            ? () => executionLifecycle.event('tool', {
-              phase: 'use', tool: ev.name, callId: ev.id, inputKeys, inputChars,
-            })
-            : undefined);
-        } else if (ev.type === 'tool_progress') {
-          queueExecutionLifecycle('tool', executionLifecycle
-            ? () => executionLifecycle.event('tool', {
-              phase: ev.phase || 'progress', tool: ev.name, callId: ev.id,
-              message: ev.message,
-            })
-            : undefined);
-        } else if (ev.type === 'tool_end') {
-          queueExecutionLifecycle('tool', executionLifecycle
-            ? () => executionLifecycle.event('tool', {
-              phase: 'result', tool: ev.name, callId: ev.id,
-              resultChars: typeof ev.result === 'string' ? ev.result.length : 0,
-              resultRef: ev.persistedOutput?.ref,
-              isError: !!ev.isError,
-              durationMs: ev.durationMs,
-            })
-            : undefined);
-        } else if (ev.type === 'tool_delta') {
-          queueExecutionLifecycle('tool', executionLifecycle
-            ? () => executionLifecycle.event('tool', {
-              phase: 'input', tool: ev.name, callId: ev.id, inputBytes: ev.inputBytes,
-            })
-            : undefined);
-        } else if (ev.type === 'compaction') {
-          queueExecutionLifecycle('event', executionLifecycle
-            ? () => executionLifecycle.event('event', {
-              eventType: ev.type, tokensBefore: ev.tokensBefore, tokensAfter: ev.tokensAfter,
-              durationMs: ev.durationMs,
-            })
-            : undefined);
-        } else if (ev.type !== 'done') {
-          const { type: eventType, ...metadata } = ev;
-          queueExecutionLifecycle('event', executionLifecycle
-            ? () => executionLifecycle.event('event', { eventType, ...metadata })
-            : undefined);
-        }
-        if (ev.type === 'done') agentRunResult = ev.result;
-        // Track tool-execution phase from the RAW events (stable discriminants)
-        // so the idle watchdog uses the long window while a tool is in flight.
-        // tool_start fires before the tool body awaits and tool_end after, so
-        // toolDepth > 0 spans the whole (possibly silent) tool execution.
-        else if (ev.type === 'text_delta') {
-          modelTextStreamActive = true;
-        } else if (ev.type === 'tool_delta') {
-          modelTextStreamActive = false;
-          assemblingToolCallIds.add(ev.id || 'stream_tool');
-        } else if (ev.type === 'tool_start') {
-          modelTextStreamActive = false;
-          assemblingToolCallIds.clear();
-          toolDepth += 1;
-          if(ev.id)openToolIds.add(ev.id);
-        } else if(ev.type==='tool_progress') {
-          if(ev.id&&openToolIds.has(ev.id)&&opts.toolProgressLease?.(ev.id,ev.data))leasedToolProgress.set(ev.id,ev.data);
-        } else if (ev.type === 'tool_end') {
-          openToolIds.delete(ev.id);leasedToolProgress.delete(ev.id);
-          modelTextStreamActive = false;
-          assemblingToolCallIds.delete(ev.id || 'stream_tool');
-          toolDepth = Math.max(0, toolDepth - 1);
-          if (toolDepth === 0 && liveRunTimings.phase === 'tool') {
-            transitionLiveRunTimings(liveRunTimings, 'provider', liveNow);
-          }
-        }
-        // Some raw events intentionally do not map to visible UI events
-        // (e.g. an empty tool-input delta before a large write_file argument).
-        // They are still provider activity and must refresh the watchdog.
-        resetIdle();
-        yield ev;
+      } else if (ev.type === 'retry') {
+        transitionLiveRunTimings(liveRunTimings, 'retry_wait', liveNow);
+      } else if (ev.type === 'tool_start' && session.toolDepth === 0) {
+        transitionLiveRunTimings(liveRunTimings, 'tool', liveNow);
       }
-    }
-
-    // The event mapper yields CogSeed-shape events and handles the
-    // terminal final/error synthesis. We re-yield every event it produces,
-    // resetting the idle timer on each one.
-    let eventCount = 0;
-    // N-05 visibility: time to the first stream event. "Request timed out." is
-    // raised by the provider SDK, not by us, so the useful question is *where* a
-    // slow turn spends its time — before the first byte (endpoint/network or a
-    // pre-header stall) or between events mid-stream. The provider line below
-    // makes that answer retrievable from the log alone.
-    let firstStreamEventAt: number | null = null;
-    if (built.completionPolicy) canonicalObserver = createPostPolicyObserver(sessionId, async receipt => {
-      try { await opts.onCanonicalToolResult?.(receipt); }
-      catch (error) { preserveUncommittedSession = true; throw error; }
-    }, { async observe(event) {
-      try { return await built.completionPolicy!.observe(event); }
-      catch (error) { preserveUncommittedSession = true; throw error; }
-    } });
-    const mappedEvents = mapCoreAgentEvents(captureResult(canonicalObserver ? canonicalObserver.events(rawEvents) : rawEvents), { userId, skillDisplayNameById, agentDisplayNameById });
-    for await (const ev of stopStreamOnAbort(mappedEvents, controller.signal, turnTag)) {
-      // The raw-event wrapper owns phase tracking. Reset here too because
-      // mapped UI events can be synthesized from accumulated raw state.
+      recordModelRawEventForLog(diagnostics, ev);
+      if (ev.type === 'text_delta') {
+        queueExecutionLifecycle('output', executionLifecycle
+          ? () => executionLifecycle.event('output', { output: ev.text })
+          : undefined);
+      } else if (ev.type === 'tool_start') {
+        const inputKeys = ev.input && typeof ev.input === 'object' && !Array.isArray(ev.input)
+          ? Object.keys(ev.input as Record<string, unknown>).slice(0, 64)
+          : [];
+        let inputChars = 0;
+        try { inputChars = JSON.stringify(ev.input ?? null).length; } catch { /* bounded metadata only */ }
+        queueExecutionLifecycle('tool', executionLifecycle
+          ? () => executionLifecycle.event('tool', {
+            phase: 'use', tool: ev.name, callId: ev.id, inputKeys, inputChars,
+          })
+          : undefined);
+      } else if (ev.type === 'tool_progress') {
+        queueExecutionLifecycle('tool', executionLifecycle
+          ? () => executionLifecycle.event('tool', {
+            phase: ev.phase || 'progress', tool: ev.name, callId: ev.id,
+            message: ev.message,
+          })
+          : undefined);
+      } else if (ev.type === 'tool_end') {
+        queueExecutionLifecycle('tool', executionLifecycle
+          ? () => executionLifecycle.event('tool', {
+            phase: 'result', tool: ev.name, callId: ev.id,
+            resultChars: typeof ev.result === 'string' ? ev.result.length : 0,
+            resultRef: ev.persistedOutput?.ref,
+            isError: !!ev.isError,
+            durationMs: ev.durationMs,
+          })
+          : undefined);
+      } else if (ev.type === 'tool_delta') {
+        queueExecutionLifecycle('tool', executionLifecycle
+          ? () => executionLifecycle.event('tool', {
+            phase: 'input', tool: ev.name, callId: ev.id, inputBytes: ev.inputBytes,
+          })
+          : undefined);
+      } else if (ev.type === 'compaction') {
+        queueExecutionLifecycle('event', executionLifecycle
+          ? () => executionLifecycle.event('event', {
+            eventType: ev.type, tokensBefore: ev.tokensBefore, tokensAfter: ev.tokensAfter,
+            durationMs: ev.durationMs,
+          })
+          : undefined);
+      } else if (ev.type !== 'done') {
+        const { type: eventType, ...metadata } = ev;
+        queueExecutionLifecycle('event', executionLifecycle
+          ? () => executionLifecycle.event('event', { eventType, ...metadata })
+          : undefined);
+      }
+      if (ev.type === 'done') stream.agentRunResult = ev.result;
+      // Track tool-execution phase from the RAW events (stable discriminants)
+      // so the idle watchdog uses the long window while a tool is in flight.
+      // tool_start fires before the tool body awaits and tool_end after, so
+      // toolDepth > 0 spans the whole (possibly silent) tool execution.
+      else if (ev.type === 'text_delta') {
+        session.modelTextStreamActive = true;
+      } else if (ev.type === 'tool_delta') {
+        session.modelTextStreamActive = false;
+        assemblingToolCallIds.add(ev.id || 'stream_tool');
+      } else if (ev.type === 'tool_start') {
+        session.modelTextStreamActive = false;
+        assemblingToolCallIds.clear();
+        session.toolDepth += 1;
+        if(ev.id)openToolIds.add(ev.id);
+      } else if(ev.type==='tool_progress') {
+        if(ev.id&&openToolIds.has(ev.id)&&opts.toolProgressLease?.(ev.id,ev.data))leasedToolProgress.set(ev.id,ev.data);
+      } else if (ev.type === 'tool_end') {
+        openToolIds.delete(ev.id);leasedToolProgress.delete(ev.id);
+        session.modelTextStreamActive = false;
+        assemblingToolCallIds.delete(ev.id || 'stream_tool');
+        session.toolDepth = Math.max(0, session.toolDepth - 1);
+        if (session.toolDepth === 0 && liveRunTimings.phase === 'tool') {
+          transitionLiveRunTimings(liveRunTimings, 'provider', liveNow);
+        }
+      }
+      // Some raw events intentionally do not map to visible UI events
+      // (e.g. an empty tool-input delta before a large write_file argument).
+      // They are still provider activity and must refresh the watchdog.
       resetIdle();
-      eventCount += 1;
-      if (firstStreamEventAt === null) {
-        firstStreamEventAt = Date.now();
-        const firstByteMs = firstStreamEventAt - runStartedAt;
-        // Compact, greppable line. The structured variant buried `ms` at the end of a
-        // very long context spread, so the one number that answers "network or model?"
-        // could not be extracted from the log (2026-10-13). Detail stays on the slow path.
-        log.info(`model turn first byte ms=${firstByteMs}`);
-        if (firstByteMs >= FIRST_BYTE_SLOW_MS) {
-          log.warn('model turn slow to first byte', {
-            ...turnLogContext,
-            ms: firstByteMs,
-            provider: providerId,
-            model: modelId,
-          });
-        }
-      }
-      let outgoing: StreamEvent = ev;
-      // The mapper cannot see host breaker receipts and otherwise promotes
-      // pre-tool narration to final (or emits a synthetic empty-response error).
-      // Resolve that terminal event before any upstream consumer sees it.
-      if (ev.type === 'final' || (ev.type === 'error' && ev.failureCode === 'empty_response')) {
-        outgoing = toolFailureEvent() || ev;
-      }
-      if (outgoing.type === 'error' && !outgoing.aborted) {
-        // The mapper owns explicit Core termination classification. Preserve
-        // its deterministic receipt as lifecycle output instead of promoting
-        // an earlier delta. Match metadata only, never tool output or prose.
-        const terminationReason = (agentRunResult as import('#core-agent').AgentRunResult | null)?.meta.terminationReason;
-        if (terminationReason && outgoing.failureKind === 'runtime' && outgoing.failureCode === terminationReason) {
-          finalText = outgoing.text || finalText;
-        }
-        terminalFailureCode = outgoing.failureCode || 'model_stream_error';
-        terminalFailureKind = outgoing.failureKind || 'model';
-        terminalFailurePhase = outgoing.failurePhase || (finalText ? 'model_text' : 'provider_wait');
-        outgoing = {
-          ...outgoing,
-          failureKind: terminalFailureKind,
-          failureCode: terminalFailureCode,
-          failurePhase: terminalFailurePhase,
-        };
-      }
-      recordModelStreamEventForLog(diagnostics, outgoing);
-      recorder.record(outgoing as any);
-      if (outgoing.type === 'delta') finalText += outgoing.text || '';
-      if (outgoing.type === 'final') finalText = outgoing.text || finalText;
-      if (outgoing.type === 'error') {
-        errText = outgoing.text || errText;
-        if (outgoing.aborted) abortedFlag = true;
-      }
-      // NOTE: compaction summaries are deliberately NOT mined into cross-session
-      // memory. That hook persisted transient task progress (the summary is
-      // work-in-progress, not durable user facts) into MEMORY.md. Memory is now
-      // written only by the explicit `cross_session_memory` tool.
-      yield outgoing;
+      yield ev;
     }
-    log.info('model turn stream drained', {
-      ...turnLogContext,
-      mapped_events: eventCount,
-      final_chars: finalText.length,
-      has_error: !!errText,
-      diagnostics: summarizeModelRunForLog(diagnostics),
-    });
+  }
+  return { captureResult };
+}
 
-    if (externalAbort || directSessionAbort) {
-      // mapCoreAgentEvents may have already yielded 'error: empty response'
-      // for the short-circuit; tag the stream as aborted for the client.
-      abortedFlag = true;
-      const abortEvent: StreamEvent = { type: 'error', text: 'aborted', aborted: true };
-      recordModelStreamEventForLog(diagnostics, abortEvent);
-      recorder.record(abortEvent as any);
-      yield abortEvent;
-    } else if (idleHit) {
-      errText = errText || `Model exceeded ${idleHitWindow}s with no response (aborted)`;
-      terminalFailureCode = 'idle_timeout';
-      terminalFailureKind = 'model';
-      terminalFailurePhase = idleHitPhase;
-      const idleEvent: StreamEvent = {
-        type: 'error',
-        text: errText,
-        failureKind: 'model',
-        failureCode: 'idle_timeout',
-        failurePhase: idleHitPhase,
-      };
-      recordModelStreamEventForLog(diagnostics, idleEvent);
-      recorder.record(idleEvent as any);
-      yield idleEvent;
+async function* forwardStreamEvents(
+  turn: Awaited<ReturnType<typeof createModelTurn>>,
+  session: Awaited<ReturnType<typeof acquireModelSession>>,
+  stream: Awaited<ReturnType<typeof createStreamState>>,
+  engine: Awaited<ReturnType<typeof buildModelRunner>>,
+  provider: Awaited<ReturnType<typeof startModelStream>>,
+  observer: Awaited<ReturnType<typeof createResultCapture>>,
+): AsyncGenerator<StreamEvent> {
+  const { sessionId, opts, userId, turnTag, runStartedAt, diagnostics } = turn;
+  const { controller, resetIdle } = session;
+  const { toolFailureEvent, recorder } = stream;
+  const { built, skillDisplayNameById, agentDisplayNameById, providerId, modelId } = engine;
+  const { rawEvents } = provider;
+  const { captureResult } = observer;
+  // The event mapper yields CogSeed-shape events and handles the
+  // terminal final/error synthesis. We re-yield every event it produces,
+  // resetting the idle timer on each one.
+  let eventCount = 0;
+  // N-05 visibility: time to the first stream event. "Request timed out." is
+  // raised by the provider SDK, not by us, so the useful question is *where* a
+  // slow turn spends its time — before the first byte (endpoint/network or a
+  // pre-header stall) or between events mid-stream. The provider line below
+  // makes that answer retrievable from the log alone.
+  let firstStreamEventAt: number | null = null;
+  if (built.completionPolicy) turn.canonicalObserver = createPostPolicyObserver(sessionId, async receipt => {
+    try { await opts.onCanonicalToolResult?.(receipt); }
+    catch (error) { turn.preserveUncommittedSession = true; throw error; }
+  }, { async observe(event) {
+    try { return await built.completionPolicy!.observe(event); }
+    catch (error) { turn.preserveUncommittedSession = true; throw error; }
+  } });
+  const mappedEvents = mapCoreAgentEvents(captureResult(turn.canonicalObserver ? turn.canonicalObserver.events(rawEvents) : rawEvents), { userId, skillDisplayNameById, agentDisplayNameById });
+  for await (const ev of stopStreamOnAbort(mappedEvents, controller.signal, turnTag)) {
+    // The raw-event wrapper owns phase tracking. Reset here too because
+    // mapped UI events can be synthesized from accumulated raw state.
+    resetIdle();
+    eventCount += 1;
+    if (firstStreamEventAt === null) {
+      firstStreamEventAt = Date.now();
+      const firstByteMs = firstStreamEventAt - runStartedAt;
+      // Compact, greppable line. The structured variant buried `ms` at the end of a
+      // very long context spread, so the one number that answers "network or model?"
+      // could not be extracted from the log (2026-10-13). Detail stays on the slow path.
+      log.info(`model turn first byte ms=${firstByteMs}`);
+      if (firstByteMs >= FIRST_BYTE_SLOW_MS) {
+        log.warn('model turn slow to first byte', {
+          ...turn.turnLogContext,
+          ms: firstByteMs,
+          provider: providerId,
+          model: modelId,
+        });
+      }
     }
-  } catch (err) {
-    if (idleHit && !externalAbort && !directSessionAbort) {
-      errText = `Model exceeded ${idleHitWindow}s with no response (aborted)`;
-      terminalFailureCode = 'idle_timeout';
-      terminalFailureKind = 'model';
-      terminalFailurePhase = idleHitPhase;
-      log.warn('model turn idle timeout surfaced after stream error', { ...turnLogContext, error: logErrorSummary(err) });
-      const idleEvent: StreamEvent = {
-        type: 'error',
-        text: errText,
-        failureKind: 'model',
-        failureCode: 'idle_timeout',
-        failurePhase: idleHitPhase,
-      };
-      recordModelStreamEventForLog(diagnostics, idleEvent);
-      recorder.record(idleEvent as any);
-      yield idleEvent;
-    } else if (externalAbort || directSessionAbort || controller.signal.aborted) {
-      errText = 'aborted';
-      abortedFlag = true;
-      log.info('model turn aborted', turnLogContext);
-      const abortEvent: StreamEvent = { type: 'error', text: errText, aborted: true };
-      recordModelStreamEventForLog(diagnostics, abortEvent);
-      recorder.record(abortEvent as any);
-      yield abortEvent;
-    } else {
-      errText = (err as Error).message || String(err);
-      terminalFailureCode = modelRunStarted ? 'model_stream_error' : 'model_preflight';
-      terminalFailureKind = modelRunStarted ? 'model' : 'config';
-      terminalFailurePhase = modelRunStarted ? 'provider_wait' : 'preflight';
-      log.error('model turn stream error', { ...turnLogContext, error: logErrorSummary(err) });
-      const errorEvent: StreamEvent = {
-        type: 'error',
-        text: errText,
-        failureKind: modelRunStarted ? 'model' : 'config',
-        failureCode: terminalFailureCode,
-        failurePhase: terminalFailurePhase,
-      };
-      recordModelStreamEventForLog(diagnostics, errorEvent);
-      recorder.record(errorEvent as any);
-      yield errorEvent;
+    let outgoing: StreamEvent = ev;
+    // The mapper cannot see host breaker receipts and otherwise promotes
+    // pre-tool narration to final (or emits a synthetic empty-response error).
+    // Resolve that terminal event before any upstream consumer sees it.
+    if (ev.type === 'final' || (ev.type === 'error' && ev.failureCode === 'empty_response')) {
+      outgoing = toolFailureEvent() || ev;
     }
-  } finally {
-    removeActiveSessionAbort(sessionId, activeAbortEntry);
-    if (idleTimer) clearTimeout(idleTimer);
-    if (abortSignal) abortSignal.removeEventListener?.('abort', onExternalAbort);
-    // Heal orphan tool_use in the cached session before releasing the
-    // per-session lock. The PersistentSession instance is cached per
-    // sessionId (session-store.ts) and survives across turns, so the
-    // constructor's load-time heal doesn't fire again once a turn aborts
-    // mid-tool-execution. Without this, the next turn would reuse a
-    // memory-resident session whose last assistant message has an
-    // unmatched tool_use — provider APIs silently hang on that shape,
-    // which surfaces as a "thinking" state that never ends. Heal is idempotent and
-    // a no-op on healthy sessions, so running it unconditionally every
-    // persistent turn is safe. Reception and ephemeral runs have no cached local
-    // session to heal: its in-memory transcript is discarded with the turn, so
-    // the local session file is left untouched.
-    if (!receptionScope && !ephemeralSession && !preserveUncommittedSession) {
-      try {
-        const cached = await _getCachedSession(sessionId);
-        if (cached && typeof (cached as { healAndPersist?: () => boolean }).healAndPersist === 'function') {
-          if (cached.healAndPersist()) {
-            const report = typeof (cached as { getLastToolProtocolRepairReport?: () => unknown }).getLastToolProtocolRepairReport === 'function'
-              ? (cached as { getLastToolProtocolRepairReport: () => Record<string, unknown> }).getLastToolProtocolRepairReport()
-              : {};
-            const invalid = Number(report.synthesizedOrphanResults || 0) > 0
-              || Number(report.droppedUnmatchedResults || 0) > 0;
-            if (invalid) {
-              log.warn('repaired invalid tool protocol after turn', { session_id: maskedSessionId, ...report });
-            } else {
-              log.info('normalized parallel tool results after turn', { session_id: maskedSessionId, ...report });
-            }
+    if (outgoing.type === 'error' && !outgoing.aborted) {
+      // The mapper owns explicit Core termination classification. Preserve
+      // its deterministic receipt as lifecycle output instead of promoting
+      // an earlier delta. Match metadata only, never tool output or prose.
+      const terminationReason = (stream.agentRunResult as import('#core-agent').AgentRunResult | null)?.meta.terminationReason;
+      if (terminationReason && outgoing.failureKind === 'runtime' && outgoing.failureCode === terminationReason) {
+        stream.finalText = outgoing.text || stream.finalText;
+      }
+      stream.terminalFailureCode = outgoing.failureCode || 'model_stream_error';
+      stream.terminalFailureKind = outgoing.failureKind || 'model';
+      stream.terminalFailurePhase = outgoing.failurePhase || (stream.finalText ? 'model_text' : 'provider_wait');
+      outgoing = {
+        ...outgoing,
+        failureKind: stream.terminalFailureKind,
+        failureCode: stream.terminalFailureCode,
+        failurePhase: stream.terminalFailurePhase,
+      };
+    }
+    recordModelStreamEventForLog(diagnostics, outgoing);
+    recorder.record(outgoing as any);
+    if (outgoing.type === 'delta') stream.finalText += outgoing.text || '';
+    if (outgoing.type === 'final') stream.finalText = outgoing.text || stream.finalText;
+    if (outgoing.type === 'error') {
+      stream.errText = outgoing.text || stream.errText;
+      if (outgoing.aborted) stream.abortedFlag = true;
+    }
+    // NOTE: compaction summaries are deliberately NOT mined into cross-session
+    // memory. That hook persisted transient task progress (the summary is
+    // work-in-progress, not durable user facts) into MEMORY.md. Memory is now
+    // written only by the explicit `cross_session_memory` tool.
+    yield outgoing;
+  }
+  log.info('model turn stream drained', {
+    ...turn.turnLogContext,
+    mapped_events: eventCount,
+    final_chars: stream.finalText.length,
+    has_error: !!stream.errText,
+    diagnostics: summarizeModelRunForLog(diagnostics),
+  });
+
+  if (session.externalAbort || session.directSessionAbort) {
+    // mapCoreAgentEvents may have already yielded 'error: empty response'
+    // for the short-circuit; tag the stream as aborted for the client.
+    stream.abortedFlag = true;
+    const abortEvent: StreamEvent = { type: 'error', text: 'aborted', aborted: true };
+    recordModelStreamEventForLog(diagnostics, abortEvent);
+    recorder.record(abortEvent as any);
+    yield abortEvent;
+  } else if (session.idleHit) {
+    stream.errText = stream.errText || `Model exceeded ${session.idleHitWindow}s with no response (aborted)`;
+    stream.terminalFailureCode = 'idle_timeout';
+    stream.terminalFailureKind = 'model';
+    stream.terminalFailurePhase = session.idleHitPhase;
+    const idleEvent: StreamEvent = {
+      type: 'error',
+      text: stream.errText,
+      failureKind: 'model',
+      failureCode: 'idle_timeout',
+      failurePhase: session.idleHitPhase,
+    };
+    recordModelStreamEventForLog(diagnostics, idleEvent);
+    recorder.record(idleEvent as any);
+    yield idleEvent;
+  }
+}
+
+async function* reportStreamFailure(
+  err: unknown,
+  turn: Awaited<ReturnType<typeof createModelTurn>>,
+  session: Awaited<ReturnType<typeof acquireModelSession>>,
+  stream: Awaited<ReturnType<typeof createStreamState>>,
+): AsyncGenerator<StreamEvent> {
+  const { diagnostics } = turn;
+  const { controller } = session;
+  const { recorder } = stream;
+  if (session.idleHit && !session.externalAbort && !session.directSessionAbort) {
+    stream.errText = `Model exceeded ${session.idleHitWindow}s with no response (aborted)`;
+    stream.terminalFailureCode = 'idle_timeout';
+    stream.terminalFailureKind = 'model';
+    stream.terminalFailurePhase = session.idleHitPhase;
+    log.warn('model turn idle timeout surfaced after stream error', { ...turn.turnLogContext, error: logErrorSummary(err) });
+    const idleEvent: StreamEvent = {
+      type: 'error',
+      text: stream.errText,
+      failureKind: 'model',
+      failureCode: 'idle_timeout',
+      failurePhase: session.idleHitPhase,
+    };
+    recordModelStreamEventForLog(diagnostics, idleEvent);
+    recorder.record(idleEvent as any);
+    yield idleEvent;
+  } else if (session.externalAbort || session.directSessionAbort || controller.signal.aborted) {
+    stream.errText = 'aborted';
+    stream.abortedFlag = true;
+    log.info('model turn aborted', turn.turnLogContext);
+    const abortEvent: StreamEvent = { type: 'error', text: stream.errText, aborted: true };
+    recordModelStreamEventForLog(diagnostics, abortEvent);
+    recorder.record(abortEvent as any);
+    yield abortEvent;
+  } else {
+    stream.errText = (err as Error).message || String(err);
+    stream.terminalFailureCode = stream.modelRunStarted ? 'model_stream_error' : 'model_preflight';
+    stream.terminalFailureKind = stream.modelRunStarted ? 'model' : 'config';
+    stream.terminalFailurePhase = stream.modelRunStarted ? 'provider_wait' : 'preflight';
+    log.error('model turn stream error', { ...turn.turnLogContext, error: logErrorSummary(err) });
+    const errorEvent: StreamEvent = {
+      type: 'error',
+      text: stream.errText,
+      failureKind: stream.modelRunStarted ? 'model' : 'config',
+      failureCode: stream.terminalFailureCode,
+      failurePhase: stream.terminalFailurePhase,
+    };
+    recordModelStreamEventForLog(diagnostics, errorEvent);
+    recorder.record(errorEvent as any);
+    yield errorEvent;
+  }
+}
+
+async function* finishModelStream(
+  turn: Awaited<ReturnType<typeof createModelTurn>>,
+  session: Awaited<ReturnType<typeof acquireModelSession>>,
+  stream: Awaited<ReturnType<typeof createStreamState>>,
+): AsyncGenerator<StreamEvent> {
+  const {
+    sessionId, abortSignal, receptionScope, ephemeralSession, maskedSessionId, diagnostics,
+    queueExecutionLifecycle, executionLifecycle, runStartedAt, nested, idleTimeout, streamIdleTimeout,
+    liveRunTimings
+  } = turn;
+  const { activeAbortEntry, onExternalAbort, releaseSlotOnce, releaseSessionOnce } = session;
+  const { toolFailureEvent, recorder } = stream;
+  removeActiveSessionAbort(sessionId, activeAbortEntry);
+  if (session.idleTimer) clearTimeout(session.idleTimer);
+  if (abortSignal) abortSignal.removeEventListener?.('abort', onExternalAbort);
+  // Heal orphan tool_use in the cached session before releasing the
+  // per-session lock. The PersistentSession instance is cached per
+  // sessionId (session-store.ts) and survives across turns, so the
+  // constructor's load-time heal doesn't fire again once a turn aborts
+  // mid-tool-execution. Without this, the next turn would reuse a
+  // memory-resident session whose last assistant message has an
+  // unmatched tool_use — provider APIs silently hang on that shape,
+  // which surfaces as a "thinking" state that never ends. Heal is idempotent and
+  // a no-op on healthy sessions, so running it unconditionally every
+  // persistent turn is safe. Reception and ephemeral runs have no cached local
+  // session to heal: its in-memory transcript is discarded with the turn, so
+  // the local session file is left untouched.
+  if (!receptionScope && !ephemeralSession && !turn.preserveUncommittedSession) {
+    try {
+      const cached = await _getCachedSession(sessionId);
+      if (cached && typeof (cached as { healAndPersist?: () => boolean }).healAndPersist === 'function') {
+        if (cached.healAndPersist()) {
+          const report = typeof (cached as { getLastToolProtocolRepairReport?: () => unknown }).getLastToolProtocolRepairReport === 'function'
+            ? (cached as { getLastToolProtocolRepairReport: () => Record<string, unknown> }).getLastToolProtocolRepairReport()
+            : {};
+          const invalid = Number(report.synthesizedOrphanResults || 0) > 0
+            || Number(report.droppedUnmatchedResults || 0) > 0;
+          if (invalid) {
+            log.warn('repaired invalid tool protocol after turn', { session_id: maskedSessionId, ...report });
+          } else {
+            log.info('normalized parallel tool results after turn', { session_id: maskedSessionId, ...report });
           }
         }
-      } catch (err) {
-        log.warn('post-turn heal failed', { ...turnLogContext, error: logErrorRef(err) });
       }
+    } catch (err) {
+      log.warn('post-turn heal failed', { ...turn.turnLogContext, error: logErrorRef(err) });
     }
-    releaseSlotOnce('finally');
-    releaseSessionOnce('finally');
-    const breakerEvent = toolFailureEvent();
-    if (breakerEvent) {
-      errText = breakerEvent.text || null;
-      terminalFailureCode = breakerEvent.failureCode || '';
-      terminalFailureKind = breakerEvent.failureKind;
-      terminalFailurePhase = breakerEvent.failurePhase;
-      recordModelStreamEventForLog(diagnostics, breakerEvent);
-      recorder.record(breakerEvent as any);
-      yield breakerEvent;
-    }
-    // Cancellation wins even if an earlier terminal observation carried a
-    // failure. Do not leak that stale failure classification into telemetry.
-    const failureDetails = !abortedFlag && terminalFailureCode ? {
-      failureKind: terminalFailureKind,
-      failureCode: terminalFailureCode,
-      failurePhase: terminalFailurePhase,
-    } : {};
-    const doneEvent: StreamEvent = { type: 'done' };
-    recordModelStreamEventForLog(diagnostics, doneEvent);
-    const terminalStatus = abortedFlag
-      ? 'aborted'
-      : (errText ? (idleHit ? 'idle_timeout' : 'error') : (finalText ? 'completed' : 'empty'));
-    const sharedTerminalStatus = abortedFlag
-      ? 'cancelled'
-      : (idleHit ? 'timed_out' : (errText || !finalText ? 'failed' : 'completed'));
-    queueExecutionLifecycle('error', executionLifecycle && terminalFailureCode && !abortedFlag
-      ? () => executionLifecycle.event('error', failureDetails)
-      : undefined);
-    queueExecutionLifecycle('terminal', executionLifecycle
-      ? () => executionLifecycle.terminal({
-        status: sharedTerminalStatus,
-        sessionId,
-        ...(finalText ? { output: finalText } : {}),
-      })
-      : undefined);
-    await executionLifecycleTail;
-    yield agentRunResultEventForTelemetry({
-      status: terminalStatus,
-      durationMs: Date.now() - runStartedAt,
-      providerId: diagnostics.provider || activeProviderId,
-      modelId: diagnostics.model || activeModelId,
-      toolCount: activeToolCount,
-      nested,
-      idleWindowSec: idleHit ? idleHitWindow : undefined,
-      idleTimeoutSec: idleTimeout,
-      streamIdleTimeoutSec: streamIdleTimeout,
-      timings: agentRunResult?.meta.timings || snapshotLiveRunTimings(liveRunTimings),
-      ...failureDetails,
-      failurePhase: abortedFlag ? liveRunFailurePhase(liveRunTimings.phase) : terminalFailurePhase,
-      usage: diagnostics.usage,
-      firstTokenMs: diagnostics.firstTextDeltaMs,
-      toolCalls: diagnostics.toolStarts > 0 ? diagnostics.toolStarts : undefined,
-    });
-    log.info('model turn finish', {
-      ...turnLogContext,
-      status: terminalStatus,
-      aborted: abortedFlag,
-      idle_hit: idleHit,
-      idle_window_sec: idleHit ? idleHitWindow : undefined,
-      final_chars: finalText.length,
-      has_error: !!errText,
-      error: errText ? logErrorRef(new Error(errText)) : undefined,
-      diagnostics: summarizeModelRunForLog(diagnostics),
-    });
-    try { recorder.finish({ text: finalText, aborted: abortedFlag, error: errText }); }
-    catch (err) { log.warn('archive finish failed', { error: logErrorRef(err) }); }
-    yield doneEvent;
   }
+  releaseSlotOnce('finally');
+  releaseSessionOnce('finally');
+  const breakerEvent = toolFailureEvent();
+  if (breakerEvent) {
+    stream.errText = breakerEvent.text || null;
+    stream.terminalFailureCode = breakerEvent.failureCode || '';
+    stream.terminalFailureKind = breakerEvent.failureKind;
+    stream.terminalFailurePhase = breakerEvent.failurePhase;
+    recordModelStreamEventForLog(diagnostics, breakerEvent);
+    recorder.record(breakerEvent as any);
+    yield breakerEvent;
+  }
+  // Cancellation wins even if an earlier terminal observation carried a
+  // failure. Do not leak that stale failure classification into telemetry.
+  const failureDetails = !stream.abortedFlag && stream.terminalFailureCode ? {
+    failureKind: stream.terminalFailureKind,
+    failureCode: stream.terminalFailureCode,
+    failurePhase: stream.terminalFailurePhase,
+  } : {};
+  const doneEvent: StreamEvent = { type: 'done' };
+  recordModelStreamEventForLog(diagnostics, doneEvent);
+  const terminalStatus = stream.abortedFlag
+    ? 'aborted'
+    : (stream.errText ? (session.idleHit ? 'idle_timeout' : 'error') : (stream.finalText ? 'completed' : 'empty'));
+  const sharedTerminalStatus = stream.abortedFlag
+    ? 'cancelled'
+    : (session.idleHit ? 'timed_out' : (stream.errText || !stream.finalText ? 'failed' : 'completed'));
+  queueExecutionLifecycle('error', executionLifecycle && stream.terminalFailureCode && !stream.abortedFlag
+    ? () => executionLifecycle.event('error', failureDetails)
+    : undefined);
+  queueExecutionLifecycle('terminal', executionLifecycle
+    ? () => executionLifecycle.terminal({
+      status: sharedTerminalStatus,
+      sessionId,
+      ...(stream.finalText ? { output: stream.finalText } : {}),
+    })
+    : undefined);
+  await turn.executionLifecycleTail;
+  yield agentRunResultEventForTelemetry({
+    status: terminalStatus,
+    durationMs: Date.now() - runStartedAt,
+    providerId: diagnostics.provider || stream.activeProviderId,
+    modelId: diagnostics.model || stream.activeModelId,
+    toolCount: stream.activeToolCount,
+    nested,
+    idleWindowSec: session.idleHit ? session.idleHitWindow : undefined,
+    idleTimeoutSec: idleTimeout,
+    streamIdleTimeoutSec: streamIdleTimeout,
+    timings: stream.agentRunResult?.meta.timings || snapshotLiveRunTimings(liveRunTimings),
+    ...failureDetails,
+    failurePhase: stream.abortedFlag ? liveRunFailurePhase(liveRunTimings.phase) : stream.terminalFailurePhase,
+    usage: diagnostics.usage,
+    firstTokenMs: diagnostics.firstTextDeltaMs,
+    toolCalls: diagnostics.toolStarts > 0 ? diagnostics.toolStarts : undefined,
+  });
+  log.info('model turn finish', {
+    ...turn.turnLogContext,
+    status: terminalStatus,
+    aborted: stream.abortedFlag,
+    idle_hit: session.idleHit,
+    idle_window_sec: session.idleHit ? session.idleHitWindow : undefined,
+    final_chars: stream.finalText.length,
+    has_error: !!stream.errText,
+    error: stream.errText ? logErrorRef(new Error(stream.errText)) : undefined,
+    diagnostics: summarizeModelRunForLog(diagnostics),
+  });
+  try { recorder.finish({ text: stream.finalText, aborted: stream.abortedFlag, error: stream.errText }); }
+  catch (err) { log.warn('archive finish failed', { error: logErrorRef(err) }); }
+  yield doneEvent;
 }
 
 /** Blocking chat — drains the stream and picks up the final/error event. */

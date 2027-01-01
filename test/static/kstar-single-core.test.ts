@@ -196,7 +196,6 @@ describe('KSTAR has one semantic core', () => {
   it('does not expose legacy KStarRun production entrypoint names', () => {
     const files = [
       path.join(root, 'src/main/ipc/index.ts'),
-      path.join(root, 'src/renderer/modules/ipc-shim.js'),
       ...readProductionFiles(p3394Dir).map((file) => file.path),
     ];
 

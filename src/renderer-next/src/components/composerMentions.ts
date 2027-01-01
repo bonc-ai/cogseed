@@ -1,3 +1,5 @@
+import { isA2AContactId } from './a2aComposeGuard';
+
 // Offsets refer to UTF-16 textarea selections. Only a picker action can create a binding.
 export interface Mention { id: string; start: number; end: number }
 export interface Addressing { members: string[]; marks: Mention[] }
@@ -35,7 +37,7 @@ export function replaceMention(text: string, addressing: Addressing, range: Edit
   const start = range.start + prefix.length;
   marks.push({ id, start, end: start + token.length });
   const members = addressing.members.filter(key => !addressing.marks.some(m => m.id === key) || marks.some(m => m.id === key));
-  if (id !== owner && !members.includes(id)) members.push(id);
+  if (!isA2AContactId(id) && id !== owner && !members.includes(id)) members.push(id);
   return {
     text: text.slice(0, range.start) + insert + text.slice(range.end),
     addressing: { marks: marks.sort((a, b) => a.start - b.start), members },

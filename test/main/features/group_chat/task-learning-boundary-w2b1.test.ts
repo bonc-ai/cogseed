@@ -10,7 +10,20 @@ import https from 'node:https';
 import {syncBuiltinESMExports} from 'node:module';
 import {trustedIpcSender} from '../../../helpers/trusted-ipc-sender';
 import {captureSummaryModelResponse} from '../../../helpers/capture-summary-model';
-import {seedKstarFormation, UID} from '../../../helpers/kstar-formation-fixture';
+const UID='kstar-evolution-user';
+async function seedConversationSource(){
+ const chats=await import('../../../../src/main/features/chats');
+ const storage=await import('../../../../src/main/storage');
+ const layoutMod=await import('../../../../src/main/util/project-layout');
+ const locator=await import('../../../../src/main/features/cognition/source-locator');
+ const cid='conv-w2b1-source';
+ const conversation=await chats.createConversation(UID,{conversationId:cid,title:'W2b1 fixture conversation',kind:'normal'});
+ const layout=layoutMod.conversationLayout(UID,cid);
+ const msg={id:'msg-evolution',ts:new Date().toISOString(),from:'user',to:['commander'],text:'Always verify claims before releasing a report.'};
+ await storage.appendJsonlAtomic(layout.messageFile,msg);
+ const source=locator.cognitionMessageSourceRef(cid,msg);
+ return {conversation,layout,msg,source};
+}
 const state = vi.hoisted(() => ({invoke:null as any, controllers:[] as any[], requests:[] as any[], prompts:[] as string[], runnerInputs:[] as any[], observations:{} as Record<string,any>, forbidden:[] as string[], modelDispatches:0, scans:0, modelHook:null as null|(()=>Promise<void>), scanHook:null as null|(()=>Promise<void>)}));
 vi.mock('electron', () => ({ipcMain:{handle:(name:string, fn:any)=>{if(name==='cogseed.invoke')state.invoke=fn;}, on:vi.fn()},
  shell:{openExternal:vi.fn(),showItemInFolder:vi.fn()},BrowserWindow:{getFocusedWindow:()=>null,getAllWindows:()=>[]},
@@ -75,12 +88,11 @@ async function sendDenied(options:{text?:string;requestId?:string;choice?:boolea
  const receipt=await call('groupChat.send',{cid,content:options.text||'DENY_SOURCE_SENTINEL: always verify a rollback plan before every schema migration.',submit_request_id:options.requestId||'w2b1-denied',exclude_from_learning:options.choice!==false});
  expect(receipt.ok,JSON.stringify(receipt)).toBe(true);await idle(cid);return {cid,receipt};}
 describe('W2b1 no-tracking boundary',()=>{
- it('persists the genuine native deny, excludes discovery/context and refuses candidate/skill learning while processing stays enabled',async()=>{
-  const settings=await import('../../../../src/main/features/recall/capture-settings');await settings.updateRecallCaptureSettings(UID,{enabled:true,executionPolicy:'nightly',kstarDraftsEnabled:true});
-  const f=await seedKstarFormation({formalGroupSource:true});
+ it('persists the genuine native deny, excludes discovery/context and refuses secondary learning while processing stays enabled',async()=>{
+  const settings=await import('../../../../src/main/features/cognition/capture-settings');await settings.updateRecallCaptureSettings(UID,{enabled:true,executionPolicy:'nightly',kstarDraftsEnabled:true});
   const {cid,receipt}=await sendDenied();
   const chats=await import('../../../../src/main/features/chats');const rows=await chats.getMessages(UID,cid);
-  const source=await import('../../../../src/main/features/recall/source-locator');const controls=await import('../../../../src/main/features/recall/source-control');
+  const source=await import('../../../../src/main/features/cognition/source-locator');const controls=await import('../../../../src/main/features/cognition/source-control');
   const rootMessage=rows.find((m:any)=>m.id===receipt.msg.id)!;const ref=source.cognitionMessageSourceRef(cid,rootMessage);
   const rootControl=await controls.readCognitionSourceControl(UID,ref);
   // Baseline RED must reach this semantic assertion, not fail to import a new module.
@@ -93,47 +105,31 @@ describe('W2b1 no-tracking boundary',()=>{
   expect(state.requests).toHaveLength(1);expect(state.requests[0].capabilities||[]).not.toContain('kstar_task');expect(state.forbidden).toEqual([]);
   const output=rows.find((m:any)=>m.from===AGENT&&!m.dispatch&&m.text.includes('assistant result'))!;expect(output).toBeTruthy();expect(output.task_learning_deny_refs).toEqual(claim?.task_learning_deny_refs);
   expect(await controls.isCognitionSourceEnabled(UID,ref)).toBe(true);await controls.pauseCognitionSource(UID,ref);await controls.resumeCognitionSource(UID,ref);expect((await controls.readCognitionSourceControl(UID,ref))?.task_scope_deny).toEqual(rootControl!.task_scope_deny);
-  const boundary=await import('../../../../src/main/features/recall/task-learning-boundary');
-  expect((await boundary.resolveTaskLearningBoundary(UID,{sourceRefs:[source.cognitionMessageSourceRef(cid,output)]})).state).toBe('deny');
+  const boundary=await import('../../../../src/main/features/cognition/task-learning-boundary');
+  const outputRef=source.cognitionMessageSourceRef(cid,output);
+  expect((await boundary.resolveTaskLearningBoundary(UID,{sourceRefs:[outputRef]})).state).toBe('deny');
   expect((await boundary.resolveTaskLearningBoundary('w2b1-other',{sourceRefs:[],denyRefs:claim!.task_learning_deny_refs})).state).toBe('hold');
   expect((await boundary.resolveTaskLearningBoundary(UID,{sourceRefs:[]})).state).toBe('inherit');
-  const candidates=await import('../../../../src/main/features/recall/candidate-service');
-  await expect(candidates.saveRecallCandidate(UID,{judgment:'Learn this denied finding.',value:'Reuse it.',suggestedType:'rule',suggestedScope:'general',sourceRefs:[ref],evidenceRefs:[ref]})).rejects.toMatchObject({message:'task_scope_deny'});
-  // Parallel valid source/provenance reaches the real candidate and scoped package skill writer.
-  const reviews=await import('../../../../src/main/features/kstar/review-service');
-  await reviews.saveKstarReviewRecord(UID,{...f.review,expectedResult:f.requirement.goalText});
-  const provenance=await import('../../../../src/main/features/recall/kstar-formation-provenance');
-  const p=await provenance.captureKstarFormationSource(UID,{cardId:f.card.id,episodeId:f.episode.id,reviewId:f.review.id,target:'skill',expectedAttempt:1,expectedFingerprint:f.card.fingerprint});
-  const clean=await candidates.saveRecallCandidate(UID,{rawStatement:true,proposalTarget:'skill',judgment:'Before delivering a report, check claims and include verification.',value:'Avoid omissions in later reports.',summary:'Verification method',contentCategory:'method',suggestedType:'skill_method',suggestedScope:'general',suggestedAction:'create',risk:'low',sourceRefs:p.sourceRefs,evidenceRefs:p.sourceRefs,kstarProvenance:p.provenance,captureKey:provenance.kstarFormationCaptureKey(p.provenance),scopePolicy:p.scopePolicy});
-  const writer=await import('../../../../src/main/features/cognition/skill-formation');
-  const historical={...clean,id:'rc-w2b1-denied-history',sourceRefs:[ref],evidenceRefs:[source.cognitionMessageSourceRef(cid,output)]};
-  await(await import('../../../../src/main/features/recall/store')).writeRecallJsonRecord(UID,'candidates',historical.id,historical);
-  await expect(writer.writeSkillFromCandidate(UID,historical,{actor:'user'})).rejects.toMatchObject({message:'task_scope_deny'});
-  await expect(writer.writeSkillFromCandidate(UID,clean,{actor:'user'})).rejects.toMatchObject({message:'SKILL scope is not enforced by runtime; publication refused'});
-  const staged=await writer.stageSkillCandidatePackage(UID,clean.id);expect(staged.status).toBe('staged');
-  const evoService=await import('../../../../src/main/features/skill_evolution/service');const ack={acknowledgedAt:new Date().toISOString()};
-  expect(await evoService.confirmSkillEvolution(UID,staged.skillId,staged.proposalId,{userId:UID},{rendererAcknowledgement:ack})).toMatchObject({confirmed:true});
-  const allowed=await evoService.promoteConfirmedSkillEvolution(UID,staged.skillId,staged.proposalId,ack,{evalModel:async()=>JSON.stringify({passed:true})});expect(allowed.promoted).toBe(true);expect(allowed.version).toBeTruthy();
-  // A later independent same-CID source is eligible; the denied prefix cannot leak as context.
+  await expect(boundary.assertSecondaryLearningAllowed(UID,{sourceRefs:[ref]})).rejects.toThrow('task_scope_deny');
+  await expect(boundary.assertSecondaryLearningAllowed(UID,{sourceRefs:[outputRef]})).rejects.toThrow('task_scope_deny');
+  // A later independent same-CID source is eligible while the denied pair stays excluded.
   const cleanLater=await call('groupChat.send',{cid,content:'Always keep one verified rollback plan before a database migration.',submit_request_id:'w2b1-clean-later'});expect(cleanLater.ok,JSON.stringify(cleanLater)).toBe(true);await idle(cid);
   const runs=await import('../../../../src/main/features/group_chat/run_store');await vi.waitFor(async()=>{expect((await runs.readRun(UID,cid,cleanLater.msg.run_id))?.status).toBe('completed');},{timeout:5000,interval:10});
-  const capture=await import('../../../../src/main/features/recall/capture-service');const now=new Date(),start=new Date(now.getFullYear(),now.getMonth(),now.getDate()),end=new Date(start);end.setDate(end.getDate()+1);
-  await capture.runNightlyCaptureSweep(UID,`manual-${now.toISOString()}`,await settings.readRecallCaptureSettings(UID),undefined,{manual:true,skipInspection:true,reviewDay:{key:start.toISOString().slice(0,10),start,end}});
-  const captureDir=path.dirname((await import('../../../../src/main/features/recall/paths')).recallJsonRecordPath(UID,'captures','placeholder'));const captureFiles=fs.readdirSync(captureDir).filter(n=>n.endsWith('.json'));expect(captureFiles.length).toBeGreaterThan(0);for(const file of captureFiles){const record=await capture.readRecallCapture(UID,file.slice(0,-5));expect(record.messageIds).not.toContain(rootMessage.id);expect(record.contextMessageIds||[]).not.toContain(output.id);}
-  const captureInputs=state.runnerInputs.filter(row=>row.kind.startsWith('capture_'));
-  expect(captureInputs.length,'positive eligible capture must reach its model').toBeGreaterThan(0);
-  expect(captureInputs.some(row=>row.kind==='capture_summary')).toBe(true);
-  expect(captureInputs.some(row=>row.kind==='capture_value')).toBe(true);
-  for(const row of captureInputs)expect(row.message,'complete capture input: '+row.sessionId).not.toContain('DENY_SOURCE_SENTINEL');
-  expect(state.modelDispatches).toBeGreaterThan(0);
+  const allRows=await chats.getMessages(UID,cid);
+  const excluded=await boundary.learningExcludedMessageIds(UID,cid,allRows);
+  expect(excluded.has(rootMessage.id)).toBe(true);
+  expect(excluded.has(output.id)).toBe(true);
+  expect(excluded.has(cleanLater.msg.id)).toBe(false);
+  const cleanRow=allRows.find((m:any)=>m.id===cleanLater.msg.id)!;
+  await expect(boundary.assertSecondaryLearningAllowed(UID,{sourceRefs:[source.cognitionMessageSourceRef(cid,cleanRow)]})).resolves.toBeUndefined();
   expect(await settings.readRecallCaptureSettings(UID)).toMatchObject({enabled:true,executionPolicy:'nightly',kstarDraftsEnabled:true});
  });
 });
 
 async function admittedDeny(options:Parameters<typeof sendDenied>[0]={}){
  const f=await sendDenied(options);const messages=await(await import('../../../../src/main/features/chats')).getMessages(UID,f.cid);
- const rootMessage=messages.find(m=>m.id===f.receipt.msg.id)!;const ref=(await import('../../../../src/main/features/recall/source-locator')).cognitionMessageSourceRef(f.cid,rootMessage);
- const control=await(await import('../../../../src/main/features/recall/source-control')).readCognitionSourceControl(UID,ref);
+ const rootMessage=messages.find(m=>m.id===f.receipt.msg.id)!;const ref=(await import('../../../../src/main/features/cognition/source-locator')).cognitionMessageSourceRef(f.cid,rootMessage);
+ const control=await(await import('../../../../src/main/features/cognition/source-control')).readCognitionSourceControl(UID,ref);
  expect(control?.task_scope_deny,'a genuine admitted task deny is required for this case').toBeTruthy();
  const claim=await(await import('../../../../src/main/features/group_chat'))._readSubmitClaimStrict(UID,f.cid,options?.requestId||'w2b1-denied');return {...f,rootMessage,ref,control:control!,claim:claim!};
 }
@@ -143,8 +139,8 @@ describe('W2b1 no-tracking boundary adverse cases',()=>{
   const requestId='w2b1-write-fault',content='DENY_SOURCE_SENTINEL: verify rollback before release.';
   const fingerprint=await import('../../../../src/main/features/cogseed_backend/request-fingerprint');
   const messageId='msg_'+fingerprint.cogSeedRequestFingerprint('submit_message',{uid:UID,cid,request_id:requestId}).slice(0,24);
-  const locator=await import('../../../../src/main/features/recall/source-locator'),controls=await import('../../../../src/main/features/recall/source-control');
-  const expected=(await import('../../../../src/main/features/recall/paths')).recallJsonRecordPath(UID,'source-controls',controls.cognitionSourceControlId(locator.cognitionMessageSourceRef(cid,{id:messageId,text:content})));
+  const locator=await import('../../../../src/main/features/cognition/source-locator'),controls=await import('../../../../src/main/features/cognition/source-control');
+  const expected=(await import('../../../../src/main/features/cognition/paths')).recallJsonRecordPath(UID,'source-controls',controls.cognitionSourceControlId(locator.cognitionMessageSourceRef(cid,{id:messageId,text:content})));
   const rename=fs.promises.rename.bind(fs.promises),hits:string[]=[];
   const fault=vi.spyOn(fs.promises,'rename').mockImplementation(async(a,b)=>{if(String(b)===expected){hits.push(String(b));throw Object.assign(new Error('fixture deny persistence uncertain'),{code:'EIO'});}return rename(a,b);});
   syncBuiltinESMExports();let result:any;
@@ -160,7 +156,7 @@ describe('W2b1 no-tracking boundary adverse cases',()=>{
   const payload={cid,content:'DENY_SOURCE_SENTINEL: verify before release.',exclude_from_learning:true,submit_request_id:'w2b1-prepare-crash'};
   try{expect((await call('groupChat.send',payload)).ok).toBe(false);}finally{facade._setSubmitPersistenceHooksForTest(null);}
   const original=await facade._readSubmitClaimStrict(UID,cid,payload.submit_request_id);expect(original?.task_learning_deny).toBe(true);expect(state.requests).toHaveLength(0);
-  const control=await(await import('../../../../src/main/features/recall/source-control')).readCognitionSourceControl(UID,{kind:'conversation',id:(await import('../../../../src/main/features/recall/source-identity')).cognitionMessageSourceId(cid,original!.message_id)});expect(control?.task_scope_deny?.ownerRunId).toBe(original!.run_id);
+  const control=await(await import('../../../../src/main/features/cognition/source-control')).readCognitionSourceControl(UID,{kind:'conversation',id:(await import('../../../../src/main/features/cognition/source-identity')).cognitionMessageSourceId(cid,original!.message_id)});expect(control?.task_scope_deny?.ownerRunId).toBe(original!.run_id);
   const repaired=await call('groupChat.send',payload);expect(repaired.ok).toBe(true);await idle(cid);expect(repaired.msg.id).toBe(original!.message_id);
   const replay=await call('groupChat.send',payload);expect(replay.msg.id).toBe(original!.message_id);expect(state.requests).toHaveLength(1);
   expect((await call('groupChat.send',{...payload,exclude_from_learning:false})).error).toMatch(/payload conflict/);expect(state.requests).toHaveLength(1);
@@ -174,7 +170,7 @@ describe('W2b1 no-tracking boundary adverse cases',()=>{
   const replay=await call('groupChat.send',payload);expect(replay.ok).toBe(true);await idle(cid);expect(replay.msg.id).toBe(first!.message_id);expect(state.requests).toHaveLength(1);
  });
  it('rejects lookalike and expired registration capabilities and holds only related missing/corrupt/control conflicts',async()=>{
-  const f=await admittedDeny();const admission=await import('../../../../src/main/features/group_chat/task-learning-admission');const controls=await import('../../../../src/main/features/recall/source-control');
+  const f=await admittedDeny();const admission=await import('../../../../src/main/features/group_chat/task-learning-admission');const controls=await import('../../../../src/main/features/cognition/source-control');
   await expect(controls.registerTaskScopeDeny(UID,f.ref,{...f.control.task_scope_deny} as any)).rejects.toThrow();
   // Capture an actual preparing-claim capability in its host callback, then let it expire.
   const facade=await import('../../../../src/main/features/group_chat');facade._setSubmitPersistenceHooksForTest({beforeRunWrite:()=>{throw new Error('fixture preparing hold');}});
@@ -182,9 +178,9 @@ describe('W2b1 no-tracking boundary adverse cases',()=>{
   const request='w2b1-expired-cap';try{await call('groupChat.send',{cid,content:'DENY_SOURCE_SENTINEL: only this source.',exclude_from_learning:true,submit_request_id:request});}finally{facade._setSubmitPersistenceHooksForTest(null);}
   const claim=(await facade._readSubmitClaimStrict(UID,cid,request))!;let expired:any;
   await admission.withPreparingTaskLearningAdmission(UID,{conversationId:cid,submitRequestId:request,payloadHash:claim.payload_hash,ownerRunId:claim.run_id,rootMessageId:claim.message_id},async cap=>{expired=cap;});
-  const ref=(await import('../../../../src/main/features/recall/source-locator')).cognitionMessageSourceRef(cid,{id:claim.message_id,text:'DENY_SOURCE_SENTINEL: only this source.'});
+  const ref=(await import('../../../../src/main/features/cognition/source-locator')).cognitionMessageSourceRef(cid,{id:claim.message_id,text:'DENY_SOURCE_SENTINEL: only this source.'});
   await expect(controls.registerTaskScopeDeny(UID,ref,expired)).rejects.toThrow();
-  const boundary=await import('../../../../src/main/features/recall/task-learning-boundary');const paths=await import('../../../../src/main/features/recall/paths');
+  const boundary=await import('../../../../src/main/features/cognition/task-learning-boundary');const paths=await import('../../../../src/main/features/cognition/paths');
   const file=paths.recallJsonRecordPath(UID,'source-controls',controls.cognitionSourceControlId(f.ref));const bytes=await fsp.readFile(file);
   const check=async()=>{expect((await boundary.resolveTaskLearningBoundary(UID,{sourceRefs:[f.ref],denyRefs:f.claim.task_learning_deny_refs})).state).toBe('hold');expect((await boundary.resolveTaskLearningBoundary(UID,{sourceRefs:[]})).state).toBe('inherit');};
   try{await fsp.unlink(file);await check();await fsp.writeFile(file,'{malformed');await check();await fsp.writeFile(file,JSON.stringify({...JSON.parse(bytes.toString()),ownerId:'other-account'}));await check();}finally{await fsp.writeFile(file,bytes);}
@@ -197,24 +193,15 @@ describe('W2b1 no-tracking boundary adverse cases',()=>{
   const b=await call('groupChat.send',{...payload,exclude_from_learning:false});expect(b.msg.id).toBe(a.msg.id);expect(state.requests).toHaveLength(1);
   const claim=(await(await import('../../../../src/main/features/group_chat'))._readSubmitClaimStrict(UID,cid,payload.submit_request_id))!;expect(claim.task_learning_deny).toBeUndefined();expect(claim.task_learning_deny_refs).toBeUndefined();
   const storage=await import('../../../../src/main/storage');await storage.appendJsonlAtomic((await import('../../../../src/main/util/project-layout')).conversationLayout(UID,cid).messageFile,{id:'w2b1-legacy-missing-run',ts:new Date().toISOString(),from:'user',to:['user'],run_id:'run-missing-legacy',text:'Historical unmarked source with an unavailable old Run.'});
-  const boundary=await import('../../../../src/main/features/recall/task-learning-boundary');expect((await boundary.resolveTaskLearningBoundary(UID,{sourceRefs:[(await import('../../../../src/main/features/recall/source-locator')).cognitionMessageSourceRef(cid,{id:'w2b1-legacy-missing-run',text:'Historical unmarked source with an unavailable old Run.'})]})).state).toBe('inherit');
+  const boundary=await import('../../../../src/main/features/cognition/task-learning-boundary');expect((await boundary.resolveTaskLearningBoundary(UID,{sourceRefs:[(await import('../../../../src/main/features/cognition/source-locator')).cognitionMessageSourceRef(cid,{id:'w2b1-legacy-missing-run',text:'Historical unmarked source with an unavailable old Run.'})]})).state).toBe('inherit');
   expect((await call('groupChat.send',{...payload,submit_request_id:'w2b1-invalid-choice',exclude_from_learning:'true',capability:{}})).ok).toBe(false);expect(state.requests).toHaveLength(1);
   const facade=await import('../../../../src/main/features/group_chat');
   const malformed=await facade.send({userId:UID,cid,text:'Reject malformed direct host input.',submit_request_id:'w2b1-direct-invalid-choice',exclude_from_learning:'true'} as any);
   expect(malformed).toMatchObject({ok:false,error:'invalid task learning choice'});await idle(cid);expect(state.requests).toHaveLength(1);
   expect(await facade._readSubmitClaimStrict(UID,cid,'w2b1-direct-invalid-choice')).toBeNull();
  });
- it('rechecks frozen source authority after skill scan and refuses a new content mutation',async()=>{
-  const historical=await seedKstarFormation({formalGroupSource:true});await admittedDeny();const pmod=await import('../../../../src/main/features/recall/kstar-formation-provenance');
-  const p=await pmod.captureKstarFormationSource(UID,{cardId:historical.card.id,episodeId:historical.episode.id,reviewId:historical.review.id,target:'skill',expectedAttempt:1,expectedFingerprint:historical.card.fingerprint});
-  const candidates=await import('../../../../src/main/features/recall/candidate-service');const c=await candidates.saveRecallCandidate(UID,{rawStatement:true,proposalTarget:'skill',judgment:'Before delivering a report, check claims and include verification.',value:'Avoid omissions.',summary:'Verification method',contentCategory:'method',suggestedType:'skill_method',suggestedScope:'general',suggestedAction:'create',risk:'low',sourceRefs:p.sourceRefs,evidenceRefs:p.sourceRefs,kstarProvenance:p.provenance,captureKey:pmod.kstarFormationCaptureKey(p.provenance),scopePolicy:p.scopePolicy});
-  const controls=await import('../../../../src/main/features/recall/source-control');state.scanHook=async()=>{await controls.pauseCognitionSource(UID,p.sourceRefs.find(ref=>ref.subtype==='message')!);};
-  const writer=await import('../../../../src/main/features/cognition/skill-formation');await expect(writer.writeSkillFromCandidate(UID,c,{actor:'user'})).rejects.toThrow();
-  expect((await(await import('../../../../src/main/features/skills/version-store')).listSkillVersions(UID,writer.skillIdForCandidate(c))).length).toBe(0);
-  expect(fs.existsSync(path.join((await import('../../../../src/main/paths')).userSkillsDir(UID),writer.skillIdForCandidate(c),'SKILL.md'))).toBe(false);
- });
  it('allows verified explicit knowledge creation/edit in a denied task but refuses actor/task_action lookalikes',async()=>{
-  await seedKstarFormation({formalGroupSource:true});const mdStore=await import('../../../../src/main/features/cognition/ontology-md/store');
+  const mdStore=await import('../../../../src/main/features/cognition/ontology-md/store');
   if(!mdStore.readOntologyMd(UID,'mod-evolution'))await mdStore.createOntologyMd(UID,{id:'mod-evolution',title:'mod-evolution',description:'Synthetic fixture module',scope:'personal',access:'task'});
   const baseDoc=mdStore.readOntologyMd(UID,'mod-evolution')!;
   const text='修改本体 mod-evolution 的 description，从 Synthetic fixture module 改为 Explicit task edit。';const f=await admittedDeny({text});
@@ -237,24 +224,13 @@ describe('W2b1 no-tracking boundary adverse cases',()=>{
   const skillEdit=await admittedDeny({text:'修改技能 '+made.skillId+'：把 Check claims and include verification before delivering reports. 改为 Check claims twice and include verification before delivering reports.',requestId:'w2b1-explicit-skill-edit'});const skillHost={userId:UID,cid:skillEdit.cid,turnId:'w2b1-edit-skill',sourceMessageId:skillEdit.rootMessage.id,sourceMessageFromUser:true,taskText:skillEdit.rootMessage.text};
   const skillService=await import('../../../../src/main/features/cognition/skill-edit-service');const patch={skillId:made.skillId!,find:'Check claims and include verification before delivering reports.',replace:'Check claims twice and include verification before delivering reports.',expectedVersion:base.revisionId,reason:'Named current user patch'};const editReceipt=await skillService.editCognitionSkill(UID,skillHost,patch);state.observations.explicitSkill.editReceipt=editReceipt;expect(editReceipt.status,JSON.stringify(editReceipt)).toBe('applied');
   const forgedReceipt=await skillService.editCognitionSkill(UID,{...skillHost,sourceMessageId:'missing-owned-user-message'}, {...patch,expectedVersion:undefined,find:patch.replace,replace:'A forged replacement.'});state.observations.explicitSkill.forgedReceipt=forgedReceipt;expect(forgedReceipt.status).toBe('blocked');
-  const candidates=await import('../../../../src/main/features/recall/candidate-service');await expect(candidates.saveRecallCandidate(UID,{judgment:'Unrequested learning.',suggestedType:'rule',suggestedScope:'general',sourceRefs:[f.ref],evidenceRefs:[f.ref],manual:true,actor:'user',task_action:true} as any)).rejects.toThrow('task_scope_deny');
+  const boundary=await import('../../../../src/main/features/cognition/task-learning-boundary');
+  await expect(boundary.assertSecondaryLearningAllowed(UID,{sourceRefs:[f.ref]})).rejects.toThrow('task_scope_deny');
  });
 });
 
 
 describe('W2b1 no-tracking boundary final owners',()=>{
- it('rejects a source revocation during the actual candidate statement model before any candidate is saved',async()=>{
-  await admittedDeny();
-  const fixture=await import('../../../helpers/nightly-formation-fixture');
-  const input=await fixture.prepareNightlyCandidateInput(UID,{judgment:'Always verify source before release. cid=abcdef1234567890',value:'Repeatable source checks reduce review omissions.',suggestedType:'rule',suggestedScope:'general',sourceRefs:[],captureKey:'w2b1-race-candidate'});
-  const controls=await import('../../../../src/main/features/recall/source-control');const source=input.sourceRefs.find((s:any)=>s.subtype==='message') as any;let changed=false;
-  state.modelHook=async()=>{changed=true;await controls.pauseCognitionSource(UID,source);};
-  const candidates=await import('../../../../src/main/features/recall/candidate-service');
-  await expect(candidates.saveRecallCandidate(UID,input)).rejects.toThrow();expect(changed).toBe(true);
-  expect((await candidates.listRecallCandidates(UID)).some(c=>c.captureKey==='w2b1-race-candidate')).toBe(false);
-  await controls.resumeCognitionSource(UID,source);
-  expect((await candidates.saveRecallCandidate(UID,input)).id).toBeTruthy();
- });
  it('stages a named whole-tree task-action proposal using host source context and rejects forged source metadata',async()=>{
   const skillId='w2b1-proposal-target';const paths=await import('../../../../src/main/paths');const dir=path.join(paths.userSkillsDir(UID),skillId);
   const builder=await import('../../../../src/main/features/skills/package-builder');const files=builder.buildSkillPackageFiles({skillId,title:'Verification method',description:'Verify each claim',body:'Check each claim before release.',evalCases:[{id:'verify',kind:'prompt',input:'claim',expected:'evidence'}]});
@@ -297,49 +273,48 @@ describe('W2b1 stage owner order',()=>{
 
 describe('W2b1 source isolation and immutable control',()=>{
  it.each(['paused','corrupt'] as const)('M1 locatorless baseline respects its actual %s parent',async state=>{
-  const f=await seedKstarFormation({formalGroupSource:true});
-  const controls=await import('../../../../src/main/features/recall/source-control');
-  const catalog=await import('../../../../src/main/features/recall/source-catalog');
+  const f=await seedConversationSource();
+  const controls=await import('../../../../src/main/features/cognition/source-control');
+  const catalog=await import('../../../../src/main/features/cognition/source-catalog');
   const parent={kind:'conversation' as const,subtype:'session' as const,taxonomyVersion:2 as const,id:f.conversation.conversation_id};
   const ref={...f.source,locator:undefined};
   expect((await catalog.readCognitionSourceBaselines(UID,[ref])).size).toBe(1);
   await controls.pauseCognitionSource(UID,parent);
   if(state==='corrupt'){
-   const file=(await import('../../../../src/main/features/recall/paths')).recallJsonRecordPath(UID,'source-controls',controls.cognitionSourceControlId(parent));
+   const file=(await import('../../../../src/main/features/cognition/paths')).recallJsonRecordPath(UID,'source-controls',controls.cognitionSourceControlId(parent));
    fs.writeFileSync(file,'{broken parent');
   }
   expect((await catalog.readCognitionSourceBaselines(UID,[ref])).size).toBe(0);
  });
 
  it('holds a corrupted admitted A only while clean B and same-CID later provenance keep working',async()=>{
-  const historical=await seedKstarFormation({formalGroupSource:true});const f=await admittedDeny();
-  const controls=await import('../../../../src/main/features/recall/source-control'),locations=await import('../../../../src/main/features/recall/paths');
+  const historical=await seedConversationSource();const f=await admittedDeny();
+  const controls=await import('../../../../src/main/features/cognition/source-control'),locations=await import('../../../../src/main/features/cognition/paths');
   const file=locations.recallJsonRecordPath(UID,'source-controls',controls.cognitionSourceControlId(f.ref));const original=await fsp.readFile(file,'utf8');
   const malformed={...JSON.parse(original),task_scope_deny:{...f.control.task_scope_deny,rootMessageId:'wrong-root'}};await fsp.writeFile(file,JSON.stringify(malformed));
   const messageId='w2b1-unrelated-later',text='A separate source can still be learned.';
   await(await import('../../../../src/main/storage')).appendJsonlAtomic((await import('../../../../src/main/util/project-layout')).conversationLayout(UID,f.cid).messageFile,{id:messageId,ts:new Date().toISOString(),from:'user',to:['user'],text});
   expect(await controls.listDisabledCognitionMessageIds(UID,historical.conversation.conversation_id,['msg-evolution'])).toEqual(new Set());
   expect(await controls.listDisabledCognitionMessageIds(UID,f.cid,[messageId,f.rootMessage.id])).toEqual(new Set([f.rootMessage.id]));
-  const boundary=await import('../../../../src/main/features/recall/task-learning-boundary');expect((await boundary.resolveTaskLearningBoundary(UID,{sourceRefs:[f.ref]})).state).toBe('hold');
-  const catalog=await import('../../../../src/main/features/recall/source-catalog');const session={kind:'conversation' as const,subtype:'session' as const,taxonomyVersion:2 as const,id:historical.conversation.conversation_id};
+  const boundary=await import('../../../../src/main/features/cognition/task-learning-boundary');expect((await boundary.resolveTaskLearningBoundary(UID,{sourceRefs:[f.ref]})).state).toBe('hold');
+  expect((await boundary.resolveTaskLearningBoundary(UID,{sourceRefs:[historical.source]})).state).toBe('inherit');
+  const catalog=await import('../../../../src/main/features/cognition/source-catalog');const session={kind:'conversation' as const,subtype:'session' as const,taxonomyVersion:2 as const,id:historical.conversation.conversation_id};
   expect((await catalog.readCognitionSourceBaselines(UID,[session],{readOnlyConversations:true})).size).toBe(1);
   expect(await catalog.listCognitionSources(UID,{kinds:['execution_evaluation'],conversationId:historical.conversation.conversation_id})).toBeDefined();
-  const helper=await import('../../../helpers/nightly-formation-fixture');const input=await helper.prepareNightlyCandidateInput(UID,{judgment:'Always verify source before release. cid=abcdef1234567890',value:'Independent clean source is usable.',suggestedType:'rule',suggestedScope:'general',sourceRefs:[],captureKey:'w2b1-independent-clean'});
-  expect((await(await import('../../../../src/main/features/recall/candidate-service')).saveRecallCandidate(UID,input)).id).toBeTruthy();
   await expect(controls.listCognitionSourceControls(UID)).rejects.toThrow();
  });
  it('refuses a locatorless subtype rebind before persisting and keeps legal availability updates valid',async()=>{
-  const f=await admittedDeny();const controls=await import('../../../../src/main/features/recall/source-control');const file=(await import('../../../../src/main/features/recall/paths')).recallJsonRecordPath(UID,'source-controls',controls.cognitionSourceControlId(f.ref));const bytes=await fsp.readFile(file);
+  const f=await admittedDeny();const controls=await import('../../../../src/main/features/cognition/source-control');const file=(await import('../../../../src/main/features/cognition/paths')).recallJsonRecordPath(UID,'source-controls',controls.cognitionSourceControlId(f.ref));const bytes=await fsp.readFile(file);
   await expect(controls.resumeCognitionSource(UID,{kind:'conversation',subtype:'session',taxonomyVersion:2,id:f.ref.id})).rejects.toThrow();
   expect(await fsp.readFile(file),'failed control rebind must leave original valid bytes').toEqual(bytes);
   await controls.pauseCognitionSource(UID,f.ref);await controls.resumeCognitionSource(UID,{...f.ref,locator:undefined});expect((await controls.readCognitionSourceControl(UID,f.ref))?.task_scope_deny).toEqual(f.control.task_scope_deny);
-  expect((await(await import('../../../../src/main/features/recall/task-learning-boundary')).resolveTaskLearningBoundary('other-account',{sourceRefs:[],denyRefs:f.claim.task_learning_deny_refs})).state).toBe('hold');
+  expect((await(await import('../../../../src/main/features/cognition/task-learning-boundary')).resolveTaskLearningBoundary('other-account',{sourceRefs:[],denyRefs:f.claim.task_learning_deny_refs})).state).toBe('hold');
  });
 });
 
 describe('W2b1 original task action semantics',()=>{
  it('edits a named body while preserving its condition and keeps original veto/source/raw-flag refusals',async()=>{
-  await seedKstarFormation({formalGroupSource:true});const mdStore=await import('../../../../src/main/features/cognition/ontology-md/store');
+  const mdStore=await import('../../../../src/main/features/cognition/ontology-md/store');
   await mdStore.createOntologyMd(UID,{id:'rule-scope-preserve',title:'rule-scope-preserve',scope:'personal',access:'task'});
   const before=await mdStore.mutateOntologyMd(UID,'rule-scope-preserve',{kind:'upsertRule',title:'Preserved condition',condition:'交付报告前',body:'Check the report.'});
   const text='修改 rule-scope-preserve 的正文，把 Check the report. 改为 Check the report twice.，不要修改适用条件。';const f=await admittedDeny({text});
@@ -353,13 +328,14 @@ describe('W2b1 original task action semantics',()=>{
    expect(mdStore.readOntologyMd(UID,'rule-scope-preserve')?.parsed.rules[0]).toMatchObject({title:'Preserved condition',body:'Check the report twice.',condition:'交付报告前'});
    veto=await admittedDeny({text:'不要修改 rule-scope-preserve。',requestId:'w2b1-veto-original'});
    expect((await mdEdit.editOntologyMdInLoop(UID,{...host,cid:veto.cid,sourceMessageId:veto.rootMessage.id,taskText:veto.rootMessage.text},{operation:'edit_markdown',ontologyId:'rule-scope-preserve',expectedVersion:before.parsed.meta.version+1,find:'Check the report twice.',replace:'Forbidden change',reason:'Should refuse'})).status).toBe('blocked');
-   const boundary=await import('../../../../src/main/features/recall/task-learning-boundary');const proof=await boundary.captureHostTaskAction(UID,host,{id:'rule-scope-preserve',home:'ontology'});const layout=(await import('../../../../src/main/util/project-layout')).conversationLayout(UID,f.cid);const storage=await import('../../../../src/main/storage');const rows=await storage.readJsonl<any>(layout.messageFile);await fsp.writeFile(layout.messageFile,rows.map(row=>JSON.stringify(row.id===f.rootMessage.id?{...row,text:row.text+' changed'}:row)).join('\n')+'\n');await expect(boundary.assertHostTaskAction(UID,proof)).rejects.toThrow();
+   const boundary=await import('../../../../src/main/features/cognition/task-learning-boundary');const proof=await boundary.captureHostTaskAction(UID,host,{id:'rule-scope-preserve',home:'ontology'});const layout=(await import('../../../../src/main/util/project-layout')).conversationLayout(UID,f.cid);const storage=await import('../../../../src/main/storage');const rows=await storage.readJsonl<any>(layout.messageFile);await fsp.writeFile(layout.messageFile,rows.map(row=>JSON.stringify(row.id===f.rootMessage.id?{...row,text:row.text+' changed'}:row)).join('\n')+'\n');await expect(boundary.assertHostTaskAction(UID,proof)).rejects.toThrow();
    expect((await mdEdit.editOntologyMdInLoop(UID,{...host,sourceMessageId:'missing-source'},{operation:'edit_markdown',ontologyId:'rule-scope-preserve',expectedVersion:before.parsed.meta.version+1,find:'Check the report twice.',replace:'Missing source',reason:'Refuse'})).status).toBe('blocked');
   }finally{hub.setInteractionBroadcast(null);}
-  await expect((await import('../../../../src/main/features/recall/candidate-service')).saveRecallCandidate(UID,{judgment:'Do not wash this source',suggestedType:'rule',suggestedScope:'general',sourceRefs:[veto.ref],evidenceRefs:[veto.ref],manual:true,actor:'user',task_action:true} as any)).rejects.toThrow('task_scope_deny');
+  const boundary=await import('../../../../src/main/features/cognition/task-learning-boundary');
+  await expect(boundary.assertSecondaryLearningAllowed(UID,{sourceRefs:[veto.ref]})).rejects.toThrow('task_scope_deny');
  });
  it('permits only the original unique deictic skill target and preserves proposal instruction validation',async()=>{
-  await seedKstarFormation({formalGroupSource:true});const create=await import('../../../../src/main/features/cognition/create-service');
+  const create=await import('../../../../src/main/features/cognition/create-service');
   const make=async(name:string)=>{const f=await admittedDeny({text:'Create SKILL '+name+': Check claims before delivering reports.',requestId:'create-'+name.replace(/[^a-z0-9]+/gi,'-')});const r=await create.createCognition(UID,{cid:f.cid,turnId:'create-'+name,sourceMessageId:f.rootMessage.id,sourceMessageFromUser:true,taskText:f.rootMessage.text},{target:'skill',cognition:{title:name,statement:'Check claims before delivering reports.',value:'Avoid omissions.',contentCategory:'method',scope:'general'},reason:'Explicit named creation'});expect(r.status).toBe('applied');return r.skillId!;};
   const id=await make('Unique checking');const service=await import('../../../../src/main/features/cognition/skill-edit-service');const f=await admittedDeny({text:'帮我把这个技能里的 Check claims before delivering reports. 改为 Check claims twice before delivering reports.。',requestId:'w2b1-unique-deictic'});const host={userId:UID,cid:f.cid,turnId:'unique',sourceMessageId:f.rootMessage.id,sourceMessageFromUser:true,taskText:f.rootMessage.text};const patch={skillId:id,find:'Check claims before delivering reports.',replace:'Check claims twice before delivering reports.',reason:'Original unique referent'};
   expect((await service.editCognitionSkill(UID,host,patch)).status).toBe('applied');await make('Second checking');expect((await service.editCognitionSkill(UID,host,{...patch,find:patch.replace,replace:'Cannot choose among two.'})).status).toBe('blocked');
@@ -368,131 +344,7 @@ describe('W2b1 original task action semantics',()=>{
 });
 
 describe('W2b1 lock-free skill publication',()=>{
- async function kstarCandidate(approvalMode?:'auto'){
-  const historical=await seedKstarFormation({formalGroupSource:true});await admittedDeny();
-  const reviews=await import('../../../../src/main/features/kstar/review-service');
-  await reviews.saveKstarReviewRecord(UID,{...historical.review,expectedResult:historical.requirement.goalText});
-  const pmod=await import('../../../../src/main/features/recall/kstar-formation-provenance');
-  const p=await pmod.captureKstarFormationSource(UID,{cardId:historical.card.id,episodeId:historical.episode.id,reviewId:historical.review.id,target:'skill',expectedAttempt:1,expectedFingerprint:historical.card.fingerprint},approvalMode?{approvalMode}:{});
-  const candidates=await import('../../../../src/main/features/recall/candidate-service');
-  const c=await candidates.saveRecallCandidate(UID,{rawStatement:true,proposalTarget:'skill',judgment:'Before delivering a report, check claims and include verification.',value:'Avoid omissions.',summary:'Verification method',contentCategory:'method',suggestedType:'skill_method',suggestedScope:'general',suggestedAction:'create',risk:'low',sourceRefs:p.sourceRefs,evidenceRefs:p.sourceRefs,kstarProvenance:p.provenance,captureKey:pmod.kstarFormationCaptureKey(p.provenance),scopePolicy:p.scopePolicy});
-  const writer=await import('../../../../src/main/features/cognition/skill-formation');
-  const paths=await import('../../../../src/main/paths'),locks=await import('../../../../src/main/util/locks'),recallPaths=await import('../../../../src/main/features/recall/paths');
-  const skillId=writer.skillIdForCandidate(c);
-  return {c,writer,skillId,paths,locks,recallPaths,source:p.sourceRefs.find(ref=>ref.subtype==='message')!};
- }
- async function publicationCandidate(){
-  const historical=await seedKstarFormation({formalGroupSource:true});await admittedDeny();
-  const cid=historical.conversation.conversation_id,sourceMessageId='msg-evolution';
-  const hp=await import('../../../../src/main/features/cognition/human-instruction-provenance');
-  const {cognitionMessageSourceRef}=await import('../../../../src/main/features/recall/source-locator');
-  const {cognitionMessageSourceId}=await import('../../../../src/main/features/recall/source-catalog');
-  const {normalizeCognitionSourceRefsForWrite}=await import('../../../../src/main/features/recall/source-service');
-  const candidates=await import('../../../../src/main/features/recall/candidate-service');
-  const decisions=await import('../../../../src/main/features/cognition/review-decision');
-  const submission=await import('../../../../src/main/features/cognition/candidate-submission');
-  const srcMsg=await hp.readHumanInstructionSource(UID,cid,sourceMessageId);
-  const requestId='w2b1-human-skill-pub',captureKey=`human-create-${requestId}`,candidateId=candidates.candidateIdForCaptureKey(captureKey),decisionId=`rd_${hp.humanInstructionDigest(requestId).slice(0,24)}`;
-  const refs=normalizeCognitionSourceRefsForWrite([{kind:'conversation',subtype:'session',id:cid,scope:'conversation',title:historical.conversation.title},{...cognitionMessageSourceRef(cid,srcMsg),excerpt:srcMsg.text.slice(0,240)}]);
-  const prepared:import('../../../../src/main/features/recall/candidate-service').SaveRecallCandidateInput={proposalTarget:'skill',rawStatement:true,judgment:'Before delivering a report, check claims and include verification.',value:'Avoid omissions.',summary:'Verification method',contentCategory:'method',suggestedType:'skill_method',suggestedScope:'general',suggestedAction:'create',risk:'low',captureKey,sourceRefs:refs,evidenceRefs:refs};
-  const proof:import('../../../../src/main/features/cognition/human-instruction-provenance').HumanInstructionProvenance={schemaVersion:1,pipeline:'human_instruction',ownerId:UID,requestId,candidateId,cid,sourceMessageId,sourceHash:hp.humanInstructionDigest(srcMsg.text),contractHash:hp.humanInstructionContractHash(prepared),interactionId:`direct-${requestId}`,decisionId,confirmedAt:new Date().toISOString()};
-  const actual={...prepared,humanInstructionProvenance:proof};
-  await decisions.writeReviewDecision(UID,{targetRef:`cognition_creation:${requestId}`,decisionId,decisionType:'accept',decision:'direct_task_write',actor:'user',antecedentRef:sourceMessageId,sourceSignalRef:cognitionMessageSourceId(cid,sourceMessageId),scope:'general',modifiedContent:JSON.stringify({provenance:proof,input:actual}),idempotencyKey:requestId});
-  const c=await hp.withHumanInstructionCreation(UID,proof,()=>submission.submitCognitionCandidate(UID,actual,{humanConfirmed:true}));
-  const writer=await import('../../../../src/main/features/cognition/skill-formation');
-  const paths=await import('../../../../src/main/paths'),locks=await import('../../../../src/main/util/locks'),recallPaths=await import('../../../../src/main/features/recall/paths');
-  const skillId=writer.skillIdForCandidate(c);
-  return {c,writer,skillId,paths,locks,recallPaths,layout:historical.layout,source:refs.find(ref=>ref.subtype==='message')!};
- }
- it('M1 followup publishes a scoped KSTAR skill package via explicit confirmation and replays without another scan',async()=>{
-  const f=await kstarCandidate('auto');
-  await expect(f.writer.writeSkillFromCandidate(UID,f.c,{actor:'system'})).rejects.toMatchObject({message:'SKILL scope is not enforced by runtime; publication refused'});
-  const staged=await f.writer.stageSkillCandidatePackage(UID,f.c.id);expect(staged.status).toBe('staged');
-  const service=await import('../../../../src/main/features/skill_evolution/service');const ack={acknowledgedAt:new Date().toISOString()};
-  expect(await service.confirmSkillEvolution(UID,staged.skillId,staged.proposalId,{userId:UID},{rendererAcknowledgement:ack})).toMatchObject({confirmed:true});
-  const first=await service.promoteConfirmedSkillEvolution(UID,staged.skillId,staged.proposalId,ack,{evalModel:async()=>JSON.stringify({passed:true})});
-  expect(first.promoted).toBe(true);
-  expect((await(await import('../../../../src/main/features/recall/candidate-service')).readRecallCandidate(UID,f.c.id)).status).toBe('confirmed');
-  const scans=state.scans;
-  const replay=await service.promoteConfirmedSkillEvolution(UID,staged.skillId,staged.proposalId,ack,{evalModel:async()=>{throw new Error('replay must not re-eval');}});
-  expect(replay.revisionId).toBe(first.revisionId);expect(state.scans).toBe(scans);
-  expect(await(await import('../../../../src/main/features/skills/version-store')).listSkillVersions(UID,staged.skillId)).toHaveLength(1);
- });
- it('M1 followup retries the public candidate confirmation after a committed response loss with missing source',async()=>{
-  const f=await publicationCandidate();
-  const home=await import('../../../../src/main/features/cognition/skill-home');
-  vi.spyOn(home,'upsertSkillReference').mockRejectedValueOnce(new Error('lost formation metadata'));
-  await expect(f.writer.writeSkillFromCandidate(UID,f.c,{actor:'user'})).rejects.toThrow('lost formation metadata');
-  const versions=await import('../../../../src/main/features/skills/version-store'),records=await versions.listSkillVersions(UID,f.skillId);
-  expect(records).toHaveLength(1);const scans=state.scans;
-  fs.rmSync(f.layout.messageFile);
-  const result=await(await import('../../../../src/main/features/recall/candidate-service')).promoteRecallCandidate(UID,f.c.id,{actor:'user'});
-  expect(result.receipt.version).toBe(records[0].version);expect(result.candidate.status).toBe('confirmed');
-  expect(state.scans).toBe(scans);expect(await versions.listSkillVersions(UID,f.skillId)).toHaveLength(1);
- });
- it('M1 followup refuses a raw system label or a forged automatic snapshot for a nightly candidate',async()=>{
-  const f=await kstarCandidate();
-  await expect(f.writer.writeSkillFromCandidate(UID,f.c,{actor:'system'})).rejects.toThrow();
-  await expect(f.writer.writeSkillFromCandidate(UID,{...f.c,kstarProvenance:{...f.c.kstarProvenance!,approvalMode:'auto'}},{actor:'system'})).rejects.toThrow();
-  expect(await(await import('../../../../src/main/features/skills/version-store')).listSkillVersions(UID,f.skillId)).toHaveLength(0);
- });
- it('M1 followup refuses a system audit relabel without frozen automatic provenance',async()=>{
-  const f=await publicationCandidate();const first=await f.writer.writeSkillFromCandidate(UID,f.c,{actor:'user'});
-  const dir=f.paths.cogseedAgentReviewDecisionsDir(UID);
-  for(const name of fs.readdirSync(dir)){
-   if(!name.endsWith('.jsonl'))continue;
-   const file=path.join(dir,name),text=fs.readFileSync(file,'utf8');
-   const lines=text.trimEnd().split('\n').map(line=>{
-    const row=JSON.parse(line);return JSON.stringify(row.decision_id===first.decision.decision_id?{...row,actor:'system'}:row);
-   });
-   fs.writeFileSync(file,lines.join('\n')+'\n');
-  }
-  await expect(f.writer.recoverSkillFromCandidate(UID,f.c.id)).rejects.toThrow('invalid skill formation decision');
-  expect(await(await import('../../../../src/main/features/skills/version-store')).listSkillVersions(UID,f.skillId)).toHaveLength(1);
- });
- const preparedTrees=async(paths:any)=>{try{return fs.readdirSync(paths.userSkillsDir(UID)).filter((name:string)=>name.startsWith('.cogseed-prepared-'));}catch{return [];}};
- it('runs the authored scan with cognition, promotion and skill owners released, then refuses after a concurrent pause',async()=>{
-  const f=await publicationCandidate();
-  const transitionLock=()=>f.locks.fileEditLock(path.join(f.paths.userCognitionDir(UID),'cognition-transition')).isLocked();
-  const promotionLock=()=>f.locks.fileEditLock(f.recallPaths.recallJsonRecordPath(UID,'candidate-locks','promote')).isLocked();
-  const skillLock=()=>f.locks.fileEditLock(path.join(f.paths.userSkillsDir(UID),f.skillId,'.cogseed-version-lock')).isLocked();
-  const observed:Array<{transition:boolean;promotion:boolean;skill:boolean}>=[];let paused=false;
-  let entered!:()=>void,release!:()=>void;
-  const atScan=new Promise<void>(resolve=>{entered=resolve;}),continueScan=new Promise<void>(resolve=>{release=resolve;});
-  state.scanHook=async()=>{
-   observed.push({transition:transitionLock(),promotion:promotionLock(),skill:skillLock()});
-   expect(transitionLock()).toBe(false);expect(promotionLock()).toBe(false);expect(skillLock()).toBe(false);
-   entered();await continueScan;
-  };
-  const publication=f.writer.writeSkillFromCandidate(UID,f.c,{actor:'user'});
-  let timeout:ReturnType<typeof setTimeout>|undefined;
-  try{
-   await Promise.race([atScan,publication.then(()=>{throw new Error('publication skipped scanner');})]);
-   // This branch cannot inherit the scanner's ALS owners. It must complete
-   // through the real source-control API before the scanner is released.
-   await Promise.race([(async()=>{
-    await(await import('../../../../src/main/features/recall/source-control')).pauseCognitionSource(UID,f.source);paused=true;
-   })(),new Promise((_,reject)=>{timeout=setTimeout(()=>reject(new Error('source pause blocked by scanner owner')),1500);})]);
-  }finally{if(timeout)clearTimeout(timeout);release();}
-  await expect(publication).rejects.toThrow();
-  expect(paused).toBe(true);expect(observed).toHaveLength(1);
-  expect(state.scans,'one real authored scan; the final owner adds no rescan').toBe(1);
-  expect((await(await import('../../../../src/main/features/skills/version-store')).listSkillVersions(UID,f.skillId)).length).toBe(0);
-  expect(fs.existsSync(path.join(f.paths.userSkillsDir(UID),f.skillId,'SKILL.md'))).toBe(false);
-  const latest=await(await import('../../../../src/main/features/recall/candidate-service')).readRecallCandidate(UID,f.c.id);
-  expect(latest.status).not.toBe('integrated');expect(latest.promotedAssetId).toBeUndefined();
-  expect(await preparedTrees(f.paths),'no prepared tree survives a refusal').toEqual([]);
- });
- it('publishes exactly one version for concurrent publication of the same prepared content',async()=>{
-  const f=await publicationCandidate();const versions=await import('../../../../src/main/features/skills/version-store');
-  const [one,two]=await Promise.all([f.writer.writeSkillFromCandidate(UID,f.c,{actor:'user'}),f.writer.writeSkillFromCandidate(UID,f.c,{actor:'user'})]);
-  expect(one.revisionId).toBe(two.revisionId);expect(one.version).toBe(two.version);
-  expect((await versions.listSkillVersions(UID,f.skillId))).toHaveLength(1);
-  expect(fs.existsSync(path.join(f.paths.userSkillsDir(UID),f.skillId,'SKILL.md'))).toBe(true);
-  expect(await preparedTrees(f.paths),'independent prepare trees are cleaned up').toEqual([]);
- });
  it('refuses to commit a prepared tree that changed after its authored scan',async()=>{
-  await seedKstarFormation({formalGroupSource:true});
   const mutation=await import('../../../../src/main/features/skills/version-mutation-service');
   const paths=await import('../../../../src/main/paths'),versions=await import('../../../../src/main/features/skills/version-store');
   const skillId='w2b1-prepared-tamper';

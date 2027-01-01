@@ -5,6 +5,7 @@
  * background runners without coupling `harness/` to `#core-agent` types.
  */
 import { safeId } from '../../../storage';
+import { extractSkillScriptInvocation } from '../../kstar/script-telemetry';
 
 export interface CognitionToolObservation {
   toolName: string;
@@ -67,6 +68,9 @@ export function extractInvokedSkillIdFromToolCall(
     const match = SKILL_MD_PATH_RE.exec(rawPath);
     const slug = match?.[1]?.trim();
     return slug && safeId(slug) ? slug : undefined;
+  }
+  if (toolName === 'bash' || toolName === 'exec' || toolName === 'shell' || toolName === 'run_command') {
+    return extractSkillScriptInvocation(toolName, input)?.skillId;
   }
   return undefined;
 }

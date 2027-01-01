@@ -172,13 +172,23 @@ function classifySectionHeading(rawHeading: string): SectionKey | null {
     .replace(/（[^）]*）|\([^)]*\)/g, '')
     .trim()
     .toLowerCase();
-  if (/^(概念与边界|概念|t-?box|concepts?(?:\s+and\s+boundaries)?|vocabulary)$/.test(clean)) {
+  const full = rawHeading.trim().toLowerCase();
+  if (
+    /^(概念与边界|概念|t-?box|concepts?(?:\s+and\s+boundaries)?|vocabulary)$/.test(clean)
+    || /(?:^|[\s·、/])(?:t-?box|概念边界|概念与边界|核心概念|概念族)/.test(full)
+  ) {
     return 'concepts';
   }
-  if (/^(实体与关系|实体与事实|已知事实|a-?box|entities?(?:\s+and\s+relations?)?|facts?)$/.test(clean)) {
+  if (
+    /^(实体与关系|实体与事实|已知事实|a-?box|entities?(?:\s+and\s+relations?)?|facts?)$/.test(clean)
+    || /(?:^|[\s·、/])(?:a-?box|身份|职业角色|角色与|工作领域|家庭与关系|生活计划|计划结构|优先级与节奏|协作上下文|实体与关系|核心实体)/.test(full)
+  ) {
     return 'entities';
   }
-  if (/^(规则|规则与约束|规则与偏好|r-?box|rules?(?:\s+and\s+constraints?)?)$/.test(clean)) {
+  if (
+    /^(规则|规则与约束|规则与偏好|r-?box|rules?(?:\s+and\s+constraints?)?)$/.test(clean)
+    || /(?:^|[\s·、/])(?:r-?box|规则目录|规则与约束|协作偏好|空间约定|偏好与规则)/.test(full)
+  ) {
     return 'rules';
   }
   if (/^(常驻规则|常驻约束|standing\s+rules?)$/.test(clean)) {
@@ -187,13 +197,28 @@ function classifySectionHeading(rawHeading: string): SectionKey | null {
   if (/^(按需规则|on-?demand\s+rules?)$/.test(clean)) {
     return 'legacy_ondemand';
   }
-  if (/^(待核对与冲突|待核对|冲突与未决|open\s+issues?|conflicts?)$/.test(clean)) {
+  if (
+    /^(待核对与冲突|待核对|冲突与未决|open\s+issues?|conflicts?)$/.test(clean)
+    || /(?:^|[\s·、/])(?:待核对|未决事项|冲突与未决|未解决)/.test(full)
+  ) {
     return 'issues';
   }
   if (/^(来源登记|来源|sources?)$/.test(clean)) {
     return 'sources';
   }
   return null;
+}
+
+function splitMarkdownTableCells(line: string): string[] {
+  const trimmed = line.trim();
+  if (!trimmed.startsWith('|')) return [];
+  const inner = trimmed.replace(/^\|/, '').replace(/\|$/, '');
+  const protectedInner = inner.replace(/\[\[[^\]]+\]\]/g, (m) => m.replace(/\|/g, '\u0001'));
+  return protectedInner.split('|').map((c) => c.replace(/\u0001/g, '|').trim());
+}
+
+function stripInlineEmphasis(text: string): string {
+  return text.replace(/^\*\*(.+)\*\*$/, '$1').replace(/^__(.+)__$/, '$1').trim();
 }
 
 const UNCONDITIONAL_CONDITION_RE = /^(?:全局|始终|始终适用|通用|一直|每次|所有对话|所有任务|所有场景|不限|无条件|all(?:\s+(?:turns?|tasks?|conversations?))?|always|global|general|unconditional)$/i;
@@ -272,7 +297,9 @@ function unquoteYaml(raw: string): string {
   ) {
     const inner = trimmed.slice(1, -1);
     return trimmed.startsWith('"')
-      ? inner.replace(/\\"/g, '"').replace(/\\n/g, '\n').replace(/\\\\/g, '\\')
+      ? inner.replace(/\\(.)/g, (_, ch: string) => (
+        ch === 'n' ? '\n' : ch === '"' ? '"' : ch === '\\' ? '\\' : `\\${ch}`
+      ))
       : inner.replace(/''/g, "'");
   }
   return trimmed;
@@ -432,19 +459,30 @@ interface TopSectionSlice {
   lines: string[];
 }
 
+type CodeFenceChar = '`' | '~';
+
+function updateFenceState(line: string, openFence: CodeFenceChar | null): CodeFenceChar | null {
+  if (!openFence) {
+    const open = /^\s*(`{3,}|~{3,})/.exec(line);
+    return open ? (open[1][0] as CodeFenceChar) : null;
+  }
+  const closeRe = openFence === '`' ? /^\s*`{3,}\s*$/ : /^\s*~{3,}\s*$/;
+  return closeRe.test(line) ? null : openFence;
+}
+
 function sliceTopSections(body: string): { preambleLines: string[]; sections: TopSectionSlice[] } {
   const lines = body.replace(/\r\n/g, '\n').split('\n');
   const sections: TopSectionSlice[] = [];
-  let inCode = false;
+  let openFence: CodeFenceChar | null = null;
   let preambleEnd = lines.length;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    if (/^\s*```/.test(line)) {
-      inCode = !inCode;
+    const nextFence = updateFenceState(line, openFence);
+    if (openFence !== null || nextFence !== null) {
+      openFence = nextFence;
       continue;
     }
-    if (inCode) continue;
     const h2 = /^##\s+(.+?)\s*$/.exec(line);
     if (h2) {
       if (!sections.length) preambleEnd = i;
@@ -469,7 +507,13 @@ function sliceTopSections(body: string): { preambleLines: string[]; sections: To
 
 function parseConceptsSection(lines: string[]): OntologyMdConcept[] {
   const concepts: OntologyMdConcept[] = [];
+  let openFence: CodeFenceChar | null = null;
   for (const rawLine of lines) {
+    const nextFence = updateFenceState(rawLine, openFence);
+    if (openFence !== null || nextFence !== null) {
+      openFence = nextFence;
+      continue;
+    }
     const line = rawLine.trim();
     if (!line || line.startsWith('>')) continue;
     if (line.startsWith('|')) {
@@ -524,7 +568,14 @@ function parseEntitiesSection(lines: string[]): OntologyMdEntity[] {
     summaryLines.length = 0;
   };
 
+  let openFence: CodeFenceChar | null = null;
   for (const rawLine of lines) {
+    const nextFence = updateFenceState(rawLine, openFence);
+    if (openFence !== null || nextFence !== null) {
+      openFence = nextFence;
+      if (current) summaryLines.push(rawLine);
+      continue;
+    }
     const line = rawLine.trim();
     const h3 = /^###\s+(.+?)\s*$/.exec(line);
     if (h3) {
@@ -553,6 +604,46 @@ function parseEntitiesSection(lines: string[]): OntologyMdEntity[] {
     }
 
     if (!current) {
+      // Support human-readable Markdown tables in entity/identity/role/plan sections
+      // (e.g. `| 维度 | 当前内容 | 边界与说明 |` or `| 记录 | 起始表示 | 限定 |`).
+      if (line.startsWith('|')) {
+        const cells = splitMarkdownTableCells(line);
+        if (cells.length >= 2 && !cells.every((c) => /^[-:\s]+$/.test(c))) {
+          const anchorId = extractAnchorId(cells[0]);
+          const firstCol = stripInlineEmphasis(stripSourceTags(stripAnchorComment(cells[0])));
+          if (
+            firstCol
+            && !/^(维度|记录|领域|层级|实体|名称|主题|盒子|entity|name|dimension|record|level|domain)$/i.test(firstCol)
+          ) {
+            const valRaw = cells[1] || '';
+            const noteRaw = cells[2] || '';
+            const combined = cells.join(' ');
+            const sources = extractSourceTags(combined);
+            const summary = [stripSourceTags(valRaw), stripSourceTags(noteRaw)].filter(Boolean).join(' · ');
+            const relations: OntologyMdRelation[] = [];
+            for (const rawLink of extractWikiLinks(combined)) {
+              const { target, targetKind } = classifyWikiTarget(rawLink);
+              relations.push({
+                predicate: targetKind === 'skill' ? '关联技能' : '关联',
+                target,
+                targetKind,
+                sources,
+              });
+            }
+            entities.push({
+              ...(anchorId ? { anchorId } : {}),
+              name: firstCol.replace(/^\[\[|\]\]$/g, '').trim(),
+              entityType: '',
+              summary,
+              relations,
+              facts: valRaw ? [{ key: firstCol, value: stripSourceTags(valRaw), sources }] : [],
+              sources,
+            });
+          }
+        }
+        continue;
+      }
+
       // Also support flat bullet facts without a `###` entity heading:
       // `- **Subject** · Predicate：Value`
       const flatFact = /^[-*]\s+\*\*(.+?)\*\*\s*·\s*(.+?)\s*[：:]\s*(.+)$/.exec(line);
@@ -616,6 +707,44 @@ function parseEntitiesSection(lines: string[]): OntologyMdEntity[] {
   return entities;
 }
 
+interface ParsedRuleTableRow {
+  anchorId?: string;
+  c0: string;
+  title: string;
+  condition: string;
+  body: string;
+  cells: string[];
+}
+
+function parseRuleTableRow(trimmed: string): ParsedRuleTableRow | null {
+  if (!trimmed.startsWith('|')) return null;
+  const cells = splitMarkdownTableCells(trimmed);
+  if (cells.length < 2 || cells.every((c) => /^[-:\s]+$/.test(c))) return null;
+  const anchorId = extractAnchorId(cells[0]);
+  const c0 = stripInlineEmphasis(stripSourceTags(stripAnchorComment(cells[0])));
+  const isHeader = /^(id|编号|类别|适用|场景|规则|种类|r-?box|category|scope|rule|title)/i.test(c0)
+    && /^(规则|内容|效果|适用|种类|范围|状态|rule|effect|content|scope|status)/i.test(stripInlineEmphasis(cells[1] || ''));
+  if (isHeader || !c0) return null;
+  let title = c0;
+  let condition = '';
+  let body = stripSourceTags(cells[1] || '');
+  // 4-column R-box table: | R01 | 种类 / 范围 | 规则效果 | 状态 |
+  if (cells.length >= 4 && /^R\d+$/i.test(c0)) {
+    const scopeCol = stripInlineEmphasis(stripSourceTags(cells[1] || ''));
+    title = scopeCol ? `${c0} · ${scopeCol}` : c0;
+    condition = scopeCol;
+    body = stripSourceTags(cells[2] || '');
+  } else if (/[·/｜|]/.test(c0)) {
+    const parts = c0.split(/\s*[·]\s*/);
+    if (parts.length >= 2) {
+      title = parts[0].trim();
+      condition = parts.slice(1).join(' · ').trim();
+    }
+  }
+  if (!body) return null;
+  return { ...(anchorId ? { anchorId } : {}), c0, title, condition, body, cells };
+}
+
 function parseRulesSection(
   lines: string[],
   origin: 'rules' | 'legacy_standing' | 'legacy_ondemand',
@@ -654,21 +783,51 @@ function parseRulesSection(
     exceptionLines = [];
   };
 
+  let openFence: CodeFenceChar | null = null;
   for (const rawLine of lines) {
-    const h3 = /^###\s+(.+?)\s*$/.exec(rawLine.trim());
+    const nextFence = updateFenceState(rawLine, openFence);
+    if (openFence !== null || nextFence !== null) {
+      openFence = nextFence;
+      if (currentTitle) bodyLines.push(rawLine);
+      continue;
+    }
+    const trimmed = rawLine.trim();
+    const h3 = /^###\s+(.+?)\s*$/.exec(trimmed);
     if (h3) {
       flush();
       currentAnchorId = extractAnchorId(h3[1]);
       currentTitle = stripAnchorComment(h3[1]);
       continue;
     }
+    // Support human-readable Markdown table rules in R-box / rule catalog sections
+    // (e.g. `| 类别与适用场景 | 规则内容与例外 | 状态 |` or `| ID | 种类 / 范围 | 规则效果 | 状态 |`).
+    if (!currentTitle && trimmed.startsWith('|')) {
+      const tableRule = parseRuleTableRow(trimmed);
+      if (tableRule) {
+        const combined = tableRule.cells.join(' ');
+        const unconditional = tableRule.condition
+          ? isUnconditionalRuleCondition(tableRule.condition)
+          : origin !== 'legacy_ondemand';
+        rules.push({
+          ...(tableRule.anchorId ? { anchorId: tableRule.anchorId } : {}),
+          title: tableRule.title,
+          body: tableRule.body,
+          condition: tableRule.condition,
+          exception: '',
+          unconditional,
+          links: extractWikiLinks(combined),
+          sources: extractSourceTags(combined),
+        });
+      }
+      continue;
+    }
     if (!currentTitle) continue;
-    const cond = /^>\s*(?:适用条件|适用范围|适用场景|适用|condition|when|applies\s+when)\s*[：:]\s*(.+)$/i.exec(rawLine.trim());
+    const cond = /^(?:>\s*|[-*]\s+(?:\*\*)?|\*\*)(?:适用条件|适用范围|适用场景|适用|condition|when|applies\s+when)(?:\*\*)?\s*[：:]\s*(?:\*\*)?\s*(.+)$/i.exec(trimmed);
     if (cond) {
       conditionLines.push(cond[1].trim());
       continue;
     }
-    const exc = /^>\s*(?:例外|exception)\s*[：:]\s*(.+)$/i.exec(rawLine.trim());
+    const exc = /^(?:>\s*|[-*]\s+(?:\*\*)?|\*\*)(?:例外|exception)(?:\*\*)?\s*[：:]\s*(?:\*\*)?\s*(.+)$/i.exec(trimmed);
     if (exc) {
       exceptionLines.push(exc[1].trim());
       continue;
@@ -855,13 +1014,16 @@ export function formatRuleMarkdown(rule: {
   const sourceSuffix = rule.sources?.length ? ` ${rule.sources.map((s) => `[${s}]`).join(' ')}` : '';
   const anchorSuffix = rule.anchorId?.trim() ? ` <!-- id: ${rule.anchorId.trim()} -->` : '';
   const lines = [`### ${stripAnchorComment(rule.title)}${anchorSuffix}`];
-  const cond = String(rule.condition || '').trim();
-  if (cond) lines.push(`> 适用：${cond}`);
   const body = String(rule.body || '').trim();
   if (body) lines.push(`${body}${sourceSuffix}`);
   else if (sourceSuffix) lines.push(sourceSuffix.trim());
+  const cond = String(rule.condition || '').trim();
   const exc = String(rule.exception || '').trim();
-  if (exc) lines.push(`> 例外：${exc}`);
+  if (cond || exc) {
+    if (body || sourceSuffix) lines.push('');
+    if (cond) lines.push(`- **适用**：${cond}`);
+    if (exc) lines.push(`- **例外**：${exc}`);
+  }
   return lines.join('\n');
 }
 
@@ -997,7 +1159,13 @@ function findH3BlockBounds(lines: string[], start: number, end: number, targetTi
   const rawNeedle = String(targetTitle || '').trim();
   const needle = normalizeH3LookupName(targetTitle);
   const needleExact = stripSourceTags(stripAnchorComment(targetTitle)).trim();
+  let openFence: CodeFenceChar | null = null;
   for (let i = start; i < end; i++) {
+    const nextFence = updateFenceState(lines[i], openFence);
+    if (openFence !== null || nextFence !== null) {
+      openFence = nextFence;
+      continue;
+    }
     const m = /^###\s+(.+?)\s*$/.exec(lines[i].trim());
     if (!m) continue;
     const anchorMatch = extractAnchorId(m[1]);
@@ -1005,7 +1173,13 @@ function findH3BlockBounds(lines: string[], start: number, end: number, targetTi
     const headingExact = stripSourceTags(stripAnchorComment(m[1])).trim();
     if ((anchorMatch && anchorMatch === rawNeedle) || headingClean === needle || headingExact === needleExact) {
       let to = end;
+      let innerFence: CodeFenceChar | null = null;
       for (let j = i + 1; j < end; j++) {
+        const nextInnerFence = updateFenceState(lines[j], innerFence);
+        if (innerFence !== null || nextInnerFence !== null) {
+          innerFence = nextInnerFence;
+          continue;
+        }
         if (/^###\s+/.test(lines[j].trim())) {
           to = j;
           break;
@@ -1015,6 +1189,36 @@ function findH3BlockBounds(lines: string[], start: number, end: number, targetTi
     }
   }
   return null;
+}
+
+function findRuleTableRowIndex(lines: string[], start: number, end: number, targetTitle: string): number {
+  const rawNeedle = String(targetTitle || '').trim();
+  const needleLower = normalizeH3LookupName(targetTitle).toLowerCase();
+  const needleExactLower = stripSourceTags(stripAnchorComment(targetTitle)).trim().toLowerCase();
+  let openFence: CodeFenceChar | null = null;
+  for (let i = start; i < end; i++) {
+    const nextFence = updateFenceState(lines[i], openFence);
+    if (openFence !== null || nextFence !== null) {
+      openFence = nextFence;
+      continue;
+    }
+    const trimmed = lines[i].trim();
+    if (/^###\s+/.test(trimmed)) break;
+    const row = parseRuleTableRow(trimmed);
+    if (!row) continue;
+    const titleNorm = normalizeH3LookupName(row.title).toLowerCase();
+    const c0Norm = normalizeH3LookupName(row.c0).toLowerCase();
+    if (
+      (row.anchorId && row.anchorId === rawNeedle)
+      || titleNorm === needleLower
+      || titleNorm === needleExactLower
+      || c0Norm === needleLower
+      || c0Norm === needleExactLower
+    ) {
+      return i;
+    }
+  }
+  return -1;
 }
 
 function ensureSectionAndInsertBlock(body: string, sectionKey: SectionKey, blockText: string): string {
@@ -1052,6 +1256,17 @@ export function removeRuleInMarkdown(markdown: string, ruleTitle: string, fallba
     return {
       markdown: `${serializeFrontmatter(meta)}\n\n${nextBody.replace(/^\n+/, '')}`,
       removedBlock: removedLines.join('\n').trim(),
+    };
+  }
+  for (const sec of sections) {
+    if (!isRuleSectionKey(sec.key)) continue;
+    const rowIndex = findRuleTableRowIndex(lines, sec.startLine + 1, sec.endLine, ruleTitle);
+    if (rowIndex < 0) continue;
+    const [removedLine] = lines.splice(rowIndex, 1);
+    const nextBody = `${lines.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd()}\n`;
+    return {
+      markdown: `${serializeFrontmatter(meta)}\n\n${nextBody.replace(/^\n+/, '')}`,
+      removedBlock: removedLine.trim(),
     };
   }
   return { markdown, removedBlock: null };
@@ -1123,7 +1338,7 @@ export function upsertEntityInMarkdown(
 
 export function upsertConceptInMarkdown(
   markdown: string,
-  input: { anchorId?: string; name: string; description: string; boundary?: string },
+  input: { anchorId?: string; name: string; description: string; boundary?: string; previousName?: string },
   fallbackId = 'personal',
 ): string {
   const escCell = (s: string) => String(s || '').replace(/\|/g, '｜').replace(/\r?\n/g, ' ').trim();
@@ -1137,17 +1352,24 @@ export function upsertConceptInMarkdown(
   const lines = body.replace(/\r\n/g, '\n').split('\n');
   const { sections } = sliceTopSections(body);
   const existing = sections.find((s) => s.key === 'concepts');
+  const lookupName = (input.previousName || input.name).trim();
 
   if (existing) {
     let lastTableRow = -1;
+    let openFence: CodeFenceChar | null = null;
     for (let i = existing.startLine + 1; i < existing.endLine; i++) {
+      const nextFence = updateFenceState(lines[i], openFence);
+      if (openFence !== null || nextFence !== null) {
+        openFence = nextFence;
+        continue;
+      }
       const trimmed = lines[i].trim();
       if (trimmed.startsWith('|')) {
         lastTableRow = i;
         const cells = trimmed.split('|').slice(1, -1).map((c) => c.trim());
         const cellAnchor = extractAnchorId(cells[0] || '');
         const cellName = stripAnchorComment(cells[0] || '');
-        if ((cellAnchor && cellAnchor === input.name.trim()) || (cellName && cellName === input.name.trim())) {
+        if ((cellAnchor && cellAnchor === lookupName) || (cellName && cellName === lookupName)) {
           lines[i] = formatConceptRow(input.anchorId || cellAnchor || generateOntologyAnchorId('concept'));
           const nextBody = `${lines.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd()}\n`;
           return `${serializeFrontmatter(meta)}\n\n${nextBody.replace(/^\n+/, '')}`;

@@ -1,7 +1,8 @@
-.im-page > section { padding-block: var(--space-4); }
-.im-page > section + section { border-top: 1px solid var(--bot-line); }
-.im-page h3 { margin: 0; font-size: var(--font-size-3); }
-.im-page small { color: var(--bot-muted); line-height: 1.6; }
+.im-page .im-content { padding: var(--space-4); background: var(--bot-surface); font-size: var(--font-size-3); }
+.im-page .plugin-detail-head strong { min-width: 0; overflow-wrap: anywhere; }
+.im-page .plugin-detail-head .ui-status-pill { flex: none; }
+.im-routing-hints { display: flex; flex-wrap: wrap; column-gap: var(--space-2); }
+.im-page small { font-size: var(--font-size-2); color: var(--bot-muted); line-height: 1.6; }
 .im-content, .im-fields, .im-fields label, .im-routes label {
   display: grid;
   min-width: 0;
@@ -21,11 +22,26 @@
 .im-routes {
   display: grid;
   gap: var(--space-3);
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   font-size: var(--font-size-2);
 }
+.im-page { container-type: inline-size; }
+@container (width < 32rem) { .im-routes { grid-template-columns: minmax(0, 1fr); } }
+@container (width >= 64rem) { .im-routes { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+.im-routes label, .im-fields > label { color: var(--bot-muted); font-size: var(--font-size-2); font-weight: 500; }
 .im-fields { padding: 0; margin: 0; border: none; }
-.im-fields .im-check { display: flex; align-items: center; }
+.im-fields .im-check { display: flex; align-items: center; gap: var(--space-2); }
 .im-fields :is(input, select), .im-routes select { min-width: 0; max-width: 100%; }
+.im-page .ui-native-select,
+.im-fields .ui-native-select {
+  width: 100%;
+  padding: 0 32px 0 var(--space-3);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none'%3E%3Cpath d='M3 4.5L6 7.5L9 4.5' stroke='%236c7772' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 10px center;
+  background-size: 12px 12px;
+  appearance: none;
+  -webkit-appearance: none;
+}
 .im-qr { align-self: center; max-width: 100%; image-rendering: pixelated; }
 .im-page [role="alert"], .im-fields + [role="alert"] { color: var(--bot-danger); }

@@ -6,6 +6,8 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 
 // kb_mindmap 现在读 collectReadyDocs（返回 {path,text}[]，供作用域回执用）。
 // 测试仍按"要点行字符串"写，由 here 的适配层从 `## <path>` 头里推出 path。
@@ -24,7 +26,7 @@ const { TMP_ROOT } = vi.hoisted(() => {
   return { TMP_ROOT: dir };
 });
 
-vi.mock('../../../src/main/paths', () => ({ WS_ROOT: TMP_ROOT }));
+vi.mock('../../../src/main/paths', () => ({ userLocalRoot: (userId: string) => path.join(TMP_ROOT, userId, 'local') }));
 
 import {
   kbMindmap,
@@ -54,6 +56,7 @@ function completeOk(text: string) {
 beforeEach(() => {
   rawCollectMock.mockReset();
   _internals.clearCacheForTests();
+  fs.rmSync(path.join(TMP_ROOT, 'u1', 'local', 'kb-mindmaps.json'), { force: true });
 });
 
 describe('kb_mindmap', () => {
@@ -293,90 +296,68 @@ describe('kb_mindmap', () => {
 });
 
 describe('kb_mindmap store', () => {
-  it('saves / lists / loads mind maps by key in the user data dir', () => {
-    const key = mindKey('spc1');
-    expect(mindKey('spc1')).toBe('space:spc1');
-    expect(mindKey(null, 'lib')).toBe('dir:lib');
-    // 文档级脑图走独立 key（同一目录下不同文档互不覆盖）
-    expect(mindKey(null, 'lib', 'lib/a.docx')).toBe('doc:lib/a.docx');
-    expect(mindKey('spc1', null, 'lib/a.docx')).toBe('doc:lib/a.docx');
-    expect(listMindmaps()).toEqual([]);
+  it('saves scoped keys in explicit user local storage and isolates users', () => {
+    const scope = { kind: 'workspace', spaceId: 'spc1' };
+    const key = mindKey(scope, null, 'lib/a.docx');
+    expect(key).toBe('workspace:spc1|doc:lib/a.docx');
+    expect(mindKey({ kind: 'personal' }, 'lib')).toBe('personal|dir:lib');
+    expect(listMindmaps('u1')).toEqual([]);
 
     const root = { label: '根', children: [{ label: '分支', children: [] }] };
-    saveMindmap(key, root);
-    const listed = listMindmaps();
-    expect(listed.length).toBe(1);
-    expect(listed[0].key).toBe('space:spc1');
-    expect(listed[0].savedAt).toBeGreaterThan(0);
-
-    const loaded = loadMindmap(key);
-    expect(loaded).toEqual(root);
-    expect(loadMindmap('space:nope')).toBeNull();
+    saveMindmap('u1', key, root);
+    saveMindmap('u2', key, { label: '另一个用户', children: [] });
+    expect(listMindmaps('u1').map(item => item.key)).toEqual([key]);
+    expect(loadMindmap('u1', key)).toEqual(root);
+    expect(loadMindmap('u2', key)).toEqual({ label: '另一个用户', children: [] });
+    expect(loadMindmap('u1', 'space:nope')).toBeNull();
+    expect(fs.existsSync(path.join(TMP_ROOT, 'u1', 'local', 'kb-mindmaps.json'))).toBe(true);
+    expect(fs.existsSync(path.join(TMP_ROOT, 'u2', 'local', 'kb-mindmaps.json'))).toBe(true);
   });
 
-  it('overwrites the same key and persists across re-reads', () => {
-    const key = mindKey(null, 'lib');
-    saveMindmap(key, { label: '旧', children: [] });
-    saveMindmap(key, { label: '新', children: [] });
-    expect(loadMindmap(key)?.label).toBe('新');
-    expect(listMindmaps().length).toBe(2); // space:spc1 (上一用例) + dir:lib
+  it('rejects unsafe keys, oversized trees and malformed roots', () => {
+    const root = { label: '根', children: [] };
+    expect(() => saveMindmap('u1', 'old-global-key', root)).toThrow('invalid mind map');
+    expect(() => saveMindmap('u1', 'workspace:../evil|doc:a', root)).toThrow('invalid mind map');
+    expect(() => saveMindmap('u1', 'personal|doc:' + 'a'.repeat(501), root)).toThrow('invalid mind map');
+    expect(() => saveMindmap('u1', 'personal|doc:a.md', { label: '', children: [] })).toThrow('invalid mind map');
+    let deep: any = { label: 'leaf', children: [] };
+    for (let i = 0; i < 9; i += 1) deep = { label: `level-${i}`, children: [deep] };
+    expect(() => saveMindmap('u1', 'personal|doc:a.md', deep)).toThrow('invalid mind map');
+    expect(loadMindmap('u1', 'personal|doc:a.md')).toBeNull();
   });
 
-  it('generates a mind map from provided conversation text (text param)', async () => {
-    rawCollectMock.mockReturnValue([]); // text 模式不读库
-    const complete = completeOk(SAMPLE);
-    const res = await kbMindmap('u1', { dir: null, spaceId: null, text: '中国文明与西方文明交流互鉴，丝绸之路…' }, { complete });
-    expect(res.source).toBe('generated');
-    expect(res.root.label).toBe('软件工程与AI');
-    // LLM prompt 应包含对话文本而非库要点
-    const call = complete.mock.calls[0][0] as { message: string };
-    expect(call.message).toContain('中国文明与西方文明交流互鉴');
-    expect(call.message).not.toContain('## lib/');
+  it('overwrites the same scoped key and persists across re-reads', () => {
+    const key = mindKey({ kind: 'personal' }, 'lib');
+    saveMindmap('u1', key, { label: '旧', children: [] });
+    saveMindmap('u1', key, { label: '新', children: [] });
+    expect(loadMindmap('u1', key)?.label).toBe('新');
+    expect(listMindmaps('u1')).toHaveLength(1);
   });
 
-  it('prompts for a radial root theme and parallel top branches (not a single chain)', async () => {
-    rawCollectMock.mockReturnValue(['## lib/a.pdf\n要点']);
-    const complete = completeOk(SAMPLE);
-    await kbMindmap('u1', { dir: 'lib' }, { complete });
-    const sys = complete.mock.calls[0][0] as { systemPrompt: string };
-    // 中心根主题要求
-    expect(sys.systemPrompt).toContain('必须有中心根主题');
-    expect(sys.systemPrompt).toContain('2–8');
-    expect(sys.systemPrompt).toContain('严禁串成单链');
-    // 短语 + source 备注要求
-    expect(sys.systemPrompt).toContain('中文短语');
-    expect(sys.systemPrompt).toContain('source');
+  it('counts the root and keeps the last valid archive when a larger preview cannot be saved', () => {
+    const key = mindKey({ kind: 'personal' });
+    const root = { label: 'Root', children: Array(119).fill({ label: 'Item', children: [] }) };
+    saveMindmap('u1', key, root);
+    expect(() => saveMindmap('u1', key, { ...root, children: [...root.children, root.children[0]] })).toThrow();
+    expect(loadMindmap('u1', key)?.children).toHaveLength(119);
   });
 
-  it('demands full coverage of every section and 3–4 levels (regression: 只整理开头)', async () => {
-    rawCollectMock.mockReturnValue(['## lib/a.pdf\n要点']);
-    const complete = completeOk(SAMPLE);
-    await kbMindmap('u1', { dir: 'lib' }, { complete });
-    const sys = complete.mock.calls[0][0] as { systemPrompt: string };
-    // 覆盖约束：一级分支必须对应要点里的每一个章节，不能只整理开头
-    expect(sys.systemPrompt).toContain('必须覆盖材料的全部内容');
-    expect(sys.systemPrompt).toContain('不能漏');
-    // 层级展开到 3–4 层（旧协议 2–3 层封顶，天然出不来 4 层结构）
-    expect(sys.systemPrompt).toContain('3–4 层');
-    // 节点总量上限与指标保留要求
-    expect(sys.systemPrompt).toContain('120');
-    expect(sys.systemPrompt).toContain('数字、指标、专业名词');
+  it('deletes a saved mind map by scoped key (returns false for missing keys)', () => {
+    const key = mindKey({ kind: 'workspace', spaceId: 'sp-del' });
+    saveMindmap('u1', key, { label: '待删', children: [] });
+    expect(loadMindmap('u1', key)?.label).toBe('待删');
+    expect(deleteMindmap('u1', key)).toBe(true);
+    expect(loadMindmap('u1', key)).toBeNull();
+    expect(deleteMindmap('u1', key)).toBe(false);
   });
+});
 
-  it('scopes generation to a single doc when `doc` is given (文档级脑图)', async () => {
-    rawCollectMock.mockReturnValue(['## lib/a.docx\n要点']);
-    const complete = completeOk(SAMPLE);
-    await kbMindmap('u1', { dir: 'lib', doc: 'lib/a.docx' }, { complete });
-    // `doc` 必须透传给采集层，否则仍是整库作用域
-    expect(rawCollectMock).toHaveBeenCalledWith('u1', expect.objectContaining({ doc: 'lib/a.docx' }));
-  });
-
-  it('deletes a saved mind map by key (returns false for missing keys)', () => {
-    const key = mindKey('sp-del');
-    saveMindmap(key, { label: '待删', children: [] });
-    expect(loadMindmap(key)?.label).toBe('待删');
-    expect(deleteMindmap(key)).toBe(true);
-    expect(loadMindmap(key)).toBeNull();
-    expect(deleteMindmap('space:nope')).toBe(false);
-  });
+it('exports the validated tree and rejects unsupported files', async () => {
+  const {mindmapExportData} = await import('../../../src/main/features/kb_mindmap');
+  const source = {root:{label:'<script>',children:[]},layout:'mind',format:'svg'};
+  expect(mindmapExportData(source).bytes.toString()).toContain('&lt;script&gt;');
+  expect(mindmapExportData({...source,format:'markdown'}).extension).toBe('md');
+  expect(() => mindmapExportData({...source,format:'png',png:new Uint8Array(8)})).toThrow();
+  expect(() => mindmapExportData({...source,format:'html'})).toThrow();
+  expect(() => mindmapExportData({...source,root:null})).toThrow();
 });

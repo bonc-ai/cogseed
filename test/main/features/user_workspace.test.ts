@@ -3,8 +3,14 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
+vi.mock('node:fs', async importOriginal => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return { ...actual, statSync: vi.fn(actual.statSync) };
+});
+
+const workspaceWarn = vi.hoisted(() => vi.fn());
 vi.mock('../../../src/main/logger', () => ({
-  createLogger: () => ({ debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() }),
+  createLogger: (name: string) => ({ debug: vi.fn(), info: vi.fn(), warn: name === 'user-workspace' ? workspaceWarn : vi.fn(), error: vi.fn() }),
 }));
 
 let tmpDir: string;
@@ -14,6 +20,7 @@ let prevHome: string | undefined;
 let prevGuard: string | undefined;
 
 beforeEach(() => {
+  workspaceWarn.mockClear();
   tmpContainer = fs.mkdtempSync(path.join(os.tmpdir(), 'cogseed-ws-'));
   tmpDir = path.join(tmpContainer, 'data');
   fs.mkdirSync(tmpDir, { recursive: true });
@@ -58,6 +65,69 @@ async function _pinZh() {
 }
 
 describe('user_workspace › getWorkspacePath', () => {
+  it('distinguishes missing selections from effective roots and deduplicates until a change or recovery', async () => {
+    const ws = await import('../../../src/main/features/user_workspace');
+    const paths = await import('../../../src/main/paths');
+    const missing = path.join(tmpDir, 'unmounted');
+    const configure = (uid: string, dir: string) => {
+      const file = paths.userWorkspaceConfigFile(uid);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, JSON.stringify({ default: { selectedPath: dir }, projects: { p: { selectedPath: missing } } }));
+    };
+    configure('u1', missing);
+    configure('u2', missing);
+    for (let i = 0; i < 4; i++) {
+      expect(ws.getWorkspacePath('u1', 'p')).toBe(paths.DEFAULT_USER_WORKSPACE);
+      expect(ws.getWorkspaceInfo('u1')).toMatchObject({
+        currentPath: missing, configuredPathMissing: true, effectivePath: paths.DEFAULT_USER_WORKSPACE,
+      });
+      ws.getWorkspacePathReadOnly('u2');
+    }
+    expect(workspaceWarn).toHaveBeenCalledTimes(3);
+    fs.mkdirSync(missing);
+    expect(ws.getWorkspacePathReadOnly('u1', 'p')).toBe(missing);
+    expect(ws.getWorkspaceInfo('u1', 'p')).toMatchObject({ configuredPathMissing: false, effectivePath: missing });
+    expect(ws.getWorkspacePath('u1')).toBe(missing);
+    fs.rmdirSync(missing);
+    ws.getWorkspacePath('u1', 'p');
+    expect(workspaceWarn).toHaveBeenCalledTimes(5);
+    configure('u1', missing + '-new');
+    ws.getWorkspacePathReadOnly('u1');
+    expect(workspaceWarn).toHaveBeenCalledTimes(6);
+    configure('u1', tmpDir);
+    expect(ws.getWorkspaceInfo('u1', 'p')).toMatchObject({ currentPath: missing, configuredPathMissing: true, effectivePath: tmpDir });
+    expect(fs.existsSync(missing)).toBe(false);
+  });
+
+  it('never probes either configured path for the macOS workspace chip', async () => {
+    const ws = await import('../../../src/main/features/user_workspace');
+    const paths = await import('../../../src/main/paths');
+    const file = paths.userWorkspaceConfigFile('chip');
+    const project = path.join(tmpDir, 'alias');
+    const fallback = path.join(tmpDir, 'dOcUmEnTs');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify({ default: { selectedPath: fallback }, projects: { p: { selectedPath: project } } }));
+    const original = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    const stat = vi.mocked(fs.statSync).mockClear();
+    try {
+      Object.defineProperty(process, 'platform', { value: 'darwin' });
+      expect(ws.getWorkspaceInfo('chip', 'p').effectivePath).toBe(project);
+      expect(ws.getWorkspaceInfo('chip').effectivePath).toBe(fallback);
+      expect(stat.mock.calls.filter(([p]) => p === project || p === fallback)).toHaveLength(0);
+      ws.getWorkspacePathReadOnly('chip', 'p');
+      expect(stat).toHaveBeenCalledWith(project);
+      expect(stat).toHaveBeenCalledWith(fallback);
+      stat.mockClear();
+      expect(ws.getWorkspaceInfo('chip', 'p')).toMatchObject({
+        configuredPathMissing: true, effectivePath: paths.DEFAULT_USER_WORKSPACE,
+      });
+      expect(stat.mock.calls.filter(([p]) => p === project || p === fallback)).toHaveLength(0);
+    } finally {
+      Object.defineProperty(process, 'platform', original);
+      stat.mockClear();
+    }
+  });
+
   it('returns default when no selection has been made', async () => {
     const ws = await import('../../../src/main/features/user_workspace');
     const p = await import('../../../src/main/paths');
@@ -368,7 +438,10 @@ describe('user_workspace › scoped (projects)', () => {
       recentPaths: [path.join(home, 'Downloads')],
     }));
 
-    expect(ws.getWorkspacePath('userLegacyProtected')).toBe(p.DEFAULT_USER_WORKSPACE);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      expect(ws.getWorkspacePath('userLegacyProtected')).toBe(p.DEFAULT_USER_WORKSPACE);
+    }
+    expect(workspaceWarn).toHaveBeenCalledTimes(1);
     const info = ws.getWorkspaceInfo('userLegacyProtected');
     expect(info.currentPath).toBe(p.DEFAULT_USER_WORKSPACE);
     expect(info.defaultPath).toBe(p.DEFAULT_USER_WORKSPACE);

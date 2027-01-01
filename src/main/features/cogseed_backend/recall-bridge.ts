@@ -1,10 +1,9 @@
+import { isDeepStrictEqual } from 'node:util';
 import * as cogseedExecutionRecords from './cogseed-execution-store';
-import { readCogSeedTaskEvents } from './event-store';
-import { assertCogSeedTaskId, assertCogSeedUserId } from './paths';
+import { countCogSeedTaskEvents } from './event-store';
+import { assertCogSeedRequestId, assertCogSeedTaskId, assertCogSeedUserId, cogseedExecutionRecordFile, cogseedTaskFile } from './paths';
+import { fileEditLock } from '../../util/locks';
 import { readCogSeedTask } from './task-store';
-import type { CogSeedTaskRecord } from './types';
-import { listContextProjections } from '../recall/context-projection';
-import { handleRecallTaskTerminal } from '../recall/terminal-proof';
 
 export interface CogSeedRecallRunFact {
   executionId: string;
@@ -18,61 +17,18 @@ function cogseedExecutionId(taskId: string): string {
   return `cogseed-exec-${taskId.slice('cogseed-task-'.length)}`;
 }
 
-function terminalStatus(status: CogSeedTaskRecord['status']): CogSeedRecallRunFact['status'] | null {
+function terminalStatus(status: unknown): CogSeedRecallRunFact['status'] | null {
   if (status === 'completed' || status === 'failed' || status === 'cancelled') return status;
   return null;
 }
 
-async function readExistingFact(userId: string, task: CogSeedTaskRecord, executionId: string): Promise<CogSeedRecallRunFact | null> {
+async function readExecution(userId: string, executionId: string) {
   try {
-    const existing = await cogseedExecutionRecords.read(userId, executionId);
-    if (!terminalStatus(existing.status)) return null;
-    return {
-      executionId: existing.executionId,
-      taskId: task.taskId,
-      sessionId: task.sessionId,
-      runtimeSessionId: task.runtimeSessionId,
-      status: existing.status as CogSeedRecallRunFact['status'],
-    };
+    return await cogseedExecutionRecords.read(userId, executionId);
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    if (/not found/i.test(message)) return null;
+    if (error instanceof Error && error.message === 'CogSeed execution record not found') return null;
     throw error;
   }
-}
-
-async function recordConfirmedProjectionTransferProof(
-  userId: string,
-  task: CogSeedTaskRecord,
-  executionId: string,
-  status: CogSeedRecallRunFact['status'],
-): Promise<void> {
-  const taskRunIds = new Set([
-    task.taskId,
-    executionId,
-    task.runtimeSessionId,
-    task.runtimeRunId,
-  ].filter((value): value is string => Boolean(value)));
-  const projection = (await listContextProjections(userId, { status: 'confirmed', includeExpired: false, limit: 100 }))
-    .find((item) => taskRunIds.has(item.taskRunId));
-  if (!projection) return;
-  // reuse turn id 与注入侧对齐：`runtime-asset-context` 在真的注入了资产时按
-  // `turn-<taskId>` 落回执，这里把同一个 taskId 交给终态。没有注入过就没有回执，
-  // `collectLoadedAssetsFromReceipts` 读不到即跳过——不会凭空造出加载事实。
-  // 此前这条路径完全不传该字段，于是它产生的迁移证明必然 receiptId=null、
-  // assetVersions=[]，资产永远升不到 transfer_validated。
-  await handleRecallTaskTerminal({
-    run_id: task.taskId,
-    user_id: userId,
-    conversation_id: task.sessionId,
-    status,
-    projection_id: projection.id,
-    logical_run_id: projection.taskRunId,
-    execution_id: executionId,
-    reuse_turn_ids: [task.taskId],
-    started_at_ms: Date.parse(task.createdAt) || Date.now(),
-    finished_at_ms: Date.parse(task.terminalAt || task.updatedAt) || Date.now(),
-  });
 }
 
 export async function recordCogSeedTaskRunForRecall(userId: string, taskId: string): Promise<CogSeedRecallRunFact> {
@@ -80,49 +36,72 @@ export async function recordCogSeedTaskRunForRecall(userId: string, taskId: stri
   assertCogSeedTaskId(taskId);
   const task = await readCogSeedTask(userId, taskId);
   if (!task) throw new Error('CogSeed task not found');
-  const status = terminalStatus(task.status);
-  if (!status) throw new Error('CogSeed task is not terminal for Recall recording');
+  const taskStatus = terminalStatus(task.status);
+  if (!taskStatus) throw new Error('CogSeed task is not terminal for Recall recording');
   const executionId = task.executionId || cogseedExecutionId(task.taskId);
 
-  const existing = await readExistingFact(userId, task, executionId);
-  if (existing) {
-    await recordConfirmedProjectionTransferProof(userId, task, executionId, existing.status);
-    return existing;
-  }
+  // Close-session can be called by several adapters during shutdown. The
+  // execution record is the idempotency boundary, so serialize the read,
+  // fact snapshot and four history writes as one local operation.
+  return fileEditLock(cogseedExecutionRecordFile(userId, executionId) + '.recall-lock').runExclusive(async () => {
+    const existing = await readExecution(userId, executionId);
+    const { sessionId, runtimeSessionId } = task;
+    const identity = { executionId, taskId, sessionId, runtimeSessionId };
+    if (existing) {
+      if (existing.taskId !== taskId || existing.sessionId !== sessionId || existing.runtimeSessionId !== runtimeSessionId) {
+        throw new Error('Recall execution identity conflict');
+      }
+      const recorded = terminalStatus(existing.status);
+      if (recorded) return { ...identity, status: recorded };
+    }
 
-  const cogseedEvents = await readCogSeedTaskEvents(userId, task.taskId, 0, 500);
-  const facts = {
-    eventCount: cogseedEvents.length,
-    toolStartedCount: cogseedEvents.filter((event) => event.type === 'tool.started').length,
-    toolFinishedCount: cogseedEvents.filter((event) => event.type === 'tool.finished').length,
-    modelDeltaCount: cogseedEvents.filter((event) => event.type === 'model.delta').length,
-  };
+    // Freeze the attempt and metrics together. A retry on this task can
+    // change both before we finish writing the execution history.
+    const record = existing ?? await fileEditLock(cogseedTaskFile(userId, taskId)).runExclusive(async () => {
+      const current = await readCogSeedTask(userId, taskId);
+      if (!current || current.sessionId !== sessionId || current.runtimeSessionId !== runtimeSessionId
+        || current.executionId !== task.executionId) throw new Error('Recall execution identity conflict');
+      const status = terminalStatus(current.status);
+      if (!status) throw new Error('CogSeed task is not terminal for Recall recording');
+      return cogseedExecutionRecords.create(userId, {
+        ...identity,
+        ownerId: userId,
+        kind: 'cogseed-agent',
+        status: 'queued',
+        boundary: 'real',
+        permissionMode: 'cogseed-runtime',
+        recallSnapshot: { status, requestId: current.requestId },
+        ...await countCogSeedTaskEvents(userId, taskId),
+      });
+    });
+    const { eventCount, toolStartedCount, toolFinishedCount, modelDeltaCount } = record;
+    const snapshot = { eventCount, toolStartedCount, toolFinishedCount, modelDeltaCount };
+    const facts = Object.values(snapshot).every(value => value !== undefined)
+      ? snapshot : await countCogSeedTaskEvents(userId, taskId);
 
-  await cogseedExecutionRecords.create(userId, {
-    executionId,
-    taskId: task.taskId,
-    sessionId: task.sessionId,
-    runtimeSessionId: task.runtimeSessionId,
-    ownerId: userId,
-    kind: 'cogseed-agent',
-    status: 'queued',
-    boundary: 'real',
-    permissionMode: 'cogseed-runtime',
-    ...facts,
+    // A crash may leave any prefix, including all four events before the
+    // final record update. Validate that prefix before writing its suffix.
+    const history = await cogseedExecutionRecords.readEvents(userId, executionId);
+    // A pre-snapshot record may already contain the original attempt in
+    // cogseed.task. All other fields still have to match the exact prefix.
+    const legacy = !record.recallSnapshot && history[2]?.type === 'cogseed.task' ? history[2].payload : null;
+    const status = record.recallSnapshot?.status ?? (legacy ? terminalStatus(legacy.status) : taskStatus);
+    const requestId = record.recallSnapshot?.requestId ?? (legacy ? legacy.requestId : task.requestId);
+    if (!status || typeof requestId !== 'string') throw new Error('Recall execution history conflict');
+    assertCogSeedRequestId(requestId);
+    const expected = [
+      { type: 'queued', payload: { sessionId } },
+      { type: 'started', payload: { sessionId } },
+      { type: 'cogseed.task', payload: { taskId, sessionId, runtimeSessionId, requestId, status, ...facts } },
+      { type: 'terminal', payload: { status } },
+    ];
+    if (history.some((row, i) => row.type !== expected[i]?.type || !isDeepStrictEqual(row.payload, expected[i].payload))) {
+      throw new Error('Recall execution history conflict');
+    }
+    for (const { type, payload } of expected.slice(history.length)) {
+      await cogseedExecutionRecords.appendEvent(userId, executionId, type, payload);
+    }
+    await cogseedExecutionRecords.complete(userId, executionId, status, facts);
+    return { ...identity, status };
   });
-  await cogseedExecutionRecords.appendEvent(userId, executionId, 'queued', { sessionId: task.sessionId });
-  await cogseedExecutionRecords.appendEvent(userId, executionId, 'started', { sessionId: task.sessionId });
-  await cogseedExecutionRecords.appendEvent(userId, executionId, 'cogseed.task', {
-    taskId: task.taskId,
-    sessionId: task.sessionId,
-    runtimeSessionId: task.runtimeSessionId,
-    requestId: task.requestId,
-    status: task.status,
-    ...facts,
-  });
-  await cogseedExecutionRecords.appendEvent(userId, executionId, 'terminal', { status });
-  await cogseedExecutionRecords.complete(userId, executionId, status, facts);
-  await recordConfirmedProjectionTransferProof(userId, task, executionId, status);
-
-  return { executionId, taskId: task.taskId, sessionId: task.sessionId, runtimeSessionId: task.runtimeSessionId, status };
 }

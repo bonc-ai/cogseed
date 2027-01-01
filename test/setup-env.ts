@@ -99,9 +99,13 @@ if (process.platform === 'win32') {
       const resolved = path.resolve(ordinaryTarget);
       const tempRoot = path.resolve(os.tmpdir());
       const isTempTree = resolved === tempRoot || resolved.startsWith(`${tempRoot}${path.sep}`);
-      if (isTempTree && options?.recursive && options.maxRetries === undefined) {
+      if (isTempTree && options?.recursive) {
         try {
-          return originalRmSync(target, { ...options, maxRetries: 10, retryDelay: 50 });
+          return originalRmSync(target, {
+            ...options,
+            maxRetries: Math.max(options.maxRetries ?? 0, 10),
+            retryDelay: Math.max(options.retryDelay ?? 0, 50),
+          });
         } catch (err) {
           // The tree is inside the OS temp root, so it is a disposable
           // per-test fixture. Windows can keep sqlite/WAL, log, or cache

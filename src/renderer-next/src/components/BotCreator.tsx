@@ -1,7 +1,10 @@
+import { useCreationRequest } from './useCreationRequest';
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { AvatarPicker, loadAvatarCatalog, portraitAvailable, PortraitImage, useAvatarCatalog, type Portrait } from './Avatar';
 import './BotCreator.css';
+import { chatCreationDraft, type ChatCreationDraft } from '../../../shared/chat-creation-draft';
 import { createPersonalAssistant, draftPersonalAssistant } from '../api/agents';
+import { pickWorkspaceDirectory } from '../api/spaces';
 import { addBotToShelf, type Bot } from '../api/directory';
 import type { useI18n } from '../i18n';
 import { Button, Field, SharedButton } from './SharedFormControls';
@@ -9,10 +12,11 @@ import { FormModal } from './Modal';
 
 type T = ReturnType<typeof useI18n>['t'];
 type Profile = { name: string; description: string; instructions: string };
+type DraftProfile = Pick<ChatCreationDraft, 'name' | 'description' | 'instructions'>;
 type Props = {
   t: T; account: number; generation: { current: number }; onDismiss: () => void;
 } & (
-  | { kind: 'personal'; onCreated: (bot: Bot, open: boolean) => void }
+  | { kind: 'personal'; draft?: DraftProfile; onCreated: (bot: Bot, open: boolean) => void }
   | { kind: 'education'; title: string; description: string; initialName: string; save: (profile: Profile) => Promise<void> }
 );
 
@@ -29,22 +33,33 @@ function creationErrorKey(error: unknown) {
   return (code && fieldErrors[code]) || 'personal_bot.create_failed';
 }
 
+function draftInstanceKey(props: Props) {
+  if (props.kind !== 'personal') return 'education';
+  return JSON.stringify([props.account, props.draft?.name, props.draft?.description, props.draft?.instructions]);
+}
+
 export function BotCreationForm(props: Props) {
+  return <BotCreationFormBody key={draftInstanceKey(props)} {...props} />;
+}
+
+function BotCreationFormBody(props: Props) {
   const { t, account, generation, onDismiss } = props;
   const personal = props.kind === 'personal';
   const prefix = personal ? 'new-bot' : 'eduseed-bot';
-  const title = personal ? t('rendererNext.createBot', '新建 BOT') : props.title;
-  const [profile, setProfile] = useState<Profile>({
-    name: personal ? '' : props.initialName, description: '', instructions: '',
-  });
+  const title = personal ? t('rendererNext.createBot', '新建助手') : props.title;
+  const [profile, setProfile] = useState<Profile>(personal && props.draft
+    ? { name: props.draft.name, description: props.draft.description, instructions: props.draft.instructions }
+    : { name: personal ? '' : props.initialName, description: '', instructions: '' });
   const [portrait, setPortrait] = useState<Portrait>({ icon: 'squirrel-classic', color: 'mint' });
   const [picker, setPicker] = useState<'initial' | 'loading' | 'open' | 'closed'>('initial');
   const [feedback, setFeedback] = useState('');
   const [busy, setBusy] = useState<'draft' | 'save'>();
   const [original, setOriginal] = useState<Omit<Profile, 'name'>>();
   const [suggestion, setSuggestion] = useState<string>();
-  const [savedId, setSavedId] = useState<string>();
-  const locked = Boolean(savedId);
+  const [saved, setSaved] = useState<{ agentId: string; requestId: string }>();
+  const creationRequest = useCreationRequest();
+  const [directory, setDirectory] = useState('');
+  const locked = Boolean(saved);
   const ready = useAvatarCatalog();
   const avatar = useRef<HTMLButtonElement>(null);
   const work = useRef<HTMLDetailsElement>(null);
@@ -153,29 +168,32 @@ export function BotCreationForm(props: Props) {
     pending.current = true;
     setBusy('save');
     setFeedback('');
-    let id = savedId;
+    let receipt = saved;
     try {
       if (props.kind === 'education') {
         await props.save({ name, description, instructions });
         if (current()) onDismiss();
         return;
       }
-      if (!id) {
-        const agent = await createPersonalAssistant({
-          ...portrait, name, description: description.trim() || name, instructions: instructions.trim(),
-        });
+      if (!receipt) {
+        const input = { ...portrait, ...(directory.trim() ? { directory: directory.trim() } : {}), name, description: description.trim() || name, instructions: instructions.trim() };
+        const requestId = creationRequest(input);
+        const agent = await createPersonalAssistant({ ...input, requestId });
         if (!current()) return;
-        id = agent.agent_id;
+        receipt = { agentId: agent.agent_id, requestId };
+        // The assistant exists now. Pin its id before the second association
+        // so a failed shelf write can only retry this object, never create
+        // another one under the same name.
+        setSaved(receipt);
       }
-      const bot = await addBotToShelf(id);
+      const bot = await addBotToShelf(receipt.agentId, receipt.requestId);
       if (!current()) return;
       onDismiss();
       props.onCreated(bot, true);
     } catch (error) {
       if (!current()) return;
-      if (id) {
+      if (receipt) {
         // Persisted already. A retry may only attach this id to the shelf.
-        setSavedId(id);
         setSuggestion(undefined);
         setFeedback('personal_bot.create_open_failed');
       } else setFeedback(creationErrorKey(error));
@@ -193,7 +211,14 @@ export function BotCreationForm(props: Props) {
       <div className="ui-field__label-row"><label htmlFor={id}>{label}</label></div>
       <Field id={id} kind={text ? 'textarea' : undefined} placeholder={placeholder} required={key === 'name'}
         disabled={Boolean(busy)} readOnly={locked} value={preview ? suggestion ?? '' : profile[key]}
-        onChange={next => preview ? setSuggestion(next) : setProfile(old => ({ ...old, [key]: next }))}
+        onChange={next => {
+          if (preview) return setSuggestion(next);
+          // A pending suggestion and its undo snapshot belong to the exact
+          // profile sent to the model. Never discard subsequent manual edits.
+          setSuggestion(undefined);
+          setOriginal(undefined);
+          setProfile(old => ({ ...old, [key]: next }));
+        }}
         attrs={{ name: preview ? undefined : key, autocomplete: key === 'name' ? 'off' : undefined,
           rows: preview ? 3 : text ? 4 : undefined, maxlength: preview ? 1000 : text ? 8000 : key === 'description' ? 200 : undefined,
           'aria-describedby': hint ? id + '-hint' : undefined }} />
@@ -228,11 +253,23 @@ export function BotCreationForm(props: Props) {
         {name}
       </div></div>
       <div className="ui-form__item"><div className="ui-accordion bot-creator-work">
-        <details ref={work} className="ui-accordion__item">
+        <details open={props.draft ? true : undefined} ref={work} className="ui-accordion__item">
           <summary><span className="ui-accordion__chevron" aria-hidden="true" />
             <span className="ui-accordion__title">{t('botGuide.expand')}</span></summary>
           <div className="ui-accordion__body">
             {intro}{instructions}
+            <div className="ui-field">
+              <label htmlFor="new-bot-directory">{t('home.workingDirectory', '工作目录（可选）')}</label>
+              <div className="bot-directory-picker">
+                <Field id="new-bot-directory" value={directory} disabled={locked || Boolean(busy)}
+                  placeholder={t('home.directoryDefault', '留空使用默认工作目录')} onChange={setDirectory} />
+                <Button label={t('input.dir.pick', '选择目录')} disabled={locked || Boolean(busy)} onClick={() => {
+                  void pickWorkspaceDirectory(t('input.dir.pick', '选择目录')).then(path => {
+                    if (path && current()) setDirectory(path);
+                  }).catch(() => { if (current()) setFeedback('rendererNext.workspaceSetup.directoryFailed'); });
+                }} />
+              </div>
+            </div>
             <div data-bot-preview hidden={suggestion === undefined}>
               {input('suggestion', 'suggestion', t('botGuide.preview'))}
               <Button label={t('botGuide.apply')} attrs={{ 'data-bot-apply': '' }}
@@ -253,16 +290,29 @@ export function BotCreationForm(props: Props) {
   </FormModal>;
 }
 
-export function BotCreator({ t, compact, accountGeneration, onCreated }: {
-  compact: boolean;
+export function BotCreator({ t, accountGeneration, onCreated, textTrigger, onOpen }: {
   t: T; accountGeneration: { current: number }; onCreated: (bot: Bot, open: boolean) => void;
+  textTrigger?: boolean; onOpen?: () => void;
 }) {
   const [account, setAccount] = useState<number>();
-  const label = t('rendererNext.createBot', '新建 BOT');
+  const label = t('rendererNext.createBot', '新建助手');
   return <>
-    <SharedButton label={compact ? label : t('rendererNext.sidebar.new')} iconOnly={compact} icon="plus" role="ghost"
-      attrs={{ 'data-bot-create-open': '', 'aria-label': label }} onClick={() => setAccount(accountGeneration.current)} />
+    <SharedButton label={label} iconOnly={!textTrigger} icon={textTrigger ? undefined : 'plus'} role="ghost"
+      attrs={{ 'data-bot-create-open': '', 'aria-label': label }} onClick={() => {
+        onOpen?.();
+        setAccount(accountGeneration.current);
+      }} />
     {account !== undefined && account === accountGeneration.current && <BotCreationForm kind="personal" t={t}
       account={account} generation={accountGeneration} onDismiss={() => setAccount(undefined)} onCreated={onCreated} />}
   </>;
+}
+
+export function ReviewCreation({ draft, t, onReview }: {
+  draft: unknown; t: T; onReview: (draft: ChatCreationDraft) => void;
+}) {
+  if (!draft) return null;
+  const result = chatCreationDraft.safeParse(draft);
+  if (!result.success) return null;
+  return <SharedButton size="sm" label={t(result.data.kind === 'assistant' ? 'groups.reviewAssistant' : 'groups.reviewSpace') + ' · ' + result.data.name}
+    attrs={{ 'data-review-creation': result.data.kind }} onClick={() => onReview(result.data)} />;
 }

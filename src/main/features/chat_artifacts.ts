@@ -550,7 +550,7 @@ export async function purgeByCid(userId: string, cid: string): Promise<number> {
     } catch (err) { log.warn(`purgeByCid(${cid}): ${(err as Error).message}`); }
   }
   if (deletedArtifactIds.size) {
-    const { recordRemovedArtifacts } = await import('./recall/source-removal');
+    const { recordRemovedArtifacts } = await import('./cognition/source-removal');
     await recordRemovedArtifacts(userId, safeConvId, [...deletedArtifactIds]);
   }
   for (const item of deleted) notifyArtifactDeleted(userId, safeConvId, item.artifactId, item.rel);

@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import type { RunActorRecord, RunRecord } from '../../../../src/main/features/group_chat/run_store';
 
 /**
  * R-11 decision (2026-10-13): the commander waits for the actors it dispatched
@@ -29,24 +30,38 @@ async function runStore() {
   return import('../../../../src/main/features/group_chat/run_store');
 }
 
-const run = (actors: unknown[], extra: Record<string, unknown> = {}) => ({
-  version: 1,
-  run_id: 'run-x',
-  cid: 'cid-x',
-  created_at: '2026-10-13T00:00:00.000Z',
-  updated_at: '2026-10-13T00:00:00.000Z',
-  actors,
-  status: 'running',
-  actor_report_requested: true,
-  ...extra,
-}) as never;
+type Actor = Omit<RunActorRecord, 'attempts' | 'dispatched'>;
+function run(actors: Actor[], extra: Partial<RunRecord> = {}): RunRecord {
+  const ids = actors.map(actor => actor.agent_id);
+  const submission = {
+    submitted_text: 'user request', member_agent_ids: ids, mention_agent_ids: ids,
+    mention_order: ids, external_agent_ids: [], requires_sequential: false,
+  };
+  return {
+    ...submission,
+    version: 1,
+    run_id: 'run-x',
+    cid: 'cid-x',
+    created_at: '2026-10-13T00:00:00.000Z',
+    updated_at: '2026-10-13T00:00:00.000Z',
+    input_snapshot: { ...submission, attachment_ids: [], attachments: [], references: [] },
+    actors: actors.map(actor => ({ ...actor, attempts: 1, dispatched: [`turn-${actor.agent_id}`] })),
+    corrections: 0,
+    status: 'running',
+    actor_report_requested: true,
+    ...extra,
+  };
+}
 
 describe('actor report convergence (R-11)', () => {
   it('never reports direct or legacy runs without an explicit parent report request', async () => {
     const { shouldEnqueueActorReport } = await runStore();
-    const actors = [{ agent_id: 'worker', terminal: 'done', produced: { messages: 1, artifacts: [] } }];
+    const actors: Actor[] = [{ agent_id: 'worker', terminal: 'done', produced: { messages: 1, artifacts: [] } }];
     expect(shouldEnqueueActorReport(run(actors, { actor_report_requested: undefined }))).toBe(false);
     expect(shouldEnqueueActorReport(run(actors, { actor_report_requested: false }))).toBe(false);
+    const direct = run(actors);
+    direct.input_snapshot.direct_delivery = true;
+    expect(shouldEnqueueActorReport(direct)).toBe(false);
   });
 
   it('persists a report request separately from the immutable user submission', async () => {

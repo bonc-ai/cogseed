@@ -52,23 +52,39 @@ async function seedSourceKstar(record = episode('kse-kstar-a')) {
   vi.resetModules();
   const users = await import('../../../../src/main/features/users');
   users.activateUser(UID);
-  const episodes = await import('../../../../src/main/features/kstar/episode-store');
-  const reviews = await import('../../../../src/main/features/kstar/review-service');
-  const storedEpisode = await episodes.writeKstarEpisode(UID, record);
+  const paths = await import('../../../../src/main/features/kstar/paths');
+  const validators = await import('../../../../src/main/features/cogseed_backend/legacy-kstar-archive-validators');
+  const episodeFile = paths.kstarEpisodePath(UID, record.id);
+  const reviewId = `ksr-${record.id}`;
+  const reviewFile = paths.kstarReviewPath(UID, reviewId);
   const review = {
-    ...reviews.createInitialKstarReview(storedEpisode),
+    schemaVersion: 1 as const,
+    ownerId: UID,
+    id: reviewId,
+    episodeId: record.id,
+    taskRunId: record.taskRunId,
     expectedResult: 'The fixture should migrate.',
     actualResult: 'The fixture migrated.',
+    deltaR: 'unknown' as const,
+    deltaA: 'unknown' as const,
+    outcome: 'unclear' as const,
+    attribution: 'unclear' as const,
+    reason: 'Initial fixture review',
+    confidence: 0,
+    evidenceRefs: record.evidenceRefs,
+    createdAt: record.createdAt,
+    updatedAt: record.updatedAt,
   };
-  // Initial reviews may intentionally omit optional reviewState/reviewStatus.
-  await reviews.saveKstarReviewRecord(UID, review);
-  const paths = await import('../../../../src/main/features/kstar/paths');
+  validators.validateKstarEpisodeRecord(UID, record.id, record);
+  validators.validateKstarReviewRecord(UID, record.id, review);
+  fs.mkdirSync(path.dirname(episodeFile), { recursive: true });
+  fs.mkdirSync(path.dirname(reviewFile), { recursive: true });
+  fs.writeFileSync(episodeFile, JSON.stringify(record, null, 2) + '\n', 'utf8');
+  fs.writeFileSync(reviewFile, JSON.stringify(review, null, 2) + '\n', 'utf8');
   return {
-    episodeFile: paths.kstarEpisodePath(UID, record.id),
-    reviewFile: paths.kstarReviewPath(UID, review.id),
-    reviewId: review.id,
-    episodes,
-    reviews,
+    episodeFile,
+    reviewFile,
+    reviewId,
   };
 }
 
@@ -93,19 +109,14 @@ it('migrates the real episode first and its optional-state review second, preser
   expect(fs.readFileSync(targetEpisode)).toEqual(sourceEpisodeBytes);
   expect(fs.readFileSync(targetReview)).toEqual(sourceReviewBytes);
 
-  process.env.COGSEED_WORKSPACE_ROOT = targetRoot;
-  vi.resetModules();
-  const targetUsers = await import('../../../../src/main/features/users');
-  targetUsers.activateUser(UID);
-  const targetEpisodes = await import('../../../../src/main/features/kstar/episode-store');
-  const targetReviews = await import('../../../../src/main/features/kstar/review-service');
-  const readEpisode = await targetEpisodes.readKstarEpisode(UID, 'kse-kstar-a');
-  const readReview = await targetReviews.readKstarReview(UID, 'kse-kstar-a');
-  expect(readEpisode?.id).toBe('kse-kstar-a');
-  expect(readReview?.id).toBe(seeded.reviewId);
-  expect(readReview?.episodeId).toBe('kse-kstar-a');
+  const validators = await import('../../../../src/main/features/cogseed_backend/legacy-kstar-archive-validators');
+  const readEpisode = validators.validateKstarEpisodeRecord(UID, 'kse-kstar-a', JSON.parse(fs.readFileSync(targetEpisode, 'utf8')));
+  const readReview = validators.validateKstarReviewRecord(UID, 'kse-kstar-a', JSON.parse(fs.readFileSync(targetReview, 'utf8')));
+  expect(readEpisode.id).toBe('kse-kstar-a');
+  expect(readReview.id).toBe(seeded.reviewId);
+  expect(readReview.episodeId).toBe('kse-kstar-a');
   // The historical optional state remains absent. Migration must not invent it.
-  expect(readReview?.reviewState).toBeUndefined();
+  expect(readReview.reviewState).toBeUndefined();
 });
 
 it('rejects a source account owner mismatch without writing a target record', async () => {
@@ -282,8 +293,9 @@ it('reopens an isolated cross-domain import and preserves a new message during a
   const targetTasks = await import('../../../../src/main/features/cogseed_backend/task-store');
   expect(await targetTasks.readCogSeedTask(UID, task.taskId)).toMatchObject({ ownerId: UID, conversationId: cid, sessionId: task.sessionId });
   expect(await targetTasks.readCogSeedSession(UID, task.sessionId)).toMatchObject({ ownerId: UID, conversationId: cid, agentId });
-  const targetReviews = await import('../../../../src/main/features/kstar/review-service');
-  expect(await targetReviews.readKstarReview(UID, episodeId)).toMatchObject({ id: seeded.reviewId, episodeId });
+  const targetValidators = await import('../../../../src/main/features/cogseed_backend/legacy-kstar-archive-validators');
+  const targetReviewRaw = JSON.parse(fs.readFileSync(path.join(targetRoot, UID, `cloud/kstar/reviews/${seeded.reviewId}.json`), 'utf8'));
+  expect(targetValidators.validateKstarReviewRecord(UID, episodeId, targetReviewRaw)).toMatchObject({ id: seeded.reviewId, episodeId });
   const targetAttachments = await import('../../../../src/main/features/chat_attachments');
   expect(targetAttachments.listAttachments(UID, cid)).toMatchObject([
     { name: 'migration-note.txt', kind: 'text', bytes: Buffer.byteLength('Fixture attachment') },

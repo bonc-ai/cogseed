@@ -9,12 +9,11 @@ describe('候选转本体新写入口退役', () => {
     expect(ipc).not.toContain('cognition.ontology.candidate.commit');
     expect(ipc).not.toContain('cognition.ontology.candidate.complete');
   });
-  it('候选页不提供整理写动作，已integrated历史记录仍可打开', () => {
-    const page = readFileSync(resolve(__dirname, '../../../src/renderer/modules/cognition-assets/review-candidate.js'), 'utf8');
-    expect(page).not.toContain('cand-organize-ontology');
-    expect(page).toContain("'open-ontology'");
-    const workspace = readFileSync(resolve(__dirname, '../../../src/renderer/modules/cognition-ontology.js'), 'utf8');
-    expect(workspace).not.toContain('cognition.ontology.candidate.commit');
-    expect(workspace).not.toContain('cognition.ontology.candidate.complete');
+  it('旧版候选与本体页面已物理移除，新前端不含退役写入通道', () => {
+    expect(existsSync(resolve(__dirname, '../../../src/renderer/modules/cognition-assets/review-candidate.js'))).toBe(false);
+    expect(existsSync(resolve(__dirname, '../../../src/renderer/modules/cognition-ontology.js'))).toBe(false);
+    const growth = readFileSync(resolve(__dirname, '../../../src/renderer-next/src/components/CognitionGrowth.tsx'), 'utf8');
+    expect(growth).not.toContain('cognition.ontology.candidate.commit');
+    expect(growth).not.toContain('cognition.ontology.candidate.complete');
   });
 });

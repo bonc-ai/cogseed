@@ -12,7 +12,7 @@ import { userPersonalBotThreadSubmissionFile } from '../paths';
 import { createReadInputProof } from '../util/read-input-proof';
 import { captureSessionAccountGuard } from '../model/core-agent/session-store';
 import { cogSeedRequestFingerprint } from './cogseed_backend/request-fingerprint';
-import { resolvePersonalBotAgent, validatePersonalBotSpace } from './personal_bot';
+import { isResumablePersonalBotSession, resolvePersonalBotAgent, validatePersonalBotSpace } from './personal_bot';
 import {
   adoptPersonalDraftSelection, captureAdoptedPersonalDraft, personalDraftAdoptionPlan, verifyPersonalDraftSelection,
   type PersonalDraftAdoption, type PersonalDraftSelection,
@@ -35,12 +35,13 @@ export interface PersonalBotThreadNewWorkTarget {
 }
 
 type PersonalBotThreadTarget = PersonalBotThreadNewWorkTarget | {
-  kind: 'checkpoint-branch'; assistantId: string; spaceId: string | null; cid: string;
+  kind: 'checkpoint-branch' | 'resume-session'; assistantId: string; spaceId: string | null; cid: string;
 };
 
 export interface PersonalBotThreadSubmissionInput {
   requestId: string;
   target: PersonalBotThreadTarget;
+  expectedCid?: string;
   /** Original send body. This module never dispatches it. */
   content: string;
   excludeFromLearning?: boolean;
@@ -152,9 +153,9 @@ function assertUseSelections(value: unknown): Array<{ kind: 'skill' | 'connector
 }
 
 function assertTarget(value: unknown): PersonalBotThreadTarget {
-  const target = value as Partial<Extract<PersonalBotThreadTarget, { kind: 'checkpoint-branch' }>> & { kind?: string };
-  const kind = (target as { kind?: string } | null)?.kind;
-  if (!target || typeof target !== 'object' || (kind !== 'new-work' && kind !== 'checkpoint-branch')) {
+  const target = value as Partial<PersonalBotThreadTarget> | null;
+  const kind = target?.kind;
+  if (!target || typeof target !== 'object' || (kind !== 'new-work' && kind !== 'checkpoint-branch' && kind !== 'resume-session')) {
     throw new PersonalBotThreadSubmissionError('E_PERSONAL_BOT_THREAD_UNSUPPORTED_TARGET', 'unsupported personal bot thread target');
   }
   const { assistantId, spaceId } = target;
@@ -164,13 +165,12 @@ function assertTarget(value: unknown): PersonalBotThreadTarget {
   if (spaceId !== null && (typeof spaceId !== 'string' || !safeId(spaceId))) {
     throw new PersonalBotThreadSubmissionError('E_PERSONAL_BOT_THREAD_INVALID_TARGET', 'invalid personal bot space id');
   }
-  if (kind === 'checkpoint-branch') {
-    if (typeof target.cid !== 'string' || !/^branch-[a-f0-9]{32}$/.test(target.cid)) {
-      throw new PersonalBotThreadSubmissionError('E_PERSONAL_BOT_THREAD_INVALID_TARGET', 'invalid checkpoint branch');
-    }
-    return { kind, assistantId, spaceId, cid: target.cid };
+  if (target.kind === 'new-work') return { kind: target.kind, assistantId, spaceId };
+  if (typeof target.cid !== 'string' || !safeId(target.cid)
+    || (kind === 'checkpoint-branch' && !/^branch-[a-f0-9]{32}$/.test(target.cid))) {
+    throw new PersonalBotThreadSubmissionError('E_PERSONAL_BOT_THREAD_INVALID_TARGET', 'invalid conversation target');
   }
-  return { kind, assistantId, spaceId };
+  return { kind: target.kind, assistantId, spaceId, cid: target.cid };
 }
 
 type ThreadPayload = Omit<SubmitPayloadFingerprintInput, 'cid'>;
@@ -269,7 +269,7 @@ function parsePin(userId: string, requestId: string, raw: unknown): PersonalBotT
     || typeof row.createdAt !== 'string' || !Number.isFinite(Date.parse(row.createdAt))
     || typeof row.updatedAt !== 'string' || !Number.isFinite(Date.parse(row.updatedAt))
     || row.digestVersion !== 1 || typeof row.digest !== 'string' || !HASH.test(row.digest)
-    || (target.kind === 'checkpoint-branch' && target.cid !== row.cid)) {
+    || (target.kind !== 'new-work' && target.cid !== row.cid)) {
     throw new PersonalBotThreadSubmissionError('E_PERSONAL_BOT_THREAD_PIN_CORRUPT', 'invalid personal bot thread pin');
   }
   const pin: PersonalBotThreadPin = {
@@ -377,7 +377,9 @@ async function loadPinnedSource(
     || conversation.personal_bot_agent_id !== pin.target.assistantId
     || (conversation.space_id || null) !== pin.target.spaceId
     || conversation.kind === 'checkpoint-branch-preparing'
-    || (pin.target.kind === 'checkpoint-branch' ? (pin.target.cid !== pin.cid || conversation.kind !== 'checkpoint-branch')
+    || (pin.target.kind !== 'new-work' && pin.target.cid !== pin.cid)
+    || (pin.target.kind === 'resume-session' && !isResumablePersonalBotSession(conversation))
+    || (pin.target.kind === 'checkpoint-branch' ? conversation.kind !== 'checkpoint-branch'
       : conversation.kind === 'checkpoint-branch')) {
     throw new PersonalBotThreadSubmissionError('E_PERSONAL_BOT_THREAD_SOURCE_INVALID', 'pinned cid no longer matches the original assistant/space source');
   }
@@ -401,7 +403,7 @@ async function loadPinnedSource(
 }
 
 async function checkpointBranchGuard(userId: string, target: PersonalBotThreadTarget, source: PinnedSourceSnapshot) {
-  if (target.kind === 'new-work') return () => {};
+  if (target.kind !== 'checkpoint-branch') return () => {};
   const { captureCheckpointBranchWorkspace } = await import('./cogseed_backend/workspace-checkpoint-branches');
   return captureCheckpointBranchWorkspace(userId, source.conversation);
 }
@@ -485,6 +487,15 @@ export async function pinPersonalBotThreadSubmission(
 ): Promise<PersonalBotThreadSubmissionReceipt> {
   const requestId = assertRequestId(input?.requestId);
   const target = assertTarget(input?.target);
+  const expectedCid = input.expectedCid;
+  if (expectedCid !== undefined && (target.kind !== 'new-work' || typeof expectedCid !== 'string' || !safeId(expectedCid))) {
+    throw new PersonalBotThreadSubmissionError('E_PERSONAL_BOT_THREAD_INVALID_TARGET', 'invalid conversation guard');
+  }
+  const checkDestination = (cid: string | undefined) => {
+    if (expectedCid !== undefined && expectedCid !== cid) {
+      throw new PersonalBotThreadSubmissionError('E_PERSONAL_BOT_THREAD_CHANGED', 'The active conversation changed');
+    }
+  };
   const payload = normalizePayload(input);
   const draft = input.draftAttachments;
   const adoption = draft ? personalDraftAdoptionPlan(requestId, draft.draftCid, draft.selected) : undefined;
@@ -518,7 +529,7 @@ export async function pinPersonalBotThreadSubmission(
     userId,
     target.assistantId,
     target.spaceId,
-    { requireExplicitDefault: target.spaceId === null, isCurrent: current },
+    { isCurrent: current, checkLatest: checkDestination },
     (resolveOnce) => fileEditLock(pinLock(userId, requestId)).runExclusive(async () => {
       // Recheck the original authority only after waiting for the pin lock.
       current();
@@ -529,6 +540,7 @@ export async function pinPersonalBotThreadSubmission(
           || existing.fingerprint !== fingerprint) {
           throw new PersonalBotThreadSubmissionError('E_PERSONAL_BOT_THREAD_CONFLICT', 'personal bot thread submission payload conflict');
         }
+        checkDestination(existing.cid);
         const source = await loadPinnedSource(userId, existing, 'execute', proof);
         const assertWorkspace = await checkpointBranchGuard(userId, existing.target, source);
         if (submitHash(existing.cid, payload) !== existing.submitHash) {
@@ -564,7 +576,7 @@ export async function pinPersonalBotThreadSubmission(
       // above never consume resolveOnce. The resolver owns lifecycle/admission;
       // do not call the public ensure or re-enter lifecycle here.
       const ensured = target.kind === 'new-work' ? await resolveOnce() : null;
-      const cid = ensured?.conversation.conversation_id ?? (target.kind === 'checkpoint-branch' ? target.cid : '');
+      const cid = target.kind === 'new-work' ? ensured!.conversation.conversation_id : target.cid;
       current();
       // Capture one concrete-cid snapshot after original creation and retain it
       // through the guarded rename below.

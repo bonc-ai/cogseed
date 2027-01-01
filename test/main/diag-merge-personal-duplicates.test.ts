@@ -37,7 +37,7 @@ describe.skipIf(!RUN)('diag: merge duplicate personal assets (one-shot)', () => 
     console.log('[diag] uid =', UID);
 
     // 备份（目录级快照，失败可整体回滚）
-    const { recallJsonRecordPath } = await import('../../src/main/features/recall/paths');
+    const { recallJsonRecordPath } = await import('../../src/main/features/cognition/paths');
     const srcDir = path.dirname(recallJsonRecordPath(UID, 'ability-assets', 'placeholder'));
     const backupDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cogseed-asset-backup-'));
     if (fs.existsSync(srcDir)) {
@@ -45,8 +45,8 @@ describe.skipIf(!RUN)('diag: merge duplicate personal assets (one-shot)', () => 
       console.log('[diag] backup ->', backupDir);
     }
 
-    const { listAbilityAssets, mergeAbilityAssets } = await import('../../src/main/features/recall/asset-service');
-    const { embedForDedup, cosineScore, SEMANTIC_DUP_THRESHOLD } = await import('../../src/main/features/recall/similarity');
+    const { listAbilityAssets, mergeAbilityAssets } = await import('../../src/main/features/cognition/asset-service');
+    const { embedForDedup, cosineScore, SEMANTIC_DUP_THRESHOLD } = await import('../../src/main/features/cognition/similarity');
 
     const assets = (await listAbilityAssets(UID))
       .filter((a) => a.type === 'personal' && a.status === 'active' && !a.mergedIntoAssetId);

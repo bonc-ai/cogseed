@@ -224,6 +224,18 @@ describe('skill-registry › open tier (includeOpenSources)', () => {
     expect(roots).not.toContain(path.join(homeDir(), '.codex', 'skills'));
   });
 
+  it('agent package selection requires enabled package IDs and excludes global or shadowed IDs', async () => {
+    writePackage('pack', ['skills']);
+    writePackage('offpack', ['.'], 'skill', false);
+    writeSkill(pkgsDir(), 'offpack', 'offpack', 'disabled');
+    writeSkill(customDir(), 'shared', 'shared', 'trusted');
+    for (const id of ['chosen', 'other', 'shared']) writeSkill(path.join(pkgsDir(), 'pack', 'skills'), id, id, 'plugin');
+    writeSkill(path.join(homeDir(), '.claude', 'skills'), 'global-skill', 'global-skill', 'global skill');
+    const { agentPackageSkillIds } = await loadRegistry();
+    expect(await agentPackageSkillIds(TEST_UID, 'writer', ['chosen','shared','global-skill','offpack'])).toEqual(['chosen']);
+    expect(await agentPackageSkillIds(TEST_UID, 'reviewer', [])).toEqual([]);
+  });
+
   it('listSkillSpecsForAgentMetadata includes trusted + enabled external, but not global', async () => {
     writeSkill(customDir(), 'mine', 'mine', 'trusted custom');
     writePackage('mypack', ['skills']);

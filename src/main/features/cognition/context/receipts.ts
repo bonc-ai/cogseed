@@ -5,8 +5,8 @@
 
 import { createHash } from 'node:crypto';
 import { nowIso, safeId } from '../../../storage';
-import { appendRecallJsonlRecord, listRecallJsonlRecords } from '../../recall/store';
-import type { RecallJsonRecord } from '../../recall/types';
+import { appendRecallJsonlRecord, listRecallJsonlRecords } from '../store';
+import type { RecallJsonRecord } from '../recall-types';
 import type { UnifiedCognitionContextPacket } from './types';
 
 export type CognitionContextTraceEntry = 'kbqa_agent' | 'kbqa_strict' | 'core_agent';

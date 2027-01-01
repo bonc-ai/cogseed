@@ -94,6 +94,33 @@ async function collect(iterable: AsyncIterable<RuntimeEventEnvelope>): Promise<R
 }
 
 describe('CogSeed Runtime worker process service', () => {
+  it('retains only the matching browser wait, including when cancellation races terminal delivery', async () => {
+    const settled = new Map<string, boolean>();
+    const service = createRuntimeWorkerService({
+      spawnWorker: () => makeChild((msg, child) => {
+        if (msg.type === 'hello') write(child, { type: 'hello', protocol_version: COGSEED_AGENT_RUNTIME_PROTOCOL_VERSION });
+        if (msg.type === 'run') write(child, {
+          type: 'error', request_id: msg.request_id, runtime_session_id: msg.runtime_session_id,
+          status: msg.request_id === 'cancelled' ? 'cancelled' : 'failed',
+          error: 'Manual browser verification required.',
+          metadata: { code: msg.request_id === 'other' ? 'transcript_confirmation_required' : 'browser_verification_required' },
+        });
+      }),
+      onRunSettled: (req, retain) => { settled.set(req.request_id, !!retain); },
+    });
+    try {
+      await Promise.all(['wait', 'cancelled', 'other', 'abort'].map(async id => {
+        const control = new AbortController();
+        for await (const event of service.run(request(id), { signal: control.signal })) {
+          expect(event.request_id).toBe(id);
+          if (id === 'abort') control.abort();
+          break;
+        }
+      }));
+      expect(Object.fromEntries(settled)).toEqual({ wait: true, cancelled: false, other: false, abort: false });
+    } finally { await service.shutdown(); }
+  });
+
   it('shares asynchronous worker startup between concurrent runs', async () => {
     const service = createRuntimeWorkerService({
       spawnWorker: async () => makeChild((msg, child) => {

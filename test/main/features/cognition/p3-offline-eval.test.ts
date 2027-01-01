@@ -165,66 +165,6 @@ version: 1
     expect(sprtFp).toBe(0);
   });
 
-  it('P3-4 & P3-5 Offline Replay: PAV lowers ECE and local dual-threshold intent classifier reaches high precision on confident predictions', async () => {
-    const {
-      fitIsotonicCalibrator,
-      applyIsotonicCalibrator,
-      computeExpectedCalibrationError,
-    } = await import('../../../../src/main/features/kstar/confidence-calibration');
-    const {
-      trainLocalIntentClassifier,
-      classifyTaskIntent,
-    } = await import('../../../../src/main/features/kstar/intent-classifier');
-
-    // P3-4 calibration ECE replay
-    const evalSet = Array.from({ length: 60 }, (_, i) => {
-      const raw = 0.3 + (i / 59) * 0.68;
-      const correct = i >= 45; // heavily overconfident below 0.85
-      return { rawConfidence: raw, correct };
-    });
-    const trainCal = evalSet.filter((_, i) => i % 2 === 0);
-    const testCal = evalSet.filter((_, i) => i % 2 === 1);
-    const iso = fitIsotonicCalibrator(trainCal);
-    const eceBefore = computeExpectedCalibrationError(testCal.map((s) => ({ confidence: s.rawConfidence, correct: s.correct }))).ece;
-    const eceAfter = computeExpectedCalibrationError(testCal.map((s) => ({ confidence: applyIsotonicCalibrator(iso, s.rawConfidence), correct: s.correct }))).ece;
-    expect(eceAfter).toBeLessThan(eceBefore);
-
-    // P3-5 intent classification replay
-    const trainIntent = [
-      { text: '排查测试失败原因并修复代码逻辑', label: 'task' as const },
-      { text: '生成周报统计表并导出到文档', label: 'task' as const },
-      { text: '检查构建产物签名并执行回归脚本', label: 'task' as const },
-      { text: '梳理本周需求优先级与风险列表', label: 'task' as const },
-      { text: '你好呀早安今天天气不错', label: 'chitchat' as const },
-      { text: '哈哈谢谢你陪我聊天辛苦啦', label: 'chitchat' as const },
-      { text: '好的没问题回头再见聊', label: 'chitchat' as const },
-      { text: '嗯真有趣祝你开心每一天', label: 'chitchat' as const },
-    ];
-    const model = trainLocalIntentClassifier(trainIntent, { epochs: 180, learningRate: 1.5 });
-    const evalIntent = [
-      { text: '运行回归脚本修复构建失败问题', expected: 'task' as const },
-      { text: '生成交付清单并核对代码逻辑', expected: 'task' as const },
-      { text: '哈哈早安呀今天真开心谢谢你', expected: 'chitchat' as const },
-      { text: '好的辛苦啦回头再见聊天', expected: 'chitchat' as const },
-    ];
-    let covered = 0;
-    let correct = 0;
-    for (const row of evalIntent) {
-      const pred = classifyTaskIntent(row.text, {
-        model,
-        highThreshold: 0.68,
-        lowThreshold: 0.32,
-        p3Flags: { localIntentRouter: true },
-      });
-      if (pred.intent !== 'abstain') {
-        covered += 1;
-        if (pred.intent === row.expected) correct += 1;
-      }
-    }
-    expect(covered).toBe(evalIntent.length);
-    expect(correct / covered).toBe(1);
-  });
-
   it('enforces §3.1 deterministic invariants (security gate veto, owner_only privacy, expectedVersion optimistic lock, evaluateTaskAcceptance)', async () => {
     const { evaluateCandidate, mergeSemanticReview } = await import('../../../../src/main/features/cognition/gate');
     const { createOntologyMd, saveOntologyMd } = await import('../../../../src/main/features/cognition/ontology-md/store');
@@ -253,8 +193,6 @@ version: 1
         hybridRetrieval: true,
         scanVectorClustering: true,
         bayesianObservation: true,
-        confidenceCalibration: true,
-        localIntentRouter: true,
       },
     });
     expect(JSON.stringify(standing)).not.toContain('OWNER_ONLY_SECRET_99');

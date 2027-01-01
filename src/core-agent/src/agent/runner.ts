@@ -249,11 +249,48 @@ export const LOOP_HARD = 5;
  *  Exceeding this budget aborts the round so the answer is not generated
  *  before finish and then generated again afterwards. */
 export const WORK_PHASE_TEXT_BUDGET = 400;
+/** Secondary hard cap for work-phase user-input/confirmation pause turns so
+ *  runaway streaming still aborts instead of burning full max_tokens. */
+export const WORK_PHASE_PAUSE_TEXT_BUDGET = 6_000;
 // Independent of provider retries and successful tool-loop counter resets.
 export const MAX_WORK_PHASE_TEXT_OVERRUNS = 3;
 const WORK_PHASE_TEXT_CONTROL =
   "The host stopped a premature answer: the KSTAR task is still open. Do not write the final answer before finish. "
-  + "Continue the work with tools; when it is done, call kstar_task finish with evidence. The final reply is written once after finish.";
+  + "Continue the work with tools; if user input or confirmation is needed before finishing, output an <agent-input-form> or "
+  + "<agent-result status=\"waiting_input\" /> with a brief prompt; when it is done, call kstar_task finish with evidence. "
+  + "The final reply is written once after finish.";
+
+/** Strip Markdown code fences (``` / ~~~, including unclosed fences mid-stream)
+ *  and inline backtick code spans before scanning for pause markers so quoted
+ *  examples never qualify. */
+function stripMarkdownCodeForPauseScan(text: string): string {
+  return text
+    .replace(/(`{3,})[\s\S]*?(?:\1|$)/g, "")
+    .replace(/(~{3,})[\s\S]*?(?:\1|$)/g, "")
+    .replace(/(`+)[\s\S]*?\1/g, "");
+}
+
+/** True when streaming assistant text begins a structured user-input pause
+ *  marker outside Markdown code fences or inline code spans. Used mid-stream
+ *  so legitimate `<agent-input-form>` / `waiting_input` pauses can finish
+ *  streaming within `WORK_PHASE_PAUSE_TEXT_BUDGET`. */
+export function hasWorkPhaseUserInputPause(text: string): boolean {
+  if (!text) return false;
+  const cleaned = stripMarkdownCodeForPauseScan(text);
+  return /(?:^|[^`])<agent-input-form\b/i.test(cleaned)
+    || /(?:^|[^`])<(?:agent|commander)-result\b[^>]*\bstatus=(["'])waiting_input\1/i.test(cleaned);
+}
+
+/** True when completed assistant text carries a closed, well-formed user-input
+ *  pause marker outside Markdown code fences or inline code spans. Used at
+ *  turn completion so an unclosed `<agent-input-form` prefix cannot bypass the
+ *  work-phase terminal guard. */
+export function hasCompleteWorkPhaseUserInputPause(text: string): boolean {
+  if (!text) return false;
+  const cleaned = stripMarkdownCodeForPauseScan(text);
+  return /(?:^|[^`])<agent-input-form\b[^>]*>[\s\S]*?<\/agent-input-form>/i.test(cleaned)
+    || /(?:^|[^`])<(?:agent|commander)-result\b[^>]*\bstatus=(["'])waiting_input\1[^>]*\/>/i.test(cleaned);
+}
 
 /** Near-duplicate loop_detection: nudge after this many CONSECUTIVE calls that
  *  are identical except for volatile id/timestamp
@@ -918,10 +955,10 @@ export class AgentRunner {
    *  at tool-loop boundaries so the next LLM round can course-correct without
    *  deferring the user input to a separate follow-up turn. */
   private foldSteer(params: AgentRunParams): number {
-    return this.appendSteerMessages(this.drainSteer(params), false);
+    return this.appendSteerMessages(params, this.drainSteer(params), false);
   }
 
-  private appendSteerMessages(steered: string[], startNewTurn: boolean): number {
+  private appendSteerMessages(params: AgentRunParams, steered: string[], startNewTurn: boolean): number {
     let folded = 0;
     for (const text of steered) {
       if (text && text.trim()) {
@@ -934,6 +971,7 @@ export class AgentRunner {
       }
     }
     if (folded) {
+      params.onSteerApplied?.();
       log.info(
         `interrupt-steer: folded ${folded} queued user message(s) `
         + (startNewTurn ? "into a new turn" : "into the run"),
@@ -1035,6 +1073,7 @@ export class AgentRunner {
     let workPhaseActive = [...this.tools.values()].some((tool) => tool.workPhase === true);
     let workPhaseFinalNudgeSent = false;
     let consecutiveWorkPhaseOverruns = 0;
+    let lastToolStepRequestedConfirmation = false;
 
     // loop_detection state (run-scoped): a runaway agent emits the SAME tool
     // call (name + args) over and over. We count CONSECUTIVE identical calls
@@ -1161,6 +1200,7 @@ export class AgentRunner {
           ? AbortSignal.any([params.signal, roundAbort.signal])
           : roundAbort.signal;
         let workPhaseBudgetExceeded = false;
+        let workPhaseExceededBudget = WORK_PHASE_TEXT_BUDGET;
         const streamIter = provider.stream({
           model: modelId,
           // Only the real provider turn injects per-turn ephemeral context;
@@ -1216,14 +1256,29 @@ export class AgentRunner {
             if (responseGateRequired || (workPhaseActive && !deliveryPrompt)) withheldText += ev.text;
             else yield { type: "text_delta", text: ev.text };
             if (workPhaseActive && !deliveryPrompt && withheldText.length > WORK_PHASE_TEXT_BUDGET) {
-              workPhaseBudgetExceeded = true;
-              roundAbort.abort();
-              break;
+              const pauseAllowed = lastToolStepRequestedConfirmation || hasWorkPhaseUserInputPause(withheldText);
+              if (!pauseAllowed || withheldText.length > WORK_PHASE_PAUSE_TEXT_BUDGET) {
+                workPhaseExceededBudget = pauseAllowed ? WORK_PHASE_PAUSE_TEXT_BUDGET : WORK_PHASE_TEXT_BUDGET;
+                workPhaseBudgetExceeded = true;
+                roundAbort.abort();
+                break;
+              }
             }
           } else if (ev.type === "thinking_delta") {
             // 思考流透传。
             if (ev.delta) yield { type: "thinking_delta", delta: ev.delta };
           } else if (ev.type === "tool_use_start") {
+            if (
+              workPhaseActive
+              && !deliveryPrompt
+              && withheldText.length > WORK_PHASE_TEXT_BUDGET
+              && !lastToolStepRequestedConfirmation
+            ) {
+              workPhaseExceededBudget = WORK_PHASE_TEXT_BUDGET;
+              workPhaseBudgetExceeded = true;
+              roundAbort.abort();
+              break;
+            }
             // This is an intermediate tool-using turn, not the terminal
             // response. Preserve its commentary before surfacing the tool.
             yield* flushWithheldText();
@@ -1269,6 +1324,18 @@ export class AgentRunner {
             // modelId remains the requested routing alias. Endpoint identity
             // is independent and is reset for every foreground request.
             if (typeof ev.reportedModel === "string" && ev.reportedModel.trim()) streamReportedModel = ev.reportedModel;
+            if (
+              workPhaseActive
+              && !deliveryPrompt
+              && withheldText.length > WORK_PHASE_TEXT_BUDGET
+              && !lastToolStepRequestedConfirmation
+              && (ev.stopReason === "tool_use" || Boolean(ev.content?.some((b) => b.type === "tool_use")))
+            ) {
+              workPhaseExceededBudget = WORK_PHASE_TEXT_BUDGET;
+              workPhaseBudgetExceeded = true;
+              roundAbort.abort();
+              break;
+            }
           } else if (ev.type === "error") {
             throw ev.error;
           }
@@ -1288,7 +1355,7 @@ export class AgentRunner {
           params.signal?.throwIfAborted();
           consecutiveWorkPhaseOverruns++;
           log.warn("work-phase text budget exceeded", {
-            budget: WORK_PHASE_TEXT_BUDGET,
+            budget: workPhaseExceededBudget,
             withheldChars: withheldText.length,
             consecutiveOverruns: consecutiveWorkPhaseOverruns,
           });
@@ -1417,16 +1484,19 @@ export class AgentRunner {
             this.session.completeActiveTurn();
             // The next turn is a fresh loop and must get its tools back.
             deliveryPrompt = null;
-            this.appendSteerMessages(terminalSteer, true);
+            lastToolStepRequestedConfirmation = false;
+            this.appendSteerMessages(params, terminalSteer, true);
             attempt = -1;
             continue;
           }
-          if (workPhaseActive && !deliveryPrompt) {
+          const workPhaseUserInputPause = lastToolStepRequestedConfirmation || hasCompleteWorkPhaseUserInputPause(turnText);
+          if (workPhaseActive && !deliveryPrompt && !workPhaseUserInputPause) {
             if (!workPhaseFinalNudgeSent) {
               workPhaseFinalNudgeSent = true;
               pendingRequestControls.push(
-                "The KSTAR task is still open: do not write the final answer yet. Continue the work and call kstar_task finish with evidence; "
-                + "the final reply is written once after finish.",
+                "The KSTAR task is still open: do not write the final answer yet. Continue the work with tools, output an "
+                + "<agent-input-form> or <agent-result status=\"waiting_input\" /> if user confirmation is needed, or call "
+                + "kstar_task finish with evidence; the final reply is written once after finish.",
               );
               log.warn("premature final text while kstar work phase is active");
               attempt = -1;
@@ -1443,6 +1513,7 @@ export class AgentRunner {
             unfinishedPlanSteps.length > 0
             && !params.suppressExecutionPlanInstructions
             && !hasExplicitTerminalBoundary(turnText)
+            && !lastToolStepRequestedConfirmation
             && !terminalCompletionNudgeSent
             // The loop already closed; the delivery round is the answer, not
             // a premature completion.
@@ -1719,6 +1790,7 @@ export class AgentRunner {
         let unknownOutcome = false;
         let endTurnRequested = false;
         let finalizeRequested = false;
+        let stepRequestedConfirmation = false;
         const budgetSkippedToolNames: string[] = [];
         const readOnlySkippedToolNames: string[] = [];
         const isReadOnlyCall = (call: ToolUseCall) => READ_ONLY_TOOLS.has(call.name)
@@ -1860,6 +1932,9 @@ export class AgentRunner {
             );
             if (outcome.skipped) budgetSkippedToolNames.push(call.name);
             else recordToolObservation(recentToolObservations, call.name, toolResult.content, !!toolResult.isError);
+            if (!outcome.aborted && !outcome.stalled && !outcome.skipped && toolResult.requestsUserConfirmation === true) {
+              stepRequestedConfirmation = true;
+            }
             if (!outcome.aborted && !outcome.stalled && !toolResult.isError && toolResult.finalizeWithPrompt) {
               finalizeRequested = true;
               deliveryPrompt ??= toolResult.finalizeWithPrompt;
@@ -1979,6 +2054,9 @@ export class AgentRunner {
             );
             if (c.skipped) budgetSkippedToolNames.push(call.name);
             else recordToolObservation(recentToolObservations, call.name, c.result.content, !!c.result.isError);
+            if (!c.aborted && !c.stalled && !c.skipped && c.result.requestsUserConfirmation === true) {
+              stepRequestedConfirmation = true;
+            }
             if (!c.aborted && !c.stalled && !c.result.isError && c.result.finalizeWithPrompt) {
               finalizeRequested = true;
               deliveryPrompt ??= c.result.finalizeWithPrompt;
@@ -2046,6 +2124,7 @@ export class AgentRunner {
         // contiguous. Providers represent tool-produced images as a later user
         // message, so append them only after every real or synthetic result.
         flushDeferredToolImages();
+        lastToolStepRequestedConfirmation = stepRequestedConfirmation;
 
         // Unknown is an incomplete execution boundary, never endTurn success or
         // permission for a budget/finalization synthesis. Cancellation still wins.

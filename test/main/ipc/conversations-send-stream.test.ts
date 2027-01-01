@@ -134,6 +134,36 @@ async function waitFor(predicate: () => boolean, timeoutMs = 500): Promise<void>
 }
 
 describe('ipc › conversations.sendStream', () => {
+  it('continues routing questions to the latest stream after the previous window cancels', async () => {
+    if (!streamStartHandler || !streamCancelHandler) throw new Error('stream handlers not registered');
+    const hub = await import('../../../src/main/features/chat_events/interaction-hub');
+    const first = trustedIpcSender({ isDestroyed: () => false, send: vi.fn() });
+    const sent = vi.fn();
+    const second = trustedIpcSender({ isDestroyed: () => false, send: sent });
+    const request = { channel: 'conversations.sendStream', payload: { cid: 'shared', content: 'continue' } };
+    const old = streamStartHandler({ sender: first }, { ...request, requestId: 'old' });
+    await groupChatMock.sendStarted;
+    const releaseOld = groupChatMock.releaseSend;
+    const latest = streamStartHandler({ sender: second }, { ...request, requestId: 'latest' });
+    await waitFor(() => groupChatMock.sendCalls.length === 2);
+    streamCancelHandler({ sender: first }, 'old');
+    await old;
+    releaseOld?.();
+    const answer = hub.requestInteraction({
+      uid: TEST_UID, cid: 'shared', turnId: 'current', kind: 'question', prompt: 'Which file?',
+    });
+    try {
+      await waitFor(() => sent.mock.calls.some(([channel, payload]) =>
+        channel === 'stream:latest' && payload.event?.data?.type === 'chat.interaction.requested'));
+    } finally {
+      hub.cancelInteractionsForTurn('current');
+      await answer;
+      groupChatMock.releaseSend?.();
+      streamCancelHandler({ sender: second }, 'latest');
+      await latest;
+    }
+  });
+
   it('forwards the server-owned active floor route through invoke and stream IPC', async () => {
     if (!invokeHandler || !streamStartHandler) throw new Error('ipc handlers not registered');
     const invokeRun = invokeHandler(
@@ -402,6 +432,30 @@ describe('ipc › conversations.sendStream', () => {
       expect(groupChatMock.sendCalls).toEqual([]);
     }
   });
+
+  it.each(['E_RUNTIME_CONTINUATION_MODEL_LOCKED', 'E_OTHER', undefined])(
+    'forwards only the pre-write continuation rejection code through the send stream (%s)',
+    async code => {
+      if (!streamStartHandler) throw new Error('stream handler not registered');
+      const requestId = 'continuation-rejection';
+      const sent = vi.fn();
+      const text = '请恢复默认配置后重新发送。';
+      groupChatMock.sendResult = { ok: false, error: text, code };
+      const run = streamStartHandler(
+        { sender: trustedIpcSender({ isDestroyed: () => false, send: sent }) },
+        { requestId, channel: 'conversations.sendStream',
+          payload: { cid: 'c123abc', content: '继续执行', submit_request_id: 'req_continuation' } },
+      );
+      await groupChatMock.sendStarted;
+      groupChatMock.releaseSend?.();
+      await run;
+      const frames = sent.mock.calls.filter(([channel]) => channel === `stream:${requestId}`).map(([, frame]) => frame);
+      expect(frames.filter(frame => frame.type === 'error')).toStrictEqual([
+        { type: 'error', text, ...(code === 'E_RUNTIME_CONTINUATION_MODEL_LOCKED' ? { code } : {}) },
+      ]);
+      expect(frames.some(frame => frame.type === 'accepted')).toBe(false);
+    },
+  );
 
   it('relays the exact acceptance receipt on both first acceptance and replay', async () => {
     if (!streamStartHandler) throw new Error('stream handler not registered');

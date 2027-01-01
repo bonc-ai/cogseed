@@ -12,7 +12,7 @@ import { ontologyMdTaskAssignmentMatches, type OntologyMdTaskScope } from './tas
 import { isP3FeatureEnabled, type P3FeatureFlags } from '../p3-feature-flags';
 import { mmrSelect, rankOntologyMdItemsSync } from './hybrid-ranker';
 import { hasAnyOntologyMd, listOntologiesMd, readOntologyMd } from './store';
-import type { OntologyMdDocument, OntologyMdMeta } from './model';
+import { serializeOntologyMd, splitFrontmatter, type OntologyMdDocument, type OntologyMdMeta } from './model';
 import { mdCitationMarker, safeMdReadRefId } from './ref-id';
 
 export const ONTOLOGY_MD_MAX_STANDING_RECORDS = 24;
@@ -117,6 +117,45 @@ function renderHarnessL1Block(
   return blocks.join('\n\n');
 }
 
+export function evaluateBotRuleCondition(
+  condition: string,
+  agentId?: string,
+): { visible: boolean; effectiveCondition: string; botScoped: boolean } {
+  const raw = String(condition || '').trim();
+  if (!raw) return { visible: true, effectiveCondition: '', botScoped: false };
+  const botTagRe = /\bbot\s*[:=]\s*([A-Za-z0-9_.-]+(?:\s*,\s*[A-Za-z0-9_.-]+)*)/gi;
+  const targetBots: string[] = [];
+  let match: RegExpExecArray | null;
+  while ((match = botTagRe.exec(raw)) !== null) {
+    for (const part of match[1].split(',')) {
+      const id = part.trim();
+      if (id) targetBots.push(id);
+    }
+  }
+  if (!targetBots.length) {
+    return { visible: true, effectiveCondition: raw, botScoped: false };
+  }
+  const currentAgent = typeof agentId === 'string' ? agentId.trim() : '';
+  const visible = Boolean(currentAgent && targetBots.includes(currentAgent));
+  const stripped = raw
+    .replace(botTagRe, '')
+    .replace(/^[\s;；,，、|/-]+|[\s;；,，、|/-]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return { visible, effectiveCondition: stripped, botScoped: true };
+}
+
+/** Task reads and receipt validation must use the same BOT scope as the standing catalog.
+ * Never change the cached owner document, or return its unfiltered Markdown on expansion. */
+export function projectOntologyMdForBot(doc: OntologyMdDocument, agentId?: string): OntologyMdDocument {
+  const rules = doc.parsed.rules.filter(rule => evaluateBotRuleCondition(rule.condition, agentId).visible);
+  if (rules.length === doc.parsed.rules.length) return doc;
+  const titles = new Set(rules.map(rule => rule.title));
+  const edges = doc.parsed.edges.filter(edge => edge.sourceKind !== 'rule' || titles.has(edge.source));
+  const raw = serializeOntologyMd({ ...doc.parsed, rules });
+  return { ...doc, raw, parsed: { ...doc.parsed, rules, edges, body: splitFrontmatter(raw).body } };
+}
+
 export function ontologyMdVisibleToTask(meta: Pick<OntologyMdMeta, 'id' | 'status' | 'access' | 'scope' | 'scopeId'>, context: OntologyMdTaskScope = {}): boolean {
   if (meta.status !== 'active' || meta.access !== 'task' || !ontologyMdTaskAssignmentMatches(meta.id, context)) return false;
   if (meta.scope === 'personal') return true;
@@ -167,15 +206,18 @@ export function selectStandingOntologyMd(
     for (const rule of parsed.rules) {
       const title = cleanText(rule.title, 80);
       if (!title) continue;
+      const botCheck = evaluateBotRuleCondition(rule.condition, context.agentId);
+      if (!botCheck.visible) continue;
       const recordId = safeMdReadRefId('rule', doc.id, rule.title, rule.anchorId);
       if (options.excludeRecordIds?.has(recordId)) continue;
       ruleLinksById.set(recordId, rule.links);
-      if (!rule.unconditional) {
+      const isUnconditionalForScope = rule.unconditional || (botCheck.botScoped && !botCheck.effectiveCondition);
+      if (!isUnconditionalForScope) {
         catalogCandidates.push({
           recordId,
           moduleId: doc.id,
           title,
-          condition: cleanText(rule.condition, 100),
+          condition: cleanText(botCheck.effectiveCondition || rule.condition, 100),
           ...(rule.links.length ? { links: rule.links } : {}),
         });
         continue;

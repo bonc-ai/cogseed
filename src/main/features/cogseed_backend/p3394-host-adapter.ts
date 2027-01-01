@@ -14,7 +14,7 @@ import { getP3394BridgeInfo, getP3394BridgeHandle, getP3394OutboundHub, resolveP
 import { isDeepStrictEqual } from 'node:util';
 import { fileEditLock } from '../../util/locks';
 import { foregroundReplyMatches, outboxListRecords } from '../p3394_bridge/outbound-outbox';
-import { sessionFor } from '../p3394_bridge/session-store';
+import { assertSessionBinding, sessionFor } from '../p3394_bridge/session-store';
 import { captureP3394WorkspaceScope } from '../p3394_bridge/workspace-scope';
 import { filesToResourceParts } from '../p3394_bridge/artifact-parts';
 import { normalizePeerParam } from '../p3394_bridge/mention-resolver';
@@ -82,7 +82,7 @@ export function buildP3394OutboundEnvelope(
   peer: string,
   message: string,
   sourceKey: string,
-  opts: { scopeKey?: string; sessionId?: string; parts?: P3394PayloadPart[]; workingDir?: string; executionPrefs?: { reasoningEffort?: 'off' | 'low' | 'high'; model?: string }; references?: P3394OutboundReference[] } = {},
+  opts: { scopeKey?: string; codexWorkspace?: boolean; codexThreadName?: string; sessionId?: string; parts?: P3394PayloadPart[]; workingDir?: string; executionPrefs?: { reasoningEffort?: 'off' | 'low' | 'high'; model?: string }; references?: P3394OutboundReference[] } = {},
 ): P3394Envelope {
   // @alias 便利写法（§7.2）：peer 参数允许 "@hermes"，剥前缀后由注册表
   // 按 alias/agent_id 解析；解析与身份验证仍在协商链（fail-closed）。
@@ -123,6 +123,9 @@ export function buildP3394OutboundEnvelope(
             reply_token: bridgeInfo.token,
           }
         : {}),
+      ...(peer === 'codex' && opts.codexThreadName && opts.workingDir && bridgeInfo
+        ? { codex_thread_name: opts.codexThreadName } : {}),
+      ...(opts.codexWorkspace && peer === 'codex' ? { codex_workspace: true } : {}),
       ...(opts.workingDir && opts.workingDir.trim()
         ? { working_dir: opts.workingDir.trim() }
         : {}),
@@ -188,9 +191,17 @@ export async function runP3394HostTool(
         && record.envelope.idempotency_key === `${trusted.sourceKey}:${record.message_id}`
         && !isDeepStrictEqual(record.hostBinding, trusted.binding))) throw new Error('p3394_host_call_rebound');
       const prior = hub.findHostExecution(trusted.binding);
-      const workspace = await captureP3394WorkspaceScope(context.userId, trusted.binding.cid);
+      // `resolved.agent_id` is only the canonical peer lookup. capture below
+      // still requires the current space membership and a local Codex runtime;
+      // neither the input peer text nor the registry entry is authority.
+      const workspace = await captureP3394WorkspaceScope(context.userId, trusted.binding.cid,
+        resolved.agent_id === 'codex' ? { workingDir: context.workingDir, agentId: resolved.agent_id } : undefined);
+      const scopeKey = workspace?.key ?? trusted.scopeKey;
+      if (prior) assertSessionBinding(scopeKey, resolved.agent_id, prior.envelope.session_id);
       const candidate = buildP3394OutboundEnvelope(resolved.agent_id, message, trusted.sourceKey, {
-        scopeKey: workspace?.key ?? trusted.scopeKey,
+        scopeKey,
+        ...(workspace?.codexWorkspace ? { codexWorkspace: true } : {}),
+        ...(workspace?.codexThreadName ? { codexThreadName: workspace.codexThreadName } : {}),
         ...(prior ? { sessionId: prior.envelope.session_id } : {}),
         ...(parts.length ? { parts } : {}),
         ...(context.workingDir ? { workingDir: context.workingDir } : {}),
@@ -206,6 +217,8 @@ export async function runP3394HostTool(
       if (prior?.foreground) {
         if (context.signal?.aborted) return parked();
         (await trusted.authorize())();
+        workspace?.assertCurrent();
+        assertSessionBinding(scopeKey, resolved.agent_id, prior.envelope.session_id);
         return success(prior.foreground.text);
       }
       // completed without foreground includes background acceptance, ACK and
@@ -220,6 +233,10 @@ export async function runP3394HostTool(
           throw new Error('p3394_host_bridge_changed');
         handle.assertCurrentAccount?.();
         workspace?.assertCurrent();
+        if (prior) assertSessionBinding(scopeKey, resolved.agent_id, envelope.session_id);
+        workspace?.assertGateway?.();
+        if (workspace?.codexWorkspace && (envelope.extensions?.codex_workspace !== true
+          || envelope.extensions?.working_dir !== context.workingDir)) throw new Error('p3394_codex_scope_changed');
       };
       assertBridge();
       if (!workspace) await handle.bindSessionCid!(envelope.session_id, trusted.binding.cid);

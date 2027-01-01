@@ -16,7 +16,14 @@ import * as fsp from 'node:fs/promises';
 import * as path from 'node:path';
 import * as crypto from 'node:crypto';
 import { createLogger } from '../logger';
-import { projectMetaFile, userCloudRoot, userRecycleDir, userSyncRecycleDir } from '../paths';
+import {
+  invalidateSpaceDirCache,
+  projectMetaFile,
+  spaceContentDir,
+  userCloudRoot,
+  userRecycleDir,
+  userSyncRecycleDir,
+} from '../paths';
 import {
   cloudRelForAbs,
   conversationMessageReadFile,
@@ -71,6 +78,7 @@ export type RecycleDisplayCategory =
   | 'saved_app'
   | 'agent'
   | 'skill'
+  | 'workspace'
   | 'memory'
   | 'settings'
   | 'marketplace'
@@ -80,6 +88,8 @@ export type RecycleDisplayCategory =
 export interface RecycleItem {
   path: string;
   size: number;
+  /** Directories are archived only when they contain no archiveable files. */
+  type?: 'file' | 'directory';
 }
 
 export interface RecycleDisplayItem {
@@ -109,6 +119,7 @@ export interface RecycleBatch {
   paths_preview: string[];
   display_items?: RecycleDisplayItem[];
   display_title?: string;
+  display_summary?: string;
   metadata?: RecycleMetadata;
 }
 
@@ -366,6 +377,33 @@ async function collectCloudFilesUnder(uid: string, relDir: string): Promise<stri
   return out;
 }
 
+/** Empty directories carry no bytes, but a knowledge base may legitimately be
+ * empty. Record its deepest empty directory so restore can recreate the path. */
+async function collectCloudEmptyDirectories(uid: string, relPath: string): Promise<string[]> {
+  if (!isSafeCloudRelPath(relPath)) return [];
+  const root = userCloudRoot(uid);
+  let st: fs.Stats;
+  try { st = await fsp.stat(resolveCloudRelPath(root, relPath)); }
+  catch { return []; }
+  if (!st.isDirectory()) return [];
+  const files = await collectCloudFilesUnder(uid, relPath);
+  if (!files.length) return [relPath];
+  const out: string[] = [];
+  async function walk(relDir: string): Promise<void> {
+    let entries: fs.Dirent[];
+    try { entries = await fsp.readdir(resolveCloudRelPath(root, relDir), { withFileTypes: true }); }
+    catch { return; }
+    const childDirs = entries.filter((entry) => entry.isDirectory()).map((entry) => `${relDir}/${entry.name}`);
+    if (!childDirs.length) {
+      if (!files.some((file) => file.startsWith(`${relDir}/`))) out.push(relDir);
+      return;
+    }
+    await Promise.all(childDirs.map(walk));
+  }
+  await walk(relPath);
+  return out;
+}
+
 async function collectCloudFilesMatching(uid: string, relDir: string, predicate: (name: string) => boolean): Promise<string[]> {
   const safeRelDir = relDir.replace(/\/+$/, '');
   if (!isSafeCloudRelPath(`${safeRelDir}/__probe__`)) return [];
@@ -409,6 +447,24 @@ export async function collectCloudEntryFiles(uid: string, relPath: string): Prom
     return [];
   }
   return [];
+}
+
+export async function createAppRecycleBatchForWorkspace(
+  uid: string,
+  spaceId: string,
+  label?: string,
+): Promise<SyncRecycleBatch | null> {
+  if (!safeId(spaceId)) return null;
+  const rels = new Set([`cloud/spaces/${spaceId}.json`]);
+  const originRel = `cloud/spaces/${spaceId}.origin.json`;
+  try {
+    await fsp.access(resolveCloudRelPath(userCloudRoot(uid), originRel));
+    rels.add(originRel);
+  } catch { /* Origin is optional for legacy spaces. */ }
+  rels.add(cloudRelForAbs(uid, spaceContentDir(uid, spaceId)));
+  return createAppRecycleBatch(uid, Array.from(rels), {
+    kind: 'workspace', label, strict: true, targetPath: `cloud/spaces/${spaceId}.json`,
+  });
 }
 
 async function expandRecycleRelPaths(uid: string, relPaths: string[]): Promise<string[]> {
@@ -741,7 +797,7 @@ function normalizeDisplayItems(raw: any): RecycleDisplayItem[] {
   const categories = new Set<RecycleDisplayCategory>([
     'conversation', 'edit_conversation', 'auto_task', 'project',
     'space_file', 'attachment', 'artifact', 'context', 'saved_app',
-    'agent', 'skill', 'memory', 'settings', 'marketplace', 'file', 'other',
+    'agent', 'skill', 'workspace', 'memory', 'settings', 'marketplace', 'file', 'other',
   ]);
   const out: RecycleDisplayItem[] = [];
   const seen = new Set<string>();
@@ -815,6 +871,95 @@ function collapseSupplementalDisplayItems(items: RecycleDisplayItem[]): RecycleD
 
 function collapseDisplayItems(items: RecycleDisplayItem[]): RecycleDisplayItem[] {
   return collapseSupplementalDisplayItems(collapseAssociatedDisplayItems(items));
+}
+
+function formatRecycleBytes(size: number): string {
+  if (size < 1024) return `${size} B`;
+  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
+  if (size < 1024 * 1024 * 1024) return `${(size / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(size / (1024 * 1024 * 1024)).toFixed(1)} GB`;
+}
+
+function recycleFileType(path: string): string {
+  const ext = /\.[A-Za-z0-9]+$/.exec(path)?.[0]?.slice(1).toUpperCase() || '';
+  const names: Record<string, string> = {
+    MD: 'Markdown 文件', MARKDOWN: 'Markdown 文件', TXT: '文本文件', PDF: 'PDF 文件',
+    DOCX: 'Word 文件', XLSX: 'Excel 文件', PPTX: 'PowerPoint 文件',
+    PNG: 'PNG 图片', JPG: 'JPG 图片', JPEG: 'JPEG 图片', GIF: 'GIF 图片', WEBP: 'WebP 图片',
+    MP4: '视频文件', WEBM: '视频文件', JSON: 'JSON 文件', CSV: 'CSV 表格',
+  };
+  return names[ext] || (ext ? `${ext} 文件` : '文件');
+}
+
+type RecycleTargetScope = 'knowledge_base' | 'folder' | 'file';
+
+function recycleTargetPath(targetPath: string | undefined, kind?: RecycleKind): { scope: string; target: string } {
+  const parts = (targetPath || '').replace(/^cloud\//, '').split('/').filter(Boolean);
+  if (kind === 'context') return { scope: 'personal', target: parts.slice(1).join('/') };
+  if (kind === 'workspace') return { scope: 'workspace', target: '' };
+  if (kind === 'space_file' && parts[0] === 'spaces' && parts.length > 2) {
+    return { scope: 'workspace', target: parts.slice(2).filter(part => part !== 'contexts').join('/') };
+  }
+  return { scope: 'other', target: parts.join('/') };
+}
+
+async function describeRecycleTarget(
+  uid: string,
+  batchId: DisplaySource,
+  items: SyncRecycleItem[],
+  kind: RecycleKind | undefined,
+  label: string | undefined,
+  targetPath: string | undefined,
+  targetSpaceId: string | undefined,
+): Promise<{ title?: string; summary?: string }> {
+  void uid;
+  void batchId;
+  const target = recycleTargetPath(targetPath, kind);
+  const exact = items.find(item => item.path === targetPath);
+  const targetScope: RecycleTargetScope = exact?.type === 'file' ? 'file'
+    : kind === 'workspace' || (kind === 'context' && target.target.split('/').filter(Boolean).length === 1)
+      ? 'knowledge_base'
+      : 'folder';
+  if (kind !== 'context' && kind !== 'workspace' && kind !== 'space_file') return {};
+  const scopeLabel = kind === 'context' ? t('recycle.scope_personal')
+    : kind === 'workspace' || targetSpaceId ? t('recycle.scope_workspace')
+      : t('recycle.scope_knowledge');
+  const contentItems = items.filter(item => !/(?:^|\/)\.(?:space-id|kb)(?:\/|$)/.test(item.path));
+  const folders = contentItems.filter(item => item.type === 'directory').length;
+  const files = contentItems.filter(item => item.type !== 'directory').length;
+  const contentBytes = contentItems.reduce((sum, item) => sum + item.size, 0);
+  const countSummary = t('recycle.display_counts', {
+    folders, files, size: formatRecycleBytes(contentBytes),
+  });
+  if (kind === 'workspace' || targetScope === 'knowledge_base') {
+    return {
+      title: t('recycle.display_knowledge_base', { name: label || target.target || scopeLabel }),
+      summary: `${scopeLabel} · ${countSummary}`,
+    };
+  }
+  if (!target.target) return {};
+  const pathLabel = `${label ? `${label} / ` : ''}${target.target}`;
+  const title = targetScope === 'file'
+    ? t('recycle.display_file', { path: pathLabel })
+    : t('recycle.display_folder', { path: pathLabel });
+  const summary = targetScope === 'file'
+    ? `${scopeLabel} · ${recycleFileType(targetPath || '')} · ${formatRecycleBytes(exact?.size || 0)}`
+    : `${scopeLabel} · ${countSummary}`;
+  return { title, summary };
+}
+
+function inferRecycleTargetPath(items: SyncRecycleItem[], kind: RecycleKind | undefined): string | undefined {
+  if (kind === 'workspace') return items.find(item => /^cloud\/spaces\/[^/]+\.json$/.test(item.path))?.path;
+  if (!items.length) return undefined;
+  if (items.length === 1) return items[0].path;
+  const first = items[0].path.split('/');
+  const last = items.at(-1)!.path.split('/');
+  const common: string[] = [];
+  for (let index = 0; index < Math.min(first.length - 1, last.length - 1); index += 1) {
+    if (first[index] !== last[index]) break;
+    common.push(first[index]);
+  }
+  return common.length > 2 ? common.join('/') : undefined;
 }
 
 async function buildRecycleDisplayItems(
@@ -959,6 +1104,43 @@ async function buildRecycleDisplayItems(
     });
   }
 
+  await appendRecyclePaths(uid, {
+    paths, chatRoots, add, batchId, metadata, projectRoots, taskRoots, agentRoots, skillRoots, appRoots
+  });
+
+  if (!out.length && cleanTitle(label)) {
+    add({
+      category: kind === 'auto_task' ? 'auto_task'
+        : kind === 'conversation' || kind === 'conversations' ? 'conversation'
+        : kind === 'space_file' ? 'space_file'
+        : kind === 'saved_app' ? 'saved_app'
+        : kind === 'context' ? 'context'
+        : kind === 'attachment' ? 'attachment'
+        : kind === 'agent' ? 'agent'
+        : kind === 'skill' ? 'skill'
+        : kind === 'project' ? 'project'
+        : 'other',
+      title: label || '',
+    });
+  }
+
+  return collapseDisplayItems(out);
+}
+
+async function appendRecyclePaths(uid: string, {
+  paths, chatRoots, add, batchId, metadata, projectRoots, taskRoots, agentRoots, skillRoots, appRoots
+}: {
+  paths: string[];
+  chatRoots: Set<string>;
+  add: (item: RecycleDisplayItem) => void;
+  batchId: DisplaySource;
+  metadata: RecycleMetadata;
+  projectRoots: Set<string>;
+  taskRoots: Set<string>;
+  agentRoots: Set<string>;
+  skillRoots: Set<string>;
+  appRoots: Set<string>;
+}) {
   for (const relPath of paths) {
     if (editConversationRootFromRelPath(relPath)) continue;
     const parts = relPath.replace(/^cloud\//, '').split('/').filter(Boolean);
@@ -1167,6 +1349,22 @@ async function buildRecycleDisplayItems(
       continue;
     }
 
+    if (parts[0] === 'spaces' && parts[1]?.endsWith('.json')) {
+      try {
+        const meta = JSON.parse(await fsp.readFile(resolveCloudRelPath(userCloudRoot(uid), relPath), 'utf-8'));
+        const title = cleanTitle(meta?.name);
+        if (title) {
+          add({
+            category: 'workspace',
+            id: cleanTitle(meta?.space_id) || parts[1] || relPath,
+            path: relPath,
+            title,
+          });
+          continue;
+        }
+      } catch { /* Fall back to the filename for unreadable metadata. */ }
+    }
+
     if (parts[0] === 'contexts') {
       add({
         category: 'context',
@@ -1182,24 +1380,6 @@ async function buildRecycleDisplayItems(
     else if (parts[0] === 'marketplace') add({ category: 'marketplace', id: relPath, path: relPath, title: fallback });
     else add({ category: 'file', id: relPath, path: relPath, title: fallback });
   }
-
-  if (!out.length && cleanTitle(label)) {
-    add({
-      category: kind === 'auto_task' ? 'auto_task'
-        : kind === 'conversation' || kind === 'conversations' ? 'conversation'
-        : kind === 'space_file' ? 'space_file'
-        : kind === 'saved_app' ? 'saved_app'
-        : kind === 'context' ? 'context'
-        : kind === 'attachment' ? 'attachment'
-        : kind === 'agent' ? 'agent'
-        : kind === 'skill' ? 'skill'
-        : kind === 'project' ? 'project'
-        : 'other',
-      title: label || '',
-    });
-  }
-
-  return collapseDisplayItems(out);
 }
 
 export async function buildRecycleDisplayPreview(
@@ -1527,12 +1707,14 @@ function normalizeBatch(raw: any): SyncRecycleBatch | null {
     ? raw.items.filter((it: any) => it && isSafeCloudRelPath(it.path)).map((it: any) => ({
         path: it.path,
         size: Math.max(0, Number(it.size) || 0),
+        ...(it.type === 'directory' ? { type: 'directory' as const } : {}),
       }))
     : [];
   const totalBytes = items.reduce((sum, it) => sum + it.size, 0);
   const metadata = normalizeMetadata(raw.metadata);
   const displayItems = collapseDisplayItems(normalizeDisplayItems(raw.display_items));
   const displayTitle = cleanTitle(raw.display_title);
+  const displaySummary = cleanTitle(raw.display_summary);
   return {
     id,
     reason,
@@ -1546,6 +1728,7 @@ function normalizeBatch(raw: any): SyncRecycleBatch | null {
     paths_preview: items.slice(0, PREVIEW_LIMIT).map((it) => it.path),
     ...(displayItems.length ? { display_items: displayItems } : {}),
     ...(displayTitle ? { display_title: displayTitle } : {}),
+    ...(displaySummary ? { display_summary: displaySummary } : {}),
     ...(metadata ? { metadata } : {}),
   };
 }
@@ -1594,6 +1777,23 @@ async function readBatch(uid: string, batchId: string): Promise<SyncRecycleBatch
           });
       }
     }
+    if (!batch.display_summary && (batch.kind === 'context' || batch.kind === 'workspace' || batch.kind === 'space_file')) {
+      const targetPath = inferRecycleTargetPath(batch.items, batch.kind);
+      const contentDir = batch.kind === 'space_file'
+        ? batch.items.map(item => item.path.split('/').slice(0, 3).join('/')).find(Boolean)
+        : undefined;
+      const targetDisplay = await describeRecycleTarget(
+        uid,
+        { archiveId: batchId },
+        batch.items,
+        batch.kind,
+        batch.label || (contentDir ? contentDir.split('/').at(-1) : undefined),
+        targetPath,
+        undefined,
+      );
+      if (targetDisplay.title && !batch.display_title) batch.display_title = targetDisplay.title;
+      if (targetDisplay.summary) batch.display_summary = targetDisplay.summary;
+    }
     // A legacy derived batch heading must not hide a now-resolved item title.
     // Explicit labels are user-owned and retain their existing precedence.
     if (batch.display_title
@@ -1624,7 +1824,8 @@ export async function createRecycleBatch(
   relPaths: string[],
   nowMs = Date.now(),
   restoreMetadata?: SyncRecycleMetadata,
-  opts: { source?: RecycleSource; kind?: RecycleKind; label?: string; strict?: boolean } = {},
+  opts: { source?: RecycleSource; kind?: RecycleKind; label?: string; strict?: boolean;
+    targetPath?: string; targetSpaceId?: string } = {},
 ): Promise<SyncRecycleBatch | null> {
   const source: RecycleSource = opts.source === 'app' ? 'app' : 'cloud_sync';
   const uniquePaths = await expandRecycleRelPaths(uid, relPaths);
@@ -1659,11 +1860,16 @@ export async function createRecycleBatch(
     try {
       const src = resolveCloudRelPath(userCloudRoot(uid), relPath);
       const st = await fsp.stat(src);
-      if (!st.isFile()) continue;
+      if (!st.isFile() && !st.isDirectory()) continue;
       const dest = recycleFileAbs(uid, id, relPath);
       await fsp.mkdir(path.dirname(dest), { recursive: true });
-      await fsp.copyFile(src, dest);
-      items.push({ path: relPath, size: st.size });
+      if (st.isDirectory()) {
+        await fsp.mkdir(dest, { recursive: true });
+        items.push({ path: relPath, size: 0, type: 'directory' });
+      } else {
+        await fsp.copyFile(src, dest);
+        items.push({ path: relPath, size: st.size, type: 'file' });
+      }
     } catch (err: any) {
       failedArchivePaths.push(relPath);
       if (err?.code !== 'ENOENT') {
@@ -1712,6 +1918,9 @@ export async function createRecycleBatch(
   const metadata = normalizeMetadata(restoreMetadata)
     || await snapshotRecycleMetadata(uid, uniquePaths);
   const displayItems = await buildRecycleDisplayItems(uid, id, items, metadata, opts.kind, opts.label);
+  const targetDisplay = await describeRecycleTarget(
+    uid, id, items, opts.kind, opts.label, opts.targetPath, opts.targetSpaceId,
+  );
   const batch: SyncRecycleBatch = {
     id,
     reason: source === 'app' ? 'app_delete' : 'remote_tombstone',
@@ -1724,6 +1933,8 @@ export async function createRecycleBatch(
     total_bytes: items.reduce((sum, it) => sum + it.size, 0),
     paths_preview: items.slice(0, PREVIEW_LIMIT).map((it) => it.path),
     ...(displayItems.length ? { display_items: displayItems } : {}),
+    ...(targetDisplay.title ? { display_title: targetDisplay.title } : {}),
+    ...(targetDisplay.summary ? { display_summary: targetDisplay.summary } : {}),
     ...(metadata ? { metadata } : {}),
   };
   await fsp.writeFile(batchMetaFile(uid, id), JSON.stringify(batch, null, 2));
@@ -1740,7 +1951,7 @@ export async function createRecycleBatch(
 export async function createAppRecycleBatch(
   uid: string,
   relPaths: string[],
-  opts: { kind?: RecycleKind; label?: string; strict?: boolean } = {},
+  opts: { kind?: RecycleKind; label?: string; strict?: boolean; targetPath?: string; targetSpaceId?: string } = {},
 ): Promise<SyncRecycleBatch | null> {
   const expanded = new Set<string>();
   let invalidPathCount = 0;
@@ -1754,6 +1965,9 @@ export async function createAppRecycleBatch(
       for (const f of files) expanded.add(f);
     } else {
       expanded.add(relPath);
+    }
+    for (const emptyDir of await collectCloudEmptyDirectories(uid, relPath)) {
+      expanded.add(emptyDir);
     }
   }
   log.info('app recycle request expanded', {
@@ -1769,6 +1983,8 @@ export async function createAppRecycleBatch(
     kind: opts.kind,
     label: opts.label,
     strict: opts.strict,
+    targetPath: opts.targetPath,
+    targetSpaceId: opts.targetSpaceId,
   });
 }
 
@@ -1861,8 +2077,9 @@ export async function createAppRecycleBatchForCloudEntry(
   uid: string,
   relPath: string,
   kind: RecycleKind = 'other',
+  opts: { targetPath?: string; targetSpaceId?: string; strict?: boolean } = {},
 ): Promise<SyncRecycleBatch | null> {
-  return createAppRecycleBatch(uid, [relPath], { kind });
+  return createAppRecycleBatch(uid, [relPath], { kind, ...opts });
 }
 
 export async function createAppRecycleBatchForAgent(
@@ -2001,6 +2218,20 @@ export async function restoreRecycleBatch(
   const now = new Date();
   for (const item of batch.items) {
     try {
+      if (item.type === 'directory') {
+        const dest = resolveCloudRelPath(userCloudRoot(uid), item.path);
+        try {
+          await fsp.stat(dest);
+          skipped.push(item.path);
+          continue;
+        } catch (err: any) {
+          if (err?.code !== 'ENOENT') throw err;
+        }
+        await fsp.mkdir(dest, { recursive: true });
+        await fsp.utimes(dest, now, now);
+        restored.push(item.path);
+        continue;
+      }
       const src = recycleFileAbs(uid, batchId, item.path);
       const dest = resolveCloudRelPath(userCloudRoot(uid), item.path);
       try {
@@ -2076,6 +2307,10 @@ export async function restoreRecycleBatch(
   if (restored.some(rel => /^cloud\/agents\/[^/]+\/agent\.json$/.test(rel))) {
     const { refreshRestoredAgentCatalog } = await import('./agents');
     await refreshRestoredAgentCatalog(uid);
+  }
+  for (const rel of [...restored, ...skipped]) {
+    const sid = /^cloud\/spaces\/([^/]+)\.json$/.exec(rel)?.[1];
+    if (sid && safeId(sid)) invalidateSpaceDirCache(uid, sid);
   }
   log.info('restored recycle batch processed', {
     user_id: maskId(uid),

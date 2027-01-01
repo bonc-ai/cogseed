@@ -12,7 +12,7 @@ let {
   nextNightlyRunAt,
   readRecallCaptureSettings,
   updateRecallCaptureSettings,
-} = {} as typeof import('../../../../src/main/features/recall/capture-settings');
+} = {} as typeof import('../../../../src/main/features/cognition/capture-settings');
 
 let tmpDir: string;
 let previousRoot: string | undefined;
@@ -24,7 +24,7 @@ beforeEach(async () => {
   process.env.COGSEED_WORKSPACE_ROOT = tmpDir;
   // paths.ts fixes its root at import time; load it after the case's temporary root.
   ({ isWithinNightlyWindow, nextNightlyRunAt, readRecallCaptureSettings, updateRecallCaptureSettings }
-    = await import('../../../../src/main/features/recall/capture-settings'));
+    = await import('../../../../src/main/features/cognition/capture-settings'));
 });
 
 afterEach(() => {
@@ -35,7 +35,7 @@ afterEach(() => {
 
 describe('Recall capture settings', () => {
   it.each([false, true])('retires legacy stock scope %s while preserving the discovery switch', async (legacyScope) => {
-    const store = await import('../../../../src/main/features/recall/store');
+    const store = await import('../../../../src/main/features/cognition/store');
     const base = await updateRecallCaptureSettings('capture-user', { enabled: false });
     await store.writeRecallJsonRecord('capture-user', 'capture-settings', 'settings', {
       ...base, enabled: false, stockOrganizationEnabled: legacyScope,
@@ -113,7 +113,7 @@ describe('Recall capture settings', () => {
 
   it('normalizes legacy execution policies to nightly without rewriting historical settings', async () => {
     // 历史执行策略读取时归一为 nightly，但不回写历史配置。
-    const store = await import('../../../../src/main/features/recall/store');
+    const store = await import('../../../../src/main/features/cognition/store');
     await store.updateRecallJsonRecord('capture-user', 'capture-settings', 'settings', () => ({
       schemaVersion: 1,
       ownerId: 'capture-user',
@@ -134,7 +134,7 @@ describe('Recall capture settings', () => {
   });
 
   it('存量 auto 策略读取为逐条确认，读取不改写原始配置', async () => {
-    const store = await import('../../../../src/main/features/recall/store');
+    const store = await import('../../../../src/main/features/cognition/store');
     const settings = await updateRecallCaptureSettings('capture-user', { executionPolicy: 'nightly' });
     await store.updateRecallJsonRecord('capture-user', 'capture-settings', 'settings', () => ({ ...settings, reviewPolicy: 'auto' }));
     expect((await readRecallCaptureSettings('capture-user')).reviewPolicy).toBe('manual');
@@ -149,7 +149,7 @@ describe('Recall capture settings', () => {
     for (const executionPolicy of ['manual', 'smart', 'immediate'] as const) {
       await expect(updateRecallCaptureSettings('capture-user', { executionPolicy })).rejects.toThrow(/only nightly/);
     }
-    const store = await import('../../../../src/main/features/recall/store');
+    const store = await import('../../../../src/main/features/cognition/store');
     const current = await readRecallCaptureSettings('capture-user');
     await store.updateRecallJsonRecord('capture-user', 'capture-settings', 'settings', () => ({
       ...current, autoApproval: true, autoApprovalPolicyVersion: 2, autoApprovalEpoch: 'legacy-epoch', reviewPolicy: 'auto', executionPolicy: 'manual',
@@ -160,7 +160,7 @@ describe('Recall capture settings', () => {
   });
 
   it('preserves a legacy manual opt-out until the user explicitly enables nightly capture', async () => {
-    const store = await import('../../../../src/main/features/recall/store');
+    const store = await import('../../../../src/main/features/cognition/store');
     const initial = await updateRecallCaptureSettings('capture-user', { enabled: true });
     await store.writeRecallJsonRecord('capture-user', 'capture-settings', 'settings', {
       ...initial, enabled: true, executionPolicy: 'manual', autoApproval: true, autoApprovalEpoch: 'legacy-epoch',
@@ -176,7 +176,7 @@ describe('Recall capture settings', () => {
   });
 
   it('does not offer daytime catch-up even when reading a historical true field', async () => {
-    const store = await import('../../../../src/main/features/recall/store');
+    const store = await import('../../../../src/main/features/cognition/store');
     const settings = await readRecallCaptureSettings('capture-user');
     await store.updateRecallJsonRecord('capture-user', 'capture-settings', 'settings', () => ({ ...settings, catchUpMissed: true }));
     expect((await readRecallCaptureSettings('capture-user')).catchUpMissed).toBe(false);

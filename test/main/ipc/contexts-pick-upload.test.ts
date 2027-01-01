@@ -192,6 +192,20 @@ describe('space library picker', () => {
     },
   );
 
+  it('keeps personal files when the recycle snapshot cannot be written', async () => {
+    const { userContextsDir, userRecycleDir } = await import('../../../src/main/paths');
+    const file = path.join(userContextsDir(TEST_UID), 'protected.md');
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, '# Protected');
+    const recycleDir = userRecycleDir(TEST_UID);
+    fs.mkdirSync(path.dirname(recycleDir), { recursive: true });
+    fs.writeFileSync(recycleDir, 'simulated archive path collision');
+    expect(await invoke('contexts.delete', { path: 'protected.md' })).toMatchObject({
+      ok: false, error: 'recycle_failed',
+    });
+    expect(fs.readFileSync(file, 'utf8')).toBe('# Protected');
+  });
+
   it('keeps a space file when the recycle archive is unavailable', async () => {
     const { createSpace } = await import('../../../src/main/features/spaces');
     const { spaceFilesDir, userRecycleDir } = await import('../../../src/main/paths');

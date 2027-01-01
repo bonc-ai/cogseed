@@ -5,7 +5,19 @@ import {syncBuiltinESMExports} from 'node:module';
 import fs from 'node:fs';import os from 'node:os';import path from 'node:path';
 const model=vi.hoisted(()=>({calls:[] as string[],hold:null as null|Promise<void>,release:null as null|(()=>void),waiting:false,controllers:[] as Array<{shutdown():Promise<void>}>}));
 vi.mock('../../../src/main/logger',()=>({createLogger:()=>({debug(){},info(){},warn(){},error(){}})}));
-vi.mock('../../../src/main/model/client',()=>({async *streamChatWithModel(opts:any){model.calls.push(opts.sessionId);if(model.hold)await model.hold;yield {type:'final',text:'A2 synthetic original result.'};yield {type:'done'};},async chatWithModel(){throw new Error('no business/title model allowed');},abortActiveSessionsForConversation:()=>0,hasActiveSession:()=>false}));
+vi.mock('../../../src/main/model/client',()=>({
+ async *streamChatWithModel(opts:any){
+  model.calls.push(opts.sessionId);
+  if(model.hold)await model.hold;
+  const text = model.waiting && model.calls.length === 1
+   ? '<agent-input-form>\n{"fields":[{"id":"answer","label":"Confirm","type":"text","required":true}]}\n</agent-input-form>'
+   : 'A2 synthetic original result.';
+  yield {type:'final',text};
+  yield {type:'done'};
+ },
+ async chatWithModel(){throw new Error('no business/title model allowed');},
+ abortActiveSessionsForConversation:()=>0,hasActiveSession:()=>false,
+}));
 const UID='a2-fixture',AGENT='a2-owner';let root:string,previous:string|undefined;
 beforeEach(async()=>{vi.resetModules();model.calls=[];model.hold=null;model.release=null;model.waiting=false;model.controllers=[];root=fs.mkdtempSync(path.join(os.tmpdir(),'a2-routine-'));previous=process.env.COGSEED_WORKSPACE_ROOT;process.env.COGSEED_WORKSPACE_ROOT=root;(await import('../../../src/main/features/users')).activateUser(UID);// Actual native ownership/lifecycle remains real. Only the Runtime transport is inert.
 vi.doMock('../../../src/main/features/cogseed_backend/runtime-controller',async importOriginal=>{
@@ -292,7 +304,9 @@ describe('A2 SPEC revision',()=>{
   await f.dispatch.dispatchPersonalBotRoutineRun(UID,f.task.id,f.runKey);await idle(f.reserved.intendedConversationId);
   expect(injected).toBe(true);expect(model.calls).toHaveLength(1);expect(fs.readFileSync(paths.cogseedTaskFile(UID,prior!.taskId)).equals(before!)).toBe(true);expect((await f.row()).rootTaskId).toBeUndefined();
  });
- async function oldGroup(){
+ async function oldGroup(waitForInput = false){
+  // Direct delivery finishes plain replies. A pending receipt needs a real unanswered form.
+  model.waiting = waitForInput;
   const f=await prepared(),cid=f.reserved.intendedConversationId,personal=await import('../../../src/main/features/personal_bot');
   await personal.createPersonalBotRoutineConversation(UID,{agentId:AGENT,spaceId:null,conversationId:cid,routineId:f.task.id,title:'Old group routine',isCurrent:()=>true});
   const paths=await import('../../../src/main/paths'),other='a2-group-peer';fs.mkdirSync(paths.agentDir(UID,other),{recursive:true});fs.writeFileSync(paths.agentDefinitionFile(UID,other),JSON.stringify({agent_id:other,name:'Synthetic group peer',workflow:'Return bounded synthetic text.',created_at:'t',updated_at:'t'}));
@@ -326,7 +340,7 @@ describe('A2 SPEC revision',()=>{
     return finish(input);
   });
   try {
-    const f=await oldGroup();
+    const f=await oldGroup(true);
     const taskId=f.taskRecord.taskId;
     const taskEvents=()=>readCogSeedTaskEvents(UID,taskId);
     const before=await taskEvents();
@@ -376,7 +390,7 @@ describe('A2 SPEC revision',()=>{
   }
  });
  it('keeps the original terminal old group receipt when its task is explicitly retried',async()=>{
-  const f=await oldGroup();
+  const f=await oldGroup(true);
   const taskId=f.taskRecord.taskId;
   const {readCogSeedTask}=await import('../../../src/main/features/cogseed_backend/task-store');
   const {transitionCogSeedTask}=await import('../../../src/main/features/cogseed_backend/lifecycle');

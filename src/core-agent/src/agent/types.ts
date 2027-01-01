@@ -73,6 +73,8 @@ export type AgentRunParams = {
    * (the runner calls it between awaits); return `[]`/undefined for no steer.
    */
   drainSteer?: () => string[] | undefined;
+  /** Synchronous acknowledgement after the complete batch enters the session. */
+  onSteerApplied?: () => void;
   /** Optional host gate for evidence-sensitive final responses. When required,
    * the runner withholds the terminal text from the event stream until the
    * host returns the approved replacement. Tool-using intermediate turns are

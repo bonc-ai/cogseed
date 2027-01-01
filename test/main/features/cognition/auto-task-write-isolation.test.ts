@@ -115,7 +115,7 @@ describe('auto task cognition write isolation', () => {
   it('blocks owner_only and cross-project records in task-scoped ontology inventory and recordId reads', async () => {
     const { createOntologyMd, mutateOntologyMd } = await import('../../../../src/main/features/cognition/ontology-md/store');
     const { createOntologyTools } = await import('../../../../src/main/model/core-agent/ontology-tools');
-    const { classifyInheritedAsset } = await import('../../../../src/main/features/recall/cognition-selection');
+    const { classifyInheritedAsset } = await import('../../../../src/main/features/cognition/cognition-selection');
 
     await createOntologyMd(uid, { id: 'mod-a', title: '项目A', scope: 'project', scopeId: 'proj-a', access: 'task' });
     await createOntologyMd(uid, { id: 'mod-a-priv', title: '项目A私有', scope: 'project', scopeId: 'proj-a', access: 'owner_only' });

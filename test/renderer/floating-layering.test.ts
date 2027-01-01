@@ -43,19 +43,16 @@ describe('floating layer ordering', () => {
 
   it('keeps the user menu above its trigger with the shared popover layer', () => {
     const css = readRendererCss();
-    // 锚定行首主块（折叠态的 body.sidebar-collapsed .hub-chip-menu 在更前面）。
     const menuBlock = css.match(/^\.hub-chip-menu\s*\{[\s\S]*?\}/m)?.[0] || '';
     expect(menuBlock).toContain('bottom: calc(100% + 6px)');
     expect(menuBlock).toContain('z-index: var(--z-popover)');
     expect(menuBlock).toContain('padding: var(--space-1)');
   });
 
-  it('removes the collapsed rail while keeping the shell recovery entry', () => {
+  it('keeps the page header available without an empty sidebar action', () => {
     const shellCss = readShellCss();
-    // 折叠态现在区分「peek 预览」：主块带 :not(.sidebar-peek) 限定，语义不变。
-    expect(shellCss).toMatch(/body\.sidebar-collapsed(?::not\(\.sidebar-peek\))? \.sidebar\s*\{[^}]*width:\s*0 !important/);
-    expect(shellCss).toMatch(/body\.sidebar-collapsed(?::not\(\.sidebar-peek\))? \.sidebar > \*\s*\{[^}]*display:\s*none/);
-    expect(shellCss).toMatch(/body\.shell-sidebar-hidden \.ui-page-header__shell,\s*body\.shell-no-sidebar \.ui-page-header__shell\s*\{[^}]*display:\s*flex/);
+    expect(shellCss).toMatch(/body\.shell-no-sidebar \.ui-page-header__shell\s*\{[^}]*display:\s*flex/);
+    expect(shellCss).toMatch(/body\.shell-no-sidebar \.ui-page-header__shell \.shell-header-expand\s*\{[^}]*display:\s*none/);
   });
 
   it('keeps open and active state styles for the footer user menu', () => {

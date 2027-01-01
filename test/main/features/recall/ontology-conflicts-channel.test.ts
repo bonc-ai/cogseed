@@ -15,7 +15,7 @@ vi.mock('../../../../src/main/features/search', () => ({
 
 // embedding 替身：任意未知文本对都高相似（[0.5,0.5] 彼此余弦=1），
 // 让每对值都能走到 LLM 判定，聚焦本文件关注的判定通道本身。
-vi.mock('../../../../src/main/features/recall/similarity', () => ({
+vi.mock('../../../../src/main/features/cognition/similarity', () => ({
   embedForDedup: async () => [0.5, 0.5],
   cosineScore: (a: number[], b: number[]) => {
     const dot = a[0] * b[0] + a[1] * b[1];
@@ -31,7 +31,7 @@ const channel = vi.hoisted(() => ({
   calls: [] as Array<Record<string, unknown>>,
   respond: null as null | { text?: string; error?: unknown; hang?: boolean },
 }));
-vi.mock('../../../../src/main/features/recall/capture-model-routing', () => ({
+vi.mock('../../../../src/main/features/cognition/capture-model-routing', () => ({
   runRecallCaptureModel: vi.fn(async (_userId: string, options: Record<string, unknown>) => {
     channel.calls.push({ ...options });
     if (channel.respond?.hang) await new Promise(() => {});
@@ -60,7 +60,7 @@ afterEach(() => {
 });
 
 async function loadModule() {
-  return import('../../../../src/main/features/recall/ontology-conflicts');
+  return import('../../../../src/main/features/cognition/ontology-conflicts');
 }
 
 async function conflictsMd(): Promise<string> {

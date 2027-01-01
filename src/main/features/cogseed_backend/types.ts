@@ -243,6 +243,7 @@ export type CogSeedTaskEventType =
   | 'task.created'
   | 'task.queued'
   | 'task.started'
+  | 'task.background'
   | 'task.waiting_user'
   | 'model.delta'
   | 'progress'
@@ -296,10 +297,10 @@ export interface CogSeedCoordinationRecord {
 /** Host-only learning lineage. Pure decoding here avoids backend/store -> Recall
  * initialization cycles. Malformed present metadata remains marked and held. */
 export interface TaskLearningMetadata {
-  task_learning_deny_refs?: import('../recall/task-learning-boundary').TaskLearningDenyRef[];
+  task_learning_deny_refs?: import('../cognition/task-learning-boundary').TaskLearningDenyRef[];
   task_learning_unresolved?: true;
 }
-export function normalizeTaskLearningDenyRefs(value: unknown): import('../recall/task-learning-boundary').TaskLearningDenyRef[] {
+export function normalizeTaskLearningDenyRefs(value: unknown): import('../cognition/task-learning-boundary').TaskLearningDenyRef[] {
   if (!Array.isArray(value) || !value.length || value.length > 256) throw new Error('task_scope_source_unverifiable');
   const fields = ['version', 'sourceControlId', 'conversationId', 'ownerRunId', 'submitRequestId', 'rootMessageId'];
   const refs = value.map(raw => {

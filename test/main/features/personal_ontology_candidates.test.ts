@@ -346,8 +346,8 @@ const GATE_VECTORS: Record<string, [number, number]> = {
   每年旅行一次: [0, 1],
 };
 let gateEmbeddingAvailable = false;
-vi.mock('../../../src/main/features/recall/similarity', async (importOriginal) => {
-  const original = await importOriginal<typeof import('../../../src/main/features/recall/similarity')>();
+vi.mock('../../../src/main/features/cognition/similarity', async (importOriginal) => {
+  const original = await importOriginal<typeof import('../../../src/main/features/cognition/similarity')>();
   return {
     ...original,
     embedForDedup: async (_uid: string, text: string): Promise<number[] | null> => {

@@ -7,17 +7,22 @@
 import { isKstarOntologyMdId, ontologyMdTaskAssignmentMatches } from './task-scope';
 import { assertNotForbiddenToPersist } from '../../../util/cognition-sensitivity';
 import { createHash } from 'node:crypto';
+import * as fs from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import { t } from '../../../i18n';
+import { projectMetaFile } from '../../../paths';
+import { readJson, safeId } from '../../../storage';
 import { captureSessionAccountGuard } from '../../../model/core-agent/session-store';
 import { captureConversationSourceScopeGuard, getConversationSourceSnapshot } from '../../chats';
+import { getSpace } from '../../spaces';
 import { createReadInputProof } from '../../../util/read-input-proof';
 import { withCognitionCommitLifetime } from '../../cognition_kernel/store';
 import { validatePersonalBotSpace } from '../../personal_bot';
-import { assertHostTaskAction, captureHostTaskAction } from '../../recall/task-learning-boundary';
+import { assertHostTaskAction, captureHostTaskAction } from '../task-learning-boundary';
 import { assertCognitionManagementTarget, editInstructionNegated, type CognitionEditHost } from '../edit-service';
 import { OntologyError, type OntologyTaskScopeContext } from '../ontology-primitives';
 import { confirmCognitionManagement } from '../management-confirmation';
+import { recordCognitionWriteDiagnostic } from '../write-diagnostics';
 import {
   extractSourceTags,
   parseOntologyMd,
@@ -41,6 +46,9 @@ import {
 
 export type OntologyMdLoopHost = CognitionEditHost & {
   allowOwnerOnly?: boolean;
+  /** When true on an interactive apply turn, skip Step 1 target_confirmation_required
+   * for create_ontology / upsert_rule and proceed directly to the single host confirmation modal. */
+  singleStepConfirmation?: boolean;
   context?: OntologyTaskScopeContext;
   projectId?: string;
   workspaceId?: string;
@@ -152,10 +160,45 @@ function normalizeTitleKey(value: string): string {
   return String(value || '').normalize('NFKC').replace(/\s+/g, ' ').trim().toLowerCase();
 }
 
-function formatScopeLabel(scope: OntologyMdScope, scopeId?: string): string {
-  if (scope === 'workspace') return scopeId ? `当前工作空间（${scopeId}）` : '当前工作空间';
-  if (scope === 'project') return scopeId ? `当前项目（${scopeId}）` : '当前项目';
-  return '个人通用范围';
+async function resolveScopeDisplayName(
+  userId: string,
+  scope: OntologyMdScope,
+  scopeId?: string,
+): Promise<string | undefined> {
+  if (!scopeId || !safeId(scopeId)) return undefined;
+  if (scope === 'workspace') {
+    try {
+      const space = await getSpace(userId, scopeId);
+      const name = String(space?.name || '').trim();
+      if (name) return name;
+    } catch {
+      // Fall back to generic workspace label without exposing raw IDs.
+    }
+    return undefined;
+  }
+  if (scope === 'project') {
+    try {
+      const file = projectMetaFile(userId, scopeId);
+      if (!fs.existsSync(file)) return undefined;
+      const meta = await readJson<Record<string, unknown>>(file);
+      const name = String(meta?.name || meta?.title || '').trim();
+      if (name) return name;
+    } catch {
+      // Fall back to generic project label without exposing raw IDs.
+    }
+    return undefined;
+  }
+  return undefined;
+}
+
+function formatScopeLabel(scope: OntologyMdScope, scopeName?: string): string {
+  if (scope === 'workspace') return scopeName ? `仅当前工作空间「${scopeName}」生效` : '仅当前工作空间生效';
+  if (scope === 'project') return scopeName ? `项目「${scopeName}」` : '当前项目';
+  return '个人通用（跨所有工作空间生效）';
+}
+
+function formatAccessLabel(access: OntologyMdAccess): string {
+  return access === 'owner_only' ? '仅自己可见' : '允许助手读取';
 }
 
 function listEditableVisibleTargets(
@@ -211,13 +254,14 @@ function buildTargetConfirmationResult(params: {
   operation: OntologyMdLoopOperation;
   scope: OntologyMdScope;
   scopeId?: string;
+  scopeName?: string;
   access: OntologyMdAccess;
   sourceMessageId?: string;
   existingTargets: OntologyMdTargetConfirmation['existingTargets'];
   ontologyId?: string;
   version?: number;
 }): OntologyMdLoopEditResult {
-  const scopeText = formatScopeLabel(params.scope, params.scopeId);
+  const scopeText = formatScopeLabel(params.scope, params.scopeName);
   const existingHint = params.existingTargets.length
     ? `（或写入已有本体：${params.existingTargets.map((t) => `「${t.title}」`).join('、')}）`
     : '';
@@ -293,15 +337,16 @@ async function sourceScope(userId: string, cid: string) {
     proof.assertCurrent();
   };
   assertCurrent();
+  const isPersonalBot = Boolean(conversation.personal_bot_agent_id);
   const taskContext = {
     agentId: conversation.personal_bot_agent_id,
     workspaceId: conversation.space_id || undefined,
     resolvedWorkspaceId: conversation.space_id || null,
     projectId: conversation.project_id || undefined,
   };
-  if (conversation.space_id) return { scope: 'workspace' as const, scopeId: conversation.space_id, assertCurrent, taskContext };
-  if (conversation.project_id) return { scope: 'project' as const, scopeId: conversation.project_id, assertCurrent, taskContext };
-  return { scope: 'personal' as const, assertCurrent, taskContext };
+  if (conversation.space_id) return { scope: 'workspace' as const, scopeId: conversation.space_id, isPersonalBot, assertCurrent, taskContext };
+  if (conversation.project_id) return { scope: 'project' as const, scopeId: conversation.project_id, isPersonalBot, assertCurrent, taskContext };
+  return { scope: 'personal' as const, isPersonalBot, assertCurrent, taskContext };
 }
 
 function assertTargetScope(scope: Awaited<ReturnType<typeof sourceScope>>, meta: { scope: string; scopeId?: string }) {
@@ -362,6 +407,9 @@ export async function editOntologyMdInLoop(
     if (input.mode !== undefined && input.mode !== 'propose' && input.mode !== 'apply_if_authorized')
       throw new OntologyMdError('invalid_input', t('cognition.create.invalid_input'));
     const mode = input.mode === 'propose' ? 'propose' : 'apply_if_authorized';
+    const useSingleStepConfirmation = host.singleStepConfirmation === true
+      && mode === 'apply_if_authorized'
+      && Boolean(host.cid && host.turnId);
     const reason = String(input.reason || '').trim();
     if (!reason || reason.length > 1_000) throw new OntologyMdError('invalid_input', t('cognition.create.invalid_input'));
     assertNotForbiddenToPersist([reason]);
@@ -397,26 +445,52 @@ export async function editOntologyMdInLoop(
       const access = input.access || 'task';
       if (access !== 'task' && access !== 'owner_only') throw new OntologyMdError('invalid_input', t('cognition.create.invalid_input'));
       if (host.allowOwnerOnly === false && access === 'owner_only') {
-        return { status: 'blocked', code: 'not_authorized', reason: '当前任务无权创建仅本人可见的本体' };
+        return {
+          status: 'blocked',
+          code: 'not_authorized',
+          reason: '对话中不能创建仅本人可见（owner_only）的本体，否则助手在当前和后续会话中均无法读取。请改用 access: "task" 重新提交。',
+        };
       }
-      const requestedScope = { scope: input.scope ?? scope.scope, scopeId: input.scopeId ?? scope.scopeId };
-      assertTargetScope(scope, requestedScope);
-      try {
-        assertCognitionManagementTarget(host, { id, title });
-      } catch (err) {
-        if (err instanceof OntologyError && err.code === 'not_authorized') {
-          return buildTargetConfirmationResult({
-            reason: err.message,
-            suggestedTitle: title,
-            operation: 'create_ontology',
-            scope: requestedScope.scope,
-            scopeId: requestedScope.scopeId,
-            access,
-            sourceMessageId: host.sourceMessageId,
-            existingTargets: listEditableVisibleTargets(userId, scope),
-          });
+      const targetScope: OntologyMdScope = input.scope ?? scope.scope;
+      if (targetScope !== 'personal' && targetScope !== 'project' && targetScope !== 'workspace') {
+        throw new OntologyMdError('invalid_input', t('cognition.create.invalid_input'));
+      }
+      const rawScopeId = input.scopeId !== undefined ? String(input.scopeId).trim() : undefined;
+      const targetScopeId = targetScope === 'personal'
+        ? (rawScopeId || undefined)
+        : (input.scopeId !== undefined ? (rawScopeId || undefined) : (targetScope === scope.scope ? scope.scopeId : undefined));
+      const requestedScope: { scope: OntologyMdScope; scopeId?: string } = targetScopeId
+        ? { scope: targetScope, scopeId: targetScopeId }
+        : { scope: targetScope };
+      const isAllowedCrossSpacePersonalCreate = scope.isPersonalBot
+        && scope.scope === 'workspace'
+        && requestedScope.scope === 'personal'
+        && !requestedScope.scopeId
+        && access === 'task'
+        && !isKstarOntologyMdId(id);
+      if (!isAllowedCrossSpacePersonalCreate) {
+        assertTargetScope(scope, requestedScope);
+      }
+      const scopeName = await resolveScopeDisplayName(userId, requestedScope.scope, requestedScope.scopeId);
+      if (!useSingleStepConfirmation) {
+        try {
+          assertCognitionManagementTarget(host, { id, title });
+        } catch (err) {
+          if (err instanceof OntologyError && err.code === 'not_authorized') {
+            return buildTargetConfirmationResult({
+              reason: err.message,
+              suggestedTitle: title,
+              operation: 'create_ontology',
+              scope: requestedScope.scope,
+              scopeId: requestedScope.scopeId,
+              scopeName,
+              access,
+              sourceMessageId: host.sourceMessageId,
+              existingTargets: listEditableVisibleTargets(userId, scope),
+            });
+          }
+          throw err;
         }
-        throw err;
       }
       const duplicate = findDuplicateVisibleOntology(userId, title, requestedScope, scope);
       if (duplicate) {
@@ -490,7 +564,13 @@ export async function editOntologyMdInLoop(
           .map((r, i) => `${i + 1}. ${r.title}${r.condition ? `（适用：${r.condition}）` : ''}：${r.body}`)
           .join('\n')
         : '';
-      const preview = requireCompletePreview(`将创建新本体「${title}」 (${id})\n${description}\n${requestedScope.scope} ${requestedScope.scopeId ?? ''} · ${access}${rulesPreview}`);
+      const previewLines = [
+        `将创建新本体「${title}」`,
+        ...(description ? [description] : []),
+        `适用范围：${formatScopeLabel(requestedScope.scope, scopeName)}`,
+        `可见权限：${formatAccessLabel(access)}`,
+      ];
+      const preview = requireCompletePreview(`${previewLines.join('\n')}${rulesPreview}`);
       if (mode === 'propose') {
         await assertCurrent();
         return { status: 'preview', summary: preview, preview };
@@ -555,6 +635,12 @@ export async function editOntologyMdInLoop(
       };
     }
     if (input.expectedVersion !== prevVersion) {
+      recordCognitionWriteDiagnostic(userId, {
+        kind: 'version_conflict',
+        source: 'ontology_md_edit',
+        ontologyId,
+        code: 'expected_version_mismatch',
+      });
       return {
         status: 'blocked',
         ontologyId,
@@ -564,7 +650,8 @@ export async function editOntologyMdInLoop(
     }
     const writeOptions = { expectedVersion: prevVersion, expectedRaw: current.raw, preserveAuthority: true, assertCurrent,
       actor: 'user' as const, summary: reason, sourceRef: cid };
-    const previewHeading = `${title} (${ontologyId}, v${prevVersion})\n${current.parsed.meta.scope} ${current.parsed.meta.scopeId ?? ''} · ${current.parsed.meta.access}\n${reason}`;
+    const currentScopeName = await resolveScopeDisplayName(userId, current.parsed.meta.scope, current.parsed.meta.scopeId);
+    const previewHeading = `「${title}」（v${prevVersion}）\n适用范围：${formatScopeLabel(current.parsed.meta.scope, currentScopeName)} · ${formatAccessLabel(current.parsed.meta.access)}\n变更说明：${reason}`;
 
     if (input.operation === 'rollback') {
       assertCognitionManagementTarget({ ...host, allowDeicticTarget: false }, { id: ontologyId, title });
@@ -602,6 +689,7 @@ export async function editOntologyMdInLoop(
             operation: 'edit_markdown',
             scope: current.parsed.meta.scope,
             scopeId: current.parsed.meta.scopeId,
+            scopeName: currentScopeName,
             access: current.parsed.meta.access,
             sourceMessageId: host.sourceMessageId,
             existingTargets: listEditableVisibleTargets(userId, scope),
@@ -638,7 +726,7 @@ export async function editOntologyMdInLoop(
         ontologyId,
         version: saved.parsed.meta.version,
         previousVersion: prevVersion,
-        summary: `已更新 ${ontologyId}/ONTOLOGY.md（v${prevVersion} → v${saved.parsed.meta.version}）`,
+        summary: `已更新「${saved.parsed.meta.title}」（v${prevVersion} → v${saved.parsed.meta.version}）`,
         rollbackHint: { ontologyId, targetVersion: prevVersion },
       };
     }
@@ -728,7 +816,8 @@ export async function editOntologyMdInLoop(
       throw new OntologyMdError('invalid_input', '文档已有新名称对应的条目');
     }
     // Task proof binds real user intent, so the model's unrelated fields cannot name a target.
-    if (!String(host.taskText).normalize('NFKC').includes(targetName.normalize('NFKC'))) {
+    const skipTargetCheckForSingleStep = useSingleStepConfirmation && input.operation === 'upsert_rule';
+    if (!skipTargetCheckForSingleStep && !String(host.taskText).normalize('NFKC').includes(targetName.normalize('NFKC'))) {
       try {
         assertCognitionManagementTarget(host, { id: ontologyId, title });
       } catch (err) {
@@ -743,6 +832,7 @@ export async function editOntologyMdInLoop(
             operation: input.operation,
             scope: current.parsed.meta.scope,
             scopeId: current.parsed.meta.scopeId,
+            scopeName: currentScopeName,
             access: current.parsed.meta.access,
             sourceMessageId: host.sourceMessageId,
             existingTargets: listEditableVisibleTargets(userId, scope),
@@ -773,15 +863,24 @@ export async function editOntologyMdInLoop(
       ontologyId,
       version: updated.parsed.meta.version,
       previousVersion: prevVersion,
-      summary: `已保存至 ${ontologyId}/ONTOLOGY.md（v${prevVersion} → v${updated.parsed.meta.version}）`,
+      summary: `已保存至「${updated.parsed.meta.title}」（v${prevVersion} → v${updated.parsed.meta.version}）`,
       rollbackHint: { ontologyId, targetVersion: prevVersion },
     };
   } catch (error) {
     const code = error instanceof OntologyMdError || error instanceof OntologyError ? error.code : undefined;
+    const message = error instanceof Error ? error.message : '修改本体失败';
+    if (message.startsWith('cognition is forbidden to persist:')) {
+      recordCognitionWriteDiagnostic(userId, {
+        kind: 'gate_blocked',
+        source: 'ontology_md_edit',
+        ...(typeof input.ontologyId === 'string' ? { ontologyId: normalizeOntologyId(input.ontologyId) } : {}),
+        code: 'forbidden_to_persist',
+      });
+    }
     return {
       status: 'blocked',
       ...(code ? { code } : {}),
-      reason: error instanceof Error ? error.message : '修改本体失败',
+      reason: message,
     };
   }
 }

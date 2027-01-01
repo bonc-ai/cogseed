@@ -1,535 +1,957 @@
-import { WakeApprovals } from './WakeApprovals';
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { failureCategory, replacementAttempt, buildAttemptModels, buildRunModels, userStateForTask } from './runModels';
-import { acknowledgeRunCenterReview, actOnRunCenterTask, readRunCenterBoard, readRunCenterRuntime, readRunCenterTask, runCenterTaskTitle, watchRunCenterBoard, type BoardTask, type BoardGroup, type RunCenterTask, type RunCenterTaskAction, type RuntimeStatus } from '../api/runCenter';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { optionalRunCenterRead, reportRunCenterIssue } from '../api/runCenterLog';
+import { listBots, type Bot } from '../api/directory';
+import {
+  readExternalAgents,
+  readRemoteAgentNodes,
+  type ExternalAgentsSnapshot,
+  type RemoteAgentNode,
+} from '../api/externalAgents';
+import {
+  actOnRunCenterTask,
+  affectsRunCenterDetail,
+  archiveRunCenterTasksBatch,
+  listRunCenterWorktrees,
+  purgeArchivedRunCenterTasks,
+  readRunCenterAgents,
+  readRunCenterBoard,
+  readRunCenterDiagnostics,
+  readRunCenterRuntime,
+  recoverRunCenterTasks,
+  restartRunCenterRuntime,
+  runCenterTaskKindLabel,
+  runCenterTaskTitle,
+  watchRunCenterBoard,
+  type BoardTask,
+  type RunCenterAgentRegistry,
+  type RunCenterDiagnostics,
+  type RuntimeStatus,
+  type WorktreeProjection,
+} from '../api/runCenter';
+import { listSpaces, type SpaceItem } from '../api/spaces';
 import type { useI18n } from '../i18n';
-import { Icon } from './Icon';
-import { NavigationTabs } from './NavigationTabs';
-import { P3394Executions } from './P3394Executions';
-import { P3394ProtocolEvidence } from './P3394ProtocolEvidence';
-import { RunCenterAgents } from './RunCenterAgents';
-import { RunCenterCollaboration } from './RunCenterCollaboration';
-import { RunCenterCreate } from './RunCenterCreate';
-import { RunCenterSteer } from './RunCenterSteer';
-import { SharedButton } from './SharedFormControls';
+import { ContactsDialog } from './ContactsDialog';
+import { Glyph } from './Icon';
+import { useRunCenterMinute } from './RunCenterClock';
+import { Button } from './SharedFormControls';
+import { SharedModuleHeader, SharedTabs } from './SharedPageParts';
+import { RunCenterAnalyticsView } from './RunCenterAnalyticsView';
+import type { AgentIdentity } from './RunCenterAvatar';
+import {
+  formatTaskTime,
+  isTaskActive,
+  RunCenterDetail,
+} from './RunCenterDetail';
+import { RunCenterFleetView, type FleetSectionFocus } from './RunCenterFleetView';
+import { RunCenterLaunchpad, type LaunchpadDraft } from './RunCenterLaunchpad';
+import { computeOverviewMetrics, RunCenterOverviewBand } from './RunCenterOverviewBand';
+import { RunCenterTable, type LedgerTab } from './RunCenterTable';
+import { isTaskArchivable, isTaskPurgeable, processTaskSelection } from './runCenterCleanup';
+import { useLatestRequest } from './useLatestRequest';
 import './run-center.css';
 
 type T = ReturnType<typeof useI18n>['t'];
-type TaskAction = RunCenterTaskAction | 'acknowledge-review';
-type LoadState = 'loading' | 'ready' | 'error';
-function statusText(task: Pick<RunCenterTask, 'reviewStatus' | 'status'>, t: T) {
-  if (task.reviewStatus === 'acknowledged') return t('rendererNext.execution.acknowledged', '已阅，结果未核实');
-  return task.reviewStatus === 'waiting_confirmation' ? t('rendererNext.execution.review', '待复核')
-    : t(`run_center.status_${task.status}`, task.status);
-}
-function archiveText(status: NonNullable<RunCenterTask['libraryArchive']>, t: T) {
-  if (status.state === 'archived') return t('rendererNext.archive.archived', '已归档到资料库');
-  if (status.state === 'failed') return t('rendererNext.archive.failed', '资料库归档失败');
-  return t('rendererNext.archive.unconfirmed', '资料库归档待核实');
-}
-const TABS = ['tasks', 'agents', 'collaboration', 'executions'] as const;
-type Tab = typeof TABS[number];
-type Mode = 'board' | 'queue';
-const ACTIONS = [
-  { action: 'start', flag: 'start', label: 'start_planned', fallback: '开始运行' },
-  { action: 'retry', flag: 'retry', label: 'retry', fallback: '重试' },
-  { action: 'resume', flag: 'resume', label: 'resume', fallback: '继续' },
-  { action: 'recover-result', flag: 'recoverResult', label: 'recover_result', fallback: '恢复写回' },
-  { action: 'archive', flag: 'archive', label: 'remove_from_list', fallback: '从列表移除' },
-] as const;
+type MainView = 'ops' | 'fleet' | 'stats';
 
-const timeWindows = { all: 0, today: 1, '7d': 7, '30d': 30 };
+const NOTIFY_STORAGE_KEY = 'cogseed.runCenter.notify';
 
-const OVERVIEW_COLUMNS = ['attention', 'running', 'pending'] as const;
-const RECENT_TASK_LIMIT = 6;
-function taskDisplayColumn(task: BoardTask, active: boolean): BoardTask['column'] {
-  if (task.column !== 'archived') {
-    if (userStateForTask(task).attention) return 'attention';
-    return active ? 'running' : task.column;
-  }
-  // The host uses its fallback column for background runs that are still executing.
-  if (task.status === 'background') return 'running';
-  return task.column;
+function isLiveRunning(task: BoardTask): boolean {
+  return task.column !== 'archived'
+    && (task.column === 'running' || task.status === 'running' || task.status === 'queued' || task.status === 'background');
 }
 
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+function isUrgentHumanCheckpoint(task: BoardTask): boolean {
+  if (task.column === 'archived') return false;
+  if (task.status === 'waiting_user' && !isTaskArchivable(task)) return true;
+  if (task.browser?.phase === 'waiting' || task.browser?.phase === 'manual' || task.browser?.phase === 'expired') return true;
+  if (task.reviewStatus === 'waiting_confirmation' && task.status === 'completed') return true;
+  return false;
 }
 
-function formatTaskTime(value: string) {
-  const at = Date.parse(value);
-  return Number.isFinite(at) ? new Date(at).toLocaleString(document.documentElement.lang || undefined, {
-    dateStyle: 'short', timeStyle: 'short',
-  }) : value;
+/** Ordinary historical solo chat turns without deliverables or active issues are
+ *  quietly folded behind an opt-in chip so the management table stays signal-rich. */
+function isOrdinaryChatTurn(task: BoardTask): boolean {
+  if (task.column === 'archived') return false;
+  if (task.sourceKind !== 'agent-conversation') return false;
+  if (isLiveRunning(task) || isUrgentHumanCheckpoint(task)) return false;
+  if ((task.deliverableCount ?? 0) > 0 || task.libraryArchive || (task.childCount ?? 0) > 0) return false;
+  if (task.status === 'failed' || task.status === 'recoverable' || task.status === 'planned') return false;
+  return task.status === 'waiting_user' || task.status === 'completed';
 }
 
-export function RunCenter({ t, accountGeneration, initialTaskId, agents = [] }: {
+export function RunCenter({
+  t,
+  accountGeneration,
+  initialTaskId,
+  agents = [],
+  onOpenConversation,
+}: {
   t: T;
   accountGeneration: { current: number };
   initialTaskId?: string;
-  agents?: readonly { agent_id: string; name: string }[];
+  agents?: AgentIdentity[];
+  onOpenConversation?: (target: { conversationId: string; agentId?: string; spaceId?: string }) => void;
 }) {
-  const [tab, setTab] = useState<Tab>('tasks');
-  const tabs = useMemo(() => TABS.map(value => ({
-    value,
-    label: value === 'executions'
-      ? t('rendererNext.p3394.title', '本机执行记录')
-      : t(`run_center.view_${value}`, { tasks: '任务', agents: '智能体', collaboration: '协作' }[value]),
-    attrs: { id: `run-center-tab-${value}`, 'aria-controls': `run-center-panel-${value}`, 'data-run-center-tab': value },
-  })), [t]);
   const [tasks, setTasks] = useState<BoardTask[]>([]);
-  const [groups, setGroups] = useState<BoardGroup[]>([]);
   const [runtime, setRuntime] = useState<RuntimeStatus | null>(null);
-  const [state, setState] = useState<LoadState>('loading');
-  const [error, setError] = useState('');
-  const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [detail, setDetail] = useState<RunCenterTask | null>(null);
-  const [detailState, setDetailState] = useState<LoadState>('loading');
-  const [detailError, setDetailError] = useState('');
-  const [actionBusy, setActionBusy] = useState<TaskAction | null>(null);
-  const [reviewConflict, setReviewConflict] = useState(false);
-  const [actionError, setActionError] = useState('');
-  const [showCreate, setShowCreate] = useState(false);
-  const [mode, setMode] = useState<Mode>('board');
-  const [search, setSearch] = useState('');
-  const [source, setSource] = useState('');
-  const [agent, setAgent] = useState('');
-  const [time, setTime] = useState<keyof typeof timeWindows>('all');
-  const [archived, setArchived] = useState(false);
-  const actionInFlight = useRef(false);
-  const listRef = useRef<HTMLDivElement>(null);
-  const detailRef = useRef<HTMLElement>(null);
-  const boardRequest = useRef(0);
-  const detailRequest = useRef(0);
-  const mounted = useRef(false);
-  const requestedTask = useRef(initialTaskId);
+  const [registry, setRegistry] = useState<RunCenterAgentRegistry | null>(null);
+  const [bots, setBots] = useState<Bot[]>([]);
+  const [external, setExternal] = useState<ExternalAgentsSnapshot | null>(null);
+  const [remoteNodes, setRemoteNodes] = useState<RemoteAgentNode[]>([]);
+  const [spaces, setSpaces] = useState<SpaceItem[]>([]);
+  const [worktreeProjection, setWorktreeProjection] = useState<WorktreeProjection | null>(null);
+  const [worktreeError, setWorktreeError] = useState('');
+  const [diagnostics, setDiagnostics] = useState<RunCenterDiagnostics | null>(null);
+  const [diagDialogOpen, setDiagDialogOpen] = useState(false);
 
-  const loadBoard = useCallback(async (background = false) => {
-    const request = ++boardRequest.current;
-    const account = accountGeneration.current;
-    if (!background) setState('loading');
-    setError('');
-    try {
-      const [nextBoard, nextRuntime] = await Promise.all([readRunCenterBoard(), readRunCenterRuntime()]);
-      if (request !== boardRequest.current || account !== accountGeneration.current) return;
-      setTasks(nextBoard.tasks);
-      setGroups(nextBoard.groups ?? []);
-      setRuntime(nextRuntime);
-      setState('ready');
-    } catch (cause) {
-      if (request !== boardRequest.current || account !== accountGeneration.current) return;
-      setError(errorText(cause));
-      setState('error');
+  const [mainView, setMainView] = useState<MainView>('ops');
+  const [fleetSection, setFleetSection] = useState<FleetSectionFocus>('fleet');
+  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(initialTaskId ?? null);
+  const [ledgerTab, setLedgerTab] = useState<LedgerTab>('all');
+  const [search, setSearch] = useState('');
+  const [agentFilter, setAgentFilter] = useState('');
+  const [showOrdinaryChats, setShowOrdinaryChats] = useState(false);
+  const [pendingWakeCount, setPendingWakeCount] = useState(0);
+  const [checkedIds, setCheckedIds] = useState<Set<string>>(() => new Set());
+
+  const [cmdOpen, setCmdOpen] = useState(false);
+  const [draft, setDraft] = useState<LaunchpadDraft | null>(null);
+  const [opsOpen, setOpsOpen] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [error, setError] = useState('');
+  const [toast, setToast] = useState<{ text: string; tone: 'ok' | 'err'; isManualRefresh?: boolean } | null>(null);
+
+  const [confirmation, setConfirmation] = useState<Set<string> | null>(null);
+  const [batchBusy, setBatchBusy] = useState(false);
+  const [rowBusyId, setRowBusyId] = useState<string | null>(null);
+  const [revision, setRevision] = useState(0);
+  const [notifyEnabled, setNotifyEnabled] = useState(() => {
+    try { return localStorage.getItem(NOTIFY_STORAGE_KEY) === '1'; } catch (cause) {
+      reportRunCenterIssue('preferences-read', cause);
+      return false;
     }
-  }, [accountGeneration]);
+  });
+
+  // Changing UI language should not restart the stream or refetch the board.
+  const translate = useRef(t);
+  useEffect(() => { translate.current = t; }, [t]);
+  const boardReq = useLatestRequest(accountGeneration);
+  // A newer dashboard update can supersede a click while its receipt is still pending.
+  const refreshAccount = useRef<number | null>(null);
+  const fleetReq = useLatestRequest(accountGeneration);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const opsMenuRef = useRef<HTMLDivElement>(null);
+  const prevStatusByIdRef = useRef<Map<string, string>>(new Map());
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const agentMap = useMemo(() => {
+    const map = new Map<string, AgentIdentity>();
+    for (const bot of bots) map.set(bot.agent_id, bot);
+    for (const agent of agents) map.set(agent.agent_id, agent);
+    return map;
+  }, [agents, bots]);
+
+  const taskById = useMemo(() => new Map(tasks.map(task => [task.taskId, task])), [tasks]);
+  const selectedTask = selectedTaskId ? taskById.get(selectedTaskId) : undefined;
+  const watchScope = useRef({ selectedTask, taskById });
+  useLayoutEffect(() => { watchScope.current = { selectedTask, taskById }; }, [selectedTask, taskById]);
+  const pendingDetailRefresh = useRef(false);
+
+  const mergedRegistry = useMemo<RunCenterAgentRegistry>(() => {
+    const base = registry ?? { agents: [], runtimes: [], channels: [] };
+    const seen = new Set(base.agents.map(a => a.agentId));
+    const extras: RunCenterAgentRegistry['agents'] = [];
+    const activeByAgent = new Map<string, BoardTask>();
+    const statsByAgent = new Map<string, { active: number; completed: number; failed: number }>();
+
+    for (const item of tasks) {
+      if (!item.agentId || item.isSubTurn) continue;
+      const st = statsByAgent.get(item.agentId) ?? { active: 0, completed: 0, failed: 0 };
+      // The board can arrive before the registry. Keep its newest pending
+      // task as a fallback, but always let a live run take the shortcut.
+      const live = isLiveRunning(item);
+      if (live || (item.column !== 'archived' && (item.status === 'created' || item.status === 'waiting_user'))) {
+        st.active += 1;
+        const current = activeByAgent.get(item.agentId);
+        if (!current || (live && !isLiveRunning(current))) activeByAgent.set(item.agentId, item);
+      } else if (item.status === 'completed') {
+        st.completed += 1;
+      } else if (item.status === 'failed' || item.status === 'recoverable') {
+        st.failed += 1;
+      }
+      statsByAgent.set(item.agentId, st);
+    }
+
+    for (const bot of [...bots, ...agents]) {
+      if (!bot.agent_id || seen.has(bot.agent_id)) continue;
+      seen.add(bot.agent_id);
+      const currentTaskId = activeByAgent.get(bot.agent_id)?.taskId;
+      extras.push({
+        agentId: bot.agent_id,
+        displayName: bot.name || bot.agent_id,
+        sourceKind: 'cogseed',
+        runtimeKind: 'cogseed-native',
+        installed: true,
+        dispatchable: true,
+        health: currentTaskId ? 'busy' : 'ready',
+        ...(currentTaskId ? { currentTaskId } : {}),
+        stats: statsByAgent.get(bot.agent_id) ?? { active: 0, completed: 0, failed: 0 },
+      });
+    }
+    // Registry "busy" also covers created and waiting tasks. Prefer a
+    // running task for the shortcut without changing host capabilities.
+    const registered = base.agents.map(agent => {
+      const current = activeByAgent.get(agent.agentId);
+      return current && isLiveRunning(current) && current.taskId !== agent.currentTaskId
+        ? { ...agent, currentTaskId: current.taskId } : agent;
+    });
+    return { ...base, agents: [...registered, ...extras] };
+  }, [agents, bots, registry, tasks]);
+
+  const showToast = useCallback((text: string, options?: { isManualRefresh?: boolean; tone?: 'ok' | 'err' }) => {
+    setToast({ text, tone: options?.tone ?? 'ok', isManualRefresh: options?.isManualRefresh });
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => setToast(null), 3200);
+  }, []);
+
+  useEffect(() => () => {
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+  }, []);
 
   useEffect(() => {
-    void loadBoard();
+    if (initialTaskId) {
+      setMainView('ops');
+      setSelectedTaskId(initialTaskId);
+    }
+  }, [initialTaskId]);
+
+  const loadBoard = useCallback(async (manual = false, refreshDetail = true) => {
+    const isCurrent = boardReq.begin();
+    // A later unrelated read can supersede one that still owes the drawer
+    // a refresh. Consume that obligation only on a successful current read.
+    pendingDetailRefresh.current ||= refreshDetail;
+    if (manual) {
+      refreshAccount.current = accountGeneration.current;
+      setRefreshing(true);
+    }
+    try {
+      const [board, rt, diag] = await Promise.all([
+        readRunCenterBoard(),
+        optionalRunCenterRead('runtime', readRunCenterRuntime()),
+        optionalRunCenterRead('diagnostics', readRunCenterDiagnostics()),
+      ]);
+      if (!isCurrent()) return;
+      setTasks(board.tasks);
+      if (rt) setRuntime(rt);
+      if (diag) setDiagnostics(diag);
+      setError('');
+      if (pendingDetailRefresh.current) {
+        pendingDetailRefresh.current = false;
+        setRevision(r => r + 1);
+      }
+      if (refreshAccount.current === accountGeneration.current) showToast(translate.current('rendererNext.runCenter.refreshed'), { isManualRefresh: true });
+    } catch (cause) {
+      if (!isCurrent()) return;
+      setError(cause instanceof Error ? cause.message : translate.current('rendererNext.runCenter.loadFailed'));
+    } finally {
+      if (isCurrent()) {
+        refreshAccount.current = null;
+        setRefreshing(false);
+      }
+    }
+  }, [accountGeneration, boardReq, showToast]);
+
+  const loadFleetAndContext = useCallback(async (forceCli = false) => {
+    const isCurrent = fleetReq.begin();
+    const [reg, botList, ext, remotes, spaceList, wt] = await Promise.all([
+      optionalRunCenterRead('agents', readRunCenterAgents()),
+      optionalRunCenterRead('bots', listBots().then(result => result.bots)),
+      optionalRunCenterRead('external', readExternalAgents(forceCli)),
+      optionalRunCenterRead('nodes', readRemoteAgentNodes()),
+      optionalRunCenterRead('spaces', listSpaces()),
+      listRunCenterWorktrees().then(
+        projection => ({ ok: true as const, projection }),
+        cause => ({ ok: false as const, error: cause instanceof Error ? cause.message : String(cause) }),
+      ),
+    ]);
+    if (!isCurrent()) return;
+    if (reg) setRegistry(reg);
+    if (botList) setBots(botList);
+    if (ext) setExternal(ext);
+    if (remotes) setRemoteNodes(remotes);
+    if (spaceList) setSpaces(spaceList);
+    if (wt.ok) {
+      setWorktreeProjection(wt.projection);
+      setWorktreeError('');
+    } else {
+      setWorktreeProjection(null);
+      setWorktreeError(wt.error);
+    }
+  }, [fleetReq]);
+
+  useEffect(() => {
+    void loadBoard(false);
+    void loadFleetAndContext(false);
+  }, [loadBoard, loadFleetAndContext]);
+
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
     const account = accountGeneration.current;
-    let timer: number | undefined;
-    const stream = watchRunCenterBoard(() => {
+    let scheduled = false;
+    let pending = false;
+    let refreshDetail = false;
+    const flush = () => {
+      scheduled = false;
       if (account !== accountGeneration.current) return;
-      window.clearTimeout(timer);
-      timer = window.setTimeout(() => {
-        if (account === accountGeneration.current) void loadBoard(true);
-      }, 150);
-    });
-    void stream?.promise.catch(() => undefined);
+      if (document.visibilityState !== 'visible') {
+        pending = true;
+        return;
+      }
+      pending = false;
+      void loadBoard(false, refreshDetail);
+      refreshDetail = false;
+    };
+    const schedule = () => {
+      pending = true;
+      if (scheduled) return;
+      scheduled = true;
+      timer = setTimeout(flush, 120);
+    };
+    const onVisible = () => {
+      if (document.visibilityState !== 'visible' || !pending) return;
+      refreshDetail = true;
+      schedule();
+    };
+    const stop = watchRunCenterBoard(change => {
+      const { selectedTask, taskById } = watchScope.current;
+      const changed = change?.taskId ? taskById.get(change.taskId) : undefined;
+      refreshDetail ||= affectsRunCenterDetail(selectedTask, changed, change);
+      schedule();
+    }, () => account === accountGeneration.current);
+    document.addEventListener('visibilitychange', onVisible);
     return () => {
-      stream?.cancel();
-      window.clearTimeout(timer);
+      if (timer) clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onVisible);
+      stop?.cancel();
     };
   }, [accountGeneration, loadBoard]);
 
-  const selectTask = useCallback(async (taskId: string) => {
-    const request = ++detailRequest.current;
-    const account = accountGeneration.current;
-    setSelectedId(taskId);
-    setDetailState('loading');
-    setDetailError('');
-    setReviewConflict(false);
-    setActionError('');
-    try {
-      const next = await readRunCenterTask(taskId);
-      if (request !== detailRequest.current || account !== accountGeneration.current) return;
-      setDetail(next);
-      setDetailState('ready');
-    } catch (cause) {
-      if (request !== detailRequest.current || account !== accountGeneration.current) return;
-      setDetail(null);
-      setDetailError(errorText(cause));
-      setDetailState('error');
+  const hasActiveRun = useMemo(() => tasks.some(item => isLiveRunning(item)), [tasks]);
+  useRunCenterMinute(hasActiveRun && mainView === 'ops');
+
+  useEffect(() => {
+    const prev = prevStatusByIdRef.current;
+    if (notifyEnabled && prev.size > 0 && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+      for (const item of tasks) {
+        if (item.isSubTurn) continue;
+        const before = prev.get(item.taskId);
+        if (!before || !isTaskActive(before)) continue;
+        const finished = item.status === 'completed' || item.status === 'failed';
+        const needsUser = item.status === 'waiting_user' || item.browser?.phase === 'waiting';
+        if (finished || needsUser) {
+          try {
+            const notif = new Notification(runCenterTaskTitle(item, t), {
+              body: needsUser ? t('rendererNext.runCenter.notifyAttention') : item.status === 'completed' ? t('rendererNext.runCenter.notifyCompleted') : t('rendererNext.runCenter.notifyFailed'),
+            });
+            notif.onclick = () => {
+              window.focus();
+              setMainView('ops');
+              setSelectedTaskId(item.taskId);
+            };
+          } catch (cause) { reportRunCenterIssue('notification', cause); }
+        }
+      }
     }
-  }, [accountGeneration]);
+    const nextMap = new Map<string, string>();
+    for (const item of tasks) nextMap.set(item.taskId, item.status);
+    prevStatusByIdRef.current = nextMap;
+  }, [notifyEnabled, tasks, t]);
 
   useEffect(() => {
-    const id = requestedTask.current;
-    if (!id || state !== 'ready' || !tasks.some(task => task.taskId === id)) return;
-    requestedTask.current = undefined;
-    void selectTask(id);
-  }, [selectTask, state, tasks]);
+    if (!opsOpen) return;
+    const onDown = (event: PointerEvent) => {
+      if (!opsMenuRef.current?.contains(event.target as Node)) setOpsOpen(false);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !event.isComposing && event.keyCode !== 229) setOpsOpen(false);
+    };
+    document.addEventListener('pointerdown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('pointerdown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [opsOpen]);
 
-  const previousSelection = useRef<{ account: number; task: BoardTask } | null>(null);
+  const { rootTasks, childrenByParent } = useMemo(() => {
+    const byParent = new Map<string, BoardTask[]>();
+    const roots: BoardTask[] = [];
+    for (const item of tasks) {
+      if (item.isSubTurn && item.parentTaskId) {
+        const list = byParent.get(item.parentTaskId) ?? [];
+        list.push(item);
+        byParent.set(item.parentTaskId, list);
+      } else if (!item.isSubTurn) {
+        roots.push(item);
+      }
+    }
+    return { rootTasks: roots, childrenByParent: byParent };
+  }, [tasks]);
+
+  const hiddenChatCount = useMemo(
+    () => rootTasks.filter(item => isOrdinaryChatTurn(item)).length,
+    [rootTasks],
+  );
+
+  const visibleRoots = useMemo(
+    () => (showOrdinaryChats ? rootTasks : rootTasks.filter(item => !isOrdinaryChatTurn(item))),
+    [rootTasks, showOrdinaryChats],
+  );
+
+  const actorNameOf = useCallback((item: BoardTask): string => (
+    (item.agentId && (agentMap.get(item.agentId)?.name
+      || mergedRegistry.agents.find(a => a.agentId === item.agentId)?.displayName))
+      || runCenterTaskKindLabel(item, t)
+  ), [agentMap, mergedRegistry.agents, t]);
+
+  const distinctAgents = useMemo(() => {
+    const seen = new Map<string, string>();
+    for (const item of rootTasks) {
+      if (!item.agentId || seen.has(item.agentId)) continue;
+      seen.set(item.agentId, actorNameOf(item));
+    }
+    return Array.from(seen, ([id, name]) => ({ id, name }));
+  }, [actorNameOf, rootTasks]);
+
+  const buckets = useMemo(() => {
+    const running: BoardTask[] = [];
+    const attention: BoardTask[] = [];
+    const completed: BoardTask[] = [];
+    const archived: BoardTask[] = [];
+    const all: BoardTask[] = [];
+
+    for (const item of visibleRoots) {
+      if (item.column === 'archived') {
+        archived.push(item);
+        continue;
+      }
+      all.push(item);
+      if (isLiveRunning(item)) running.push(item);
+      if (item.column === 'attention' || isUrgentHumanCheckpoint(item)) attention.push(item);
+      if (item.column === 'completed') completed.push(item);
+    }
+
+    // Surface running & urgent tasks first in 'all' so live ops never bury below old records
+    const priority = (item: BoardTask) => (isLiveRunning(item) ? 0 : isUrgentHumanCheckpoint(item) ? 1 : 2);
+    all.sort((a, b) => priority(a) - priority(b) || (b.updatedAt || '').localeCompare(a.updatedAt || ''));
+
+    return { all, running, attention, completed, archived };
+  }, [visibleRoots]);
+
+  const query = search.trim().toLowerCase();
+  const filteredRows = useMemo(() => {
+    const source = buckets[ledgerTab];
+    return source.filter(item => {
+      if (agentFilter && item.agentId !== agentFilter) return false;
+      if (!query) return true;
+      const title = runCenterTaskTitle(item, t).toLowerCase();
+      const actor = actorNameOf(item).toLowerCase();
+      const kind = runCenterTaskKindLabel(item, t).toLowerCase();
+      const code = (item.errorCode || '').toLowerCase();
+      return title.includes(query) || actor.includes(query) || kind.includes(query) || code.includes(query);
+    });
+  }, [actorNameOf, agentFilter, buckets, ledgerTab, query, t]);
+
+  const overviewMetrics = useMemo(
+    () => computeOverviewMetrics(visibleRoots, pendingWakeCount, t('rendererNext.runCenter.today'), 7),
+    [pendingWakeCount, visibleRoots, t],
+  );
+
+  // A new task or filter change must never expand a destructive confirmation.
+  // A refreshed task may become protected, so intersect again at render time.
   useEffect(() => {
-    if (state !== 'ready') return;
-    const previous = previousSelection.current;
-    const current = tasks.find(task => task.taskId === selectedId);
-    previousSelection.current = current ? { account: accountGeneration.current, task: current } : null;
-    if (!selectedId || current) return;
-    const replacement = previous?.account === accountGeneration.current && previous.task.taskId === selectedId
-      ? replacementAttempt(previous.task, tasks) : null;
-    if (replacement) {
-      void selectTask(replacement.taskId);
+    setConfirmation(null);
+    setCheckedIds(new Set());
+  }, [agentFilter, ledgerTab, mainView, query, showOrdinaryChats]);
+
+  const cleanupIds = useMemo(() => filteredRows
+    .filter(item => (ledgerTab === 'archived' ? isTaskPurgeable(item) : (item.column === 'attention' && isTaskArchivable(item)))
+      && (!confirmation || confirmation.has(item.taskId)))
+    .map(item => item.taskId), [confirmation, filteredRows, ledgerTab]);
+  const visibleChecked = useMemo(() => new Set(filteredRows
+    .filter(item => checkedIds.has(item.taskId) && item.column !== 'archived' && isTaskArchivable(item))
+    .map(item => item.taskId)), [checkedIds, filteredRows]);
+
+  // Global keyboard shortcuts: ⌘K dispatch modal, ⌘F focus search, ↑↓ step tasks when drawer open
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+      if (event.key === 'Escape' && confirmation && !cmdOpen && !selectedTaskId) {
+        if (!batchBusy) setConfirmation(null);
+        return;
+      }
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'k') {
+        event.preventDefault();
+        setCmdOpen(true);
+        return;
+      }
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'f' && mainView === 'ops' && !cmdOpen) {
+        event.preventDefault();
+        searchInputRef.current?.focus();
+        return;
+      }
+      if (mainView === 'ops' && selectedTaskId && !cmdOpen
+        && !(document.activeElement instanceof HTMLElement && document.activeElement.isContentEditable)
+        && !['INPUT', 'TEXTAREA', 'SELECT'].includes((document.activeElement?.tagName || '').toUpperCase())) {
+        const idx = filteredRows.findIndex(r => r.taskId === selectedTaskId);
+        if (event.key === 'ArrowDown' && idx >= 0 && idx < filteredRows.length - 1) {
+          event.preventDefault();
+          setSelectedTaskId(filteredRows[idx + 1]!.taskId);
+        } else if (event.key === 'ArrowUp' && idx > 0) {
+          event.preventDefault();
+          setSelectedTaskId(filteredRows[idx - 1]!.taskId);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [batchBusy, cmdOpen, confirmation, filteredRows, mainView, selectedTaskId]);
+
+  async function handleQuickRowAction(
+    event: React.MouseEvent,
+    item: BoardTask,
+    action: 'abort' | 'retry' | 'start' | 'archive',
+  ) {
+    event.stopPropagation();
+    if (rowBusyId || batchBusy) return;
+    if (action === 'archive') {
+      if (isTaskArchivable(item)) await handleCleanup('archive', [item.taskId]);
       return;
     }
-    detailRequest.current += 1;
-    setSelectedId(null);
-    setDetail(null);
-  }, [accountGeneration, selectTask, selectedId, state, tasks]);
-
-  useEffect(() => {
-    mounted.current = true;
-    return () => { mounted.current = false; boardRequest.current += 1; detailRequest.current += 1; };
-  }, []);
-
-  const runModels = useMemo(() => buildRunModels({ tasks, groups }), [tasks, groups]);
-  const detailRun = runModels.find(run => run.members.some(task => task.taskId === selectedId));
-  const attempts = detailRun ? buildAttemptModels(detailRun) : [];
-
-  const selectedArchive = tasks.find(task => task.taskId === selectedId)?.libraryArchive;
-  const archive = selectedArchive && (!detail?.libraryArchive || selectedArchive.revision > detail.libraryArchive.revision
-    || (selectedArchive.revision === detail.libraryArchive.revision && selectedArchive.state === 'archived'))
-    ? selectedArchive : detail?.libraryArchive;
-  const abortTarget = detail?.taskId === selectedId && detail.actions?.abort
-    && (detail.runtimeKind === 'cogseed-native' || (detail.runtimeKind === 'group-chat' && !detail.parentTaskId))
-    ? detail : null;
-
-  async function applyTaskAction(action: TaskAction) {
-    if (!detail || detail.taskId !== selectedId || detailState !== 'ready' || actionInFlight.current) return;
-    if (reviewConflict || (action === 'acknowledge-review' && (!detail.canAcknowledgeReview || !detail.reviewVersion))) return;
-    if (action === 'abort') {
-      if (!abortTarget) return;
-      const confirmation = abortTarget.runtimeKind === 'group-chat'
-        ? t('rendererNext.runCenter.abortGroupConfirm', '确定中止这次群聊运行吗？')
-        : t('run_center.abort_confirm', '确定中止这个任务吗？');
-      if (!window.confirm(confirmation)) return;
-    }
     const account = accountGeneration.current;
-    const selection = detailRequest.current;
-    const taskId = detail.taskId;
-    actionInFlight.current = true;
-    setActionBusy(action);
-    setActionError('');
+    setRowBusyId(item.taskId);
     try {
-      const updated = action === 'acknowledge-review'
-        ? await acknowledgeRunCenterReview(taskId, detail.reviewVersion!)
-        : await actOnRunCenterTask(taskId, action, archive?.revision);
-      if (!mounted.current || account !== accountGeneration.current) return;
-      if (selection === detailRequest.current) {
-        if (!updated) setReviewConflict(true);
-        else if (action === 'archive' && (mode !== 'queue' || !archived)) closeTask();
-        else setDetail(updated);
-      }
-      await loadBoard();
+      await actOnRunCenterTask(item.taskId, action);
+      if (!boardReq.isAlive(account)) return;
+      showToast(action === 'abort' ? t('rendererNext.runCenter.stoppedOne')
+        : action === 'start' ? t('rendererNext.runCenter.startedOne')
+          : t('rendererNext.runCenter.retriedOne'));
+      void loadBoard(false);
     } catch (cause) {
-      if (!mounted.current || account !== accountGeneration.current) return;
-      if (selection === detailRequest.current) setActionError(action === 'retry-archive'
-        ? t('rendererNext.archive.error', '未能补归档，请核对原空间、文件和回执。')
-        : action === 'acknowledge-review'
-        ? t('rendererNext.review.failed', '未能确认已阅，请重新读取任务。') : errorText(cause));
-      await loadBoard();
+      if (boardReq.isAlive(account)) showToast(cause instanceof Error ? cause.message
+        : t('rendererNext.runCenter.actionFailed'), { tone: 'err' });
     } finally {
-      actionInFlight.current = false;
-      if (mounted.current && account === accountGeneration.current) setActionBusy(null);
+      if (boardReq.isAlive(account)) setRowBusyId(null);
     }
   }
 
-  function openTask(taskId: string) {
-    setTab('tasks');
-    void selectTask(taskId);
-    requestAnimationFrame(() => {
-      const back = detailRef.current?.querySelector<HTMLElement>('.run-center-back');
-      if (back && back.getClientRects().length) back.focus();
-    });
-  }
-
-  function closeTask() {
-    detailRequest.current += 1;
-    setSelectedId(null);
-    setDetail(null);
-    requestAnimationFrame(() => {
-      const items = listRef.current?.querySelectorAll<HTMLButtonElement>('[data-run-center-task-id]');
-      const previous = Array.from(items ?? []).find(item => item.dataset.runCenterTaskId === selectedId);
-      (previous ?? listRef.current?.querySelector<HTMLInputElement>('input'))?.focus();
-    });
-  }
-
-  async function created(taskId: string) {
+  async function handleCleanup(kind: 'archive' | 'purge', ids: string[]) {
+    if (!ids.length || batchBusy || rowBusyId) return;
     const account = accountGeneration.current;
-    setShowCreate(false);
-    setSearch('');
-    setSource('');
-    setAgent('');
-    setTime('all');
-    await loadBoard();
-    if (mounted.current && account === accountGeneration.current) openTask(taskId);
+    setBatchBusy(true);
+    try {
+      const result = await processTaskSelection(ids, async batch => {
+        if (kind === 'purge') {
+          const receipt = await purgeArchivedRunCenterTasks(batch);
+          return { changed: receipt.purgedTaskIds, failed: receipt.failedTaskIds, retained: receipt.retainedTaskIds };
+        }
+        const receipt = await archiveRunCenterTasksBatch(batch);
+        return {
+          changed: receipt.archivedIds, failed: receipt.failedIds,
+          changedCount: receipt.archivedCount, skippedCount: receipt.skippedCount,
+        };
+      }, () => boardReq.isAlive(account));
+      if (!result) return;
+      const { changed, skipped, failed, unconfirmed, issue } = result;
+      if (issue) reportRunCenterIssue(`${kind}-${issue}`, result.cause, unconfirmed);
+      setConfirmation(null);
+      setCheckedIds(prev => new Set([...prev].filter(id => !changed.has(id) && !result.unknown.has(id))));
+      setSelectedTaskId(prev => prev && changed.has(prev) ? null : prev);
+      const notice = kind === 'purge'
+        ? t('rendererNext.runCenter.purgedCount', undefined, { count: changed.size })
+        : t('rendererNext.runCenter.archivedCount', undefined, { count: changed.size });
+      const details = [notice];
+      if (skipped) details.push(t('rendererNext.runCenter.skippedCount', undefined, { count: skipped }));
+      if (failed) details.push(t('rendererNext.runCenter.failedCount', undefined, { count: failed }));
+      if (unconfirmed) details.push(t('rendererNext.runCenter.unconfirmedCount', undefined, { count: unconfirmed }));
+      if (issue === 'receipt' && !unconfirmed) details.push(t('rendererNext.runCenter.inconsistentReceipt'));
+      showToast(details.join(' · '), { tone: failed || issue || !changed.size ? 'err' : 'ok' });
+      void loadBoard(false);
+    } finally {
+      if (boardReq.isAlive(account)) setBatchBusy(false);
+    }
   }
 
-  const sourceKinds = [...new Set(tasks.map(task => task.sourceKind))];
-  const taskAgents = [...new Set(tasks.map(task => task.agentId || 'commander'))];
-  const agentNames = new Map(agents.map(agent => [agent.agent_id, agent.name]));
-  const agentName = (id = 'commander') => agentNames.get(id)
-    || (id === 'commander' ? t('run_center.commander', '指挥者') : id);
-  const query = search.trim().toLocaleLowerCase();
-  const hasFilters = Boolean(query || source || agent || time !== 'all');
-  const earliest = Date.now() - timeWindows[time] * 86_400_000;
-  const activeIds = new Set(runtime?.activeTaskIds || []);
-  const displayColumn = (task: BoardTask) => taskDisplayColumn(task, activeIds.has(task.taskId));
-  const visibleTasks = tasks.filter(task => (displayColumn(task) !== 'archived'
-    || (mode === 'queue' && (archived || task.status === 'cancelled')))
-    && (!source || task.sourceKind === source) && (!agent || (task.agentId || 'commander') === agent)
-    && (time === 'all' || Date.parse(task.updatedAt) >= earliest)
-    && (!query || [runCenterTaskTitle(task, t), task.sessionTitle, task.taskId, task.agentId, agentName(task.agentId)]
-      .some(value => value?.toLocaleLowerCase().includes(query))))
-    .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
-  const recentTasks = visibleTasks.filter(task => displayColumn(task) === 'completed');
-
-  function taskButton(task: BoardTask) {
-    const suggestedAction = userStateForTask(task).action;
-    const suggested = ACTIONS.find(item => item.action !== 'archive' && item.action === suggestedAction && task.actions?.[item.flag]);
-    const action = suggested || ACTIONS.find(item => item.action !== 'archive' && task.actions?.[item.flag]);
-    return (
-      <button key={task.taskId} type="button" className={`run-center-task${selectedId === task.taskId ? ' is-selected' : ''}`}
-        data-run-center-task-id={task.taskId} aria-current={selectedId === task.taskId || undefined}
-        onClick={() => openTask(task.taskId)}>
-        <span className="run-center-task-title">{runCenterTaskTitle(task, t)}</span>
-        <span className="run-center-task-meta">
-          <span>{statusText(task, t)}</span>
-          {task.libraryArchive && <span>{archiveText(task.libraryArchive, t)}</span>}
-          {activeIds.has(task.taskId) && task.status !== 'running'
-            && <span className="run-center-active">{t('rendererNext.runCenter.active', '运行中')}</span>}
-          {action && <span className="run-center-task-action">{t(`run_center.${action.label}`, action.fallback)}</span>}
-        </span>
-        <span className="run-center-task-meta">
-          <span>{agentName(task.agentId)}</span>
-          <span>{t(`run_center.source_${task.sourceKind}`, task.sourceKind)}</span>
-          <time dateTime={task.updatedAt}>{formatTaskTime(task.updatedAt)}</time>
-        </span>
-      </button>
-    );
+  async function handleOpsAction(kind: 'recover' | 'restart' | 'diagnostics') {
+    setOpsOpen(false);
+    try {
+      if (kind === 'recover') {
+        const res = await recoverRunCenterTasks();
+        const count = res.recoveredTaskIds?.length ?? 0;
+        showToast(count > 0 ? t('rendererNext.runCenter.recoveredCount', undefined, { count }) : t('rendererNext.runCenter.noRecovery'));
+        void loadBoard(false);
+      } else if (kind === 'restart') {
+        await restartRunCenterRuntime();
+        showToast(t('rendererNext.runCenter.restarted'));
+        void loadBoard(false);
+      } else {
+        setDiagnostics(await readRunCenterDiagnostics());
+        setDiagDialogOpen(true);
+      }
+    } catch (cause) {
+      showToast(cause instanceof Error ? cause.message : t('rendererNext.runCenter.actionFailed'), { tone: 'err' });
+    }
   }
+
+  function toggleNotifications() {
+    if (notifyEnabled) {
+      setNotifyEnabled(false);
+      try { localStorage.setItem(NOTIFY_STORAGE_KEY, '0'); } catch (cause) { reportRunCenterIssue('preferences-write', cause); }
+      showToast(t('rendererNext.runCenter.notifyOff'));
+      return;
+    }
+    const enable = () => {
+      setNotifyEnabled(true);
+      try { localStorage.setItem(NOTIFY_STORAGE_KEY, '1'); } catch (cause) { reportRunCenterIssue('preferences-write', cause); }
+      showToast(t('rendererNext.runCenter.notifyOn'));
+    };
+    if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
+      void Notification.requestPermission().then(perm => {
+        if (perm === 'granted') enable();
+        else showToast(t('rendererNext.runCenter.notificationsDenied'), { tone: 'err' });
+      }, cause => {
+        reportRunCenterIssue('permission', cause);
+        showToast(t('rendererNext.runCenter.notificationsDenied'), { tone: 'err' });
+      });
+    } else if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+      enable();
+    } else {
+      showToast(t('rendererNext.runCenter.notificationsDenied'), { tone: 'err' });
+    }
+  }
+
+  function openDispatch(nextDraft?: Partial<LaunchpadDraft>) {
+    if (nextDraft) {
+      setDraft({ id: Date.now(), text: nextDraft.text ?? '', agentId: nextDraft.agentId, spaceId: nextDraft.spaceId, worktreeName: nextDraft.worktreeName });
+    }
+    setCmdOpen(true);
+  }
+
+  function openFleet(section: FleetSectionFocus = 'fleet') {
+    setOpsOpen(false);
+    setSelectedTaskId(null);
+    setFleetSection(section);
+    setMainView('fleet');
+    void loadFleetAndContext(true);
+  }
+
+  const title = t('rendererNext.runCenter.title');
+  const dispatchLabel = t('run_center.create_task');
+  const activeCount = Math.max(buckets.running.length, runtime?.activeTaskCount ?? 0);
+  const hasGitRepo = Boolean(worktreeProjection && !worktreeError);
 
   return (
-    <div className="module-layout run-center-module" data-run-center>
-      <NavigationTabs label={t('sidebar.run_center', '运行与协作')} value={tab} items={tabs} onChange={setTab} />
-      <section className="run-center module-content" aria-labelledby="run-center-tab-tasks"
-        id="run-center-panel-tasks" role="tabpanel" hidden={tab !== 'tasks'}>
-        <header className="plugin-header">
-          <h2 id="run-center-title">{t('run_center.view_tasks', '任务')}</h2>
-          <div className="plugin-header-actions">
-            <button type="button" className="text-button" data-run-center-create onClick={() => setShowCreate(true)}>
-              <Icon name="plus" />{t('run_center.create_task', '新建任务')}
-            </button>
-            <button type="button" className="icon-button" data-run-center-refresh aria-label={t('common.refresh', '刷新')}
-              title={t('common.refresh', '刷新')} onClick={() => void loadBoard()} disabled={state === 'loading'}>
-              <Icon name="refresh" />
-            </button>
-          </div>
-        </header>
-        {tab === 'tasks' && <WakeApprovals t={t} tasks={tasks} accountGeneration={accountGeneration}
-          openTask={openTask} onDecision={() => void loadBoard(true)} />}
+    <div className="rc-shell" data-run-center-shell>
+      {toast && (
+        <div
+          className={`rc-toast${toast.tone === 'err' ? ' is-err' : ''}`}
+          role={toast.tone === 'err' ? 'alert' : 'status'}
+          {...(toast.isManualRefresh ? { 'data-run-center-refresh-notice': '' } : {})}
+        >
+          <Glyph name={toast.tone === 'err' ? 'warning' : 'check-circle'} className="ui-icon" />
+          <span>{toast.text}</span>
+        </div>
+      )}
 
-        {state === 'loading' && !tasks.length && <div className="state-row" role="status" data-run-center-status="loading"><Icon name="loader" />{t('rendererNext.runCenter.loading', '正在读取运行中心…')}</div>}
-        {state === 'error' && (
-          <div className="state-card plugin-error" role="alert" data-run-center-status="error">
-            <Icon name="x-circle" />
-            <div><strong>{t('rendererNext.runCenter.failed', '读取运行中心失败')}</strong><p>{error}</p></div>
-            <button type="button" className="text-button" data-run-center-retry onClick={() => void loadBoard()}>{t('rendererNext.retry', '重试')}</button>
-          </div>
-        )}
-        {runtime && (
-          <div className="run-center-runtime" data-run-center-runtime>
-            <strong>{t('rendererNext.runCenter.runtime', 'Runtime')}</strong>
-            <span>{runtime.backend} · {t('rendererNext.runCenter.activeCount', '{count} 个活跃任务', { count: runtime.activeTaskCount })}</span>
-          </div>
-        )}
-        {state === 'ready' && !tasks.length && (
-          <div className="empty-thread" data-run-center-status="empty">
-            <Icon name="activity" />
-            <h3>{t('run_center.empty', '暂无运行记录')}</h3>
-          </div>
-        )}
-        {(tasks.length > 0 || selectedId) && (
-          <div className="run-center-layout" data-selection={Boolean(selectedId)}>
-            <div ref={listRef} className="run-center-board run-center-list">
-              <div className="run-center-toolbar">
-                <input type="search" value={search} onChange={event => setSearch(event.target.value)}
-                  aria-label={t('run_center.search_placeholder', '搜索运行')} placeholder={t('run_center.search_placeholder', '搜索运行')} />
-                <select value={source} onChange={event => setSource(event.target.value)} aria-label={t('run_center.source_filter', '按来源筛选')}>
-                  <option value="">{t('run_center.source_all', '全部来源')}</option>
-                  {sourceKinds.map(value => <option key={value} value={value}>{t(`run_center.source_${value}`, value)}</option>)}
-                </select>
-                <select value={agent} onChange={event => setAgent(event.target.value)} aria-label={t('run_center.run_agent_filter', '按智能体筛选')}>
-                  <option value="">{t('run_center.run_agent_all', '全部智能体')}</option>
-                  {taskAgents.map(value => <option key={value} value={value}>{agentName(value)}</option>)}
-                </select>
-                <select value={time} onChange={event => setTime(event.target.value as keyof typeof timeWindows)}
-                  aria-label={t('run_center.time_filter', '按时间筛选')}>
-                  {Object.keys(timeWindows).map(value => <option key={value} value={value}>{t(`run_center.time_${value}`, value)}</option>)}
-                </select>
-                <div className="run-center-mode" role="group" aria-label={t('run_center.display_mode', '运行显示方式')}>
-                  <SharedButton role="ghost" label={t('run_center.mode_board', '看板')} className="text-button"
-                    attrs={{ 'data-run-center-mode': 'board', 'aria-pressed': String(mode === 'board') }}
-                    onClick={() => setMode('board')} />
-                  <SharedButton role="ghost" label={t('rendererNext.runCenter.fullQueue', '完整队列')} className="text-button"
-                    attrs={{ 'data-run-center-mode': 'queue', 'aria-pressed': String(mode === 'queue') }}
-                    onClick={() => setMode('queue')} />
+      <SharedModuleHeader
+        title={title}
+        tabs={<SharedTabs<MainView> label={t('rendererNext.runCenter.viewLabel')} value={mainView} items={[
+          { value: 'ops', label: t('rendererNext.runCenter.management'),
+            attrs: { id: 'rc-tab-ops', 'aria-controls': 'rc-view', 'data-run-center-tab': 'ops' } },
+          { value: 'fleet', label: t('rendererNext.runCenter.fleet'),
+            attrs: { id: 'rc-tab-fleet', 'aria-controls': 'rc-view', 'data-run-center-tab': 'agents' } },
+          { value: 'stats', label: t('rendererNext.runCenter.analytics'),
+            attrs: { id: 'rc-tab-stats', 'aria-controls': 'rc-view', 'data-run-center-tab': 'stats' } },
+        ]} onChange={view => {
+          if (view === 'fleet') return openFleet('fleet');
+          if (view === 'stats') setSelectedTaskId(null);
+          setMainView(view);
+        }} onReselect={view => { if (view === 'fleet') openFleet('fleet'); }} />}
+        actions={<>
+          <span className={`rc-engine-dot-pill${activeCount > 0 ? ' is-live' : ''}`} data-run-center-runtime>
+            <span className={activeCount > 0 ? 'rc-live-dot' : 'rc-idle-dot'} aria-hidden="true" />
+            <span>{activeCount > 0 ? t('rendererNext.runCenter.runningBadge', undefined, { count: activeCount }) : t('run_center.status_idle')}</span>
+          </span>
+          <Button size="sm" role="primary" icon="plus" label={dispatchLabel}
+            attrs={{ 'data-rc-open-dispatch': true, 'aria-label': dispatchLabel, 'aria-keyshortcuts': 'Meta+K Control+K',
+              title: `${dispatchLabel} (${/Macintosh/.test(navigator.userAgent) ? '⌘K' : 'Ctrl+K'})` }}
+            onClick={() => openDispatch()} />
+          <Button size="sm" iconOnly icon="bell" pressed={notifyEnabled}
+            label={t('rendererNext.runCenter.notifyToggle')}
+            title={t(notifyEnabled ? 'rendererNext.runCenter.notifyEnabled' : 'rendererNext.runCenter.notifyEnable')}
+            onClick={toggleNotifications} />
+          <Button size="sm" iconOnly icon="refresh" label={t('common.refresh')}
+            attrs={{ 'data-run-center-refresh': true }} busy={refreshing} disabled={refreshing}
+            onClick={() => { void loadBoard(true); void loadFleetAndContext(false); }} />
+          <div className="rc-menu-anchor" ref={opsMenuRef}>
+            <Button size="sm" iconOnly icon="more-horizontal" label={t('rendererNext.runCenter.advanced')}
+              attrs={{ 'aria-expanded': String(opsOpen), 'aria-haspopup': 'menu', 'data-rc-ops-trigger': true }}
+              onClick={() => setOpsOpen(v => !v)} />
+            {opsOpen && (
+              <div className="rc-popover rc-popover--right" role="menu">
+                <div className="rc-menu-heading">{t('rendererNext.runCenter.environment')}</div>
+                <button type="button" role="menuitem" className="rc-menu-item" onClick={() => openFleet('fleet')}>
+                  <span className="rc-menu-icon"><Glyph name="cpu" className="ui-icon" /></span>
+                  <span className="rc-menu-copy">
+                    <strong>{t('rendererNext.runCenter.agentsEngines')}</strong>
+                    <small>{t('rendererNext.runCenter.manageNodes')}</small>
+                  </span>
+                </button>
+                <button type="button" role="menuitem" className="rc-menu-item" onClick={() => openFleet('worktrees')}>
+                  <span className="rc-menu-icon"><Glyph name="git-branch" className="ui-icon" /></span>
+                  <span className="rc-menu-copy">
+                    <strong>{t('rendererNext.runCenter.branches')}</strong>
+                    <small>{t('rendererNext.runCenter.manageWorktrees')}</small>
+                  </span>
+                </button>
+                <div className="rc-menu-group">
+                  <div className="rc-menu-heading">{t('rendererNext.runCenter.maintenance')}</div>
+                  <button type="button" role="menuitem" className="rc-menu-item" onClick={() => void handleOpsAction('recover')}>
+                    <span className="rc-menu-icon"><Glyph name="history" className="ui-icon" /></span>
+                    <span className="rc-menu-copy"><strong>{t('rendererNext.runCenter.recoverInterrupted')}</strong></span>
+                  </button>
+                  <button type="button" role="menuitem" className="rc-menu-item" onClick={() => void handleOpsAction('restart')}>
+                    <span className="rc-menu-icon"><Glyph name="refresh" className="ui-icon" /></span>
+                    <span className="rc-menu-copy"><strong>{t('rendererNext.runCenter.restartRuntime')}</strong></span>
+                  </button>
+                  <button type="button" role="menuitem" className="rc-menu-item" onClick={() => void handleOpsAction('diagnostics')}>
+                    <span className="rc-menu-icon"><Glyph name="activity" className="ui-icon" /></span>
+                    <span className="rc-menu-copy"><strong>{t('rendererNext.runCenter.snapshot')}</strong></span>
+                  </button>
                 </div>
-                {mode === 'queue' && <SharedButton role="ghost" icon="archive"
-                  label={t('run_center.include_archived', '包含归档')} className="text-button run-center-archive-toggle"
-                  attrs={{ 'data-run-center-archive-scope': true, 'aria-pressed': String(archived) }}
-                  onClick={() => setArchived(value => !value)} />}
               </div>
-              {mode === 'board' && <div className="run-center-overview">
-                <div className="run-center-columns">
-                  {OVERVIEW_COLUMNS.map(column => {
-                    const columnTasks = visibleTasks.filter(task => displayColumn(task) === column);
-                    const orderedTasks = column === 'attention'
-                      ? columnTasks.sort((left, right) => userStateForTask(left).priority
-                        - userStateForTask(right).priority)
-                      : columnTasks;
-                    return <section className="run-center-column" key={column} data-run-center-column={column}>
-                      <h3 className="run-center-column-head">
-                        <span>{t(`rendererNext.runCenter.column.${column}`, column)}</span>
-                        <span className="count">{columnTasks.length}</span>
-                      </h3>
-                      {orderedTasks.map(taskButton)}
-                    </section>;
-                  })}
-                </div>
-                {recentTasks.length > 0 && <section className="run-center-column run-center-recent" data-run-center-column="completed">
-                  <h3 className="run-center-column-head">{t('sidebar.recent_tasks', '最近任务')}</h3>
-                  {(hasFilters ? recentTasks : recentTasks.slice(0, RECENT_TASK_LIMIT)).map(taskButton)}
-                </section>}
-              </div>}
-              {mode === 'queue' && visibleTasks.length > 0 && <div className="run-center-queue">
-                {visibleTasks.map(taskButton)}
-              </div>}
-              {!visibleTasks.some(task => mode === 'queue' || displayColumn(task) !== 'archived')
-                && <p className="section-empty">{t('run_center.no_matches', '没有匹配的运行记录')}</p>}
-            </div>
-            <aside ref={detailRef} className="plugin-detail run-center-detail" data-run-center-detail aria-label={t('rendererNext.runCenter.detail', '运行详情')}>
-              {selectedId && <button className="text-button run-center-back" type="button" onClick={closeTask}>
-                {t('run_center.back_to_runs', '返回运行队列')}
-              </button>}
-              {!selectedId && <p className="section-empty">{t('rendererNext.runCenter.select', '选择一个任务查看详情。')}</p>}
-              {selectedId && detailState === 'loading' && <div className="state-row" role="status"><Icon name="loader" />{t('rendererNext.runCenter.detailLoading', '正在读取任务详情…')}</div>}
-              {selectedId && detailState === 'error' && (
-                <div className="state-card plugin-error" role="alert"><Icon name="x-circle" />
-                  <div><strong>{t('rendererNext.runCenter.detailFailed', '读取任务详情失败')}</strong><p>{detailError}</p></div>
-                  <button type="button" className="text-button" data-run-center-detail-retry onClick={() => void selectTask(selectedId)}>{t('rendererNext.retry', '重试')}</button>
-                </div>
-              )}
-              {selectedId && detailState === 'ready' && detail && (
-                <>
-                  <div className="plugin-detail-head"><h3>{runCenterTaskTitle(detail, t)}</h3>
-                    <span className="plugin-status">{statusText(detail, t)}</span></div>
-                  <dl className="plugin-facts">
-                    <dt>{t('rendererNext.runCenter.taskId', '任务')}</dt><dd>{detail.taskId}</dd>
-                    <dt>{t('rendererNext.runCenter.source', '来源')}</dt><dd>{t(`run_center.source_${detail.sourceKind}`, detail.sourceKind)}</dd>
-                    <dt>{t('rendererNext.runCenter.agent', '助手')}</dt><dd>{agentName(detail.agentId)}</dd>
-                    <dt>{t('rendererNext.runCenter.updated', '更新')}</dt>
-                    <dd><time dateTime={detail.updatedAt}>{formatTaskTime(detail.updatedAt)}</time></dd>
-                    <dt>{t('rendererNext.runCenter.state', '状态')}</dt><dd>{detail.reviewStatus || detail.status === 'awaiting_reconciliation' ? statusText(detail, t) : detail.executionState || detail.status}</dd>
-                    {detail.reviewReasons?.map(reason => <Fragment key={reason}>
-                      <dt>{t('rendererNext.review.reason', '复核原因')}</dt>
-                      <dd data-review-reason={reason}>{t(`rendererNext.review.reason.${reason}`)}</dd>
-                    </Fragment>)}
-                    {detail.errorCode && <><dt>{t('rendererNext.runCenter.error', '错误')}</dt><dd data-failure-category={failureCategory(detail.errorCode)}>
-                      {detail.errorCode}
-                      {failureCategory(detail.errorCode) !== 'other' && <p>{t(`run_center.error_help_${detail.errorCode}`)}</p>}
-                    </dd></>}
-                    <dt>{t('rendererNext.runCenter.runtime', 'Runtime')}</dt>
-                    <dd>{activeIds.has(detail.taskId) ? t('rendererNext.runCenter.active', '运行中') : t('rendererNext.runCenter.inactive', '未在活跃 Runtime 中')}</dd>
-                  </dl>
-                  {detail.status === 'awaiting_reconciliation' && <p role="status">
-                    {t('run_center.recovery_awaiting_reconciliation')}
-                  </p>}
-                  {attempts.length > 1 && <section className="run-center-section" aria-label={t('run_center.inspector_attempts', '执行尝试')}>
-                    <h4>{t('run_center.inspector_attempts', '执行尝试')}</h4>
-                    <ul>{attempts.map((attempt, index) => <li className="run-center-line" key={attempt.key}>
-                      <button type="button" className="text-button" aria-current={attempt.members.some(task => task.taskId === selectedId) || undefined}
-                        onClick={() => openTask(attempt.representative.taskId)}>
-                        {t('run_center.inspector_attempt_index', '第 {count} 次', { count: attempts.length - index })}
-                      </button>
-                      <span>{statusText(attempt, t)}</span>
-                    </li>)}</ul>
-                  </section>}
-                  {detail.reviewStatus === 'acknowledged' && <p role="status" data-review-acknowledged>
-                    {t('rendererNext.review.receipt', '已标为已阅。结果仍未核实，交付状态不变。')}
-                  </p>}
-                  {reviewConflict && <p className="plugin-install-error" role="alert" data-review-conflict>
-                    {t('rendererNext.review.conflict', '复核记录已变化，请先重新读取任务。')}
-                  </p>}
-                  {archive && <p role="status" data-task-archive={archive.state}>
-                    {archiveText(archive, t)}
-                    {archive.state !== 'archived' && ` · ${t('rendererNext.archive.hint', '请先核对资料库。补归档只处理原文件，不会重跑任务。')}`}
-                  </p>}
-                  <div className="run-center-actions">
-                    {archive && archive.state !== 'archived' && archive.revision > 0 && <SharedButton
-                      label={t('rendererNext.archive.retry', '仅补归档')} disabled={Boolean(actionBusy) || reviewConflict}
-                      loading={actionBusy === 'retry-archive'} attrs={{ 'data-run-center-task-action': 'retry-archive' }}
-                      onClick={() => void applyTaskAction('retry-archive')} />}
-                    {reviewConflict || (actionError && detail.canAcknowledgeReview) ? <SharedButton label={t('rendererNext.review.reload', '重新读取')}
-                      attrs={{ 'data-review-reload': true }} onClick={() => void selectTask(detail.taskId)} />
-                      : detail.canAcknowledgeReview && detail.reviewVersion && <SharedButton
-                        label={t('rendererNext.review.confirm', '确认已阅')} disabled={Boolean(actionBusy)}
-                        loading={actionBusy === 'acknowledge-review'}
-                        attrs={{ 'data-run-center-task-action': 'acknowledge-review' }}
-                        onClick={() => void applyTaskAction('acknowledge-review')} />}
-                    {ACTIONS.filter(item => detail.actions?.[item.flag]).map(item => (
-                      <button key={item.action} type="button" className="text-button" disabled={Boolean(actionBusy) || reviewConflict}
-                        data-run-center-task-action={item.action} onClick={() => void applyTaskAction(item.action)}>
-                        {actionBusy === item.action ? t('run_center.action_working', '处理中…') : t(`run_center.${item.label}`, item.fallback)}
-                      </button>
-                    ))}
-                    {abortTarget && <button type="button" className="text-button" data-run-center-abort
-                      onClick={() => void applyTaskAction('abort')} disabled={Boolean(actionBusy)}>
-                      {actionBusy === 'abort' ? t('run_center.action_working', '处理中…') : t('run_center.abort', '中止')}
-                    </button>}
-                  </div>
-                  {actionError && <p className="plugin-install-error" role="alert">{actionError}</p>}
-                  <RunCenterSteer key={detail.taskId} t={t} task={detail} active={activeIds.has(detail.taskId)}
-                    accountGeneration={accountGeneration} />
-                  {detail.resultDeliveryState && <p className="section-empty">
-                    {t('run_center.label_delivery', '结果写回')} · {t(`run_center.delivery_${detail.resultDeliveryState}`, detail.resultDeliveryState)}
-                  </p>}
-                  {detail.conversationId && (
-                    <P3394ProtocolEvidence key={JSON.stringify([detail.taskId, detail.conversationId, detail.spaceId])}
-                      taskId={detail.taskId} cid={detail.conversationId} spaceId={detail.spaceId}
-                      t={t} accountGeneration={accountGeneration} />
-                  )}
-                </>
-              )}
-            </aside>
+            )}
           </div>
-        )}
-      </section>
-      <section className="run-center module-content" id="run-center-panel-agents" role="tabpanel"
-        aria-labelledby="run-center-tab-agents" hidden={tab !== 'agents'}>
-        {tab === 'agents' && <RunCenterAgents t={t} accountGeneration={accountGeneration} onTask={openTask} />}
-      </section>
-      <section className="run-center module-content" id="run-center-panel-collaboration" role="tabpanel"
-        aria-labelledby="run-center-tab-collaboration" hidden={tab !== 'collaboration'}>
-        {tab === 'collaboration' && <RunCenterCollaboration t={t} accountGeneration={accountGeneration} tasks={tasks}
-          loading={state === 'loading'} error={error} onRefresh={loadBoard} />}
-      </section>
-      {showCreate && <RunCenterCreate t={t} accountGeneration={accountGeneration} onClose={() => setShowCreate(false)}
-        onCreated={id => void created(id)} />}
-      <div className="run-center module-content" id="run-center-panel-executions" role="tabpanel"
-        aria-labelledby="run-center-tab-executions" hidden={tab !== 'executions'}>
-        {tab === 'executions' && <P3394Executions t={t} accountGeneration={accountGeneration} />}
+        </>}
+      />
+
+      {/* Main Full-Width Scrollable Canvas */}
+      <div className="rc-canvas-scroll" role="tabpanel" id="rc-view" aria-labelledby={`rc-tab-${mainView}`}>
+        <div className="rc-canvas-inner">
+          {error && (
+            <div className="rc-callout rc-callout--danger" role="alert">
+              <Glyph name="warning" className="ui-icon" />
+              <span>{error}</span>
+              <button type="button" className="rc-btn rc-btn--ghost" onClick={() => void loadBoard(true)}>{t('common.retry')}</button>
+            </div>
+          )}
+
+          {mainView === 'ops' && (
+            <>
+              <RunCenterOverviewBand
+                t={t}
+                taskById={taskById}
+                metrics={overviewMetrics}
+                registry={mergedRegistry}
+                external={external}
+                spaces={spaces}
+                diagnostics={diagnostics}
+                activeFilter={ledgerTab}
+                onFilterBucket={bucket => setLedgerTab(prev => (prev === bucket ? 'all' : bucket))}
+                onOpenFleet={() => openFleet('fleet')}
+                onOpenStats={() => { setSelectedTaskId(null); setMainView('stats'); }}
+                onInspectTask={id => setSelectedTaskId(id)}
+                onQuickDispatchAgent={agentId => openDispatch({ agentId })}
+              />
+
+              <RunCenterTable
+                t={t}
+                allTasks={tasks}
+                rows={filteredRows}
+                counts={{
+                  all: buckets.all.length,
+                  running: buckets.running.length,
+                  attention: buckets.attention.length + pendingWakeCount,
+                  completed: buckets.completed.length,
+                  archived: buckets.archived.length,
+                }}
+                ledgerTab={ledgerTab}
+                onTabChange={setLedgerTab}
+                search={search}
+                onSearchChange={setSearch}
+                searchInputRef={searchInputRef}
+                agentFilter={agentFilter}
+                onAgentFilterChange={setAgentFilter}
+                distinctAgents={distinctAgents}
+                showOrdinaryChats={showOrdinaryChats}
+                hiddenChatCount={hiddenChatCount}
+                onToggleOrdinaryChats={() => setShowOrdinaryChats(v => !v)}
+                clearableAttentionCount={cleanupIds.length}
+                confirmClearAttention={ledgerTab === 'attention' && !!confirmation}
+                onRequestClearAttention={() => setConfirmation(new Set(cleanupIds))}
+                onCancelClearAttention={() => setConfirmation(null)}
+                onConfirmClearAttention={() => void handleCleanup('archive', cleanupIds)}
+                archivedCount={cleanupIds.length}
+                confirmPurgeArchived={ledgerTab === 'archived' && !!confirmation}
+                onRequestPurgeArchived={() => setConfirmation(new Set(cleanupIds))}
+                onCancelPurgeArchived={() => setConfirmation(null)}
+                onConfirmPurgeArchived={() => void handleCleanup('purge', cleanupIds)}
+                batchBusy={batchBusy || !!rowBusyId}
+                selectedTaskId={selectedTaskId}
+                checkedIds={visibleChecked}
+                onToggleCheck={id => setCheckedIds(prev => {
+                  const next = new Set(prev);
+                  if (next.has(id)) next.delete(id);
+                  else next.add(id);
+                  return next;
+                })}
+                onToggleCheckAll={(ids, checked) => setCheckedIds(checked ? new Set(ids) : new Set())}
+                onClearChecks={() => setCheckedIds(new Set())}
+                onBatchArchiveSelected={() => void handleCleanup('archive', [...visibleChecked])}
+                onSelectTask={id => setSelectedTaskId(id)}
+                onQuickAction={(e, item, action) => void handleQuickRowAction(e, item, action)}
+                rowBusyId={rowBusyId}
+                agentMap={agentMap}
+                actorNameOf={actorNameOf}
+                spaces={spaces}
+                accountGeneration={accountGeneration}
+                onBoardMutated={() => void loadBoard(false)}
+                onPendingWakeCountChange={setPendingWakeCount}
+                onOpenConversation={onOpenConversation}
+              />
+            </>
+          )}
+
+          {mainView === 'fleet' && (
+            <RunCenterFleetView
+              t={t}
+              taskById={taskById}
+              section={fleetSection}
+              onSectionChange={setFleetSection}
+              registry={mergedRegistry}
+              external={external}
+              remoteNodes={remoteNodes}
+              worktreeProjection={worktreeProjection}
+              worktreeError={worktreeError}
+              agentMap={agentMap}
+              onRefresh={() => loadFleetAndContext(true)}
+              onOpenTask={id => { setMainView('ops'); setSelectedTaskId(id); }}
+              onSelectAgent={agentId => openDispatch({ agentId })}
+              onSelectWorktree={worktreeName => openDispatch({ worktreeName })}
+            />
+          )}
+
+          {mainView === 'stats' && (
+            <RunCenterAnalyticsView
+              t={t}
+              rootTasks={visibleRoots}
+              registry={mergedRegistry}
+              diagnostics={diagnostics}
+              agentMap={agentMap}
+              actorNameOf={actorNameOf}
+              onFilterByAgent={agentId => {
+                setAgentFilter(agentId);
+                setLedgerTab('all');
+                setMainView('ops');
+              }}
+              onSearchErrorCode={code => {
+                setSearch(code);
+                setLedgerTab('all');
+                setMainView('ops');
+              }}
+              onRecoverOrphaned={() => void handleOpsAction('recover')}
+              onRestartRuntime={() => void handleOpsAction('restart')}
+            />
+          )}
+        </div>
       </div>
+
+      {/* Collapsible On-Demand Slide-Over Detail Drawer (CLOSED by default!) */}
+      {selectedTask && (
+        <RunCenterDetail
+          key={selectedTask.taskId}
+          t={t}
+          taskId={selectedTask.taskId}
+          boardTask={selectedTask}
+          childTasks={childrenByParent.get(selectedTask.taskId) ?? []}
+          revision={revision}
+          accountGeneration={accountGeneration}
+          agentMap={agentMap}
+          registry={mergedRegistry}
+          spaces={spaces}
+          onClose={() => setSelectedTaskId(null)}
+          onSelectTask={id => setSelectedTaskId(id)}
+          onMutated={notice => {
+            if (notice) showToast(notice);
+            void loadBoard(false);
+          }}
+          onOpenConversation={onOpenConversation}
+          onReuseInLaunchpad={source => {
+            openDispatch({
+              text: runCenterTaskTitle(source, t),
+              agentId: source.agentId,
+              spaceId: source.spaceId,
+              worktreeName: source.worktreeName,
+            });
+          }}
+        />
+      )}
+
+      {/* Raycast-Style ⌘K Command Dispatch Modal */}
+      <RunCenterLaunchpad
+        t={t}
+        open={cmdOpen}
+        accountGeneration={accountGeneration}
+        agentMap={agentMap}
+        registry={mergedRegistry}
+        external={external}
+        spaces={spaces}
+        worktrees={worktreeProjection?.worktrees ?? []}
+        hasGitRepo={hasGitRepo}
+        draft={draft}
+        onClose={() => setCmdOpen(false)}
+        onCreated={(created, mode) => {
+          showToast(mode === 'save' ? t('rendererNext.runCenter.savedPlan') : t('rendererNext.runCenter.startedBackground'));
+          setMainView('ops');
+          setSelectedTaskId(created.taskId);
+          void loadBoard(false);
+        }}
+        onRefreshFleet={() => void loadFleetAndContext(true)}
+        onOpenWorktrees={() => openFleet('worktrees')}
+      />
+
+      {diagDialogOpen && diagnostics && (
+        <ContactsDialog
+          title={t('rendererNext.runCenter.snapshot')}
+          initialFocus="[data-rc-diag-close]"
+          onClose={() => setDiagDialogOpen(false)}
+          footer={(
+            <button type="button" className="rc-btn rc-btn--secondary" data-rc-diag-close onClick={() => setDiagDialogOpen(false)}>
+              {t('common.close')}
+            </button>
+          )}
+        >
+          <div className="rc-diag-body">
+            <dl className="rc-tech-grid">
+              <div><dt>{t('rendererNext.runCenter.taskCount')}</dt><dd>{diagnostics.taskCount}</dd></div>
+              <div><dt>{t('rendererNext.runCenter.active')}</dt><dd>{diagnostics.activeTaskCount}</dd></div>
+              <div><dt>{t('rendererNext.runCenter.column.pending')}</dt><dd>{diagnostics.attentionTaskCount}</dd></div>
+              <div><dt>{t('rendererNext.runCenter.engineState')}</dt><dd>{diagnostics.runtime.stateMatchesProjection ? t('rendererNext.runCenter.inSync') : t('rendererNext.runCenter.outOfSync')}</dd></div>
+              <div><dt>{t('rendererNext.runCenter.snapshotTime')}</dt><dd>{formatTaskTime(t, diagnostics.generatedAt)}</dd></div>
+            </dl>
+            {diagnostics.errorCodes.length > 0 && (
+              <div className="rc-diag-errors">
+                <h4>{t('rendererNext.runCenter.recentErrors')}</h4>
+                <ul>
+                  {diagnostics.errorCodes.map(row => (
+                    <li key={row.code}><code>{row.code}</code><span>{row.count}</span></li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </div>
+        </ContactsDialog>
+      )}
     </div>
   );
 }

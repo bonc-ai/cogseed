@@ -1,18 +1,40 @@
-import { safeId } from '../storage';
+import * as fs from 'node:fs';
+import { join } from 'node:path';
+import { readJson, safeId, writeJson } from '../storage';
+import { userCreatorLocalDir, userPersonalBotShelfVisibilityFile, spaceMetaFile } from '../paths';
+import { createReadInputProof } from '../util/read-input-proof';
+import { fileEditLock } from '../util/locks';
+import { cogSeedRequestFingerprint } from './cogseed_backend/request-fingerprint';
 import { captureSessionAccountGuard } from '../model/core-agent/session-store';
 import { createPersonalAssistantForUser, listAgentAvailabilitySpecsForUser } from './agents';
 import type { PersonalBotPosition } from '../../shared/personal-bot-directory-contract';
 import { readConversationSourceSync } from './chats';
-import { personalBotPosition } from './personal_bot_shelf';
+import { personalBotPosition, readHiddenPersonalBotShelfIds } from './personal_bot_shelf';
 import { addPersonalBotToShelf, isPersonalBotAgentDefinition, isPersonalBotAvailable, sessionSummary,
   PersonalBotError, resolvePersonalBotAgent, validatePersonalBotSpace } from './personal_bot';
-import { addSpaceResource, createSpace, getSpace, inspectSpaceScope, listSpaces } from './spaces';
+import { addSpaceResource, createSpace, genSpaceId, getSpace, inspectSpaceScope, isGroupSpaceId, isSpaceDeleted, listSpaces } from './spaces';
 import type { WorkspaceCreation } from '../../shared/workspace-creation-contract';
 import type { WorkspaceResourceUpdate } from '../../shared/workspace-creation-contract';
+import { createLogger } from '../logger';
 
 function workspaceId(value: string): string {
   if (!safeId(value)) throw new Error('invalid workspace id');
   return value;
+}
+
+interface WorkspaceRequestReceipt {
+  version: 1;
+  fingerprint: string;
+  spaceId: string;
+  pending?: WorkspaceCreation;
+  rejected?: true;
+}
+
+const log = createLogger('personal-bot-workspace');
+
+export function workspaceRequestFile(userId: string, requestId: string): string {
+  return join(userCreatorLocalDir(userId), 'workspace-requests',
+    cogSeedRequestFingerprint('create', { requestId }) + '.json');
 }
 
 export function canAssociateWorkspaceAgent(record: Awaited<ReturnType<typeof listAgentAvailabilitySpecsForUser>>[number]): boolean {
@@ -31,6 +53,7 @@ export async function listPersonalBotWorkspaces(userId: string, assistantId: str
   const spaces = await listSpaces(userId);
   const visible = await Promise.all(spaces.map(async space => {
     assertCurrent();
+    if (isGroupSpaceId(space.space_id)) return null;
     const scope = await inspectSpaceScope(userId, space.space_id, { strict: true, operation: 'read' });
     return scope.state === 'restricted' && scope.agents.has(owner.agent_id) ? space : null;
   }));
@@ -141,7 +164,7 @@ export async function assertWorkspaceRoleResources(userId: string, templateId: s
 
 export async function createConfiguredWorkspace(userId: string, input: WorkspaceCreation) {
   const assertCurrent = captureSessionAccountGuard(userId);
-  const { assistantId, extra_agents = [], extra_skills = [], ...configuration } = input;
+  const { requestId, assistantId, extra_agents = [], extra_skills = [], ...configuration } = input;
   const [owner, agents, skills] = await Promise.all([
     assistantId && resolvePersonalBotAgent(userId, assistantId),
     extra_agents.length ? listAgentAvailabilitySpecsForUser(userId) : [],
@@ -158,10 +181,96 @@ export async function createConfiguredWorkspace(userId: string, input: Workspace
   assertCurrent();
   const agentIds = new Set(extra_agents);
   if (owner) agentIds.add(owner.agent_id);
-  const created = await createSpace(userId, { ...configuration, name: input.name, extra_agents: [...agentIds], extra_skills }, assertCurrent);
-  if (created.ok === false) throw new Error(created.error);
-  assertCurrent();
-  return created.space;
+  const options = { ...configuration, name: input.name, extra_agents: [...agentIds], extra_skills };
+  if (requestId === undefined) {
+    const created = await createSpace(userId, options, assertCurrent);
+    if (created.ok === false) throw new Error(created.error);
+    assertCurrent();
+    return created.space;
+  }
+
+  // Membership is committed with the space. A lost response can only read
+  // that object back, never restore members that have since been removed.
+  const file = workspaceRequestFile(userId, requestId);
+  const fingerprint = cogSeedRequestFingerprint('create', input);
+  const current = () => { assertCurrent(); return true; };
+  return fileEditLock(file).runExclusive(async () => {
+    assertCurrent();
+    const prior = fs.existsSync(file) ? await readJson<WorkspaceRequestReceipt>(file, { strict: true }) : undefined;
+    if (prior !== undefined && (prior?.version !== 1 || prior.fingerprint !== fingerprint
+      || typeof prior.spaceId !== 'string' || !/^sp_[a-f0-9]{12}$/.test(prior.spaceId))) {
+      throw new Error('workspace request conflict');
+    }
+    const spaceId = prior?.spaceId ?? genSpaceId();
+    if (isSpaceDeleted(userId, spaceId)) throw new Error('workspace unavailable');
+    if (prior && !prior.rejected) {
+      const existing = await getSpace(userId, spaceId);
+      assertCurrent();
+      if (existing) {
+        if (existing.space_id !== spaceId || (owner && !existing.extra_agents.includes(owner.agent_id))) {
+          throw new Error('workspace unavailable');
+        }
+        // A confirmed request whose space write finished can close its
+        // receipt without touching memberships again.
+        if (prior.pending) await writeJson(file, { version: 1, fingerprint, spaceId }, current);
+        return existing;
+      }
+      // A durable confirmed request whose space write never happened is
+      // resumed below with the original normalized input. Legacy receipts
+      // kept only the fingerprint and therefore stay unavailable.
+      if (!prior.pending) throw new Error('workspace unavailable');
+    }
+    if (fs.existsSync(spaceMetaFile(userId, spaceId))) throw new Error('workspace request conflict');
+    const receipt: WorkspaceRequestReceipt = { version: 1, fingerprint, spaceId, pending: input };
+    await writeJson(file, receipt, current);
+    const created = await createSpace(userId, { ...options, space_id: spaceId }, () => {
+      assertCurrent();
+      if (isSpaceDeleted(userId, spaceId)) throw new Error('workspace unavailable');
+    });
+    if (created.ok === false) {
+      // Only explicit pre-write validation failures can be retried. An
+      // exception or missing file may instead mean deletion or a crash.
+      await writeJson(file, { ...receipt, rejected: true }, current);
+      throw new Error(created.error);
+    }
+    assertCurrent();
+    await writeJson(file, { version: 1, fingerprint, spaceId }, current);
+    return created.space;
+  });
+}
+
+/** Startup compensation for a space confirmed in the formal form flow but
+ * interrupted before its single durable space write. Only the original stored
+ * request is replayed; a deleted object or a revoked/changed selection fails
+ * the ordinary validation and remains untouched. */
+export async function recoverPendingWorkspaces(userId: string, signal?: AbortSignal): Promise<void> {
+  if (!safeId(userId)) return;
+  const assertCurrent = captureSessionAccountGuard(userId);
+  const directory = join(userCreatorLocalDir(userId), 'workspace-requests');
+  if (!fs.existsSync(directory)) return;
+  for (const entry of await fs.promises.readdir(directory, { withFileTypes: true })) {
+    if (signal?.aborted) return;
+    assertCurrent();
+    if (!entry.isFile() || !/^[a-f0-9]{64}\.json$/.test(entry.name)) continue;
+    try {
+      const file = join(directory, entry.name);
+      const record = await readJson<WorkspaceRequestReceipt>(file, { strict: true });
+      if (!record || record.version !== 1 || record.rejected || !record.pending
+        || typeof record.fingerprint !== 'string' || typeof record.spaceId !== 'string'
+        || !/^sp_[a-f0-9]{12}$/.test(record.spaceId)) continue;
+      if (cogSeedRequestFingerprint('create', record.pending) !== record.fingerprint
+        || typeof record.pending.requestId !== 'string'
+        || file !== workspaceRequestFile(userId, record.pending.requestId)) continue;
+      if (isSpaceDeleted(userId, record.spaceId)) continue;
+      // Re-read under the same request lock as interactive retries, including
+      // receipt-only completion. Recovery must never write a stale snapshot.
+      assertCurrent();
+      if (signal?.aborted) return;
+      await createConfiguredWorkspace(userId, record.pending);
+    } catch {
+      log.warn('workspace creation recovery deferred');
+    }
+  }
 }
 
 export async function assertWorkspaceResourceChanges(userId: string, input: WorkspaceResourceUpdate) {
@@ -192,7 +301,8 @@ export async function linkPersonalBotWorkspace(userId: string, assistantId: stri
   return space;
 }
 
-export async function addPersonalBotWorkspaceMember(userId: string, assistantId: string, spaceId: string, agentId: string) {
+export async function addPersonalBotWorkspaceMember(userId: string, assistantId: string, spaceId: string, agentId: string,
+  verifyCreation?: () => void) {
   workspaceId(spaceId);
   if (!safeId(agentId) || agentId === 'commander' || agentId === assistantId) throw new Error('invalid collaborator');
   const assertCurrent = captureSessionAccountGuard(userId);
@@ -204,7 +314,7 @@ export async function addPersonalBotWorkspaceMember(userId: string, assistantId:
   if (!record || !canAssociateWorkspaceAgent(record)) throw new Error('collaborator unavailable');
   assertCurrent();
   const result = await addSpaceResource(userId, spaceId, 'agent', record.agent.agent_id, {
-    assertCurrent, requiredAgentId: owner.agent_id,
+    assertCurrent: () => { assertCurrent(); verifyCreation?.(); }, requiredAgentId: owner.agent_id,
   });
   if (result.ok === false) throw new Error(result.error);
   const space = await getSpace(userId, spaceId);
@@ -213,14 +323,61 @@ export async function addPersonalBotWorkspaceMember(userId: string, assistantId:
   return { space, agentId };
 }
 
+/** Only fill a missing first association against the exact confirmed space.
+ * A membership change (including remove/reinvite) invalidates the snapshot. */
+export async function ensureCreatedMember(userId: string, agentId: string,
+  target: { assistantId: string; spaceId: string; revision: string }, listed: boolean) {
+  const { spaceId, assistantId, revision } = target;
+  const account = captureSessionAccountGuard(userId);
+  const proof = createReadInputProof();
+  proof.file(spaceMetaFile(userId, spaceId));
+  proof.file(userPersonalBotShelfVisibilityFile(userId));
+  const owner = await resolvePersonalBotAgent(userId, assistantId, { proof });
+  await validatePersonalBotSpace(userId, spaceId, assistantId, proof, 'read');
+  const member = await resolvePersonalBotAgent(userId, agentId, { proof });
+  if (member.source !== 'custom' || !await isPersonalBotAvailable(userId, member, proof)
+    || !await isPersonalBotAvailable(userId, owner, proof)
+    || (await readHiddenPersonalBotShelfIds(userId)).includes(agentId)) throw new Error('collaborator unavailable');
+  const space = await getSpace(userId, spaceId);
+  const verify = () => { account(); proof.assertCurrent(); };
+  verify();
+  if (space?.extra_agents.includes(agentId)) return;
+  if (!space || listed || cogSeedRequestFingerprint('create', space) !== revision) {
+    throw new Error('workspace membership changed');
+  }
+  await addPersonalBotWorkspaceMember(userId, assistantId, spaceId, agentId, verify);
+}
+
 export async function createPersonalBotWorkspaceMember(
-  userId: string, assistantId: string, spaceId: string, name: string, existingAgentId?: string,
+  userId: string, assistantId: string, spaceId: string, name: string, existingAgentId?: string, requestId?: string,
 ) {
   workspaceId(spaceId);
   const assertCurrent = captureSessionAccountGuard(userId);
   const owner = await resolvePersonalBotAgent(userId, assistantId);
   await validatePersonalBotSpace(userId, spaceId, owner.agent_id, undefined, 'read');
   assertCurrent();
+  if (requestId !== undefined) {
+    if (existingAgentId !== undefined) throw new Error('unexpected assistant id');
+    const { createPersonalAssistantWithRequest, completePersonalAssistantCreation } = await import('./personal_bot_creation');
+    const space = await getSpace(userId, spaceId);
+    if (!space || !await isPersonalBotAvailable(userId, owner)) throw new Error('workspace unavailable');
+    assertCurrent();
+    const created = await createPersonalAssistantWithRequest(userId, { name, requestId }, {
+      assistantId: owner.agent_id, spaceId, revision: cogSeedRequestFingerprint('create', space),
+    });
+    if (!created) throw new Error('assistant creation failed');
+    const agentId = created.agent_id;
+    assertCurrent();
+    try {
+      const completed = await completePersonalAssistantCreation(userId, requestId, agentId);
+      const updated = await getSpace(userId, spaceId);
+      assertCurrent();
+      if (completed && updated?.extra_agents.includes(agentId)) return { space: updated, agentId };
+    } catch {
+      assertCurrent();
+    }
+    return { agentId, incomplete: true as const };
+  }
   const created = existingAgentId
     ? await resolvePersonalBotAgent(userId, existingAgentId)
     : await createPersonalAssistantForUser(userId, { name });

@@ -12,7 +12,7 @@ let tmpDir: string;
 let prevWs: string | undefined;
 const sourceRemovalCalls: Array<{ userId: string; conversationId: string; artifactIds: string[] }> = [];
 
-vi.mock('../../../src/main/features/recall/source-removal', () => ({
+vi.mock('../../../src/main/features/cognition/source-removal', () => ({
   recordRemovedArtifacts: async (userId: string, conversationId: string, artifactIds: string[]) => {
     sourceRemovalCalls.push({ userId, conversationId, artifactIds });
     return { removedSourceIds: artifactIds, failedSourceIds: [] };

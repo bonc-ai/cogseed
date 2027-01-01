@@ -942,8 +942,8 @@ describe('personal_ontology_groups › deleted groups (D5b / T025 / T028)', () =
   });
 });
 
-describe('projection-knowledge › restricted values stay out of ontology facts', () => {
-  it('restricted field values never enter the world-model fact list', async () => {
+describe('personal_ontology_groups › restricted values carry sensitivity marker for cognition consumers', () => {
+  it('restricted field values carry sensitivity=restricted and stay out of ontology rules', async () => {
     const users = await import('../../../src/main/features/users');
     users.activateUser('user-restricted-facts');
     const groups = await import('../../../src/main/features/personal_ontology_groups');
@@ -953,20 +953,14 @@ describe('projection-knowledge › restricted values stay out of ontology facts'
     await groups.setFieldValueSensitivity('user-restricted-facts', gid, '家庭住址', '某小区 8 号楼', true);
     await groups.appendFieldValue('user-restricted-facts', gid, '城市', '北京', '手动');
 
-    const pk = await import('../../../src/main/features/recall/projection-knowledge');
-    // loadOntologyFacts 是模块私有——经 buildCommittedProjectionKnowledge 侧
-    // 效太重；直接以导出的行为验证：facts 通过 knowledge 组装器进
-    // CommittedProjectionKnowledge。ontologyFacts 字段在顶层导出函数里，
-    // 用最小路径：构造一个假投影需要真实投影记录——改为验证过滤谓词所在
-    // 数据（fields.list 返回带 sensitivity）+ 单测过滤逻辑的等价断言：
+    // 验证数据层字段确实携带 sensitivity==='restricted' 标记，供下游注入与
+    // 规则过滤通道（如 cognition/ontology-rules）按标记排除受限值。
     const fields = await groups.listGroupFields('user-restricted-facts', gid);
     const values = fields.fields || [];
     const restricted = values.find((f) => f.name === '家庭住址')?.values[0];
     const normal = values.find((f) => f.name === '城市')?.values[0];
     expect(restricted?.sensitivity).toBe('restricted');
     expect(normal?.sensitivity).toBeUndefined();
-    // 过滤契约：projection-knowledge 的 continue 条件按 sensitivity==='restricted'
-    // ——该断言钉住数据层字段确实携带标记（注入侧过滤已由代码路径覆盖）。
   });
 });
 

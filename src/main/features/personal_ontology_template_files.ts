@@ -195,7 +195,7 @@ function backfillCatalogFieldMeta(template: RoleTemplate, fields: PoField[]): vo
 export async function dropRevivedValuesOfClearedAssets(uid: string, group: PoGroup): Promise<number> {
   const assetIds = [...new Set(group.values.filter((v) => v.assetId).map((v) => v.assetId as string))];
   if (!assetIds.length) return 0;
-  const { readRecallJsonRecord } = await import('./recall/store');
+  const { readRecallJsonRecord } = await import('./cognition/store');
   const keep = new Set<string>();
   for (const assetId of assetIds) {
     let keepIt = false;
@@ -866,7 +866,7 @@ export async function appendFieldValueToRef(
     group.updatedAt = nowIso();
   });
   if (result.ok && appended && existingSnapshot.length) {
-    void import('./recall/ontology-conflicts')
+    void import('./cognition/ontology-conflicts')
       .then((m) => m.checkNewValueAgainst(uid, groupId, name, val, existingSnapshot))
       .catch(() => {});
   }

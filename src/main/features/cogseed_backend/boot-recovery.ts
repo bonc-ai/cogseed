@@ -92,11 +92,6 @@ export async function recoverCogSeedTasksAtBoot(userId: string): Promise<CogSeed
     const proof=await readOriginalBackgroundProtection(userId,cid,runId);proof.isCurrent();return proof.actorIds.includes(actorId);
   });
 
-  const { reconcileProductionFormationCapture } = await import('../kstar/formation-recovery');
-  for (const task of await listCogSeedTasks(userId)) {
-    await reconcileProductionFormationCapture(userId, task.taskId);
-  }
-
   log.info('CogSeed retained-result boot recovery completed', {
     recovered: retainedResultsRecovered,
     pending: retainedResultsPending,

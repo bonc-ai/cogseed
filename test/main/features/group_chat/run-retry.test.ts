@@ -143,6 +143,20 @@ async function createSettledRun() {
 }
 
 describe('group_chat › run retry (FR-019)', () => {
+  it.each(['', 'agent-failed', 'Assistant agent-failed', '/private/agent.json', 'aabbccddeeff'])(
+    'uses a localized name for missing or unsafe retry labels (%s)', async name => {
+      const run = await createSettledRun();
+      const { t } = await import('../../../../src/main/i18n');
+      const { getAgentForChatDispatch } = await import('../../../../src/main/features/agents');
+      const agent = { ...(await getAgentForChatDispatch(UID, 'agent-failed'))!, name };
+      vi.mocked(getAgentForChatDispatch).mockResolvedValueOnce(agent).mockResolvedValueOnce(agent);
+      const { retryRun } = await import('../../../../src/main/features/group_chat');
+      const result = await retryRun({ userId: UID, cid: CID, runId: run.run_id, agentIds: ['agent-failed'], requestId: 'safe-name' });
+      expect(result.msg?.text).toBe(t('chat.run_retry_message', { names: t('chat.invite_unnamed') }));
+      expect(result.msg?.text).not.toMatch(/agent-failed|private|aabbccddeeff/);
+      expect(result.msg?.to).toEqual(['agent-failed']);
+    });
+
   it('两个不同 request id 并发重试同一 run-target 时只派发一次，并共享同一结果', async () => {
     const run = await createSettledRun();
     const groupChat = await import('../../../../src/main/features/group_chat');
@@ -558,5 +572,67 @@ describe('group_chat › run retry (FR-019)', () => {
       requestId: 'retry-run-rejected-gate',
     })).resolves.toEqual({ ok: false, error: 'retry blocked by rejected approval' });
     expect(controls.enqueue).not.toHaveBeenCalled();
+  });
+
+  it('用户明确重试失败步骤时，已成功分支不产生新尝试或派发', async () => {
+    const store = await import('../../../../src/main/features/group_chat/run_store');
+    const run = await store.createRun({
+      uid: UID,
+      cid: CID,
+      submittedText: '修复导出，再让测试验证',
+      memberAgentIds: ['agent-done', 'agent-failed'],
+      mentionAgentIds: ['agent-done', 'agent-failed'],
+    });
+    await store.recordRunDispatch(UID, CID, run!.run_id, 'agent-done', 'turn-done-original');
+    await store.recordRunActorTerminal(UID, CID, run!.run_id, 'agent-done', {
+      terminal: 'done', messages: 1, artifacts: ['kept-result'],
+    });
+    await store.recordRunDispatch(UID, CID, run!.run_id, 'agent-failed', 'turn-failed-original');
+    await store.recordRunActorTerminal(UID, CID, run!.run_id, 'agent-failed', {
+      terminal: 'failed', reason: 'runtime_failed', messages: 0, artifacts: [],
+    });
+    await store.finalizeRun(UID, CID, run!.run_id);
+
+    const groupChat = await import('../../../../src/main/features/group_chat');
+    const retry = await groupChat.retryRun({
+      userId: UID,
+      cid: CID,
+      runId: run!.run_id,
+      agentIds: ['agent-done', 'agent-failed'],
+      requestId: 'retry-run-successful-branch-untouched',
+    });
+    expect(retry).toMatchObject({ ok: true, retry_agent_ids: ['agent-failed'] });
+    expect(controls.enqueue).toHaveBeenCalledTimes(1);
+    const enqueued = controls.enqueue.mock.calls[0][0];
+    expect(enqueued.forceTo).toEqual(['agent-failed']);
+    expect(enqueued.member_snapshot.mention_agent_ids).toEqual(['agent-failed']);
+    expect(enqueued.model_text).toContain('Retry only these unfinished agent ids: agent-failed');
+    expect(enqueued.model_text).not.toContain('agent-done');
+
+    const reopened = await store.readRun(UID, CID, run!.run_id);
+    expect(reopened?.actors.find((actor) => actor.agent_id === 'agent-done')).toMatchObject({
+      terminal: 'done', attempts: 1, dispatched: ['turn-done-original'],
+      produced: { messages: 1, artifacts: ['kept-result'] },
+    });
+    expect(reopened?.actors.find((actor) => actor.agent_id === 'agent-failed')?.terminal).toBe('pending');
+
+    // Finish the retried failed branch once. The successful branch still has
+    // exactly its original attempt and is never scheduled again.
+    const retryTurnId = enqueued.dispatchTurnIds['agent-failed'];
+    await store.recordRunDispatch(UID, CID, run!.run_id, 'agent-failed', retryTurnId);
+    await store.recordRunActorTerminal(UID, CID, run!.run_id, 'agent-failed', {
+      terminal: 'done', messages: 1, artifacts: [],
+    });
+    const completed = await store.finalizeRun(UID, CID, run!.run_id);
+    expect(completed?.status).toBe('completed');
+    expect(completed?.actors.find((actor) => actor.agent_id === 'agent-done')).toMatchObject({
+      terminal: 'done', attempts: 1, dispatched: ['turn-done-original'],
+      produced: { messages: 1, artifacts: ['kept-result'] },
+    });
+    expect(completed?.actors.find((actor) => actor.agent_id === 'agent-failed')?.attempts).toBe(2);
+    expect(controls.enqueue).toHaveBeenCalledTimes(1);
+    expect(controls.enqueue).toHaveBeenCalledWith(expect.objectContaining({
+      forceTo: ['agent-failed'],
+    }));
   });
 });

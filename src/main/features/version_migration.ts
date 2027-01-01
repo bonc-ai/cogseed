@@ -168,6 +168,44 @@ async function clearCliAgents(): Promise<{ clearedCount: number; failures: numbe
 }
 
 /**
+ * 用户通过「外接智能体」页显式重新接入某 CLI 时，恢复版本迁移留下的
+ * `cli-runtime-retired` tombstone agent 的启用开关。
+ *
+ * 迁移写 tombstone 时同时把 component-enabled 置 false，本意只是让旧 agent
+ * 不再被调度；但投影层（team-projection）会复用同 CLI 的既有 agent，
+ * canAssociateWorkspaceAgent 又要求 `enabled !== false`，于是「协作助手 →
+ * 已接入的外部智能体」永远列出空。显式重新接入 = 用户确认要恢复这个 CLI，
+ * 因此这里只翻转启用开关，保留 agent.json 的 tombstone 溯源字段。
+ */
+export async function restoreMigrationTombstonedCliAgents(userId: string, cli: string): Promise<string[]> {
+  const key = String(cli || '').trim();
+  if (!key || !userId) return [];
+  const dir = userAgentsDir(userId);
+  let entries: fs.Dirent[];
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }); }
+  catch { return []; }
+  const restored: string[] = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const file = path.join(dir, entry.name, 'agent.json');
+    let raw: { disabled_reason?: unknown; disabled_runtime_cli?: unknown; runtime?: { cli?: unknown } };
+    try { raw = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { continue; }
+    if (raw.disabled_reason !== 'cli-runtime-retired') continue;
+    if (raw.disabled_runtime_cli !== key && raw.runtime?.cli !== key) continue;
+    try {
+      await setAgentEnabled(userId, entry.name, true);
+      restored.push(entry.name);
+      log.info('restored tombstoned CLI agent on explicit re-connect', { userId, agentId: entry.name, cli: key });
+    } catch (err) {
+      log.warn('failed to restore tombstoned CLI agent', {
+        userId, agentId: entry.name, error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+  return restored;
+}
+
+/**
  * 执行版本迁移
  *
  * 在应用启动时调用，检测版本变化并执行必要的数据清理

@@ -74,14 +74,14 @@ export function SharedButton({ onClick, onDoubleClick, hostRef, ...options }: Bu
 type FieldOptions = {
   kind?: 'textarea' | 'select';
   id: string;
-  type?: 'text' | 'search' | 'time' | 'url' | 'password';
+  type?: 'text' | 'search' | 'time' | 'url' | 'password' | 'number';
   disabled?: boolean;
   required?: boolean;
   readOnly?: boolean;
   className?: string;
   placeholder?: string;
   attrs?: Attrs;
-  options?: { value: string; label: string }[];
+  options?: { value: string; label: string; disabled?: boolean }[];
   ariaLabel?: string;
 };
 
@@ -97,7 +97,7 @@ export function Field({ kind, id, type = 'text', disabled, required, readOnly, c
     className: [base, className].filter(Boolean).join(' '), value, defaultValue,
   };
   if (kind === 'select') return <select {...props} onChange={event => onChange?.(event.currentTarget.value)}>
-    {options?.map(option => <option key={option.value} value={option.value}>{option.label}</option>)}
+    {options?.map(option => <option key={option.value} value={option.value} disabled={option.disabled}>{option.label}</option>)}
   </select>;
   const onInput = (event: React.FormEvent<HTMLInputElement | HTMLTextAreaElement>) => onChange?.(event.currentTarget.value);
   return kind === 'textarea' ? <textarea {...props} readOnly={readOnly} placeholder={placeholder} onInput={onInput} />
@@ -119,4 +119,21 @@ export function Checkbox({ id, label, disabled, name, optionValue, attrs, value,
   return <input {...controlAttrs(attrs, 'field')} className="ui-checkbox" id={id} type="checkbox"
     aria-label={label} name={name} value={optionValue} disabled={disabled} checked={value}
     defaultChecked={defaultValue} onChange={event => onChange?.(event.currentTarget.checked)} />;
+}
+
+export function Switch({ label, checked, disabled, className, attrs, onChange }: {
+  label: string;
+  checked: boolean;
+  disabled?: boolean;
+  className?: string;
+  attrs?: Attrs;
+  onChange: (checked: boolean) => void;
+}) {
+  if (!label.trim()) throw new TypeError('Switch requires an accessible label');
+  return <button {...controlAttrs(attrs, 'button')} type="button" role="switch" aria-label={label}
+    aria-checked={checked} disabled={disabled}
+    className={['ui-switch', checked && 'is-on', className].filter(Boolean).join(' ')}
+    onClick={() => onChange(!checked)}>
+    <span className="ui-switch__knob" aria-hidden="true" />
+  </button>;
 }

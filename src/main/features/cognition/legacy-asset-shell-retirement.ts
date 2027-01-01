@@ -19,7 +19,7 @@ import {
   type LegacyAssetAlias,
 } from './object-compat';
 import type { CognitionStoreDocument } from '../cognition_kernel/object-model';
-import type { RecallAbilityAssetRecord } from '../recall/candidate-service';
+import type { RecallAbilityAssetRecord } from './asset-types';
 
 export const LEGACY_ASSET_SHELL_RETIREMENT_VERSION = 1;
 

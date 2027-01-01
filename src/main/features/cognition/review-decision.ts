@@ -23,7 +23,7 @@ import { createLogger } from '../../logger';
 import { appendJsonlAtomic, readJsonl, nowIso, safeId, withJsonlLineLock } from '../../storage';
 import { cogseedAgentReviewDecisionsDir } from '../../paths';
 import { maskId } from '../../util/log-redact';
-import { notifyCognitionWrite } from '../recall/store-events';
+import { notifyCognitionWrite } from './store-events';
 
 const log = createLogger('review-decision');
 
@@ -143,15 +143,6 @@ export async function writeReviewDecision(
   if (options.isCurrent?.() === false) throw new Error('review decision source changed');
   notifyCognitionWrite(uid, 'candidates', 'append', decisionId);
   log.info(`review decision actor=${input.actor || 'user'} user=${maskId(uid)} target=${maskId(input.targetRef)} type=${input.decisionType}`);
-  // 夜间筛选统计：只记决策类型计数，不落任何原文——reason 是
-  // 用户自由文本，不能作为聚合键（统计不泄露原文）。
-  void import('../recall/capture-stats').then(({ bumpRecallCaptureStats }) => (
-    bumpRecallCaptureStats(uid, {
-      decisions: { [input.decisionType]: 1 },
-    })
-  )).catch(() => {
-    // 统计失败不影响决定账本主流程。
-  });
   return record;
 }
 

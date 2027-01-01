@@ -1,48 +1,67 @@
+import type { RunRecord } from './run_store';
+import type { TaskTerminalStatus } from './execution-event-projection';
+import type { CogSeedTaskEventType } from '../cogseed_backend/types';
+import { EVENT_STATUS } from '../cogseed_backend/task-status';
+
 /** Extracted terminal classification (WP9). No queue, no projection side effects. */
 export type TurnTerminalStatus = 'completed' | 'failed' | 'cancelled' | 'waiting_user';
 
-export interface TurnTerminalInput {
-  status?: string | null;
-  errorCode?: string | null;
-  cancelled?: boolean;
-  waitingForUser?: boolean;
+export function actorTurnOutcome(input: {
+  aborted: boolean;
+  waiting: boolean;
+  errText: string | null;
+  actorRunStatus: import('../agent_runtime_stats').AgentRunStatus;
+  failureKind?: unknown;
+}): TaskTerminalStatus {
+  return resolveTurnOutcome({
+    terminalStatus: input.aborted ? 'cancelled' : input.waiting ? 'waiting_input' : undefined,
+    failureKind: input.errText || input.failureKind || input.actorRunStatus === 'error' || input.actorRunStatus === 'failure',
+  });
 }
 
-export interface TurnTerminalDecision {
-  terminal: TurnTerminalStatus;
-  code?: string;
-  /** A completed result without a registered result body is not success. */
-  missingResult?: boolean;
+export function taskStatusFromTurn(status: TaskTerminalStatus): TurnTerminalStatus {
+  return status === 'waiting_input' ? 'waiting_user' : status;
 }
 
-export function classifyTurnTerminal(input: TurnTerminalInput): TurnTerminalDecision {
-  if (input.cancelled) return { terminal: 'cancelled', ...(input.errorCode ? { code: input.errorCode } : {}) };
-  if (input.waitingForUser) return { terminal: 'waiting_user' };
-  const status = String(input.status ?? '').trim();
-  if (status === 'cancelled') return { terminal: 'cancelled' };
-  if (status === 'waiting_user') return { terminal: 'waiting_user' };
-  if (status === 'completed') return { terminal: 'completed', ...(input.errorCode ? { code: input.errorCode } : {}) };
-  if (status === 'failed' || status === 'recoverable') {
-    return { terminal: 'failed', ...(input.errorCode ? { code: input.errorCode } : {}), missingResult: !input.errorCode };
-  }
-  // Unknown/absent status is never silently "completed".
-  return { terminal: 'failed', code: input.errorCode ?? 'unknown_terminal_status', missingResult: !input.errorCode };
+/** Cancellation is a process event. It must not synthesize a reply. */
+export function replyStatusForEvent(type: CogSeedTaskEventType): Exclude<TaskTerminalStatus, 'cancelled'> | undefined {
+  const status = EVENT_STATUS.get(type);
+  if (status === 'waiting_user') return 'waiting_input';
+  if (status === 'completed' || status === 'failed') return status;
+  return undefined;
 }
 
-/** Actor-run terminal projection extracted from bus (WP9). Behavior preserved:
- *  any failure kind wins, then waiting_input, otherwise done. */
+export function durableRunOutcome(run: Pick<RunRecord, 'status' | 'actors'>): TaskTerminalStatus {
+  if (run.status === 'stopped') return 'cancelled';
+  if (run.status === 'completed') return 'completed';
+  return run.actors.some(actor => actor.terminal === 'blocked' && actor.reason === 'waiting_user')
+    ? 'waiting_input' : 'failed';
+}
+
 export interface ActorTerminalProjection {
-  terminal: 'done' | 'failed' | 'blocked';
+  terminal: 'done' | 'failed' | 'blocked' | 'stopped';
   reason?: string;
 }
 
-export function projectActorRunTerminal(input: {
-  terminalStatus?: 'completed' | 'failed' | 'waiting_input';
+interface ActorOutcome {
+  terminalStatus?: TaskTerminalStatus;
   failureKind?: unknown;
   failureCode?: string;
-}): ActorTerminalProjection {
-  const failed = input.terminalStatus === 'failed' || Boolean(input.failureKind);
-  if (failed) return { terminal: 'failed', reason: input.failureCode || 'runtime_failed' };
-  if (input.terminalStatus === 'waiting_input') return { terminal: 'blocked', reason: 'waiting_user' };
-  return { terminal: 'done' };
+}
+
+/** An explicit user wait owns the turn even if its prompt carries a diagnostic.
+ * A failure cannot be promoted to success by a stale completed hint. */
+export function resolveTurnOutcome(input: ActorOutcome): TaskTerminalStatus {
+  if (input.terminalStatus === 'cancelled' || input.terminalStatus === 'waiting_input') return input.terminalStatus;
+  if (input.failureKind || input.terminalStatus === 'failed') return 'failed';
+  return 'completed';
+}
+
+export function projectActorRunTerminal(input: ActorOutcome): ActorTerminalProjection {
+  switch (resolveTurnOutcome(input)) {
+    case 'cancelled': return { terminal: 'stopped', reason: 'user_stopped' };
+    case 'failed': return { terminal: 'failed', reason: input.failureCode || 'runtime_failed' };
+    case 'waiting_input': return { terminal: 'blocked', reason: 'waiting_user' };
+    case 'completed': return { terminal: 'done' };
+  }
 }

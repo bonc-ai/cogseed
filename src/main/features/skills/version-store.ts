@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { normalizeRecallCaptureReceiptBinding, type RecallCaptureReceiptBinding } from '../recall/candidate-service';
-import { normalizeAbilityAssetScopePolicy, type RecallAbilityAssetScopePolicy } from '../recall/scope-policy';
+import { normalizeRecallCaptureReceiptBinding, type RecallCaptureReceiptBinding } from '../cognition/asset-types';
+import { normalizeAbilityAssetScopePolicy, type RecallAbilityAssetScopePolicy } from '../cognition/scope-policy';
 import * as fsSync from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
@@ -84,9 +84,10 @@ export interface SkillVersionSource extends Partial<SkillCandidateSourceSnapshot
   proposalId?: string;
   cardId?: string;
   reviewIds?: string[];
+  envelopeId?: string;
   baseRevisionId?: string;
   /** Existing evolution proposal, distinct from candidate formation. */
-  evolutionMode?: 'human' | 'kstar';
+  evolutionMode?: 'human' | 'kstar' | 'bot_envelope';
   evolutionPhase?: 'promotion' | 'rollback';
   /** Explicit publication action, retained in the actual immutable receipt. */
   acknowledgedAt?: string;
@@ -181,12 +182,13 @@ function asV2Record(row: unknown): SkillVersionRecord | null {
   const item = row as Record<string, unknown>;
   if (item.schemaVersion !== 2 || typeof item.revisionId !== 'string'
     || typeof item.version !== 'string' || typeof item.at !== 'string') return null;
-  let files: SkillSnapshotFile[] | undefined;
+  let snapshot: ReturnType<typeof snapshotSkillFiles> | undefined;
   try {
-    files = Array.isArray(item.files) ? snapshotSkillFiles(item.files as SkillSnapshotFile[]).files : undefined;
+    snapshot = Array.isArray(item.files) ? snapshotSkillFiles(item.files as SkillSnapshotFile[]) : undefined;
   } catch {
     return null;
   }
+  const files = snapshot?.files;
   const content = typeof item.content === 'string' ? item.content : undefined;
   const source = item.source && typeof item.source === 'object' && !Array.isArray(item.source)
     ? item.source as SkillVersionSource
@@ -206,7 +208,7 @@ function asV2Record(row: unknown): SkillVersionRecord | null {
     ...(typeof item.note === 'string' ? { note: item.note } : {}),
     ...(typeof item.runId === 'string' ? { runId: item.runId } : {}),
     operation: typeof item.operation === 'string' ? item.operation as SkillVersionOperation : 'migration',
-    ...(files ? { files, manifestHash: snapshotSkillFiles(files).manifestHash } : {}),
+    ...(snapshot ? { files: snapshot.files, manifestHash: snapshot.manifestHash } : {}),
     ...(typeof item.treeOwnershipHash === 'string' ? { treeOwnershipHash: item.treeOwnershipHash } : {}),
     ...(content !== undefined ? { content } : {}),
     source: { ...source, ...(candidateSource || {}) },

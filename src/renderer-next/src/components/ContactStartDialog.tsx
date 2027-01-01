@@ -3,6 +3,7 @@ import { listContactConversations, type ContactConversation } from '../api/a2a';
 import type { ContactRecord } from '../api/contacts';
 import type { useI18n } from '../i18n';
 import { ContactsDialog } from './ContactsDialog';
+import { Button } from './SharedFormControls';
 
 type T = ReturnType<typeof useI18n>['t'];
 type LoadState = 'loading' | 'ready' | 'error';
@@ -90,13 +91,12 @@ export function ContactStartDialog({ contact, t, accountGeneration, onCancel, on
       onClose={onCancel}
       initialFocus="[data-contact-conversation-cancel]"
       footer={<>
-        <button type="button" className="secondary-button" data-contact-conversation-cancel onClick={onCancel}>{t('common.cancel', '取消')}</button>
-        <button type="button" className="primary-button" data-contact-conversation-confirm
+        <Button label={t('common.cancel', '取消')} attrs={{ 'data-contact-conversation-cancel': '' }} onClick={onCancel} />
+        <Button role="primary" attrs={{ 'data-contact-conversation-confirm': '' }}
           disabled={confirming || state === 'loading' || (state === 'ready' && mode === 'continue' && !selected)}
-          onClick={() => { if (state === 'error') void load(); else void confirm(); }}>
-          {confirming ? t('contacts.conversation_loading', '正在读取会话…')
-            : state === 'error' ? t('rendererNext.retry', '重试') : t('contacts.conversation_confirm', '确认')}
-        </button>
+          onClick={() => { if (state === 'error') void load(); else void confirm(); }}
+          label={confirming ? t('contacts.conversation_loading', '正在读取会话…')
+            : state === 'error' ? t('rendererNext.retry', '重试') : t('contacts.conversation_confirm', '确认')} />
       </>}>
       {state === 'loading' && <div className="state-row" role="status" data-contact-conversation-status="loading">{t('contacts.conversation_loading', '正在读取会话…')}</div>}
       {state === 'error' && (

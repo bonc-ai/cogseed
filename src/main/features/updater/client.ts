@@ -37,9 +37,9 @@ import { pipeline } from 'node:stream/promises';
 import { app as electronApp } from 'electron';
 
 import { createLogger } from '../../logger';
-import { fetchWithRetry } from '../../util/retry';
+import { fetchAndReadWithRetry, fetchWithRetry } from '../../util/retry';
 import { compareVersions } from '../../util/app-version-compat';
-import { requireCogSeedApiBase } from '../api_base';
+import { DEFAULT_API_BASE, PACKAGED_DEV_API_BASE, requireCogSeedApiBase } from '../api_base';
 import { CLIENT_HEADER_NAMES, withCommonHeaders } from '../api_common';
 import { userUpdaterDownloadsDir } from '../../paths';
 import {
@@ -145,18 +145,21 @@ function _parseUpdateInfo(value: unknown): UpdateInfo | null {
   return info;
 }
 
-async function _fetchLatest(): Promise<UpdateInfo | null> {
+async function _fetchLatest(manual: boolean): Promise<UpdateInfo | null> {
   const base = requireCogSeedApiBase();
   const url = `${base}/updates/latest`;
-  const res = await fetchWithRetry(`updater:${url}`, url, {
+  // A developer may run the desktop without its optional local hub. Avoid
+  // holding a boot scheduler slot through three backoffs on every launch.
+  const localBoot = !manual && (base === DEFAULT_API_BASE || base === PACKAGED_DEV_API_BASE);
+  const { response: res, body: text } = await fetchAndReadWithRetry(`updater:${url}`, url, {
     method: 'GET',
     headers: updaterRequestHeaders(),
-  }, {
+  }, response => response.ok ? response.text() : Promise.resolve(''), {
+    retries: localBoot ? 0 : undefined,
     timeoutMs: LATEST_CHECK_TIMEOUT_MS,
     timeoutMessage: `updater:latest timed out after ${LATEST_CHECK_TIMEOUT_MS / 1000}s`,
   });
   if (!res.ok) throw new Error(`updates/latest failed (${res.status})`);
-  const text = await res.text();
   let envelope: LatestEnvelope;
   try {
     envelope = JSON.parse(text) as LatestEnvelope;
@@ -188,7 +191,7 @@ export async function checkForUpdates(
   const now = opts.now ?? Date.now();
   const current = currentAppVersion();
   try {
-    const info = await _fetchLatest();
+    const info = await _fetchLatest(opts.manual === true);
     const state = readUpdaterState(userId);
     state.last_check_at = now;
     if (!info) {

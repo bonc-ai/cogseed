@@ -1,55 +1,108 @@
-import * as path from "node:path";
-import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import * as fsp from "node:fs/promises";
-import { Mutex } from "async-mutex";
 import { conversationLayout } from "../../util/project-layout";
-import {
-  appendJsonlAtomic,
-  genId12,
-  nowIso,
-  readJson,
-  readJsonl,
-  safeId,
-  writeJson,
-} from "../../storage";
-
-import { reconcileStepBlockers as reconcileControlPlaneStepBlockers } from '../collaboration_control/dependency-reconciler';
+import { genId12, nowIso, readJson, readJsonlIdMatches, safeId, writeJson } from "../../storage";
 import type {
-  WorkflowRunKind,
   WorkflowRunStatus,
   WorkflowStepType,
   WorkflowStepStatus,
-  WorkflowAttemptStatus,
-  WorkflowAttemptFailureCode,
-  WorkflowAttemptActorKind,
-  WorkflowAttempt,
   GateStatus,
-  ContextItemSource,
   ContextConfidence,
-  ContextProposalKind,
-  ContextProposalStatus,
   ContextConflictType,
   ContextConflictStatus,
   ContextProposal,
-  ContextConflictResolution,
   ContextConflict,
   OutputContract,
   WorkflowStep,
   WorkflowRun,
-  ActiveWorkflowFile,
   ContextItem,
   DecisionItem,
   RiskItem,
-  ArtifactRef,
-  AgentOutputSummary,
   GateCheck,
-  GateReviewDecision,
   GateResult,
   SharedTaskContext,
-  CollaborationEventType,
   CollaborationEvent,
 } from '../collaboration_control/types';
+import {
+  appendCollaborationEvent,
+  readCollaborationEvents,
+  conversationLock,
+  collaborationPaths,
+  readWorkflowRun,
+  readSharedTaskContext,
+  readActiveWorkflowRunUnlocked,
+  readActiveWorkflowStateUnlocked,
+  readActiveContextForResolutionUnlocked,
+  writeRun,
+  writeContext,
+} from './workflow-storage';
+import {
+  assertWorkflowStepDependenciesComplete,
+  isActiveConflict,
+  reconcileWorkflowStepBlockers,
+} from './workflow-dependencies';
+import { finishWorkflowStepAttemptUnlocked } from './workflow-attempts';
+import { type ContextItemDraft, type ContextPatch, normalizeConfidence } from './context-patch-parser';
+import {
+  normalizeConflictKey,
+  normalizeProposalKind,
+  normalizeConflictType,
+  normalizeBoundedStringArray,
+  normalizeStringArray,
+  normalizeWorkflowDependencyInput,
+  normalizeWorkflowAccessMode,
+  normalizeContextDependencies,
+  normalizeConflictIdArray,
+  isPlainRecord,
+} from './workflow-metadata';
+import { nestedStepResultSummary, finishNestedDispatchStepUnlocked } from './nested-workflow';
+import { buildSharedContextSummaryFromContext as buildSharedContextSummaryFromContextImpl } from './collaboration-summary';
+
+export {
+  type CollaborationPaths,
+  readCollaborationEvents,
+  collaborationPaths,
+  readWorkflowRun,
+  readSharedTaskContext,
+  readReceiptWorkflowSnapshot,
+  readActiveWorkflowRun,
+  readActiveSharedTaskContext,
+  type CreateWorkflowRunInput,
+  createWorkflowRun,
+  ensureActiveWorkflowRun,
+} from './workflow-storage';
+export {
+  _setWorkflowAttemptAuditBeforeAppendForTest,
+  type BeginWorkflowStepAttemptInput,
+  type FinishWorkflowStepAttemptInput,
+  beginWorkflowStepAttempt,
+  finishWorkflowStepAttempt,
+} from './workflow-attempts';
+export {
+  type ContextItemDraft,
+  type DecisionDraft,
+  type RiskDraft,
+  type ArtifactRefDraft,
+  type ContextPatch,
+  type ExtractedContextPatchBlocks,
+  extractContextPatchBlocks,
+} from './context-patch-parser';
+export {
+  type PrepareNestedDispatchStepInput,
+  type PreparedNestedDispatchStep,
+  nestedStepResultSummary,
+  prepareNestedDispatchStep,
+  checkPreparedNestedDispatchStepDependencies,
+  startPreparedNestedDispatchStep,
+  finishNestedDispatchStep,
+  settleNestedDispatchInfrastructureFailure,
+  settleHandoffFinalizationFailure,
+  settleNestedDispatchAbort,
+  cancelPreparedNestedDispatchStep,
+  type RecordNestedDispatchStepInput,
+  recordNestedDispatchStep,
+} from './nested-workflow';
+
 export type {
   WorkflowRunKind,
   WorkflowRunStatus,
@@ -86,603 +139,7 @@ export type {
   CollaborationEvent,
 } from '../collaboration_control/types';
 
-export interface CollaborationPaths {
-  rootDir: string;
-  runsDir: string;
-  contextsDir: string;
-  activeFile: string;
-  eventsFile: string;
-  runFile(runId: string): string;
-  contextFile(contextId: string): string;
-}
-
-async function appendCollaborationEvent(
-  uid: string,
-  cid: string,
-  event: Omit<CollaborationEvent, "version" | "id" | "cid" | "created_at">,
-  authorize?: () => Promise<void>,
-  isCurrent?: () => boolean,
-): Promise<CollaborationEvent> {
-  const original = JSON.parse(JSON.stringify(event)) as typeof event;
-  const record: CollaborationEvent = {
-    version: 1,
-    id: authorize ? `wevt-${createHash('sha256').update(JSON.stringify([uid,cid,event.type,event.run_id,event.context_id,event.step_id,event.gate_id,event.payload?.attempt])).digest('hex').slice(0,32)}` : `wevt-${genId12()}`,
-    cid,
-    created_at: nowIso(),
-    ...event,
-  };
-  const findExisting = authorize ? (rows: readonly unknown[]): number | undefined => {
-    const matches: number[] = [];
-    rows.forEach((value,index) => {
-      if (!value || typeof value !== 'object') throw new Error('original workflow audit malformed');
-      const row = value as CollaborationEvent;
-      if (row.id === record.id || row.type === event.type && (
-        event.step_id !== undefined && row.step_id === event.step_id || row.run_id === event.run_id && !row.step_id
-        || event.gate_id && row.gate_id === event.gate_id)) {
-        // Current deterministic IDs must reach strict content/duplicate checks
-        // below, even when a corrupted payload claims to be an older attempt.
-        // Only a DIFFERENT ID can qualify as earlier-attempt history.
-        if (row.id !== record.id && event.type === 'step_attempt_finished' && row.step_id === event.step_id
-          && Number.isInteger(row.payload?.attempt) && Number(row.payload.attempt) > 0
-          && Number(row.payload.attempt) < Number(event.payload?.attempt)) return;
-        matches.push(index);
-      }
-    });
-    if (!matches.length) return undefined;
-    const index = matches[0], row = rows[index] as CollaborationEvent;
-    if (matches.length !== 1 || !safeId(row.id) || typeof row.created_at !== 'string' || !row.created_at
-      || !isDeepStrictEqual(row,{version:1,id:row.id,cid,created_at:row.created_at,...original})) throw new Error('original workflow audit identity/content conflict');
-    return index;
-  } : undefined;
-  const appended = await appendJsonlAtomic(collaborationPaths(uid, cid).eventsFile, record, {authorize,findExisting,isCurrent});
-  return appended.record;
-}
-
-export async function readCollaborationEvents(
-  uid: string,
-  cid: string,
-  limit = 50,
-): Promise<CollaborationEvent[]> {
-  const rows = await readJsonl<unknown>(
-    collaborationPaths(uid, cid).eventsFile,
-    limit,
-  );
-  return rows.filter((row): row is CollaborationEvent => {
-    const item = row as Partial<CollaborationEvent>;
-    return (
-      item?.version === 1 &&
-      safeId(item.id || "") &&
-      typeof item.type === "string" &&
-      typeof item.run_id === "string"
-    );
-  });
-}
-
-const _conversationLocks = new Map<string, Mutex>();
-
-function conversationLock(uid: string, cid: string): Mutex {
-  const key = `${uid}::${cid}`;
-  let lock = _conversationLocks.get(key);
-  if (!lock) {
-    lock = new Mutex();
-    _conversationLocks.set(key, lock);
-  }
-  return lock;
-}
-
-export function collaborationPaths(
-  uid: string,
-  cid: string,
-  projectIdHint?: string | null,
-): CollaborationPaths {
-  const groupDir = conversationLayout(uid, cid, projectIdHint).groupDir;
-  const rootDir = path.join(groupDir, "collaboration");
-  const runsDir = path.join(rootDir, "workflow_runs");
-  const contextsDir = path.join(rootDir, "workflow_contexts");
-  return {
-    rootDir,
-    runsDir,
-    contextsDir,
-    activeFile: path.join(rootDir, "active.json"),
-    eventsFile: path.join(rootDir, "events.jsonl"),
-    runFile(runId: string) {
-      if (!safeId(runId)) throw new Error("invalid workflow run id");
-      return path.join(runsDir, `${runId}.json`);
-    },
-    contextFile(contextId: string) {
-      if (!safeId(contextId)) throw new Error("invalid workflow context id");
-      return path.join(contextsDir, `${contextId}.json`);
-    },
-  };
-}
-
-function validActiveFile(value: unknown): value is ActiveWorkflowFile {
-  const item = value as Partial<ActiveWorkflowFile>;
-  return item?.version === 1 && safeId(item.run_id) && safeId(item.context_id);
-}
-
-function validRun(value: unknown): value is WorkflowRun {
-  const item = value as Partial<WorkflowRun>;
-  return (
-    item?.version === 1 &&
-    safeId(item.id) &&
-    typeof item.cid === "string" &&
-    safeId(item.context_id) &&
-    Array.isArray(item.steps)
-  );
-}
-
-function normalizeWorkflowActorId(
-  value: unknown,
-): string | null | undefined {
-  if (value === null) return null;
-  if (typeof value !== "string") return undefined;
-  const actorId = value.trim();
-  return safeId(actorId) ? actorId : undefined;
-}
-
-function normalizeWorkflowActorName(value: unknown): string | undefined {
-  if (typeof value !== "string") return undefined;
-  const actorName = value
-    .replace(/[\u0000-\u001f\u007f]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-  return actorName || undefined;
-}
-
-function normalizeWorkflowAttemptStatus(
-  value: unknown,
-): WorkflowAttemptStatus | undefined {
-  return value === "running" ||
-    value === "completed" ||
-    value === "failed" ||
-    value === "cancelled"
-    ? value
-    : undefined;
-}
-
-function normalizeWorkflowAttemptFailureCode(
-  value: unknown,
-): WorkflowAttemptFailureCode | undefined {
-  return value === "coordinator_tool_idle" ||
-    value === "coordinator_agent_idle" ||
-    value === "runtime_failed" ||
-    value === "dependency_failed"
-    ? value
-    : undefined;
-}
-
-function normalizeWorkflowAttemptActorKind(
-  value: unknown,
-): WorkflowAttemptActorKind | undefined {
-  return value === "agent" || value === "anonymous_worker"
-    ? value
-    : undefined;
-}
-
-function normalizeIsoTimestamp(value: unknown): string | undefined {
-  if (typeof value !== "string") return undefined;
-  const timestamp = value.trim();
-  if (
-    !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})?$/.test(
-      timestamp,
-    )
-  ) {
-    return undefined;
-  }
-  return Number.isFinite(Date.parse(timestamp)) ? timestamp : undefined;
-}
-
-function normalizeWorkflowAttempt(value: unknown): WorkflowAttempt | null {
-  if (!isPlainRecord(value)) return null;
-  const attempt = value.attempt;
-  if (
-    typeof attempt !== "number" ||
-    !Number.isSafeInteger(attempt) ||
-    attempt < 1 ||
-    attempt > 4
-  ) {
-    return null;
-  }
-  const actorId = normalizeWorkflowActorId(value.actor_id);
-  const actorKind = normalizeWorkflowAttemptActorKind(value.actor_kind);
-  const status = normalizeWorkflowAttemptStatus(value.status);
-  const startedAt = normalizeIsoTimestamp(value.started_at);
-  if (
-    actorId === undefined ||
-    !actorKind ||
-    !status ||
-    !startedAt ||
-    (actorKind === "agent" && actorId === null) ||
-    (actorKind === "anonymous_worker" && actorId !== null)
-  ) {
-    return null;
-  }
-  const actorName = normalizeWorkflowActorName(value.actor_name);
-  if (status === "running") {
-    return {
-      attempt,
-      actor_id: actorId,
-      actor_kind: actorKind,
-      ...(actorName ? { actor_name: actorName } : {}),
-      status,
-      started_at: startedAt,
-    };
-  }
-  const completedAt = normalizeIsoTimestamp(value.completed_at);
-  if (!completedAt) return null;
-  const failureCode = normalizeWorkflowAttemptFailureCode(value.failure_code);
-  return {
-    attempt,
-    actor_id: actorId,
-    actor_kind: actorKind,
-    ...(actorName ? { actor_name: actorName } : {}),
-    status,
-    ...(failureCode ? { failure_code: failureCode } : {}),
-    started_at: startedAt,
-    completed_at: completedAt,
-  };
-}
-
-function normalizeWorkflowAttempts(value: unknown): WorkflowAttempt[] {
-  if (!Array.isArray(value)) return [];
-  const valid = value
-    .map(normalizeWorkflowAttempt)
-    .filter((attempt): attempt is WorkflowAttempt => !!attempt);
-  const terminal = valid.filter((attempt) => attempt.status !== "running");
-  const last = valid[valid.length - 1];
-  const canonical = [
-    ...terminal,
-    ...(last?.status === "running" ? [last] : []),
-  ].slice(-4);
-  return canonical.map((attempt, index) => ({
-    ...attempt,
-    attempt: index + 1,
-  }));
-}
-
-function normalizeWorkflowRun(value: unknown): WorkflowRun | null {
-  if (!validRun(value)) return null;
-  const run = value as WorkflowRun;
-  if (run.steps.some((step) => !isPlainRecord(step))) return null;
-  if (
-    run.steps.some(
-      (step) =>
-        hasInvalidWorkflowDependencyIds(step.depends_on) ||
-        hasInvalidStoredAccessMetadata(step),
-    )
-  ) {
-    return null;
-  }
-  return {
-    ...run,
-    steps: run.steps.map((step) => {
-      const normalized = { ...step };
-      const workflowDependencies = normalizeWorkflowDependencyIds(
-        step.depends_on,
-      );
-      const contextDependencies = normalizeContextDependencies(
-        step.context_dependencies,
-      );
-      const conflictIds = normalizeConflictIdArray(
-        step.blocked_by_conflict_ids,
-      );
-      const originalActorId = normalizeWorkflowActorId(
-        step.original_actor_id,
-      );
-      const currentActorId = normalizeWorkflowActorId(step.current_actor_id);
-      const groupChatRunId = typeof step.group_chat_run_id === "string"
-        && safeId(step.group_chat_run_id)
-        ? step.group_chat_run_id
-        : undefined;
-      const requiredCapabilities = step.required_capabilities;
-      const writeScopes = step.write_scopes;
-      const attempts = normalizeWorkflowAttempts(step.attempts);
-      normalized.depends_on = workflowDependencies;
-      if (contextDependencies.length)
-        normalized.context_dependencies = contextDependencies;
-      else delete normalized.context_dependencies;
-      if (conflictIds.length) normalized.blocked_by_conflict_ids = conflictIds;
-      else delete normalized.blocked_by_conflict_ids;
-      if (originalActorId !== undefined)
-        normalized.original_actor_id = originalActorId;
-      else delete normalized.original_actor_id;
-      if (currentActorId !== undefined)
-        normalized.current_actor_id = currentActorId;
-      else delete normalized.current_actor_id;
-      if (groupChatRunId !== undefined)
-        normalized.group_chat_run_id = groupChatRunId;
-      else delete normalized.group_chat_run_id;
-      if (requiredCapabilities !== undefined)
-        normalized.required_capabilities = [...requiredCapabilities];
-      else delete normalized.required_capabilities;
-      if (step.access_mode !== undefined)
-        normalized.access_mode = step.access_mode;
-      else delete normalized.access_mode;
-      if (writeScopes !== undefined)
-        normalized.write_scopes = [...writeScopes];
-      else delete normalized.write_scopes;
-      if (attempts.length) normalized.attempts = attempts;
-      else delete normalized.attempts;
-      return normalized;
-    }),
-  };
-}
-
-function validContext(value: unknown): value is SharedTaskContext {
-  const item = value as Partial<SharedTaskContext>;
-  return (
-    item?.version === 1 &&
-    safeId(item.id) &&
-    typeof item.cid === "string" &&
-    safeId(item.run_id) &&
-    Array.isArray(item.facts)
-  );
-}
-
-function normalizeSharedTaskContext(value: unknown): SharedTaskContext | null {
-  if (!validContext(value)) return null;
-  const context = value as SharedTaskContext;
-  return {
-    ...context,
-    revision:
-      Number.isSafeInteger(context.revision) && context.revision >= 0
-        ? context.revision
-        : 0,
-    proposals: Array.isArray(context.proposals) ? context.proposals : [],
-    conflicts: Array.isArray(context.conflicts) ? context.conflicts : [],
-  };
-}
-
-export async function readWorkflowRun(
-  uid: string,
-  cid: string,
-  runId: string,
-  projectIdHint?: string | null,
-): Promise<WorkflowRun | null> {
-  if (!safeId(runId)) return null;
-  const raw = await readJson<unknown>(
-    collaborationPaths(uid, cid, projectIdHint).runFile(runId),
-  );
-  return normalizeWorkflowRun(raw);
-}
-
-export async function readSharedTaskContext(
-  uid: string,
-  cid: string,
-  contextId: string,
-  projectIdHint?: string | null,
-): Promise<SharedTaskContext | null> {
-  if (!safeId(contextId)) return null;
-  const raw = await readJson<unknown>(
-    collaborationPaths(uid, cid, projectIdHint).contextFile(contextId),
-  );
-  return normalizeSharedTaskContext(raw);
-}
-
-async function readActiveWorkflowRunUnlocked(
-  uid: string,
-  cid: string,
-): Promise<WorkflowRun | null> {
-  const active = await readJson<unknown>(
-    collaborationPaths(uid, cid).activeFile,
-  );
-  if (!validActiveFile(active)) return null;
-  return readWorkflowRun(uid, cid, active.run_id);
-}
-
-/**
- * Receipt checks can already hold the run record lock. A native form holds
- * the conversation lock while writing that record, so never acquire it here.
- * Bracket one atomic run read with the active pointer and derive both views
- * from the same bytes. A switched workflow cannot authorize a receipt.
- */
-export async function readReceiptWorkflowSnapshot(
-  uid: string,
-  cid: string,
-  runId: string,
-): Promise<{ workflow: WorkflowRun; rawWorkflow: unknown }> {
-  const paths = collaborationPaths(uid, cid);
-  const active = await readJson<unknown>(paths.activeFile, { strict: true });
-  if (!validActiveFile(active) || active.run_id !== runId)
-    throw new Error("original active workflow changed");
-  const rawWorkflow = await readJson<unknown>(paths.runFile(runId), { strict: true });
-  const current = await readJson<unknown>(paths.activeFile, { strict: true });
-  const workflow = normalizeWorkflowRun(rawWorkflow);
-  if (!isDeepStrictEqual(active, current) || !workflow || workflow.cid !== cid
-    || workflow.id !== runId || workflow.context_id !== active.context_id)
-    throw new Error("original active workflow changed");
-  return { workflow, rawWorkflow };
-}
-
-export async function readActiveWorkflowRun(
-  uid: string,
-  cid: string,
-): Promise<WorkflowRun | null> {
-  return conversationLock(uid, cid).runExclusive(() =>
-    readActiveWorkflowRunUnlocked(uid, cid),
-  );
-}
-
-async function readActiveSharedTaskContextUnlocked(
-  uid: string,
-  cid: string,
-): Promise<SharedTaskContext | null> {
-  return (await readActiveWorkflowStateUnlocked(uid, cid))?.context || null;
-}
-
-export async function readActiveSharedTaskContext(
-  uid: string,
-  cid: string,
-): Promise<SharedTaskContext | null> {
-  return conversationLock(uid, cid).runExclusive(() =>
-    readActiveSharedTaskContextUnlocked(uid, cid),
-  );
-}
-
-async function readActiveWorkflowStateUnlocked(
-  uid: string,
-  cid: string,
-  projectIdHint?: string | null,
-): Promise<{ run: WorkflowRun; context: SharedTaskContext } | null> {
-  const active = await readJson<unknown>(
-    collaborationPaths(uid, cid, projectIdHint).activeFile,
-  );
-  if (!validActiveFile(active)) return null;
-  const run = await readWorkflowRun(uid, cid, active.run_id, projectIdHint);
-  if (!run || run.context_id !== active.context_id) return null;
-  const context = await readSharedTaskContext(uid, cid, active.context_id, projectIdHint);
-  if (!context || context.run_id !== run.id) return null;
-  return { run, context };
-}
-
-async function readActiveContextForResolutionUnlocked(
-  uid: string,
-  cid: string,
-): Promise<SharedTaskContext> {
-  const active = await readActiveWorkflowStateUnlocked(uid, cid);
-  if (!active) throw new Error("active workflow context not found");
-  return active.context;
-}
-
-export interface CreateWorkflowRunInput {
-  objective: string;
-  kind?: WorkflowRunKind;
-  created_by: string;
-}
-
-async function createWorkflowRunUnlocked(
-  uid: string,
-  cid: string,
-  input: CreateWorkflowRunInput,
-): Promise<{ run: WorkflowRun; context: SharedTaskContext }> {
-  const now = nowIso();
-  const runId = `wf-${genId12()}`;
-  const contextId = `wctx-${genId12()}`;
-  const objective =
-    String(input.objective || "").trim() || "Multi-agent collaboration";
-  const run: WorkflowRun = {
-    version: 1,
-    id: runId,
-    cid,
-    objective,
-    kind: input.kind || "custom",
-    status: "running",
-    phase: "created",
-    steps: [],
-    context_id: contextId,
-    created_by: String(input.created_by || "commander"),
-    created_at: now,
-    updated_at: now,
-  };
-  const context: SharedTaskContext = {
-    version: 1,
-    id: contextId,
-    cid,
-    run_id: runId,
-    objective,
-    phase: run.phase,
-    revision: 1,
-    constraints: [],
-    facts: [],
-    decisions: [],
-    open_questions: [],
-    risks: [],
-    artifacts: [],
-    agent_outputs: {},
-    gates: [],
-    proposals: [],
-    conflicts: [],
-    updated_at: now,
-  };
-  const paths = collaborationPaths(uid, cid);
-  await writeJson(paths.runFile(runId), run);
-  await writeJson(paths.contextFile(contextId), context);
-  await writeJson(paths.activeFile, {
-    version: 1,
-    run_id: runId,
-    context_id: contextId,
-    updated_at: now,
-  } satisfies ActiveWorkflowFile);
-  await appendCollaborationEvent(uid, cid, {
-    type: "workflow_created",
-    run_id: runId,
-    context_id: contextId,
-    actor_id: run.created_by,
-    summary: objective,
-    payload: { kind: run.kind },
-  });
-  return { run, context };
-}
-
-export async function createWorkflowRun(
-  uid: string,
-  cid: string,
-  input: CreateWorkflowRunInput,
-): Promise<{ run: WorkflowRun; context: SharedTaskContext }> {
-  return conversationLock(uid, cid).runExclusive(() =>
-    createWorkflowRunUnlocked(uid, cid, input),
-  );
-}
-
-async function ensureActiveWorkflowRunUnlocked(
-  uid: string,
-  cid: string,
-  input: CreateWorkflowRunInput,
-): Promise<{ run: WorkflowRun; context: SharedTaskContext }> {
-  const run = await readActiveWorkflowRunUnlocked(uid, cid);
-  if (run && run.status === "running") {
-    const context = await readSharedTaskContext(uid, cid, run.context_id);
-    if (context) return { run, context };
-  }
-  return createWorkflowRunUnlocked(uid, cid, input);
-}
-
-export async function ensureActiveWorkflowRun(
-  uid: string,
-  cid: string,
-  input: CreateWorkflowRunInput,
-): Promise<{ run: WorkflowRun; context: SharedTaskContext }> {
-  return conversationLock(uid, cid).runExclusive(() =>
-    ensureActiveWorkflowRunUnlocked(uid, cid, input),
-  );
-}
-
-async function writeRun(
-  uid: string,
-  cid: string,
-  run: WorkflowRun,
-  isCurrent?: () => boolean,
-): Promise<WorkflowRun> {
-  await writeJson(collaborationPaths(uid, cid).runFile(run.id), run, isCurrent);
-  return run;
-}
-
-async function writeContext(
-  uid: string,
-  cid: string,
-  context: SharedTaskContext,
-  isCurrent?: () => boolean,
-): Promise<SharedTaskContext> {
-  const previousRevision =
-    Number.isSafeInteger(context.revision) && context.revision >= 0
-      ? context.revision
-      : 0;
-  context.revision = previousRevision + 1;
-  try {
-    await writeJson(
-      collaborationPaths(uid, cid).contextFile(context.id),
-      context,
-      isCurrent,
-    );
-    return context;
-  } catch (err) {
-    context.revision = previousRevision;
-    throw err;
-  }
-}
-
-export interface PlanWorkflowStepInput {
+interface PlanWorkflowStepInput {
   title: string;
   actor_id: string | null;
   type?: WorkflowStepType;
@@ -768,36 +225,6 @@ async function planWorkflowStepsUnlocked(
   return run;
 }
 
-function incompleteWorkflowStepDependencies(
-  run: WorkflowRun,
-  step: WorkflowStep,
-): string[] {
-  const groupChatRunId = step.group_chat_run_id;
-  const terminal = new Set(
-    run.steps
-      .filter(
-        (candidate) =>
-          (candidate.status === "completed" || candidate.status === "skipped") &&
-          (!groupChatRunId || candidate.group_chat_run_id === groupChatRunId),
-      )
-      .map((candidate) => candidate.id),
-  );
-  return (step.depends_on || []).filter(
-    (dependency) => !terminal.has(dependency),
-  );
-}
-
-function assertWorkflowStepDependenciesComplete(
-  run: WorkflowRun,
-  step: WorkflowStep,
-): void {
-  const missing = incompleteWorkflowStepDependencies(run, step);
-  if (!missing.length) return;
-  throw new Error(
-    `workflow step dependencies incomplete: ${missing.join(", ")}`,
-  );
-}
-
 async function startPlannedWorkflowStepUnlocked(
   uid: string,
   cid: string,
@@ -875,7 +302,7 @@ async function startPlannedWorkflowStepUnlocked(
   return step;
 }
 
-export interface StartWorkflowStepInput {
+interface StartWorkflowStepInput {
   title: string;
   actor_id: string | null;
   type?: WorkflowStepType;
@@ -936,7 +363,7 @@ async function startWorkflowStepUnlocked(
   return step;
 }
 
-export interface CompleteWorkflowStepInput {
+interface CompleteWorkflowStepInput {
   status: Extract<
     WorkflowStepStatus,
     "completed" | "blocked" | "failed" | "skipped"
@@ -989,281 +416,6 @@ async function completeWorkflowStepUnlocked(
   return step;
 }
 
-function workflowAttemptEvent(
-  events: CollaborationEvent[],
-  type: "step_attempt_started" | "step_attempt_finished",
-  runId: string,
-  stepId: string,
-  attemptNumber: number,
-): CollaborationEvent | undefined {
-  return events.find(
-    (event) =>
-      event.type === type &&
-      event.run_id === runId &&
-      event.step_id === stepId &&
-      event.payload?.attempt === attemptNumber,
-  );
-}
-
-type WorkflowAttemptAuditType =
-  | "step_attempt_started"
-  | "step_attempt_finished";
-
-type WorkflowAttemptAuditBeforeAppendForTest = (
-  type: WorkflowAttemptAuditType,
-) => void | Promise<void>;
-
-let _workflowAttemptAuditBeforeAppendForTest:
-  | WorkflowAttemptAuditBeforeAppendForTest
-  | null = null;
-
-/** Main-process test seam for simulating an audit append failure after durability. */
-export function _setWorkflowAttemptAuditBeforeAppendForTest(
-  hook: WorkflowAttemptAuditBeforeAppendForTest | null,
-): void {
-  _workflowAttemptAuditBeforeAppendForTest = hook;
-}
-
-async function beforeWorkflowAttemptAuditAppendForTest(
-  type: WorkflowAttemptAuditType,
-): Promise<void> {
-  await _workflowAttemptAuditBeforeAppendForTest?.(type);
-}
-
-async function appendWorkflowAttemptStartedEventIfMissing(
-  uid: string,
-  cid: string,
-  run: WorkflowRun,
-  contextId: string,
-  step: WorkflowStep,
-  attempt: WorkflowAttempt,
-): Promise<boolean> {
-  const existing = workflowAttemptEvent(
-    await readCollaborationEvents(uid, cid, 0),
-    "step_attempt_started",
-    run.id,
-    step.id,
-    attempt.attempt,
-  );
-  if (existing) {
-    if (
-      existing.actor_id !== attempt.actor_id ||
-      existing.payload?.actor_kind !== attempt.actor_kind
-    ) {
-      throw new Error("workflow step attempt start event conflict");
-    }
-    return true;
-  }
-  await beforeWorkflowAttemptAuditAppendForTest("step_attempt_started");
-  await appendCollaborationEvent(uid, cid, {
-    type: "step_attempt_started",
-    run_id: run.id,
-    context_id: contextId,
-    actor_id: attempt.actor_id,
-    step_id: step.id,
-    payload: { attempt: attempt.attempt, actor_kind: attempt.actor_kind },
-  });
-  return false;
-}
-
-async function appendWorkflowAttemptFinishedEventIfMissing(
-  uid: string,
-  cid: string,
-  run: WorkflowRun,
-  contextId: string,
-  step: WorkflowStep,
-  attempt: WorkflowAttempt,
-  authorize?: () => Promise<void>,
-  isCurrent?: () => boolean,
-): Promise<void> {
-  const existing = workflowAttemptEvent(
-    await readCollaborationEvents(uid, cid, 0),
-    "step_attempt_finished",
-    run.id,
-    step.id,
-    attempt.attempt,
-  );
-  if (existing && !authorize) {
-    if (
-      existing.actor_id !== attempt.actor_id ||
-      existing.payload?.status !== attempt.status ||
-      existing.payload?.failure_code !== attempt.failure_code
-    ) {
-      throw new Error("workflow step attempt finish event conflict");
-    }
-    return;
-  }
-  if (!existing) await beforeWorkflowAttemptAuditAppendForTest("step_attempt_finished");
-  await appendCollaborationEvent(uid, cid, {
-    type: "step_attempt_finished",
-    run_id: run.id,
-    context_id: contextId,
-    actor_id: attempt.actor_id,
-    step_id: step.id,
-    payload: {
-      attempt: attempt.attempt,
-      status: attempt.status,
-      ...(attempt.failure_code
-        ? { failure_code: attempt.failure_code }
-        : {}),
-    },
-  }, authorize, isCurrent);
-}
-
-export type BeginWorkflowStepAttemptInput =
-  | {
-      actor_id: string;
-      actor_kind: "agent";
-      actor_name?: string;
-    }
-  | {
-      actor_id: null;
-      actor_kind: "anonymous_worker";
-      actor_name?: string;
-    };
-
-async function beginWorkflowStepAttemptUnlocked(
-  uid: string,
-  cid: string,
-  stepId: string,
-  input: BeginWorkflowStepAttemptInput,
-): Promise<WorkflowStep> {
-  if (!safeId(stepId)) throw new Error("invalid workflow step id");
-  const actorKind = normalizeWorkflowAttemptActorKind(input.actor_kind);
-  if (!actorKind) throw new Error("invalid workflow step attempt actor kind");
-  if (
-    (actorKind === "agent" && input.actor_id === null) ||
-    (actorKind === "anonymous_worker" && input.actor_id !== null)
-  ) {
-    throw new Error("workflow step attempt actor kind/id mismatch");
-  }
-  const actorId = normalizeWorkflowActorId(input.actor_id);
-  if (actorId === undefined)
-    throw new Error("invalid workflow step attempt actor id");
-  const actorName = normalizeWorkflowActorName(input.actor_name);
-  const active = await readActiveWorkflowStateUnlocked(uid, cid);
-  if (!active) throw new Error("active workflow context not found");
-  const step = active.run.steps.find((candidate) => candidate.id === stepId);
-  if (!step) throw new Error("workflow step not found");
-  const attempts = step.attempts || [];
-  const latest = attempts[attempts.length - 1];
-  if (latest?.status === "running") {
-    if (latest.actor_id !== actorId || latest.actor_kind !== actorKind) {
-      throw new Error("workflow step already has a running attempt");
-    }
-    const eventAlreadyExists =
-      await appendWorkflowAttemptStartedEventIfMissing(
-        uid,
-        cid,
-        active.run,
-        active.context.id,
-        step,
-        latest,
-      );
-    if (eventAlreadyExists) {
-      throw new Error("workflow step attempt already started");
-    }
-    return step;
-  }
-  if (attempts.length >= 4)
-    throw new Error("workflow step attempt limit reached");
-  const now = nowIso();
-  if (step.original_actor_id === undefined)
-    step.original_actor_id = normalizeWorkflowActorId(step.actor_id) ?? null;
-  step.current_actor_id = actorId;
-  step.actor_id = actorId;
-  step.actor_kind = actorKind;
-  if (actorName) step.actor_name = actorName;
-  else delete step.actor_name;
-  const attempt: WorkflowAttempt = {
-    attempt: attempts.length + 1,
-    actor_id: actorId,
-    actor_kind: actorKind,
-    ...(actorName ? { actor_name: actorName } : {}),
-    status: "running",
-    started_at: now,
-  };
-  step.attempts = [...attempts, attempt];
-  active.run.updated_at = now;
-  await writeRun(uid, cid, active.run);
-  await appendWorkflowAttemptStartedEventIfMissing(
-    uid,
-    cid,
-    active.run,
-    active.context.id,
-    step,
-    attempt,
-  );
-  return step;
-}
-
-export interface FinishWorkflowStepAttemptInput {
-  status: Exclude<WorkflowAttemptStatus, "running">;
-  failure_code?: WorkflowAttemptFailureCode;
-}
-
-async function finishWorkflowStepAttemptUnlocked(
-  uid: string,
-  cid: string,
-  stepId: string,
-  input: FinishWorkflowStepAttemptInput,
-  authorize?:()=>Promise<void>,
-  isCurrent?: () => boolean,
-): Promise<WorkflowStep> {
-  if (!safeId(stepId)) throw new Error("invalid workflow step id");
-  const status = normalizeWorkflowAttemptStatus(input.status);
-  if (!status || status === "running")
-    throw new Error("invalid workflow step attempt status");
-  const failureCode = normalizeWorkflowAttemptFailureCode(input.failure_code);
-  if (input.failure_code !== undefined && !failureCode) {
-    throw new Error("invalid workflow step attempt failure code");
-  }
-  const active = await readActiveWorkflowStateUnlocked(uid, cid);
-  if (!active) throw new Error("active workflow context not found");
-  const step = active.run.steps.find((candidate) => candidate.id === stepId);
-  if (!step) throw new Error("workflow step not found");
-  const attempts = step.attempts || [];
-  const latest = attempts[attempts.length - 1];
-  if (!latest) throw new Error("workflow step has no running attempt");
-  if (latest.status !== "running") {
-    if (latest.status !== status || latest.failure_code !== failureCode) {
-      throw new Error(`workflow step attempt already finished as ${latest.status}`);
-    }
-    await authorize?.();
-    await appendWorkflowAttemptFinishedEventIfMissing(
-      uid,
-      cid,
-      active.run,
-      active.context.id,
-      step,
-      latest,
-      authorize,
-      isCurrent,
-    );
-    return step;
-  }
-  const now = nowIso();
-  latest.status = status;
-  latest.completed_at = now;
-  if (failureCode) latest.failure_code = failureCode;
-  else delete latest.failure_code;
-  active.run.updated_at = now;
-  await authorize?.();
-  await writeRun(uid, cid, active.run, isCurrent);
-  await authorize?.();
-  await appendWorkflowAttemptFinishedEventIfMissing(
-    uid,
-    cid,
-    active.run,
-    active.context.id,
-    step,
-    latest,
-    authorize,
-    isCurrent,
-  );
-  return step;
-}
-
 type RetryPreparationBoundary = "run" | "context" | "audit";
 type RetryPreparationBoundaryHookForTest = (
   boundary: RetryPreparationBoundary,
@@ -1288,6 +440,23 @@ async function beforeRetryPreparationBoundaryForTest(
 
 function retryEventAttempt(step: WorkflowStep): number {
   return (step.attempts || []).length + 1;
+}
+
+const RETRYABLE_WORKFLOW_STEP_STATUSES: ReadonlySet<WorkflowStepStatus> = new Set([
+  "failed",
+  "blocked",
+  "skipped",
+]);
+
+/**
+ * One decision for whether a workflow step may open another attempt.
+ * Completed and running steps are never reopened; the caller still verifies
+ * active gates, conflicts and dependencies inside the conversation lock.
+ */
+export function workflowStepCanBeRetried(
+  step: Pick<WorkflowStep, "status">,
+): boolean {
+  return RETRYABLE_WORKFLOW_STEP_STATUSES.has(step.status);
 }
 
 async function appendStepRetriedEventIfMissing(
@@ -1326,11 +495,7 @@ async function retryWorkflowStepUnlocked(
   if (!run) throw new Error("workflow run not found");
   const step = run.steps.find((item) => item.id === stepId);
   if (!step) throw new Error("workflow step not found");
-  if (
-    step.status !== "failed" &&
-    step.status !== "blocked" &&
-    step.status !== "skipped"
-  ) {
+  if (!workflowStepCanBeRetried(step)) {
     throw new Error(
       `workflow step cannot be retried from status: ${step.status}`,
     );
@@ -1469,7 +634,7 @@ async function abortWorkflowRunUnlocked(
   return run;
 }
 
-export interface RecordGateResultInput {
+interface RecordGateResultInput {
   name: string;
   status: GateStatus;
   checks: GateCheck[];
@@ -1531,7 +696,7 @@ async function recordGateResultUnlocked(
   return gate;
 }
 
-export interface ReviewCollaborationGateInput {
+interface ReviewCollaborationGateInput {
   decision: "approve" | "reject";
   reviewed_by: string;
   reason?: string;
@@ -1643,28 +808,6 @@ export async function completeWorkflowStep(
   );
 }
 
-export async function beginWorkflowStepAttempt(
-  uid: string,
-  cid: string,
-  stepId: string,
-  input: BeginWorkflowStepAttemptInput,
-): Promise<WorkflowStep> {
-  return conversationLock(uid, cid).runExclusive(() =>
-    beginWorkflowStepAttemptUnlocked(uid, cid, stepId, input),
-  );
-}
-
-export async function finishWorkflowStepAttempt(
-  uid: string,
-  cid: string,
-  stepId: string,
-  input: FinishWorkflowStepAttemptInput,
-): Promise<WorkflowStep> {
-  return conversationLock(uid, cid).runExclusive(() =>
-    finishWorkflowStepAttemptUnlocked(uid, cid, stepId, input),
-  );
-}
-
 export async function retryWorkflowStep(
   uid: string,
   cid: string,
@@ -1690,11 +833,7 @@ export async function prepareWorkflowStepForRetry(
       : null;
     const step = run?.steps.find((candidate) => candidate.id === stepId);
     if (!run || !step) throw invariant();
-    if (
-      step.status === "failed" ||
-      step.status === "blocked" ||
-      step.status === "skipped"
-    ) {
+    if (workflowStepCanBeRetried(step)) {
       try {
         await retryWorkflowStepUnlocked(uid, cid, run.id, step.id);
       } catch {
@@ -1829,34 +968,7 @@ export async function reviewCollaborationGate(
   );
 }
 
-export interface ContextItemDraft {
-  text: string;
-  source?: ContextItemSource;
-  source_ref?: string;
-  confidence?: ContextConfidence;
-}
-
-export interface DecisionDraft extends ContextItemDraft {
-  reason?: string;
-  conflicts_with?: string[];
-  conflict_key?: string;
-  proposal_kind?: "decision" | "recommendation";
-  conflict_type?: ContextConflictType;
-  evidence_refs?: string[];
-}
-
-export interface RiskDraft extends ContextItemDraft {
-  severity?: "low" | "medium" | "high";
-}
-
-export interface ArtifactRefDraft {
-  id?: string;
-  type: string;
-  path?: string;
-  summary?: string;
-}
-
-export interface UpdateContextConflictStatusInput {
+interface UpdateContextConflictStatusInput {
   status: Exclude<ContextConflictStatus, "resolved" | "dismissed">;
   updated_by: string;
   conflict_type?: ContextConflictType;
@@ -1999,7 +1111,7 @@ export async function updateActiveContextConflictStatusForActor(
   );
 }
 
-export interface ResolveContextConflictByIdInput {
+interface ResolveContextConflictByIdInput {
   decision: "accept" | "reject" | "merge";
   selected_proposal_ids: string[];
   text: string;
@@ -2012,7 +1124,7 @@ export type ResolveContextConflictSelectionInput = Omit<
   "resolved_by"
 >;
 
-export interface ResolveContextConflictInput {
+interface ResolveContextConflictInput {
   decision: "accept" | "reject" | "merge";
   text: string;
   resolved_by: string;
@@ -2335,7 +1447,7 @@ export async function resolveContextConflict(
   );
 }
 
-export interface CollaborationEventReplay {
+interface CollaborationEventReplay {
   total_events: number;
   by_type: Record<string, number>;
   latest_run_id?: string;
@@ -2378,18 +1490,6 @@ export async function replayCollaborationEvents(
   return replay;
 }
 
-export interface ContextPatch {
-  added_by: string;
-  base_context_revision?: number;
-  summary?: string;
-  facts_add?: ContextItemDraft[];
-  decisions_proposed?: DecisionDraft[];
-  risks_add?: RiskDraft[];
-  open_questions_add?: ContextItemDraft[];
-  artifacts_add?: ArtifactRefDraft[];
-  obsolete_item_ids?: string[];
-}
-
 function contextItemFromDraft(
   draft: ContextItemDraft,
   addedBy: string,
@@ -2411,189 +1511,8 @@ function hasText(items: Array<{ text: string }>, text: string): boolean {
   );
 }
 
-function normalizeConflictKey(value: unknown): string | undefined {
-  const key = String(value || "")
-    .trim()
-    .toLowerCase();
-  return /^[a-z0-9][a-z0-9._-]{0,127}$/.test(key) ? key : undefined;
-}
-
 function normalizedProposalText(value: string): string {
   return value.trim().replace(/\s+/g, " ").toLowerCase();
-}
-
-function normalizeProposalKind(value: unknown): "decision" | "recommendation" {
-  return value === "recommendation" ? "recommendation" : "decision";
-}
-
-function normalizeConflictType(value: unknown): ContextConflictType {
-  return value === "fact" ||
-    value === "recommendation" ||
-    value === "implementation" ||
-    value === "quality" ||
-    value === "preference" ||
-    value === "safety"
-    ? value
-    : "recommendation";
-}
-
-const MAX_WORKFLOW_METADATA_ITEMS = 256;
-const MAX_WORKFLOW_METADATA_STRING_LENGTH = 16_384;
-const MAX_WORKFLOW_ID_LENGTH = 512;
-
-function isCanonicalStoredStringArray(value: unknown): value is string[] {
-  if (!Array.isArray(value) || value.length > MAX_WORKFLOW_METADATA_ITEMS)
-    return false;
-  const seen = new Set<string>();
-  for (const item of value) {
-    if (
-      typeof item !== "string" ||
-      !item ||
-      item !== item.trim() ||
-      item.length > MAX_WORKFLOW_METADATA_STRING_LENGTH ||
-      seen.has(item)
-    ) {
-      return false;
-    }
-    seen.add(item);
-  }
-  return true;
-}
-
-function hasInvalidStoredAccessMetadata(step: WorkflowStep): boolean {
-  if (
-    step.required_capabilities !== undefined &&
-    !isCanonicalStoredStringArray(step.required_capabilities)
-  ) {
-    return true;
-  }
-  if (
-    step.write_scopes !== undefined &&
-    !isCanonicalStoredStringArray(step.write_scopes)
-  ) {
-    return true;
-  }
-  return (
-    step.access_mode !== undefined &&
-    step.access_mode !== "read" &&
-    step.access_mode !== "write"
-  );
-}
-
-function normalizeBoundedStringArray(value: unknown): string[] {
-  if (!Array.isArray(value)) return [];
-  return Array.from(
-    new Set(
-      value
-        .slice(0, MAX_WORKFLOW_METADATA_ITEMS)
-        .map((item) =>
-          typeof item === "string"
-            ? item.trim().slice(0, MAX_WORKFLOW_METADATA_STRING_LENGTH)
-            : "",
-        )
-        .filter(Boolean),
-    ),
-  );
-}
-
-function normalizeStringArray(value: unknown): string[] {
-  return normalizeBoundedStringArray(value);
-}
-
-function normalizedWorkflowDependencyId(value: unknown): string | null {
-  if (typeof value !== "string") return null;
-  const dependency = value.trim();
-  return dependency.length <= MAX_WORKFLOW_ID_LENGTH && safeId(dependency)
-    ? dependency
-    : null;
-}
-
-function hasInvalidWorkflowDependencyIds(value: unknown): boolean {
-  return (
-    value !== undefined &&
-    (!Array.isArray(value) ||
-      value.length > MAX_WORKFLOW_METADATA_ITEMS ||
-      value.some((item) => normalizedWorkflowDependencyId(item) === null))
-  );
-}
-
-function normalizeWorkflowDependencyIds(value: unknown): string[] {
-  if (!Array.isArray(value)) return [];
-  return Array.from(
-    new Set(
-      value
-        .slice(0, MAX_WORKFLOW_METADATA_ITEMS)
-        .map(normalizedWorkflowDependencyId)
-        .filter((item): item is string => item !== null),
-    ),
-  );
-}
-
-function normalizeWorkflowDependencyInput(value: unknown): string[] {
-  if (hasInvalidWorkflowDependencyIds(value))
-    throw new Error("invalid workflow step dependency id");
-  return normalizeWorkflowDependencyIds(value);
-}
-
-function normalizeWorkflowAccessMode(value: unknown): "read" | "write" {
-  return value === "read" ? "read" : "write";
-}
-
-function normalizeContextDependencies(value: unknown): string[] {
-  if (!Array.isArray(value)) return [];
-  return Array.from(
-    new Set(
-      value.map(normalizeConflictKey).filter((item): item is string => !!item),
-    ),
-  );
-}
-
-function normalizeConflictIdArray(value: unknown): string[] {
-  if (!Array.isArray(value)) return [];
-  return Array.from(
-    new Set(value.filter((item): item is string => safeId(item))),
-  );
-}
-
-function sameStringArray(left: string[], right: string[]): boolean {
-  return (
-    left.length === right.length &&
-    left.every((item, index) => item === right[index])
-  );
-}
-
-function isActiveConflict(conflict: ContextConflict): boolean {
-  return conflict.status !== "resolved" && conflict.status !== "dismissed";
-}
-
-interface WorkflowStepBlockerReconciliation {
-  runChanged: boolean;
-  contextChanged: boolean;
-}
-
-function reconcileWorkflowStepBlockers(
-  run: WorkflowRun,
-  context: SharedTaskContext,
-): WorkflowStepBlockerReconciliation {
-  const reconciled = reconcileControlPlaneStepBlockers(run, context);
-  run.status = reconciled.run.status;
-  run.phase = reconciled.run.phase;
-  for (const nextStep of reconciled.run.steps) {
-    const currentStep = run.steps.find((step) => step.id === nextStep.id);
-    if (!currentStep) continue;
-    for (const key of Object.keys(currentStep) as Array<keyof WorkflowStep>) {
-      if (!(key in nextStep)) delete (currentStep as any)[key];
-    }
-    Object.assign(currentStep, nextStep);
-  }
-  for (const nextConflict of reconciled.context.conflicts) {
-    const currentConflict = context.conflicts.find((conflict) => conflict.id === nextConflict.id);
-    if (currentConflict) Object.assign(currentConflict, nextConflict);
-  }
-  return {
-    runChanged: reconciled.runChanged,
-    contextChanged: reconciled.contextChanged,
-  };
 }
 
 function pendingLifecycleProposals(
@@ -2870,215 +1789,7 @@ export async function applyActiveContextPatches(
   });
 }
 
-export interface ExtractedContextPatchBlocks {
-  cleanText: string;
-  patches: ContextPatch[];
-  errors: string[];
-}
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return !!value && typeof value === "object" && !Array.isArray(value);
-}
-
-function stringOrUndefined(value: unknown): string | undefined {
-  return typeof value === "string" && value.trim() ? value.trim() : undefined;
-}
-
-function normalizeConfidence(value: unknown): ContextConfidence | undefined {
-  return value === "low" || value === "medium" || value === "high"
-    ? value
-    : undefined;
-}
-
-function normalizeSource(value: unknown): ContextItemSource | undefined {
-  return value === "user" ||
-    value === "agent" ||
-    value === "code" ||
-    value === "artifact" ||
-    value === "system" ||
-    value === "spec"
-    ? value
-    : undefined;
-}
-
-function normalizeTextDraftArray(
-  value: unknown,
-): ContextItemDraft[] | undefined {
-  if (!Array.isArray(value)) return undefined;
-  const drafts: ContextItemDraft[] = [];
-  for (const raw of value) {
-    if (!isPlainRecord(raw)) continue;
-    const text = stringOrUndefined(raw.text);
-    if (!text) continue;
-    drafts.push({
-      text,
-      source: normalizeSource(raw.source),
-      source_ref: stringOrUndefined(raw.source_ref),
-      confidence: normalizeConfidence(raw.confidence),
-    });
-  }
-  return drafts.length ? drafts : undefined;
-}
-
-function normalizeDecisionDraftArray(
-  value: unknown,
-): DecisionDraft[] | undefined {
-  if (!Array.isArray(value)) return undefined;
-  const drafts: DecisionDraft[] = [];
-  for (const raw of value) {
-    if (!isPlainRecord(raw)) continue;
-    const text = stringOrUndefined(raw.text);
-    if (!text) continue;
-    drafts.push({
-      text,
-      source: normalizeSource(raw.source),
-      source_ref: stringOrUndefined(raw.source_ref),
-      confidence: normalizeConfidence(raw.confidence),
-      reason: stringOrUndefined(raw.reason),
-      conflicts_with: Array.isArray(raw.conflicts_with)
-        ? raw.conflicts_with
-            .map((item) => stringOrUndefined(item))
-            .filter((item): item is string => !!item)
-        : undefined,
-      conflict_key: normalizeConflictKey(raw.conflict_key),
-      proposal_kind: normalizeProposalKind(raw.proposal_kind),
-      conflict_type: normalizeConflictType(raw.conflict_type),
-      evidence_refs: normalizeStringArray(raw.evidence_refs),
-    });
-  }
-  return drafts.length ? drafts : undefined;
-}
-
-function normalizeRiskDraftArray(value: unknown): RiskDraft[] | undefined {
-  if (!Array.isArray(value)) return undefined;
-  const drafts: RiskDraft[] = [];
-  for (const raw of value) {
-    if (!isPlainRecord(raw)) continue;
-    const text = stringOrUndefined(raw.text);
-    if (!text) continue;
-    const severity =
-      raw.severity === "low" ||
-      raw.severity === "medium" ||
-      raw.severity === "high"
-        ? raw.severity
-        : undefined;
-    drafts.push({
-      text,
-      source: normalizeSource(raw.source),
-      source_ref: stringOrUndefined(raw.source_ref),
-      confidence: normalizeConfidence(raw.confidence),
-      severity,
-    });
-  }
-  return drafts.length ? drafts : undefined;
-}
-
-function normalizeArtifactDraftArray(
-  value: unknown,
-): ArtifactRefDraft[] | undefined {
-  if (!Array.isArray(value)) return undefined;
-  const drafts: ArtifactRefDraft[] = [];
-  for (const raw of value) {
-    if (!isPlainRecord(raw)) continue;
-    const type = stringOrUndefined(raw.type) || "artifact";
-    const id = stringOrUndefined(raw.id);
-    const artifactPath = stringOrUndefined(raw.path);
-    const summary = stringOrUndefined(raw.summary);
-    if (!id && !artifactPath && !summary) continue;
-    drafts.push({ id, type, path: artifactPath, summary });
-  }
-  return drafts.length ? drafts : undefined;
-}
-
-function normalizeContextPatch(
-  value: unknown,
-  addedBy: string,
-): ContextPatch | null {
-  if (!isPlainRecord(value)) return null;
-  const patch: ContextPatch = { added_by: addedBy };
-  if (
-    Number.isSafeInteger(value.base_context_revision) &&
-    (value.base_context_revision as number) >= 0
-  ) {
-    patch.base_context_revision = value.base_context_revision as number;
-  }
-  const summary = stringOrUndefined(value.summary);
-  if (summary) patch.summary = summary;
-  const facts = normalizeTextDraftArray(value.facts_add);
-  if (facts) patch.facts_add = facts;
-  const decisions = normalizeDecisionDraftArray(value.decisions_proposed);
-  if (decisions) patch.decisions_proposed = decisions;
-  const risks = normalizeRiskDraftArray(value.risks_add);
-  if (risks) patch.risks_add = risks;
-  const questions = normalizeTextDraftArray(value.open_questions_add);
-  if (questions) patch.open_questions_add = questions;
-  const artifacts = normalizeArtifactDraftArray(value.artifacts_add);
-  if (artifacts) patch.artifacts_add = artifacts;
-  if (Array.isArray(value.obsolete_item_ids)) {
-    const ids = value.obsolete_item_ids
-      .map((item) => stringOrUndefined(item))
-      .filter((item): item is string => !!item);
-    if (ids.length) patch.obsolete_item_ids = ids;
-  }
-  const hasMutation = !!(
-    patch.summary ||
-    patch.facts_add?.length ||
-    patch.decisions_proposed?.length ||
-    patch.risks_add?.length ||
-    patch.open_questions_add?.length ||
-    patch.artifacts_add?.length ||
-    patch.obsolete_item_ids?.length
-  );
-  return hasMutation ? patch : null;
-}
-
-export function extractContextPatchBlocks(
-  text: string,
-  addedBy: string,
-): ExtractedContextPatchBlocks {
-  const source = String(text || "");
-  if (!source) return { cleanText: "", patches: [], errors: [] };
-  const re = /<context-patch>\s*([\s\S]*?)\s*<\/context-patch>/gi;
-  let lastIndex = 0;
-  let changed = false;
-  let clean = "";
-  const patches: ContextPatch[] = [];
-  const errors: string[] = [];
-  for (const match of source.matchAll(re)) {
-    const full = match[0];
-    const body = match[1] || "";
-    const index = match.index ?? 0;
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(body);
-    } catch (err) {
-      errors.push(`invalid context-patch JSON: ${(err as Error).message}`);
-      clean += source.slice(lastIndex, index);
-      changed = true;
-      lastIndex = index + full.length;
-      continue;
-    }
-    const patch = normalizeContextPatch(parsed, String(addedBy || "agent"));
-    if (!patch) {
-      errors.push("invalid context-patch payload: no supported patch fields");
-      clean += source.slice(lastIndex, index);
-      changed = true;
-      lastIndex = index + full.length;
-      continue;
-    }
-    clean += source.slice(lastIndex, index);
-    lastIndex = index + full.length;
-    patches.push(patch);
-    changed = true;
-  }
-  clean += source.slice(lastIndex);
-  const unclosed = clean.search(/<context-patch(?:>|$)/i);
-  if (unclosed >= 0) { clean = clean.slice(0, unclosed); changed = true; }
-  if (changed) clean = clean.replace(/[ \t]*\n[ \t]*\n/g, "\n").trim();
-  return { cleanText: changed ? clean : source, patches, errors };
-}
-
-export interface CollaborationSnapshotItem {
+interface CollaborationSnapshotItem {
   id: string;
   text: string;
   added_by: string;
@@ -3088,7 +1799,7 @@ export interface CollaborationSnapshotItem {
   severity?: "low" | "medium" | "high";
 }
 
-export interface CollaborationSnapshotArtifact {
+interface CollaborationSnapshotArtifact {
   id: string;
   type: string;
   path?: string;
@@ -3243,7 +1954,7 @@ async function buildCollaborationSnapshotUnlocked(
   };
 }
 
-export interface ActiveCollaborationState {
+interface ActiveCollaborationState {
   run: WorkflowRun;
   context: SharedTaskContext;
   snapshot: CollaborationSnapshot;
@@ -3308,8 +2019,9 @@ async function reconcileCompletedRootWorkflowUnlocked(
   }
   const messageFile = conversationLayout(uid, cid, projectIdHint).messageFile;
   proof.file(messageFile);
-  const messages = await readJsonl<import('./visibility').GroupMessage>(messageFile, 0);
-  const deliveries = messages.filter(message => message.id === ownerRun.owner_final_delivery_step_id);
+  const deliveries = await readJsonlIdMatches<import('./visibility').GroupMessage>(
+    messageFile, ownerRun.owner_final_delivery_step_id,
+  );
   const delivery = deliveries[0];
   const owner = ownerRun.actors.find(actor => actor.agent_id === ownerId);
   if (deliveries.length !== 1 || delivery.run_id !== runId || delivery.from !== ownerId
@@ -3427,83 +2139,9 @@ export async function clearActiveCollaborationState(
   });
 }
 
-function bulletList(items: Array<{ text: string }>, limit = 8): string[] {
-  return items.slice(-limit).map((item) => `- ${item.text}`);
-}
 
-function compactSummary(value: unknown, limit = 240): string {
-  const text = String(value ?? "").replace(/\s+/g, " ").trim();
-  return text.length > limit ? `${text.slice(0, limit - 1)}…` : text;
-}
-
-function displayActorId(value: string): string {
-  const text = compactSummary(value, 80);
-  return text
-    .replace(/[._-]+/g, " ")
-    .replace(/\b\w/g, (char) => char.toUpperCase()) || "Agent";
-}
-
-export function buildSharedContextSummaryFromContext(
-  context: SharedTaskContext,
-): string {
-  const parts: string[] = [
-    `Context Revision: ${context.revision}`,
-    "## Shared Task Context",
-    `Objective: ${context.objective}`,
-    `Phase: ${context.phase}`,
-  ];
-  if (context.constraints.length)
-    parts.push("", "### Constraints", ...bulletList(context.constraints));
-  if (context.facts.length)
-    parts.push("", "### Facts", ...bulletList(context.facts));
-  if (context.decisions.length)
-    parts.push("", "### Decisions", ...bulletList(context.decisions));
-  if (context.open_questions.length)
-    parts.push("", "### Open Questions", ...bulletList(context.open_questions));
-  if (context.risks.length)
-    parts.push("", "### Risks", ...bulletList(context.risks));
-  if (context.artifacts.length) {
-    parts.push(
-      "",
-      "### Artifacts",
-      ...context.artifacts
-        .slice(-5)
-        .map(
-          (item) => `- ${compactSummary(item.id, 100)}${item.summary ? `: ${compactSummary(item.summary)}` : ""}`,
-        ),
-    );
-  }
-
-  const outputs = Object.values(context.agent_outputs || {}).slice(-5);
-  if (outputs.length) {
-    parts.push(
-      "",
-      "### Agent Outputs",
-      ...outputs.map(
-        (output) => `- ${displayActorId(output.actor_id)}: ${compactSummary(output.summary)}`,
-      ),
-    );
-  }
-
-  const activeConflicts = (context.conflicts || []).filter(isActiveConflict).slice(-5);
-  if (activeConflicts.length) {
-    const proposalById = new Map((context.proposals || []).map((proposal) => [proposal.id, proposal]));
-    parts.push(
-      "",
-      "### Active Conflicts",
-      ...activeConflicts.map((conflict) => {
-        const proposals = conflict.proposal_ids
-          .map((id) => proposalById.get(id))
-          .filter((proposal): proposal is ContextProposal => !!proposal)
-          .slice(-5)
-          .map((proposal) => compactSummary(proposal.text, 180));
-        const proposalText = proposals.length ? proposals.join(" | ") : "pending proposals";
-        return `- ${compactSummary(conflict.conflict_key, 120)} (${conflict.status}): ${proposalText}`;
-      }),
-      "Pending proposals are not accepted decisions.",
-    );
-  }
-  return parts.join("\n");
+export function buildSharedContextSummaryFromContext(context: SharedTaskContext): string {
+  return buildSharedContextSummaryFromContextImpl(context);
 }
 
 export async function buildSharedContextSummary(
@@ -3515,7 +2153,7 @@ export async function buildSharedContextSummary(
   return context ? buildSharedContextSummaryFromContext(context) : "";
 }
 
-export interface RecordDiscussionRoundInput {
+interface RecordDiscussionRoundInput {
   title: string;
   actor_id: string;
   opinion: string;
@@ -3586,907 +2224,6 @@ export async function recordDiscussionRound(
   );
 }
 
-export interface PrepareNestedDispatchStepInput {
-  objective: string;
-  actor_id: string | null;
-  actor_name?: string;
-  actor_kind?: "agent" | "anonymous_worker";
-  source_tool: "dispatch_to" | "hand_off_to" | "run_worker";
-  task: string;
-  depends_on?: string[];
-  context_dependencies?: string[];
-  required_capabilities?: string[];
-  access_mode?: "read" | "write";
-  write_scopes?: string[];
-  resume_step_id?: string;
-  resume_token?: string;
-  /** Durable binding to one accepted Group Chat collaboration run. */
-  group_chat_run_id?: string;
-}
-
-export interface PreparedNestedDispatchStep {
-  run: WorkflowRun;
-  context: SharedTaskContext;
-  step: WorkflowStep;
-  blocked: boolean;
-}
-
-function normalizeDispatchIntent(value: unknown): string {
-  return String(value || "")
-    .trim()
-    .replace(/\s+/g, " ");
-}
-
-function nestedStepResultStatus(input: {
-  result?: string;
-  error?: string;
-  aborted?: boolean;
-}): WorkflowStepStatus {
-  if (input.aborted) return "skipped";
-  return String(input.error || "").trim() ? "failed" : "completed";
-}
-
-export function nestedStepResultSummary(input: {
-  result?: string;
-  error?: string;
-  aborted?: boolean;
-}): string {
-  if (input.aborted)
-    return String(input.error || "").trim() || "Nested dispatch aborted.";
-  return String(input.error || input.result || "").trim() || "(empty result)";
-}
-
-async function prepareNestedDispatchStepUnlocked(
-  uid: string,
-  cid: string,
-  input: PrepareNestedDispatchStepInput,
-): Promise<PreparedNestedDispatchStep> {
-  const objective =
-    normalizeDispatchIntent(input.objective) || "Multi-agent collaboration";
-  const task = normalizeDispatchIntent(input.task);
-  if (!task) throw new Error("nested dispatch task is required");
-  if (input.group_chat_run_id !== undefined && !safeId(input.group_chat_run_id)) {
-    throw new Error("invalid collaboration run id");
-  }
-  const dependencies = normalizeContextDependencies(input.context_dependencies);
-  const workflowDependencies = normalizeWorkflowDependencyInput(input.depends_on);
-  const requiredCapabilities = normalizeBoundedStringArray(
-    input.required_capabilities,
-  );
-  const accessMode = normalizeWorkflowAccessMode(input.access_mode);
-  const writeScopes = normalizeBoundedStringArray(input.write_scopes);
-  const active = await ensureActiveWorkflowRunUnlocked(uid, cid, {
-    objective,
-    kind: "custom",
-    created_by: "commander",
-  });
-  const run = active.run;
-  const context = active.context;
-  let step: WorkflowStep | undefined;
-  let changed = false;
-  if (input.resume_step_id) {
-    if (!safeId(input.resume_step_id))
-      throw new Error("invalid resume workflow step id");
-    if (!input.resume_token || !safeId(input.resume_token))
-      throw new Error("resume workflow capability is required");
-    step = run.steps.find((candidate) => candidate.id === input.resume_step_id);
-    if (!step) throw new Error("resume workflow step not found");
-    if (!step.resume_token || step.resume_token !== input.resume_token)
-      throw new Error("resume workflow capability mismatch");
-    if (step.run_id !== run.id)
-      throw new Error("resume workflow step belongs to another run");
-    const expectedActorKind =
-      input.actor_kind || (input.actor_id ? "agent" : "anonymous_worker");
-    const storedActorKind =
-      step.actor_kind || (step.actor_id ? "agent" : "anonymous_worker");
-    if (storedActorKind !== expectedActorKind)
-      throw new Error("resume workflow step actor kind mismatch");
-    if (
-      expectedActorKind !== "anonymous_worker" &&
-      (step.actor_id || null) !== (input.actor_id || null)
-    )
-      throw new Error("resume workflow step actor mismatch");
-    if (step.source_tool !== input.source_tool)
-      throw new Error("resume workflow step source tool mismatch");
-    if ((step.group_chat_run_id || undefined) !== (input.group_chat_run_id || undefined))
-      throw new Error("resume workflow step collaboration run mismatch");
-    if (normalizeDispatchIntent(step.dispatch_intent) !== task)
-      throw new Error("resume workflow step task mismatch");
-    if (
-      !sameStringArray(
-        normalizeContextDependencies(step.context_dependencies),
-        dependencies,
-      )
-    ) {
-      throw new Error("resume workflow step context dependencies mismatch");
-    }
-    const contractMatches =
-      sameStringArray(
-        normalizeWorkflowDependencyIds(step.depends_on),
-        workflowDependencies,
-      ) &&
-      sameStringArray(
-        step.required_capabilities || [],
-        requiredCapabilities,
-      ) &&
-      (step.access_mode || "write") === accessMode &&
-      sameStringArray(step.write_scopes || [], writeScopes);
-    if (!contractMatches)
-      throw new Error("resume workflow step access contract mismatch");
-    if (step.status !== "pending" && step.status !== "blocked") {
-      throw new Error(
-        `resume workflow step cannot be reused from ${step.status}`,
-      );
-    }
-  } else {
-    const now = nowIso();
-    step = {
-      id: `wstep-${genId12()}`,
-      run_id: run.id,
-      ...(input.group_chat_run_id ? { group_chat_run_id: input.group_chat_run_id } : {}),
-      title: `${input.source_tool}: ${input.actor_name || input.actor_id || "worker"}`,
-      actor_id: input.actor_id || null,
-      ...(input.actor_name ? { actor_name: input.actor_name } : {}),
-      actor_kind:
-        input.actor_kind || (input.actor_id ? "agent" : "anonymous_worker"),
-      resume_token: `wcap-${genId12()}`,
-      type: "dispatch",
-      status: "pending",
-      depends_on: workflowDependencies,
-      ...(dependencies.length ? { context_dependencies: dependencies } : {}),
-      source_tool: input.source_tool,
-      dispatch_intent: task,
-      objective,
-      ...(requiredCapabilities.length
-        ? { required_capabilities: requiredCapabilities }
-        : {}),
-      access_mode: accessMode,
-      ...(writeScopes.length ? { write_scopes: writeScopes } : {}),
-    };
-    run.steps.push(step);
-    run.phase = "planned";
-    run.updated_at = now;
-    changed = true;
-  }
-
-  const reconciliation = reconcileWorkflowStepBlockers(run, context);
-  changed =
-    changed || reconciliation.runChanged || reconciliation.contextChanged;
-  if (changed) {
-    run.updated_at = nowIso();
-    context.updated_at = run.updated_at;
-    await writeRun(uid, cid, run);
-    await writeContext(uid, cid, context);
-  }
-  return { run, context, step, blocked: step.status === "blocked" };
-}
-
-export async function prepareNestedDispatchStep(
-  uid: string,
-  cid: string,
-  input: PrepareNestedDispatchStepInput,
-): Promise<PreparedNestedDispatchStep> {
-  return conversationLock(uid, cid).runExclusive(() =>
-    prepareNestedDispatchStepUnlocked(uid, cid, input),
-  );
-}
-
-async function checkPreparedNestedDispatchStepDependenciesUnlocked(
-  uid: string,
-  cid: string,
-  stepId: string,
-): Promise<WorkflowStep> {
-  if (!safeId(stepId)) throw new Error("invalid workflow step id");
-  const active = await readActiveWorkflowStateUnlocked(uid, cid);
-  if (!active) throw new Error("active workflow context not found");
-  const step = active.run.steps.find((candidate) => candidate.id === stepId);
-  if (!step) throw new Error("workflow step not found");
-  assertWorkflowStepDependenciesComplete(active.run, step);
-  return step;
-}
-
-export async function checkPreparedNestedDispatchStepDependencies(
-  uid: string,
-  cid: string,
-  stepId: string,
-): Promise<WorkflowStep> {
-  return conversationLock(uid, cid).runExclusive(() =>
-    checkPreparedNestedDispatchStepDependenciesUnlocked(uid, cid, stepId),
-  );
-}
-
-async function appendPreparedNestedStepStartedEventIfMissing(
-  uid: string,
-  cid: string,
-  run: WorkflowRun,
-  step: WorkflowStep,
-): Promise<void> {
-  const existing = (await readCollaborationEvents(uid, cid, 0)).some(
-    (event) => event.type === "step_started" && event.step_id === step.id,
-  );
-  if (existing) return;
-  await appendCollaborationEvent(uid, cid, {
-    type: "step_started",
-    run_id: run.id,
-    context_id: run.context_id,
-    actor_id: step.actor_id,
-    step_id: step.id,
-    summary: step.title,
-    payload: {
-      step_type: step.type,
-      source_tool: step.source_tool,
-      prepared: true,
-    },
-  });
-}
-
-async function startPreparedNestedDispatchStepUnlocked(
-  uid: string,
-  cid: string,
-  stepId: string,
-): Promise<WorkflowStep> {
-  if (!safeId(stepId)) throw new Error("invalid workflow step id");
-  const active = await readActiveWorkflowStateUnlocked(uid, cid);
-  if (!active) throw new Error("active workflow context not found");
-  const { run, context } = active;
-  const step = run.steps.find((candidate) => candidate.id === stepId);
-  if (!step) throw new Error("workflow step not found");
-  if (step.status === "running") {
-    await appendPreparedNestedStepStartedEventIfMissing(uid, cid, run, step);
-    return step;
-  }
-  if (step.status !== "pending")
-    throw new Error(`workflow step cannot start from ${step.status}`);
-  assertWorkflowStepDependenciesComplete(run, step);
-  const reconciliation = reconcileWorkflowStepBlockers(run, context);
-  if (reconciliation.runChanged || reconciliation.contextChanged) {
-    run.updated_at = nowIso();
-    context.updated_at = run.updated_at;
-    await writeRun(uid, cid, run);
-    await writeContext(uid, cid, context);
-  }
-  if ((step.blocked_by_conflict_ids || []).length) {
-    throw new Error("workflow step is blocked by conflict");
-  }
-  const now = nowIso();
-  step.status = "running";
-  step.started_at = now;
-  run.phase = "dispatch";
-  run.updated_at = now;
-  context.phase = run.phase;
-  context.updated_at = now;
-  await writeRun(uid, cid, run);
-  await writeContext(uid, cid, context);
-  await appendPreparedNestedStepStartedEventIfMissing(uid, cid, run, step);
-  return step;
-}
-
-export async function startPreparedNestedDispatchStep(
-  uid: string,
-  cid: string,
-  stepId: string,
-): Promise<WorkflowStep> {
-  return conversationLock(uid, cid).runExclusive(() =>
-    startPreparedNestedDispatchStepUnlocked(uid, cid, stepId),
-  );
-}
-
-function nestedDispatchGateId(stepId: string): string {
-  return `wgate-${stepId}`;
-}
-
-async function appendNestedCompletionEventsIfMissing(
-  uid: string,
-  cid: string,
-  run: WorkflowRun,
-  step: WorkflowStep,
-  gate: GateResult,
-  input: { aborted?: boolean },
-  authorize?: () => Promise<void>,
-  isCurrent?: () => boolean,
-): Promise<void> {
-  const events = await readCollaborationEvents(uid, cid, 0);
-  if (
-    authorize || !events.some(
-      (event) => event.type === "gate_recorded" && event.gate_id === gate.id,
-    )
-  ) {
-    await appendCollaborationEvent(uid, cid, {
-      type: "gate_recorded",
-      run_id: run.id,
-      context_id: run.context_id,
-      actor_id: step.actor_id,
-      step_id: step.id,
-      gate_id: gate.id,
-      summary: gate.reason || gate.name,
-      payload: {
-        status: gate.status,
-        checks_count: gate.checks.length,
-        nested: true,
-      },
-    }, authorize, isCurrent);
-  }
-  if (
-    authorize || !events.some(
-      (event) => event.type === "step_completed" && event.step_id === step.id,
-    )
-  ) {
-    await appendCollaborationEvent(uid, cid, {
-      type: "step_completed",
-      run_id: run.id,
-      context_id: run.context_id,
-      actor_id: step.actor_id,
-      step_id: step.id,
-      summary: step.result_summary,
-      payload: {
-        status: step.status,
-        nested: true,
-        aborted: input.aborted === true,
-      },
-    }, authorize, isCurrent);
-  }
-}
-
-async function finishNestedDispatchStepUnlocked(
-  uid: string,
-  cid: string,
-  stepId: string,
-  input: { result?: string; error?: string; aborted?: boolean },
-  authorize?:()=>Promise<void>,
-  isCurrent?: () => boolean,
-): Promise<WorkflowStep> {
-  if (!safeId(stepId)) throw new Error("invalid workflow step id");
-  const active = await readActiveWorkflowStateUnlocked(uid, cid);
-  if (!active) throw new Error("active workflow context not found");
-  const { run, context } = active;
-  const step = run.steps.find((candidate) => candidate.id === stepId);
-  if (!step) throw new Error("workflow step not found");
-  const status = nestedStepResultStatus(input);
-  const summary = nestedStepResultSummary(input);
-  const terminal =
-    step.status === "completed" ||
-    step.status === "failed" ||
-    step.status === "skipped";
-  if (terminal && (step.status !== status || step.result_summary !== summary)) {
-    throw new Error(`workflow step already settled as ${step.status}`);
-  }
-
-  const now = step.completed_at || nowIso();
-  step.status = status;
-  step.result_summary = summary;
-  step.completed_at = now;
-  const resultText = String(input.result || "").trim();
-  const errorText = String(input.error || "").trim();
-  const gateStatus: GateStatus = errorText
-    ? "failed"
-    : resultText
-      ? "passed"
-      : "needs_review";
-  const gateId = nestedDispatchGateId(step.id);
-  const gate: GateResult = {
-    id: gateId,
-    run_id: run.id,
-    step_id: step.id,
-    name: "dispatch_result_present",
-    status: gateStatus,
-    checks: [
-      {
-        name: "result_summary_present",
-        status: resultText || errorText ? "passed" : "needs_review",
-      },
-    ],
-    ...(errorText ||
-    (!resultText ? "Nested dispatch returned an empty result." : "")
-      ? { reason: errorText || "Nested dispatch returned an empty result." }
-      : {}),
-    blocks_workflow: false,
-    created_at: now,
-  };
-  step.gate_result_id = gateId;
-  run.updated_at = nowIso();
-  reconcileWorkflowStepBlockers(run, context);
-
-  if (resultText && step.actor_id) {
-    context.agent_outputs[step.id] = {
-      actor_id: step.actor_id,
-      step_id: step.id,
-      summary: resultText,
-      created_at: now,
-    };
-  }
-  const gateIndex = context.gates.findIndex(
-    (candidate) => candidate.id === gateId,
-  );
-  if (gateIndex >= 0) context.gates[gateIndex] = gate;
-  else context.gates.push(gate);
-  context.updated_at = run.updated_at;
-
-  // Each retry rewrites both documents and then repairs append-only events.
-  // A partial prior attempt therefore converges instead of early-returning.
-  await authorize?.();
-  await writeRun(uid, cid, run, isCurrent);
-  await authorize?.();
-  await writeContext(uid, cid, context, isCurrent);
-  await authorize?.();
-  await appendNestedCompletionEventsIfMissing(uid, cid, run, step, gate, input, authorize, isCurrent);
-  return step;
-}
-
-export async function finishNestedDispatchStep(
-  uid: string,
-  cid: string,
-  stepId: string,
-  input: { result?: string; error?: string; aborted?: boolean },
-): Promise<WorkflowStep> {
-  return conversationLock(uid, cid).runExclusive(() =>
-    finishNestedDispatchStepUnlocked(uid, cid, stepId, input),
-  );
-}
-
-const NESTED_INFRASTRUCTURE_FAILURE_REASON =
-  "Nested dispatch infrastructure failed.";
-
-async function settleNestedDispatchInfrastructureFailureUnlocked(
-  uid: string,
-  cid: string,
-  stepId: string,
-): Promise<WorkflowStep> {
-  const invariant = () =>
-    new Error("nested dispatch infrastructure settlement invariant");
-  if (!safeId(stepId)) throw invariant();
-
-  for (let repair = 0; repair < 3; repair += 1) {
-    let active = await readActiveWorkflowStateUnlocked(uid, cid);
-    let step = active?.run.steps.find((candidate) => candidate.id === stepId);
-    if (!active || !step) throw invariant();
-
-    const latest = (step.attempts || []).at(-1);
-    if (latest?.status === "running" || latest?.status === "failed") {
-      try {
-        await finishWorkflowStepAttemptUnlocked(uid, cid, stepId, {
-          status: "failed",
-          failure_code: latest.failure_code || "runtime_failed",
-        });
-      } catch {
-        // Re-read and repair below; the attempt row or audit may be durable.
-      }
-    }
-
-    active = await readActiveWorkflowStateUnlocked(uid, cid);
-    step = active?.run.steps.find((candidate) => candidate.id === stepId);
-    if (!active || !step) throw invariant();
-    try {
-      if (step.started_at) {
-        await appendPreparedNestedStepStartedEventIfMissing(
-          uid,
-          cid,
-          active.run,
-          step,
-        );
-      }
-      if (step.status === "completed") {
-        await finishNestedDispatchStepUnlocked(uid, cid, stepId, {
-          result: step.result_summary,
-        });
-      } else {
-        await finishNestedDispatchStepUnlocked(uid, cid, stepId, {
-          error:
-            step.status === "failed"
-              ? step.result_summary || NESTED_INFRASTRUCTURE_FAILURE_REASON
-              : NESTED_INFRASTRUCTURE_FAILURE_REASON,
-        });
-      }
-    } catch {
-      // Re-read and retry: run/context/events may have partially committed.
-    }
-
-    active = await readActiveWorkflowStateUnlocked(uid, cid);
-    step = active?.run.steps.find((candidate) => candidate.id === stepId);
-    if (!active || !step) throw invariant();
-    const events = await readCollaborationEvents(uid, cid, 0);
-    const gate = active.context.gates.find(
-      (candidate) => candidate.id === nestedDispatchGateId(stepId),
-    );
-    const startedEvent = events.find(
-      (event) => event.type === "step_started" && event.step_id === stepId,
-    );
-    const completionEvent = events.find(
-      (event) => event.type === "step_completed" && event.step_id === stepId,
-    );
-    const gateEvent = events.find(
-      (event) => event.type === "gate_recorded" && event.step_id === stepId,
-    );
-    const repairedAttempt = (step.attempts || []).at(-1);
-    const attemptEvent = repairedAttempt
-      ? workflowAttemptEvent(
-          events,
-          "step_attempt_finished",
-          active.run.id,
-          stepId,
-          repairedAttempt.attempt,
-        )
-      : undefined;
-    const attemptTerminal =
-      !repairedAttempt ||
-      (repairedAttempt.status !== "running" &&
-        (repairedAttempt.status !== "failed" || !!attemptEvent));
-    if (
-      (step.status === "failed" || step.status === "completed") &&
-      !!step.completed_at &&
-      !!gate &&
-      !!completionEvent &&
-      !!gateEvent &&
-      (!step.started_at || !!startedEvent) &&
-      attemptTerminal
-    ) {
-      return step;
-    }
-  }
-  throw invariant();
-}
-
-export async function settleNestedDispatchInfrastructureFailure(
-  userId: string,
-  cid: string,
-  stepId: string,
-): Promise<WorkflowStep> {
-  return conversationLock(userId, cid).runExclusive(() =>
-    settleNestedDispatchInfrastructureFailureUnlocked(userId, cid, stepId),
-  );
-}
-
-const HANDOFF_FINALIZATION_FAILURE_REASON = "Handoff finalization failed.";
-
-async function appendHandoffFinalizationFailedEventIfMissing(
-  uid: string,
-  cid: string,
-  run: WorkflowRun,
-  step: WorkflowStep,
-): Promise<void> {
-  const events = await readCollaborationEvents(uid, cid, 0);
-  if (
-    events.some(
-      (event) =>
-        event.type === "handoff_finalization_failed" &&
-        event.step_id === step.id,
-    )
-  ) {
-    return;
-  }
-  await appendCollaborationEvent(uid, cid, {
-    type: "handoff_finalization_failed",
-    run_id: run.id,
-    context_id: run.context_id,
-    actor_id: step.actor_id,
-    step_id: step.id,
-    summary: HANDOFF_FINALIZATION_FAILURE_REASON,
-    payload: { failure_code: "handoff_finalization_failed" },
-  });
-}
-
-async function settleHandoffFinalizationFailureUnlocked(
-  uid: string,
-  cid: string,
-  stepId: string,
-): Promise<WorkflowStep> {
-  const invariant = () =>
-    new Error("handoff finalization settlement invariant");
-  if (!safeId(stepId)) throw invariant();
-
-  for (let repair = 0; repair < 3; repair += 1) {
-    let active = await readActiveWorkflowStateUnlocked(uid, cid);
-    let step = active?.run.steps.find((candidate) => candidate.id === stepId);
-    if (!active || !step || step.source_tool !== "hand_off_to") {
-      throw invariant();
-    }
-    if (
-      step.status !== "completed" &&
-      !(
-        step.status === "failed" &&
-        step.result_summary === HANDOFF_FINALIZATION_FAILURE_REASON
-      )
-    ) {
-      throw invariant();
-    }
-
-    const now = nowIso();
-    step.status = "failed";
-    step.result_summary = HANDOFF_FINALIZATION_FAILURE_REASON;
-    step.completed_at = step.completed_at || now;
-    delete step.result_ref;
-    active.run.status = "failed";
-    active.run.phase = "handoff_finalization_failed";
-    active.run.updated_at = now;
-    delete active.context.agent_outputs[step.id];
-    const gateId = step.gate_result_id || nestedDispatchGateId(step.id);
-    step.gate_result_id = gateId;
-    const existingGate = active.context.gates.find(
-      (candidate) => candidate.id === gateId,
-    );
-    const gate: GateResult = {
-      id: gateId,
-      run_id: active.run.id,
-      step_id: step.id,
-      name: existingGate?.name || "dispatch_result_present",
-      status: "failed",
-      checks: [
-        {
-          name: "handoff_finalization_committed",
-          status: "failed",
-          reason: HANDOFF_FINALIZATION_FAILURE_REASON,
-        },
-      ],
-      reason: HANDOFF_FINALIZATION_FAILURE_REASON,
-      blocks_workflow: false,
-      created_at: existingGate?.created_at || step.completed_at,
-    };
-    const gateIndex = active.context.gates.findIndex(
-      (candidate) => candidate.id === gateId,
-    );
-    if (gateIndex >= 0) active.context.gates[gateIndex] = gate;
-    else active.context.gates.push(gate);
-    active.context.phase = "handoff_finalization_failed";
-    active.context.updated_at = now;
-
-    try {
-      await writeRun(uid, cid, active.run);
-      await writeContext(uid, cid, active.context);
-      await appendHandoffFinalizationFailedEventIfMissing(
-        uid,
-        cid,
-        active.run,
-        step,
-      );
-    } catch {
-      // Re-read and converge run/context/audit after any partial write.
-    }
-
-    active = await readActiveWorkflowStateUnlocked(uid, cid);
-    step = active?.run.steps.find((candidate) => candidate.id === stepId);
-    if (!active || !step) throw invariant();
-    const repairedGate = active.context.gates.find(
-      (candidate) => candidate.id === step?.gate_result_id,
-    );
-    const events = await readCollaborationEvents(uid, cid, 0);
-    const audit = events.find(
-      (event) =>
-        event.type === "handoff_finalization_failed" &&
-        event.step_id === stepId,
-    );
-    if (
-      step.status === "failed" &&
-      step.result_summary === HANDOFF_FINALIZATION_FAILURE_REASON &&
-      active.run.status === "failed" &&
-      active.run.phase === "handoff_finalization_failed" &&
-      active.context.phase === "handoff_finalization_failed" &&
-      !active.context.agent_outputs[stepId] &&
-      repairedGate?.status === "failed" &&
-      repairedGate.reason === HANDOFF_FINALIZATION_FAILURE_REASON &&
-      !!audit
-    ) {
-      return step;
-    }
-  }
-  throw invariant();
-}
-
-/** Invalidate a successful Agent attempt whose user-facing hand-off state could
- * not be finalized. The attempt remains completed; the step/output does not. */
-export async function settleHandoffFinalizationFailure(
-  userId: string,
-  cid: string,
-  stepId: string,
-): Promise<WorkflowStep> {
-  return conversationLock(userId, cid).runExclusive(() =>
-    settleHandoffFinalizationFailureUnlocked(userId, cid, stepId),
-  );
-}
-
-async function settleNestedDispatchAbortUnlocked(
-  uid: string,
-  cid: string,
-  stepId: string,
-  reason: string,
-): Promise<WorkflowStep> {
-  const invariant = () =>
-    new Error("nested dispatch abort settlement invariant");
-  if (!safeId(stepId)) throw invariant();
-  let active = await readActiveWorkflowStateUnlocked(uid, cid);
-  let step = active?.run.steps.find((candidate) => candidate.id === stepId);
-  if (!active || !step) throw invariant();
-
-  const latest = (step.attempts || []).at(-1);
-  if (latest?.status === "running" || latest?.status === "cancelled") {
-    let attemptConfirmed = false;
-    for (let repair = 0; repair < 2 && !attemptConfirmed; repair += 1) {
-      try {
-        await finishWorkflowStepAttemptUnlocked(uid, cid, stepId, {
-          status: "cancelled",
-        });
-      } catch {
-        // Re-read below: the attempt row or audit append may already be durable.
-      }
-      active = await readActiveWorkflowStateUnlocked(uid, cid);
-      step = active?.run.steps.find((candidate) => candidate.id === stepId);
-      const repairedAttempt = (step?.attempts || []).at(-1);
-      const finishedEvent = active
-        ? workflowAttemptEvent(
-            await readCollaborationEvents(uid, cid, 0),
-            "step_attempt_finished",
-            active.run.id,
-            stepId,
-            repairedAttempt?.attempt || 0,
-          )
-        : undefined;
-      attemptConfirmed =
-        repairedAttempt?.status === "cancelled" && !!finishedEvent;
-    }
-    if (!attemptConfirmed) throw invariant();
-  }
-
-  active = await readActiveWorkflowStateUnlocked(uid, cid);
-  step = active?.run.steps.find((candidate) => candidate.id === stepId);
-  if (!active || !step) throw invariant();
-  if (step.status === "completed" || step.status === "failed") return step;
-
-  const stableReason = String(
-    step.status === "skipped"
-      ? step.result_summary || "Nested dispatch aborted."
-      : reason || "Nested dispatch aborted.",
-  ).trim();
-  for (let repair = 0; repair < 2; repair += 1) {
-    try {
-      await finishNestedDispatchStepUnlocked(uid, cid, stepId, {
-        aborted: true,
-        error: stableReason,
-      });
-    } catch {
-      // Re-read and retry: run/context/events may have partially committed.
-    }
-    active = await readActiveWorkflowStateUnlocked(uid, cid);
-    step = active?.run.steps.find((candidate) => candidate.id === stepId);
-    const events = active
-      ? await readCollaborationEvents(uid, cid, 0)
-      : [];
-    const contextGate = active?.context.gates.find(
-      (candidate) => candidate.id === nestedDispatchGateId(stepId),
-    );
-    const completionEvent = events.find(
-      (event) => event.type === "step_completed" && event.step_id === stepId,
-    );
-    const gateEvent = events.find(
-      (event) => event.type === "gate_recorded" && event.step_id === stepId,
-    );
-    if (
-      step?.status === "skipped" &&
-      !!step.completed_at &&
-      !!contextGate &&
-      !!completionEvent &&
-      !!gateEvent
-    ) {
-      return step;
-    }
-  }
-  throw invariant();
-}
-
-/** Settle an abort between preparation/begin and nested model execution. */
-export async function settleNestedDispatchAbort(
-  userId: string,
-  cid: string,
-  stepId: string,
-  reason = "Nested dispatch aborted.",
-): Promise<WorkflowStep> {
-  return conversationLock(userId, cid).runExclusive(() =>
-    settleNestedDispatchAbortUnlocked(userId, cid, stepId, reason),
-  );
-}
-
-async function cancelPreparedNestedDispatchStepUnlocked(
-  uid: string,
-  cid: string,
-  stepId: string,
-  reason?: string,
-): Promise<WorkflowStep> {
-  if (!safeId(stepId)) throw new Error("invalid workflow step id");
-  const active = await readActiveWorkflowStateUnlocked(uid, cid);
-  if (!active) throw new Error("active workflow context not found");
-  const step = active.run.steps.find((candidate) => candidate.id === stepId);
-  if (!step) throw new Error("workflow step not found");
-  if (
-    step.status === "completed" ||
-    step.status === "failed" ||
-    step.status === "skipped"
-  ) {
-    return step;
-  }
-  if (step.status === "running")
-    throw new Error(`workflow step cannot be cancelled from ${step.status}`);
-  return finishNestedDispatchStepUnlocked(uid, cid, stepId, {
-    aborted: true,
-    error: String(reason || "Nested dispatch cancelled before start.").trim(),
-  });
-}
-
-export async function cancelPreparedNestedDispatchStep(
-  uid: string,
-  cid: string,
-  stepId: string,
-  reason?: string,
-): Promise<WorkflowStep> {
-  return conversationLock(uid, cid).runExclusive(() =>
-    cancelPreparedNestedDispatchStepUnlocked(uid, cid, stepId, reason),
-  );
-}
-
-export interface RecordNestedDispatchStepInput {
-  objective: string;
-  actor_id: string | null;
-  actor_name?: string;
-  source_tool: "dispatch_to" | "hand_off_to" | "run_worker";
-  task: string;
-  context_dependencies?: string[];
-  result?: string;
-  error?: string;
-}
-
-async function recordNestedDispatchStepUnlocked(
-  uid: string,
-  cid: string,
-  input: RecordNestedDispatchStepInput,
-): Promise<{
-  run: WorkflowRun;
-  context: SharedTaskContext;
-  step: WorkflowStep;
-  gate: GateResult;
-}> {
-  const prepared = await prepareNestedDispatchStepUnlocked(uid, cid, input);
-  if (prepared.blocked) throw new Error("workflow step is blocked by conflict");
-  await startPreparedNestedDispatchStepUnlocked(uid, cid, prepared.step.id);
-  const completed = await finishNestedDispatchStepUnlocked(
-    uid,
-    cid,
-    prepared.step.id,
-    input,
-  );
-  const repairedContext = await readSharedTaskContext(
-    uid,
-    cid,
-    prepared.context.id,
-  );
-  const gate = repairedContext?.gates.find(
-    (candidate) => candidate.id === completed.gate_result_id,
-  );
-  if (!gate) throw new Error("nested dispatch gate repair failed");
-  const run = await readWorkflowRun(uid, cid, prepared.run.id);
-  const context = await readSharedTaskContext(uid, cid, prepared.context.id);
-  if (!run || !context)
-    throw new Error(
-      "workflow record disappeared after nested dispatch recording",
-    );
-  return { run, context, step: completed, gate };
-}
-
-export async function recordNestedDispatchStep(
-  uid: string,
-  cid: string,
-  input: RecordNestedDispatchStepInput,
-): Promise<{
-  run: WorkflowRun;
-  context: SharedTaskContext;
-  step: WorkflowStep;
-  gate: GateResult;
-}> {
-  return conversationLock(uid, cid).runExclusive(() =>
-    recordNestedDispatchStepUnlocked(uid, cid, input),
-  );
-}
-
-export const __collaborationInternals = {
-  validActiveFile,
-  validRun,
-  validContext,
-};
 
 /** Passive original settlement owns the SAME conversation workflow lock as
  * retry/start/finish. No caller idle override, no latest-at-read-then-finish. */

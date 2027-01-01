@@ -9,7 +9,6 @@ export type EduConnectionStatus =
   | 'ineligible'
   | 'conflict'
   | 'disabled'
-  | 'legacy'
   | 'disconnected';
 
 export interface EduConnectionIdentity {
@@ -23,7 +22,6 @@ export interface EduConnectionModel {
   status: EduConnectionStatus;
   linked: boolean;
   grantAuthorized: boolean;
-  legacy: boolean;
   pending: boolean;
   identityConflict: boolean;
   accountDisabled: boolean;
@@ -64,7 +62,6 @@ export function buildEduConnectionModel(
   const linked = dataOk ? Boolean(data?.connected) : false;
   const grant = local?.plugin;
   const grantAuthorized = Boolean(grant && grant.method === 'oauth' && grant.authorized);
-  const legacyPresent = Boolean(local?.legacy_present) || auth?.method === 'legacy';
   const pending = auth?.state === 'B' || fallback?.state === 'B';
   const notConnected = !(linked && grantAuthorized);
 
@@ -90,7 +87,6 @@ export function buildEduConnectionModel(
   const identityConflict = notConnected && auth?.last_error_code === 'identity_conflict';
   const accountDisabled = notConnected && auth?.last_error_code === 'account_disabled';
   const ineligible = notConnected && (auth?.state === 'D' || auth?.last_error_code === 'no_eligibility');
-  const legacy = !linked && !grantAuthorized && legacyPresent;
 
   let status: EduConnectionStatus = 'disconnected';
   if (dataOk) {
@@ -100,7 +96,6 @@ export function buildEduConnectionModel(
     else if (identityConflict) status = 'conflict';
     else if (accountDisabled) status = 'disabled';
     else if (ineligible) status = 'ineligible';
-    else if (legacy) status = 'legacy';
   } else {
     // Capability catalog unavailable: speak about the local grant we can trust.
     const authOauth = auth?.method === 'oauth';
@@ -108,7 +103,6 @@ export function buildEduConnectionModel(
     else if (identityConflict) status = 'conflict';
     else if (accountDisabled) status = 'disabled';
     else if (ineligible) status = 'ineligible';
-    else if (auth?.method === 'legacy') status = 'legacy';
     else if (authOauth && auth?.authorized) status = 'connected';
     else if (authOauth && (auth?.needs_reauth || auth?.state === 'F')) status = 'needs_reauth';
     else if (fallback?.state === 'C') status = 'connected';
@@ -126,7 +120,6 @@ export function buildEduConnectionModel(
     status,
     linked: dataOk ? linked : status === 'connected',
     grantAuthorized: dataOk ? grantAuthorized : status === 'connected',
-    legacy,
     pending,
     identityConflict,
     accountDisabled,
@@ -157,7 +150,6 @@ const EDU_STATUS_LABEL_KEYS: Record<EduConnectionStatus, string> = {
   ineligible: 'plugins.edu_status_ineligible',
   conflict: 'plugins.edu_status_conflict',
   disabled: 'plugins.edu_status_disabled',
-  legacy: 'plugins.edu_status_legacy',
   disconnected: 'plugins.edu_status_disconnected',
 };
 
@@ -186,7 +178,6 @@ export function eduStatusNoteKey(status: EduConnectionStatus, hubSignedIn?: bool
     case 'ineligible': return 'plugins.edu_note_ineligible';
     case 'conflict': return 'plugins.edu_note_conflict';
     case 'disabled': return 'plugins.edu_note_disabled';
-    case 'legacy': return 'plugins.edu_note_legacy';
     default: return hubSignedIn === false ? 'plugins.edu_note_hub_missing' : 'plugins.edu_note_disconnected';
   }
 }

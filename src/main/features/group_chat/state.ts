@@ -18,6 +18,8 @@
  */
 
 import * as fs from 'node:fs';
+import { isDeepStrictEqual } from 'node:util';
+import type { PersonalResponder, ResponderUpdate } from './temporary-responder';
 import * as fsp from 'node:fs/promises';
 import * as path from 'node:path';
 import { Mutex } from 'async-mutex';
@@ -48,6 +50,8 @@ export interface Actor {
   /** Display name. Commander/user fall back to localized strings in UI. */
   name?: string;
   joined_at: string;
+  /** Personal task replay identity, never a standing invite. */
+  task_only?: true;
 }
 
 export interface MembersFile {
@@ -114,6 +118,9 @@ export interface HandoffStateRollbackToken {
 }
 
 export interface CommitHandoffStateInput {
+  /** A newer user message wins over delayed approval or a late reply. */
+  expectedUserMessageId?: string;
+  requireSelectedRecipient?: boolean;
   recipient_id: string;
   ledger?: OrchestrationLedgerInput;
   guard?: HandoffStateGuard;
@@ -121,7 +128,8 @@ export interface CommitHandoffStateInput {
 
 export interface CommitHandoffStateResult {
   state: StateFile;
-  rollbackToken: HandoffStateRollbackToken;
+  /** Missing when a newer choice superseded this handoff. No writes to undo. */
+  rollbackToken?: HandoffStateRollbackToken;
 }
 
 export interface RollbackHandoffStateResult {
@@ -167,10 +175,13 @@ export interface StateFile {
    *  the commander hands the conversation off to that agent via `hand_off_to`
    *  (so the user keeps talking to it without re-`@`-ing every message), and
    *  reset to commander when the agent hands back, the user `@commander`s, or
-   *  the UI returns control. Server-authoritative + model-decided: it is the
+   *  the UI returns control. Only explicit user choices can persist beyond delivery. It is the
    *  single source of truth for "who the user is talking to", mirrored to the
    *  renderer for free since `state_changed` carries the whole StateFile. */
   active_recipient?: string;
+  /** User-selected collaborator only. The bound personal owner keeps the root and floor. */
+  personal_responder?: PersonalResponder;
+  pending_collaboration_invite?: PendingCollaborationInvite;
   /** Latest first-persisted user routing choice; never an execution grant. */
   latest_user_recipient_intent?: { messageId: string; targetId?: string };
   /** Lightweight suspended-orchestration state. This is deliberately NOT the
@@ -195,6 +206,58 @@ export interface StateFile {
 export const COMMANDER_ID = 'commander';
 export const USER_ID = 'user';
 export const RESERVED_IDS: ReadonlySet<string> = new Set([COMMANDER_ID, USER_ID]);
+
+export const INVITE_TTL_MS = 15 * 60_000;
+
+export interface PendingCollaborationInvite {
+  inviteId: string;
+  ownerId: string;
+  spaceId: string | null;
+  sourceMessageId: string;
+  sourceRunId: string;
+  originalText: string;
+  rawQuery: string;
+  /** The user message paired with the latest host notice. */
+  promptMessageId: string;
+  candidates: Array<{ agentId: string; name: string }>;
+  resourceFingerprint?: string;
+  status: 'awaiting_name' | 'awaiting_confirmation' | 'awaiting_selection';
+  createdAt: string;
+  expiresAt: string;
+}
+
+export interface CollaborationInviteUpdate {
+  previous?: PendingCollaborationInvite;
+  next?: PendingCollaborationInvite;
+  reason?: 'invite_confirmed' | 'invite_cancelled' | 'invite_unavailable';
+}
+
+export function decodeInvite(raw: unknown): PendingCollaborationInvite | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return;
+  const value = raw as PendingCollaborationInvite;
+  const { inviteId, ownerId, spaceId, sourceMessageId, sourceRunId, originalText, rawQuery,
+    candidates, promptMessageId, resourceFingerprint, status, createdAt, expiresAt } = value;
+  if (![inviteId, ownerId, sourceMessageId, sourceRunId].every(safeId) || RESERVED_IDS.has(ownerId)
+    || inviteId !== 'invite_' + sourceMessageId
+    || (spaceId !== null && !safeId(spaceId))
+    || typeof originalText !== 'string' || !originalText.trim() || originalText.length > 180
+    || typeof rawQuery !== 'string' || !rawQuery.trim() || rawQuery.length > 96
+    || /[\r\n\u2028\u2029]/u.test(originalText + rawQuery)
+    || !safeId(promptMessageId) || 'candidateIds' in value
+    || resourceFingerprint !== undefined && !/^[0-9a-f]{64}$/u.test(resourceFingerprint)
+    || !Array.isArray(candidates) || candidates.some(row => !row || typeof row !== 'object' || Array.isArray(row)
+      || Object.keys(row).length !== 2 || !safeId(row.agentId) || RESERVED_IDS.has(row.agentId) || row.agentId === ownerId
+      || typeof row.name !== 'string' || !row.name.trim() || row.name.length > 96 || /[\x00-\x1f\u2028\u2029]/u.test(row.name))
+    || new Set(candidates.map(row => row.agentId)).size !== candidates.length
+    || status !== (candidates.length === 0 ? 'awaiting_name' : candidates.length === 1
+      ? 'awaiting_confirmation' : 'awaiting_selection')
+    || typeof createdAt !== 'string' || typeof expiresAt !== 'string'
+    || !(Date.parse(createdAt) <= Date.now() && Date.parse(expiresAt) > Date.parse(createdAt)
+      && Date.parse(expiresAt) - Date.parse(createdAt) <= INVITE_TTL_MS)) return;
+  return { inviteId, ownerId, spaceId, sourceMessageId, sourceRunId, originalText, rawQuery,
+    candidates: candidates.map(({ agentId, name }) => ({ agentId, name })), promptMessageId,
+    ...(resourceFingerprint ? { resourceFingerprint } : {}), status, createdAt, expiresAt };
+}
 
 function _cleanLedgerText(v: unknown, max = 4000): string {
   return String(typeof v === 'string' ? v : '')
@@ -525,6 +588,47 @@ export async function addMember(
   });
 }
 
+/** One atomic roster write. Replaying creation must not re-add removed members. */
+export async function initializeGroupMembers(uid: string, cid: string,
+  members: { id: string; name: string }[], isCurrent: () => boolean): Promise<void> {
+  await _stateLock(uid, cid).runExclusive(async () => {
+    const file = conversationLayout(uid, cid).membersFile;
+    if (fs.existsSync(file)) {
+      const previous = await readMembers(uid, cid);
+      if (!previous.actors.length) throw new Error('group roster unavailable');
+      return;
+    }
+    const joined_at = nowIso();
+    const actors: Actor[] = [
+      { kind: 'commander', id: COMMANDER_ID, joined_at },
+      { kind: 'user', id: USER_ID, joined_at },
+      ...members.map(member => ({ ...member, kind: 'agent' as const, joined_at })),
+    ];
+    if (!await writeMembers(uid, cid, { version: 1, actors }, undefined, isCurrent)) throw new Error('group roster unavailable');
+  });
+}
+
+// A membership write can outlive its submit claim update. A replacement
+// roster must never authorize re-enrollment after a subsequent removal.
+export function inviteRosterStamp(uid: string, cid: string): string {
+  const stat = fs.statSync(conversationLayout(uid, cid).membersFile, { bigint: true });
+  return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':');
+}
+
+export async function admitInviteMembers(
+  uid: string, cid: string, actors: Omit<Actor, 'joined_at'>[], before: string, isCurrent: () => boolean,
+) {
+  await _stateLock(uid, cid).runExclusive(async () => {
+    const members = await readMembers(uid, cid);
+    const missing = actors.filter(a => !members.actors.some(row => row.kind === 'agent' && row.id === a.id));
+    if (!missing.length) return;
+    const current = () => isCurrent() && inviteRosterStamp(uid, cid) === before;
+    if (!current()) throw new Error(t('chat.invite_changed'));
+    members.actors.push(...missing.map(actor => ({ ...actor, joined_at: nowIso() })));
+    if (!await writeMembers(uid, cid, members, undefined, current)) throw new Error(t('chat.invite_changed'));
+  });
+}
+
 /** Seed commander + user at conv creation / first activity. Idempotent. */
 export async function seedReservedActors(
   uid: string,
@@ -685,6 +789,19 @@ export async function readState(
   cid: string,
   projectIdHint?: string | null,
 ): Promise<StateFile> {
+  const state = await readStateRecord(uid, cid, projectIdHint);
+  const invite = state.pending_collaboration_invite;
+  if (invite && !await inviteCurrent(uid, cid, invite)) delete state.pending_collaboration_invite;
+  return state;
+}
+
+async function inviteCurrent(uid: string, cid: string, invite: PendingCollaborationInvite) {
+  const conversation = (await import('../chats')).readConversationSourceSync(uid, cid);
+  return Date.parse(invite.expiresAt) > Date.now() && conversation?.personal_bot_agent_id === invite.ownerId
+    && (conversation.space_id || null) === invite.spaceId;
+}
+
+async function readStateRecord(uid: string, cid: string, projectIdHint?: string | null): Promise<StateFile> {
   const file = conversationLayout(uid, cid, projectIdHint).stateFile;
   if (!fs.existsSync(file)) {
     return { version: 1, status: 'idle', last_active_at: nowIso(), in_flight: [] };
@@ -693,8 +810,10 @@ export async function readState(
     const data: any = await readJson(file);
     if (data && typeof data === 'object') {
       const orchestrationLedger = _sanitizeOrchestrationLedger(data.orchestration_ledger);
+      const invite = decodeInvite(data.pending_collaboration_invite);
       return {
         version: 1,
+        ...(invite ? { pending_collaboration_invite: invite } : {}),
         status: (data.status as GroupStatus) || 'idle',
         last_active_at: typeof data.last_active_at === 'string' ? data.last_active_at : nowIso(),
         in_flight: Array.isArray(data.in_flight) ? data.in_flight.filter((s: unknown) => typeof s === 'string') : [],
@@ -716,6 +835,13 @@ export async function readState(
           && data.active_recipient !== COMMANDER_ID
           ? { active_recipient: data.active_recipient }
           : {}),
+        ...(data.personal_responder && safeId(data.personal_responder.ownerId)
+          && safeId(data.personal_responder.agentId) && safeId(data.personal_responder.sourceId)
+          && (data.personal_responder.spaceId === null || safeId(data.personal_responder.spaceId))
+          && !RESERVED_IDS.has(data.personal_responder.agentId)
+          && data.personal_responder.ownerId !== data.personal_responder.agentId
+          ? { personal_responder: { ownerId: data.personal_responder.ownerId, spaceId: data.personal_responder.spaceId,
+            agentId: data.personal_responder.agentId, sourceId: data.personal_responder.sourceId } } : {}),
         ...(data.latest_user_recipient_intent && safeId(data.latest_user_recipient_intent.messageId)
           && (data.latest_user_recipient_intent.targetId === undefined
             || safeId(data.latest_user_recipient_intent.targetId) && !RESERVED_IDS.has(data.latest_user_recipient_intent.targetId))
@@ -970,6 +1096,8 @@ export async function setActiveRecipient(uid: string, cid: string, recipientId: 
   return _stateLock(uid, cid).runExclusive(async () => {
     const s = await readState(uid, cid);
     const next = _normalizeActiveRecipient(recipientId);
+    if (s.personal_responder?.ownerId !== next) delete s.personal_responder;
+    if (s.pending_collaboration_invite?.ownerId !== next) delete s.pending_collaboration_invite;
     delete s.latest_user_recipient_intent;
     if (next) s.active_recipient = next;
     else delete s.active_recipient;
@@ -979,18 +1107,50 @@ export async function setActiveRecipient(uid: string, cid: string, recipientId: 
   });
 }
 
+/** A late contribution cannot release a more recent selection, even if
+ * the same collaborator was selected again. Keep the personal owner intact. */
+export async function releasePersonalResponder(
+  uid: string, cid: string, ownerId: string, agentId: string, messageId: string,
+): Promise<void> {
+  await _stateLock(uid, cid).runExclusive(async () => {
+    const state = await readState(uid, cid);
+    if (state.personal_responder?.ownerId !== ownerId || state.personal_responder.agentId !== agentId
+      || state.latest_user_recipient_intent?.messageId !== messageId) return;
+    delete state.personal_responder;
+    await writeStateRaw(uid, cid, state);
+  });
+}
+
 /** Serialize the first user append with floor owners. A failed append writes no
  * intent; a duplicate cannot promote an old choice. No execution is queued here. */
 export async function recordUserRecipientIntent<T>(
   uid: string, cid: string, intent: NonNullable<StateFile['latest_user_recipient_intent']>,
   append: () => Promise<T | null>, nextFloor?: string, isCurrent?: () => boolean,
-): Promise<{ duplicate: T | null; previousFloor?: string }> {
+  responder?: ResponderUpdate,
+  inviteUpdate?: CollaborationInviteUpdate,
+  onRetiringInvite?: (previous: PendingCollaborationInvite) => Promise<void>,
+): Promise<{ duplicate: T | null; previousFloor?: string; retiredInvite?: PendingCollaborationInvite }> {
   if (!safeId(intent.messageId) || intent.targetId !== undefined && (!safeId(intent.targetId) || RESERVED_IDS.has(intent.targetId))) {
     throw new Error('invalid recipient intent');
   }
   return _stateLock(uid, cid).runExclusive(async () => {
     if (isCurrent && !isCurrent()) throw new Error('routing authority changed');
-    const state = await readState(uid, cid);
+    const state = await readStateRecord(uid, cid);
+    const previous = state.pending_collaboration_invite;
+    if (inviteUpdate) {
+      const live = previous && await inviteCurrent(uid, cid, previous) ? previous : undefined;
+      const next = inviteUpdate.next;
+      if (!isDeepStrictEqual(live, inviteUpdate.previous)
+        || next && (!isDeepStrictEqual(decodeInvite(next), next) || !await inviteCurrent(uid, cid, next))) {
+        throw new Error(t('chat.invite_changed'));
+      }
+    }
+    if (responder && !isDeepStrictEqual(state.personal_responder, responder.previous)) {
+      throw new Error('personal responder changed during submission');
+    }
+    // Save the exact wait on the ordinary claim before its user row can
+    // commit. Settlement itself must stay outside this state mutex.
+    if (previous && !inviteUpdate) await onRetiringInvite?.(previous);
     const duplicate = await append();
     if (duplicate) return { duplicate };
     const previousFloor = state.active_recipient;
@@ -999,9 +1159,69 @@ export async function recordUserRecipientIntent<T>(
       if (next) state.active_recipient = next;
       else delete state.active_recipient;
     }
+    if (responder?.next) state.personal_responder = responder.next;
+    else if (responder) delete state.personal_responder;
+    if (inviteUpdate?.next) state.pending_collaboration_invite = inviteUpdate.next;
+    else delete state.pending_collaboration_invite;
     state.latest_user_recipient_intent = { ...intent };
     await writeStateRaw(uid, cid, state, isCurrent);
-    return { duplicate: null, previousFloor };
+    return { duplicate: null, previousFloor,
+      ...(previous && previous.inviteId !== inviteUpdate?.next?.inviteId ? { retiredInvite: previous } : {}) };
+  });
+}
+
+// A crash can leave the user row durable before state.json is replaced.
+// Only replay the exact transition, never overwrite a more recent intent.
+export async function repairInviteIntent(
+  uid: string, cid: string, messageId: string, previousMessageId: string | null,
+  update: CollaborationInviteUpdate, isCurrent: () => boolean,
+): Promise<void> {
+  await _stateLock(uid, cid).runExclusive(async () => {
+    const state = await readStateRecord(uid, cid);
+    const latest = state.latest_user_recipient_intent?.messageId ?? null;
+    if (latest === messageId && isDeepStrictEqual(state.pending_collaboration_invite, update.next)) return;
+    if (latest !== previousMessageId || !isDeepStrictEqual(state.pending_collaboration_invite, update.previous)
+      || update.next && !await inviteCurrent(uid, cid, update.next)) throw new Error(t('chat.invite_changed'));
+    state.latest_user_recipient_intent = { messageId };
+    if (update.next) state.pending_collaboration_invite = update.next;
+    else delete state.pending_collaboration_invite;
+    await writeStateRaw(uid, cid, state, isCurrent);
+  });
+}
+
+/** Called after releasing the conversation index queue, or when admission
+ * rejects the exact pending selection. Never nest the state mutex and Run
+ * lock, or clear a newer invite in the new scope. */
+export async function discardStaleCollaborationInvite(
+  uid: string, cid: string, rejected?: PendingCollaborationInvite,
+): Promise<void> {
+  const retired = await _stateLock(uid, cid).runExclusive(async () => {
+    const state = await readStateRecord(uid, cid);
+    const invite = state.pending_collaboration_invite;
+    if (!invite || (rejected ? !isDeepStrictEqual(rejected, invite) : await inviteCurrent(uid, cid, invite))) return;
+    delete state.pending_collaboration_invite;
+    await writeStateRaw(uid, cid, state);
+    return invite;
+  });
+  if (retired) await (await import('./run_store')).settleCollaborationInvite(uid, cid, retired,
+    rejected ? 'invite_unavailable' : Date.parse(retired.expiresAt) <= Date.now() ? 'invite_expired' : 'invite_scope_changed');
+}
+
+/** Retire the pending one-off invitation owned by a Run that is being
+ * stopped. Stop is a first-class user decision, so the source Run is already
+ * terminal by the time this runs; only the invitation state needs clearing.
+ * Never clears a newer invite that belongs to another Run. */
+export async function clearPendingCollaborationInviteForRun(
+  uid: string, cid: string, sourceRunId: string,
+): Promise<PendingCollaborationInvite | undefined> {
+  if (!safeId(sourceRunId)) return;
+  return _stateLock(uid, cid).runExclusive(async () => {
+    const state = await readStateRecord(uid, cid);
+    const invite = state.pending_collaboration_invite;
+    if (!invite || invite.sourceRunId !== sourceRunId) return;
+    delete state.pending_collaboration_invite;
+    await writeStateRaw(uid, cid, state);
+    return invite;
   });
 }
 
@@ -1046,6 +1266,11 @@ export async function commitHandoffState(
     const state = await readState(userId, cid);
     if (_handoffGuardCancelled(state, input.guard)) {
       throw _handoffStateError('handoff state commit cancelled');
+    }
+    const intent = state.latest_user_recipient_intent;
+    if ((input.expectedUserMessageId && intent?.messageId !== input.expectedUserMessageId)
+      || (input.requireSelectedRecipient && (!input.expectedUserMessageId || intent?.targetId !== input.recipient_id))) {
+      return { state };
     }
     const snapshot: StateFile = {
       ...state,
@@ -1111,7 +1336,7 @@ export async function rollbackHandoffState(
   return _stateLock(userId, cid).runExclusive(async () => {
     const state = await readState(userId, cid);
     const currentFloor = _normalizeActiveRecipient(state.active_recipient || '');
-    const floorMatches = currentFloor === token.committed.active_recipient;
+    const floorMatches = !state.latest_user_recipient_intent && currentFloor === token.committed.active_recipient;
     const ledgerMatches = !!(
       token.committed.ledger_id &&
       state.orchestration_ledger?.id === token.committed.ledger_id
@@ -1184,6 +1409,8 @@ export async function resetConversationRoutingState(uid: string, cid: string): P
     s.status = 'idle';
     s.in_flight = [];
     delete s.active_recipient;
+    delete s.personal_responder;
+    delete s.pending_collaboration_invite;
     delete s.latest_user_recipient_intent;
     delete s.orchestration_ledger;
     s.last_active_at = nowIso();
@@ -1201,6 +1428,8 @@ export async function abortConversationRoutingState(uid: string, cid: string): P
     s.status = 'aborted';
     s.in_flight = [];
     delete s.active_recipient;
+    delete s.personal_responder;
+    delete s.pending_collaboration_invite;
     delete s.latest_user_recipient_intent;
     delete s.orchestration_ledger;
     s.last_active_at = nowIso();
@@ -1376,11 +1605,18 @@ export async function replaceWorkspaceDir(
  *  doesn't accidentally inherit a stale `true`. */
 export async function setCodingProjectDir(
   uid: string, cid: string, dir: string,
-  opts: { explicit: boolean; isCurrent?: () => boolean },
+  opts: { explicit: boolean; isCurrent?: () => boolean; replay?: boolean },
 ): Promise<StateFile> {
   return _stateLock(uid, cid).runExclusive(async () => {
     const s = await readState(uid, cid);
     const trimmed = String(dir || '').trim();
+    // Check inside the same lock as the write. A delayed form retry or
+    // automatic initialization cannot replace a newer manual selection.
+    if (s.coding_project_dir_explicit && (opts.replay || (!opts.explicit && trimmed))) {
+      if (opts.isCurrent && !opts.isCurrent()) throw new Error('workspace authority changed');
+      if (opts.replay && trimmed !== s.coding_project_dir) throw new Error('project_dir_changed');
+      return s;
+    }
     if (trimmed) {
       s.coding_project_dir = trimmed;
       if (opts.explicit) s.coding_project_dir_explicit = true;

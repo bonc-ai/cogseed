@@ -10,6 +10,8 @@ const spaceSchema = z.object({
   sustained_outcome: z.string().optional(),
   instructions: z.string().optional(),
   project_dir: z.string().optional(),
+  assistant_access: z.enum(['workspace', 'account']).optional(),
+  shared: z.boolean().optional(),
   primary_template_id: z.string().optional(),
   secondary_template_ids: z.array(z.string()).optional(),
   template_id: z.string().optional(),
@@ -20,6 +22,7 @@ const spaceSchema = z.object({
   usable_agents: z.array(z.string()).optional(),
   updated_at: z.string().optional(),
   created_at: z.string().optional(),
+  cover: z.string().optional(),
 }).passthrough();
 
 const spacesListContract = {
@@ -42,6 +45,8 @@ const spaceGetContract = {
 const conversationSchema = z.object({
   conversation_id: z.string(),
   title: z.string().optional(),
+  agent_id: z.string().optional(),
+  personal_bot_agent_id: z.string().optional(),
   updated_at: z.string().optional(),
   last_active_at: z.string().optional(),
   created_at: z.string().optional(),
@@ -78,7 +83,17 @@ export async function createWorkspace(input: WorkspaceCreation) {
   }, input)).space;
 }
 
-export async function updateWorkspace(spaceId: string, input: Omit<Partial<WorkspaceCreation>, 'projectDir'> & WorkspaceResourceUpdate) {
+export async function createSharedKnowledgeBase(input: { name: string; description?: string; cover?: string }) {
+  return (await invokeContract({
+    channel: 'spaces.create', result: z.object({ space: spaceSchema }),
+  }, { ...input, shared: true })).space;
+}
+
+export async function deleteSharedKnowledgeBase(spaceId: string) {
+  return invokeContract({ channel: 'spaces.delete', result: z.object({ ok: z.literal(true) }).passthrough() }, { spaceId });
+}
+
+export async function updateWorkspace(spaceId: string, input: Omit<Partial<WorkspaceCreation>, 'projectDir'> & WorkspaceResourceUpdate & { assistant_access?: 'workspace' | 'account' }) {
   return (await invokeContract({
     channel: 'spaces.update', result: z.object({ space: spaceSchema }),
   }, { spaceId, ...input })).space;

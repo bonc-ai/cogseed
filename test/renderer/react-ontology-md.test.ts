@@ -8,7 +8,7 @@ import { dirname, join, resolve } from 'node:path';
 const requireCjs = createRequire(import.meta.url);
 const rendererEntry = resolve(__dirname, '../../src/renderer-next/dist/index.html');
 
-function runWorkspace(mode: 'workspace' | 'peer' | 'scale') {
+function runWorkspace(mode: 'workspace' | 'peer' | 'scale' | 'empty') {
   expect(existsSync(rendererEntry), 'Build the production renderer before opening Electron').toBe(true);
   const env = { ...process.env };
   delete env.ELECTRON_RUN_AS_NODE;
@@ -47,3 +47,8 @@ desktop('searches 1000 stored Markdown documents and opens the final rule throug
   expect(metrics.searchRequests).toBeGreaterThan(0);
   expect(metrics.last.rendererWorkingSetMiB).toBeGreaterThan(0);
 }, 130_000);
+
+desktop('keeps the empty ontology state compact and centered', () => {
+  const { passes } = runWorkspace('empty');
+  expect(passes).toContain('empty ontology state keeps a compact vertical rhythm');
+}, 70_000);

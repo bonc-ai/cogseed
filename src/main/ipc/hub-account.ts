@@ -20,6 +20,7 @@
  * (e.g. `AUTH_REQUIRED`, `BINDING_ALREADY_EXISTS`); the IPC envelope
  * forwards `code` + message to the renderer.
  */
+import { createHash } from 'node:crypto';
 import * as hubAccount from '../features/hub_account';
 import { shell } from 'electron';
 import { HubApiError } from '../features/hub_account';
@@ -91,6 +92,12 @@ export const invokeHandlers = {
     broadcastHubStateChanged({ reason: 'signed_out' });
     return { signed_out: true };
   },
+
+  // Stable, irreversible local key for renderer-only preferences. Never return
+  // the opaque uid itself or embed it in user-visible/session identifiers.
+  'hub-account.preferenceKey': async (_payload: unknown, ctx: { userId: string }) => ({
+    key: createHash('sha256').update(`cogseed-account-preference:v1:${ctx.userId}`).digest('hex'),
+  }),
 
   'hub-account.me': async (_payload: unknown, ctx: { userId: string }) => {
     requireReleaseGate();

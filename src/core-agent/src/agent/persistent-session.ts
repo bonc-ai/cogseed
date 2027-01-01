@@ -106,6 +106,10 @@ export class PersistentSession extends Session {
   private readonly retainedToolResults?: readonly RetainedToolResult[];
   private reconciliationReceipt?: RetainedToolResultReconciliationReceipt;
   private boundContextNeedsRetirement = false;
+  /** healAndPersist() merged rows only in memory; disk still has the old row
+   * layout while the in-memory turn indices reference the merged layout. */
+  private pendingNormalizedDiskSync = false;
+  private syncingNormalizedDisk = false;
 
   constructor(opts: {
     /** Absolute path to the jsonl file that backs this session. */
@@ -389,7 +393,29 @@ export class PersistentSession extends Session {
     // than the window from the append-only log. The append log stays intact and
     // the constructor's load-time heal re-applies the same (idempotent) fix on the
     // next reload, where memory holds the full history so a flush is lossless.
-    return this.healOrphanToolUses();
+    const changed = this.healOrphanToolUses();
+    // A merge (e.g. parallel tool_results) changes in-memory row indices, so the
+    // turn-state sidecar rebuilt in memory no longer matches the unmerged rows on
+    // disk. Reconcile both before the next turn persists those indices.
+    if (changed && this.retainedToolResults === undefined) this.pendingNormalizedDiskSync = true;
+    return changed;
+  }
+
+  /** Rewrite the durable transcripts through a full-history heal without
+   * touching this live session (which may hold ephemeral foreground state).
+   * This keeps disk rows aligned with the merged in-memory turn indices. */
+  private syncNormalizedDiskIfNeeded(): void {
+    if (!this.pendingNormalizedDiskSync || this.syncingNormalizedDisk || this.retainedToolResults !== undefined) return;
+    this.pendingNormalizedDiskSync = false;
+    if (!fs.existsSync(this.sessionFile)) return;
+    this.syncingNormalizedDisk = true;
+    try {
+      new PersistentSession({ sessionFile: this.sessionFile });
+    } catch (err) {
+      log.warn("post-turn disk normalization failed", { sessionId: this.getSessionId(), error: (err as Error).message });
+    } finally {
+      this.syncingNormalizedDisk = false;
+    }
   }
 
   getLastToolProtocolRepairReport(): ToolProtocolRepairReport {
@@ -633,6 +659,7 @@ export class PersistentSession extends Session {
 
   /** Override: in-memory add + atomic append to disk. */
   override addMessage(role: Message["role"], content: MessageContent[], turnId?: number): Message {
+    this.syncNormalizedDiskIfNeeded();
     this.retireBoundContextBeforeMutation();
     const message = super.addMessage(role, content, turnId);
     this.appendToDisk(message);
@@ -642,6 +669,7 @@ export class PersistentSession extends Session {
 
   /** Override: start a tracked UI turn + atomic append to disk. */
   override beginUserTurn(content: MessageContent[]): number {
+    this.syncNormalizedDiskIfNeeded();
     this.retireBoundContextBeforeMutation();
     const id = super.beginUserTurn(content);
     this.appendToDisk({ role: "user", content, turnId: id });

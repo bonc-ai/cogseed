@@ -723,6 +723,7 @@ describe('contexts › listContextsTree', () => {
     const top = tree.map((n) => n.name).sort();
     expect(top).toEqual(['sub', 'a.md'].sort());
     const sub = tree.find((n) => n.name === 'sub')!;
+    expect(sub.mtime).toBe(fs.statSync(path.join(ctxRoot(), 'sub')).mtimeMs / 1000);
     expect((sub.children || []).map((n) => n.name)).toEqual(['b.pdf']);
   });
 

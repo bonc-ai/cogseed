@@ -5,7 +5,7 @@ import {
   resetCognitionChangeStateForTests,
   setCognitionChangeBroadcaster,
   type CognitionChangeNotice,
-} from '../../../../src/main/features/recall/store-events';
+} from '../../../../src/main/features/cognition/store-events';
 
 // 事件源核心不变量：generation 单调递增、同 (userId, collection) 50ms 合并窗口
 // 内只发最后一条、写失败路径不发（broadcaster 抛错不影响计数）、未注册

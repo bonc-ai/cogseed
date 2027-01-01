@@ -15,7 +15,6 @@ import type { NativeRuntimeTurnRecord } from '../../../../../src/main/features/c
 import type { RuntimeKernelRequest, RuntimeKernelEvent } from '../../../../../src/main/features/cogseed_runtime/kernel/types';
 import type { RuntimeResultStep } from '../../../../../src/main/features/cogseed_runtime/kernel/tools/runner';
 vi.mock('../../../../../src/main/features/cogseed_runtime/kernel/metrics-store', () => ({ appendRuntimeRoundMetric: async () => {}, appendRuntimeToolMetric: async () => {} }));
-vi.mock('../../../../../src/main/features/kstar/step-comparison', () => ({ appendStepComparison: async () => {} }));
 const request: RuntimeKernelRequest = { userId: 'fixture', requestId: 'req-lifecycle', runtimeSessionId: 'mruntime-lifecycle', task: 'read fixture', context: [], attachments: [], readOnlyRoots: [], writableRoots: [], toolPolicy: DEFAULT_RUNTIME_TOOL_POLICY, capabilities: [], executionKind: 'cogseed-native', allowedSkillIds: [], skillVersionPins: [] };
 let root: string;
 beforeEach(() => { root = fs.mkdtempSync(path.join(os.tmpdir(), 'a3-loop-')); vi.spyOn(paths, 'cogseedRuntimeRoot').mockReturnValue(root); vi.spyOn(paths, 'cogseedRuntimeSessionFile').mockReturnValue(path.join(root, 'session.jsonl')); });

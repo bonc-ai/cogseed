@@ -524,3 +524,70 @@ describe('plugin_ui › EduSeed model read flag', () => {
     }
   });
 });
+
+describe('plugin_ui › EduSeed legacy config retirement', () => {
+  const eduManifest = {
+    manifest_version: '1.0', name: { zh: 'EduSeed', en: 'EduSeed' }, version: '0.7.12',
+    audience_roles: ['student'], license: { spdx: 'UNLICENSED' }, skill_roots: ['skills'],
+    ui: { entry: 'ui/index.html', commands: ['health'] },
+  };
+
+  it('rejects manual writes and does not expose legacy key fields in get-info', async () => {
+    installPkg('eduseed-course-client', { skills: ['eduseed-student-submit'], manifest: eduManifest });
+    const secrets = path.join(pkgsDir(), '.secrets', 'eduseed-course-client.json');
+    fs.mkdirSync(path.dirname(secrets), { recursive: true });
+    fs.writeFileSync(secrets, JSON.stringify({
+      api_key: 'legacy-key', server_url: 'https://old.example.test/edu',
+      student_id: 'S-1', role: 'student',
+    }));
+    const { savePluginRuntimeConfig, pluginUiInfo } = await loadPluginUi();
+    await expect(savePluginRuntimeConfig(TEST_UID, 'eduseed-course-client', { api_key: 'new-key' }))
+      .resolves.toMatchObject({ ok: false });
+    const result = await pluginUiInfo(TEST_UID, 'eduseed-course-client');
+    expect(result.ok).toBe(true);
+    const info = result.info!;
+    expect(info.config.configured).toBe(false);
+    expect(info.config.has_manual_key).toBeUndefined();
+    expect(info.config.manual_key_ignored).toBeUndefined();
+    expect(info.config.key_format).toBeUndefined();
+    expect(info.config.server_url).toBeUndefined();
+    expect(info.auth.method).not.toBe('legacy');
+    expect(info.auth.state).toBe('A');
+  });
+
+  it('does not inject legacy server/identity overrides for the EduSeed runtime', async () => {
+    installPkg('eduseed-course-client', { skills: ['eduseed-student-submit'], manifest: eduManifest });
+    const secrets = path.join(pkgsDir(), '.secrets', 'eduseed-course-client.json');
+    fs.mkdirSync(path.dirname(secrets), { recursive: true });
+    fs.writeFileSync(secrets, JSON.stringify({
+      api_key: 'legacy-key', server_url: 'https://old.example.test/edu',
+      student_id: 'legacy-student', role: 'teacher', cohort: 'legacy-cohort', course_id: 'legacy-course',
+    }));
+    const oauth = await import('../../../src/main/features/plugin_oauth_flow');
+    const packages = await import('../../../src/main/features/packages');
+    const resolve = vi.spyOn(oauth, 'resolvePluginCredential').mockResolvedValue({
+      ok: true, apiKey: 'oauth-token', serverUrl: 'https://cogseed-open.bonc.com.cn/edu',
+      method: 'oauth', refreshed: false,
+    });
+    const run = vi.spyOn(packages, 'runPackageProcessForTest').mockResolvedValue({
+      code: 0, stdout: JSON.stringify({ ok: true, challenges: [] }), stderr: '',
+    });
+    try {
+      const { invokePluginRuntime } = await loadPluginUi();
+      const result = await invokePluginRuntime(TEST_UID, 'eduseed-course-client', 'runtime',
+        { skill: 'eduseed-student-submit', command: 'list-challenges', args: {} },
+        { allowUnlistedReadCommands: true, assertAuthority: () => {} });
+      expect(result.ok).toBe(true);
+      const env = run.mock.calls[0]?.[2]?.env as Record<string, string | undefined>;
+      expect(env.EDUSEED_SERVER_URL).toBe('https://cogseed-open.bonc.com.cn/edu');
+      expect(env.EDUSEED_API_KEY).toBe('oauth-token');
+      expect(env.EDUSEED_STUDENT_ID).toBeUndefined();
+      expect(env.EDUSEED_ROLE).toBeUndefined();
+      expect(env.EDUSEED_COHORT).toBeUndefined();
+      expect(env.EDUSEED_COURSE_ID).toBeUndefined();
+    } finally {
+      run.mockRestore();
+      resolve.mockRestore();
+    }
+  });
+});

@@ -739,4 +739,110 @@ describe('global recycle bin', () => {
       else await fsp.chmod(protectedFile, 0o600).catch(() => {});
     }
   });
+
+  it('archives and restores an empty knowledge-base directory', async () => {
+    const paths = await import('../../../src/main/paths');
+    const {
+      createAppRecycleBatchForCloudEntry,
+      restoreRecycleBatch,
+    } = await import('../../../src/main/features/recycle_bin');
+
+    const rel = 'cloud/contexts/empty-library';
+    await fsp.mkdir(path.join(paths.userCloudRoot(UID), 'contexts', 'empty-library'), { recursive: true });
+
+    const batch = await createAppRecycleBatchForCloudEntry(UID, rel, 'context', { targetPath: rel });
+    expect(batch?.display_title).toBe('知识库 · empty-library');
+    expect(batch?.display_summary).toContain('个人知识库');
+    expect(batch?.items).toEqual([{ path: rel, size: 0, type: 'directory' }]);
+    expect(batch?.display_items?.[0]).toEqual(expect.objectContaining({
+      category: 'context',
+      title: 'empty-library',
+      path: rel,
+    }));
+
+    await fsp.rm(path.join(paths.userCloudRoot(UID), 'contexts', 'empty-library'), { recursive: true });
+    const restored = await restoreRecycleBatch(UID, batch!.id);
+    expect(restored.failed_paths).toEqual([]);
+    expect(restored.restored_paths).toEqual([rel]);
+    expect(fs.statSync(path.join(paths.userCloudRoot(UID), 'contexts', 'empty-library')).isDirectory()).toBe(true);
+    expect(fs.existsSync(path.join(paths.userRecycleDir(UID), batch!.id))).toBe(false);
+  });
+
+  it('archives and restores a workspace knowledge base including its empty areas', async () => {
+    const paths = await import('../../../src/main/paths');
+    const {
+      createAppRecycleBatchForWorkspace,
+      restoreRecycleBatch,
+    } = await import('../../../src/main/features/recycle_bin');
+
+    const sid = 'sp_recycle1';
+    const metaRel = `cloud/spaces/${sid}.json`;
+    const contentDir = paths.spaceContentDir(UID, sid);
+    const docRel = path.join(contentDir, 'contexts', 'brief.md');
+    const emptyRel = path.join(contentDir, 'contexts', 'empty');
+    await fsp.mkdir(path.dirname(docRel), { recursive: true });
+    await fsp.mkdir(emptyRel, { recursive: true });
+    await fsp.writeFile(path.join(contentDir, paths.SPACE_DIR_MARKER), `${sid}\n`);
+    await fsp.writeFile(docRel, 'workspace brief');
+    await fsp.writeFile(paths.spaceMetaFile(UID, sid), JSON.stringify({
+      space_id: sid,
+      name: 'Recoverable Space',
+      secondary_template_ids: [],
+      extra_skills: [],
+      extra_agents: [],
+    }));
+
+    const batch = await createAppRecycleBatchForWorkspace(UID, sid, 'Recoverable Space');
+    expect(batch?.display_title).toBe('知识库 · Recoverable Space');
+    expect(batch?.display_summary).toContain('工作空间知识库');
+    expect(batch).toEqual(expect.objectContaining({ kind: 'workspace', label: 'Recoverable Space' }));
+    expect(batch?.items).toEqual(expect.arrayContaining([
+      expect.objectContaining({ path: metaRel, type: 'file' }),
+      expect.objectContaining({ path: `cloud/spaces/${sid}/.space-id`, type: 'file' }),
+      expect.objectContaining({ path: expect.stringContaining('contexts/brief.md'), type: 'file' }),
+      expect.objectContaining({ path: expect.stringContaining('contexts/empty'), type: 'directory' }),
+    ]));
+
+    await fsp.rm(paths.spaceMetaFile(UID, sid), { force: true });
+    await fsp.rm(contentDir, { recursive: true, force: true });
+    const restored = await restoreRecycleBatch(UID, batch!.id);
+    expect(restored.failed_paths).toEqual([]);
+    expect(JSON.parse(await fsp.readFile(paths.spaceMetaFile(UID, sid), 'utf-8')).name).toBe('Recoverable Space');
+    expect(fs.readFileSync(path.join(contentDir, paths.SPACE_DIR_MARKER), 'utf8')).toBe(`${sid}\n`);
+    expect(await fsp.readFile(path.join(contentDir, 'contexts', 'brief.md'), 'utf-8')).toBe('workspace brief');
+    expect(fs.statSync(path.join(contentDir, 'contexts', 'empty')).isDirectory()).toBe(true);
+    expect(fs.existsSync(path.join(paths.userRecycleDir(UID), batch!.id))).toBe(false);
+  });
+
+  it('labels deleted knowledge-base folders and files with their owning library', async () => {
+    const paths = await import('../../../src/main/paths');
+    const {
+      createAppRecycleBatch,
+      createAppRecycleBatchForWorkspace,
+    } = await import('../../../src/main/features/recycle_bin');
+
+    const personalRel = 'cloud/contexts/personal-library/notes/brief.md';
+    await fsp.mkdir(path.dirname(path.join(paths.userCloudRoot(UID), ...personalRel.slice('cloud/'.length).split('/'))), { recursive: true });
+    await fsp.writeFile(path.join(paths.userCloudRoot(UID), ...personalRel.slice('cloud/'.length).split('/')), 'personal brief');
+    const personalBatch = await createAppRecycleBatch(UID, [personalRel], {
+      kind: 'context', targetPath: personalRel,
+    });
+    expect(personalBatch?.display_title).toBe('文件 · personal-library/notes/brief.md');
+    expect(personalBatch?.display_summary).toContain('Markdown 文件');
+
+    const sid = 'sp_display1';
+    const contentDir = paths.spaceContentDir(UID, sid);
+    const sharedRel = `cloud/spaces/${path.basename(contentDir)}/contexts/notes/brief.md`;
+    await fsp.mkdir(path.dirname(path.join(paths.userCloudRoot(UID), ...sharedRel.slice('cloud/'.length).split('/'))), { recursive: true });
+    await fsp.writeFile(path.join(paths.userCloudRoot(UID), ...sharedRel.slice('cloud/'.length).split('/')), 'shared brief');
+    await fsp.writeFile(paths.spaceMetaFile(UID, sid), JSON.stringify({
+      space_id: sid, name: 'Shared Space', secondary_template_ids: [], extra_skills: [], extra_agents: [],
+    }));
+    const sharedBatch = await createAppRecycleBatch(UID, [sharedRel], {
+      kind: 'space_file', targetPath: sharedRel, targetSpaceId: sid, label: 'Shared Space',
+    });
+    expect(sharedBatch?.display_title).toBe('文件 · Shared Space / notes/brief.md');
+    expect(sharedBatch?.display_summary).toBe('工作空间知识库 · Markdown 文件 · 12 B');
+  });
+
 });

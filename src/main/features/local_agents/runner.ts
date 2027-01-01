@@ -852,6 +852,356 @@ export async function run(opts: RunCliAgentOpts): Promise<RunCliAgentResult> {
     ? () => opts.executionLifecycle!.started(lifecycleStart)
     : undefined);
 
+  const events = collectRunEvents(opts, handle, runDiagnostics, queueLifecycle);
+  const { onEvent } = events;
+
+  // Idle ticker — purely informational; never kills the process itself.
+  // Killing is the backend watchdog's job (idle-kill at `idleKillMs` +
+  // wall cap, see resolveIdleKillMs/resolveTimeoutMs above); this
+  // threshold sits far below the kill window so the user sees a steady
+  // drumbeat ("○ no output for 30s" repeated) well before any kill,
+  // rather than a single heartbeat that ages out.
+  const idleTickMs = resolveIdleTickMs(idleThresholdMs);
+  const idleTimer = setInterval(() => {
+    if (events.terminal) return;  // run already finished, don't keep pulsing
+    const stalledMs = Date.now() - events.lastEventAt;
+    if (stalledMs > idleThresholdMs) {
+      onEvent({ type: 'idle', stalledMs });
+    }
+  }, idleTickMs);
+  if (typeof idleTimer.unref === 'function') idleTimer.unref();
+
+  const bridge = await openAgentBridge(toolPolicy, opts, handle, runLogContext);
+
+  // Promotion state (B) lives outside the try so the finally can consult it: a
+  // promoted run must NOT get the bridge torn down under it.
+  let promoted: { kind: 'wall' | 'idle'; idleMs: number } | null = null;
+  let acceptDeadline: ((kind: 'wall' | 'idle', idleMs: number, child: ChildProcessWithoutNullStreams) => boolean) | undefined;
+  // A promoted run outlives this turn, so the only way to stop it later is the
+  // child the watchdog hands us at promotion time (see background_run_registry).
+  let promotedChild: ChildProcessWithoutNullStreams | null = null;
+  const promotionGate = new Promise<{ kind: 'wall' | 'idle'; idleMs: number }>((resolve) => {
+    acceptDeadline = (kind, idleMs, child) => { promotedChild = child; resolve({ kind, idleMs }); return true; };
+  });
+  const closeBridge = async (): Promise<void> => {
+    if (!bridge) return;
+    try { await bridge.close(); }
+    catch (err) { log.warn('bridge close failed', { ...runLogContext, error: logErrorRef(err) }); }
+  };
+
+  try {
+    const { backendRun } = await startAgentBackend({
+      opts, runLogContext, toolPolicy, signal, beforeDispatch, backend, entry, customArgs,
+      resumeSessionId, onEvent, timeoutMs, idleKillMs, bridge, acceptDeadline, events
+    });
+
+    // A deadline is a decision point: when the watchdog accepted it, hand the turn
+    // back now. The CLI keeps working, its own stream consumers keep draining into
+    // the persisted output, and the continuation below owns the run's ending.
+    const raced = await Promise.race([backendRun.then(() => null), promotionGate]);
+    if (raced) {
+      promoted = raced;
+      return promoteBackgroundRun({
+      raced, handle, opts, entry, promotedChild, startedAtMs, runLogContext, onEvent, backendRun,
+      closeBridge, idleTimer, timeoutMs, events
+    });
+    }
+    // Not promoted: the ordinary path, unchanged — including the bridge teardown
+    // in the finally below.
+    await backendRun;
+  } catch (err) {
+    const msg = (err as Error).message || String(err);
+    log.error('local agent backend threw', { ...runLogContext, error: logErrorSummary(err) });
+    if (!events.terminal) {
+      onEvent({ type: 'done', status: 'failed', error: msg });
+    }
+  } finally {
+    if (!promoted) await closeBridge();
+  }
+
+  return await finalizeAgentRun({
+    idleTimer, onEvent, handle, startedAtMs, runLogContext, runDiagnostics, queueLifecycle, opts,
+    flushLifecycle, events
+  });
+}
+
+async function finalizeAgentRun({
+  idleTimer, onEvent, handle, startedAtMs, runLogContext, runDiagnostics, queueLifecycle, opts,
+  flushLifecycle, events
+}: {
+  idleTimer: NodeJS.Timeout;
+  onEvent: (e: LocalEvent) => void;
+  handle: persist.RunHandle;
+  startedAtMs: number;
+  runLogContext: Record<string, unknown>;
+  runDiagnostics: LocalAgentRunLogDiagnostics;
+  queueLifecycle: (label: string, task: (() => Promise<unknown>) | undefined) => void;
+  opts: RunCliAgentOpts;
+  flushLifecycle: () => Promise<void>;
+  events: ReturnType<typeof collectRunEvents>;
+}): Promise<RunCliAgentResult> {
+  let { terminal, streamedOutput } = events;
+  clearInterval(idleTimer);
+
+  // Backends are required to emit a `done` — if missing, treat as
+  // failure so callers don't hang on an absent terminal event.
+  if (!terminal) {
+    onEvent({ type: 'done', status: 'failed', error: 'backend exited without terminal event' });
+    terminal = { status: 'failed', error: 'backend exited without terminal event' };
+  }
+
+  const finalOutput = terminal.output ?? streamedOutput;
+  const endedAtMs = Date.now();
+  await persist.finalize(handle, {
+    status: terminal.status,
+    output: finalOutput,
+    error: terminal.error,
+    sessionId: terminal.sessionId,
+    durationMs: endedAtMs - startedAtMs,
+  });
+  log.info('local agent run finish', {
+    ...runLogContext,
+    status: terminal.status,
+    output_chars: finalOutput?.length ?? 0,
+    has_error: !!terminal.error,
+    error: terminal.error ? logErrorRef(new Error(terminal.error)) : undefined,
+    duration_ms: endedAtMs - startedAtMs,
+    diagnostics: summarizeLocalAgentRunForLog(runDiagnostics, endedAtMs),
+  });
+  queueLifecycle('terminal', opts.executionLifecycle
+    ? () => opts.executionLifecycle!.terminal({
+      status: executionStatusForLocalStatus(terminal!.status),
+      ...(terminal!.sessionId ? { sessionId: terminal!.sessionId } : {}),
+      ...(finalOutput !== undefined ? { output: finalOutput } : {}),
+    })
+    : undefined);
+  await flushLifecycle();
+  return {
+    runId: handle.runId,
+    status: terminal.status,
+    output: finalOutput,
+    error: terminal.error,
+    ...(terminal.sessionId ? { sessionId: terminal.sessionId } : {}),
+  };
+}
+
+function promoteBackgroundRun({
+  raced, handle, opts, entry, promotedChild, startedAtMs, runLogContext, onEvent, backendRun,
+  closeBridge, idleTimer, timeoutMs, events
+}: {
+  raced: { kind: 'wall' | 'idle'; idleMs: number };
+  handle: persist.RunHandle;
+  opts: RunCliAgentOpts;
+  entry: import('./registry').LocalCliEntry;
+  promotedChild: ChildProcessWithoutNullStreams;
+  startedAtMs: number;
+  runLogContext: Record<string, unknown>;
+  onEvent: (e: LocalEvent) => void;
+  backendRun: Promise<void>;
+  closeBridge: () => Promise<void>;
+  idleTimer: NodeJS.Timeout;
+  timeoutMs: number;
+  events: ReturnType<typeof collectRunEvents>;
+}): RunCliAgentResult {
+  const promotedRecord: BackgroundRunRecord = {
+    runId: handle.runId,
+    kind: 'local-cli',
+    cli: opts.cli,
+    uid: opts.uid,
+    cwd: opts.cwd,
+    argv: [entry.path],
+    pid: promotedChild?.pid ?? null,
+    startedAt: new Date(startedAtMs).toISOString(),
+    promotedBy: raced.kind,
+    outputPath: handle.outputPath,
+    resultRef: `tool-result:${toolResultRefForPath(handle.outputPath)}`,
+    status: 'running',
+    updatedAt: new Date().toISOString(),
+  };
+  createBackgroundRun(promotedRecord);
+  if (promotedChild) {
+    const survivor = promotedChild;
+    registerPromotedRun({
+      runId: handle.runId,
+      uid: opts.uid,
+      cli: opts.cli,
+      pid: survivor.pid ?? null,
+      stop: () => {
+        try { killProcessTree(survivor, 'SIGKILL'); }
+        catch (err) { log.warn('promoted run stop failed', { ...runLogContext, error: logErrorRef(err) }); }
+      },
+    });
+  }
+  onEvent({
+    type: 'log',
+    level: 'warn',
+    message: `promoted to background (${raced.kind} deadline): run ${handle.runId}; output keeps filling ${handle.outputPath}`,
+  });
+  // Detached: nothing awaits this continuation. It settles the persisted run
+  // and the record once the CLI really exits, and owns the bridge teardown.
+  void backendRun.then(async () => {
+    try {
+      await closeBridge();
+      const { terminal, streamedOutput } = events;
+      const status = terminal?.status ?? 'timeout';
+      const output = terminal?.output ?? streamedOutput;
+      await persist.finalize(handle, {
+        status,
+        ...(output !== undefined ? { output } : {}),
+        ...(terminal?.error ? { error: terminal.error } : {}),
+        ...(terminal?.sessionId ? { sessionId: terminal.sessionId } : {}),
+        durationMs: Date.now() - startedAtMs,
+      });
+      updateBackgroundRun(opts.uid, handle.runId, {
+        status: backgroundStatusFor(status),
+        outputPath: handle.outputPath,
+        ...(terminal?.error ? { error: terminal.error } : {}),
+      });
+      settlePromotedRun(handle.runId);
+    } catch (err) {
+      log.warn('promoted run finalize failed', { ...runLogContext, error: logErrorRef(err) });
+      updateBackgroundRun(opts.uid, handle.runId, {
+        status: 'failed',
+        error: (err as Error).message || String(err),
+      });
+      settlePromotedRun(handle.runId);
+    }
+  });
+  clearInterval(idleTimer);
+  return {
+    runId: handle.runId,
+    status: 'background',
+    ...(events.streamedOutput ? { output: events.streamedOutput } : {}),
+    error: `moved to background after ${raced.kind === 'idle' ? `${raced.idleMs}ms without activity` : `the ${timeoutMs}ms wall-clock cap`}; the CLI keeps running and its output stays at ${handle.outputPath}`,
+    background: { runId: handle.runId, outputPath: handle.outputPath, promotedBy: raced.kind },
+  };
+}
+
+async function startAgentBackend({
+  opts, runLogContext, toolPolicy, signal, beforeDispatch, backend, entry, customArgs,
+  resumeSessionId, onEvent, timeoutMs, idleKillMs, bridge, acceptDeadline, events
+}: {
+  opts: RunCliAgentOpts;
+  runLogContext: Record<string, unknown>;
+  toolPolicy: "none" | "default";
+  signal: AbortSignal;
+  beforeDispatch: () => void;
+  backend: import('./backends/base').LocalBackend;
+  entry: import('./registry').LocalCliEntry;
+  customArgs: string[];
+  resumeSessionId: string;
+  onEvent: (e: LocalEvent) => void;
+  timeoutMs: number;
+  idleKillMs: number;
+  bridge: import('./bridge').BridgeHandle | null;
+  acceptDeadline: (kind: "wall" | "idle", idleMs: number, child: ChildProcessWithoutNullStreams) => boolean;
+  events: ReturnType<typeof collectRunEvents>;
+}) {
+  const providerEnv = resolveCliProviderEnv(opts.uid, opts.cli, opts.cliProviderId);
+  if (providerEnv) {
+    log.info('local agent provider env injected', {
+      ...runLogContext,
+      cli_provider: maskId(opts.cliProviderId || ''),
+      env_keys: Object.keys(providerEnv).join(','),
+    });
+  }
+  // This executor can run arbitrary nested CLI/Skill actions. Derive scope
+  // from the host conversation, never from CLI-produced labels or prompts.
+  const { getConversation } = await import('../chats');
+  const conversation = opts.cid ? await getConversation(opts.uid, opts.cid) : undefined;
+  if (toolPolicy === 'default' && isScopedPersonalConversation(conversation)) {
+    throw new Error(PERSONAL_WORKSPACE_UNSUPPORTED);
+  }
+  if (signal.aborted) throw new Error('local action cancelled');
+  // A `read-only` run (review / scan / import) must not let the child CLI
+  // change the workspace. Only codex (scoped `readOnly` sandbox) and claude
+  // (read-only tool surface + denied tool permissions) can be held to that;
+  // for every other CLI the only way to keep the flag would be to remove its
+  // bypass flags, which makes it block on an unanswerable permission prompt
+  // and hang the run. Refuse here — the single dispatch path — rather than
+  // silently granting write access in a read-only session.
+  const readOnlyRun = opts.preparedContext?.permissionMode === 'read-only';
+  if (readOnlyRun && !READ_ONLY_CAPABLE_CLIS.has(opts.cli)) {
+    throw new Error(
+      `E_LOCAL_AGENT_READ_ONLY_UNSUPPORTED: ${opts.cli} cannot be held to a read-only session yet `
+      + '(no sandbox or tool-surface scoping); run this task with a CLI that supports it or switch the session out of read-only',
+    );
+  }
+  beforeDispatch?.();
+  const backendRun = backend.run({
+    ...(beforeDispatch ? { beforeDispatch } : {}),
+    binPath: entry.path,
+    prompt: opts.prompt,
+    cwd: opts.cwd,
+    model: opts.model,
+    customArgs,
+    ...(opts.thinkingLevel ? { thinkingLevel: opts.thinkingLevel } : {}),
+    resumeSessionId,
+    signal,
+    toolPolicy,
+    onEvent,
+    timeoutMs,
+    idleKillMs,
+    ...(providerEnv ? { providerEnv } : {}),
+    ...(opts.preparedContext ? { executionContext: { sessionId: opts.preparedContext.sessionId, ...(opts.preparedContext.contextId ? { contextId: opts.preparedContext.contextId } : {}), readOnlyRoots: [...opts.preparedContext.readOnlyRoots], writableRoots: [...opts.preparedContext.writableRoots], permissionMode: opts.preparedContext.permissionMode, receiptId: opts.preparedContext.receiptId } } : {}),
+    // Activity clock for the backend's idle-kill watchdog. Reads the
+    // same `lastEventAt` the idle heartbeat uses (self-emitted idle
+    // pulses excluded), so heartbeat rows always precede a kill.
+    lastEventAt: () => events.lastEventAt,
+    idleMs: BACKEND_IDLE_MS[opts.cli],
+    ...(bridge ? {
+      bridge: {
+        mcpConfigPath: bridge.mcpConfigPath,
+        server: {
+          command: bridge.serverEnv.COGSEED_NODE || process.execPath,
+          args: [`${bridge.serverEnv.COGSEED_PC_DIR}/bin/cogseed-bridge.cjs`],
+          env: bridge.serverEnv,
+        },
+        appendSystemPrompt: BRIDGE_SYSTEM_PROMPT,
+      },
+    } : {}),
+    // Deadline promotion (B): reachable only when the caller opted in; with no
+    // callback the watchdog keeps killing exactly as before.
+    ...(opts.promoteOnDeadline && acceptDeadline ? { onDeadline: acceptDeadline } : {}),
+  });
+  return { backendRun };
+}
+
+async function openAgentBridge(toolPolicy: "none" | "default", opts: RunCliAgentOpts, handle: persist.RunHandle, runLogContext: Record<string, unknown>) {
+  // cogseed-bridge (plan §D): per-run host exposing the user's CogSeed
+  // skills / connectors / KB to the CLI agent over a local socket. Bridge
+  // failures never fail the dispatch — the CLI just runs without the
+  // `cogseed` MCP server, same as before the bridge existed.
+  let bridge: import('./bridge').BridgeHandle | null = null;
+  if (toolPolicy !== 'none' && _bridgeSupported(opts.cli) && process.env.COGSEED_BRIDGE_DISABLED !== '1') {
+    try {
+      const [{ startBridge }, { buildSkillSandboxEnv }] = await Promise.all([
+        import('./bridge.js'),
+        import('../../model/core-agent/client.js'),
+      ]);
+      bridge = await startBridge({
+        uid: opts.uid,
+        cid: opts.cid,
+        agentId: opts.agentId,
+        agentName: opts.agentName || opts.agentId,
+        ...(opts.projectId ? { projectId: opts.projectId } : {}),
+        runId: handle.runId,
+        configDir: handle.dir,
+        sandboxEnv: buildSkillSandboxEnv(opts.uid, opts.agentId),
+        ...(opts.bridgeOrchestration ? { orchestration: opts.bridgeOrchestration } : {}),
+      });
+      log.info('local agent bridge ready', runLogContext);
+    } catch (err) {
+      log.warn('bridge start failed — running without cogseed MCP server', {
+        ...runLogContext,
+        error: logErrorRef(err),
+      });
+    }
+  }
+  return bridge;
+}
+
+function collectRunEvents(opts: RunCliAgentOpts, handle: persist.RunHandle, runDiagnostics: LocalAgentRunLogDiagnostics, queueLifecycle: (label: string, task: (() => Promise<unknown>) | undefined) => void) {
   // Wrapper writes events to disk before forwarding upstream so that
   // a renderer crash mid-run still leaves a complete jsonl trail.
   let streamedOutput = '';
@@ -949,272 +1299,7 @@ export async function run(opts: RunCliAgentOpts): Promise<RunCliAgentResult> {
     }
     opts.onEvent(e);
   };
-
-  // Idle ticker — purely informational; never kills the process itself.
-  // Killing is the backend watchdog's job (idle-kill at `idleKillMs` +
-  // wall cap, see resolveIdleKillMs/resolveTimeoutMs above); this
-  // threshold sits far below the kill window so the user sees a steady
-  // drumbeat ("○ no output for 30s" repeated) well before any kill,
-  // rather than a single heartbeat that ages out.
-  const idleTickMs = resolveIdleTickMs(idleThresholdMs);
-  const idleTimer = setInterval(() => {
-    if (terminal) return;  // run already finished, don't keep pulsing
-    const stalledMs = Date.now() - lastEventAt;
-    if (stalledMs > idleThresholdMs) {
-      onEvent({ type: 'idle', stalledMs });
-    }
-  }, idleTickMs);
-  if (typeof idleTimer.unref === 'function') idleTimer.unref();
-
-  // cogseed-bridge (plan §D): per-run host exposing the user's CogSeed
-  // skills / connectors / KB to the CLI agent over a local socket. Bridge
-  // failures never fail the dispatch — the CLI just runs without the
-  // `cogseed` MCP server, same as before the bridge existed.
-  let bridge: import('./bridge').BridgeHandle | null = null;
-  if (toolPolicy !== 'none' && _bridgeSupported(opts.cli) && process.env.COGSEED_BRIDGE_DISABLED !== '1') {
-    try {
-      const [{ startBridge }, { buildSkillSandboxEnv }] = await Promise.all([
-        import('./bridge.js'),
-        import('../../model/core-agent/client.js'),
-      ]);
-      bridge = await startBridge({
-        uid: opts.uid,
-        cid: opts.cid,
-        agentId: opts.agentId,
-        agentName: opts.agentName || opts.agentId,
-        ...(opts.projectId ? { projectId: opts.projectId } : {}),
-        runId: handle.runId,
-        configDir: handle.dir,
-        sandboxEnv: buildSkillSandboxEnv(opts.uid, opts.agentId),
-        ...(opts.bridgeOrchestration ? { orchestration: opts.bridgeOrchestration } : {}),
-      });
-      log.info('local agent bridge ready', runLogContext);
-    } catch (err) {
-      log.warn('bridge start failed — running without cogseed MCP server', {
-        ...runLogContext,
-        error: logErrorRef(err),
-      });
-    }
-  }
-
-  // Promotion state (B) lives outside the try so the finally can consult it: a
-  // promoted run must NOT get the bridge torn down under it.
-  let promoted: { kind: 'wall' | 'idle'; idleMs: number } | null = null;
-  let acceptDeadline: ((kind: 'wall' | 'idle', idleMs: number, child: ChildProcessWithoutNullStreams) => boolean) | undefined;
-  // A promoted run outlives this turn, so the only way to stop it later is the
-  // child the watchdog hands us at promotion time (see background_run_registry).
-  let promotedChild: ChildProcessWithoutNullStreams | null = null;
-  const promotionGate = new Promise<{ kind: 'wall' | 'idle'; idleMs: number }>((resolve) => {
-    acceptDeadline = (kind, idleMs, child) => { promotedChild = child; resolve({ kind, idleMs }); return true; };
-  });
-  const closeBridge = async (): Promise<void> => {
-    if (!bridge) return;
-    try { await bridge.close(); }
-    catch (err) { log.warn('bridge close failed', { ...runLogContext, error: logErrorRef(err) }); }
-  };
-
-  try {
-    const providerEnv = resolveCliProviderEnv(opts.uid, opts.cli, opts.cliProviderId);
-    if (providerEnv) {
-      log.info('local agent provider env injected', {
-        ...runLogContext,
-        cli_provider: maskId(opts.cliProviderId || ''),
-        env_keys: Object.keys(providerEnv).join(','),
-      });
-    }
-    // This executor can run arbitrary nested CLI/Skill actions. Derive scope
-    // from the host conversation, never from CLI-produced labels or prompts.
-    const { getConversation } = await import('../chats');
-    const conversation = opts.cid ? await getConversation(opts.uid, opts.cid) : undefined;
-    if (toolPolicy === 'default' && isScopedPersonalConversation(conversation)) {
-      throw new Error(PERSONAL_WORKSPACE_UNSUPPORTED);
-    }
-    if (signal.aborted) throw new Error('local action cancelled');
-    // A `read-only` run (review / scan / import) must not let the child CLI
-    // change the workspace. Only codex (scoped `readOnly` sandbox) and claude
-    // (read-only tool surface + denied tool permissions) can be held to that;
-    // for every other CLI the only way to keep the flag would be to remove its
-    // bypass flags, which makes it block on an unanswerable permission prompt
-    // and hang the run. Refuse here — the single dispatch path — rather than
-    // silently granting write access in a read-only session.
-    const readOnlyRun = opts.preparedContext?.permissionMode === 'read-only';
-    if (readOnlyRun && !READ_ONLY_CAPABLE_CLIS.has(opts.cli)) {
-      throw new Error(
-        `E_LOCAL_AGENT_READ_ONLY_UNSUPPORTED: ${opts.cli} cannot be held to a read-only session yet `
-        + '(no sandbox or tool-surface scoping); run this task with a CLI that supports it or switch the session out of read-only',
-      );
-    }
-    beforeDispatch?.();
-    const backendRun = backend.run({
-      ...(beforeDispatch ? { beforeDispatch } : {}),
-      binPath: entry.path,
-      prompt: opts.prompt,
-      cwd: opts.cwd,
-      model: opts.model,
-      customArgs,
-      ...(opts.thinkingLevel ? { thinkingLevel: opts.thinkingLevel } : {}),
-      resumeSessionId,
-      signal,
-      toolPolicy,
-      onEvent,
-      timeoutMs,
-      idleKillMs,
-      ...(providerEnv ? { providerEnv } : {}),
-      ...(opts.preparedContext ? { executionContext: { sessionId: opts.preparedContext.sessionId, ...(opts.preparedContext.contextId ? { contextId: opts.preparedContext.contextId } : {}), readOnlyRoots: [...opts.preparedContext.readOnlyRoots], writableRoots: [...opts.preparedContext.writableRoots], permissionMode: opts.preparedContext.permissionMode, receiptId: opts.preparedContext.receiptId } } : {}),
-      // Activity clock for the backend's idle-kill watchdog. Reads the
-      // same `lastEventAt` the idle heartbeat uses (self-emitted idle
-      // pulses excluded), so heartbeat rows always precede a kill.
-      lastEventAt: () => lastEventAt,
-      idleMs: BACKEND_IDLE_MS[opts.cli],
-      ...(bridge ? {
-        bridge: {
-          mcpConfigPath: bridge.mcpConfigPath,
-          server: {
-            command: bridge.serverEnv.COGSEED_NODE || process.execPath,
-            args: [`${bridge.serverEnv.COGSEED_PC_DIR}/bin/cogseed-bridge.cjs`],
-            env: bridge.serverEnv,
-          },
-          appendSystemPrompt: BRIDGE_SYSTEM_PROMPT,
-        },
-      } : {}),
-      // Deadline promotion (B): reachable only when the caller opted in; with no
-      // callback the watchdog keeps killing exactly as before.
-      ...(opts.promoteOnDeadline && acceptDeadline ? { onDeadline: acceptDeadline } : {}),
-    });
-
-    // A deadline is a decision point: when the watchdog accepted it, hand the turn
-    // back now. The CLI keeps working, its own stream consumers keep draining into
-    // the persisted output, and the continuation below owns the run's ending.
-    const raced = await Promise.race([backendRun.then(() => null), promotionGate]);
-    if (raced) {
-      promoted = raced;
-      const promotedRecord: BackgroundRunRecord = {
-        runId: handle.runId,
-        kind: 'local-cli',
-        cli: opts.cli,
-        uid: opts.uid,
-        cwd: opts.cwd,
-        argv: [entry.path],
-        pid: promotedChild?.pid ?? null,
-        startedAt: new Date(startedAtMs).toISOString(),
-        promotedBy: raced.kind,
-        outputPath: handle.outputPath,
-        resultRef: `tool-result:${toolResultRefForPath(handle.outputPath)}`,
-        status: 'running',
-        updatedAt: new Date().toISOString(),
-      };
-      createBackgroundRun(promotedRecord);
-      if (promotedChild) {
-        const survivor = promotedChild;
-        registerPromotedRun({
-          runId: handle.runId,
-          uid: opts.uid,
-          cli: opts.cli,
-          pid: survivor.pid ?? null,
-          stop: () => {
-            try { killProcessTree(survivor, 'SIGKILL'); }
-            catch (err) { log.warn('promoted run stop failed', { ...runLogContext, error: logErrorRef(err) }); }
-          },
-        });
-      }
-      onEvent({
-        type: 'log',
-        level: 'warn',
-        message: `promoted to background (${raced.kind} deadline): run ${handle.runId}; output keeps filling ${handle.outputPath}`,
-      });
-      // Detached: nothing awaits this continuation. It settles the persisted run
-      // and the record once the CLI really exits, and owns the bridge teardown.
-      void backendRun.then(async () => {
-        try {
-          await closeBridge();
-          const status = terminal?.status ?? 'timeout';
-          const output = terminal?.output ?? streamedOutput;
-          await persist.finalize(handle, {
-            status,
-            ...(output !== undefined ? { output } : {}),
-            ...(terminal?.error ? { error: terminal.error } : {}),
-            ...(terminal?.sessionId ? { sessionId: terminal.sessionId } : {}),
-            durationMs: Date.now() - startedAtMs,
-          });
-          updateBackgroundRun(opts.uid, handle.runId, {
-            status: backgroundStatusFor(status),
-            outputPath: handle.outputPath,
-            ...(terminal?.error ? { error: terminal.error } : {}),
-          });
-          settlePromotedRun(handle.runId);
-        } catch (err) {
-          log.warn('promoted run finalize failed', { ...runLogContext, error: logErrorRef(err) });
-          updateBackgroundRun(opts.uid, handle.runId, {
-            status: 'failed',
-            error: (err as Error).message || String(err),
-          });
-          settlePromotedRun(handle.runId);
-        }
-      });
-      clearInterval(idleTimer);
-      return {
-        runId: handle.runId,
-        status: 'background',
-        ...(streamedOutput ? { output: streamedOutput } : {}),
-        error: `moved to background after ${raced.kind === 'idle' ? `${raced.idleMs}ms without activity` : `the ${timeoutMs}ms wall-clock cap`}; the CLI keeps running and its output stays at ${handle.outputPath}`,
-        background: { runId: handle.runId, outputPath: handle.outputPath, promotedBy: raced.kind },
-      };
-    }
-    // Not promoted: the ordinary path, unchanged — including the bridge teardown
-    // in the finally below.
-    await backendRun;
-  } catch (err) {
-    const msg = (err as Error).message || String(err);
-    log.error('local agent backend threw', { ...runLogContext, error: logErrorSummary(err) });
-    if (!terminal) {
-      onEvent({ type: 'done', status: 'failed', error: msg });
-    }
-  } finally {
-    if (!promoted) await closeBridge();
-  }
-
-  clearInterval(idleTimer);
-
-  // Backends are required to emit a `done` — if missing, treat as
-  // failure so callers don't hang on an absent terminal event.
-  if (!terminal) {
-    onEvent({ type: 'done', status: 'failed', error: 'backend exited without terminal event' });
-    terminal = { status: 'failed', error: 'backend exited without terminal event' };
-  }
-
-  const finalOutput = terminal.output ?? streamedOutput;
-  const endedAtMs = Date.now();
-  await persist.finalize(handle, {
-    status: terminal.status,
-    output: finalOutput,
-    error: terminal.error,
-    sessionId: terminal.sessionId,
-    durationMs: endedAtMs - startedAtMs,
-  });
-  log.info('local agent run finish', {
-    ...runLogContext,
-    status: terminal.status,
-    output_chars: finalOutput?.length ?? 0,
-    has_error: !!terminal.error,
-    error: terminal.error ? logErrorRef(new Error(terminal.error)) : undefined,
-    duration_ms: endedAtMs - startedAtMs,
-    diagnostics: summarizeLocalAgentRunForLog(runDiagnostics, endedAtMs),
-  });
-  queueLifecycle('terminal', opts.executionLifecycle
-    ? () => opts.executionLifecycle!.terminal({
-      status: executionStatusForLocalStatus(terminal!.status),
-      ...(terminal!.sessionId ? { sessionId: terminal!.sessionId } : {}),
-      ...(finalOutput !== undefined ? { output: finalOutput } : {}),
-    })
-    : undefined);
-  await flushLifecycle();
-  return {
-    runId: handle.runId,
-    status: terminal.status,
-    output: finalOutput,
-    error: terminal.error,
-    ...(terminal.sessionId ? { sessionId: terminal.sessionId } : {}),
-  };
+  return { onEvent, get terminal() { return terminal; }, get lastEventAt() { return lastEventAt; }, get streamedOutput() { return streamedOutput; } };
 }
 
 async function _missing(opts: RunCliAgentOpts, entry: LocalCliEntry): Promise<RunCliAgentResult> {

@@ -30,7 +30,7 @@ import { agentDir, userAgentsDir } from '../paths';
 import { safeId, writeJson } from '../storage';
 import { fileEditLock } from '../util/locks';
 import type { CapabilityPackAssetRef } from './p3394/capability-pack';
-import type { RecallAbilityAssetRecord } from './recall/candidate-service';
+import type { RecallAbilityAssetRecord } from './cognition/asset-types';
 
 const MAX_ROLE_PROMPT_LENGTH = 8_000;
 const MAX_GLOSSARY_ENTRIES = 200;

@@ -4,6 +4,16 @@ declare global {
   interface Window {
     cogseed?: {
       env?: () => Promise<unknown>;
+      importDroppedAttachments?: (
+        cid: string,
+        files: FileList | readonly File[],
+        binding?: { draftCid: string; bindingToken: string; assistantId: string; spaceId: string | null },
+      ) => Promise<unknown>;
+      importLocalFiles?: (
+        scope: 'contexts' | 'space' | 'project',
+        files: FileList | readonly File[],
+        opts?: { targetDir?: string; spaceId?: string; projectId?: string },
+      ) => Promise<unknown>;
       invoke<T = unknown>(channel: string, payload?: unknown): Promise<T>;
       onPushEvent?: (channel: string, onEvent: (event: Record<string, unknown>) => void) => () => void;
       stream?<T = unknown>(channel: string, payload: unknown, onEvent: (event: T) => void): { promise: Promise<void>; cancel(): void };

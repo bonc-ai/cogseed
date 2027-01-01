@@ -1,9 +1,15 @@
 import { useMemo, useState, type ReactNode } from 'react';
 import { downloadKbFile, openKbExternal, type KbOpenResult } from '../api/kb';
+import { makeKbLibraryScope, type KbLibraryScope } from '../api/kbCommon';
 import type { useI18n } from '../i18n';
 import { noteMarkup } from './knowledgeDocumentMarkup';
 import { SharedButton } from './SharedFormControls';
 import { Icon } from './Icon';
+import { KnowledgeViewerOverlay } from './KnowledgeViewerOverlay';
+import { isKnowledgeSourcePath, KnowledgeSourceViewer } from './KnowledgeSourceViewer';
+import { KnowledgeGlossaryManager } from './KnowledgeGlossaryManager';
+import { KnowledgeMeetingRefs } from './KnowledgeMeetingRefs';
+import { KnowledgeTranscriptCorrection } from './KnowledgeTranscriptCorrection';
 
 export type KnowledgeViewer = { path: string; result: KbOpenResult; state: 'loading' | 'ready' | 'error'; error?: string; snippet?: string };
 type T = ReturnType<typeof useI18n>['t'];
@@ -42,14 +48,19 @@ function Preview({ result, path, source, snippet, t }: {
   return <p data-kb-viewer-status="unsupported">{t('rendererNext.kb.unsupportedPreview', '暂不支持此文件的预览。')}</p>;
 }
 
-export function KnowledgeFileViewer({ t, viewer, spaceId, assistantAction, onClose, onRetry }: {
-  t: T; viewer: KnowledgeViewer; spaceId?: string; assistantAction?: ReactNode; onClose: () => void; onRetry: () => void;
+export function KnowledgeFileViewer({ t, viewer, spaceId, assistantAction, onClose, onRetry, onSaved }: {
+  t: T; viewer: KnowledgeViewer; spaceId?: string; assistantAction?: ReactNode; onClose: () => void; onRetry: () => void; onSaved?: () => void;
 }) {
   const { result, path, state } = viewer;
   const [source, setSource] = useState(!!viewer.snippet && result.ok && result.content !== undefined);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
+  const [glossaryOpen, setGlossaryOpen] = useState(false);
   const name = result.ok ? result.name : path.split('/').pop();
+  const isSourceViewer = isKnowledgeSourcePath(path);
+  const isExternal = !spaceId && (path === 'external' || path.startsWith('external/'));
+  const scope: KbLibraryScope = makeKbLibraryScope({ spaceId, dir: path, isExternal });
+  const isTranscript = !isExternal && /\.(md|markdown|txt)$/i.test(path);
   // Some supported text files are executable in their system association.
   const canOpenExternally = /\.(?:md|markdown|txt|csv|tsv|json|pdf|docx?|xlsx?|pptx?|png|jpe?g|gif|webp|bmp|avif|mp3|m4a|wav|aac|ogg|flac|mp4|mov|webm|mkv|avi)$/i.test(path);
   const run = async (download: boolean) => {
@@ -65,22 +76,34 @@ export function KnowledgeFileViewer({ t, viewer, spaceId, assistantAction, onClo
       setMessage(cause instanceof Error ? cause.message : String(cause));
     } finally { setBusy(false); }
   };
-  return <section className="kb-viewer" data-kb-viewer data-kb-viewer-path={path} aria-label={name}>
-    <div className="kb-viewer-head">
-      <h3 title={path}>{name}</h3>
-      {assistantAction}
-      {result.ok && result.content !== undefined && /\.(md|markdown|html?)$/i.test(path) &&
-        <SharedButton role="ghost" attrs={{ 'data-kb-viewer-toggle': true }}
-          label={source ? t('rendererNext.kb.viewPreview', '查看预览') : t('rendererNext.kb.viewSource', '查看源码')}
-          onClick={() => setSource(value => !value)} />}
-      <SharedButton iconOnly icon="download" disabled={busy} attrs={{ 'data-kb-download': true }}
-        label={t('kb.workbench.viewer_download', '下载')} onClick={() => void run(true)} />
-      {canOpenExternally && <SharedButton iconOnly icon="external" disabled={busy} attrs={{ 'data-kb-open-external': true }}
-        label={t('kb.workbench.viewer_external_tip', '用本机默认应用打开')} onClick={() => void run(false)} />}
-      <SharedButton iconOnly icon="x" label={t('common.close', '关闭')} attrs={{ 'data-kb-viewer-close': true }} onClick={onClose} />
-    </div>
+  const sourceToggle = result.ok && result.content !== undefined && /\.(md|markdown|html?)$/i.test(path) &&
+    <SharedButton role="ghost" attrs={{ 'data-kb-viewer-toggle': true }}
+      label={source ? t('rendererNext.kb.viewPreview', '查看预览') : t('rendererNext.kb.viewSource', '查看源码')}
+      onClick={() => setSource(value => !value)} />;
+  const actions = <>
+    {assistantAction}
+    {!isSourceViewer && sourceToggle}
+    <SharedButton iconOnly icon="download" disabled={busy} attrs={{ 'data-kb-download': true }}
+      label={t('kb.workbench.viewer_download', '下载')} onClick={() => void run(true)} />
+    {canOpenExternally && <SharedButton iconOnly icon="external" disabled={busy} attrs={{ 'data-kb-open-external': true }}
+      label={t('kb.workbench.viewer_external_tip', '用本机默认应用打开')} onClick={() => void run(false)} />}
+  </>;
+  const companionSide = isTranscript && state === 'ready' && result.ok && result.content !== undefined && <>
+    <KnowledgeTranscriptCorrection t={t} scope={scope} docId={path} displayPath={path} text={result.content}
+      onSaved={() => onSaved?.()} onManageGlossary={() => setGlossaryOpen(true)} />
+    <KnowledgeMeetingRefs t={t} docId={path} title={name || path} />
+  </>;
+  const glossaryManager = !isExternal && <KnowledgeGlossaryManager t={t} scope={scope} open={glossaryOpen}
+    onClose={() => setGlossaryOpen(false)} onChanged={() => onSaved?.()} />;
+
+  if (isSourceViewer) {
+    return <KnowledgeSourceViewer t={t} path={path} result={result} state={state} error={viewer.error}
+      canOpenExternally={canOpenExternally} actions={actions} side={companionSide} overlays={glossaryManager}
+      snippet={viewer.snippet} notice={message} onClose={onClose} onRetry={onRetry} />;
+  }
+  return <KnowledgeViewerOverlay t={t} path={path} title={name || ''} actions={actions} onClose={onClose}>
     {message && <p role="status">{message}</p>}
-    <div className="kb-viewer-content" aria-live="polite">
+    <div className="kb-viewer-body">
       {state === 'loading' && <div className="state-row" role="status"><Icon name="loader" />{t('rendererNext.kb.opening', '正在读取原文…')}</div>}
       {state === 'error' && <div role="alert" data-kb-viewer-status="error">
         {viewer.error !== 'too_large' ? viewer.error : canOpenExternally
@@ -90,5 +113,5 @@ export function KnowledgeFileViewer({ t, viewer, spaceId, assistantAction, onClo
       </div>}
       {state === 'ready' && result.ok && <Preview t={t} result={result} path={path} source={source} snippet={viewer.snippet} />}
     </div>
-  </section>;
+  </KnowledgeViewerOverlay>;
 }

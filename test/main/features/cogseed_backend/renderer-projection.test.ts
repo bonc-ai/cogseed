@@ -20,7 +20,7 @@ const parentTask = {
   requestId: 'req-root',
   ownerId: 'renderer-user',
   status: 'recoverable' as const,
-  task: 'Coordinate the release plan.',
+  task: '\n  ## Release   planning\nCoordinate the release plan.',
   coordinationId: 'cogseed-coord-root',
   createdAt: '2026-08-05T00:00:00.000Z',
   updatedAt: '2026-08-05T00:01:00.000Z',
@@ -72,6 +72,168 @@ const events = [
 ];
 
 describe('CogSeed renderer-safe projections', () => {
+  it('projects first-line titles, elapsed time and root-only group sizes', async () => {
+    const service = createCogSeedIpcService({
+      listSessions: async () => [],
+      listTasks: async () => [
+        { ...parentTask, executionStartedAt: childTask.createdAt, terminalAt: parentTask.updatedAt },
+        { ...childTask, terminalAt: childTask.updatedAt },
+        { ...parentTask, taskId: 'cogseed-task-turn', groupChatTurnId: 'turn-1', task: '> ** - ', terminalAt: 'invalid' },
+        { ...parentTask, taskId: 'cogseed-task-solo', coordinationId: undefined, task: 'a'.repeat(81),
+          executionStartedAt: parentTask.updatedAt, terminalAt: parentTask.createdAt },
+      ],
+    });
+    const { tasks: [root, child, turn, solo] } = await service.board(session.ownerId);
+    expect(root).toMatchObject({ title: 'CogSeed task', titleKey: 'run_center.task_kind_cogseed',
+      displayTitle: 'Release planning', durationMs: 50_000, childCount: 2 });
+    expect(root).not.toHaveProperty('isSubTurn');
+    expect(child).toMatchObject({ isSubTurn: true, durationMs: 40_000, displayTitle: expect.stringContaining('[redacted]') });
+    expect(child.displayTitle).not.toMatch(/Users|secret|do-not-leak/);
+    expect(turn.isSubTurn).toBe(true);
+    expect(turn).not.toHaveProperty('displayTitle');
+    expect(solo.displayTitle).toBe('a'.repeat(79) + '…');
+    for (const row of [child, turn, solo]) expect(row).not.toHaveProperty('childCount');
+    for (const row of [turn, solo]) expect(row).not.toHaveProperty('durationMs');
+  });
+
+  it('redacts credentials before truncating display titles', async () => {
+    const secrets = ['token=value', 'secret=value', 'password="two words"', 'api_key=value', 'Bearer abc.def',
+      'secret-token', 'secret_a1-b_c', 'sk-abc', 'ghp_abc', 'rT_abc'];
+    const service = createCogSeedIpcService({
+      listSessions: async () => [],
+      listTasks: async () => secrets.map((secret, i) => ({
+        ...parentTask, taskId: 'cogseed-task-secret-' + i, task: '> Check ' + secret + ' now',
+      })),
+    });
+    const { tasks } = await service.board(session.ownerId);
+    expect(tasks.map(task => task.displayTitle)).toEqual(secrets.map(() => 'Check [redacted] now'));
+  });
+
+  it('suppresses generic Conversation task placeholders when no concrete prompt exists', async () => {
+    const service = createCogSeedIpcService({
+      listSessions: async () => [],
+      listTasks: async () => [
+        { ...parentTask, taskId: 'generic-conv', executionKind: 'group-chat', task: 'Conversation task' },
+        { ...parentTask, taskId: 'concrete-conv', executionKind: 'group-chat', task: 'Conversation task review' },
+      ],
+    });
+    const { tasks } = await service.board(session.ownerId);
+    expect(tasks.find(t => t.taskId === 'generic-conv')).not.toHaveProperty('displayTitle');
+    expect(tasks.find(t => t.taskId === 'concrete-conv')?.displayTitle).toBe('Conversation task review');
+  });
+
+  it('projects execution start time only when present', async () => {
+    const service = createCogSeedIpcService({
+      listSessions: async () => [],
+      listTasks: async () => [
+        { ...parentTask, taskId: 'started', executionStartedAt: '2026-08-05T00:00:20.000Z' },
+        { ...parentTask, taskId: 'not-started' },
+      ],
+    });
+    const { tasks } = await service.board(session.ownerId);
+    expect(tasks[0]).toHaveProperty('executionStartedAt', '2026-08-05T00:00:20.000Z');
+    expect(tasks[1]).not.toHaveProperty('executionStartedAt');
+  });
+
+  it('projects safe progress for the 12 newest active tasks and skips inactive reads', async () => {
+    const activeStatuses = ['running', 'queued', 'background', 'waiting_user'] as const;
+    const active = Array.from({ length: 13 }, (_, index) => ({
+      ...parentTask, taskId: `active-${index}`, status: activeStatuses[index % activeStatuses.length],
+      updatedAt: `2026-08-05T00:${String(index).padStart(2, '0')}:00.000Z`,
+    }));
+    const terminal = { ...parentTask, taskId: 'terminal', status: 'completed' as const };
+    const archived = { ...parentTask, taskId: 'archived-active', status: 'running' as const, archivedAt: parentTask.updatedAt };
+    const readEvents = vi.fn(async (_user: string, taskId: string) => [{
+      ...events[0], taskId, type: 'tool.started' as const,
+      payload: { toolName: 'terminal', secret: 'token=do-not-leak', error: 'private /Users/name/file' },
+    }]);
+    const service = createCogSeedIpcService({
+      listSessions: async () => [],
+      listTasks: async () => [...active, terminal, archived],
+      readEvents,
+    });
+    const { tasks } = await service.board(session.ownerId);
+    expect(readEvents).toHaveBeenCalledTimes(12);
+    const expectedOrder = active
+      .slice()
+      .sort((a, b) => Number(a.status === 'waiting_user') - Number(b.status === 'waiting_user') || b.updatedAt.localeCompare(a.updatedAt))
+      .slice(0, 12)
+      .map(task => task.taskId);
+    expect(readEvents.mock.calls.map(call => call[1])).toEqual(expectedOrder);
+    expect(tasks.find(task => task.taskId === 'active-12')?.lastProgress).toEqual({
+      eventId: events[0].eventId, taskId: 'active-12', createdAt: events[0].createdAt,
+      labelKey: 'run_center.progress_tool_started', toolName: 'terminal',
+    });
+    expect(JSON.stringify(tasks)).not.toMatch(/do-not-leak|\/Users\/name/);
+    expect(tasks.find(task => task.taskId === terminal.taskId)).not.toHaveProperty('lastProgress');
+    expect(tasks.find(task => task.taskId === archived.taskId)).not.toHaveProperty('lastProgress');
+
+    const failingService = createCogSeedIpcService({
+      listSessions: async () => [], listTasks: async () => [active[0]],
+      readEvents: async () => { throw new Error('read failed'); },
+    });
+    await expect(failingService.board(session.ownerId)).resolves.toMatchObject({ tasks: [
+      { taskId: active[0].taskId },
+    ] });
+    expect((await failingService.board(session.ownerId)).tasks[0]).not.toHaveProperty('lastProgress');
+
+    const noActiveReads = vi.fn();
+    const inactiveService = createCogSeedIpcService({
+      listSessions: async () => [], listTasks: async () => [terminal, archived], readEvents: noActiveReads,
+    });
+    await inactiveService.board(session.ownerId);
+    expect(noActiveReads).not.toHaveBeenCalled();
+  });
+
+  it('keeps the newest 500 events across batches without reading other owners or conversations', async () => {
+    const root = { ...parentTask, coordinationId: undefined, conversationId: 'scope-a' };
+    const children = Array.from({ length: 520 }, (_, i) => ({
+      ...childTask, coordinationId: undefined, conversationId: root.conversationId,
+      taskId: 'cogseed-task-part-' + i,
+    }));
+    const rows = [root, ...children,
+      { ...children[0], taskId: 'other-owner', ownerId: 'other-user' },
+      { ...children[0], taskId: 'other-space', conversationId: 'scope-b' },
+      { ...children[0], taskId: 'archived', archivedAt: root.updatedAt },
+    ];
+    let active = 0, peak = 0;
+    const seen: string[] = [];
+    const service = createCogSeedIpcService({
+      listTasks: async () => rows,
+      readSession: async () => session,
+      listSessions: async () => [session],
+      countConversationAgents: async () => 1,
+      readEvents: async (_user, taskId) => {
+        seen.push(taskId);
+        peak = Math.max(peak, ++active);
+        await Promise.resolve();
+        active--;
+        // Equal timestamp and sequence must keep traversal order. The root
+        // is newer than every child despite being in the very first batch.
+        return [{ ...events[0], type: 'task.started' as const, eventId: 'event-' + taskId,
+          taskId, sequence: 1, createdAt: taskId === root.taskId ? root.updatedAt : root.createdAt }];
+      },
+    });
+    const result = await service.collaborationSnapshot('renderer-user', { taskId: root.taskId });
+    expect(seen).toEqual([root.taskId, ...children.map(child => child.taskId)]);
+    expect(peak).toBeLessThanOrEqual(16);
+    expect(result.timeline.map(event => event.taskId)).toEqual([
+      ...children.slice(-499).map(child => child.taskId), root.taskId,
+    ]);
+  });
+
+  it('walks a deep cyclic parent graph once and preserves sibling order', async () => {
+    const { relatedSnapshotTasks } = await import('../../../../src/main/features/cogseed_backend/snapshot-tasks');
+    const rows = Array.from({ length: 12000 }, (_, index) => ({
+      ...childTask, taskId: 'node-' + index, parentTaskId: 'node-' + (index ? index - 1 : 11999),
+    }));
+    rows.push({ ...childTask, taskId: 'sibling', parentTaskId: 'node-0' });
+    for (const bySession of [true, false]) {
+      const result = relatedSnapshotTasks(rows, rows[0], bySession);
+      expect(result.map(task => task.taskId)).toEqual(rows.map(task => task.taskId));
+    }
+  });
+
   it('projects sessions without owner/runtime identifiers and includes task counts', async () => {
     const service = createCogSeedIpcService({
       listSessions: vi.fn(async () => [session]),
@@ -153,7 +315,7 @@ describe('CogSeed renderer-safe projections', () => {
     expect(result).toMatchObject({
       schemaVersion: 1,
       sessionId: parentTask.sessionId,
-      task: expect.objectContaining({ taskId: parentTask.taskId, status: 'recoverable' }),
+      task: expect.objectContaining({ taskId: parentTask.taskId, status: 'recoverable', displayTitle: 'Release planning' }),
       recovery: expect.objectContaining({ recoverable: true }),
       workflow: expect.objectContaining({ childTaskIds: [childTask.taskId] }),
     });
@@ -537,6 +699,16 @@ describe('CogSeed renderer-safe projections', () => {
     expect(board.tasks.every((task) => task.groupId === groupParent.taskId)).toBe(true);
   });
 
+  it('keeps background work visible without claiming a live executor or archiving it', async () => {
+    const service = createCogSeedIpcService({
+      listTasks: async () => [{ ...parentTask, status: 'background', backgroundJobId: 'bg-review' }],
+      listSessions: async () => [session],
+    });
+    const board = await service.boardProjection('renderer-user');
+    expect(board.counts).toMatchObject({ archived: 0, running: 0, attention: 1 });
+    expect(board.tasks[0]).toMatchObject({ status: 'background', column: 'attention' });
+  });
+
   it('labels one-Agent conversations separately from multi-Agent Group Chats and keeps the open-task link', async () => {
     const conversationSession = {
       ...session,
@@ -779,5 +951,84 @@ describe('CogSeed renderer-safe projections', () => {
       latestTaskId: olderTask.taskId,
     }));
     expect(JSON.stringify(result)).not.toContain('Older task title');
+  });
+
+  it('projects unique milestone file deliverableCount and omits it when zero', async () => {
+    const withFiles = {
+      ...parentTask,
+      taskId: 'cogseed-task-with-files',
+      status: 'completed' as const,
+      milestones: [
+        {
+          id: 'm1',
+          goal: 'export',
+          requiredEvidence: ['a.csv', 'b.md'],
+          receipts: [
+            { evidenceId: 'e1', taskId: 'cogseed-task-with-files', runtimeSessionId: 'r1', workingDir: '/w', kind: 'file' as const, version: 'v1', realPath: '/w/a.csv' },
+            { evidenceId: 'e2', taskId: 'cogseed-task-with-files', runtimeSessionId: 'r1', workingDir: '/w', kind: 'file' as const, version: 'v2', realPath: '/w/a.csv' },
+            { evidenceId: 'e3', taskId: 'cogseed-task-with-files', runtimeSessionId: 'r1', workingDir: '/w', kind: 'join' as const, version: 'v1', realPath: '/w/join.txt' },
+          ],
+        },
+        {
+          id: 'm2',
+          goal: 'report',
+          requiredEvidence: ['b.md'],
+          receipts: [
+            { evidenceId: 'e4', taskId: 'cogseed-task-with-files', runtimeSessionId: 'r1', workingDir: '/w', kind: 'file' as const, version: 'v1', realPath: '/w/b.md' },
+          ],
+        },
+      ],
+    };
+    const withoutFiles = {
+      ...parentTask,
+      taskId: 'cogseed-task-without-files',
+      status: 'completed' as const,
+    };
+    const service = createCogSeedIpcService({
+      listSessions: vi.fn(async () => [session]),
+      listTasks: vi.fn(async () => [withFiles, withoutFiles]),
+    } as any);
+
+    const board = await service.board('renderer-user');
+    expect(board.tasks.find(t => t.taskId === withFiles.taskId)?.deliverableCount).toBe(2);
+    expect('deliverableCount' in (board.tasks.find(t => t.taskId === withoutFiles.taskId) ?? {})).toBe(false);
+  });
+
+  it('prioritizes running tasks ahead of waiting_user tasks when projecting board lastProgress', async () => {
+    const waitingTasks = Array.from({ length: 13 }, (_, i) => ({
+      ...parentTask,
+      taskId: `cogseed-task-waiting-${i}`,
+      status: 'waiting_user' as const,
+      updatedAt: `2026-08-06T00:${String(i).padStart(2, '0')}:00.000Z`,
+    }));
+    const runningTask = {
+      ...parentTask,
+      taskId: 'cogseed-task-live-priority',
+      status: 'running' as const,
+      updatedAt: '2026-08-05T00:00:00.000Z',
+    };
+    const readEvents = vi.fn(async (_userId: string, taskId: string) => (
+      taskId === runningTask.taskId
+        ? [{
+            schemaVersion: 1 as const,
+            eventId: 'ev-live',
+            taskId,
+            sessionId: runningTask.sessionId,
+            sequence: 1,
+            type: 'tool.started' as const,
+            createdAt: '2026-08-05T00:00:05.000Z',
+            payload: { toolName: 'web_search' },
+          }]
+        : []
+    ));
+    const service = createCogSeedIpcService({
+      listSessions: vi.fn(async () => [session]),
+      listTasks: vi.fn(async () => [...waitingTasks, runningTask]),
+      readEvents,
+    } as any);
+
+    const board = await service.board('renderer-user');
+    expect(readEvents).toHaveBeenCalledTimes(12);
+    expect(board.tasks.find(t => t.taskId === runningTask.taskId)?.lastProgress?.toolName).toBe('web_search');
   });
 });

@@ -1,3 +1,4 @@
+import { replyStatusForEvent } from '../group_chat/turn-terminal';
 import * as fs from 'node:fs/promises';
 import {taskLearningMetadata,type TaskLearningMetadata} from './types';
 
@@ -139,7 +140,7 @@ function processItem(event: CogSeedProjectionEvent): ProjectionProcessItem | nul
   if (event.type === 'model.delta') return null;
   if (event.type === 'tool.started' || event.type === 'tool.finished'
     || event.type === 'task.started' || event.type === 'task.waiting_user' || event.type === 'task.failed'
-    || event.type === 'task.cancelled' || event.type === 'task.recoverable' || event.type === 'artifact') {
+    || event.type === 'task.cancelled' || event.type === 'task.background' || event.type === 'task.recoverable' || event.type === 'artifact') {
     return groupChatProcessDataForProjection(event.type, event.payload) as ProjectionProcessItem;
   }
   return null;
@@ -177,10 +178,6 @@ export function groupChatProcessDataForProjection(
   };
 }
 
-function isTerminal(type: CogSeedTaskEventType): boolean {
-  return type === 'task.waiting_user' || type === 'task.completed' || type === 'task.failed' || type === 'task.cancelled';
-}
-
 type ProjectionConversationEffect<T> =
   | { available: true; value: T }
   | { available: false };
@@ -216,12 +213,14 @@ async function withProjectionConversationEffect<T>(
 }
 
 function terminalText(event: CogSeedProjectionEvent): { text: string; failureKind?: 'runtime'; failureCode?: string } | null {
-  if (event.type === 'task.completed' || (event.type === 'task.waiting_user' && event.payload.text)) {
+  if (event.type === 'task.completed' || (event.type === 'task.waiting_user' && typeof event.payload.text === 'string' && event.payload.text.trim())) {
     const text = typeof event.payload.text === 'string' ? event.payload.text.trim() : '';
     return text ? { text } : null;
   }
   if (event.type === 'task.failed' || event.type === 'task.waiting_user') {
     const code = event.payload.code;
+    if (code === 'browser_verification_required' && event.type === 'task.waiting_user')
+      return { text: t('cogseed.browser_verification_required') };
     if (code === 'transcript_correction_incomplete' || code === 'transcript_confirmation_required'
       || code === 'transcript_scope_mismatch') {
       const reply = code === 'transcript_confirmation_required' && typeof event.payload.reply === 'string'
@@ -231,6 +230,7 @@ function terminalText(event: CogSeedProjectionEvent): { text: string; failureKin
         ? `\n\n${event.payload.error.slice(0, 6000)}` : '';
       return { text: t(`cogseed.${code}`) + candidates, ...(event.type === 'task.failed' ? { failureKind: 'runtime' as const, failureCode: code } : {}) };
     }
+    if (event.type === 'task.waiting_user') return { text: t('cogseed.waiting_user') };
     // Append the executor's failure detail (when the adapter recorded one)
     // so the conversation bubble shows the actual cause instead of only the
     // generic retry notice.
@@ -339,6 +339,28 @@ export function createCogSeedGroupChatProjection(
           && safeId(input.event.payload.continuationRequestId) ? input.event.payload.continuationRequestId : undefined;
         if (input.event.type === 'task.started' && (state.executionId !== input.executionId
           || state.continuationRequestId !== continuationRequestId)) {
+          if (input.groupChatRunId && continuationRequestId?.startsWith('req-browser-')) {
+            // Only a durably admitted continuation of this exact native task
+            // may invalidate the previous waiting summary. A stop always wins.
+            const { readCogSeedTask } = await import('./task-store');
+            const { updateRun } = await import('../group_chat/run_store');
+            const resumed = await updateRun(input.userId, input.conversationId, input.groupChatRunId, async run => {
+              const actor = run.actors.find(row => row.agent_id === input.agentId);
+              if (run.status !== 'blocked' || actor?.terminal !== 'blocked' || actor.reason !== 'waiting_user') return null;
+              const task = await readCogSeedTask(input.userId, input.taskId);
+              if (task?.executionKind !== 'cogseed-native' || task.status !== 'running'
+                || task.agentId !== input.agentId || task.conversationId !== input.conversationId
+                || task.sessionId !== input.sessionId || task.executionId !== input.executionId
+                || task.groupChatRunId !== run.run_id || task.lastResumeRequestId !== continuationRequestId) return null;
+              actor.terminal = 'pending';
+              delete actor.reason;
+              run.status = 'running';
+              delete run.summary;
+              delete run.summary_publication;
+              return run;
+            });
+            if (!resumed || resumed.status !== 'running') return 'dropped';
+          }
           state = { ...freshState(input.userId, input.taskId), executionId: input.executionId, continuationRequestId };
         }
         let nativeFormWait: import('./native-form-record').DirectNativeFormWait | undefined;
@@ -384,7 +406,9 @@ export function createCogSeedGroupChatProjection(
               nextState.replyText = (nextState.replyText || '') + input.event.payload.text;
             }
           }
-          if (isTerminal(input.event.type)) {
+          const replyStatus = replyStatusForEvent(input.event.type);
+          if (input.event.type === 'task.cancelled') nextState.stopped = true;
+          if (replyStatus) {
             const terminal: ReturnType<typeof terminalText> = nativeFormWait ? { text: nativeFormWait.cleanText } : terminalText(input.event);
             if ((input.event.type === 'task.failed' || input.event.type === 'task.waiting_user')
               && nextState.replyText && !terminal?.text.includes(nextState.replyText)) {
@@ -413,7 +437,7 @@ export function createCogSeedGroupChatProjection(
                   ...(metricsMeta ? { metrics: metricsMeta } : {}),
                   ...(terminal?.failureKind ? { failureKind: terminal.failureKind } : {}),
                   ...(terminal?.failureCode ? { failureCode: terminal.failureCode } : {}),
-                  terminalStatus: input.event.type === 'task.waiting_user' ? 'waiting_input' : input.event.type === 'task.failed' ? 'failed' : 'completed',
+                  terminalStatus: replyStatus,
                 }),
               );
               if (!terminalProjection.available) return 'dropped';
@@ -421,7 +445,7 @@ export function createCogSeedGroupChatProjection(
               nextState.terminalProjected = true;
               delete nextState.replyText;
             }
-            if (input.event.type === 'task.failed' || input.event.type === 'task.cancelled') nextState.stopped = true;
+            if (replyStatus === 'failed') nextState.stopped = true;
           }
           // Side effects are keyed by the stable turn id and can be retried.
           // Commit the event marker only after every side effect succeeds.

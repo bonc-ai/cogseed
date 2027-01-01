@@ -100,7 +100,7 @@ describe('USER.md 独立画像迁入个人断言', () => {
     await seedMigratedUserProfile(texts);
     expect(migration.verifyUserProfileMemoryMigration(uid)).toMatchObject({ ok: true, checked: 2, errors: [] });
 
-    const profile = await import('../../../../src/main/features/recall/profile-block');
+    const profile = await import('../../../../src/main/features/cognition/profile-block');
     expect(await profile.loadAssetProfileEntries(uid)).toEqual(expect.arrayContaining([
       '个人记忆：文件时代的画像一。',
       '个人记忆：文件时代的画像二。',
@@ -130,7 +130,7 @@ describe('USER.md 独立画像迁入个人断言', () => {
     const report = await migration.migrateUserProfileMemoryToOntology(uid, { dryRun: true });
     expect(report.entries).toBe(0);
     expect(report.plannedRecords).toEqual([]);
-    const profile = await import('../../../../src/main/features/recall/profile-block');
+    const profile = await import('../../../../src/main/features/cognition/profile-block');
     expect(await profile.loadAssetProfileEntries(uid)).toEqual([]);
   });
 });

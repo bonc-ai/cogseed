@@ -139,7 +139,7 @@ app.whenReady().then(async () => {
   const restore = buttonForText('[data-bot-settings-panel="data"] button', restoreLabel);
   await waitFor('recycled assistant to be offered for restoration', () => run(`Boolean(${restore})`));
   await run(`${restore}.click()`);
-  await click('dialog[open] .contacts-dialog-actions .primary-button');
+  await click('dialog[open] [data-settings-confirm-submit]');
   await waitFor('the archived assistant to be restored', async () => Boolean(await agents.getAgentForUser(uid, assistant.agent_id)));
   await waitFor('the sidebar to list the restored assistant', () => run(`Boolean(${query(row(assistant.agent_id))})`));
 }).then(() => finish(0), error => {

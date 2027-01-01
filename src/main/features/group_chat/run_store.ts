@@ -1,5 +1,14 @@
+import { durableRunOutcome, taskStatusFromTurn } from './turn-terminal';
+import { decodeDirectSteps, type PlannedDependencyStep } from './dependency-plan';
+import {
+  canonicalDependencyConsumption,
+  isDependencyVersionLedger,
+  sameDependencyDeliveryVersion,
+  type DependencyDeliveryVersion,
+  type DependencyVersionLedger,
+} from './dependency-version';
 import { taskLearningMetadata, type TaskLearningMetadata } from '../cogseed_backend/types';
-import type { TaskLearningDenyRef } from '../recall/task-learning-boundary';
+import type { TaskLearningDenyRef } from '../cognition/task-learning-boundary';
 /**
  * 多 Agent 协作运行记录（PRD FR-016/017 的耐久载体）。
  *
@@ -27,6 +36,8 @@ import {
 import { maskId } from '../../util/log-redact';
 
 import { validExecutionLedger, type RunExecutionLedger, type RunPolicyBatch, type RunContinuationClaim } from './execution-receipts';
+import { decideDirectDeliverySettlement, inspectDirectDeliveries } from './direct-delivery';
+import { COMMANDER_ID } from './state';
 
 const log = createLogger('group_chat.run_store');
 
@@ -131,10 +142,15 @@ function decodeRoutineOrigin(value: unknown): RoutineSubmissionOrigin | null {
 }
 
 export interface RunInputSnapshot extends TaskLearningMetadata {
+  /** Links a host-only wait and its separately frozen, single-target reply. */
+  collaboration_invite?: CollaborationInviteOrigin;
+  dependency_steps?: PlannedDependencyStep[];
   routine_submission?: RoutineSubmissionOrigin;
   personal_bot_owner_id?: string;
   /** New bound-agent root; absent means historical Commander orchestration. */
   personal_bot_root?: true;
+  /** Only the frozen recipients deliver. Ownership remains independent. */
+  direct_delivery?: true;
   submitted_text: string;
   member_agent_ids: string[];
   mention_agent_ids: string[];
@@ -176,6 +192,9 @@ export type RunKstarProvenanceResolutionV1 =
     }>;
 
 export interface RunRecord {
+  /** Optional dependency-version ledger. Absent on legacy records: readable,
+   * but never fresh evidence (see dependency-version.ts). */
+  dependency_versions?: DependencyVersionLedger;
   kstar_provenance_resolution?: RunKstarProvenanceResolutionV1;
   execution_ledger?: RunExecutionLedger;
   version: 1;
@@ -216,13 +235,23 @@ export interface RunRecord {
   summary_publication?: RunSummaryPublication;
   /** Host-only receipt of the final owner handoff, not an earlier process turn. */
   owner_final_delivery_step_id?: string;
+  invite_consumption?: InviteConsumption;
 }
 
+export type CollaborationInviteOrigin = Pick<import('./state').PendingCollaborationInvite,
+  'inviteId' | 'sourceRunId' | 'sourceMessageId' | 'spaceId' | 'createdAt' | 'expiresAt' | 'resourceFingerprint'>
+  & { selectedName?: string; submitRequestId?: string };
+
+export interface InviteConsumption { submitRequestId: string; deliveryRunId: string }
+
 export interface CreateRunInput {
+  collaborationInvite?: CollaborationInviteOrigin;
+  inviteUnavailable?: boolean;
   taskLearningDenyRefs?: TaskLearningDenyRef[];
   routineSubmission?: RoutineSubmissionOrigin;
   personalBotOwnerId?: string;
   personalBotRoot?: boolean;
+  directDelivery?: boolean;
   uid: string;
   cid: string;
   runId?: string;
@@ -235,6 +264,7 @@ export interface CreateRunInput {
   attachmentDescriptors?: RunAttachmentDescriptor[];
   references?: RunReferenceDescriptor[];
   requiresSequential?: boolean;
+  dependencySteps?: PlannedDependencyStep[];
   projectHint?: string | null;
 }
 
@@ -408,7 +438,7 @@ function decodeReference(value: unknown): RunReferenceDescriptor | null {
   };
 }
 
-function decodeInputSnapshot(value: unknown): RunInputSnapshot | null {
+function decodeInputSnapshot(value: unknown, runId: string): RunInputSnapshot | null {
   if (!plainObject(value) || typeof value.submitted_text !== 'string' || typeof value.requires_sequential !== 'boolean') return null;
   const routine = value.routine_submission === undefined ? undefined : decodeRoutineOrigin(value.routine_submission);
   if (routine === null) return null;
@@ -418,10 +448,35 @@ function decodeInputSnapshot(value: unknown): RunInputSnapshot | null {
   const externalIds = decodeIds(value.external_agent_ids);
   if (!memberIds || !mentionIds || !mentionOrder || !externalIds) return null;
   const ownerId = value.personal_bot_owner_id;
+  let invite: CollaborationInviteOrigin | undefined;
+  if (value.collaboration_invite !== undefined) {
+    const origin = value.collaboration_invite;
+    if (!plainObject(origin) || !safeId(origin.sourceRunId) || origin.inviteId !== 'invite_' + origin.sourceMessageId
+      || !validIso(origin.createdAt) || !validIso(origin.expiresAt) || Date.parse(origin.createdAt) >= Date.parse(origin.expiresAt)
+      || origin.resourceFingerprint !== undefined && (typeof origin.resourceFingerprint !== 'string' || !/^[a-f0-9]{64}$/.test(origin.resourceFingerprint))
+      || origin.submitRequestId !== undefined && (!value.direct_delivery || !safeId(origin.submitRequestId))
+      || origin.selectedName !== undefined && (typeof origin.selectedName !== 'string' || !origin.selectedName.trim())
+      || !safeId(origin.sourceMessageId) || origin.spaceId !== null && !safeId(origin.spaceId)
+      || !value.personal_bot_root || !ownerId || memberIds.length !== 1 || !isDeepStrictEqual(memberIds, mentionIds)
+      || externalIds.some(id => !memberIds.includes(id))
+      || (value.direct_delivery ? origin.sourceRunId === runId || memberIds[0] === ownerId
+        : origin.sourceRunId !== runId || memberIds[0] !== ownerId)) return null;
+    invite = { inviteId: origin.inviteId as string, sourceRunId: origin.sourceRunId as string,
+      sourceMessageId: origin.sourceMessageId as string, spaceId: origin.spaceId as string | null,
+      createdAt: origin.createdAt, expiresAt: origin.expiresAt,
+      ...(typeof origin.resourceFingerprint === 'string' ? { resourceFingerprint: origin.resourceFingerprint } : {}),
+      ...(typeof origin.submitRequestId === 'string' ? { submitRequestId: origin.submitRequestId } : {}),
+      ...(typeof origin.selectedName === 'string' ? { selectedName: origin.selectedName } : {}) };
+  }
   if (ownerId !== undefined && (typeof ownerId !== 'string' || !safeId(ownerId)
-    || !memberIds.includes(ownerId) || !mentionIds.includes(ownerId) || externalIds.includes(ownerId))) return null;
+    || !invite && !memberIds.includes(ownerId) || (!value.direct_delivery && !mentionIds.includes(ownerId)) || externalIds.includes(ownerId))) return null;
+  if (value.direct_delivery !== undefined && (value.direct_delivery !== true || !mentionIds.length
+    || ownerId && !value.personal_bot_root || mentionIds.some(id => !memberIds.includes(id) || id === 'commander' || id === 'user'))) return null;
   if (value.personal_bot_root !== undefined && (value.personal_bot_root !== true || !ownerId)) return null;
   if (mentionOrder.some((id) => !mentionIds.includes(id))) return null;
+  const steps = value.dependency_steps === undefined ? undefined : decodeDirectSteps(value.dependency_steps, runId, mentionIds);
+  if (steps === null || steps && (!value.direct_delivery || !isDeepStrictEqual(mentionOrder, mentionIds)
+    || steps.some(step => step.depends_on.length > 0) !== value.requires_sequential)) return null;
   let sourceConfigs: Record<string, RunExecutionConfig> | undefined;
   if (value.source_configs !== undefined) {
     const decoded = decodeSourceConfigs(value.source_configs);
@@ -448,14 +503,17 @@ function decodeInputSnapshot(value: unknown): RunInputSnapshot | null {
     references.push(decoded);
   }
   return {
+    ...(invite ? { collaboration_invite: invite } : {}),
     ...(routine ? {routine_submission:routine} : {}),
     ...taskLearningMetadata(value),
     submitted_text: value.submitted_text,
     ...(typeof ownerId === 'string' ? { personal_bot_owner_id: ownerId } : {}),
+    ...(value.direct_delivery === true ? { direct_delivery: true as const } : {}),
     ...(value.personal_bot_root === true ? { personal_bot_root: true as const } : {}),
     member_agent_ids: memberIds,
     mention_agent_ids: mentionIds,
     mention_order: mentionOrder,
+    ...(steps ? { dependency_steps: steps } : {}),
     external_agent_ids: externalIds,
     ...(sourceConfigs ? { source_configs: sourceConfigs } : {}),
     attachment_ids: attachmentIds,
@@ -532,7 +590,7 @@ function normalizeRecord(raw: unknown, expected?: { cid: string; runId: string }
   if (!plainObject(raw) || raw.version !== 1 || !safeId(raw.run_id) || !safeId(raw.cid)) return null;
   if (expected && (raw.cid !== expected.cid || raw.run_id !== expected.runId)) return null;
   if (!validIso(raw.created_at) || !validIso(raw.updated_at)) return null;
-  const inputSnapshot = decodeInputSnapshot(raw.input_snapshot);
+  const inputSnapshot = decodeInputSnapshot(raw.input_snapshot, String(raw.run_id));
   if (!inputSnapshot) return null;
   if (raw.owner_final_delivery_step_id !== undefined
     && (!inputSnapshot.personal_bot_owner_id || !safeId(raw.owner_final_delivery_step_id))) return null;
@@ -551,6 +609,13 @@ function normalizeRecord(raw: unknown, expected?: { cid: string; runId: string }
     if (!actor || actors.some((item) => item.agent_id === actor.agent_id)) return null;
     actors.push(actor);
   }
+  if (inputSnapshot.direct_delivery && (raw.owner_final_delivery_step_id !== undefined
+    || actors.length !== inputSnapshot.mention_agent_ids.length
+    || actors.some(actor => !inputSnapshot.mention_agent_ids.includes(actor.agent_id)))) return null;
+  const consumption = raw.invite_consumption;
+  if (consumption !== undefined && (!plainObject(consumption) || !safeId(consumption.submitRequestId)
+    || !safeId(consumption.deliveryRunId) || !inputSnapshot.collaboration_invite || inputSnapshot.direct_delivery
+    || raw.status !== 'stopped' || actors[0]?.reason !== 'invite_confirmed')) return null;
   const provenance = raw.kstar_provenance_resolution === undefined ? undefined : decodeKstarProvenanceResolution(raw.kstar_provenance_resolution, {
     cid: raw.cid as string, run_id: raw.run_id as string, input_snapshot: inputSnapshot, actors,
     ...(typeof raw.owner_final_delivery_step_id === 'string' ? { owner_final_delivery_step_id: raw.owner_final_delivery_step_id } : {}),
@@ -561,6 +626,11 @@ function normalizeRecord(raw: unknown, expected?: { cid: string; runId: string }
     const candidate = raw.execution_ledger;
     if (!validExecutionLedger(candidate)) return null;
     executionLedger = candidate;
+  }
+  let dependencyVersions: DependencyVersionLedger | undefined;
+  if (raw.dependency_versions !== undefined) {
+    if (!isDependencyVersionLedger(raw.dependency_versions)) return null;
+    dependencyVersions = structuredClone(raw.dependency_versions);
   }
   if (raw.actor_report_enqueued !== undefined && typeof raw.actor_report_enqueued !== 'boolean') return null;
   if (raw.actor_report_requested !== undefined && typeof raw.actor_report_requested !== 'boolean') return null;
@@ -604,8 +674,10 @@ function normalizeRecord(raw: unknown, expected?: { cid: string; runId: string }
     requires_sequential: inputSnapshot.requires_sequential,
     corrections: Number(raw.corrections),
     actors,
+    ...(dependencyVersions ? { dependency_versions: dependencyVersions } : {}),
     ...(provenance ? { kstar_provenance_resolution: provenance } : {}),
     ...(executionLedger !== undefined ? { execution_ledger: structuredClone(executionLedger) } : {}),
+    ...(consumption ? { invite_consumption: consumption as unknown as InviteConsumption } : {}),
     status: raw.status as RunRecord['status'],
     ...(raw.interruption_reason === 'application_interrupted' ? { interruption_reason: 'application_interrupted' as const } : {}),
     ...(raw.actor_report_enqueued === true ? { actor_report_enqueued: true } : {}),
@@ -656,8 +728,11 @@ export async function createRun(input: CreateRunInput): Promise<RunRecord | null
   const memberAgentIds = normalizeIds(input.memberAgentIds);
   const mentionAgentIds = normalizeIds(input.mentionAgentIds);
   const externalAgentIds = normalizeIds(input.externalAgentIds);
+  if (input.directDelivery && (!mentionAgentIds.length || input.personalBotOwnerId && !input.personalBotRoot
+    || mentionAgentIds.some(id => !memberAgentIds.includes(id) || id === 'commander' || id === 'user'))) return null;
   if (input.personalBotOwnerId !== undefined && (!safeId(input.personalBotOwnerId)
-    || !memberAgentIds.includes(input.personalBotOwnerId) || !mentionAgentIds.includes(input.personalBotOwnerId)
+    || !input.collaborationInvite && !memberAgentIds.includes(input.personalBotOwnerId)
+    || (!input.directDelivery && !mentionAgentIds.includes(input.personalBotOwnerId))
     || externalAgentIds.includes(input.personalBotOwnerId))) return null;
   const attachmentIds = Array.from(new Set(
     (input.attachmentIds || []).filter(validAttachmentLocator),
@@ -696,14 +771,17 @@ export async function createRun(input: CreateRunInput): Promise<RunRecord | null
   const routine = input.routineSubmission === undefined ? undefined : decodeRoutineOrigin(input.routineSubmission);
   if (routine === null) return null;
   const inputSnapshot: RunInputSnapshot = {
+    ...(input.collaborationInvite ? { collaboration_invite: input.collaborationInvite } : {}),
     ...taskLearningMetadata({task_learning_deny_refs:input.taskLearningDenyRefs}),
     ...(routine ? {routine_submission:routine} : {}),
     ...(input.personalBotOwnerId ? { personal_bot_owner_id: input.personalBotOwnerId } : {}),
+    ...(input.directDelivery ? { direct_delivery: true as const } : {}),
     ...(input.personalBotRoot && input.personalBotOwnerId ? { personal_bot_root: true as const } : {}),
     submitted_text: String(input.submittedText || ''),
     member_agent_ids: memberAgentIds,
     mention_agent_ids: mentionAgentIds,
     mention_order: mentionAgentIds.length ? mentionAgentIds : [],
+    ...(input.dependencySteps ? { dependency_steps: input.dependencySteps } : {}),
     external_agent_ids: externalAgentIds,
     ...(sourceConfigs ? { source_configs: sourceConfigs } : {}),
     attachment_ids: attachmentIds,
@@ -711,6 +789,7 @@ export async function createRun(input: CreateRunInput): Promise<RunRecord | null
     references,
     requires_sequential: input.requiresSequential === true,
   };
+  if (input.collaborationInvite && !decodeInputSnapshot(inputSnapshot, runId)) return null;
   const record: RunRecord = {
     version: 1,
     run_id: runId,
@@ -729,6 +808,9 @@ export async function createRun(input: CreateRunInput): Promise<RunRecord | null
     actors,
     status: 'running',
   };
+  if (input.collaborationInvite && !input.directDelivery) {
+    setInviteOutcome(record, input.inviteUnavailable ? 'invite_unavailable' : 'waiting_user');
+  }
   const file = runFileOf(input.uid, input.cid, runId, input.projectHint);
   try {
     await fsp.mkdir(path.dirname(file), { recursive: true });
@@ -750,6 +832,55 @@ export async function createRun(input: CreateRunInput): Promise<RunRecord | null
   return record;
 }
 
+function setInviteOutcome(record: RunRecord, reason: string): void {
+  const actor = record.actors[0];
+  record.status = reason === 'waiting_user' || reason === 'invite_unavailable' ? 'blocked' : 'stopped';
+  actor.terminal = record.status;
+  actor.reason = reason;
+  record.summary = { contributed: [], missing: [{ agent_id: actor.agent_id, reason }] };
+}
+
+/** Both history and the strict assistant lifecycle reader must see expiry
+ * even when the app was closed for the whole TTL. Neither reader owns writes. */
+function projectInviteExpiry(record: RunRecord): void {
+  const invite = record.input_snapshot.collaboration_invite;
+  if (invite && !record.input_snapshot.direct_delivery && record.status === 'blocked'
+    && record.actors[0]?.reason === 'waiting_user' && Date.parse(invite.expiresAt) <= Date.now()) {
+    setInviteOutcome(record, 'invite_expired');
+  }
+}
+
+/** Host waits never run a worker. A confirmation closes the wait as
+ * superseded; only the linked delivery Run can earn a completed outcome. */
+export async function settleCollaborationInvite(
+  uid: string, cid: string, invite: CollaborationInviteOrigin, reason: string,
+  consumption?: InviteConsumption, isCurrent?: () => boolean,
+): Promise<void> {
+  const matches = (record: RunRecord | null) => {
+    const origin = record?.input_snapshot.collaboration_invite;
+    return !!origin && !record.input_snapshot.direct_delivery && origin.inviteId === invite.inviteId
+      && origin.sourceMessageId === invite.sourceMessageId && origin.spaceId === invite.spaceId
+      && origin.expiresAt === invite.expiresAt && origin.createdAt === invite.createdAt
+      && origin.resourceFingerprint === invite.resourceFingerprint;
+  };
+  const settled = (record: RunRecord | null) => matches(record)
+    && record!.actors[0]?.reason === reason && isDeepStrictEqual(record!.invite_consumption, consumption);
+  if ((reason === 'invite_confirmed') !== !!consumption) throw new Error('invalid invitation consumption');
+  const saved = await updateRun(uid, cid, invite.sourceRunId, record => {
+    if (!matches(record) || record.status !== 'blocked' || record.actors[0]?.reason !== 'waiting_user') return null;
+    if (consumption) {
+      if (Date.parse(invite.expiresAt) <= Date.now()) return null;
+      record.invite_consumption = consumption;
+    }
+    setInviteOutcome(record, reason);
+    return record;
+  }, undefined, (_, persisted) => {
+    if (!settled(persisted) && !(persisted?.status === 'stopped' && !consumption && matches(persisted)
+      && reason !== 'invite_cancelled' && reason !== 'invite_unavailable')) throw new Error('invitation settlement conflict');
+  }, isCurrent);
+  if (!saved) throw new Error('invitation settlement failed');
+}
+
 /**
  * Whether the commander still owes a reporting round for this run (R-11).
  *
@@ -769,7 +900,7 @@ export async function createRun(input: CreateRunInput): Promise<RunRecord | null
  * to apply the existing idle/turn budgets rather than a wall-clock timeout.
  */
 export function shouldEnqueueActorReport(record: RunRecord | null | undefined): boolean {
-  if (!record || record.actor_report_requested !== true || record.actor_report_enqueued) return false;
+  if (!record || record.input_snapshot.direct_delivery || record.actor_report_requested !== true || record.actor_report_enqueued) return false;
   const actors = Array.isArray(record.actors) ? record.actors : [];
   if (actors.length === 0) return false;
   if (actors.some((actor) => actor.terminal === 'pending')) return false;
@@ -814,10 +945,118 @@ export async function readRun(
   if (!safeId(uid) || !safeId(cid) || !safeId(runId)) return null;
   try {
     const raw = await readJson(runFileOf(uid, cid, runId, projectHint));
-    return normalizeRecord(raw, { cid, runId });
+    const record = normalizeRecord(raw, { cid, runId });
+    if (record) projectInviteExpiry(record);
+    return record;
   } catch {
     return null;
   }
+}
+
+export interface RecordDependencyVersionConsumptionInput {
+  /** Downstream step in this root run. */
+  step_id: string;
+  agent_id: string;
+  /** Downstream turn that received the inputs. */
+  turn_id: string;
+  inputs: readonly DependencyDeliveryVersion[];
+}
+
+/**
+ * A consumption is evidence only while both its downstream turn and every
+ * source turn are still the latest dispatched turn of their actor. A newer
+ * dispatch means the old read is late: it must not be recorded and must not
+ * attach to the newer turn. Checked again under the Run lock before writing.
+ */
+function consumptionUsesLatestDispatches(
+  record: RunRecord,
+  consumption: { agent_id: string; turn_id: string; inputs: readonly DependencyDeliveryVersion[] },
+): boolean {
+  const consumer = record.actors.find(actor => actor.agent_id === consumption.agent_id);
+  if (!consumer || consumer.dispatched.at(-1) !== consumption.turn_id) return false;
+  return consumption.inputs.every(input => (
+    record.actors.find(actor => actor.agent_id === input.agent_id)?.dispatched.at(-1) === input.turn_id
+  ));
+}
+
+function sameDependencyConsumptionInputs(
+  existing: { inputs: readonly DependencyDeliveryVersion[] },
+  consumption: { inputs: readonly DependencyDeliveryVersion[] },
+): boolean {
+  return existing.inputs.length === consumption.inputs.length
+    && existing.inputs.every((value, index) => (
+      sameDependencyDeliveryVersion(value, consumption.inputs[index]!)
+    ));
+}
+
+/**
+ * Freeze the verified upstream witnesses one dependent turn received.
+ *
+ * The first write for a (step, agent, turn) is the consumption: a replay with
+ * the same inputs is an idempotent no-op, while a conflicting set of inputs is
+ * rejected. The caller may not overwrite a frozen witness when a later version
+ * of an upstream appears; that difference is what identifies a stale delivery.
+ * A repeated read returns the stored record without rewriting it.
+ */
+export async function recordDependencyVersionConsumption(
+  uid: string,
+  cid: string,
+  runId: string,
+  input: RecordDependencyVersionConsumptionInput,
+): Promise<RunRecord | null> {
+  if (!safeId(uid) || !safeId(cid) || !safeId(runId) || !input || typeof input !== 'object') return null;
+  const consumption = canonicalDependencyConsumption({
+    step_id: input.step_id,
+    agent_id: input.agent_id,
+    turn_id: input.turn_id,
+    inputs: input.inputs,
+    recorded_at: nowIso(),
+  });
+  if (!consumption) return null;
+  // Fast path: a replayed read changes nothing on disk (no updated_at churn).
+  const current = await readRun(uid, cid, runId);
+  if (!current || !consumptionUsesLatestDispatches(current, consumption)) return null;
+  const existing = current.dependency_versions?.consumptions.find(entry => (
+    entry.step_id === consumption.step_id
+    && entry.agent_id === consumption.agent_id
+    && entry.turn_id === consumption.turn_id
+  ));
+  if (existing) {
+    return sameDependencyConsumptionInputs(existing, consumption) ? current : null;
+  }
+  let rejected = false;
+  const result = await updateRun(uid, cid, runId, (record) => {
+    // Recheck under the Run lock: a newer dispatch may have landed between the
+    // relay read and this write. Never record a late turn against a newer one.
+    if (!consumptionUsesLatestDispatches(record, consumption)) {
+      rejected = true;
+      return null;
+    }
+    const ledger = record.dependency_versions ?? {
+      version: 1 as const,
+      consumptions: [],
+      supersessions: [],
+    };
+    const existingLocked = ledger.consumptions.find((entry) => (
+      entry.step_id === consumption.step_id
+      && entry.agent_id === consumption.agent_id
+      && entry.turn_id === consumption.turn_id
+    ));
+    if (existingLocked) {
+      if (!sameDependencyConsumptionInputs(existingLocked, consumption)) {
+        rejected = true;
+        return null;
+      }
+      return null; // an exactly-equal concurrent writer won; rewrite nothing
+    }
+    record.dependency_versions = {
+      version: 1,
+      consumptions: [...ledger.consumptions, consumption],
+      supersessions: ledger.supersessions,
+    };
+    return record;
+  });
+  return result && !rejected ? result : null;
 }
 
 /** 只读最近一次运行的 id（历史回读/调试用，不做聚合索引）。 */
@@ -898,12 +1137,13 @@ export async function recordRunDispatch(
   if (!safeId(agentId) || !turnId) return null;
   return updateRun(uid, cid, runId, (record) => {
     let actor = record.actors.find((a) => a.agent_id === agentId);
+    if (record.input_snapshot.direct_delivery && !actor) return null;
     if (hasRunExecutionUncertainty(record)) return record;
     // Stop/removal is a durable dispatch guard, not merely a UI state. A
     // delayed Wake approval or post-turn callback may arrive after abort;
     // recording that late dispatch would make the stopped actor look revived
     // and undermine restart recovery. Only prepareRunRetry may reopen it.
-    const ownerFinal = options.ownerFinalDelivery === true
+    const ownerFinal = !record.input_snapshot.direct_delivery && options.ownerFinalDelivery === true
       && record.input_snapshot.personal_bot_owner_id === agentId && actor?.terminal === 'done';
     if (record.status !== 'running' || (actor && actor.terminal !== 'pending' && !ownerFinal)) return record;
     if (ownerFinal && actor) actor.terminal = 'pending';
@@ -958,9 +1198,45 @@ export interface RecordRunActorTerminalInput {
   reason?: string;
   messages?: number;
   artifacts?: string[];
+  /** A projected cancellation may only settle an existing, pending member.
+   * Explicit stop and retry remain owned by their original dispatch paths. */
+  projectedCancellation?: true;
   /** Trusted local dispatch ownership, not persisted as new actor fields. */
   executionTurnId?: string;
   executionRetryOperationId?: string;
+}
+
+function applyActorTerminal(actor: RunActorRecord, input: RecordRunActorTerminalInput): void {
+  actor.terminal = input.terminal;
+  delete actor.retry_operation_id;
+  if (input.reason) actor.reason = String(input.reason);
+  else delete actor.reason;
+  actor.produced = {
+    messages: Math.max(0, Number.isFinite(input.messages) ? Number(input.messages) : 0),
+    artifacts: normalizeArtifactIds([...(input.artifacts || [])]),
+  };
+}
+
+/** The activity and form probes are asynchronous. Compare ownership under the
+ * run lock, without treating our own closure of a sibling as a new attempt. */
+export async function closePendingRunActorAtBoot(
+  uid: string, snapshot: RunRecord, agentId: string, reason: string,
+): Promise<boolean> {
+  const observed = snapshot.actors.find(actor => actor.agent_id === agentId);
+  if (observed?.terminal !== 'pending' || !safeId(agentId)) return false;
+  let changed = false;
+  const saved = await updateRun(uid, snapshot.cid, snapshot.run_id, record => {
+    const actor = record.actors.find(candidate => candidate.agent_id === agentId);
+    if (record.status !== snapshot.status || (record.status !== 'running' && record.status !== 'blocked')
+      || actor?.terminal !== 'pending' || actor.reason === 'p3394_execution_uncertain'
+      || !isDeepStrictEqual(actor, observed)
+      || !isDeepStrictEqual(record.execution_ledger, snapshot.execution_ledger)) return null;
+    applyActorTerminal(actor, { terminal: 'blocked', reason });
+    changed = true;
+    return record;
+  });
+  // updateRun returns the current record on a no-op, and null on a failed write.
+  return changed && saved !== null;
 }
 
 /** 记录 actor 的权威终态与实际产出。已停止的 actor 不会被迟到回调覆盖。 */
@@ -973,8 +1249,10 @@ export async function recordRunActorTerminal(
   projectHint?: string | null,
 ): Promise<RunRecord | null> {
   if (!safeId(agentId)) return null;
-  return updateRun(uid, cid, runId, (record) => {
+  const updated = await updateRun(uid, cid, runId, (record) => {
     let actor = record.actors.find((candidate) => candidate.agent_id === agentId);
+    if (input.projectedCancellation && (input.terminal !== 'stopped' || record.status !== 'running'
+      || actor?.terminal !== 'pending' || actor.retry_operation_id || actor.dispatched.length)) return null;
     if (input.reason === 'p3394_execution_uncertain' && input.executionTurnId !== undefined) {
       const locallyStopped = actor?.terminal === 'stopped' || actor?.terminal === 'removed';
       const ownsRetry = actor?.retry_operation_id === input.executionRetryOperationId;
@@ -987,6 +1265,7 @@ export async function recordRunActorTerminal(
         return record;
       }
     }
+    if (record.input_snapshot.direct_delivery && (!actor || record.status !== 'running' || actor.terminal !== 'pending')) return null;
     if (!actor) {
       actor = { agent_id: agentId, dispatched: [], attempts: 0, terminal: 'pending' };
       record.actors.push(actor);
@@ -996,16 +1275,23 @@ export async function recordRunActorTerminal(
     if (actor.reason === 'p3394_execution_uncertain') return record;
     if (actor.terminal === 'stopped' || actor.terminal === 'removed') return record;
     if (actor.terminal === 'done') return null;
-    actor.terminal = input.terminal;
-    delete actor.retry_operation_id;
-    if (input.reason) actor.reason = String(input.reason);
-    else delete actor.reason;
-    actor.produced = {
-      messages: Math.max(0, Number.isFinite(input.messages) ? Number(input.messages) : 0),
-      artifacts: normalizeArtifactIds([...(input.artifacts || [])]),
-    };
+    applyActorTerminal(actor, input);
     return record;
   }, projectHint);
+  // A settled terminal may be the first moment a new upstream version exists.
+  // Reconcile only when this run already has a consumption ledger; a legacy
+  // run stays untouched, and a failed evidence read leaves the ledger as it
+  // was (never inventing freshness). This writes only version history.
+  if (updated?.dependency_versions?.consumptions.length) {
+    try {
+      const { reconcileRunDependencyVersions } = await import('./group-relay');
+      await reconcileRunDependencyVersions(uid, cid, runId);
+      return (await readRun(uid, cid, runId, projectHint)) ?? updated;
+    } catch {
+      // Reconciliation is additive evidence; the terminal write already won.
+    }
+  }
+  return updated;
 }
 
 /** 按真实终态收口 run，生成可持久化的贡献/缺失清单。 */
@@ -1024,8 +1310,8 @@ export async function finalizeRun(
   const finalized = await finalizeRunRecord(uid, cid, runId, projectHint);
   if(finalized?.status==='running')return finalized;
   if (finalized) {
-    const waitingForUser = finalized.actors.some((actor) => actor.reason === 'waiting_user');
-    if (finalized.input_snapshot.personal_bot_owner_id) {
+    const turn = durableRunOutcome(finalized);
+    if (finalized.input_snapshot.personal_bot_owner_id || finalized.input_snapshot.direct_delivery) {
       // Each durable personal run owns its own observed root, even if several
       // submissions share the transient conversation execution window.
       const { listCogSeedTasks } = await import('../cogseed_backend/task-store');
@@ -1035,17 +1321,17 @@ export async function finalizeRun(
         && !task.parentTaskId && !task.archivedAt && !['completed', 'cancelled'].includes(task.status))
         .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.taskId.localeCompare(a.taskId));
       if (roots[0]) await groupChatTaskBridge.finishTask({ userId: uid, taskId: roots[0].taskId,
-        status: finalized.status === 'completed' ? 'completed' : finalized.status === 'stopped' ? 'cancelled' : waitingForUser ? 'waiting_input' : 'failed' });
+        status: turn });
       return finalized;
     }
-    const outcome = finalized.status === 'completed' ? 'completed' : 'failed';
+    const outcome = taskStatusFromTurn(turn);
     // Dynamic import: group_chat must not gain a static dependency on the
     // cogseed backend at module load (the backend already imports this layer).
     const { convergeCogSeedTaskForRun } = await import('../cogseed_backend/task-store');
     await convergeCogSeedTaskForRun(uid, {
       runId: (finalized as { run_id?: string }).run_id || runId,
       outcome,
-      waitingForUser,
+      conversationId: cid,
       errorCode: `run_${finalized.status}`,
     }).catch(() => null);
   }
@@ -1059,13 +1345,73 @@ async function finalizeRunRecord(
   projectHint?: string | null,
 ): Promise<RunRecord | null> {
   return updateRun(uid, cid, runId, async (record) => {
+    if (record.input_snapshot.collaboration_invite && !record.input_snapshot.direct_delivery) return null;
     // Recheck under the Run owner: a delayed UI projection is not proof that
     // an exact direct Runtime task finished. Never reopen a terminal Run.
     if(record.status==='running' && await (await import('../cogseed_backend/direct-native-form')).hasDirectNativeRunProtection(uid,cid,runId))return null;
     const authoritativeStatus = record.status === 'running' ? null : record.status;
+    // Direct replies can finish independently. A counter, a process event or
+    // a previous attempt is never evidence of delivery to the user.
+    if (record.input_snapshot.direct_delivery && !authoritativeStatus) {
+      const completed = record.actors.filter(actor => actor.terminal === 'done');
+      if (completed.length) {
+        const file = conversationLayout(uid, cid, projectHint).messageFile;
+        const inspection = await inspectDirectDeliveries({
+          messageFile: file,
+          runId: record.run_id,
+          snapshot: record.input_snapshot,
+          actors: completed,
+        });
+        // The delivery decision lives with the evidence reader in
+        // direct-delivery. All reads above and all writes below stay inside
+        // this Run lock so a concurrent retry cannot split the judgement.
+        for (const decision of decideDirectDeliverySettlement(completed, inspection)) {
+          const actor = record.actors.find(candidate => candidate.agent_id === decision.agent_id);
+          if (!actor) continue;
+          if (decision.reason === 'allowed_silence') {
+            // Only an allowed optional discussion reaches here, and only with
+            // another actor's real delivery. The ack is not a contribution.
+            actor.produced = { messages: 0, artifacts: [] };
+            actor.reason = 'allowed_silence';
+            continue;
+          }
+          if (decision.outcome === 'delivered') {
+            // The durable final message is authoritative. A legacy/crashed
+            // terminal receipt may have missed the message counter.
+            if (decision.produced) actor.produced = decision.produced;
+            continue;
+          }
+          actor.terminal = 'blocked';
+          actor.reason = decision.reason;
+        }
+      }
+    }
     const contributed: RunSummary['contributed'] = [];
     const missing: RunSummary['missing'] = [];
+    const supersededTurns = new Map<string, Set<string>>();
+    for (const entry of record.dependency_versions?.supersessions ?? []) {
+      let turns = supersededTurns.get(entry.agent_id);
+      if (!turns) {
+        turns = new Set<string>();
+        supersededTurns.set(entry.agent_id, turns);
+      }
+      turns.add(entry.turn_id);
+    }
     for (const actor of record.actors) {
+      if (actor.terminal === 'done' && actor.reason === 'allowed_silence') continue;
+      const latestDispatchedTurn = actor.dispatched.at(-1);
+      if (
+        actor.terminal === 'done'
+        && latestDispatchedTurn !== undefined
+        && supersededTurns.get(actor.agent_id)?.has(latestDispatchedTurn)
+      ) {
+        // The delivery is durable evidence, not a current contribution. Keep
+        // the done terminal and produced counts for tracing; a done actor is
+        // not retryable, and the existing status derivation must not report a
+        // running run as a success. Terminal run status stays authoritative.
+        missing.push({ agent_id: actor.agent_id, reason: 'dependency_superseded' });
+        continue;
+      }
       const produced = actor.produced || { messages: 0, artifacts: [] };
       if (
         actor.terminal === 'done'
@@ -1091,7 +1437,7 @@ async function finalizeRunRecord(
         reason: actor.reason || actor.terminal,
       });
     }
-    const ownerDeliveryMissing = !!record.input_snapshot.personal_bot_owner_id
+    const ownerDeliveryMissing = !!record.input_snapshot.personal_bot_owner_id && !record.input_snapshot.direct_delivery
       && !record.owner_final_delivery_step_id && missing.length === 0;
     if (ownerDeliveryMissing) {
       const ownerId = record.input_snapshot.personal_bot_owner_id!;
@@ -1269,12 +1615,65 @@ export function retryableRunActorIds(
   record: RunRecord,
   requestedAgentIds?: string[],
 ): string[] {
+  if (record.input_snapshot.collaboration_invite && !record.input_snapshot.direct_delivery) return [];
   const requested = normalizeIds(requestedAgentIds);
   const filter = requested.length ? new Set(requested) : null;
   return record.actors
     .filter((actor) => RETRYABLE_TERMINALS.has(actor.terminal))
     .filter((actor) => !filter || filter.has(actor.agent_id))
     .map((actor) => actor.agent_id);
+}
+
+/** The exact actor set one explicit retry reopens and who receives its turn. */
+export interface RunActorRetryScope {
+  /** Actors whose terminal is reopened. A `done` actor is never included. */
+  retry_agent_ids: string[];
+  /** Recipients of the durable retry message. */
+  recipient_ids: string[];
+  /** The original primary assistant had to be reopened to finish delivery. */
+  root_owner_resumed: boolean;
+  root_owner_id?: string;
+}
+
+/**
+ * Decide a retry scope from the frozen Run record alone.
+ *
+ * - Only failed/blocked/stopped/removed actors of the requested set reopen;
+ *   completed work, independent branches and their contributions stay as-is.
+ * - A personal-root retry always returns to the original primary assistant
+ *   (never to the transient collaborator) and reopens that owner only when the
+ *   owner itself still owes delivery or is waiting for the user.
+ * - Legacy personal runs keep the original owner as the recipient; ordinary
+ *   sequential runs without an owner return to the commander.
+ *
+ * The caller still owns the retry claim / operation locks and the authority
+ * check; this is only the actor-selection decision.
+ */
+export function decideRunActorRetryScope(
+  record: RunRecord,
+  requestedAgentIds?: string[],
+): RunActorRetryScope | null {
+  const retryAgentIds = retryableRunActorIds(record, requestedAgentIds);
+  if (!retryAgentIds.length) return null;
+  const snapshot = record.input_snapshot;
+  const rootOwner = !snapshot.direct_delivery && snapshot.personal_bot_root
+    ? snapshot.personal_bot_owner_id : undefined;
+  const rootOwnerResumed = !!rootOwner && !retryAgentIds.includes(rootOwner)
+    && retryableRunActorIds(record, [rootOwner]).length > 0;
+  if (rootOwner && rootOwnerResumed) retryAgentIds.push(rootOwner);
+  const recipientIds = snapshot.direct_delivery
+    ? retryAgentIds
+    : snapshot.personal_bot_root
+      ? [snapshot.personal_bot_owner_id!]
+      : snapshot.personal_bot_owner_id || (snapshot.requires_sequential && retryAgentIds.length > 1)
+        ? [COMMANDER_ID]
+        : retryAgentIds;
+  return {
+    retry_agent_ids: retryAgentIds,
+    recipient_ids: Array.from(new Set(recipientIds)),
+    root_owner_resumed: rootOwnerResumed,
+    ...(rootOwner ? { root_owner_id: rootOwner } : {}),
+  };
 }
 
 /** 只重置未完成终态；已完成 actor 与其产出原样保留。 */
@@ -1501,6 +1900,7 @@ export async function listAssistantRunActivityStrict(
           try { raw = JSON.parse(text); } catch { throw failure(file, 'malformed run JSON'); }
           const record = normalizeRecord(raw, { cid: conversation.name, runId });
           if (!record) throw failure(file, 'invalid run record');
+          projectInviteExpiry(record);
           observe(record);
         } catch (error) {
           if ((error as {code?: string}).code === 'E_ASSISTANT_LIFECYCLE_INVALID') throw error;

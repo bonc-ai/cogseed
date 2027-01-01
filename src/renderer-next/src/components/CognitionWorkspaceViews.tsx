@@ -38,12 +38,13 @@ export function CognitionApproval({
   );
 }
 
-/** Control center surface (nightly run + KSTAR review archive + collapsed diagnostics). */
+/** Control center surface (overview-first health & controls + on-demand run history + KSTAR reviews). */
 export function CognitionNightly(props: ViewProps & {
   openApproval: (candidateId?: string) => void;
   openSkill: (id: string) => void;
   initialSubTab?: 'nightly' | 'reviews';
   subTabSeq?: number;
+  pendingCount?: number;
   onPendingCountChange?: (count: number) => void;
   onOpenReviews?: () => void;
 }) {

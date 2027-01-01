@@ -157,12 +157,13 @@ function clearForkIntent(uid: string, contentId: string): void {
 
 /** ④ 提升：原子落地为自定义 Skill，并写入 `forked_from`。官方副本保留，不做并存禁止。 */
 async function promoteForkStaging(
+  uid: string,
   stagingDir: string,
   desiredId: string,
   forkedFrom: ForkedFrom,
 ): Promise<void> {
   const skills = await import('../skills');
-  const adopted = await skills.adoptCustomSkillFromStagedTree({ stagingDir, desiredId, forkedFrom });
+  const adopted = await skills.adoptCustomSkillFromStagedTree({ userId: uid, stagingDir, desiredId, forkedFrom });
   if (!adopted) throw new Error(t('skills.errors.create_failed'));
 }
 
@@ -222,7 +223,7 @@ export async function forkOfficialSkillToCustom(
   const baseName = forkBaseName(originalName, contentId);
   const nameError = skills.validateSkillName(baseName);
   if (nameError) throw new Error(nameError);
-  const customId = skills.reserveFreeCustomSkillId(baseName);
+  const customId = skills.reserveFreeCustomSkillId(baseName, uid);
   const forkedFrom: ForkedFrom = { content_id: contentId, version };
 
   // ② 意图先落盘，③④ 之间崩溃才有恢复依据。
@@ -233,7 +234,7 @@ export async function forkOfficialSkillToCustom(
     // ③ 复制源是版本副本；官方安装树原封不动，继续接收上游更新。
     staging = await stageForkTree(uid, treeDir, customId);
     // ④ 原子提升 + 写 forked_from。
-    await promoteForkStaging(staging, customId, forkedFrom);
+    await promoteForkStaging(uid, staging, customId, forkedFrom);
     staging = '';
   } catch (err) {
     // 暂存残留一律删：它不是「上一个可用版本」，重做一遍即可从版本副本再复制。
@@ -283,12 +284,12 @@ export async function forkSystemSkillToCustom(
   const baseName = forkBaseName(originalName, skillId);
   const nameError = skills.validateSkillName(baseName);
   if (nameError) throw new Error(nameError);
-  const customId = skills.reserveFreeCustomSkillId(baseName);
+  const customId = skills.reserveFreeCustomSkillId(baseName, uid);
   const forkedFrom: ForkedFrom = { content_id: skillId, version: updateAt, source: 'system' };
 
   const staging = await stageForkTree(uid, treeDir, customId);
   try {
-    await promoteForkStaging(staging, customId, forkedFrom);
+    await promoteForkStaging(uid, staging, customId, forkedFrom);
   } catch (err) {
     await fsp.rm(staging, { recursive: true, force: true }).catch(() => { /* residue */ });
     log.warn('fork system skill to custom failed', { skillId, updateAt, error: (err as Error).message });
@@ -377,7 +378,7 @@ export async function recoverInterruptedForks(uid: string): Promise<ForkRecovery
       continue;
     }
     try {
-      if (await skills.getCustomSkill(intent.name)) {
+      if (await skills.getCustomSkillForUser(uid, intent.name)) {
         clearForkIntent(uid, contentId);
         continue;
       }
@@ -392,10 +393,10 @@ export async function recoverInterruptedForks(uid: string): Promise<ForkRecovery
         report.discarded.push(contentId);
         continue;
       }
-      const customId = skills.reserveFreeCustomSkillId(intent.name);
+      const customId = skills.reserveFreeCustomSkillId(intent.name, uid);
       const staging = await stageForkTree(uid, treeDir, customId);
       try {
-        await promoteForkStaging(staging, customId, {
+        await promoteForkStaging(uid, staging, customId, {
           content_id: contentId, version: intent.version,
         });
       } catch (err) {

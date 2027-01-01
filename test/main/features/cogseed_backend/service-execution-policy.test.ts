@@ -229,7 +229,7 @@ it('actual local root bus mounts the service helper with real native task/source
   const task = await (await import('../../../../src/main/features/cogseed_backend/task-store')).readCogSeedTaskByRequestIdStrict(uid, 'req-groupchat-turn-' + input.turnId);
   expect(task).toMatchObject({ taskId: host.observedTaskId, parentTaskId: host.rootTaskId, agentId: host.actorId,
     groupChatSourceMessageId: host.sourceMessageId, groupChatTurnId: host.turnId });
-  expect(input.extraTools.map((tool: any) => tool.name)).toEqual(expect.arrayContaining(['dispatch_to', 'kstar_task', 'p3394_services', 'p3394_service_send']));
+  expect(input.extraTools.map((tool: any) => tool.name)).toEqual(expect.arrayContaining(['dispatch_to', 'kstar_forecast', 'p3394_services', 'p3394_service_send']));
   expect(input.systemPrompt).toContain('Choose local collaborators only from the host-authorized candidate roster');
   expect(input.systemPrompt).toContain('current host-verified explicit owner-signed service grant');
   expect(input.systemPrompt).toContain('a remote peer is not a local roster member');

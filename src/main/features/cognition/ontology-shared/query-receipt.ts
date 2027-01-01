@@ -1,7 +1,7 @@
 /** Persist which ontology record versions were included in a task query result. */
 import { genId12, safeId } from '../../../storage';
-import { appendRecallJsonlRecord, listRecallJsonlRecords } from '../../recall/store';
-import type { RecallJsonRecord } from '../../recall/types';
+import { appendRecallJsonlRecord, listRecallJsonlRecords } from '../store';
+import type { RecallJsonRecord } from '../recall-types';
 
 export interface OntologyQueryReadRef {
   moduleId: string;

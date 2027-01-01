@@ -13,7 +13,16 @@ describe('security page verdict presentation', () => {
       { decision: 'risk', securityNotable: false, verdict: { key: 'declaration' } },
       { decision: 'pass', verdict: { key: 'pass' } },
     ]);
-    expect(counts).toEqual({ blocked: 1, waived: 1, risk: 1, declaration: 1, pass: 1 });
+    expect(counts).toEqual({ all: 5, blocked: 1, waived: 1, risk: 1, declaration: 1, pass: 1, unchecked: 0 });
+  });
+
+  it('keeps paused, unknown and never-scanned skills in the totals without treating them as passes', () => {
+    const counts = receiptCounts([
+      { decision: 'pass', verdict: { key: 'paused' } },
+      { decision: 'future-state' },
+      { decision: 'pass', verdict: { key: 'unchecked' } },
+    ], 2);
+    expect(counts).toEqual({ all: 5, blocked: 1, waived: 0, risk: 0, declaration: 0, pass: 0, unchecked: 4 });
   });
 
   it('keeps blocked, waived and risk receipts visible for action', () => {

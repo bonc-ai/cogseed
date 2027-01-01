@@ -11,7 +11,8 @@ import { isWindowsDeviceName, userOntologyDir, WS_ROOT } from '../../../paths';
 import { safeId, writeTextAtomicSync } from '../../../storage';
 import { fileEditLock } from '../../../util/locks';
 import { beginCognitionCommit } from '../../cognition_kernel/store';
-import { notifyCognitionWrite } from '../../recall/store-events';
+import { notifyCognitionWrite } from '../store-events';
+import { recordCognitionWriteDiagnostic } from '../write-diagnostics';
 import {
   createDefaultOntologyMdTemplate,
   ensureOntologyMdAnchors,
@@ -314,6 +315,7 @@ export async function saveOntologyMd(
     const existingParsed = parseOntologyMd(existingRaw, cleanId);
     if ((options.expectedVersion !== undefined && existingParsed.meta.version !== options.expectedVersion)
       || (options.expectedRaw !== undefined && options.expectedRaw !== existingRaw)) {
+      recordCognitionWriteDiagnostic(userId, { kind: 'version_conflict', source: 'ontology_md_store', ontologyId: cleanId, code: 'version_conflict' });
       throw new OntologyMdError('version_conflict', 'Ontology was modified elsewhere; reload and retry');
     }
 
@@ -343,6 +345,7 @@ export async function saveOntologyMd(
     const stamped = ensureOntologyMdAnchors(stampedBase, existingRaw);
     await options.assertCurrent?.();
     if (readMarkdown(assertOntologyPath(mdPath, 'file')) !== existingRaw) {
+      recordCognitionWriteDiagnostic(userId, { kind: 'version_conflict', source: 'ontology_md_store', ontologyId: cleanId, code: 'concurrent_edit' });
       throw new OntologyMdError('version_conflict', 'Ontology was modified elsewhere; reload and retry');
     }
 
@@ -384,7 +387,7 @@ export type OntologyMdMutation =
     facts?: Array<{ key: string; value: string; status?: string; sources?: string[] }>;
     previousName?: string;
   }
-  | { kind: 'upsertConcept'; name: string; description: string; boundary?: string }
+  | { kind: 'upsertConcept'; name: string; description: string; boundary?: string; previousName?: string }
   | { kind: 'toggleIssue'; text: string; resolved: boolean }
   | { kind: 'updateMeta'; title?: string; description?: string; scope?: OntologyMdScope; scopeId?: string; access?: OntologyMdAccess };
 
@@ -397,10 +400,15 @@ export function prepareOntologyMdMutation(current: OntologyMdDocument, mutation:
       nextRaw = upsertRuleInMarkdown(current.raw, mutation, cleanId);
       summary = mutation.previousTitle ? `修改规则：${mutation.title}` : `添加规则：${mutation.title}`;
       break;
-    case 'deleteRule':
-      nextRaw = removeRuleInMarkdown(current.raw, mutation.ruleTitle, cleanId).markdown;
+    case 'deleteRule': {
+      const removed = removeRuleInMarkdown(current.raw, mutation.ruleTitle, cleanId);
+      if (removed.removedBlock === null) {
+        throw new OntologyMdError('not_found', `Rule "${mutation.ruleTitle}" not found in ontology "${cleanId}"`);
+      }
+      nextRaw = removed.markdown;
       summary = `删除规则：${mutation.ruleTitle}`;
       break;
+    }
     case 'upsertEntity':
       nextRaw = upsertEntityInMarkdown(current.raw, mutation, cleanId);
       summary = mutation.previousName ? `更新实体：${mutation.name}` : `添加实体：${mutation.name}`;
@@ -518,10 +526,12 @@ export async function deleteOntologyMd(
     const existingParsed = parseOntologyMd(existingRaw, cleanId);
     if ((options.expectedVersion !== undefined && existingParsed.meta.version !== options.expectedVersion)
       || (options.expectedRaw !== undefined && options.expectedRaw !== existingRaw)) {
+      recordCognitionWriteDiagnostic(userId, { kind: 'version_conflict', source: 'ontology_md_store', ontologyId: cleanId, code: 'version_conflict' });
       throw new OntologyMdError('version_conflict', 'Ontology was modified elsewhere; reload and retry');
     }
     await options.assertCurrent?.();
     if (readMarkdown(assertOntologyPath(mdPath, 'file')) !== existingRaw) {
+      recordCognitionWriteDiagnostic(userId, { kind: 'version_conflict', source: 'ontology_md_store', ontologyId: cleanId, code: 'concurrent_edit' });
       throw new OntologyMdError('version_conflict', 'Ontology was modified elsewhere; reload and retry');
     }
     beginCognitionCommit(userId);

@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "content_tree_sha256": "7607c7ed9de8052e0febde464343bfb49613a63f52c6a418709fd1149c59839a",
+  "content_tree_sha256": "792858cd2820516ef548fce6bb93b9489949df4e0de637bee187666dd8d11179",
   "files": [
     {
       "path": "marketplace/agents/0fdb4da8a080/agent.json",
@@ -174,8 +174,8 @@
     },
     {
       "path": "marketplace/agents/bcfcb4921dce/skills/ui-artifact-workspace/schemas.json",
-      "bytes": 40,
-      "sha256": "f9a1aa363ca1f5ab6711cf7fdb9838271d04db50236d18b409665e01d2763d74"
+      "bytes": 259,
+      "sha256": "dbb96b1fff98f539d2ded82a1054df305c32fec9501f04e572306f3758524365"
     },
     {
       "path": "marketplace/agents/bcfcb4921dce/skills/ui-artifact-workspace/SKILL.md",
@@ -214,8 +214,8 @@
     },
     {
       "path": "marketplace/agents/bcfcb4921dce/skills/ui-color/schemas.json",
-      "bytes": 40,
-      "sha256": "f9a1aa363ca1f5ab6711cf7fdb9838271d04db50236d18b409665e01d2763d74"
+      "bytes": 259,
+      "sha256": "dbb96b1fff98f539d2ded82a1054df305c32fec9501f04e572306f3758524365"
     },
     {
       "path": "marketplace/agents/bcfcb4921dce/skills/ui-color/SKILL.md",
@@ -254,8 +254,8 @@
     },
     {
       "path": "marketplace/agents/bcfcb4921dce/skills/ui-controls-accessibility/schemas.json",
-      "bytes": 40,
-      "sha256": "f9a1aa363ca1f5ab6711cf7fdb9838271d04db50236d18b409665e01d2763d74"
+      "bytes": 259,
+      "sha256": "dbb96b1fff98f539d2ded82a1054df305c32fec9501f04e572306f3758524365"
     },
     {
       "path": "marketplace/agents/bcfcb4921dce/skills/ui-controls-accessibility/SKILL.md",
@@ -294,8 +294,8 @@
     },
     {
       "path": "marketplace/agents/bcfcb4921dce/skills/ui-craft-checks/schemas.json",
-      "bytes": 40,
-      "sha256": "f9a1aa363ca1f5ab6711cf7fdb9838271d04db50236d18b409665e01d2763d74"
+      "bytes": 259,
+      "sha256": "dbb96b1fff98f539d2ded82a1054df305c32fec9501f04e572306f3758524365"
     },
     {
       "path": "marketplace/agents/bcfcb4921dce/skills/ui-craft-checks/SKILL.md",
@@ -334,8 +334,8 @@
     },
     {
       "path": "marketplace/agents/bcfcb4921dce/skills/ui-design-contract/schemas.json",
-      "bytes": 40,
-      "sha256": "f9a1aa363ca1f5ab6711cf7fdb9838271d04db50236d18b409665e01d2763d74"
+      "bytes": 259,
+      "sha256": "dbb96b1fff98f539d2ded82a1054df305c32fec9501f04e572306f3758524365"
     },
     {
       "path": "marketplace/agents/bcfcb4921dce/skills/ui-design-contract/SKILL.md",
@@ -374,8 +374,8 @@
     },
     {
       "path": "marketplace/agents/bcfcb4921dce/skills/ui-design-executor/schemas.json",
-      "bytes": 40,
-      "sha256": "f9a1aa363ca1f5ab6711cf7fdb9838271d04db50236d18b409665e01d2763d74"
+      "bytes": 259,
+      "sha256": "dbb96b1fff98f539d2ded82a1054df305c32fec9501f04e572306f3758524365"
     },
     {
       "path": "marketplace/agents/bcfcb4921dce/skills/ui-design-executor/scripts/validate-html-artifact.mjs",
@@ -419,8 +419,8 @@
     },
     {
       "path": "marketplace/agents/bcfcb4921dce/skills/ui-design-review/schemas.json",
-      "bytes": 40,
-      "sha256": "f9a1aa363ca1f5ab6711cf7fdb9838271d04db50236d18b409665e01d2763d74"
+      "bytes": 259,
+      "sha256": "dbb96b1fff98f539d2ded82a1054df305c32fec9501f04e572306f3758524365"
     },
     {
       "path": "marketplace/agents/bcfcb4921dce/skills/ui-design-review/SKILL.md",
@@ -459,8 +459,8 @@
     },
     {
       "path": "marketplace/agents/bcfcb4921dce/skills/ui-design-source/schemas.json",
-      "bytes": 40,
-      "sha256": "f9a1aa363ca1f5ab6711cf7fdb9838271d04db50236d18b409665e01d2763d74"
+      "bytes": 259,
+      "sha256": "dbb96b1fff98f539d2ded82a1054df305c32fec9501f04e572306f3758524365"
     },
     {
       "path": "marketplace/agents/bcfcb4921dce/skills/ui-design-source/SKILL.md",
@@ -499,8 +499,8 @@
     },
     {
       "path": "marketplace/agents/bcfcb4921dce/skills/ui-design-system/schemas.json",
-      "bytes": 40,
-      "sha256": "f9a1aa363ca1f5ab6711cf7fdb9838271d04db50236d18b409665e01d2763d74"
+      "bytes": 259,
+      "sha256": "dbb96b1fff98f539d2ded82a1054df305c32fec9501f04e572306f3758524365"
     },
     {
       "path": "marketplace/agents/bcfcb4921dce/skills/ui-design-system/SKILL.md",
@@ -539,8 +539,8 @@
     },
     {
       "path": "marketplace/agents/bcfcb4921dce/skills/ui-html-renderer/schemas.json",
-      "bytes": 40,
-      "sha256": "f9a1aa363ca1f5ab6711cf7fdb9838271d04db50236d18b409665e01d2763d74"
+      "bytes": 259,
+      "sha256": "dbb96b1fff98f539d2ded82a1054df305c32fec9501f04e572306f3758524365"
     },
     {
       "path": "marketplace/agents/bcfcb4921dce/skills/ui-html-renderer/SKILL.md",
@@ -579,8 +579,8 @@
     },
     {
       "path": "marketplace/agents/bcfcb4921dce/skills/ui-live-artifact/schemas.json",
-      "bytes": 40,
-      "sha256": "f9a1aa363ca1f5ab6711cf7fdb9838271d04db50236d18b409665e01d2763d74"
+      "bytes": 259,
+      "sha256": "dbb96b1fff98f539d2ded82a1054df305c32fec9501f04e572306f3758524365"
     },
     {
       "path": "marketplace/agents/bcfcb4921dce/skills/ui-live-artifact/SKILL.md",
@@ -629,8 +629,8 @@
     },
     {
       "path": "marketplace/agents/bcfcb4921dce/skills/ui-reference-packs/schemas.json",
-      "bytes": 40,
-      "sha256": "f9a1aa363ca1f5ab6711cf7fdb9838271d04db50236d18b409665e01d2763d74"
+      "bytes": 259,
+      "sha256": "dbb96b1fff98f539d2ded82a1054df305c32fec9501f04e572306f3758524365"
     },
     {
       "path": "marketplace/agents/bcfcb4921dce/skills/ui-reference-packs/SKILL.md",
@@ -669,8 +669,8 @@
     },
     {
       "path": "marketplace/agents/bcfcb4921dce/skills/ui-taste/schemas.json",
-      "bytes": 40,
-      "sha256": "f9a1aa363ca1f5ab6711cf7fdb9838271d04db50236d18b409665e01d2763d74"
+      "bytes": 259,
+      "sha256": "dbb96b1fff98f539d2ded82a1054df305c32fec9501f04e572306f3758524365"
     },
     {
       "path": "marketplace/agents/bcfcb4921dce/skills/ui-taste/SKILL.md",
@@ -724,8 +724,8 @@
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/skills/geo-probe/schemas.json",
-      "bytes": 40,
-      "sha256": "f9a1aa363ca1f5ab6711cf7fdb9838271d04db50236d18b409665e01d2763d74"
+      "bytes": 259,
+      "sha256": "dbb96b1fff98f539d2ded82a1054df305c32fec9501f04e572306f3758524365"
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/skills/geo-probe/scripts/geo_probe.py",
@@ -774,8 +774,8 @@
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/skills/geo-score/schemas.json",
-      "bytes": 40,
-      "sha256": "f9a1aa363ca1f5ab6711cf7fdb9838271d04db50236d18b409665e01d2763d74"
+      "bytes": 259,
+      "sha256": "dbb96b1fff98f539d2ded82a1054df305c32fec9501f04e572306f3758524365"
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/skills/geo-score/scripts/geo_score.py",
@@ -824,8 +824,8 @@
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/skills/seo-content/schemas.json",
-      "bytes": 40,
-      "sha256": "f9a1aa363ca1f5ab6711cf7fdb9838271d04db50236d18b409665e01d2763d74"
+      "bytes": 259,
+      "sha256": "dbb96b1fff98f539d2ded82a1054df305c32fec9501f04e572306f3758524365"
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/skills/seo-content/scripts/content.py",
@@ -874,8 +874,8 @@
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/skills/seo-crawl/schemas.json",
-      "bytes": 40,
-      "sha256": "f9a1aa363ca1f5ab6711cf7fdb9838271d04db50236d18b409665e01d2763d74"
+      "bytes": 259,
+      "sha256": "dbb96b1fff98f539d2ded82a1054df305c32fec9501f04e572306f3758524365"
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/skills/seo-crawl/scripts/crawl.py",
@@ -929,8 +929,8 @@
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/skills/seo-cwv/schemas.json",
-      "bytes": 40,
-      "sha256": "f9a1aa363ca1f5ab6711cf7fdb9838271d04db50236d18b409665e01d2763d74"
+      "bytes": 259,
+      "sha256": "dbb96b1fff98f539d2ded82a1054df305c32fec9501f04e572306f3758524365"
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/skills/seo-cwv/scripts/cwv.py",
@@ -979,8 +979,8 @@
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/skills/seo-monitor/schemas.json",
-      "bytes": 40,
-      "sha256": "f9a1aa363ca1f5ab6711cf7fdb9838271d04db50236d18b409665e01d2763d74"
+      "bytes": 259,
+      "sha256": "dbb96b1fff98f539d2ded82a1054df305c32fec9501f04e572306f3758524365"
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/skills/seo-monitor/scripts/monitor.py",
@@ -1029,8 +1029,8 @@
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/skills/seo-opportunity/schemas.json",
-      "bytes": 40,
-      "sha256": "f9a1aa363ca1f5ab6711cf7fdb9838271d04db50236d18b409665e01d2763d74"
+      "bytes": 259,
+      "sha256": "dbb96b1fff98f539d2ded82a1054df305c32fec9501f04e572306f3758524365"
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/skills/seo-opportunity/scripts/opportunity.py",
@@ -1079,8 +1079,8 @@
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/skills/seo-report/schemas.json",
-      "bytes": 40,
-      "sha256": "f9a1aa363ca1f5ab6711cf7fdb9838271d04db50236d18b409665e01d2763d74"
+      "bytes": 259,
+      "sha256": "dbb96b1fff98f539d2ded82a1054df305c32fec9501f04e572306f3758524365"
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/skills/seo-report/scripts/report.py",
@@ -1129,8 +1129,8 @@
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/skills/seo-schema/schemas.json",
-      "bytes": 40,
-      "sha256": "f9a1aa363ca1f5ab6711cf7fdb9838271d04db50236d18b409665e01d2763d74"
+      "bytes": 259,
+      "sha256": "dbb96b1fff98f539d2ded82a1054df305c32fec9501f04e572306f3758524365"
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/skills/seo-schema/scripts/schema.py",
@@ -1179,8 +1179,8 @@
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/skills/seo-tech-audit/schemas.json",
-      "bytes": 40,
-      "sha256": "f9a1aa363ca1f5ab6711cf7fdb9838271d04db50236d18b409665e01d2763d74"
+      "bytes": 259,
+      "sha256": "dbb96b1fff98f539d2ded82a1054df305c32fec9501f04e572306f3758524365"
     },
     {
       "path": "marketplace/agents/e064dca9e1bd/skills/seo-tech-audit/scripts/audit.py",

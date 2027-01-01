@@ -25,8 +25,8 @@ afterEach(() => {
 
 async function recallModules() {
   const [injections, usage] = await Promise.all([
-    import('../../../../src/main/features/recall/injection-receipt'),
-    import('../../../../src/main/features/recall/asset-usage-receipt'),
+    import('../../../../src/main/features/cognition/injection-receipt'),
+    import('../../../../src/main/features/cognition/asset-usage-receipt'),
   ]);
   return { injections, usage };
 }

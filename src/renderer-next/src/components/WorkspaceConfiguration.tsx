@@ -134,52 +134,55 @@ export function WorkspaceConfiguration({ initial, ownerId, seed, roleIds, onRole
       <span><Field id={id + '-name'} required defaultValue={initial?.name ?? seed?.name}
         attrs={{ name: 'name', maxlength: 48, 'data-bot-workspace-name': '' }} /></span>
     </label>
-    <label htmlFor={id + '-kind'}>{t('rendererNext.workspaceSetup.type')}
-      <span><Field kind="select" id={id + '-kind'} ariaLabel={t('rendererNext.workspaceSetup.type')}
-        defaultValue={initial?.space_type ?? seed?.space_type ?? types[0]}
-        options={types.map(key => ({ value: key, label: t('ws.space_type.' + key) }))}
-        attrs={{ name: 'space_type', 'data-workspace-type': '' }} /></span>
-    </label>
     <label htmlFor={id + '-goal'}>{t('rendererNext.workspaceSetup.goal')}
       <span><Field id={id + '-goal'} defaultValue={initial?.sustained_outcome ?? seed?.sustained_outcome}
         attrs={{ name: 'sustained_outcome', maxlength: 200, 'data-workspace-outcome': '' }} /></span>
     </label>
-    <label htmlFor={id + '-instructions'}>{t('rendererNext.workspaceSetup.instructions')}
-      <span><Field kind="textarea" id={id + '-instructions'} defaultValue={initial?.instructions ?? seed?.instructions}
-        attrs={{ name: 'instructions', rows: 3, maxlength: 4000, 'data-workspace-instructions': '' }} /></span>
-    </label>
-    {!fixedCapabilities && roleFields.map((field, index) => <WorkspaceSelect key={field} id={id + '-' + field} name={field}
-      value={roles[index] || ''} options={roleOptions(index)}
-      label={index === 0 ? t('ws.primary_role') : t('ws.secondary_role') + ' ' + index}
-      attrs={index === 0 ? { 'data-workspace-role': '' } : { 'data-workspace-secondary-role': String(index) }}
-      onChange={value => {
-        const next = Array.from({ length: roleFields.length }, (_unused, i) => i === index ? value : roles[i] || '');
-        setLocalRoles(next);
-        onRolesChange?.(next);
-      }} />)}
-    {!fixedCapabilities && <details>
-      <summary>{t('ws.ability_config')}</summary>
-      {resources && <>
-        <input type="hidden" name="resources_loaded" value="1" />
-        <h3>{t('rendererNext.assistants')}</h3>
-        {list(resourceRows(resources.agents.filter(agent => agent.agent_id !== ownerId && agent.agent_id !== 'commander')
-          .map(agent => ({ id: agent.agent_id, name: agent.name,
-            enabled: agent.enabled !== false && !agent.hub_disabled && agent.interaction_mode !== 'management_only' })),
-        selectedAgents, t('templates.ref_unavailable')), 'extra_agents', selectedAgents)}
-        <h3>{t('connections.tab.skills')}</h3>
-        {list(resourceRows(resources.skills, selectedSkills, t('templates.ref_unavailable')), 'extra_skills', selectedSkills)}
-      </>}
-      {!resources && !catalogError && <p role="status">{t('common.loading')}</p>}
-    </details>}
-    <div className="workspace-setup-directory">
-      <strong>{t('ws.project_dir_label')}</strong>
-      <span>{directory.split(/[\\/]+/).filter(Boolean).at(-1) || t('ws.project_dir_none')}</span>
-      {directory && <input type="hidden" name="projectDir" value={directory} />}
-      <WorkspaceAction label={t(directory ? 'ws.project_dir_change' : 'ws.project_dir_pick_short')}
-        marker="pick-directory" disabled={picking} onClick={() => void chooseDirectory()} />
-      {directory && <WorkspaceAction label={t('ws.project_dir_clear')} marker="clear-directory" onClick={() => setDirectory('')} />}
-      {directoryError && <p role="alert">{t('rendererNext.workspaceSetup.directoryFailed')}</p>}
-    </div>
+    <details className="workspace-advanced" data-workspace-advanced>
+      <summary>{t('rendererNext.session.advanced')}</summary>
+      <label htmlFor={id + '-kind'}>{t('rendererNext.workspaceSetup.type')}
+        <span><Field kind="select" id={id + '-kind'} ariaLabel={t('rendererNext.workspaceSetup.type')}
+          defaultValue={initial?.space_type ?? seed?.space_type ?? types[0]}
+          options={types.map(key => ({ value: key, label: t('ws.space_type.' + key) }))}
+          attrs={{ name: 'space_type', 'data-workspace-type': '' }} /></span>
+      </label>
+      <label htmlFor={id + '-instructions'}>{t('rendererNext.workspaceSetup.instructions')}
+        <span><Field kind="textarea" id={id + '-instructions'} defaultValue={initial?.instructions ?? seed?.instructions}
+          attrs={{ name: 'instructions', rows: 3, maxlength: 4000, 'data-workspace-instructions': '' }} /></span>
+      </label>
+      {!fixedCapabilities && roleFields.map((field, index) => <WorkspaceSelect key={field} id={id + '-' + field} name={field}
+        value={roles[index] || ''} options={roleOptions(index)}
+        label={index === 0 ? t('ws.primary_role') : t('ws.secondary_role') + ' ' + index}
+        attrs={index === 0 ? { 'data-workspace-role': '' } : { 'data-workspace-secondary-role': String(index) }}
+        onChange={value => {
+          const next = Array.from({ length: roleFields.length }, (_unused, i) => i === index ? value : roles[i] || '');
+          setLocalRoles(next);
+          onRolesChange?.(next);
+        }} />)}
+      {!fixedCapabilities && <details>
+        <summary>{t('ws.ability_config')}</summary>
+        {resources && <>
+          <input type="hidden" name="resources_loaded" value="1" />
+          <h3>{t('rendererNext.assistants')}</h3>
+          {list(resourceRows(resources.agents.filter(agent => agent.agent_id !== ownerId && agent.agent_id !== 'commander')
+            .map(agent => ({ id: agent.agent_id, name: agent.name,
+              enabled: agent.enabled !== false && !agent.hub_disabled && agent.interaction_mode !== 'management_only' })),
+          selectedAgents, t('templates.ref_unavailable')), 'extra_agents', selectedAgents)}
+          <h3>{t('connections.tab.skills')}</h3>
+          {list(resourceRows(resources.skills, selectedSkills, t('templates.ref_unavailable')), 'extra_skills', selectedSkills)}
+        </>}
+        {!resources && !catalogError && <p role="status">{t('common.loading')}</p>}
+      </details>}
+      <div className="workspace-setup-directory">
+        <strong>{t('ws.project_dir_label')}</strong>
+        <span>{directory.split(/[\\/]+/).filter(Boolean).at(-1) || t('ws.project_dir_none')}</span>
+        {directory && <input type="hidden" name="projectDir" value={directory} />}
+        <WorkspaceAction label={t(directory ? 'ws.project_dir_change' : 'ws.project_dir_pick_short')}
+          marker="pick-directory" disabled={picking} onClick={() => void chooseDirectory()} />
+        {directory && <WorkspaceAction label={t('ws.project_dir_clear')} marker="clear-directory" onClick={() => setDirectory('')} />}
+        {directoryError && <p role="alert">{t('rendererNext.workspaceSetup.directoryFailed')}</p>}
+      </div>
+    </details>
     {catalogError && <div role="alert">{t('rendererNext.workspaceSetup.catalogFailed')}
       <WorkspaceAction label={t('rendererNext.retry')} marker="retry-catalog" onClick={() => setRevision(current => current + 1)} />
     </div>}

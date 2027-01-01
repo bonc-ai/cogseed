@@ -2,13 +2,12 @@
  *  This reads only host-owned requirement/task/forecast records, never exposes
  *  raw episodes, and excludes the current conversation from "past" examples. */
 
-import { listKstarRequirements, readKstarTask } from '../../kstar/requirement-store';
-import { readWorldModelForecast } from '../../recall/world-model';
-import { listAbilityAssets } from '../../recall/asset-service';
-import type { RecallAbilityAssetRecord } from '../../recall/candidate-service';
+import { listBotKstarEnvelopes } from '../../kstar/envelope-store';
+import type { BotTaskKstarEnvelopeRecord } from '../../kstar/envelope-types';
+import { ensureKstarLegacyCutoverMigrated } from '../../kstar/kstar-legacy-cutover-migrate';
+import { listAbilityAssets } from '../../cognition/asset-service';
+import type { RecallAbilityAssetRecord } from '../../cognition/asset-types';
 import { evaluateAssetRuntimeEligibility } from '../../cognition/runtime-eligibility';
-import type { KstarRequirementRecord } from '../../kstar/requirement-types';
-import type { WorldModelForecastRecord } from '../../recall/world-model-types';
 import { normalized } from '../graph/lightrag-mapper';
 import { rankKstarSemanticCandidates, type KstarSemanticRankResult } from './semantic-ranker';
 
@@ -27,9 +26,7 @@ export interface ReadKstarExperienceInput {
 
 export interface KstarExperienceDeps {
   listAssets?: typeof listAbilityAssets;
-  listRequirements?: typeof listKstarRequirements;
-  readTask?: typeof readKstarTask;
-  readForecast?: typeof readWorldModelForecast;
+  listEnvelopes?: typeof listBotKstarEnvelopes;
   semanticRank?: typeof rankKstarSemanticCandidates;
 }
 
@@ -258,86 +255,123 @@ function relevanceScore(row: { text: string; problemType?: string }, input: Read
   return score;
 }
 
-function mapOutcome(requirement: KstarRequirementRecord): KstarRelatedTaskView['outcome'] {
-  const outcome = requirement.prmReview?.outcome;
-  if (outcome === 'better_than_expected' || outcome === 'met_expected') return 'success';
-  if (outcome === 'worse_than_expected') return 'failure';
-  if (requirement.completionEvidence?.finalStatus === 'completed') return 'success';
-  if (requirement.completionEvidence?.finalStatus === 'failed'
-    || requirement.completionEvidence?.finalStatus === 'cancelled'
-    || requirement.completionEvidence?.finalStatus === 'timed_out') return 'failure';
-  if (requirement.completionEvidence?.finalStatus === 'waiting_confirmation') return 'partial';
-  return 'unknown';
-}
-
-function requirementText(requirement: KstarRequirementRecord): string {
+function envelopeText(envelope: BotTaskKstarEnvelopeRecord): string {
   return [
-    requirement.title,
-    requirement.goalText,
-    requirement.rHat?.summary,
-    requirement.rHat?.acceptanceSignals?.join(' '),
-    requirement.prmReview?.expectedResult,
-    requirement.prmReview?.actualResult,
-    requirement.prmReview?.reason,
-    requirement.aar?.lesson,
-    ...(requirement.aar?.keep ?? []),
-    ...(requirement.aar?.change ?? []),
+    envelope.title,
+    envelope.goalText,
+    envelope.forecast?.summary,
+    ...(envelope.forecast?.acceptanceSignals ?? []),
+    envelope.review?.reason,
+    envelope.review?.lesson,
+    envelope.userConfirmation?.note,
   ].filter(Boolean).join('\n');
 }
 
-function requirementProblemType(requirement: KstarRequirementRecord): string | undefined {
-  return problemTypeFromText(requirementText(requirement));
+function mapEnvelopeOutcome(envelope: BotTaskKstarEnvelopeRecord): KstarRelatedTaskView['outcome'] {
+  if (envelope.userConfirmation?.status === 'met') return 'success';
+  if (envelope.userConfirmation?.status === 'missed') return 'failure';
+  const outcome = envelope.review?.outcome;
+  if (outcome === 'better_than_expected' || outcome === 'met_expected') return 'success';
+  if (outcome === 'worse_than_expected') return 'failure';
+  if (envelope.evidence.finalStatus === 'completed') return 'success';
+  if (envelope.evidence.finalStatus === 'failed'
+    || envelope.evidence.finalStatus === 'cancelled'
+    || envelope.evidence.finalStatus === 'timed_out') return 'failure';
+  if (envelope.evidence.finalStatus === 'waiting_user') return 'partial';
+  return 'unknown';
 }
 
-function forecastRisk(record: WorldModelForecastRecord): string | undefined {
-  const risks = record.forecast?.predictedRisks ?? [];
-  const first = risks.find(row => bounded(row.cause) || bounded(row.effect));
-  if (!first) return undefined;
-  return bounded([first.cause, first.effect].filter(Boolean).join(' — '), 600);
-}
-
-function forecastAction(record: WorldModelForecastRecord): string | undefined {
-  const mitigation = record.forecast?.predictedRisks?.find(row => row.mitigation)?.mitigation;
-  if (mitigation) return bounded(mitigation, 600);
-  return bounded(record.forecast?.aHat?.plan?.[0], 600);
-}
-
-function forecastStatus(requirement: KstarRequirementRecord): KstarForecastView['status'] {
-  if (requirement.forecastStatus === 'pending') return 'candidate';
-  if (requirement.forecastStatus === 'failed' || requirement.forecastStatus === 'skipped') return 'expired';
-  return 'active';
-}
-
-function forecastEvidenceRefs(record: WorldModelForecastRecord): string[] {
-  return [...new Set([
-    `forecast:${record.id}`,
-    ...(record.projectionId ? [`projection:${record.projectionId}`] : []),
-    ...(record.ruleRefs ?? []).map(ruleRef => `rule:${ruleRef}`),
-  ])];
+function buildEnvelopeForecastView(env: BotTaskKstarEnvelopeRecord): KstarForecastView | null {
+  const isNegative = env.userConfirmation?.status === 'missed'
+    || env.review?.outcome === 'worse_than_expected'
+    || env.evidence.finalStatus === 'failed'
+    || Boolean(env.evidence.failureCode);
+  const risk = bounded(
+    isNegative
+      ? (env.review?.reason
+        || env.userConfirmation?.note
+        || (env.evidence.failureCode ? `Past failure: ${env.evidence.failureCode}` : undefined)
+        || env.terminalVerdict?.reasons?.join('; '))
+      : (env.forecast?.summary && (env.forecast.acceptanceSignals.length || env.review?.lesson)
+        ? env.forecast.summary
+        : undefined),
+    600,
+  );
+  const recommendedAction = bounded(
+    env.review?.lesson
+    || env.forecast?.acceptanceSignals?.join('; ')
+    || (isNegative ? env.forecast?.summary : undefined),
+    600,
+  );
+  if (!risk && !recommendedAction) return null;
+  const severity: KstarForecastView['severity'] =
+    env.userConfirmation?.status === 'missed'
+    || env.evidence.finalStatus === 'failed'
+    || env.review?.evidenceGrade === 'hard'
+      ? 'high'
+      : env.review?.outcome === 'worse_than_expected' || env.terminalVerdict?.verdict === 'partial'
+        ? 'medium'
+        : 'low';
+  const status: KstarForecastView['status'] = env.review?.status === 'skipped' ? 'expired' : 'active';
+  const confidence = env.review?.confidence
+    ?? (env.userConfirmation?.status === 'missed' ? 0.9 : 0.6);
+  const forecastId = env.forecast?.forecastId || `env-forecast-${env.id}`;
+  return {
+    forecastId,
+    requirementId: env.legacyRequirementId || env.id,
+    risk: risk || 'No explicit risk was recorded.',
+    recommendedAction: recommendedAction || 'Review the related KSTAR task before applying this forecast.',
+    status,
+    severity,
+    confidence,
+    evidenceRefs: [...new Set([
+      `envelope:${env.id}`,
+      ...(env.forecast?.forecastId ? [`forecast:${env.forecast.forecastId}`] : []),
+      ...env.knowledge.l1RuleIds.slice(0, 6).map(r => `rule:${r}`),
+    ])],
+    citation: env.forecast?.forecastId ? `kstar:forecast/${env.forecast.forecastId}` : `kstar:envelope/${env.id}`,
+  };
 }
 
 export async function readKstarExperience(
   input: ReadKstarExperienceInput,
   deps: KstarExperienceDeps = {},
 ): Promise<KstarExperienceResult> {
-  const listRequirements = deps.listRequirements || listKstarRequirements;
-  const readTask = deps.readTask || readKstarTask;
-  const readForecast = deps.readForecast || readWorldModelForecast;
+  const listEnvelopes = deps.listEnvelopes || listBotKstarEnvelopes;
   const semanticRank = deps.semanticRank || rankKstarSemanticCandidates;
   const maxPastTasks = Math.min(Math.max(Number(input.maxPastTasks ?? 3), 0), 20);
   const maxForecasts = Math.min(Math.max(Number(input.maxForecasts ?? 3), 0), 20);
   try {
-    const requirements = await listRequirements(input.userId);
-    const eligible = requirements
-      .filter(row => row.ownerId === input.userId)
-      .filter(row => input.cid ? row.conversationId !== input.cid : true)
-      .filter(row => ['closed', 'waiting_review', 'abandoned'].includes(row.status))
-      .map(row => {
-        const text = requirementText(row);
-        const problemType = requirementProblemType(row);
+    if (!deps.listEnvelopes) {
+      await ensureKstarLegacyCutoverMigrated(input.userId).catch(() => undefined);
+    }
+    const rawEnvelopes = await listEnvelopes(input.userId, { phase: 'closed' });
+
+    interface ExperienceCandidate {
+      candidateId: string;
+      updatedAt: string;
+      envelope: BotTaskKstarEnvelopeRecord;
+      text: string;
+      problemType?: string;
+      lexicalScore: number;
+      score: number;
+      normalizedScore: boolean;
+    }
+
+    const eligible: ExperienceCandidate[] = rawEnvelopes
+      .filter(env => env.ownerId === input.userId)
+      .filter(env => env.learningPolicy !== 'denied')
+      .filter(env => env.phase === 'closed')
+      .filter(env => input.cid ? env.conversationId !== input.cid : true)
+      .filter(env => input.workspaceId ? (!env.spaceId || env.spaceId === input.workspaceId) : true)
+      .map(env => {
+        const text = envelopeText(env);
+        const problemType = problemTypeFromText(text);
         const lexicalScore = relevanceScore({ text, problemType }, input);
         return {
-          requirement: row,
+          candidateId: `env:${env.id}`,
+          updatedAt: env.updatedAt,
+          envelope: env,
           text,
           problemType,
           lexicalScore,
@@ -346,19 +380,17 @@ export async function readKstarExperience(
         };
       })
       .sort((left, right) => right.lexicalScore - left.lexicalScore
-        || right.requirement.updatedAt.localeCompare(left.requirement.updatedAt));
+        || right.updatedAt.localeCompare(left.updatedAt));
 
-    // Run semantic ranking BEFORE filtering out lexical zero-matches so paraphrased
-    // queries with different wording can still recall relevant past tasks & forecasts.
     if (input.semantic && eligible.length) {
       const pool = eligible.slice(0, MAX_SEMANTIC_EXPERIENCE_CANDIDATES);
       const semantic: KstarSemanticRankResult = await semanticRank(input.userId, input.query, pool.map(row => ({
-        id: row.requirement.id,
+        id: row.candidateId,
         text: row.text,
       })));
       if (semantic.status === 'ok') {
         for (const row of pool) {
-          const semanticScore = semantic.scores.get(row.requirement.id) ?? 0;
+          const semanticScore = semantic.scores.get(row.candidateId) ?? 0;
           if (row.lexicalScore > 0) {
             const lexicalNorm = Math.min(1, row.lexicalScore / 4);
             row.score = Math.min(1, lexicalNorm * 0.65 + semanticScore * 0.35);
@@ -368,77 +400,61 @@ export async function readKstarExperience(
             row.normalizedScore = true;
           }
         }
+        for (const row of eligible.slice(MAX_SEMANTIC_EXPERIENCE_CANDIDATES)) {
+          if (row.lexicalScore > 0) {
+            row.score = Math.min(1, row.lexicalScore / 4) * 0.65;
+            row.normalizedScore = true;
+          }
+        }
       }
     }
 
     const usable = eligible
       .filter(row => row.score > 0)
       .sort((left, right) => right.score - left.score
-        || right.requirement.updatedAt.localeCompare(left.requirement.updatedAt));
+        || right.updatedAt.localeCompare(left.updatedAt));
 
-    const pastCandidates = usable.slice(0, maxPastTasks);
     const relatedPastTasks: KstarRelatedTaskView[] = [];
-    for (const candidate of pastCandidates) {
-      const task = await readTask(input.userId, candidate.requirement.taskId).catch(() => null);
-      const title = bounded(task?.title || candidate.requirement.title, 200)
-        || bounded(candidate.requirement.goalText, 200);
+    for (const candidate of usable.slice(0, maxPastTasks)) {
+      const env = candidate.envelope;
+      const title = bounded(env.title, 200) || bounded(env.goalText, 200);
       if (!title) continue;
       const summary = bounded(
-        candidate.requirement.prmReview?.actualResult
-        || candidate.requirement.prmReview?.reason
-        || candidate.requirement.aar?.lesson
-        || candidate.requirement.goalText,
+        env.review?.lesson
+        || env.review?.reason
+        || env.userConfirmation?.note
+        || env.forecast?.summary
+        || env.goalText,
         800,
       );
       if (!summary) continue;
       relatedPastTasks.push({
-        taskId: candidate.requirement.taskId,
-        requirementId: candidate.requirement.id,
+        taskId: env.cogseedTaskId || env.legacyTaskId || env.id,
+        requirementId: env.legacyRequirementId || env.id,
         title,
         summary,
-        outcome: mapOutcome(candidate.requirement),
+        outcome: mapEnvelopeOutcome(env),
         similarity: candidate.normalizedScore
           ? Math.min(1, candidate.score)
           : Math.min(1, candidate.score / Math.max(4, new Set(querySignals(input)).size)),
         ...(candidate.problemType ? { problemType: candidate.problemType } : {}),
-        citation: `kstar:requirement/${candidate.requirement.id}`,
+        citation: `kstar:envelope/${env.id}`,
         evidenceRefs: [...new Set([
-          `task:${candidate.requirement.taskId}`,
-          `requirement:${candidate.requirement.id}`,
-          ...(task?.aggregateReviewId ? [`review:${task.aggregateReviewId}`] : []),
-          ...(candidate.requirement.prmReview?.evidenceRefs ?? []).map(ref => `${ref.kind}:${ref.id}`),
-          ...(candidate.requirement.aar?.evidenceRefs ?? []).map(ref => `${ref.kind}:${ref.id}`),
+          `envelope:${env.id}`,
+          ...(env.cogseedTaskId ? [`task:${env.cogseedTaskId}`] : []),
+          ...(env.legacyTaskId ? [`task:${env.legacyTaskId}`] : []),
+          ...(env.review?.reviewId ? [`review:${env.review.reviewId}`] : []),
+          ...env.knowledge.l1RuleIds.slice(0, 6).map(refId => `rule:${refId}`),
+          ...env.knowledge.l2ReadRefs.slice(0, 6).map(refId => `rule:${refId}`),
         ])],
       });
     }
 
     const forecasts: KstarForecastView[] = [];
-    const forecastRequirements = usable
-      .filter(row => row.requirement.forecastId
-        && row.requirement.forecastStatus !== 'failed'
-        && row.requirement.forecastStatus !== 'skipped')
-      .slice(0, maxForecasts);
-    for (const candidate of forecastRequirements) {
-      const forecast = await readForecast(input.userId, candidate.requirement.forecastId!).catch(() => null);
-      if (!forecast) continue;
-      const risk = forecastRisk(forecast);
-      const recommendedAction = forecastAction(forecast);
-      if (!risk && !recommendedAction) continue;
-      forecasts.push({
-        forecastId: forecast.id,
-        ...(candidate.requirement.id ? { requirementId: candidate.requirement.id } : {}),
-        risk: risk || 'No explicit risk was recorded.',
-        recommendedAction: recommendedAction || 'Review the related KSTAR task before applying this forecast.',
-        status: forecastStatus(candidate.requirement),
-        ...(forecast.forecast?.predictedRisks?.[0]?.severity
-          ? { severity: forecast.forecast.predictedRisks[0].severity }
-          : {}),
-        ...(Number.isFinite(forecast.forecast?.forecastConfidence)
-          ? { confidence: forecast.forecast.forecastConfidence }
-          : {}),
-        evidenceRefs: forecastEvidenceRefs(forecast),
-        citation: `kstar:forecast/${forecast.id}`,
-      });
+    for (const candidate of usable) {
+      if (forecasts.length >= maxForecasts) break;
+      const view = buildEnvelopeForecastView(candidate.envelope);
+      if (view) forecasts.push(view);
     }
 
     return {

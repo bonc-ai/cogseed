@@ -18,9 +18,12 @@ const WINDOWS_CLEANUP_ERRORS = new Set(['EPERM', 'EBUSY', 'ENOTEMPTY']);
 const REQUIRED_RUNTIME_FILES = Object.freeze([
   'src/renderer-next/dist/index.html',
   ...['zh', 'en', 'ja', 'pt'].map(lang => 'src/renderer/locales/' + lang + '.json'),
+  'src/shared/chat-creation-draft.ts',
   'src/shared/contact-phone.ts',
   'src/shared/eduseed-bot-contract.ts',
+  'src/shared/group-work.ts',
   'src/shared/hub-content-status.js',
+  'src/shared/mindmap-view.ts',
   'src/shared/personal-bot-actions-contract.ts',
   'src/shared/personal-bot-directory-contract.ts',
   'src/shared/personal-bot-shell-output-contract.ts',

@@ -9,15 +9,22 @@ import {
   readCognitionSkillVersions, readSkillEvolutionProposals,
   type CognitionSkill,
 } from '../api/cognitionWorkspace';
+import {
+  readCustomSkillFile, readCustomSkillTree, type SkillTreeNode,
+} from '../api/connections';
 import type { useI18n } from '../i18n';
+import { CognitionSplitShell } from './CognitionSplitShell';
+import { ContactsDialog } from './ContactsDialog';
 import { Icon } from './Icon';
-import { OntologyMarkdown } from './OntologyMarkdown';
-import { SharedButton } from './SharedFormControls';
+import { extractMarkdownHeadings, OntologyMarkdown } from './OntologyMarkdown';
+import { Button, SharedButton, SharedField } from './SharedFormControls';
+import { SkillFilesDialog } from './SkillFilesDialog';
+import { SkillVersionsDialog } from './SkillVersionsDialog';
 import './cognition-skills.css';
 
 type T = ReturnType<typeof useI18n>['t'];
 type AccountGeneration = { current: number };
-type SkillTab = 'content' | 'history' | 'usage';
+type SkillTab = 'content' | 'files' | 'history' | 'usage';
 type SkillOntologyBacklink = {
   ontologyId: string;
   ontologyTitle: string;
@@ -37,6 +44,21 @@ type ReadState<V> =
   | { phase: 'ready'; value: V };
 
 const MD_ONTOLOGY_REF_RE = /^(?:md|md-(?:rule|entity|concept)):/;
+const flashTimers = new WeakMap<HTMLElement, number>();
+
+function flashElement(el: HTMLElement | null) {
+  if (!el) return;
+  const prev = flashTimers.get(el);
+  if (prev !== undefined) window.clearTimeout(prev);
+  el.classList.remove('is-flash');
+  void el.offsetWidth;
+  el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  el.classList.add('is-flash');
+  flashTimers.set(el, window.setTimeout(() => {
+    el.classList.remove('is-flash');
+    flashTimers.delete(el);
+  }, 1_200));
+}
 
 function normalizeSkillKey(value?: string): string {
   return String(value || '').trim().toLocaleLowerCase();
@@ -169,13 +191,29 @@ function stripFrontmatter(raw: string): string {
   return match ? raw.slice(match[0].length) : raw;
 }
 
-function skillReferenceLabel(t: T, reference: CognitionSkill['reference']): string {
-  if (!reference) return t('cognition.skill_reference_missing', '未登记');
-  if (reference.versionPolicy === 'pinned' && reference.targetVersion) {
-    return t('cognition.skill_pointer_pinned', '固定引用 v{version}', { version: reference.targetVersion });
+function flattenSkillTree(tree: SkillTreeNode[]): SkillTreeNode[] {
+  const out: SkillTreeNode[] = [];
+  for (const node of tree) {
+    if (node.type === 'file') out.push(node);
+    else if (node.children?.length) out.push(...flattenSkillTree(node.children));
   }
-  if (reference.versionPolicy === 'current') return t('cognition.skill_pointer_follow', '跟随当前版本');
-  return t('cognition.skill_pointer_registered', '已登记');
+  return out;
+}
+
+function defaultPackageFile(files: readonly SkillTreeNode[]): string {
+  const firstScript = files.find(item => item.path.startsWith('scripts/'));
+  if (firstScript) return firstScript.path;
+  const firstExtra = files.find(item => item.path !== 'SKILL.md');
+  if (firstExtra) return firstExtra.path;
+  return files[0]?.path ?? '';
+}
+
+function splitCodeLines(content: string): string[] {
+  if (!content) return [];
+  const normalized = content.replace(/\r\n/g, '\n');
+  const lines = normalized.split('\n');
+  if (lines.length > 1 && lines[lines.length - 1] === '') lines.pop();
+  return lines;
 }
 
 function skillStatusLabel(t: T, status: string): string {
@@ -216,67 +254,257 @@ function useSkillRead<V>(accountGeneration: AccountGeneration, reader: () => Pro
   return { state, reload, mounted };
 }
 
-function SkillContentPane({ t, accountGeneration, skill, openOntology, ontologySummaries }: {
+function SkillContentPane({
+  t,
+  title,
+  state,
+  body,
+  onRetry,
+  onOpenOntology,
+  onOpenSkill,
+}: {
   t: T;
-  accountGeneration: AccountGeneration;
-  skill: CognitionSkill;
-  openOntology: (id: string, version?: number) => void;
-  ontologySummaries: readonly OntologyMdSummary[];
+  title: string;
+  state: ReadState<{ content: string } | null>;
+  body: string;
+  onRetry: () => void;
+  onOpenOntology: (target: string) => void;
+  onOpenSkill?: (skillId: string) => void;
 }) {
-  const reader = useCallback(() => readCognitionSkillMarkdown(skill.id), [skill.id]);
-  const { state, reload } = useSkillRead(accountGeneration, reader);
-  const title = skill.displayTitle || skill.title;
-
   if (state.phase === 'loading') {
     return <p className="state-row" role="status"><Icon name="loader" />{t('common.loading', '加载中…')}</p>;
   }
   if (state.phase === 'failed') {
     return (
-      <div className="cognition-skills-content-fallback">
+      <div className="cognition-skills-inline-error">
         <p className="cognition-workspace-note">
           {t('cognition.skill_content_unavailable', '暂无法直接读取 SKILL.md 正文（{reason}）。', { reason: state.error })}
         </p>
-        <button type="button" className="text-button" onClick={() => void reload()}>
-          {t('rendererNext.retry', '重试')}
-        </button>
+        <Button
+          role="ghost"
+          size="sm"
+          label={t('rendererNext.retry', '重试')}
+          onClick={onRetry}
+        />
       </div>
     );
   }
-  const body = stripFrontmatter(state.value.content).trim();
   if (!body) {
     return <p className="section-empty">{t('cognition.skill_content_empty', '此技能正文还是空的。')}</p>;
   }
   return (
-    <div className="cognition-skills-markdown" data-cognition-skill-markdown>
+    <article className="cognition-skills-paper" data-cognition-skill-markdown>
       <OntologyMarkdown
         markdown={body}
         title={title}
-        onOpenOntology={(idVal, anchor) => {
-          const clean = idVal.trim();
-          if (!clean) return;
-          if (MD_ONTOLOGY_REF_RE.test(clean)) {
-            openOntology(clean);
-            return;
-          }
-          const matched = ontologySummaries.find(item => item.id === clean || item.title.trim() === clean);
-          const resolvedId = matched?.id ?? clean;
-          const cleanAnchor = anchor?.trim();
-          openOntology(cleanAnchor ? `md-rule:${resolvedId}:${cleanAnchor}` : `md:${resolvedId}`);
-        }}
+        stripOntologyMarkers
+        onOpenOntology={target => onOpenOntology(target)}
+        onOpenSkill={onOpenSkill}
       />
+    </article>
+  );
+}
+
+function SkillFilesPane({
+  t,
+  accountGeneration,
+  skillId,
+  files,
+  refreshKey,
+  onEditFile,
+}: {
+  t: T;
+  accountGeneration: AccountGeneration;
+  skillId: string;
+  files: SkillTreeNode[];
+  refreshKey: number;
+  onEditFile: (filePath: string) => void;
+}) {
+  const [activeFile, setActiveFile] = useState(() => defaultPackageFile(files));
+
+  useEffect(() => {
+    setActiveFile(prev => (prev && files.some(item => item.path === prev) ? prev : defaultPackageFile(files)));
+  }, [files, skillId]);
+
+  const effectiveFile = useMemo(
+    () => (activeFile && files.some(item => item.path === activeFile) ? activeFile : defaultPackageFile(files)),
+    [activeFile, files],
+  );
+
+  const fileReader = useCallback(async () => {
+    if (!skillId || !effectiveFile) return { content: '' };
+    const res = await readCustomSkillFile(skillId, effectiveFile);
+    if (res.ok === false) {
+      throw new Error(res.error || t('skills.files_load_failed', '无法读取技能文件。'));
+    }
+    return { content: res.content ?? '' };
+  }, [effectiveFile, skillId, t]);
+
+  const fileState = useSkillRead(accountGeneration, fileReader);
+  const { reload: reloadFile } = fileState;
+  const lastRefreshKey = useRef(refreshKey);
+
+  useEffect(() => {
+    if (lastRefreshKey.current !== refreshKey) {
+      lastRefreshKey.current = refreshKey;
+      if (effectiveFile) void reloadFile(true);
+    }
+  }, [effectiveFile, refreshKey, reloadFile]);
+
+  const groups = useMemo(() => {
+    const scripts: SkillTreeNode[] = [];
+    const evals: SkillTreeNode[] = [];
+    const references: SkillTreeNode[] = [];
+    const others: SkillTreeNode[] = [];
+    const skillMd: SkillTreeNode[] = [];
+    for (const item of files) {
+      if (item.path === 'SKILL.md') skillMd.push(item);
+      else if (item.path.startsWith('scripts/')) scripts.push(item);
+      else if (item.path.startsWith('evals/')) evals.push(item);
+      else if (item.path.startsWith('references/')) references.push(item);
+      else others.push(item);
+    }
+    const list: Array<{ id: string; label: string; prefix?: string; items: SkillTreeNode[] }> = [];
+    if (scripts.length) list.push({ id: 'scripts', label: 'scripts/', prefix: 'scripts/', items: scripts });
+    if (evals.length) list.push({ id: 'evals', label: 'evals/', prefix: 'evals/', items: evals });
+    if (references.length) list.push({ id: 'references', label: 'references/', prefix: 'references/', items: references });
+    if (others.length) list.push({ id: 'other', label: t('cognition.skill_files_group_other', '其他文件'), items: others });
+    if (skillMd.length) list.push({ id: 'skillmd', label: 'SKILL.md', items: skillMd });
+    return list;
+  }, [files, t]);
+
+  const codeLines = useMemo(
+    () => (fileState.state.phase === 'ready' ? splitCodeLines(fileState.state.value.content) : []),
+    [fileState.state],
+  );
+
+  return (
+    <div className="cognition-skills-files" data-cognition-skill-files={skillId}>
+      <nav
+        className="cognition-skill-files-nav"
+        aria-label={t('cognition.skill_files_list_aria', '技能包内文件列表')}
+      >
+        {groups.map(group => (
+          <div key={group.id} className="cognition-skill-files-group">
+            {group.id !== 'skillmd' && (
+              <span className="cognition-skill-files-group-label">{group.label}</span>
+            )}
+            <div className="cognition-skill-files-pills">
+              {group.items.map(item => {
+                const selected = item.path === effectiveFile;
+                const displayLabel = group.prefix && item.path.startsWith(group.prefix)
+                  ? item.path.slice(group.prefix.length)
+                  : item.path;
+                return (
+                  <button
+                    key={item.path}
+                    type="button"
+                    className={`cognition-skill-file-pill${selected ? ' is-active' : ''}`}
+                    aria-pressed={selected}
+                    title={item.path}
+                    data-cognition-skill-file={item.path}
+                    onClick={() => setActiveFile(item.path)}
+                  >
+                    {displayLabel}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        ))}
+      </nav>
+
+      {effectiveFile && (
+        <div className="cognition-skill-files-card">
+          <div className="cognition-skill-files-head">
+            <div className="cognition-skill-files-path">
+              <code>{effectiveFile}</code>
+              {fileState.state.phase === 'ready' && (
+                <span className="cognition-skill-files-lines">
+                  {t('cognition.skill_files_line_count', '{n} 行', { n: String(codeLines.length) })}
+                </span>
+              )}
+            </div>
+            <SharedButton
+              role="secondary"
+              size="sm"
+              icon="edit-pencil"
+              className="secondary-button"
+              label={t('cognition.skill_files_edit_this', '编辑此文件')}
+              attrs={{ 'data-cognition-skill-edit-active-file': effectiveFile }}
+              onClick={() => onEditFile(effectiveFile)}
+            />
+          </div>
+
+          {fileState.state.phase === 'loading' && (
+            <p className="state-row cognition-skill-files-empty" role="status">
+              <Icon name="loader" />
+              {t('common.loading', '加载中…')}
+            </p>
+          )}
+          {fileState.state.phase === 'failed' && (
+            <div className="cognition-skills-inline-error cognition-skill-files-empty">
+              <p className="cognition-workspace-note">
+                {t('cognition.skill_files_read_failed', '读取文件失败（{reason}）。', { reason: fileState.state.error })}
+              </p>
+              <Button
+                role="ghost"
+                size="sm"
+                label={t('rendererNext.retry', '重试')}
+                onClick={() => void reloadFile()}
+              />
+            </div>
+          )}
+          {fileState.state.phase === 'ready' && (
+            codeLines.length > 0 ? (
+              <pre className="cognition-skill-code-pre">
+                <code>
+                  {codeLines.map((line, idx) => (
+                    <span key={idx} className="cognition-skill-code-line">
+                      <span className="cognition-skill-code-ln" aria-hidden="true">{idx + 1}</span>
+                      <span className="cognition-skill-code-text">{line}</span>
+                    </span>
+                  ))}
+                </code>
+              </pre>
+            ) : (
+              <p className="section-empty cognition-skill-files-empty">
+                {t('cognition.skill_files_empty_file', '该文件目前为空。')}
+              </p>
+            )
+          )}
+        </div>
+      )}
     </div>
   );
 }
 
-function SkillHistoryPane({ t, accountGeneration, skillId }: {
+function SkillHistoryPane({
+  t,
+  accountGeneration,
+  skillId,
+  refreshKey,
+}: {
   t: T;
   accountGeneration: AccountGeneration;
   skillId: string;
+  refreshKey: number;
 }) {
   const versionsReader = useCallback(() => readCognitionSkillVersions(skillId), [skillId]);
   const evoReader = useCallback(() => readSkillEvolutionProposals(skillId), [skillId]);
   const versions = useSkillRead(accountGeneration, versionsReader);
   const evolutions = useSkillRead(accountGeneration, evoReader);
+  const { reload: reloadVersions } = versions;
+  const { reload: reloadEvolutions } = evolutions;
+  const lastRefreshKey = useRef(refreshKey);
+
+  useEffect(() => {
+    if (lastRefreshKey.current !== refreshKey) {
+      lastRefreshKey.current = refreshKey;
+      void reloadVersions(true);
+      void reloadEvolutions(true);
+    }
+  }, [refreshKey, reloadEvolutions, reloadVersions]);
 
   return (
     <div className="cognition-skills-history">
@@ -284,10 +512,15 @@ function SkillHistoryPane({ t, accountGeneration, skillId }: {
         <h4>{t('cognition.skill_home_version', '版本记录')}</h4>
         {versions.state.phase === 'loading' && <p className="state-row" role="status">{t('common.loading', '加载中…')}</p>}
         {versions.state.phase === 'failed' && (
-          <p className="plugin-install-error" role="alert">
-            {versions.state.error}
-            <button type="button" className="text-button" onClick={() => void versions.reload()}>{t('rendererNext.retry', '重试')}</button>
-          </p>
+          <div className="plugin-install-error cognition-skills-inline-error" role="alert">
+            <span>{versions.state.error}</span>
+            <Button
+              role="ghost"
+              size="sm"
+              label={t('rendererNext.retry', '重试')}
+              onClick={() => void versions.reload()}
+            />
+          </div>
         )}
         {versions.state.phase === 'ready' && (
           versions.state.value.versions.length > 0 ? (
@@ -295,9 +528,11 @@ function SkillHistoryPane({ t, accountGeneration, skillId }: {
               {versions.state.value.versions.map(ver => (
                 <li key={ver.revisionId || ver.version} data-cognition-skill-version={ver.version}>
                   <div className="cognition-workspace-row-copy">
-                    <strong>v{ver.version}</strong>
-                    <time dateTime={ver.at}>{dateLabel(ver.at)}</time>
-                    {ver.note && <p>{ver.note}</p>}
+                    <div className="cognition-skills-history-head">
+                      <strong className="cognition-skills-meta-ver">v{ver.version}</strong>
+                      <time dateTime={ver.at}>{dateLabel(ver.at)}</time>
+                    </div>
+                    {ver.note && <p className="cognition-skills-history-note">{ver.note}</p>}
                   </div>
                 </li>
               ))}
@@ -312,10 +547,15 @@ function SkillHistoryPane({ t, accountGeneration, skillId }: {
         <h4>{t('cognition.skill_evolution_title', '演进记录')}</h4>
         {evolutions.state.phase === 'loading' && <p className="state-row" role="status">{t('common.loading', '加载中…')}</p>}
         {evolutions.state.phase === 'failed' && (
-          <p className="plugin-install-error" role="alert">
-            {evolutions.state.error}
-            <button type="button" className="text-button" onClick={() => void evolutions.reload()}>{t('rendererNext.retry', '重试')}</button>
-          </p>
+          <div className="plugin-install-error cognition-skills-inline-error" role="alert">
+            <span>{evolutions.state.error}</span>
+            <Button
+              role="ghost"
+              size="sm"
+              label={t('rendererNext.retry', '重试')}
+              onClick={() => void evolutions.reload()}
+            />
+          </div>
         )}
         {evolutions.state.phase === 'ready' && (
           evolutions.state.value.length > 0 ? (
@@ -325,12 +565,14 @@ function SkillHistoryPane({ t, accountGeneration, skillId }: {
                 return (
                   <li key={proposal.id} data-cognition-skill-evolution-id={proposal.id}>
                     <div className="cognition-workspace-row-copy">
-                      <strong>
-                        {t(`cognition.skill_evolution_${proposal.status}`, proposal.status)}
-                        {proposal.promotedVersion && ` v${proposal.promotedVersion}`}
-                      </strong>
-                      <time dateTime={at}>{dateLabel(at)}</time>
-                      {proposal.rationale && <p>{proposal.rationale}</p>}
+                      <div className="cognition-skills-history-head">
+                        <strong>
+                          {t(`cognition.skill_evolution_${proposal.status}`, proposal.status)}
+                          {proposal.promotedVersion && ` v${proposal.promotedVersion}`}
+                        </strong>
+                        <time dateTime={at}>{dateLabel(at)}</time>
+                      </div>
+                      {proposal.rationale && <p className="cognition-skills-history-note">{proposal.rationale}</p>}
                       {proposal.eval?.status && (
                         <p className="cognition-workspace-note">
                           {t(`cognition.skill_evolution_eval_${proposal.eval.status}`, proposal.eval.status)}
@@ -370,12 +612,20 @@ export function CognitionSkills({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [receipt, setReceipt] = useState<string>();
+  const [contentEpoch, setContentEpoch] = useState(0);
+  const [includeDialogOpen, setIncludeDialogOpen] = useState(false);
+  const [filesDialogOpen, setFilesDialogOpen] = useState(false);
+  const [filesDialogInitialFile, setFilesDialogInitialFile] = useState<string | undefined>(undefined);
+  const [versionsDialogOpen, setVersionsDialogOpen] = useState(false);
+  const [tocOpen, setTocOpen] = useState(true);
+  const [activeTocId, setActiveTocId] = useState('');
   const [backlinks, setBacklinks] = useState<BacklinksState>(() => ({
     loading: true,
     summaries: [],
     bySkillKey: new Map(),
   }));
   const writeLock = useRef(false);
+  const detailRef = useRef<HTMLDivElement>(null);
   const openedSkill = useRef<string | undefined>(undefined);
   const backlinkToken = useRef(0);
   const docCacheRef = useRef<{ account: number; docs: Map<string, OntologyMdDocument> }>({
@@ -411,21 +661,43 @@ export function CognitionSkills({
     }
   }, [accountGeneration, mounted]);
 
+  const { state: catalogState, reload: reloadCatalog } = catalog;
+
   useEffect(() => {
     void loadBacklinks();
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let pendingOntology = false;
+    let pendingSkills = false;
     const stop = window.cogseed?.onPushEvent?.('cognition:changed', event => {
-      if (event.collection === 'ontology') {
-        if (timer) clearTimeout(timer);
-        timer = setTimeout(() => void loadBacklinks(), 260);
+      const collection = String(event?.collection || '');
+      if (collection === 'ontology') {
+        pendingOntology = true;
+      } else if (collection === 'skill-evolution' || collection === 'cognition-scan') {
+        pendingSkills = true;
+      } else {
+        return;
       }
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        const shouldReloadOntology = pendingOntology;
+        const shouldReloadSkills = pendingSkills;
+        pendingOntology = false;
+        pendingSkills = false;
+        timer = undefined;
+        if (shouldReloadOntology) void loadBacklinks();
+        if (shouldReloadSkills) {
+          void reload(true);
+          void reloadCatalog(true);
+          setContentEpoch(seq => seq + 1);
+        }
+      }, 260);
     });
     return () => {
       backlinkToken.current += 1;
       if (timer) clearTimeout(timer);
       stop?.();
     };
-  }, [loadBacklinks]);
+  }, [loadBacklinks, reload, reloadCatalog]);
 
   const home = state.phase === 'ready' ? state.value : [];
   const includedIds = useMemo(() => new Set(home.map(skill => skill.id)), [home]);
@@ -461,6 +733,12 @@ export function CognitionSkills({
     }
   }, [initialSkillId, missingSkillId, selectedId, state]);
 
+  useEffect(() => {
+    setFilesDialogOpen(false);
+    setFilesDialogInitialFile(undefined);
+    setVersionsDialogOpen(false);
+  }, [selectedId]);
+
   const query = search.trim().toLocaleLowerCase();
   const visibleSkills = useMemo(() => home.filter(skill => {
     if (!query) return true;
@@ -474,14 +752,141 @@ export function CognitionSkills({
     [backlinks.bySkillKey, selectedSkill],
   );
   const selectedRefIsMd = Boolean(selectedSkill?.reference && MD_ONTOLOGY_REF_RE.test(selectedSkill.reference.id));
+  const selectedSkillId = selectedSkill?.id || '';
+  const markdownReader = useCallback(
+    () => (selectedSkillId ? readCognitionSkillMarkdown(selectedSkillId) : Promise.resolve(null)),
+    [selectedSkillId],
+  );
+  const treeReader = useCallback(async (): Promise<SkillTreeNode[]> => {
+    if (!selectedSkillId) return [];
+    try {
+      const res = await readCustomSkillTree(selectedSkillId);
+      if (res.ok === false) return [];
+      return flattenSkillTree(res.tree);
+    } catch {
+      return [];
+    }
+  }, [selectedSkillId]);
+  const skillMarkdown = useSkillRead(accountGeneration, markdownReader);
+  const skillTree = useSkillRead(accountGeneration, treeReader);
+  const { reload: reloadSkillMarkdown } = skillMarkdown;
+  const { reload: reloadSkillTree } = skillTree;
+  const lastContentEpoch = useRef(contentEpoch);
 
-  const refresh = () => {
+  useEffect(() => {
+    if (lastContentEpoch.current !== contentEpoch) {
+      lastContentEpoch.current = contentEpoch;
+      if (selectedSkillId) {
+        void reloadSkillMarkdown(true);
+        void reloadSkillTree(true);
+      }
+    }
+  }, [contentEpoch, reloadSkillMarkdown, reloadSkillTree, selectedSkillId]);
+
+  const packageFiles = useMemo(
+    () => (skillTree.state.phase === 'ready' ? skillTree.state.value : []),
+    [skillTree.state],
+  );
+  const extraPackageFiles = useMemo(
+    () => packageFiles.filter(item => item.path !== 'SKILL.md'),
+    [packageFiles],
+  );
+  const scriptPackageCount = useMemo(
+    () => extraPackageFiles.filter(item => item.path.startsWith('scripts/')).length,
+    [extraPackageFiles],
+  );
+  const hasExtraPackageFiles = extraPackageFiles.length > 0;
+
+  useEffect(() => {
+    if (detailTab === 'files' && skillTree.state.phase === 'ready' && !hasExtraPackageFiles) {
+      setDetailTab('content');
+    }
+  }, [detailTab, hasExtraPackageFiles, skillTree.state.phase]);
+
+  const skillBody = useMemo(
+    () => (skillMarkdown.state.phase === 'ready' && skillMarkdown.state.value
+      ? stripFrontmatter(skillMarkdown.state.value.content).trim()
+      : ''),
+    [skillMarkdown.state],
+  );
+  const skillHeadings = useMemo(
+    () => (skillBody ? extractMarkdownHeadings(skillBody) : []),
+    [skillBody],
+  );
+
+  useEffect(() => {
+    setActiveTocId(skillHeadings[0]?.id ?? '');
+  }, [selectedSkillId, skillHeadings]);
+
+  useEffect(() => {
+    const container = detailRef.current;
+    if (!container || detailTab !== 'content' || !tocOpen || !skillHeadings.length) return;
+    let raf = 0;
+    const updateActive = () => {
+      raf = 0;
+      const nodes = Array.from(container.querySelectorAll<HTMLElement>('[data-ontmd-toc-id]'));
+      if (!nodes.length) return;
+      const topThreshold = container.getBoundingClientRect().top + 120;
+      let currentId = nodes[0].dataset.ontmdTocId ?? '';
+      for (const node of nodes) {
+        if (node.getBoundingClientRect().top <= topThreshold) {
+          currentId = node.dataset.ontmdTocId ?? currentId;
+        } else {
+          break;
+        }
+      }
+      if (currentId) setActiveTocId(prev => (prev === currentId ? prev : currentId));
+    };
+    const onScroll = () => {
+      if (!raf) raf = window.requestAnimationFrame(updateActive);
+    };
+    container.addEventListener('scroll', onScroll, { passive: true });
+    return () => {
+      container.removeEventListener('scroll', onScroll);
+      if (raf) window.cancelAnimationFrame(raf);
+    };
+  }, [detailTab, selectedSkillId, skillHeadings.length, tocOpen]);
+
+  const scrollToTocHeading = useCallback((headingId: string) => {
+    const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+      ? CSS.escape(headingId)
+      : headingId.replace(/[^a-zA-Z0-9_-]/g, '');
+    const target = detailRef.current?.querySelector<HTMLElement>(`[data-ontmd-toc-id="${escaped}"]`) ?? null;
+    if (!target) return;
+    setActiveTocId(headingId);
+    flashElement(target);
+  }, []);
+
+  const showTocAside = detailTab === 'content'
+    && Boolean(selectedSkill)
+    && skillMarkdown.state.phase === 'ready'
+    && tocOpen
+    && skillHeadings.length > 0;
+
+  const refresh = useCallback(() => {
     setReceipt(undefined);
     setError('');
-    void reload();
-    void catalog.reload();
+    void reload(state.phase === 'ready');
+    void reloadCatalog(catalogState.phase === 'ready');
     void loadBacklinks(true);
-  };
+    setContentEpoch(seq => seq + 1);
+  }, [catalogState.phase, loadBacklinks, reload, reloadCatalog, state.phase]);
+
+  const handleOpenInlineSkill = useCallback((target: string) => {
+    const clean = normalizeSkillKey(target);
+    const hit = home.find(item =>
+      normalizeSkillKey(item.id) === clean
+      || normalizeSkillKey(item.title) === clean
+      || normalizeSkillKey(item.displayTitle) === clean,
+    );
+    if (hit) {
+      setMissingSkillId('');
+      setSelectedId(hit.id);
+      setDetailTab('content');
+    } else if (target.trim()) {
+      setMissingSkillId(target.trim());
+    }
+  }, [home]);
 
   const includeSkill = async (id: string) => {
     if (writeLock.current) return;
@@ -503,6 +908,8 @@ export function CognitionSkills({
       setReceipt(skill.id);
       setMissingSkillId('');
       setSelectedId(skill.id);
+      setDetailTab('content');
+      setIncludeDialogOpen(false);
       await catalog.reload(true);
     } catch (cause) {
       if (current()) setError(errorText(cause));
@@ -518,301 +925,585 @@ export function CognitionSkills({
     manual: t('cognition.skill_source_manual', '手动纳入'),
   };
 
+  const selectedName = selectedSkill ? (selectedSkill.displayTitle || selectedSkill.title) : '';
+  const selectedUsageCount = selectedSkill ? (selectedSkill.usage?.tasks ?? selectedSkill.usage?.count ?? 0) : 0;
+  const selectedLastUsedAt = selectedSkill?.usage?.lastUsedAt || selectedSkill?.usage?.lastAt;
+
+  const packageFilesMetaLabel = useMemo(() => {
+    if (!hasExtraPackageFiles) return '';
+    if (scriptPackageCount > 0 && scriptPackageCount === extraPackageFiles.length) {
+      return t('cognition.skill_meta_scripts', '含 {n} 个脚本', { n: String(scriptPackageCount) });
+    }
+    if (scriptPackageCount > 0) {
+      return t('cognition.skill_meta_scripts_and_files', '含 {scripts} 个脚本 · {total} 个包内文件', {
+        scripts: String(scriptPackageCount),
+        total: String(extraPackageFiles.length),
+      });
+    }
+    return t('cognition.skill_meta_package_files', '含 {n} 个包内文件', {
+      n: String(extraPackageFiles.length),
+    });
+  }, [extraPackageFiles.length, hasExtraPackageFiles, scriptPackageCount, t]);
+
+  const renderOntologyRefMeta = () => {
+    if (!selectedSkill) return null;
+    const countLabel = t('cognition.skill_referenced_count', '被 {n} 处本体引用', {
+      n: String(selectedBacklinks.length),
+    });
+    const registeredLabel = t('cognition.skill_pointer_registered', '已关联本体');
+    const unreferencedLabel = t('cognition.skill_unreferenced', '暂未被本体引用');
+
+    if (selectedSkill.reference && selectedRefIsMd) {
+      return (
+        <SharedButton
+          role="ghost"
+          size="sm"
+          className="cognition-skills-meta-link"
+          label={selectedBacklinks.length > 0 ? countLabel : registeredLabel}
+          attrs={{
+            'data-cognition-skill-ontology': selectedSkill.reference.id,
+            title: selectedSkill.reference.id,
+          }}
+          onClick={() => openOntology(
+            selectedSkill.reference!.id,
+            selectedSkill.reference!.versionPolicy === 'pinned' ? selectedSkill.reference!.targetVersion : undefined,
+          )}
+        />
+      );
+    }
+    if (selectedBacklinks.length > 0) {
+      return (
+        <SharedButton
+          role="ghost"
+          size="sm"
+          className="cognition-skills-meta-link"
+          label={countLabel}
+          attrs={{
+            ...(selectedSkill.reference ? { 'data-cognition-skill-ontology': selectedSkill.reference.id } : {}),
+            title: t('cognition.skill_pointer_jump_backlink', '跳转到引用此技能的本体：{title}', {
+              title: selectedBacklinks[0].ontologyTitle,
+            }),
+          }}
+          onClick={() => openOntology(selectedBacklinks[0].recordId)}
+        />
+      );
+    }
+    if (selectedSkill.reference) {
+      return (
+        <span
+          className="cognition-skills-meta-muted"
+          data-cognition-skill-ontology={selectedSkill.reference.id}
+          title={t('cognition.skill_pointer_registry_hint', '已登记在技能指针表，可被本体文档通过 [[skill:...]] 引用')}
+        >
+          {registeredLabel}
+        </span>
+      );
+    }
+    return <span className="cognition-skills-meta-muted">{unreferencedLabel}</span>;
+  };
+
   return (
-    <section className="recall-kstar cognition-workspace-view cognition-skills-page">
-      {state.phase === 'loading' && <p className="state-row" role="status">{t('common.loading', '加载中…')}</p>}
-      {state.phase === 'failed' && <p className="plugin-install-error" role="alert">{state.error}</p>}
+    <section className="recall-kstar cognition-workspace-view cognition-skills-view">
+      {state.phase === 'loading' && (
+        <p className="state-row cognition-skills-state-pad" role="status">
+          <Icon name="loader" />
+          {t('common.loading', '加载中…')}
+        </p>
+      )}
+      {state.phase === 'failed' && (
+        <div className="cognition-skills-notice is-error" role="alert">
+          <span>{state.error}</span>
+          <Button
+            role="ghost"
+            size="sm"
+            label={t('rendererNext.retry', '重试')}
+            onClick={() => void reload()}
+          />
+        </div>
+      )}
       {receipt && (
-        <p role="status" className="task-continuation-ok" data-cognition-skill-mark-receipt={receipt}>
+        <p role="status" className="cognition-skills-notice is-ok" data-cognition-skill-mark-receipt={receipt}>
           {t('cognition.skill_mark_done', '已纳入认知技能')}
         </p>
       )}
       {missingSkillId && (
-        <div role="status" className="cognition-skills-missing-notice" data-cognition-skill-missing={missingSkillId}>
+        <div role="status" className="cognition-skills-notice is-warn" data-cognition-skill-missing={missingSkillId}>
           <span>
             {t('cognition.skill_deeplink_missing', '未在已纳入认知技能中找到「{name}」，可能尚未纳入认知或已卸载。', {
               name: missingSkillId,
             })}
           </span>
-          <button type="button" className="text-button" onClick={() => setMissingSkillId('')}>
-            {t('common.close', '关闭')}
-          </button>
+          <Button
+            role="ghost"
+            size="sm"
+            label={t('common.close', '关闭')}
+            onClick={() => setMissingSkillId('')}
+          />
         </div>
       )}
-      {error && <p role="alert" className="plugin-install-error" data-cognition-skill-mark-error>{error}</p>}
+      {error && !includeDialogOpen && (
+        <p role="alert" className="cognition-skills-notice is-error" data-cognition-skill-mark-error>
+          {error}
+        </p>
+      )}
 
       {state.phase === 'ready' && (
-        <div className="recall-kstar-layout cognition-skills-layout" data-cognition-skills-has-selection={Boolean(selectedSkill)}>
-          <nav className="recall-kstar-list cognition-skills-list" aria-label={t('cognition.tab_skill', '认知技能')}>
-            <div className="cognition-skills-list-bar">
-              <input
-                type="search"
-                className="cognition-workspace-search"
-                value={search}
-                aria-label={t('cognition.skill_search_ph', '搜索认知技能…')}
-                placeholder={t('cognition.skill_search_ph', '搜索认知技能…')}
-                onChange={event => setSearch(event.currentTarget.value)}
-              />
-              <button
-                type="button"
-                className="icon-button"
-                disabled={busy}
-                onClick={refresh}
-                title={t('common.refresh', '刷新')}
-                aria-label={t('common.refresh', '刷新')}
-              >
-                <Icon name="refresh" />
-              </button>
-            </div>
-
-            {!home.length && (
-              <div className="section-empty">
-                <p>{t('cognition.skill_home_empty', '还没有纳入认知的技能')}</p>
+        <CognitionSplitShell
+          storageKey="cognition-skills"
+          defaultLeftWidth={264}
+          minLeftWidth={220}
+          maxLeftWidth={380}
+          className="cognition-skills-shell"
+          hasSelection={Boolean(selectedSkill)}
+          selectionAttrName="data-cognition-skills-has-selection"
+          left={
+            <nav className="cognition-skills-index" aria-label={t('cognition.tab_skill', '认知技能')}>
+              <div className="cognition-index-bar">
+                <SharedField
+                  id="cognition-skills-search"
+                  type="search"
+                  className="cognition-workspace-search"
+                  value={search}
+                  ariaLabel={t('cognition.skill_search_ph', '搜索认知技能…')}
+                  placeholder={t('cognition.skill_search_ph', '搜索认知技能…')}
+                  onChange={setSearch}
+                />
+                {candidates.length > 0 && (
+                  <SharedButton
+                    iconOnly
+                    icon="plus"
+                    role="ghost"
+                    label={t('cognition.skill_include_btn', '纳入已有技能')}
+                    title={t('cognition.skill_include_btn', '纳入已有技能')}
+                    disabled={busy}
+                    attrs={{ 'data-cognition-skill-include-open': '' }}
+                    onClick={() => { setError(''); setIncludeDialogOpen(true); }}
+                  />
+                )}
+                <SharedButton
+                  iconOnly
+                  icon="refresh"
+                  role="ghost"
+                  label={t('common.refresh', '刷新')}
+                  title={t('common.refresh', '刷新')}
+                  disabled={busy}
+                  onClick={refresh}
+                />
               </div>
-            )}
 
-            {home.length > 0 && !visibleSkills.length && (
-              <p className="section-empty">{t('cognition.ontmd_search_empty', '没有找到匹配内容')}</p>
-            )}
-
-            {visibleSkills.map(skill => {
-              const active = selectedId === skill.id;
-              return (
-                <button
-                  key={skill.id}
-                  type="button"
-                  className={`cognition-skills-card-btn${active ? ' is-selected' : ''}`}
-                  data-cognition-skill-id={skill.id}
-                  aria-current={active ? 'true' : undefined}
-                  onClick={() => { setMissingSkillId(''); setSelectedId(skill.id); setDetailTab('content'); }}
-                >
-                  <strong className="cognition-skills-card-title">{skill.displayTitle || skill.title}</strong>
-                  <span className="cognition-skills-card-meta">
-                    <span className="cognition-status-pill" data-state={skill.status}>{skillStatusLabel(t, skill.status)}</span>
-                    <span>{skill.version ? `v${skill.version}` : t('cognition.skill_version_unrecorded', '未记录')}</span>
-                    {skill.usage && skill.usage.count > 0 && (
-                      <span>{t('cognition.skill_usage_short', '用过 {n} 次', { n: String(skill.usage.count) })}</span>
-                    )}
-                  </span>
-                </button>
-              );
-            })}
-
-            {candidates.length > 0 && (
-              <details className="cognition-skills-candidates" open={!home.length}>
-                <summary>
-                  {t('cognition.skill_candidates_title', '未纳入的自建技能')} ({candidates.length})
-                </summary>
-                <p className="cognition-workspace-note">
-                  {t('cognition.skill_candidates_hint', '纳入只建立归属标记与本体登记，不复制技能正文。')}
-                </p>
-                <ul className="cognition-skills-candidates-list">
-                  {candidates.map(skill => (
-                    <li key={skill.id}>
-                      <div className="cognition-skills-candidate-copy">
-                        <strong>{skill.name}</strong>
-                        {(skill.description_zh || skill.description_en) && (
-                          <p>{skill.description_zh || skill.description_en}</p>
-                        )}
-                      </div>
+              <div className="cognition-index-scroll">
+                {!home.length && (
+                  <div className="cognition-skills-index-empty">
+                    <p className="section-empty">{t('cognition.skill_home_empty', '还没有纳入认知的技能')}</p>
+                    {candidates.length > 0 && (
                       <SharedButton
                         role="secondary"
+                        size="sm"
+                        icon="plus"
                         className="secondary-button"
-                        label={t('cognition.skill_mark', '纳入认知')}
+                        label={t('cognition.skill_include_btn', '纳入已有技能')}
                         disabled={busy}
-                        attrs={{ 'data-cognition-skill-mark': skill.id }}
-                        onClick={() => void includeSkill(skill.id)}
+                        onClick={() => { setError(''); setIncludeDialogOpen(true); }}
                       />
-                    </li>
-                  ))}
-                </ul>
-              </details>
-            )}
-          </nav>
-
-          <div className="plugin-detail recall-kstar-detail cognition-skills-detail">
-            {selectedSkill ? (
-              <>
-                <button type="button" className="text-button recall-kstar-back" onClick={() => setSelectedId('')}>
-                  <Icon name="chevron-left" />{t('contacts.back', '返回列表')}
-                </button>
-
-                <header className="cognition-skills-detail-head">
-                  <div className="cognition-skills-detail-badges">
-                    <span className="cognition-status-pill" data-state={selectedSkill.status}>
-                      {skillStatusLabel(t, selectedSkill.status)}
-                    </span>
-                    <span className="cognition-pill is-version">
-                      {selectedSkill.version ? `v${selectedSkill.version}` : t('cognition.skill_version_unrecorded', '未记录')}
-                    </span>
-                    {selectedSkill.source && Object.hasOwn(sourceLabels, selectedSkill.source) && (
-                      <span className="cognition-pill">{sourceLabels[selectedSkill.source]}</span>
-                    )}
-                    {selectedSkill.reference ? (
-                      selectedRefIsMd ? (
-                        <SharedButton
-                          role="ghost"
-                          className="cognition-skills-ont-link"
-                          label={`${t('cognition.skill_home_pointer', '本体登记')}：${skillReferenceLabel(t, selectedSkill.reference)}`}
-                          attrs={{ 'data-cognition-skill-ontology': selectedSkill.reference.id, title: selectedSkill.reference.id }}
-                          onClick={() => openOntology(
-                            selectedSkill.reference!.id,
-                            selectedSkill.reference!.versionPolicy === 'pinned' ? selectedSkill.reference!.targetVersion : undefined,
-                          )}
-                        />
-                      ) : selectedBacklinks.length > 0 ? (
-                        <SharedButton
-                          role="ghost"
-                          className="cognition-skills-ont-link"
-                          label={`${t('cognition.skill_home_pointer', '本体登记')}：${skillReferenceLabel(t, selectedSkill.reference)}`}
-                          attrs={{
-                            'data-cognition-skill-ontology': selectedSkill.reference.id,
-                            title: t('cognition.skill_pointer_jump_backlink', '跳转到引用此技能的本体：{title}', {
-                              title: selectedBacklinks[0].ontologyTitle,
-                            }),
-                          }}
-                          onClick={() => openOntology(selectedBacklinks[0].recordId)}
-                        />
-                      ) : (
-                        <span
-                          className="cognition-pill"
-                          data-cognition-skill-ontology={selectedSkill.reference.id}
-                          title={t('cognition.skill_pointer_registry_hint', '已登记在技能指针表，可被本体文档通过 [[skill:...]] 引用')}
-                        >
-                          {`${t('cognition.skill_home_pointer', '本体登记')}：${skillReferenceLabel(t, selectedSkill.reference)}`}
-                        </span>
-                      )
-                    ) : (
-                      <span className="cognition-pill">{t('cognition.skill_reference_missing', '本体未登记')}</span>
                     )}
                   </div>
-                  <h3>{selectedSkill.displayTitle || selectedSkill.title}</h3>
-                  {selectedSkill.description && <p className="cognition-skills-detail-desc">{selectedSkill.description}</p>}
-                </header>
-
-                <div className="cognition-skills-subtabs" role="tablist" aria-label={t('cognition.skill_detail_views', '技能详情视图')}>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={detailTab === 'content'}
-                    className={`cognition-skills-subtab${detailTab === 'content' ? ' is-active' : ''}`}
-                    onClick={() => setDetailTab('content')}
-                  >
-                    {t('cognition.skill_tab_content', '技能正文')}
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={detailTab === 'history'}
-                    className={`cognition-skills-subtab${detailTab === 'history' ? ' is-active' : ''}`}
-                    data-cognition-skill-detail={selectedSkill.id}
-                    onClick={() => setDetailTab('history')}
-                  >
-                    {t('cognition.skill_tab_history', '版本与演进')}
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={detailTab === 'usage'}
-                    className={`cognition-skills-subtab${detailTab === 'usage' ? ' is-active' : ''}`}
-                    onClick={() => setDetailTab('usage')}
-                  >
-                    {t('cognition.skill_tab_usage', '使用与关联')}
-                  </button>
-                </div>
-
-                {detailTab === 'content' && (
-                  <SkillContentPane
-                    key={selectedSkill.id}
-                    t={t}
-                    accountGeneration={accountGeneration}
-                    skill={selectedSkill}
-                    openOntology={openOntology}
-                    ontologySummaries={backlinks.summaries}
-                  />
                 )}
 
-                {detailTab === 'history' && (
-                  <SkillHistoryPane
-                    key={selectedSkill.id}
-                    t={t}
-                    accountGeneration={accountGeneration}
-                    skillId={selectedSkill.id}
-                  />
+                {home.length > 0 && !visibleSkills.length && (
+                  <p className="section-empty cognition-skills-index-empty-text">
+                    {t('cognition.ontmd_search_empty', '没有找到匹配内容')}
+                  </p>
                 )}
 
-                {detailTab === 'usage' && (
-                  <div className="cognition-skills-usage">
-                    <dl className="plugin-facts">
-                      <dt>{t('cognition.skill_usage_count', '近期任务使用次数')}</dt>
-                      <dd>{selectedSkill.usage?.count ?? 0}</dd>
-                      <dt>{t('cognition.skill_usage_last_at', '最近一次使用')}</dt>
-                      <dd>{selectedSkill.usage?.lastAt ? dateLabel(selectedSkill.usage.lastAt) : t('cognition.activity_not_recorded', '尚未记录')}</dd>
-                      <dt>{t('cognition.skill_usage_last_ver', '最近使用版本')}</dt>
-                      <dd>{selectedSkill.usage?.lastVersion ? `v${selectedSkill.usage.lastVersion}` : '—'}</dd>
-                      <dt>{t('cognition.skill_included_at', '纳入认知时间')}</dt>
-                      <dd>{selectedSkill.includedAt ? dateLabel(selectedSkill.includedAt) : '—'}</dd>
-                      <dt>{t('cognition.skill_home_pointer', '本体登记方式')}</dt>
-                      <dd>{skillReferenceLabel(t, selectedSkill.reference)}</dd>
-                    </dl>
-                    <section className="cognition-skills-subblock cognition-skills-backlinks" data-cognition-skill-backlinks>
-                      <div className="cognition-skills-backlinks-head">
-                        <h4>{t('cognition.skill_ontology_backlinks_title', '引用此技能的本体')}</h4>
-                        {selectedBacklinks.length > 0 && (
-                          <span className="cognition-pill">
-                            {t('cognition.skill_ontology_backlinks_count', '{n} 处引用', { n: String(selectedBacklinks.length) })}
-                          </span>
+                {visibleSkills.map(skill => {
+                  const active = selectedId === skill.id;
+                  const usageCount = skill.usage?.tasks ?? skill.usage?.count ?? 0;
+                  const metaParts = [
+                    skillStatusLabel(t, skill.status),
+                    skill.source && Object.hasOwn(sourceLabels, skill.source) ? sourceLabels[skill.source] : '',
+                    usageCount > 0
+                      ? t('cognition.skill_usage_short', '用过 {n} 次', { n: String(usageCount) })
+                      : '',
+                  ].filter(Boolean);
+
+                  return (
+                    <button
+                      key={skill.id}
+                      type="button"
+                      className={`cognition-index-row cognition-skills-row${active ? ' is-selected' : ''}`}
+                      data-cognition-skill-id={skill.id}
+                      aria-current={active ? 'true' : undefined}
+                      onClick={() => { setMissingSkillId(''); setSelectedId(skill.id); setDetailTab('content'); }}
+                    >
+                      <span className="cognition-skills-row-head">
+                        <span className="cognition-skills-row-title">{skill.displayTitle || skill.title}</span>
+                        <span className="cognition-skills-row-ver">
+                          {skill.version ? `v${skill.version}` : t('cognition.skill_version_unrecorded', '未记录')}
+                        </span>
+                      </span>
+                      <span className="cognition-skills-row-meta">{metaParts.join(' · ')}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </nav>
+          }
+          right={
+            <div ref={detailRef} className="cognition-skills-detail">
+              {selectedSkill ? (
+                <div className="cognition-skills-detail-inner">
+                  <Button
+                    role="ghost"
+                    size="sm"
+                    icon="chevron-left"
+                    label={t('contacts.back', '返回列表')}
+                    className="recall-kstar-back cognition-skills-back"
+                    onClick={() => setSelectedId('')}
+                  />
+
+                  <header className="cognition-skills-detail-head">
+                    <div className="cognition-skills-header-top">
+                      <div className="cognition-meta-line">
+                        <span className="cognition-text-status" data-state={selectedSkill.status}>
+                          {skillStatusLabel(t, selectedSkill.status)}
+                        </span>
+                        <span className="cognition-meta-sep" aria-hidden="true">·</span>
+                        <span className="cognition-skills-meta-ver">
+                          {selectedSkill.version ? `v${selectedSkill.version}` : t('cognition.skill_version_unrecorded', '未记录')}
+                        </span>
+                        {selectedSkill.source && Object.hasOwn(sourceLabels, selectedSkill.source) && (
+                          <>
+                            <span className="cognition-meta-sep" aria-hidden="true">·</span>
+                            <span>{sourceLabels[selectedSkill.source]}</span>
+                          </>
+                        )}
+                        {selectedUsageCount > 0 && (
+                          <>
+                            <span className="cognition-meta-sep" aria-hidden="true">·</span>
+                            <span>
+                              {t('cognition.skill_usage_short', '用过 {n} 次', { n: String(selectedUsageCount) })}
+                            </span>
+                          </>
+                        )}
+                        {hasExtraPackageFiles && (
+                          <>
+                            <span className="cognition-meta-sep" aria-hidden="true">·</span>
+                            <SharedButton
+                              role="ghost"
+                              size="sm"
+                              className="cognition-skills-meta-link"
+                              label={packageFilesMetaLabel}
+                              attrs={{ 'data-cognition-skill-files-meta': selectedSkill.id }}
+                              onClick={() => setDetailTab('files')}
+                            />
+                          </>
+                        )}
+                        <span className="cognition-meta-sep" aria-hidden="true">·</span>
+                        {renderOntologyRefMeta()}
+                      </div>
+
+                      <div className="cognition-ontology-actions cognition-skills-header-actions">
+                        <div
+                          className="cognition-ontology-view-switch cognition-skills-subtabs"
+                          role="tablist"
+                          aria-label={t('cognition.skill_detail_views', '技能详情视图')}
+                        >
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={detailTab === 'content'}
+                            className={`cognition-ontology-view-tab${detailTab === 'content' ? ' is-active' : ''}`}
+                            onClick={() => setDetailTab('content')}
+                          >
+                            {t('cognition.skill_tab_content', '技能正文')}
+                          </button>
+                          {hasExtraPackageFiles && (
+                            <button
+                              type="button"
+                              role="tab"
+                              aria-selected={detailTab === 'files'}
+                              className={`cognition-ontology-view-tab${detailTab === 'files' ? ' is-active' : ''}`}
+                              data-cognition-skill-tab-files={selectedSkill.id}
+                              onClick={() => setDetailTab('files')}
+                            >
+                              {t('cognition.skill_tab_files', '包内文件')}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={detailTab === 'history'}
+                            className={`cognition-ontology-view-tab${detailTab === 'history' ? ' is-active' : ''}`}
+                            data-cognition-skill-detail={selectedSkill.id}
+                            onClick={() => setDetailTab('history')}
+                          >
+                            {t('cognition.skill_tab_history', '版本与演进')}
+                          </button>
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={detailTab === 'usage'}
+                            className={`cognition-ontology-view-tab${detailTab === 'usage' ? ' is-active' : ''}`}
+                            onClick={() => setDetailTab('usage')}
+                          >
+                            {t('cognition.skill_tab_usage', '使用与关联')}
+                          </button>
+                        </div>
+
+                        <SharedButton
+                          role="secondary"
+                          size="sm"
+                          icon="edit-pencil"
+                          className="secondary-button"
+                          label={t('cognition.skill_edit_files', '编辑文件')}
+                          disabled={busy}
+                          attrs={{ 'data-cognition-skill-edit-files': selectedSkill.id }}
+                          onClick={() => {
+                            setFilesDialogInitialFile(undefined);
+                            setFilesDialogOpen(true);
+                          }}
+                        />
+                        <SharedButton
+                          role="secondary"
+                          size="sm"
+                          icon="history"
+                          className="secondary-button"
+                          label={t('cognition.skill_versions_btn', '版本与回滚')}
+                          disabled={busy}
+                          attrs={{ 'data-cognition-skill-versions-open': selectedSkill.id }}
+                          onClick={() => setVersionsDialogOpen(true)}
+                        />
+
+                        {detailTab === 'content' && (
+                          <button
+                            type="button"
+                            className={`icon-button cognition-ontology-toc-toggle${tocOpen && skillHeadings.length > 0 ? ' is-active' : ''}`}
+                            aria-pressed={tocOpen && skillHeadings.length > 0}
+                            aria-label={t('cognition.ontmd_toc_toggle', '目录大纲')}
+                            title={t('cognition.ontmd_toc_toggle', '目录大纲')}
+                            disabled={skillHeadings.length === 0}
+                            data-cognition-skill-toc-toggle=""
+                            onClick={() => setTocOpen(prev => !prev)}
+                          >
+                            <Icon name="panel-list" />
+                          </button>
                         )}
                       </div>
-                      {backlinks.loading && !selectedBacklinks.length ? (
-                        <p className="state-row" role="status">{t('common.loading', '加载中…')}</p>
-                      ) : selectedBacklinks.length > 0 ? (
-                        <ul className="cognition-skills-backlink-list">
-                          {selectedBacklinks.map(ref => (
-                            <li key={`${ref.ontologyId}:${ref.kind}:${ref.recordId}`} className="cognition-skills-backlink-row">
-                              <div className="cognition-skills-backlink-main">
-                                <span className="cognition-pill">
-                                  {ref.kind === 'rule'
-                                    ? t('cognition.ontmd_badge_rule', '规则')
-                                    : ref.kind === 'entity'
-                                      ? t('cognition.ontmd_badge_entity', '实体')
-                                      : t('cognition.ontmd_sec_ontology', '本体')}
-                                </span>
-                                <SharedButton
-                                  role="ghost"
-                                  className="text-button cognition-skills-backlink-btn"
-                                  label={ref.label}
-                                  attrs={{ 'data-cognition-skill-backlink': ref.recordId }}
-                                  onClick={() => openOntology(ref.recordId)}
-                                />
-                              </div>
-                              <span className="cognition-workspace-note">
-                                {ref.ontologyTitle}{ref.predicate ? ` · ${ref.predicate}` : ''}
-                              </span>
-                            </li>
-                          ))}
-                        </ul>
-                      ) : (
-                        <p className="section-empty">
-                          {t('cognition.skill_ontology_backlinks_empty', '暂无本体文档引用此技能；可在 ONTOLOGY.md 中通过 [[skill:{id}]] 建立关联。', {
-                            id: selectedSkill.id,
-                          })}
-                        </p>
+                    </div>
+
+                    <div className="cognition-skills-head-title-row">
+                      <h3>{selectedName}</h3>
+                      {selectedSkill.description && (
+                        <p className="cognition-skills-detail-desc">{selectedSkill.description}</p>
                       )}
-                    </section>
-                    <p className="cognition-workspace-note">
-                      {t('cognition.skill_home_edit_hint', '技能正文存储在独立技能包中；修改正文与安装请在「连接与技能」中管理。')}
-                    </p>
+                    </div>
+                  </header>
+
+                  <div className="cognition-skills-tab-panel">
+                    {detailTab === 'content' && (
+                      <SkillContentPane
+                        t={t}
+                        title={selectedName}
+                        state={skillMarkdown.state}
+                        body={skillBody}
+                        onRetry={() => void reloadSkillMarkdown()}
+                        onOpenOntology={target => openOntology(target)}
+                        onOpenSkill={handleOpenInlineSkill}
+                      />
+                    )}
+
+                    {detailTab === 'files' && hasExtraPackageFiles && (
+                      <SkillFilesPane
+                        key={selectedSkill.id}
+                        t={t}
+                        accountGeneration={accountGeneration}
+                        skillId={selectedSkill.id}
+                        files={packageFiles}
+                        refreshKey={contentEpoch}
+                        onEditFile={filePath => {
+                          setFilesDialogInitialFile(filePath);
+                          setFilesDialogOpen(true);
+                        }}
+                      />
+                    )}
+
+                    {detailTab === 'history' && (
+                      <SkillHistoryPane
+                        key={selectedSkill.id}
+                        t={t}
+                        accountGeneration={accountGeneration}
+                        skillId={selectedSkill.id}
+                        refreshKey={contentEpoch}
+                      />
+                    )}
+
+                    {detailTab === 'usage' && (
+                      <div className="cognition-skills-usage">
+                        <dl className="plugin-facts cognition-skills-facts">
+                          <dt>{t('cognition.skill_usage_count', '近期任务使用次数')}</dt>
+                          <dd>{selectedUsageCount}</dd>
+                          <dt>{t('cognition.skill_usage_last_at', '最近一次使用')}</dt>
+                          <dd>
+                            {selectedLastUsedAt
+                              ? dateLabel(selectedLastUsedAt)
+                              : t('cognition.activity_not_recorded', '尚未记录')}
+                          </dd>
+                          <dt>{t('cognition.skill_usage_last_ver', '最近使用版本')}</dt>
+                          <dd>{selectedSkill.usage?.lastVersion ? `v${selectedSkill.usage.lastVersion}` : '—'}</dd>
+                          <dt>{t('cognition.skill_included_at', '纳入认知时间')}</dt>
+                          <dd>{selectedSkill.includedAt ? dateLabel(selectedSkill.includedAt) : '—'}</dd>
+                        </dl>
+
+                        <section className="cognition-skills-subblock cognition-skills-backlinks" data-cognition-skill-backlinks>
+                          <div className="cognition-skills-backlinks-head">
+                            <h4>{t('cognition.skill_ontology_backlinks_title', '引用此技能的本体')}</h4>
+                            {selectedBacklinks.length > 0 && (
+                              <span className="cognition-count-badge">
+                                {t('cognition.skill_ontology_backlinks_count', '{n} 处引用', { n: String(selectedBacklinks.length) })}
+                              </span>
+                            )}
+                          </div>
+                          {backlinks.loading && !selectedBacklinks.length ? (
+                            <p className="state-row" role="status">{t('common.loading', '加载中…')}</p>
+                          ) : selectedBacklinks.length > 0 ? (
+                            <ul className="cognition-skills-backlink-list">
+                              {selectedBacklinks.map(ref => (
+                                <li key={`${ref.ontologyId}:${ref.kind}:${ref.recordId}`} className="cognition-skills-backlink-row">
+                                  <div className="cognition-skills-backlink-main">
+                                    <span className="cognition-skills-backlink-kind">
+                                      {ref.kind === 'rule'
+                                        ? t('cognition.ontmd_badge_rule', '规则')
+                                        : ref.kind === 'entity'
+                                          ? t('cognition.ontmd_badge_entity', '实体')
+                                          : t('cognition.ontmd_sec_ontology', '本体')}
+                                    </span>
+                                    <SharedButton
+                                      role="ghost"
+                                      size="sm"
+                                      className="cognition-skills-backlink-btn"
+                                      label={ref.label}
+                                      attrs={{ 'data-cognition-skill-backlink': ref.recordId }}
+                                      onClick={() => openOntology(ref.recordId)}
+                                    />
+                                  </div>
+                                  <span className="cognition-workspace-note">
+                                    {ref.ontologyTitle}{ref.predicate ? ` · ${ref.predicate}` : ''}
+                                  </span>
+                                </li>
+                              ))}
+                            </ul>
+                          ) : (
+                            <p className="section-empty">
+                              {t('cognition.skill_ontology_backlinks_empty', '暂无本体文档引用此技能；可在 ONTOLOGY.md 中通过 [[skill:{id}]] 建立关联。', {
+                                id: selectedSkill.id,
+                              })}
+                            </p>
+                          )}
+                        </section>
+                      </div>
+                    )}
                   </div>
-                )}
-              </>
-            ) : (
-              <div className="cognition-skills-empty-detail">
-                <p className="section-empty">{t('cognition.skill_select_prompt', '从左侧选择一个认知技能查看正文、版本与使用情况。')}</p>
-              </div>
-            )}
-          </div>
-        </div>
+                </div>
+              ) : (
+                <div className="cognition-skills-empty-pane">
+                  <p className="section-empty">
+                    {t('cognition.skill_select_prompt', '从左侧选择一个认知技能查看正文、版本与使用情况。')}
+                  </p>
+                </div>
+              )}
+            </div>
+          }
+          aside={showTocAside ? (
+            <aside className="cognition-ontology-toc" aria-label={t('cognition.ontmd_toc_title', '目录')} data-cognition-skill-toc>
+              <div className="cognition-ontology-toc-title">{t('cognition.ontmd_toc_title', '目录')}</div>
+              <nav className="cognition-ontology-toc-list">
+                {skillHeadings.map(heading => (
+                  <button
+                    key={heading.id}
+                    type="button"
+                    className={`cognition-ontology-toc-item is-l${heading.level}${activeTocId === heading.id ? ' is-active' : ''}`}
+                    data-cognition-skill-toc-item={heading.id}
+                    onClick={() => scrollToTocHeading(heading.id)}
+                  >
+                    {heading.text}
+                  </button>
+                ))}
+              </nav>
+            </aside>
+          ) : undefined}
+        />
+      )}
+
+      {includeDialogOpen && (
+        <ContactsDialog
+          title={t('cognition.skill_include_btn', '纳入已有技能')}
+          description={t('cognition.skill_candidates_hint', '纳入只建立归属标记与本体登记，不复制技能正文。')}
+          closeLabel={t('common.close', '关闭')}
+          busy={busy}
+          onClose={() => { if (!busy) setIncludeDialogOpen(false); }}
+          initialFocus="[data-cognition-skill-include-close]"
+          footer={
+            <Button
+              label={t('common.close', '关闭')}
+              role="secondary"
+              disabled={busy}
+              attrs={{ 'data-cognition-skill-include-close': '' }}
+              onClick={() => setIncludeDialogOpen(false)}
+            />
+          }
+        >
+          {error && (
+            <p role="alert" className="plugin-install-error" data-cognition-skill-mark-error>
+              {error}
+            </p>
+          )}
+          {candidates.length > 0 ? (
+            <ul className="cognition-skills-candidates-list">
+              {candidates.map(skill => (
+                <li key={skill.id}>
+                  <div className="cognition-skills-candidate-copy">
+                    <strong>{skill.name}</strong>
+                    {(skill.description_zh || skill.description_en) && (
+                      <p>{skill.description_zh || skill.description_en}</p>
+                    )}
+                  </div>
+                  <Button
+                    role="secondary"
+                    size="sm"
+                    label={t('cognition.skill_mark', '纳入认知技能')}
+                    disabled={busy}
+                    attrs={{ 'data-cognition-skill-mark': skill.id }}
+                    onClick={() => void includeSkill(skill.id)}
+                  />
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="section-empty">{t('cognition.ontmd_search_empty', '没有找到匹配内容')}</p>
+          )}
+        </ContactsDialog>
+      )}
+
+      {filesDialogOpen && selectedSkill && (
+        <SkillFilesDialog
+          t={t}
+          skill={{ id: selectedSkill.id, name: selectedName }}
+          initialFile={filesDialogInitialFile}
+          onClose={() => {
+            setFilesDialogOpen(false);
+            setFilesDialogInitialFile(undefined);
+          }}
+          onSaved={refresh}
+        />
+      )}
+
+      {versionsDialogOpen && selectedSkill && (
+        <SkillVersionsDialog
+          t={t}
+          skill={{ id: selectedSkill.id, name: selectedName }}
+          onClose={() => setVersionsDialogOpen(false)}
+          onRollback={refresh}
+        />
       )}
     </section>
   );

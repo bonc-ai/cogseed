@@ -38,7 +38,7 @@ function toolItem(seq: number): PersistedChatEntry {
 function turnEntry(): PersistedChatEntry {
   return {
     type: 'turn',
-    item: { type: 'chat.turn.completed', turnId: 't', status: 'completed', endedAt: '2026-09-09T00:00:00Z' },
+    turn: { type: 'chat.turn.completed', turnId: 't', status: 'completed', endedAt: '2026-09-09T00:00:00Z' },
   } as unknown as PersistedChatEntry;
 }
 
@@ -204,10 +204,11 @@ describe('mergeProcessTrail 真机 19:38 形状（2026-09-11 二次事故）', (
     expect(keptThinking).toBe(33);
   });
 
-  it('老格式自身打满上限时新条目全弃（既有回退语义不变）', () => {
+  it('旧格式满额时仍保留终态，不插入残缺的工具回放', () => {
     const processItems = Array.from({ length: MAX }, (_, i) => plainLegacy(i));
     const merged = mergeProcessTrail(processItems as never, [toolItem(0), turnEntry()]);
     expect(merged).toHaveLength(MAX);
+    expect(merged.at(-1)).toMatchObject({ type: 'turn', turn: { status: 'completed' } });
     expect(merged.some((e) => (e as { type?: string }).type === 'chatItem')).toBe(false);
   });
 

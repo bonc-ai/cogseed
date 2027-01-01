@@ -58,8 +58,8 @@ describe('P2c KSTAR & Harness read-only observability metrics', () => {
       byActor: { user: 0, system: 0, migration: 0 },
       rollbackCount: 0,
       proposalOutcomes: { applied: 0, superseded: 0, rejected: 0, pending: 0 },
-      directWriteConflicts: null,
-      gateBlocks: null,
+      directWriteConflicts: 0,
+      gateBlocks: 0,
       sampleCount: 0,
     });
     expect(summary.writeStability.skills).toEqual({
@@ -116,6 +116,7 @@ describe('P2c KSTAR & Harness read-only observability metrics', () => {
       userRejectedCount: 0,
       episodeCount: 0,
       requirementCount: 0,
+      envelopeCount: 0,
       durationP95Ms: null,
       durationSampleCount: 0,
       tokenCost: null,
@@ -123,17 +124,15 @@ describe('P2c KSTAR & Harness read-only observability metrics', () => {
     });
   });
 
-  it('aggregates all 5 dimensions from existing stores, remains read-only, and exposes metrics via status tool & IPC', async () => {
+  it('aggregates all 5 dimensions from single-rail stores, remains read-only, and exposes metrics via status tool & IPC', async () => {
     const { createOntologyMd, mutateOntologyMd, rollbackOntologyMd } = await import('../../../../src/main/features/cognition/ontology-md/store');
     const { safeMdReadRefId } = await import('../../../../src/main/features/cognition/ontology-md/ref-id');
     const { recordOntologyQueryReadReceipt, recordOntologyQueryEmptyResult } = await import('../../../../src/main/features/cognition/ontology-shared/query-receipt');
     const { finalizeOntologyUsageCitations } = await import('../../../../src/main/features/cognition/ontology-shared/usage-receipt');
-    const { recordRecallUsage } = await import('../../../../src/main/features/recall/usage-service');
+    const { recordRecallUsage } = await import('../../../../src/main/features/cognition/usage-service');
     const { writeCognitionScanProposal } = await import('../../../../src/main/features/cognition/scan/store');
-    const { createKstarTaskRecord, createKstarRequirementRecord, replaceKstarRequirement, replaceKstarTask } = await import('../../../../src/main/features/kstar/requirement-store');
-    const { writeKstarEpisode } = await import('../../../../src/main/features/kstar/episode-store');
-    const { createInitialKstarReview, saveKstarReviewRecord } = await import('../../../../src/main/features/kstar/review-service');
-    const { replaceEvolutionCard } = await import('../../../../src/main/features/kstar/evolution-card');
+    const { openOrGetBotKstarEnvelope, updateBotKstarEnvelope } = await import('../../../../src/main/features/kstar/envelope-store');
+    const { saveOntologyObservation } = await import('../../../../src/main/features/kstar/evolution-ontology-observation');
     const { appendRunTrace } = await import('../../../../src/main/features/kstar/run-trace-store');
 
     // 1. ONTOLOGY.md history: create (user v1) -> mutate (system v2) -> rollback to v1 (user v3 with summary containing "回退")
@@ -157,72 +156,59 @@ describe('P2c KSTAR & Harness read-only observability metrics', () => {
     const recordId = safeMdReadRefId('rule', 'personal', rule.title, rule.anchorId);
     await rollbackOntologyMd(UID, 'personal', 1);
 
-    // 2. Task / Requirement / Episode / Review
-    const task = createKstarTaskRecord(UID, { conversationId: 'gconv-obs-1', title: '观测任务' });
-    const req = {
-      ...createKstarRequirementRecord(UID, {
-        taskId: task.id,
-        conversationId: 'gconv-obs-1',
-        userMessageIds: ['msg-1'],
-        title: '观测需求',
-        goalText: '验证观测汇总',
-      }),
-      status: 'closed' as const,
-      episodeIds: ['kse-obs-1'],
-      closedAt: '2026-12-14T01:00:00.000Z',
-    };
-    await replaceKstarTask(UID, { ...task, status: 'closed', requirementIds: [req.id] });
-    await replaceKstarRequirement(UID, req);
-    const ep = await writeKstarEpisode(UID, {
-      schemaVersion: 1,
-      ownerId: UID,
-      id: 'kse-obs-1',
-      sessionId: 'gconv-obs-1',
-      taskId: task.id,
-      requirementId: req.id,
-      projectionId: 'proj-obs-1',
-      k: { memoryRefs: [], contextRefs: [], abilityAssetRefs: [] },
-      s: {},
-      t: { userGoal: '验证观测汇总', constraints: [] },
-      a: { toolCalls: [], agentActions: [] },
-      r: { status: 'completed', finalText: 'done', producedFiles: [], durationMs: 420 },
-      evidenceRefs: [],
-      createdAt: '2026-12-14T01:00:00.000Z',
-      updatedAt: '2026-12-14T01:00:00.000Z',
+    // 2. Single-rail BOT KSTAR envelope with confirmed review
+    const taskId = 'task-obs-1';
+    const now = '2026-12-14T01:00:00.000Z';
+    await openOrGetBotKstarEnvelope(UID, {
+      id: taskId,
+      cogseedTaskId: taskId,
+      rootRunId: taskId,
+      conversationId: 'gconv-obs-1',
+      botId: 'bot-obs',
+      engineTrack: 'cogseed-native',
+      triggerKind: 'interactive',
+      learningPolicy: 'allowed',
+      openSource: 'before_turn_auto',
+      title: '观测任务',
+      goalText: '验证观测汇总',
     });
-    await saveKstarReviewRecord(UID, {
-      ...createInitialKstarReview(ep),
-      outcome: 'better_than_expected',
-      attribution: 'execution_gap',
-      reason: '观测验证通过',
-      confidence: 0.9,
-      reviewState: 'confirmed',
-      reviewStatus: 'confirmed',
-      evidenceRefs: [],
-    });
+    await updateBotKstarEnvelope(UID, taskId, (cur) => ({
+      ...cur,
+      phase: 'closed',
+      closedAt: now,
+      evidence: { ...cur.evidence, finalStatus: 'completed', durationMs: 420 },
+      userConfirmation: { status: 'met', decidedAt: now },
+      review: {
+        status: 'completed',
+        outcome: 'better_than_expected',
+        attribution: 'execution_gap',
+        reason: '观测验证通过',
+        confidence: 0.9,
+        updatedAt: now,
+      },
+    }));
 
     // 3. Retrieval receipts (2 read records in 1 receipt, 1 adopted citation, 1 empty result)
-    await recordOntologyQueryReadReceipt(UID, task.id, [
+    await recordOntologyQueryReadReceipt(UID, taskId, [
       { moduleId: 'personal', recordId, recordVersion: 2, kind: 'rule', sourceKind: 'user' },
       { moduleId: 'personal', recordId: 'md-rule:personal:second', recordVersion: 1, kind: 'rule', sourceKind: 'user' },
     ]);
     await finalizeOntologyUsageCitations(UID, {
-      taskRunId: task.id,
+      taskRunId: taskId,
       messageId: 'msg-final-1',
       finalText: `按规则执行 [[ontology:personal/${recordId}@2]]。`,
     });
-    await recordOntologyQueryEmptyResult(UID, task.id, { query: '无匹配关键词' });
+    await recordOntologyQueryEmptyResult(UID, taskId, { query: '无匹配关键词' });
 
     // 4. Skill task usage via recall usage records
     await recordRecallUsage(UID, {
       assetId: 'skill-weekly-report',
       assetVersion: '1',
-      taskRunId: task.id,
+      taskRunId: taskId,
       outcome: 'succeeded',
     });
 
     // 5. Scan proposals (2 ontology: 1 applied + 1 rejected; 1 skill: pending_review)
-    const now = '2026-12-14T01:00:00.000Z';
     const baseEvidence = {
       conversationIds: ['gconv-obs-1'],
       reviewIds: [],
@@ -263,57 +249,36 @@ describe('P2c KSTAR & Harness read-only observability metrics', () => {
       createdAt: now,
     });
 
-    // 6. Evolution card targets (ontology rolled_back + healthy observation; skill applied + rolled_back)
-    await replaceEvolutionCard(UID, {
+    // 6. BOT-native OntologyObservation records (1 rolled_back + 1 healthy)
+    await saveOntologyObservation(UID, {
       schemaVersion: 1,
       ownerId: UID,
-      id: 'kec-obs-summary',
-      taskId: task.id,
-      requirementId: req.id,
-      conversationId: 'gconv-obs-1',
-      fingerprint: 'fp-obs-summary',
-      status: 'applied',
-      riskClass: 'mixed',
-      approvalMode: 'manual',
-      reviewIds: [`ksr-${ep.id}`],
-      evidence: { episodeIds: [ep.id] },
-      attempts: [],
-      targets: [
-        {
-          kind: 'ontology',
-          candidateId: 'csp-ont-applied',
-          status: 'applied',
-          observation: {
-            startedAt: now,
-            until: '2026-12-21T01:00:00.000Z',
-            baselineFailures: 0,
-            observedFailures: 1,
-            status: 'rolled_back',
-          },
-        },
-        {
-          kind: 'ontology',
-          candidateId: 'csp-ont-healthy',
-          status: 'applied',
-          observation: {
-            startedAt: now,
-            until: '2026-12-21T01:00:00.000Z',
-            baselineFailures: 0,
-            observedFailures: 0,
-            status: 'healthy',
-          },
-        },
-        {
-          kind: 'skill',
-          skillId: 'weekly-report',
-          status: 'applied',
-        },
-        {
-          kind: 'skill',
-          skillId: 'legacy-helper',
-          status: 'rolled_back',
-        },
-      ],
+      id: 'obs-ont-rolled-back',
+      ontologyId: 'personal',
+      sourceRef: 'ksr-obs-1',
+      baselineRevision: 1,
+      appliedRevision: 2,
+      recordIds: [recordId],
+      recordVersions: { [recordId]: 2 },
+      status: 'rolled_back',
+      since: now,
+      until: '2026-12-21T01:00:00.000Z',
+      createdAt: now,
+      updatedAt: now,
+    });
+    await saveOntologyObservation(UID, {
+      schemaVersion: 1,
+      ownerId: UID,
+      id: 'obs-ont-healthy',
+      ontologyId: 'personal',
+      sourceRef: 'ksr-obs-2',
+      baselineRevision: 1,
+      appliedRevision: 2,
+      recordIds: [recordId],
+      recordVersions: { [recordId]: 2 },
+      status: 'healthy',
+      since: now,
+      until: '2026-12-21T01:00:00.000Z',
       createdAt: now,
       updatedAt: now,
     });
@@ -326,7 +291,7 @@ describe('P2c KSTAR & Harness read-only observability metrics', () => {
       id: 'rt-turn-1',
       kind: 'turn',
       cid: 'gconv-obs-1',
-      turnId: task.id,
+      turnId: taskId,
       ts: todayTs,
       status: 'completed',
       toolTotal: 4,
@@ -387,22 +352,22 @@ describe('P2c KSTAR & Harness read-only observability metrics', () => {
       byActor: { user: 2, system: 1, migration: 0 },
       rollbackCount: 1,
       proposalOutcomes: { applied: 1, superseded: 0, rejected: 1, pending: 0 },
-      directWriteConflicts: null,
-      gateBlocks: null,
+      directWriteConflicts: 0,
+      gateBlocks: 0,
       sampleCount: 5,
     });
     expect(summary.writeStability.skills).toEqual({
       evolutionTargets: {
-        applied: 1,
+        applied: 0,
         awaitingConfirmation: 0,
         rejected: 0,
         failed: 0,
-        rolledBack: 1,
+        rolledBack: 0,
         skipped: 0,
       },
       proposalOutcomes: { applied: 0, superseded: 0, rejected: 0, pending: 1 },
       taskUsage: { skillCount: 1, totalTasks: 1, succeededTasks: 1 },
-      sampleCount: 4,
+      sampleCount: 2,
     });
 
     expect(summary.evolutionApproval.proposals).toEqual({
@@ -431,7 +396,7 @@ describe('P2c KSTAR & Harness read-only observability metrics', () => {
       rolledBack: 1,
       rollbackBlocked: 0,
       rollbackRate: 0.5,
-      skillRolledBack: 1,
+      skillRolledBack: 0,
     });
 
     expect(summary.latencyAndCost).toEqual({
@@ -441,14 +406,15 @@ describe('P2c KSTAR & Harness read-only observability metrics', () => {
       toolCallTotal: 5,
       toolFailureCount: 1,
       toolRetryCount: 2,
-      userAcceptedCount: 1,
+      userAcceptedCount: 2,
       userRejectedCount: 1,
-      episodeCount: 1,
-      requirementCount: 1,
+      episodeCount: 0,
+      requirementCount: 0,
+      envelopeCount: 1,
       durationP95Ms: 2500,
-      durationSampleCount: 3,
+      durationSampleCount: 2,
       tokenCost: null,
-      sampleCount: 3,
+      sampleCount: 2,
     });
 
     // Expose via read_cognition_status tool (`sections: ['metrics']`) and IPC (`cognition.observability.summary`)
@@ -476,5 +442,188 @@ describe('P2c KSTAR & Harness read-only observability metrics', () => {
 
     const afterFiles = listFilesRecursive(root);
     expect(afterFiles).toEqual(beforeFiles);
+  });
+
+  it('aggregates multiple BotTaskKstarEnvelopes and tracks real write conflicts and gate blocks', async () => {
+    const { createOntologyMd, saveOntologyMd } = await import('../../../../src/main/features/cognition/ontology-md/store');
+    const { recordCognitionWriteDiagnostic } = await import('../../../../src/main/features/cognition/write-diagnostics');
+    const { openOrGetBotKstarEnvelope, updateBotKstarEnvelope } = await import('../../../../src/main/features/kstar/envelope-store');
+    const { collectKstarObservabilitySummary } = await import('../../../../src/main/features/kstar/observability-metrics');
+
+    const at = new Date().toISOString();
+
+    // 1. Trigger a real optimistic-lock version conflict in saveOntologyMd + a gate_blocked diagnostic
+    await createOntologyMd(UID, {
+      id: 'personal',
+      title: '冲突测试本体',
+      scope: 'personal',
+      access: 'task',
+      markdown: '---\nid: personal\ntitle: 冲突测试本体\nscope: personal\naccess: task\nstatus: active\nversion: 1\n---\n',
+    });
+    await expect(saveOntologyMd(UID, 'personal', '---\nid: personal\ntitle: 冲突测试本体\nscope: personal\naccess: task\nstatus: active\nversion: 2\n---\n', {
+      expectedVersion: 99,
+      actor: 'user',
+    })).rejects.toThrow();
+    recordCognitionWriteDiagnostic(UID, { kind: 'gate_blocked', source: 'candidate_gate', code: 'security_gate_blocked', at });
+
+    // 2. Confirmed interactive envelope
+    await openOrGetBotKstarEnvelope(UID, {
+      id: 'task-env-1',
+      cogseedTaskId: 'task-env-1',
+      rootRunId: 'run-env-1',
+      botId: 'bot-a',
+      engineTrack: 'group-chat',
+      triggerKind: 'interactive',
+      learningPolicy: 'allowed',
+      openSource: 'forecast_tool',
+      title: '交互任务',
+      goalText: '交互任务',
+    });
+    await updateBotKstarEnvelope(UID, 'task-env-1', (cur) => ({
+      ...cur,
+      phase: 'closed',
+      closedAt: at,
+      evidence: { ...cur.evidence, finalStatus: 'completed', durationMs: 1000, toolCalls: [{ name: 'bash', status: 'ok', at }] },
+      userConfirmation: { status: 'met', decidedAt: at },
+      review: { status: 'completed', outcome: 'met_expected', attribution: 'unclear', updatedAt: at },
+    }));
+
+    // 3. Pending routine envelope
+    await openOrGetBotKstarEnvelope(UID, {
+      id: 'task-bot-only-2',
+      cogseedTaskId: 'task-bot-only-2',
+      rootRunId: 'run-bot-only-2',
+      botId: 'bot-ops',
+      engineTrack: 'cogseed-native',
+      triggerKind: 'routine',
+      learningPolicy: 'allowed',
+      openSource: 'before_turn_auto',
+      title: 'BOT 独立巡检',
+      goalText: '检查发布状态',
+      knowledge: {
+        ontologyDocIds: ['personal'],
+        l1RuleIds: ['md-rule:personal:r1'],
+        skillCatalogIds: ['ops-check'],
+      },
+    });
+    await updateBotKstarEnvelope(UID, 'task-bot-only-2', (cur) => ({
+      ...cur,
+      phase: 'closed',
+      closedAt: at,
+      knowledge: {
+        ...cur.knowledge,
+        l2ReadRefs: ['md-rule:personal:r2', 'md-rule:personal:r3'],
+        invokedSkills: [{ skillId: 'ops-check', status: 'ok', at }],
+      },
+      evidence: {
+        ...cur.evidence,
+        finalStatus: 'failed',
+        durationMs: 2400,
+        toolCalls: [
+          { name: 'bash', status: 'ok', at },
+          { name: 'write_file', status: 'error', at },
+        ],
+      },
+      userConfirmation: { status: 'pending' },
+      review: { status: 'completed', outcome: 'worse_than_expected', attribution: 'skill_gap', updatedAt: at },
+    }));
+
+    const beforeFiles = listFilesRecursive(root);
+    const summary = await collectKstarObservabilitySummary(UID);
+    expect(listFilesRecursive(root)).toEqual(beforeFiles);
+
+    expect(summary.retrieval.standingExposureCount).toBe(1);
+    expect(summary.retrieval.readReceiptCount).toBe(1);
+    expect(summary.retrieval.readRecordCount).toBe(2);
+    expect(summary.writeStability.ontologyMd.directWriteConflicts).toBe(1);
+    expect(summary.writeStability.ontologyMd.gateBlocks).toBe(1);
+    expect(summary.writeStability.skills.taskUsage.skillCount).toBe(1);
+    expect(summary.writeStability.skills.taskUsage.totalTasks).toBe(1);
+    expect(summary.evolutionApproval.reviews).toMatchObject({
+      total: 2,
+      confirmed: 1,
+      pending: 1,
+      byOutcome: { met_expected: 1, worse_than_expected: 1 },
+      byAttribution: { unclear: 1, skill_gap: 1 },
+    });
+    expect(summary.latencyAndCost).toMatchObject({
+      envelopeCount: 2,
+      episodeCount: 0,
+      turnCount: 2,
+      failedTurns: 1,
+      toolCallTotal: 3,
+      toolFailureCount: 1,
+      durationSampleCount: 2,
+      durationP95Ms: 2400,
+    });
+  });
+
+  it('deduplicates interactive BOT turns by turnIds against RunTrace and ontology read receipts', async () => {
+    const { appendRunTrace } = await import('../../../../src/main/features/kstar/run-trace-store');
+    const { recordOntologyQueryReadReceipt } = await import('../../../../src/main/features/cognition/ontology-shared/query-receipt');
+    const { openOrGetBotKstarEnvelope, updateBotKstarEnvelope } = await import('../../../../src/main/features/kstar/envelope-store');
+    const { collectKstarObservabilitySummary } = await import('../../../../src/main/features/kstar/observability-metrics');
+
+    const at = new Date().toISOString();
+    const turnId = 'turn-interactive-42';
+    await appendRunTrace(UID, {
+      schemaVersion: 1,
+      ownerId: UID,
+      id: `rt-${turnId}`,
+      kind: 'turn',
+      cid: 'gconv-int-1',
+      turnId,
+      ts: at,
+      actorId: 'bot-a',
+      status: 'completed',
+      toolTotal: 2,
+      toolFailures: [{ tool: 'bash', count: 1 }],
+      ontologyStandingIds: ['md-rule:personal:r1'],
+    });
+    await recordOntologyQueryReadReceipt(UID, turnId, [
+      { moduleId: 'personal', recordId: 'md-rule:personal:r2', recordVersion: 1, kind: 'rule', sourceKind: 'user' },
+    ]);
+
+    await openOrGetBotKstarEnvelope(UID, {
+      id: 'run-interactive-root-42',
+      rootRunId: 'run-interactive-root-42',
+      turnId,
+      botId: 'bot-a',
+      engineTrack: 'group-chat',
+      triggerKind: 'interactive',
+      learningPolicy: 'allowed',
+      openSource: 'forecast_tool',
+      title: '交互回合去重验证',
+      goalText: '交互回合去重验证',
+      knowledge: {
+        ontologyDocIds: ['personal'],
+        l1RuleIds: ['md-rule:personal:r1'],
+      },
+    });
+    await updateBotKstarEnvelope(UID, 'run-interactive-root-42', (cur) => ({
+      ...cur,
+      phase: 'closed',
+      closedAt: at,
+      knowledge: { ...cur.knowledge, l2ReadRefs: ['md-rule:personal:r2'] },
+      evidence: {
+        ...cur.evidence,
+        finalStatus: 'completed',
+        durationMs: 900,
+        toolCalls: [
+          { name: 'bash', status: 'error', at },
+          { name: 'read_file', status: 'ok', at },
+        ],
+      },
+      userConfirmation: { status: 'met', decidedAt: at },
+    }));
+
+    const summary = await collectKstarObservabilitySummary(UID);
+    expect(summary.retrieval.standingExposureCount).toBe(1);
+    expect(summary.retrieval.readReceiptCount).toBe(1);
+    expect(summary.retrieval.readRecordCount).toBe(1);
+    expect(summary.latencyAndCost.turnCount).toBe(1);
+    expect(summary.latencyAndCost.toolCallTotal).toBe(2);
+    expect(summary.latencyAndCost.toolFailureCount).toBe(1);
+    expect(summary.latencyAndCost.userAcceptedCount).toBe(1);
   });
 });

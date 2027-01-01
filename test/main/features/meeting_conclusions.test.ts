@@ -18,8 +18,8 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 
 import { readKnowledgeRecord } from '../../../src/main/features/cognition/knowledge-service';
-import type { RecallAbilityAssetRecord } from '../../../src/main/features/recall/candidate-service';
-import { listRecallCandidates } from '../../../src/main/features/recall/candidate-service';
+import type { RecallAbilityAssetRecord } from '../../../src/main/features/cognition/asset-types';
+import { listCognitionScanProposals } from '../../../src/main/features/cognition/scan/store';
 import {
   MAX_MEETING_CONCLUSION_SUMMARY,
   MeetingConclusionError,
@@ -412,6 +412,6 @@ describe('会议结论候选写入入口退役', () => {
     fs.writeFileSync(file, JSON.stringify(body));
     expect(listMeetingConclusions(uid, docId)[0]).toMatchObject({ status: 'precipitated', candidateId: 'historical-candidate' });
     expect(confirmMeetingConclusion(uid, docId, saved.id)).toMatchObject({ status: 'precipitated', candidateId: 'historical-candidate' });
-    expect(await listRecallCandidates(uid)).toEqual([]);
+    expect(await listCognitionScanProposals(uid)).toEqual([]);
   });
 });

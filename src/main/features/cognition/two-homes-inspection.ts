@@ -11,8 +11,7 @@ import { nowIso, safeId, writeTextAtomicSync } from '../../storage';
 import { loadCognitionStoreSync } from '../cognition_kernel/store';
 import { resolveHome } from '../cognition_kernel/home-aliases';
 import { SKILL_REFERENCE_PREFIX } from '../cognition/skill-home';
-import { isTerminalCandidate } from '../recall/candidate-service';
-import type { RecallCandidateStatus } from '../recall/candidate-service';
+import { isTerminalCandidate, type RecallCandidateStatus } from './asset-types';
 
 export interface TwoHomesInspectionIssue {
   key: string;

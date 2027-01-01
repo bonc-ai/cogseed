@@ -578,6 +578,313 @@ export function createCreatorLifecycleService(
       });
     },
 
+    ...createVerificationActions({ getActive, readDraft, listAudit, trustedVerification, appendAudit }),
+
+    async rejectPreset(userId, draftId, confirmation) {
+      assertLifecycleUser(userId, getActive);
+      return lifecycleLock(userId, `draft:${draftId}`).runExclusive(async () => {
+      assertConfirmation(confirmation);
+      const draft = await requireDraft(readDraft, userId, draftId);
+      const records = await listAudit(userId);
+      if (draftStatus(records, draftId) === 'rejected') {
+        const priorAudit = latestDraftLifecycleAudit(records, 'creator.lifecycle.rejected', draftId);
+        const prior = priorAudit ? metadata(priorAudit) : {};
+        if (priorAudit && prior.actorId === confirmation.actorId && prior.confirmedAt === confirmation.confirmedAt) {
+          return lifecycleRecord('rejected', draft.manifest, priorAudit.createdAt, { draftId });
+        }
+        throw new Error('creator_lifecycle_transition_invalid');
+      }
+      if (draftStatus(records, draftId) !== 'approved') throw new Error('creator_lifecycle_transition_invalid');
+      const audit = await appendAudit(userId, {
+        event: 'creator.lifecycle.rejected',
+        draftId,
+        presetId: draft.manifest.presetId,
+        metadata: confirmation,
+      });
+      return lifecycleRecord('rejected', draft.manifest, audit.createdAt, { draftId });
+      });
+    },
+
+    ...createPublishPresetActions({
+      getActive, readDraft, listAudit, readVersion, trustedVerification, publishVersion, appendAudit
+    }),
+
+    async activatePreset(userId, presetId, version) {
+      assertLifecycleUser(userId, getActive);
+      return lifecycleLock(userId, `preset:${presetId}`).runExclusive(async () => {
+      assertIdentifier(presetId, 'creator_invalid_preset_id');
+      assertIdentifier(version, 'creator_invalid_version');
+      const manifest = await readVersion(userId, presetId, version);
+      const records = await listAudit(userId);
+      const state = await readPresetState(userId, presetId);
+      if (!manifest || !hasPublishedVersion(records, presetId, version)) {
+        throw new Error('creator_preset_version_not_published');
+      }
+      if (state.activeVersion === version && latestVersionStatus(records, presetId, version) === 'active'
+        && activationMutationCommitted(records, presetId, version)) {
+        const priorAudit = latestLifecycleAudit(records, 'creator.lifecycle.active', presetId, version);
+        return lifecycleRecord('active', manifest, priorAudit?.createdAt ?? new Date().toISOString(), { version });
+      }
+      if (latestVersionStatus(records, presetId, version) !== 'published') {
+        throw new Error('creator_preset_version_not_published');
+      }
+      const digest = creatorManifestDigest(manifest);
+      if (!await isMaterialized(userId, presetId, version, digest)) {
+        throw new Error('creator_preset_not_materialized');
+      }
+      if (state.activeVersion !== version || !activationMutationCommitted(records, presetId, version)) {
+        await activateVersion(userId, presetId, version);
+      }
+      const audit = await appendAudit(userId, {
+        event: 'creator.lifecycle.active',
+        presetId,
+        version,
+        metadata: { manifestDigest: digest },
+      });
+      return lifecycleRecord('active', manifest, audit.createdAt, { version });
+      });
+    },
+
+    async disablePreset(userId, presetId, version, confirmation) {
+      assertLifecycleUser(userId, getActive);
+      return lifecycleLock(userId, `preset:${presetId}`).runExclusive(async () => {
+      assertIdentifier(presetId, 'creator_invalid_preset_id');
+      assertIdentifier(version, 'creator_invalid_version');
+      assertConfirmation(confirmation);
+      const manifest = await readVersion(userId, presetId, version);
+      const records = await listAudit(userId);
+      const status = latestVersionStatus(records, presetId, version);
+      if (status === 'disabled' && manifest) {
+        const priorAudit = latestLifecycleAudit(records, 'creator.lifecycle.disabled', presetId, version);
+        return lifecycleRecord('disabled', manifest, priorAudit?.createdAt ?? new Date().toISOString(), { version });
+      }
+      if (
+        !manifest
+        || !hasPublishedVersion(records, presetId, version)
+        || (status !== 'published' && status !== 'active')
+      ) {
+        throw new Error('creator_lifecycle_transition_invalid');
+      }
+      const audit = await appendAudit(userId, {
+        event: 'creator.lifecycle.disabled',
+        presetId,
+        version,
+        metadata: {
+          manifestDigest: creatorManifestDigest(manifest),
+          actorId: confirmation.actorId,
+          confirmedAt: confirmation.confirmedAt,
+        },
+      });
+      return lifecycleRecord('disabled', manifest, audit.createdAt, { version });
+      });
+    },
+
+    ...createRollbackPresetActions({
+      getActive, readPresetState, listAudit, readVersion, isMaterialized, rollbackVersion, appendAudit
+    }),
+
+    async captureActiveSnapshot(userId, presetId) {
+      assertLifecycleUser(userId, getActive);
+      return lifecycleLock(userId, `preset:${presetId}`).runExclusive(async () => {
+        assertIdentifier(presetId, 'creator_invalid_preset_id');
+        const state = await readPresetState(userId, presetId);
+        if (!state.activeVersion) throw new Error('creator_preset_not_active');
+        const records = await listAudit(userId);
+        if (latestVersionStatus(records, presetId, state.activeVersion) !== 'active') {
+          throw new Error('creator_preset_not_active');
+        }
+        const manifest = await readVersion(userId, presetId, state.activeVersion);
+        if (!manifest) throw new Error('creator_active_preset_corrupt');
+        return deepFreeze({
+          presetId,
+          version: state.activeVersion,
+          manifestDigest: creatorManifestDigest(manifest),
+          manifest: cloneFrozen(manifest),
+        });
+      });
+    },
+  };
+}
+
+function createRollbackPresetActions({
+  getActive, readPresetState, listAudit, readVersion, isMaterialized, rollbackVersion, appendAudit
+}: {
+  getActive: typeof getActiveUserId;
+  readPresetState: typeof readCreatorPresetState;
+  listAudit: typeof listCreatorAudit;
+  readVersion: typeof readCreatorPresetVersion;
+  isMaterialized: (userId: string, presetId: string, version: string, manifestDigest: string) => boolean | Promise<boolean>;
+  rollbackVersion: typeof rollbackCreatorPreset;
+  appendAudit: (userId: string, input: CreatorAuditInput) => Promise<CreatorAuditRecord>;
+}): Pick<CreatorLifecycleService, 'rollbackPreset'> {
+  return {
+    async rollbackPreset(userId, presetId, version, confirmation) {
+      assertLifecycleUser(userId, getActive);
+      return lifecycleLock(userId, `preset:${presetId}`).runExclusive(async () => {
+      assertIdentifier(presetId, 'creator_invalid_preset_id');
+      assertIdentifier(version, 'creator_invalid_version');
+      assertConfirmation(confirmation);
+      const state = await readPresetState(userId, presetId);
+      const records = await listAudit(userId);
+      const recovery = state.activeVersion === version
+        ? pendingRollback(records, presetId, version)
+        : undefined;
+      if (state.activeVersion === version && !recovery) {
+        const priorAudit = latestLifecycleAudit(records, 'creator.lifecycle.active', presetId, version);
+        if (priorAudit && metadata(priorAudit).rolledBackFromVersion !== undefined) {
+          const target = await readVersion(userId, presetId, version);
+          if (!target) throw new Error('creator_active_preset_corrupt');
+          return lifecycleRecord('active', target, priorAudit.createdAt, { version });
+        }
+      }
+      const fromVersion = recovery?.fromVersion ?? state.activeVersion;
+      if (!fromVersion || (fromVersion === version && !recovery)) {
+        throw new Error('creator_lifecycle_transition_invalid');
+      }
+      const target = await readVersion(userId, presetId, version);
+      if (
+        !target
+        || !hasPublishedVersion(records, presetId, version)
+        || latestVersionStatus(records, presetId, version) === 'disabled'
+      ) throw new Error('creator_preset_version_not_published');
+      const targetDigest = creatorManifestDigest(target);
+      if (!await isMaterialized(userId, presetId, version, targetDigest)) {
+        throw new Error('creator_preset_not_materialized');
+      }
+      const source = await readVersion(userId, presetId, fromVersion);
+      if (!source) throw new Error('creator_active_preset_corrupt');
+      if (!recovery) await rollbackVersion(userId, presetId, version);
+      if (!recovery?.lifecycleAuditCommitted) {
+        await appendAudit(userId, {
+          event: 'creator.lifecycle.rolled_back',
+          presetId,
+          version: fromVersion,
+          metadata: {
+            manifestDigest: creatorManifestDigest(source),
+            targetVersion: version,
+            actorId: confirmation.actorId,
+            confirmedAt: confirmation.confirmedAt,
+          },
+        });
+      }
+      const audit = await appendAudit(userId, {
+        event: 'creator.lifecycle.active',
+        presetId,
+        version,
+        metadata: {
+          manifestDigest: targetDigest,
+          rolledBackFromVersion: fromVersion,
+        },
+      });
+      return lifecycleRecord('active', target, audit.createdAt, { version });
+      });
+    },
+  };
+}
+
+function createPublishPresetActions({
+  getActive, readDraft, listAudit, readVersion, trustedVerification, publishVersion, appendAudit
+}: {
+  getActive: typeof getActiveUserId;
+  readDraft: typeof readCreatorDraft;
+  listAudit: typeof listCreatorAudit;
+  readVersion: typeof readCreatorPresetVersion;
+  trustedVerification: (userId: string, manifest: CreatorPresetManifestV1, runId: string) => Promise<CreatorVerificationReport>;
+  publishVersion: typeof publishCreatorPresetVersion;
+  appendAudit: (userId: string, input: CreatorAuditInput) => Promise<CreatorAuditRecord>;
+}): Pick<CreatorLifecycleService, 'publishPreset'> {
+  return {
+    async publishPreset(userId, draftId, input) {
+      assertLifecycleUser(userId, getActive);
+      return lifecycleLock(userId, `draft:${draftId}`).runExclusive(async () => {
+      const releaseStoreLock = await creatorLifecycleStoreLock(userId).acquire();
+      try {
+      assertPublishInput(input);
+      assertIdentifier(input.version, 'creator_invalid_version');
+      assertDigest(input.manifestDigest);
+      assertIdentifier(input.verificationRunId, 'creator_verification_run_invalid');
+      const draft = await requireDraft(readDraft, userId, draftId);
+      const digest = creatorManifestDigest(draft.manifest);
+      if (input.manifestDigest !== digest) throw new Error('creator_manifest_digest_mismatch');
+      const records = await listAudit(userId);
+      const expected = { ...draft.manifest, version: input.version };
+      const existing = await readVersion(userId, draft.manifest.presetId, input.version);
+      if (existing) {
+        if (
+          !storePublishCommitted(records, draftId, draft.manifest.presetId, input.version)
+          || creatorManifestDigest(existing) !== creatorManifestDigest(expected)
+        ) throw new Error('creator_preset_version_exists');
+        const priorAudit = latestLifecycleAudit(records, 'creator.lifecycle.published', draft.manifest.presetId, input.version, draftId);
+        if (priorAudit && metadata(priorAudit).verificationRunId === input.verificationRunId) {
+          return lifecycleRecord('published', existing, priorAudit.createdAt, {
+            draftId,
+            version: existing.version,
+            verificationRunId: input.verificationRunId,
+          });
+        }
+        if (priorAudit) throw new Error('creator_verification_binding_invalid');
+      }
+      const verification = verificationRecord(records, draftId, input.verificationRunId);
+      if (!verification) throw new Error('creator_verification_required');
+      const trusted = await trustedVerification(userId, draft.manifest, input.verificationRunId);
+      if (trusted.status !== 'passed' || trusted.checks.some((item) => item.status !== 'passed')) throw new Error('creator_verification_not_passed');
+      if (verification.manifestDigest !== digest) throw new Error('creator_manifest_digest_mismatch');
+      const approved = approvalRecord(records, draftId);
+      if (!approved || draftStatus(records, draftId) !== 'approved') throw new Error('creator_approval_required');
+      if (
+        approved.manifestDigest !== digest
+        || approved.verificationRunId !== input.verificationRunId
+        || typeof approved.actorId !== 'string'
+        || typeof approved.confirmedAt !== 'string'
+      ) throw new Error('creator_approval_stale');
+      const finalTrusted = await trustedVerification(userId, expected, input.verificationRunId);
+      if (finalTrusted.status !== 'passed' || finalTrusted.checks.some((item) => item.status !== 'passed')) {
+        throw new Error('creator_verification_not_passed');
+      }
+      const finalDigest = creatorManifestDigest(expected);
+      if (finalTrusted.manifestDigest !== finalDigest) throw new Error('creator_verification_binding_invalid');
+      let published: CreatorPresetManifestV1;
+      if (existing) {
+        published = existing;
+      } else {
+        published = await publishVersion(userId, draftId, input.version, digest, { lifecycleLockHeld: true });
+      }
+      const publishedDigest = creatorManifestDigest(published);
+      if (published.version !== input.version || publishedDigest !== finalDigest || publishedDigest !== finalTrusted.manifestDigest) {
+        throw new Error('creator_manifest_digest_mismatch');
+      }
+      const audit = await appendAudit(userId, {
+          event: 'creator.lifecycle.published',
+          draftId,
+          presetId: published.presetId,
+          version: published.version,
+          metadata: {
+            manifestDigest: publishedDigest,
+            draftManifestDigest: digest,
+            verificationRunId: input.verificationRunId,
+          },
+      });
+      return lifecycleRecord('published', published, audit.createdAt, {
+        draftId,
+        version: published.version,
+        verificationRunId: input.verificationRunId,
+      });
+      } finally {
+        releaseStoreLock();
+      }
+      });
+    },
+  };
+}
+
+function createVerificationActions({ getActive, readDraft, listAudit, trustedVerification, appendAudit }: {
+  getActive: typeof getActiveUserId;
+  readDraft: typeof readCreatorDraft;
+  listAudit: typeof listCreatorAudit;
+  trustedVerification: (userId: string, manifest: CreatorPresetManifestV1, runId: string) => Promise<CreatorVerificationReport>;
+  appendAudit: (userId: string, input: CreatorAuditInput) => Promise<CreatorAuditRecord>;
+}): Pick<CreatorLifecycleService, 'recordVerification' | 'approvePreset'> {
+  return {
     async recordVerification(userId, draftId, report) {
       assertLifecycleUser(userId, getActive);
       return lifecycleLock(userId, `draft:${draftId}`).runExclusive(async () => {
@@ -687,265 +994,6 @@ export function createCreatorLifecycleService(
         verificationRunId: approval.verificationRunId,
         approvalRef: audit.auditId,
       });
-      });
-    },
-
-    async rejectPreset(userId, draftId, confirmation) {
-      assertLifecycleUser(userId, getActive);
-      return lifecycleLock(userId, `draft:${draftId}`).runExclusive(async () => {
-      assertConfirmation(confirmation);
-      const draft = await requireDraft(readDraft, userId, draftId);
-      const records = await listAudit(userId);
-      if (draftStatus(records, draftId) === 'rejected') {
-        const priorAudit = latestDraftLifecycleAudit(records, 'creator.lifecycle.rejected', draftId);
-        const prior = priorAudit ? metadata(priorAudit) : {};
-        if (priorAudit && prior.actorId === confirmation.actorId && prior.confirmedAt === confirmation.confirmedAt) {
-          return lifecycleRecord('rejected', draft.manifest, priorAudit.createdAt, { draftId });
-        }
-        throw new Error('creator_lifecycle_transition_invalid');
-      }
-      if (draftStatus(records, draftId) !== 'approved') throw new Error('creator_lifecycle_transition_invalid');
-      const audit = await appendAudit(userId, {
-        event: 'creator.lifecycle.rejected',
-        draftId,
-        presetId: draft.manifest.presetId,
-        metadata: confirmation,
-      });
-      return lifecycleRecord('rejected', draft.manifest, audit.createdAt, { draftId });
-      });
-    },
-
-    async publishPreset(userId, draftId, input) {
-      assertLifecycleUser(userId, getActive);
-      return lifecycleLock(userId, `draft:${draftId}`).runExclusive(async () => {
-      const releaseStoreLock = await creatorLifecycleStoreLock(userId).acquire();
-      try {
-      assertPublishInput(input);
-      assertIdentifier(input.version, 'creator_invalid_version');
-      assertDigest(input.manifestDigest);
-      assertIdentifier(input.verificationRunId, 'creator_verification_run_invalid');
-      const draft = await requireDraft(readDraft, userId, draftId);
-      const digest = creatorManifestDigest(draft.manifest);
-      if (input.manifestDigest !== digest) throw new Error('creator_manifest_digest_mismatch');
-      const records = await listAudit(userId);
-      const expected = { ...draft.manifest, version: input.version };
-      const existing = await readVersion(userId, draft.manifest.presetId, input.version);
-      if (existing) {
-        if (
-          !storePublishCommitted(records, draftId, draft.manifest.presetId, input.version)
-          || creatorManifestDigest(existing) !== creatorManifestDigest(expected)
-        ) throw new Error('creator_preset_version_exists');
-        const priorAudit = latestLifecycleAudit(records, 'creator.lifecycle.published', draft.manifest.presetId, input.version, draftId);
-        if (priorAudit && metadata(priorAudit).verificationRunId === input.verificationRunId) {
-          return lifecycleRecord('published', existing, priorAudit.createdAt, {
-            draftId,
-            version: existing.version,
-            verificationRunId: input.verificationRunId,
-          });
-        }
-        if (priorAudit) throw new Error('creator_verification_binding_invalid');
-      }
-      const verification = verificationRecord(records, draftId, input.verificationRunId);
-      if (!verification) throw new Error('creator_verification_required');
-      const trusted = await trustedVerification(userId, draft.manifest, input.verificationRunId);
-      if (trusted.status !== 'passed' || trusted.checks.some((item) => item.status !== 'passed')) throw new Error('creator_verification_not_passed');
-      if (verification.manifestDigest !== digest) throw new Error('creator_manifest_digest_mismatch');
-      const approved = approvalRecord(records, draftId);
-      if (!approved || draftStatus(records, draftId) !== 'approved') throw new Error('creator_approval_required');
-      if (
-        approved.manifestDigest !== digest
-        || approved.verificationRunId !== input.verificationRunId
-        || typeof approved.actorId !== 'string'
-        || typeof approved.confirmedAt !== 'string'
-      ) throw new Error('creator_approval_stale');
-      const finalTrusted = await trustedVerification(userId, expected, input.verificationRunId);
-      if (finalTrusted.status !== 'passed' || finalTrusted.checks.some((item) => item.status !== 'passed')) {
-        throw new Error('creator_verification_not_passed');
-      }
-      const finalDigest = creatorManifestDigest(expected);
-      if (finalTrusted.manifestDigest !== finalDigest) throw new Error('creator_verification_binding_invalid');
-      let published: CreatorPresetManifestV1;
-      if (existing) {
-        published = existing;
-      } else {
-        published = await publishVersion(userId, draftId, input.version, digest, { lifecycleLockHeld: true });
-      }
-      const publishedDigest = creatorManifestDigest(published);
-      if (published.version !== input.version || publishedDigest !== finalDigest || publishedDigest !== finalTrusted.manifestDigest) {
-        throw new Error('creator_manifest_digest_mismatch');
-      }
-      const audit = await appendAudit(userId, {
-          event: 'creator.lifecycle.published',
-          draftId,
-          presetId: published.presetId,
-          version: published.version,
-          metadata: {
-            manifestDigest: publishedDigest,
-            draftManifestDigest: digest,
-            verificationRunId: input.verificationRunId,
-          },
-      });
-      return lifecycleRecord('published', published, audit.createdAt, {
-        draftId,
-        version: published.version,
-        verificationRunId: input.verificationRunId,
-      });
-      } finally {
-        releaseStoreLock();
-      }
-      });
-    },
-
-    async activatePreset(userId, presetId, version) {
-      assertLifecycleUser(userId, getActive);
-      return lifecycleLock(userId, `preset:${presetId}`).runExclusive(async () => {
-      assertIdentifier(presetId, 'creator_invalid_preset_id');
-      assertIdentifier(version, 'creator_invalid_version');
-      const manifest = await readVersion(userId, presetId, version);
-      const records = await listAudit(userId);
-      const state = await readPresetState(userId, presetId);
-      if (!manifest || !hasPublishedVersion(records, presetId, version)) {
-        throw new Error('creator_preset_version_not_published');
-      }
-      if (state.activeVersion === version && latestVersionStatus(records, presetId, version) === 'active'
-        && activationMutationCommitted(records, presetId, version)) {
-        const priorAudit = latestLifecycleAudit(records, 'creator.lifecycle.active', presetId, version);
-        return lifecycleRecord('active', manifest, priorAudit?.createdAt ?? new Date().toISOString(), { version });
-      }
-      if (latestVersionStatus(records, presetId, version) !== 'published') {
-        throw new Error('creator_preset_version_not_published');
-      }
-      const digest = creatorManifestDigest(manifest);
-      if (!await isMaterialized(userId, presetId, version, digest)) {
-        throw new Error('creator_preset_not_materialized');
-      }
-      if (state.activeVersion !== version || !activationMutationCommitted(records, presetId, version)) {
-        await activateVersion(userId, presetId, version);
-      }
-      const audit = await appendAudit(userId, {
-        event: 'creator.lifecycle.active',
-        presetId,
-        version,
-        metadata: { manifestDigest: digest },
-      });
-      return lifecycleRecord('active', manifest, audit.createdAt, { version });
-      });
-    },
-
-    async disablePreset(userId, presetId, version, confirmation) {
-      assertLifecycleUser(userId, getActive);
-      return lifecycleLock(userId, `preset:${presetId}`).runExclusive(async () => {
-      assertIdentifier(presetId, 'creator_invalid_preset_id');
-      assertIdentifier(version, 'creator_invalid_version');
-      assertConfirmation(confirmation);
-      const manifest = await readVersion(userId, presetId, version);
-      const records = await listAudit(userId);
-      const status = latestVersionStatus(records, presetId, version);
-      if (status === 'disabled' && manifest) {
-        const priorAudit = latestLifecycleAudit(records, 'creator.lifecycle.disabled', presetId, version);
-        return lifecycleRecord('disabled', manifest, priorAudit?.createdAt ?? new Date().toISOString(), { version });
-      }
-      if (
-        !manifest
-        || !hasPublishedVersion(records, presetId, version)
-        || (status !== 'published' && status !== 'active')
-      ) {
-        throw new Error('creator_lifecycle_transition_invalid');
-      }
-      const audit = await appendAudit(userId, {
-        event: 'creator.lifecycle.disabled',
-        presetId,
-        version,
-        metadata: {
-          manifestDigest: creatorManifestDigest(manifest),
-          actorId: confirmation.actorId,
-          confirmedAt: confirmation.confirmedAt,
-        },
-      });
-      return lifecycleRecord('disabled', manifest, audit.createdAt, { version });
-      });
-    },
-
-    async rollbackPreset(userId, presetId, version, confirmation) {
-      assertLifecycleUser(userId, getActive);
-      return lifecycleLock(userId, `preset:${presetId}`).runExclusive(async () => {
-      assertIdentifier(presetId, 'creator_invalid_preset_id');
-      assertIdentifier(version, 'creator_invalid_version');
-      assertConfirmation(confirmation);
-      const state = await readPresetState(userId, presetId);
-      const records = await listAudit(userId);
-      const recovery = state.activeVersion === version
-        ? pendingRollback(records, presetId, version)
-        : undefined;
-      if (state.activeVersion === version && !recovery) {
-        const priorAudit = latestLifecycleAudit(records, 'creator.lifecycle.active', presetId, version);
-        if (priorAudit && metadata(priorAudit).rolledBackFromVersion !== undefined) {
-          const target = await readVersion(userId, presetId, version);
-          if (!target) throw new Error('creator_active_preset_corrupt');
-          return lifecycleRecord('active', target, priorAudit.createdAt, { version });
-        }
-      }
-      const fromVersion = recovery?.fromVersion ?? state.activeVersion;
-      if (!fromVersion || (fromVersion === version && !recovery)) {
-        throw new Error('creator_lifecycle_transition_invalid');
-      }
-      const target = await readVersion(userId, presetId, version);
-      if (
-        !target
-        || !hasPublishedVersion(records, presetId, version)
-        || latestVersionStatus(records, presetId, version) === 'disabled'
-      ) throw new Error('creator_preset_version_not_published');
-      const targetDigest = creatorManifestDigest(target);
-      if (!await isMaterialized(userId, presetId, version, targetDigest)) {
-        throw new Error('creator_preset_not_materialized');
-      }
-      const source = await readVersion(userId, presetId, fromVersion);
-      if (!source) throw new Error('creator_active_preset_corrupt');
-      if (!recovery) await rollbackVersion(userId, presetId, version);
-      if (!recovery?.lifecycleAuditCommitted) {
-        await appendAudit(userId, {
-          event: 'creator.lifecycle.rolled_back',
-          presetId,
-          version: fromVersion,
-          metadata: {
-            manifestDigest: creatorManifestDigest(source),
-            targetVersion: version,
-            actorId: confirmation.actorId,
-            confirmedAt: confirmation.confirmedAt,
-          },
-        });
-      }
-      const audit = await appendAudit(userId, {
-        event: 'creator.lifecycle.active',
-        presetId,
-        version,
-        metadata: {
-          manifestDigest: targetDigest,
-          rolledBackFromVersion: fromVersion,
-        },
-      });
-      return lifecycleRecord('active', target, audit.createdAt, { version });
-      });
-    },
-
-    async captureActiveSnapshot(userId, presetId) {
-      assertLifecycleUser(userId, getActive);
-      return lifecycleLock(userId, `preset:${presetId}`).runExclusive(async () => {
-        assertIdentifier(presetId, 'creator_invalid_preset_id');
-        const state = await readPresetState(userId, presetId);
-        if (!state.activeVersion) throw new Error('creator_preset_not_active');
-        const records = await listAudit(userId);
-        if (latestVersionStatus(records, presetId, state.activeVersion) !== 'active') {
-          throw new Error('creator_preset_not_active');
-        }
-        const manifest = await readVersion(userId, presetId, state.activeVersion);
-        if (!manifest) throw new Error('creator_active_preset_corrupt');
-        return deepFreeze({
-          presetId,
-          version: state.activeVersion,
-          manifestDigest: creatorManifestDigest(manifest),
-          manifest: cloneFrozen(manifest),
-        });
       });
     },
   };

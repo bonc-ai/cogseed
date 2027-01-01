@@ -946,6 +946,33 @@ body.ui-modal-open { overflow: hidden; }
   border-color: var(--color-danger);
   box-shadow: 0 0 0 3px var(--color-danger-soft);
 }
+.ui-native-select {
+  min-width: 0;
+  max-width: 100%;
+  min-height: var(--control-height);
+  padding: 0 var(--space-3);
+  border: 1px solid var(--line-field);
+  border-radius: var(--radius-field);
+  background-color: var(--surface-card);
+  color: var(--text-body);
+  font-family: var(--font-sans);
+  font-size: var(--font-size-ui);
+  line-height: 1.4;
+  cursor: pointer;
+  transition: border-color var(--duration-control) var(--easing-ui), box-shadow var(--duration-control) var(--easing-ui);
+}
+.ui-native-select:hover:not(:disabled) { border-color: var(--color-line-control); }
+.ui-native-select:focus-visible {
+  border-color: var(--color-accent);
+  outline: none;
+  box-shadow: 0 0 0 3px var(--color-focus-halo);
+}
+.ui-native-select:disabled {
+  border-color: transparent;
+  background-color: var(--color-overlay-disabled);
+  color: var(--text-faint);
+  cursor: not-allowed;
+}
 .ai-select-popover {
   border-color: var(--line-field);
   border-radius: var(--radius-popover);

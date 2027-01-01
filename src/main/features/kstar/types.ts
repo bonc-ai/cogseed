@@ -1,9 +1,12 @@
-import type { AbilityAssetType } from '../recall/candidate-service';
-import type { CognitionSourceRef } from '../recall/source-service';
-import type { ActionDeltaDetail, ResultDeltaDetail } from '../recall/world-model-types';
+import type { CognitionSourceRef } from '../cognition/source-service';
 import type { SkillSystem } from '../expert_signals/types';
 
 export const KSTAR_SCHEMA_VERSION = 1;
+
+export type KstarLegacyAbilityAssetType = 'cognition' | 'personal' | 'rule' | 'template' | 'skill_method' | 'fact';
+export type KstarDeltaDetail = Record<string, unknown>;
+export type KstarKnowledgeAuditShape = Record<string, unknown>;
+export type KstarSnapshotKnowledgeAuditShape = Record<string, unknown>;
 
 export type KstarTaskStatus = 'completed' | 'failed' | 'cancelled' | 'timed_out' | 'waiting_input';
 export type KstarOutcome = 'better_than_expected' | 'met_expected' | 'worse_than_expected' | 'unclear';
@@ -172,8 +175,8 @@ export interface KstarReviewRecord extends KstarJsonRecord {
   attribution: KstarAttribution;
   reason: string;
   confidence: number;
-  actionDelta?: ActionDeltaDetail;
-  resultDelta?: ResultDeltaDetail;
+  actionDelta?: KstarDeltaDetail;
+  resultDelta?: KstarDeltaDetail;
   reviewState?: KstarReviewState;
   inferenceMethod?: KstarReviewInferenceMethod;
   needsConfirmation?: boolean;
@@ -196,7 +199,7 @@ export interface KstarReviewRecord extends KstarJsonRecord {
    *  field and remain readable. */
   attributionDetails?: KstarAttributionDetail[];
   /** 预测声明的知识 vs 本轮读取回执的核对结果；旧复盘缺省。 */
-  knowledgeAudit?: import('./knowledge-audit').KstarKnowledgeAudit;
+  knowledgeAudit?: KstarKnowledgeAuditShape;
   /** 这次任务实际用过的认知技能与版本（来自行动前快照）；
    *  技能演进据此指到具体技能，旧复盘缺省。 */
   skillVersionPins?: Record<string, string>;
@@ -204,7 +207,7 @@ export interface KstarReviewRecord extends KstarJsonRecord {
   skillUsage?: KstarSkillUsage;
   /** 复盘指名的技能目标；旧复盘缺省。 */
   skillTarget?: KstarSkillTarget;
-  knowledgeAudits?: import('./snapshot-knowledge').KstarSnapshotKnowledgeAudit[];
+  knowledgeAudits?: KstarSnapshotKnowledgeAuditShape[];
   evidenceRefs: CognitionSourceRef[];
   createdAt: string;
   updatedAt: string;
@@ -229,8 +232,8 @@ export interface KstarLearningProvenance {
   episodeId: string;
   ruleRefs: string[];
   attribution: KstarAttribution;
-  actionDelta?: ActionDeltaDetail;
-  resultDelta?: ResultDeltaDetail;
+  actionDelta?: KstarDeltaDetail;
+  resultDelta?: KstarDeltaDetail;
 }
 
 export interface KstarCandidateProposal {
@@ -244,7 +247,7 @@ export interface KstarCandidateProposal {
   /** 版本组契约（2026-09-16）：任务实际使用的目标资产版本（episode 的
    *  引用版本映射）。供确认时与资产当前在用版核对；缺省不阻断。 */
   targetVersionUsed?: string;
-  suggestedType: AbilityAssetType;
+  suggestedType: KstarLegacyAbilityAssetType;
   suggestedScope: string;
   /** 适用范围。规则类候选必须带（PRD 3.1 的 RuleAsset 最低门槛）。
    *  只能写 Episode 真实支撑得起的范围——这条教训是在哪类任务上学到的，

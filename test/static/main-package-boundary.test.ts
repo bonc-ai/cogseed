@@ -13,6 +13,7 @@ const packaged = (file: string) => matcher(file, fs.statSync(file));
 
 it('packages desktop entry points and omits offline main-process sources', () => {
   for (const file of [
+    'src/main/features/creator/creator-agent-service.ts', 'src/main/features/creator/creator-agent-types.ts',
     'src/main/features/personal_context/callback-server.ts', 'src/main/features/personal_context/manager.ts',
     'src/main/features/personal_context/feishu-dispatch.ts', 'src/main/features/personal_context/application/index.ts',
     'src/main/features/stt/stt-service.ts', 'src/main/features/session_import/extraction-state.ts',
@@ -22,6 +23,13 @@ it('packages desktop entry points and omits offline main-process sources', () =>
     'bootstrap.cjs', 'src/main/index.ts', 'src/main/preload.js', 'src/main/wecom-popup-preload.js',
     'src/main/features/cogseed_runtime/worker-entry.ts', 'src/main/features/kb_embed_worker_entry.ts',
   ]) expect(packaged(path.resolve(file)), file).toBe(true);
+  for (const file of [
+    'src/main/features/creator/creator-agent-tools.ts', 'src/main/security/creator-validation-runner.ts',
+    'src/main/features/jev/adapter.ts', 'src/main/prompts/session-extract.ts',
+    'src/main/smoke.ts', 'src/core-agent/src/main.ts',
+    'p3394-gateway/test/smoke.cjs', 'p3394-gateway/test/fake-sscli-agent.cjs',
+    'p3394-gateway/test/codex-thread-persistence.cjs', 'src/core-agent/src/demo.ts', 'src/core-agent/src/test-scenarios.ts',
+  ]) expect(packaged(path.resolve(file)), file).toBe(false);
   for (const pattern of patterns) {
     if (!pattern.startsWith('!src/main/') || pattern.includes('*')) continue;
     const file = path.resolve(pattern.slice(1));

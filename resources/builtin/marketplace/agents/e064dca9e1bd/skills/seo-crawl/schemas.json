@@ -1,2 +1,14 @@
-runtime_contracts:
-  gateway_only: true
+{
+  "runtime_contracts": {
+    "resource": {
+      "direct_resource_access": false,
+      "access_via_gateway_only": true
+    },
+    "owner_binding": {
+      "binding_resolved_by": "agent_layer"
+    },
+    "audit": {
+      "emitted_by": "runtime"
+    }
+  }
+}
